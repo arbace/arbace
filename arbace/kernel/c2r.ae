@@ -5,7 +5,7 @@
   arbace.kernel.cfacts), nothing of cgo's copied.
 
   The rungs (§15.2) from census's facts: a machine cause of setjmp, asm, a frame builtin or an unraised form refused and classed
-  (c2r-setjmp, c2r-asm, c2r-frame, c2r-unraised; a program defining abort with external linkage c2r-reserved, queue 883; an asm statement of an empty template and alloca printed, queue 767; a wide type the printer meets c2r-wide, a VLA of more than one variable length (or in a struct, a typedef's, a static) c2r-vla, a nested function
+  (c2r-setjmp, c2r-asm, c2r-frame, c2r-unraised; a program defining abort with external linkage c2r-reserved, queue 883; an asm statement of an empty template and alloca printed, queue 767; a wide type the printer meets c2r-wide, a VLA in a struct (or a typedef's, a static) c2r-vla, a nested function
   needing a frame per activation or jumping to its enclosing function's label, or named as a library function, c2r-nested
   (one named as another nested function or a file-scope object, not yet: 864-D5 as the user ruled it); an object's symbol made in module asm, an alias of an object or a weak object, c2r-symbol,
   queue 864); a case in a nested
@@ -384,6 +384,11 @@
 
 (declare rtype vec-type! cplx-type! member-r)
 
+(defn- vrow-elem
+  "The Rust type of variable length array type t's elements, below every level of variable size."
+  [t]
+  (loop [t (ct t)] (if (and (= :array (:k t)) (:vla t)) (recur (ct (:of t))) (rtype t))))
+
 (defn- pointee
   "A pointer's pointee as Rust's: void and an incomplete struct u8 (an opaque byte, never read)."
   [to]
@@ -392,7 +397,10 @@
     (:struct :union) (let [[k rec] (rec-of to)]
                        (if (and rec (:complete rec)) (rtype to) 'u8))
     ;; (K3-S7) a pointer to an array of no size (`int (*rows)[]`, a table's section): to one of no element
-    :array (if (fault? "ptr-unsized") (rtype to) (member-r to))
+    ;; to a variable length array: of its elements, its sizes a declaration's (row-count). C2R_FAULT vla-rows: refused, as any other
+    :array (cond (and (:vla to) (not (fault? "vla-rows"))) {:vrow (vrow-elem to)}
+                 (fault? "ptr-unsized") (rtype to)
+                 :else (member-r to))
     (rtype to)))
 
 (defn- rtype
@@ -418,8 +426,8 @@
       (machine! :wide (str "type " (name (:k t))))
       :enum (let [[_ rec] (rec-of t)] (rtype (or (:under rec) {:k :uint})))
       :array (cond ;; a variable length array as a type: a declared one's storage is c2r_rt's (vla-decl), any other refused
-                   ;; c2r-vla by its construct (818-D4: a structure's member, a pointer to one, a parameter's, a cast's)
-                   (:vla t) (machine! :vla "a variable length array as a type (a structure's member, a pointer to one, a parameter's, a cast's: its stride or offsets a run-time value no Rust type holds)")
+                   ;; c2r-vla by its construct (818-D4), but where a pointer leads to one (pointee)
+                   (:vla t) (machine! :vla "a variable length array as a type (a structure's member, a cast's: its size or its offsets a run-time value no Rust type holds)")
                    (and (integer? (:n t)) (pos? (long (:n t)))) [:array (rtype (:of t)) (long (:n t))]
                    :else (machine! :type "an array of no size"))
       :ptr (let [to (ct (:to t))]
@@ -447,6 +455,7 @@
 
 (defn- ty-form "A Rust type's form." [r]
   (cond (vector? r) [(ty-form (second r)) (nth r 2)]
+        (and (map? r) (:vrow r)) (ty-form (:vrow r))
         (ptr-t? r) (list '*mut (ty-form (:ptr r)))
         (fnp-t? r) (list 'Option (fn-sig (:fnp r)))
         (struct-t? r) (:name r)
@@ -459,6 +468,7 @@
 (declare struct-members member-r)
 (defn- ralign "A Rust type's alignment (x86-64's, as the checker's)." [r]
   (cond (vector? r) (ralign (second r))
+        (and (map? r) (:vrow r)) (ralign (:vrow r))
         (vec-t? r) (:size r)
         (or (ptr-t? r) (fnp-t? r)) 8
         (f80-t? r) 16
@@ -560,7 +570,8 @@
 (defn- align-init [n x] (list (symbol "c2r_rt" (str "Align" n)) x))
 
 (defn- rsize "A Rust type's size in bytes, repr(C)'s." [r]
-  (cond (vector? r) (* (long (rsize (second r))) (long (nth r 2)))
+  (cond (and (map? r) (:vrow r)) (machine! :vla "the size of a variable length array, no Rust type's")
+        (vector? r) (* (long (rsize (second r))) (long (nth r 2)))
         (vec-t? r) (:size r)
         (or (ptr-t? r) (fnp-t? r)) 8
         (f80-t? r) 16
@@ -2098,9 +2109,37 @@
         (some? (:c v)) (list :lit (:c v) 'usize)
         :else (machine! :pointer "an address of no pointer")))
 
+;; c2r-vla-params-1225 (SPEC §15.30): a pointer to a variable length array, `double a[n][m]`'s or `int (*t)[n + 1]`'s, is a
+;; pointer to the first of its elements, its Rust type {:ptr {:vrow E :dims [M ...]}}: E the elements', M ... the sizes of the array
+;; it leads to, outermost first, each a constant or the usize its declaration bound; no :dims where they are not at hand (a C type
+;; says no more than that they vary), and every step and size of such a one is refused by name.
+(defn- row-count "The number of elements of an array of sizes dims, a usize." [dims]
+  (when (or (empty? dims) (some nil? dims))
+    (machine! :vla "a step or the size of a pointer to a variable length array whose sizes are not at hand (a cast's, a conditional's, a call's, another function's)"))
+  (let [syms (filter symbol? dims) c (reduce *' 1 (remove symbol? dims))
+        fs (concat syms (when (or (empty? syms) (not= 1 c)) [(list :lit (biginteger c) 'usize)]))]
+    (reduce #(list '.wrapping_mul %1 %2) fs)))
+(defn- row-rest "The Rust type of the elements of the array {:er E :dims DIMS}: a row of the sizes left, or E." [{:keys [er dims]}]
+  (if (next dims) {:vrow er :dims (vec (rest dims))} er))
+(defn- row-place "The place of the array a pointer of type t leads to, at pointer form e." [e t fx?]
+  {:p e :vla {:er (:vrow (:ptr t)) :dims (:dims (:ptr t))} :fx fx?})
+(defn- row-t? "Whether a value's type is a pointer to a variable length array." [t] (boolean (and (ptr-t? t) (:vrow (:ptr t)))))
+
+(defn- row-offset
+  "offset-form's of a pointer to a variable length array: i of its rows. C2R_FAULT vla-stride: a row taken for one element."
+  [p i h]
+  (let [n (if (fault? "vla-stride") (list :lit 1 'usize) (row-count (:dims (:ptr (:t p)))))
+        c (some-> (:c i) biginteger) neg (and c (neg? (.signum c))) h (if neg (if (= h '+) '- '+) h)
+        k (cond (nil? c) (list '.wrapping_mul (list 'as (:e (to-int i 'i64)) 'usize) n)
+                (= 1 (.abs c)) n
+                :else (list '.wrapping_mul (list :lit (.abs c) 'usize) n))]
+    (if (and c (zero? (.signum c))) (:e p) (list (if (= h '+) '.wrapping_add '.wrapping_sub) (:e p) k))))
+
 (defn- offset-form
   "Pointer p moved by integer i elements, + or - (h): wrapping_add or wrapping_sub of the count as usize (§15.3)."
   [p i h]
+  (if (row-t? (:t p))
+  (row-offset p i h)
   (let [f (if (some? (:c i))
             ;; by a constant 0: p itself (no wrapping_add(0usize), idiom-ops-1223)
             (if (and (zero? (.signum (biginteger (:c i)))) (not (fault? "ptr-scale")))
@@ -2109,7 +2148,7 @@
                 (list (if (= h '+) '.wrapping_add '.wrapping_sub) (:e p) (list :lit (.abs c) 'usize))))
             (list (if (= h '+) '.wrapping_add '.wrapping_sub) (:e p) (list 'as (:e (to-int i 'i64)) 'usize)))]
     ;; C2R_FAULT: the count in bytes, not scaled by the pointee's size
-    (if (fault? "ptr-scale") (list 'as (list (first f) (list 'as (:e p) (ty-form {:ptr 'u8})) (nth f 2)) (ty-form (:t p))) f)))
+    (if (fault? "ptr-scale") (list 'as (list (first f) (list 'as (:e p) (ty-form {:ptr 'u8})) (nth f 2)) (ty-form (:t p))) f))))
 
 (defn- anon-path
   "K3-S3: member nm of Rust struct type r reached through its anonymous members (anon-names): [FIELDS R2], FIELDS the anonymous
@@ -2272,6 +2311,7 @@
                         (cond-> {:p n :t (:c.type (attrs op)) :local pv}
                           (contains? (:va @*f*) pv) (assoc :r va-t)
                           (contains? (:vap @*f*) pv) (assoc :r va-ptr-t)
+                          (contains? (:vrows @*f*) pv) (assoc :r (get (:vrows @*f*) pv))
                           (contains? (:vla-pvs @*f*) pv) (assoc :vla (get (:vla-pvs @*f*) pv)))))
                     :else
                     (case (:kind e)
@@ -2372,6 +2412,7 @@
                                   more #(cond-> % own (assoc :from own) after (assoc :after after))]
                               (more (if (some place-cons (get *cons* (first (results op)))) e (read-place e))))
                             e)))
+                      (row-t? (:t arr)) (row-place (offset-form arr i '+) (:t arr) (fx arr i))
                       (ptr-t? (:t arr)) (let [pe (offset-form arr i '+)] (lowered {:p (list '* pe) :pe pe :t (:c.type (attrs op)) :r (:ptr (:t arr)) :fx (fx arr i) :unsafe true} (or (:c.type (attrs op)) (operand-to op 0)) (:ptr (:t arr))))
                       (ptr-t? (:t i)) (let [pe (offset-form i arr '+)] (lowered {:p (list '* pe) :pe pe :t (:c.type (attrs op)) :r (:ptr (:t i)) :fx (fx arr i) :unsafe true} (or (:c.type (attrs op)) (operand-to op 1)) (:ptr (:t i))))
                       :else (machine! :pointer "an index of no array or pointer")))
@@ -2380,6 +2421,7 @@
                        v (if (and (:str v) (not (fault? "str-deref"))) (str-ptr v (str-type v)) v)]
                    (cond (:fnval v) v
                          (fnp-t? (:t v)) (assoc v :fnval true)
+                         (row-t? (:t v)) (row-place (:e v) (:t v) (:fx v))
                          (ptr-t? (:t v)) (lowered {:p (list '* (:e v)) :pe (:e v) :t (:c.type (attrs op)) :r (:ptr (:t v)) :fx (:fx v) :unsafe true} (or (:c.type (attrs op)) (operand-to op 0)) (:ptr (:t v)))
                          :else (machine! :pointer "a dereference of no pointer")))
     "place.member" (let [[v] args
@@ -3898,6 +3940,60 @@
         (lit (if (case h < (neg? r) > (pos? r) <= (<= r 0) >= (>= r 0) == (zero? r) != (not (zero? r))) 1 0) 'i32))
       {:e (apply list h (pair-e x y)) :t 'bool :fx (fx x y)})))))
 
+(defn- size-lets
+  "The sizes of a variable length array, cstruct's regions rs, evaluated: [STATEMENTS DIMS], each no constant bound to a usize where
+  the declaration stands, as C fixes it there. hoist?: the dispatch tier's, its binding at the function's head (:dim-slots)."
+  [rs hoist?]
+  (reduce (fn [[ss ds] r]
+            (let [[s v] (value-of-region r) lv (block-expr s v)]
+              (if (some? (:c lv))
+                [ss (conj ds (biginteger (:c lv)))]
+                (let [d (fresh! "d") e (list 'as (:e (to-int lv 'i64)) 'usize)]
+                  (when hoist? (swap! *f* update :dim-slots (fnil conj []) d))
+                  [(conj ss (list (if hoist? '= 'let) d e)) (conj ds d)]))))
+          [[] []] rs))
+(defn- row-decl
+  "The statements binding the sizes of the variable length array that parameter or object op points to, kept for its reads (:vrows)."
+  [op hoist?]
+  (let [t (ct (:c.type (attrs op))) to (when (= :ptr (:k t)) (ct (:to t)))]
+    (when (and (= :array (:k to)) (:vla to) (seq (regions op)) (not (contains? (:frames @*f*) (first (results op)))))
+      (let [[ss dims] (size-lets (regions op) hoist?)]
+        (swap! *f* update :vrows (fnil assoc {}) (first (results op)) {:ptr {:vrow (vrow-elem to) :dims dims}})
+        ss))))
+
+(defn- row-shape
+  "What value or place v of a sizeof's operand is of a variable length array: {:er E :dims DIMS}, :ptr true for a pointer to one; else
+  nil. No operation of it is evaluated: each it reads through is one with no effect."
+  [v]
+  (let [o (get *prod* v) xs (some-> o operands) s (fn [] (row-shape (first xs)))]
+    (case (some-> o oname)
+      "place.ref" (or (get (:vla-pvs @*f*) (first xs))
+                      (when-let [r (:ptr (get (:vrows @*f*) (first xs)))] {:er (:vrow r) :dims (:dims r) :ptr true}))
+      "flat.load" (s)
+      "flat.addr" (some-> (s) (assoc :ptr true))
+      "flat.offset" (some row-shape xs)
+      "flat.decay" (when-let [{:keys [er dims ptr]} (s)] (when (and (not ptr) (next dims)) {:er er :dims (vec (rest dims)) :ptr true}))
+      ("place.index" "flat.deref") (when-let [r (s)] (when (:ptr r) (dissoc r :ptr)))
+      nil)))
+
+(defn- row-sizeof
+  "sizeof of a row (`sizeof *t`, `sizeof a[0]`) or of a variable length array's type (`sizeof (int[n][m])`, its sizes the query's
+  regions): the elements' number by an element's size (c2r-vla-params-1225); nil for any other."
+  [op]
+  (let [a (attrs op) f (un (:c.form a)) rs (regions op) tt (ct (:tt (:c.res a)))
+        of (fn [er dims] (let [es (long (rsize er)) n (row-count dims)] {:e (if (= 1 es) n (list '.wrapping_mul n (list :lit es 'usize))) :t 'usize}))]
+    (cond
+      (and (seq? f) (= 'sizeof-type (first f)))
+      (when (and (seq rs) (:vla tt))
+        (let [[ss dims] (size-lets rs false) v (of (vrow-elem tt) dims)] (block-expr ss v)))
+      (= 'sizeof (un (:c.head a)))
+      (let [ops (some-> (first rs) region-ops)
+            pure? #{"place.ref" "flat.load" "flat.decay" "flat.addr" "flat.deref" "flat.offset" "place.index" "core.lit" "num.conv" "num.arith" "scf.yield"}
+            v (first (operands (last ops))) o (get *prod* v)
+            v (if (= "flat.decay" (some-> o oname)) (first (operands o)) v)]
+        (when-let [{:keys [er dims ptr]} (when (every? #(pure? (oname %)) ops) (row-shape v))]
+          (when-not ptr (of er dims)))))))
+
 (defn- vla-sizeof
   "sizeof of a variable length array (queue 799): its operand's region a reference to one (vla-decl), decayed or not: the
   bytes its declaration took, as C fixes them there (c2r_rt::vla_size); nil for any other query."
@@ -3952,7 +4048,7 @@
                      (f80-of c (lit-decimal (:c.form a)))
                      :else (conv (lit c (if (float? c) 'f64 'i64)) (scalar-t t) (bool-c? t))))
       ("core.enum-ref" "core.query") (let [v (:value a)]
-                                       (if-let [vs (when-not (number? v) (vla-sizeof op))]
+                                       (if-let [vs (when-not (number? v) (or (vla-sizeof op) (row-sizeof op)))]
                                          (conv vs (scalar-t (:c.type a)))
                                          (do (when-not (number? v) (machine! :query (str n " of no constant")))
                                              (conv (lit v 'i64) (scalar-t (:c.type a))))))
@@ -3962,7 +4058,7 @@
                      (cond (:str p) p
                            (:fnval p) p
                            ;; a variable length array (vla-decl): its pointer
-                           (:vla p) {:e (:p p) :t {:ptr (:er (:vla p))}}
+                           (:vla p) {:e (:p p) :t {:ptr (row-rest (:vla p))} :fx (:fx p)}
                            ;; item 423: a va_list object decayed (C's va_list x86-64's `struct __va_list_tag[1]`, after-tag 276:
                            ;; the builtins, va_arg and a call take the tag's address) is the va_list read as a value, its place
                            ;; kept for va_start, va_copy, va_arg and va_end (read-place); by its Rust type alone (:r), no C
@@ -3987,6 +4083,8 @@
                            :else (machine! :pointer "a decay")))
       "flat.addr" (let [p (first args)]
                     (cond (:fnval p) (dissoc p :fnval)
+                          ;; a variable length array's: its first element's pointer, as a pointer to the whole
+                          (:vla p) {:e (:p p) :t {:ptr {:vrow (:er (:vla p)) :dims (:dims (:vla p))}} :fx (:fx p)}
                           (:p p) (do (when (:rvalue p) (machine! :shape "the address of a value"))
                                      (when-let [l (:local p)]
                                        (swap! *f* update :mut conj l)
@@ -4014,15 +4112,16 @@
                       ;; a static's initializer may hold it (§15.26, SL-D4). C2R_FAULT caddr-offset: the count dropped there
                       (if (and (:caddr p) (some? (:c i)) (not (:fx p)))
                         {:e (if (and (fault? "caddr-offset") (nil? (:cname @*f*))) (:e p) (offset-form p i h)) :t (rtype (:c.type a)) :caddr true}
-                        {:e (offset-form p i h) :t (rtype (:c.type a)) :fx (fx x y)}))
+                        {:e (offset-form p i h) :t (if (row-t? (:t p)) (:t p) (rtype (:c.type a))) :fx (fx x y)}))
       "flat.ptr-diff" (let [[x y] args
                             t (scalar-t (:c.type a))
-                            sz (long (rsize (:ptr (:t x))))
+                            row (when (row-t? (:t x)) (:ptr (:t x)))
+                            sz (long (rsize (if row (:vrow row) (:ptr (:t x)))))
                             d (list '- (list 'as (addr-form x) 'i64) (list 'as (addr-form y) 'i64))]
                         ;; two labels' addresses (GNU's `&&a - &&b`, pr70460): their states' difference, constant
                         (if (and (:lstate x) (:lstate y))
                           (lit (quot (- (long (:lstate x)) (long (:lstate y))) sz) t)
-                          {:e (let [q (if (= 1 sz) d (list '/ d sz))] (if (= t 'i64) q (list 'as q t))) :t t :fx (fx x y)}))
+                          {:e (let [q (cond row (list '/ d (list 'as (list '.wrapping_mul (row-count (:dims row)) (list :lit sz 'usize)) 'i64)) (= 1 sz) d :else (list '/ d sz))] (if (= t 'i64) q (list 'as q t))) :t t :fx (fx x y)}))
       "core.call-indirect" (if (struct-late? args) (let [[ls xs] (hold-args op args true)] (block-expr ls (call-indirect op xs))) (call-indirect op args))
       "place.compound-lit" (compound-lit op args)
       "flat.string" (string-value op)
@@ -4936,8 +5035,8 @@
   *mut T`: c2r_rt::vla frees the block the declaration's last execution took (a jump back before the declaration, a loop's
   next pass: its lifetime over, gcc's deallocation, PR 19771) and takes one of LEN elements of SIZE bytes, the bytes kept
   before it for sizeof (vla_size); c2r_vbN the declaration's own, a local of the function's head, freed at every exit
-  (vla-exits). One variable length, the outermost, of an element of fixed size; a static VLA, one a nested function names,
-  one whose length cstruct did not raise (a typedef's), one of more variable lengths and one of an element aligned above 16
+  (vla-exits). Of several variable lengths, one block of their product (SPEC §15.30); a static VLA, one a nested function names,
+  one whose length cstruct did not raise (a typedef's), and one of an element aligned above 16
   refused, c2r-vla."
   [op]
   (let [a (attrs op) t (ct (:c.type a)) pv (first (results op))
@@ -4945,23 +5044,26 @@
     (when (get-in a [:c.res :m :static]) (machine! :vla "a static variable length array: the program's error, a constraint of C23 6.7.7.3p2 (C11 6.7.6.2p2) ci's checker does not diagnose"))
     (when (contains? (:frames @*f*) pv) (machine! :vla "a variable length array a nested function names"))
     (when (empty? rs) (machine! :vla "a variable length array whose length cstruct did not raise (a typedef's)"))
-    (when (or (> (count rs) 1) (some :vla (take-while map? (iterate #(some-> (:of %) ct) (some-> (:of t) ct)))))
-      (machine! :vla "a variable length array of more than one variable length, or of a variable length's element"))
+    (when-not (= (count rs) (count (take-while :vla (iterate #(some-> (:of %) ct) t))))
+      (machine! :vla "a variable length array whose sizes its declarator does not all spell (a typedef's)"))
     (let [s (declare! op)
-          er (rtype (:of t))
+          many (> (count rs) 1)
+          er (vrow-elem t)
           es (long (rsize er))
           ;; c2r_rt::vla's block is malloc's, 16-aligned, its data 16 bytes on (799's review, M1)
           _ (when (> (long (ralign er)) 16) (machine! :vla (str "a variable length array of an element aligned to " (ralign er) " bytes, above c2r_rt::vla's 16")))
           k (count (:vlas @*f*))
           slot (symbol (str "c2r_vb" (inc k)))
-          [ss v] (value-of-region (first rs))
-          lv (block-expr ss v)
-          len (if (some? (:c lv)) (lit-form (:c lv) 'usize) (list 'as (:e (to-int lv 'i64)) 'usize))]
+          ;; of several variable sizes: each its own binding, the block's length their product (c2r-vla-params-1225)
+          [zs dims] (if many (size-lets rs (boolean (:dispatch @*f*))) [[] nil])
+          len (if many (row-count dims)
+                  (let [[ss v] (value-of-region (first rs)) lv (block-expr ss v)]
+                    (if (some? (:c lv)) (lit-form (:c lv) 'usize) (list 'as (:e (to-int lv 'i64)) 'usize))))]
       (swap! *f* update :vlas (fnil conj []) slot)
-      (swap! *f* update :vla-pvs (fnil assoc {}) pv {:er er})
-      [:let {:pv pv :sym s :type {:ptr er}
+      (swap! *f* update :vla-pvs (fnil assoc {}) pv (cond-> {:er er} many (assoc :dims dims)))
+      (conj zs [:let {:pv pv :sym s :type {:ptr er}
              ;; C2R_FAULT vla-leak: the block the declaration took last kept (and none freed at the exits: alloca-exits)
-             :init (in-unsafe (list 'as (list (rt! (if (fault? "vla-leak") "vla_keep" "vla")) (list '&raw 'mut slot) len es) (ty-form {:ptr er})))}])))
+             :init (in-unsafe (list 'as (list (rt! (if (fault? "vla-leak") "vla_keep" "vla")) (list '&raw 'mut slot) len es) (ty-form {:ptr er})))}]))))
 
 ;; queue 865 (K3-S6, SPEC §15.18): an asm statement outlined into the C shim
 (defn- asm-parts
@@ -5321,8 +5423,9 @@
           ;; a block-scope extern object: the file-scope object's static, nothing declared (777's H1)
           (and (= n "place.local") (extern-obj? (:c.res (attrs op)))) nil
           ;; a variable length array (queue 799): its length cstruct's region, its storage c2r_rt's (vla-decl)
-          (and (= n "place.local") (vla-type? (:c.type (attrs op)))) (.add out (vla-decl op))
+          (and (= n "place.local") (vla-type? (:c.type (attrs op)))) (doseq [s (vla-decl op)] (.add out s))
           (= n "place.local") (do (declare! op)
+                                  (doseq [s (row-decl op (boolean (:dispatch @*f*)))] (.add out s))
                                   (when (contains? (:frames @*f*) (first (results op))) (swap! *f* update :fdecls assoc (first (results op)) op))
                                   (when-not (contains? (:slocals @*f*) (first (results op)))
                                     ;; (an owner lent to a slice: its length's binding before it, refs/len-decl)
@@ -5749,6 +5852,7 @@
               _ (doseq [[i [p]] (map-indexed vector slots) :when (and p (va-ptr-tag? (get (va-proto t) i)))]
                   (swap! *f* update :vap (fnil conj #{}) (first (results p))))
               _ (swap! *f* merge (refs/fn-state (:refs *p*) name (:names @*f*) params *prod* (map second (k/all-ops [op]))))
+              rows (vec (mapcat #(row-decl % false) params))
               stmts (block-stmts (remove #(= "place.param" (oname %)) ops))
               ;; a function body that is one block: its statements
               stmts (if (and (= 1 (count stmts)) (seq? (first stmts)) (= 'do (ffirst stmts))
@@ -5780,6 +5884,9 @@
                                     (assoc d :sym (rust-name (or (:c.name (attrs p)) (:name (:c.res (attrs p))))) :frame (:sym d))
                                     d))
                         pds params)
+              ;; the sizes of its variable length arrays' parameters that something reads (row-decl), and the dispatch tier's
+              stmts (let [read (set (filter symbol? (tree-seq coll? seq stmts)))]
+                      (into (vec (concat (for [d (:dim-slots @*f*)] (list 'let (list :has (list 'mut d) 'usize) 0)) (filter #(or (not= 'let (first %)) (read (second %))) rows))) stmts))
               pset (vec (for [d pds :when (:frame d)] (set-form {:sbase (:frame d) :unsafe true} (:sym d))))
               stmts (if (seq pset) (into pset stmts) stmts)
               _ (refs/check (:refs *p*) @*f* name stmts (map second (k/all-ops [op])))

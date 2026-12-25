@@ -4031,7 +4031,7 @@ unchanged. The rungs, top down:
   confirmed by the user, 2026-12-18);
   rustc -O's behaviour there is the oracle tier's, 777's L4), a call of setjmp or its kin (Rust has no sound setjmp; the kernel has none), a frame builtin other than
   `__builtin_alloca` (`__builtin_frame_address`, `__builtin_return_address`, `__builtin_apply*`, `__builtin_va_arg_pack`;
-  alloca is printed since queue 767, §15.3), a VLA c2r does not print yet (one of more than one variable length, or in a
+  alloca is printed since queue 767, §15.3), a VLA c2r does not print yet (one in a
   struct, a typedef's or a static: §15.3's variable length arrays, printed since queue 799), the wide types Rust lacks
   (§15.3), and a GNU nested function needing a frame per activation of its enclosing function or jumping
   to its label (`c2r-nested`, §15.3's nested functions). **K2-Q4, taken.**
@@ -4407,9 +4407,9 @@ counts use, is read off the forms by §15.6.1's rule, and the two may differ (§
   the declaration, the length's variable changed after or not); the sizeof's operand is the `core.query`'s region, a
   reference to the array, read by c2r (no operation added). A recursive activation's arrays are its own (`c2r_vbN` a local),
   the dispatch tier hoists the pointer as any declaration (vla-dealloc-1, 20040811-1: a goto back before it). Not yet (refused
-  `c2r-vla`): more than one variable length, or a fixed length of a variable element (`int a[2][n]`: pr22061-4); a VLA in a
+  `c2r-vla`): ~~more than one variable length, or a fixed length of a variable element~~ (printed since §15.30); a VLA in a
   struct (GNU's), a VLA a nested function names, a typedef's VLA (its length evaluated at the typedef: no region), a static
-  VLA, a pointer to a VLA type (pr22061-1's parameter), and an element aligned above 16 (`_Alignas(32)`: malloc's block and
+  VLA, a pointer to a VLA whose sizes no declaration gives (§15.30), and an element aligned above 16 (`_Alignas(32)`: malloc's block and
   its header give 16, 799's review, M1). A VLA's pointer returned by its function is refused
   `c2r-escape`; its address stored (vla-dealloc-1's `p = x`) stays printed, defined while it is not read after the array's
   scope. Fixture: test/core/kernel/c2r-vla.c; control `vla-leak` (every block kept: 2000 passes at 2000 addresses).
@@ -8433,6 +8433,27 @@ types from the unit (nbit-types) and cgo's refusal of most uses (nbit-uses!) are
 **The printer.** `(a ^ b as u64) < c` was printed without its parentheses, which rustc reads as the start of generic arguments: found
 in a generated program (`c-diff --family fnptr`, seeds 3004 to 3010). repr/rust's printer, as rustc_ast_pretty, looked at a cast that is
 the left operand itself; it now looks at the operand's right end too (`cast-edge?`), for `<` and `<<` and within a chain of `<<`.
+
+### 15.30 Pointers to variable length arrays (c2r-vla-params-1225)
+
+`double a[n][m]` as a parameter, `int (*t)[n + 1]` and an array of two variable lengths were refused c2r-vla: 2 of 80 plain programs
+(§15.29) met it. They are printed now.
+
+- **The sizes.** cstruct raised a variable array object's sizes only. It raises them for a parameter and an object that points to such an
+  array too, and for `sizeof (int[n][m])`, as the operation's regions. (In a parameter's sizes the checker gives the parameters before
+  it entries of the prototype, with no name; cstruct finds them by the name written, as ci's builder does.) A parameter's first size is
+  no part of its type and is not raised; one with an effect is refused, as before (§15.25).
+- **The type.** The pointer is a `*mut T` to the first element, T the element below every variable level. c2r's own type for it,
+  `{:ptr {:vrow T :dims [M ...]}}`, holds the sizes: a constant, or the usize that `let c2r_dN = m as usize;` binds where the declaration
+  stands. So a later change of `m` moves nothing, as in C. In the dispatch tier (§15.2) the binding is at the function's head.
+- **The steps.** `a[i]` is `a.wrapping_add ((i as usize).wrapping_mul (c2r_dN))`; `+`, `-`, `++`, `*`, `&a[i]`, a difference of two
+  pointers and `sizeof *t` go by the same count (`row-count`).
+- **No size guessed.** A C type says only that a size varies. Where no declaration gives it (a cast's pointer stepped at once, a
+  conditional's, a pointer to such a pointer, one that a nested function names) the pointer has no sizes, and its step or size is
+  refused c2r-vla by name. A conversion to a declared object takes that object's sizes.
+
+An array of several variable lengths is one block of c2r_rt::vla, its length their product. Fixture c2r-vla-rows.c; controls `vla-stride`
+(a row taken for one element) and `vla-rows` (no such type); c2r-vla-refusals.c's `stride` is a cast's now.
 
 ## 16. CR6: the binary encoding and keys per unit
 
