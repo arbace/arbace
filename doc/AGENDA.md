@@ -34,6 +34,12 @@ reference boot, with a small init program that makes system calls; one of this h
 changes on a branch of their own until the proofs end; the Mac fetches the pinned archive again and gets the configuration and the
 generated headers from this host. No kernel source enters this repository.
 
+**Where it goes (the user, 2026-12-25):** the minimal configuration was for simplicity; the aim is a copy, as identical as possible, of the Alpine kernel this host
+runs (linux-virt 7.3.11: 1,724 options built in for the demo's 499, 889 modules, about ten times its functions; 449 of the 499 are Alpine's too). In steps, Alpine's
+whole configuration built and booted in C early as the map: (1) the minimal's 516 files; (2) what lets programs run, the second reference boot with it; (3) PCI, ACPI,
+virtio, block, ext4, modules, the network; (4) SMP, the mitigations, EFI and the rest. The pin moves from 7.3.8 to 7.3.11 first, with Alpine's patches (aports'
+main/linux-lts at b7f209a994). arm64's variant comes later: the Mac can't boot a guest.
+
 ## After the proofs, in rough order
 
 1. **What the tag waits for or allows**: Go's compile-only full prints in gofmt's layout (after the tag); the oracle run that records
