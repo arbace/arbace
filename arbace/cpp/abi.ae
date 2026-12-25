@@ -139,6 +139,42 @@
 
 (declare layout)
 
+(def ^:dynamic *complete-at*
+  "cpp-static-assert-1224: while sema evaluates a static_assert, its place: a class not defined, or defined after it (:cx-def-b), is
+  incomplete there and has no size. The analysis reaches a static_assert once every declaration is read."
+  nil)
+
+(def ^:dynamic *unfinished*
+  "cpp-static-assert-1224: the ids of the classes a member static_assert sema evaluates is within: each is incomplete there,
+  [class.mem.general]/7 with [basic.types.general]/5, a class template's specialization too."
+  #{})
+
+(def ^:dynamic *in-layout*
+  "cpp-static-assert-1224: true while a class is laid out: a member's size asked then is no use of the member's class of its own (:sized, a
+  class template's specialization with a false static_assert, sema's late-sasserts!)."
+  false)
+
+(defn of-template?
+  "Whether the class `id` is a class template's specialization or a member class of one."
+  [id]
+  (loop [c (cls id) k 0]
+    (cond (or (nil? c) (> k 64)) false
+          (:tmpl c) true
+          :else (let [s (loop [s (:outer c)] (if (= :tparams (:kind s)) (recur (:parent s)) s))] (if (= :class (:kind s)) (recur (cls (:cls s)) (inc k)) false)))))
+
+(defn needed!
+  "The definition of the class `id` is needed: :sized, read of one of a template (of-template?)."
+  [id]
+  (when-not *in-layout* (let [c (cls id)] (when (and c (not (:sized c))) (update-cls! id assoc :sized true)))))
+
+(defn- incomplete-at?
+  "Whether the class `id` is incomplete at *complete-at*: one of *unfinished*, or of the main file and of no template."
+  [id]
+  (or (contains? *unfinished* id)
+      (let [c (cls id)]
+        (and c (not (:tmpl c)) (not (:targs c)) (not (:lambda c)) (not (:header c)) (not (:defining c))
+             (or (not (:complete c)) (and (:cx-def-b c) (> (long (:cx-def-b c)) (long *complete-at*))))))))
+
 (defn size-align
   "[size align] of a complete object type."
   [t]
@@ -149,7 +185,10 @@
     ;; (cpp-rt-own4: a VLA, the code generator's sema's vla-local, has no size the layout knows: sizeof of one refused)
     :arr (if (:vla t) (fail :type "the size of a variable-length array") (let [[s a] (size-align (:of t))] [(* (long s) (long (or (:n t) 0))) a]))
     ;; (sizes-1224: a class template's specialization whose alignment no class has, judged where its size is asked, sema's *align-late*)
-    :class (let [_ (when-let [e (:layout-refusal (cls (:id t)))] (throw e)) l (layout (:id t))] [(:size l) (:align l)])
+    :class (let [_ (when-let [e (:layout-refusal (cls (:id t)))] (throw e))
+                 _ (when (and *complete-at* (incomplete-at? (:id t))) (fail :incomplete "invalid use of incomplete type '" (:name (cls (:id t))) "'"))
+                 _ (needed! (:id t))
+                 l (layout (:id t))] [(:size l) (:align l)])
     :fn [1 1]
     :mptr (if (= :fn (:k (:to t))) [16 8] [8 8])
     ;; GNU's complex types (cpp-s3): {T, T}, the element's alignment (the psABI's complex T, §3.1.2)
@@ -337,7 +376,7 @@
   (or (:layout (cls id))
       ;; (cpp-s6: a class whose size in bits passes a long, template/array32.C's char a[SIZE_MAX / 2]: a refusal, not the
       ;; arithmetic's crash; GCC's limit is PTRDIFF_MAX bytes, the layout's 2^63 bits)
-      (try (layout* id)
+      (try (binding [*in-layout* true] (layout* id))
            (catch ArithmeticException _ (fail :type "the class " (:name (cls id)) " is too large for its layout")))))
 
 (defn- layout*
@@ -521,7 +560,7 @@
           (update-cls! id dissoc :layout))
         l)))
 
-(defn field-offset ^long [id ^long i] (long (nth (:fields (layout id)) i)))
+(defn field-offset ^long [id ^long i] (needed! id) (long (nth (:fields (layout id)) i)))
 
 (defn base-path
   "The way from class `from` to its base `to`: [steps offset vbase] -- the [class-id base-index] steps, and the offset of
