@@ -1,0 +1,10 @@
+extern "C" int printf(const char *, ...);
+struct No { int k; No(int k = 0) : k(k) {} No(No &&) = default; No &operator=(No &&) = default; };
+template <class T, class U> requires requires(U &&u) { T((U &&)u); } int mk(T *, U &&) { return 1; }
+template <class T> struct Vec { T *p = 0; int n = 0; Vec() {} Vec(const Vec &o) { mk(p, *o.p); } Vec(Vec &&o) noexcept : p(o.p), n(o.n + 1) {} Vec &operator=(const Vec &o) { mk(p, *o.p); return *this; } Vec &operator=(Vec &&o) noexcept { n = o.n + 10; return *this; } ~Vec() {} };
+struct H { Vec<No> v; }; struct D { Vec<No> v; D() = default; D(const D &) = default; D(D &&) = default; D &operator=(const D &) = default; D &operator=(D &&) = default; }; struct E : H { int e = 5; }; struct V { Vec<No> v; virtual int f() { return 1; } virtual ~V() = default; V() = default; V(V &&) = default; }; union U { int a; Vec<int> v; U() : a(1) {} ~U() {} }; struct A { Vec<No> a[2]; }; template <class T> struct G { Vec<T> v; }; struct Q { int *p; Q() : p(new int(3)) {} Q(const Q &o) : p(new int(*o.p + 1)) {} ~Q() { delete p; } }; struct R { Q q; }; struct S { R r; const int c = 2; };
+H ret() { H h; return h; } H ret2(bool b) { H h, g; return b ? (H &&)h : (H &&)g; } struct L { H h; int i; };
+int main() { H h, h2((H &&)h), h3 = ret(), h4 = ret2(true); h3 = (H &&)h4; D d, d2((D &&)d); d = (D &&)d2; E e, e2((E &&)e); V v, v2((V &&)v); A a, a2((A &&)a); G<No> g, g2((G<No> &&)g); S s, s2(s); L l{ret(), 1}, l2((L &&)l);
+  auto c = [m = ret()] { return m.v.n; }; auto c2 = (decltype(c) &&)c; struct Loc { H h; }; Loc o, o2((Loc &&)o);
+  printf("%d%d %d %d %d%d %d %d%d %d %d%d %d %d\n", h2.v.n, h3.v.n, h4.v.n, d.v.n, e2.v.n, e2.e, v2.v.n, a2.a[1].n, g2.v.n, *s2.r.q.p, l2.h.v.n, c2(), o2.h.v.n, v2.f());
+  printf("%d%d%d%d%d%d%d\n", __is_constructible(H, const H &), __is_constructible(H, H), __is_nothrow_constructible(H, H), __is_nothrow_constructible(H, const H &), __is_assignable(H &, const H &), __is_constructible(S, const S &), __is_assignable(S &, S)); }
