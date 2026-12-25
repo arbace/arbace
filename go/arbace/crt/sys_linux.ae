@@ -279,6 +279,72 @@ b0cac56b92, F4: flock, fcntl's locks, mmap and a child's descriptors). -1 when f
       (return (os/NewFile (conv uintptr n) path) nil))))
 
 
+(go/var ^{:tag bool :doc "hostNames is whether the host's /proc names a process's descriptors (hostName).\n"} hostNames (hasNames))
+
+(go/func hasNames ^bool []
+  (let [(values _ err) (os/Lstat "/proc/self/fd")]
+    (== err nil)))
+
+(go/func hostName "hostName is a path of f's own file, followed, for this process alone: its descriptor's in /proc; empty without f or /proc.\n" ^string [^{:tag (* os/File)} f]
+  (when (or (== f nil) (not hostNames))
+    (return ""))
+  (let [n (hostFd f)]
+    (when (< n 0)
+      (return ""))
+    (+ "/proc/self/fd/" (strconv/Itoa n))))
+
+(go/func hostPlace "hostPlace is a path of f's own file for any process of the host's: the name the host has for it now, when that names it still, else its
+descriptor's under this process's number; empty without f or /proc.
+" ^string [^{:tag (* os/File)} f]
+  (let [at (hostName f)]
+    (when (== at "")
+      (return ""))
+    (let [(values p err) (os/Readlink at)
+          (values a ea) (os/Stat at)
+          (values b eb) (os/Stat p)]
+      (when (and (== err nil) (== ea nil) (== eb nil) (strings/HasPrefix p "/") (os/SameFile a b))
+        (return p)))
+    (+ "/proc/" (strconv/Itoa (os/Getpid)) (strings/TrimPrefix at "/proc/self"))))
+
+(go/func hostGetcwd "hostGetcwd is the host's name of the directory f, or without f of the host process's own, as getcwd gives it: ENOENT for one removed.\n" [^{:tag (* os/File)} f] :results [string error]
+  (when (== f nil)
+    (let [b (make (slice byte) 4096)
+          (values n err) (syscall/Getcwd b)]
+      (when (!= err nil)
+        (return "" err))
+      (return (conv string (subslice b _ (max 0 (- n 1)))) nil)))
+  (let [^{:tag syscall/Stat_t} st (zero syscall/Stat_t)]
+    (when [err (syscall/Stat (hostName f) (addr st))] (!= err nil)
+      (return "" err))
+    (when (== (.-Nlink st) 0)
+      (return "" syscall/ENOENT))
+    (os/Readlink (hostName f))))
+
+(go/func hostLink "hostLink is the host's linkat to the name n: of f's own file (a symlink's) when it is not nil, else of the name o, a link followed with
+follow.
+" ^error [^{:tag (* os/File)} f ^string o ^string n ^bool follow]
+  (let [at -100
+        ^uintptr fl 0
+        (values op err) (syscall/BytePtrFromString o)
+        (values np nerr) (syscall/BytePtrFromString n)]
+    (when (!= err nil)
+      (return err))
+    (when (!= nerr nil)
+      (return nerr))
+    (cond
+      (!= f nil) (set! (values at fl) (values (hostFd f) 0x1000))
+      follow (set! fl 0x400))
+    (when [(values _ _ e) (syscall/Syscall6 syscall/SYS_LINKAT (conv uintptr at) (conv uintptr (conv unsafe/Pointer op)) (bit-not (conv uintptr 99)) (conv uintptr (conv unsafe/Pointer np)) fl 0)] (!= e 0)
+      (return e))
+    nil))
+
+(go/func hostChownFd "hostChownFd is the host's fchownat of f's own file, a symlink's too (AT_EMPTY_PATH).\n" ^error [^{:tag (* os/File)} f ^int uid ^int gid]
+  (let [^{:tag (array 1 byte)} none (zero (array 1 byte))]
+    (when [(values _ _ e) (syscall/Syscall6 syscall/SYS_FCHOWNAT (conv uintptr (hostFd f)) (conv uintptr (conv unsafe/Pointer (addr (aget none 0)))) (conv uintptr uid) (conv uintptr gid) 0x1000 0)] (!= e 0)
+      (return e))
+    nil))
+
+
 (go/func HostFd "HostFd is f's own descriptor (hostFd: never Fd, which makes it a blocking one), for a child process's list (emu's); -1 when it has none.\n" ^int [^{:tag (* os/File)} f]
   (hostFd f))
 
@@ -518,12 +584,18 @@ answer): mapped, never touched, and unmapped.\n" ^bool [^uint64 size ^uint64 pro
       (return nil e))
     (return (subslice b _ 112) nil)))
 
-(go/func hostFutimens "hostFutimens is the host's utimensat of f's own descriptor (futimens): t as sysUtimens's.\n" ^error [^{:tag (* os/File)} f ^{:tag (array 4 int64)} t ^bool have]
-  (let [^{:tag unsafe/Pointer} p nil]
+(go/func hostFutimens "hostFutimens is the host's utimensat of f's own descriptor (futimens), or, empty, of its own file, a symlink's and an O_PATH
+descriptor's too (AT_EMPTY_PATH): t as sysUtimens's.
+" ^error [^{:tag (* os/File)} f ^{:tag (array 4 int64)} t ^bool have ^bool empty]
+  (let [^{:tag unsafe/Pointer} p nil
+        ^{:tag (array 1 byte)} none (zero (array 1 byte))]
     (when have
       (set! p (conv unsafe/Pointer (addr (aget t 0)))))
-    (when [(values _ _ e) (syscall/Syscall6 syscall/SYS_UTIMENSAT (conv uintptr (hostFd f)) 0 (conv uintptr p) 0 0 0)] (!= e 0)
-      (return e))
+    (if empty
+      (when [(values _ _ e) (syscall/Syscall6 syscall/SYS_UTIMENSAT (conv uintptr (hostFd f)) (conv uintptr (conv unsafe/Pointer (addr (aget none 0)))) (conv uintptr p) 0x1000 0 0)] (!= e 0)
+        (return e))
+      (when [(values _ _ e) (syscall/Syscall6 syscall/SYS_UTIMENSAT (conv uintptr (hostFd f)) 0 (conv uintptr p) 0 0 0)] (!= e 0)
+        (return e)))
     nil))
 
 (go/func StdFile "StdFile is the runner's standard stream n for a program: a descriptor of its own of the same description, since Go ends the process at an EPIPE
