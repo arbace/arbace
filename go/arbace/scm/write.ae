@@ -70,29 +70,77 @@
       (return (aget (.-F r) 0) true)))
   (return nil false))
 
+(go/var ^{:tag (map (* RTD) bool) :doc "syntaxRTDs is the type of psyntax's syntax objects (stx, named rtd:stx), one a boot of psyntax (noteBootRTD).\n"}
+  syntaxRTDs (make (map (* RTD) bool)))
+
 (go/func syntaxRecord
-  "syntaxRecord tells a syntax object of the expander's (psyntax's stx: (define-record stx (expr mark* subst* ae*)), its type
-rtd:stx, sealed, four fields) from any other record (scheme-ordinary-1225).\n"
+  "syntaxRecord tells a syntax object of the expander's (psyntax's stx: (define-record stx (expr mark* subst* ae*))) from any
+other record, by its type's identity: a user's record of the same name and fields is not one (scheme-ordinary-1225).\n"
   ^bool [^{:tag (* Record)} r]
-  (let [t (.-RTD r)]
-    (and (.-Sealed t) (== (.-N t) 4) (== (len (.-F r)) 4) (== (.-Name (.-Name t)) "rtd:stx"))))
+  (aget syntaxRTDs (.-RTD r)))
+
+(go/func syntaxTop "syntaxTop is whether syntax object r carries the top mark (psyntax's top-marked?): its expression is a datum already.\n"
+  ^bool [^{:tag (* Record)} r]
+  (let [^any top (Intern "top")
+        ^any l (aget (.-F r) 1)]
+    (while true
+      (let [(values p ok) (assert (* Pair) l)]
+        (when (not ok)
+          (return false))
+        (when (== (.-Car p) top)
+          (return true))
+        (set! l (.-Cdr p))))))
+
+(go/func syntaxText
+  "syntaxText is what #<syntax ...> shows of syntax object r: its datum as syntax->datum gives it (psyntax's strip). Under the top
+mark that is the expression itself, a syntax object a program put inside it left one, `(datum->syntax #'k (list 1 stx))`; Chez's
+is the same (scheme-ordinary-1225).\n"
+  ^any [^{:tag (* Record)} r]
+  (when (syntaxTop r)
+    (return (aget (.-F r) 0)))
+  (syntaxDatum (aget (.-F r) 0) (make (map any any))))
 
 (go/func syntaxDatum
-  "syntaxDatum is v with every syntax object inside it (in its pairs and vectors) replaced by its expression, as syntax->datum
-strips one: what Chez's #<syntax ...> shows (scheme-ordinary-1225).\n"
-  ^any [^any v]
-  (type-switch [x v]
-    (case [(* Record)]
-      (when (syntaxRecord x)
-        (return (syntaxDatum (aget (.-F x) 0)))))
-    (case [(* Pair)]
-      (return (addr (lit Pair :Car (syntaxDatum (.-Car x)) :Cdr (syntaxDatum (.-Cdr x))))))
-    (case [(* Vector)]
-      (let [out (make (slice any) (len (.-V x)))]
-        (range [i e (.-V x)]
-          (aset out i (syntaxDatum e)))
-        (return (addr (lit Vector :V out))))))
-  v)
+  "syntaxDatum is v with every syntax object inside it (in its pairs and vectors) replaced by its datum. done holds the copy of each pair and vector met: a cycle of v
+is a cycle of the copy, and a long list takes no stack.\n"
+  ^any [^any v ^{:tag (map any any)} done]
+  (let [^{:tag (* Pair)} first nil
+        ^{:tag (* Pair)} last nil]
+    ;; the pairs along the cdrs are copied in this loop, the rest ends it
+    (while true
+      (watchdogTick)
+      (let [^any c v]
+        (type-switch [x v]
+          (case [(* Record)]
+            (when (syntaxRecord x)
+              (when (not (syntaxTop x))
+                (set! v (aget (.-F x) 0))
+                (continue))
+              (set! c (aget (.-F x) 0))))
+          (case [(* Pair)]
+            (let [(values d ok) (aget done v)]
+              (if ok
+                (set! c d)
+                (let [p (addr (lit Pair :Car Null :Cdr Null))]
+                  (aset done v p)
+                  (set! (.-Car p) (syntaxDatum (.-Car x) done))
+                  (if (== last nil) (set! first p) (set! (.-Cdr last) p))
+                  (set! last p)
+                  (set! v (.-Cdr x))
+                  (continue)))))
+          (case [(* Vector)]
+            (let [(values d ok) (aget done v)]
+              (if ok
+                (set! c d)
+                (let [w (addr (lit Vector :V (make (slice any) (len (.-V x)))))]
+                  (aset done v w)
+                  (range [i e (.-V x)]
+                    (aset (.-V w) i (syntaxDatum e done)))
+                  (set! c w))))))
+        (when (== last nil)
+          (return c))
+        (set! (.-Cdr last) c)
+        (return first)))))
 
 (go/func writeNumber "writeNumber writes the number v in PrintRadix, as write does with Chez's prefix (#x, #b, #o, #36r; none on +inf.0 and +nan.0, nor on a complex number that begins with one).\n"
   [^{:tag (* strings/Builder)} b ^any v ^bool display]
@@ -227,10 +275,13 @@ strips one: what Chez's #<syntax ...> shows (scheme-ordinary-1225).\n"
             (condLeave display))
           (return)))
       ;; scheme-ordinary-1225: a syntax object (psyntax's stx) as Chez writes one, #<syntax DATUM>, not its marks and ribs
+      ;; (in a condition's text it is a level as a list is, cut as Chez cuts a record: #[...])
       (when (syntaxRecord x)
-        (.WriteString b "#<syntax ")
-        (WriteTo b (syntaxDatum v) display)
-        (.WriteString b ">")
+        (when (condEnter b display "#[" "]")
+          (.WriteString b "#<syntax ")
+          (WriteTo b (syntaxText x) display)
+          (.WriteString b ">")
+          (condLeave display))
         (return))
       (cond
         (.Is (.-RTD x) CondCondition)
