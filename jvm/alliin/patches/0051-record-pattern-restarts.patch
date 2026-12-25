@@ -1,0 +1,311 @@
+alliin 6b82f937's decompiler, Arbace's patch 0051 (2026-12-25: the guard of a record pattern in a switch lost, case P(var a, var b)
+when a.length() > b.length() taken without its condition, and a record pattern in a loop's condition decompiled to a cast that
+fails; bin/javad applies the
+series jvm/alliin/patches/ in order to the archive's tree, src/alliin.decompiler/share/classes, patch -p1).
+
+- SwitchPatternMatchProcessor.restartingGuard, detachRestartingGuard: a record's case binds its components after the store of the
+  record, so the if that restarts the switch at the next label is not the case's first statement; it is found after the bindings and
+  is the guard. When a store of the restart index is still in the switch after the guards are taken, the method is refused (An
+  IllegalStateException, the bytecode in a comment) and not printed without a condition.
+- IfPatternMatchProcessor.handleLoop: the same record pattern search as an if's, for a while or for whose condition ends in the
+  instanceof. separateComponentReads: the stack variable that holds the record and then its component is not one variable when it is
+  the accessor's instance, so its type is not the record's.
+- DeadCodeHelper.foldTotalComponents: javac writes a component's test that always holds as iconst_1; ifeq: the branch is folded, and
+  the restart behind it goes.
+- SwitchPatternMatchProcessor.liftedByOuter: a switch of a primitive component is left for the outer switch, whose cases it becomes
+  (patch 0042); componentPlan takes a record of one component; dropsUnreachedRestart: the restart after the lifted switch, which only
+  the lifted switch reached, goes with it.
+  Its repros are RecordPatternGuard, RecordPatternInLoop and RecordPatternPrimitives, each with its control.
+
+The series' text is in the decompiler's normal form (as patch 0046's note says): the tree it makes is the patched decompiler's own
+output for that tree's class files (javac -g).
+--- a/decompiler/main/rels/MethodProcessor.java
++++ b/decompiler/main/rels/MethodProcessor.java
+@@ -154,6 +154,10 @@
+             graph.inlineJsr(cl, mt);
+         }
+ 
++        if (hasSwitch(seq)) {
++            DeadCodeHelper.foldTotalComponents(graph);
++        }
++
+         DeadCodeHelper.connectDummyExitBlock(graph);
+         DeadCodeHelper.removeGotos(graph);
+         DecompileRecord decompileRecord = new DecompileRecord(mt);
+@@ -335,6 +339,10 @@
+ 
+                 StackVarsProcessor.simplifyStackVars(root, mt, cl);
+                 decompileRecord.add("SimplifyStackVars", root);
++                if (mt.getBytecodeVersion().hasRecordPatternMatching()) {
++                    IfPatternMatchProcessor.separateComponentReads(root);
++                }
++
+                 varProc.setVarVersions(root);
+                 decompileRecord.add("SetVarVersions", root);
+                 if (SynchronizedHelper.sinkReturnIntoSynchronized(root, root)) {
+--- a/decompiler/modules/code/DeadCodeHelper.java
++++ b/decompiler/modules/code/DeadCodeHelper.java
+@@ -199,6 +199,28 @@
+         return true;
+     }
+ 
++    public static void foldTotalComponents(ControlFlowGraph graph) {
++        boolean folded = false;
++
++        for (BasicBlock block : graph.getBlocks()) {
++            int size = block.size();
++            if (size > 1 && block.getInstruction(size - 1).opcode == 153 && isTrue(block.getInstruction(size - 2)) && block.getSuccs().size() == 2) {
++                block.removeSuccessor(block.getSuccs().get(0));
++                block.getSeq().removeLast();
++                block.getSeq().removeLast();
++                folded = true;
++            }
++        }
++
++        if (folded) {
++            removeDeadBlocks(graph);
++        }
++    }
++
++    private static boolean isTrue(Instruction instr) {
++        return instr.opcode == 4 || instr.opcode == 16 && instr.operand(0) == 1;
++    }
++
+     public static void removeGotos(ControlFlowGraph graph) {
+         Set<BasicBlock> ignored = findCircularJumps(graph);
+ 
+--- a/decompiler/modules/decompiler/IfPatternMatchProcessor.java
++++ b/decompiler/modules/decompiler/IfPatternMatchProcessor.java
+@@ -16,6 +16,7 @@
+ import decompiler.modules.decompiler.stats.BasicBlockStatement;
+ import decompiler.modules.decompiler.stats.CatchAllStatement;
+ import decompiler.modules.decompiler.stats.CatchStatement;
++import decompiler.modules.decompiler.stats.DoStatement;
+ import decompiler.modules.decompiler.stats.IfStatement;
+ import decompiler.modules.decompiler.stats.RootStatement;
+ import decompiler.modules.decompiler.stats.SequenceStatement;
+@@ -69,9 +70,63 @@
+             res |= handleIf((IfStatement)statement, root);
+         }
+ 
++        if (statement instanceof DoStatement loop && (loop.getLooptype() == DoStatement.Type.WHILE || loop.getLooptype() == DoStatement.Type.FOR)) {
++            res |= handleLoop(loop, root);
++        }
++
+         return res;
+     }
+ 
++    private static boolean handleLoop(DoStatement loop, RootStatement root) {
++        if (!root.mt.getBytecodeVersion().hasRecordPatternMatching() || loop.getConditionExprent() == null) {
++            return false;
++        }
++
++        Statement body = loop.getFirst();
++        List<Exprent> head = body.getBasichead().getExprents();
++        if (!(getLastExprentWhen(loop.getConditionExprent(), true, true) instanceof FunctionExprent iof && iof.getFuncType() == FunctionExprent.FunctionType.INSTANCEOF && iof.getLstOperands().size() == 2 && head != null && !head.isEmpty())) {
++            return false;
++        }
++
++        if (!(head.get(0) instanceof AssignmentExprent assign) || !(assign.getLeft() instanceof VarExprent stored) || !(assign.getRight() instanceof FunctionExprent cast) || cast.getFuncType() != FunctionExprent.FunctionType.CAST) {
++            return false;
++        } else {
++            VarType type = iof.getLstOperands().get(1).getExprType();
++            if (!cast.getLstOperands().get(0).equals(iof.getLstOperands().get(0)) || !cast.getExprType().equals(type) || !isCompilerTemp(stored, null, root)) {
++                return false;
++            }
++
++            PatternExprent pattern = identifyRecordPatternMatch(loop, body, stored, type, false);
++            if (pattern == null) {
++                return false;
++            }
++
++            head.remove(assign);
++            iof.getLstOperands().add(2, pattern);
++            return true;
++        }
++    }
++
++    public static void separateComponentReads(Statement statement) {
++        for (Statement stat : statement.getStats()) {
++            separateComponentReads(stat);
++        }
++
++        if (!(statement instanceof SequenceStatement)) {
++            return;
++        }
++
++        for (int i = 1; i < statement.getStats().size(); i++) {
++            if (statement.getStats().get(i) instanceof CatchStatement read && read.getStats().size() == 2 && isStatementMatchThrow(read.getStats().get(1)) && read.getFirst() instanceof BasicBlockStatement accessor && accessor.getExprents().size() == 1 && statement.getStats().get(i - 1) instanceof BasicBlockStatement before && !before.getExprents().isEmpty()) {
++                Exprent last = before.getExprents().get(before.getExprents().size() - 1);
++                if (accessor.getExprents().get(0) instanceof AssignmentExprent component && component.getLeft() instanceof VarExprent temp && temp.isStack() && component.getRight() instanceof InvocationExprent invocation && invocation.getLstParameters().isEmpty() && temp.equals(invocation.getInstance()) && last instanceof AssignmentExprent record && record.getLeft().equals(temp) && record.getRight() instanceof VarExprent) {
++                    invocation.setInstance(record.getRight());
++                    before.getExprents().remove(before.getExprents().size() - 1);
++                }
++            }
++        }
++    }
++
+     private static boolean handleIf(IfStatement statement, RootStatement root) {
+         Exprent condition = statement.getHeadexprent().getCondition();
+         Exprent lastIfTrue = getLastExprentWhen(condition, true, true);
+--- a/decompiler/modules/decompiler/SwitchPatternMatchProcessor.java
++++ b/decompiler/modules/decompiler/SwitchPatternMatchProcessor.java
+@@ -226,7 +226,7 @@
+                 }
+ 
+                 StructClass cl = DecompilerContext.getStructContext().getClass(type.value);
+-                if (cl == null || cl.getRecordComponents() == null || cl.getRecordComponents().size() < 2 || !new VarType(primitive, false).equals(new VarType(cl.getRecordComponents().get(0).getDescriptor(), false))) {
++                if (cl == null || cl.getRecordComponents() == null || cl.getRecordComponents().isEmpty() || !new VarType(primitive, false).equals(new VarType(cl.getRecordComponents().get(0).getDescriptor(), false))) {
+                     return null;
+                 }
+ 
+@@ -490,7 +490,7 @@
+         boolean unnamedOk = ((RootStatement)root).mt.getBytecodeVersion().hasUnnamedPatterns();
+         SwitchHeadExprent head = (SwitchHeadExprent)stat.getHeadexprent();
+         boolean switchPatternMatch = isSwitchPatternMatch(head);
+-        if (!switchPatternMatch) {
++        if (!switchPatternMatch || liftedByOuter(stat)) {
+             return false;
+         }
+ 
+@@ -524,6 +524,10 @@
+             }
+         }
+ 
++        if (!lifted.isEmpty()) {
++            references.removeIf(referencex -> dropsUnreachedRestart(stat, referencex));
++        }
++
+         Map<List<Exprent>, Exprent> guards = new HashMap<>(0);
+         Map<List<Exprent>, Exprent> recordGuards = new IdentityHashMap<>();
+         if (guarded) {
+@@ -554,6 +558,12 @@
+             for (Pair<Statement, Exprent> reference : references) {
+                 eliminateGuardRef(stat, guards, recordGuards, reference, false, unnamedOk);
+             }
++
++            for (Pair<Statement, Exprent> reference : references) {
++                if (reference.b instanceof AssignmentExprent && stat.containsStatement(reference.a) && reference.a.getExprents().contains(reference.b)) {
++                    throw new IllegalStateException("A pattern switch's restart is left in a case's body");
++                }
++            }
+         }
+ 
+         int defaultCase = -1;
+@@ -602,13 +612,13 @@
+                 }
+ 
+                 PatternExprent pattern;
+-                label319: {
++                label332: {
+                     if (stat.getCaseGuards().size() > i && stat.getCaseGuards().get(i) instanceof PatternExprent) {
+                         pattern = (PatternExprent)stat.getCaseGuards().set(i, null);
+                         if (recordGuards.containsKey(allCases)) {
+                             stat.getCaseGuards().set(i, recordGuards.get(allCases));
+                         }
+-                        break label319;
++                        break label332;
+                     }
+ 
+                     pattern = identifySwitchRecordPatternMatch(stat, stat.getCaseStatements().get(i), false);
+@@ -1076,10 +1086,14 @@
+             for (int i = 0; i < stat.getCaseStatements().size(); i++) {
+                 if (stat.getCaseStatements().get(i).containsStatement(assignStat)) {
+                     Statement patternStat = stat.getCaseStatements().get(i);
++                    IfStatement guardIf = restartingGuard(stat, assignStat);
+                     PatternExprent pattern = identifySwitchRecordPatternMatch(stat, patternStat, simulate);
+                     if (pattern != null) {
+                         if (!simulate) {
+                             guards.put(stat.getCaseValues().get(i), pattern);
++                            if (guardIf != null) {
++                                recordGuards.put(stat.getCaseValues().get(i), detachRestartingGuard(guardIf, assignStat));
++                            }
+                         }
+ 
+                         return true;
+@@ -1289,6 +1303,85 @@
+         return false;
+     }
+ 
++    private static boolean liftedByOuter(SwitchStatement stat) {
++        if (stat.getParent() instanceof DoStatement loop && loop.getParent() instanceof SequenceStatement seq && seq.getParent() instanceof SwitchStatement outer && !outer.isPhantom() && outer.getHeadexprent() instanceof SwitchHeadExprent head && isSwitchPatternMatch(head)) {
++            return ((InvocationExprent)head.getValue()).getLstParameters().get(0) instanceof VarExprent selector && componentPlan(seq, selector) != null;
++        } else {
++            return false;
++        }
++    }
++
++    private static boolean dropsUnreachedRestart(SwitchStatement stat, Pair<Statement, Exprent> reference) {
++        Statement restart = reference.a;
++        if (!(reference.b instanceof AssignmentExprent) || !(restart instanceof BasicBlockStatement) || restart.getExprents().size() != 1 || stat.containsStatement(restart) || restart.getSuccessorEdges(8).isEmpty()) {
++            return false;
++        }
++
++        for (StatEdge edge : restart.getAllPredecessorEdges()) {
++            if (edge.getType() != 1 || !edge.getSource().containsStatement(stat)) {
++                return false;
++            }
++        }
++
++        restart.getExprents().clear();
++
++        for (StatEdge edge : new ArrayList<>(restart.getSuccessorEdges(8))) {
++            edge.remove();
++        }
++
++        return true;
++    }
++
++    private static IfStatement restartingGuard(SwitchStatement stat, Statement restart) {
++        if (!(restart instanceof BasicBlockStatement) || restart.getExprents().size() != 1) {
++            return null;
++        }
++
++        IfStatement guard;
++        if (restart.getParent() instanceof IfStatement around && around.getIfstat() == restart) {
++            guard = around;
++        } else {
++            if (!(restart.getParent() instanceof SequenceStatement seq) || seq.getStats().size() <= 1 || seq.getStats().getLast() != restart || !(seq.getStats().get(seq.getStats().size() - 2) instanceof IfStatement before) || before.getIfstat() == null) {
++                return null;
++            }
++
++            guard = before;
++        }
++
++        List<StatEdge> edges = restart.getSuccessorEdges(8);
++        return guard.iftype == 0 && !isComponentCheck(guard.getHeadexprent().getCondition()) && edges.size() == 1 && edges.get(0).getDestination() == enclosingSkippingSequences(stat) ? guard : null;
++    }
++
++    private static Exprent detachRestartingGuard(IfStatement guard, Statement restart) {
++        Exprent condition = guard.getHeadexprent().getCondition();
++        List<Exprent> carried = new ArrayList<>(guard.getFirst().getExprents());
++        restart.getSuccessorEdges(8).get(0).remove();
++        if (guard.getIfstat() == restart) {
++            guard.replaceWithEmpty().getExprents().addAll(carried);
++            return new FunctionExprent(FunctionExprent.FunctionType.BOOL_NOT, condition, condition.bytecode);
++        }
++
++        Statement parent = guard.getParent();
++        Statement body = guard.getIfstat();
++        List<StatEdge> entries = new ArrayList<>(guard.getPredecessorEdges(1));
++
++        for (StatEdge edge : new ArrayList<>(body.getAllPredecessorEdges())) {
++            edge.remove();
++        }
++
++        for (StatEdge edge : entries) {
++            edge.changeDestination(body);
++        }
++
++        parent.getStats().removeWithKey(Integer.valueOf(restart.id));
++        parent.getStats().removeWithKey(Integer.valueOf(guard.id));
++        parent.getStats().addWithKey(body, Integer.valueOf(body.id));
++        parent.setFirst(parent.getStats().get(0));
++        body.setParent(parent);
++        body.getBasichead().getExprents().addAll(0, carried);
++        return condition;
++    }
++
+     private static boolean isComponentCheck(Exprent condition) {
+         if (condition instanceof ConstExprent constant) {
+             return constant.hasBooleanValue();

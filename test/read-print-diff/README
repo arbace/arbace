@@ -18,19 +18,18 @@ Its sibling minsi-i1.mlir has none: it spells i1's values as `false` and `true`.
 The files.
 - lex.ae: the variants and the control.
 - driver.ae: the in-process crops (scheme clojure c cpp llvm asm mlir rust), each with an adapter ad/LANG.ae of the shape
-  {:full :forms :eq :probes :prep}.
+  {:full :forms :eq :probes :prep}; C's also :reprint and :reprints (c-print-macros-1225: rows reprint:NAME, the :lines print read
+  again, T1 = T2 and F1 = F2).
 - gen.ae, cli/LANG.bash and cmp-forms.ae: the crops read through their command lines (python haskell).
 - rows/: the rows written for the cures.
-- known.tsv: every row as recorded, with the checkout's root as ROOT. bin/read-print-diff --record writes it. At this commit: 304 rows of
+- known.tsv: every row as recorded, with the checkout's root as ROOT. bin/read-print-diff --record writes it. At this commit: 355 rows of
   10 languages (no record of a wider run is kept).
 
 What the forms comparison leaves out, by design: places (:line, :column, the layout keys of Rust and C), C's and C++'s directive,
-pragma and inactive-region strings, macro and rept bodies, Clojure's gensym numbers and regexes (compared by their printing).
+pragma and inactive-region strings, macro and rept bodies, the line splices of C++'s macro spellings outside raw string literals
+(raw-macro-arg; a raw string's own are compared, raw-macro-dropped), Clojure's gensym numbers and regexes (compared by their printing).
 
 Rows that are not ok, and why (known.tsv holds them as they are):
-- c c-sample.c linecomments: S1. A macro invocation's text loses the space at a line end (`va_start(ap,` / `n)` becomes
-  `va_start(ap,n);`). c-pp-dg-1224 cures it in arbace/repr/c's group-text and takes this sample's row as its fixture. When it
-  lands, this row becomes ok and is recorded again.
 - rust casts.rs comments, linecomments, nested, tabs: L2. `(:tt ...)` is the token tree's source text, comments and white space
   included (doc/rust/SPEC.md §7.2).
 - llvm, mlir, asm probe:bom: refused, as llvm-as, MLIR's lexer and gas refuse a byte order mark.
@@ -43,6 +42,10 @@ Rows that are not ok, and why (known.tsv holds them as they are):
 - cpp lambda-pointers.cpp's companion lambdas.cpp is not in the sample, because its <cstdio> wants the libraries' headers.
 
 The cures and their rows. Each row failed before its cure and passes after it.
+- S1, C: a macro invocation's text lost the space at a line end (`va_start(ap,` / `n)` became `va_start(ap,n);`); c-pp-dg-1224's
+  group-text keeps it. Row: c c-sample.c linecomments.
+- c-pp-context-1224, C: a function-like macro's name that a directive keeps from its `(` is written `(isdigit) (c)`, `(p->W) (1)`,
+  `typedef int (T) (int)`. Pairs: c header-macro-directive, kept-names.
 - L5, C++: comments in a lambda between its captures, parameters and body; block comments in module and import lines.
   Rows: cpp lambda-row.cpp, lambda-pointers.cpp and module-row.cpp, comments and linecomments.
   And cpp lambda-literals.cpp: a `'` inside a number (`1'000`) or a raw string (`R"(")"`) among a lambda's parameters no longer
@@ -93,3 +96,92 @@ The cures and their rows. Each row failed before its cure and passes after it.
   No such file or directory"). The adapter reads with no options, and without the flag our lexer reads no header-name after
   `import`, as libcpp does (arbace.repr.cpp.host's feature-mask, F-MODULES), so `/*` opens a comment and the preprocessor refuses
   the file ("comment not terminated"). That is the flag's rule, not a gap, and so it is no pair. (`import <it's>;` reads the same with the flag and without.)
+- read-print-diff-5-1224 (a806's reading of read-print-diff-4-1224, its four findings), each a pair or pairs that failed at
+  1b5a0bb28d. Where g++ 15.2 and clang++ 23 were both asked (-E), they agree. A pair may name the reader's options, NAME [TEXT
+  PLAIN OPTS], which the driver passes through the adapter's :with-opts. C++'s pairs with ["-fmodules-ts"] are read as g++ was
+  asked them.
+  1. One splice rule for phase 2, arbace.repr.c.lex's splice-at: a backslash, spaces, tabs, form feeds or vertical tabs, then
+     LF or CRLF. The lexer joins the lines there, and so do the converter's directive lines, literals, line comments and module
+     lines. g++ and clang++ (-Wbackslash-newline-escape) give no `int z = 1;` after `int y; // note \ ` (bs-space-comment,
+     bs-space-crlf, bs-space-tab, bs-space-define, bs-space-literal, bs-space-import). GCC also counts a NUL as that white
+     space; clang does not, and neither do we. C reads with the same lexer, so C has the same rule and two pairs of its own
+     (bs-space-comment, bs-space-define). new-file's own `\ ` at the end of a file without a last new-line is still a stray
+     backslash, and so is a file's own last `\ ` and new-line.
+  2. module-lines reads phase 2's text, with its offsets mapped back to the file's and a text form's text taken from the file.
+     A splice in the keyword or in the header-name joins the line, as g++ -fmodules-ts -E reads `im\` + `port <a;b>;` and
+     `import <a\` + `;b>;` ("a;b: No such file or directory"): splice-keyword, splice-header, splice-quoted.
+     read-print-diff-4's splice cases in decomment and in the module line's body are gone, since there are no splices left
+     there. module-lines read in the file's text again fails import-splice as well.
+  3. decomment follows F-MODULES. Without -fmodules-ts (convert/*modules* false, from the native reader's :modules) a
+     header-name holding /* or // is none, so the comment is the lexer's. `import <a/*b>;` then `int x = 1; // */` reads as
+     `import <a` and one comment, as g++ -std=c++23 -fsyntax-only reads it ("'import' does not name a type"):
+     opener-closed-later. With the flag it is the header-name a/*b and `int x = 1;` (opener-closed-later-modules, which held
+     at 1b5a0bb28d too). read-print-diff-4's header-slashes, `import <a//b>;` read so without the flag, now carries the flag,
+     and header-slashes-plain is the line comment without it. The clang dump's read says nothing (nil): its header-names are
+     masked as with the flag.
+  4. An `import` is an import line only at its line's beginning, after an `export` at most. With -fmodules-ts,
+     `bool b = import < sizeof "> /*";` then `import <good>;` gives the second line as an import, as g++ does ("good: No such
+     file or directory"): import-midline. Before, the masked `<...>` let the string's `/*` open a comment that ran to the
+     file's end.
+  The cures reverted one at a time:
+  - the lexer's white space: the six bs-space pairs fail;
+  - splice-at's and splice-ends?'s white space: bs-space-define and bs-space-import fail;
+  - module-lines in the file's text: splice-header, splice-keyword, splice-quoted and import-splice fail;
+  - the flag's rule: opener-closed-later and header-slashes-plain fail;
+  - the line's beginning: import-midline fails.
+  Each fails no other pair.
+- read-print-diff-5b-1224 (a806's second reading, rv-a806-2), each pair failing at 8ee8f259e3 but L3's, whose cure was there.
+  g++ 15.2 and clang++ 23.1.5 were asked each case (-E and -fsyntax-only); where both were asked, they agree.
+  - S2: a raw string literal followed at once by a splice keeps its own splices ([lex.pptoken]/3.1). Before, the splice after
+    the closing quote marked the token joined, and the lexer dropped every splice inside it: raw-then-splice,
+    raw-then-ws-splice, raw-macro-arg.
+  - S3: g++ has a module line only with -fmodules-ts, and convert/*modules* has three values. With true (the flag) there are
+    module lines. With false (no flag) there are none: `import x;`, `module m;` and `import k;` are declarations
+    (g++ -fsyntax-only: status 0), which the parser declines into a text each (s3-import-var, s3-module-var,
+    s3-typedef-import, each an :ntext). Before, they were cpp/import and cpp/module forms. With nil (the clang dump's read)
+    there are module lines, as before. s3-flagged is the same text read with the flag, an import. read-print-diff-5's pairs
+    that are module lines now carry ["-fmodules-ts"]: module-semi, export-semi, header-in-comment, quote-open, comment-lines,
+    header-semi, header-quoted, header-comment, import-splice, header-apostrophe, bs-space-import. The driver reads the
+    sample files the adapter's :file-opts names with those options: rows/module-row.cpp and rows/module-semi.cpp with the flag.
+    header-slashes-plain and opener-closed-later stay without the flag, as libcpp reads them: no module line, one text. The
+    host's dg-options also takes braced and bare options (`{ dg-options {-fmodules-ts} }`, `{ dg-additional-options
+    -fmodules-ts }`). Over gcc 15.2's g++.dg that changes 803 of 17,884 files' options, and 369 of them gain -fmodules-ts.
+  - S4: a line comment that ends in a splice runs on into the next line, so a comma there is the comment's (convert's
+    gap-comma?). The cure is in, but it has no pair yet: since c-pp-context's f3df1238dc, an invocation in a braced list has
+    no cpp/macro form, and exs consults gap-comma? only for one that has.
+  - L2: pp-check's raw lexer gives a token after a splice that has white space, `\` + blanks + new-line, the position of the
+    splice, as clang -dump-raw-tokens does for a splice with no white space (ppcheck's raw-lines). No pair: the read is the
+    same. lex-main gives the positions before and after the cure.
+  - L3: lambda-comment-ws, a line comment after a lambda's capture list that ends in `\ `, takes the next line.
+  - L4: with -fmodules-ts, an import line may begin inside a block comment opened on an earlier line (comment-then-import):
+    `/* c` + ` */ import <a;b>;` is both compilers' import of a;b.
+  Reverting one cure at a time, each over the others:
+  - S2: the raw pairs fail.
+  - S3: s3-import-var, s3-module-var, s3-typedef-import, header-slashes-plain and opener-closed-later fail.
+  - L4: comment-then-import fails.
+  - L3 (a806's splice-ends? without white space): lambda-comment-ws fails.
+  - The flags reverted (the adapter without the flags and without :file-opts): module-semi, comment-lines, header-semi,
+    header-quoted, import-splice and header-apostrophe fail.
+  Each fails no other pair.
+- c-print-macros-1225, C's :lines print (print-ordinary-1225's findings): the rows reprint:NAME, rows/print-NAME.c read in mode
+  :lines, printed, the print read again and printed again; each failed at 7514feddf9 and passes after the cure.
+  - member-access, member-arrow, member-designator, member-offsetof, member-musl: a member name a macro's expansion made, whose
+    expansion holds its own name (`#define h u.h`; musl's sa_handler, st_atime, si_pid). The print wrote the expansion
+    (`v.u.h`, `.u.h = 1`, `__builtin_offsetof(struct s, u.h)`), which the reread expanded once more (`v.u.u.h`): a text that
+    grew, and a program ci refuses. Now the invocation is recorded where the expansion ends (:c/mmacro on a selection or an
+    offsetof, :c/dmacro on a designation, as a literal's :c/amacro) and printed as written (`v.h`, `.h = 1`).
+  - member-grow: an expansion no invocation spells (`#define h u.h[0]`): the selection is marked :c/unprintable and its :lines
+    print refused by name, never a text that grows (its row an ERR, as recorded).
+  - xmacro-enum, xmacro-init, xmacro-braces: an element's comma an expansion made before a directive (`#define X(n) n,` then
+    `#undef X`) was lost, and the print did not read; list-with-dirs now gives it to the directive (:c/comma-before).
+  - nested-union: a nested struct's or union's members were not indented (rows/print-nested-union.t1.c, the print kept).
+  - member-inside, define-inside (c-print-macros-cure-1225, the reading of the above): a #define the print has no place for, inside a
+    struct's member list (its last line too), a declaration or an expression. An invocation that names it is printed expanded
+    (`v.b.y`), a member's and a literal's alike: with the cure above alone a member's was refused by name or printed as `v.y`
+    with no #define left, a literal's (`Z`) so since before it.
+  - member-path: `__builtin_offsetof(struct s, h.a)` and `(struct s, h[1])`, the invocation's names not the path's last: still grew.
+  - define-body: a kept macro whose body (or an alias it names) reaches such a #define: `F(v)`, `#define F(v) v.y`, was printed as written
+    and read `v.y` for `v.b.y`; printed expanded.
+  - undef-inside: an #undef without a place, and a name after it: the print's #define still stands and expanded it; the item's
+    :lines print is refused by name, as is a name of an invocation printed expanded that is a macro's in the print.
+  - member-mutual: two macros that expand through each other to an index (`#define a b.c`, `#define c d.a[0]`): still grew; refused.

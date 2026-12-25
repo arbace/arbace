@@ -9,7 +9,8 @@
   `assemble-insn` takes a form, the mode (16, 32 or 64) and the constant symbols, and gives {:inst NAME :bytes [B ...]
   :fixups [[OFFSET SIZE] ...]} or {:error MESSAGE} (the assembler's own message, as llvm-mc writes it) or {:unsupported
   CLASS} (what this slice does not encode yet: :vex, :evex, :xop, :apx, ...)."
-  (:require [arbace.string :as str]))
+  (:require [arbace.datafile :as df]
+            [arbace.string :as str]))
 
 (set! *warn-on-reflection* true)
 
@@ -49,14 +50,18 @@
 (defn- read-table
   "The table's map: its sections' pieces read side by side (45000 rows of 16 MB: the reader's 5 s are most of a small
   program's emission, CR12-P75), or the text read whole when it is laid out otherwise."
-  [^String s]
+  [^String s ^String path]
   (if-let [ss (section-reads s)]
     (into {} (for [[k map? fs] ss]
                [k (if map? (into {} (for [f fs p (partition 2 @f)] (vec p))) (into [] (mapcat deref) fs))]))
-    (read-string s)))
+    (df/read-text s path)))
 
 (defn- load-table [^String path]
-  (let [t (read-table (slurp path))
+  ;; (reader-guard-1224: read with *read-eval* false, a cut or empty table refused by its file's name, arbace.datafile; one the
+  ;; environment names says so once on stderr)
+  (let [_ (when (= path (System/getenv "REPR_ASM_TABLE")) (df/named "REPR_ASM_TABLE" path "asm/amd64/table.edn"))
+        s (df/text-of path)
+        t (df/shaped path (df/guarded path s #(read-table s path)) [:classes :regs :match])
         classes (into {} (for [[k v] (:classes t)]
                            [k (cond (vector? v) (if (.startsWith ^String k "reg:") (set v) v) :else v)]))
         regs (:regs t)

@@ -2736,11 +2736,14 @@
   check's failure, the call's evaluator step at slow, nothing changed), the context made the callee's (its wide registers'
   area after its float slots, CR12-P36 (b)), the branch; the callee's return comes back here with the value in x0 (a wide
   one's limbs in x0 and x1, its count in x2)."
-  [{:keys [NI NF NW wstride frame plan va wret pack vn pack-arg]} fid res args slow]
+  [{:keys [NI NF NW wstride frame plan va va-align wret pack vn pack-arg]} fid res args slow]
   (let [t1 (alloc!) t2 (alloc!) t3 (alloc!) back (label!)
         size (* 8 (+ record-words NI NF (* NW wstride)))
         va (or va 0)
-        vbase (+ (bit-and-not (+ frame 15) 15) (if (:va-skew *abi-mutants*) 8 0))]
+        ;; an area aligned past 16 (c-va-align-1224, ci's frameBase): its start at a multiple, the frame below it. Emit --va-base16, a control: at 16's
+        wide-al (when (and (> (long (or va-align 16)) 16) (not (:va-base16 *abi-mutants*))) (long va-align))
+        room (bit-and-not (+ frame 15) 15)
+        vbase (+ room (if (:va-skew *abi-mutants*) 8 0))]
     ;; the arena: t1 the callee's top
     (if (<= size 4095) (ins! (list 'add (X t1) (X 27) (imm size))) (do (mov-imm! t1 size) (ins! (list 'add (X t1) (X 27) (X t1)))))
     (ins! (list 'ldr (X t2) (ctx env-arena-lim)))
@@ -2753,14 +2756,18 @@
     ;; the C stack (ci's Call): t3 = (sp - frame - va - 16) &^ 15 (va: a variadic callee's further arguments' area, queue
     ;; 832), at least the stack's lowest address, below sp
     (sp-ld! t2)
-    (mov-imm! t3 (+ frame va 16))
+    (mov-imm! t3 (if wide-al (+ va 16) (+ frame va 16)))
     ;; the caller's pack (§29.4): its bytes, the low half of its own record's word 3
     (when (and *exe* pack-arg)
       (ins! (list 'ldur (Wr 16) (mem (X 20) (imm (- 24 (* 8 record-words))))))
       (ins! (list 'add (X t3) (X t3) (X 16))))
     (ins! (list 'subs (X t3) (X t2) (X t3)))
     (bcond! "lo" slow)
-    (ins! (list 'and (X t3) (X t3) (imm -16)))
+    (ins! (list 'and (X t3) (X t3) (imm (- (or wide-al 16)))))
+    (when wide-al
+      (mov-imm! 17 room)
+      (ins! (list 'subs (X t3) (X t3) (X 17)))
+      (bcond! "lo" slow))
     (ins! (list 'ldr (X 17) (ctx env-lo)))
     (ins! (list 'cmp (X t3) (X 17)))
     (bcond! "lo" slow)

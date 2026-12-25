@@ -67,7 +67,7 @@ int main(void) {
   int t3 = __atomic_test_and_set(&ch, __ATOMIC_SEQ_CST);
   printf("tas %d %d %d flag %d ch %d", t1, t2, t3, flag, ch);
   __atomic_clear(&flag, __ATOMIC_SEQ_CST); __atomic_clear(&ch, __ATOMIC_SEQ_CST);
-  bool b2 = __atomic_fetch_or(&flag, 1, __ATOMIC_SEQ_CST);
+  bool b2 = __atomic_exchange_n(&flag, 1, __ATOMIC_SEQ_CST); /* (gcc refuses a fetch_or of a _Bool) */
   printf(" clear %d %d or %d %d sv %ld\n", flag != 0, ch, b2, flag, sv);
 
   int arr[4] = { 10, 20, 30, 40 }; int *q = arr;

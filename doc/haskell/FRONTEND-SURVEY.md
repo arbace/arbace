@@ -5175,6 +5175,44 @@ gives an equality is GHC's untouchable there now: the equality on it waits (`*im
 meta is not generalised (MonoLocalBinds). Still taken where GHC refuses, as before: an equality the outside never fixes is bound when the module ends, so
 `show (case e of I n -> n)` passes (two branches that differ are refused); an existential that escapes, `let go = case s of S x -> x in 1` or `in show go`.
 
+**Right programs refused, looked for on purpose** (haskell-right-1224). 80 small programs in the style people write, each taken by GHC 9.14.1 first (its -O0 run
+the answer), then by the front: what was refused or ran otherwise, cured in the front. Rows in `eval/front`; `managed-diff host haskell`'s r98 to r114 are the refusals beside.
+
+- *coerce where nothing says a side's type* (`CoerceDefaults`): `print (coerce (Pair (Sum 1) 'c') :: Pair Int Char)` took the literal for an Integer and showed it as an
+  Int: **a wrong run**. A representational equality left at the module's end makes its sides one, before the classes' defaulting (defaultEquality); a wanted deferred
+  from a binding keeps the binding's givens for it (`:dgivens`), so `sd xs = coerce (ins (coerce xs))` finds its `Ord a`.
+- *`Refl` as an argument* (`EqualityGiven`): `castWith Refl 'x'` passed the library's worker, a function of the coercion: **a dead run**; and `f :: (a ~ [b], Show b) => ..`
+  ran out of stack in the occurs check, since the given makes a's rewriting mention itself by way of b (`occurs-in`).
+  The newtypes whose constructors are in scope are opened before a variable is made the other side (`CoerceOpens`, a1dc): `coerce (Sum 3) + 1` is 4, not `Sum {getSum = 4}`.
+- *A pattern's dictionary is its alternative's* (`DictScope`, r108 to r110): the module's list of them had no scopes, so `case (foo :: Dict (Show Bool)) of Dict -> ..` gave foo its own
+  pattern's dictionary: **a dead run**, and a wrong program taken. A wanted carries the scope it was made in and its number; a given solves it from a scope around it, made before.
+  A lazy pattern gives none (r111, GHC's *Hopping the LIE in lazy patterns*).
+- *A lazy pattern after another* (`LazyDict`): `g Dict ~(show -> s) = s` and `f h ~(h -> a, b)` were **dead runs**, older than the branch: what its variables select kept the names of
+  the variables bound before it, which the match had renamed.
+- *Roles of imported types* (`ImportedRoles`; lib-check of ghc-internal found it, at ConstPtr): the own interfaces wrote `representational` for every parameter, so an own module's phantom was
+  refused above it and its nominal lost; they write the inferred or annotated roles now. GHC's roles count the invisible kind arguments, which were not taken
+  off: `coerce (Proxy :: Proxy Int) :: Proxy Bool` was refused, since the week's check of Coercible (8e680d69d6). `coerce (Proxy :: Proxy Int) :: Proxy Maybe` is refused by the kinds (r113).
+- *Roles in GADT syntax* (`GadtRoles`, r112; a1dc): inferred too. A parameter that a constructor's result or an equality fixes is nominal: `coerce GI :: G Age` was taken.
+- *Roles under a primitive* (`ImportedRoles`' Act and Co, r114; found by comparing the own interfaces' roles with GHC's over ghc-internal): State#'s and MutVar#'s were not read, so
+  `newtype ST s a` was written phantom in both. They are read; a parameter under a type whose roles are not known is written nil, in its place. Coercible's arguments are representational. The own
+  interface of GHC.Internal.Types wrote its unboxed tuples' roles without their kind arguments', which the reader takes off: ST's second role was lost in the library's
+  own pool. Shown there only (lib-check --ifaces own of Types, ST and IO.Encoding.Types: ST [nominal representational]), no fixture has it.
+- *Dictionaries that need themselves* (`RecursiveShow`): `print (Roll [Ret 1])`, `Show (f (Free f a)) => Show (Free f a)`, **never ended**: an instance's context reduced
+  under a meta came round to its own predicate. It is the dictionary being made, bound by a letrec, as a closed one was already.
+- *The type of a poly-kinded type* (`KindArguments`): `typeRep` of an own one died: `KindRepVar`'s strict field is unpacked through a synonym (`KindBndr`), and its wrapper was not
+  called. `nm @_ @f`, `MkT @_ @Maybe`: the kind variables a class's or type's parameters, or its standalone signature, are written with are specified, and take an
+  argument, which is compared with the kind it names.
+- *Types by kind* (`KindedSynonyms`): `3 <=? 9` was never expanded (three parameters, two arguments); the imported instances of `Compare` were chosen without their kinds, Char's first.
+- *Constraints that are variables or tuples* (`GivenVariable`): `Some c`, `Dict (Show a, Eq a)`, a constraint synonym in a constructor's context.
+- `RecordUpdateTypes`, `UpdatePhantom` (an update that changes the type), `AssocDefaults` (an associated type's default; an imported class's is not looked at), `EmptyDeriving`, `GadtDeriving` (deriving for GADT
+  syntax and for the parameters of a kind signature), `PunsInLet`, `GadtSynonyms` (a synonym without a signature over a GADT constructor provides its equalities),
+  `ImpredicativeLook` (a variable's polytype met before a lambda beside it is checked), `RecordDot` (`OverloadedRecordDot`, by the type's own fields: `GHC.Records` has no recorded interface,
+  so a `HasField` of the program's own is not possible).
+- *The runner* (`bin/hsi stdio`, `test/haskell/stdio/`): `hsi run` held a program's stdout in a buffer of its own, 64 KiB or to the end, so `hFlush`, LineBuffering and
+  NoBuffering did nothing: **a prompt was never seen before its answer was read**, and stdout stood after stderr in one pipe. It is written as the program's handles write it, `hsi repl`'s
+  too. `isatty` was always no: a terminal's stdout is now line buffered by itself, `hSetEcho` works, and what a program set is put back at its end.
+- *Left:* `proc` (Arrows) and a required type argument (`forall a ->`) are refused by their names; a program that imports a module of base without a recorded interface.
+
 **Right programs the new checks refused** (haskell-join-1224). lib-check on ghc-internal at 6fd71b32b9 found six modules worse than their record: Data.Type.Ord,
 Data.Dynamic, Data.Typeable, Data.Typeable.Internal, Generics, TypeError; small right programs beside GHC found more of the same kind. Rows: DataFamilyKinds,
 FamilyKinds, InstanceKinds, InstanceSigs, KindFixes, KindOfIndex, SameFieldForall; r94 is a conflict that stays refused.

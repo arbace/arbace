@@ -397,6 +397,62 @@
 (deftest struct-conditional-run
   (is (= 0 (sh-status {} "bin/ci" "run" "test/c/judge/struct-conditional-run.c"))))
 
+;; c-words-1224 (adfca's programs, gcc 15.2's answers): words ci took and dropped without a word, each program run by bin/ci run (the
+;; builder, the link, tools/cirun) and checking itself, then under its mutant (CI_WORDS_MUTANT), which must fail it: the link's
+;; symbols (link-syms.c: etext, end, __executable_start, ... at 0), an object nothing defines refused by name under bin/ci run's own
+;; link id (nowhere.c; its mutant: the link unbound, the run faults at 0)
+
+(defn- words-run
+  "bin/ci run FILE under CI_WORDS_MUTANT=M (nil: none) and the environment env's: [status output] (stdout and stderr, the tools'
+  warnings dropped)."
+  [m f & [env]]
+  (let [pb (ProcessBuilder. ^java.util.List ["bash" "-c" (str "bin/ci run " f " 2>&1; echo status $?")])
+        _ (when m (.put (.environment pb) "CI_WORDS_MUTANT" m))
+        _ (doseq [[k v] env] (.put (.environment pb) ^String k ^String v))
+        _ (.directory pb (java.io.File. ^String (System/getProperty "user.dir")))
+        o (let [p (.start pb) o (slurp (.getInputStream p))] (.waitFor p) o)
+        ls (remove #(re-find #"^(Reflection warning|Auto-boxing|.*recur arg for primitive)" %) (str/split-lines o))]
+    [(last ls) (str/join "\n" (butlast ls))]))
+
+(deftest words-refused-run
+  ;; c-words-1224: what ci cannot place refused by name, never taken in silence: a section of read-only and writable objects (gcc's
+  ;; section type conflict), a thread-local object in a section, __builtin_return_address of a level above 0; under
+  ;; CI_WORDS_MUTANT=sections the first two link (their bounds then refused as undefined), under retaddr the third runs
+  (doseq [[f want m] [["section-conflict.c" "refused (checker): w causes a section type conflict (section mixed)" "sections"]
+                      ["section-tls.c" "refused (by-design): a thread-local object in section tl (SPEC §14)" "sections"]
+                      ["return-address-1.c" "refused (by-design): main: __builtin_return_address (1): no caller's frame" "retaddr"]]]
+    (let [[st out] (words-run nil (str "test/c/judge/words/" f))]
+      (is (= "status 1" st) f)
+      (is (str/includes? out want) out))
+    (let [[_ out] (words-run m (str "test/c/judge/words/" f))]
+      (is (not (str/includes? out want)) (str f " under " m)))))
+
+(deftest words-link-run
+  (is (= "status 0" (first (words-run nil "test/c/judge/words/link-syms.c"))))
+  (is (not= "status 0" (first (words-run "linksyms" "test/c/judge/words/link-syms.c"))) "mutant linksyms")
+  (let [[st out] (words-run nil "test/c/judge/words/nowhere.c")]
+    (is (= "status 1" st))
+    (is (str/includes? out "refused (link-unresolved): the link: 1 object that neither the program nor musl defines (nowhere)") out))
+  (let [[st out] (words-run "linkid" "test/c/judge/words/nowhere.c")]
+    (is (not (str/includes? out "(nowhere)")) "mutant linkid")))
+
+(deftest words-section-weak-run
+  ;; c-words-1224 (adfca's s9a and s9b): a weak definition in a section another unit overrides keeps its bytes in its file's
+  ;; section, each file's objects in its place, on both links; under CI_WORDS_MUTANT=sectweak the section is ci's 4 objects again
+  (let [fs "test/c/judge/words/section-weak-a.c test/c/judge/words/section-weak-b.c"]
+    (is (= "status 0" (first (words-run nil fs))))
+    (is (= "status 0" (first (words-run nil fs {"CI_PREBUILT" "0"}))) "direct")
+    (is (not= "status 0" (first (words-run "sectweak" fs))) "mutant sectweak")))
+
+(deftest words-fragment-unit
+  ;; c-words-1224: a fragment whose candidates carry :section (an object's, a function's) and :align (a function's) through its
+  ;; fragment unit byte for byte (arbace.kernel.llvm's key lists; at 2314e441bb they refused the unit); its mutant, the lists
+  ;; without them (CI_WORDS_MUTANT=llvmkeys), is the process's environment's
+  (let [ls ["run/sections\t.\tgnu23\t\ttest/c/run/sections.c" "run/fn-aligned\t.\tgnu23\t\ttest/c/run/fn-aligned.c"
+            "words/section-weak-a\t.\tgnu23\t\ttest/c/judge/words/section-weak-a.c"]
+        rs ((requiring-resolve 'arbace.kernel.llvm/fragments) (System/getProperty "user.dir") ls 1)]
+    (doseq [[id v why] rs] (is (= :pass v) (str id ": " why)))))
+
 ;; queue 838 (after-tag 59): C23 6.7.7.3p2's constraint, as gcc 15.2's c-decl.cc diagnoses it: a variably modified object,
 ;; typedef or member at file scope, a block-scope extern one, a block-scope static or thread-local object of variable size,
 ;; each refused by the checker on its line (the 2898b8cb8 checker refused none: the builder's "incomplete" or nothing);
@@ -1419,9 +1475,7 @@
         fc (host/file-config (vec (concat ["-std=c23" "-pedantic-errors"] opts)) "gnu23")
         rd (rc/read-c (host/config h fc base) fc main false)
         fr (str (System/getProperty "user.dir") "/.tmp/judge-reread/" (or dir "top") "-" main)]
-    (doseq [[p t] (rc/unit-texts rd main)]
-      (let [f (java.io.File. (str fr "/" p))] (.mkdirs (.getParentFile f)) (spit f t)))
-    (spit (str fr "/" main ".units") (pr-str (vec (map str (keys (:units rd))))))
+    ((requiring-resolve 'arbace.c.musl/write-forms) fr main rd) ; the cache's files with their headers (reader-guard-1224)
     (let [back ((requiring-resolve 'arbace.c.musl/load-forms) fr main)
           r (chk/check-unit (assoc rd :forms (:forms back) :units (:units back)) (keyword (:std fc)) (annot/builtin-forms h fc)
                             :pedantic (:pedantic fc) :ext-lines (:ext-lines rd) :sys-dirs (host/sys-dirs h fc) :base (:base rd))]
@@ -3076,8 +3130,13 @@
     (put-files w {"b1.c" "int a = 1;\nint b = 3;\\\n" "b3.c" "int a = 1;\nint b = 4; // note \\\n" "cr.c" "int b = 5;\\\r\n" "endif.c" "#if 1\nint b = 6;\n#endif\\\n"
                   "note.c" "int b = 7; // note \\" "b2.c" "int b = 8;\n#define X 1\\" "stray.c" "int a = 1;\nint b;\\"
                   "h1.h" "#define X 9\\\n" "h1.c" "#include \"h1.h\"\nint b = X;\n" "h2.h" "#define X 1\\" "h2.c" "#include \"h2.h\"\nint b = X;\n"
+                  ;; white space between the backslash and the new-line (gcc's splice); with no new-line the backslash is stray
+                  "sp.c" "int b = 9;\\ \t\n" "strayb.c" "int a = 1;\nint b;\\ "
                   ;; (c-names-1224: blanks after the backslash: a stray token where no new-line follows them, a splice before one)
-                  "blank.c" "int a = 1;\nint b;\\ \t" "spl.c" "int b = 9;\\ \n"})
+                  "blank.c" "int a = 1;\nint b;\\ \t" "spl.c" "int b = 9;\\ \n"
+                  ;; a line that begins with a splice counts (c-pp-context-1224)
+                  "ln.c" "int a;\n\\\nint b = __LINE__;\n" "ln2.c" "int a;\n\\ \n\\\n\nint b = __LINE__;\n"})
+    (kept "sp.c" "b 9") (kept "ln.c" "b 3") (kept "ln2.c" "b 5") (stray "strayb.c" ":2:7")
     (kept "b1.c" "b 3") (kept "b3.c" "b 4") (kept "cr.c" "b 5") (kept "endif.c" "b 6") (kept "note.c" "b 7") (kept "b2.c" "b 8")
     (kept "h1.c" "9")
     (kept "spl.c" "b 9")
@@ -3197,6 +3256,23 @@
       (is (= :ok (:status r)))
       (is (= {4 1} (:lines r)))
       (is (re-find #":4:9: expected ';' before numeric constant" (first (get (:all-texts r) 4)))))
+    ;; c-pp-context-1224: a preprocessor's error does not end the read: the literals' errors and the checker's after it, as gcc 15.2's
+    ;; (gcc.dg/cpp/c23-ucn-1.c), after an #if's error, an #error and before a missing #endif
+    (doseq [[nm text want] [["ppif.c" "#if U'\\ud800'\n#endif\nvoid *a = U\"\\ud800\";\nint b = '\\x';\nint c = u8'ab';\nint f (void) { return nope; }\n"
+                             {1 #"valid universal character" 3 #"valid universal character" 4 #"no following hex digits" 5 #"multi-character literal" 6 #"nope"}]
+                            ["pperr.c" "#error no\nvoid *a = U\"\\ud800\";\nint b = '';\nint f (void) { return nope; }\n"
+                             {1 #"no" 2 #"valid universal character" 3 #"empty character constant" 4 #"nope"}]
+                            ["ppopen.c" "void *a = U\"\\ud800\";\n#if 1\nint b = u8'ab';\nint f (void) { return nope; }\n"
+                             {1 #"valid universal character" 3 #"multi-character literal" 4 #"nope"}]]]
+      (let [r (rd nm text ["-std=c23"] :compile)]
+        (doseq [[l re] want] (is (some #(re-find re %) (get (:all-texts r) l)) (str nm ":" l " " (pr-str (:all-texts r)))))))
+    ;; a missing file ends gcc (a fatal error, "compilation terminated"): the errors before it and its own, none of the text after
+    ;; (the parser's "unexpected EOF" at the cut stays, which gcc has not)
+    (doseq [[nm text want] [["ppinc.c" "#error no\n#include \"nofile.h\"\nvoid *a = U\"\\ud800\";\nint f (void) { return nope; }\n" [1 2]]
+                            ["ppemb.c" "const char a[] = {\n#embed \"nofile.bin\"\n};\nint f (void) { return nope; }\n" [2]]]
+            :let [ts (:all-texts (rd nm text ["-std=c23"] :compile))]]
+      (is (every? ts want) nm)
+      (is (= [] (remove #(re-find #"unexpected <?EOF" %) (mapcat val (apply dissoc ts want)))) nm))
     ;; a keyword enumerator, then `_Bool` where gcc expects `;`: both errors of the line
     (let [r (rd "kw.c" "typedef enum { false = 0, true = 1 } _Bool;\n" ["-std=c23"] :compile)
           ts (get (:all-texts r) 1)]
@@ -3789,6 +3865,67 @@
       (is (some #(< 8 (count %)) (:objs fr)))
       (is (= [:pass ""] (take 2 ((fu "fragment-judge") fr "o.c"))))
       (is (= fr ((fu "fragment-lower") unit))))))
+
+;; c-aot-steps-1224: the initializer of a static of a function's block, a library unit's own event, is in the link's trace and in the
+;; unit's translation, so that no program translates it again (a_ctz_32's table: eleven copies in the least program)
+(deftest linked-block-statics
+  (let [h (host/load-host "test/c/host") w (str (System/getProperty "user.dir") "/.tmp/ci-judge-test/block-statics") b (fn [s] (resolve (symbol "arbace.c.build" s)))
+        fr (fn [f text] (put-files w {f text}) ((b "unit-fragment") (run/read-unit h ["-std=gnu23"] w f)))
+        lib (fr "l.c" (str "static inline int f (int i) { static const char t[4] = {3, 1, 2, 7}; static const short s[2] = {5, 9}; return t[i] + s[i & 1]; }\n"
+                           "static int o = 4; int g (int i) { static int n[2] = {6, 8}; return f (i) + n[i & 1] + o; }\n"))
+        main (fr "m.c" "int g (int); int main (void) { static int m[2] = {1, 2}; return g (0) - 18 + m[0] - 1; }\n")
+        tr (atom nil)
+        text (with-bindings {(b "*link-trace*") tr} ((b "link-text") [main lib]))
+        lines (vec (str/split-lines text))
+        {:keys [items fmaps smaps]} @tr
+        inits (set (keep-indexed (fn [i l] (when (str/starts-with? l "(init ") i)) lines))
+        evs (into {} (for [[l [i kind at]] items :when (= :i kind)] [l [i at]]))
+        [_ info] ((requiring-resolve 'arbace.c.cf2g/translate-unit) lib "u" "arbace/cilib/u")]
+    (is (= {0 1, 1 3} (frequencies (map first (vals evs)))) "one of the program's, three of the library's")
+    ;; each names its own event: the line is the event's text with the link's numbers
+    (doseq [[l [i [kd j e]]] evs]
+      (is (inits l))
+      (let [x (nth (:ev (:item (nth ((if (= kd :f) :fcands :objs) (nth [main lib] i)) j))) e)]
+        (is (= :i (first x)))
+        (is (= (lines l) (str/replace (second x) #"\?([fs])(\d+)" (fn [[_ k n]] (str (nth (nth (if (= k "f") fmaps smaps) i) (Long/parseLong n)))))))))
+    (is (= (set (for [[_ [i at]] evs :when (= i 1)] at)) (set (keys (:evs info)))) "the library's are translated with the unit")
+    ;; no initializer without a place in the trace
+    (is (= inits (set (filter inits (keys items)))))
+    ;; what the link decides in a library unit's text beyond the numbers (:own): a weak function's address when nothing defines it
+    ;; (0; a static's initializer, a body), a call whose width the function taken decides. The unit's text under them (decided) is
+    ;; the program's, line by line
+    (let [weak (fr "w.c" (str "extern int gone (void) __attribute__ ((weak)); int f0 (void) { static int (*const p) (void) = gone; return p != 0; }\n"
+                              "int f1 (void) { return gone != 0; }\n"))
+          call (fr "y.c" "int g1 (int); int f0 (int i) { return g1 (i); } int f1 (void) { return 1; }\n")
+          unsig (fr "z.c" "unsigned g1 (unsigned); int f0 (int i) { static int k = 1; return g1 (g1 (i)) + k; } int f1 (void) { return 1; }\n")
+          own (fn [lib text]
+                (let [tr (atom nil) t (with-bindings {(b "*link-trace*") tr} ((b "link-text") [(fr "n.c" text) lib]))
+                      lines (vec (str/split-lines t)) {:keys [items fmaps smaps own]} @tr d (get own 1) u ((b "decided") lib d)]
+                  (doseq [[l [i kind j]] items :when (= 1 i)
+                          :let [x (case kind :f (:text (:item (nth (:fcands u) j))) :o (:text (:item (nth (:objs u) j)))
+                                    :i (second (nth (:ev (:item (nth ((if (= :f (first j)) :fcands :objs) u) (second j)))) (nth j 2))))]]
+                    (is (= (lines l) (str/replace x #"\?([fs])(\d+)" (fn [[_ k n]] (str (nth (nth (if (= k "f") fmaps smaps) 1) (Long/parseLong n))))))))
+                  d))
+          m "int f0 (); int f1 (void); int main (void) { return f0 (1) + f1 (); }\n"]
+      (is (= 1 (count (:weak (own weak m)))))
+      (is (nil? (own weak (str m "int gone (void) { return 1; }\n"))))
+      (is (= ["i16" "i32"] (sort (vals (:convs (own call (str m "short g1 (short i) { return i; }\n")))))))
+      (is (nil? (own call (str m "int g1 (int i) { return i; }\n"))))
+      (is (= {"i32" 2 "u32" 2} (frequencies (vals (:convs (own unsig (str m "int g1 (int i) { return i; }\n")))))))
+      ;; a function whose address the program takes, itself or another unit's, reads its 32-bit parameters at their width (param-width-1224):
+      ;; one in a slot; not a direct call's callee, nor one without such a parameter in a slot
+      (let [cb (fr "t.c" (str "int k0 (long a, int b, unsigned c) { return b + c; }\nint k1 (int b) { return *&b; }\nint k2 (long a) { return a; }\n"
+                             "int f0 (int i) { return k0 (1, i, 2); }\nint f1 (void) { return 1; }\n"))
+            all "int k0 (long, int, unsigned); int k1 (int); int k2 (long); void *p[] = {k0, k1, k2};\n"
+            d (own cb (str m all))]
+        (is (nil? (own cb m)))
+        (is (= [0] (:narrow d)))
+        (is (= 2 (count (set (map #((requiring-resolve 'arbace.c.aotlib/unit-pkg) "t.c" %) [d (dissoc d :narrow)]))))))
+      ;; a package for each set of decisions, one for the programs that decide alike
+      (let [pkg (fn [lib text] ((requiring-resolve 'arbace.c.aotlib/unit-pkg) "z.c" (own lib (str m text))))
+            as-int "int g1 (int i) { return i; }\n"]
+        (is (= (pkg unsig as-int) (pkg unsig (str "int more (void) { return 2; }\n" as-int))))
+        (is (= 4 (count (set [(pkg call as-int) (pkg unsig as-int) (pkg unsig "short g1 (short i) { return i; }\n") (pkg weak "")]))))))))
 
 (deftest dead-code-link
   ;; queue 880 (decision 86; doc/c/SPEC.md §7.8, "Dead code and the link"): C's link counts a reference where gcc 15.2 -O0 keeps

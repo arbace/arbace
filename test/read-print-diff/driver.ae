@@ -2,7 +2,8 @@
 ;; Each FILE and each of its variants (lex.ae) through LANG's reader and printer in this one process:
 ;;   full   the text read in mode :full and printed back, byte for byte (ok | DIFF at K | ERR)
 ;;   forms  the variant's forms equal to the original's (ok | DIFF | ERR); the control (a digit changed) must DIFF
-;; then the probes (small texts each language's corpus lacks), full alone. A row a text, tab-separated, on stdout.
+;; then the probes (small texts each language's corpus lacks), full alone, and the reprints (the :lines print read again, the adapter's
+;; :reprint and :reprints). A row a text, tab-separated, on stdout.
 (require (quote [arbace.string :as str]))
 (let [[lang here] *command-line-args*] (load-file (str here "/lex.ae")) (load-file (str here "/ad/" lang ".ae")))
 (let [[lang here & files] *command-line-args*]
@@ -15,7 +16,13 @@
                                 (catch Throwable t (str "ERR " (str/replace (str (.getMessage t)) #"\s+" " ")))))
         fr (fn [^String s] (try {:f (forms s)} (catch Throwable t {:err (str/replace (str (.getMessage t)) #"\s+" " ")})))
         row (fn [& xs] (println (str/join "\t" (map #(let [x (str %)] (subs x 0 (min 300 (count x)))) xs))))]
-    (doseq [f files]
+    ;; a file the adapter's :file-opts names (NAME OPTS) is read with the reader's options OPTS, as a pair's (read-print-diff-5b-1224:
+    ;; C++'s module rows, -fmodules-ts)
+    (doseq [f files
+            :let [fo (get (:file-opts @(resolve 'adapter)) (.getName (java.io.File. ^String f)))
+                  w (:with-opts @(resolve 'adapter))]]
+     ((if fo #(w fo %) #(%))
+      (fn []
       (let [s0 ((or prep identity) (slurp f)) nm (.getName (java.io.File. ^String f)) f0 (fr s0)]
         (row lang nm "orig" (p1 s0) (if (:err f0) (str "ERR " (:err f0)) "-"))
         (when-not (:err f0)
@@ -28,16 +35,33 @@
                     q (cond (:err f1) (str "ERR " (:err f1))
                             (eq (:f f0) (:f f1)) (if (= v "control") "SAME (the control not caught)" "ok")
                             :else (if (= v "control") "ok (differs)" "DIFF"))]
-                (row lang nm v (if (= v "control") "-" (p1 s)) q)))))))
+                (row lang nm v (if (= v "control") "-" (p1 s)) q)))))))))
     ;; the pairs (ad/LANG.ae's :pairs, NAME [TEXT PLAIN]): TEXT printed back, and its forms those of PLAIN, the same program written
     ;; without what TEXT adds (read-print-diff-1224: a C++ module line whose comment holds a ;); PLAIN a map {:ntext S} when no
     ;; text the reader takes reads into TEXT's forms (read-print-diff-4-1224: `import "a;b";`): TEXT's forms by the adapter's
-    ;; :ntext, S
-    (doseq [[pn [a b]] (sort pairs)]
-      (row lang (str "pair:" pn) "pair" (p1 a)
-           (let [fa (fr a) fb (when (string? b) (fr b))]
-             (cond (:err fa) (str "ERR " (:err fa)) (:err fb) (str "ERR the plain text: " (:err fb))
-                   (map? b) (if (= (:ntext b) ((:ntext @(resolve 'adapter)) (:f fa))) "ok" "DIFF")
-                   (eq (:f fa) (:f fb)) "ok" :else "DIFF"))))
+    ;; :ntext, S; and NAME [TEXT PLAIN OPTS] read both with the reader's options OPTS (read-print-diff-5-1224: C++'s -fmodules-ts),
+    ;; through the adapter's :with-opts (fn [OPTS THUNK]), the pair an ERR row when the adapter has none
+    (doseq [[pn [a b o]] (sort pairs)]
+      (let [w (:with-opts @(resolve 'adapter))]
+        (if (and o (nil? w))
+          (row lang (str "pair:" pn) "pair" "-" (str "ERR options " (pr-str o) " and no :with-opts"))
+          ((if o #(w o %) #(%))
+           (fn []
+             (row lang (str "pair:" pn) "pair" (p1 a)
+                  (let [fa (fr a) fb (when (string? b) (fr b))]
+                    (cond (:err fa) (str "ERR " (:err fa)) (:err fb) (str "ERR the plain text: " (:err fb))
+                          (map? b) (if (= (:ntext b) ((:ntext @(resolve 'adapter)) (:f fa))) "ok" "DIFF")
+                          (eq (:f fa) (:f fb)) "ok" :else "DIFF"))))))))
+    ;; c-print-macros-1225: the reprints (ad/LANG.ae's :reprints, NAME [TEXT T1-or-nil], through its :reprint, TEXT -> {:f1 :t1 :f2
+    ;; :t2}): the :lines print read again, its full column T1 = T2 (T1 = the kept T1 first, when given), its forms column F1 = F2
+    (when-let [rp (:reprint @(resolve 'adapter))]
+      (doseq [[pn [s want]] (sort (:reprints @(resolve 'adapter)))]
+        (let [r (try (rp s) (catch Throwable t {:err (str/replace (str (.getMessage t)) #"\s+" " ")}))
+              cmp (fn [^String a ^String b what] (if (= a b) "ok" (let [k (count (take-while true? (map = a b)))] (str "DIFF " what " at " k ": want " (clip a k) " got " (clip b k)))))]
+          (if (:err r)
+            (row lang (str "reprint:" pn) "reprint" (str "ERR " (:err r)) "-")
+            (row lang (str "reprint:" pn) "reprint"
+                 (if (and want (not= want (:t1 r))) (cmp want (:t1 r) "T1") (cmp (:t1 r) (:t2 r) "T2"))
+                 (if (eq (:f1 r) (:f2 r)) "ok" "DIFF"))))))
     (doseq [[pn s] (sort probes)]
       (row lang (str "probe:" pn) "probe" (p1 s) (let [f1 (fr s)] (if (:err f1) (str "ERR " (:err f1)) "-"))))))

@@ -8,7 +8,7 @@
 (in-ns 'go.arbace.goi)
 
 (go/file "method.go"
-  :imports [[fmt "fmt"] [reflect "reflect"] [strconv "strconv"] [strings "strings"] [sync "sync"] [atomic "sync/atomic"] [unsafe "unsafe"]])
+  :imports [[fmt "fmt"] [reflect "reflect"] [runtime "runtime"] [strconv "strconv"] [strings "strings"] [sync "sync"] [atomic "sync/atomic"] [unsafe "unsafe"]])
 
 ;; ---------------------------------------------------------------------------------------
 ;; Method sets
@@ -685,7 +685,7 @@ first (as an any) and its parameters, calling reflect's method value of the rece
 
 (go/type TypeAssertionError
   "TypeAssertionError is a failed type assertion, with gc's message (runtime.TypeAssertionError's;
-a runtime.Error).\n"
+a runtime.Error): what assertFail raises where libraryAssertion cannot make Go's own.\n"
   (struct ^string iface ^string concrete ^string asserted ^string missing ^bool samePkg))
 
 (go/method Error ^string [^{:tag (* TypeAssertionError)} e]
@@ -713,7 +713,50 @@ a runtime.Error).\n"
       (set! (.-samePkg e) (== (typePkg (dynType v)) (typePkg t)))
       (when (.-Iface t)
         (set! (.-missing e) (missingMethod v t))))
-    (panic e)))
+    (panic (libraryAssertion e v t))))
+
+(go/type assertionWords
+  "assertionWords is runtime.TypeAssertionError's layout (the pinned toolchain's src/runtime/error.go): the type words of
+the interface, of the content and of the type asserted, then the missing method.\n"
+  (struct ^unsafe/Pointer iface ^unsafe/Pointer concrete ^unsafe/Pointer asserted ^string missing))
+
+(go/func libraryAssertion
+  "libraryAssertion is failed assertion e, of content v to type t, as Go's own *runtime.TypeAssertionError, which a program may
+ask for by its type (errors.As, a type switch), when the runtime writes the very message e has: every type of it has a runtime
+type of its text (goi-iface-names-1225). Else e, goi's own with gc's message.\n"
+  ^error [^{:tag (* TypeAssertionError)} e ^any v ^{:tag (* Type)} t]
+  (when (or (== (.-RT t) nil)
+            (!= (unsafe/Sizeof (lit runtime/TypeAssertionError)) (unsafe/Sizeof (lit assertionWords))))
+    (return e))
+  (let [w (lit assertionWords :asserted (typeWord (.-RT t)) :missing (.-missing e))]
+    (when (!= (.-iface e) "")
+      (let [it (ifaceOfText (.-iface e))]
+        (when (== it nil)
+          (return e))
+        (set! (.-iface w) (typeWord it))))
+    (when (!= v nil)
+      (set! (.-concrete w) (typeWord (reflect/TypeOf v))))
+    (let [r (new runtime/TypeAssertionError)]
+      (set! @(conv (* assertionWords) (conv unsafe/Pointer r)) w)
+      (when (!= (.Error r) (.Error e))
+        (return e))
+      r)))
+
+(go/func ifaceOfText
+  "ifaceOfText is an interface type of text n (a static interface's, as gc's messages name it), or nil: the message's text is all
+that is asked of it, so any of the text will do. A failed assertion's alone: it walks the types known.\n"
+  ^{:tag reflect/Type} [^string n]
+  (when (== n "interface {}")
+    (return anyType))
+  (.Lock typesMu)
+  (defer (.Unlock typesMu))
+  (range [rt d interp]
+    (when (and (.-Iface d) (== (.-Name d) n))
+      (return rt)))
+  (range [rt _ types]
+    (when (and (== (.Kind rt) reflect/Interface) (== (.String rt) n))
+      (return rt)))
+  nil)
 
 (go/func typePkg "typePkg is t's package path as gc's runtime has it (a named type's; a struct's unexported fields').\n"
   ^string [^{:tag (* Type)} t]

@@ -25,6 +25,11 @@
 # cpp-macro-heads-1225: dropped-definition, a member whose definition the header lost, refused by name at its use; -unused, the same header, taken.
 # cpp-macro-heads-1225: tparam-ok-hidden-ool, -class, -tmpl and -local, a member's name against the parameter of a definition's header outside the class (300 was 44).
 # And member-init-names, a default member initializer against the constructor's parameters (3 was 10).
+# cpp-ordinary-cures-1225: constexpr-if-this, an if constexpr's condition in a member function, a member template and a lambda (requires { this->n; } had been
+# false, its this unknown); bit-cast and bit-cast-std, __builtin_bit_cast and std::bit_cast in constants and at run time (refused before);
+# bit-cast-ptr-const, a pointer's bit_cast in a constant expression, refused by [bit.cast]/3's reason.
+# And constexpr-if-lambda-copy, -ref, -member, -this, -template and -nested, an if constexpr's condition in a lambda naming a constexpr local of the
+# enclosing function: no odr-use, not captured, read as its constant (refused: read through the closure's this; with [this], "a variable the lambda does not capture").
 # outside-default-*, specialization-default-argument and member-enum-underlying, a default argument or an underlying type no definition outside may have, refused;
 # member-enum-nested, a member class's enumeration and a partial specialization's defined outside (clang++'s output; g++ refuses the program).
 # cpp-this-param-1224: this-param-qualified and -override, an explicit object parameter where none may be, refused by name.
@@ -35,7 +40,9 @@
 # cpp-headers-7-1224: hdr7-fold-* (folds in a dependent decltype of a function template's signature) with NAME.names, the mangled names
 # of the program's definitions but main's, sorted, as g++ 15.2 and clang++ 23 name them (alike, main's runs): a name no other unit
 # could link to is silent here, the program's own calls naming it alike.
-# cpp-loud-1224: NAME.ci-refused, a program generated whose lowered C, right through gcc, ci's build refuses naming that text (abi-int128-va).
+# c-va-align-1224: abi-int128-va, abi-va-aligned, variadic arguments aligned at 16 bytes or more, each at the next multiple of it. abi-va-registers:
+# those that travel in registers instead (`struct alignas(16) E { long a, b; }`), right where ci lays them so, else refused by name (-odd, -half).
+# -vector (GNU vectors, classes of them, empty classes), -float (an eightbyte of one float), -complex-lambda, abi-vector-result; -vector-union and -lambda-pointer refused by name.
 # cpp-spec-key-1224: spec-keys, explicit specializations of one type kept apart by their template arguments.
 # cpp-inline-vars-1224: header-vars, two-units-vars; unit2/NAME.cpp is the program's second unit, generated and linked with it;
 # dropped-variable, a header's variable not built, whose initialization was lost: refused by name.
@@ -122,11 +129,6 @@ for n in $names; do
     two=("$w/gen2/gen.c")
   fi
   "$root/bin/ci" run ${own[@]+"${own[@]}"} "$w/gen/gen.c" ${two[@]+"${two[@]}"} "$t/rt.c" "$d/rt-stub.c" > "$w/out" 2> "$w/err" < /dev/null; st=$?
-  if [ -f "$d/$n.ci-refused" ]; then
-    if [ "$st" != 0 ] && [ ! -s "$w/out" ] && grep -qF "$(cat "$d/$n.ci-refused")" "$w/err"; then ok "$n: generated, and refused by name by ci ($(cat "$d/$n.ci-refused"))"
-    else bad "$n: ci does not refuse it as $(cat "$d/$n.ci-refused") (status $st)"; fi
-    continue
-  fi
   if [ "$st" = 0 ] && cmp -s "$w/out" "$d/$n.out"; then ok "$n: status 0, the references' output"
   else bad "$n: status $st, $(diff "$w/out" "$d/$n.out" | grep '^[<>]' | head -4 | tr '\n' ' ') $(grep -v 'recur arg\|Reflection warning\|Auto-boxing' "$w/err" | tail -1)"; fi
 done

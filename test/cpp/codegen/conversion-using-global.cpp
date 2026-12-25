@@ -1,0 +1,5 @@
+// cpp-owed-2-1225: using A::operator ::n::ec, enum decltype(e)::En
+extern "C" int printf(const char *, ...); namespace n { struct ec { int v; }; enum En { k = 3 }; struct S { enum En { a = 5, b }; struct M { int m = 7; }; }; template <class T> struct Tm { T t; }; }
+struct A { operator ::n::ec() { return {4}; } operator n::Tm<int>() { return {9}; } operator int *() { return 0; } }; struct B : private A { using A::operator ::n::ec; using A::operator n::Tm<int>; using A::operator int *; }; struct Bg : private A { using ::A::operator ::n::ec; };
+n::S e; enum decltype(e)::En x = n::S::b; struct decltype(e)::M y; enum ::n::En w = n::k; enum n::S::En u = n::S::a; template <class T> int f(T t) { enum decltype(t)::En z = T::b; return z; } struct H { enum decltype(e)::En h = decltype(e)::a; enum decltype(e)::En g(enum decltype(e)::En q) { return q; } };
+int main() { B b; ::n::ec c = b; n::Tm<int> t = b; int *p = b; Bg g; n::ec d = g; printf("%d %d %d %d\n", c.v, t.t, p == 0, d.v); printf("%d %d %d %d %d %d %d\n", x, y.m, w, u, f(e), H().h, H().g(n::S::b)); }

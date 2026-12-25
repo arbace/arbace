@@ -1,0 +1,6 @@
+// cpp-owed-2-1225: ::A<loc>::template B<loc>::template C<loc>::f(1) as a default argument in a class template
+extern "C" int printf(const char *, ...); typedef char loc;
+template <class T, class U = loc> struct A { static constexpr int v = sizeof(T) * 10 + sizeof(U); template <class V> struct B { static constexpr int v = sizeof(V); using t = V; static int g(int k) { return k; } template <class X> struct C { static constexpr int v = sizeof(X); static int f(X x, V w = V()) { return sizeof(x) * 10 + sizeof(w); } template <class Y> static int h(Y y) { return y + sizeof(Y); } }; }; };
+template <class T> struct U { typedef long loc; int e(int x = ::A<loc>::template B<loc>::template C<loc>::f(1)) { return x; } int e2(int x = A<loc>::template B<T>::g(6)) { return x; } int e3(int x = ::A<loc>::template B<loc>::template C<loc>::template h<short>(1)) { return x; } int m = ::A<loc>::template B<loc>::template C<loc>::f(2); int e4(int x = ::A<T>::template B<loc>::template C<T>::v + 1) { return x; } };
+template <class T> int ff(int x = ::A<T>::template B<loc>::template C<T>::f(1)) { return x; } int gg(int x = ::A<loc>::B<loc>::C<loc>::f(1)) { return x; }
+int main() { U<short> u; printf("%d %d %d %d %d %d %d\n", u.e(), u.e2(), u.e3(), u.m, u.e4(), ff<double>(), gg()); }

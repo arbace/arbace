@@ -2818,7 +2818,12 @@ each check; j2g may generate them later.
   thread "main" ...`, `jrt.Uncaught`) by jrt's thread entry; for `main`, `jrt.RunMain` then
   makes the program's status 1 (§8.4, §10.6). In an j2g program, `printStackTrace()` and the
   uncaught exceptions print through `System.err`, as the JVM's do (jrt's `StderrPrint`, which
-  j2g's support redirects; the host's stream while `System.err` is null: amendment K2, §11).
+  j2g's support redirects; the host's stream while `System.err` is null: amendment K2, §11). The
+  redirection is in an `init` of `j2g_support.go`, and Go runs a package's `init`s in the files' order:
+  no `init` of jrt's may set `StderrPrint` (one of `system.go`'s did until java-main-aot-1225, and
+  `System.setErr` moved no stack trace; `bin/j2g-unit`'s `test-launch`).
+- The Go function `main.main`, which stands under every frame of the thread `main`, is elided
+  (java-main-aot-1225): Java shows no frame below the program's own `main`.
 
 ### 7.10 Monitors in code
 
@@ -3032,7 +3037,8 @@ this only matters for racy publication, which the race detector also finds.
     is non-leaf: `ForkJoinWorkerThread` extends it).
   - `jrt.RunMain(run func()) int` runs the program's main as the JVM does (§10.6): the calling
     goroutine becomes the thread `main`; an uncaught exception is reported (§7.9.6) and makes
-    the status 1; then it waits for the non-daemon threads (`jrt.WaitNonDaemon()`), runs the
+    the status 1; then the thread `main` ends (a `join` of it returns) and the goroutine goes on as the
+    thread `DestroyJavaVM`; it waits for the non-daemon threads (`jrt.WaitNonDaemon()`), runs the
     shutdown hooks as the JVM's `DestroyJavaVM` does (amendment FS5, accepted 2026-10-10:
     before, only `System.exit` ran them, so `deleteOnExit` did not delete at a normal end) and
     returns the status (`System.exit` ends the process before). It also keeps a ticker pending
@@ -4000,6 +4006,17 @@ EVAL-NOTES.md). `RT.doInit` then loads `arbace.core.server` and starts the socke
 the `arbace.server.*` properties as the JVM's does (amendment NT1, accepted 2026-10-10;
 `System.getProperties()` through the reflection tables; about 20 ms with the image of prepared
 namespaces).
+
+**`--entry CLASS`** (a user's program, `:main-class`; the rule since java-main-aot-1225). The start is the
+java launcher's (JLS §12.1.4; jdk26u's `MethodFinder`, java.c's JNI lookup, `LauncherHelper.validateMainMethod`),
+chosen when j2g runs, from the class's own members and its supertypes' (`arbace.j2g.main/launch-plan`):
+`main(String[])` before `main()`, a method that is not private, static or not, its own, inherited or an
+interface's; an instance main on the object the constructor without parameters makes. What is called is
+rooted (`launch-roots`), the classes' initializers with it. A class the launcher refuses (no main, a constructor
+missing, private or an inner class's, an abstract class) is not a build's failure: the program prints the
+launcher's text on the standard error and exits 1, before the class is initialized, as `java` does. A class
+whose members could not be read is a build's failure. A compact source file (JLS §7.3) needs nothing more:
+repr/java gives its implicit class as a final class with its fields and methods.
 
 **The main package's files** (amendment U3, accepted 2026-10-09). Besides `main.go` and the
 embedded sources (`res/`), `--program` writes `image.go` (the image's encoding, hand-written Go

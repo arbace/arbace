@@ -30,3 +30,31 @@
             "string-crlf" "char *s = \"a\\\r\nb\";\n" "digraphs" "int a<:2:> = <%1,2%>;\n"
             "raw-string" "const char *r = R\"x(a)\"b)x\";\n" "directive-only" "#define X 1\n" "nested-comment" "/* a /* b */ int x;\n"}})
 (def adapter (assoc adapter :ntext (fn [a] (meta-text (norm a)))))
+;; read-print-diff-5-1224 (a806's reading of read-print-diff-4-1224, finding 1): C's lexer is C++'s (arbace.repr.c.lex), its splice
+;; rule one for both: a backslash, white space and a new-line splice the lines, as libcpp's _cpp_clean_line does in every language
+;; it reads (g++ 15.2 and clang++ 23 -E on the C++ text asked; gcc's and clang's C answers to be recorded by main's pack), the
+;; pair failing before the cure
+(def adapter (assoc adapter :pairs {"bs-space-comment" ["int y; // note \\ \nint z = 1;\nint x = 1;\n" "int y;\nint x = 1;\n"]
+                                    "bs-space-define" ["#define A 1 \\ \n+ 2\nint y = A;\n" "#define A 1 \\\n+ 2\nint y = A;\n"]
+                                    ;; c-pp-context-1224: a header's function-like macro (musl's isdigit) kept from its `(` by a directive
+                                    "kept-names" ["struct s { int (*W) (int); };\n#define W(x) x\n#define T(x) x\ntypedef int T\n#if 1\n(int);\n#endif\nint f (struct s *p) { return p->W\n#if 1\n(1);\n#endif\n}\n" "struct s { int (*W) (int); };\n#define W(x) x\n#define T(x) x\ntypedef int (T) (int);\nint f (struct s *p) { return (p->W) (1); }\n"]
+                                    "header-macro-directive" ["#include <ctype.h>\nint f (int c) { return isdigit\n#if 1\n(c);\n#endif\n}\n" "#include <ctype.h>\nint f (int c) { return (isdigit) (c); }\n"]}))
+;; c-print-macros-1225: the :lines print read again (repr/c's level 1, here row by row): rows/print-*.c, each read in mode :lines
+;; (F1), printed (T1), T1 read (F2) and printed (T2); the row's full column T1 = T2 (and T1 = rows/NAME.t1.c where one is kept),
+;; its forms column F1 = F2. Member names a macro's expansion made, `#define h u.h` (musl's sa_handler, st_atime, si_pid): the
+;; print wrote the expansion, which the reread expanded again (`v.u.u.h`); an x-macro's comma before a directive, lost; a nested
+;; struct's members not indented; print-member-grow.c, an expansion no invocation spells, refused by name; print-member-inside.c and
+;; print-define-inside.c, a #define the print has no place for (inside a struct, a declaration, an expression): its names printed expanded;
+;; print-define-body.c, such a name reached through a kept macro; print-undef-inside.c, an #undef there, refused by name
+(def ^:private rows-dir (str (System/getenv "root") "/test/read-print-diff/rows"))
+(defn- lines-print [r]
+  (let [t (get (rc/unit-texts r (str tmp "/x.c")) (str tmp "/x.c.ae")) [ff forms] (rc/read-unit-text t)]
+    (String. (.getBytes ^String (rc/print-c ff forms) "ISO-8859-1") "UTF-8")))
+(def adapter
+  (assoc adapter
+         :reprint (fn [s] (let [r1 (rd s false) t1 (lines-print r1) r2 (rd t1 false)]
+                            {:f1 (:forms r1) :t1 t1 :f2 (:forms r2) :t2 (lines-print r2)}))
+         :reprints (into {} (for [n ["define-body" "define-inside" "member-access" "member-arrow" "member-designator" "member-grow" "member-inside" "member-musl" "member-mutual"
+                                     "member-offsetof" "member-path" "nested-union" "undef-inside" "xmacro-braces" "xmacro-enum" "xmacro-init"]
+                                  :let [t1 (java.io.File. ^String rows-dir (str "print-" n ".t1.c"))]]
+                              [n [(slurp (str rows-dir "/print-" n ".c")) (when (.isFile t1) (slurp t1))]]))))
