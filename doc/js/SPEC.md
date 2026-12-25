@@ -1139,6 +1139,46 @@ controls' way).
   `IsHTMLDDA` (an object whose `typeof` is `"undefined"`, falsy, `== null`: Annex B's [[IsHTMLDDA]]), `detachArrayBuffer`
   and `agent` (JS5's: absent), `AbstractModuleSource` (stage 3's source phase imports: absent). In JS4's scope 99 files call
   `$262.createRealm`, 31 `$262.evalScript`, 24 use `$262.IsHTMLDDA`; none `detachArrayBuffer`, `agent` or `gc` (measured).
+- **jsi run's host** (the user's ruling of 2026-12-25; `go/arbace/jsi/webhost.ae`): every realm `bin/jsi run` makes has, beside
+  test262's `print`, `$262` and `setTimeout`, `console`, `queueMicrotask`, `setInterval` and `clearInterval`; test262's runs
+  (`jsi run-batch`, the eval and AOT levels) never have them, so their global object is test262's host's alone and no verdict
+  moves (measured: the 110 runs of the 66 files that name the four or enumerate the global object, `for-in` over `this`,
+  `getOwnPropertyNames` of it and the like, the same verdicts before and after). Larger host things (URL, TextEncoder,
+  structuredClone, ...) are `bin/jsi bun run`'s. Each global is writable, configurable and not enumerable, as the host's
+  others (HTML's operations are enumerable).
+  - `queueMicrotask(f)` queues a job on the agent's job queue, the promise jobs' own (rt's `HostEnqueueJob`), so microtasks and
+    promise reactions run interleaved in the order queued, all before the next timer, as HTML's microtask queue and Bun's; a
+    callback that is not callable is a TypeError; a throw from the callback is uncaught, the run's outcome, as Bun's process
+    ends on it (HTML reports it and goes on).
+  - `setInterval(f, ms, ...args)` and `setTimeout(f, ms, ...args)` are HTML's timer initialization steps: a handle a positive
+    integer, each new one greater; ToNumber(ms), NaN and below 0 being 0, no clamp; the arguments passed to the callback; an
+    interval armed again after its callback (so equal deadlines run in the order they were armed, setTimeout's order, rt's
+    `AfterTimer`); `clearInterval(handle)` clears an interval or a timeout (one map of active timers), from its own callback
+    too, and ignores a handle that is no timer's; a cleared timer no longer keeps the run (rt's `HostTimer.Stop`). Bun's
+    handles are Timeout objects, jsi's numbers (HTML's); `clearTimeout` is not defined (not ruled; `clearInterval` clears a
+    timeout).
+  - A run whose interval is never cleared runs on, as in Bun: the first timer takes the cluster's wall limit away (rt's
+    `Cluster.Unlimited`; test262's 30 s stays for every run of theirs), each timer's callback, with the jobs after it, has a
+    step limit of its own, and standard output is written a line at a time. It ends when the process is stopped (a signal; Bun's
+    ends the same way) or when a callback throws. A test stops its interval by clearing it (`test/js/jsi/run/host/intervals.js`).
+  - `console.log`, `info` and `debug` write to standard output, `warn` and `error` to standard error (standard output flushed
+    first, so the two read in order when they go to one file). The line is Bun's console's format (the Bun host's prelude,
+    `go/arbace/js/bun`'s `inspect` and `formatArgs`), its plain cases written again in Go: the prelude is the Bun host's
+    JavaScript with its natives, which jsi does not link. A string at the top level as it is, nested as JSON.stringify quotes
+    it; numbers (`-0`), booleans, null, undefined, bigints (`1n`), symbols; arguments space-joined; with a string first and more
+    arguments, `%s %d %i %f %j %o %O %c` and `%%` as Bun's; arrays on one line while short (Bun's layout: more than 10 items, an
+    object first or past 80 columns breaks them; holes, `... N more items` past 100), objects a property a line, two levels deep
+    (`[Object ...]`, `[Array ...]` below), Bun's property list (own properties, non-enumerable ones but `__proto__`, then a
+    program's prototypes' members), `[Circular]`, functions and classes (`[Function: f]`, `[class A extends B]`), Map, Set,
+    Date, RegExp, boxed primitives, a promise's state, typed arrays and ArrayBuffers, a proxy as its target. **Differences from
+    Bun**: no colors; an Error prints as `NAME: MESSAGE` (`[NAME: MESSAGE]` inside a value), without Bun's source excerpt and
+    stack; `nodejs.util.inspect.custom` is not called; the WHATWG classes print as plain objects; `console` has `log`, `info`,
+    `debug`, `warn` and `error` alone (no `trace`, `dir`, `table`, `group`, `count`, `time` or `assert`).
+  - The cases: `test/js/jsi/run/host/NAME.js` (`own:host/NAME`, with their `.out` written from HTML and Bun's prelude before
+    any run; standard error read with standard output), run by `bin/jsi check` with jsi's own run cases and not by the AOT and
+    page levels (jsi.wasm's page host has its own console and no microtasks or intervals); their controls in
+    test/js/controls-eval.txt (`fault=microtask-as-timer`: jsi run's `--fault`, queueMicrotask's callback a timer of no delay,
+    must fail).
 - **Flags**: no flag, two runs (sloppy, then strict: the text unchanged, the strictness the front end's option, §7's `--strict`, so
   positions stay); `onlyStrict` the strict run only; `noStrict` the sloppy run only; `raw` one sloppy run of the text alone, no
   harness; `module` and `async` (JS5's) not run; `CanBlockIsFalse`, `CanBlockIsTrue` (JS5's agents) not run.
