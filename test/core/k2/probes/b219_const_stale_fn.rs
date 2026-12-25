@@ -1,4 +1,4 @@
-// b216 (c2r-vla-params-1225; rustc prints 3): b215 with a function's address: the local written again with another function while a pointer to it lives is
+// b219 (c2r-vla-params-1225; rustc prints 3): b215 with a function's address: the local written again with another function while a pointer to it lives is
 // refused by the name of its static
 // expect: refused unsupported no value for static A
 #![no_std]

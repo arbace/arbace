@@ -1,4 +1,4 @@
-// b216x (c2r-vla-params-1225): b216 with its fault planted (RF_FAULTS, rf-const-stale): the function of before the write is called
+// b219x (c2r-vla-params-1225): b219 with its fault planted (RF_FAULTS, rf-const-stale): the function of before the write is called
 // expect: ready
 // expect: prints 2 |
 #![no_std]
