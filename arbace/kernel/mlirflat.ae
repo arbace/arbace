@@ -29,7 +29,7 @@
   :tensor-alias, :linalg-out, :switch, :attr, :lattice, :listed, :vscale,
   :kernel-fill, :kernel-zeros, :sme-mask, :segment, :width, :mask-0d, :runner-status, :ctor-priority, :wide-half, :pool-pad, :async-error, :call-thread, :mulsi-hi-from-lo,
   :memory-space, :const-store, :unknown-layout, :foreign-attr, :affine-if-eq, :affine-vector-map, :parallel-group, :forall-step,
-  :named-elementwise, :layout-map." nil)
+  :named-elementwise, :layout-map, :alloca-count." nil)
 
 (defn- no [cls & msg] (throw (ex-info (apply str msg) {:mlirflat/class cls})))
 
@@ -1883,9 +1883,18 @@
   (let [v (val-of (first (:args o))) t (first (:outs o)) w (long (or (int-w t) 64))]
     (when-not (= :i (kind (:t v)) (kind t)) (no "llvm.type" (:name o) " of " (pr-str (:t v))))
     (result1! o (if (= w 64) (assoc v :t t) {:t t :p (slot! :i (norm w (node v)))}))))
+(defn- llvm-size "The bytes of an element type of llvm.getelementptr or llvm.alloca: an array, a pointer, a builtin type." [t]
+  (cond (and (head? 'dialect-type t) (= "array" (nth t 2 nil))) (* (long (:numElements (nth t 3))) (long (llvm-size (:elementType (nth t 3))))) (head? 'dialect-type t) (if (ptr-t? t) 8 (foreign t)) :else (esize t)))
+;; llvm.alloca: the frame's, as memref.alloca's (zeroed, as mliri's, MLF-2), its count times the element's bytes; the pointer
+;; its aligned address (mlir-ops-1225). Mutant :alloca-count: one element whatever the count.
+(defop llvm.alloca [o]
+  (let [[n] (nodes-of (:args o)) es (long (llvm-size (attr o :elem_type)))
+        n (if (= *mutant* :alloca-count) (quote (i 1)) n)
+        m (alloc! o (list 'memref ['?] 'i8) [(imul n (i es))] false)]
+    (result1! o {:t (first (:outs o)) :p (slot! :i (rd (:al (mem-of m))))})))
 (defop llvm.getelementptr [o]
   (let [[p & ds] (nodes-of (:args o)) [ixs _] (reduce (fn [[out ds] x] (if (= (long x) -2147483648) [(conj out (first ds)) (rest ds)] [(conj out (i x)) ds])) [[] ds] (int-list (attr o :rawConstantIndices)))
-        size (fn size [t] (cond (and (head? 'dialect-type t) (= "array" (nth t 2 nil))) (* (long (:numElements (nth t 3))) (long (size (:elementType (nth t 3))))) (head? 'dialect-type t) (if (ptr-t? t) 8 (foreign t)) :else (esize t)))]
+        size llvm-size]
     (loop [a p t (attr o :elem_type) [x & more] ixs]
       (let [a (at a x (size t))]
         (if (seq more) (recur a (if (and (head? 'dialect-type t) (= "array" (nth t 2 nil))) (:elementType (nth t 3)) (foreign t)) more)
