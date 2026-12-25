@@ -423,6 +423,12 @@ review's T1 and T2).
 A box of (chezscheme) is written `#&v`, `equal?` and `equal-hash` go by what it holds, and `record?` is `#f` of it (it is a record of
 si's underneath: `record-rtd` of one names it `not a non-opaque record instance`, Chez `not a record`). The reader takes no `#&`, by name.
 
+A syntax object (psyntax's `stx` record) is written and displayed `#<syntax DATUM>`, its expression as `syntax->datum` strips it, written
+or displayed as the printer was asked (scheme-ordinary-1225, row `si/syntax-print`, Chez's output), not as the record with its marks
+and substitutions. Named limits: Chez adds the source position of a datum it read from a file (`#<syntax 1 [line 20, char 26 of
+f.sps]>`), si keeps none (its reader makes no annotations); and psyntax's own reports keep their wording, `not an identifier with
+irritant #<syntax 7>` where Chez says `#<syntax 7> is not an identifier` (one kind of error to the check, `:not-an-identifier`).
+
 The parameters of the reader, `eval` and `gensym` (row `si/chez-reader-eval-params`, Chez's output): under `(case-sensitive #f)` `read` and
 `get-datum` fold a port's data as `#!fold-case` does (`#!no-fold-case` in the text wins; printing does not change); `eval` calls
 `current-eval`'s procedure with its own arguments; `(gensym)` is named by `gensym-prefix` (any value, displayed) and `gensym-count`,

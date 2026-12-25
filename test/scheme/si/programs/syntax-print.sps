@@ -1,0 +1,20 @@
+;; scheme-ordinary-1225: a syntax object written, displayed and inside a list as Chez writes one, #<syntax DATUM> (si wrote psyntax's
+;; whole stx record before); the uncaught report of datum->syntax given one (status 255). The objects are made at run time, so that
+;; the compiled run prints them too. Chez 10.3.0's run (main, queue dcfe37df2c) is the golden.
+(import (rnrs))
+(define a (datum->syntax #'here 'alpha))
+(define l (datum->syntax #'here '(1 "two" #\3 (4 . 5))))
+(define v (datum->syntax #'here '#(x y)))
+(write a) (newline)
+(write l) (newline)
+(display l) (newline)
+(write v) (newline)
+(write (list a 'and a)) (newline)
+(define s (datum->syntax #'here '(f beta)))
+(write s) (newline)
+(display (list 'in-list s)) (newline)
+(write (syntax->datum s)) (newline)
+(write (identifier? (datum->syntax #'here 'gamma))) (newline)
+(write (guard (c ((assertion-violation? c) (map syntax->datum (condition-irritants c)))) (datum->syntax s 'x))) (newline)
+(write (guard (c ((assertion-violation? c) (length (condition-irritants c)))) (datum->syntax s 'x))) (newline)
+(datum->syntax (datum->syntax #'here 7) 'x)
