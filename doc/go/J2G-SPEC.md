@@ -1115,7 +1115,8 @@ the 183 proxy types' promoted `dynCore` methods (§5.12). A big `--program`'s ow
   `-gcflags=...=-dwarf=false` (`bin/lib/program.bash`'s `program_dwarf_flags`): the link drops DWARF anyway (`-s -w`);
   those packages are compiled for the program whatever the flags, while the rest (std, goi's, ci's, pyi's, the
   compiled namespaces') stay the gate build's in Go's cache (gcflags are in the action ID). Java's compiled level's and
-  the suite's program builds keep their flags.
+  the suite's program builds keep their flags. Javac's tool (`--build-java`) is built so too since 2026-12-26: with DWARF its
+  largest object was 4,375,102,613 bytes, over the 4 GiB of the format, and the linker stopped with a slice out of range.
 - **Sizes.** Measured (M) on `test/programs/split-proxy` built split, without DWARF (Go's cache, `go list -export`):
   `lang` 187 MB (the shipped runtime-only `lang`, with DWARF and its 183 DynSub types: 2.37 GB), `jp` 4 MB, `jpdyn`
   39 MB, `jpdyn_1` 917 MB and `jpdyn_2` 915 MB (92 and 91 DynSub types of 4,329 slots and 1,303 markers: about 1.77 KB
