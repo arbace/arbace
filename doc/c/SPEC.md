@@ -2203,7 +2203,7 @@ character, `\N{...}`, is refused by name.
 | `true`, `false` before C23 (`<stdbool.h>`'s macros) | `1`, `0` with the macro recorded (§9.4) | `int` |
 | `nullptr` | `nil` | `nullptr_t` |
 | `NULL` | `(conv (* void) 0)` (musl's `((void*)0)`) with the macro recorded | |
-| `__func__` | `__func__` | the implicit `static const char __func__[]` (6.4.2.2) |
+| `__func__` | `__func__` | the implicit `static const char __func__[]` (6.4.2.2): an object of its own in each function, never a literal's array (c-cures-3-1226, test/c/run/func-object.c) |
 
 From C23 on the three are keywords to the reader too (queue 874), so they mean the same out of the program's own macros
 (`#define N nullptr`, `f(n, N)`), `#ifdef true` is false and `#undef true` does nothing; `#define true 5` replaces the keyword, as any.
@@ -3992,8 +3992,7 @@ bit for bit. What stays apart:
   stands at 16, but a `va_list` at its type's 8 (ix86_local_alignment). The x86-64 psABI promises the arrays' 16 (3.1.2), so a program may rely on it. A section of such objects
   has gcc's padding: a walk from `__start_` needs `aligned (8)`, the linker-set idiom's, on ci as with gcc. A string literal of 31 bytes or more,
   the NUL's counted, stands at 8, a wide one by its bytes too (ix86_constant_alignment; not gcc's at -Os, which ci has no part of); a shorter
-  one and a parameter's object have their type's alignment. Limit: `__func__` is the literal of its text here, so it stands as one; gcc makes
-  it an array, at 16 from 16 bytes and 32 from 32. The rows: ci-run/align-room.c (mutants CI_ALIGN_MUTANT=room, string and va-list).
+  one and a parameter's object have their type's alignment. `__func__` stands as the static array it is (c-cures-3-1226). The rows: ci-run/align-room.c (mutants CI_ALIGN_MUTANT=room, string and va-list).
 - The symbols of ld's default script (`__executable_start`, `etext`, `_etext`, `__etext`, `edata`, `_edata`, `__bss_start`, `end`, `_end`) are
   placed when no unit defines them. They go at crt.Text, at crt.Rodata0 (above every function and label) and at crt.Heap (above every static;
   ci keeps no .bss apart). `bin/ci run` links under its own id (`CI_RUN_LINK_ID`, default `bin-ci-run`), so an object or a function nothing

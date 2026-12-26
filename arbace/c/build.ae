@@ -142,7 +142,7 @@
    :fkeys (HashMap.)          ; fn key -> L
    :fns (ArrayList.)          ; L -> [key name]
    :skeys (HashMap.)          ; static key -> L
-   :sts (ArrayList.)          ; L -> [:obj key] | [:n size align ro name] | [:str n esize hex]
+   :sts (ArrayList.)          ; L -> [:obj key] | [:n size align ro name] | [:str n esize hex own]
    :anon (atom 0)             ; anon-static's count outside an item
    :entries (HashMap.)
    :convs (ArrayList.)        ; N -> [L SLOT DECLARED]: a call's width the link decides (call-conv, ?yN)
@@ -419,27 +419,38 @@
     (dotimes [i (alength b)] (.append sb (format "%02x" (bit-and 0xff (aget b i)))))
     (str sb)))
 
+(declare string-static utf8)
+(defn- func-name
+  "The static of the function's name that the form F, __func__, stands for: an object of its own in each function (6.4.3.1: as if declared `static const char
+  __func__[]`), whatever literal is equal to it; __FUNCTION__ and __PRETTY_FUNCTION__, macros of the reader's, each another where the form says so
+  (:c/macro), as in gcc."
+  [f]
+  (let [n (:fn-name @*f*) as (:c/macro (meta f))]
+    (string-static (utf8 n) 1 [(:key *anon*) n (if (contains? #{"__FUNCTION__" "__PRETTY_FUNCTION__"} as) as "__func__")])))
+
 (defn- string-align
   "A string literal's alignment, its array of n bytes, the NUL's with them: its code unit's, and 8 from 31 bytes on, as gcc on x86-64
-  but at -Os (ix86_constant_alignment; c-align16-1224). CI_ALIGN_MUTANT=string: its code unit's."
-  ^long [^long n ^long esize]
-  (max 1 esize (if (and (>= n 31) (not= "string" (System/getenv "CI_ALIGN_MUTANT"))) 8 1)))
+  but at -Os (ix86_constant_alignment; c-align16-1224). OWN, a function's name's: a static array's of its bytes (room-align's rule).
+  CI_ALIGN_MUTANT=string: its code unit's."
+  ^long [^long n ^long esize own]
+  (max 1 esize (if own (cond (>= n 32) 32 (>= n 16) 16 (>= n 8) 8 :else 1) 1) (if (and (>= n 31) (not= "string" (System/getenv "CI_ALIGN_MUTANT"))) 8 1)))
 
 (defn- string-static
-  "A string literal's array (its code units of `esize` bytes and the NUL) in read-only memory: its index."
-  [^bytes bs ^long esize]
+  "A string literal's array (its code units of `esize` bytes and the NUL) in read-only memory: its index. Equal literals are one array; OWN, of a
+  function's name (func-name), makes it an object of its own."
+  [^bytes bs ^long esize & [own]]
   (let [hx (hex-of bs)
-        k [esize hx]
+        k (if own [esize hx own] [esize hx])
         ^HashMap ss (:strings *p*)]
     (if (:frag *p*)
-      (let [[l] (frag-static! [:str k] #(vector :str (+ (alength bs) esize) esize hx))]
+      (let [[l] (frag-static! [:str k] #(cond-> [:str (+ (alength bs) esize) esize hx] own (conj own)))]
         (item-ref! [:s l] [:s l])
         (sph l))
     (or (.get ss k)
         (let [i (swap! (:nstatic *p*) inc)
               n (+ (alength bs) esize)]
           (.put ss k i)
-          (emit! (list 'static i n (string-align n esize) 1))
+          (emit! (list 'static i n (string-align n esize own) 1))
           (when (pos? (alength bs)) (emit! (list 'data i 0 hx)))
           i)))))
 
@@ -2091,7 +2102,7 @@
       (let [e (:entry r)
             nm (if (symbol? f) (name f) (second f))]
         (cond
-          (= nm "__func__") {:mode :mem :t t :a (list 'g (let [n (:fn-name @*f*) bs (utf8 n)] (string-static bs 1)))}
+          (= nm "__func__") {:mode :mem :t t :a (list 'g (func-name f))}
           (nil? e) (refuse :checker "no declaration of " nm)
           (= :fn (:kind e)) {:mode :fn :t t :e e}
           :else
@@ -7329,8 +7340,9 @@
   [:b NAME], an unimplemented builtin it calls (builtin-ref!). 3 since queue 870: :cdtors, the unit's constructors and
   destructors (unit-cdtors). 4 since ci-call-types-1223: :convs, the widths a call between units holds (call-conv), and a
   function candidate's :sig (fn-sig). 5 since mixed-ordinary-1225: :abis and a candidate's :abi, the shapes of functions with
-  an aggregate by value (abi-of)."
-  5)
+  an aggregate by value (abi-of). 6 since c-cures-3-1226: a function's name's own string static, [:str n esize hex own]
+  (func-name)."
+  6)
 
 (defn- ex-of
   "An exception as a fragment records it: [:refused CLASS MESSAGE] for a builder's refusal, else [:error MESSAGE]."
@@ -8174,11 +8186,11 @@
                                                  (emit! (list 'static ix size align ro nm))
                                                  (section-member! sec ix size align ro nm [i Long/MAX_VALUE])
                                                  ix)
-                                            :str (let [[_ n esize hx] spec k [esize hx] ^HashMap ss (:strings *p*)]
+                                            :str (let [[_ n esize hx own] spec k (if own [esize hx own i] [esize hx]) ^HashMap ss (:strings *p*)]
                                                    (or (.get ss k)
-                                                       (let [ix (next-static [:str esize hx])]
+                                                       (let [ix (next-static (if own [:n i l] [:str esize hx]))]
                                                          (.put ss k ix)
-                                                         (emit! (list 'static ix n (string-align n esize) 1))
+                                                         (emit! (list 'static ix n (string-align n esize own) 1))
                                                          (when (pos? (count hx)) (emit! (list 'data ix 0 hx)))
                                                          ix)))))))))))
                      (let [d (ArrayList.) t (subst i (:text item) d)] (vreset! item-dropped d) t)))
