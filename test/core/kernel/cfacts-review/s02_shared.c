@@ -3,9 +3,7 @@
 #include <pthread.h>
 static int g1, g2, g3, g4, g5, g6; static volatile int v; static _Atomic int at; static int plain; static struct { volatile int f; int n; } s; static volatile struct { int f; } vs;
 static volatile int row[2]; struct chain { volatile int *vp; struct chain *volatile next; int k; };
-#define READ_ONCE(x) (*(const volatile __typeof__(x) *) &(x))
-#define WRITE_ONCE(x, y) (*(volatile __typeof__(x) *) &(x) = (y))
-static int by_once(int *p) { *p = 1; WRITE_ONCE(plain, 1); while (READ_ONCE(plain) == 7) ; return *p; }
+static int by_once(int *p) { *p = 1; *(volatile int *) &plain = 1; while (*(const volatile int *) &plain == 7) ; return *p; }
 static int by_builtin(int *p) { *p = 1; __atomic_store_n(&plain, 1, __ATOMIC_SEQ_CST); return *p; }
 static int by_sync(int *p) { *p = 1; __sync_synchronize(); return *p; }
 static int by_generic(int *p) { *p = 1; atomic_fetch_add(&at, 1); return *p; }
