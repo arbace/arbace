@@ -75,7 +75,7 @@ static long nested_frames(void) {
   return (long)(f - (char *)__builtin_alloca(8)) + frame_of();
 }
 
-/* a return address (20030811-1's shapes): ci's 0 */
+/* a return address (20030811-1's shapes): ci's is crt.LabelBase - 1, never 0 as gcc's */
 static int i1;
 static long return_only(void) {
   long long a = (long long)__builtin_return_address(0);
