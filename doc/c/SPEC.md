@@ -1998,7 +1998,11 @@ order; their four rows (eval and AOT) are the class `scalar-storage-order` (test
 which writes `"little-endian"`, is `:pass` at eval and AOT again. The pragma likewise since the user's ruling of 2026-12-22
 09:08 UTC (after-tag 461): `#pragma scalar_storage_order little-endian` is built, as `default` (queue 870), and `big-endian`
 refused by name (test/c/judge/refused-227/pragma-little.c, gcc 15.2 0, the queue's data/c429). gcc 15.2 answered the attribute's
-controls 0 and sso-neither.c's argument with its error (data/c429/answers-amd64.txt). Building the order is after the tag. `_Pragma` was another
+controls 0 and sso-neither.c's argument with its error (data/c429/answers-amd64.txt). Building the order is after the tag. GNU's `copy
+(EXPR)` was another (kernel-attrs-1226): on a type it brings the other type's `packed` and `aligned`, and the layout was the plain one. "the
+attribute copy on a type or an object" is refused by name on a structure's, union's or enumeration's definition, a typedef, a member and an
+object, whatever the expression has (test/c/judge/refused-227/copy-*.c; built as recommended, not ruled by the user); on a function it is read
+as before (copy-function.c, the control). `_Pragma` was another
 (`_Pragma ("pack (1)")` packed nothing): the main file's own is a form since after-tag 227 (§9.2), a macro's `pack` one refused
 by name.
 

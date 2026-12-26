@@ -966,6 +966,13 @@
   (when (some (fn [[n args _ ns]] (and (= "scalar_storage_order" n) (contains? #{nil "gnu"} ns) (not= ["little-endian"] args))) as)
     (unsupported! "the attribute scalar_storage_order")))
 
+;; kernel-attrs-1226: GNU's `copy (EXPR)` gives a type, a typedef, a member or an object the attributes of the expression's type or
+;; declaration, `packed` and `aligned` among them: read past, the layout was the plain one without a word. Refused by name wherever it
+;; stands on one of these, whatever the expression's are; on a function it changes no layout (c2r's own reading: SPEC.md §15.53).
+(defn- copy-attr! [as]
+  (when (some (fn [[n _ _ ns]] (and (= "copy" n) (contains? #{nil "gnu"} ns))) as)
+    (unsupported! "the attribute copy on a type or an object")))
+
 (def ^:private std-no-arg-attrs #{"maybe_unused" "noreturn" "_Noreturn" "reproducible" "unsequenced" "fallthrough"})
 (def ^:private std-string-attrs #{"deprecated" "nodiscard"})
 
@@ -2177,6 +2184,7 @@
                    ;; K3-D5: packed after an enumeration's `}` is the enumeration's (*enum-post*), not the member's; C23's after any
                    ;; specifiers nobody's (gcc 15.2 ignores it there; c-silent-2-1223)
                    as (attrs-of (less-post mm (:tag mm)) :c/attrs :c/after-attrs :c/decl-attrs)
+                   _ (copy-attr! as)
                    mpacked (some #(= "packed" (first %)) as)
                    ;; a member's: of several aligned the strictest (after-tag 258; gcc 15.2, main 2026-12-20)
                    al (let [xs (keep #(when (= "aligned" (first %)) (aligned-value (second %))) as)] (when (seq xs) (reduce max xs)))
@@ -2328,6 +2336,7 @@
             tal (last (keep #(when (= "aligned" (first %)) (aligned-value (second %))) std))
             ;; after-tag 419: a definition's scalar_storage_order, wherever it stands (after the keyword, after the `}`)
             _ (sso-attr! as)
+            _ (copy-attr! as)
             packed (some #(= "packed" (first %)) as)
             ;; a type's: of several aligned the last (after-tag 258; gcc 15.2, main 2026-12-20)
             al (last (keep #(when (= "aligned" (first %)) (aligned-value (second %))) as))]
@@ -2462,6 +2471,9 @@
         nested-under (boolean (and tag body under
                                    (let [^HashMap now (.get ^HashMap (:tags (top-scope)) tag)]
                                      (and now (not (identical? now pre0)) (= :enum (.get now :kind)) (.get now :complete)))))]
+    (when body
+      (copy-attr! (concat (attrs-of (meta f) :c/attrs) (attr-items (vec (:c/type-attrs (meta f))))
+                          (when (and *enum-post* (identical? f (:form *enum-post*))) (attr-items (:attrs *enum-post*))))))
     (tag-attrs! (:c/attrs (meta f)) false)
     (keyword-name! tag :tag)
     (when (and body *auto-init*) ; c-tails: as start_struct's, for an enumeration's definition
@@ -7845,6 +7857,7 @@
     ;; after-tag 419: scalar_storage_order on a typedef of a structure or union gives the typedef's type the order (gcc's
     ;; handler takes a TYPE_DECL's type); on any other type gcc ignores it with a warning, and so does ci
     (when (#{:struct :union} (:k (unq t))) (sso-attr! (decl-attr-items m)))
+    (copy-attr! (decl-attr-items m))
     (when (:c/bad-specs m) (err! (bad-specs-msg (assoc m :c/typedef true))))
     (keyword-name! n nil)
     (when (or (= n "_Bool") (and (= n "bool") (c23?))) (err! (str "'" n "' cannot be defined via 'typedef'")))
@@ -7872,6 +7885,7 @@
       (when (some #(= "hardbool" (first %)) (concat (decl-attr-items m) (attr-items (:c/type-attrs m))))
         (unsupported! "the attribute hardbool"))
       (when (= 'c/var (first f))
+        (copy-attr! (decl-attr-items m))
         (when-let [s (some (fn [[n args]] (when (= "section" n) (first args))) (decl-attr-items m))]
           (when (and (string? s) (re-matches #"\.(init_array|fini_array|preinit_array)(\..*)?" s))
             (unsupported! (str "the attribute section (\"" s "\") on an object")))))
