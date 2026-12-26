@@ -3518,7 +3518,9 @@
         x (ex a)
         x (if (= :array (:k (unq (:t x)))) (assoc x :k :i :t (chk/decay (unq (:t x)))) x)
         t (or pt (let [t (chk/decay (unq (:t x)))]
-                   (cond (f32? t) chk/t-double
+                   ;; (a float is promoted to double, a _Float32 is not, nor a _Float16: 6.5.3.3p6 names float alone)
+                   (cond (= :float (:k t)) chk/t-double
+                         (and (f32? t) (not va?)) chk/t-double
                          (= :i (kind t)) (if (ptr? t) t (with-types (chk/promote t (:bits ra))))
                          :else t)))
         x (conv x t)
@@ -3532,7 +3534,11 @@
       :vm (let [vs (or (:vsize (rtt-of a)) (refuse :vla "an argument of variable size"))]
             (list 'ai (dyn-copy (list 'alloca vs) (:n x) vs)))
       :i (list 'ai (:n x))
-      :f (list 'af (:n x))
+      :f (if (and va? (nil? pt) (or (f32? (:t x)) (f16? (:t x))))
+           ;; its own bytes at the slot's start, as va_arg reads them (a double's there before: `va_arg (l, _Float32)` of 2.5f32 was 0)
+           (let [tmp (frame-temp (:t x))]
+             (list 'ai (list 'seq [(effect (place-store {:mode :mem :a tmp :t (:t x)} x))] (list 'ld (if (f32? (:t x)) "u32" "u16") tmp))))
+           (list 'af (:n x)))
       :w (if-let [al (when (and va? (nil? pt)) (va-align (:t x)))] (list 'aw (:n x) al) (list 'aw (:n x)))
       :m (if-let [al (when (and va? (nil? pt)) (va-align (:t x)))] (list 'am (:n x) (size-of (:t x)) al) (list 'am (:n x) (size-of (:t x)))))))
 
