@@ -513,6 +513,10 @@ its scope with the body's block (C11 6.2.1p4): a tag and an enumerator the list 
 too (item 360, gcc 15.2's answer data/357 k4: `enum { PK = 2 } k` in the list, `int pl[PK]` in the body;
 gcc warns that it "will not be visible outside of this definition or declaration", ci emits no
 warnings), and none outside it; a prototype's (a declaration's) list is its own scope, ended with it.
+A selection and an iteration statement is a block of its own since C99, and so is each substatement (6.8.4p3, 6.8.5p5; `with-head-scope`,
+c-cures-2-1226): a tag or an enumerator its controlling expression declares ends with the statement and may be declared again in a
+substatement. Until then only a `for`'s did: after `if (sizeof (struct foo { double b; }))` the enclosing block's `struct foo` had 8 bytes,
+without a word, and a second one in the substatement was a redefinition. In C90 the enclosing block has them, as gcc does.
 An ordinary identifier that the same C block declares already as another kind of symbol is an error,
 gcc's "'SK' redeclared as different kind of symbol" (diagnose_mismatched_decls; `different-kind!`):
 an object or a function against an enumerator, a typedef or a parameter, an enumerator against an
