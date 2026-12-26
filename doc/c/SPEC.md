@@ -3827,6 +3827,12 @@ arbace/repr/c/host.ae's row of `-ftrapv` says this since c-options-1224 (it had 
   (doc/core/LIMITS.md §2), and the same on every road.
   gcc 15.2's fold-const.cc and match.pd were read to understand the rewrites; the rules are in our own words and code, nothing copied.
   The fault order-model (CI_FAULT, CGO_FAULT, C2R_FAULT; test/c/run/order-rest.c) rewrites nothing.
+- **A nested function and the sizes around it** (c-cures-3-1226, test/c/run/nested-sized.c): the slots that hold the sizes of a variably modified type are
+  written to the frame's memory too in a function that has nested ones (`elab`, `:mirrors`), and a nested function reads them there through its static
+  chain (`outer-rtt`): of a variable's type, a record's, a typedef's. A structure of variable size returned by one goes to room the caller takes from the
+  stack by its own sizes, its address the hidden argument; the result was a copy of no bytes until then, zeros without a word. Not
+  done, refused by name: a parameter of such a type. That room is given back at the end of a block with a VLA or of the function, so a loop
+  of many such calls and no VLA can meet the stack's end, where gcc gives it back after each.
 - **A declarator's variable sizes are evaluated from the elements outwards** (c-order-rest-1224; vla-order.c, 38 rows): `int a[f ()][g ()]`
   calls g, then f, and so do a parameter's, a cast's, `sizeof (T)`'s and a member's; `typeof (int[f ()]) a[g ()], b` calls f, once for the
   declaration, then g. `typeof (e)` of a variably modified type is evaluated for each declarator, as gcc does.

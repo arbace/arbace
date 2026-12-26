@@ -1836,8 +1836,37 @@
           (let [r (ex-res body)] (when (:rec r) [(:kind r) (:rec r) body])))
         :else nil))))
 
-(defn- rec-rtt "A variably modified record's rtt, once its definition ran in the function." [t]
-  (when-let [^IdentityHashMap m (and *f* (:vmrecs @*f*))] (.get m (:rec (unq t)))))
+(declare vm? chain-to)
+
+(defn- outer-rtt
+  "The rtt RT of the enclosing function at depth D as the current, nested function reads it: a size kept in a slot there from its mirror in that
+  frame (elab's :mirrors), a place of that frame through the static chain. nil when a size has no mirror (c-cures-3-1226)."
+  [rt d]
+  (let [mirrors (:mirrors @(nth (vec *outer*) d))
+        at (fn [off] (let [base (chain-to d)] (if (= base '(fp 0)) (list 'fp off) (list 'adds base (list 'i off) 1))))
+        lost (volatile! false)
+        nd (fn nd [x] (cond (not (seq? x)) x
+                            (= 'il (first x)) (if-let [off (get mirrors (second x))] (list 'ld "u64" (at off)) (do (vreset! lost true) x))
+                            (= 'fp (first x)) (at (second x))
+                            :else (apply list (map nd x))))
+        go (fn go [t] (if-not (and (map? t) (vm? t))
+                        t
+                        (cond-> t
+                          (:vsize t) (update :vsize nd)
+                          (:to t) (update :to go)
+                          (:of t) (update :of go)
+                          (:vmem t) (update :vmem (fn [ms] (into {} (for [[n m] ms] [n (assoc m :off (nd (:off m)) :rt (go (:rt m)))])))))))
+        r (when rt (go rt))]
+    (when-not @lost r)))
+
+(defn- outer-find
+  "What LOOK finds of an rtt in the state of the nearest enclosing function that has one, as the current function reads it."
+  [look]
+  (first (keep (fn [d] (when-let [rt (look @(nth (vec *outer*) d))] (outer-rtt rt d))) (reverse (range (count *outer*))))))
+
+(defn- rec-rtt "A variably modified record's rtt, once its definition ran in the function or in one around it." [t]
+  (let [look (fn [st] (when-let [^IdentityHashMap m (:vmrecs st)] (.get m (:rec (unq t)))))]
+    (when *f* (or (look @*f*) (outer-find look)))))
 
 (defn member-tfs
   "A definition's members' type forms, in the checker's member order (arbace.c.check's member-forms): a group's c/base
@@ -1906,7 +1935,8 @@
     (when (and t (vm? t))
       (cond
         (or (symbol? f) (and (seq? f) (= 'c/id (first f))))
-        (let [e (:entry r) loc (when (and e *f*) (local-of e))] (:rtt loc))
+        (let [e (:entry r) loc (when (and e *f*) (local-of e))]
+          (if (or loc (nil? (:id e))) (:rtt loc) (outer-find #(get-in % [:locals (:id e) :rtt]))))
         (seq? f)
         (let [[h & args] f
               as-ptr (fn [rt] (if (and rt (= :array (:k (unq rt))) (ptr? t)) (assoc (unq t) :to (:of rt)) rt))
@@ -1925,9 +1955,10 @@
                  (if (and rt ms)
                    (recur (:rt (vmem-of (:to rt) (name (first ms)))) (next ms))
                    rt))
-            stmt-expr nil
-            (when (and (symbol? h) (str/starts-with? (name h) ".-"))
-              (some-> (rtt-of (first args)) (vmem-of (subs (name h) 2)) :rt))))
+            (or (when (and (symbol? h) (str/starts-with? (name h) ".-"))
+                  (some-> (rtt-of (first args)) (vmem-of (subs (name h) 2)) :rt))
+                ;; a call's result, a statement expression's: its structure's latest definition
+                (when (#{:struct :union} (:k (unq t))) (rec-rtt t)))))
         :else nil))))
 
 (defn- with-rtt "The node x of the form f with f's rtt, when it has one." [f x]
@@ -2044,7 +2075,18 @@
                      rt)
                    t))
                :else t))
+        n0 (:ni @*f*)
         rt (go tf t param)]
+    ;; each slot of these sizes kept in the frame's memory too, where a nested function reads it (outer-rtt)
+    (when (:mirrors @*f*)
+      (let [slots (atom #{})]
+        (letfn [(nd [x] (when (seq? x) (if (= 'il (first x)) (when (>= (long (second x)) (long n0)) (swap! slots conj (second x))) (run! nd x))))
+                (walk [t] (when (and (map? t) (vm? t)) (nd (:vsize t)) (walk (:to t)) (walk (:of t)) (doseq [[_ m] (:vmem t)] (nd (:off m)) (walk (:rt m)))))]
+          (walk rt))
+        (doseq [s (sort @slots)]
+          (let [off (frame-alloc! 8 8)]
+            (swap! *f* assoc-in [:mirrors s] off)
+            (stmt! (list 'ei (list 'st "u64" (list 'fp off) (list 'il s))))))))
     [(vec out) rt]))
 
 (defn- set-rtt!
@@ -4991,8 +5033,12 @@
           :f {:k :f :t t :n (list 'fcall callee argns)}
           :w {:k :w :t t :n (list 'wcall callee argns)}
           :v {:k :v :t t :n (list 'ecall callee argns)}
-          :m (let [tmp (frame-alloc! (size-of t) (align-of t))]
-               {:k :m :t t :n (list 'call callee argns 1 tmp)}))))))
+          ;; a structure of variable size, a nested function's: its room as large as the caller's sizes say, its address the hidden argument
+          :m (if (var-size? t)
+               (let [vs (or (:vsize (rec-rtt t)) (refuse :vla "the size of a call's result"))]
+                 {:k :m :t t :n (list 'call callee (into [(list 'ai (list 'alloca vs))] argns))})
+               (let [tmp (frame-alloc! (size-of t) (align-of t))]
+                 {:k :m :t t :n (list 'call callee argns 1 tmp)})))))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Initializers (6.7.11): the stores that give an object its initial value
@@ -5775,6 +5821,11 @@
   [x t]
   (let [tmp (frame-temp t)] (list 'seq [(list 'ei (list 'copy tmp (:n x) (size-of t)))] tmp)))
 
+(defn- return-sized
+  "The effect that copies the structure of variable size x (its form v), a nested function's result, to the hidden result address, I slot 0."
+  [v x]
+  (list 'ei (dyn-copy '(il 0) (:n x) (or (:vsize (or (rtt-of v) (rec-rtt (:t x)))) (refuse :vla "the size of a function's result")))))
+
 (defn- return-held
   "A return out of cleanups' regions: the value computed and converted first, then the handlers' calls, then the return of it."
   [v]
@@ -5786,8 +5837,8 @@
       :i (let [k (new-slot! :i)] (out (list 'ei (list 'is k (:n (conv x rt)))) (list 'ret (list 'reti (list 'il k)))))
       :f (let [k (new-slot! :f)] (out (list 'ef (list 'fs k (:n (conv x rt)))) (list 'ret (list 'retf (list 'fl k)))))
       :w (let [a (frame-temp rt)] (out (list 'ew (list 'wst (wty rt) a (:n (conv x rt)))) (list 'ret (list 'retw (list 'wld (wty rt) a)))))
-      :m (let [a (frame-temp rt)]
-           (out (list 'ei (list 'copy a (:n (if (complex? rt) (conv x rt) x)) (size-of rt))) (list 'ret (list 'retm a 0 (size-of rt))))))))
+      :m (if (var-size? rt) (out (return-sized v x) '(ret (retm (il 0) 0 0))) (let [a (frame-temp rt)]
+           (out (list 'ei (list 'copy a (:n (if (complex? rt) (conv x rt) x)) (size-of rt))) (list 'ret (list 'retm a 0 (size-of rt)))))))))
 
 (declare ident-entry)
 
@@ -6074,7 +6125,7 @@
                      :w (list 'ret (list 'retw (:n (conv x rt))))
                      ;; a complex result converted to the function's complex type (queue 598: musl's csqrtl returns csqrt's
                      ;; double complex as long double complex, C11 6.8.6.4p3)
-                     :m (list 'ret (list 'retm (:n (if (complex? rt) (conv x rt) x)) 0 (size-of rt))))))
+                     :m (if (var-size? rt) (list 'do [(list 'x (return-sized (first args) x)) '(ret (retm (il 0) 0 0))]) (list 'ret (list 'retm (:n (if (complex? rt) (conv x rt) x)) 0 (size-of rt)))))))
         c/asm (if (empty-asm? s) (list 'do (or (asm-refs! s) [])) (refuse :by-design "inline assembly (SPEC §14)"))
         (c/define c/undef c/directive c/pragma c/include c/attr-decl c/local-labels) '(do [])
         c/effect (list 'x (first args))
@@ -7059,6 +7110,7 @@
         rt (:ret ft)
         id (if nf (fn-id (:key nf) (:name nf)) (defined-ref e))
         kr (:c/kr (meta ps))
+        around (when (and nf *vm-typedefs*) @*vm-typedefs*)
         cl (when (cleanups?) (cleanup-regions body))]
     (if (asm-body? body)
       (if (asm-natives (:name e))
@@ -7071,7 +7123,8 @@
                          ;; a nested function's names whose address is not taken: a register's to gcc's gimplifier (store-order)
                          :captured (reduce disj (nested-names body) (addressed-names body)) :cleanup-labels (:labels cl) :rtts (IdentityHashMap.) :vmrecs (IdentityHashMap.)})
               *vm-typedefs* (atom {})]
-      (let [;; a nested function's static chain (its parent's frame base) its hidden parameter, kept in its frame, where the
+      (let [_ (when (seq (nested-defns body)) (swap! *f* assoc :mirrors {}))
+            ;; a nested function's static chain (its parent's frame base) its hidden parameter, kept in its frame, where the
             ;; functions within it find it
             chain-spec (when nf
                          (let [off (frame-alloc! 8 8)]
@@ -7080,6 +7133,8 @@
             ;; this function's own nested functions, registered before its body is built (a call may precede the definition
             ;; through an `auto` declaration)
             kept (nested-kept body)
+            ;; the variably modified typedefs of the function around it
+            _ (when nf (reset! *vm-typedefs* (into {} (for [[n rt] around :let [rt (outer-rtt rt (dec (count *outer*)))] :when rt] [n rt]))))
             _ (doseq [d (nested-defns body)]
                 (when-let [de (ex-res (second d))]
                   (let [n (count (into #{} (map :key) (vals @*nested*)))
