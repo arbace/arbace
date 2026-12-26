@@ -3245,7 +3245,8 @@ rules:
     `spUp` restores the stack pointer), a P1 cause `:alloca`, so the frames below are at ci's addresses; (b) a Go slice
     (`make([]byte, n)`): no crt address, so the block could not be passed to C or compared with the frame's addresses;
     (c) left machine. *Recommended and taken: (a)*. Fixture `cgo-frame.c` (Q18 and Q19), faults `alloca-size`,
-    `frame-address`, `return-address`. K2's c2r still refuses the three builtins (`c2r-frame`): the census's fact
+    `frame-address`, `return-address` (since 2026-12-24 ci's return address is `crt.LabelBase` - 1, never 0 as gcc's, and Q18's
+    constant with it since 2026-12-26: the final proofs' goidiom row found the two apart). K2's c2r still refuses the three builtins (`c2r-frame`): the census's fact
     `:frame-taken` gives `c2r-facts` its old cause, as `:asm-barrier` does for Q15.
 20. **CR4b-Q20, a goto into a block.** Go's goto cannot enter a block; C's can (20030909-1 into else blocks, pr17078-1 into
     `if (0)`'s body, pr43269 back into an if's body from a loop). (a) The raiser opens each `if`'s or plain block between the
