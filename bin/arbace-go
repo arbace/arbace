@@ -304,13 +304,16 @@ build() {
   # the architectures at once (each its own work module and log; the print cache's entries are
   # written atomically, and Go's build cache is shared safely); in bounded steps (doc/go/BUILD.md,
   # 2026-11-20) one after another: the second's print is the print cache's, its compile alone
-  local pids=() archs=() sts=() st=0 i
+  local pids=() archs=() sts=() st=0 i dwarf=()
+  # javac's tool: no DWARF for the packages j2g makes, as a program build's (program_dwarf_flags): with it arbace/lang's
+  # object passed 4 GiB, the offsets of Go's object format, and the linker read a length less 2^32 (2026-12-26)
+  [ "$variant" != -javac ] || dwarf=("${program_dwarf_flags[@]}")
   t0=$(date +%s)
   for a in $(build_order); do
     echo "== bin/build-go $a" >&2
     mkdir -p "$dir/$a"
     (cd "$root" && bin/build-go --line-file --arch "$a" --work "$dir/work$variant-$a" -o "$dir/$a/$exe" \
-       --print-cache "$root/.tmp/repr-go-print-cache" \
+       --print-cache "$root/.tmp/repr-go-print-cache" ${dwarf[@]+"${dwarf[@]}"} \
        --overlay "$overlay" --root "$root/x509roots" "$dir/j2g$variant/prog") > "$dir/build$variant-$a.log" 2>&1 &
     pids+=($!); archs+=("$a") sts+=("")
     if [ "${ARBACE_BUILD_CHUNKS:-1}" != 0 ]; then
@@ -615,6 +618,9 @@ image() {
   prepare "$dir/$(host_arch)/$exe" "$main/image.bin" || return 1
   link_flags || return 1
   echo "   prepare: $(since "$t0")" >&2
+  # (the flags of the first link, so that the packages are found in Go's cache)
+  local dwarf=() f
+  [ "$variant" != -javac ] || for f in "${program_dwarf_flags[@]}"; do [ "$f" = --go-flag ] || dwarf+=("$f"); done
   for a in $(build_order); do
     t0=$(date +%s)
     [ -d "$dir/work$variant-$a/mod" ] || { echo "arbace-go: $a: not built" >&2; return 1; }
@@ -623,7 +629,7 @@ image() {
     # build cache; a cache that lost them compiles them again within it
     go_build_policy || return 1
     (cd "$dir/work$variant-$a/mod" && env $(go_env "$a") ${go_policy_env[@]+"${go_policy_env[@]}"} "${ARBACE_GOROOT:-/root/tamago-go}/bin/go" build \
-       ${go_policy_flags[@]+"${go_policy_flags[@]}"} -trimpath \
+       ${go_policy_flags[@]+"${go_policy_flags[@]}"} -trimpath ${dwarf[@]+"${dwarf[@]}"} \
        -buildvcs=false "${ldflags[@]}" -overlay "$overlay" -o "$dir/$a/$exe" arbace/cmd/arbace) >> "$dir/build$variant-$a.log" 2>&1 \
       || { go_build_done; tail -20 "$dir/build$variant-$a.log" >&2; echo "arbace-go: $a: link with the image failed" >&2; return 1; }
     go_build_done
