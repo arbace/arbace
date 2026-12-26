@@ -5094,3 +5094,18 @@ Branch crt-wait-forever-1224 from main 59e4f6a653: f891df8f8c. Two of crt's rows
 - **Four torture programs recorded as passing are refused, rightly:** `__builtin_return_address` of a level above 0 (since 2314e441bb, 2026-12-24) and a bit-field after a member of variable size (since 9dd6dc9b71, 2026-12-25; ci laid it over the array). Both changes had left the two records behind; the rows say `:refused` now.
 - **Two loud ones found by the reading and cured with them:** the room of a structure of variable size that a nested function returns is given back after its statement (100,000 calls in one loop overflowed the stack), and an `alloca` in an unevaluated operand is no call. Where the statement also calls alloca, holds a statement expression or calls setjmp, and in conditions and initializers, the room stays to the function's end (doc/c/SPEC.md).
 - **Checked:** the new programs (test/c/run: builtin-float-family, func-object, head-scope, nested-sized, object-size-flex, typeof-empty, va-arg-size, va-narrow, vla-alloca, vla-literal) by gcc 15.2.0 at -O0 and -O2, interpreted and compiled, each with its control; some 80 more programs of the reader's own beside gcc; the C judge, dg and C23 lists on the arm64 host; the four torture programs on both roads; the host compile check. The whole C lists run again on the second build.
+
+## 2026-12-26 14:39 UTC: The java.base conversion run again for the final proofs: nothing changes but its provenance
+
+- The final proofs' first block regenerated what repr/java wrote (`bin/jrt-convert update`, at a6ea07afbd, on javac's tool
+  72526b0a93bd): 4,217 Java files converted, none failed, 1 read by javac (names/hoist: no symbol), 8,239 classes by javac twice, 2,406 s.
+  4,487 of 4,488 forms files and the 203 data files came out byte for byte; `jdk/provenance.edn` names the reader's new digest and host.
+- The one that differed, `jdk/internal/lang/CaseFolding.ae`, was the script's fault, not the reader's. The table depends on the Unicode version
+  of the JDK that generates it: the build's boot JDK has 16, our tool 17, with 28 entries fewer, and the conversion takes the recorded copy when
+  the tool's differs only by lacking entries. 6e0291ddf2 rewrote that test without a pipe; before it, the test had been true whatever the
+  difference was (`! diff | grep -q` under pipefail), after it, the comma behind the last common entry counted as a difference, and the
+  tool's table was taken in silence.
+- `bin/jrt-convert` compares without the lines' last comma now, and with the own platform any other difference fails by name. Tried by
+  itself: the real case takes the recorded copy, a planted entry is refused, equal files pass. The recorded copy converted alone gives the
+  committed form, byte for byte. The whole conversion was not run a second time.
+- `jdk/forms` is unchanged, so no executable's key moves.
