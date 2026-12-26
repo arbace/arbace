@@ -8,7 +8,7 @@
           mach-arm64-noneread mach-arm64-rowrite mach-arm64-protnone mach-arm64-unmapped mach-arm64-bigframe mach-arm64-frame1g mach-arm64-map1g mach-arm64-brkbig mach-arm64-secs mach-arm64-pages mach-arm64-noexec mach-arm64-noexecnum mach-arm64-jit mach-arm64-sigread mach-arm64-sigpending mach-arm64-sigwrite mach-arm64-sigdefer mach-arm64-sigmask
           mach-arm64-sigreplace mach-arm64-sigx1 mach-arm64-sigfpcr mach-arm64-sigfpsr mach-arm64-sigraised mach-arm64-sigtwo mach-arm64-sigheld mach-arm64-siglater mach-arm64-sigsetup mach-arm64-sigqueue mach-arm64-siglimit mach-arm64-sigreset mach-arm64-sigdefault
           mach-arm64-switch-keeps-byte mach-arm64-switch-keeps-half mach-arm64-noreturn mach-arm64-noreturn-pad mach-arm64-call-back mach-arm64-next-section
-          mach-arm64-threads mach-arm64-threads-llsccall mach-arm64-threads-einval mach-arm64-threads-deadlock mach-arm64-threads-oneleft
+          mach-arm64-threads mach-arm64-threads-llsccall mach-arm64-threads-pair mach-arm64-threads-loop mach-arm64-threads-store mach-arm64-threads-sigpair mach-arm64-threads-fma mach-arm64-threads-einval mach-arm64-threads-deadlock mach-arm64-threads-oneleft
           mach-arm64-threads-exit2 mach-arm64-threads-notls mach-arm64-sigresv mach-arm64-sigtkill mach-arm64-threads-sigback mach-arm64-sigqueueinfo
           mach-arm64-threads-procmask mach-arm64-clonenum mach-arm64-auxids mach-arm64-auxv
           mach-arm64-checks mach-arm64-checks-sp mach-arm64-checks-svc mach-arm64-checks-landing mach-arm64-identity mach-arm64-trap-out mach-arm64-gives
@@ -106,7 +106,7 @@
                        ;; a handler that changes FPCR's mode in its context, which Linux gives the program (a trap by name until crs23-fpcr-1223)
                        mach-arm64-sigfpcr :pass
                        ;; row 36 (§44.11): a thread made, waited for and counting beside its parent
-                       mach-arm64-threads :pass mach-arm64-threads-llsccall :pass mach-arm64-threads-einval :pass mach-arm64-threads-exit2 :pass
+                       mach-arm64-threads :pass mach-arm64-threads-llsccall :pass mach-arm64-threads-pair :pass mach-arm64-threads-loop :pass mach-arm64-threads-store :pass mach-arm64-threads-sigpair :pass mach-arm64-threads-fma :pass mach-arm64-threads-einval :pass mach-arm64-threads-exit2 :pass
                        mach-arm64-threads-notls :pass
                        ;; a deadlock among threads ends by crt's name, where Linux never ends
                        mach-arm64-threads-deadlock [:aborts "deadlock: every thread waits"] mach-arm64-threads-oneleft [:aborts "deadlock: every thread waits"]
@@ -240,16 +240,32 @@
   ["(framed) in a program with a function more than the machine program's" {:mutant :framed-others} mach-arm64-sigheld "linked with no other"]
   ["the old action's flags kept where signal 64's action stands" {:mutant :signal-flags-over} mach-arm64-sigqueue "a jump to an address that is no function"]
   ;; row 36 (§44.11): the state shared is riscv64's alone (the judge's timeout)
-  ["a reservation kept across a yield" {:mutant :resv-kept} mach-arm64-threads "ended with 7"]
-  ;; the child waits for ping with no bound: no wall-clock guess on a processor; under :no-yield the run never ends, so its 10 s (:seconds) end it, 124, at
-  ;; any load (a bound of 100000000 turns took about 50 s of the 60 at load 21, and timed out at load 30)
-  ["a backward branch that lets no other thread run" {:mutant :no-yield :seconds 10} mach-arm64-threads "ended with 124"]
+  ;; another thread's store between every pair of mach-arm64-threads-pair: 1 a switch at a call, 2 a hint's yield, 4 a switch at a backward branch or
+  ;; the text's yield there, the exit status the sum of the ways in which the store-conditional passed
+  ["a reservation kept across a yield, and over a switch" {:mutant :resv-kept} mach-arm64-threads-pair "ended with 7,"]
+  ;; the child waits for ping with no bound: no wall-clock guess on a processor. ci counts a loop's backward branches too and lets the others run by
+  ;; itself (llvm-loop-switch-1225), so what the lowered text does alone is seen with ci's count off (:env), where the program as it is must be right too
+  ;; and the mistake ends by ci's name for it after 2,048,000 of them, no clock asked
+  ["a backward branch that lets no other thread run" {:mutant :no-yield :env {"CI_BACKEDGES" "off" "CI_BACKEDGES_FAULT" "2000"}} mach-arm64-threads "ended with 142, flatrun: fault: a spin past its budget"]
   ;; a clone by a number not known, its named trap left out: the general one, a system call this judge does not pass on
   ["a clone by a number not known without its own trap" {:mutant :clone-unknown-passed} mach-arm64-clonenum "does not pass on"]
   ;; Linux's start without AT_PAGESZ (musl's page size 0): its line missing
   ["the auxiliary vector's ids not getuid's and the others'" {:mutant :auxv-ids-other} mach-arm64-auxids "ended with 15"]
   ["the auxiliary vector without AT_PAGESZ" {:mutant :auxv-no-pagesz} mach-arm64-auxv "another output"]
-  ["a reservation kept over a switch of threads" {:mutant :switch-kept} mach-arm64-threads-llsccall "ended with 7"]
+  ["a reservation kept over a switch of threads" {:mutant :switch-kept} mach-arm64-threads-pair "ended with 5,"]
+  ["a reservation kept over a switch at a backward branch" {:mutant :edge-kept} mach-arm64-threads-pair "ended with 4,"]
+  ;; the mark at a backward branch stands only where a store-conditional can still use the reservation: anywhere, once a call stands between a pair
+  ["the same, no call between the pair" {:mutant :edge-kept} mach-arm64-threads-loop "ended with 1,"]
+  ["a call between a pair not seen: no mark in the function called" {:mutant :reserved-local} mach-arm64-threads-pair "ended with 4,"]
+  ["the places between a pair of one function without the mark" {:mutant :reserved-calls} mach-arm64-threads-loop "ended with 1,"]
+  ;; the mark in another thread's loop, which only stores: the text's yield hides that it is gone (the program is right under :reserved-local), so the text's
+  ;; yield is off in both: the right marks must hold by themselves, the marks at the parent's places alone must not
+  ["ci's switches alone, no yield of the text's" {:mutant :no-yield :holds true} mach-arm64-threads-store nil]
+  ["the mark not in another thread's loop, no yield of the text's" {:mutant :edge-own} mach-arm64-threads-store "ended with 1,"]
+  ["the reservation not asked again after mach$holes" {:mutant :held-once} mach-arm64-threads-sigpair "ended with 1,"]
+  ;; a call within an instruction (fma's) between a pair: hidden by the text's yield as above, so that is off in both
+  ["a call within an instruction, no yield of the text's" {:mutant :no-yield :holds true} mach-arm64-threads-fma nil]
+  ["a call within an instruction between a pair not seen, no yield of the text's" {:mutant :reserved-inside} mach-arm64-threads-fma "ended with 1,"]
   ["mach$thread always at the first place a thread starts" {:mutant :start-first} mach-arm64-threads-exit2 "ended with 5"]
   ["the thread pointer set without CLONE_SETTLS" {:mutant :tls-always} mach-arm64-threads-notls "ended with 5"]
   ;; the merge with signals (§44.10, §44.11)

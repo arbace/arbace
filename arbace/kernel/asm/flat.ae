@@ -300,6 +300,42 @@
       ret (vec local)
       [next])))
 
+(def ^:private still
+  "The words of whose nodes none can let another thread run: no call, no loop, no yield (§44.11). A word that is not here is taken for one that can,
+  so one new to the tables needs no thought here: at worst its program has marks it could do without."
+  '#{set put let tmp do when trap undef fence st ld atomic-load atomic-store reserve-store
+     add sub mul and or xor shl shr neg not eq ne lt le gt ge cv if wide join lo hi})
+(defn- reserved
+  "Whether some place where a thread can resume may stand between a load-reserved and the store-conditional that uses it (§44.11): :all, the mark then
+  at every such place of the program, else nil. Such a place is one from which a store-conditional is reached with no load-reserved, clear or system call
+  (which clears) first, and that is a function's entry, a landing, what follows a call, gone to from itself or from after it in the text, or an instruction not
+  known to let nobody run: one that ends otherwise than by going on, to a number or by a condition, or that has a word not in `still`, or any when HOLES,
+  the program asking mach$holes at each load and store. Every place of the program, not these alone: the mark finds that another thread has run by what
+  that thread's own marks have written, so a loop that only stores needs its mark for another's pair. FS the program's functions, each one's places in the
+  text's order."
+  [insn {:keys [bodies landings]} holes]
+  (let [has (fn [a ws] (some (fn [s] (some #(and (seq? %) (ws (first %))) (tree-seq seq? seq s))) (:ss (insn a))))
+        needs (reduce into #{}
+                (for [[_ b] bodies :let [stores (filter #(has % '#{reserve-store}) b)] :when (seq stores)]
+                  (let [before (reduce (fn [m [g a]] (update m g (fnil conj []) a)) {} (for [a b g (goes-to (insn a))] [g a]))
+                        ends? (fn [a] (or (= 'host (first (:end (insn a)))) (has a '#{reserve-load reserve-clear reserve-store})))]
+                    (loop [seen (set stores) todo (vec stores)]
+                      (if-let [g (peek todo)]
+                        (let [as (remove #(or (seen %) (ends? %)) (before g))] (recur (into seen as) (into (pop todo) as)))
+                        seen)))))
+        through (or (some needs (keys bodies)) (some needs (mapcat val landings))
+                    (some (fn [[_ b]] (some #(let [x (insn %)] (and (= 'call (first (:end x))) (needs (:next x)))) b)) (when (seq needs) bodies)))
+        inside (when (seq needs)
+                 (or holes (some (fn [a] (let [{[w x :as end] :end ss :ss} (insn a)]
+                                           (or (not (or (nil? end) (= 'br w) (and (= 'goto w) (integer? x))))
+                                               (some #(and (seq? %) (not (still (first %)))) (mapcat #(tree-seq seq? seq %) (if (= 'br w) (cons x ss) ss))))))
+                                 needs)))
+        back (some (fn [[_ b]] (let [at (zipmap b (range))]
+                                 (some (fn [a] (some #(and (needs %) (at %) (<= (long (at %)) (long (at a)))) (goes-to (insn a)))) b))) (when (seq needs) bodies))]
+    ;; the controls: :reserved-local and :edge-own the marks at the places themselves alone, :reserved-calls a pair with no call between not seen,
+    ;; :reserved-inside a call within an instruction not
+    (cond (#{:reserved-local :edge-own} *mutant*) needs (or through (and inside (not= *mutant* :reserved-inside)) (and back (not= *mutant* :reserved-calls))) :all :else nil)))
+
 (defn- elsewhere? "Whether going to A from the function of ENTRY is going to another function." [{:keys [entries]} entry a]
   (and (entries a) (not= a entry)))
 
@@ -969,7 +1005,7 @@
 
 (defn switch-check
   "In a program that may make a thread (§44.11), the statements at each place where another thread may have run since (a function's
-  entry, where ci lets the others run, and a system call's return): STATE the thread's own state static (kind 2), SHARED the static of
+  entry and a backward branch's target, where ci lets the others run, and a system call's return): STATE the thread's own state static (kind 2), SHARED the static of
   one word all threads share, the last thread past such a place (its state's address), RESV-SIZE the state's word of the reservation's
   size. A thread that finds another's there loses its reservation, as the processor's monitor is cleared when another thread has run."
   [state shared resv-size]
@@ -979,6 +1015,9 @@
                                 [(list 'x (list 'ei (list 'st "u64" (list 'g shared) (list 'g state))))]))))])
 (defn- switched "switch-check of the program being lowered, nothing in one that makes no thread." []
   (when (:threads *g*) (switch-check (:state *g*) (:shared *g*) (get (:offset *g*) :resv-size))))
+(defn- edge-switched "`switched` at the place A a backward branch goes to, where ci has let the others run every 20000 of them and calls (§44.11), in a
+  program where such a place may stand between a pair (`reserved`). The controls' :edge-kept leaves it out." [a]
+  (let [r (:reserved *g*)] (when (and (or (= :all r) (contains? r a)) (not= *mutant* :edge-kept)) (switched))))
 
 (declare node holed made-function)
 (def ^:private kept-why "a store into what the program may not write, its code among it")
@@ -1224,9 +1263,15 @@
             (let [clear (eff (list 'st "u64" (state :resv-size) '(i 0)))
                   held (list 'bin "and" "u64" (list 'cmp "eq" "u64" (list 'ld "u64" (state :resv)) (raw c))
                              (list 'cmp (if (= *mutant* :any-size) "ne" "eq") "u64" (list 'ld "u64" (state :resv-size)) (list 'i (if (= *mutant* :any-size) 0 (first (m/types a))))))]
-              (let [sc (list 'if (if (= *mutant* :always-reserved) '(i 1) held)
-                             (list 'seq (if (wide-type? a) [libatomic (wide-store (holed c 16 1) (raw d)) clear] [(eff (list 'ast t (holed c (type-bytes ty) 1) (as a d) (name b))) clear]) '(i 0))
-                             (list 'seq [clear] '(i 1)))]
+              (let [held (if (= *mutant* :always-reserved) '(i 1) held)
+                    store (fn [at] (list 'seq (if (wide-type? a) [libatomic (wide-store at (raw d)) clear] [(eff (list 'ast t at (as a d) (name b))) clear]) '(i 0)))
+                    fails (list 'seq [clear] '(i 1))
+                    ;; mach$holes is a call, where ci may let another thread run (§44.11): the reservation asked again after it, by the mark at its entry
+                    sc (list 'if held
+                             (if (and (:threads *g*) (get (:fn *g*) :holes) (not= *mutant* :held-once))
+                               (list 'seq [(eff (holed c (type-bytes ty) 1))] (list 'if held (store (raw c)) fails))
+                               (store (holed c (type-bytes ty) 1)))
+                             fails)]
                 ;; among threads a store-conditional counts down the budget: spent, the thread lets the others run and the store fails (§44.11)
                 [(if (:threads *g*) (list 'sx (list 'do (tick)) sc) sc) 'u1])))))
         (refuse :word "no node for " (k/pr-data e))))))
@@ -1470,6 +1515,8 @@
         follows (zipmap b (rest b))
         jumped (into #{} (for [a b :let [x (insn a) f (follows a)] g (goes-to x) :when (and (label g) (or (not= g f) (:local x) (= 'br (first (:end x)))))] g))
         jumped (if (= entry (first b)) jumped (conj jumped entry)) jumped (into jumped own-lands)
+        ;; of these, the ones gone to from their own place or one after it in the text, and the landings (§44.14), gone to from any
+        backward (into (set own-lands) (for [a b g (goes-to (insn a)) :when (and (jumped g) (<= (long (label g)) (long (label a))))] g))
         number (:fn *g*)
         passed (passed-checks insn fs flows entry)
         held (held-cells insn fs sums flows entry (set cells))
@@ -1529,7 +1576,7 @@
                                (list 'do [(trap (str "a jump by a buffer older than the last one filled at " (hex a) ", at another stack pointer"))])))
                        (give mine) ['(ret)])))
         go (fn [from a next-in-text] (cond (elsewhere? fs entry a) (tail a nil) (= a next-in-text) []
-                                           :else (concat (when (and (:threads *g*) (<= (long a) (long from)) (not= *mutant* :no-yield)) (tick)) [(list 'jmp (label a))])))
+                                           :else (concat (when (and (:threads *g*) (<= (long a) (long from)) (not (#{:no-yield :edge-own :reserved-inside} *mutant*))) (tick)) [(list 'jmp (label a))])))
         ;; a call through a register: a trap by name at each target that reads a cell with no defined value here (undef-any-1223,
         ;; `undefined-at`'s :targets), before the jump that the candidates are compared with
         traps-at (fn [a x x1] (for [[g cs] (get-in fs [:targets a])]
@@ -1546,6 +1593,8 @@
                   (vec
                    (concat
                     (when (jumped a) [(list 'lab (label a))])
+                    ;; another thread may have run at the jump here (§44.11), before anything of the instruction's own
+                    (when (backward a) (edge-switched a))
                     (for [c cells :when (need c)] (to-place (saved c) (if (wide-cell? c) (list 'wld "u128" (mem (cell c) 0)) (list 'il (cell c)))))
                     ;; a pause-like hint lets the other threads run (§44.11)
                     (when (and (:threads *g*) ((:yields *g*) x)) (yield-now))
@@ -1874,6 +1923,7 @@
               own (sort (distinct (concat (when (or (seq fmas) (some #(not= :rint (first %)) softs)) [(natives 'clz)]) (when (some #(= :sqrt (first %)) softs) [(natives 'fsqrt)]) (when (some #(= :x87 (first %)) softs) x87/natives)
                                           (keep #(natives (first %)) words))))
               holes (boolean (or holes (some #(= 'st-undef (first %)) words)))
+              reserved (when threads (reserved insn fs holes))
               after (if (:indirect fs) (inc at) at)
               own-end (+ after (count own))
               hole-fn (+ own-end (count fmas) (count softs))
@@ -1881,7 +1931,7 @@
                             (zipmap softs (iterate inc (+ own-end (count fmas)))) (when holes {:holes hole-fn}))
               ;; the controls' :holes-own: each thread's own table, the marks of the memory they share seen by the one that made them alone
               table-shared (and holes threads (not= *mutant* :holes-own)) table-size (+ 16 (* 16 (long hole-blocks)))]
-          (binding [*g* {:state state :offset offset :fn number :kept kept :stack stack :threads threads :alt-stack alt-stack :yields (or yields (constantly false)) :shared shared :table-shared table-shared :frame frame
+          (binding [*g* {:state state :offset offset :fn number :kept kept :stack stack :threads threads :reserved reserved :alt-stack alt-stack :yields (or yields (constantly false)) :shared shared :table-shared table-shared :frame frame
                          :marks (when leaves (vec (sort (distinct (concat (:again fs) (mapcat val (:landings fs)))))))}]
             (let [us (undefined-summaries insn fs flows sums)
                   ats (vec (for [e es] (undefined-at insn fs (flows e) sums us e true)))
