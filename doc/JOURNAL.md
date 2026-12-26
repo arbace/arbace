@@ -5109,3 +5109,23 @@ Branch crt-wait-forever-1224 from main 59e4f6a653: f891df8f8c. Two of crt's rows
   itself: the real case takes the recorded copy, a planted entry is refused, equal files pass. The recorded copy converted alone gives the
   committed form, byte for byte. The whole conversion was not run a second time.
 - `jdk/forms` is unchanged, so no executable's key moves.
+
+## 2026-12-26 20:22 UTC: The final proofs' first gate steps: three outdated checks cured, the Java writers' records, and the core's scripts out of the executables' key
+
+- **Three of the first-stage gate steps were red, each an outdated or careless test, none a fault of Arbace** (block A's steps on stage 0, at 89086bdb55):
+  - core-asm-sample: two instructions of arm64's meaning table (fcvtns, fcvtnu) kept a parameter that no row uses since the names' table
+    changed (f724df5fda).
+  - core-go-run-sample: a run ended by the limit was told as a wrong answer; it is told as cut off now, and the sample whose body is pulled from
+    another package is an ordinary one, with a bodyless function of its own as the refused one (576d52d60b).
+  - core-haskell-run-sample: its controls named their places by line, and the lines had moved; they name them by function and content now, and the
+    total counts every failure (93f401c495).
+- **cfacts' two mutants that nothing caught** (sizes kept as data) have a program that decides them (a816360c36).
+- **The four Java writers** ran again on javac's tool 72526b0a93bd (4718939270): of javac's world, the 15 fixtures and test/java's forms one form
+  changed, xalan's FunctionCall.ae, which no longer writes a cast that its argument's own type already says; a cast that can fail is kept, tried
+  with a small Java file. The edge no longer names java.lang.ref.WeakReference. javac's tool is built again, since these forms are its input.
+- **bin/lib/core is out of the executables' key**, as the crops' script libraries are: a cured check script moved it, which asked for two and a
+  half hours of building for the same bytes. No build reads the directory; each step of the core declares its own scripts
+  (test/bin/core-inputs-test.bash), and the audit's rules say the same (test/gate/gate-key-crops-test.bash, both run). Considered: holding the
+  cured scripts back until after the proofs, which would have left the proven head without them and proved the executables' steps twice.
+  The executables are built once more at the new key.
+- **Checked:** the three steps' own runs on their branches; the first-stage steps run again with the gate at the landed head.
