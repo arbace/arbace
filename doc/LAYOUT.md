@@ -720,7 +720,7 @@ Direction:
   `gate_key`: `arbace/` less the namespaces no executable embeds (`bin/lib/version.bash`'s `arbace_embedded_sources`:
   repr/java and `arbace_crop_paths`' namespaces; repr/scheme, repr/cpp, repr/llvm, repr/python and theirs are in it since W2) and `arbace_embedded_resources` (si's `scheme/psyntax/psyntax.pp.ae`), `go/` less the crops' Go forms (`arbace_crop_paths`'; ci's, cinterp's and crt's are in it since C9, and since W2 oi's, si's `scm` and `scminterp`, pyi's `py` and `libm`: j2g copies them into the program), `overlay/` and `jdk/` less
   javac's world, `jdk/platform/`, OCaml's `jdk/ocaml/` and the provenance files, `x509roots/`, the fixtures' forms,
-  `bin/lib` (less the repr checks', C's `ci/`, `arbace_crop_paths`' libraries, `gate-run.bash`, `cover.bash` and since JO1 `jdk26u.bash`, keyed with the pin `jdk/javac/platform.sha256`, and since GG2 `arbace2026.bash`, its pins its content; queue 111: no build
+  `bin/lib` (less the repr checks', C's `ci/`, `arbace_crop_paths`' libraries (the core's `core/` among them since proofs-1226), `gate-run.bash`, `cover.bash` and since JO1 `jdk26u.bash`, keyed with the pin `jdk/javac/platform.sha256`, and since GG2 `arbace2026.bash`, its pins its content; queue 111: no build
   reads them), since GT7 `tamago/goroot` and `tools/godump` (goi's table), the build's scripts, the
   seed's and Go's pins, Go's `VERSION` and `ARBACE_HOST_EXE`'s bytes when set; seconds when unchanged, else two Go-hosted builds, about 3 to 4 hours (13,179 s at
   `be3d7933`, 2026-12-08, the test build 4,696 s of it): the test build reuses the executable's compiled namespaces), then

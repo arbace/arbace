@@ -114,6 +114,9 @@ arbace_crop_paths=(
   # the core's kernel (doc/core/SPEC.md, CR1): arbace.kernel and arbace.kernel.*, evaluated from the checkout by bin/core-kernel,
   # no executable's until a stage embeds them
   arbace/kernel.ae 'arbace/kernel/*'
+  # and its scripts' libraries, as the crops' (proofs-1226): no build reads them (bin/goi's check --list takes named.bash, which every
+  # step on the tools declares), each step of the core declares its own (test/bin/core-inputs-test.bash)
+  'bin/lib/core/*'
   # CR10's attach layer (doc/core/SPEC.md §17.12, CR10-A28 (a), queue 807): the client, the server, the check and the crops'
   # adapters, which load the kernel and the crops' readers; no executable embeds them (a crop's compiled server program copies
   # them, keyed by arbace.attach/source-key), loaded from the checkout as the kernel is
