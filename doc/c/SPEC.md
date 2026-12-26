@@ -2510,6 +2510,8 @@ operand compare it in its own format, ordered comparisons only once it compares 
 an overflow or an inexact value. ci's natives read a `double`: isunordered raised the conversion's exceptions, and the other three, whose
 argument was not converted, answered as for 0 (`fpclassify (1.0L / 3)` FP_ZERO). fpclassify evaluates only the class it answers. x87's
 denormal-operand flag (0x02, not in FE_ALL_EXCEPT) is not modelled.
+A `float` and a `_Float16` are asked for by their own least normal number too (c-cures-2-1226, test/c/run/builtin-float-family.c): the
+native's double holds a subnormal one as a normal number, so isnormal was 1 and fpclassify FP_NORMAL, where gcc says 0 and FP_SUBNORMAL.
 So too a call that binds to one of those natives by a declaration of the unit's own (x87-inf-1224): an asm label naming it, the way
 arbace.cpp.lower declares clang's call of a builtin it does not know (torture-execute/pr39228.c's IR, `call i32 (x86_fp80, ...)
 @__builtin_isinfl`, lowered as `unsigned g(...) __asm__("__builtin_isinfl")`). An operand it classifies passed wide (a `long double`,
