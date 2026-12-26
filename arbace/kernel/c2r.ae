@@ -4142,7 +4142,8 @@
                           :else (machine! :pointer "an address of no place")))
       "flat.offset" (let [;; a string literal stepped: its static's pointer, a constant address
                           [x y] (mapv #(if (and (:str %) (not (fault? "str-deref"))) (assoc (str-ptr % (str-type %)) :caddr true) %) args)
-                          h (or (un (:c.head a)) (get (:folds @*f*) (:id (k/op-opts op))) '+)
+                          h (or (un (:c.head a)) (get (:folds @*f*) (:id (k/op-opts op)))
+                                (when (and (:c.fold a) (not (fault? "ptr-chain"))) (machine! :pointer "a chain's step of no operator")) '+)
                           [p i] (if (ptr-t? (:t x)) [x y] [y x])]
                       (when-not (ptr-t? (:t p)) (machine! :pointer "an offset of no pointer"))
                       ;; a constant address moved by a constant (C23 6.6p9: `(int[]){10, 20, 30} + 1`, `a3 + 1`): an address constant,
@@ -5766,17 +5767,19 @@
   (let [m (HashMap.)] (doseq [[v us] (uses-in op)] (.put m v (count us))) m))
 
 (defn- fold-heads
-  "A fold's inner steps (cstruct's :c.fold: (+ a b c) is num.arith of a num.arith) by id, each its outer operator."
+  "A fold's inner steps (cstruct's :c.fold: (+ a b c) is num.arith of a num.arith, (- p 1 q) flat.ptr-diff of a flat.offset) by id,
+  each its outer operator. C2R_FAULT ptr-chain: arithmetic's alone (a pointer's inner step was then a plus, `p - 1 - q` was p + 1 - q)."
   [op]
-  (let [prod (into {} (for [[_ o] (k/all-ops [op]) r (results o)] [r o]))]
+  (let [step? (if (fault? "ptr-chain") #{"num.arith"} #{"num.arith" "flat.offset" "flat.ptr-diff"})
+        prod (into {} (for [[_ o] (k/all-ops [op]) r (results o)] [r o]))]
     (into {} (for [[_ o] (k/all-ops [op])
                    :let [a (attrs o) h (un (:c.head a))]
-                   :when (and (= "num.arith" (oname o)) h (not (:c.fold a)))
+                   :when (and (step? (oname o)) h (not (:c.fold a)))
                    x (loop [v (first (operands o)) acc []]
                        (let [p (prod v)]
                          (cond (nil? p) acc
                                (and (= "num.conv" (oname p)) (:implicit (attrs p))) (recur (first (operands p)) acc)
-                               (and (= "num.arith" (oname p)) (:c.fold (attrs p)) (nil? (un (:c.head (attrs p)))))
+                               (and (step? (oname p)) (:c.fold (attrs p)) (nil? (un (:c.head (attrs p)))))
                                (recur (first (operands p)) (conj acc (:id (k/op-opts p))))
                                :else acc)))]
                [x h]))))
