@@ -178,7 +178,8 @@ the converted forms as `;;` lines. Text below: "Go: BSD 3-Clause License".
   files `pp_*.c`, `lib_*.c` and `pp_embed.dat` beside them are Arbace's own.
 - `test/c/run/`, `test/c/judge/`, `test/c/synth/`: Arbace's own.
 
-ci (`bin/ci`), C's eval, and its checker (against cc's checker) are Arbace's own, written from N3220 and gcc 15.2's documentation.
+ci (`bin/ci`), C's eval, and its checker (against cc's checker) are Arbace's own, written from N3220 and gcc 15.2's documentation. GCC's
+sources (GPL 3) were studied too, not copied, to learn what gcc accepts and how it computes; comments there cite the file and line.
 
 ### PSF License Agreement for Python 3.14 (CPython)
 
