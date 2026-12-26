@@ -40374,6 +40374,7 @@ goes on with a default; each suspicion made a small C program and run on ci, cgo
 | `__builtin_classify_type` of a _Bool, a vector, the newer floating types; of a wide bit-field's own type (chk/field-type) | 4, -1, -1 for 1, 19, 8; 18 for 1 | the same; c2r-classify.c |
 | a for's step and a do-while's test, after the body in Rust's one block | c2r: a name the body declares hid the loop's; a cleanup's handler ran after the step | c2r-scopes.c, `loop-scope` |
 | a declaration hoisted over a goto's region, hiding another object of its name | c2r read the inner one's 0; now the dispatch tier's | c2r-scopes.c, `hoist-name` |
+| a statement expression of no value whose object hides another object's name, or a function's | c2r: its `let` stood in the block around it and hid the outer one to that block's end (`int k = 1; ({ int k = 2; put (k); }); put (k);` put 2 twice); now a block of its own where a name is hidden (`enclose`, `hides?`), no other text changed | c2r-stmt-scope.c, object-hidden-name.c, `stmt-scope` |
 | `__builtin_expect`'s result | c2r kept the argument's type; it is a long. An integer only tested stays as it is | c2r-operand-types.c, `expect-type` |
 | a u8 string's elements | c2r: char, not unsigned char. One of a single byte string is a string in the unit too | c2r-operand-types.c, `u8-char` |
 | `arr[f ()] = g` | c2r read g before f; gcc at the store. A converted or computed value is read before, in gcc too | c2r-operand-types.c, `store-read` |
