@@ -3389,6 +3389,8 @@ unions, 32- and 64-byte vectors, and scalars of a type with an `aligned` attribu
 functions' too. A compound literal, a VLA and `__builtin_alloca_with_align`'s block have their alignment as well (they were 16-aligned).
 A block's end gives its VLAs' room back, a `for`'s after the loop; not where the block calls `alloca` too, before or after: nothing is given back then, as
 gcc does (PR 65958; its manual frees what alloca took after the VLA with it), so what alloca gave lives as long as the function (test/c/run/vla-alloca.c).
+An alloca that isn't evaluated is no call of it (`calls-alloca?`): in `sizeof` or `typeof` of an operand not of variable size, `_Alignof`, a `_Generic`'s
+controlling expression and arms not chosen, `__builtin_constant_p`, `__builtin_object_size`.
 An aggregate above 16 bytes stands 8-aligned as a parameter, whatever its type (SysV's stack slot). Not aligned above 16, and seen only
 by an address: the temporary of a call's result (`&f ().a[0]`) and va_arg's storage. C++: a class the IR passes `byval` with an
 alignment above 8 is copied at entry to an object of that alignment (`arbace.cpp.lower`), its C type being a structure of bytes.
@@ -3831,8 +3833,10 @@ arbace/repr/c/host.ae's row of `-ftrapv` says this since c-options-1224 (it had 
   written to the frame's memory too in a function that has nested ones (`elab`, `:mirrors`), and a nested function reads them there through its static
   chain (`outer-rtt`): of a variable's type, a record's, a typedef's. A structure of variable size returned by one goes to room the caller takes from the
   stack by its own sizes, its address the hidden argument; the result was a copy of no bytes until then, zeros without a word. Not
-  done, refused by name: a parameter of such a type. That room is given back at the end of a block with a VLA or of the function, so a loop
-  of many such calls and no VLA can meet the stack's end, where gcc gives it back after each.
+  done, refused by name: a parameter of such a type. That room, and a variadic argument's copy, is given back after the expression statement, a for
+  statement's first and third expressions too (`full-effect`: `vlamark`, `vlarestore`). A limit: not where the statement calls alloca as well,
+  holds a statement expression or calls setjmp, nor in a condition, a switch's value or an initializer: there it lives to the end of a block with
+  a VLA or of the function, so a loop of very many such can still meet the stack's end ("stack overflow (alloca)").
 - **A declarator's variable sizes are evaluated from the elements outwards** (c-order-rest-1224; vla-order.c, 38 rows): `int a[f ()][g ()]`
   calls g, then f, and so do a parameter's, a cast's, `sizeof (T)`'s and a member's; `typeof (int[f ()]) a[g ()], b` calls f, once for the
   declaration, then g. `typeof (e)` of a variably modified type is evaluated for each declarator, as gcc does.

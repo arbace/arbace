@@ -1,6 +1,7 @@
 /* ci-run verdict: exit 0. A block that declares a VLA and calls alloca gives neither's room back at its end, whichever came first (gcc's PR 65958: what
    alloca gives lives as long as the function), a block with a VLA alone does; and a VLA in a for's head lives as long as the loop.
-   ci gave alloca's room back with the VLA's, and the head's before the loop began. Checks itself. */
+   ci gave alloca's room back with the VLA's, and the head's before the loop began. An alloca that isn't evaluated (sizeof's operand, ..) is none.
+   Checks itself. */
 #include <stdio.h>
 
 static int bad;
@@ -59,6 +60,26 @@ static int again(int n) {
 	return sum;
 }
 
+/* no alloca called either, but in the last: the size of an array is asked for */
+static int unasked(int n) {
+	int sum = 0;
+	for (int i = 0; i < 20000; i++) {
+		volatile char row[n];
+		typeof(__builtin_alloca(4)) at = 0;
+		row[i % n] = sizeof(__builtin_alloca(3)) == sizeof(void *);
+		sum += row[i % n] + _Generic(__builtin_alloca(5), void *: 1, default: 0) + (at != 0);
+		(void)_Alignof(__builtin_alloca(6)), (void)__builtin_constant_p(__builtin_alloca(7));
+	}
+	return sum;
+}
+static int asked(int n) {
+	char *kept = 0;
+	int size = 0;
+	if (n) { char row[n]; fill(row, n, 9); size = sizeof(char[(kept = __builtin_alloca(8), fill(kept, 8, 7), n)]); }
+	COVER;
+	return kept[0] + kept[7] + size;
+}
+
 int main(void)
 {
 	want("alloca after the VLA", after(5), 6);
@@ -68,5 +89,7 @@ int main(void)
 	want("a VLA in a for's head", head(9), 36);
 	want("alloca in that loop", head_and_alloca(9), 54);
 	want("a VLA alone", again(50000), 20000);
+	want("alloca not evaluated", unasked(50000), 40000);
+	want("alloca for a size", asked(5), 19);
 	return bad;
 }

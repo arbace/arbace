@@ -3569,6 +3569,8 @@
   (and (= :m (:k x)) (not volatile-turn-fault?)
        (or (complex? (:t x)) (= :vector (:k (unq (:t x)))) (copied-aggregate? a))))
 
+(def ^:dynamic *sized-room* nil) ; the expression statement being built: an atom, true once it takes room for a value of variable size
+
 (defn- arg-node
   "An argument converted to the parameter type pt, or default-promoted (pt nil); early (a volatile), its evaluation left there, to be
   made before the call (store-split); turn?: an argument to its left has an effect, so that the turn it is read in can be seen.
@@ -3591,7 +3593,7 @@
     (case (if (and (= :m (:k x)) (var-size? (:t x))) :vm (:k x))
       ;; a structure of variable size: passed by reference to a copy, as gcc passes every type of variable size
       ;; (calls.cc's pass_by_reference; va_arg reads the pointer, CS106)
-      :vm (let [vs (or (:vsize (rtt-of a)) (refuse :vla "an argument of variable size"))]
+      :vm (let [vs (or (:vsize (rtt-of a)) (refuse :vla "an argument of variable size")) _ (some-> *sized-room* (reset! true))]
             (list 'ai (dyn-copy (list 'alloca vs) (:n x) vs)))
       :i (list 'ai (:n x))
       :f (if (and va? (nil? pt) (or (f32? (:t x)) (f16? (:t x))))
@@ -5045,7 +5047,7 @@
           :v {:k :v :t t :n (list 'ecall callee argns)}
           ;; a structure of variable size, a nested function's: its room as large as the caller's sizes say, its address the hidden argument
           :m (if (var-size? t)
-               (let [vs (or (:vsize (rec-rtt t)) (refuse :vla "the size of a call's result"))]
+               (let [vs (or (:vsize (rec-rtt t)) (refuse :vla "the size of a call's result")) _ (some-> *sized-room* (reset! true))]
                  {:k :m :t t :n (list 'call callee (into [(list 'ai (list 'alloca vs))] argns))})
                (let [tmp (frame-alloc! (size-of t) (align-of t))]
                  {:k :m :t t :n (list 'call callee argns 1 tmp)})))))))
@@ -5295,11 +5297,16 @@
          (list 'ecall (list 'fnref (fn-id "__arbace_goto_mark" "__arbace_goto_mark")) [(list 'ai (list 'fp off))]))))
 
 (defn- calls-alloca?
-  "Whether the form x of a block calls alloca, outside its nested functions."
+  "Whether the form x of a block calls alloca, outside its nested functions and what C doesn't evaluate: an operand of sizeof or typeof not of variable
+  size, _Alignof's, _Generic's controlling expression and the arms not chosen, those of the builtins that ask about an expression."
   [x]
   (cond (vector? x) (boolean (some calls-alloca? x))
         (not (seq? x)) false
         (= 'c/defn (first x)) false
+        (not (identical? x (chosen-form (:results *u*) x))) (calls-alloca? (chosen-form (:results *u*) x))
+        ('#{alignof alignof-type offsetof types-compatible? classify-type __builtin_constant_p __builtin_object_size __builtin_dynamic_object_size} (first x)) false
+        (and (= 'sizeof (first x)) (some? (:v (ex-res x)))) false
+        (and ('#{typeof typeof-unqual} (first x)) (not (some-> (ex-res (second x)) :t vm?))) false
         :else (or (contains? '#{alloca __builtin_alloca __builtin_alloca_with_align __builtin_alloca_with_align_and_max} (first x)) (boolean (some calls-alloca? x)))))
 
 (defn- vla-alloc [vsize loc]
@@ -5859,6 +5866,18 @@
   '#{+ - * / % << >> bit-and bit-or bit-xor bit-not not and or == != < <= > >= ? comma aget -> arbace.core/deref conv
      real imag c/expr imaginary})
 
+(defn- full-effect
+  "for-effect's node of the expression e, a full expression: the room that values of variable size take in it, a nested function's results and arguments,
+  given back after it, as gcc's own is. Not where alloca is called too, whose room is the function's, nor about a statement expression, whose value may
+  lie in such room, nor setjmp."
+  [e]
+  (let [room (atom false)
+        n (binding [*sized-room* room] (for-effect e))]
+    (if (and @room (not (calls-alloca? e)) (not (has-setjmp? e)) (not-any? #(and (seq? %) (= 'stmt-expr (first %))) (tree-seq coll? seq e)))
+      (let [m (new-slot! :i) l (new-slot! :i)]
+        (list 'ei (list 'sx (list 'do [(list 'x (list 'ei (list 'vlamark m l))) (list 'x n) (list 'x (list 'ei (list 'vlarestore m)))]) '(i 0))))
+      (do (when (and @room *sized-room*) (reset! *sized-room* true)) n))))
+
 (defn- effects?
   "Queue 885 (after-tag 295): whether evaluating the expression x may have a side effect (gcc's TREE_SIDE_EFFECTS, as far as
   ci can tell): a call (but __builtin_constant_p's, which evaluates nothing), an assignment, an increment or a decrement, a
@@ -6060,17 +6079,17 @@
               (if (some decl-cleanup ds)
                 (list 'do (in-regions ds local-decl
                                       #(let [cn (if (= c '_) 'nil (truth (ex c)))
-                                             sn (if (= step '_) 'nil (for-effect step))]
+                                             sn (if (= step '_) 'nil (full-effect step))]
                                          [(list 'loop cn sn (loop-body body) 0)])))
                 (let [
                   pre (cond
                         (empty? init) []
-                        (and (= 1 (count init)) (not (decl-head? (first init)))) [(list 'x (for-effect (first init)))]
+                        (and (= 1 (count init)) (not (decl-head? (first init)))) [(list 'x (full-effect (first init)))]
                         :else (second (stmt* (with-meta (list 'let init) {::whole s}))))
                   ;; (a VLA the head declares lives as long as the loop: its room given back after it)
                   [pre post] (let [l (peek (vec pre))] (if (and (seq? l) (= 'vlarestore (first (second (second l))))) [(pop (vec pre)) [l]] [pre []]))
                   cn (if (= c '_) 'nil (truth (ex c)))
-                  sn (if (= step '_) 'nil (for-effect step))]
+                  sn (if (= step '_) 'nil (full-effect step))]
               (list 'do (into (conj (vec pre) (list 'loop cn sn (loop-body body) 0)) post)))))
         switch (let [[e & body] args
                      x (ex e)
@@ -6147,9 +6166,9 @@
           (decl-head? s) (list 'do (local-decl s))
           (builtin-return? s) (builtin-return (second s))
           (unread? s) '(do [])
-          :else (list 'x (for-effect s)))))
+          :else (list 'x (full-effect s)))))
     (unread? s) '(do [])
-    :else (list 'x (for-effect s))))
+    :else (list 'x (full-effect s))))
 
 (defn- calls-setjmp?
   "Whether forms call setjmp anywhere (the function's body is then an SjBody)."
