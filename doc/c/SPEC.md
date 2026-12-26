@@ -3139,11 +3139,15 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
   before); up to 64 bits):
   `unsigned int` when none is negative and all fit, `int` when some is negative and all fit, else
   `unsigned long` or `long` (measured: `enum { A0, A1 }` is `unsigned`, its constants `int`;
-  `enum { X = 1, Y = 0x100000000 }` is `unsigned long`, C23's constants of the enumerated type).
+  `enum { X = 1, Y = 0x100000000 }` is `unsigned long`). **The constants**: inside the braces `int` for a value int holds, else
+  their expression's type; after them, once one of the list is outside int's range, all of the enumerated type, in every
+  standard: C23's rule, which gcc 15.2.0 takes with -std=gnu89 to gnu23 alike (measured, kread-1226; ci took it for C23
+  alone, so in gnu11 `enum { A, B = 0x80000000u }`'s A stayed `int` and `x & ~A` of a long kept the bits gcc clears;
+  `test/c/run/enum-consts.c`, CI_FAULT enum-consts).
   **Packed** (GNU's `packed` after `enum` or after the list's `}`, queue 816, K3-D5): without a fixed underlying type, the
   narrowest of `signed`/`unsigned char`, `short`, `int`, `long` holding the values, signed when one is negative (gcc 15.2's
   c-decl.cc `finish_enum` with `TYPE_PACKED`): `enum { A, B = 255 } __attribute__((packed))` is `unsigned char`, size and
-  alignment 1; `-1` and `128` need `short`. A fixed underlying type keeps its own; the constants stay `int`. The forms keep the
+  alignment 1; `-1` and `128` need `short`. A fixed underlying type keeps its own; the constants stay `int` when all fit it. The forms keep the
   attributes after `}` as the declaration's `:c/type-attrs`, which the checker gives the enumeration being defined there (so
   `} const __attribute__((packed))`, which gcc gives the declaration, reads as packed too); a member's `packed` before the
   specifiers stays the member's, and a defined function's result type is the enumeration so packed. `-fshort-enums` is not
