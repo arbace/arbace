@@ -3325,6 +3325,8 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
   both; `-fcommon`'s pair refused by c2r; then arbace.kernel.cstruct's own judge on each row, which links the lowered unit again:
   test/c/options/gnu89-inline.c, an inline `rand` of no other declaration, is musl's `rand` since C99 and its own body under
   `-fgnu89-inline`, so a raise without `:c.gnu89-inline` fails it).
+- **A constant of type char is the unit's char's value** (kernel-random-1226). Under `-funsigned-char` ci built `(char)-16`, a constant, as -16; C's value is 240, which
+  ci gave for the same conversion at run time. The builder wrapped a constant to its type outside the unit's options. Row `uchar-const` of test/c/options.
 - **C90 and C94 read** (c-options-1224): the checker's builtin prelude (arbace.repr.c.parse's `builtin`) held a `//` comment, which
   `-std=c90`, `-ansi` and `-std=iso9899:199409` read as two `/` tokens, so `__builtin_va_list` was unknown and every program with a
   header failed to check; it is a block comment now. `4 //**/ 2` is 2 there and 4 from gnu90 and C99 on; digraphs from gnu90 and C94;
