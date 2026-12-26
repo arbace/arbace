@@ -142,7 +142,7 @@
    :fkeys (HashMap.)          ; fn key -> L
    :fns (ArrayList.)          ; L -> [key name]
    :skeys (HashMap.)          ; static key -> L
-   :sts (ArrayList.)          ; L -> [:obj key] | [:n size align ro name] | [:str n esize hex]
+   :sts (ArrayList.)          ; L -> [:obj key] | [:n size align ro name] | [:str n esize hex own]
    :anon (atom 0)             ; anon-static's count outside an item
    :entries (HashMap.)
    :convs (ArrayList.)        ; N -> [L SLOT DECLARED]: a call's width the link decides (call-conv, ?yN)
@@ -419,27 +419,38 @@
     (dotimes [i (alength b)] (.append sb (format "%02x" (bit-and 0xff (aget b i)))))
     (str sb)))
 
+(declare string-static utf8)
+(defn- func-name
+  "The static of the function's name that the form F, __func__, stands for: an object of its own in each function (6.4.3.1: as if declared `static const char
+  __func__[]`), whatever literal is equal to it; __FUNCTION__ and __PRETTY_FUNCTION__, macros of the reader's, each another where the form says so
+  (:c/macro), as in gcc."
+  [f]
+  (let [n (:fn-name @*f*) as (:c/macro (meta f))]
+    (string-static (utf8 n) 1 [(:key *anon*) n (if (contains? #{"__FUNCTION__" "__PRETTY_FUNCTION__"} as) as "__func__")])))
+
 (defn- string-align
   "A string literal's alignment, its array of n bytes, the NUL's with them: its code unit's, and 8 from 31 bytes on, as gcc on x86-64
-  but at -Os (ix86_constant_alignment; c-align16-1224). CI_ALIGN_MUTANT=string: its code unit's."
-  ^long [^long n ^long esize]
-  (max 1 esize (if (and (>= n 31) (not= "string" (System/getenv "CI_ALIGN_MUTANT"))) 8 1)))
+  but at -Os (ix86_constant_alignment; c-align16-1224). OWN, a function's name's: a static array's of its bytes (room-align's rule).
+  CI_ALIGN_MUTANT=string: its code unit's."
+  ^long [^long n ^long esize own]
+  (max 1 esize (if own (cond (>= n 32) 32 (>= n 16) 16 (>= n 8) 8 :else 1) 1) (if (and (>= n 31) (not= "string" (System/getenv "CI_ALIGN_MUTANT"))) 8 1)))
 
 (defn- string-static
-  "A string literal's array (its code units of `esize` bytes and the NUL) in read-only memory: its index."
-  [^bytes bs ^long esize]
+  "A string literal's array (its code units of `esize` bytes and the NUL) in read-only memory: its index. Equal literals are one array; OWN, of a
+  function's name (func-name), makes it an object of its own."
+  [^bytes bs ^long esize & [own]]
   (let [hx (hex-of bs)
-        k [esize hx]
+        k (if own [esize hx own] [esize hx])
         ^HashMap ss (:strings *p*)]
     (if (:frag *p*)
-      (let [[l] (frag-static! [:str k] #(vector :str (+ (alength bs) esize) esize hx))]
+      (let [[l] (frag-static! [:str k] #(cond-> [:str (+ (alength bs) esize) esize hx] own (conj own)))]
         (item-ref! [:s l] [:s l])
         (sph l))
     (or (.get ss k)
         (let [i (swap! (:nstatic *p*) inc)
               n (+ (alength bs) esize)]
           (.put ss k i)
-          (emit! (list 'static i n (string-align n esize) 1))
+          (emit! (list 'static i n (string-align n esize own) 1))
           (when (pos? (alength bs)) (emit! (list 'data i 0 hx)))
           i)))))
 
@@ -1825,8 +1836,37 @@
           (let [r (ex-res body)] (when (:rec r) [(:kind r) (:rec r) body])))
         :else nil))))
 
-(defn- rec-rtt "A variably modified record's rtt, once its definition ran in the function." [t]
-  (when-let [^IdentityHashMap m (and *f* (:vmrecs @*f*))] (.get m (:rec (unq t)))))
+(declare vm? chain-to)
+
+(defn- outer-rtt
+  "The rtt RT of the enclosing function at depth D as the current, nested function reads it: a size kept in a slot there from its mirror in that
+  frame (elab's :mirrors), a place of that frame through the static chain. nil when a size has no mirror (c-cures-3-1226)."
+  [rt d]
+  (let [mirrors (:mirrors @(nth (vec *outer*) d))
+        at (fn [off] (let [base (chain-to d)] (if (= base '(fp 0)) (list 'fp off) (list 'adds base (list 'i off) 1))))
+        lost (volatile! false)
+        nd (fn nd [x] (cond (not (seq? x)) x
+                            (= 'il (first x)) (if-let [off (get mirrors (second x))] (list 'ld "u64" (at off)) (do (vreset! lost true) x))
+                            (= 'fp (first x)) (at (second x))
+                            :else (apply list (map nd x))))
+        go (fn go [t] (if-not (and (map? t) (vm? t))
+                        t
+                        (cond-> t
+                          (:vsize t) (update :vsize nd)
+                          (:to t) (update :to go)
+                          (:of t) (update :of go)
+                          (:vmem t) (update :vmem (fn [ms] (into {} (for [[n m] ms] [n (assoc m :off (nd (:off m)) :rt (go (:rt m)))])))))))
+        r (when rt (go rt))]
+    (when-not @lost r)))
+
+(defn- outer-find
+  "What LOOK finds of an rtt in the state of the nearest enclosing function that has one, as the current function reads it."
+  [look]
+  (first (keep (fn [d] (when-let [rt (look @(nth (vec *outer*) d))] (outer-rtt rt d))) (reverse (range (count *outer*))))))
+
+(defn- rec-rtt "A variably modified record's rtt, once its definition ran in the function or in one around it." [t]
+  (let [look (fn [st] (when-let [^IdentityHashMap m (:vmrecs st)] (.get m (:rec (unq t)))))]
+    (when *f* (or (look @*f*) (outer-find look)))))
 
 (defn member-tfs
   "A definition's members' type forms, in the checker's member order (arbace.c.check's member-forms): a group's c/base
@@ -1895,7 +1935,8 @@
     (when (and t (vm? t))
       (cond
         (or (symbol? f) (and (seq? f) (= 'c/id (first f))))
-        (let [e (:entry r) loc (when (and e *f*) (local-of e))] (:rtt loc))
+        (let [e (:entry r) loc (when (and e *f*) (local-of e))]
+          (if (or loc (nil? (:id e))) (:rtt loc) (outer-find #(get-in % [:locals (:id e) :rtt]))))
         (seq? f)
         (let [[h & args] f
               as-ptr (fn [rt] (if (and rt (= :array (:k (unq rt))) (ptr? t)) (assoc (unq t) :to (:of rt)) rt))
@@ -1914,13 +1955,17 @@
                  (if (and rt ms)
                    (recur (:rt (vmem-of (:to rt) (name (first ms)))) (next ms))
                    rt))
-            stmt-expr nil
-            (when (and (symbol? h) (str/starts-with? (name h) ".-"))
-              (some-> (rtt-of (first args)) (vmem-of (subs (name h) 2)) :rt))))
+            (or (when (and (symbol? h) (str/starts-with? (name h) ".-"))
+                  (some-> (rtt-of (first args)) (vmem-of (subs (name h) 2)) :rt))
+                ;; a call's result, a statement expression's: its structure's latest definition
+                (when (#{:struct :union} (:k (unq t))) (rec-rtt t)))))
         :else nil))))
 
 (defn- with-rtt "The node x of the form f with f's rtt, when it has one." [f x]
   (if-let [rt (rtt-of f)] (assoc x :rtt rt) x))
+
+(defn- typeof-head? "Whether the type form tf, its qualifiers aside, is a typeof." [tf]
+  (and (seq? tf) (if ('#{const volatile restrict atomic} (first tf)) (typeof-head? (second tf)) (contains? '#{typeof typeof-unqual typeof-type typeof-unqual-type} (first tf)))))
 
 (defn- elab
   "The type form tf of the checker's type t elaborated: [stmts rtt], the statements evaluating its arrays' sizes
@@ -1991,8 +2036,9 @@
         go (fn go [tf t param]
              (cond
                (and (not param) (not (vm? t))) t
-               ;; a variably modified structure or union: its definition run here, else the rtt of its latest run
-               (#{:struct :union} (:k (unq t)))
+               ;; a variably modified structure or union: its definition run here, else the rtt of its latest run; one a typeof names: the
+               ;; typeof's operand evaluated, a type or an expression
+               (and (#{:struct :union} (:k (unq t))) (not (typeof-head? tf)))
                (if-let [[kind r body] (struct-def tf)]
                  (rec! go kind r body t)
                  (or (rec-rtt t) t))
@@ -2022,14 +2068,25 @@
                                      (assoc t :of el :vsize (list 'il vs))))))))
                    (typeof typeof-unqual)
                    (do (stmt! (effect (ex a)))
-                       (let [rt (or (rtt-of a) t)] (if (= h 'typeof-unqual) (unq rt) rt)))
+                       (let [rt (or (rtt-of a) (rec-rtt t) t)] (if (= h 'typeof-unqual) (unq rt) rt)))
                    (typeof-type typeof-unqual-type)
                    (let [[tf0 rt0] (when again? (:spec-rtt @*f*)) rt (if (= tf0 tf) rt0 (go a t false))]
                      (swap! *f* assoc :spec-rtt [tf rt])
                      rt)
                    t))
                :else t))
+        n0 (:ni @*f*)
         rt (go tf t param)]
+    ;; each slot of these sizes kept in the frame's memory too, where a nested function reads it (outer-rtt)
+    (when (:mirrors @*f*)
+      (let [slots (atom #{})]
+        (letfn [(nd [x] (when (seq? x) (if (= 'il (first x)) (when (>= (long (second x)) (long n0)) (swap! slots conj (second x))) (run! nd x))))
+                (walk [t] (when (and (map? t) (vm? t)) (nd (:vsize t)) (walk (:to t)) (walk (:of t)) (doseq [[_ m] (:vmem t)] (nd (:off m)) (walk (:rt m)))))]
+          (walk rt))
+        (doseq [s (sort @slots)]
+          (let [off (frame-alloc! 8 8)]
+            (swap! *f* assoc-in [:mirrors s] off)
+            (stmt! (list 'ei (list 'st "u64" (list 'fp off) (list 'il s))))))))
     [(vec out) rt]))
 
 (defn- set-rtt!
@@ -2091,7 +2148,7 @@
       (let [e (:entry r)
             nm (if (symbol? f) (name f) (second f))]
         (cond
-          (= nm "__func__") {:mode :mem :t t :a (list 'g (let [n (:fn-name @*f*) bs (utf8 n)] (string-static bs 1)))}
+          (= nm "__func__") {:mode :mem :t t :a (list 'g (func-name f))}
           (nil? e) (refuse :checker "no declaration of " nm)
           (= :fn (:kind e)) {:mode :fn :t t :e e}
           :else
@@ -3886,9 +3943,19 @@
                          (boolean (some #(os-flex? (:t %)) (if (= :union (:k t)) ms (take-last 1 ms)))))
       false)))
 
+(defn- os-flex-off
+  "The bytes before the flexible array member type t ends in (os-flex?): a structure's last member's place, 0 in a union."
+  ^long [t]
+  (let [t (under t)]
+    (if (= :array (:k t)) 0
+        (let [ms (.get ^HashMap (:rec t) :members) m (if (= :union (:k t)) (first (filter #(os-flex? (:t %)) ms)) (last ms))]
+          (+ (long (:off m)) (os-flex-off (:t m)))))))
+
 (defn- os-object
   "c-words-1224: the bytes of the declared object e (nil when unknown): its type's, and for one whose type ends in a flexible array
-  member the bytes its definition's initializer adds (GNU's; the unit's own definition, adfca's s6: `g = {1, ..., \"flex\"}`), unknown
+  member the end of what its definition's initializer gives that array (GNU's; the unit's own definition, adfca's s6: `g = {1, ..., \"flex\"}`),
+  where that is past the type's: the array begins in the tail's padding, or in a union at the start (c-cures-3b-1226, gcc.dg's fam-in-union-alone-in-struct-bos:
+  `union { char a; int b[]; } u = { .b = { 1, 2, 3, 4, 5 } }` has 20 bytes, no 24). Unknown
   when the unit does not define it; an automatic one's or a parameter's its type's. CI_WORDS_MUTANT=osflex: its type's always."
   [e]
   (let [t (:t e)]
@@ -3898,7 +3965,7 @@
         (if-not (:file-scope e)
           (when-not (:static (:m e)) n) ; an automatic object's or a parameter's bytes are its type's; a static local's unknown
           (when-let [[f] (first (filter (fn [[f e2]] (and (= (:name e2) (:name e)) (tentative-or-def? f e2))) (file-objects (:forms *u*))))]
-            (+ n (long (if (> (count f) 2) (flex-extra t (nth f 2)) 0)))))))))
+            (max n (+ (os-flex-off t) (long (if (> (count f) 2) (flex-extra t (nth f 2)) 0))))))))))
 
 (defn- os-step
   "c-words-1224: the bytes that K elements of ES bytes move a known pointer by, nil for a move back or past any object's size (a
@@ -4976,8 +5043,12 @@
           :f {:k :f :t t :n (list 'fcall callee argns)}
           :w {:k :w :t t :n (list 'wcall callee argns)}
           :v {:k :v :t t :n (list 'ecall callee argns)}
-          :m (let [tmp (frame-alloc! (size-of t) (align-of t))]
-               {:k :m :t t :n (list 'call callee argns 1 tmp)}))))))
+          ;; a structure of variable size, a nested function's: its room as large as the caller's sizes say, its address the hidden argument
+          :m (if (var-size? t)
+               (let [vs (or (:vsize (rec-rtt t)) (refuse :vla "the size of a call's result"))]
+                 {:k :m :t t :n (list 'call callee (into [(list 'ai (list 'alloca vs))] argns))})
+               (let [tmp (frame-alloc! (size-of t) (align-of t))]
+                 {:k :m :t t :n (list 'call callee argns 1 tmp)})))))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Initializers (6.7.11): the stores that give an object its initial value
@@ -5110,6 +5181,7 @@
 (defn- decl-head? [x] (and (seq? x) ('#{c/var c/declare c/typedef c/struct c/union c/enum c/group c/static-assert c/defn c/local-labels c/attr-decl c/declare-specs} (first x))))
 
 (def ^:dynamic *vla-block* nil) ; the block being built: an atom, its [mark last] slots once it declares a VLA (CS106)
+(def ^:dynamic *vla-form* nil)  ; that block's form
 (def ^:dynamic *vla-stack* [])  ; the mark slots of the enclosing blocks that declare VLAs, outermost first
 (def ^:dynamic *vla-brk* 0)     ; the depth of *vla-stack* at the innermost break's target (a loop or switch)
 (def ^:dynamic *vla-cont* 0)    ; at the innermost continue's (a loop)
@@ -5222,13 +5294,23 @@
   (vec (for [[_ off] (:nl-labels @*f*)]
          (list 'ecall (list 'fnref (fn-id "__arbace_goto_mark" "__arbace_goto_mark")) [(list 'ai (list 'fp off))]))))
 
+(defn- calls-alloca?
+  "Whether the form x of a block calls alloca, outside its nested functions."
+  [x]
+  (cond (vector? x) (boolean (some calls-alloca? x))
+        (not (seq? x)) false
+        (= 'c/defn (first x)) false
+        :else (or (contains? '#{alloca __builtin_alloca __builtin_alloca_with_align __builtin_alloca_with_align_and_max} (first x)) (boolean (some calls-alloca? x)))))
+
 (defn- vla-alloc [vsize loc]
   ;; the VLA's size in bytes (its type elaborated: elab's :vsize) on the stack; the storage of the declaration's
   ;; previous execution, and of its block's previous entry, freed (CS106: ci's VlaAlloc, VlaMark)
   ;; (the stack is 16-aligned: a VLA aligned more takes the difference, its address rounded up, as frame-loc!'s: c-byval-1222)
   (let [al (:align-up loc)
         size (cond->> (list 'is (:size loc) vsize) al (list 'bin "add" "u64" (list 'i (- (long (or al 16)) 16))))
-        room (if *vla-block*
+        ;; a block that calls alloca too gives nothing back at its end, neither the one's room nor the other's, whichever came first: gcc's
+        ;; gimplify_bind_expr (keep_stack, PR 65958). Its manual frees what alloca took after the VLA with it: no program may count on either
+        room (if (and *vla-block* (not (calls-alloca? *vla-form*)))
                (let [[_ l] (or @*vla-block* (reset! *vla-block* [(new-slot! :i) (new-slot! :i)]))
                      md (new-slot! :i) ed (new-slot! :i)]
                  (list 'vlalloc md ed l size))
@@ -5318,6 +5400,8 @@
                   []))
     ;; a variably modified structure's or union's definition: laid out where it stands (CS106)
     (c/struct c/union) (if-let [[kind r] (struct-def d)] (first (elab d {:k kind :rec r} false)) [])
+    ;; `typeof (int[n++]);` declares nothing and evaluates its sizes
+    c/declare-specs (let [t (:t (ex-res d))] (if (and t (vm? t)) (first (elab (second d) t false)) []))
     c/group (let [base (second d)
                   pre (if-let [[kind r] (struct-def base)] (first (elab base {:k kind :rec r} false)) [])]
               (into pre (mapcat local-decl (drop 2 d))))
@@ -5747,6 +5831,11 @@
   [x t]
   (let [tmp (frame-temp t)] (list 'seq [(list 'ei (list 'copy tmp (:n x) (size-of t)))] tmp)))
 
+(defn- return-sized
+  "The effect that copies the structure of variable size x (its form v), a nested function's result, to the hidden result address, I slot 0."
+  [v x]
+  (list 'ei (dyn-copy '(il 0) (:n x) (or (:vsize (or (rtt-of v) (rec-rtt (:t x)))) (refuse :vla "the size of a function's result")))))
+
 (defn- return-held
   "A return out of cleanups' regions: the value computed and converted first, then the handlers' calls, then the return of it."
   [v]
@@ -5758,8 +5847,8 @@
       :i (let [k (new-slot! :i)] (out (list 'ei (list 'is k (:n (conv x rt)))) (list 'ret (list 'reti (list 'il k)))))
       :f (let [k (new-slot! :f)] (out (list 'ef (list 'fs k (:n (conv x rt)))) (list 'ret (list 'retf (list 'fl k)))))
       :w (let [a (frame-temp rt)] (out (list 'ew (list 'wst (wty rt) a (:n (conv x rt)))) (list 'ret (list 'retw (list 'wld (wty rt) a)))))
-      :m (let [a (frame-temp rt)]
-           (out (list 'ei (list 'copy a (:n (if (complex? rt) (conv x rt) x)) (size-of rt))) (list 'ret (list 'retm a 0 (size-of rt))))))))
+      :m (if (var-size? rt) (out (return-sized v x) '(ret (retm (il 0) 0 0))) (let [a (frame-temp rt)]
+           (out (list 'ei (list 'copy a (:n (if (complex? rt) (conv x rt) x)) (size-of rt))) (list 'ret (list 'retm a 0 (size-of rt)))))))))
 
 (declare ident-entry)
 
@@ -5920,7 +6009,7 @@
     (let [[h & args] s]
       (case h
         do (do-node args)
-        let (binding [*vla-block* (atom nil) *vm-typedefs* (atom (if *vm-typedefs* @*vm-typedefs* {}))]
+        let (binding [*vla-block* (atom nil) *vla-form* (::whole (meta s) s) *vm-typedefs* (atom (if *vm-typedefs* @*vm-typedefs* {}))]
              (let [[bv & body] args
                   ds (when (cleanups?) (split-groups (let-decls bv)))]
               (if (some decl-cleanup ds)
@@ -5977,10 +6066,12 @@
                   pre (cond
                         (empty? init) []
                         (and (= 1 (count init)) (not (decl-head? (first init)))) [(list 'x (for-effect (first init)))]
-                        :else (:pre (let [x (stmt* (list 'let init))] {:pre (second x)})))
+                        :else (second (stmt* (with-meta (list 'let init) {::whole s}))))
+                  ;; (a VLA the head declares lives as long as the loop: its room given back after it)
+                  [pre post] (let [l (peek (vec pre))] (if (and (seq? l) (= 'vlarestore (first (second (second l))))) [(pop (vec pre)) [l]] [pre []]))
                   cn (if (= c '_) 'nil (truth (ex c)))
                   sn (if (= step '_) 'nil (for-effect step))]
-              (list 'do (conj (vec pre) (list 'loop cn sn (loop-body body) 0))))))
+              (list 'do (into (conj (vec pre) (list 'loop cn sn (loop-body body) 0)) post)))))
         switch (let [[e & body] args
                      x (ex e)
                      pt (promoted (res-of e))
@@ -6044,7 +6135,7 @@
                      :w (list 'ret (list 'retw (:n (conv x rt))))
                      ;; a complex result converted to the function's complex type (queue 598: musl's csqrtl returns csqrt's
                      ;; double complex as long double complex, C11 6.8.6.4p3)
-                     :m (list 'ret (list 'retm (:n (if (complex? rt) (conv x rt) x)) 0 (size-of rt))))))
+                     :m (if (var-size? rt) (list 'do [(list 'x (return-sized (first args) x)) '(ret (retm (il 0) 0 0))]) (list 'ret (list 'retm (:n (if (complex? rt) (conv x rt) x)) 0 (size-of rt)))))))
         c/asm (if (empty-asm? s) (list 'do (or (asm-refs! s) [])) (refuse :by-design "inline assembly (SPEC §14)"))
         (c/define c/undef c/directive c/pragma c/include c/attr-decl c/local-labels) '(do [])
         c/effect (list 'x (first args))
@@ -7029,6 +7120,7 @@
         rt (:ret ft)
         id (if nf (fn-id (:key nf) (:name nf)) (defined-ref e))
         kr (:c/kr (meta ps))
+        around (when (and nf *vm-typedefs*) @*vm-typedefs*)
         cl (when (cleanups?) (cleanup-regions body))]
     (if (asm-body? body)
       (if (asm-natives (:name e))
@@ -7041,7 +7133,8 @@
                          ;; a nested function's names whose address is not taken: a register's to gcc's gimplifier (store-order)
                          :captured (reduce disj (nested-names body) (addressed-names body)) :cleanup-labels (:labels cl) :rtts (IdentityHashMap.) :vmrecs (IdentityHashMap.)})
               *vm-typedefs* (atom {})]
-      (let [;; a nested function's static chain (its parent's frame base) its hidden parameter, kept in its frame, where the
+      (let [_ (when (seq (nested-defns body)) (swap! *f* assoc :mirrors {}))
+            ;; a nested function's static chain (its parent's frame base) its hidden parameter, kept in its frame, where the
             ;; functions within it find it
             chain-spec (when nf
                          (let [off (frame-alloc! 8 8)]
@@ -7050,6 +7143,8 @@
             ;; this function's own nested functions, registered before its body is built (a call may precede the definition
             ;; through an `auto` declaration)
             kept (nested-kept body)
+            ;; the variably modified typedefs of the function around it
+            _ (when nf (reset! *vm-typedefs* (into {} (for [[n rt] around :let [rt (outer-rtt rt (dec (count *outer*)))] :when rt] [n rt]))))
             _ (doseq [d (nested-defns body)]
                 (when-let [de (ex-res (second d))]
                   (let [n (count (into #{} (map :key) (vals @*nested*)))
@@ -7329,8 +7424,9 @@
   [:b NAME], an unimplemented builtin it calls (builtin-ref!). 3 since queue 870: :cdtors, the unit's constructors and
   destructors (unit-cdtors). 4 since ci-call-types-1223: :convs, the widths a call between units holds (call-conv), and a
   function candidate's :sig (fn-sig). 5 since mixed-ordinary-1225: :abis and a candidate's :abi, the shapes of functions with
-  an aggregate by value (abi-of)."
-  5)
+  an aggregate by value (abi-of). 6 since c-cures-3-1226: a function's name's own string static, [:str n esize hex own]
+  (func-name)."
+  6)
 
 (defn- ex-of
   "An exception as a fragment records it: [:refused CLASS MESSAGE] for a builder's refusal, else [:error MESSAGE]."
@@ -8174,11 +8270,11 @@
                                                  (emit! (list 'static ix size align ro nm))
                                                  (section-member! sec ix size align ro nm [i Long/MAX_VALUE])
                                                  ix)
-                                            :str (let [[_ n esize hx] spec k [esize hx] ^HashMap ss (:strings *p*)]
+                                            :str (let [[_ n esize hx own] spec k (if own [esize hx own i] [esize hx]) ^HashMap ss (:strings *p*)]
                                                    (or (.get ss k)
-                                                       (let [ix (next-static [:str esize hx])]
+                                                       (let [ix (next-static (if own [:n i l] [:str esize hx]))]
                                                          (.put ss k ix)
-                                                         (emit! (list 'static ix n (string-align n esize) 1))
+                                                         (emit! (list 'static ix n (string-align n esize own) 1))
                                                          (when (pos? (count hx)) (emit! (list 'data ix 0 hx)))
                                                          ix)))))))))))
                      (let [d (ArrayList.) t (subst i (:text item) d)] (vreset! item-dropped d) t)))

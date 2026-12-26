@@ -112,7 +112,7 @@
 ;; types: the checker's type maps (§11.8) as Go's
 
 ;; *ctx* (cfacts'), the program's: :recs {N record} :unsigned-char, which the facts read; the raiser's own:
-;;   :fn-ids {name id} :statics {name idx} :strings {[esize hx] idx} :wide (an atom: {:consts {hex-text sym}}, the long double constants)
+;;   :fn-ids {name id} :statics {name idx} :strings {[esize hx] idx, [esize hx FN NAME] idx} :wide (an atom: {:consts {hex-text sym}}, the long double constants)
 ;;   :compiled #{id} :tls #{idx} :plain #{name} :needs-t #{name} :gname {cname go-name} :ftypes {name type}
 (def ^:dynamic *used* false) ; whether the operation's value is used
 (def ^:dynamic *late* false) ; the operation's left operand read after its right one (cstruct's :c.late, gcc's order)
@@ -2610,8 +2610,8 @@
                         (= :fn (:kind e)) (assoc {:fn nm} :nested (nested-of e))
                         ;; the function's name, the program's string (queue 863)
                         (and (nil? e) (= '__func__ (un (cs/undatum (:c.form a)))))
-                        (let [units (mapv #(bit-and 255 (long %)) (.getBytes ^String (or (:cname @*f*) (:fname @*f*)) "UTF-8"))]
-                          (if-let [i (get (:strings *ctx*) [1 (build/hex-of (build/units->bytes units 1))])]
+                        (let [n (or (:cname @*f*) (:fname @*f*)) units (mapv #(bit-and 255 (long %)) (.getBytes ^String n "UTF-8")) as (:c/macro (meta (cs/undatum (:c.form a))))]
+                          (if-let [i (get (:strings *ctx*) [1 (build/hex-of (build/units->bytes units 1)) n (if (contains? #{"__FUNCTION__" "__PRETTY_FUNCTION__"} as) as "__func__")])]
                             {:string i :str [units 1]}
                             (machine! "__func__ of no string")))
                         ;; a block's extern names the file's object
@@ -4763,7 +4763,7 @@
         statics (into {} (for [[spec idx] (map vector (:sts frag) smap0) :when (and idx (= :obj (first spec)))]
                            (let [kk (second spec)] [(if (vector? kk) (last kk) kk) (long idx)])))
         strings (into {} (for [[spec idx] (map vector (:sts frag) smap0) :when (and idx (= :str (first spec)))]
-                           (let [[_ _ esize hx] spec] [[esize hx] (long idx)])))
+                           (let [[_ _ esize hx [_ nm as]] spec] [(if nm [esize hx nm as] [esize hx]) (long idx)]))) ; (a function's name's own: build's func-name)
         tls (set (for [c cmds :when (and (= 'static (first c)) (> (count c) 4) (= 2 (long (nth c 4))))] (long (second c))))
         compiled (set (for [c cmds :when (= 'code (first c))] (long (second c))))
         frames (into {} (for [c cmds :when (and (= 'code (first c)) (number? (second c)))] [(long (second c)) (nth c 4)]))

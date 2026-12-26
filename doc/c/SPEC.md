@@ -1801,7 +1801,8 @@ caller's `va_list`, not on a copy. The builtins take the operand's decayed value
   rounded to 8, as before), the cursor first moved to the next multiple of T's alignment when that is 16 or more (c-va-align-1224);
   a variably modified T has its sizes evaluated once, before the read, and its row sizes kept, as a cast's (c-cures-2-1226,
   test/c/run/va-arg-size.c: `va_arg (l, typeof (int (*)[++i]))` lost the `++`, without a word), and so has a compound literal's type,
-  before its initializer (test/c/run/vla-literal.c);
+  before its initializer (test/c/run/vla-literal.c), and an empty declaration's typeof (`typeof (int[n++]);`), a structure behind a typeof too
+  (c-cures-3-1226, test/c/run/typeof-empty.c);
 - a `_Float32` and a `_Float16` are not promoted (6.5.3.3p6 names `float` alone): the caller writes their own bytes at the start of the slot,
   where va_arg reads them; until c-cures-2-1226 it wrote the double, and va_arg read its low bytes, 0 (test/c/run/va-narrow.c);
 - `va_copy (d, s)` copies the 24 bytes of s's tag to d's, so `va_copy` into a `va_list` parameter writes the caller's `va_list`
@@ -2203,7 +2204,7 @@ character, `\N{...}`, is refused by name.
 | `true`, `false` before C23 (`<stdbool.h>`'s macros) | `1`, `0` with the macro recorded (§9.4) | `int` |
 | `nullptr` | `nil` | `nullptr_t` |
 | `NULL` | `(conv (* void) 0)` (musl's `((void*)0)`) with the macro recorded | |
-| `__func__` | `__func__` | the implicit `static const char __func__[]` (6.4.2.2) |
+| `__func__` | `__func__` | the implicit `static const char __func__[]` (6.4.2.2): an object of its own in each function, never a literal's array (c-cures-3-1226, test/c/run/func-object.c) |
 
 From C23 on the three are keywords to the reader too (queue 874), so they mean the same out of the program's own macros
 (`#define N nullptr`, `f(n, N)`), `#ifdef true` is false and `#undef true` does nothing; `#define true 5` replaces the keyword, as any.
@@ -3386,6 +3387,8 @@ an over-aligned one lands in a place of its own and is copied to the object at e
 stored at the offset not rounded and read at the address rounded, so every member read 0 or the frame's bytes). It holds for structures,
 unions, 32- and 64-byte vectors, and scalars of a type with an `aligned` attribute whose address is taken; K&R, variadic and nested
 functions' too. A compound literal, a VLA and `__builtin_alloca_with_align`'s block have their alignment as well (they were 16-aligned).
+A block's end gives its VLAs' room back, a `for`'s after the loop; not where the block calls `alloca` too, before or after: nothing is given back then, as
+gcc does (PR 65958; its manual frees what alloca took after the VLA with it), so what alloca gave lives as long as the function (test/c/run/vla-alloca.c).
 An aggregate above 16 bytes stands 8-aligned as a parameter, whatever its type (SysV's stack slot). Not aligned above 16, and seen only
 by an address: the temporary of a call's result (`&f ().a[0]`) and va_arg's storage. C++: a class the IR passes `byval` with an
 alignment above 8 is copied at entry to an object of that alignment (`arbace.cpp.lower`), its C type being a structure of bytes.
@@ -3824,6 +3827,12 @@ arbace/repr/c/host.ae's row of `-ftrapv` says this since c-options-1224 (it had 
   (doc/core/LIMITS.md §2), and the same on every road.
   gcc 15.2's fold-const.cc and match.pd were read to understand the rewrites; the rules are in our own words and code, nothing copied.
   The fault order-model (CI_FAULT, CGO_FAULT, C2R_FAULT; test/c/run/order-rest.c) rewrites nothing.
+- **A nested function and the sizes around it** (c-cures-3-1226, test/c/run/nested-sized.c): the slots that hold the sizes of a variably modified type are
+  written to the frame's memory too in a function that has nested ones (`elab`, `:mirrors`), and a nested function reads them there through its static
+  chain (`outer-rtt`): of a variable's type, a record's, a typedef's. A structure of variable size returned by one goes to room the caller takes from the
+  stack by its own sizes, its address the hidden argument; the result was a copy of no bytes until then, zeros without a word. Not
+  done, refused by name: a parameter of such a type. That room is given back at the end of a block with a VLA or of the function, so a loop
+  of many such calls and no VLA can meet the stack's end, where gcc gives it back after each.
 - **A declarator's variable sizes are evaluated from the elements outwards** (c-order-rest-1224; vla-order.c, 38 rows): `int a[f ()][g ()]`
   calls g, then f, and so do a parameter's, a cast's, `sizeof (T)`'s and a member's; `typeof (int[f ()]) a[g ()], b` calls f, once for the
   declaration, then g. `typeof (e)` of a variably modified type is evaluated for each declarator, as gcc does.
@@ -3992,8 +4001,7 @@ bit for bit. What stays apart:
   stands at 16, but a `va_list` at its type's 8 (ix86_local_alignment). The x86-64 psABI promises the arrays' 16 (3.1.2), so a program may rely on it. A section of such objects
   has gcc's padding: a walk from `__start_` needs `aligned (8)`, the linker-set idiom's, on ci as with gcc. A string literal of 31 bytes or more,
   the NUL's counted, stands at 8, a wide one by its bytes too (ix86_constant_alignment; not gcc's at -Os, which ci has no part of); a shorter
-  one and a parameter's object have their type's alignment. Limit: `__func__` is the literal of its text here, so it stands as one; gcc makes
-  it an array, at 16 from 16 bytes and 32 from 32. The rows: ci-run/align-room.c (mutants CI_ALIGN_MUTANT=room, string and va-list).
+  one and a parameter's object have their type's alignment. `__func__` stands as the static array it is (c-cures-3-1226). The rows: ci-run/align-room.c (mutants CI_ALIGN_MUTANT=room, string and va-list).
 - The symbols of ld's default script (`__executable_start`, `etext`, `_etext`, `__etext`, `edata`, `_edata`, `__bss_start`, `end`, `_end`) are
   placed when no unit defines them. They go at crt.Text, at crt.Rodata0 (above every function and label) and at crt.Heap (above every static;
   ci keeps no .bss apart). `bin/ci run` links under its own id (`CI_RUN_LINK_ID`, default `bin-ci-run`), so an object or a function nothing
@@ -4008,7 +4016,9 @@ bit for bit. What stays apart:
 - `__builtin_object_size` and `__builtin_dynamic_object_size` of an object's address (`&x`, `&x.m`, `&a[2]`, an array that decays) are folded
   as gcc folds an ADDR_EXPR at -O0. Types 0 and 2 give the bytes to the end of the declared object, types 1 and 3 the bytes to the end of
   the closest subobject. An object whose flexible array member its initializer gives bytes counts them (a file-scope object of another unit,
-  or a static local, stays unknown). The closest subobject of an array's element is that array (`&m[1][2]` of `int m[3][4]`: the row). A
+  or a static local, stays unknown): it ends where that array does, or at its type's size where that is more, for the array may begin in the
+  padding of a structure's tail, and in a union begins at the start (c-cures-3b-1226: ci added the array's bytes to the type's size, 24 for
+  `union { char a; int b[]; } u = { .b = { 1, 2, 3, 4, 5 } }`, gcc 20; ci-run/object-size-flex.c). The closest subobject of an array's element is that array (`&m[1][2]` of `int m[3][4]`: the row). A
   string literal, a pointer conversion and a constant added to a known pointer are followed (the sum's subobject unknown). So are an address through an integer of its
   size and a comma's last operand. One moved back (`&buf[16] - 4`) is unknown, as with gcc. A pointer's
   object stays unknown: ci follows -O0, where gcc -O2 may know it. Where gcc -O0 knows more, ci gives the unknown, which never stops a
