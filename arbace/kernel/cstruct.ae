@@ -1497,18 +1497,23 @@
 (defn evaluated-leaves
   "A unit's leaves (operations without regions) whose data hold an expression C evaluates with an effect: inside an array
   type's size, (array N T), anywhere in the data, a call, an assignment or an increment. [[OP-PATH OP-NAME FORM-PATH FORM]
-  ...]. The raise makes no operation of these (cfacts and any reader of a unit's calls ask here)."
+  ...]. The raise makes no operation of these (cfacts and any reader of a unit's calls ask here). A sizeof of a variable length
+  array has regions: its type's own sizes, outermost first (vla-sizes), are operations there and not listed; a size deeper in
+  the type, `sizeof(int (*[n])[f(1)])`'s f(1), is data still."
   [{:keys [forms]}]
   (vec (for [[path o] (k/all-ops forms)
-             :when (empty? (:regions (k/op-opts o)))
+             :let [raised (boolean (seq (:regions (k/op-opts o))))]
+             :when (or (not raised) (= "core.query" (str (k/op-name o))))
              :let [a (:attrs (k/op-opts o)) [ds subs] (data-forms (or a {}))]
              [dpath d] ds
+             :when (or (not raised) (and (seq? d) (= 'sizeof-type (first d))))
              [fpath f] (let [out (ArrayList.)]
                          (letfn [(walk [x p]
                                    (when (and (seq? x) (= 'array (first x)) (> (count x) 2))
                                      (doseq [e (effects-in (nth x 1) (conj p 1) subs)] (.add out e)))
-                                   (when (or (seq? x) (vector? x)) (doseq [[i y] (map-indexed vector x)] (walk y (conj p i)))))]
-                           (walk d dpath))
+                                   (when (or (seq? x) (vector? x)) (doseq [[i y] (map-indexed vector x)] (walk y (conj p i)))))
+                                 (under [x p] (if (and (seq? x) (= 'array (first x)) (= 3 (count x))) (recur (nth x 2) (conj p 2)) (walk x p)))]
+                           (if raised (under (second d) (conj dpath 1)) (walk d dpath)))
                          (vec out))]
          [path (k/op-name o) fpath f])))
 
@@ -1926,7 +1931,8 @@
           (str/join "; " (take 5 sp))
           (str (count marked) " operations marked (" (str/join " " (map #(str (:name %) " " (k/pr-data (:sequenced %))) marked))
                "), each sequenced form's; the control, scf.and's mark removed: " (or (first cp) "not refused")))])
-     ;; the review's program (cstruct-seq-1222 F1, F2): every sequenced operator, its two calls kept as data counted, and the
+     ;; the review's program (cstruct-seq-1222 F1, F2): every sequenced operator, its two calls kept as data counted (a sizeof's
+     ;; size below a pointer, a cast's; the size of sizeof(int[f(1)]) is an operation since c2r-vla-params-1225), and the
      ;; control only step 6 refuses (the comma's first region hoisted as an operand: with step 6 off it passes every other step)
      (let [ts (read-tu h [] root "test/core/kernel/cstruct-seq.c")
            scen (HashMap.)

@@ -777,12 +777,15 @@ frame, label codes, the conversions' nodes, ci's order) are the lowering's. The 
     `scf.for`'s clauses and `place.local`'s VLA bound carry none. `scf.if` carries the mark only because it shares the
     operation with `?:`; its statement form is held by its definition's order as the others are.
   - **The one place where a call is not an operation** (review F1). An array type's size inside a type name is evaluated
-    (C17 6.5.3.4p2, 6.7.6.2p5: `sizeof(int[f(1)])`, `alignof` and `offsetof` over a VLA type, a cast to a VLA type), yet the
+    (C17 6.5.3.4p2, 6.7.6.2p5: `alignof` and `offsetof` over a VLA type, a cast to a VLA type), yet the
     raise keeps the type name whole in a leaf's data (`core.query`'s `:c.form`, `num.conv`'s `:c.data`), so a call, an
     assignment or an increment there makes no operation and carries no mark. `arbace.kernel.cstruct/evaluated-leaves` lists a
     unit's leaves whose data hold one, with their paths; the judge counts them per unit (the census's `:evaluated-leaves`,
     `cstruct-musl`'s and `cstruct`'s reports a line `evaluated leaves ID: N` each), and a reader of a unit's calls (cfacts)
-    asks it. `cstruct-sample`'s row `cstruct-seq.c` requires its two (lines 24 and 30) and none in `c-sample.c`.
+    asks it. The sizes of a `sizeof`'s own variable length array, `sizeof(int[f(1)])`, are regions of its `core.query` since
+    c2r-vla-params-1225 (`vla-sizes`, §15.30), so a call there is an operation; a size below a pointer in the same type,
+    `sizeof(int (*[b])[f(8)])`'s second, is data still and listed. `cstruct-sample`'s row `cstruct-seq.c` requires its two
+    (lines 31 and 32) and none in `c-sample.c`.
 - **Places (Q4, taken).** A declared object's place is the value its declaration defines (`place.local`, `place.param`). It
   is the one exception to single use: every reference in its scope uses it, through `place.ref`, which makes a single-use
   place of it. A file-scope object or function is named by its symbol, `(sym TU NAME)`, `TU` its translation unit's
