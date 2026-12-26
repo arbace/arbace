@@ -1,6 +1,7 @@
 /* ci-run verdict: exit 0. A nested function (GNU C) that returns a structure of variable size, the size a local's of the function around it: every byte
    arrives, whatever returns it, through a pointer and two functions deep too; and the sizes of the function around are read within, a structure's, an
-   array's, a pointer's rows and a typedef's. ci's results were all zeros, without a word. Checks itself. */
+   array's, a pointer's rows and a typedef's. ci's results were all zeros, without a word. Many of them in a
+   loop don't fill the stack. Checks itself. */
 #include <stdio.h>
 
 static int bad;
@@ -43,6 +44,21 @@ static void results(int n)
 	want("each called once", asked, 2);
 }
 
+/* a result's room is given back after its statement, alloca's in the same one is not */
+static int many(int n)
+{
+	typedef struct { char body[n]; } Bag;
+	Bag one, two;
+	int sum = 0;
+	char *kept[3];
+	Bag of(int with) { Bag made; for (int i = 0; i < n; i++) made.body[i] = with; return made; }
+	for (int i = 0; i < 30000; i++) { one = of(i % 7); sum += one.body[n - 1]; }
+	for (int i = 0; i < 30000; two = of(2), i++) if (i) sum += two.body[0];
+	for (int i = 0; i < 3; i++) { one = of(5), kept[i] = __builtin_alloca(8), kept[i][0] = kept[i][7] = i + 1; two = of(6); }
+	for (int i = 0; i < 3; i++) if (kept[i][0] != i + 1 || kept[i][7] != i + 1) return -1;
+	return sum + one.body[1] + two.body[1];
+}
+
 static int sizes(int n)
 {
 	typedef short Row[n];
@@ -65,6 +81,7 @@ int main(void)
 	results(10);
 	results(3);
 	results(33);
+	want("many results", many(400), 149993 + 11);
 	want("sizes read within", sizes(7), 57);
 	return bad;
 }
