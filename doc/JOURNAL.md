@@ -5051,3 +5051,16 @@ Branch crt-wait-forever-1224 from main 59e4f6a653: f891df8f8c. Two of crt's rows
 - **Why it stood red for a day:** the landings' light checks didn't run cstruct-sample, an essential gate step; they do since 06:03 UTC of 12-26.
 - **Found by** the arm64 host, which bisected and cured it (cstruct-seq-1226 8b778df3fc).
 - **Checked:** cstruct-sample, the compile check and core-kernel check at 0 failed on arm64; cstruct-sample and the light checks on amd64 at the landing.
+
+## 2026-12-26 08:04 UTC: C's checker: six cures; and javac's tool links again
+
+- **The user's word (12-26, 06:12 UTC):** both in one rebuild of the executable, which javac's tool owes anyway. Until then c-cures-1226 waited, since `arbace/c` is embedded in the executable being proven.
+- **javac's tool didn't link** (the final proofs, 05:03 UTC): the Go package arbace/lang, with javac's world in it, made an object of 4,375,102,613 bytes; Go's object format holds offsets of 32 bits, so the linker stopped with a slice out of range. Not flaky: the package had grown past the limit. The cure: DWARF is off for j2g's packages of the variant `-javac` in `bin/arbace-go`, as it has been for built programs since 12-02 for the same reason (doc/go/J2G-SPEC.md).
+- **C, silent:** an enumeration with a constant outside int's range gives all its constants the enumeration's type, in every `-std`; ci did so for C23 alone, so `x & ~A` of an unsigned long kept upper bits gcc clears.
+- **C, silent:** what `_Generic` or `__builtin_choose_expr` chose is the operand itself, in its order and as a place: `_Generic (0, int: i) + f (&i)` read i before the call.
+- **C, silent:** under `-funsigned-char` a character constant of 128 or more was wrapped as a signed one: `return (char)-16;` gave -16, C gives 240.
+- **C, refused now:** an assignment through a `void *` ("invalid use of void expression", gcc's own error); GNU's `copy` attribute on a type or an object, by name, where the layout was the plain one without a word.
+- **Alternatives:** the C cures as a listed limit of the proofs. Not taken: the rebuild is owed either way.
+- **LICENSE.md** said that ci's checker was written from N3220 and gcc's documentation. gcc's sources were studied too, not copied; it says so now. The user's rule of the same morning: such sources may be studied, never copied; Arbace's counterparts of whole GPL tools (assembler, linker, objtool, pahole) are made from documentation and the tools' outputs only.
+- **Sources:** the branches kernel-choose-1226, kernel-survey-2-1226, kernel-attrs-1226 and kernel-random-1226, which found the faults on the kernel's own headers and with random programs; gcc 15.2.0 at its pin for every answer.
+- **Checked:** javac's tool linked by the failing build's own command with the cure's flags, before anything landed (12-26, 06:44 to 07:51 UTC, 36 GiB): status 0, 1,837,007,594 bytes, its biggest objects 3,753,630,000 and 2,579,125,764 bytes against the limit of 4,294,967,296, and the tool starts. The C cures were built and green on the Mac (the host compile check and the C crop's quick checks), each with its fixture held to gcc 15.2.0; whole C records and the tool's own check follow in the final proofs, after the rebuild.
