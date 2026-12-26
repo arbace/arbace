@@ -893,12 +893,28 @@
                                      (part-store ft (list 'adds tmp '(i 1) es) i)]))
               tmp)}))
 
+(declare folded-operands)
+
+(defn chosen-form
+  "The form f without the calls of __builtin_choose_expr and the _Generic it is: the operand each one's constant condition chooses
+  (folded-operands), the association the checker chose, as gcc's parser has them, which its order asks. res: the results of f's unit."
+  [res f]
+  (let [[k] (case (when (seq? f) (first f))
+              __builtin_choose_expr (binding [*u* (assoc *u* :results res)] (folded-operands f))
+              generic (rest (some #(when (= :chosen (.get ^IdentityHashMap res %)) %) (drop 2 f)))
+              nil)]
+    (if (nil? k) f (recur res k))))
+
 (defn variable-form?
   "Whether the operand form f names a variable, also under conversions that change no value's bits (chk/unwidened: a cast to a type of the
-  variable's width or a wider integer type, a pointer's to a pointer), which gcc's order looks through. res: the results of f's unit."
+  variable's width or a wider integer type, a pointer's to a pointer), which gcc's order looks through, as it does __builtin_choose_expr
+  and _Generic (chosen-form). res: the results of f's unit."
   [res f]
-  (let [name? (fn [f] (or (symbol? f) (and (seq? f) (= 'c/id (first f)))))]
-    (or (name? f) (and (seq? f) (= 'conv (first f)) (name? (first (chk/unwidened (fn [x] (when (or (seq? x) (symbol? x)) (.get ^IdentityHashMap res x))) f)))))))
+  (let [f (chosen-form res f)]
+    (or (symbol? f) (and (seq? f) (= 'c/id (first f)))
+        (and (seq? f) (= 'conv (first f))
+             (let [g (first (chk/unwidened (fn [x] (when (or (seq? x) (symbol? x)) (.get ^IdentityHashMap res x))) f))]
+               (and (not (identical? g f)) (recur res g)))))))
 
 ;; narrow-marks, the control of the checker's marks (bin/lib/core/cgo's cgo_faults and bin/lib/core/c2r's c2r_faults, each with
 ;; ci-run/order-narrow.c; CI_FAULT plants it in ci): an operation computed in a narrower type ordered as if it was not.
@@ -2127,6 +2143,8 @@
           (= h 'c/expr) (place (first args))
           ;; _Generic's chosen association, an lvalue when it is one (row 19 of the 12-22 leftovers: gcc's 3)
           (= h 'generic) (place (second (generic-chosen f)))
+          ;; __builtin_choose_expr is the operand it chooses, an lvalue when that is one (choose-void)
+          (and (= h '__builtin_choose_expr) (seq (folded-operands f))) (place (first (folded-operands f)))
           (= h '?) {:mode :mem :t t :a (:n (ex f))} ; GNU's lvalue conditional of aggregates
           ;; a part of what a comma leaves of a volatile object, `(f (), v).x`: an access to the part, at the object's own place
           (and (= h 'comma) (volatile-left? f))
@@ -2460,9 +2478,9 @@
   res: the checker's results of f's unit."
   [res f]
   (binding [*u* (assoc *u* :results res)]
-    (loop [f f]
+    (loop [f (chosen-form res f)]
       (cond
-        (and (seq? f) (= 'conv (first f))) (recur (nth f 2 nil))
+        (and (seq? f) (= 'conv (first f))) (recur (chosen-form res (nth f 2 nil)))
         (and (seq? f) ('#{sizeof sizeof-type} (first f))) (let [r (ex-res f)] (boolean (and r (nil? (:v r)))))
         (and (seq? f) (= 'comma (first f)) (> (count f) 2))
         (boolean (and (some effects? (butlast (rest f))) (not (effects? (last f)))))
@@ -2657,6 +2675,7 @@
                      (= h 'conv) (if (some-> (ty f) vm?) both (value (second args)))
                      (= h 'lit) (value (second args))
                      (= h 'generic) (if-let [c (some #(when (= :chosen (ex-res %)) %) args)] (value (second c)) both)
+                     (and (= h '__builtin_choose_expr) (seq (folded-operands f))) (value (first (folded-operands f)))
                      (or (member? h) ('#{aget -> arbace.core/deref} h))
                      (let [t (ty f) [fx rd] (place f)]
                        (cond (and t (= :array (:k (unq t)))) [fx rd]
@@ -2712,6 +2731,7 @@
             (and (= h 'conv) (= 3 n) (not= :void (:k u))) (recur b (on b) pre)
             (and (#{'c/expr} h) (= 2 n)) (recur a through pre)
             (and (= h 'generic) (some #(when (= :chosen (ex-res %)) %) (drop 2 f))) (recur (second (some #(when (= :chosen (ex-res %)) %) (drop 2 f))) through pre)
+            (and (= h '__builtin_choose_expr) (seq (folded-operands f))) (recur (first (folded-operands f)) through pre)
             (and (= h '+) (= 2 n) arith?) (recur a (on a) pre)
             ;; -(-x), ~~x
             (and ('#{- bit-not} h) (= 2 n) arith? (seq? a) (= h (first a)) (= 2 (count a))) (recur (second a) (on a) pre)
@@ -2738,7 +2758,7 @@
   statements, what a constant condition or a comma leaves of it asked in its place, or a member of one (copied-member?)."
   [f]
   (loop [g f]
-    (let [k (when (seq? g) (first g))]
+    (let [g (chosen-form (:results *u*) g) k (when (seq? g) (first g))]
       (cond (= k '?) (let [c (:v (or (lit-res (second g)) (ex-res (second g))))
                            c (if (char? c) (int (char c)) c)]
                        ;; (one of a constant is the arm it chooses)
@@ -4024,7 +4044,9 @@
       ;; item 377's round (decision 86): the operand its constant condition chooses (folded-operands), built (ex* builds the
       ;; checker's constant but where the operand has an effect, part-effects?), as gcc's parser takes that operand itself; a
       ;; condition with no value is left to the call, as before
-      "__builtin_choose_expr" (when-let [a (first (folded-operands (cons (symbol nm) args)))] (conv (ex a) t))
+      "__builtin_choose_expr" (when-let [a (first (folded-operands (cons (symbol nm) args)))]
+                                ;; (an array or a function: its address, as ex gives it)
+                                (let [x (ex a)] (if (#{:array :fn} (:k (unq t))) x (conv x t))))
       ;; after-tag 276 (SPEC §7.9): va_list is x86-64's struct __va_list_tag[1] (the checker's va-list-forms); each builtin takes
       ;; the operand's decayed value, the tag's address A. va_start: gp_offset 48 and fp_offset 176 at A (one u64: every register
       ;; used up, SysV's overflow path), the first variadic slot at A+8 (overflow_arg_area, ci's cursor); A evaluated once
@@ -6072,6 +6094,7 @@
                     (and (seq? a) (or (= 'aget (first a)) (str/starts-with? (str (first a)) ".-"))) (walk-base (second a))
                     ;; _Generic's associations, the chosen one among them (row 19: `&_Generic (1.0, double: g)`)
                     (and (seq? a) (= 'generic (first a))) (doseq [x (drop 2 a) :when (vector? x)] (walk-base (second x)))
+                    (and (seq? a) (= '__builtin_choose_expr (first a))) (doseq [x (drop 2 a)] (walk-base x))
                     ;; `&__real__ i`, i a real object: i's own address
                     (and (seq? a) ('#{real c/expr} (first a))) (walk-base (second a))
                     :else nil))]

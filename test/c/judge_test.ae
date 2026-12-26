@@ -532,6 +532,9 @@
 (deftest complex-order-run
   (is (= 0 (sh-status {} "bin/ci" "run" "test/c/judge/complex-order-run.c"))))
 
+(deftest chosen-operand-run
+  (is (= 0 (sh-status {} "bin/ci" "run" "test/c/judge/chosen-operand-run.c"))))
+
 ;; c-byval-1222: an object aligned above 16 by value, returned, by va_arg, as a temporary; a long double's classifications and their flags
 
 (deftest byval-align-run
@@ -4543,6 +4546,39 @@
             (str "(fn " (id "other") " \"other\")") (str "(fnalias " (id "other") " " (id "target") ")")] added))
     (is (= plain (str/join "" (map #(str % "\n") (remove (set added) (str/split-lines named))))))
     (is (= [plain named] [(direct false) (direct true)]))))
+
+(deftest chosen-operand-order
+  ;; c-cures-1226: what __builtin_choose_expr or _Generic chose is the operand itself to gcc's parser, so its order is the operand's own
+  ;; (`_Generic (0, int: i) + f (&i)` reads i after the call), and a place where it is one. ci builds the program that has the operand
+  ;; alone, node for node; and the core's unit lowers to the program it was. chosen-operand-run.c runs them beside the plain ones.
+  (let [w (str (System/getProperty "user.dir") "/.tmp/ci-judge-test-chosen")
+        h (host/load-host "test/c/host")
+        b #(deref (ns-resolve 'arbace.c.build %))
+        tu (fn [text] (put-files w {"t.c" text}) ((requiring-resolve 'arbace.kernel.cstruct/read-tu) h ["-std=gnu23"] w "t.c"))
+        nodes (fn [t] ((b 'link-text) [((b 'unit-fragment) (:unit t))] :libc-start true))
+        text (fn [body x] (str "struct s { int a, b; }; extern int gone (int *), never;\nstatic int f (int *p) { return ++*p; }\n"
+                               "int main (void) { int x = 1, y = 2, i = 0, a[2] = { 3, 4 }; struct s s = { 5, 6 }; "
+                               (.replace ^String body "KEPT" ^String x) " }\n"))
+        choices (fn [kept] (for [[k dead] [["1" "(void) 0"] ["1" "gone (&never)"] ["0" "3"]]
+                                 c [(str "__builtin_choose_expr (" k ", " (if (= k "1") (str kept ", " dead) (str dead ", " kept)) ")")
+                                    (str "_Generic (" k ", int: " kept ", char *: " dead ")")]] c))]
+    (doseq [[body kept]
+            [["return KEPT + f (&i);" "i"] ["return KEPT + 1 + f (&i);" "i"] ["return f (&i) - KEPT;" "i"] ["return (long) KEPT + f (&i) > 1;" "i"]
+             ["return i - KEPT;" "(f (&i), 0)"] ["return KEPT;" "i + 1 + f (&i)"] ["a[f (&i) - 1] = KEPT; return a[0];" "i"]
+             ["KEPT += 7; return x * 10 + y;" "x"] ["int *p = &KEPT; *p = 9; return x;" "x"] ["KEPT.b++; return s.b;" "s"] ["return KEPT.b;" "s"]
+             ["return KEPT[1] + (int) sizeof KEPT;" "a"] ["KEPT[1] = 5; return a[1];" "a"] ["KEPT = f (&i); return a[0] + a[1];" "a[i]"]
+             ["return KEPT (&i) + i;" "f"]]
+            choice (choices kept) :let [t (tu (text body choice))]]
+      (is (= :ok (:status t)) (str choice " " body " " (:message t)))
+      (is (= (nodes (tu (text body kept))) (nodes t)) (str choice " " body))
+      ;; the core has no void operand of a builtin yet: such a choice's unit is refused there, by the judge's own words
+      (when-not (re-find #"choose_expr.*\(void\) 0" choice)
+        (is (= :pass (first ((requiring-resolve 'arbace.kernel.cstruct/judge) (with-meta [t] {:library true}) "t"))) (str choice " " body))))
+    ;; the mutant: the choice an opaque value, as before, read before the call
+    (doseq [choice (choices "i")]
+      (is (not= (nodes (tu (text "return KEPT + f (&i);" "i")))
+                (with-redefs-fn {(ns-resolve 'arbace.c.build 'chosen-form) (fn [_ f] f)} #(nodes (tu (text "return KEPT + f (&i);" choice)))))
+          choice))))
 
 (deftest link-884-run
   ;; queue 885 (884's run/, gcc's answers; after-tags 295 and 296, 884's y's): each program read, linked with musl under its id (C's

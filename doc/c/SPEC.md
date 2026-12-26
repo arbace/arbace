@@ -3687,7 +3687,9 @@ arbace/repr/c/host.ae's row of `-ftrapv` says this since c-options-1224 (it had 
   subtracted from a complex variable is evaluated last where the real part alone is taken (`double d = gd () + z` reads z first: 4, `gd () -
   z` 2; a complex object given the same is 104 and -98; `gd () * z` and `gd () == z` keep the source's order; operand-order.c); an assignment takes
   its place before the call on its right (`arr[ix] = fi ()` stores to arr[0]), a compound one after it (`arr[ix] += fi ()`
-  updates arr[2]; place-order.c).
+  updates arr[2]; place-order.c). What `__builtin_choose_expr` or `_Generic` chose is the operand itself, as gcc's parser has it (c-cures-1226;
+  build.ae's `chosen-form`, reorder.ae's `chosen-at`): `_Generic (0, int: i) + f (&i)` reads i after the call, and either is a place where the
+  operand is one (test/c/judge/chosen-operand-run.c).
 - **An assignment's order is gcc's** (c-assign-order-1224, of the same ruling; build.ae's `store-order`, asked by ci's `assign` and by
   the core's raising, so that cgo and c2r follow it). gcc 15.2's gimplify.cc (`gimplify_modify_expr`) takes the right side first,
   down to what a single statement still holds, then the place, then the statement. Measured with 340 forms at -O0 and -O2,
