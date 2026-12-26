@@ -5027,3 +5027,10 @@ Branch crt-wait-forever-1224 from main 59e4f6a653: f891df8f8c. Two of crt's rows
 - **How the second was found:** 800 random functions of gotos, loops, switches and statement expressions, each run by ci and, as printed Rust, by a small interpreter on the Mac; this was the one difference.
 - **Considered:** renaming the inner object instead of a block. Not taken: the text would carry names the C does not have, and the block is what the C says.
 - **Checked:** on the merged head with gcc 15.2 and rustc 1.99.1 the object fixtures object-hidden-name.c and object-ends.c equal gcc's objects, and each one's fault is refused. On the Mac: the compile check, `bin/core-kernel check` and the two controls, 0 failed; both hosted samples' Rust equal to ci in the interpreter. Still to run: the whole of `c2r-sample` with rustc, which is a step of the final proofs. No executable's key holds these files.
+
+## 2026-12-26 03:34 UTC: rv64i's check: three programs without rows, and a linux-check that wrote to the host's /tmp
+
+- **The rows:** linux-file-advice, linux-host-map and linux-shared-atomic came to main on 2026-12-25 without their rows in test/asm/rv64i-results-riscv64.edn and test/asm/rv64i/known.edn; recorded now (9 lines, 3 programs), no other row changed.
+- **The host's /tmp:** test/asm/rv64i/linux_programs.bash gave its runs no /tmp of their own (RV64I_TMPDIR), as check.bash does. Its linux-tmp then left the file rv64i-tmp-probe in the host's /tmp, and by that file the next `bin/rv64i check` failed: it is what the check asks to see that a program is confined. The gate's step runs `linux-check` after `check`, so a gate could redden the next one. The script now confines its runs in its work directory, and linux-tmp's status counts only when its file is found there.
+- **How it was found:** the kernel's work ran rv64i's whole check beside a change of the emulator; the file was of 2026-12-25 07:39, a run by hand of the same script. The file was removed.
+- **Checked:** `bin/rv64i check` once, exit 0; `bin/rv64i linux-check`, exit 0, 13 of 13 programs, its 14 controls fail as they must, and no file in the host's /tmp afterwards.
