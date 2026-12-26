@@ -4392,7 +4392,10 @@
       (= kind :break) (list 'break (use-label! (:break fr)))
       :else ((:continue fr)))))
 
-(defn- terminates? "Whether control never leaves the statement form s." [s]
+(defn- terminates?
+  "Whether control never leaves the statement form s. A labelled block one of whose statements breaks out of it is left at its end,
+  whatever its last statement is (a switch's, whose last arm that does something ends in `break`). C2R_FAULT ends-label: not asked."
+  [s]
   (and (seq? s)
        (case (first s)
          (return break continue c2r$goto) true
@@ -4401,7 +4404,10 @@
          if (and (some #(and (seq? %) (= 'else (first %))) s)
                  (let [els (last s)] (and (seq? els) (= 'else (first els))
                                           (terminates? (last (butlast s))) (terminates? (last els)))))
-         do (terminates? (last s))
+         do (and (terminates? (last s))
+                 (let [l (second s)]
+                   (or (not (and (seq? l) (= 'quote (first l)))) (fault? "ends-label")
+                       (not-any? #(and (seq? %) (= 'break (first %)) (= l (second %))) (tree-seq coll? seq (nnext s))))))
          false)))
 
 (defn- noreturn-form? [s]
@@ -4428,11 +4434,22 @@
 ;; finished: whoever splices a scope's statements into another block encloses them first, whoever moves them refuses.
 (defn- guard-marker? [s] (and (vector? s) (= :guard (first s))))
 
+(defn- hides?
+  "Whether one of the statements STMTS declares a name that another object of the function has too (an over-aligned one's is its wrapper's,
+  field-0), or a function of the unit's, defined or declared (:fnames)."
+  [stmts]
+  (let [plain (fn [s] (str/replace (str s) #"\.0$" ""))
+        ds (keep #(when (and (vector? %) (= :let (first %))) (plain (:sym (second %)))) stmts)]
+    (and (seq ds) (let [held (frequencies (map plain (vals (:names @*f*))))]
+                    (boolean (some #(or (> (long (get held % 0)) 1) (contains? (:fnames *p*) %)) ds))))))
+
 (defn- enclose
   "Statements of a C scope that end before their Rust block does: in a block of their own when a guard is among them (its
-  handler runs where the scope ends). C2R_FAULT cleanup-scope: never."
+  handler runs where the scope ends), or a declaration that would hide another object's name from what follows the scope (`int k = 1; ({ int k
+  = 2; put (k); }); put (k);` read the inner k twice: SPEC §62). C2R_FAULT cleanup-scope: not for a guard; stmt-scope: not for a name."
   [stmts]
-  (if (and (some guard-marker? stmts) (not (fault? "cleanup-scope"))) [(apply list 'do (resolve-labels stmts))] stmts))
+  (if (or (and (some guard-marker? stmts) (not (fault? "cleanup-scope"))) (and (hides? stmts) (not (fault? "stmt-scope"))))
+    [(apply list 'do (resolve-labels stmts))] stmts))
 
 (defn- cleanup-guard
   "An scf.cleanup's guard: its handler's call in a closure, each address of a local it takes computed before the closure (which
@@ -7603,12 +7620,14 @@
                                   n (list* (:c.name a) (get-in a [:c.res :name]) (get-in a [:entry :name]) (mapcat (fn [[_ x]] (when (map? x) [(:name x) (get-in x [:entry :name])])) (when (map? (:c.sub a)) (:c.sub a))))
                                   :when (string? n)]
                               (bare (rust-name n)))))
+        ;; the functions' names, defined or declared, which a local may hide (hides?)
+        fnames (set (concat (map #(str (get rname %)) defined) (map #(str (ext-name %)) fs-fns)))
         externs (atom {})
         own-abort (own-abort? fns defined vars)
         statics (atom (vec (concat (sort ext-vars) (sort (remove #(or (ext-vars %) (and (shim-own %) (not (fault? "shim-static-dup")))) (into used-vars asm-vars))))))
         rt (atom #{})]
     (binding [facts/*ctx* (facts-of {:recs recs :uchar uchar})
-              *p* {:refs rplan :enames (set (mapcat #(obj-refs (:op %)) fns)) :cnames cnames :accs (atom {}) :imms imms :imm-refs imm-refs :u u :outline outline :outlined (atom {}) :otypes otypes :otags otags :btypes btypes :dtags dtags :benums benums :adj-tds adj-tds :shim-own (if (fault? "shim-static-dup") {} shim-own)
+              *p* {:refs rplan :enames (set (mapcat #(obj-refs (:op %)) fns)) :cnames cnames :fnames fnames :accs (atom {}) :imms imms :imm-refs imm-refs :u u :outline outline :outlined (atom {}) :otypes otypes :otags otags :btypes btypes :dtags dtags :benums benums :adj-tds adj-tds :shim-own (if (fault? "shim-static-dup") {} shim-own)
                    :labels labels
                    ;; (weak-ref!) the names the unit declares weak, or a weakref, and does not define: an object alone's, and a
                    ;; program's or a pair's that neither musl nor the other unit (:others) defines (a18, d09: no link)
