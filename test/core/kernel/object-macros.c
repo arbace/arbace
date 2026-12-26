@@ -14,21 +14,26 @@
 extern void trace(int);
 extern int settings;
 
-/* parts of 3 and more are given once each: the inner loops' steps give up, so none has a second round */
+/* parts of 3 and more are given once each: the inner loops' steps give up, so none has a second round; each step's label stands at
+   the end of its own body, behind a continue */
 int given(int n) {
   int sum = 0;
   for (int i = 0; i < n; i++) {
-    for (int part = i * 3; part > 2; ({ goto spent; }))
-      if (0) {
-spent:
+    for (int part = i * 3; part > 2; ({ goto spent; })) {
+      if (part == 6) continue;
+      for (trace(part); sum < 9; ({ goto small; })) {
+        sum += 2;
+        continue;
+small:
         break;
-      } else {
-        if (part == 6) continue;
-        for (trace(part); sum < 9; ({ goto small; })) if (0) { small: break; } else sum += 2;
-        if (part == 12) break;
-        sum += part;
-        if (part > 14) return -sum;
       }
+      if (part == 12) break;
+      sum += part;
+      if (part > 14) return -sum;
+      continue;
+spent:
+      break;
+    }
     sum++;
   }
   return sum;
