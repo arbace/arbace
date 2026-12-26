@@ -6,7 +6,7 @@ int twice(char *, const char *, ...); void *return_of(void *);
 int main(void) {
   printf("%d %d\n", sum_modes(), empty());
   for (int i = 0; i < 4; i++) printf("%d ", limited());
-  printf("\n%d %d %d %d\n", which('T' << 8 | 16), which('T' << 8 | 32), which('U' << 8 | 16), which(1));
+  printf("\n%d %d %d %d %d\n", which(316), which(324), which(516), which(48), which(1));
   printf("%d %d %d\n", kinds(5, 6, "x", 7), in_register(40, 3), slot_sum());
   char *a = reserve(40), *b = reserve(20), *c = reserve(20);
   printf("%d %d %d %d %d\n", (int)(a - pool), (int)(b - pool), c == 0, (int)(pool_end - (unsigned long)pool), second_of());

@@ -1,46 +1,47 @@
-/* K3-S7's road to the boot (doc/core/SPEC.md §15.20): what the kernel's macros write around the language: scoped_guard's loop, whose
-   step jumps to a label that breaks it; wait_event's statement expression with a label of its own; a
+/* K3-S7's road to the boot (doc/core/SPEC.md §15.20): what macros write around the language: a loop
+   whose step is a jump to a label of its own body, which leaves the loop; a statement expression with a label of its own, twice in a function; a
    lock's return address given to a parameter nothing reads; a _Bool updated; a parameter named as an object another unit
    defines; a conditional of constants under an operator.
    Judged by core-kernel c2r-objects-judge against gcc's object of this file, linked with object-macros.main.c.
    Arbace's own, EPL-1.0. */
 /* c2r-mutant: step-break */
 /* c2r-mutant: local-labels */
+/* c2r-no-text: naked_asm */
 /* c2r-mutant: frame-dead */
 /* c2r-mutant: bool-update */
 /* c2r-mutant: shadow-extern */
 /* c2r-mutant: cond-lit */
 extern void trace(int);
 extern int settings;
-static int depth;
-static inline int take(int k) { depth++; trace(k); return k; }
-static inline void drop(int *k) { if (*k) { depth--; trace(-*k); } }
-#define GLUE(a, b) a##b
-#define LABEL(n) GLUE(guard_out_, n)
-#define SCOPED_(k, L) for (int scope __attribute__((__cleanup__(drop))) = take(k); scope || !0; ({ goto L; })) if (0) { L: break; } else
-#define SCOPED(k) SCOPED_(k, LABEL(__LINE__))
 
-int guarded(int n) {
+/* parts of 3 and more are given once each: the inner loops' steps give up, so none has a second round */
+int given(int n) {
   int sum = 0;
-  SCOPED(1) { sum += depth; if (n == 1) return sum * 10 + depth; }
   for (int i = 0; i < n; i++) {
-    SCOPED(2) {
-      if (i == 1) continue;
-      SCOPED(3) sum += depth * 10;
-      if (i == 3) break;
-      sum++;
-    }
-    if (i == 4) break;
+    for (int part = i * 3; part > 2; ({ goto spent; }))
+      if (0) {
+spent:
+        break;
+      } else {
+        if (part == 6) continue;
+        for (trace(part); sum < 9; ({ goto small; })) if (0) { small: break; } else sum += 2;
+        if (part == 12) break;
+        sum += part;
+        if (part > 14) return -sum;
+      }
+    sum++;
   }
-  return sum * 10 + depth;
+  return sum;
 }
 
-static int ticks;
-#define WAIT(cond, stop) ({ __label__ out; int r = 7; for (;;) { if (cond) break; if (stop) { r = -1; goto out; } ticks++; } trace(ticks); out: r; })
-int waits(int a, int b) {
-  ticks = 0;
-  int x = WAIT(ticks > a, ticks > b);
-  return x * 100 + ticks;
+/* how many times it was asked, and a hundred if that helped: the answer is chosen before the label, the value made after it */
+#define TRIES(what, most) ({ __label__ over; int n_ = 0, won_ = 1; do { n_++; if (what) goto over; } while (n_ < (most)); won_ = 0; over: won_ * 100 + n_; })
+static int asked;
+static int ready(int after) { return ++asked > after; }
+int tries(int a, int most) {
+  asked = 0;
+  int first = TRIES(ready(a), most), second = TRIES(ready(a + 4), 3);
+  return first * 1000 + second;
 }
 
 static int locked(int *p, unsigned long ip) { return (*p)++; }
@@ -60,7 +61,7 @@ int flagged(int a, int b) {
 int configure(int settings) { return settings + 1; }
 int configured(void) { return configure(settings); }
 
-/* a size that is a statement's constant conditional, then arithmetic on it (COMMAND_LINE_SIZE's shape) */
+/* a size that is a statement's constant conditional, then arithmetic on it */
 #define SIZE() ({ int big = sizeof(long) > 4; big; }) ? 1021UL : 23UL
 unsigned long room(unsigned long used) { return (SIZE()) - 21 - used; }
 unsigned long pick(int v) { return (v ? v > 9 ? 5UL : 6UL : 7UL) * 3; }

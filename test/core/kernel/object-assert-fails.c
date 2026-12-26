@@ -4,5 +4,6 @@
 /* c2r-refused: an assertion that fails for every answer */
 /* c2r-no-undef: bad */
 /* c2r-mutant: assert-undecided */
-#define ASSERT(c) do { __attribute__((__noreturn__)) extern void bad(void) __attribute__((__error__("bad"))); if (!(c)) bad(); } while (0)
+void bad(void) __attribute__((__error__("bad")));
+#define ASSERT(c) if (!(c)) bad()
 int fails(int a) { int k = 5; k = a; ASSERT(0 && __builtin_constant_p(k)); return k; }

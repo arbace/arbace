@@ -5,6 +5,7 @@
    asm takes a parameter as an immediate, which no wrapper of it can call. Judged by
    core-kernel c2r-objects-judge against gcc's object of this file, linked with object-path.main.c.
    Arbace's own, EPL-1.0. */
+/* c2r-asm: shim */
 /* c2r-mutant: cleanup */
 /* c2r-mutant: cleanup-scope */
 /* c2r-mutant: cleanup-exit */
@@ -106,9 +107,11 @@ int aligned_low(int i) {
   return low(page, 128) + low(&counted, 64) + low(own, 32) + low(&last, 32) + own[0] * 10 + last;
 }
 
-static inline __attribute__((__always_inline__)) void *near_ptr(void *p) {
-  asm("leaq %c1(%%rip), %0" : "=r" (p) : "i" (p));
-  return p;
+/* an element's address from the instruction's own: the array and the element are both the text's, no register's */
+static inline __attribute__((__always_inline__)) int *element(const void *of, int n) {
+  int *at;
+  asm("leaq %c1+4*%c2(%%rip), %0" : "=r" (at) : "i" (of), "i" (n));
+  return at;
 }
 static inline __attribute__((__always_inline__)) int plus_imm(int v, unsigned short k) {
   asm("addl %1, %0" : "+r" (v) : "i" (k) : "cc");
@@ -117,9 +120,9 @@ static inline __attribute__((__always_inline__)) int plus_imm(int v, unsigned sh
 extern __attribute__((__visibility__("hidden"))) void trace_end(void);
 static int table[3] = { 4, 5, 6 }, lone = 8;
 int near_sum(int i) {
-  int *t = near_ptr(table), *c = (int *)near_ptr((void *)(unsigned long)&lone);
-  t[0]++;
-  return t[i] + (c == &lone) + *c + (near_ptr(trace_end) == (void *)trace_end) + plus_imm(i, LEAF << 4) + plus_imm(i, 7)
+  int *t = element(table, 1), *c = element((const void *)(unsigned long)&lone, 0);
+  t[-1]++;
+  return t[i - 1] + (c == &lone) + *c + (element(trace_end, 0) == (void *)trace_end) + plus_imm(i, LEAF << 4) + plus_imm(i, 7)
     + plus_imm(1, 7) + table[0];
 }
 
