@@ -5043,3 +5043,11 @@ Branch crt-wait-forever-1224 from main 59e4f6a653: f891df8f8c. Two of crt's rows
 - **Whom it had hurt:** a sieve over the 4,330 recorded C files and the 539 units of the kernel demo found no recorded pass that was wrong (the one recorded program of this shape is the one that failed) and four kernel functions in units never booted as Rust.
 - **With it, from the arm64 host:** the fixture c2r-stmt-scope.c widened to the `for` whose declaration hides a name (c2r-for-scope-1226 a8a60514b5; no code: the cure landed before).
 - **Checked:** object-ptr-chain.c equal to gcc's object at two levels, its control `ptr-chain` refused; c-ptr-chain.c through c2r's and cgo's samples equal to gcc's answers, its control refused; c2r-stmt-scope.c's row of the sample.
+
+## 2026-12-26 06:35 UTC: The structured C dialect's sample is green again: a sizeof's variable length array is an operation
+
+- **cstruct-sample was red on main** since 6e77f8af24 (12-25 01:30 UTC, pointers to variable length arrays): its row cstruct-seq.c wanted two calls kept as data and found one. No effect was lost: since that commit the raise makes the size in `sizeof(int[f(1)])` a region of the query, so the call is an operation of its own.
+- **A small gap that came with it, cured:** `evaluated-leaves` skipped every operation with regions, so in `sizeof(int (*[n])[f(1)])` the call of f, data still, was listed nowhere. It is listed now; the row has a line for it and wants its two leaves again (doc/core/SPEC.md §11).
+- **Why it stood red for a day:** the landings' light checks didn't run cstruct-sample, an essential gate step; they do since 06:03 UTC of 12-26.
+- **Found by** the arm64 host, which bisected and cured it (cstruct-seq-1226 8b778df3fc).
+- **Checked:** cstruct-sample, the compile check and core-kernel check at 0 failed on arm64; cstruct-sample and the light checks on amd64 at the landing.
