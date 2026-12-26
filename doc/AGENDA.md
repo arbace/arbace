@@ -1,6 +1,6 @@
 # Agenda
 
-Where the work stands (2026-12-25). This file is rewritten as things change. The history is in
+Where the work stands (2026-12-26, morning). This file is rewritten as things change. The history is in
 [JOURNAL.md](JOURNAL.md), which started over at the tag `arbace-reaps-18-crops-v1`, in the journals at the tags, and in arbace-2026
 (the end of this file).
 
@@ -9,12 +9,15 @@ Where the work stands (2026-12-25). This file is rewritten as things change. The
 The user's goal of 2026-12-22, **all the engineering done for the core plan** (doc/core/PLAN.md, CR0 to CR12 with CR4b and CR9b, K2 and
 K3), is reached with the last C++ round (doc/JOURNAL.md, 2026-12-25): every slice built, read by someone other than its author, its
 findings fixed, and merged. What a program can still meet is listed in [core/LIMITS.md](core/LIMITS.md), the sizes the core was measured
-at in [core/BOUNDS.md](core/BOUNDS.md). The whole corpora, the gate's build and `bin/gate` haven't run on it yet.
+at in [core/BOUNDS.md](core/BOUNDS.md). `bin/gate` and the whole corpora haven't run on it yet.
 
 **Under way, allowed by the user on 2026-12-25** (in place of "Wait for me", 2026-12-24): the final proofs, reduced to 120 jobs, 116 hours of them,
 about 34 hours of this host (an upper bound; two thirds are estimates) beside about 6 of the Mac's arm64. In order:
 
 1. **Block A**, about 12 hours: records renewed, the quick checks, the program built from main's tree, the essential gate on it, the fixpoint.
+   Under way since 12-25: the program built and passed in the night; javac's tool didn't link (an object over Go's 4 GiB), cured by leaving
+   DWARF out. The user, 12-26: that cure and the C checker's six (c-cures-1226) go into main together, with one rebuild for both. The Mac's 20
+   arm64 rows have run and are settled; five of them run again on the rebuilt program.
    **The user decides on a tag here** (2026-12-25, in place of "after stage 3"): with one, the gate's full steps run only inside its clean run.
 2. **The new seed**, on the user's word; its release is asked again. C's corpora wait for it: its stage 0 reads C faster.
 3. **Block B**, about 6 hours: what no gate step runs, the plan's exit proofs among them.
@@ -44,6 +47,14 @@ main/linux-lts at b7f209a994). arm64's variant comes later: the Mac can't boot a
 of its user programs, represented in Arbace alone from the ground up: a contemporary Lisp machine whose whole software stack is of one kind. Both show the language and
 the platform. So the same forms serve both, and each step is counted twice: as Rust, and as Arbace's forms built by Arbace's own tools.
 
+**Where it stands (2026-12-26):** the work is on the branch kernel-next, which goes to main after the proofs. The minimal kernel is built without make,
+byte for byte; Alpine's whole configuration, in C, boots to OpenRC's halt, on the processor and on Arbace's own amd64 machine. Files are printed as Rust by
+the batch; their records are made at one head, after the cures of the silent faults that readings and random programs found in the night.
+
+**The userspace (the user, 2026-12-26; doc/core/KERNEL-USERLAND-SURVEY.md on kernel-next):** a Lisp machine, step by step: Arbace is process 1 with its REPL
+at the console, no login, no other program on the disk; then the REPL holds its own kernel's forms. The first step runs in the demo. No downloads for now
+(Alpine's packages, busybox's and sed's sources); Alpine's hardening options in the Rust units later, one by one.
+
 ## After the proofs, in rough order
 
 1. **What the tag waits for or allows**: Go's compile-only full prints in gofmt's layout (after the tag); the oracle run that records
@@ -53,8 +64,9 @@ the platform. So the same forms serve both, and each step is counted twice: as R
    2026-12-20 and 12-21 as one chain of branches (box-b0 to box-b7-1220, db6e7f2617); it is merged anew onto main after the new seed.
 3. **The extensions the user put after the goal** (2026-12-24, 12-25): Java to Go made idiomatic, with Rust's ownership design; C's inline
    assembly (a dozen shapes on amd64); sockets for C programs, off unless a run allows them; position-independent executables; units
-   shared in memory; java.xml; C++'s headers read faster, the preprocessor first; one command that runs a person's own files across languages;
-   faster native code, floating point first; an encoder for arm64's SVE and SME.
+   shared in memory; java.xml; C++'s headers read faster, the preprocessor first; faster native code, floating point first. Built during the
+   proofs and merged after them: `bin/arbace run|check|build FILE...`, a person's own files across languages, the first file the program, Haskell
+   later (the user, 2026-12-26); an encoder for arm64's SVE and SME.
 4. **World code reflecting on a program's private member**: the JDK's rule (doc/classes/JAVA-CONFORMANCE-SURVEY.md); **j2g's refusal of a
    class absent from the world** (doc/DECISION-j2g-absent-class.md, decided 2026-12-12).
 5. **The nine modules on Arbace** and java.base's completion (doc/go/JAVA-BASE-SURVEY.md), in spare capacity; java.sql's rest and java.prefs
@@ -83,7 +95,7 @@ the platform. So the same forms serve both, and each step is counted twice: as R
 
 ## Decisions pending for the user
 
-- **The final proofs' start**, then the seed's release and the tag, as above.
+- **The tag** at the end of Block A, then the seed's release, as above.
 - **The parts of the nine modules that make no sense on Arbace**, as they are measured.
 - Limits not ruled yet: the rows "not ruled" and "asked" of [core/LIMITS.md](core/LIMITS.md) that this list doesn't name. The user kept as
   limits, 2026-12-25: C's shift past a type's width, programs refused under -pedantic-errors alone, struct members of variable length, copies
