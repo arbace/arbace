@@ -41,6 +41,9 @@
 #                comparing the whole stderr and requiring each own operation, the probe failing a run with no log (L2)
 #   ocaml-fibers-env (CR11-O29 (a)) ocaml-run's ocaml_one: the caller's CORE_OCAML_FIBERS reaches the evaluator's side alone
 #                (with the units and the log), never the reference's; another CORE_OCAML_* reaches neither
+#   hs-control-edit (the final proofs, 2026-12-26) haskell-run's hs_control_edit: a control's place named by its function and what
+#                stands there, found when every value number and :id moved; no place, one place too many, a function the unit lacks
+#                and a change that changes nothing each refused by name, the unit left as it was
 #   hs-aot-fn    (H42's fix round, O2) haskell-run's hs_aot_fn: hsi aot's keys unquoted from Go's %q (\\ and \")
 # RUN_JUDGING_LIB names another directory to source the four files from (the queue's demonstration: the files as before 743,
 # where every case must fail). Usage: test/core/kernel/run-judging-test.bash
@@ -346,6 +349,46 @@ case_hs_cix() {
   [ "$got" = "cix 1 $(wc -c < "$d/n.core")" ] && ok "hs-cix: a unit without a final newline indexed at its size ($got) (L3)" || bad "hs-cix: no final newline: header [$got], the unit $(wc -c < "$d/n.core") bytes"
 }
 
+# hs-control-edit: a control's place in a unit (haskell-run-controls.txt's FIND), the unit's numbers as lowered and all moved by 100
+case_hs_control_edit() {
+  local d=$T/hs-control-edit why= m n u; mkdir -p "$d"
+  declare -F hs_control_edit > /dev/null || { bad "hs-control-edit: no hs_control_edit in $lib/haskell-run"; return; }
+  printf '%s\n' '(op [%9] obj.closure [] :regions [' '(op [%1] core.const [] :attrs {:datum (int 2)} :id 2)' \
+    '(op [%10] core.call-indirect [%1 %10 %1] :id 3)' '] :id 1)' '(op [] unit.global-set [%9] :attrs {:name "f" :reps :L} :id 4)' \
+    '(op [%11] obj.closure [] :regions [' '(op [%12] core.const [] :attrs {:datum (int 2)} :id 6)' \
+    '(op [%13] core.const [] :attrs {:datum (int 2)} :id 7)' '] :id 5)' '(op [] unit.global-set [%11] :attrs {:name "g" :reps :L} :id 8)' > "$d/low"
+  perl -pe 's/%(\d+)/"%" . ($1 + 100)/ge; s/:id (\d+)/":id " . ($1 + 100)/ge' "$d/low" > "$d/moved"
+  # LINE the place's line, WANT the line's text after the change, on both units
+  while IFS='|' read -r find repl n want; do
+    for u in low moved; do
+      cp "$d/$u" "$d/u"; m=$(hs_control_edit "$find" "$repl" "$d/u") || { why+=" [$find on $u: refused: $m]"; continue; }
+      [ "$(diff "$d/$u" "$d/u" | grep -c '^>')" = 1 ] && sed -n "${n}p" "$d/u" | sed 's/%1\([0-9][0-9]\)/%\1/g; s/%0/%/g' | grep -qF -- "$want" ||
+        why+=" [$find on $u: $(diff "$d/$u" "$d/u" | tr '\n' ' ')]"
+    done
+  done <<'EOF'
+in f: core.const [] :attrs {:datum (int 2)}|core.const [] :attrs {:datum (int 3)}|2|(int 3)
+in g 2/2: core.const [] :attrs {:datum (int 2)}|core.const [] :attrs {:datum (int 3)}|8|(int 3)
+core.call-indirect [%a %b %a]|core.call-indirect [%b %a %a]|3|[%10 %1 %1]
+EOF
+  while IFS='|' read -r find repl want; do
+    cp "$d/low" "$d/u"
+    if m=$(hs_control_edit "$find" "$repl" "$d/u"); then why+=" [$find: changed, not refused]"
+    elif [[ $m != *"$want"* ]] || ! cmp -s "$d/low" "$d/u"; then why+=" [$find: $m, not $want]"; fi
+  done <<'EOF'
+(op [%12] core.const [] :attrs {:datum (int 2)} :id 19)|x|no (op [%12]
+core.const [] :attrs {:datum (int 2)}|x|3 places, not 1
+in g: core.const [] :attrs {:datum (int 2)}|x|2 places, not 1
+in g 1/3: core.const [] :attrs {:datum (int 2)}|x|2 places, not 3
+in h: core.const [] :attrs {:datum (int 2)}|x|no function h
+in f: core.const [] :attrs {:datum (int 4)}|x|no core.const
+core.call-indirect [%a %a %b]|x|no core.call-indirect
+in f: core.const [] :attrs {:datum (int 2)}|core.const [] :attrs {:datum (int 2)}|changes nothing
+in f: core.const [] :attrs {:datum (int 2)}|%z|%z of the replacement
+EOF
+  if [ -z "$why" ]; then ok "hs-control-edit: three places found with the numbers as lowered and moved; nine that must be refused refused by name, the unit as it was"
+  else bad "hs-control-edit:$why"; fi
+}
+
 # hs-aot-fn (H42's fix round, O2): hsi aot's registrations made the index's fn lines with each key unquoted from Go's %q as hsi's
 # aotKey spells it: a `\\` operator's key with two backslashes (the sed before it wrote four, never looked up), \" a quote, UTF-8
 # kept, a key with another escape left out
@@ -435,7 +478,7 @@ case_run_record() {
 }
 
 load python-run && { case_py_logs; case_lib_test; }
-load haskell-run && { case_hs_cover; case_hs_summary; case_hs_fallbacks; case_hs_judge; case_hs_lkey; case_hs_libidx; case_hs_cix; case_hs_aot_fn; }
+load haskell-run && { case_hs_cover; case_hs_summary; case_hs_fallbacks; case_hs_judge; case_hs_lkey; case_hs_libidx; case_hs_cix; case_hs_control_edit; case_hs_aot_fn; }
 if [ -f "$lib/run-record" ]; then load run-record; fi
 case_run_record
 # ocaml-fallbacks (queue 794): no fallback to oi silent

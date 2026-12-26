@@ -22878,6 +22878,15 @@ and the units withheld (every closure on hsi's interpreter, the run equal). Two 
 `:drop-op` (no `num.int` in any -O0 program's unit) and `:tag` (its first `obj.new` is the module's `$trModule`, a top-level
 constructor hsi's loader builds).
 
+**A control's place** (since 2026-12-26). A control that changes a unit names its place by what stands there, not by the numbers the
+lowering gives: `in nfib_4 1/2: core.const [] :attrs {:datum (int 2)}` is the first of exactly two such constants in the function
+`nfib_4`, and `%a`, `%b` are any value numbers (`core.call-indirect [%a %b %c %d]`). `:loc` and `:id` are left out: dc9bedda78 gave
+Haskell's operations their binding as `:loc`, and `changed-literal`, whose text ended in the constant's `:id 19`, was no longer
+found. A place that isn't there, or is there another number of times, a function the unit lacks and a change that changes nothing
+each fail the control by name (`hs_control_edit`; run-judging-test's **hs-control-edit**). That failure was printed and ended the run
+with status 1, but the total said "0 failed": the total and the status are now one number. `bin/core-kernel haskell --run --controls
+NAME...` runs the named controls alone.
+
 **Measured** (hscore here; the ratio the evaluator's seconds over hsi's):
 
 | slice | programs | closures on the evaluator | equal | different | timeout | refused (class) | evaluator / hsi |
