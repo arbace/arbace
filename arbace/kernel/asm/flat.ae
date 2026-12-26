@@ -300,13 +300,20 @@
       ret (vec local)
       [next])))
 
+(def ^:private still
+  "The words of whose nodes none can let another thread run: no call, no loop, no yield (§44.11). A word that is not here is taken for one that can,
+  so one new to the tables needs no thought here: at worst its program has marks it could do without."
+  '#{set put let tmp do when trap undef fence st ld atomic-load atomic-store reserve-store
+     add sub mul and or xor shl shr neg not eq ne lt le gt ge cv if wide join lo hi})
 (defn- reserved
   "Whether some place where a thread can resume may stand between a load-reserved and the store-conditional that uses it (§44.11): :all, the mark then
   at every such place of the program, else nil. Such a place is one from which a store-conditional is reached with no load-reserved, clear or system call
-  (which clears) first, and that is a function's entry, a landing, what follows a call, or gone to from itself or from after it in the text. Every place of
-  the program, not these alone: the mark finds that another thread has run by what that thread's own marks have written, so a loop that only stores needs
-  its mark for another's pair. FS the program's functions, each one's places in the text's order."
-  [insn {:keys [bodies landings]}]
+  (which clears) first, and that is a function's entry, a landing, what follows a call, gone to from itself or from after it in the text, or an instruction not
+  known to let nobody run: one that ends otherwise than by going on, to a number or by a condition, or that has a word not in `still`, or any when HOLES,
+  the program asking mach$holes at each load and store. Every place of the program, not these alone: the mark finds that another thread has run by what
+  that thread's own marks have written, so a loop that only stores needs its mark for another's pair. FS the program's functions, each one's places in the
+  text's order."
+  [insn {:keys [bodies landings]} holes]
   (let [has (fn [a ws] (some (fn [s] (some #(and (seq? %) (ws (first %))) (tree-seq seq? seq s))) (:ss (insn a))))
         needs (reduce into #{}
                 (for [[_ b] bodies :let [stores (filter #(has % '#{reserve-store}) b)] :when (seq stores)]
@@ -318,10 +325,16 @@
                         seen)))))
         through (or (some needs (keys bodies)) (some needs (mapcat val landings))
                     (some (fn [[_ b]] (some #(let [x (insn %)] (and (= 'call (first (:end x))) (needs (:next x)))) b)) (when (seq needs) bodies)))
+        inside (when (seq needs)
+                 (or holes (some (fn [a] (let [{[w x :as end] :end ss :ss} (insn a)]
+                                           (or (not (or (nil? end) (= 'br w) (and (= 'goto w) (integer? x))))
+                                               (some #(and (seq? %) (not (still (first %)))) (mapcat #(tree-seq seq? seq %) (if (= 'br w) (cons x ss) ss))))))
+                                 needs)))
         back (some (fn [[_ b]] (let [at (zipmap b (range))]
                                  (some (fn [a] (some #(and (needs %) (at %) (<= (long (at %)) (long (at a)))) (goes-to (insn a)))) b))) (when (seq needs) bodies))]
-    ;; the controls: :reserved-local and :edge-own the marks at the places themselves alone, :reserved-calls a pair with no call between not seen
-    (cond (#{:reserved-local :edge-own} *mutant*) needs (or through (and back (not= *mutant* :reserved-calls))) :all :else nil)))
+    ;; the controls: :reserved-local and :edge-own the marks at the places themselves alone, :reserved-calls a pair with no call between not seen,
+    ;; :reserved-inside a call within an instruction not
+    (cond (#{:reserved-local :edge-own} *mutant*) needs (or through (and inside (not= *mutant* :reserved-inside)) (and back (not= *mutant* :reserved-calls))) :all :else nil)))
 
 (defn- elsewhere? "Whether going to A from the function of ENTRY is going to another function." [{:keys [entries]} entry a]
   (and (entries a) (not= a entry)))
@@ -1563,7 +1576,7 @@
                                (list 'do [(trap (str "a jump by a buffer older than the last one filled at " (hex a) ", at another stack pointer"))])))
                        (give mine) ['(ret)])))
         go (fn [from a next-in-text] (cond (elsewhere? fs entry a) (tail a nil) (= a next-in-text) []
-                                           :else (concat (when (and (:threads *g*) (<= (long a) (long from)) (not (#{:no-yield :edge-own} *mutant*))) (tick)) [(list 'jmp (label a))])))
+                                           :else (concat (when (and (:threads *g*) (<= (long a) (long from)) (not (#{:no-yield :edge-own :reserved-inside} *mutant*))) (tick)) [(list 'jmp (label a))])))
         ;; a call through a register: a trap by name at each target that reads a cell with no defined value here (undef-any-1223,
         ;; `undefined-at`'s :targets), before the jump that the candidates are compared with
         traps-at (fn [a x x1] (for [[g cs] (get-in fs [:targets a])]
@@ -1902,7 +1915,6 @@
               hosts (sort (set (concat (map :host (vals hooks)) (when threads ["yield"]))))
               at (+ (long first-fn) (count es) (count hosts))
               words (filter seq? (for [[_ b] (:bodies fs) a b s (:ss (insn a)) x (tree s)] x))
-              reserved (when threads (reserved insn fs))
               fmas (sort (distinct (keep #(when (= 'fma (first %)) (second %)) words)))
               flows (into {} (for [e es] [e (into {} (for [[a {:keys [ss] :as f}] (flow insn fs sums e)]
                                                        ;; the cells it has to do with, and whether it leaves one without a value
@@ -1911,6 +1923,7 @@
               own (sort (distinct (concat (when (or (seq fmas) (some #(not= :rint (first %)) softs)) [(natives 'clz)]) (when (some #(= :sqrt (first %)) softs) [(natives 'fsqrt)]) (when (some #(= :x87 (first %)) softs) x87/natives)
                                           (keep #(natives (first %)) words))))
               holes (boolean (or holes (some #(= 'st-undef (first %)) words)))
+              reserved (when threads (reserved insn fs holes))
               after (if (:indirect fs) (inc at) at)
               own-end (+ after (count own))
               hole-fn (+ own-end (count fmas) (count softs))
