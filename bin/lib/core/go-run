@@ -60,26 +60,60 @@ go_action() {
 # the merged stdout and stderr (Go's test driver's stream, the test's own verdict); go_one_split set by the caller: OUT.stdout and
 # OUT.stderr apart instead (core against goi, channel by channel: queue 794c, CR11-O26 (a)). Every CORE_GO_* of the caller's
 # environment is unset first: goi's side sees none, the evaluator's only its CORE_GO_LOG (queue 794c). go_core_wrap (the
-# channel-swap control's) runs the evaluator's side through a wrapper.
+# channel-swap control's) runs the evaluator's side through a wrapper. TMO is limited's, or CPU/WALL, limited_cpu's seconds.
+# Beside OUT: OUT.time, the run's seconds "WALL USER SYS", and for a run the limit ended OUT.cut, "KIND WORDS" (KIND wall: at the
+# wall cap, having waited; cpu: killed, at the CPU limit as far as its CPU seconds in WORDS tell: limit.bash on 137)
+go_limited() {
+  local tmo=$1; shift
+  case $tmo in */*) limited_cpu "${tmo%/*}" "${tmo#*/}" "$@" ;; *) limited "$tmo" "$@" ;; esac
+}
 go_one() {
   local exe=$1 froot=$2 ns=$3 unit=$4 out=$5 tmo=$6 st=0 t0 t1 g=${ARBACE_GOROOT:-/root/tamago-go}/test v o1 o2
   local -a clean=()
   shift 6
   for v in $(compgen -e | grep '^CORE_GO_'); do clean+=(-u "$v"); done
   if [ -n "${go_one_split:-}" ]; then o1=$out.stdout; o2=$out.stderr; else o1=$out; o2=$out; fi
+  rm -f "$out.time" "$out.cut"
   t0=$(date +%s.%N)
-  if [ -n "$unit" ]; then
+  { local TIMEFORMAT='%R %U %S'; time if [ -n "$unit" ]; then
     (cd "$g" && export $(go_run_env) && export ARBACE_PATH=${go_front:+$go_front:}$root GOMEMLIMIT=${GOI_GOMEMLIMIT:-1500MiB} &&
-       if [ "$o1" = "$o2" ]; then limited "$tmo" env "${clean[@]}" CORE_GO_LOG="$out.log" ${go_core_wrap:+"$go_core_wrap"} "$exe" -m arbace.kernel.corego "$froot" "$ns" "$unit" "$@" < /dev/null > "$o1" 2>&1
-       else limited "$tmo" env "${clean[@]}" CORE_GO_LOG="$out.log" ${go_core_wrap:+"$go_core_wrap"} "$exe" -m arbace.kernel.corego "$froot" "$ns" "$unit" "$@" < /dev/null > "$o1" 2> "$o2"; fi) || st=$?
+       if [ "$o1" = "$o2" ]; then go_limited "$tmo" env "${clean[@]}" CORE_GO_LOG="$out.log" ${go_core_wrap:+"$go_core_wrap"} "$exe" -m arbace.kernel.corego "$froot" "$ns" "$unit" "$@" < /dev/null > "$o1" 2>&1
+       else go_limited "$tmo" env "${clean[@]}" CORE_GO_LOG="$out.log" ${go_core_wrap:+"$go_core_wrap"} "$exe" -m arbace.kernel.corego "$froot" "$ns" "$unit" "$@" < /dev/null > "$o1" 2> "$o2"; fi) || st=$?
   else
     (cd "$g" && export $(go_run_env) && export ARBACE_PATH=${go_front:+$go_front:}$root GOMEMLIMIT=${GOI_GOMEMLIMIT:-1500MiB} &&
-       if [ "$o1" = "$o2" ]; then limited "$tmo" env "${clean[@]}" "$exe" -m arbace.go.run "$froot" "$ns" "$@" < /dev/null > "$o1" 2>&1
-       else limited "$tmo" env "${clean[@]}" "$exe" -m arbace.go.run "$froot" "$ns" "$@" < /dev/null > "$o1" 2> "$o2"; fi) || st=$?
-  fi
-  case $st in 124|137|152) st=limit ;; esac
+       if [ "$o1" = "$o2" ]; then go_limited "$tmo" env "${clean[@]}" "$exe" -m arbace.go.run "$froot" "$ns" "$@" < /dev/null > "$o1" 2>&1
+       else go_limited "$tmo" env "${clean[@]}" "$exe" -m arbace.go.run "$froot" "$ns" "$@" < /dev/null > "$o1" 2> "$o2"; fi) || st=$?
+  fi; } 2> "$out.time"
+  case $st in
+    124|137|152)
+      case $tmo in */*) v=$tmo ;; *) v=$((tmo * 5))/$((tmo * 20)) ;; esac
+      awk -v w="${v#*/}" -v c="${v%/*}" '{ l = $0 } END { split(l, t, " "); u = t[2] + t[3]
+        if (t[1] >= w) printf "wall cut off after %d s, waiting (%.1f s of CPU)\n", t[1], u
+        else printf "cpu cut off after %d s, killed at %.1f s of CPU (the limit %d s)\n", t[1], u, c }' "$out.time" > "$out.cut"
+      st=limit ;;
+  esac
   t1=$(date +%s.%N)
   echo "$st $(echo "$t1 - $t0" | bc)"
+}
+
+# go_cut D: how the limit ended a run judged in D, the evaluator's or goi's ("the evaluator's run cut off after ..."); status 1 and
+# nothing when it ended neither. Asked before any other verdict: a run cut off has shown nothing, neither a difference nor whose a
+# function is (15 of the go-run-sample's controls failed as "not on the evaluator" at load 36, 2026-12-26, and three passed)
+go_cut() {
+  if [ -e "$1/core.out.cut" ]; then echo "the evaluator's run $(cut -d' ' -f2- "$1/core.out.cut")"
+  elif [ -e "$1/goi.out.cut" ]; then echo "goi's run $(cut -d' ' -f2- "$1/goi.out.cut")"
+  else return 1; fi
+}
+
+# go_control_limit OUT [blocks]: a control's limit CPU/WALL from the time of its sample's own run, the unit unchanged, beside it
+# (OUT.time): four times the run's CPU, 50 s at least (what the sample's run may take), the wall cap four times that. It costs
+# nothing: a control ends by itself. One that blocks is ended by the wall cap: four times the run's wall time, 40 s at least
+go_control_limit() {
+  local t; t=$(tail -1 "$1.time" 2>/dev/null)
+  awk -v t="${t:-0 0 0}" -v b="${2:-}" 'function up(x) { return x == int(x) ? x : int(x) + 1 }
+    BEGIN { split(t, a, " "); c = up(4 * (a[2] + a[3])); if (c < 50) c = 50; w = 4 * c
+            if (b != "") { w = up(4 * a[1]); if (w < 40) w = 40 }
+            print c "/" w }'
 }
 
 # go_channels EXE FROOT NS UNIT D TMO [ARG...]: a run equal on the merged stream run once more on each side with stdout and
@@ -283,6 +317,7 @@ go_sample_run() {
   mkdir -p "$w"
   r=$(go_one "$exe" "$fr" "$ns" "$u" "$w/core.out" 10); cs=${r%% *}
   r=$(go_one "$exe" "$fr" "$ns" "" "$w/goi.out" 10); os=${r%% *}
+  if r=$(go_cut "$w"); then echo "   FAIL $nm: $r"; return 1; fi
   if [ -n "$rf" ]; then
     want=$(grep -v '^;;' "$rf" | grep . | sort -u)
     got=$(grep '^goi ' "$w/core.out.log" 2>/dev/null | awk '$4 == "var-init" && $5 == "-" { next } $4 == "var-init" { print "var", $3, $5; next } { print $2, $4 }' | sort -u)
@@ -295,8 +330,8 @@ go_sample_run() {
     echo "   FAIL $nm: not wholly on the evaluator: $(grep '^goi ' "$w/core.out.log" 2>/dev/null | grep -v ' var-init -$' | head -1)"; return 1
   elif [ "$cs" != 0 ] || [ "$os" != 0 ] || ! cmp -s "$w/core.out" "$w/goi.out"; then
     echo "   FAIL $nm: the evaluator's run (status $cs) differs from goi's (status $os)"; diff "$w/goi.out" "$w/core.out" | head -5; return 1
-  elif r=$(go_channels "$exe" "$fr" "$ns" "$u" "$w" 10); [ "$r" != same ]; then
-    echo "   FAIL $nm: equal merged, but the channels apart differ: $r"; return 1
+  elif r=$(go_channels "$exe" "$fr" "$ns" "$u" "$w" 10); go_cut "$w" > /dev/null || [ "$r" != same ]; then
+    r=$(go_cut "$w" || echo "the channels apart differ: $r"); echo "   FAIL $nm: equal merged, but $r"; return 1
   fi
   echo "   ok   $nm: $(grep '^core ' "$w/core.out.log" | grep -vc '^core var ') functions on the evaluator$([ -n "$rf" ] && echo " and $(echo "$want" | wc -l) refused by name as $(basename "$rf") says")$(grep -q '^core var ' "$w/core.out.log" && echo " and $(grep -c '^core var ' "$w/core.out.log") package variables' initializers")$(grep -q ' var-init ' "$w/core.out.log" && echo " ($(grep -c ' var-init ' "$w/core.out.log") package variables' initializers goi's)"), the output equal to goi's (status 0): $(head -1 "$w/core.out" | cut -c1-60)"
 }
@@ -313,12 +348,13 @@ go_recorded() {
 
 # go_unsupported_run W NAME FORMS NS UNIT: a program goi ends as unsupported (status 125, "goi: unsupported: ...") ended so by
 # the evaluator's run too, its output the same, the program's main the evaluator's (go-ordinary-1225, doc/core/SPEC.md §28.14:
-# iter.Pull's bodyless runtime function threw a NullPointerException in the evaluator's run, status 2)
+# a function without a body, iter.Pull's then, threw a NullPointerException in the evaluator's run, status 2)
 go_unsupported_run() {
   local w=$1/$2 nm=$2 fr=$3 ns=$4 u=$5 r cs os
   mkdir -p "$w"
   r=$(go_one "$exe" "$fr" "$ns" "$u" "$w/core.out" 10); cs=${r%% *}
   r=$(go_one "$exe" "$fr" "$ns" "" "$w/goi.out" 10); os=${r%% *}
+  if r=$(go_cut "$w"); then echo "   FAIL $nm: $r"; return 1; fi
   if [ "$os" != 125 ] || ! grep -q '^goi: unsupported: ' "$w/goi.out"; then
     echo "   FAIL $nm: goi's run is not unsupported (status $os): $(tail -1 "$w/goi.out" | cut -c1-120)"; return 1
   elif [ "$cs" != 125 ] || ! cmp -s "$w/core.out" "$w/goi.out"; then
@@ -344,6 +380,42 @@ go_lower_one() {
   return $rc
 }
 
+# go_control_run D NAME FIND FUNCTION UNIT FORMS NS GOI_OUT LIMIT: one control's changed UNIT run in D and judged, its line printed;
+# status 1 when it fails. A run the limit ended (go_one's OUT.cut) fails as cut off, whatever it left; but a control blocks-NAME must
+# be ended by the wall cap, having waited, with its function on the evaluator: goi detects no deadlock
+go_control_run() {
+  local d=$1 nm=$2 find=$3 fn=$4 u=$5 cf=$6 cns=$7 cg=$8 lim=$9 r cs ls
+  mkdir -p "$d"
+  r=$(go_one "$exe" "$cf" "$cns" "$u" "$d/core.out" "$lim"); cs=${r%% *}
+  if [[ $nm == blocks-* ]] && [ "$cs" != limit ]; then echo "   FAIL control $nm: it must block, and ended with status $cs"; return 1
+  elif r=$(go_cut "$d") && ! { [[ $nm == blocks-* ]] && [[ $(< "$d/core.out.cut") == wall\ * ]]; }; then
+    echo "   FAIL control $nm: $r"; return 1
+  elif [ "$find" = - ]; then
+    if grep -q '^core ' "$d/core.out.log" 2>/dev/null; then echo "   FAIL control $nm: a function counted on the evaluator"; return 1; fi
+    ls=$(grep '^goi ' "$d/core.out.log" 2>/dev/null | head -1)
+    [ -n "$ls" ] || { echo "   FAIL control $nm: no function counted as goi's (status $cs)"; return 1; }
+    echo "   ok   control $nm: not on the evaluator, counted: $ls"
+  elif [[ $nm == refused-* ]]; then
+    # (queue 743, L1) a change the evaluator refuses: the function goi's, logged once with the refusal's class (it was logged a
+    # second time as "generic" by the RunProgram hook)
+    ls=$(awk -v f="$fn" '($1 == "goi" || $1 == "core") && $2 == f' "$d/core.out.log" 2>/dev/null)
+    if [ "$(grep -c . <<< "$ls")" = 1 ] && [[ $ls == "goi $fn "* ]] && [[ $ls != *" generic "* ]]; then
+      echo "   ok   control $nm: refused by name, logged once: $(cut -c1-100 <<< "$ls")"
+    else echo "   FAIL control $nm: $fn logged $(grep -c . <<< "$ls") times: $(tr '\n' ';' <<< "$ls" | cut -c1-160)"; return 1; fi
+  elif [ "$cs" = limit ] && ! grep -q "^core $fn " "$d/core.out.log" 2>/dev/null; then
+    echo "   FAIL control $nm: $r, before the changed function $fn was on the evaluator"; return 1
+  elif ! grep -q "^core $fn " "$d/core.out.log" 2>/dev/null; then
+    echo "   FAIL control $nm: the changed function $fn not on the evaluator (status $cs): $(grep -s " $fn " "$d/core.out.log" | head -1)"; return 1
+  elif [ "$cs" = limit ]; then echo "   ok   control $nm: blocks as it must: $r"
+  elif [ "$cs" = 0 ] && cmp -s "$d/core.out" "$cg"; then
+    # equal merged: it may still differ on a channel
+    r=$(go_channels "$exe" "$cf" "$cns" "$u" "$d" "$lim")
+    if go_cut "$d" > /dev/null; then echo "   FAIL control $nm: equal merged, then $(go_cut "$d")"; return 1
+    elif [ "$r" = same ]; then echo "   FAIL control $nm: the evaluator's run equals goi's, merged and on each channel"; return 1; fi
+    echo "   ok   control $nm: equal merged, differs on the channels apart as it must: $r"
+  else echo "   ok   control $nm: differs as it must (status $cs): $( { diff "$cg" "$d/core.out" | grep '^>' | head -1; } | cut -c1-90)"; fi
+}
+
 # go_controls CW CONTROLS FORMS NS UNIT GOI_OUT: each control of CONTROLS over a sample's UNIT (its forms FORMS, namespace NS,
 # goi's output GOI_OUT) in CW/NAME; returns the number failed (the caller's exe)
 go_controls() {
@@ -356,7 +428,8 @@ go_controls() {
       env-leak)
         # goi's run with CORE_GO_LOG exported by its caller: it must stay goi's alone, writing no evaluator's log (queue 794c)
         (export CORE_GO_LOG=$cw/$nm/leak.log; go_one "$exe" "$cf" "$cns" "" "$cw/$nm/goi.out" 10 > /dev/null)
-        if [ -e "$cw/$nm/leak.log" ]; then echo "   FAIL control $nm: goi's run wrote the exported log"; cfails=$((cfails + 1))
+        if r=$(go_cut "$cw/$nm"); then echo "   FAIL control $nm: $r"; cfails=$((cfails + 1))
+        elif [ -e "$cw/$nm/leak.log" ]; then echo "   FAIL control $nm: goi's run wrote the exported log"; cfails=$((cfails + 1))
         elif ! cmp -s "$cw/$nm/goi.out" "$cg"; then echo "   FAIL control $nm: goi's run's output is not goi's"; cfails=$((cfails + 1))
         else echo "   ok   control $nm: goi's run took none of the exported variables (no log, its output goi's)"; fi
         continue ;;
@@ -366,7 +439,9 @@ go_controls() {
         FIND=$find REPL=$repl awk 'BEGIN { f = ENVIRON["FIND"]; r = ENVIRON["REPL"] } { i = index($0, f); if (i) { n++; $0 = substr($0, 1, i - 1) r substr($0, i + length(f)) } print } END { exit n != 1 }' \
           "$root/arbace/go/build.ae" > "$cw/$nm/arbace/go/build.ae" || { echo "   FAIL control $nm: arbace/go/build.ae does not hold its text once"; cfails=$((cfails + 1)); continue; }
         r=$(go_front=$cw/$nm go_one "$exe" "$cf" "$cns" "" "$cw/$nm/goi.out" 20)
-        if [ "${r%% *}" != 0 ]; then echo "   FAIL control $nm: goi's run ended with status ${r%% *}: $(tail -1 "$cw/$nm/goi.out" | cut -c1-120)"; cfails=$((cfails + 1))
+        cs=${r%% *}
+        if r=$(go_cut "$cw/$nm"); then echo "   FAIL control $nm: $r"; cfails=$((cfails + 1))
+        elif [ "$cs" != 0 ]; then echo "   FAIL control $nm: goi's run ended with status $cs: $(tail -1 "$cw/$nm/goi.out" | cut -c1-120)"; cfails=$((cfails + 1))
         elif cmp -s "$cw/$nm/goi.out" "$cg"; then echo "   FAIL control $nm: goi's run with the changed builder is the same"; cfails=$((cfails + 1))
         else echo "   ok   control $nm: goi differs as it must, $(diff "$cg" "$cw/$nm/goi.out" | grep -c '^>') lines: $(diff "$cg" "$cw/$nm/goi.out" | grep '^>' | head -1 | cut -c1-90)"; fi
         continue ;;
@@ -375,12 +450,21 @@ go_controls() {
         # unchanged; it must be judged different on the channels apart (queue 794c)
         printf '#!/bin/sh\nexec "$@" 1>&2\n' > "$cw/$nm/swap"; chmod +x "$cw/$nm/swap"
         r=$(go_core_wrap=$cw/$nm/swap go_one "$exe" "$cf" "$cns" "$cu" "$cw/$nm/core.out" 10); cs=${r%% *}
+        if r=$(go_cut "$cw/$nm"); then echo "   FAIL control $nm: $r"; cfails=$((cfails + 1)); continue; fi
         if [ "$cs" != 0 ] || ! cmp -s "$cw/$nm/core.out" "$cg"; then
           echo "   FAIL control $nm: the swapped run differs merged (status $cs): the control proves nothing"; cfails=$((cfails + 1)); continue
         fi
         r=$(go_core_wrap=$cw/$nm/swap go_channels "$exe" "$cf" "$cns" "$cu" "$cw/$nm" 10)
-        if [ "$r" = same ]; then echo "   FAIL control $nm: the channels apart judged equal"; cfails=$((cfails + 1))
+        if go_cut "$cw/$nm" > /dev/null; then echo "   FAIL control $nm: $(go_cut "$cw/$nm")"; cfails=$((cfails + 1))
+        elif [ "$r" = same ]; then echo "   FAIL control $nm: the channels apart judged equal"; cfails=$((cfails + 1))
         else echo "   ok   control $nm: equal merged, differs on the channels apart as it must: $r"; fi
+        continue ;;
+      cut-off)
+        # the judge, not the unit: the sample's own unit ended by a limit of 1 s of CPU: told as cut off, by nothing else
+        if r=$(go_control_run "$cw/$nm" "$nm" x "$fn" "$cu" "$cf" "$cns" "$cg" 1/40); then echo "   FAIL control $nm: a run cut off passes: $r"; cfails=$((cfails + 1))
+        elif [[ $r != "   FAIL control $nm: the evaluator's run cut off after "*" of CPU (the limit 1 s)" ]]; then
+          echo "   FAIL control $nm: a run cut off is told otherwise: $r"; cfails=$((cfails + 1))
+        else echo "   ok   control $nm: told by its name: ${r#*: }"; fi
         continue ;;
     esac
     if [ "$find" = - ]; then : > "$cw/$nm/unit.core"
@@ -389,25 +473,8 @@ go_controls() {
         printf "%s%s%s", substr($0, 1, i - 1), r, substr($0, i + length(f)) }' "$cu" > "$cw/$nm/unit.core" \
         || { echo "   FAIL control $nm: its text is not in the unit: $find"; cfails=$((cfails + 1)); continue; }
     fi
-    # the limit 4 (limited's: 20 s of CPU, 80 s of wall time): a control that blocks forever ends there. Not 1: a control's run
-    # takes 9.3 s of CPU on the amd64 host at load 20 (llvm-red-1222), and one killed before its log fails as not on the evaluator
-    r=$(go_one "$exe" "$cf" "$cns" "$cw/$nm/unit.core" "$cw/$nm/core.out" 4); cs=${r%% *}
-    if [ "$find" = - ]; then
-      if grep -q '^core ' "$cw/$nm/core.out.log" 2>/dev/null; then echo "   FAIL control $nm: a function counted on the evaluator"; cfails=$((cfails + 1))
-      else echo "   ok   control $nm: not on the evaluator, counted: $(grep '^goi ' "$cw/$nm/core.out.log" | head -1)"; fi
-    elif [[ $nm == refused-* ]]; then
-      # (queue 743, L1) a change the evaluator refuses: the function goi's, logged once with the refusal's class (it was logged a
-      # second time as "generic" by the RunProgram hook)
-      local ls; ls=$(awk -v f="$fn" '($1 == "goi" || $1 == "core") && $2 == f' "$cw/$nm/core.out.log" 2>/dev/null)
-      if [ "$(grep -c . <<< "$ls")" = 1 ] && [[ $ls == "goi $fn "* ]] && [[ $ls != *" generic "* ]]; then
-        echo "   ok   control $nm: refused by name, logged once: $(cut -c1-100 <<< "$ls")"
-      else echo "   FAIL control $nm: $fn logged $(grep -c . <<< "$ls") times: $(tr '\n' ';' <<< "$ls" | cut -c1-160)"; cfails=$((cfails + 1)); fi
-    elif ! grep -q "^core $fn " "$cw/$nm/core.out.log" 2>/dev/null; then
-      echo "   FAIL control $nm: the changed function $fn not on the evaluator: $(grep " $fn " "$cw/$nm/core.out.log" | head -1)"; cfails=$((cfails + 1))
-    elif [ "$cs" = 0 ] && cmp -s "$cw/$nm/core.out" "$cg" \
-         && [ "$(go_channels "$exe" "$cf" "$cns" "$cw/$nm/unit.core" "$cw/$nm" 4)" = same ]; then
-      echo "   FAIL control $nm: the evaluator's run equals goi's, merged and on each channel"; cfails=$((cfails + 1))
-    else echo "   ok   control $nm: differs as it must (status $cs): $( { diff "$cg" "$cw/$nm/core.out" | grep '^>' | head -1; } | cut -c1-90)"; fi
+    go_control_run "$cw/$nm" "$nm" "$find" "$fn" "$cw/$nm/unit.core" "$cf" "$cns" "$cg" \
+      "$(go_control_limit "$(dirname "$cg")/core.out" "$([[ $nm != blocks-* ]] || echo blocks)")" || cfails=$((cfails + 1))
   done < "$cl"
   return $cfails
 }
@@ -420,8 +487,9 @@ go_controls() {
 # generic sample (test/core/kernel/go_generic_sample, SPEC §28.9) and the box sample (test/core/kernel/go_box_sample, §28.10)
 # and the smaller classes' sample (test/core/kernel/go_more_sample, §28.11) on both, and their controls
 # (go-generic-controls.txt, go-box-controls.txt, go-more-controls.txt); the refusals' sample (test/core/kernel/go_refuse_sample:
-# the functions its refused.txt names goi's, logged with their class, the rest the evaluator's, the output goi's); the unsupported
-# sample (test/core/kernel/go_pull_sample, SPEC §28.14): goi's refusal, status 125, the evaluator's run's too
+# the functions its refused.txt names goi's, logged with their class, the rest the evaluator's, the output goi's); iter.Pull's
+# sample (test/core/kernel/go_pull_sample, SPEC §28.14) on both, Go's own answer; the unsupported sample
+# (test/core/kernel/go_bodyless_sample, §28.14): goi's refusal, status 125, the evaluator's run's too
 run_go_run_sample() {
   local w=$work/go-run-sample exe fails=0 r cs os nm find repl doc i s cbest= obest= load kd=$root/test/core/kernel fn
   local rf=$kd/go_run_sample/forms rns=go.test.go_run_sample sp=$kd/go_run_speed/forms
@@ -447,14 +515,18 @@ run_go_run_sample() {
   go_sample_run "$w" go_more_sample "$mf" "$mns" "$w/go_more_sample.core" || fails=$((fails + 1))
   go_controls "$w/control-more" "$kd/go-more-controls.txt" "$mf" "$mns" "$w/go_more_sample.core" "$w/go_more_sample/goi.out" || fails=$((fails + $?))
   # the refusals' sample (SPEC §28.11): programs the evaluator must refuse by name, the run goi's for those functions
-  go_lower_one "$w" go_refuse_sample "$ff" go_diff_sample "$kd/go_diff_sample/forms" go_pull_sample "$kd/go_pull_sample/forms" || return 1
+  go_lower_one "$w" go_refuse_sample "$ff" go_diff_sample "$kd/go_diff_sample/forms" \
+    go_pull_sample "$kd/go_pull_sample/forms" go_bodyless_sample "$kd/go_bodyless_sample/forms" || return 1
   go_sample_run "$w" go_refuse_sample "$ff" "$fns" "$w/go_refuse_sample.core" "$kd/go_refuse_sample/refused.txt" || fails=$((fails + 1))
   # random Go programs' faults, reduced (SPEC §28.13): the evaluator held to goi and goi to Go's own answer
   go_sample_run "$w" go_diff_sample "$kd/go_diff_sample/forms" go.test.go_diff_sample "$w/go_diff_sample.core" || fails=$((fails + 1))
   go_recorded "$w" go_diff_sample "$kd/go_diff_sample/go_diff_sample.out" || fails=$((fails + 1))
   go_controls "$w/control-diff" "$kd/go-diff-controls.txt" "$kd/go_diff_sample/forms" go.test.go_diff_sample "$w/go_diff_sample.core" "$w/go_diff_sample/goi.out" || fails=$((fails + $?))
-  # a program goi ends as unsupported (iter.Pull's bodyless runtime function), ended so on the evaluator too (SPEC §28.14)
-  go_unsupported_run "$w" go_pull_sample "$kd/go_pull_sample/forms" go.test.go_pull_sample "$w/go_pull_sample.core" || fails=$((fails + 1))
+  # iter.Pull, its coroutine goi's own (SPEC §28.14, §28.20): the evaluator held to goi and goi to Go's own answer
+  go_sample_run "$w" go_pull_sample "$kd/go_pull_sample/forms" go.test.go_pull_sample "$w/go_pull_sample.core" || fails=$((fails + 1))
+  go_recorded "$w" go_pull_sample "$kd/go_pull_sample/go_pull_sample.out" || fails=$((fails + 1))
+  # a program goi ends as unsupported (a function of its own without a body), ended so on the evaluator too (SPEC §28.14)
+  go_unsupported_run "$w" go_bodyless_sample "$kd/go_bodyless_sample/forms" go.test.go_bodyless_sample "$w/go_bodyless_sample.core" || fails=$((fails + 1))
   # the speed (CR11-16 (a)): the speed program's unit lowered, then interleaved: the evaluator, goi, five times; the least of each
   go_lower_one "$w/speed" go_run_speed "$sp" || return 1
   load=$(cut -d' ' -f1-3 /proc/loadavg)
@@ -465,14 +537,15 @@ run_go_run_sample() {
     r=$(go_one "$exe" "$sp" go.test.go_run_speed "" "$w/speed/goi.out" 60); os=${r%% *}; s=${r#* }
     [ -z "$obest" ] || [ "$(echo "$s < $obest" | bc)" = 1 ] && obest=$s
   done
-  if grep -q '^goi ' "$w/speed/core.out.log" 2>/dev/null || ! grep -q '^core ' "$w/speed/core.out.log" 2>/dev/null \
+  if r=$(go_cut "$w/speed"); then echo "   FAIL speed: $r"; fails=$((fails + 1))
+  elif grep -q '^goi ' "$w/speed/core.out.log" 2>/dev/null || ! grep -q '^core ' "$w/speed/core.out.log" 2>/dev/null \
      || [ "$cs" != 0 ] || [ "$os" != 0 ] || ! cmp -s "$w/speed/core.out" "$w/speed/goi.out"; then
     echo "   FAIL speed: the evaluator's run differs from goi's, or the program is not wholly on it: $(grep '^goi ' "$w/speed/core.out.log" 2>/dev/null | head -1)"; fails=$((fails + 1))
   else
     printf '   ok   speed: evaluator %.3f s, goi %.3f s (least of 5, interleaved), ratio %.2f; load %s\n' "$cbest" "$obest" "$(echo "$cbest / $obest" | bc -l)" "$load"
     [ "$(echo "$cbest > 3 * $obest" | bc)" = 1 ] && { echo "   FAIL speed: beyond CR11-16's factor 3"; fails=$((fails + 1)); }
   fi
-  echo "core.go run-sample: 8 programs, $(cat "$kd/go-run-controls.txt" "$kd/go-generic-controls.txt" "$kd/go-box-controls.txt" "$kd/go-more-controls.txt" "$kd/go-diff-controls.txt" | grep -vc '^;\|^$') controls; $fails failed"
+  echo "core.go run-sample: 10 programs, $(cat "$kd/go-run-controls.txt" "$kd/go-generic-controls.txt" "$kd/go-box-controls.txt" "$kd/go-more-controls.txt" "$kd/go-diff-controls.txt" | grep -vc '^;\|^$') controls; $fails failed"
   [ $fails = 0 ]
 }
 
