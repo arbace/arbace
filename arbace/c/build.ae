@@ -913,7 +913,7 @@
   (let [f (chosen-form res f)]
     (or (symbol? f) (and (seq? f) (= 'c/id (first f)))
         (and (seq? f) (= 'conv (first f))
-             (let [g (first (chk/unwidened (fn [x] (when (or (seq? x) (symbol? x)) (.get ^IdentityHashMap res x))) f))]
+             (let [g (first (chk/unwidened (fn [x] (when (or (seq? x) (symbol? x)) (.get ^IdentityHashMap res x))) f #(chosen-form res %)))]
                (and (not (identical? g f)) (recur res g)))))))
 
 ;; narrow-marks, the control of the checker's marks (bin/lib/core/cgo's cgo_faults and bin/lib/core/c2r's c2r_faults, each with
@@ -927,8 +927,9 @@
   [res f]
   (let [^IdentityHashMap res res [_ a b] f
         result (fn [x] (when (or (seq? x) (symbol? x)) (.get res x)))
-        atomic? (when-let [t (:t (result (first (chk/unwidened result a))))] (contains? (chk/quals t) :atomic))
-        cls (fn [x] (chk/order-class (second (chk/unwidened result x))))
+        bare (fn [x] (chk/unwidened result x #(chosen-form res %)))
+        atomic? (when-let [t (:t (result (first (bare a))))] (contains? (chk/quals t) :atomic))
+        cls (fn [x] (chk/order-class (second (bare x))))
         [casts assigned] (when-let [^IdentityHashMap m (when-not (or atomic? narrow-marks-fault?) (.get res chk/narrow-key))] (.get m f))]
     {:a (cls a) :b (cls b) :casts casts :assigned assigned}))
 
@@ -2377,9 +2378,10 @@
   "The node y of the operand form f, marked :fx when f may have a side effect and names no variable, and :hoist when f begins
   with an evaluation of its own (hoisted-form?): swap-late?, reads-late? and reads-early? ask them."
   [f y]
-  (cond-> y
-    (and (not (or (symbol? f) (and (seq? f) (= 'c/id (first f))))) (effects? f)) (assoc :fx true)
-    (hoisted-form? (:results *u*) f) (assoc :hoist true)))
+  (let [f (chosen-form (:results *u*) f)]
+    (cond-> y
+      (and (not (or (symbol? f) (and (seq? f) (= 'c/id (first f))))) (effects? f)) (assoc :fx true)
+      (hoisted-form? (:results *u*) f) (assoc :hoist true))))
 
 (defn- swap-late?
   "c-order (the user's ruling, 2026-12-22 21:31 UTC: C's plain scalar operands follow gcc's order): whether the left operand x
@@ -2901,14 +2903,14 @@
   "Whether today's rule (reads-after?) reads the first operand of the operation f after its second one."
   [res f]
   (let [[h a b] f ra (form-result res a) rb (form-result res b)]
-    (boolean (and (variable-form? res a) (not (symbol? b)) (binding [*u* (assoc *u* :results res)] (effects? b))
+    (boolean (and (variable-form? res a) (not (symbol? (chosen-form res b))) (binding [*u* (assoc *u* :results res)] (effects? b))
                   (reads-after? h (:t ra) (:t rb) #(chk/usual (promoted ra) (promoted rb)) (hoisted-form? res b) (order-facts res f))))))
 
 (defn form-early?
   "Whether today's other rule (reads-before?) reads the second operand of the operation f before its first one."
   [res f]
   (let [[h a b] f ra (form-result res a) rb (form-result res b)]
-    (boolean (and (variable-form? res b) (not (symbol? a)) (binding [*u* (assoc *u* :results res)] (effects? a))
+    (boolean (and (variable-form? res b) (not (symbol? (chosen-form res a))) (binding [*u* (assoc *u* :results res)] (effects? a))
                   (reads-before? h (:t ra) (:t rb) #(chk/usual (promoted ra) (promoted rb)))))))
 
 (defn- assign-order
@@ -3216,7 +3218,7 @@
                         :c (let [[p re im] (cparts x)] (cmake t re (part-neg im) p))
                         :i {:k :i :t t :n (list 'bnot (ity t) (:n x))}
                         :w {:k :w :t t :n (list 'wnot (wty t) (:n x))}))
-            addr (let [a (first args)
+            addr (let [a (chosen-form (:results *u*) (first args))
                        ra (res-of a)]
                    (cond
                      (and (or (symbol? a) (and (seq? a) (= 'c/id (first a)))) (= :fn (:kind (:entry ra))))
@@ -5028,10 +5030,10 @@
         t (unq t)
         init (if (and (complex? t) (seq? init) (= 'init (first init))) (second init) init)
         ;; { "abc" } for a character array is "abc" (6.7.11)
-        init (if (and (seq? init) (= 'init (first init)) (= 2 (count init)) (char-array? t) (string-form? (second init)))
-               (second init) init)
+        init (if (and (seq? init) (= 'init (first init)) (= 2 (count init)) (char-array? t) (string-form? (chosen-form (:results *u*) (second init))))
+               (chosen-form (:results *u*) (second init)) init)
         [evs rst] (with-types
-                    (chk/init-walk t init {:vtype (fn [x] (:t (res-of x)))
+                    (chk/init-walk t init {:vtype (fn [x] (:t (res-of x))) :chosen #(chosen-form (:results *u*) %)
                                            :ival int-of
                                            :const init-const?
                                            :static *static-init*
@@ -5749,13 +5751,14 @@
   ci can tell): a call (but __builtin_constant_p's, which evaluates nothing), an assignment, an increment or a decrement, a
   statement expression, a read of a volatile or atomic object, the sizes of a variably modified type, any form not known to have
   none. A name, a constant, a string, an address (its operand not read), a member, sizeof of a constant size and the pure-heads'
-  forms of operands that have none have none."
+  forms of operands that have none have none. What _Generic or __builtin_choose_expr chooses is asked in its place (chosen-form)."
   [x]
   (letfn [(vq? [f] (let [t (:t (or (ex-res f) (lit-res f)))] (boolean (and t (some #{:volatile :atomic} (chk/quals t))))))
           (nm? [f] (or (symbol? f) (and (seq? f) (= 'c/id (first f)))))
           (member? [h] (and (symbol? h) (str/starts-with? (name h) ".-")))
           ;; an lvalue whose address is taken: what computes its place, not its value
           (place [f] (cond (nm? f) false
+                           (not (identical? f (chosen-form (:results *u*) f))) (place (chosen-form (:results *u*) f))
                            (and (seq? f) (member? (first f))) (place (second f))
                            (and (seq? f) ('#{aget} (first f))) (or (eff (second f)) (eff (nth f 2 nil)))
                            (and (seq? f) ('#{-> arbace.core/deref} (first f))) (eff (second f))
@@ -5768,6 +5771,7 @@
               (seq? f) (let [[h & args] f]
                          (cond
                            (not (symbol? h)) true
+                           (not (identical? f (chosen-form (:results *u*) f))) (eff (chosen-form (:results *u*) f))
                            (= h 'addr) (place (first args))
                            (= h 'conv) (or (boolean (some-> (ex-res f) :t vm?)) (eff (second args)))
                            (= h 'lit) (eff (second args))
@@ -7279,7 +7283,7 @@
       (let [n (atom 0)]
         ;; what the walk cannot follow is the builder's to refuse
         (try
-          (with-types (chk/init-walk (under t) init {:vtype (fn [x] (:t (res-of x))) :ival int-of :flex n
+          (with-types (chk/init-walk (under t) init {:vtype (fn [x] (:t (res-of x))) :ival int-of :chosen #(chosen-form (:results *u*) %) :flex n
                                                      :refuse (fn [& msg] (throw (ex-info (apply str msg) {:c/iw true})))}))
           (catch arbace.lang.ExceptionInfo x (when-not (:c/iw (ex-data x)) (throw x))))
         (long @n))
