@@ -3624,6 +3624,9 @@ without a word.
   small function between them (`NAME$abiN`, `bridged`), which lays the arguments out by eightbytes and reads them as the
   definition takes them, the result likewise. Both roads link through link-text, so ci, the evaluator and the native back end have
   it alike.
+- **A library builtin's call** (`__builtin_conj`, conj-1226) has no declaration in the unit to record a shape of, so it records the
+  shape of its own type. Without that the link read its complex result as one at an address, and refused the program by name from
+  2026-12-25 to 26 ("an aggregate its unit does not describe"; test/c/run/builtin-complex-lib.c, test/core/kernel/cgo-complex.c).
 - **A result of more than 16 bytes** goes to an address the caller gives. C's builder reads it at the address the call gives back;
   IR's function (`sret`) is void and gives none, so a C unit that called such a C++ function stopped at address 0. The function
   between gives the address back. The address is a parameter of IR's function and none of C's, so a call's integer widths are
