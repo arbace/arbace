@@ -3387,6 +3387,8 @@ an over-aligned one lands in a place of its own and is copied to the object at e
 stored at the offset not rounded and read at the address rounded, so every member read 0 or the frame's bytes). It holds for structures,
 unions, 32- and 64-byte vectors, and scalars of a type with an `aligned` attribute whose address is taken; K&R, variadic and nested
 functions' too. A compound literal, a VLA and `__builtin_alloca_with_align`'s block have their alignment as well (they were 16-aligned).
+A block's end gives its VLAs' room back, a `for`'s after the loop; not where the block calls `alloca` too, before or after: nothing is given back then, as
+gcc does (PR 65958; its manual frees what alloca took after the VLA with it), so what alloca gave lives as long as the function (test/c/run/vla-alloca.c).
 An aggregate above 16 bytes stands 8-aligned as a parameter, whatever its type (SysV's stack slot). Not aligned above 16, and seen only
 by an address: the temporary of a call's result (`&f ().a[0]`) and va_arg's storage. C++: a class the IR passes `byval` with an
 alignment above 8 is copied at entry to an object of that alignment (`arbace.cpp.lower`), its C type being a structure of bytes.

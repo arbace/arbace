@@ -5125,6 +5125,7 @@
 (defn- decl-head? [x] (and (seq? x) ('#{c/var c/declare c/typedef c/struct c/union c/enum c/group c/static-assert c/defn c/local-labels c/attr-decl c/declare-specs} (first x))))
 
 (def ^:dynamic *vla-block* nil) ; the block being built: an atom, its [mark last] slots once it declares a VLA (CS106)
+(def ^:dynamic *vla-form* nil)  ; that block's form
 (def ^:dynamic *vla-stack* [])  ; the mark slots of the enclosing blocks that declare VLAs, outermost first
 (def ^:dynamic *vla-brk* 0)     ; the depth of *vla-stack* at the innermost break's target (a loop or switch)
 (def ^:dynamic *vla-cont* 0)    ; at the innermost continue's (a loop)
@@ -5237,13 +5238,23 @@
   (vec (for [[_ off] (:nl-labels @*f*)]
          (list 'ecall (list 'fnref (fn-id "__arbace_goto_mark" "__arbace_goto_mark")) [(list 'ai (list 'fp off))]))))
 
+(defn- calls-alloca?
+  "Whether the form x of a block calls alloca, outside its nested functions."
+  [x]
+  (cond (vector? x) (boolean (some calls-alloca? x))
+        (not (seq? x)) false
+        (= 'c/defn (first x)) false
+        :else (or (contains? '#{alloca __builtin_alloca __builtin_alloca_with_align __builtin_alloca_with_align_and_max} (first x)) (boolean (some calls-alloca? x)))))
+
 (defn- vla-alloc [vsize loc]
   ;; the VLA's size in bytes (its type elaborated: elab's :vsize) on the stack; the storage of the declaration's
   ;; previous execution, and of its block's previous entry, freed (CS106: ci's VlaAlloc, VlaMark)
   ;; (the stack is 16-aligned: a VLA aligned more takes the difference, its address rounded up, as frame-loc!'s: c-byval-1222)
   (let [al (:align-up loc)
         size (cond->> (list 'is (:size loc) vsize) al (list 'bin "add" "u64" (list 'i (- (long (or al 16)) 16))))
-        room (if *vla-block*
+        ;; a block that calls alloca too gives nothing back at its end, neither the one's room nor the other's, whichever came first: gcc's
+        ;; gimplify_bind_expr (keep_stack, PR 65958). Its manual frees what alloca took after the VLA with it: no program may count on either
+        room (if (and *vla-block* (not (calls-alloca? *vla-form*)))
                (let [[_ l] (or @*vla-block* (reset! *vla-block* [(new-slot! :i) (new-slot! :i)]))
                      md (new-slot! :i) ed (new-slot! :i)]
                  (list 'vlalloc md ed l size))
@@ -5333,6 +5344,8 @@
                   []))
     ;; a variably modified structure's or union's definition: laid out where it stands (CS106)
     (c/struct c/union) (if-let [[kind r] (struct-def d)] (first (elab d {:k kind :rec r} false)) [])
+    ;; `typeof (int[n++]);` declares nothing and evaluates its sizes
+    c/declare-specs (let [t (:t (ex-res d))] (if (and t (vm? t)) (first (elab (second d) t false)) []))
     c/group (let [base (second d)
                   pre (if-let [[kind r] (struct-def base)] (first (elab base {:k kind :rec r} false)) [])]
               (into pre (mapcat local-decl (drop 2 d))))
@@ -5344,8 +5357,6 @@
   "An asm statement form's C text (SPEC §7.9's structured form printed by repr/c, arbace.repr.c.print's asm-str; kernel-demo K1:
   before it the form held the statement's tokens' text), which the operand grammar below reads as it read that text."
   ^String [f]
-    ;; `typeof (int[n++]);` declares nothing and evaluates its sizes
-    c/declare-specs (let [t (:t (ex-res d))] (if (and t (vm? t)) (first (elab (second d) t false)) []))
   ((requiring-resolve 'arbace.repr.c.print/asm-str) f))
 
 (declare asm-operands)
@@ -5937,7 +5948,7 @@
     (let [[h & args] s]
       (case h
         do (do-node args)
-        let (binding [*vla-block* (atom nil) *vm-typedefs* (atom (if *vm-typedefs* @*vm-typedefs* {}))]
+        let (binding [*vla-block* (atom nil) *vla-form* (::whole (meta s) s) *vm-typedefs* (atom (if *vm-typedefs* @*vm-typedefs* {}))]
              (let [[bv & body] args
                   ds (when (cleanups?) (split-groups (let-decls bv)))]
               (if (some decl-cleanup ds)
@@ -5994,10 +6005,12 @@
                   pre (cond
                         (empty? init) []
                         (and (= 1 (count init)) (not (decl-head? (first init)))) [(list 'x (for-effect (first init)))]
-                        :else (:pre (let [x (stmt* (list 'let init))] {:pre (second x)})))
+                        :else (second (stmt* (with-meta (list 'let init) {::whole s}))))
+                  ;; (a VLA the head declares lives as long as the loop: its room given back after it)
+                  [pre post] (let [l (peek (vec pre))] (if (and (seq? l) (= 'vlarestore (first (second (second l))))) [(pop (vec pre)) [l]] [pre []]))
                   cn (if (= c '_) 'nil (truth (ex c)))
                   sn (if (= step '_) 'nil (for-effect step))]
-              (list 'do (conj (vec pre) (list 'loop cn sn (loop-body body) 0))))))
+              (list 'do (into (conj (vec pre) (list 'loop cn sn (loop-body body) 0)) post)))))
         switch (let [[e & body] args
                      x (ex e)
                      pt (promoted (res-of e))
