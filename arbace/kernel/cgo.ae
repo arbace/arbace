@@ -1429,13 +1429,19 @@
         (swap! *f* update :folds (fnil inc 0))
         [k]))))
 
+(defn- wide-zero?
+  "Whether a wide constant (wide-const's) is zero, by its text: an integer's decimal, a float's bits but its sign. The checker's value beside it
+  is a double, which 1e-4000L is not. Fault (test/core/kernel/cgo-elvis-const.c): wide-truth, the double asked."
+  [{:keys [g wc]}]
+  (if (wint-g? g) (= "0" wc) (zero? (.signum (.clearBit (BigInteger. (subs wc 2) 16) (if (= "q80" (wty-of g)) 79 127))))))
+
 (defn- checked-const
   "The condition c, of no statement or effect, as the constant the checker found it to be (`!0`, which Go's text leaves an operation: op-value's
-  ::checked), else c. A constant condition whose arm is not chosen here (const-branch) is told by :open-if:
+  ::checked), 0 or 1, else c. A constant condition whose arm is not chosen here (const-branch) is told by :open-if:
   an assignment that evaluates its place among its value's parts may not take it (flat.store's :late). Fault open-if (test/c/run/assign-order.c): neither."
   [c]
   (let [k (::checked c)]
-    (if (and (number? k) (not (go-const? c)) (empty? (:s c)) (not (effects? c)) (not (fault? "open-if"))) (let [z (if (zero? (double k)) 0 1)] {:e z :c z :g 'int32 :s []}) c)))
+    (if (and (number? k) (not (go-const? c)) (empty? (:s c)) (not (effects? c)) (not (fault? "open-if"))) (let [z (if (if (and (:wc c) (not (fault? "wide-truth"))) (wide-zero? c) (zero? (double k))) 0 1)] {:e z :c z :g 'int32 :s []}) c)))
 (defn- open-if! "A condition c the checker says is constant, no arm of it chosen." [c]
   (when (or (go-const? c) (::checked c)) (swap! *f* assoc :open-if true)))
 
@@ -2828,10 +2834,11 @@
                        (conj (list 'if (cnd c) (apply list 'do (nest (conj (vec (:s a1)) (list 'set! t (:e (rounded a1))))))
                                    (apply list 'do (nest (conj (vec (:s a2)) (list 'set! t (:e (rounded a2)))))))))})))
       scf.elvis
-      (let [g (gtype ct) x (bind (conv (checked-const (first vs)) g)) r (first (regions op)) t (:e x)]
-        (if (or (contains? x :c) (:cc x))
+      ;; (the first operand is the value too: a constant the checker found is asked for its truth alone, k; fault elvis-truth: 0 or 1 the value)
+      (let [g (gtype ct) k (checked-const (first vs)) x (conv (if (fault? "elvis-truth") k (first vs)) g) x (if (go-const? k) x (bind x)) r (first (regions op)) t (:e x)]
+        (if (or (contains? x :c) (:cc x) (go-const? k))
           ;; a constant tested: itself, or the other
-          (let [z (if (every? #(and (contains? % :c) (zero? (double (:c %)))) (or (:cc x) [x])) 0 1)
+          (let [z (if (every? #(and (contains? % :c) (zero? (double (:c %)))) (if (go-const? k) [k] (or (:cc x) [x]))) 0 1)
                 [k] (or (const-branch {:e z :c z :s []} [] r) (machine! "an elvis of a constant beside a local's read"))]
             (if (= z 1) x (let [[b] (value-region k) b (conv b g)] (assoc b :s (into (vec (:s x)) (:s b))))))
         (let [[b] (value-region r) b (conv b g) _ (open-if! (first vs))]
