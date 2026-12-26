@@ -36,3 +36,10 @@ After-tag 461 (the user's ruling of 2026-12-22 09:08 UTC: the pragma's little-en
 - pragma-little.c: the queue's data/c429/pragma-little.c byte for byte, `#pragma scalar_storage_order little-endian` before a
   structure, `default` after it. gcc 15.2 returns 0 (data/c429/answers-amd64.txt, 2026-12-22T08:28Z), as it does for
   sso-little.c and sso-little-typedef.c. The pragma's big-endian stays refused by name (c.judge-test/section-14-refused-by-name).
+
+kernel-attrs-1226 (built as recommended, not ruled by the user), the same test: GNU's `copy (EXPR)`, which gives a type, a member or an
+object the attributes of another, was read past, so the layout was the plain one without a word. Arbace's own programs, gcc's answers owed:
+
+- copy-struct.c (a packed structure's attributes copied to another), copy-typedef.c (`[[gnu::copy (..)]]`), copy-member.c, copy-object.c: "the
+  attribute copy on a type or an object".
+- The control copy-function.c, `copy` on a function's definition, is built.

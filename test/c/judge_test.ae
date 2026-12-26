@@ -532,6 +532,9 @@
 (deftest complex-order-run
   (is (= 0 (sh-status {} "bin/ci" "run" "test/c/judge/complex-order-run.c"))))
 
+(deftest chosen-operand-run
+  (is (= 0 (sh-status {} "bin/ci" "run" "test/c/judge/chosen-operand-run.c"))))
+
 ;; c-byval-1222: an object aligned above 16 by value, returned, by va_arg, as a temporary; a long double's classifications and their flags
 
 (deftest byval-align-run
@@ -4216,7 +4219,10 @@
                      ;; and after a typedef's declarator (gcc gives the typedef's structure type the order); "big-endian" only since
                      ;; after-tag 429
                      ["s227-sso.c" "the attribute scalar_storage_order"]
-                     ["sso-typedef.c" "the attribute scalar_storage_order"]]]
+                     ["sso-typedef.c" "the attribute scalar_storage_order"]
+                     ;; kernel-attrs-1226: GNU's copy, which brings another type's packed and aligned
+                     ["copy-struct.c" "the attribute copy on a type or an object"] ["copy-typedef.c" "the attribute copy on a type or an object"]
+                     ["copy-member.c" "the attribute copy on a type or an object"] ["copy-object.c" "the attribute copy on a type or an object"]]]
       (let [u (run/read-unit h ["-std=gnu23"] dir f)
             r (if (= :ok (:status u)) (run/nodes [u]) u)]
         (is (not= :ok (:status r)) f)
@@ -4225,10 +4231,14 @@
     ;; user's ruling of 2026-12-22 07:26 UTC): scalar_storage_order ("little-endian"), x86-64's own order and no effect in gcc,
     ;; on a definition (after the keyword, [[gnu::...]]) and after a typedef's declarator
     ;; after-tag 461 (the user, 2026-12-22 09:08 UTC): #pragma scalar_storage_order little-endian likewise (pragma-little.c)
-    (doseq [f ["section-plain.c" "register-rbx.c" "sso-little.c" "sso-little-typedef.c" "pragma-little.c"]]
+    (doseq [f ["section-plain.c" "register-rbx.c" "sso-little.c" "sso-little-typedef.c" "pragma-little.c" "copy-function.c"]]
       (let [u (run/read-unit h ["-std=gnu23"] dir f)
             r (if (= :ok (:status u)) (run/nodes [u]) u)]
-        (is (= :ok (:status r)) [f (:message r)])))))
+        (is (= :ok (:status r)) [f (:message r)])))
+    ;; c-cures-1226's mutant: copy read past, as before: each of the four is built, its layout the plain one
+    (with-redefs-fn {(ns-resolve 'arbace.c.check 'copy-attr!) (fn [_] nil)}
+      #(doseq [f ["copy-struct.c" "copy-typedef.c" "copy-member.c" "copy-object.c"]]
+         (is (= :ok (:status (run/nodes [(run/read-unit h ["-std=gnu23"] dir f)]))) f)))))
 
 ;; after-tag 276 (doc/c/SPEC.md §7.9): va_list is x86-64's struct __va_list_tag[1], the builtins at the decayed address, so a
 ;; va_list parameter is the caller's (va4.c: gcc 0, ci 139 before); test/c/judge/va-list/README.md
@@ -4543,6 +4553,47 @@
             (str "(fn " (id "other") " \"other\")") (str "(fnalias " (id "other") " " (id "target") ")")] added))
     (is (= plain (str/join "" (map #(str % "\n") (remove (set added) (str/split-lines named))))))
     (is (= [plain named] [(direct false) (direct true)]))))
+
+(deftest chosen-operand-order
+  ;; c-cures-1226: what __builtin_choose_expr or _Generic chose is the operand itself to gcc's parser, so its order is the operand's own
+  ;; (`_Generic (0, int: i) + f (&i)` reads i after the call), and a place where it is one. ci builds the program that has the operand
+  ;; alone, node for node; and the core's unit lowers to the program it was. chosen-operand-run.c runs them beside the plain ones.
+  (let [w (str (System/getProperty "user.dir") "/.tmp/ci-judge-test-chosen")
+        h (host/load-host "test/c/host")
+        b #(deref (ns-resolve 'arbace.c.build %))
+        tu (fn [text] (put-files w {"t.c" text}) ((requiring-resolve 'arbace.kernel.cstruct/read-tu) h ["-std=gnu23"] w "t.c"))
+        nodes (fn [t] ((b 'link-text) [((b 'unit-fragment) (:unit t))] :libc-start true))
+        text (fn [body x] (str "struct s { int a, b; }; extern int gone (int *), never;\nstatic int f (int *p) { return ++*p; }\n"
+                               "int main (void) { int x = 1, y = 2, i = 0, a[2] = { 3, 4 }; struct s s = { 5, 6 }; "
+                               (.replace ^String body "KEPT" ^String x) " }\n"))
+        choices (fn [kept] (for [[k dead] [["1" "(void) 0"] ["1" "gone (&never)"] ["0" "3"]]
+                                 c [(str "__builtin_choose_expr (" k ", " (if (= k "1") (str kept ", " dead) (str dead ", " kept)) ")")
+                                    (str "_Generic (" k ", int: " kept ", char *: " dead ")")]] c))]
+    (doseq [[body kept]
+            [["return KEPT + f (&i);" "i"] ["return KEPT + 1 + f (&i);" "i"] ["return f (&i) - KEPT;" "i"] ["return (long) KEPT + f (&i) > 1;" "i"]
+             ["return i - KEPT;" "(f (&i), 0)"] ["return KEPT;" "i + 1 + f (&i)"] ["a[f (&i) - 1] = KEPT; return a[0];" "i"]
+             ["KEPT += 7; return x * 10 + y;" "x"] ["int *p = &KEPT; *p = 9; return x;" "x"] ["KEPT.b++; return s.b;" "s"] ["return KEPT.b;" "s"]
+             ["return KEPT[1] + (int) sizeof KEPT;" "a"] ["KEPT[1] = 5; return a[1];" "a"] ["KEPT = f (&i); return a[0] + a[1];" "a[i]"]
+             ["return KEPT (&i) + i;" "f"]
+             ;; a string literal chosen is the array's initializer, in braces too, and a structure one element; an address constant; `&` of a
+             ;; function; a volatile's read in its own place, and an order seen under a conversion the operand begins with
+             ["static char t[] = KEPT; return sizeof t + t[1];" "\"hello\""] ["char t[] = { KEPT }; return sizeof t + t[1];" "\"hello\""]
+             ["static struct { char n[4]; int k; } t[] = { { { KEPT }, 2 }, { KEPT, 3 } }; return t[1].n[1] + sizeof t;" "\"abc\""]
+             ["struct s t[] = { KEPT, KEPT }; return sizeof t + t[1].b;" "s"] ["static int t[4]; static int *q = &KEPT; return *q;" "t[2]"]
+             ["int (*q) (int *) = &KEPT; return q (&i);" "f"] ["int *p = &x; return x + *KEPT;" "p"]
+             ["static volatile int v, w; return v + KEPT;" "w"] ["static volatile int v; return v * KEPT;" "x"]
+             ["return KEPT + f (&i) > 1;" "(long) i"]]
+            choice (choices kept) :let [t (tu (text body choice))]]
+      (is (= :ok (:status t)) (str choice " " body " " (:message t)))
+      (is (= (nodes (tu (text body kept))) (nodes t)) (str choice " " body))
+      ;; the core has no void operand of a builtin yet: such a choice's unit is refused there, by the judge's own words
+      (when-not (re-find #"choose_expr.*\(void\) 0" choice)
+        (is (= :pass (first ((requiring-resolve 'arbace.kernel.cstruct/judge) (with-meta [t] {:library true}) "t"))) (str choice " " body))))
+    ;; the mutant: the choice an opaque value, as before, read before the call
+    (doseq [choice (choices "i")]
+      (is (not= (nodes (tu (text "return KEPT + f (&i);" "i")))
+                (with-redefs-fn {(ns-resolve 'arbace.c.build 'chosen-form) (fn [_ f] f)} #(nodes (tu (text "return KEPT + f (&i);" choice)))))
+          choice))))
 
 (deftest link-884-run
   ;; queue 885 (884's run/, gcc's answers; after-tags 295 and 296, 884's y's): each program read, linked with musl under its id (C's

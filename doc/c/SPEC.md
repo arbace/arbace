@@ -1998,7 +1998,11 @@ order; their four rows (eval and AOT) are the class `scalar-storage-order` (test
 which writes `"little-endian"`, is `:pass` at eval and AOT again. The pragma likewise since the user's ruling of 2026-12-22
 09:08 UTC (after-tag 461): `#pragma scalar_storage_order little-endian` is built, as `default` (queue 870), and `big-endian`
 refused by name (test/c/judge/refused-227/pragma-little.c, gcc 15.2 0, the queue's data/c429). gcc 15.2 answered the attribute's
-controls 0 and sso-neither.c's argument with its error (data/c429/answers-amd64.txt). Building the order is after the tag. `_Pragma` was another
+controls 0 and sso-neither.c's argument with its error (data/c429/answers-amd64.txt). Building the order is after the tag. GNU's `copy
+(EXPR)` was another (kernel-attrs-1226): on a type it brings the other type's `packed` and `aligned`, and the layout was the plain one. "the
+attribute copy on a type or an object" is refused by name on a structure's, union's or enumeration's definition, a typedef, a member and an
+object, whatever the expression has (test/c/judge/refused-227/copy-*.c; built as recommended, not ruled by the user); on a function it is read
+as before (copy-function.c, the control). `_Pragma` was another
 (`_Pragma ("pack (1)")` packed nothing): the main file's own is a form since after-tag 227 (§9.2), a macro's `pack` one refused
 by name.
 
@@ -3139,11 +3143,15 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
   before); up to 64 bits):
   `unsigned int` when none is negative and all fit, `int` when some is negative and all fit, else
   `unsigned long` or `long` (measured: `enum { A0, A1 }` is `unsigned`, its constants `int`;
-  `enum { X = 1, Y = 0x100000000 }` is `unsigned long`, C23's constants of the enumerated type).
+  `enum { X = 1, Y = 0x100000000 }` is `unsigned long`). **The constants**: inside the braces `int` for a value int holds, else
+  their expression's type; after them, once one of the list is outside int's range, all of the enumerated type, in every
+  standard: C23's rule, which gcc 15.2.0 takes with -std=gnu89 to gnu23 alike (measured, kread-1226; ci took it for C23
+  alone, so in gnu11 `enum { A, B = 0x80000000u }`'s A stayed `int` and `x & ~A` of a long kept the bits gcc clears;
+  `test/c/run/enum-consts.c`, CI_FAULT enum-consts).
   **Packed** (GNU's `packed` after `enum` or after the list's `}`, queue 816, K3-D5): without a fixed underlying type, the
   narrowest of `signed`/`unsigned char`, `short`, `int`, `long` holding the values, signed when one is negative (gcc 15.2's
   c-decl.cc `finish_enum` with `TYPE_PACKED`): `enum { A, B = 255 } __attribute__((packed))` is `unsigned char`, size and
-  alignment 1; `-1` and `128` need `short`. A fixed underlying type keeps its own; the constants stay `int`. The forms keep the
+  alignment 1; `-1` and `128` need `short`. A fixed underlying type keeps its own; the constants stay `int` when all fit it. The forms keep the
   attributes after `}` as the declaration's `:c/type-attrs`, which the checker gives the enumeration being defined there (so
   `} const __attribute__((packed))`, which gcc gives the declaration, reads as packed too); a member's `packed` before the
   specifiers stays the member's, and a defined function's result type is the enumeration so packed. `-fshort-enums` is not
@@ -3317,6 +3325,8 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
   both; `-fcommon`'s pair refused by c2r; then arbace.kernel.cstruct's own judge on each row, which links the lowered unit again:
   test/c/options/gnu89-inline.c, an inline `rand` of no other declaration, is musl's `rand` since C99 and its own body under
   `-fgnu89-inline`, so a raise without `:c.gnu89-inline` fails it).
+- **A constant of type char is the unit's char's value** (kernel-random-1226). Under `-funsigned-char` ci built `(char)-16`, a constant, as -16; C's value is 240, which
+  ci gave for the same conversion at run time. The builder wrapped a constant to its type outside the unit's options. Row `uchar-const` of test/c/options.
 - **C90 and C94 read** (c-options-1224): the checker's builtin prelude (arbace.repr.c.parse's `builtin`) held a `//` comment, which
   `-std=c90`, `-ansi` and `-std=iso9899:199409` read as two `/` tokens, so `__builtin_va_list` was unknown and every program with a
   header failed to check; it is a block comment now. `4 //**/ 2` is 2 there and 4 from gnu90 and C99 on; digraphs from gnu90 and C94;
@@ -3687,7 +3697,9 @@ arbace/repr/c/host.ae's row of `-ftrapv` says this since c-options-1224 (it had 
   subtracted from a complex variable is evaluated last where the real part alone is taken (`double d = gd () + z` reads z first: 4, `gd () -
   z` 2; a complex object given the same is 104 and -98; `gd () * z` and `gd () == z` keep the source's order; operand-order.c); an assignment takes
   its place before the call on its right (`arr[ix] = fi ()` stores to arr[0]), a compound one after it (`arr[ix] += fi ()`
-  updates arr[2]; place-order.c).
+  updates arr[2]; place-order.c). What `__builtin_choose_expr` or `_Generic` chose is the operand itself, as gcc's parser has it (c-cures-1226;
+  build.ae's `chosen-form`, reorder.ae's `chosen-at`): `_Generic (0, int: i) + f (&i)` reads i after the call, and either is a place where the
+  operand is one (test/c/judge/chosen-operand-run.c).
 - **An assignment's order is gcc's** (c-assign-order-1224, of the same ruling; build.ae's `store-order`, asked by ci's `assign` and by
   the core's raising, so that cgo and c2r follow it). gcc 15.2's gimplify.cc (`gimplify_modify_expr`) takes the right side first,
   down to what a single statement still holds, then the place, then the statement. Measured with 340 forms at -O0 and -O2,

@@ -966,6 +966,13 @@
   (when (some (fn [[n args _ ns]] (and (= "scalar_storage_order" n) (contains? #{nil "gnu"} ns) (not= ["little-endian"] args))) as)
     (unsupported! "the attribute scalar_storage_order")))
 
+;; kernel-attrs-1226: GNU's `copy (EXPR)` gives a type, a typedef, a member or an object the attributes of the expression's type or
+;; declaration, `packed` and `aligned` among them: read past, the layout was the plain one without a word. Refused by name wherever it
+;; stands on one of these, whatever the expression's are; on a function it changes no layout (c2r's own reading: SPEC.md §15.53).
+(defn- copy-attr! [as]
+  (when (some (fn [[n _ _ ns]] (and (= "copy" n) (contains? #{nil "gnu"} ns))) as)
+    (unsupported! "the attribute copy on a type or an object")))
+
 (def ^:private std-no-arg-attrs #{"maybe_unused" "noreturn" "_Noreturn" "reproducible" "unsequenced" "fallthrough"})
 (def ^:private std-string-attrs #{"deprecated" "nodiscard"})
 
@@ -2177,6 +2184,7 @@
                    ;; K3-D5: packed after an enumeration's `}` is the enumeration's (*enum-post*), not the member's; C23's after any
                    ;; specifiers nobody's (gcc 15.2 ignores it there; c-silent-2-1223)
                    as (attrs-of (less-post mm (:tag mm)) :c/attrs :c/after-attrs :c/decl-attrs)
+                   _ (copy-attr! as)
                    mpacked (some #(= "packed" (first %)) as)
                    ;; a member's: of several aligned the strictest (after-tag 258; gcc 15.2, main 2026-12-20)
                    al (let [xs (keep #(when (= "aligned" (first %)) (aligned-value (second %))) as)] (when (seq xs) (reduce max xs)))
@@ -2328,6 +2336,7 @@
             tal (last (keep #(when (= "aligned" (first %)) (aligned-value (second %))) std))
             ;; after-tag 419: a definition's scalar_storage_order, wherever it stands (after the keyword, after the `}`)
             _ (sso-attr! as)
+            _ (copy-attr! as)
             packed (some #(= "packed" (first %)) as)
             ;; a type's: of several aligned the last (after-tag 258; gcc 15.2, main 2026-12-20)
             al (last (keep #(when (= "aligned" (first %)) (aligned-value (second %))) as))]
@@ -2367,6 +2376,10 @@
               (:bits m) (ann! (str "m " (tstr t) " " (or (:name m) "#anon") " @" (+' (*' 8 (long (:off m))) (long (:bitoff m))) " " (:bits m) " " (tstr (:t m))))
               :else (ann! (str "m " (tstr t) " " (or (:name m) "#anon") " " (:off m) " - " (tstr (:t m))))))
           (if tal (assoc t :talign tal) t))))))
+
+;; enum-consts, a planted fault (CI_FAULT ci's, CGO_FAULT and C2R_FAULT the core's roads'): before C23 an enumeration's constants that int
+;; holds stay int beside one it does not (kread-1226)
+(def ^:private enum-consts-fault? (boolean (some #(= "enum-consts" (System/getenv %)) ["CI_FAULT" "CGO_FAULT" "C2R_FAULT"])))
 
 (defn- enum-type-of
   "gcc's compatible type of an enumerated type from its values (§12.3). Wider than int: gcc 15.2's c-decl.cc finish_enum
@@ -2462,6 +2475,9 @@
         nested-under (boolean (and tag body under
                                    (let [^HashMap now (.get ^HashMap (:tags (top-scope)) tag)]
                                      (and now (not (identical? now pre0)) (= :enum (.get now :kind)) (.get now :complete)))))]
+    (when body
+      (copy-attr! (concat (attrs-of (meta f) :c/attrs) (attr-items (vec (:c/type-attrs (meta f))))
+                          (when (and *enum-post* (identical? f (:form *enum-post*))) (attr-items (:attrs *enum-post*))))))
     (tag-attrs! (:c/attrs (meta f)) false)
     (keyword-name! tag :tag)
     (when (and body *auto-init*) ; c-tails: as start_struct's, for an enumeration's definition
@@ -2584,8 +2600,9 @@
                 ;; no integer type holds a negative value and one above intmax_t (gcc: a pedwarn)
                 (when (and (not under) (some neg? vals) (some #(> % 9223372036854775807) vals))
                   (pedwarn! "enumeration values exceed range of largest integer"))
-                ;; C23: once complete, when a constant is outside int's range every constant has the enumerated type
-                (when (and (not under) (c23?) (some #(not (<= -2147483648 % 2147483647)) vals)
+                ;; once complete, when a constant is outside int's range every constant has the enumerated type: C23's rule, which
+                ;; gcc takes in every standard since 13 (kread-1226: measured at 15.2.0 with -std=gnu89 to gnu23)
+                (when (and (not under) (or (c23?) (not enum-consts-fault?)) (some #(not (<= -2147483648 % 2147483647)) vals)
                            (not (and redef (identical? redef (.get ^HashMap (:tags (top-scope)) tag)))))
                   (doseq [nm names] (when-let [e (lookup nm)] (declare! nm (assoc e :t t))))))))
         t))))
@@ -3792,10 +3809,11 @@
 
 (defn unwidened
   "The form f under its conversions that change no value's bits (gcc's get_unwidened and STRIP_NOPS), and the type its value has there:
-  [FORM TYPE], a conversion of the same width (a pointer's 64 bits among them) or to the type itself giving its type. result: a form's result."
-  [result f]
-  (loop [f f t (some-> (result f) value-type)]
-    (let [x (when (and (seq? f) (= 'conv (first f))) (nth f 2 nil)) tx (when x (some-> (result x) value-type))
+  [FORM TYPE], a conversion of the same width (a pointer's 64 bits among them) or to the type itself giving its type. result: a form's result;
+  through: what a form is to gcc's parser (arbace.c.build/chosen-form), asked at each step."
+  [result f & [through]]
+  (loop [f (if through (through f) f) t (some-> (result f) value-type)]
+    (let [x (when (and (seq? f) (= 'conv (first f))) (cond-> (nth f 2 nil) through through)) tx (when x (some-> (result x) value-type))
           width (fn [t] (or (order-class t) (when (and t (ptr-type? (unq t))) [64 false]))) a (width t) b (width tx)]
       (cond
         (nil? x) [f t]
@@ -4603,6 +4621,13 @@
       (some #(and (symbol? %) (contains? own (name %))) (tree-seq seq? seq l)) nil
       :else (probe-type l))))
 
+(declare chosen-operand)
+
+(defn- chosen-of
+  "The form f without the _Generic and __builtin_choose_expr it is: the operand they choose, what gcc's parser goes on with."
+  [f]
+  (if-some [x (when (and (seq? f) ('#{generic __builtin_choose_expr} (first f))) (chosen-operand f))] (recur x) f))
+
 (defn- probe-type
   "An initializer value's type as init-count needs it, read without checking the form (no diagnostic, no record, no
   definition): a type, :string (a string literal of any prefix), :braced, or nil when the form does not tell (queue 826,
@@ -4623,6 +4648,7 @@
           (= 'init h) :braced
           (= 'byte-string h) :string
           (= 'lit h) (let [v (nth f 2 nil)] (if (or (string? v) (seq? v)) :string t-int))
+          ('#{generic __builtin_choose_expr} h) (let [x (chosen-of f)] (when-not (identical? x f) (probe-type x)))
           ('#{+ - * / % << >> bit-and bit-or bit-xor bit-not and or not == != < <= > >= addr inc! dec! pre-inc! pre-dec!
               sizeof sizeof-type alignof alignof-type label-addr real imag offsetof} h) t-int
           ('#{conv compound-lit} h) (probe-type-form (second f))
@@ -4672,7 +4698,8 @@
 ;; members stay when a part of it is written after it), :untold-whole (a value of unknown type for an aggregate taken
 ;; whole: the count's, high rather than low), :paths (the raisers', arbace.kernel.cfacts' init-node: an event's place is [BYTE PATH],
 ;; PATH its subobject's from the object, a vector of elements' indices and members' positions among iw-subs, in place of BYTE alone; a
-;; bit-field's PATH its own), :whole? (whether value V given an aggregate of type T is the whole of it, asked in place of their types).
+;; bit-field's PATH its own), :whole? (whether value V given an aggregate of type T is the whole of it, asked in place of their types),
+;; :chosen (a value's form without the _Generic and __builtin_choose_expr it is: a string literal they choose is the array's).
 
 (def ^:dynamic *iw* nil)
 (def ^:dynamic *iw-levels*
@@ -4697,6 +4724,11 @@
   (or (string? x)
       (and (seq? x) (= 'byte-string (first x)))
       (and (seq? x) (= 'lit (first x)) (let [v (nth x 2 nil)] (or (string? v) (and (seq? v) ('#{byte-string code-units} (first v))))))))
+(defn- iw-seen
+  "The initializer value x, or the string literal a _Generic or a __builtin_choose_expr chooses (:chosen), an array's initializer as the
+  literal alone is."
+  [x]
+  (let [c (:chosen *iw*) y (if (and c (seq? x)) (c x) x)] (if (iw-string? y) y x)))
 (defn- iw-init? [x] (and (seq? x) (= 'init (first x))))
 (defn- iw-at? [x] (and (seq? x) (= 'at (first x))))
 
@@ -4817,7 +4849,7 @@
   array. An expression for an aggregate's first scalar (brace elision) writes a part, as gcc's push_init_level takes the
   subobject's earlier value for an implicit level (c-typeck.cc, find_init_member)."
   [t v]
-  (or (not (iw-agg? t)) (iw-complex? t) (iw-init? v) (and (iw-char-array? t) (iw-string? v))))
+  (or (not (iw-agg? t)) (iw-complex? t) (iw-init? v) (and (iw-char-array? t) (iw-string? (iw-seen v)))))
 
 (declare iw-fill iw-designated init-count)
 
@@ -4985,9 +5017,10 @@
   "The events of the initializer elements els (their first, or for an aggregate as many as it takes) into the object of type
   t at off: [events rest]."
   [t off els braced]
-  (let [x (first els)
+  (let [x (iw-seen (first els))
         t (unq t)
         off (iw-at0 off)
+        x (if (and (iw-init? x) (= 2 (count x))) (let [y (iw-seen (second x))] (if (identical? y (second x)) x (with-meta (list 'init y) (meta x)))) x)
         s (when (iw-char-array? t) (if (and (iw-init? x) (= 2 (count x))) (second x) x))]
     ;; queue 884 (after-tag 271, d-empty.c): a flexible array member given an initializer, `{}` too (gcc's process_init_element
     ;; refuses any for an automatic object, "non-static initialization of a flexible array member")
@@ -5051,6 +5084,11 @@
   literals of named types, strings), one it does not tell for an aggregate taken whole."
   [et init]
   (cond
+    ;; `char a[] = PICK (1, "abc", 0)`, in braces too: the string's, no element of its own
+    (and (seq? init) ('#{generic __builtin_choose_expr} (first init))) (let [x (chosen-of init)] (when-not (identical? x init) (init-count et x)))
+    (and (iw-init? init) (= 2 (count init)) (iw-char-array? {:k :array :of et}) (not (identical? (second init) (chosen-of (second init))))
+         (iw-string? (chosen-of (second init))))
+    (init-count et (chosen-of (second init)))
     (string? init) (inc (alength (.getBytes ^String init "UTF-8")))
     (and (seq? init) (= 'byte-string (first init))) (inc (byte-string-len (rest init)))
     ;; { "abc" } for a character array: the string's
@@ -5064,6 +5102,7 @@
       (try
         (init-walk {:k :array :of et :n nil} init
                    {:vtype (fn [x] (let [t (probe-type x)] (when (map? t) t)))
+                    :chosen chosen-of
                     :ival (fn [d] (let [i (cond (integer? d) d (instance? Character d) (long (int (char d))) :else (const-int d))]
                                     (if (integer? i) i (throw (ex-info "not constant" {:c/iw true})))))
                     :untold-whole true
@@ -5141,7 +5180,7 @@
             g (atom false)
             rs (cx :results)]
         (try
-          (init-walk (unq t) init {:vtype (fn [x] (when rs (:t (.get ^IdentityHashMap rs x))))
+          (init-walk (unq t) init {:vtype (fn [x] (when rs (:t (.get ^IdentityHashMap rs x)))) :chosen chosen-of
                                    :ival (fn [x] (let [v (:v (exi x))] (when (integer? v) v)))
                                    :flex n
                                    :flex-nested nx
@@ -5381,7 +5420,7 @@
                (not (wide? init))
                ;; `{ L"p" }` for a whole array is the string's (index-bounds! judges it): `wchar_t w[5] = { L"p" }` was refused
                (not (and (= 2 (count init)) (= :array (:k (unq t))) (int-type? (unq (:of (unq t)))) (string-form? (second init)))))
-      (doseq [[op _ dt v bm] (try (first (init-walk t init {:vtype (fn [x] (:t (.get rs x))) :ival (fn [x] (or (iv x) (throw (ex-info "not constant" {:c/iw true})))) :flex (atom 0)}))
+      (doseq [[op _ dt v bm] (try (first (init-walk t init {:vtype (fn [x] (:t (.get rs x))) :chosen chosen-of :ival (fn [x] (or (iv x) (throw (ex-info "not constant" {:c/iw true})))) :flex (atom 0)}))
                                (catch arbace.lang.ExceptionInfo e (when-not (:c/iw (ex-data e)) (throw e))))
               :when (#{:store :bits} op)
               :let [r (.get rs v)] :when r]
@@ -5421,9 +5460,11 @@
       :else (lvalue! (if (#{:array :fn} (:k t)) (dissoc r :lv) r) (str what " operand")))))
 
 (defn- assign-target!
-  "gcc's errors of the left operand l of an assignment: an array's, a function's or no lvalue."
+  "gcc's errors of the left operand l of an assignment: void's (`*p = 1` through a void *: build_modify_expr's require_complete_type,
+  before it asks an lvalue; kernel-survey-2-1226), an array's, a function's or no lvalue. CI_WORDS_MUTANT=void-place takes void's."
   [l]
   (case (:k (unq (:t l)))
+    :void (when-not (= "void-place" (System/getenv "CI_WORDS_MUTANT")) (err! "invalid use of void expression"))
     :array (err! "assignment to expression with array type")
     :fn (err! "lvalue required as left operand of assignment")
     (lvalue! l "left operand of assignment")))
@@ -5476,7 +5517,7 @@
 (defn- assign-check [rl rr]
   (when (and (:lv rl) (not (:init rl)) (record-type? (unq (:t rl))) (not (contains? (quals (:t rl)) :const)) (const-member? (:t rl)))
     (err! "assignment of read-only location"))
-  (when (and (:lv rl) (contains? (quals (:t rl)) :const) (not (:init rl)))
+  (when (and (:lv rl) (contains? (quals (:t rl)) :const) (not (:init rl)) (not= :void (:k (unq (:t rl)))))
     (err! "assignment of read-only location")))
 
 (defn- nested-arrow [p ms]
@@ -5776,7 +5817,7 @@
   (or (when (seq? f) (when-let [^IdentityHashMap m (cx :results)] (let [r (.get m f)] (when (map? r) r))))
       (quietly #(ex f))))
 
-(declare const-class)
+(declare const-class class-truth)
 
 (defn- string-bytes
   "The bytes of a string form's value and whether it is a u8 literal: [bytes u8?], or nil for another form."
@@ -5791,6 +5832,16 @@
       (and (seq? init) (= 'lit (first init)) (= 'unsigned-char (second init)) (string? (nth init 2 nil))) [(bs [(nth init 2)]) true]
       (string? init) [(bs [init]) false]
       :else nil)))
+
+(defn- chosen-operand
+  "The operand a _Generic (its association's expression) or a __builtin_choose_expr f is, as gcc's parser takes it alone, or nil."
+  [f]
+  (case (when (seq? f) (first f))
+    generic (second (or (when-let [^IdentityHashMap m (cx :results)] (first (filter #(= :chosen (.get m %)) (drop 2 f))))
+                        ;; (the read level, bin/ci dg, keeps none, and a form not checked yet has none)
+                        (let [c (volatile! nil)] (binding [*chosen* c] (quietly #(ex f))) @c)))
+    __builtin_choose_expr (when-some [v (class-truth (const-class (second f)))] (nth f (if v 2 3) nil))
+    nil))
 
 (defn- const-lval
   "What the lvalue (or the function) f is to a constant expression: {:at A :rd R}: A its address, {:base KEY :al ALIGNMENT :weak W :str S} of an
@@ -5839,6 +5890,8 @@
           (= 'byte-string h) (str-at)
           (= 'lit h) (when (or (string? b) (seq? b)) (str-at))
           (= 'c/expr h) (const-lval a)
+          ;; `&PICK (1, t[2], 0)`, an operand chosen that is a place
+          ('#{generic __builtin_choose_expr} h) (when-some [x (chosen-operand f)] (const-lval x))
           (= 'compound-lit h) {:at (when (or (file-scope?) (:static (meta f))) {:base f :al (align-of (:t (res-of f)))})
                                :rd (when (:constexpr (meta f)) :any)}
           (= 'arbace.core/deref h) (if (= :fn (:k (unq (:t (res-of a))))) (const-lval a) (through a))
@@ -5995,10 +6048,7 @@
         c/expr (const-class a)
         addr (when-let [l (const-lval a)] (at (:at l)))
         label-addr {:k :at :at {:base :label :al 1}}
-        generic (when-let [x (if-let [^IdentityHashMap m (cx :results)]
-                               (first (filter #(= :chosen (.get m %)) (drop 2 f)))
-                               (let [c (volatile! nil)] (binding [*chosen* c] (quietly #(ex f))) @c))] ; the read level (bin/ci dg) keeps none
-                  (const-class (second x)))
+        generic (when-some [x (chosen-operand f)] (const-class x))
         (+ - bit-not)
         (if (= 1 (count (rest f)))
           (let [x (const-class a)]
@@ -6048,7 +6098,7 @@
             (cond
               (nil? g) nil
               (= :obj (:kind (lookup g))) nil
-              (= g "__builtin_choose_expr") (when-some [v (class-truth (const-class (first as)))] (const-class (if v (second as) (nth as 2))))
+              (= g "__builtin_choose_expr") (when-some [x (chosen-operand (cons '__builtin_choose_expr as))] (const-class x))
               (#{"__builtin_constant_p" "__builtin_classify_type" "__builtin_LINE" "__builtin_types_compatible_p" "__builtin_has_attribute"} g) num
               (#{"__builtin_FILE" "__builtin_FUNCTION"} g) {:k :at :at {:base (Object.) :al 1 :str true}}
               (#{"expect" "expect_with_probability" "assoc_barrier"} bare) (const-class (first as))
@@ -6064,7 +6114,7 @@
         no! (fn [e msg] (vreset! bad true) (when say (binding [*line* (or (when (instance? arbace.lang.IMeta e) (:line (meta e))) *line*)] (err! msg))))
         walked (delay ; the type each value of a list is converted to
                  (let [m (IdentityHashMap.)]
-                   (try (doseq [[op _ dt v] (first (init-walk t init {:vtype (fn [x] (:t (or (.get rs x) (res-of x)))) :flex (atom 0)
+                   (try (doseq [[op _ dt v] (first (init-walk t init {:vtype (fn [x] (:t (or (.get rs x) (res-of x)))) :chosen chosen-of :flex (atom 0)
                                                                     :ival (fn [x] (let [v (:v (quietly #(exi x)))] (if (integer? v) v (throw (ex-info "not constant" {:c/iw true})))))}))
                                 :when (#{:store :bits} op)]
                           (.put m v dt))
@@ -7843,6 +7893,7 @@
     ;; after-tag 419: scalar_storage_order on a typedef of a structure or union gives the typedef's type the order (gcc's
     ;; handler takes a TYPE_DECL's type); on any other type gcc ignores it with a warning, and so does ci
     (when (#{:struct :union} (:k (unq t))) (sso-attr! (decl-attr-items m)))
+    (copy-attr! (decl-attr-items m))
     (when (:c/bad-specs m) (err! (bad-specs-msg (assoc m :c/typedef true))))
     (keyword-name! n nil)
     (when (or (= n "_Bool") (and (= n "bool") (c23?))) (err! (str "'" n "' cannot be defined via 'typedef'")))
@@ -7870,6 +7921,7 @@
       (when (some #(= "hardbool" (first %)) (concat (decl-attr-items m) (attr-items (:c/type-attrs m))))
         (unsupported! "the attribute hardbool"))
       (when (= 'c/var (first f))
+        (copy-attr! (decl-attr-items m))
         (when-let [s (some (fn [[n args]] (when (= "section" n) (first args))) (decl-attr-items m))]
           (when (and (string? s) (re-matches #"\.(init_array|fini_array|preinit_array)(\..*)?" s))
             (unsupported! (str "the attribute section (\"" s "\") on an object")))))
