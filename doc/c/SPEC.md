@@ -513,6 +513,10 @@ its scope with the body's block (C11 6.2.1p4): a tag and an enumerator the list 
 too (item 360, gcc 15.2's answer data/357 k4: `enum { PK = 2 } k` in the list, `int pl[PK]` in the body;
 gcc warns that it "will not be visible outside of this definition or declaration", ci emits no
 warnings), and none outside it; a prototype's (a declaration's) list is its own scope, ended with it.
+A selection and an iteration statement is a block of its own since C99, and so is each substatement (6.8.4p3, 6.8.5p5; `with-head-scope`,
+c-cures-2-1226): a tag or an enumerator its controlling expression declares ends with the statement and may be declared again in a
+substatement. Until then only a `for`'s did: after `if (sizeof (struct foo { double b; }))` the enclosing block's `struct foo` had 8 bytes,
+without a word, and a second one in the substatement was a redefinition. In C90 the enclosing block has them, as gcc does.
 An ordinary identifier that the same C block declares already as another kind of symbol is an error,
 gcc's "'SK' redeclared as different kind of symbol" (diagnose_mismatched_decls; `different-kind!`):
 an object or a function against an enumerator, a typedef or a parameter, an enumerator against an
@@ -1795,6 +1799,11 @@ caller's `va_list`, not on a copy. The builtins take the operand's decayed value
   reg_save_area is left as it was (no path reads it once gp_offset is 48 and fp_offset 176);
 - `va_arg (ap, T)` reads the slot at the cursor at A+8 and advances it (the node `vaarg`, a slot of 8 bytes or the type's size
   rounded to 8, as before), the cursor first moved to the next multiple of T's alignment when that is 16 or more (c-va-align-1224);
+  a variably modified T has its sizes evaluated once, before the read, and its row sizes kept, as a cast's (c-cures-2-1226,
+  test/c/run/va-arg-size.c: `va_arg (l, typeof (int (*)[++i]))` lost the `++`, without a word), and so has a compound literal's type,
+  before its initializer (test/c/run/vla-literal.c);
+- a `_Float32` and a `_Float16` are not promoted (6.5.3.3p6 names `float` alone): the caller writes their own bytes at the start of the slot,
+  where va_arg reads them; until c-cures-2-1226 it wrote the double, and va_arg read its low bytes, 0 (test/c/run/va-narrow.c);
 - `va_copy (d, s)` copies the 24 bytes of s's tag to d's, so `va_copy` into a `va_list` parameter writes the caller's `va_list`
   (data/879/review/va4.c: gcc 0, ci 139 before the model, 0 since; gcc's va-arg-14.c, `va_copy (param, local)`, stays a pass);
 - `va_end (ap)` evaluates its operand.
@@ -2510,6 +2519,8 @@ operand compare it in its own format, ordered comparisons only once it compares 
 an overflow or an inexact value. ci's natives read a `double`: isunordered raised the conversion's exceptions, and the other three, whose
 argument was not converted, answered as for 0 (`fpclassify (1.0L / 3)` FP_ZERO). fpclassify evaluates only the class it answers. x87's
 denormal-operand flag (0x02, not in FE_ALL_EXCEPT) is not modelled.
+A `float` and a `_Float16` are asked for by their own least normal number too (c-cures-2-1226, test/c/run/builtin-float-family.c): the
+native's double holds a subnormal one as a normal number, so isnormal was 1 and fpclassify FP_NORMAL, where gcc says 0 and FP_SUBNORMAL.
 So too a call that binds to one of those natives by a declaration of the unit's own (x87-inf-1224): an asm label naming it, the way
 arbace.cpp.lower declares clang's call of a builtin it does not know (torture-execute/pr39228.c's IR, `call i32 (x86_fp80, ...)
 @__builtin_isinfl`, lowered as `unsigned g(...) __asm__("__builtin_isinfl")`). An operand it classifies passed wide (a `long double`,

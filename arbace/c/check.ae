@@ -792,6 +792,13 @@
 (defmacro ^:private with-scope [& body]
   `(do (push-scope!) (try ~@body (finally (pop-scope!)))))
 
+(defmacro ^:private with-head-scope
+  "The block a selection or an iteration statement is of itself since C99 (6.8.4p3, 6.8.5p5; c-parser.cc's c_begin_compound_stmt (flag_isoc99)): a tag or
+  an enumerator its controlling expression declares ends with it, and may be declared again in its substatements, blocks of their own. Before C99
+  it is the enclosing block's."
+  [& body]
+  `(let [own# (c99?)] (when own# (push-scope!)) (try ~@body (finally (when own# (pop-scope!))))))
+
 (defn- lookup
   "The innermost declaration of the ordinary identifier `n`."
   [^String n]
@@ -8083,15 +8090,20 @@
                        (binding [*vm-scope* (if @v (conj *vm-scope* (Object.)) *vm-scope*)]
                          (check-block-items body)))
                      (finally (pop-scope!))))
-          when (do (scalar-wanted! (ex (first args))) (with-scope (check-block-items (rest args))) nil)
-          if (let [[c a b] args] (scalar-wanted! (ex c)) (with-scope (check-stmt a)) (with-scope (check-stmt b)) nil)
-          cond (do (loop [xs (seq args)]
-                     (when xs
-                       (when-not (= :else (first xs)) (scalar-wanted! (ex (first xs))))
-                       (with-scope (check-stmt (second xs)))
-                       (recur (nnext xs))))
-                   nil)
-          switch (let [rc (ex (first args))
+          when (with-head-scope (scalar-wanted! (ex (first args))) (with-scope (check-block-items (rest args))) nil)
+          if (let [[c a b] args] (with-head-scope (scalar-wanted! (ex c)) (with-scope (check-stmt a)) (with-scope (check-stmt b)) nil))
+          ;; (each if after an else is inside the block of the one before)
+          cond (letfn [(arms [xs]
+                         (when xs
+                           (if (= :else (first xs))
+                             (with-scope (check-stmt (second xs)))
+                             (with-head-scope
+                               (scalar-wanted! (ex (first xs)))
+                               (with-scope (check-stmt (second xs)))
+                               (arms (nnext xs)))))
+                         nil)]
+                 (arms (seq args)))
+          switch (with-head-scope (let [rc (ex (first args))
                        ct (promote (unq (:t rc)))
                        _ (when-not (or (int-type? ct) (#{:invalid nil} (:k ct)) (:untyped rc)) (err! "switch quantity not an integer"))]
                    (binding [*switch* (when (and (int-type? ct) (not= :bool (:k ct))) {:t ct :seen (atom [])})
@@ -8099,8 +8111,10 @@
                              *switch-vm* *vm-scope*
                              *switch-sx* *sx-scope*]
                      (with-scope (check-block-items (rest args))))
-                   nil)
-          (while do-while) (do (scalar-wanted! (ex (first args))) (binding [*in-loop* true] (with-scope (check-block-items (rest args)))) nil)
+                   nil))
+          while (with-head-scope (scalar-wanted! (ex (first args))) (binding [*in-loop* true] (with-scope (check-block-items (rest args)))) nil)
+          ;; (the body before the condition, as they stand)
+          do-while (with-head-scope (binding [*in-loop* true] (with-scope (check-block-items (rest args)))) (scalar-wanted! (ex (first args))) nil)
           for (let [[init c step & body] args]
                 (with-scope
                   (if (and (= 1 (count init)) (not (decl-form? (first init))))

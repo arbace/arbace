@@ -1904,7 +1904,7 @@
             arbace.core/deref (some-> (rtt-of (first args)) rt-elem)
             aget (some-> (ptr-arg args) rtt-of rt-elem)
             addr (when-let [x (rtt-of (first args))] (assoc (unq t) :to x))
-            conv (when-let [^IdentityHashMap m (and *f* (:rtts @*f*))] (.get m f))
+            (conv va-arg compound-lit) (when-let [^IdentityHashMap m (and *f* (:rtts @*f*))] (.get m f))
             comma (rtt-of (last args))
             (set! inc! dec! pre-inc! pre-dec!) (as-ptr (rtt-of (first args)))
             (+ -) (when (ptr? t) (some-> (ptr-arg args) rtt-of as-ptr))
@@ -3076,6 +3076,9 @@
         ;; (thread.go's block: each thread its own bytes, a new thread's from the static initializers; c23-complit-4)
         tls? (boolean (:thread_local (meta f)))
         static? (or (:static (meta f)) tls? (nil? *f*) *static-init*)
+        ;; a variably modified type: its sizes evaluated before the initializer, its rtt kept, as a cast's (`(int (*)[++i]){p}` lost the ++)
+        [es rt] (if (and (not static?) (vm? t)) (elab (second f) t false) [[] nil])
+        _ (when-let [^IdentityHashMap m (and rt (:rtts @*f*))] (.put m f rt))
         ;; (its type name's alignment specifiers; an object's room, as obj-align's)
         al (max (long (align-of t)) (long (or (:declared-align r) 1))
                 (if (and static? (:declared-align r)) 1 (room-align t (if tls? :tls static?))))
@@ -3087,7 +3090,7 @@
     (if static?
       (do (add-init! (located (init-cmd *f* stores) f))
           {:t t :a a :stores []})
-      {:t t :a a :stores stores})))
+      {:t t :a a :stores (into (mapv second es) stores)})))
 
 (defn- compound-lit [f]
   (let [{:keys [t a stores]} (compound-lit-object f)]
@@ -3328,6 +3331,9 @@
             byte-string (string-node f t)
             ;; after-tag 276: the cursor is the tag's overflow_arg_area, at its decayed address + 8 (SPEC §7.9)
             va-arg (let [[ap tf] args
+                         ;; a variably modified type: its sizes evaluated first, its rtt kept, as a cast's (`va_arg (l, typeof (int (*)[++i]))` lost the ++)
+                         [es rt] (if (and *f* (vm? t)) (elab tf t false) [[] nil])
+                         _ (when-let [^IdentityHashMap m (and rt (:rtts @*f*))] (.put m f rt))
                          aa (va-cursor (:n (ex-as ap :i)))
                          vs (var-size? t)
                          size (cond vs 8 (= :m (kind t)) (size-of t) :else (max 8 (size-of t)))
@@ -3338,7 +3344,7 @@
                                                        (list 'vaarg (list 'il s) size)))
                                                (list 'vaarg aa size))}]
                      ;; a type of variable size arrives by reference (arg-node, CS106)
-                     (place-load {:mode :mem :a (if vs (list 'ld "u64" (:n slot)) (:n slot)) :t t}))
+                     (seq-node (mapv second es) (place-load {:mode :mem :a (if vs (list 'ld "u64" (:n slot)) (:n slot)) :t t})))
             label-addr (let [l (first args)
                              ;; an enclosing function's label (CS321 (a)): its code there, a label value of that function
                              owner (when (and (seq *outer*) (not (contains? (:own-labels @*f*) l)))
@@ -3515,7 +3521,9 @@
         x (ex a)
         x (if (= :array (:k (unq (:t x)))) (assoc x :k :i :t (chk/decay (unq (:t x)))) x)
         t (or pt (let [t (chk/decay (unq (:t x)))]
-                   (cond (f32? t) chk/t-double
+                   ;; (a float is promoted to double, a _Float32 is not, nor a _Float16: 6.5.3.3p6 names float alone)
+                   (cond (= :float (:k t)) chk/t-double
+                         (and (f32? t) (not va?)) chk/t-double
                          (= :i (kind t)) (if (ptr? t) t (with-types (chk/promote t (:bits ra))))
                          :else t)))
         x (conv x t)
@@ -3529,7 +3537,11 @@
       :vm (let [vs (or (:vsize (rtt-of a)) (refuse :vla "an argument of variable size"))]
             (list 'ai (dyn-copy (list 'alloca vs) (:n x) vs)))
       :i (list 'ai (:n x))
-      :f (list 'af (:n x))
+      :f (if (and va? (nil? pt) (or (f32? (:t x)) (f16? (:t x))))
+           ;; its own bytes at the slot's start, as va_arg reads them (a double's there before: `va_arg (l, _Float32)` of 2.5f32 was 0)
+           (let [tmp (frame-temp (:t x))]
+             (list 'ai (list 'seq [(effect (place-store {:mode :mem :a tmp :t (:t x)} x))] (list 'ld (if (f32? (:t x)) "u32" "u16") tmp))))
+           (list 'af (:n x)))
       :w (if-let [al (when (and va? (nil? pt)) (va-align (:t x)))] (list 'aw (:n x) al) (list 'aw (:n x)))
       :m (if-let [al (when (and va? (nil? pt)) (va-align (:t x)))] (list 'am (:n x) (size-of (:t x)) al) (list 'am (:n x) (size-of (:t x)))))))
 
@@ -3848,6 +3860,11 @@
   "The classification tests of the held wide floating node n of type wt, by its own format's comparisons, none raising for a quiet
   NaN: {:inf :-inf :ord :big}, :big its magnitude at least the least normal number (c-byval-1222)."
   [wt n]
+  (if (= :f (kind wt))
+    ;; a float's or a _Float16's, held as the double it is exactly: its own least normal number, below the double's subnormal ones by far
+    (let [c (fn [o v] (list 'fcmp o n (list 'f (fbits v)))) lo (if (f32? wt) (double Float/MIN_NORMAL) 6.103515625e-5)]
+      {:inf (c "eq" Double/POSITIVE_INFINITY) :-inf (c "eq" Double/NEGATIVE_INFINITY) :ord (list 'fcmp "eq" n n)
+       :big (list 'or (c "ge" lo) (c "le" (- lo))) :nz (c "ne" 0.0)})
   (let [w (wty wt)
         ;; the least normal number: a decimal format's 10^(1 - emax), a binary one's part-max's
         lo (if-let [d (case (:k (under wt)) :dec32 "1e-95" :dec64 "1e-383" (:dec128 :dec64x) "1e-6143" nil)]
@@ -3855,7 +3872,7 @@
              (second (part-max wt)))]
     {:inf (list 'wcmp "eq" w n (const-node Double/POSITIVE_INFINITY wt)) :-inf (list 'wcmp "eq" w n (const-node Double/NEGATIVE_INFINITY wt))
      :ord (list 'wcmp "eq" w n n)
-     :big (list 'or (list 'wcmp "ge" w n lo) (list 'wcmp "le" w n (list 'wneg w lo)))}))
+     :big (list 'or (list 'wcmp "ge" w n lo) (list 'wcmp "le" w n (list 'wneg w lo))) :nz (list 'wtest w n)})))
 
 (declare ident-entry int-value file-objects flex-extra tentative-or-def? os-pointer)
 
@@ -3998,12 +4015,13 @@
                              (const-node Double/POSITIVE_INFINITY t)
                              (nan-node t (= w "nan") (first args)))}
     (if-let [wt (when-let [x (case nm ("__builtin_isnormal" "__builtin_isinf_sign") (first args) "__builtin_fpclassify" (nth args 5 nil) nil)]
-                  (let [at (unq (:t (res-of x)))] (when (= :w (kind at)) at)))]
+                  (let [at (unq (:t (res-of x)))] (when (or (= :w (kind at)) (and (= :f (kind at)) (or (f32? at) (f16? at)))) at)))]
       ;; c-byval-1222: isnormal, isinf_sign and fpclassify of a wide operand by its own format's comparisons, none with a NaN (gcc
-      ;; raises nothing): the natives read a double, which a wide argument does not have, so fpclassify (1.0L / 3) was FP_ZERO
+      ;; raises nothing): the natives read a double, which a wide argument does not have, so fpclassify (1.0L / 3) was FP_ZERO; and of a
+      ;; float by its own: a subnormal one is a normal double (isnormal (1e-40f) was 1, gcc's 0)
       (let [[es x] (held (ex (last args)))
-            w (wty wt) n (:n x)
-            {:keys [inf -inf ord big]} (wide-tests wt n)]
+            n (:n x)
+            {:keys [inf -inf ord big nz]} (wide-tests wt n)]
         {:k :i :t chk/t-int
          :n (list 'seq es
                   (case nm
@@ -4012,7 +4030,7 @@
                     (let [[c-nan c-inf c-normal c-sub c-zero] (mapv #(:n (conv (ex %) chk/t-int)) (butlast args))]
                       (list 'if (list 'lnot ord) c-nan
                             (list 'if (list 'or inf -inf) c-inf
-                                  (list 'if big c-normal (list 'if (list 'wtest w n) c-sub c-zero)))))))})
+                                  (list 'if big c-normal (list 'if nz c-sub c-zero)))))))})
     (if-let [wt (and (seq args) (re-matches #"__builtin_(fabs(l|f128|f64x|d32|d64|d128|d64x)|isnanl?|isinfl?|isfinite|finitel?|signbitl?)" nm)
                      (= :w (kind (:t (res-of (first args))))) (let [at (:t (res-of (first args)))] (when (or (q128? at) (dec? at)) at)))]
       ;; queue 522: fabs and the classification builtins of a _Float128 or decimal operand, inline (the natives take doubles)
