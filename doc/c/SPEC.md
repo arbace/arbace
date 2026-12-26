@@ -4007,7 +4007,9 @@ bit for bit. What stays apart:
 - `__builtin_object_size` and `__builtin_dynamic_object_size` of an object's address (`&x`, `&x.m`, `&a[2]`, an array that decays) are folded
   as gcc folds an ADDR_EXPR at -O0. Types 0 and 2 give the bytes to the end of the declared object, types 1 and 3 the bytes to the end of
   the closest subobject. An object whose flexible array member its initializer gives bytes counts them (a file-scope object of another unit,
-  or a static local, stays unknown). The closest subobject of an array's element is that array (`&m[1][2]` of `int m[3][4]`: the row). A
+  or a static local, stays unknown): it ends where that array does, or at its type's size where that is more, for the array may begin in the
+  padding of a structure's tail, and in a union begins at the start (c-cures-3b-1226: ci added the array's bytes to the type's size, 24 for
+  `union { char a; int b[]; } u = { .b = { 1, 2, 3, 4, 5 } }`, gcc 20; ci-run/object-size-flex.c). The closest subobject of an array's element is that array (`&m[1][2]` of `int m[3][4]`: the row). A
   string literal, a pointer conversion and a constant added to a known pointer are followed (the sum's subobject unknown). So are an address through an integer of its
   size and a comma's last operand. One moved back (`&buf[16] - 4`) is unknown, as with gcc. A pointer's
   object stays unknown: ci follows -O0, where gcc -O2 may know it. Where gcc -O0 knows more, ci gives the unknown, which never stops a
