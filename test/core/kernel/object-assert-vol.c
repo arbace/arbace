@@ -5,5 +5,6 @@
 /* c2r-no-undef: bad */
 /* c2r-mutant: assert-fold-volatile */
 /* c2r-mutant: assert-undecided */
-#define ASSERT(c) do { __attribute__((__noreturn__)) extern void bad(void) __attribute__((__error__("bad"))); if (!(c)) bad(); } while (0)
+void bad(void) __attribute__((__error__("bad")));
+#define ASSERT(c) if (!(c)) bad()
 int vol(void) { volatile int k = 5; ASSERT(__builtin_constant_p(k)); return k; }

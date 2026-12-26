@@ -1,19 +1,17 @@
-/* Item 226's landing (doc/core/SPEC.md §15.20, K3-D27; the companion of object-assert-min.c): min() of a written signed local and
-   an unsigned constant. SIGN(x) is 2 + ({0, 1} && any), so {2, 3}; SIGN(y) is 1; their & is {0, 1}: the assertion's answer
-   depends on the member gcc folds (at -O1, with x unknown, gcc's is 0 and it refuses the unit). Refused by name. Arbace's own,
-   EPL-1.0. */
+/* Item 226's landing (doc/core/SPEC.md §15.20, K3-D27; the companion of object-assert-min.c): SPAN of a 4-byte copy of a local written
+   twice is {0, 1} && any, so {0, 1}, and SPAN of the constant 60 is 1: whether the product is 0, and the unit builds, depends on the
+   member gcc folds (at -O1 and -O2, with `far` unknown, it is 0 and gcc refuses the unit). Refused by name. Arbace's own, EPL-1.0. */
 /* c2r-refused: an assertion c2r cannot decide */
-/* c2r-no-undef: signs_differ */
+/* c2r-no-undef: too_short */
 /* c2r-mutant: assert-undecided */
-#define SIGN(x) (((__typeof__(x))(-1)) < (__typeof__(x))1 ? (2 + (__builtin_constant_p((long long)(x) >= 0) && ((long long)(x) >= 0))) \
-                                                         : (1 + 2 * (sizeof(x) < 4)))
-#define MIN(a, b) ({ __auto_type x = (a); __auto_type y = (b); \
-  do { extern void signs_differ(void) __attribute__((__error__("signedness"))); \
-       if (!(!(!(SIGN(x) & SIGN(y))))) signs_differ(); } while (0); \
-  x < y ? x : y; })
-int either(int start, int end) {
-  int e = start;
-  if (end > e) e = end;
-  e = MIN(e, 9600u);
-  return e;
+void too_short(void) __attribute__((__error__("a span of no length")));
+/* 4 bytes: 1 only of a number known and below 100; 8 bytes: 4, and 1 more of one known */
+#define SPAN(w) (sizeof(w) < 8 ? __builtin_constant_p(w) && (w) < 100 : 4 + __builtin_constant_p(w))
+int either(int from, int to)
+{
+	int most = from;
+	if (to > most) most = to;
+	int far = most, page = 60;
+	if (SPAN(far) * SPAN(page) == 0) too_short();
+	return far % page + far / page;
 }

@@ -8096,21 +8096,21 @@ that the judges refuse.
     it) when its condition asks __builtin_constant_p. This covers `later` (the local written after the assertion, which
     gcc -O1 does fold) and `stored`. Each such object, printed, would keep a call of a function nothing defines, or gcc
     would not build it. An assertion with no __builtin_constant_p of such an operand stays as before: its call is printed
-    where rustc proves it dead (object-asm.c's size_index, object-assert.c's rate). The refusal is the object route's,
+    where rustc proves it dead (object-asm.c's `turned`, object-assert.c's `ratio`). The refusal is the object route's,
     which alone folds (loosen).
 - *The landing's cure* (main's finding on its landing tree: a function of arch/x86/kernel/e820.c went partial, "a local
   written besides its initializer", in the kernel's min() on a written unsigned local, where the assertion does not
   depend on that answer). A strict assertion whose condition asks `__builtin_constant_p` is evaluated over small sets
   (sure-asserts' `sv`). An undecided `__builtin_constant_p` is the set {0, 1}, because gcc folds one of the two. A value no
   rule knows is "any", but a load of a local nothing writes besides its initializer (not volatile, no asm's) is its
-  initializer's set, K3-D27's own reading (object-assert.c's `rate`: min()'s y = 9600). `&&` and `||` short-circuit and stay within {0, 1}; conversions, arithmetic, `!`, comparisons and `?:`
+  initializer's set, K3-D27's own reading (object-assert.c's `ratio`: driven = 48). `&&` and `||` short-circuit and stay within {0, 1}; conversions, arithmetic, `!`, comparisons and `?:`
   apply pointwise; more than 16 members, or an operation not modelled, is "any". Then:
   - false for every member: the call is never made, and the assertion is folded away (its then-block emptied; K3-D27 in
-    fns.tsv). object-assert-min.c, main's reduced e820, failed first at 989629281.
+    fns.tsv). object-assert-min.c (its first text, a reduced e820, failed first at 989629281).
   - true for every member: gcc refuses the unit, and c2r refuses it by name, "an assertion that fails for every answer of
     __builtin_constant_p" (object-assert-fails.c).
   - both, or "any": refused by name, "an assertion c2r cannot decide", with the reasons above or "its condition depends on
-    __builtin_constant_p's answer" (object-assert-either.c, min() of a written signed local and an unsigned constant).
+    __builtin_constant_p's answer" (object-assert-either.c, two 4-byte numbers, one of them a written local's copy).
   - C2R_FAULT `assert-set-one` takes {0, 1} as {1}; object-assert-written.c then prints, against its pinned refusal.
   - A conversion takes its width and signedness from the C type itself (the review of c8b6d83ef, its HIGH). To `_Bool` it
     tests != 0. Plain char follows the unit's `-funsigned-char`, which object-unit* passes to loosen. An enum or any other
@@ -8133,7 +8133,7 @@ that the judges refuse.
     `(1u << (31 + __builtin_constant_p(k))) == 0`. Member 1 shifts by 32, outside the width, so the set is "any" and c2r
     refuses by name. gcc's fold takes 0. This is safe and conservative.
   - An assertion whose condition asks no `__builtin_constant_p` stays as before: its call is printed where rustc proves it
-    dead (object-asm.c's size_index).
+    dead (object-asm.c's `turned`).
 - *F8, pairs.* c2r-ctor-pair.c (with .main.c: a pair's TU with constructors and a destructor, `c2r-run: equal`; fault
   `pair-cdtors`) and c2r-ctor-pair-both.c (constructors in both units, refused `(constructors)`; fault `pair-both`).
 - *Rows ci gives as gcc does* (test/c/run): ctor-redecl-priority.c (a priority given only on a redeclaration is lost: gcc's

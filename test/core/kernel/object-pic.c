@@ -10,14 +10,17 @@
 /* c2r-mutant: shim-entries */
 /* c2r-mutant: alias-object */
 extern __attribute__((__visibility__("hidden"))) char absent[];
-static inline __attribute__((__always_inline__)) void *near_ptr(void *p) {
-  asm("leaq %c1(%%rip), %0" : "=r" (p) : "i" (p));
-  return p;
+/* the second byte of an object; the operand is a parameter changed before, so the statement is the shim's, a function a call */
+static inline __attribute__((__always_inline__)) int second_of(const void *name) {
+  int v;
+  name++;
+  asm("movsbl %c1(%%rip), %0" : "=r" (v) : "i" (name));
+  return v;
 }
 static inline unsigned long mask(void) { return 0; }
 unsigned slot(unsigned v, unsigned per) { return v / per + v % per; }
 int plain(int v) {
-  if (mask()) { char *p = near_ptr(absent); p[0] = 1; }
+  if (mask()) v += second_of(absent);
   return v + 1;
 }
 int levels = 4;

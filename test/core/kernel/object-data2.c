@@ -3,6 +3,7 @@
    block-scope static; an integer whose initializer is an address; a designator's index and a case label the checker folds; _Generic; an asm operand that is a register variable.
    Judged by core-kernel c2r-objects-judge against gcc's object of this file, linked with object-data2.main.c.
    Arbace's own, EPL-1.0. */
+/* c2r-asm: shim */
 /* c2r-mutant: static-part */
 /* c2r-mutant: static-literal */
 /* c2r-mutant: case-value */
@@ -37,12 +38,14 @@ int limited(void) {
   return rs.left-- * 100 + rs.lock.lock + (rs.in == &chain) + rs.who[1];
 }
 
-#define CODE(k, t) (((k) << 8) | (sizeof(t) == sizeof(t[1]) && sizeof(t) < (1 << 14) ? sizeof(t) : 0))
+/* a label made of a number and a type's size, no more than 24 of it */
+#define TAG(k, t) ((k) * 100 + (sizeof(t) > 24 ? 24 : sizeof(t)))
 int which(unsigned cmd) {
   switch (cmd) {
-  case CODE('T', struct link): return 1;
-  case CODE('T', struct done): return 2;
-  case CODE('U', struct link): return 3;
+  case TAG(3, struct link): return 1;
+  case TAG(3, struct done): return 2;
+  case TAG(5, struct link): return 3;
+  case __builtin_popcount(0xf0f0) + 40: return 4; /* the checker's value alone: c2r folds the conditional above itself, no builtin (case-value) */
   default: return 0;
   }
 }
