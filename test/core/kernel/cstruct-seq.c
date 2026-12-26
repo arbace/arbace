@@ -1,9 +1,10 @@
 /* C's sequence points in the structured dialect (doc/core/SPEC.md §11.2, §11.5; cstruct-seq-1222 and its review): every
    operator C sequences (&&, ||, ?:, GNU's ?:, the comma, a call) inside the expressions the raise makes operations of,
    judged by bin/core-kernel cstruct-sample (the "cstruct-seq.c" rows; the review's program, line for line, then the cast).
-   Two calls the raise keeps as data, C evaluating them: sizeof(int[f(1)]) (line 18) and the cast to a pointer to a VLA type
-   (line 25), counted by arbace.kernel.cstruct/evaluated-leaves. The control comma-hoist (the comma's first region hoisted
-   before it as an operand) is refused by the judge's step 6 alone. */
+   The call in sizeof(int[f(1)]) (line 25) is an operation, in the query's region. Two calls the raise keeps as data, C
+   evaluating them: the size below a pointer in sizeof(int (*[b])[f(8)]) (line 32, its b an operation) and the cast to a pointer
+   to a VLA type (line 31), counted by arbace.kernel.cstruct/evaluated-leaves. The control comma-hoist (the comma's first region
+   hoisted before it as an operand) is refused by the judge's step 6 alone. */
 int g, h;
 int f(int x) { g += x; return g; }
 int k(void) { return h++; }
@@ -28,5 +29,6 @@ int main(void) {
   switch (f(4)) { case 0: s++; break; default: s--; }
   if (f(5)) s++;
   void *pv = (int (*)[f(7)])0;
+  s += sizeof(int (*[b])[f(8)]) == 16;
   return (s + x + y + z) & 63;
 }
