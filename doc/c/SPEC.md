@@ -1801,7 +1801,8 @@ caller's `va_list`, not on a copy. The builtins take the operand's decayed value
   rounded to 8, as before), the cursor first moved to the next multiple of T's alignment when that is 16 or more (c-va-align-1224);
   a variably modified T has its sizes evaluated once, before the read, and its row sizes kept, as a cast's (c-cures-2-1226,
   test/c/run/va-arg-size.c: `va_arg (l, typeof (int (*)[++i]))` lost the `++`, without a word), and so has a compound literal's type,
-  before its initializer (test/c/run/vla-literal.c);
+  before its initializer (test/c/run/vla-literal.c), and an empty declaration's typeof (`typeof (int[n++]);`), a structure behind a typeof too
+  (c-cures-3-1226, test/c/run/typeof-empty.c);
 - a `_Float32` and a `_Float16` are not promoted (6.5.3.3p6 names `float` alone): the caller writes their own bytes at the start of the slot,
   where va_arg reads them; until c-cures-2-1226 it wrote the double, and va_arg read its low bytes, 0 (test/c/run/va-narrow.c);
 - `va_copy (d, s)` copies the 24 bytes of s's tag to d's, so `va_copy` into a `va_list` parameter writes the caller's `va_list`

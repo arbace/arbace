@@ -1933,6 +1933,9 @@
 (defn- with-rtt "The node x of the form f with f's rtt, when it has one." [f x]
   (if-let [rt (rtt-of f)] (assoc x :rtt rt) x))
 
+(defn- typeof-head? "Whether the type form tf, its qualifiers aside, is a typeof." [tf]
+  (and (seq? tf) (if ('#{const volatile restrict atomic} (first tf)) (typeof-head? (second tf)) (contains? '#{typeof typeof-unqual typeof-type typeof-unqual-type} (first tf)))))
+
 (defn- elab
   "The type form tf of the checker's type t elaborated: [stmts rtt], the statements evaluating its arrays' sizes
   in gcc's order, an array's elements' before its own. param: tf is a parameter's declared type, t its adjusted one: the array's own size is evaluated for its
@@ -2002,8 +2005,9 @@
         go (fn go [tf t param]
              (cond
                (and (not param) (not (vm? t))) t
-               ;; a variably modified structure or union: its definition run here, else the rtt of its latest run
-               (#{:struct :union} (:k (unq t)))
+               ;; a variably modified structure or union: its definition run here, else the rtt of its latest run; one a typeof names: the
+               ;; typeof's operand evaluated, a type or an expression
+               (and (#{:struct :union} (:k (unq t))) (not (typeof-head? tf)))
                (if-let [[kind r body] (struct-def tf)]
                  (rec! go kind r body t)
                  (or (rec-rtt t) t))
@@ -2033,7 +2037,7 @@
                                      (assoc t :of el :vsize (list 'il vs))))))))
                    (typeof typeof-unqual)
                    (do (stmt! (effect (ex a)))
-                       (let [rt (or (rtt-of a) t)] (if (= h 'typeof-unqual) (unq rt) rt)))
+                       (let [rt (or (rtt-of a) (rec-rtt t) t)] (if (= h 'typeof-unqual) (unq rt) rt)))
                    (typeof-type typeof-unqual-type)
                    (let [[tf0 rt0] (when again? (:spec-rtt @*f*)) rt (if (= tf0 tf) rt0 (go a t false))]
                      (swap! *f* assoc :spec-rtt [tf rt])
@@ -5340,6 +5344,8 @@
   "An asm statement form's C text (SPEC §7.9's structured form printed by repr/c, arbace.repr.c.print's asm-str; kernel-demo K1:
   before it the form held the statement's tokens' text), which the operand grammar below reads as it read that text."
   ^String [f]
+    ;; `typeof (int[n++]);` declares nothing and evaluates its sizes
+    c/declare-specs (let [t (:t (ex-res d))] (if (and t (vm? t)) (first (elab (second d) t false)) []))
   ((requiring-resolve 'arbace.repr.c.print/asm-str) f))
 
 (declare asm-operands)
