@@ -23698,15 +23698,19 @@ evaluator's:
 |---|---|---|
 | wrong-panic-value | panic's boxed operand `v`, not `v * 100` | `recovered 3` |
 | swapped-operand | `st.size() - sum` | `-96` |
-| channel-direction | produce's send a receive | blocked (the limit) |
+| blocks-channel-direction | produce's send a receive | blocked (the wall cap) |
 | select-arm-order | the select's channels swapped between its arms | `b=A a=B` |
 | defer-dropped | the deferred closure evaluated, not deferred | `d:` |
 | changed-constant | `:val 100` made 101 | `recovered 303` |
-| go-inline | `go produce(...)` a call | blocked (the limit) |
+| blocks-go-inline | `go produce(...)` a call | blocked (the wall cap) |
 | withheld | no unit | every function goi's, counted |
 
-Two controls block forever: goi detects no deadlock (its process has goroutines of its own), so the controls run at the
-limit 1 (5 s of CPU, 20 s of wall time) and their row is the limit's.
+Two controls block forever: goi detects no deadlock (its process has goroutines of its own), so the wall cap must end them, by
+their names (`blocks-`). Any other run the limit ends has shown nothing and fails by its own name, "cut off after N s", before
+anything is read of its log or output (the control cut-off holds the judge to it). A control's limit comes from its sample's own
+run, the unit unchanged: four times its CPU, 50 s at least; a blocking one's wall cap is four times its wall time, 40 s at least.
+Until 2026-12-26 the limit was a fixed 20 s of CPU: on a loaded host, where a small program takes 15 to 17 s of it, fifteen
+controls failed as "not on the evaluator", and withheld, method-expr-other and promoted-key passed though they were cut off.
 
 The speed (CR11-16 (a)): test/core/kernel/go_run_speed (fib, a sieve, a map of strings, interface calls, a pipeline through a
 goroutine), lowered, then five runs of each interleaved, the least of each: the evaluator 1.238 s, goi 0.746 s, ratio 1.66 (c4;
@@ -24288,7 +24292,10 @@ Before the cures, core had 76 (the JSON parser refused, iter.Pull a crash): two 
 - **A bodyless function reached on the evaluator's run** (iter.Pull's `runtime.newcoro`, go/arbace/gotable.edn's `:bodyless`): its
   tree nil, `core-build` read its object off it, a NullPointerException, status 2, where goi ends with its refusal. goi's own
   build answers now: `goi: unsupported: a function without a body (assembly)`, status 125 on both roads. go_pull_sample
-  (`go_unsupported_run`): at 59e4f6a653 the evaluator's run panics.
+  held it (`go_unsupported_run`; at 59e4f6a653 the evaluator's run panics) until iter.Pull ran (§28.20). Since then go_pull_sample
+  is a sample like the others, equal on goi and the evaluator and to Go's answer (`go_pull_sample.out`), and
+  go_bodyless_sample asks for the refusal: a function of the program's own without a body, which goi refuses by design
+  (test/goi/divergences.edn, `:foreign-code`).
 
 **Left, goi's runtime (go/arbace/goi, compiled into the executable: no cure without a build to try it):**
 

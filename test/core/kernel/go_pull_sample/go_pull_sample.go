@@ -1,6 +1,6 @@
-// A program whose run reaches a function without a body, iter.Pull's coroutines (the runtime's: go/arbace/gotable.edn's
-// :bodyless): goi ends it, unsupported, status 125, and so must the evaluator's run, its main the evaluator's
-// (go-ordinary-1225, doc/core/SPEC.md §28.14). Go's own answer: before, then 1, 2 and 3.
+// iter.Pull over a slice's values: its coroutines are the runtime's functions without a body, for which goi has its own
+// (doc/go/GOI-SPEC.md, "Since v1: iter.Pull on goi's coroutine"). goi refused the program until then, and before that the
+// evaluator's run crashed on it (doc/core/SPEC.md §28.14). Go's answer is go_pull_sample.out.
 package main
 
 import (

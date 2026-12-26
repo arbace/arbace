@@ -635,8 +635,10 @@ def shrink(a):
 
 
 def sample(a):
-    """test/core/kernel/go_diff_sample written again: its forms and the answer Go's own toolchain gives its Go file"""
-    d, i = WORK + "/sample", "go_diff_sample"
+    """test/core/kernel/go_diff_sample, or the sample named, written again: its forms and the answer Go's own toolchain gives its Go file"""
+    d, i = WORK + "/sample", a[0] if a else "go_diff_sample"
+    if not re.fullmatch(r"go_\w+_sample", i):
+        raise SystemExit("sample: no sample of test/core/kernel: " + i)
     t = "%s/test/core/kernel/%s" % (ROOT, i)
     fresh(d)
     shutil.copy("%s/%s.go" % (t, i), d + "/src")
