@@ -1799,6 +1799,8 @@ caller's `va_list`, not on a copy. The builtins take the operand's decayed value
   reg_save_area is left as it was (no path reads it once gp_offset is 48 and fp_offset 176);
 - `va_arg (ap, T)` reads the slot at the cursor at A+8 and advances it (the node `vaarg`, a slot of 8 bytes or the type's size
   rounded to 8, as before), the cursor first moved to the next multiple of T's alignment when that is 16 or more (c-va-align-1224);
+  a variably modified T has its sizes evaluated once, before the read, and its row sizes kept, as a cast's (c-cures-2-1226,
+  test/c/run/va-arg-size.c: `va_arg (l, typeof (int (*)[++i]))` lost the `++`, without a word);
 - `va_copy (d, s)` copies the 24 bytes of s's tag to d's, so `va_copy` into a `va_list` parameter writes the caller's `va_list`
   (data/879/review/va4.c: gcc 0, ci 139 before the model, 0 since; gcc's va-arg-14.c, `va_copy (param, local)`, stays a pass);
 - `va_end (ap)` evaluates its operand.
