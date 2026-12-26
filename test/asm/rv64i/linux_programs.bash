@@ -14,12 +14,15 @@
 #   mapping does not show a pwrite64), linux-shared-atomic 4 (additions of two processes lost),
 #   linux-file-advice, under private, 9 (MADV_REMOVE refused);
 #   any other status fails the control (a hang, a crash, another step: another fault than the one injected).
+# Every run's /tmp is WORK/tmp (RV64I_TMPDIR, emu.MapTmp), as in check.bash: without it linux-tmp left its file in the host's /tmp, by which
+# check.bash then failed it (2026-12-25). linux-tmp's file must be found there, else its status is 99.
 #   linux_programs.bash ROOT RV64I_EXE
 set -uo pipefail
 root=$1 exe=$2
 . "$root/bin/lib/tools.bash"
 export REPR_ASM_RISCV64_TABLE=$root/asm/riscv64/table.edn
-w=$root/.tmp/rv64i/linux; mkdir -p "$w"
+w=$root/.tmp/rv64i/linux; mkdir -p "$w/tmp"; rm -f "$w/tmp/rv64i-tmp-probe"
+export RV64I_TMPDIR=$w/tmp
 bad=0 n=0 ok=0
 want() { sed -n 's/^# exit: \([0-9]*\)$/\1/p' "$1" | head -1; }
 for s in "$root"/test/asm/rv64i/linux-*.s; do
@@ -32,6 +35,7 @@ for s in "$root"/test/asm/rv64i/linux-*.s; do
   fi
   chmod +x "$w/$p"
   st=0; (cd "$w" && timeout 60 "$exe" run --stats "./$p" > "$p.out" 2> "$p.err") || st=$?
+  if [ "$p" = linux-tmp ] && [ "$(cat "$w/tmp/rv64i-tmp-probe" 2>/dev/null)" != ok ]; then st=99; fi
   if [ "$st" != "$(want "$s")" ]; then echo "FAIL: rv64i linux-check: $p: status $st, stated $(want "$s") $(tail -2 "$w/$p.err" | tr '\n' ' ')"; bad=1; continue; fi
   ok=$((ok + 1)); echo "rv64i linux-check: $p: status $st as stated ($(tail -1 "$w/$p.err" | sed 's/^rv64i: //'))"
 done
