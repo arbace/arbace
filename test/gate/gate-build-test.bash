@@ -28,7 +28,9 @@ echo "$(root=$r bash -c ". '$r/bin/lib/seed-go.bash'; seed_go_goroot_hash '$T/go
 printf '#!/bin/sh\n' > "$T/goroot/bin/go"; chmod +x "$T/goroot/bin/go"
 # (the store the toolchain's own executables are recorded in, never the main checkout's)
 export ARBACE_GOROOT=$T/goroot ARBACE_GATE_EXES=$T/exes ARBACE_SEED_CACHE=$T/seeds
-unset ARBACE_GATE_CACHE
+# (what the gate's runner gives its steps and the written environment lets through by its list, how much is used and when: the case below
+# of a build's environment looks for the names it sets itself)
+unset ARBACE_GATE_CACHE ARBACE_DISK_POLICY GATE_STEP_MEM_GIB ARBACE_GOCACHE_KEEP_MIN
 # (the host a miss builds on, its digest beside it)
 exes_write() { root=$r bash -c '. "$root/bin/lib/seed-go.bash"; seed_go_exes_write "$@"' m "$@"; }
 mkdir -p "$T/host/amd64"; echo host > "$T/host/amd64/arbace"; chmod +x "$T/host/amd64/arbace"; exes_write "$T/host" x amd64/arbace
@@ -84,7 +86,7 @@ else bad "a failed build: status $(status), $(ls "$ARBACE_GATE_EXES" | tr '\n' '
 # holds the old one. The builds are stubbed in the tree's copy of the script (functions defined before its
 # dispatch); gate_build is the real one. arbace_version is called after the copying and before the swap.
 sed -i '/^case \${1:-} in$/i\
-build() { env | sed -n "s/^\\([A-Za-z_][A-Za-z0-9_%]*\\)=.*/\\1/p" > "'"$T"'/build.env"; echo begin >> "'"$T"'/order"; [ -z "${STUB_EDIT:-}" ] || echo "; edited" >> "$root/arbace/during.ae"; [ -z "${BUILD_LOG:-}" ] || echo b >> "$BUILD_LOG"; sleep "${BUILD_SLEEP:-0}"; mkdir -p "$dir/amd64/x" "$dir/aot" "$dir/j2g" "$dir/j2g-tests"; rm -f "$dir/j2g-tests/edge-asked.edn"; [ -z "${STUB_NO_AOT:-}" ] || rm -rf "$dir/aot"; echo new > "$dir/amd64/arbace"; echo new > "$dir/amd64/arbace-tests"; chmod +x "$dir/amd64/arbace" "$dir/amd64/arbace-tests"; : > "$dir/aot.key"; : > "$dir/aot.runtime"; [ -n "${STUB_NO_ASKED:-}" ] || echo "{}" > "$dir/j2g-tests/edge-asked.edn"; [ ! -d "$dir/aot" ] || echo compiled > "$dir/aot/a.edn"; echo end >> "'"$T"'/order"; }\
+build() { env | sed -n "s/^\\([A-Za-z_][A-Za-z0-9_%]*\\)=.*/\\1/p" > "'"$T"'/build.env"; echo "$GOTMPDIR" > "'"$T"'/build.gotmpdir"; echo begin >> "'"$T"'/order"; [ -z "${STUB_EDIT:-}" ] || echo "; edited" >> "$root/arbace/during.ae"; [ -z "${BUILD_LOG:-}" ] || echo b >> "$BUILD_LOG"; sleep "${BUILD_SLEEP:-0}"; mkdir -p "$dir/amd64/x" "$dir/aot" "$dir/j2g" "$dir/j2g-tests"; rm -f "$dir/j2g-tests/edge-asked.edn"; [ -z "${STUB_NO_AOT:-}" ] || rm -rf "$dir/aot"; echo new > "$dir/amd64/arbace"; echo new > "$dir/amd64/arbace-tests"; chmod +x "$dir/amd64/arbace" "$dir/amd64/arbace-tests"; : > "$dir/aot.key"; : > "$dir/aot.runtime"; [ -n "${STUB_NO_ASKED:-}" ] || echo "{}" > "$dir/j2g-tests/edge-asked.edn"; [ ! -d "$dir/aot" ] || echo compiled > "$dir/aot/a.edn"; echo end >> "'"$T"'/order"; }\
 build_tests() { :; }\
 if [ "${1:-}" = --test-base ]; then program_base; exit; fi\
 arbace_version() { ls "$cache/amd64" > "'"$T"'/during.ls" 2>&1; ls "$cache" >> "'"$T"'/during.ls" 2>&1; echo version; }' "$r/bin/arbace-go"
@@ -187,8 +189,10 @@ done
 [ "$fail" = 0 ] && ok "every switch of the build refused by --gate-build, --fixpoint and --gate"
 [ ! -e "$ARBACE_GATE_EXES/$K20" ] || bad "something kept meanwhile"
 # ... and what nobody listed does not reach the build: the variables of tar, xz, bash and go, a function of the caller's
-( cp() { echo evil >&2; }; export -f cp; export TAR_OPTIONS=--exclude=x XZ_OPT=-0 BASH_ENV=$T/bash_env GOFIPS140=latest LC_ALL=C.UTF-8 SOME_SWITCH=1 J2G_FIXTURES=/x; run )
-got=$(grep -vxE 'arches|HOME|PATH|PWD|OLDPWD|SHLVL|_|USER|LOGNAME|SHELL|TERM|TMPDIR|LANG|TZ|CGO_ENABLED|ARBACE_(GOROOT|GATE_EXES|SEED_CACHE|HOST_EXE)|[a-zA-Z]+_proxy|[A-Z]+_PROXY|SSL_CERT_.*|SSH_AUTH_SOCK|(ARBACE_)?HEAVY_.*|GO(CACHE|GC|MEMLIMIT|MAXPROCS)' "$T/build.env" | tr '\n' ' ')
+( cp() { echo evil >&2; }; export -f cp; export TAR_OPTIONS=--exclude=x XZ_OPT=-0 BASH_ENV=$T/bash_env GOFIPS140=latest GOTMPDIR=$T/evil LC_ALL=C.UTF-8 SOME_SWITCH=1 J2G_FIXTURES=/x; run )
+got=$(grep -vxE 'arches|HOME|PATH|PWD|OLDPWD|SHLVL|_|USER|LOGNAME|SHELL|TERM|TMPDIR|LANG|TZ|CGO_ENABLED|ARBACE_(GOROOT|GATE_EXES|SEED_CACHE|HOST_EXE)|[a-zA-Z]+_proxy|[A-Z]+_PROXY|SSL_CERT_.*|SSH_AUTH_SOCK|(ARBACE_)?HEAVY_.*|GO(CACHE|GC|MEMLIMIT|MAXPROCS|TMPDIR)' "$T/build.env" | tr '\n' ' ')
+# (GOTMPDIR: bin/lib/tmpdir.bash's own, set after the caller's was dropped, so by its value)
+[ "$(cat "$T/build.gotmpdir")" = "$r/.tmp/tmp" ] || got="${got}GOTMPDIR=$(cat "$T/build.gotmpdir") "
 [ "$(status)" = 0 ] && [ -z "$got" ] && grep -q "caller's .*TAR_OPTIONS.* dropped" "$T/out" && ok "a build from an environment written out: none of the caller's others reach it, said" || bad "the environment: status $(status), the build saw: $got: $(head -2 "$T/out")"
 rm -rf "${ARBACE_GATE_EXES:?}/$K20"
 # item 4: a link among the sources is in no key
