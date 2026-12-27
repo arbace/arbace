@@ -7,3 +7,4 @@ import four;
 }
 export { import three; }
 int main() { return 0; }
+// args: -fmodules-ts

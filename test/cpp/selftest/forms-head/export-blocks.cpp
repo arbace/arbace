@@ -25,3 +25,4 @@ export template <class T> T id(T t) { return t; }
 import f9;
 export extern "C" { int c(); }
 int last;
+// args: -fmodules-ts

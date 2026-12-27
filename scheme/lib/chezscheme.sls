@@ -175,7 +175,7 @@
           (prefix (only (rnrs) = < > <= >= char=? char<? char>? char<=? char>=? char-ci=? char-ci<? char-ci>? char-ci<=? char-ci>=? string=? string<? string>? string<=? string>=? string-ci=? string-ci<? string-ci>? string-ci<=? string-ci>=?) r6:)
           (except (rnrs eval) eval) (rename (only (rnrs eval) eval) (eval r6-eval))
           (rnrs mutable-pairs) (rnrs mutable-strings) (rnrs r5rs)
-          (srfi :39 parameters)
+          (si chez-parameters)
           (rename (only (psyntax system $all) gensym) (gensym $gensym)) (only (psyntax system $all) module import real-time cpu-time make-file-options
                 unget-u8 unget-char port-has-port-length? port-has-set-port-length!? port-has-port-nonblocking??
                 port-has-set-port-nonblocking!? fresh-line port-length set-port-length! port-nonblocking? set-port-nonblocking!
@@ -873,7 +873,7 @@
   ;; T1, T2): the check is the runtime's, called by (rnrs)'s write, display and put-datum (and so by format, printf, fprintf and
   ;; pretty-print) once one of the two is first given a value other than its default ($print-check!); (chezscheme) exports (rnrs)'s
   ;; own printers. scheme-params-1224: print-radix, print-vector-length and case-sensitive are the runtime's own state, which the
-  ;; parameter's filter sets ((srfi :39)'s parameterize runs it at every swap).
+  ;; parameter's filter sets ((si chez-parameters)'s parameterize runs it at every swap).
   (define (count-or-false? x) (or (not x) (and (fixnum? x) (>= x 0))))
   (define (limit-set! x) (when x ($print-check! check-print)) x)
   (define print-radix

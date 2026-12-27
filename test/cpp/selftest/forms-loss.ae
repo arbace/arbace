@@ -6,6 +6,7 @@
 ;; is whole and its `main` returns 0, so a compiler can run it and its print. `// std: S` on the first line names the standard
 ;; (gnu++20 without); `// text: {KIND N}` the items the reader keeps as their text, by
 ;; the last part of the read's :texts kinds (checked: a text is never silent, and a form gained or lost is a change to look at). With --print DIR the prints are written there.
+;; `// args: -fmodules-ts` gives the read its arguments (an import is a module line only with it, as g++ reads one: read-print-diff-5b-1224).
 ;; `// declines: N` states the parser's declines a program has (after-tag 241: a construct it does not read, kept as its text; none
 ;; without the line).
 ;; A program that is not written as the printer writes (macros, several declarators, elided spelling: test/cpp/selftest/forms-head/)
@@ -31,11 +32,11 @@
 
 (defn reread
   "The read of the print `p` of `f`, with the files it includes beside it."
-  [^String p nm std ^String f]
+  [^String p nm std args ^String f]
   (let [d (java.io.File/createTempFile "forms" "") _ (.delete d) _ (.mkdir d) t (java.io.File. d "print.cpp")]
     (try (spit t p)
          (doseq [[_ i] (re-seq #"(?m)^#include \"([^\"/]+)\"" p)] (spit (java.io.File. d ^String i) (slurp (java.io.File. (.getParentFile (java.io.File. f)) ^String i))))
-         (rc/read-cpp-native (str t) nm std [])
+         (rc/read-cpp-native (str t) nm std args)
          (finally (doseq [^java.io.File x (.listFiles d)] (.delete x)) (.delete d)))))
 
 (let [[dir files] (if (= "--print" (first *command-line-args*)) [(second *command-line-args*) (nnext *command-line-args*)] [nil *command-line-args*])
@@ -45,9 +46,10 @@
   (doseq [f (sort files)]
     (let [src (slurp f) nm (.getName (java.io.File. ^String f))
           std (or (second (re-find #"(?m)^// std: (\S+)" src)) "gnu++20")
+          args (vec (some-> (second (re-find #"(?m)^// args: (.*)" src)) str/trim (str/split #"\s+")))
           want (read-string (or (second (re-find #"(?m)^// text: (\{.*)" src)) "{}"))
           want-declines (Long/parseLong (or (second (re-find #"(?m)^// declines: (\d+)" src)) "0"))
-          [texts msg] (try (let [r (rc/read-cpp-native f nm std [])]
+          [texts msg] (try (let [r (rc/read-cpp-native f nm std args)]
                              (if (:refused r)
                                [nil (str "refused: " (:message r))]
                                (let [p (rc/print-cpp (:file-form r) (:forms r))]
@@ -57,7 +59,7 @@
                                   (or (if (head? f)
                                         (cond (not (.exists (gold f))) "no .print beside it"
                                               (not= p (slurp (gold f))) (str "not its .print: " (or (lost (slurp (gold f)) p) "the layout"))
-                                              (not= (rc/unit-text r) (rc/unit-text (reread p nm std f))) "its second read differs")
+                                              (not= (rc/unit-text r) (rc/unit-text (reread p nm std args f))) "its second read differs")
                                         (lost src p))
                                       (when (seq (:pp-errors (:native r))) (str "preprocessing " (:pp-errors (:native r))))
                                       (when (not= want-declines (long (:declines (:native r)))) (str "declines " (:reasons (:native r)))))])))

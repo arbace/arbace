@@ -60,6 +60,9 @@ done
 # on a planted checkout (kept by the node program's digest alone, a changed translator left them stale without a word)
 r=$t/root; w=$r/go/arbace/clib/w; mkdir -p "$r/.git" "$r/bin/lib" "$r/arbace/c" "$r/tools" "$w"
 cp "$here/bin/pyi-clib" "$r/bin/"; cp "$here"/bin/lib/{tmpdir,tools,root-guard,renamed-env}.bash "$r/bin/lib/"
+# (the kernel's files cf2g is made by, which the translator's digest reads by the one list since the C tree route's retirement)
+mkdir -p "$r/bin/lib/crops"; cp "$here/bin/lib/crops/cf2g-kernel.txt" "$r/bin/lib/crops/"
+while read -r k; do mkdir -p "$r/$(dirname "$k")"; echo kernel > "$r/$k"; done < "$here/bin/lib/crops/cf2g-kernel.txt"
 echo translator > "$r/arbace/c/cf2g.ae"; echo script > "$r/tools/gen.ae"; printf ';; first\n(body)\n' > "$w/aot.ae"
 fc() { "$r/bin/pyi-clib" forms-check > "$t/o" 2>&1; echo $?; }
 [ "$(fc)" = 1 ] && grep -q 'STALE go/arbace/clib/w/aot: no translator digest' "$t/o" && ok "forms-check: a world without the line is stale by name" || no "forms-check, no line: $(cat "$t/o")"
@@ -87,6 +90,7 @@ printf '#!/bin/bash
 echo "$*" >> "%s"
 mkdir -p "$3"; : > "$3/prog.go"
 ' "$t/repr-go.calls" > "$r/bin/repr-go"; chmod +x "$r/bin/repr-go"
+echo 'repr_go_printer_key() { echo printer; }' > "$r/bin/lib/repr-go-host.bash" # the stub printer's key (4de89170b6 put it in OUT's)
 cws=$(sha256sum < "$cw/nodes.ae" | cut -c1-64)
 printf ';; Code generated (from go/arbace/clib/cw/nodes.ae, SHA-256 %s);
 (forms)

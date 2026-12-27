@@ -3946,7 +3946,7 @@ Copyright (C) Sebastian Egner (2002). All Rights Reserved.
 ```
 
 ## SRFI 39 (parameters): MIT license
-Covers `scheme/lib/srfi/%3a39/parameters.sls` (the reference implementation printed in the SRFI document; srfi-39 repository at 840e8d7e8b3bc4fbbc0cf8c78ce52dde42211702, `scheme/lib/srfi/provenance-39.edn`) and the tests `test/scheme/srfi/srfi-39.sps`. The license, as the SRFI document states it:
+Covers `scheme/lib/srfi/%3a39/parameters.sls`, `scheme/lib/si/chez-parameters.sls` made from it (the reference implementation printed in the SRFI document; srfi-39 repository at 840e8d7e8b3bc4fbbc0cf8c78ce52dde42211702, `scheme/lib/srfi/provenance-39.edn`) and the tests `test/scheme/srfi/srfi-39.sps`. The license, as the SRFI document states it:
 
 ```
 Copyright (C) Marc Feeley 2002. All Rights Reserved.
