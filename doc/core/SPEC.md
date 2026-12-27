@@ -10837,6 +10837,9 @@ its printer there.
 - `deep-reply` (M5; the row `scheme deep form` until llvm-red-1222): a reply that holds a list 20000 deep, made by the server's control verb:
   refused with a message naming the value's depth (below). It was read by repr/scheme, whose reader has a bound of 10,000 since queue 829 and, run
   from the checkout's source on an older stage 0, overflows between 3000 and 4000: the reply then carried the reader's own exception.
+  A compiled server's frames are smaller and it encodes the value; the client's reader, recursive too, then overflows on the frame it has read
+  whole: a StackOverflowError without a name, no wrong value, the attachment kept. The control takes that from a compiled server alone. The
+  client's refusal by name (arbace/attach.ae, in every compiled server's key) comes with the next build.
 
 **Review 769b's lows.** Taken: L1, a thrown exception without a message judged by its printed form, as the server's reply
 writes it (queue 760's change, the same); L2, `=` not asked apart from CR6's difference (above); L3, repr/jvm's writer sorts by
