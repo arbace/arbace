@@ -5303,3 +5303,16 @@ Branch crt-wait-forever-1224 from main 59e4f6a653: f891df8f8c. Two of crt's rows
   stage 0, where the ordinary steps run. They go when the seed is new; the patches are kept outside git (.tmp/keep/next-seed-1227).
 - **Owed after this entry:** the step jvmi-b2j whole, since b2j.ae changed; row 2.4d, a build of 49 GiB; a `--record` of jvmi's java corpus for six rows that
   pass now.
+
+## 2026-12-27 20:00 UTC: The final proofs: C attached, compiled for the first time, reads musl as the evaluator does
+
+- **What ran.** The attached C server as an executable (`bin/core-kernel attach build c`, a build of 41 GiB), then its checks. It is the first time a compiled
+  attached server was judged at all; before, `attach check` had run against evaluated ones.
+- **`attach check` ended with a nameless StackOverflowError** at the control deep-reply: a value nested 20,003 deep. An evaluated server fails on it while
+  it encodes; the compiled one encodes it, and the client's recursive reader (arbace/kernel/enc.ae) overflows. Loud, no wrong value, the attachment goes on
+  (`:pong` after it). The first guess, C's deep test files and the seed's interpreted reader, was wrong: the same failure came with the new build as the client.
+- **Cured in the control** (a4e94c88a3): arbace/attach/check.ae takes the client's overflow from a compiled server alone, with the ping after it; doc/core/SPEC.md
+  says so. 305 judged, 0 failed. The refusal by name belongs in the client (arbace/attach.ae), which is in every compiled server's key: it goes with the
+  next build. Considered: a bound on a value's depth in the server; it would refuse values the client reads.
+- **The corpus.** musl's 1,329 sources, 7,918 forms, read in process and attached: the same both ways, 0 failed, 0 thrown. The reader took 2,279 s in process (the
+  seed's evaluator) and 705 s in the compiled server.
