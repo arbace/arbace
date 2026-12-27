@@ -1,6 +1,7 @@
-// b92x (rust-diff-1223): b92's fault planted (RF_FAULTS, rf-same-names): paths as rustc prints them, one for both. Two definitions
-// of one symbol, which ci's checker refuses (merged when the probe was made: 220 12 12 for rustc's 120 11 12)
-// expect: ci redefinition of
+// b92x (rust-diff-1223): b92's fault planted (RF_FAULTS, rf-same-names): paths as rustc prints them, one for both. Both functions
+// take the second's symbol, so the first `g`, which f calls, has no body: the front refuses it by that name
+// (merged when the probe was made: 220 12 12 for rustc's 120 11 12; then ci's checker refused the two definitions of one symbol)
+// expect: line a local instance not collected (1: _RNvNvCsjwxQdtVen7p_19b92x_same_names_one1f1g)
 #![no_std]
 #![no_main]
 #![allow(warnings)]
