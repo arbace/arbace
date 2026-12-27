@@ -422,7 +422,7 @@ gorun_check() {
   if [ -n "${gorun_aot:-}" ] && [ "${WAI_AOT_SHARED:-1}" != 0 ]; then
     # WAS40 (c), WAS50 (a): a first pass builds the programs and collects their modules, translated by shape into one AOT program;
     # the second runs every program on it, WAI_GO_JOBS at a time (the per-program translation, WA7's: WAI_AOT_SHARED=0)
-    gorun_collect=1 xargs -P "$jobs" -I{} bash -c '. "$root/bin/lib/wai/go-run.bash"; . "$root/bin/lib/wai/aot.bash"; gorun_one "$1"' _ {} < "$gorun_work/ids" > "$gorun_work/collect.tsv"
+    gorun_collect=1 xargs -P "$jobs" -I{} bash -c '. "$root/bin/lib/wai/go-run.bash"; . "$root/bin/lib/wai/aot.bash"; gorun_one "$1"' _ {} < "$gorun_work/ids" > "$gorun_work/collect.tsv" >> "$gorun_work/collect.tsv"
     # WAI_AOT_SLICE=N: N programs a shared program (the disk's and the build's measure: the whole corpus is about 9,000 shapes,
     # 360 MB of Go), each slice's program built, its programs run, its build's cache and program removed before the next
     local slice=${WAI_AOT_SLICE:-400} sl
@@ -446,7 +446,7 @@ gorun_check() {
         ( echo "wai go --aot: slice $sn: $(wc -l < "$sl") programs"
           WAI_GOCACHE=$gorun_work/aot-gocache.$sn WAI_AOT_SHARED_KEEP=$ns aot_go_shared "$gorun_work" "$sl" "$sn" || { echo 1 > "$gorun_work/slice-rc.$sn"; exit 1; }
           rm -rf "$gorun_work/aot-gocache.$sn"
-          xargs -P "$jobs" -I{} bash -c '. "$root/bin/lib/wai/go-run.bash"; . "$root/bin/lib/wai/aot.bash"; gorun_one "$1"' _ {} < "$sl" > "$gorun_work/rows.$sn.tsv"
+          xargs -P "$jobs" -I{} bash -c '. "$root/bin/lib/wai/go-run.bash"; . "$root/bin/lib/wai/aot.bash"; gorun_one "$1"' _ {} < "$sl" > "$gorun_work/rows.$sn.tsv" >> "$gorun_work/rows.$sn.tsv"
           echo 0 > "$gorun_work/slice-rc.$sn" ) > "$gorun_work/slice-log.$sn" 2>&1 &
         running=$((running + 1))
         if [ "$running" -ge "$sj" ]; then wait -n; running=$((running - 1)); fi
@@ -466,7 +466,7 @@ gorun_check() {
     fi
   fi
   if [ -z "${gorun_aot:-}" ] || [ "${WAI_AOT_SHARED:-1}" = 0 ] || [ "${WAI_AOT_SLICE:-400}" = 0 ]; then
-    xargs -P "$jobs" -I{} bash -c '. "$root/bin/lib/wai/go-run.bash"; . "$root/bin/lib/wai/aot.bash"; gorun_one "$1"' _ {} < "$gorun_work/ids" > "$gorun_work/rows.tsv"
+    xargs -P "$jobs" -I{} bash -c '. "$root/bin/lib/wai/go-run.bash"; . "$root/bin/lib/wai/aot.bash"; gorun_one "$1"' _ {} < "$gorun_work/ids" > "$gorun_work/rows.tsv" >> "$gorun_work/rows.tsv"
   fi
   LC_ALL=C sort -o "$gorun_work/rows.tsv" "$gorun_work/rows.tsv"
   gorun_tsv2edn "$gorun_work/rows.tsv" > "$gorun_work/rows.edn"

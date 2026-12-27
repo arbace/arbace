@@ -361,7 +361,7 @@ jsi_check_ctl_runs() {
           else if (m == "dispose-forward") print c, $4 ",dispose-forward", R "/" $3, inc
           else if (m == "script") { md = $4; sub(/^module/, "sloppy", md); print c, md, R "/" $3, inc }
           else print c, "strict", R "/" $3, inc }' "$work/plan.tsv"
-    done > "$work/ctl-runs.tsv"
+    done > "$work/ctl-runs.tsv" >> "$work/ctl-runs.tsv"
 }
 
 jsi_check_main() {

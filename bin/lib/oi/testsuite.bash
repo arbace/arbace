@@ -170,7 +170,7 @@ cmd_suite_expect() {
   [ "${RECORD:-0}" = 1 ] || [ -r "$EXPECT_RESULTS" ] || die "expect: the record $EXPECT_RESULTS cannot be read"
   # GTS81 (a): the controls of the selected subjects run beside the tests, their rows split off before anything is written
   expect_controls "$S/expect.list" > "$S/expect.controls"
-  cat "$S/expect.list" "$S/expect.controls" | tr '\n' '\0' | xargs -r -0 -n 1 -P "${JOBS:-3}" bash -c 't=$(printf "\t"); suite_expect_one "${0%%"$t"*}" "${0#*"$t"}"' > "$out.new"
+  cat "$S/expect.list" "$S/expect.controls" | tr '\n' '\0' | xargs -r -0 -n 1 -P "${JOBS:-3}" bash -c 't=$(printf "\t"); suite_expect_one "${0%%"$t"*}" "${0#*"$t"}"' > "$out.new" >> "$out.new"
   LC_ALL=C sort "$out.new" > "$out.all"; rm -f "$out.new"
   grep -v '^_control/' "$out.all" > "$out" || true
   local cst=0; expect_controls_judged "$S/expect.controls" "$out.all" || cst=$?

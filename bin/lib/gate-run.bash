@@ -268,7 +268,10 @@ step() {  # step NAME HEAVY COMMAND...: one step, logged, timed, measured (GT1);
   # need at the big lock (HEAVY_MEM_GIB: bin/heavy-lock's second slot, 2026-11-23), a :heavy :inner step's tools' too
   ${GATE_STEP_MEM_GIB:+env HEAVY_MEM_GIB=$GATE_STEP_MEM_GIB} "${pre[@]}" bash -c 'date +%s > "$1"; shift; exec "$@"' gate-step "$logs/$name.start" \
     env -i "${senv[@]}" ${hv:+ARBACE_HEAVY_HELD=1} HEAVY_LOCK_WAITS="$logs/$name.waits" ${ae[@]+"${ae[@]}"} ${tr[@]+"${tr[@]}"} \
-    /usr/bin/time -v -o "$logs/$name.time" "$@" > "$logs/$name.log" 2>&1 &
+    # > F >> F: emptied, then opened to append. What parallel jobs write through cat to a file opened by > alone is lost now and then:
+    # coreutils 9.11's cat moves it by splice and copy_file_range, which take the shared offset without its lock (2026-12-27: 2 rows in
+    # 100; test/bin/parallel-output-test.bash)
+    /usr/bin/time -v -o "$logs/$name.time" "$@" > "$logs/$name.log" >> "$logs/$name.log" 2>&1 &
   pid=$!
   echo "$pid" > "$logs/$name.pid"
   wait "$pid"; st=$?
