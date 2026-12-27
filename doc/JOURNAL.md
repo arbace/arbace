@@ -5228,3 +5228,14 @@ Branch crt-wait-forever-1224 from main 59e4f6a653: f891df8f8c. Two of crt's rows
 - **pyi-aot-essential** was red at b073f47281 for an empty directory that the earlier, cut-off run had left in the worktree and that `bin/pyi`'s `rm -f` can't remove. The directory is removed, the step runs again; the script's cure (`rm -rf` of its own work
   directory) comes after the proofs.
 - **Ran, on stage 0:** `bin/core-kernel llvm-native --only` the five Rust programs, 5 of 5; `bin/cppi selftest constraint-atoms-count`; the variants with one and three members. Both steps run again at the new head.
+
+## 2026-12-27 11:04 UTC: The final proofs: the core's JavaScript evaluator runs jsi run's host cases; a sample that ended without a word (js-own-1227)
+
+- **What it is:** the two JavaScript steps still red among the full tier's steps run by hand (at 89086bdb55), found when that run ended today at 10:52 UTC. By me; nothing vendored. Scripts and a record only; nothing of it is in the executables' key.
+- **core-js-run:** 1038 rows for 1043 runs. The five are jsi run's host cases (`test/js/jsi/run/host/`: console, microtasks, intervals and clearTimeout), new on 25 December. `bin/jsi check` lists and runs them; `js-run` takes its list from there but looked for the files
+  in `test/js/jsi/run/` alone. It runs them now: all five end on the core's evaluator as on jsi's machine, by their standard output. The record is 1043 runs, 1001 equal, 42 refused by the parse error their tests expect, 0 different (1038 and 996 before). The managed compiler's own list and the
+  AOT level leave the host cases out, as doc/js/SPEC.md §11.7.1 says.
+- **core-managed-compile-js:** passed everything and ended 0, and the gate took it for red: with names as arguments the sample printed no line of the step's `:summary`. It prints a last line, only when nothing failed.
+- **Ran, on stage 0:** `bin/core-kernel js-run --essential --jobs 3` whole (205 s; red by its old record alone, which is corrected from its output); `managed-compile js sample drop-edge large one-piece`. Both steps, and js-run's three dependents, run again at the new head.
+- **The other red steps of that run** (c2r-sample, asm-sample, go-run-sample, haskell-run-sample, clojure-emit, native-exe-sample, managed-compile-python, kernel-llvm-native) were cured in today's earlier landings; they run again at the same head.
+- **The user's answers of 10:57 and 10:59 UTC today** that concern this repository: after the proofs, every landing on main runs the 43 checks that need no build and take under two minutes, and those without a build of the language that changed; the gate's own tests stay in the full tier alone.
