@@ -5151,3 +5151,27 @@ Branch crt-wait-forever-1224 from main 59e4f6a653: f891df8f8c. Two of crt's rows
   were blind. c2r's program was compared with ci's, and the faults of order-model and narrow-marks are put into code both share, so the two agreed. The new
   test/core/kernel/c-gcc-order.c has gcc's output recorded beside it, which judges it now. cgo-sample's controls had the same two holes
   (909ebc2006, 1f09e9e45d). No printed Rust changes.
+
+## 2026-12-27 05:50 UTC: The final proofs' other red steps of the essential gate cured: two real faults, a memory bound, and outdated expectations
+
+- **What ran:** the essential gate's steps on the executables of key 79632087d47de6b5eb34 (a85f689bd9), named one by one so that a red one does not end the run (`bin/gate --steps`); 39 of the 95 have run. Red so far: diffcheck, generated, reap,
+  gate-tests-light, core-flat-sample, cpp-forms-loss, si-essential, oracle-go, llvm-essential, cpp-c2j.
+- **A fault of the evaluator (oracle-go, defclass.ae:149):** an interpreted Java method that returns from inside a `try` in a loop, behind a `continue`, gave nil. The jump that leaves the loop evaluates its value, the
+  value itself was the return, and the jump then stored its own (empty) value over the returned one. Since 851dcd8f78 (2026-12-22). A jump whose value jumped keeps that value (arbace/lang/Compiler.ae, CF$Jump.eval).
+  It is compiled into the runtime, so only the next build can show the cure.
+- **A fault of Scheme (si-essential, srfi-39):** since 0537bdef6b (2026-12-23) `parameterize` ran a parameter's converter again when it restored the old value, as Chez's does, in (srfi :39) and (scheme base) too, where
+  SRFI 39 and R7RS restore the value as it was: `(p)` gave 1000 for 10. The SRFI's own file is back, and Chez's rule has a file of its own, scheme/lib/si/chez-parameters.sls, which (chezscheme) imports. Considered:
+  one file with a switch; two files keep the SRFI's text as its origin record says it is.
+- **Exceptions of the Java forms** ("Unknown type: X") had a key of our own in their data since 2ac939927c, which the frozen JVM Arbace's have not; its reader takes the name from the form now (four cases of defclass_corpus).
+- **bin/diffcheck** compiled outside the big-job lock and without a bound: 33.4 GiB, and the host ran out of memory at 04:48 UTC. The compile takes the lock and has a bound of its own.
+- **generated:** reflection marks five of StringBuilder's methods as bridges now, as Java 26 does, and test/c2j/gen_nodes.ae took them for hidden ones. It knows a public class's bridge to a non-public superclass; its
+  output is the committed file, byte for byte.
+- **Expectations that were outdated, each checked against its judge:** flat-names.edn's places after c-sample.core was made again; the made-up checkout of fail-open-repr-python-test; printer-key-test.bash was not executable;
+  two C++ module programs are read with -fmodules-ts, without which g++ reads no import line; a `\` before no two hex digits in an LLVM string is no error (llvm-as 23.1.5 keeps it); b92x's words.
+- **reap and crops-score:** three C programs' rows (enum-consts) were missing from the compiled record. The matrix and the scores are recorded again; no pass count fell. C's completeness goes from 0.9969 to 0.9962: four gcc
+  torture programs that passed until 2026-12-24 are refused by name since 2314e441bb and 9dd6dc9b71 (a return address above level 0; a bit-field after a member of variable size, which had overlapped the array without a word).
+- **cpp-c2j:** 16 places in the C++ and LLVM sources that c2j reflects on have their type hints; no behaviour changes (85 of the
+  checker's right programs and the 17 float-constant fixtures as before). Measured beside it: at the step's 3 GiB the check takes 27 minutes of 21 cores, at 8 GiB 350 s. The step stays as it is: the ceiling for C++'s essential checks (4 GiB) is the user's ruling, and
+  raising it is put to them.
+- **Checked** on the branch: each cured test by itself; the class corpora of the oracle on the built executable with the cured sources (only defclass.ae:149 is left, for the build); the host's compile check of the changed
+  namespaces. **Not run:** diffcheck with its new bound, which needs the build.
