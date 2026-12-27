@@ -5349,3 +5349,24 @@ Branch crt-wait-forever-1224 from main 59e4f6a653: f891df8f8c. Two of crt's rows
 - **Proof** (at f39feea521, the step's environment, four jobs): gate-tests-test passed in 17 min 28 s, gate-reads-test in 15 min 23 s, both with a peak of
   5.5 GiB. The step is then about 48 minutes against 44 before, an estimate: the whole step was not run. heavy-lock-test's cases on a real cgroup
   were skipped in both, another job held the lock.
+
+## 2026-12-27 23:01 UTC: The final proofs: the .class loader's record on the proofs' build, two differences found by its hand rows classed
+
+- **What failed.** The gate's step jvmi-check (12-27, 20:12 UTC): the two fixtures of class files that no javac writes, package-lines and
+  abstract-above, stood in no class, and the record counted 28 fixtures for 61. Both differences were known since the hand rows of the same day
+  (doc/core/LIMITS.md); their classes had not been written.
+- **Classed** (test/jvm/divergences-eval.edn): `:interface-reference-access` (a method reference through an interface whose selected method isn't
+  public RUNS, where java 26 throws IllegalAccessError: silent) and `:abstract-method-text` (the text of an AbstractMethodError alone). The loader is in
+  the executables' key, so both cures go with the next build; no ruling of the user's, they are named when the tag is asked.
+- **The whole Java corpus recorded again** (bin/jvmi night whole --record, e44ecd181c0832098e16, 6 jobs of 3 GiB, 2 h 40 min): **3,263 of 3,356 pass, 3,192
+  before.** The last record was GG5's fourth clean run's (2026-12-19). Seven rows were in no class:
+  - Four (t03356, t05812, t05921, t08182) run out of the night's 3 GiB: the executable is 89 MB larger than the one before. All four pass at 4 GiB (1.25 GB
+    resident), so they join `:night-memory`, the budget class of the user's ruling of 2026-12-19, each with its measure. Considered: a night's cap of
+    4 GiB; it would take the ticket from 18 to 24 GiB, and the class exists for this.
+  - Three (InvokeCombinators, InvokeExtras, VarHandleKinds) failed at MethodHandles.lookup() before; that is cured, and they now reach `VarHandle`'s
+    signature polymorphic methods, a gap already classed (`:varhandle-polymorphic`).
+- **Ten classes removed**, no row falls into them any more: `:world-protected`, `:world-protected-race`, `:caller-lookup`, `:caller-sensitive`,
+  `:serializable-lambda`, `:type-annotations`, `:line-numbers`, `:world-override`, `:declared-classes`, `:load-class-files`.
+- **Made anew:** the nightly subsets, the REAP cell (.class eval: 5,624 pass and 20 deferred; 5,522 and 93 before) and the crop's completeness (0.9991, 0.9959 before).
+- **Judged:** the saved results against the new classes pass, with the negative controls. The gate's step jvmi-check, and jvmi-java and jvmi-b2j after it,
+  run again on main after this entry.
