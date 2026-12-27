@@ -21,9 +21,10 @@
 #     (gate-leaks-1225)
 #  8. mutants: each rule taken out of a copy of bin/gate, the runner or the planner, and its control must fail there
 # About 8 minutes (a bin/gate start takes 3-4 s), one process. Usage: test/gate/steps-test.bash [GATE-SCRIPT]   (another bin/gate, the mutants')
+# (8, the longer half, is the test steps-mutants-test's, which runs this script with STEPS_TEST_ONLY=mutants: the two side by side)
 # STEPS_TEST_ONLY=NAME: one control; STEPS_TEST_SED=FILE:::EXPRESSION: the toy's copy of FILE edited first (the mutants of the runner and planner)
 # needs: exe (the planner on stage 0)
-# gate-tests: first (the longest by far: a quarter of an hour)
+# gate-tests: first (with steps-mutants-test the longest by far)
 set -u
 here=$(cd "$(dirname "$0")/../.." && pwd)
 : "${ARBACE_HOST_EXE:?set ARBACE_HOST_EXE to stage 0 (a tool must not build one here)}"
@@ -320,7 +321,7 @@ if [ "$only" = held ]; then
   fresh; echo ": > \"$t/held\"; sleep 60" > "$t/hook/e1"; G -- --steps e1
 fi
 # ---- 8. the mutants (of this checkout's bin/gate, runner and planner alone)
-if [ -z "$only" ] && [ $# = 0 ]; then
+if [ "$only" = mutants ] && [ $# = 0 ]; then
   mutant() {  # mutant CONTROL SED-EXPR WHAT: bin/gate with SED-EXPR applied must fail CONTROL
     sed -E "$2" "$gate" > "$t/mutant" && chmod +x "$t/mutant"
     if cmp -s "$gate" "$t/mutant"; then no "mutant ($3): the expression changes nothing"; return; fi
@@ -352,6 +353,7 @@ if [ -z "$only" ] && [ $# = 0 ]; then
   mutant refuse-name '/MUTANT:absent/d' "an absent step let through"
   mutant named '/MUTANT:needs/d' "the needs not followed"
 fi
-[ -n "$only" ] || none_left "$r" "no process of the made-up root is left at the test's end"
-echo "steps-test: $n checks, $bad failed"
+[ -n "$only" ] && [ "$only" != mutants ] || none_left "$r" "no process of the made-up root is left at the test's end"
+[ "$only" != mutants ] || [ $n -ge 20 ] || no "the mutants: $n of them run, there are more"   # (a mode that ran nothing would pass)
+echo "steps-test${only:+ ($only)}: $n checks, $bad failed"
 [ $bad = 0 ]
