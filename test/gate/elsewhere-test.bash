@@ -60,7 +60,8 @@ if [ "${1:-}" != list ]; then
       *) continue ;;
     esac
     t0=$SECONDS; mkdir -p "$w/tmp"
-    TMPDIR=$w/tmp bash "$root/$f" > "$w/log" 2>&1; st=$?
+    # (the gate gives its steps JDK, the platform's jdk26u: beside the tree a test makes up, Java's judges refuse two)
+    env -u JDK -u JDK_SRC TMPDIR="$w/tmp" bash "$root/$f" > "$w/log" 2>&1; st=$?
     if [ $st = 0 ]; then ok "$f ($((SECONDS - t0)) s)"; else bad "$f: status $st"; tail -20 "$w/log"; fi
   done < <(grep -vE '^(;|$)' "$root/test/gate/elsewhere.txt")
 fi
