@@ -5175,3 +5175,18 @@ Branch crt-wait-forever-1224 from main 59e4f6a653: f891df8f8c. Two of crt's rows
   raising it is put to them.
 - **Checked** on the branch: each cured test by itself; the class corpora of the oracle on the built executable with the cured sources (only defclass.ae:149 is left, for the build); the host's compile check of the changed
   namespaces. **Not run:** diffcheck with its new bound, which needs the build.
+
+## 2026-12-27 06:51 UTC: ## 2026-12-27 06:45 UTC: The final proofs' goi check cured; cpp-c2j has a memory ceiling of its own; ten answers of the user
+
+- **goi check, a red step of the essential gate, two causes.** (1) A Go test whose compiler directive stands where gc's noder refuses it was counted as a failure of the native reader. The reader's error says now that
+  the noder is the one who refuses (`:noder` in its data, arbace/repr/go/convert.ae), and `bin/repr-go read --raw` counts the file as refused, beside go/parser's (arbace/repr/go/raw.ae). (2) Since 0442df4533 (2026-12-24) the
+  key of gc's kept escape tags is made of the standard packages' forms, .tmp/repr-go/forms/linux-amd64, which the essential check never made: it held only in a checkout where a fuller run had made them. bin/goi
+  makes them itself now, when its list has a program that asks for `-m`. Considered: a key without the forms; that is the fault 0442df4533 cured.
+- **cpp-c2j (GATE-MEM-1), the user's answer of 2026-12-27, "Yes, 9 GiB for it":** a budget for one named step, `:essential-mem-gib-step {cpp-c2j 9}` (test/gate/steps.edn), judged by test/gate/crops.ae with three controls: a name that is
+  no step, a value that is no number, a step above its own ceiling. The other essential checks of C++ keep 4 GiB. The compile has GOMEMLIMIT 8 GiB: 350 s, where 3 GiB took 27 minutes.
+- **suite-aot-essential** was red for the host's memory, not for a fault: the kernel killed Go's compile of arbace/lang (26 GiB) at 06:05 UTC beside other jobs. It runs again on the next build.
+- **The user's other answers of today** (asked 06:03 to 06:10 UTC): the kernel work comes into main as one squashed commit after the proofs, its history on the private remote; its checks enter the full and the oracle tier
+  then, none the essential gate; the history that holds the earlier texts of five test files, replaced on 2026-12-26 (the entry of 11:05 UTC), is left as it is; after the proofs ci refuses by name a `va_list` read again after it was handed on by
+  value, and computes _Float16 as gcc does; the choices built as recommended so far are confirmed.
+- **Checked:** `bin/goi check --essential` on the executables of key 79632087d47de6b5eb34: 828 programs pass, no regression, the seven controls fail as they must; test/gate/crops-test.bash and audited-test.bash. **Not run:**
+  cpp-c2j at its new declaration (its compile took 350 s at 8 GiB before), which runs with the gate after the next build.
