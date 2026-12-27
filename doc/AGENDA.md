@@ -143,6 +143,9 @@ These are the user's rules that still govern the work, beyond what CLAUDE.md sta
 - **Long-long-term crop ideas** (the user, 2026-12-12; ideas, not plans): Swift, Lean 4, Mojo; Unison
   (2026-12-13); Objective-C (2026-12-16); Metal and Rattle (2026-12-18); Prolog
   and Erlang (2026-12-25).
+- **blood** (the user, 2026-12-27; https://github.com/anomalyco/blood): of interest for its edit-test cycle. Surveyed on
+  the web the same day; what it says about our own gate (needless reruns, stale records seen late, the build's reuse)
+  is work for after the final proofs.
 
 ## History (pointers)
 
