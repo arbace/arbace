@@ -86,7 +86,8 @@ sed -i 's/echo image/echo imagE/' "$e"
 kept || bad "the cheap check read the bytes: $(cat "$T/kept.log")"
 out=$(lib seed_go_exes_whole "$s0") && bad "an executable changed at its size passes the whole digest" || { case $out in *"is not the executable that was made there"*) ok "an executable changed at its size: found by the whole digest" ;; *) bad "for another reason: $out" ;; esac; }
 out=$(lib seed_go_host_whole "$e") && bad "... and is taken as the host of a build" || ok "... and refused as the host of what is vouched for"
-build --force; sed -i '1s/^of ./of 0/' "$s0/exes.sha256"
+# (x: a digit would be the line's own one time in 16, and nothing changed)
+build --force; sed -i '1s/^of ./of x/' "$s0/exes.sha256"
 kept && bad "the digests of another build's pins kept" || ok "digests that belong to another pins line: not kept"
 build --force; rm "$s0/exes.sha256"; kept && bad "a stage 0 without its digests kept" || ok "a stage 0 without its digests: not kept"
 
