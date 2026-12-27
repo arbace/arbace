@@ -5214,3 +5214,17 @@ Branch crt-wait-forever-1224 from main 59e4f6a653: f891df8f8c. Two of crt's rows
 - **Ran, on stage 0:** `bin/core-kernel managed-compile python sample` (the refusals, 4 programs, 10 mutants, pyi's own AOT) and `essential` (21 of 21 programs); `bin/ci repl-session`. pyi-aot-essential runs again at the new head.
 - **A survey of blood** (https://github.com/anomalyco/blood, MIT, read on the web only, at the user's word), with our own edit-test cycle measured from these proofs' logs: 16 of the 28 red steps of 26 and 27 December were stale records, expectations or controls, 5 real faults of the code, 5 faults of the checks' scripts (the three above among them), 2 the host's memory. Its proposals (the input group `:tools` never excluded JavaScript, Wasm and .class; the cheap checks at every landing; the build's reuse of 22 December) come after the proofs; the second is the user's to decide.
 - **Key:** nothing here is in the executables' key; the build of e44ecd181c08 goes on.
+
+## 2026-12-27 10:50 UTC: The final proofs: two more red steps, both records behind the code (native-101-1227)
+
+- **What it is:** the last two red steps of the runs that need no new executable. By me; nothing vendored. Test files only; nothing of it is in the executables' key.
+- **core-kernel-llvm-native:** three Rust programs that panic (overflow-sub-i128, panic-array-oob, panic-unwrap-none) ended with 134 where rustc's record says 101, on the native code and on the evaluator alike. The test links them with a stand-in of its own
+  for Rust's std (`test/core/kernel/llvm-rust-std.ll`), whose `lang_start_internal` takes the panic. Since 6d813030ba (24 December) `_Unwind_RaiseException` first looks for a taker, over the scopes that `arbace.cpp.lower/eh-scopes` writes for functions of
+  C++'s personality alone; the stand-in's function had Rust's, so nothing took the exception, the raise returned and the panic aborted. The function has C++'s personality now. Alternative, not taken: scopes for Rust's personality in the layer, which is in the
+  executables' key and which no program needs yet: Arbace's own Rust front end doesn't use this file.
+- **cpp-essential, constraint-atoms-count:** `unfinished.cpp` evaluated 34 atoms where 17 were recorded. No answer is wrong. An answer about a class that is still being defined holds until the class changes (cpp-slow-1225's rule, `abi/look-state` and
+  `step!`), and the declaration of the first member changes it, so the second member asks again. One, two and three members evaluate 17, 34 and 51 atoms: linear, where it was 3064 before cpp-slow-1225. A bisection over main's first parents names
+  61b4141d17 (the merge of cpp-owed-2-1225) as the commit where the count left 17; the record is corrected with its reason.
+- **pyi-aot-essential** was red at b073f47281 for an empty directory that the earlier, cut-off run had left in the worktree and that `bin/pyi`'s `rm -f` can't remove. The directory is removed, the step runs again; the script's cure (`rm -rf` of its own work
+  directory) comes after the proofs.
+- **Ran, on stage 0:** `bin/core-kernel llvm-native --only` the five Rust programs, 5 of 5; `bin/cppi selftest constraint-atoms-count`; the variants with one and three members. Both steps run again at the new head.
