@@ -7,12 +7,13 @@
 # --oracle the host's tools at the pin are named by their apks (a fake apk database, ARBACE_APK_DB) without a run, and C++'s pins
 # command and the JDK block do run theirs. ROOT (default this checkout) is the tree under test: an old one (git archive, a VERSION
 # file) shows the control failing. GCC's, GHC's and rustc's probes are queues 759's and 762's controls (test/c/gcc-pin-probe-test.bash,
-# test/gate/host-tools-test.bash). Needs stage 0 (ARBACE_HOST_EXE, as the crop commands do); scratch in .tmp/pins-no-exec-test.
+# test/gate/host-tools-test.bash). Needs stage 0 (ARBACE_HOST_EXE, as the crop commands do); scratch in a directory of its own under TMPDIR.
 set -uo pipefail
 here=$(cd "$(dirname "$0")/../.." && pwd)
 R=$(cd "${1:-$here}" && pwd)
-w=$here/.tmp/pins-no-exec-test
-rm -rf "$w"; mkdir -p "$w/standin" "$w/none" "$w/tmp"
+# (a directory a run: two nested runs of the gate's tests hold this one at the same time, as host-tools-test)
+export TMPDIR=${TMPDIR:-$here/.tmp/tmp}; mkdir -p "$TMPDIR"
+w=$(mktemp -d "$TMPDIR/pins-no-exec-test.XXXXXX") && mkdir -p "$w/standin" "$w/none" "$w/tmp" || exit 2
 export TMPDIR=$w/tmp LOG=$w/ran.log
 fail=0
 standin() { # DIR NAME...: scripts that record their run and fail
