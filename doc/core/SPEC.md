@@ -5193,7 +5193,9 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
 4. **run by rust-front's route** with no record, std-linked, overflow checks on (build-run's `:overflow-checks`), panic abort, the
    toolchains stubbed (no call): the status and the standard output (its SHA-256 and size) equal ci's run of the C program, a
    fault by its class (since queue 887, after-tag 292: a run ended by a signal on both sides judged by its status and its
-   standard output, a runner's fault line on ci's side alone left out, §15.17 887-D1);
+   standard output, a runner's fault line on ci's side alone left out, §15.17 887-D1); where FILE.gcc stands beside a fixture
+   FILE.c, both runs print it (`cgo_gcc`, as cgo's, §14.15): ci's checker, builder and order model are c2r's front too, so a
+   fault in them is in ci's run as well (test/core/kernel/c-gcc-order.c, the controls narrow-marks and order-model);
 5. the idiom measured on the Rust forms (§15.6), per program and per corpus;
 6. **the oracle tier**: the gate's step `c2r-rustc` (queue 875; `bin/core-kernel c2r-rustc`, bin/lib/core/c2r-rustc; with
    `bin/gate --oracle` alone): rustc at its pin, 1.99.1, builds every program of c2r-sample's at debug and at -O, overflow
