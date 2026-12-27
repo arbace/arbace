@@ -4,6 +4,7 @@
 # on stage 0 over git's file list and a fabricated hosts.edn: its checks of rules matching no file, hosts, steps and scripts).
 # Needs an Arbace executable: ARBACE_HOST_EXE=EXE test/gate/gate-tests-test.bash
 # needs: exe (an Arbace executable: bin/gate-tests passes it as ARBACE_HOST_EXE)
+# gate-tests: alone (it runs gate-reads-test, so the whole suite nested: see there)
 set -uo pipefail
 src=$(cd "$(dirname "$0")/../.." && pwd)
 export ARBACE_HOST_EXE=${ARBACE_HOST_EXE:-$src/target/seed/amd64/arbace}
@@ -38,8 +39,29 @@ fixed=$(grep -l '^scratch=.*-test[};]' "$src"/test/gate/*-test.bash)
 [ -z "$fixed" ] && ok "the tests' default scratch directories are per process" || bad "fixed scratch default in: $fixed"
 # review 419, I2: nor a scratch directory fixed in the checkout's .tmp (T=$here/.tmp/NAME-test), nor a TMPDIR forced over the one
 # bin/gate-tests gives each test (two runs at once, or GATE_TESTS_JOBS, would share it): $TMPDIR/NAME-test, TMPDIR when unset
-fixed=$(grep -lE '^(T|W|scratch)=\$(here|root|src)/\.tmp/[A-Za-z0-9_-]+($|;| )|^export TMPDIR=\$(here|root|src)/' "$src"/test/gate/*-test.bash)
-[ -z "$fixed" ] && ok "no test's scratch is a fixed path of the checkout's .tmp, none forces TMPDIR" || bad "a fixed scratch path or a forced TMPDIR in: $fixed"
+fixed=$(grep -lE '^export TMPDIR=\$(here|root|src)/' "$src"/test/gate/*-test.bash)
+[ -z "$fixed" ] && ok "no test forces TMPDIR" || bad "a forced TMPDIR in: $fixed"
+# gate-tests2-1227: nor a fixed work directory of the checkout's .tmp/ under any name (test/gate/fixed-scratch.awk), in the gate's own tests and in
+# those they run (`by test/gate/...` of elsewhere.txt); elsewhere-test runs its rows one copy at a time by a lock, so theirs may be fixed
+own() { ls "$src"/test/gate/*-test.bash; awk -v s="$src/" '!/^;/ && $2 == "by" && $3 ~ /^test\/gate\// { print s $1 }' "$src/test/gate/elsewhere.txt"; }
+fixed=$(awk -f "$src/test/gate/fixed-scratch.awk" $(own) | grep -v '/elsewhere-test\.bash:[0-9]* \.tmp/elsewhere-test$')   # (the locks' own directory)
+[ -z "$fixed" ] && ok "no fixed work directory in the checkout's .tmp in $(own | grep -c .) tests" || bad "a fixed work directory, which two runs at once share (mktemp -d under TMPDIR): $fixed"
+mkdir -p "$scratch/fx"
+printf '%s\n' 'root=$(cd "$(dirname "$0")/../.." && pwd)' 'w=$root/.tmp/a-test; rm -rf "$w"; mkdir -p "$w"' > "$scratch/fx/var"
+printf '%s\n' 'here=$(cd "$(dirname "$0")/../.." && pwd -P)' 'R=${1:-$here}' 'mkdir -p "$R/.tmp/b/c"' > "$scratch/fx/direct"
+printf '%s\n' 'root=$(cd "$(dirname "$0")/../.." && pwd)' 'x=$root/.tmp/a b=$root/.tmp/b.$$' '# rm -rf "$x"' 'cat "$x/f"' 'mkdir "$b"' \
+  'w=$(mktemp -d "$root/.tmp/c.XXXXXX"); export TMPDIR=${TMPDIR:-$root/.tmp/tmp}; mkdir -p "$TMPDIR"' "printf 'rm -rf \$root/.tmp/d' > \"\$w/s\"" \
+  'root=$w/made; mkdir -p "$root/.tmp/e"' > "$scratch/fx/none"
+got=$(cd "$scratch/fx" && awk -f "$src/test/gate/fixed-scratch.awk" direct none var | tr '\n' ' ')
+[ "$got" = "direct:3 .tmp/b/c var:2 .tmp/a-test " ] && ok "controls: a fixed directory by a variable and written out named; one only read, a run's own, quoted text, a made-up root's not" || bad "the finder's controls: $got"
+# whoever runs the suite nested runs alone, so that two suites are never at once (the memory; the marks' use: the case below)
+nests=$(for f in "$src"/test/gate/*-test.bash; do grep -vE '^ *#' "$f" | grep -qE 'test/gate/gate-reads-test\.bash" 2>|bin/gate-tests" --nested --but' && echo "$f"; done)
+got=$(grep -L '^# gate-tests: alone' $nests)
+[ -z "$got" ] && [ "$(grep -c . <<< "$nests")" -ge 2 ] && ok "each test that runs the suite nested is marked alone:$(sed 's|.*/| |' <<< "$nests" | tr -d '\n')" || bad "runs the suite nested beside others: ${got:-none found, and there are two}"
+mkdir -p "$scratch/al"; for x in a b c d; do
+  { echo '#!/bin/bash'; case $x in a|c) echo '# gate-tests: alone (a case)' ;; esac; echo "echo +$x >> '$scratch/al.log'; sleep 0.5; echo -$x >> '$scratch/al.log'"; } > "$scratch/al/$x-test.bash"; chmod +x "$scratch/al/$x-test.bash"; done
+GATE_TESTS_JOBS=4 "$src/bin/gate-tests" "$scratch/al" > "$scratch/o6" 2>&1; got=$(tail -4 "$scratch/al.log" | tr '\n' ' ')
+[ "$got" = "+a -a +c -c " ] && ok "tests marked alone: after the others, one at a time" || bad "marked alone, the order: $(tr '\n' ' ' < "$scratch/al.log")"
 # report 055, finding 5: without an executable the tests that need none run, the others are named, status 1 (0: --no-exe)
 r=$scratch/noexe-root; mkdir -p "$r/bin/lib" "$r/d" "$r/.git" # (.git, root-guard.bash: queue 638, the libraries load in a checkout)
 cp "$src/bin/gate-tests" "$r/bin/"; cp "$src/bin/lib/tmpdir.bash" "$src/bin/lib/host.bash" "$src/bin/lib/root-guard.bash" "$r/bin/lib/"

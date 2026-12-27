@@ -12,6 +12,7 @@
 # The step gate-tests-light is not traced here (minutes more): its inputs are held by test-inputs-test, and by the audit.
 # Needs strace. By hand: test/gate/gate-reads-test.bash
 # needs: exe (bin/gate-tests runs bin/gate-tests under strace)
+# gate-tests: alone (it runs the whole suite nested: beside the outer one and gate-tests-test's, three at once took 11.3 GiB of the 8 declared)
 set -uo pipefail
 src=$(cd "$(dirname "$0")/../.." && pwd -P)
 tracer=$(sed -n 's/^TracerPid:[[:space:]]*//p' /proc/self/status)
