@@ -21,7 +21,8 @@
 #     (gate-leaks-1225)
 #  8. mutants: each rule taken out of a copy of bin/gate, the runner or the planner, and its control must fail there
 # About 8 minutes (a bin/gate start takes 3-4 s), one process. Usage: test/gate/steps-test.bash [GATE-SCRIPT]   (another bin/gate, the mutants')
-# (8, the longer half, is the test steps-mutants-test's, which runs this script with STEPS_TEST_ONLY=mutants: the two side by side)
+# (8, the longer half, is two tests' of their own, side by side with this one: steps-mutants-test and steps-mutants-2-test run this script
+# with STEPS_TEST_ONLY=mutants and STEPS_TEST_HALF 1 and 2, every second mutant each; no HALF: all)
 # STEPS_TEST_ONLY=NAME: one control; STEPS_TEST_SED=FILE:::EXPRESSION: the toy's copy of FILE edited first (the mutants of the runner and planner)
 # needs: exe (the planner on stage 0)
 # gate-tests: first (with steps-mutants-test the longest by far)
@@ -322,11 +323,14 @@ if [ "$only" = held ]; then
 fi
 # ---- 8. the mutants (of this checkout's bin/gate, runner and planner alone)
 if [ "$only" = mutants ] && [ $# = 0 ]; then
+  m=0 took=0; mine() { m=$((m + 1)); [ $((m % 2)) = $((${STEPS_TEST_HALF:-$m} % 2)) ] && took=$((took + 1)); }
   mutant() {  # mutant CONTROL SED-EXPR WHAT: bin/gate with SED-EXPR applied must fail CONTROL
+    mine || return 0
     sed -E "$2" "$gate" > "$t/mutant" && chmod +x "$t/mutant"
     if cmp -s "$gate" "$t/mutant"; then no "mutant ($3): the expression changes nothing"; return; fi
     if run env STEPS_TEST_ONLY=$1 TMPDIR="$t" "$0" "$t/mutant" > "$t/mutant.out" 2>&1; then no "mutant survives ($3): the control $1 passes"; else ok "mutant caught by $1: $3 ($(grep -c '^FAIL' "$t/mutant.out") failed)"; fi; }
   mutant2() {  # mutant2 CONTROL FILE SED-EXPR WHAT: the toy's FILE with SED-EXPR applied must fail CONTROL
+    mine || return 0
     if run env STEPS_TEST_SED="$2:::$3" STEPS_TEST_ONLY=$1 TMPDIR="$t" "$0" "$gate" > "$t/mutant.out" 2>&1; then no "mutant survives ($4): $(tail -1 "$t/mutant.out")"
     else ok "mutant caught by $1: $4 ($(grep -c '^FAIL' "$t/mutant.out") failed)"; fi; }
   mutant2 added bin/lib/gate-run.bash '/MUTANT:added/d' "an added file not looked for"
@@ -354,6 +358,7 @@ if [ "$only" = mutants ] && [ $# = 0 ]; then
   mutant named '/MUTANT:needs/d' "the needs not followed"
 fi
 [ -n "$only" ] && [ "$only" != mutants ] || none_left "$r" "no process of the made-up root is left at the test's end"
-[ "$only" != mutants ] || [ $n -ge 20 ] || no "the mutants: $n of them run, there are more"   # (a mode that ran nothing would pass)
+# (a half that ran nothing would pass)
+[ "$only" != mutants ] || { [ $m -ge 20 ] && [ $((took * 2)) -ge $((m - 1)) ]; } || no "the mutants: $took of $m run"
 echo "steps-test${only:+ ($only)}: $n checks, $bad failed"
 [ $bad = 0 ]
