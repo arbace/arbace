@@ -36,6 +36,7 @@ declare i32 @dprintf(i32, ptr, ...) nounwind
 declare void @exit(i32) nounwind
 declare void @abort() nounwind
 declare i32 @_Unwind_RaiseException(ptr)
+declare i32 @__gxx_personality_v0(...)
 
 define i32 @rust_eh_personality(i32 %a, i32 %b, i64 %c, ptr %d, ptr %e) {
   ret i32 0
@@ -68,7 +69,10 @@ define internal void @panic(ptr %s, i64 %n) {
   unreachable
 }
 
-define i64 @_RNvNtCsddYV2PBJW9h_3std2rt19lang_start_internal(ptr %main, ptr %vt, i64 %argc, ptr %argv, i8 %sigpipe) personality ptr @rust_eh_personality {
+; Its personality is C++'s: the layer's _Unwind_RaiseException looks for a taker before it raises the flag (eh-search-1224), over the
+; scopes that arbace.cpp.lower/eh-scopes writes for functions of that personality alone. With Rust's nothing took the exception and
+; the raise returned to @panic, which aborts: 134 in place of 101 (native-101-1227).
+define i64 @_RNvNtCsddYV2PBJW9h_3std2rt19lang_start_internal(ptr %main, ptr %vt, i64 %argc, ptr %argv, i8 %sigpipe) personality ptr @__gxx_personality_v0 {
 entry:
   %slot = getelementptr i8, ptr %vt, i64 40
   %f = load ptr, ptr %slot
