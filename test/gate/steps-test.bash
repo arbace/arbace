@@ -44,6 +44,7 @@ no() { n=$((n + 1)); bad=$((bad + 1)); echo "FAIL $*"; }
 r=$t/root; mkdir -p "$r"/{bin,test/gate,test/oracle,test/c/host,seed,jdk/javac,arbace,go,overlay,x509roots,tamago/goroot,tools/godump,core,.tmp/tmp,target/seed} "$t"/{goroot/{src,test,bin},jdk}
 cp -r "$here/bin/lib" "$r/bin/"; cp "$gate" "$r/bin/gate"; cp "$here/bin/gate-lane" "$here/bin/heavy-lock" "$r/bin/"; chmod +x "$r/bin/gate"
 for f in plan sourced crops lanes clean; do cp "$here/test/gate/$f.ae" "$r/test/gate/"; done
+cp "$here/arbace/datafile.ae" "$r/arbace/"   # (plan.ae reads the store by it since 12-24, stage 0 has none of its own)
 if [ -n "${STEPS_TEST_SED:-}" ]; then
   f=${STEPS_TEST_SED%%:::*}; cp "$r/$f" "$t/unedited"; sed -i -E "${STEPS_TEST_SED#*:::}" "$r/$f"
   cmp -s "$r/$f" "$t/unedited" && { echo "STEPS_TEST_SED changes nothing in $f"; exit 0; }   # (a pass here is a mutant that survives)
@@ -72,8 +73,9 @@ fake javac-vendor 'echo built'
 fake tool 'echo "ran $1"; echo "$1" >> "'"$t"'/ran/log"; [ ! -f "'"$t"'/hook/$1" ] || . "'"$t"'/hook/$1"'
 # (the fake tool sources a hook the control writes: a path no text gives, so judged, as the planner asks of this checkout's own)
 printf '{"bin/tool" {"%s/hook/$1" ["a hook a control writes under the test scratch"]}}\n' "$t" > "$r/test/gate/source-judged.edn"
-printf 'check-makefile:\n\t@true\n' > "$r/Makefile"; printf '/.tmp/\n/target/\n*.o\n' > "$r/.gitignore"
+printf 'check-makefile:\n\t@true\n' > "$r/Makefile"; printf '/.tmp/\n/target/\n*.o\n/test/bytecode/classes/\n' > "$r/.gitignore"
 echo c > "$r/core/z"; echo o > "$r/core/other"; echo d > "$r/doc.txt"
+mkdir -p "$r/test/bytecode"; echo k > "$r/test/bytecode/check.ae"   # (committed, so that git names classes/ itself, as in the real tree)
 cat > "$r/test/gate/steps.edn" <<'EOT'
 {:groups {:core ["core/z" "bin/tool"]}
  :steps
@@ -161,6 +163,9 @@ if go dirty; then
   fresh; echo x >> "$r/doc.txt"; G -- --steps e1; is 2 "" "" 'doc.txt' "refused: a changed file no step reads"
   fresh; echo x > "$r/core/new"; G -- --steps e1; is 2 "" "" 'core/new' "refused: an untracked file"
   fresh; echo x > "$r/core/a.o"; G -- --steps e1; is 2 "" "" 'core/a.o' "refused: an ignored file outside .tmp and target (the plan would key it)"
+  fresh; mkdir -p "$r/test/bytecode/classes"; echo x > "$r/test/bytecode/classes/A.class"; G -- --steps e1
+  is 0 "e1" "e1" '^== gate --steps passed' "the class files made from their pinned pack, left by another step: the pass stands"
+  echo x > "$r/core/a.o"; G -- --steps e2; is 2 "" "e1" 'core/a.o' "refused: another ignored file beside them"
 fi
 if go env; then
   for v in J2G_CORE CORE_KERNEL_REGS C2R_REFS CPPI_ROUTE CORE_OCAML_FIBERS GOMEMLIMIT GOAMD64 CHEZ; do refused "$v set" "refused: $v set, which no key holds" "$v=1" -- --steps e1; done

@@ -287,6 +287,18 @@ for f in bin/core-kernel bin/lib/core/cgo bin/lib/core/c2r bin/lib/core/llvm-dir
   then ok "R33: $f: budget_run's answer, no 124 read for a timeout"; else no "R33: $f reads a status 124 (or timeout's line in the program's output) for a timeout"; fi
 done
 
+# under a caller's set -e a program that ends with a status of its own ends the caller inside budget_run, without a word (the final proofs,
+# 12-27: pyi-aot-essential stopped at sys-exit.py with status 3, managed-python's sample after two programs): each call of a script with
+# set -e, and of python-run, which managed-python reads, is followed by || :; the control: the call without it is found
+r33_bare() { awk '/^[[:space:]]*#/ { next } { l = l $0 } /\\$/ { sub(/\\$/, " ", l); next }
+                  l ~ /(^|[[:space:]])budget_run [a-z]+ / && l !~ /[|][|] :/ && l !~ /bash -c / { n++ } { l = "" } END { print n + 0 }' "$1"; }
+for f in $(cd "$here" && grep -lE '^set -[a-z]*e' $(git grep -l 'budget_run ' -- bin)) bin/lib/core/python-run; do
+  [ "$(r33_bare "$here/$f")" = 0 ] && ok "R33: $f: a program's own status does not end the script" \
+    || no "R33: $f: $(r33_bare "$here/$f") calls of budget_run without || : under set -e"
+done
+sed 's/ || :.*//' "$here/bin/lib/core/python-run" > "$r33/bare"
+[ "$(r33_bare "$r33/bare")" = 1 ] && ok "R33: the control: python-run's call without || : is found" || no "R33: the control: $(r33_bare "$r33/bare") bare calls found (want 1)"
+
 # ---- K1 (sealed-read-1223, build-keep-1223): the builds of printed Go, a source written during the build. Each asks its key before it prints the
 # sources, so a program made of the new text stood under the old text's key: the edit taken back, --ensure kept a program of no source here. Every
 # build runs over one made-up root: repr-go writes a source while it prints it, go puts the module's Go files into the program, and what the
