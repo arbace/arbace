@@ -7,12 +7,13 @@
 # --oracle the host's tools at the pin are named by their apks (a fake apk database, ARBACE_APK_DB) without a run, and C++'s pins
 # command and the JDK block do run theirs. ROOT (default this checkout) is the tree under test: an old one (git archive, a VERSION
 # file) shows the control failing. GCC's, GHC's and rustc's probes are queues 759's and 762's controls (test/c/gcc-pin-probe-test.bash,
-# test/gate/host-tools-test.bash). Needs stage 0 (ARBACE_HOST_EXE, as the crop commands do); scratch in .tmp/pins-no-exec-test.
+# test/gate/host-tools-test.bash). Needs stage 0 (ARBACE_HOST_EXE, as the crop commands do); scratch in a directory of its own under TMPDIR.
 set -uo pipefail
 here=$(cd "$(dirname "$0")/../.." && pwd)
 R=$(cd "${1:-$here}" && pwd)
-w=$here/.tmp/pins-no-exec-test
-rm -rf "$w"; mkdir -p "$w/standin" "$w/none" "$w/tmp"
+# (a directory a run: two nested runs of the gate's tests hold this one at the same time, as host-tools-test)
+export TMPDIR=${TMPDIR:-$here/.tmp/tmp}; mkdir -p "$TMPDIR"
+w=$(mktemp -d "$TMPDIR/pins-no-exec-test.XXXXXX") && mkdir -p "$w/standin" "$w/none" "$w/tmp" || exit 2
 export TMPDIR=$w/tmp LOG=$w/ran.log
 fail=0
 standin() { # DIR NAME...: scripts that record their run and fail
@@ -26,6 +27,9 @@ export ARBACE_APK_ARCH=x86_64 # the fake trees' markers: every pin names x86_64'
 for t in LLVM GCC OCAML CHEZ CHIBI GHC RUSTC PYTHON RISCV_GCC; do export "ARBACE_${t}_HOME=$w/none"; done
 unset REPR_LLVM_BIN ARBACE_CLANG ARBACE_CLANGXX ARBACE_LLD ARBACE_OCAMLC ARBACE_OCAMLOPT CHEZ CHIBI ARBACE_PYTHON ARBACE_RISCV_GCC \
   ARBACE_CHEZ_ROOT ARBACE_CHIBI_ROOT ARBACE_LLVM_ROOT ARBACE_PYTHON_ROOT ARBACE_RISCV_GCC_ROOT ARBACE_OCAML_LIB GATE_ORACLE
+# every name bin/gate drops at its start and then gives its steps, this test's own among them (ARBACE_GHC and ARBACE_RUSTC were not in the
+# list above: in the gate's step 3b's pins commands took the main checkout's trees for given and went on to the stand-ins)
+eval "$(sed -n '/^gate_pin_vars="/,/"$/p' "$here/bin/gate")"; unset ${gate_pin_vars:?bin/gate has no gate_pin_vars}
 
 # gcc_pin_path's own probe (gcc -dumpfullversion, bin/repr-cpp's first lines) is queue 759's, left out here
 ran() { cut -d' ' -f1-2 "$LOG" 2>/dev/null | sed "s|$w/||" | grep -vx 'standin/gcc -dumpfullversion' | sort | uniq -c | tr -s ' ' | tr '\n' ';'; }

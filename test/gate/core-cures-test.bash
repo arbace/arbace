@@ -326,6 +326,7 @@ done
 mkdir -p "$kb/.tmp/oi/mod/oi/cmd/oi" "$kb/.tmp/wai/print/mod/waidriver"; echo k > "$kb/.tmp/wai/key"
 printf 'return nanMatch(rest, v.L, 32)\nreturn nanMatch(rest, v.L, 64)\n' > "$kb/.tmp/wai/print/mod/waidriver/main.go"
 mkdir -p "$kb/top/mod/cmd/arbace" "$kb/top/overlay"; printf '\t"arbace/lang"\njrt.RunMain(func() { lang.Main_Main_String1__V(args) })\n' > "$kb/top/mod/cmd/arbace/main.go"
+mkdir -p "$kb/test/core/bound"; : > "$kb/test/core/bound/ocaml-externals.txt" # (oi's externals as the made-up boundrun says them: none)
 echo '{}' > "$kb/top/SEED.edn"; echo n > "$kb/top/namespaces.txt"; tar -C "$kb" -cJf "$kb/seed.tar.xz" top
 printf '%s\n' "seed_go_top=top; seed_go_goroot() { echo $kb/goroot; }; seed_go_want() { echo w; }; seed_go_field() { echo 1; }; seed_go_host_arch() { echo amd64; }; seed_go_env() { echo A=1; }" > "$kb/bin/lib/seed-go.bash"
 kbuild() { ARBACE_GOROOT=$kb/goroot TMPDIR=$kb/.tmp/tmp bash "$kb/bin/lib/$1" "${@:2}" > "$t/o" 2>&1; }

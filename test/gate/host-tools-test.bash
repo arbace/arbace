@@ -23,7 +23,9 @@ set -uo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
 R=$(cd "${1:-$root}" && pwd)
-w=$root/.tmp/host-tools-test; rm -rf "$w"; mkdir -p "$w/standin"
+# (a directory a run: gate-reads-test's and gate-tests-test's nested runs hold this test at the same time, and in the one fixed
+# directory of before, the first to end removed the other's)
+w=$(mktemp -d "$TMPDIR/host-tools-test.XXXXXX") && mkdir -p "$w/standin" || exit 2
 log=$w/ran.log; : > "$log"
 for t in python3 rlwrap ghc rustc; do
   printf '#!/bin/sh\necho "$0 $*" >> %s\nexit 97\n' "'$log'" > "$w/standin/$t"; chmod +x "$w/standin/$t"
@@ -108,7 +110,7 @@ else cat "$w/leg9.out"; grep -q '^ok   8: a job past its cap' "$w/heavy-lock.log
 cat > "$w/go-smoke" <<'EOF'
 #!/bin/bash
 run() { return 0; }; run_for() { return 0; }; check() { :; }; store_checks() { :; }; tls_checks() { :; }; tls_server() { :; }; tls_server_stop() { :; }
-gate_build() { :; }; arbace_gate_cache() { echo "$1/.tmp/host-tools-test/nocache"; }
+gate_build() { :; }; arbace_gate_cache() { echo "${0%/*}/nocache"; }
 eval "$(sed -n '/^smoke() {/,/^}/p; /^gate() {/,/^}/p' "$root/bin/arbace-go")"
 gate > "$0.out" 2>&1; grep -c 'rlwrap' "$0.out"
 EOF

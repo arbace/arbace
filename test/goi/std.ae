@@ -1,8 +1,8 @@
 ;; goi's milestone GR8a (doc/go/GOI-SPEC.md "As built: GR8a"): every user package of the
 ;; configuration's standard library importable at the REPL, compiled (the table's) or
 ;; interpreted (the digest's forms): each imported in a package of its own and one of its
-;; members named by Go code (an exported function, else a variable, a constant or a type; a
-;; package without one, time/tzdata, imported alone); the packages out of scope refused at the
+;; members named by Go code (an exported function, else a variable, a constant, a type or, where the
+;; types are constraints, a generic function at int; a package without one, time/tzdata, imported alone); the packages out of scope refused at the
 ;; import with their reasons; internal packages refused outside std (Go's rule). Run by bin/goi
 ;; test: it prints each failure, then "goi std: N passed, M failed", and exits 1 when one failed.
 (ns goi.std-test
@@ -24,6 +24,9 @@
 
 (defn- exported? [s] (let [s (str s)] (and (seq s) (Character/isUpperCase (.charAt ^String s 0)))))
 
+(defn- constraint? "Is type form t an interface with a union or a ~T, no type of a variable (cmp.Ordered)?" [t]
+  (and (seq? t) (= 'interface (first t)) (boolean (some #(and (seq? %) (#{'| 'tilde} (first %))) (rest t)))))
+
 (defn- member-stmts
   "Go statements naming one exported member of package p (import name x), the last true."
   [p]
@@ -42,14 +45,20 @@
         c (single 'go/const)
         ty (first (for [f (named 'go/type)
                         :let [n (second f)]
-                        :when (and (symbol? n) (exported? n) (not (some #{:type-params} f)))]
+                        :when (and (symbol? n) (exported? n) (not (some #{:type-params} f)) (not (constraint? (last f))))]
                     n))
+        ;; a package with a constraint of its own, satisfied by int (cmp): one of its generic functions at int
+        gen (first (for [f (when (some #(constraint? (last %)) (named 'go/type)) (named 'go/func))
+                         :let [n (nm f)]
+                         :when (and (symbol? n) (exported? n) (= 1 (count (second (drop-while #(not= :type-params %) f)))))]
+                     n))
         q (fn [n] (symbol "x" (str n)))]
     (cond
       func [(list '!= (q func) nil)]
       v [(list 'set! '_ (q v)) true]
       c [(list 'set! '_ (q c)) true]
       ty [(list 'let [(with-meta '_v {:tag (q ty)}) (list 'zero (q ty))] (list 'set! '_ '_v)) true]
+      gen [(list '!= (list 'inst (q gen) 'int) nil)]
       :else [true])))
 
 (defn- ns-of [i] (symbol (str "go.stdtest.p" i)))
