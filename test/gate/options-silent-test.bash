@@ -52,9 +52,12 @@ cat > "$t/rules.ae" <<'A'
          [:run "c++14" ["-fno-aligned-new"] []] [:run "c++17" ["-fno-aligned-new"] ["-faligned-new=0"]]
          [:run "c++11" ["-fsized-deallocation"] ["-fsized-deallocation"]] [:run "c++11" ["-fno-sized-deallocation"] []]
          [:run "c++14" ["-fno-sized-deallocation"] ["-fno-sized-deallocation"]] [:pp "c++14" ["-fno-sized-deallocation"] []]
-         [:run "c++17" ["-ftrapv"] ["-ftrapv"]] [:pp "c++17" ["-ftrapv"] []] [:run "c++17" ["-fno-elide-constructors"] ["-fno-elide-constructors"]]
+         [:run "c++17" ["-ftrapv"] []] [:pp "c++17" ["-ftrapv"] []] [:run "c++17" ["-fno-elide-constructors"] ["-fno-elide-constructors"]]
          [:run "c++17" ["-isystem" "d"] ["-isystem d"]] [:run "c++17" ["-D"] ["-D"]] [:run "c++17" ["-D" "X=1" "-Wall" "-O2"] []]]]
   (check (str "read-options " route " " std " " opts " refuses " want) (= want (apply names route std opts))))
+;; ftrapv-1224: -ftrapv is taken and read: the generator has it from read-options' :opts (arbace.cpp.codegen/gen-file), unless -fwrapv follows it
+(doseq [[opts want] [[["-ftrapv"] true] [["-fwrapv" "-ftrapv"] true] [["-ftrapv" "-fwrapv"] false] [[] false]]]
+  (check (str "the generator is given -ftrapv by " opts ": " want) (= want (boolean (some #{"-ftrapv"} (:opts (h/read-options opts "c++17" :run)))))))
 (check "-std= in the options is the standard" (= ["-fno-char8_t"] (names :run nil "-std=c++20" "-fno-char8_t")))
 (doseq [o ["-fnon-call-exceptions" "-fnothrow-opt"]] (check (str "C++'s allow-list refuses " o) (ch/option-refusal o :cpp "c++17")))
 (with-redefs [h/unread-options []]

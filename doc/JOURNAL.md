@@ -5239,3 +5239,44 @@ Branch crt-wait-forever-1224 from main 59e4f6a653: f891df8f8c. Two of crt's rows
 - **Ran, on stage 0:** `bin/core-kernel js-run --essential --jobs 3` whole (205 s; red by its old record alone, which is corrected from its output); `managed-compile js sample drop-edge large one-piece`. Both steps, and js-run's three dependents, run again at the new head.
 - **The other red steps of that run** (c2r-sample, asm-sample, go-run-sample, haskell-run-sample, clojure-emit, native-exe-sample, managed-compile-python, kernel-llvm-native) were cured in today's earlier landings; they run again at the same head.
 - **The user's answers of 10:57 and 10:59 UTC today** that concern this repository: after the proofs, every landing on main runs the 43 checks that need no build and take under two minutes, and those without a build of the language that changed; the gate's own tests stay in the full tier alone.
+
+## 2026-12-27 18:25 UTC: The final proofs: what the gate's own tests found, twelve red of 92, cured on the branch gate-tests-1227
+
+- **What failed.** `bin/gate --steps core-java-klass,gate-tests` at main 63c5464b11 ended red at 16:46 UTC on 2026-12-27: twelve of gate-tests'
+  92 tests, and core-java-klass, which ended 0 with no line its :summary knows. Each was read as "is the test behind the code, or is the code wrong".
+- **The code was wrong in two places.**
+  - `bin/core-kernel reader-guard` removed and wrote a fixed work directory it did not hold (be9ec9289f); workdir-lock-test named it. It holds the
+    directory now (f5224acf96); a run beside a holder is refused by name.
+  - `bin/lib/core/bound-build` compared oi's externals between its last look at its sources and the writing of its key (c62771710a), so a source
+    written meanwhile was keyed as built; core-cures-test's K1 named it. The look comes last again (1027059ae1).
+- **The data was behind in two steps** (a24a8cd5c3): mliri-aot's `:always` lacked the subjects of two new controls, words.mlir (f9b29f6ead) and
+  affine-ops.mlir (68ceea313b), so a rotated part could have run a control without its subject; core-java-klass's `:summary` never matched what
+  its command prints, since the step was written (5816e4be78).
+- **The tests were behind the code in the others.**
+  - seed-make-test: its made-up fixpoint lacked arbace_host_link (d4cd6767b0) and gate_build_key (ccc9ad01b3). bin/arbace-go's fixpoint and
+    bin/seed --make were right (259e01ca3d).
+  - options-silent-test: -ftrapv is taken since 6829c5c99f (f1f539f2f4, with four more checks).
+  - gate-build-test: bin/lib/tmpdir.bash sets GOTMPDIR since c981c1f016; the caller's value is planted now and must not arrive (62182c5c5e).
+  - root-guard-test: bin/lib/version.bash names $root since b595ea320c, and bin/lib/cppi/own-host.bash is new; both excluded with a reason
+    (0a0d1b1c4d).
+  - core-cures-test's made-up checkout lacked the list of externals (1027059ae1).
+- **Four of them were green by hand, or failed on less there, and red in the gate**: a step starts from an environment of its own since fbd0fae189, and that
+  environment holds JDK and every toolchain's pin. pins-no-exec-test (69523a0d5a), elsewhere-test (9656dd7699), root-guard-test and gate-build-test take these names
+  away before their cases. A test's verdict by hand says nothing of the step until the step's environment is given to it.
+- **gate-reads-test had a finding of its own behind the nested failures.** Its trace of 1.9 GB, read apart, holds 758 files gate-tests read and did
+  not declare: 518 scripts the planner reads since it follows `source` (a4e9b6b021), most of the rest load-inputs-test's walk of the core steps'
+  namespaces (c99ad136d9), six the C, C++ and object judges load. audited-test-test had said the same, by its own list of directories.
+  load-inputs-test runs in the step core-inputs now (test/bin/), gate-tests declares test/ and tools/ whole, and its load closure has the 16 files
+  options-silent-test loads (3c8c4aa7e1, f4f2768fb3). Considered: excusing the planner's reads by name in gate-reads-test and in the audit (a test's own read of
+  the same file would then be excused too); listing the 375 files without an extension (the next one would be red again). The cost: of the 472 commits
+  of main from 12-22 to 12-27, 29 would have moved gate-tests' key by test/ or tools/ alone, and 316 moved it anyway.
+- **Two copies of one test at the same time.** host-tools-test failed in one nested run alone: gate-reads-test and gate-tests-test run the whole suite nested, at
+  the same time, and host-tools-test and pins-no-exec-test each had one fixed directory under .tmp/. A directory a run now (bc4af89e71).
+- **Not in this entry:** the steps themselves. Each cured test passed alone, in a gate step's environment and by hand; gate-tests as a whole,
+  its two nested tests and core-java-klass run once after the merge.
+- **What isn't run again, and why.** The line in `bin/core-kernel` is in the keys of 96 steps, 48 of which had passed at 63c5464b11 (339 minutes of
+  steps, one after the other). It stands in the verb `reader-guard` alone, which only `core-kernel control` calls, the step core-control; the other
+  steps' commands never reach it. So core-control runs once more with gate-tests and core-java-klass, and the other passes are counted as the
+  proofs' at the commit they were made at, though `bin/gate --plan` calls their keys moved. bound-build's change is an order of two lines: its product is the
+  same, and core-cures-test holds the order. Considered: leaving the line out until after the tag (a known fault of the tool would then stand in
+  the tagged tree, and gate-tests stay red); running the 48 again (the same commands on the same code).

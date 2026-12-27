@@ -183,12 +183,13 @@ make "$P/.tmp/out/d.tar.xz" && bad "--make outside git" || ok "--make outside gi
 
 # finding 2: the fixpoint writes g3's printed-by and fixpoint.edn only when G2 = G3
 F=$T/fp; mkdir -p "$F/bin/lib" "$F/.git" "$T/fph/amd64"; for f in version seed-go root-guard written-env; do cp "$src/bin/lib/$f.bash" "$F/bin/lib/"; done
-printf 'arbace_host_exe() { echo %s/fph/amd64/arbace; }\n' "$T" > "$F/bin/lib/host.bash"; printf 'host\n' > "$T/fph/amd64/arbace"
+# (the checkout's own host.bash, whose arbace_host_link the fixpoint calls; only the host it names is a stand-in)
+{ cat "$src/bin/lib/host.bash"; printf 'arbace_host_exe() { echo %s/fph/amd64/arbace; }\n' "$T"; } > "$F/bin/lib/host.bash"; printf 'host\n' > "$T/fph/amd64/arbace"
 root=$F bash -c '. "$root/bin/lib/seed-go.bash"; seed_go_exes_write "$@"' m "$T/fph" x amd64/arbace
 printf 'target/\n' > "$F/.gitignore"; mkdir -p "$F/seed"; cp "$P/seed/goroot.sha256" "$F/seed/"; export ARBACE_SEED_CACHE=$T/fpseeds
 git -C "$F" init -q && git -C "$F" add -A && git -C "$F" -c user.name=t -c user.email=t@t commit -qm fp || bad "git of the fixpoint's checkout"
 for f in exes_kept gate_files gate_kept fixpoint; do sed -n "/^$f() {/,/^}/p" "$src/bin/arbace-go"; done > "$T/fixpoint.bash"
-sed -n '/^exes_whole() {/p; /^gate_files() {/p' "$src/bin/arbace-go" >> "$T/fixpoint.bash"
+sed -n '/^exes_whole() {/p; /^gate_files() {/p; /^gate_build_key() {/p' "$src/bin/arbace-go" >> "$T/fixpoint.bash"
 grep -q '^fixpoint() {' "$T/fixpoint.bash" || bad "no fixpoint() in $src/bin/arbace-go"
 fp_run() { # SAME: G3 the same as G2 (1) or not (0), LATE (3): the checkout moves to another commit; (1): a file appears in the checkout while the builds run, (2): the untracked bin/lib/extra.bash goes; prints g3's files after the run
   (root=$F discard=$T/discard same=$1 late=${2:-0}

@@ -27,15 +27,23 @@ if [ $st = 77 ]; then ok "traced: status 77, not run"; else no "traced: status $
 # 2: untraced (assumed, under the trace that reads it): the files it opens for reading
 AUDITED_TEST_ASSUME_UNTRACED=1 strace -f -qq -y -s 4096 --seccomp-bpf -o "$t/tr2" -e trace=openat,open "$child" > "$t/out2" 2>&1
 [ -s "$t/tr2" ] || no "the trace is empty"
-grep -v ' = -1 ' "$t/tr2" | grep -E 'open(at)?\(' | grep -E ', O_RDONLY' | sed -n 's/^[^"]*"\([^"]*\)".*/\1/p' \
-  | awk -v r="$root" '{ print (substr($0, 1, 1) == "/" ? $0 : r "/" $0) }' | sort -u > "$t/opened"
+# (-y: a call's result names the file it opened, whatever directory the name was relative to; a call split in two has it on its second
+# line, without its flags: taken)
+grep -E 'open(at)?(\(| resumed>)' "$t/tr2" | grep -E ', O_RDONLY|resumed>' | sed -n 's/.* = [0-9][0-9]*<\(\/.*\)>$/\1/p' | sort -u > "$t/opened"
 if grep -qx "$root/test/gate/steps.edn" "$t/opened"; then ok "the trace is not blind (the steps table was opened)"; else no "the trace is blind: steps.edn not opened ($(wc -l < "$t/opened") files)"; fi
-# (GT8: the planner reads a rotated part's corpora file, its :subset, small (goi's test/goi/subsets.edn); its record, a :universe of steps.edn, only when
-# the part has one: since C's read lists the tree check's benchmarksgame, test/repr/c/parse-check-results.edn)
-grep -oE ':(universe|subset) "[^"]*"' "$root/test/gate/steps.edn" | cut -d'"' -f2 | sort -u | sed "s|^|$root/|" > "$t/universes"
-bulk=$(grep -E "^$root/(jdk|go|overlay|tamago|x509roots|doc|seed|tools|box|test/java|test/repr|test/goi)/" "$t/opened" \
-  | grep -vxF "$root/test/java/corpora.edn" | grep -vxFf "$t/universes" | head -3)
-if [ -z "$bulk" ]; then ok "no file of the tree's bulk read ($(grep -c "^$root/" "$t/opened") files of the checkout opened)"; else no "undeclared reads, the first: $(echo "$bulk" | tr '\n' ' ')"; fi
+# (what the step declares: the quoted strings of its :inputs, as gate-reads-test reads them; until gate-tests-1227 a list of
+# directories written here, which the planner's reading of every script, a4e9b6b021, outgrew)
+inputs=$(awk '/\{:name gate-tests /{f=1} f{print} f&&/:summary/{exit}' "$root/test/gate/steps.edn" | sed 's/^ *;;.*//; s/.*:inputs//; s/:summary.*//' | grep -o '"[^"]*"' | tr -d '"')
+undeclared() { # FILE: its paths of the checkout that no input covers
+  sed -n "s|^$root/||p" "$1" | grep -v '^\.tmp/\|^\.git\|^target/' | while read -r f; do
+    set -f; hit=; for i in $inputs; do case $i in */) case $f in "$i"*) hit=1 ;; esac ;; *) case $f in $i) hit=1 ;; esac ;; esac; [ "$f/" = "$i" ] && hit=1; done
+    [ -n "$hit" ] || echo "$f"
+  done; }
+# (the control: a file of the bulk the step does not declare is named, a declared one is not)
+printf '%s\n' "$root/overlay/made-up" "$root/test/gate/steps.edn" > "$t/control"
+[ "$(undeclared "$t/control")" = overlay/made-up ] && ok "control: an undeclared read is named" || no "control: $(undeclared "$t/control" | tr '\n' ' ')"
+bulk=$(undeclared "$t/opened" | head -3)
+if [ -z "$bulk" ]; then ok "every file of the checkout read is declared ($(grep -c "^$root/" "$t/opened") files of the checkout opened)"; else no "undeclared reads, the first: $(echo "$bulk" | tr '\n' ' ')"; fi
 
 echo "audited-test-test: $((n - bad)) of $n passed"
 [ $bad = 0 ]

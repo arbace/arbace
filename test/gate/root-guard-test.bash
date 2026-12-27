@@ -31,6 +31,8 @@ slash_before=$(ls -la /.tmp 2>&1)
 
 # the libraries that name $root and are not guarded, and why (each still names $root only as below)
 excluded="
+version.bash        reads under \$root (its functions' ROOT, and the kernel's sources for a key under a switch), writes nothing
+cppi/own-host.bash  sources host.bash, which is guarded; writes under TMPDIR and its caller's OUT alone
 gate-cache.bash     root is its functions' argument (local root=\$1), not the caller's
 cover.bash          root is its functions' argument (local root=\$1), not the caller's
 javac-key.bash      reads under \$root (the checkout's key), writes nothing
@@ -134,7 +136,10 @@ fi
 #    (a tmpdir.bash that took them would write under /); then empty (x/.tmp/tmp), an existing directory outside x and a missing
 #    one inside x taken
 c=$S/caller; mkdir -p "$c/x/.git" "$c/cwd" "$c/out"; ln -s "$here/bin" "$c/x/bin"
-call() { (cd "$c/cwd" && env -u root -u ARBACE_PATH TMPDIR="$1" timeout 120 "$c/x/bin/llvmi" > "$c/call.out" 2>&1); echo $? > "$c/call.st"; }
+# (the toolchains' names, which the gate gives its steps, dropped: with all of them given the pin libraries write no .err file to look for)
+eval "$(sed -n '/^gate_pin_vars="/,/"$/p' "$here/bin/gate")"; [ -n "${gate_pin_vars:-}" ] || no "bin/gate's gate_pin_vars not found"
+drop=(); for v in $gate_pin_vars; do drop+=(-u "$v"); done
+call() { (cd "$c/cwd" && env -u root -u ARBACE_PATH "${drop[@]}" TMPDIR="$1" timeout 120 "$c/x/bin/llvmi" > "$c/call.out" 2>&1); echo $? > "$c/call.st"; }
 refused() { [ "$(cat "$c/call.st")" = 2 ] && grep -q "^tmpdir.bash: TMPDIR=$1 refused: " "$c/call.out"; }
 call rel/tmp
 if refused rel/tmp && [ ! -e "$c/cwd/rel" ]; then ok "a real caller (bin/llvmi): TMPDIR relative refused, nothing made"; rel=1
