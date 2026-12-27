@@ -259,7 +259,7 @@ c2r_same() {
 # (rust.out, ci.out, the first MiB; rust.out.unaddr, ci.out.unaddr, the whole through c2r_unaddr). A timeout of
 # a test ci's record passes is run again once
 c2r_run_one() {
-  local cw=$1 n=$2 bw=$1/judge id gp cr ci v d f
+  local cw=$1 n=$2 bw=$1/judge id gp cr ci v d f x
   id=$(awk -F'\t' -v n="$n" '$2 == n {print $1}' "$cw/c2r.tsv"); gp=$(c2r_live_gaps "$(awk -F'\t' -v n="$n" '$2 == n {print $13}' "$cw/c2r.tsv")")
   # the Rust program's budget C2R_BUDGET_FACTOR (default 8) times ci's: rust-front's route stops at runtime MIR before the
   # optimizations (no inlining: each wrapping_* and pointer method a call of core's body under cirun; fft and bisect 15-20x).
@@ -274,6 +274,9 @@ c2r_run_one() {
     # a run where both sides fault is not a pass (the user, 2026-12-16): no verdict, each side's evidence (queue 887: and
     # whether one side's fault line alone was left out, c2r_same)
     if c2r_fault "${cr%%$'\t'*}" "$f"; then v=both-fault d="both runs fault: rust status ${cr%%$'\t'*}${f:+ $f}; ci status ${ci%%$'\t'*}$(cut -f4 <<< "$ci" | sed 's/^./ &/')$(cgo_same "$cr" "$ci" || echo "; judged by the status and the output, one side's fault line alone")"
+    # (2026-12-27) a rule ci and c2r share is gcc's to judge, as cgo's (cgo_gcc): FILE.gcc beside a fixture, what both must print
+    # (a control's id is its name: its fixture's path stands in CW/N/fixture)
+    elif x=$(cat "$cw/$n/fixture" 2>/dev/null || echo "$id"); ! cgo_gcc "$x" "$cr" "$ci"; then v=differs d="from gcc's, ${x%.c}.gcc: rust $(tr '\t' ' ' <<< "$cr" | cut -c1-120); ci $(tr '\t' ' ' <<< "$ci" | cut -c1-120)"
     else v=equal d="status ${ci%%$'\t'*}$([ "$gp" = - ] || echo " (the text needs $gp, not reached)")"; fi
   elif cgo_same "$(cut -f1,4 <<< "$cr")" "$(cut -f1,4 <<< "$ci")" && ! c2r_fault "${cr%%$'\t'*}" "$f" &&
        c2r_addr_only "${cr%%$'\t'*}" "$bw/$n/rust.out" "$bw/$n/ci.out"; then
@@ -558,7 +561,7 @@ c2r_judge() {
     run+=("$n")
   done
   if [ ${#run[@]} -gt 0 ]; then
-    export -f c2r_run_one c2r_run_keep c2r_unaddr c2r_addr_only c2r_fault c2r_live_gaps c2r_same cgo_run cgo_same cgo_crashed ci_budget budget_run; export root TMPDIR
+    export -f c2r_run_one c2r_run_keep c2r_unaddr c2r_addr_only c2r_fault c2r_live_gaps c2r_same cgo_run cgo_same cgo_crashed cgo_gcc ci_budget budget_run; export root TMPDIR
     printf '%s\n' "${run[@]}" | PATH=$sp xargs -P "${jobs:-${C2R_JOBS:-2}}" -I{} bash -c 'c2r_run_one "$1" "$2"' _ "$cw" {}
     for n in "${run[@]}"; do
       if [ "$(cut -f2 "$bw/$n/verdict" 2>/dev/null)" = killed ] || [ ! -s "$bw/$n/verdict" ]; then echo "$n" >> "$bw/killed.txt"
@@ -1074,6 +1077,10 @@ run_c2r() {
 #                  place and then its value (c-assign-order-1224)
 #   seen-align     an object's alignment from its size lost where  the run (c2r-align-size.c: arena, st and the automatic ones)
 #                  its address is read (c-align16-1224)
+#   narrow-marks   the checker's marks of operations computed in   the run, by gcc's output (c-gcc-order.c: `i = vi + fl ()` is 4,
+#                  a narrower type unread (arbace.c.build's)      gcc's 103; ci's run has the same fault)
+#   order-model    no expression in the order gcc rewrites it to  the run, by gcc's output (c-gcc-order.c: `gu + 1 + fu ()` is
+#                  (arbace.c.reorder's)                           5, gcc's 104; ci's run has the same fault)
 #   store-part     a structure assigned as a held value's part or   the run (assign-order.c: `(t = u).x`, `f (t = u)`)
 #                  argument, read before the place
 #   block-from     a held call's structure argument read again      the run (assign-order.c: `f ((V (), s))` loses V)
@@ -1262,7 +1269,7 @@ c2r_faults=(wrap-plain:run ptr-scale:run post-pre:run struct-ref:front static-wr
             f80-round:run:test/core/kernel/c2r-ldouble.c
             cplx-mul:run:test/core/kernel/c2r-complex.c const-effect:run:test/core/kernel/c2r-effects.c unsafe-bare:unsafety
             safe-decl:unsafety:test/core/kernel/c2r-safe-libc.c
-            late-mark:run:test/c/run/operand-order.c narrow-marks:run:test/c/run/order-narrow.c order-model:run:test/c/run/order-rest.c
+            late-mark:run:test/c/run/operand-order.c narrow-marks:run:test/core/kernel/c-gcc-order.c order-model:run:test/core/kernel/c-gcc-order.c
             store-mark:run:test/c/run/assign-order.c store-part:run:test/c/run/assign-order.c block-from:run:test/c/run/assign-order.c
             part-element:run:test/c/run/assign-order.c part-arm:run:test/c/run/assign-order.c arm-both:run:test/c/run/assign-order.c
             volatile-early:run:test/c/run/volatile-struct.c volatile-again:run:test/c/run/volatile-struct.c struct-turn:run:test/c/run/volatile-struct.c
@@ -1651,9 +1658,10 @@ run_c2r_controls() {
   # one judge for all: each translated program pK of cc/all, its id control/NAME
   : > "$cc/all/c2r.tsv"
   for x in base "${c2r_faults[@]}"; do
-    f=${x%%:*}; row=$(head -1 "$cc/raise-$f/c2r.tsv" 2>/dev/null)
+    f=${x%%:*} fx=$c2r_fixture; [ "${x#*:*:}" != "$x" ] && fx=${x#*:*:}
+    row=$(head -1 "$cc/raise-$f/c2r.tsv" 2>/dev/null)
     if [ "$(cut -f3 <<< "$row")" = ok ]; then
-      mv "$cc/raise-$f/p0" "$cc/all/p$k"; mv "$cc/raise-$f/rs/p0.rs" "$cc/all/rs/p$k.rs"
+      mv "$cc/raise-$f/p0" "$cc/all/p$k"; echo "$fx" > "$cc/all/p$k/fixture"; mv "$cc/raise-$f/rs/p0.rs" "$cc/all/rs/p$k.rs"
       awk -F'\t' -v OFS='\t' -v n="p$k" -v i="control/$f" '{ $1 = i; $2 = n; print }' <<< "$row" >> "$cc/all/c2r.tsv"; tr+=("p$k"); k=$((k + 1))
     else
       echo "$f"$'\t'"not translated: $(cut -f3 <<< "$row") $(cut -f14 <<< "$row" | cut -c1-200)$(grep -v '^Reflection warning\|recur arg\|^Auto-boxing' "$cc/raise-$f/raise.log" 2>/dev/null | tail -1 | cut -c1-160)" >> "$cc/untranslated.tsv"

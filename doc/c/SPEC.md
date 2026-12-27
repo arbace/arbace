@@ -3761,6 +3761,9 @@ arbace/repr/c/host.ae's row of `-ftrapv` says this since c-options-1224 (it had 
   conversions that change none of its bits: `(long) g` and `(unsigned) g` are g, `(short) g` is a value of its own, read first.
   Measured beside gcc 15.2 at -O0 and -O2, alike: 24,206 forms (an operator, a variable's type, a function's, a target's), and
   random forms up to four conversions and operations deep; order-narrow.c has a row of each kind.
+  The fault narrow-marks reads no mark: since the order model below, it shows only where nothing is rewritten, as with a volatile
+  variable. It and the model's fault stand in the front that ci, cgo and c2r share, so gcc's output judges them
+  (test/core/kernel/c-gcc-order.c and its .gcc).
 
   | the variable is read last where its width is | |
   |---|---|
