@@ -12,6 +12,7 @@
 # The step gate-tests-light is not traced here (minutes more): its inputs are held by test-inputs-test, and by the audit.
 # Needs strace. By hand: test/gate/gate-reads-test.bash
 # needs: exe (bin/gate-tests runs bin/gate-tests under strace)
+# gate-tests: alone (it runs the whole suite nested: beside the outer one and gate-tests-test's, three at once took 11.3 GiB of the 8 declared)
 set -uo pipefail
 src=$(cd "$(dirname "$0")/../.." && pwd -P)
 tracer=$(sed -n 's/^TracerPid:[[:space:]]*//p' /proc/self/status)
@@ -20,36 +21,48 @@ if [ "${tracer:-0}" != 0 ] && [ -z "${GATE_READS_ASSUME_UNTRACED:-}" ]; then
 fi
 command -v strace > /dev/null || { echo "gate-reads-test: no strace" >&2; exit 2; }
 export TMPDIR=${TMPDIR:-$src/.tmp/tmp}; mkdir -p "$TMPDIR"
+# failed_calls_out FILE COUNT: the trace without the calls that failed, as it comes; its lines counted into COUNT. An unfinished call waits
+# for its result (its process's next line, or the end, lets it go), but a birth's, whose child's lines follow at once
 failed_calls_out() {
-  awk 'NR == FNR { if (match($0, /^[0-9]+ /)) { p = substr($0, 1, RLENGTH - 1)
-                     if ($0 ~ /<unfinished \.\.\.>$/) at[p] = FNR
-                     else if ($0 ~ /^[0-9]+ +<\.\.\. [a-z_0-9]+ resumed>/ && (p in at)) { if ($0 ~ / = -1 /) drop[at[p]] = 1; delete at[p] } }
-                   next }
-       !(FNR in drop) && $0 !~ / = -1 /' "$1" "$1"
+  awk -v count="$2" '
+    { if (!match($0, /^[0-9]+ +/)) { print; next }; r = substr($0, RLENGTH + 1); p = substr($0, 1, RLENGTH) + 0; bad = ($0 ~ / = -1 /) }
+    r ~ /^<\.\.\. / { if (p in held) { if (!bad) print held[p]; delete held[p] }; if (!bad) print; next }
+    p in held { print held[p]; delete held[p] }
+    r ~ /<unfinished \.\.\.>$/ && r !~ /^(clone|clone3|fork|vfork)\(/ { held[p] = $0; next }
+    !bad
+    END { for (p in held) print held[p]; print NR > count }' "$1"
 }
 # its own check, on a made-up trace: a split failed open goes, a split successful one and a plain one stay
 printf '%s\n' '7 openat(AT_FDCWD</r>, "/r/gate/x.ae", O_RDONLY|O_CLOEXEC <unfinished ...>' '8 openat(AT_FDCWD</r>, "/r/y", O_RDONLY) = 3</r/y>' \
   '7 <... openat resumed>) = -1 ENOENT (No such file or directory)' '9 openat(AT_FDCWD</r>, "/r/test/gate/x.ae", O_RDONLY <unfinished ...>' \
   '8 newfstatat(AT_FDCWD</r>, "/r/z", 0x1, 0) = -1 ENOENT (No such file or directory)' '9 <... openat resumed>) = 5</r/test/gate/x.ae>' > "$TMPDIR/gate-reads.$$.fx"
-failed_calls_out "$TMPDIR/gate-reads.$$.fx" > "$TMPDIR/gate-reads.$$.fx.out"
-[ "$(grep -c . "$TMPDIR/gate-reads.$$.fx.out")" = 3 ] && ! grep -q -e '"/r/gate/x.ae"' -e '/r/z' "$TMPDIR/gate-reads.$$.fx.out" \
+failed_calls_out "$TMPDIR/gate-reads.$$.fx" "$TMPDIR/gate-reads.$$.fx.n" > "$TMPDIR/gate-reads.$$.fx.out"
+[ "$(grep -c . "$TMPDIR/gate-reads.$$.fx.out")" = 3 ] && [ "$(cat "$TMPDIR/gate-reads.$$.fx.n")" = 6 ] && ! grep -q -e '"/r/gate/x.ae"' -e '/r/z' "$TMPDIR/gate-reads.$$.fx.out" \
   || { echo "FAIL: the failed calls' filter on its made-up trace: $(cat "$TMPDIR/gate-reads.$$.fx.out")"; exit 1; }
-rm -f "$TMPDIR/gate-reads.$$.fx" "$TMPDIR/gate-reads.$$.fx.out"
+rm -f "$TMPDIR/gate-reads.$$.fx" "$TMPDIR/gate-reads.$$.fx.n" "$TMPDIR/gate-reads.$$.fx.out"
 trace=$TMPDIR/gate-reads.$$.strace
-rm -f "$trace" "$trace.ok" "$trace.paths"
+rm -f "$trace" "$trace.n" "$trace.paths"
+# the trace goes through a FIFO to the reducer as it is written (gate-tests2-1227, as bin/gate --audit's): in a file it was 2 GB and its
+# reduction after the run took as long as the run, unseen while the nested run was red. This shell holds the FIFO open (5) until strace
+# has ended, so that a strace that never opens it leaves an empty trace, not a reducer that waits for ever
+mkfifo "$trace" && exec 5<> "$trace" || { echo "FAIL: no FIFO $trace"; exit 1; }
+{ failed_calls_out "$trace" "$trace.n" | awk -v root="$src" -f "$src/test/gate/audit.awk" > "$trace.paths"; echo "${PIPESTATUS[*]}" > "$trace.st"; } 5>&- &
+reducer=$!
 # --seccomp-bpf (n-gate-parts, 2026-11-19, as bin/gate --audit's): the tracees stop only on the traced calls, the same
 # trace near full speed (without it the nested run took 110 of the step's 128 minutes on the night of 2026-11-17)
-GATE_TESTS_NESTED= strace -f -qq -y -s 4096 --seccomp-bpf -e "trace=%file,execve,execveat,clone,clone3,fork,vfork,chdir,fchdir" -o "$trace" \
-  bash -c 'read -r canary < "$1"; shift; exec "$@"' _ "$src/LICENSE.md" "$src/bin/gate-tests" --nested --but-light > "$TMPDIR/gate-reads.$$.out" 2>&1 \
+# (the calls that read, execute, and say whose directory it is: no stat, no write, more than half the lines of %file)
+GATE_TESTS_NESTED= strace -f -qq -y -s 4096 --seccomp-bpf -e "trace=open,openat,openat2,readlink,readlinkat,execve,execveat,clone,clone3,fork,vfork,chdir,fchdir" -o "$trace" \
+  bash -c 'read -r canary < "$1"; shift; exec "$@"' _ "$src/LICENSE.md" "$src/bin/gate-tests" --nested --but-light > "$TMPDIR/gate-reads.$$.out" 2>&1 5>&-; st=$?
+exec 5>&-; wait "$reducer"; rm -f "$trace"
+[ $st = 0 ] \
   || { echo "FAIL: bin/gate-tests under strace failed (its output kept: $TMPDIR/gate-reads.$$.out; each test's log TMPDIR/gate-tests.nested.NAME.log)"
        grep -a -A40 ' FAILED' "$TMPDIR/gate-reads.$$.out" | head -80; tail -5 "$TMPDIR/gate-reads.$$.out"; exit 1; }
-[ -s "$trace" ] || { echo "FAIL: strace wrote no trace ($trace)"; exit 1; }
+[ "$(cat "$trace.st")" = "0 0" ] || { echo "FAIL: the reducer failed (the filter's and audit.awk's statuses: $(cat "$trace.st"))"; exit 1; }
+[ "$(cat "$trace.n")" -gt 0 ] || { echo "FAIL: strace wrote no trace ($trace)"; exit 1; }
 # (calls that failed - a lookup along the class path - read nothing). A call strace splits across two lines (another
 # thread's call in between: "openat(...) <unfinished ...>", later "<... openat resumed>) = -1 ENOENT") failed too: its
 # unfinished line is dropped with its result's (night 13: the loader's miss of $src/gate/crops.ae on ARBACE_PATH's
 # first root, split so, was taken for a read)
-failed_calls_out "$trace" > "$trace.ok" || { echo "FAIL: the failed calls' filter failed"; exit 1; }
-awk -v root="$src" -f "$src/test/gate/audit.awk" "$trace.ok" > "$trace.paths" || { echo "FAIL: the reducer failed"; exit 1; }
 [ -s "$trace.paths" ] || { echo "FAIL: the reduced trace is empty"; exit 1; }
 # positive controls: bin/gate-tests and every other test of the step were executed (the light ones are gate-tests-light's)
 grep -qxF "$(printf 'X\t%s' "$src/bin/gate-tests")" "$trace.paths" || { echo "FAIL: no execve of bin/gate-tests in the trace"; exit 1; }
@@ -116,7 +129,7 @@ unkeyed=$(unset GATE_STEPS GATE_LOADS; arbace_tool -p "$src/test" "$trace.ae" "$
   || { echo "FAIL: the load closure not read: $(tail -1 <<< "$unkeyed")"; exit 1; }
 grep -qx "$control" <<< "$unkeyed" || { echo "FAIL: the control $control is not named outside the load closure: $(head -3 <<< "$unkeyed")"; exit 1; }
 unkeyed=$(grep -vx "$control" <<< "$unkeyed")
-rm -f "$trace" "$trace.ok" "$trace.paths" "$trace.ae" "$trace.arbace" "$trace.tracked" "$trace.inputs" "$trace.sourced.ae" "$TMPDIR/gate-reads.$$.out"
+rm -f "$trace.n" "$trace.st" "$trace.paths" "$trace.ae" "$trace.arbace" "$trace.tracked" "$trace.inputs" "$trace.sourced.ae" "$TMPDIR/gate-reads.$$.out"
 # (what was found, whole)
 [ -z "$undeclared$unkeyed" ] || { sed 's/^/undeclared /' <<< "$undeclared"; sed 's/^/unkeyed /' <<< "$unkeyed"; } | grep ' .' > "$trace.found"
 [ -z "$unkeyed" ] || echo "FAIL: files of arbace/ the step reads outside its load closure (test/gate/loads.edn's gate-tests), so in no key: $(wc -l <<< "$unkeyed"), e.g. $(head -5 <<< "$unkeyed" | tr '\n' ' ')(all: $trace.found)"

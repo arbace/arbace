@@ -5316,3 +5316,36 @@ Branch crt-wait-forever-1224 from main 59e4f6a653: f891df8f8c. Two of crt's rows
   next build. Considered: a bound on a value's depth in the server; it would refuse values the client reads.
 - **The corpus.** musl's 1,329 sources, 7,918 forms, read in process and attached: the same both ways, 0 failed, 0 thrown. The reader took 2,279 s in process (the
   seed's evaluator) and 705 s in the compiled server.
+
+## 2026-12-27 22:11 UTC: The final proofs: the gate's own tests, the two nested suites cured as a class on the branch gate-tests2-1227
+
+- **What failed.** After the entry before this one landed, gate-tests on the proofs' build was down from twelve red of 92 to two: gate-reads-test and
+  gate-tests-test, each by its nested suite, and in both by elsewhere-test alone.
+- **Why.** The step ran the suite three times at once in one checkout: its own run, gate-reads-test's under strace, and that of the gate-reads-test which
+  gate-tests-test runs through a symlinked checkout. Three of elsewhere-test's rows have one fixed directory under .tmp/
+  (rv64i-go-check-lock-test, gcc-pin-probe-test, harness-guards-test) and removed each other's files. The same fault as host-tools-test's of the entry
+  before. The step's tree peaked at 11.3 GiB of 8 declared for the same reason.
+- **Cured as a class, in three parts.**
+  - elsewhere-test runs one copy of a row at a time in a checkout, by a lock a row (ec447ae306). No deadlock: the lock is held for the row alone, and
+    the test fails if a row ever runs elsewhere-test or bin/gate-tests. Its control: two copies of a made-up row at once, with the lock and
+    without. Considered: a directory a run in the three tests; 31, 183 and 49 steps hold those files in their keys. Considered: a lock a test's
+    name in bin/gate-tests; gate-tests-test runs gate-reads-test, whose suite runs gate-tests-test again, so the holder would wait for itself.
+  - gate-reads-test and gate-tests-test carry bin/gate-tests' mark "alone": after the others, one at a time, so two suites are never at once
+    (706fc82a8f). steps-test carries a new mark, "first" (fb51067755): it is the longest by far and started in the last third, and a suite waited
+    for it alone.
+  - A fixed work directory in one of the gate's own tests, or in one they run, fails by file and line (test/gate/fixed-scratch.awk, in gate-tests-test),
+    under whatever name the test gives it; the two greps before knew three names, and rv64i's `w` was none of them.
+- **Three whole nested runs were red on the way, each by a cause of its own.**
+  - heavy-lock-test took ARBACE_HEAVY_SLOT of the ticket it ran under for its own: by hand only, a gate step's environment has no such name (ba3a271b3a).
+  - seed-build-test wrote a 0 over the first digit of a made-up digest to make it another's. One time in 16 the digit is a 0 already, and the case fails;
+    with three suites a gate, that is one gate in six (d42454f4b0).
+  - Also, the tests' judges on planted failures wrote into the step's own list of failure lines; bin/gate-tests takes that name away (676830c668).
+  - The first nested suite that passed let gate-reads-test judge the reads again, and it named one: printer-key-test hashes arbace/build/go.ae, which was
+    not among gate-tests' inputs. It is now (48ee097ac3). While a nested suite is red, that verdict does not run.
+- **Time.** steps-test's mutants are two tests of their own beside its cases (2d74ae0526, ba3a271b3a). gate-reads-test wrote its trace to a file of 2 GB
+  and reduced it after the run, which took 15 minutes; it now goes through a FIFO to the reducer as it is written, as bin/gate --audit's does, and
+  holds only the calls the verdict reads (f39feea521). On 200 MB of the real trace, two paths which the old order of lines had read as the checkout's
+  are the made-up trees' own.
+- **Proof** (at f39feea521, the step's environment, four jobs): gate-tests-test passed in 17 min 28 s, gate-reads-test in 15 min 23 s, both with a peak of
+  5.5 GiB. The step is then about 48 minutes against 44 before, an estimate: the whole step was not run. heavy-lock-test's cases on a real cgroup
+  were skipped in both, another job held the lock.
