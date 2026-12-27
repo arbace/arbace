@@ -175,7 +175,7 @@ cat > "$w/rules.edn" <<'F'
          {:name b :phase :build :kind :build :cmd "true"}
          {:name four :phase :full :cmd "true"}]
  :crops {:ocaml [e1 e2 e3 e4 f1 f2 f3 f4 b] :c [four]}
- :budgets {:crops 10 :new-crops [:ocaml :rust] :shares {:rust 0.5 :zz 1} :essential-mem-gib-by {:ocmal 4 :rust "x"}}
+ :budgets {:crops 10 :new-crops [:ocaml :rust] :shares {:rust 0.5 :zz 1} :essential-mem-gib-by {:ocmal 4 :rust "x"} :essential-mem-gib-step {e5 9 e2 "y" e4 1.5}}
  :host-ids {:h1 [[:frob "x"]] :h2 [[:digest-list "test/none.sha256"]] :h3 [[:version]]}
  :crop-pins [[:ocaml "w" "c"] [:java "w" "c"] [:rust "a \"q\"" "c"]]
  :controls {e1 "test/ocaml/controls.edn" e2 {:waived "judges records"} e3 ["test/ocaml/controls.edn" "test/ocaml/gone.edn"] e4 ["test/ocaml/controls.edn" {:waived "a judgment"}] f2 "test/ocaml/other.edn" f3 "test/ocaml/nothing.edn" f4 {:why "x"} gone "x"}}
@@ -188,11 +188,13 @@ for p in 'ocaml e1: an essential check of 4 GiB' 'ocaml e2: an essential check :
          ':crop-pins :java: crop :java is not in :budgets :new-crops' ':crop-pins :rust: a tab, newline or double quote' ':budgets :shares: :zz is not in :new-crops' \
          'weights sum to 5.5, not :crops 10' ':budgets :essential-mem-gib-by: :ocmal is not in :new-crops' \
          ':budgets :essential-mem-gib-by: :rust'"'"'s "x" is not a positive number of GiB' \
+         ':budgets :essential-mem-gib-step: e5 is no step' ':budgets :essential-mem-gib-step: e2'"'"'s "y" is not a positive number of GiB' \
+         'ocaml e4: an essential check of 2 GiB, above :essential-mem-gib 1.5' \
          'ocaml e1: :essential-when-changed missing' 'ocaml e3: :essential-when-changed :rust is not its crop' \
          'ocaml e3: :controls: test/ocaml/gone.edn is no file'; do
   grep -qF -- "$p" "$w/rules.out" && ok "rule: $p" || { bad "rule not found: $p"; }
 done
-grep -q 'ocaml e4:' "$w/rules.out" && bad "the crops tier's merged step e4 (a vector of controls, in the tier) refused" || ok "a merged step's vector of controls, each one good, and its :essential-when-changed its crop: no problem"
+grep -v ':essential-mem-gib 1.5' "$w/rules.out" | grep -q 'ocaml e4:' && bad "the crops tier's merged step e4 (a vector of controls, in the tier) refused" || ok "a merged step's vector of controls, each one good, and its :essential-when-changed its crop: no problem"
 # queue 648 (647's Low): a host no one declares (neither the gate's own nor :host-ids) is a problem, for a step's and a part's hosts;
 # a built-in host and a :host-ids host are not
 grep -qF 'f2: its host :nohost is declared nowhere' "$w/rules.out" && grep -qF 'f2: its host :partless is declared nowhere' "$w/rules.out" \
