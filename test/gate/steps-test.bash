@@ -23,6 +23,7 @@
 # About 8 minutes (a bin/gate start takes 3-4 s), one process. Usage: test/gate/steps-test.bash [GATE-SCRIPT]   (another bin/gate, the mutants')
 # STEPS_TEST_ONLY=NAME: one control; STEPS_TEST_SED=FILE:::EXPRESSION: the toy's copy of FILE edited first (the mutants of the runner and planner)
 # needs: exe (the planner on stage 0)
+# gate-tests: first (the longest by far: a quarter of an hour)
 set -u
 here=$(cd "$(dirname "$0")/../.." && pwd)
 : "${ARBACE_HOST_EXE:?set ARBACE_HOST_EXE to stage 0 (a tool must not build one here)}"

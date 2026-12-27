@@ -58,10 +58,12 @@ got=$(cd "$scratch/fx" && awk -f "$src/test/gate/fixed-scratch.awk" direct none 
 nests=$(for f in "$src"/test/gate/*-test.bash; do grep -vE '^ *#' "$f" | grep -qE 'test/gate/gate-reads-test\.bash" 2>|bin/gate-tests" --nested --but' && echo "$f"; done)
 got=$(grep -L '^# gate-tests: alone' $nests)
 [ -z "$got" ] && [ "$(grep -c . <<< "$nests")" -ge 2 ] && ok "each test that runs the suite nested is marked alone:$(sed 's|.*/| |' <<< "$nests" | tr -d '\n')" || bad "runs the suite nested beside others: ${got:-none found, and there are two}"
-mkdir -p "$scratch/al"; for x in a b c d; do
-  { echo '#!/bin/bash'; case $x in a|c) echo '# gate-tests: alone (a case)' ;; esac; echo "echo +$x >> '$scratch/al.log'; sleep 0.5; echo -$x >> '$scratch/al.log'"; } > "$scratch/al/$x-test.bash"; chmod +x "$scratch/al/$x-test.bash"; done
+mkdir -p "$scratch/al"; for x in a b c d f; do
+  { echo '#!/bin/bash'; case $x in a|c) echo '# gate-tests: alone (a case)' ;; f) echo '# gate-tests: first (a case)' ;; esac; echo "echo +$x >> '$scratch/al.log'; sleep 0.5; echo -$x >> '$scratch/al.log'"; } > "$scratch/al/$x-test.bash"; chmod +x "$scratch/al/$x-test.bash"; done
 GATE_TESTS_JOBS=4 "$src/bin/gate-tests" "$scratch/al" > "$scratch/o6" 2>&1; got=$(tail -4 "$scratch/al.log" | tr '\n' ' ')
 [ "$got" = "+a -a +c -c " ] && ok "tests marked alone: after the others, one at a time" || bad "marked alone, the order: $(tr '\n' ' ' < "$scratch/al.log")"
+rm -f "$scratch/al.log"; GATE_TESTS_JOBS=1 "$src/bin/gate-tests" "$scratch/al" > "$scratch/o7" 2>&1; got=$(tr '\n' ' ' < "$scratch/al.log")
+[ "$got" = "+f -f +b -b +d -d +a -a +c -c " ] && ok "a test marked first starts before all" || bad "marked first, the order: $got"
 # report 055, finding 5: without an executable the tests that need none run, the others are named, status 1 (0: --no-exe)
 r=$scratch/noexe-root; mkdir -p "$r/bin/lib" "$r/d" "$r/.git" # (.git, root-guard.bash: queue 638, the libraries load in a checkout)
 cp "$src/bin/gate-tests" "$r/bin/"; cp "$src/bin/lib/tmpdir.bash" "$src/bin/lib/host.bash" "$src/bin/lib/root-guard.bash" "$r/bin/lib/"
