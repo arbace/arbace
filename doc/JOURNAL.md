@@ -5280,3 +5280,26 @@ Branch crt-wait-forever-1224 from main 59e4f6a653: f891df8f8c. Two of crt's rows
   proofs' at the commit they were made at, though `bin/gate --plan` calls their keys moved. bound-build's change is an order of two lines: its product is the
   same, and core-cures-test holds the order. Considered: leaving the line out until after the tag (a known fault of the tool would then stand in
   the tagged tree, and gate-tests stay red); running the 48 again (the same commands on the same code).
+
+## 2026-12-27 19:34 UTC: The final proofs: the hand rows on the build, three differences for the next one
+
+- **What ran.** The rows 2.3 to 2.4c of the plan (.tmp/keep/PROOF-PLAN-1225.md), those that no gate step runs, on the executable built at the
+  key e44ecd181c0832098e16. Green: java-diff's 200 made-up programs, line-shift, clojure-diff's kept, ordinary and library programs, `goi test --gc`'s
+  43 programs, oldlang, goi's own Go tests, the class files' format, frozen and b2j's units. Not run again, because a gate step of the same
+  executable holds them: j2g's order and order-interp, jvmi's bytecode.
+- **Three real differences, not cured in this build.** Their files are in the executables' key, so a cure means a new build and its proofs again.
+  None is a wrong value in a program a compiler wrote in one piece; all three stand in doc/core/LIMITS.md and on the next build's list.
+  - An enum with its own generic interface (`enum E3 implements CmpX<E3>`) lists by reflection a bridge `compareTo(Object)` that java 26 doesn't
+    (arbace/classes/analyze.ae, library-bridge?).
+  - goi's REPL can't name a function of arbace/pybz2; it says so (arbace/corebound isn't in the digest).
+  - The class file loader runs a non-public method behind a method reference through an interface, where java 26 throws IllegalAccessError. Silent.
+    Two AbstractMethodError texts differ as well.
+- **Cured, all of them tests or tools beside the build.** prim_fns' plan row only loaded its file and checked nothing: it is `-m test.c2j.prim-fns`, and its
+  record was behind (7a03b43e45). clojure-diff's kept programs had two faults of the harness: the back end that ran was the built one and not the one a
+  road redefines (703593a36a, 64a975f687). b2j's lifted code let a class that doesn't link end main at its first call, where the JVM fails at the instruction that
+  resolves it (6724d36784; arbace/jvm/b2j.ae, in no executable's key). Two mutants looked for lines only stage 0 prints (1e7ea6e77c). goi's cmp test declared a
+  variable of a constraint, which gc refuses too (caf8aa7d9a). Four recorded reasons blamed stage 0 for the core's own differences (93458b5237).
+- **For the next seed.** 24 rows of clojure-diff's known.edn, four of class-diff's and three of b2j-known.edn are right on the build and still needed on
+  stage 0, where the ordinary steps run. They go when the seed is new; the patches are kept outside git (.tmp/keep/next-seed-1227).
+- **Owed after this entry:** the step jvmi-b2j whole, since b2j.ae changed; row 2.4d, a build of 49 GiB; a `--record` of jvmi's java corpus for six rows that
+  pass now.
