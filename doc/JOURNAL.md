@@ -5129,3 +5129,25 @@ Branch crt-wait-forever-1224 from main 59e4f6a653: f891df8f8c. Two of crt's rows
   cured scripts back until after the proofs, which would have left the proven head without them and proved the executables' steps twice.
   The executables are built once more at the new key.
 - **Checked:** the three steps' own runs on their branches; the first-stage steps run again with the gate at the landed head.
+
+## 2026-12-27 04:57 UTC: The final proofs' two red C++ steps cured: a friend named by `::`, and an option of the preprocessor's own check
+
+- **cpprt (the C++ library through Arbace's route) refused one unit of 198**, libstdc++'s src/c++11/cow-stdexcept.cc: "ambiguous call (2 viable)".
+  `<stdexcept>`'s std::logic_error has `friend void* ::_txnal_logic_error_get_msg(void*);`. Since acd741d2cd (2026-12-25), which enters the
+  functions that friend declarations declare, a friend named by `::` was entered as a function of the class's own namespace, beside the global one
+  its call finds through its arguments. A name with a qualifier, `::` included, declares nothing new; `friend-qualified?` in
+  arbace/cpp/template.ae says so for a function, a parenthesized name and a friend of a class template alike. New: the sample
+  test/cpp/codegen/lookup-global-friend.cpp (its program prints what Clang's does) and the checker's
+  test/cpp/selftest/checker-right/o2-lookup-friends-global.cpp, taken by g++ 15.2 and clang 23; both red before.
+- **cpp-ppref (gcc's preprocessor library built by Arbace's route) refused identifiers.cc:** "non-constant condition for static assertion". The
+  check builds without `__GNUC__`, where musl's offsetof is computed through a null pointer, which g++ 15.2 and clang 23 refuse in a
+  static_assert with the same words. Arbace judges these assertions since 703f64f937, so the check's own option was outdated: its build now gives
+  offsetof as the compilers' builtin (bin/lib/repr-cpp/ppref).
+- **Two older faults of the checker, off by default, were found beside it and are left for after the proofs:** `::h(e)` is refused as ambiguous
+  when e's namespace has an h of the same parameters, and a friend template named by `::` gets no access.
+- Checked: 30 samples with friends generate the recorded forms, the checker's eight friend programs and three g++.dg tests hold, and the
+  preprocessor builds and links through Arbace's route again. arbace/cpp is in the executables' key: they are built again for the proofs.
+- **core-kernel-c2r-sample's controls** (six red rows, four of them expectations of messages and texts that newer prints word otherwise): two
+  were blind. c2r's program was compared with ci's, and the faults of order-model and narrow-marks are put into code both share, so the two agreed. The new
+  test/core/kernel/c-gcc-order.c has gcc's output recorded beside it, which judges it now. cgo-sample's controls had the same two holes
+  (909ebc2006, 1f09e9e45d). No printed Rust changes.
