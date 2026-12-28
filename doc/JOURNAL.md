@@ -5370,3 +5370,11 @@ Branch crt-wait-forever-1224 from main 59e4f6a653: f891df8f8c. Two of crt's rows
 - **Made anew:** the nightly subsets, the REAP cell (.class eval: 5,624 pass and 20 deferred; 5,522 and 93 before) and the crop's completeness (0.9991, 0.9959 before).
 - **Judged:** the saved results against the new classes pass, with the negative controls. The gate's step jvmi-check, and jvmi-java and jvmi-b2j after it,
   run again on main after this entry.
+
+## 2026-12-28 01:38 UTC: The final proofs: b2j's run of the class files, one test at the memory cap, held by the class the class files' way has
+
+- **What ran.** The gate's steps of the .class crop at 7230699eae on the proofs' build e44ecd181c08, after the loader's record of the evening: bytecode-check, jvm-roundtrip, jvm-symbolic, jvm-checks and jvmi-check passed; jvmi-java passed (1,197 tests of the night's slice, two rows held by an `:unstable` class, the controls red as they must); jvmi-b2j had one row not as recorded.
+- **The row.** java/math/BigInteger/BitLengthOverflow (t04911) out of memory under the 3 GiB cap (`ulimit -v`). It makes two numbers of 256 MiB and their product; every answer it printed is right. Run alone: from b2j's lifted forms 4 of 4 fail at 3 GiB and 2 of 2 pass at 4 GiB; from the class files 1 of 3 fails at 3 GiB. The executable grew by 89 MB with this build; that this took the room is likely, not measured.
+- **The cure is in the judge, not in the product.** The class files' way holds such tests in `:night-memory` (the user's ruling of 2026-12-19: a budget class, each test listed with its measure). The test joins it with its measures, and test/jvm/eval_b2j.ae asks the class files' `:unstable` classes for a row of its own way: the same tests run under the same caps. A test that merely fails for another reason, or another test with this reason, stays a failure: both were planted into the stored run and refused.
+- **Considered:** a cap of 4 GiB for this test alone (a second rule beside the class), and a class of b2j's own with the same content (two lists to keep in step). The cap itself stays the user's.
+- **Checked:** the stored run of jvmi-b2j judged again with the cure: passed, the row named; jvmi-java's stored run judged again: passed. The step itself was not run again: only its judge and its class changed.
