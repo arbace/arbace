@@ -12,7 +12,9 @@
 ;; non-pass is in a class of test/jvm/divergences-b2j.edn (goi's format, test/jvm/eval.ae's lookup: the first class whose :tests names
 ;; the case or whose :match finds "RESULT REASON"; :corpora limits it), or does not pass by the class files either with the same result
 ;; and reason (masked as recorded)
-;; (the eval's own class: :as-classfiles, test/jvm/divergences-eval.edn's), and every negative control failed as it must: the java
+;; (the eval's own class: :as-classfiles, test/jvm/divergences-eval.edn's), or is a row that one of the class files' :unstable classes
+;; holds (a test at the memory cap or a time limit that both ways run under: its :tests, :results and :held-reasons, as
+;; test/jvm/eval.ae takes them), no failure against the record either way; and every negative control failed as it must: the java
 ;; corpus's (test/java/controls.edn's subjects' b2j runs judged against another test's verdict, rows c00001...), jls's (each program's
 ;; b2j stdout against the next program's reference, its golden file or JDK row, rows control/jls/NAME), the bytecode and format corpora's (control/ID: a
 ;; case's lifted run against another program's result, test/jvm/eval_b2j_cases.ae), the frozen corpus's as test/jvm/eval.ae
@@ -59,13 +61,20 @@
     (ref id)
     (get (into {} (for [[i r why] (:non-pass (get rec (keyword corpus)))] [i [r why]])) id)))
 
+;; the class files' :unstable class that holds the row, nil when none does (its test's name, its result and its reason: eval.ae's held?)
+(def eval-classes (read-string (slurp "test/jvm/divergences-eval.edn")))
+
+(defn- held-class [id r why]
+  (some (fn [c] (when ((ev 'held?) [c] id r why) c)) eval-classes))
+
 (defn- class-of [classes corpus ev-v [id r why]]
   (or ((ev 'class-of) (remove #(= :as-forms (:id %)) classes) corpus [id r why])
       ;; the same result for the same reason (masked as recorded): a failure both ways share, not one that only looks alike;
       ;; a frozen row's " (after the jar's NS...)" names the namespaces its run loaded from the jar first, the route, not the
       ;; reason: b2j's lazy loader finds them without the retry, so it is left out of the comparison
       (let [route #(some-> % (str/replace #" \(after the jar's [^)]*\)$" ""))]
-        (when (and ev-v (= r (first ev-v)) (= (route ((ev 'stable) why)) (route (second ev-v)))) as-classfiles))))
+        (when (and ev-v (= r (first ev-v)) (= (route ((ev 'stable) why)) (route (second ev-v)))) as-classfiles))
+      (held-class id r why)))
 
 (defn- write-records [f m]
   (spit f (str ";; b2j's eval cases (bin/jvmi check --way b2j --record; doc/classes/CLASSFILE-CROP-SURVEY.md §8.2, JV8): per corpus, its\n"
@@ -139,9 +148,13 @@
     (when (and (not record?) old)
       (let [was (into {} (map (fn [[id r why]] [id [r why]]) (:non-pass old)))
             now (into {} (map (fn [[id r why]] [id [r why]]) np))]
-        (doseq [[id [r why]] (sort now) :when (not= (get was id) [r why])]
+        (let [held (sort (concat (for [[id [r why]] now :when (and (not= (get was id) [r why]) (held-class id r why))] id)
+                                 (for [[id] was :when (and (not (contains? now id)) (some #(= id (first %)) rs) (held-class id :pass ""))] id)))]
+          (when (seq held)
+            (println "b2j eval:" (count held) "rows not as recorded, held by an :unstable class of the class files':" (str/join " " held))))
+        (doseq [[id [r why]] (sort now) :when (and (not= (get was id) [r why]) (not (held-class id r why)))]
           (fail c id "now" (name r) why (if-let [[r0] (get was id)] (str "(recorded " (name r0) ")") "(recorded a pass)")))
-        (doseq [[id [r]] (sort was) :when (and (not (contains? now id)) (some #(= id (first %)) rs))]
+        (doseq [[id [r]] (sort was) :when (and (not (contains? now id)) (some #(= id (first %)) rs) (not (held-class id :pass "")))]
           (fail c id "passes now (recorded" (str (name r) "): --record")))
         (when (and (not partial?) (not= (:cases old) (:cases e))) (fail c "cases" (:cases e) "recorded" (:cases old)))))
     (when (and (not record?) (nil? old)) (fail c "no record in" records-file "(bin/jvmi check --way b2j --record)"))
