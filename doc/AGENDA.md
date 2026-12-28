@@ -1,59 +1,57 @@
 # Agenda
 
-Where the work stands (2026-12-26, morning). This file is rewritten as things change. The history is in
+Where the work stands (2026-12-28, morning). This file is rewritten as things change. The history is in
 [JOURNAL.md](JOURNAL.md), which started over at the tag `arbace-reaps-18-crops-v1`, in the journals at the tags, and in arbace-2026
 (the end of this file).
 
-## Now: the core plan is built, its final proofs run
+## Now: the core plan is built and its Block A of proofs has ended; the tag is the user's to decide
 
 The user's goal of 2026-12-22, **all the engineering done for the core plan** (doc/core/PLAN.md, CR0 to CR12 with CR4b and CR9b, K2 and
-K3), is reached with the last C++ round (doc/JOURNAL.md, 2026-12-25): every slice built, read by someone other than its author, its
-findings fixed, and merged. What a program can still meet is listed in [core/LIMITS.md](core/LIMITS.md), the sizes the core was measured
-at in [core/BOUNDS.md](core/BOUNDS.md). `bin/gate` and the whole corpora haven't run on it yet.
+K3), was reached on 2026-12-25: every slice built, read by someone other than its author, its findings fixed, and merged. What a program
+can still meet is listed in [core/LIMITS.md](core/LIMITS.md), the sizes the core was measured at in [core/BOUNDS.md](core/BOUNDS.md).
 
-**Under way, allowed by the user on 2026-12-25** (in place of "Wait for me", 2026-12-24): the final proofs, reduced to 120 jobs, 116 hours of them,
-about 34 hours of this host (an upper bound; two thirds are estimates) beside about 6 of the Mac's arm64. In order:
-
-1. **Block A**, about 12 hours: records renewed, the quick checks, the program built from main's tree, the essential gate on it, the fixpoint.
-   Under way since 12-25: the program built and passed in the night; javac's tool didn't link (an object over Go's 4 GiB), cured by leaving
-   DWARF out. The user, 12-26: that cure and the C checker's six (c-cures-1226) go into main together, with one rebuild for both. The Mac's 20
-   arm64 rows have run and are settled; five of them run again on the rebuilt program.
-   **The user decides on a tag here** (2026-12-25, in place of "after stage 3"): with one, the gate's full steps run only inside its clean run.
+1. **Block A** of the final proofs, allowed by the user on 2026-12-25, ran from that evening to the morning of 12-28 on both hosts (doc/JOURNAL.md, the
+   entries "The final proofs"): the records renewed; the program built from main's tree (key e44ecd181c0832098e16) and, by itself, built again
+   without a difference; the whole essential gate on it; the rows no gate step runs; the oracle's (rustc, java 26); the gate's own tests; three whole
+   Java programs; arm64's part on the Mac. Each red was read to its cause and cured, or is named in the journal's closing entry as a difference this
+   build has.
+   **The user decides on a tag here** (2026-12-25): with one, the gate's full steps run only inside its clean run.
 2. **The new seed**, on the user's word; its release is asked again. C's corpora wait for it: its stage 0 reads C faster.
 3. **Block B**, about 6 hours: what no gate step runs, the plan's exit proofs among them.
 4. **Block C**, about 14 hours: the gate's full steps, once, or the tag's clean run. Python's whole Lib/test and OCaml's opam libraries wait
    for the next weekly run (the user, 2026-12-24).
+5. **The next build** takes the cures that lie in the executables' own sources and were kept out of the proofs: the differences named in the closing
+   entry, and the C libraries' forms with their keys.
 
 After them, as ruled: the hand-run checks enter the full, weekly and oracle tiers (the branch gate-steps-2-1224), each crop's own machine
 leaves the hot path crop by crop, from the records and speeds.
 
-## The next goal: the kernel demo's other 516 files
+## Beside the proofs: the kernel demo
 
-The user, 2026-12-25: the next goal, once the core plan's engineering is done. 23 of the minimal Linux 7.3.8's 539 C files are in Rust and
-boot to the transcript's end (2026-12-22; doc/core/K3-BRIEF.md, doc/KERNEL-DEMO-SURVEY.md). Proposed: a survey run of c2r over every file,
-its refusals counted by kind; cures by kind in the general translator; batches (lib, kernel, mm, fs, drivers, arch/x86), each booted; Rust's
-functions compared with C's; inline assembly, the 27 `.S` files and the wrapper's 30 C files last. Ruled by the user, 2026-12-25: a second
-reference boot, with a small init program that makes system calls; one of this host's six job places for it beside the smaller proofs, its
-changes on a branch of their own until the proofs end; the Mac fetches the pinned archive again and gets the configuration and the
-generated headers from this host. No kernel source enters this repository.
+The user, 2026-12-25: the next goal, once the core plan's engineering is done. It lies on the branch kernel-next, which goes into main as one
+commit after the proofs (the user, 2026-12-27); no kernel source enters this repository, and the demo's own repository holds the pins, the
+options and the records.
 
-**Where it goes (the user, 2026-12-25):** the minimal configuration was for simplicity; the aim is a copy, as identical as possible, of the Alpine kernel this host
-runs (linux-virt 7.3.11: 1,724 options built in for the demo's 499, 889 modules, about ten times its functions; 449 of the 499 are Alpine's too). In steps, Alpine's
-whole configuration built on both hosts and booted here in C on 2026-12-25 as the map (every text symbol under Alpine's name): (1) the minimal's 516 files; (2) what lets programs run, the second reference boot with it; (3) PCI, ACPI,
-virtio, block, ext4, modules, the network; (4) SMP, the mitigations, EFI and the rest. The pin is 7.3.11 since 2026-12-25, with Alpine's patches (aports'
-main/linux-lts at b7f209a994). arm64's variant comes later: the Mac can't boot a guest.
+**What it is for (the user, 2026-12-25):** two purposes in one. The kernel in Rust exercises one of Arbace's translators. The longer aim is Alpine, the
+kernel and some of its user programs, represented in Arbace alone from the ground up: a contemporary Lisp machine whose whole software stack is of one
+kind. Both show the language and the platform. So the same forms serve both, and each step is counted twice: as Rust, and as Arbace's forms built by
+Arbace's own tools.
 
-**What it is for (the user, 2026-12-25):** two purposes in one. The kernel in Rust exercises one of Arbace's translators. The longer aim is Alpine, the kernel and some
-of its user programs, represented in Arbace alone from the ground up: a contemporary Lisp machine whose whole software stack is of one kind. Both show the language and
-the platform. So the same forms serve both, and each step is counted twice: as Rust, and as Arbace's forms built by Arbace's own tools.
+**Where it stands (2026-12-28), Linux 7.3.11 with Alpine's patches:**
 
-**Where it stands (2026-12-26):** the work is on the branch kernel-next, which goes to main after the proofs. The minimal kernel is built without make,
-byte for byte; Alpine's whole configuration, in C, boots to OpenRC's halt, on the processor and on Arbace's own amd64 machine. Files are printed as Rust by
-the batch; their records are made at one head, after the cures of the silent faults that readings and random programs found in the night.
+- **The minimal x86-64 kernel** boots with all 541 of its C units in Rust, and does what gcc's does, call by call, on Arbace's own amd64 machine. It also
+  boots built without gcc: every unit by Arbace's own C back end, assembler and linker.
+- **Alpine's own configuration on x86-64**, 2,229 units: 2,227 of them in Rust in one kernel, which passes its six boots (recorded 2026-12-28; 2,161 units
+  whole, 66 in part, 22 functions of six units in C by name). Those boots and our programs enter about 19,400 of its 49,748 Rust functions; the rest
+  has never run. The comparison with C, call by call, and more machines come next.
+- **On arm64**, the Mac's side prints and links: 45 units come from our own native compiler with the stack guard and the cleared registers that Alpine's
+  configuration asks for.
+- **The Lisp machine** (the user, 2026-12-26: step by step): Arbace is process 1 with its REPL at the console; its kernel has 323 units in Rust that do
+  what gcc's do, call by call, the scheduler, the page allocator and the entry code among them; one with 368 boots, its comparison is being read.
 
-**The userspace (the user, 2026-12-26; doc/core/KERNEL-USERLAND-SURVEY.md on kernel-next):** a Lisp machine, step by step: Arbace is process 1 with its REPL
-at the console, no login, no other program on the disk; then the REPL holds its own kernel's forms. The first step runs in the demo. No downloads for now
-(Alpine's packages, busybox's and sed's sources); Alpine's hardening options in the Rust units later, one by one.
+**Ruled for what follows:** Alpine's 2,225 C units and its modules' 2,894 read into forms and printed back, whole (12-27); the short checks at every
+landing (12-27); a counterpart of a GPL tool is written from documentation, interfaces and output alone (12-26); Alpine's hardening options in the Rust
+units one by one (12-26); no downloads for now (12-26).
 
 ## After the proofs, in rough order
 
@@ -113,6 +111,8 @@ These are the user's rules that still govern the work, beyond what CLAUDE.md sta
 - **The pre-flight** (F4-3 (a), the user, 2026-12-18): before any clean run, and after every merge of a line, run every essential
   step that needs no build: makefile, markers, claude-md, records-check, provenance, caches-table, reap, crops-score (`--judge
   --strict`), repr-java-closure, jrt-derive and arm64-host (about a minute).
+- **At every landing** (the user, 2026-12-27, from the end of the proofs on): the checks that need no build and take under two minutes, and the
+  changed crop's own checks without a build.
 - **Before a clean run** (2026-12-20/21): a branch that changes a namespace of arbace/ runs `bin/arbace-go --host-compile-check`,
   a merge for a clean run runs go-build first, and `bin/j2g-edge verify` on its questions.
 - **A clean run's failure is fixed forward** (the user, 2026-12-21: "In case of any failure, just fix it and go forward"): the run
