@@ -5485,3 +5485,9 @@ module against `jdk/javac/platform.sha256` after it takes it. The summary should
 **jvm-rt-judges' pass was not recorded** in that run, nor jvmi-essential's: jvmi-essential makes `test/bytecode/classes/` from its pack while the other runs, and `:jvm` declared all of `test/bytecode/`, so the inputs changed under it. `:jvm` and the three core-jvm-eval steps now name the committed files there one by one; the class files stay in their keys by the pack's pin (`test/jvm/bytecode-classes.sha256`). The three steps' driver names the directory, so core-inputs-test asks for it once it exists: excepted by name with that reason (test/gate/core-inputs-exceptions.edn); the landing's first try stopped there, for a short check had just made the directory. Considered: a rule that leaves the directory out (`"!test/bytecode/classes/"`); the planner refuses it in a clean tree, where it matches no file.
 
 **Checked:** `bin/gate --full --plan`, no problem; the landing's light and short checks. Not run: an `--audit` by hand where the classes are there already will name them as undeclared.
+
+## 2026-12-29 08:15 UTC: js-essential may take 3 GiB (gate-mem-js-1229)
+
+**What.** `js-essential` declared 1.5 GiB and took 2.4 in the essential clean run of 2026-12-28 on 3c9a9ea710; it declares 3 now. A crop's essential ceiling is the user's to set: ruled on 2026-12-29 (AskUserQuestion, "Yes, 3 GiB"). Its command and inputs didn't change.
+
+**The same day's other rulings on the clean run:** the tag `arbace-core-plan-v1` stands on 3c9a9ea710 as it is, its text naming the failed step j2g-edge (it passed at the same commit in the main checkout) and the 39 steps' undeclared reads; it was created and pushed at 07:43 UTC. Later essential clean runs fetch Arbace's own Java platform by a pin kept in git (platform-pin-1229, being built); considered: building it in the run, 62 to 74 minutes and 44 GiB each time.
