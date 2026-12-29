@@ -2,11 +2,12 @@
   "bin/homogeneity: how much of a repository's commit is held in Arbace's forms, three figures in percent, from git alone
   (ls-tree and cat-file), never from the working tree.
 
-  source   bytes of code in Arbace's forms (the classes file's :forms) of all code bytes; documents, data, records and a
+  source    bytes of code in Arbace's forms (the classes file's :forms) of all code bytes; documents, data, records and a
            test's inputs are listed as left out; also without the files marked :converted (made by a tool from another
            project's sources), left out of both sides
-  tools    the same over the files under :tools alone
-  machine  bytes of executable sections of ELF files named by --elf LABEL=FILE: the share of the label own, the programs
+  commands  the same over the files under :commands alone
+  checks    the same over the files under :checks alone; never one figure over both
+  machine   bytes of executable sections of ELF files named by --elf LABEL=FILE: the share of the label own, the programs
            Arbace's own compiler or assembler made; every other label is another's
 
   Which file is what stands in the classes file (test/homogeneity/classes.edn), rules with reasons; a file no rule covers
@@ -124,7 +125,7 @@
      :kinds (into (sorted-map) (for [[k fs] (group-by :kind files)] [k [(count fs) (total fs)]]))}))
 
 (defn- figures
-  "The source and tools figures of a commit, and what is left out."
+  "The source, commands and checks figures of a commit, and what is left out."
   [classes repo commit]
   (let [files (listing repo commit)
         _ (when (empty? files) (fail "an empty listing: " repo " at " commit))
@@ -133,12 +134,12 @@
             (fail (count problems) " paths are not classed (" (:name classes) "):\n  "
                   (str/join "\n  " (take 40 problems))))
         code (filter #(= :code (:class %)) files)
-        tool-re (re-pattern (:tools classes))
-        tools (filter #(re-find tool-re (:path %)) code)
+        under (fn [k] (let [re (re-pattern (k classes))] (filter #(re-find re (:path %)) code)))
         figure (fn [fs] {:all (share classes fs) :own (share classes (remove :converted fs))})]
     (when (zero? (total code)) (fail "no code in " repo " at " commit))
     {:source (figure code)
-     :tools (figure tools)
+     :commands (figure (under :commands))
+     :checks (figure (under :checks))
      :left-out (into (sorted-map)
                      (for [[c fs] (group-by :class (remove #(= :code (:class %)) files))] [c [(count fs) (total fs)]]))}))
 
@@ -178,10 +179,10 @@
 (defn- machine [elfs]
   (when (seq elfs)
     (let [files (vec (for [[label path] elfs]
-                       {:label label :file (.getName (File. ^String path)) :sha256 (sha256 path)
+                       {:said-made-by label :file (.getName (File. ^String path)) :sha256 (sha256 path)
                         :code (executable-bytes path)}))
           all (reduce + (map :code files))
-          own (reduce + 0 (map :code (filter #(= "own" (:label %)) files)))]
+          own (reduce + 0 (map :code (filter #(= "own" (:said-made-by %)) files)))]
       {:bytes all :forms own :files files})))
 
 ;; ---- report
@@ -202,20 +203,26 @@
 
 (defn- report [classes commit r]
   (println (str (:name classes) " at " commit))
-  (doseq [[k label] [[:source "source"] [:tools "tools"]]]
-    (println (line label (:all (k r))))
-    (println (kinds-line (:all (k r))))
-    (println (line (str label " without converted code") (:own (k r)))))
+  (doseq [k [:source :commands :checks]]
+    (let [{:keys [all own]} (k r)]
+      (println (str (name k) ": " (percent (:forms all) (:bytes all)) " with converted code; "
+                    (percent (:forms own) (:bytes own)) " without (" (:forms all) " of " (:bytes all) " bytes; "
+                    (:forms own) " of " (:bytes own) ")"))
+      (println (str "    " (k (:notes classes))))
+      (println (kinds-line all))))
   (println "left out (files, bytes):"
            (str/join ", " (for [[c [n b]] (:left-out r)] (str (name c) " " n " " b))))
   (if-let [m (:machine r)]
-    (do (println (line "machine code by Arbace's tools" m))
-        (doseq [{:keys [label file code]} (:files m)] (println (str "    " label " " file " " code))))
+    (do (println (line "machine code said to be by Arbace's tools" m))
+        (println (str "    " (:machine (:notes classes))))
+        (doseq [{:keys [said-made-by file code sha256]} (:files m)]
+          (println (str "    " file ", said to be made by " said-made-by ": " code " bytes of code, sha256 " sha256))))
     (println "machine code: not measured (name the programs: --elf own=FILE --elf go=FILE)")))
 
 (defn- record-text [m]
   (str ";; bin/homogeneity's record (test/homogeneity/main.ae); written by bin/homogeneity --record, checked by --check\n"
-       "{" (str/join "\n " (for [k [:name :commit :source :tools :left-out :machine]] (str (pr-str k) " " (pr-str (get m k)))))
+       "{" (str/join "\n " (for [k [:name :commit :source :commands :checks :left-out :machine :notes]]
+                              (str (pr-str k) " " (pr-str (get m k)))))
        "}\n"))
 
 ;; ---- the command
@@ -238,13 +245,13 @@
         r (assoc (figures cl repo commit) :machine m)]
     (report cl commit r)
     (when record
-      (spit (under (:record cl)) (record-text (assoc r :name (:name cl) :commit commit)))
+      (spit (under (:record cl)) (record-text (assoc r :name (:name cl) :commit commit :notes (:notes cl))))
       (println "recorded in" (:record cl)))
     (if-not check
       0
       (let [kept (edn/read-string (slurp (under (:record cl))))
             then (figures cl repo (commit-of repo (:commit kept)))
-            differ (concat (for [k [:source :tools :left-out] :when (not= (get kept k) (get then k))] (name k))
+            differ (concat (for [k [:source :commands :checks :left-out] :when (not= (get kept k) (get then k))] (name k))
                            (when (and m (not= (:machine kept) m)) ["machine"]))]
         (if (seq differ)
           (do (println (str "FAIL: the record of " (:commit kept) " differs in: " (str/join ", " differ))) 1)

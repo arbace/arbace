@@ -344,7 +344,7 @@ hooks: ## the opt-in pre-commit hook: bin/records-check when a commit touches a 
 	bin/records-check --install-hook
 crops-score: ## each crop's completeness, maturity and independence as percentages, from the recorded results (bin/crops-score [ARGS="--newest|--ref REF|--crop C|--tsv"]; doc/CROPS-SCORE.md; no runs, seconds)
 	bin/crops-score $(ARGS)
-homogeneity: ## how much of a commit is held in Arbace's forms, in percent: source, tools, machine code (bin/homogeneity [ARGS="--ref REF|--record|--check|--repo DIR --classes FILE|--elf own=FILE --elf go=FILE"]; test/homogeneity/classes.edn; seconds, no gate step)
+homogeneity: ## how much of a commit is held in Arbace's forms, in percent: source, commands, checks, machine code (bin/homogeneity [ARGS="--ref REF|--record|--check|--repo DIR --classes FILE|--elf own=FILE --elf go=FILE"]; test/homogeneity/classes.edn; seconds, no gate step)
 	bin/homogeneity $(ARGS)
 read-print-diff: ## read-print-diff-1224's sample: each crop's reader and printer asked the same programs, each with its variants (white space, comments, line ends), the one-digit control and the probes, against test/read-print-diff/known.tsv (bin/read-print-diff [ARGS="LANG..."]; minutes)
 	bin/read-print-diff $(ARGS)

@@ -13,7 +13,8 @@ git init -q "$r" || exit 1
 g() { git -C "$r" -c user.name=control -c user.email=control@invalid -c commit.gpgsign=false "$@"; }
 save() { g add -A && g commit -q --allow-empty -m control; }
 cat > "$t/classes.edn" <<EDN
-{:name "control" :record "$t/record.edn" :tools "^bin/" :forms [:lisp]
+{:name "control" :record "$t/record.edn" :commands "^bin/" :checks "^test/"
+ :notes {:source "n" :commands "n" :checks "n" :machine "n"} :forms [:lisp]
  :kinds {:lisp [".ae"] :python [".py"]}
  :rules [{:path "\\\\.md\$" :as :document :why "a document"}
          {:path "^src/.*\\\\.(ae|py)\$" :as :code :why "code"}
@@ -37,12 +38,12 @@ want "an empty listing fails" 1 "an empty listing"
 printf ';; %096d\n' 0 > "$r/src/a.ae"   # 100 bytes
 echo text > "$r/README.md"
 save
-want "forms alone" 0 "^source: 100.00 % (100 of 100 bytes)" --record
+want "forms alone" 0 "^source: 100.00 % with converted code; 100.00 % without (100 of 100 bytes" --record
 want "the record holds" 0 "^ok: the record" --check
 printf '# %097d\n' 0 > "$r/src/foreign.py"   # 100 bytes
-want "the working tree is not read" 0 "^source: 100.00 % (100 of 100 bytes)"
+want "the working tree is not read" 0 "^source: 100.00 % with converted code; 100.00 % without (100 of 100 bytes"
 save
-want "a planted foreign file moves the figure" 0 "^source: 50.00 % (100 of 200 bytes)"
+want "a planted foreign file moves the figure" 0 "^source: 50.00 % with converted code; 50.00 % without (100 of 200 bytes"
 sed -i 's/:forms 100,/:forms 99,/' "$t/record.edn"
 want "another figure than the record's fails the check" 1 "^FAIL: the record" --check
 echo x > "$r/src/uncovered.zzz"
@@ -54,7 +55,7 @@ save
 want "a command with no language is refused" 1 "bin/tool: a code rule covers it, but it has no language"
 printf '#!/bin/python3\n' > "$r/bin/tool"
 save
-want "a #! line gives the language" 0 "^tools: 0.00 % (0 of 15 bytes)"
+want "a #! line gives the language" 0 "^commands: 0.00 % with converted code; 0.00 % without (0 of 15 bytes"
 want "what is no ELF file is refused" 1 "is not a 64-bit little-endian ELF file" --elf own="$r/src/a.ae"
 [ "$bad" = 0 ] && echo "bin/homogeneity's controls: all held"
 exit "$bad"
