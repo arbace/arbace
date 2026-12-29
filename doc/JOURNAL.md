@@ -5491,3 +5491,29 @@ module against `jdk/javac/platform.sha256` after it takes it. The summary should
 **What.** `js-essential` declared 1.5 GiB and took 2.4 in the essential clean run of 2026-12-28 on 3c9a9ea710; it declares 3 now. A crop's essential ceiling is the user's to set: ruled on 2026-12-29 (AskUserQuestion, "Yes, 3 GiB"). Its command and inputs didn't change.
 
 **The same day's other rulings on the clean run:** the tag `arbace-core-plan-v1` stands on 3c9a9ea710 as it is, its text naming the failed step j2g-edge (it passed at the same commit in the main checkout) and the 39 steps' undeclared reads; it was created and pushed at 07:43 UTC. Later essential clean runs fetch Arbace's own Java platform by a pin kept in git (platform-pin-1229, being built); considered: building it in the run, 62 to 74 minutes and 44 GiB each time.
+
+## 2026-12-29 08:46 UTC: The essential clean run takes the own platform and ct.sym by their pins (platform-pin-1229)
+
+- Why: the step `j2g-edge` reads the own platform (jdk26u's 68 modules compiled by javac on Arbace) and its ct.sym. Their maker, the step
+  `javac-tool`, is the full tier's, so the essential clean run of 3c9a9ea710 failed there, 105 of 106 steps passed. The user, asked on
+  2026-12-29 how later essential clean runs get the platform: "Fetch it by its pin".
+- The pins are the two that git has had: `jdk/javac/platform.sha256` (a line a module, the digest over all its files) and
+  `jdk/javac/ct-sym.sha256`. A third one over the same bytes would only have been one more to renew.
+- `test/javac-platform/fetch.bash PLACE TO`: `bin/gate --clean` without `--full` runs the clone's own copy of it, by the clone's pins,
+  before the first step. It copies the modules and ct.sym from the gate's executables' place (the main checkout's
+  `.tmp/gate-exe/platform-KEY`) and hashes the copy. A module missing, differing or with a file that the hash looks past, and a ct.sym
+  missing or differing, stop the run by name; nothing is built and nothing passed over. What was fetched carries a mark and is never published
+  as a clean run's build; the run's logs keep `platform.txt`. The step itself hashes both once more.
+- `--full --clean` is as before: `javac-tool` builds both in the clone and refuses what is not the pins', as the weekly rebuilds do.
+- `fetch.bash --renew` writes both pins again, and each refusal names it.
+- Checked: `javac-platform-test` with eight faults, each refused by name and nothing put in place; `bin/gate --clean` itself, given a place
+  with one wrong byte in one class file of java.logging, stopped before its first step in 18 s; and
+  `j2g-edge`'s own command passed whole in that fresh clone of a8f661bf84 with the platform fetched and no javac's tool there, in 331 s under
+  8 GiB. The gate's executable, its j2g questions and stage 0 were lent to it from the main checkout, because building them wants 41 GiB: so
+  the step was not run by `bin/gate --clean` itself, nor under its audit.
+- What an essential clean run proves less than it seems to: not that this commit's javac makes the platform and ct.sym, only that
+  `j2g-edge` passes on the bytes that git pins. And on a host whose main checkout has no platform of the pin it stops until one is made there
+  (`bin/javac-vendor tool`, or `platform-cache` with the tool at hand): the place is this host's, no download.
+- Not run: `--renew` as a whole (a javac's tool and 10 to 13 minutes of building); it is put together from the verbs that wrote the pins before.
+- Considered: building both in the essential clean run (about an hour and 44 GiB for the tool, then 11 minutes), and leaving the step
+  out of it; the user chose the fetch.
