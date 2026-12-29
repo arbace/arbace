@@ -1,0 +1,263 @@
+(ns homogeneity.main
+  "bin/homogeneity: how much of a repository's commit is held in Arbace's forms, three figures in percent, from git alone
+  (ls-tree and cat-file), never from the working tree.
+
+  source   bytes of code in Arbace's forms (the classes file's :forms) of all code bytes; documents, data, records and a
+           test's inputs are listed as left out; also without the files marked :converted (made by a tool from another
+           project's sources), left out of both sides
+  tools    the same over the files under :tools alone
+  machine  bytes of executable sections of ELF files named by --elf LABEL=FILE: the share of the label own, the programs
+           Arbace's own compiler or assembler made; every other label is another's
+
+  Which file is what stands in the classes file (test/homogeneity/classes.edn), rules with reasons; a file no rule covers
+  is an error by name, and so is an empty listing.
+
+  -main [--record | --check] [--repo DIR] [--ref REF] [--classes FILE] [--elf LABEL=FILE]..."
+  (:require [arbace.string :as str]
+            [arbace.edn :as edn]
+            [arbace.java.io :as io])
+  (:import (java.io ByteArrayOutputStream File InputStream RandomAccessFile)))
+
+(def ^:dynamic *root* ".")
+
+(defn- fail [& parts] (throw (ex-info (apply str parts) {:homogeneity true})))
+
+;; ---- processes and git
+
+(defn- run
+  "Runs CMD; {:exit :out BYTES :err STRING}. The standard input is INPUT's bytes, small enough for a pipe."
+  [cmd ^String input]
+  (let [p (.start (ProcessBuilder. ^java.util.List (vec cmd)))]
+    (with-open [in (.getOutputStream p)]
+      (when input (.write in (.getBytes input "US-ASCII"))))
+    (let [out (ByteArrayOutputStream.)
+          _ (io/copy (.getInputStream p) out)
+          err (slurp (.getErrorStream p))]
+      {:exit (.waitFor p) :out (.toByteArray out) :err err})))
+
+(defn- git [repo input & args]
+  (let [r (run (concat ["git" "-C" repo] args) input)]
+    (when-not (zero? (:exit r)) (fail "git " (str/join " " args) " in " repo ": " (str/trim (:err r))))
+    (:out r)))
+
+(defn- utf8 [^bytes b] (String. b "UTF-8"))
+
+(defn- commit-of [repo ref] (str/trim (utf8 (git repo nil "rev-parse" "--verify" (str ref "^{commit}")))))
+
+(defn- listing
+  "COMMIT's files: [{:path :sha :size}], submodules left out."
+  [repo commit]
+  (vec (for [^String row (str/split (utf8 (git repo nil "ls-tree" "-r" "-l" "-z" "--full-tree" commit)) #"\u0000")
+             :when (seq row)
+             :let [tab (.indexOf row "\t")
+                   [_ type sha size] (str/split (subs row 0 tab) #" +")]
+             :when (= type "blob")]
+         {:path (subs row (inc tab)) :sha sha :size (parse-long size)})))
+
+(defn- first-lines
+  "The first line of each blob of SHAS: {sha line}."
+  [repo shas]
+  (into {}
+        (for [part (partition-all 16 (distinct shas))
+              :let [^bytes out (git repo (str (str/join "\n" part) "\n") "cat-file" "--batch")
+                    text (String. out "ISO-8859-1")]
+              entry (loop [at 0 todo part acc []]
+                      (if (empty? todo)
+                        acc
+                        (let [eol (.indexOf text "\n" (int at))
+                              size (parse-long (last (str/split (subs text at eol) #" ")))
+                              start (inc eol)
+                              body (subs text start (+ start (min size 200)))]
+                          (recur (+ start size 1) (rest todo)
+                                 (conj acc [(first todo) (first (str/split (str body "\n") #"\n" 2))])))))]
+          entry)))
+
+;; ---- classes
+
+(defn- read-classes [^String file]
+  (let [c (edn/read-string (slurp file))]
+    (assoc c :rules (vec (for [r (:rules c)] (assoc r :re (re-pattern (:path r))))))))
+
+(defn- extension [^String path]
+  (let [base (subs path (inc (.lastIndexOf path "/")))
+        dot (.lastIndexOf base ".")]
+    (when (pos? dot) (subs base dot))))
+
+(defn- shebang-kind [^String line]
+  (when (and line (str/starts-with? line "#!"))
+    (cond (str/includes? line "python") :python
+          (re-find #"[/ ](ba)?sh\b" line) :shell)))
+
+(defn classify
+  "Each file of FILES with its rule's class, :kind for code: {:files [...] :problems [string]}."
+  [classes repo files]
+  (let [by-ext (into {} (for [[k exts] (:kinds classes) e exts] [e k]))
+        matched (vec (for [f files] (assoc f :rule (some #(when (re-find (:re %) (:path f)) %) (:rules classes)))))
+        ask (for [f matched :when (and (= :code (:as (:rule f))) (not (by-ext (extension (:path f)))))] (:sha f))
+        lines (first-lines repo ask)
+        out (vec (for [{:keys [path sha rule] :as f} matched]
+                   (cond
+                     (nil? rule) (assoc f :problem "no rule covers it")
+                     (not= :code (:as rule)) (assoc f :class (:as rule))
+                     :else
+                     (let [she (shebang-kind (lines sha))
+                           kind (or (by-ext (extension path))
+                                    she
+                                    (when-not (:if-shebang rule) (:kind rule)))]
+                       (cond
+                         kind (assoc f :class :code :kind kind :converted (boolean (:converted rule)))
+                         (:if-shebang rule) (assoc f :class :input)
+                         :else (assoc f :problem "a code rule covers it, but it has no language"))))))]
+    {:files (filterv :class out)
+     :problems (vec (for [f out :when (:problem f)] (str (:path f) ": " (:problem f))))}))
+
+;; ---- the figures
+
+(defn- total [files] (reduce + 0 (map :size files)))
+
+(defn- share
+  "The files' figure: {:bytes N :forms N :kinds {kind [files bytes]}}."
+  [classes files]
+  (let [forms (set (:forms classes))]
+    {:bytes (total files)
+     :forms (total (filter (comp forms :kind) files))
+     :kinds (into (sorted-map) (for [[k fs] (group-by :kind files)] [k [(count fs) (total fs)]]))}))
+
+(defn- figures
+  "The source and tools figures of a commit, and what is left out."
+  [classes repo commit]
+  (let [files (listing repo commit)
+        _ (when (empty? files) (fail "an empty listing: " repo " at " commit))
+        {:keys [files problems]} (classify classes repo files)
+        _ (when (seq problems)
+            (fail (count problems) " paths are not classed (" (:name classes) "):\n  "
+                  (str/join "\n  " (take 40 problems))))
+        code (filter #(= :code (:class %)) files)
+        tool-re (re-pattern (:tools classes))
+        tools (filter #(re-find tool-re (:path %)) code)
+        figure (fn [fs] {:all (share classes fs) :own (share classes (remove :converted fs))})]
+    (when (zero? (total code)) (fail "no code in " repo " at " commit))
+    {:source (figure code)
+     :tools (figure tools)
+     :left-out (into (sorted-map)
+                     (for [[c fs] (group-by :class (remove #(= :code (:class %)) files))] [c [(count fs) (total fs)]]))}))
+
+;; ---- machine code
+
+(defn- le [^RandomAccessFile f ^long at ^long n]
+  (.seek f at)
+  (loop [i 0 v 0]
+    (if (= i n) v (recur (inc i) (bit-or v (bit-shift-left (long (.readUnsignedByte f)) (* 8 i)))))))
+
+(defn executable-bytes
+  "The bytes of an ELF64 little-endian file's executable sections (SHF_ALLOC and SHF_EXECINSTR, with contents)."
+  [^String path]
+  (when-not (.isFile (File. path)) (fail "no ELF file " path))
+  (with-open [f (RandomAccessFile. path "r")]
+    (when-not (and (< 64 (.length f)) (= (le f 0 4) 0x464c457f) (= (le f 4 1) 2) (= (le f 5 1) 1))
+      (fail path " is not a 64-bit little-endian ELF file"))
+    (let [shoff (le f 0x28 8)
+          entsize (le f 0x3a 2)
+          n0 (le f 0x3c 2)
+          ;; more than 0xff00 sections: the count is the first header's size
+          n (if (and (zero? n0) (pos? shoff)) (le f (+ shoff 32) 8) n0)
+          code (reduce + 0 (for [i (range n)
+                                 :let [h (+ shoff (* i entsize))
+                                       type (le f (+ h 4) 4)
+                                       flags (le f (+ h 8) 8)]
+                                 :when (and (not= type 8) (= 6 (bit-and flags 6)))]
+                             (le f (+ h 32) 8)))]
+      (when (zero? code) (fail path " has no executable section"))
+      code)))
+
+(defn- sha256 [path]
+  (let [r (run ["sha256sum" "--" path] nil)]
+    (when-not (zero? (:exit r)) (fail "sha256sum " path ": " (:err r)))
+    (subs (utf8 (:out r)) 0 64)))
+
+(defn- machine [elfs]
+  (when (seq elfs)
+    (let [files (vec (for [[label path] elfs]
+                       {:label label :file (.getName (File. ^String path)) :sha256 (sha256 path)
+                        :code (executable-bytes path)}))
+          all (reduce + (map :code files))
+          own (reduce + 0 (map :code (filter #(= "own" (:label %)) files)))]
+      {:bytes all :forms own :files files})))
+
+;; ---- report
+
+(defn- percent
+  "FORMS of BYTES, two places, rounded down (100.00 only when all is)."
+  [forms bytes]
+  (if (zero? bytes)
+    "none"
+    (let [h (quot (* 10000 forms) bytes)]
+      (str (quot h 100) "." (quot (rem h 100) 10) (rem h 10) " %"))))
+
+(defn- line [label {:keys [bytes forms]}]
+  (str label ": " (percent forms bytes) " (" forms " of " bytes " bytes)"))
+
+(defn- kinds-line [{:keys [kinds]}]
+  (str "    " (str/join ", " (for [[k [n b]] (sort-by (comp - second val) kinds)] (str (name k) " " n " files " b)))))
+
+(defn- report [classes commit r]
+  (println (str (:name classes) " at " commit))
+  (doseq [[k label] [[:source "source"] [:tools "tools"]]]
+    (println (line label (:all (k r))))
+    (println (kinds-line (:all (k r))))
+    (println (line (str label " without converted code") (:own (k r)))))
+  (println "left out (files, bytes):"
+           (str/join ", " (for [[c [n b]] (:left-out r)] (str (name c) " " n " " b))))
+  (if-let [m (:machine r)]
+    (do (println (line "machine code by Arbace's tools" m))
+        (doseq [{:keys [label file code]} (:files m)] (println (str "    " label " " file " " code))))
+    (println "machine code: not measured (name the programs: --elf own=FILE --elf go=FILE)")))
+
+(defn- record-text [m]
+  (str ";; bin/homogeneity's record (test/homogeneity/main.ae); written by bin/homogeneity --record, checked by --check\n"
+       "{" (str/join "\n " (for [k [:name :commit :source :tools :left-out :machine]] (str (pr-str k) " " (pr-str (get m k)))))
+       "}\n"))
+
+;; ---- the command
+
+(defn- parse-args [args]
+  (loop [o {:repo *root* :ref "HEAD" :classes "test/homogeneity/classes.edn" :elf []} [a b & more :as args] args]
+    (cond
+      (empty? args) o
+      (#{"--record" "--check"} a) (recur (assoc o (keyword (subs a 2)) true) (rest args))
+      (and (#{"--repo" "--ref" "--classes"} a) b) (recur (assoc o (keyword (subs a 2)) b) more)
+      (and (= "--elf" a) b (str/includes? b "=")) (recur (update o :elf conj (str/split b #"=" 2)) more)
+      :else (fail "usage: bin/homogeneity [--record|--check] [--repo DIR] [--ref REF] [--classes FILE] [--elf LABEL=FILE]..."))))
+
+(defn- under [p] (if (.isAbsolute (File. ^String p)) p (str *root* "/" p)))
+
+(defn- homogeneity [{:keys [repo ref classes elf record check]}]
+  (let [cl (read-classes (under classes))
+        commit (commit-of repo ref)
+        m (machine elf)
+        r (assoc (figures cl repo commit) :machine m)]
+    (report cl commit r)
+    (when record
+      (spit (under (:record cl)) (record-text (assoc r :name (:name cl) :commit commit)))
+      (println "recorded in" (:record cl)))
+    (if-not check
+      0
+      (let [kept (edn/read-string (slurp (under (:record cl))))
+            then (figures cl repo (commit-of repo (:commit kept)))
+            differ (concat (for [k [:source :tools :left-out] :when (not= (get kept k) (get then k))] (name k))
+                           (when (and m (not= (:machine kept) m)) ["machine"]))]
+        (if (seq differ)
+          (do (println (str "FAIL: the record of " (:commit kept) " differs in: " (str/join ", " differ))) 1)
+          (do (println (str "ok: the record of " (:commit kept) " holds"
+                            (when-not m " (machine code not checked: no --elf)"))) 0))))))
+
+(defn -main [& args]
+  (binding [*root* (or (System/getenv "HOMOGENEITY_ROOT") ".")]
+    (let [status (try (homogeneity (parse-args args))
+                      (catch arbace.lang.ExceptionInfo e
+                        (if (:homogeneity (ex-data e))
+                          (do (println (str "bin/homogeneity: " (ex-message e))) 1)
+                          (throw e))))]
+      (flush)
+      (shutdown-agents)
+      (System/exit status))))
