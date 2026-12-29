@@ -5405,3 +5405,65 @@ Branch crt-wait-forever-1224 from main 59e4f6a653: f891df8f8c. Two of crt's rows
   6. What the core's own list says (doc/core/LIMITS.md): sealed, nests, line numbers, class attributes, a monitor held.
 - **Not run, by decision:** Blocks B and C. Block B holds what no gate step runs beyond this, the plan's exit proofs among them (about 6 hours); Block C the gate's full steps once (about 14 hours), or the tag's clean run in its place. Five steps that Block B names have no pass at this tree yet: core-kernel-fp-flags, core-managed-diff-host-haskell, haskell-lib-own-base, javad-check, rsi-check.
 - **What comes next** is the user's: the tag, then the seed's making and its release. doc/AGENDA.md is rewritten to today.
+
+## 2026-12-29 06:15 UTC: The essential clean run on 3c9a9ea710: 105 of 106 steps, j2g-edge without its platform, and what 39 steps read undeclared (audit-1229)
+
+**What.** The essential clean run on 3c9a9ea710, in a fresh clone with empty caches, from 2026-12-28 19:00 to 2026-12-29 05:20 UTC (619m29s): 108 steps planned, 106 run, 105 passed, j2g-edge failed. Its record is `test/gate/clean-arbace-core-plan-v1.edn`, `:status :failed`, committed here. j2g-edge failed because a fresh clone has no own Java platform (the full tier's javac-tool builds it, `test/javac-platform/own.bash`); on the same commit in the main checkout, which has the platform, it passed (05:33 UTC, 568 of 568 steps, 16 controls). No tag was made: the user's leave of 2026-12-28 covered a step that this machine alone makes fail. 39 steps read files of the checkout that
+their declarations don't name (a pass at such a key can stand after one of those files has changed). Two of the 39, go-build and
+goi-aot-essential, were declared in 0aea1198f3, the other 37 in 46e93220a6 and c2581b642e. Declarations only: no step's command, no
+limit of memory changed.
+
+**The causes, by group.**
+
+- `test/gate/loads.edn` was older than the code (24 steps by `arbace/repr/go/carry.ae` alone or with others): the key of a driver
+  printed from Go forms hashes all of `arbace/repr/go/`, where carry.ae is new; `arbace/repr/kept.ae`, `arbace/repr/go/lit.ae`,
+  `arbace/build/running.ae`, `arbace/datafile.ae` and Rust's front end's new files the same way.
+- Groups that lacked a file: `:c` `test/cpp/gxx-macros.edn` (repr/c's host reads both macro tables) and `arbace/repr/kept.ae`;
+  `:rust` and `:llvm` `tools/rsdump/rustc-apks.sha256` (rustc-pin.bash reads it); `:mlir` `arbace/repr/llvm/` (the import of LLVM IR);
+  `:c2j-runtime` `arbace/datafile.ae`.
+- Steps that lacked their own: the four c2j checks, c-c23 (the attachment ci's REPL session reads through), core-asm-sample,
+  core-control, core-flat-sample (69: corecheck, amd64's assembler, the seeds of its second half), core-kernel (the dialects' tables,
+  the three files enc.ae encodes), python-rt-judges, hsi-essential (28), gate-tests-light (79).
+
+**Two that were looked at before they were declared.**
+
+- hsi-essential loaded `arbace.j2g.zlib`, which its `:never-loads [arbace.j2g]` forbids. `bin/hsi runtime check` reads the runtime's Go
+  again; `arbace.repr.go.parse` takes `form-text` from `arbace.go.table`, whose ns form requires zlib. Nothing of j2g translates there.
+  Declared as a64i-essential has it, j2g's other namespaces forbidden one by one, in a commit of its own (c2581b642e). The better cure,
+  `form-text` in a namespace of its own, changes repr/go and builds the executables anew: not done.
+- gate-tests-light's 66 scripts of `bin/` are printer-key-test's third check, which looks through every script for one that prints Go
+  forms with no key of the printer; its 11 files of `arbace/` are the closure the same test asks for. The reads are right, so `bin/` is declared:
+  from now on every change to a script of `bin/` runs the step again (83 s on 12-29). Alternative: printer-key-test in the full tier.
+
+**How loads.edn was made.** `bin/gate --loads-update LOGDIR` writes a file of LOGDIR's steps alone, and with no LOGDIR it takes every kept
+clean run's logs, oldest first: that replaced hundreds of entries, corrected by hand since, with older runs'. So this run's entries were
+taken from the tool's output and joined with the reads each entry had, 45 entries, and rv64i-go-essential's by hand (it leaves no NAME.loaded,
+so the tool never renews it). No entry was narrowed; the 37 steps that have no entry got none.
+
+**Checked.** gate.audit over the run's kept path logs under the new declarations: all 39 ok. `bin/gate --plan`: no problem.
+`bin/gate --steps gate-tests-light,caches-table`: passed (2 m 47 s), makefile and markers with it as pre-steps. NOT run: any of the other
+steps, a new audit, test/gate/crops-test.bash (the fragments of mlir, llvm-rust and python were changed as the table) and core-inputs.
+
+**Not cured.**
+
+- j2g-edge in a fresh clone: no own platform there (the user decides; the ways are below).
+- jvm-rt-judges' and jvmi-essential's passes were not recorded: jvmi-essential makes `test/bytecode/classes/` from its pack while both run,
+  and `:jvm` declares all of `test/bytecode/`. Proposal: `"!test/bytecode/classes/"` in `:jvm`; their pin `test/jvm/bytecode-classes.sha256`
+  stays in the key.
+- Over their `:mem-gib`: gate-tests-light 4.0 GiB of 3 (four tests at once, the largest process 1.3; 4.0 again on 12-29), js-essential 2.4 of
+  1.5 (in its first ten seconds, probably the driver's build from cold; a slice's build is 1.33; reaps-18's record had 1.9 already), goi-check 10.2
+  of 8, repr-java-closure 2.3 of 1. Proposal: 4.5 (or GATE_TESTS_JOBS=3), 11.5 and 2.5; js-essential 3, the user's to rule, a crop's ceiling.
+- arm64-host "absent here" is as meant: it runs on an arm64 host alone.
+- go-build's six rules stand for go-build alone; steps on `:gate` and `:prog` get goi's table with no word of cix86, x86i and emu in their
+  keys until key-tables-1229 or cix86-unlisted-1229 is joined; the rules and the note then go.
+
+**j2g-edge in a clean run: three ways (nothing built).** It needs the platform (68 modules, 27,598 class files, 146 MB) and ct.sym (11 MB), both pinned by content.
+
+| way | cost | what it proves |
+|---|---|---|
+| javac-tool in the essential clean plan | 3,698 to 4,428 s in the four passing records since 12-15, 44 GiB declared (38 at the peak): the tool 3,028 to 3,585 s, the platform 608 to 751 s, ct.sym 57 to 76 s | this commit's javac makes the pinned platform |
+| the platform alone | the platform's 608 to 751 s (2.4 GB a process, 3 at once), but javac's tool must be there first: no saving | the same |
+| fetched by the pin | from the main checkout's `.tmp/gate-exe/` seconds; packed 35 MB (zstd -10) and ct.sym | that the bytes are the pin's, not that this commit makes them: the full tier's javac-tool does that |
+
+Recommended: the third. A place is a hint, the pin the trust, as with the seed and jdk26u; bin/javac-vendor platform already checks every
+module against `jdk/javac/platform.sha256` after it takes it. The summary should say the platform was fetched.
