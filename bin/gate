@@ -132,7 +132,9 @@
 #                                   removed (kept on a failure, GATE_CLEAN_KEEP=1). A caller holding the
 #                                   big lock for the whole run sets GATE_HEAVY_CMD=env; the frozen jar is
 #                                   the main checkout's .tmp/oracle-frozen/ one (FROZEN_JAR), checked by its
-#                                   pin, else built in the clone from its tag
+#                                   pin, else built in the clone from its tag. Without --full the clone is given the own
+#                                   platform and ct.sym from ARBACE_GATE_EXES by their pins (test/javac-platform/fetch.bash;
+#                                   missing or differing: the run stops before its first step); --full builds both
 #        bin/gate [--full] --clean --from URL [...]  (GG2, doc/GREAT-GREAT-SURVEY.md §7, GGS22 (a)) the clone made from URL
 #                                   (the fresh repository on GitHub), not --shared: no alternates, no old tag, so
 #                                   arbace-2026's history comes by its pins alone (bin/arbace-2026); HEAD's commit
@@ -1318,6 +1320,14 @@ clean_launch() {
       || { echo "gate --clean: the clone failed" >&2; return 1; }
   fi
   mkdir -p "$dir/.tmp/tmp" "$dir/.tmp/go-build"
+  # the user, 2026-12-29: the essential run's j2g-edge needs the own platform and ct.sym, whose maker, javac-tool, is the full tier's: the
+  # clone's own script takes them by the clone's pins from where the gate keeps its builds, or the run stops here by name (never a build,
+  # never a skip). The full run makes them itself and holds them against the same pins (javac-tool)
+  if [ -z "$full" ]; then
+    env -u JAVAC_VENDOR_LIB -u FETCH_OUT TMPDIR="$dir/.tmp/tmp" bash "$dir/test/javac-platform/fetch.bash" "$(arbace_gate_exes "$root")" "$dir/.tmp/gate-exe" > "$base/$sha.platform.txt" 2>&1; st=$?
+    sed 's/^/   /' "$base/$sha.platform.txt"
+    [ "$st" = 0 ] || { echo "== gate --clean FAILED: j2g-edge's platform is not to be had by its pins (above); no step run, the clone kept: $dir"; return 1; }
+  fi
   # --only (GT7's fix round): the record so far is the base; the rerun's logs beside the earlier runs'
   local only_env=() logs_name=$sha.logs i=1
   if [ -n "$only" ]; then
@@ -1354,6 +1364,7 @@ clean_launch() {
   st=$?
   rm -rf "${out:?}"; mkdir -p "$out"
   for e in txt edn; do [ -f "$base/$sha.rotation.$e" ] && cp "$base/$sha.rotation.$e" "$out/rotation.$e"; done
+  [ -n "$full" ] || cp "$base/$sha.platform.txt" "$out/platform.txt"
   cp -a "$dir/.tmp/gate" "$out/gate" 2>"${TMPDIR:?}/gate-clean.err"
   cp "$base/$sha.out" "$out/summary.txt"
   if [ -f "$dir/.tmp/gate/clean-record.edn" ]; then
@@ -1392,6 +1403,7 @@ clean_launch() {
     if [ "$st" = 0 ]; then
       for e in "$dir/.tmp/gate-exe"/*; do
         [ -d "$e" ] || continue
+        [ ! -e "$e/fetched" ] || { echo "   $(basename "$e") was fetched by its pin, not built here: not published"; continue; }
         if [ -e "$exes_to/$(basename "$e")" ]; then
           echo "   the executables $(basename "$e") kept in $exes_to (there already)"
           clean_cold_compare "$e" "$exes_to/$(basename "$e")" "$out/cold-comparison.txt" || st=1

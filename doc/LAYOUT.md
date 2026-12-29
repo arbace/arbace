@@ -92,6 +92,7 @@ Direction:
   `bin/gate-unit-keys seed-units`; heavy-lock-test's old versions vendored as `test/gate/fixtures/heavy-lock-*` (GGS11), and the
   rotation's arbace-2026 commits listed in `test/gate/ancestors-arbace-2026.txt` (GGS12, `bin/arbace-2026 ancestors --write`);
   `bin/gate --clean --from URL` clones from URL, not `--shared` (no old tag at hand).
+  The essential clean run takes the own platform and ct.sym by their pins, not built (`test/javac-platform/fetch.bash`; `--renew` renews the pins).
 - Stage 0 hosts Arbace's tools (`bin/lib/host.bash`'s `arbace_host_exe`: `ARBACE_HOST_EXE`, else
   the checkout's own stage 0, `target/seed/<arch>/arbace`, built when missing or when the
   seed changed by `bin/seed --build`, which also compiles the checkout's namespaces into `target/seed/aot` (RPS95 (b),

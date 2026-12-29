@@ -132,5 +132,29 @@ grep -qx 'local 1' <<< "$out" && ok "audit: a read of the local checkout fails w
 grep -qx 'same 0' <<< "$out" && ok "audit: the local checkout as the resolved tree reads under its pin" || no "audit, same: $out"
 grep -qx 'none 1' <<< "$out" && ok "audit: with no tree resolved, a read of the local checkout fails" || no "audit, none: $out"
 
+# 9. the platform and ct.sym by their pins (test/javac-platform/fetch.bash, the user 2026-12-29), on the fabricated platform of 5: fetched
+# whole; and each fault refused by name with nothing put in place: a wrong byte, a file more, a module less, no ct.sym, another, no platform
+fo=$t/fout fp=$t/place; mkdir -p "$fo" "$fp"
+(own_modules() { printf 'java.base\njava.logging\n'; }; own_pin_lines "$o") > "$fo/platform.sha256"
+fk=platform-$(sha256sum < "$fo/platform.sha256" | cut -c1-20)
+printf 'a ct.sym\n' > "$t/ct.sym"; printf '# kind: own\n%s  ct.sym\n' "$(sha256sum < "$t/ct.sym" | cut -c1-64)" > "$fo/ct-sym.sha256"; echo '{}' > "$fo/ct-sym-build.edn"
+place() { rm -rf "${fp:?}/$fk" "$t/to"; mkdir -p "$fp/$fk/ct-sym-00" "$t/to"; cp -r "$o/modules" "$o/gensrc" "$fp/$fk/"; cp "$t/ct.sym" "$fp/$fk/ct-sym-00/"; touch "$fp/$fk/ok" "$fp/$fk/ct-sym-00/ok"; }
+fetch() { env -u JAVAC_VENDOR_LIB FETCH_OUT="$fo" bash "$here/test/javac-platform/fetch.bash" "$fp" "$t/to" > "$t/fetch.out" 2>&1; }
+place; fetch && [ -f "$t/to/$fk/ok" ] && [ -f "$t/to/$fk/fetched" ] && cmp -s "$t/to/$fk"/ct-sym-*/ct.sym "$t/ct.sym" && diff -r "$o/modules" "$t/to/$fk/modules" > "$t/fetch.diff" \
+  && ok "fetch: the platform and ct.sym of the pins, marked as fetched" || no "fetch: $(cat "$t/fetch.out")"
+refused() { # WHAT WORDS: the place as it is now is refused with the words, and nothing is there
+  if fetch; then no "fetch took $1 (negative control)"
+  elif grep -q "REFUSED: .*$2" "$t/fetch.out" && grep -q 'fetch.bash --renew' "$t/fetch.out" && [ -z "$(ls -A "$t/to")" ]; then ok "fetch refuses $1 (negative control)"
+  else no "fetch, $1: $(cat "$t/fetch.out"; ls -A "$t/to")"; fi
+}
+place; printf B | dd of="$fp/$fk/modules/java.base/java/lang/Object.class" bs=1 conv=notrunc 2> "$t/dd.err"; refused "a class file with one wrong byte" 'module java.base .*pinned'
+place; echo x > "$fp/$fk/modules/java.logging/X.class"; refused "a class file more" 'module java.logging .*pinned'
+place; echo x > "$fp/$fk/modules/java.logging/_the.x"; refused "a file the module's hash looks past" 'no pin covers: _the.x'
+place; rm -r "${fp:?}/$fk/modules/java.logging"; refused "a module less" 'has no module java.logging'
+place; printf B | dd of="$fp/$fk/ct-sym-00/ct.sym" bs=1 conv=notrunc 2> "$t/dd.err"; refused "a ct.sym with one wrong byte" 'no ct.sym of the pin'
+place; rm -r "${fp:?}/$fk/ct-sym-00"; refused "no ct.sym" 'no ct.sym of the pin'
+place; rm "${fp:?}/$fk/ok"; refused "a platform not finished" 'no own platform of the pin'
+place; rm -r "${fp:?}/$fk"; refused "no platform" 'no own platform of the pin'
+
 [ $fails = 0 ] && { echo "javac-platform-test: all passed"; exit 0; }
 echo "javac-platform-test: $fails failed"; exit 1

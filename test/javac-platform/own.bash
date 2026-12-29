@@ -169,7 +169,7 @@ own_cache() {
   [ "${JAVAC_VENDOR_PLATFORM_BUILD:-1}" = 1 ] || why="not built here (JAVAC_VENDOR_PLATFORM_BUILD=0)"
   [ -n "$why" ] || [ -x "$jx" ] || why="no javac's tool $jx (JAVAC_EXE) to build it"
   [ -n "$why" ] || [ -d "$jdk/src/java.base" ] || why="no jdk26u sources at $jdk (bin/jdk26u fetch)"
-  [ -z "$why" ] || { echo "javac-vendor: no own platform of the pin at $c, $why: the full tier's javac-tool step builds it once per pin (bin/gate --full, or bin/javac-vendor tool; bin/javac-vendor platform-cache by hand)" >&2; return 1; }
+  [ -z "$why" ] || { echo "javac-vendor: no own platform of the pin at $c, $why: the full tier's javac-tool step builds it once per pin (bin/gate --full, or bin/javac-vendor tool; bin/javac-vendor platform-cache by hand); the essential clean run's clone is given it by its pin (test/javac-platform/fetch.bash)" >&2; return 1; }
   mkdir -p "$(dirname "$c")"
   # built beside it as PLATFORM.tmp.PID (bin/gate --prune removes such a leftover when an hour old) under the hidden lock
   # .PLATFORM.lock (kept, as the executables' locks), then moved in place
