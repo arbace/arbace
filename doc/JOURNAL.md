@@ -5467,3 +5467,13 @@ steps, a new audit, test/gate/crops-test.bash (the fragments of mlir, llvm-rust 
 
 Recommended: the third. A place is a hint, the pin the trust, as with the seed and jdk26u; bin/javac-vendor platform already checks every
 module against `jdk/javac/platform.sha256` after it takes it. The summary should say the platform was fetched.
+
+## 2026-12-29 06:30 UTC: The parser check of C had failed since 24 December: its reference now declares what the port declares (c-parse-1228)
+
+- **What was wrong.** The full tier's step c-parse failed on every file since afc9e46fb8 (2026-12-24), and on main at the proofs' end too. The check compares the trees of Arbace's C parser with those of cc, line for line, the text that stands before each file included. That text declares `__builtin_convertvector` in Arbace since that commit, where cc has a macro of it that reinterprets instead of converting; so every tree differed at its beginning. The parser was right, the check was behind. The proofs' Block A didn't run it: it is a step of the full tier, and Block C would have.
+- **The cure is in the check alone.** ccdump's tree mode gives cc its own text with three named differences (tools/ccdump/tree.go, `builtinEdits`), each with its reason, each found in cc's text exactly once or ccdump ends with a message. Any other difference of what the two texts declare fails on every file, as before. No namespace of `arbace/` changed.
+- **What stood behind it:** 87 files that differ for reasons of their own, each with gcc 15.2's answer. Three programs of tcc's tests use GNU's `typeof` or `asm` in strict C99, where neither is a keyword: gcc refuses them, the port too, cc takes them (class `:strict-keyword`; REAP's C read cell is 5,504 pass and 5 by design, 5,507 and 2 before; C's completeness follows). 84 are mutants, broken on purpose and refused by gcc: 63 with a macro's arguments miscounted or unterminated, 7 with keywords where cc has macros, 7 with a typedef's name behind an error, 7 with attributes.
+- **Left open:** the seven of a typedef's name are a small fault of the port's recovery: after an error that gcc has as well, the name counts as hidden. It is seen in refused files only.
+- **Memory:** torture-compile passed the step's cap without a limit for the collector; the check sets GOMEMLIMIT to 11 GiB when nobody has (12.05 GB at the peak).
+- **Considered:** taking the text before the file out of the comparison (it would hide the next difference of the two texts), and giving the port cc's macro (wrong by gcc).
+- **Checked:** all 20 corpora and the mutants on main's gate executable (key e44ecd181c0832098e16): passed.
