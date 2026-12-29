@@ -5517,3 +5517,43 @@ module against `jdk/javac/platform.sha256` after it takes it. The summary should
 - Not run: `--renew` as a whole (a javac's tool and 10 to 13 minutes of building); it is put together from the verbs that wrote the pins before.
 - Considered: building both in the essential clean run (about an hour and 44 GiB for the tool, then 11 minutes), and leaving the step
   out of it; the user chose the fetch.
+
+## 2026-12-29 22:24 UTC: The new seed 13f38bee, printed from b7e9ae05d0: made, compared, published (seed-1229)
+
+- **What.** Arbace's bootstrap seed is new. Pin 13f38bee6dc828d97f55e74e82d70d46831f07a5e5126732de1e1b8472fb4aa5, 49,291,448 bytes (7,554 files, 608,493,170
+  bytes unpacked), printed from b7e9ae05d02b4ebd6f0ffcf1c9801225a6562235 (arbace-core-plan-v1-21-gb7e9ae05d02b). It takes the place of c8aea390 (30 November).
+- **Why.** The user ordered it on 2026-12-28 ("Make and publish"), once the tag arbace-core-plan-v1 was on GitHub. The old stage 0 lacked a month of cures,
+  so checks that run on it kept known rows for faults cured in the source, and it evaluated C's reader from the checkout where the new one has it compiled.
+- **The fixpoint** (19:00:01 to 20:27:21 UTC, 2026-12-29; G1 the gate's kept build e44ecd181c08, so two builds, 52 and 35 min): G2 = G3 byte for byte, 979,042,464
+  bytes, SHA-256 3836f8ab2d6ebe168ec61f3ef15c53f205a3296ea03ae807063a3224ddfaf077; j2g's program G1 = G2 = G3. Peak 40.4 GiB (52 declared).
+- **The archive** was made twice, equal byte for byte (14 min, 1.6 GiB). The first goes into a file: the pinning run changes the checkout, and `bin/seed --make`
+  refuses one that isn't clean. gc's narrow spills in the executable: none.
+- **Stage 0 built from the archive is G3**, byte for byte (20:52:51 UTC); main compared the two once more before publishing. As G2, the same bytes, built G3,
+  the seed's executable rebuilds itself.
+- **Published** by main: the release https://github.com/arbace/arbace/releases/tag/seed-13f38bee, and the mirror's branch seeds (d0d83327c0). `bin/seed
+  --published` found both at 20:59 UTC. The places file names a release of arbace-2026 too, which doesn't exist (404); one URL that serves the bytes is enough.
+- **What changed under the new stage 0** (4fc721379b), the three patches kept since 2026-12-27. clojure-diff: the known differences "cured in the source, no seed holds
+  it yet" and their made-up rows are gone. class-diff: four programs' outcomes, host-seed until now, are :pass (NoSuchFieldError, BootstrapMethodError,
+  and the cause of a class's later use after its initialization failed). b2j's fixtures: link-errors, link-site and package-lines are known no more.
+  `host-seed-pin` in arbace/kernel/jvmeval.ae names the old seed on purpose: under another pin no reading holds, so such a row must be equal.
+- **Run on the new stage 0, all passed:** seed --check and --kept, markers, claude-md, records-check, class-diff --kept (0 host-seed) and --planted, jvm-eval
+  --b2j-fixtures (56 pass, 5 known, 0 host-seed), clojure-diff (82 programs on 4 roads, 0 faults), gate-tests-light (31 tests). By hand, not through bin/gate.
+- **Reading C:** `bin/repr-c read` of Lua 5.4.4's lvm.c (57,340 bytes, with its headers), twice in turn: 23.2 and 23.3 s on the old stage 0, 6.3 and 6.4 s on the new
+  (26 and 7.4 s of processor time), 3.7 times faster; the forms are equal byte for byte (16 files). sqlite3.c (9,282,866 bytes): 145 s on the new; on the old
+  not finished after 453 s and near 8 GiB, stopped by hand.
+- **Not run:** `bin/seed --verify` (a fresh tree and three whole builds; what it adds is G1 built by the seed itself and a clean directory); bin/gate; the build at the
+  new pin's key; a scan of an arm64 stage 0, so test/fma/known-stage0.edn still lists the old seed's 27 sites and is probably stale. The arm64 build was
+  stopped by its own guard when free disk fell under 27.5 GB.
+- **Considered.** `--verify` before publishing: left out, since the fixpoint and the comparison of stage 0 with G3 show the core of it. Building G1 by stage 0 again: the
+  gate's build at the same key is that G1. Dropping `ARBACE_NO_AOT=1` from the C and C++ steps "until the next re-seed" (test/gate/steps.edn, crops/cpp.edn),
+  and moving c-parse back to stage 0: a change of its own. out-path-1226 and the box's removal wait for this seed and aren't in it.
+
+## 2026-12-29 22:24 UTC: The homogeneity indicators (homog-1229)
+
+What: `bin/homogeneity` (`make homogeneity`; `test/homogeneity/main.ae`, on the tools' host) prints, from a commit's git listing alone, the share held in Arbace's forms: source (with converted code and without), commands (bin/, tools/) and checks (the check programs and scripts of test/) as two rows, and, from ELF files named with `--elf`, the machine code said to be by Arbace's tools. Which file is what is data with reasons (`test/homogeneity/classes.edn`; the Lisp machine's, while in kernel-demo, `lisp-machine.classes.edn`); a path no rule covers is an error; records in `arbace.edn` and `lisp-machine.edn` there. Why: the user asked on 2026-12-29, "could you create homogeneity indicators in percentage for arbace and lisp-machine separately?" (and had said that the long-term goal is 100 % homogeneity, in Arbace's Lisp representation).
+
+Numbers. Arbace at main b7e9ae05d0: source 94.98 % with converted code, 90.00 % without; commands 1.93 % (1.95 %); checks 58.81 %; machine code 0 % (354,675,121 bytes of the gate's executable at key e44ecd181c0832098e16, by Go's toolchain). The Lisp machine at kernel-demo k4-next dec399920b: source 44.99 % of 638,274 bytes; commands 1.66 %; checks 0 %; machine code 1.84 % (6,649,567 bytes of its own vmlinux, said to be by Arbace's tools, beside that executable).
+
+Alternatives: one "tools" figure over commands and checks (28.06 %), rejected because a large check table in forms would hide that nearly every command is a shell script; counting every .ae and leaving out only foreign test inputs (a first throwaway count, 94.87 %), rejected for leaving records, expected outputs, STG dumps and converted upstream tests in, in one language only; no gate step (the user's to decide: `--check` takes some 11 to 16 s and would rerun at nearly every commit). Open to dispute, and said under each figure: test fixtures in forms count as source (8.7 MB; 94.89 % without them), hand ports and the vendored Clojure are not "converted", the Makefile is not counted, command logic in arbace/ is not in the commands row, and who made an ELF file is the caller's word.
+
+Checks: `test/homogeneity/control.bash`, all held (an empty listing, an uncovered path, a command with no language, an altered record and a non-ELF file refused; a planted foreign file moves the figure; the working tree is not read); `--check` of both records; `make check-makefile`; the executables' key unchanged.
