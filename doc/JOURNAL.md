@@ -5557,3 +5557,12 @@ Numbers. Arbace at main b7e9ae05d0: source 94.98 % with converted code, 90.00 % 
 Alternatives: one "tools" figure over commands and checks (28.06 %), rejected because a large check table in forms would hide that nearly every command is a shell script; counting every .ae and leaving out only foreign test inputs (a first throwaway count, 94.87 %), rejected for leaving records, expected outputs, STG dumps and converted upstream tests in, in one language only; no gate step (the user's to decide: `--check` takes some 11 to 16 s and would rerun at nearly every commit). Open to dispute, and said under each figure: test fixtures in forms count as source (8.7 MB; 94.89 % without them), hand ports and the vendored Clojure are not "converted", the Makefile is not counted, command logic in arbace/ is not in the commands row, and who made an ELF file is the caller's word.
 
 Checks: `test/homogeneity/control.bash`, all held (an empty listing, an uncovered path, a command with no language, an altered record and a non-ELF file refused; a planted foreign file moves the figure; the working tree is not read); `--check` of both records; `make check-makefile`; the executables' key unchanged.
+
+## 2026-12-29 23:53 UTC: Two records behind the code, found by the night's proofs (proof-cures-1229)
+
+- **test/core/kernel/mlir-flat-census.edn** (the step core-mlir-flat, full tier; row 3.10 of the final proofs) said 639 runs of the interpreter's corpus, 624 lowered.
+  It is 655 and 625: the sixteen runs of test/mlir/mliri-own/words*.mlir and affine-parallel-reduce.mlir came on 2026-12-25 for the interpreter, and nobody ran the census after them. Fifteen
+  of them the core refuses, each in a class with a name (an operation's own rounding mode and dlti.dl_spec: attr 6; f80 and f128: float 4; a memref's layout: 3; a memory space that is no
+  integer: 1; affine.parallel with reductions: 1). No run that was lowered before is refused now. The same numbers at main and at the kernel's landing (5ba6d38749).
+- **test/fma/known-stage0.edn** (fma-known-1229, from the arm64 host): the list of the sites that stage 0 fuses is empty with the seed 13f38bee. 83 fused instructions, 33 in
+  own sites, each an explicit math.FMA; the 27 sites of the seed before are cured in the source since queue 675 and left the list with this seed.
