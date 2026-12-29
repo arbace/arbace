@@ -11,6 +11,7 @@
 #   test/javac-platform/fetch.bash --renew [--jobs N]
 #                                             both pins written again after a change of what they are made from: the platform built (JAVAC_EXE,
 #                                             javac's tool; 10 to 13 minutes at 3 jobs), its pin, its cache, then ct.sym (a minute) and its pin
+#                                             (from the committed pack of generated sources: when those change, platform-own --gensrc DIR --pack first)
 #
 # What a fetch does not show: that this commit's javac makes these bytes. The full tier does: javac-tool builds both where the cache has none
 # (always in bin/gate --full --clean) and refuses what is not the pin's, and javac-platform-rebuild and javac-ctsym-rebuild do so weekly.
@@ -62,7 +63,9 @@ renew() {
   [ -x "${JAVAC_EXE:-$root/target/arbace-go/amd64/arbace-javac}" ] || { echo "platform-fetch --renew: no javac's tool (JAVAC_EXE; bin/javac-vendor tool DIR builds it)" >&2; return 1; }
   export REPR_JAVA_EXE=${JAVAC_EXE:-$root/target/arbace-go/amd64/arbace-javac}
   "$root/bin/javac-vendor" --work "$work" --out "$out" platform-own "$d" --jobs "$1" --pin || return 1
-  "$root/bin/javac-vendor" --work "$work" --out "$out" platform-cache --seed "$d" || return 1
+  # (a pin that didn't move keeps the platform it has: --seed would put this one in its place under its readers)
+  "$root/bin/javac-vendor" --work "$work" --out "$out" platform-cache --check > "$quiet" 2>&1 \
+    || "$root/bin/javac-vendor" --work "$work" --out "$out" platform-cache --seed "$d" || return 1
   JAVAC_EXE=$REPR_JAVA_EXE ct_sym_make "$work/renew-ct-sym" || return 1
   h=$(sha256sum < "$work/renew-ct-sym/ct.sym" | cut -c1-64)
   sed -i -E "s/^[0-9a-f]{64}  ct\.sym\$/$h  ct.sym/" "$cts_pin" && [ "$(pin_line "$cts_pin" ct.sym)" = "$h" ] || { echo "platform-fetch --renew: $cts_pin not written" >&2; return 1; }
