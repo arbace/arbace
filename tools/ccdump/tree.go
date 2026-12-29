@@ -21,9 +21,36 @@ import (
 	"os"
 	"reflect"
 	"runtime/debug"
+	"strings"
+	"sync"
 )
 
 var tokenType = reflect.TypeOf(Token{})
+
+// The trees hold what the text before each file declares, so cc is given its Builtin with the differences that Arbace's
+// (arbace.repr.c.parse/builtin) has on purpose, each here with its reason and found in cc's text once, or ccdump ends: any other
+// difference of what the two texts declare, or of its place, fails on every file. The macros Arbace's leaves out (true, __builtin_va_copy, ...) are not
+// here: they declare nothing, and the port's dump gives cc's nodes for their uses.
+var builtinEdits = []struct{ cc, arbace string }{
+	// gcc's __builtin_convertvector (V, T) is no macro ((T)(V) reinterprets, it converts the elements) but a call whose second argument
+	// is a type's name, which Arbace's parser reads (afc9e46fb8, 24 December 2026): the macro's four lines are gone, the name is declared
+	{"#ifdef __clang__\n#define __builtin_convertvector(src, type) ((type)(src))\n#endif\n\n", ""},
+	{"\nint __builtin_vdprintf(", "\nint __builtin_convertvector();\nint __builtin_vdprintf("},
+	// strict C90 has no // comment, and the text is read in the file's own standard (1bc2a40168, afc9e46fb8)
+	{"\n// stdatomic.h\n", "\n/* stdatomic.h (a block comment: C90 has no // comment, c-options-1224) */\n"},
+}
+
+var treeBuiltin = sync.OnceValue(func() string {
+	s := builtin
+	for _, e := range builtinEdits {
+		if n := strings.Count(s, e.cc); n != 1 {
+			fmt.Fprintf(os.Stderr, "ccdump: cc's Builtin has %q %d times, not once\n", e.cc, n)
+			os.Exit(1)
+		}
+		s = strings.Replace(s, e.cc, e.arbace, 1)
+	}
+	return s
+})
 
 func dumpTree(w *bufio.Writer, e entry, h *host) {
 	defer func() {
@@ -39,7 +66,7 @@ func dumpTree(w *bufio.Writer, e entry, h *host) {
 		fmt.Fprintf(w, "#error\t%s\n", esc([]byte(err.Error())))
 		return
 	}
-	srcs := []Source{{Name: "<predefined>", Value: cfg.Predefined}, {Name: "<builtin>", Value: builtin}, {Name: e.Name}}
+	srcs := []Source{{Name: "<predefined>", Value: cfg.Predefined}, {Name: "<builtin>", Value: treeBuiltin()}, {Name: e.Name}}
 	ast, errs, err := arbaceParse(cfg, srcs)
 	if err != nil {
 		errs = append(errs, err.Error())

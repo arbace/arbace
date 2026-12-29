@@ -5467,3 +5467,21 @@ steps, a new audit, test/gate/crops-test.bash (the fragments of mlir, llvm-rust 
 
 Recommended: the third. A place is a hint, the pin the trust, as with the seed and jdk26u; bin/javac-vendor platform already checks every
 module against `jdk/javac/platform.sha256` after it takes it. The summary should say the platform was fetched.
+
+## 2026-12-29 06:30 UTC: The parser check of C had failed since 24 December: its reference now declares what the port declares (c-parse-1228)
+
+- **What was wrong.** The full tier's step c-parse failed on every file since afc9e46fb8 (2026-12-24), and on main at the proofs' end too. The check compares the trees of Arbace's C parser with those of cc, line for line, the text that stands before each file included. That text declares `__builtin_convertvector` in Arbace since that commit, where cc has a macro of it that reinterprets instead of converting; so every tree differed at its beginning. The parser was right, the check was behind. The proofs' Block A didn't run it: it is a step of the full tier, and Block C would have.
+- **The cure is in the check alone.** ccdump's tree mode gives cc its own text with three named differences (tools/ccdump/tree.go, `builtinEdits`), each with its reason, each found in cc's text exactly once or ccdump ends with a message. Any other difference of what the two texts declare fails on every file, as before. No namespace of `arbace/` changed.
+- **What stood behind it:** 87 files that differ for reasons of their own, each with gcc 15.2's answer. Three programs of tcc's tests use GNU's `typeof` or `asm` in strict C99, where neither is a keyword: gcc refuses them, the port too, cc takes them (class `:strict-keyword`; REAP's C read cell is 5,504 pass and 5 by design, 5,507 and 2 before; C's completeness follows). 84 are mutants, broken on purpose and refused by gcc: 63 with a macro's arguments miscounted or unterminated, 7 with keywords where cc has macros, 7 with a typedef's name behind an error, 7 with attributes.
+- **Left open:** the seven of a typedef's name are a small fault of the port's recovery: after an error that gcc has as well, the name counts as hidden. It is seen in refused files only.
+- **Memory:** torture-compile passed the step's cap without a limit for the collector; the check sets GOMEMLIMIT to 11 GiB when nobody has (12.05 GB at the peak).
+- **Considered:** taking the text before the file out of the comparison (it would hide the next difference of the two texts), and giving the port cc's macro (wrong by gcc).
+- **Checked:** all 20 corpora and the mutants on main's gate executable (key e44ecd181c0832098e16): passed.
+
+## 2026-12-29 06:50 UTC: Three memory limits of the gate's own steps as measured, and what the JVM's steps read of test/bytecode by its committed files (gate-mem-1229)
+
+**What.** Declarations only, from the essential clean run of 2026-12-28 on 3c9a9ea710 (its entry is of today): `gate-tests-light` declared 3 GiB and took 4.0 (four tests at once, the largest process 1.3), now 4.5; `goi-check` 8 and took 10.2, now 11.5; `repr-java-closure` 1 and took 2.3, now 2.5. No step's command changed. js-essential, which took 2.4 GiB of 1.5, is a crop's ceiling and stays until the user rules (branch gate-mem-js-1229).
+
+**jvm-rt-judges' pass was not recorded** in that run, nor jvmi-essential's: jvmi-essential makes `test/bytecode/classes/` from its pack while the other runs, and `:jvm` declared all of `test/bytecode/`, so the inputs changed under it. `:jvm` and the three core-jvm-eval steps now name the committed files there one by one; the class files stay in their keys by the pack's pin (`test/jvm/bytecode-classes.sha256`). The three steps' driver names the directory, so core-inputs-test asks for it once it exists: excepted by name with that reason (test/gate/core-inputs-exceptions.edn); the landing's first try stopped there, for a short check had just made the directory. Considered: a rule that leaves the directory out (`"!test/bytecode/classes/"`); the planner refuses it in a clean tree, where it matches no file.
+
+**Checked:** `bin/gate --full --plan`, no problem; the landing's light and short checks. Not run: an `--audit` by hand where the classes are there already will name them as undeclared.
