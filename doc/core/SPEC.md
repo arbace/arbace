@@ -28881,6 +28881,8 @@ A refusal is `(ex-info ... {:mlirflat/class CLASS})`, its class a dialect or a n
   refused (`wide`: two runs). `f32` and `f64` are F values; a narrower float is an F value holding its double, rounded to
   its format after each operation (mliri's computation), its bits in memory. `f8E8M0FNU` is a power of two alone: no zero, no sign, its NaN all ones.
   An FNUZ format's NaN, minus zero's bits, is read as a NaN without a sign (test/core/kernel/mlir-flat/fnuz-nan.mlir).
+  The runner's library is called by name: a verifyMemRef of each element type its C++ has, index's among them, and nanoTime
+  (test/core/kernel/mlir-flat/runner-names.mlir).
 - A block argument, a loop's carried value and a structured operation's result are frame slots, assigned on the edge; a set of
   edge copies whose sources read a destination goes through temporaries.
 - Poison and overflow, under CRS9 (b): mliri's answer is the reference. `ub.poison` is zero; `nsw`, `nuw`, `exact`, `nneg` and
