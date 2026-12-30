@@ -27,13 +27,14 @@ scheme_corpora=${ARBACE_SCHEME_CORPORA:-$main/.tmp/scheme/corpora}
 # W/record (the record's file)
 scheme_list() {
   local corpus=$1 w=$2 id kind file input split aotonly f d s
-  : > "$w/list.tsv"
+  : > "$w/list.tsv"; : > "$w/aot-only"
   case $corpus in
     check)
       echo "$root/test/scheme/check-linux-amd64.edn" > "$w/record"
       mkdir -p "$root/.tmp/si/suite-lib"; ln -sfn "$scheme_corpora/racket-r6rs" "$root/.tmp/si/suite-lib/tests"
       arbace_tool -e '(doseq [p (:programs (read-string (slurp "'"$root"'/test/scheme/si/programs.edn")))] (println (str (:id p) "\t" (if (:corpus p) "c" "r") "\t" (:file p) "\t" (cond (:own-input p) (str "'"$root"'/" (:own-input p)) (:input p) (str "'"$scheme_corpora"'/" (:input p)) :else "-") "\t" (if (:libraries-first p) 1 0) "\t" (if (:aot-only p) 1 0))))' |
       while IFS=$'\t' read -r id kind file input split aotonly; do
+        [ "$aotonly" != 1 ] || echo "$id" >> "$w/aot-only"   # judged at the compiled level's record alone (SCS11 (b))
         f=$root/$file; [ "$kind" = c ] && f=$scheme_corpora/$file
         if [ "$split" = 1 ]; then
           case $id in ''|*..*) echo "core-kernel scheme: $id: no split directory for it" >&2; continue ;; esac
@@ -200,7 +201,16 @@ scheme_run() {
   awk -F'\t' -v who="$( [ "$how" = compiled ] && echo "the compiled programs" || echo "the evaluator")" 'NR > 1 { c += $2; s += $3; d += $7 } END { printf "core-kernel scheme --run: %d programs, %s %.2f s, si %.2f s (%.2fx); si less its dump %.2f s (%.2fx)\n", NR-1, who, c, s, (s > 0 ? c/s : 0), s-d, (s-d > 0 ? c/(s-d) : 0) }' "$w/time.tsv"
   echo "core-kernel scheme --run: $same of $n runs give si's stdout and status byte for byte"
   case $corpus in
-    check) arbace_tool -m arbace.scheme.check judge "$w/run" "${ids[@]}" ;;
+    check)
+      # an :aot-only program is none of the interpreted level's: without --aot the judge leaves it out and says nothing, so those are
+      # judged apart, against si's compiled record
+      local ints=() aots=() rc=0
+      while IFS=$'\t' read -r id x; do
+        if grep -qxF -- "$id" "$w/aot-only"; then aots+=(--only "$id"); else ints+=(--only "$id"); fi
+      done < "$w/run.tsv"
+      [ ${#ints[@]} = 0 ] || arbace_tool -m arbace.scheme.check judge "$w/run" "${ints[@]}" || rc=1
+      [ ${#aots[@]} = 0 ] || arbace_tool -m arbace.scheme.check judge "$w/run" --aot "${aots[@]}" || rc=1
+      return $rc ;;
     srfi) arbace_tool -m arbace.scheme.corpora srfi "$w/run" "${ids[@]}" ;;
     r7rs) for x in out err rc; do cp "$w/run/r7rs.$x" "$w/run/$x"; done; arbace_tool -m arbace.scheme.corpora r7rs "$w/run" ;;
     ecraven) arbace_tool -m arbace.scheme.corpora ecraven "$w/run" "${ids[@]}" ;;
