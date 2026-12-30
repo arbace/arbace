@@ -61,6 +61,8 @@ arbace_tool() {
   exe=$(arbace_host_exe) || return 1
   path=$path${ARBACE_PATH:+:$ARBACE_PATH}
   # the first form: an embedded namespace equal to the checkout's over one that is changed there is loaded from the checkout too
+  # (the next line does nothing: gate.sourced reads it as a source, so whole-load.ae is an input of every step that reads this library)
+  : '. bin/lib/whole-load.ae'
   [ $# -gt 0 ] && init=(-e "(load-file \"$root/bin/lib/whole-load.ae\")" "${init[@]}")
   # a store of units (SPEC §39.2): the stamp of the sources, taken before the program loads them, or the store is not used
   if [ -n "${ARBACE_UNIT_STORE:-}${ARBACE_NATIVE_STORE:-}" ] && [ -z "${ARBACE_CODE_STAMP:-}" ]; then
