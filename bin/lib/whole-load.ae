@@ -1,0 +1,80 @@
+;; arbace_tool's first form (bin/lib/tools.bash; tokcast-1230): a tool's namespace runs compiled only when its own source and the source of
+;; every tool's namespace it requires, transitively, are the executable's; else it is loaded from the checkout.
+;;
+;; RT.load (arbace/lang/RT.ae, toolSource) decides per file: a source of ARBACE_PATH that differs from the embedded copy is evaluated, an
+;; equal one runs compiled, whatever it requires. An equal namespace over a changed one keeps what it took in when it was compiled: the
+;; classes of the other's types (java.lang.ClassCastException "Tok cannot be cast to Tok", once the changed file is evaluated and defines
+;; them anew) and, without a word, its constants (^:const), macros and inline definitions. RT.load stands in the seed; this holds on any
+;; stage 0, since arbace.core/load is a var that load-one calls by (:redef). Nothing is read but what the tool loads and what that requires.
+;; ARBACE_MIXED_LOAD=1 leaves it out (the control of test/gate/whole-load-test.bash). One form that defines nothing in user.
+(let [tool? (fn [base] (re-matches #"arbace/(?:(?:j2g|repr|build|c2j|go|c|cpp|scheme|python|classes)/.*|c|python)" base)) ; RT.toolSource's list
+      entries (vec (remove #(.isEmpty ^String %) (.split (or (System/getenv "ARBACE_PATH") "") ":")))
+      stream-bytes (fn [^java.io.InputStream in] (try (.readAllBytes in) (finally (.close in))))
+      ;; a tool's source base: its bytes on ARBACE_PATH and whether they differ from the embedded copy, nil when it is not both there
+      ;; and embedded (RT.load's own case then), or when a store's entry (store:PREFIX) comes before it
+      look (memoize
+             (fn [base]
+               (when (tool? base)
+                 (let [rel (str base ".ae")
+                       ^java.net.URL u (arbace.lang.RT/getResource nil rel)
+                       ^String e (first (filter (fn [^String e] (or (.startsWith e "store:") (.isFile (java.io.File. (str e "/" rel))))) entries))]
+                   (when (and u (= "jar" (.getProtocol u)) e (not (.startsWith e "store:")))
+                     (let [b (stream-bytes (java.io.FileInputStream. (str e "/" rel)))]
+                       {:bytes b :differs (not (java.util.Arrays/equals ^bytes b ^bytes (stream-bytes (.openStream u))))}))))))
+      base-of (fn [lib] (-> (str lib) (.replace \- \_) (.replace \. \/)))
+      libs (fn libs [prefix spec]
+             (let [v (if (sequential? spec) spec [spec]) h (when (symbol? (first v)) (str prefix (first v)))]
+               (cond (nil? h) nil
+                     (and (next v) (not (keyword? (second v)))) (mapcat #(libs (str h ".") %) (rest v)) ; a prefix list
+                     :else [h])))
+      resolver (reify arbace.lang.LispReader$Resolver
+                 (currentNS [_] 'user) (resolveClass [_ s] s) (resolveAlias [_ s] s) (resolveVar [_ s] s))
+      ;; what a source is compiled against: its ns form's :require and :use, the requires and loads at its top level, and for a
+      ;; part of a namespace (in-ns) the namespace
+      needs (memoize
+              (fn [base]
+                (when-let [{:keys [^bytes bytes]} (look base)]
+                  (let [text (String. bytes "UTF-8")
+                        rd (fn [t] (binding [*reader-resolver* resolver *read-eval* false]
+                                     (read {:eof nil :read-cond :allow} (java.io.PushbackReader. (java.io.StringReader. t) 16))))
+                        one (rd text)
+                        late (for [[_ t] (re-seq #"(?m)^(\((?:require|use|load) [\s\S]*)" text)] (rd t))
+                        dir (subs base 0 (inc (.lastIndexOf ^String base "/")))]
+                    (vec (concat (when (= 'ns (first one)) (for [c one :when (and (seq? c) (#{:require :use} (first c))) s (rest c) l (libs "" s)] (base-of l)))
+                                 (when (= 'in-ns (first one)) [(base-of (second (second one)))])
+                                 (for [[h & args] late a args r (if (= 'load h) (when (string? a) [(if (.startsWith ^String a "/") (subs a 1) (str dir a))])
+                                                                  (when (and (seq? a) (= 'quote (first a))) (map base-of (libs "" (second a)))))] r)))))))
+      changed-under? (memoize
+                       (fn [base]
+                         (loop [seen #{base} q (vec (needs base))]
+                           (if-let [b (peek q)]
+                             (cond (seen b) (recur seen (pop q))
+                                   (:differs (look b)) true
+                                   :else (recur (conj seen b) (into (pop q) (needs b))))
+                             false))))
+      cyclic @#'arbace.core/check-cyclic-dependency
+      dir-of @#'arbace.core/root-directory
+      load0 @#'arbace.core/load
+      ;; as arbace.core/load, the text the checkout's
+      from-source (fn [^String path base]
+                    (cyclic path)
+                    (when-not (= path (first @#'arbace.core/*pending-paths*))
+                      (with-bindings {#'arbace.core/*pending-paths* (conj @#'arbace.core/*pending-paths* path)}
+                        (when-let [log (System/getenv "ARBACE_LOADED_LOG")] (spit log (str base "\n") :append true))
+                        (let [ok (volatile! false) rel (str base ".ae") t0 (System/nanoTime)]
+                          (try
+                            (arbace.lang.Compiler/load (java.io.InputStreamReader. (java.io.ByteArrayInputStream. (:bytes (look base))) "UTF-8")
+                                                       rel (subs rel (inc (.lastIndexOf ^String rel "/"))))
+                            (vreset! ok true)
+                            (finally
+                              (when (System/getenv "ARBACE_LOAD_TIMES")
+                                (binding [*out* *err*] (println (str "load " rel " " (quot (- (System/nanoTime) t0) 1000000) " ms"))))
+                              (arbace.lang.RT/afterLoad path @ok)))))))]
+  (when-not (or (System/getenv "ARBACE_NO_AOT") (System/getenv "ARBACE_PATH_FIRST") (System/getenv "ARBACE_MIXED_LOAD"))
+    (alter-var-root #'arbace.core/load
+                    (fn [_]
+                      (fn load [& paths]
+                        (doseq [^String p paths]
+                          (let [path (if (.startsWith p "/") p (str (dir-of (ns-name *ns*)) \/ p)) base (subs path 1) s (look base)]
+                            (if (and s (not (:differs s)) (changed-under? base)) (from-source path base) (load0 path))))))))
+  nil)
