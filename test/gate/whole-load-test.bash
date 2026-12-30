@@ -7,6 +7,8 @@
 #   the type       arbace.repr.c.pedantic/notes, equal and compiled, reads the changed lexer's tokens (Tok defined anew)
 #   the control    with ARBACE_MIXED_LOAD=1 (the prelude left out) the constant is the old one and the cast fails: the same two rows
 #   unchanged      on the executable's own copies both answer, and no namespace of repr/ is evaluated from source
+#   the audit      test/stage0/mixed.ae, over the same two trees, names the constant and the type taken from the older lexer, and nothing
+#                  in the unchanged one
 # The changed tree comes first by ARBACE_PATH on the executable itself, since arbace_tool puts the checkout first.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
@@ -43,5 +45,10 @@ o=$(run "$t/tree:$root" ARBACE_MIXED_LOAD=1); [ "$o" = $'const old\ntype ClassCa
 grep -q '^load arbace/repr/c/pedantic.ae' "$t/err" && no "control: pedantic.ae evaluated" || true
 o=$(run "$t/same:$root"); [ "$o" = "$want" ] && ! grep -q '^load arbace/repr/' "$t/err" && ok "nothing changed: both answer, all compiled" \
   || no "nothing changed: $o $(grep '^load' "$t/err" | head -3; tail -3 "$t/err")"
+audit() { env -u ARBACE_NO_AOT -u ARBACE_PATH_FIRST ARBACE_PATH="$root/test" "$exe" -m stage0.mixed "$1" > "$t/audit" 2> "$t/err" || echo "status $?" >> "$t/audit"; }
+audit "$t/tree"
+grep -qx 'SILENT arbace.repr.cpp.host: const arbace.repr.c.lex/F-UDL, changed' "$t/audit" && grep -q '^TYPE   arbace.repr.c.pedantic: arbace.repr.c.lex.Tok, ' "$t/audit" \
+  && ok "the audit names both" || no "the audit of the changed lexer: $(tail -3 "$t/audit" "$t/err")"
+audit "$t/same"; grep -q '^stage0.mixed: 0 mixed, 0 silent, 0 types' "$t/audit" && ok "the audit of the unchanged copies names nothing" || no "the audit of the unchanged: $(tail -3 "$t/audit" "$t/err")"
 grep -q 'arbace_tool' "$root/bin/lib/tools.bash" && grep -q 'load-file .*whole-load\.ae' "$root/bin/lib/tools.bash" && ok "arbace_tool runs it first" || no "arbace_tool does not run whole-load.ae"
 exit $bad
