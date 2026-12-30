@@ -1240,7 +1240,7 @@ Named limits, each a line of `test/core/exe/limits.c`, pinned with gcc 15.2's an
 |---|---|---|---|---|
 | `<` `<=` `>` `>=` of a quiet NaN: FE_INVALID (C's Annex F wants it) | not raised | raised (`comisd`) | raised (`fcmpe`) | raised (`comisd`) |
 | any comparison of a signaling NaN: FE_INVALID | not raised | raised | raised | raised |
-| a float's copy that is a signaling NaN: FE_INVALID | not raised | raised (the look for a NaN is `ucomiss`) | raised (`fcmp`) | not raised |
+| a float's copy that is a signaling NaN: FE_INVALID | not raised | raised (the look for a NaN is `ucomiss`); in a program that asks for the flags not raised | raised (`fcmp`); likewise not raised | not raised |
 | the default NaN: 0/0, inf - inf, 0 * inf, sqrt(-1) | negative | negative | positive, the machine's | negative |
 
 The comparison's flag (op-fcv-1223) costs an executable no instruction, one for another, `==` and `!=` staying `ucomisd` and
@@ -1284,12 +1284,19 @@ program without the mark has its text, its keys and its speed as before. With it
 at -O2 -frounding-math -ftrapping-math; `consts.c` and `own.c`, gcc's at -O0. Named limits: a call of a function of the library
 gcc folds with its constant operand (`sqrt(2.0)`, `sin(1.0)`) is made, and raises what the function raises; arm64's processor detects
 tininess before rounding, so an image or an executable there raises FE_UNDERFLOW too for a result that rounds up to the least normal
-number (`test/core/fpflags/ops.arm64`); an
-image's copy of a `float` that is a signaling NaN raises FE_INVALID, as an executable's; a `float` of 2^87 or more converted to an
+number (`test/core/fpflags/ops.arm64`); a `float` of 2^87 or more converted to an
 unsigned 64-bit integer (undefined in C) raises FE_INVALID as gcc's, without the FE_INEXACT of the float subtraction gcc's code makes;
 a signaling NaN of `long double` tested for truth raises nothing, where x87's `fucomip` raises FE_INVALID; `double` and `float`
 converted to a 128-bit integer raise FE_INEXACT for a fraction dropped alone, where libgcc's `__fixdfti` raises it for exact values
 such as 1.0 too (C allows both).
+
+*A move raises nothing* (native-nan-1230). A slot holds a `float` as a double, so its load, store, argument and result convert, and
+look for a NaN first, whose bits they move themselves. The look was a compare with itself, `ucomiss` or `fcmp`, which raises
+FE_INVALID of a signaling NaN: named a limit by fp-flags-1224, and what `test/c/run/builtin-issignaling.c` met once the images' flags
+were read. In a program that asks (`unit.fp-flags`) the look is now a compare of the bits as integers (`nan-jump!`, both processors,
+images and executables); any other program's code is byte for byte what it was. `double` and `long double` move without a look.
+`test/core/fpflags/moves.c` holds them: copies, structs, arguments, results, choices, atomics and variadic ones of the three types,
+and the conversions, which raise, against gcc 15.2's lines; its controls are `--f32-look`'s image and executable.
 
 Not pinned: in c2r's programs `fmin`, `fmax`, `fminf`, `fmaxf` of zeros of two signs, and `cbrt`'s last bit, are those of
 rustc's compiler_builtins (weak symbols the `extern "C"` names bind to, not musl's), and the zero's sign changes with the
