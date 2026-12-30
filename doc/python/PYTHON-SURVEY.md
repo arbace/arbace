@@ -9892,3 +9892,12 @@ programs were right; what differed was mostly what a wrong call says, and all of
 Rows: `test/python/pyi/f-ordinary-errors.py` (CPython's answers recorded) and `TestOwnMessages`. Left: the C accelerators are still 5 to 70 times slower than
 `_pydatetime` and `_pydecimal` on the same loops; a dunder method called by name takes extra arguments (`(1).__eq__(2, 3)`); the module functions of
 struct say one text otherwise (`unpack_from`'s position), as does `array.extend` of a keyword alone; a method taken by `getattr` is named by the class that holds it, not by the object's.
+
+### As built: a va_list from C (2026-12-30, branch `pydt-1230`)
+
+A subclass of `datetime`'s classes made by the C module (`replace`, `now`, `fromisoformat`, `+`: `call_subclass_fold`) raised SystemError, "NULL object
+passed to Py_BuildValue": 54 methods of test_datetime. `Py_VaBuildValue` (go/arbace/pyctypes/capi_accel.ae) is the one native of ours that takes a
+`va_list`, and it read it as the address of the next argument, ci's own model until 92e060fd11 (2026-12-22) made it x86-64's `struct __va_list_tag`
+(doc/c/SPEC.md §7.9). The committed C world was still the old one, so nothing showed until e69c706466 (2026-12-25) built it again. The native takes the
+cursor from the structure's `overflow_arg_area` now. A native that takes a `va_list` later does the same; one that takes the further arguments themselves
+(`Py_BuildValue`, `PyErr_Format`) gets them as values and has nothing to read. Row: `test/python/pyi/f-datetime-subclass.py` (CPython's answers recorded).

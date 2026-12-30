@@ -10,7 +10,10 @@
 #                   embedded in the executable and compiled since standalone S6 (SA133); a source
 #                   of theirs on ARBACE_PATH that differs from the embedded copy is loaded from it
 #                   instead, evaluated (RT.toolSource), so a change in the checkout runs until the
-#                   next build. The rest (arbace.repr.java, test/'s) is not embedded and loads from the
+#                   next build. A tool's namespace that is equal to its embedded copy but requires a changed one,
+#                   directly or not, is loaded from the checkout too (bin/lib/whole-load.ae, tokcast-1230: compiled, it
+#                   would keep the changed one's old classes, constants and macros); an unchanged tree
+#                   runs compiled. The rest (arbace.repr.java, test/'s) is not embedded and loads from the
 #                   checkout's sources, as all the tools did on the JVM's target/stage2 until S4
 #                   and on the executable until S6.
 #                   -s NS loads an embedded namespace from the checkout instead (its file under
@@ -57,6 +60,10 @@ arbace_tool() {
   . "$root/bin/lib/host.bash"
   exe=$(arbace_host_exe) || return 1
   path=$path${ARBACE_PATH:+:$ARBACE_PATH}
+  # the first form: an embedded namespace equal to the checkout's over one that is changed there is loaded from the checkout too
+  # (the next line does nothing: gate.sourced reads it as a source, so whole-load.ae is an input of every step that reads this library)
+  : '. bin/lib/whole-load.ae'
+  [ $# -gt 0 ] && init=(-e "(load-file \"$root/bin/lib/whole-load.ae\")" "${init[@]}")
   # a store of units (SPEC §39.2): the stamp of the sources, taken before the program loads them, or the store is not used
   if [ -n "${ARBACE_UNIT_STORE:-}${ARBACE_NATIVE_STORE:-}" ] && [ -z "${ARBACE_CODE_STAMP:-}" ]; then
     . "$root/bin/lib/code-stamp.bash"

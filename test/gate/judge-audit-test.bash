@@ -91,20 +91,29 @@ schemes() {
   run_scheme
 }
 must fail "scheme: no program dumped" "none judged" schemes
-# ---- scheme: one program dumped, the other's expansion failed (STATUS), si's record giving the other VERDICT: the count of programs
-# without a dump was printed and nothing held (judges-named-3-1223)
-schemes2() { # VERDICT STATUS
-  root=$t/si2 work=$t/work2; rm -rf "$root" "$work"; mkdir -p "$root/.tmp/si" "$work"; : > "$root/.tmp/si/psyntax.pp.ss"
-  printf '#!/bin/bash\nfor a; do o=$f; f=$a; done\n[ "$f" = x.sps ] || exit %s\necho dump > "$o"\n' "$2" > "$root/.tmp/si/si-light"; chmod +x "$root/.tmp/si/si-light"
-  printf '[\n{:id "x", :verdict :pass, :items []}\n{:id "y", :verdict :%s, :items []}\n]\n' "$1" > "$t/rec.edn"
+# ---- scheme: one program dumped, the other's expansion failed (STATUS): the count of programs without a dump was printed and nothing
+# held (judges-named-3-1223). What the expansion left is judged by si's judge (here a stub that ends with JUDGE and says it was
+# asked; the real one's verdicts, over si's record: core-cures-test's rows "N9: scheme, no dump"), and the program dumped all the same
+schemes2() { # CORPUS STATUS JUDGE
+  local judged=$3 corpus=$1
+  root=$t/si2 work=$t/work2; rm -rf "$root" "$work" "$t/asked"; mkdir -p "$root/.tmp/si" "$work"; : > "$root/.tmp/si/psyntax.pp.ss"
+  printf '#!/bin/bash\nfor a; do o=$f; f=$a; done\n[ "$f" = x.sps ] || { echo "Exception: y" >&2; exit %s; }\necho dump > "$o"\n' "$2" > "$root/.tmp/si/si-light"; chmod +x "$root/.tmp/si/si-light"
   eval "$(body "$L/scheme" scheme_nodump_held)"; eval "$(body "$L/scheme" run_scheme)"
-  scheme_list() { printf 'x\t%s\tx.sps\tl\t-\ny\t%s\ty.sps\tl\t-\n' "$t" "$t" > "$2/list.tsv"; echo "$t/rec.edn" > "$2/record"; }
-  arbace_tool() { :; }
-  run_scheme
+  scheme_list() { printf 'x\t%s\tx.sps\tl\t-\ns/y\t%s\ty.sps\tl\t-\n' "$t" "$t" > "$2/list.tsv"; echo "$t/rec.edn" > "$2/record"; }
+  arbace_tool() {
+    if [ "$2" = arbace.scheme.check ]; then echo "$3 $5 $6 $(cat "$4/s__y.rc") $(cat "$4/s__y.err")" >> "$t/asked"; echo "  FAILING crash s/y"; return "$judged"; fi
+    echo dumps >> "$t/asked"
+  }
+  run_scheme --corpus "$corpus"; local st=$?
+  echo "asked: $(paste -sd' ' "$t/asked")"; return $st
 }
-must pass "scheme: a program si's record rejects too, without a dump" "" schemes2 error 1
-must fail "scheme: a program si runs, without a dump" "si's record gives it pass" schemes2 pass 1
-must fail "scheme: an expansion that took the time limit" "did not end by itself" schemes2 error 124
+schemes2_asked() { schemes2 check 255 0 | grep -q '^asked: judge --only s/y 255 Exception: y dumps$'; }
+must pass "scheme: a program without a dump whose end si's judge takes" "" schemes2 check 255 0
+must pass "scheme: si's judge is given the expansion's status and error, and the dumps are judged beside" "" schemes2_asked
+must fail "scheme: a program without a dump whose end si's judge rejects" "FAIL s/y: no dump, and its expansion's end is not what si's record says" schemes2 check 255 1
+must fail "scheme: the dumps are judged though a program without one failed" "asked: judge .* dumps$" schemes2 check 255 1
+must fail "scheme: an expansion that ends with 0 and leaves no dump, whatever the judge says" "FAIL s/y: no dump, though its expansion ended with status 0" schemes2 check 0 0
+must fail "scheme: a corpus whose record holds no failed expansion" "FAIL s/y: no dump, and si's record of srfi holds no failed expansion" schemes2 srfi 255 0
 
 # ---- go-idiom: gofmt and vet that failed counted 0 findings
 idiom() { # GOFMT VET: stubs of the two (shell text); 1 when either count is 0 though its tool failed

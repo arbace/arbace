@@ -6,9 +6,8 @@
 # libraries bin/si gives it, then every dump is judged in one process (arbace.kernel.scheme judge: lowered into the managed and
 # control dialects, printed, read back, the control checker, lifted to the dump's forms and bytes). A pass carries si's
 # verdict for the program and the AOT's, which read the same bytes (the record's verdict beside each row: CORE_SCHEME_RECORD).
-# A program whose expansion fails has no dump (a row no-dump): a failure by its name unless si's record fails it there too (its
-# verdict :error) and the expansion ended by itself (no time limit, no signal); si's records give no program :error today, so every
-# program without a dump fails (judges-named-3-1223: the count was printed, and a run that dumped one program of 63 passed).
+# A program whose expansion fails has no dump (a row no-dump): its expansion is judged as si's run of it is (scheme_nodump_held), a
+# failure by its name unless si's record holds that very end. Five of check's 94 programs end so on purpose (proof-cures-1230).
 # The light driver is bin/si light's (.tmp/si/si-light); GOMAXPROCS 2, GOMEMLIMIT 1500MiB a dump, as bin/si's.
 #
 # --run (doc/core/SPEC.md §19.8): the dumps evaluated instead of carried. Each is lowered (arbace.kernel.scheme lower-all) and
@@ -28,13 +27,14 @@ scheme_corpora=${ARBACE_SCHEME_CORPORA:-$main/.tmp/scheme/corpora}
 # W/record (the record's file)
 scheme_list() {
   local corpus=$1 w=$2 id kind file input split aotonly f d s
-  : > "$w/list.tsv"
+  : > "$w/list.tsv"; : > "$w/aot-only"
   case $corpus in
     check)
       echo "$root/test/scheme/check-linux-amd64.edn" > "$w/record"
       mkdir -p "$root/.tmp/si/suite-lib"; ln -sfn "$scheme_corpora/racket-r6rs" "$root/.tmp/si/suite-lib/tests"
       arbace_tool -e '(doseq [p (:programs (read-string (slurp "'"$root"'/test/scheme/si/programs.edn")))] (println (str (:id p) "\t" (if (:corpus p) "c" "r") "\t" (:file p) "\t" (cond (:own-input p) (str "'"$root"'/" (:own-input p)) (:input p) (str "'"$scheme_corpora"'/" (:input p)) :else "-") "\t" (if (:libraries-first p) 1 0) "\t" (if (:aot-only p) 1 0))))' |
       while IFS=$'\t' read -r id kind file input split aotonly; do
+        [ "$aotonly" != 1 ] || echo "$id" >> "$w/aot-only"   # judged at the compiled level's record alone (SCS11 (b))
         f=$root/$file; [ "$kind" = c ] && f=$scheme_corpora/$file
         if [ "$split" = 1 ]; then
           case $id in ''|*..*) echo "core-kernel scheme: $id: no split directory for it" >&2; continue ;; esac
@@ -70,15 +70,24 @@ scheme_list() {
   esac
 }
 
-# scheme_nodump_held W RECORD: each program of W/no-dump.tsv (ID no-dump WHY) held to si's RECORD: si's own rejection (its
-# verdict :error there) by an expansion that ended by itself (a status below 124), else a FAIL line by its name; 1 when any
+# scheme_nodump_held W CORPUS: each program of W/no-dump.tsv (ID no-dump WHY): what its expansion left (W/log/NAME.{out,err,rc}, named
+# as bin/si names a run's) judged by si's own judge of that program and held to si's record (arbace.scheme.check judge: its golden
+# output, status and kind of error, or its own report; an item of no class or one the record lacks fails). So a program si runs, a
+# time limit (124), a command that didn't start, a signal and another error than the recorded one each give a FAIL line by the
+# program's name. An expansion that ended with 0 and wrote no dump is no error si's run could end with: it fails before the judge.
+# The other corpora's records hold no program that fails in its expansion: there each one fails. 1 when any failed
 scheme_nodump_held() {
-  local w=$1 rec=$2 id x why st v bad=0
+  local w=$1 corpus=$2 id x why nm bad=0
   while IFS=$'\t' read -r id x why; do
-    st=$(sed -n 's/^the expansion fails: status \([0-9]*\):.*/\1/p' <<< "$why")
-    v=$(awk -v k="{:id \"$id\"," 'index($0, k) == 1 { s = substr($0, index($0, ":verdict :") + 10); sub(/[^a-z-].*/, "", s); print s; exit }' "$rec")
-    if [ -z "$st" ] || [ "$st" -ge 124 ]; then echo "   FAIL $id: no dump, its expansion did not end by itself: $why"; bad=1
-    elif [ "$v" != error ]; then echo "   FAIL $id: no dump, and si's record gives it ${v:-no row}: $why"; bad=1; fi
+    nm=${id//\//__}
+    if [ "$corpus" != check ]; then echo "   FAIL $id: no dump, and si's record of $corpus holds no failed expansion: $why"; bad=1
+    elif [ "$(cat "$w/log/$nm.rc")" = 0 ]; then echo "   FAIL $id: no dump, though its expansion ended with status 0"; bad=1
+    elif ARBACE_ROOT=$root arbace_tool -m arbace.scheme.check judge "$w/log" --only "$id" > "$w/log/$nm.judge" 2>&1 < /dev/null; then echo "   ok   $id: no dump, its expansion ends as si's record says: $why"
+    else
+      echo "   FAIL $id: no dump, and its expansion's end is not what si's record says: $why"; bad=1
+      # what the judge found; its last lines when it ended before it judged
+      { grep -a '^  FAILING\|^  regress' "$w/log/$nm.judge" || tail -3 "$w/log/$nm.judge"; } | sed 's/^ */        /'
+    fi
   done < "$w/no-dump.tsv"
   return $bad
 }
@@ -114,6 +123,7 @@ run_scheme() {
     st=0; local td=$(date +%s.%N)
     (cd "$d" && timeout "${SI_TIMEOUT:-600}" env GOMEMLIMIT=${SI_GOMEMLIMIT:-1500MiB} GOMAXPROCS=${GOMAXPROCS:-2} \
        "$si" --pp "$pp" "${largs[@]}" --places --aot-dump "$o" "$f" < /dev/null > "$lg.out" 2> "$lg.err") || st=$?
+    echo "$st" > "$lg.rc"
     printf '%s\t%s\n' "$id" "$(echo "$td $(date +%s.%N)" | awk '{printf "%.2f", $2-$1}')" >> "$w/dump-time.tsv"
     if [ $st != 0 ] || [ ! -s "$o" ]; then
       printf '%s\tno-dump\tthe expansion fails: status %s: %s\n' "$id" "$st" "$(grep -m1 . "$lg.err" "$lg.out" | head -1)" >> "$w/no-dump.tsv"
@@ -128,9 +138,11 @@ run_scheme() {
   [ -z "$only" ] || named_unjudged "core-kernel scheme $corpus" "$only" <(cut -f1 "$w/dumps.list") \
     || { awk -F'\t' '{ print "   " $2 " " $1 ": " $3 }' "$w/no-dump.tsv"; return 1; }
   [ -s "$w/dumps.list" ] || { echo "   FAIL core-kernel scheme $corpus: no program dumped, none judged"; return 1; }
-  scheme_nodump_held "$w" "$(cat "$w/record")" || return 1
-  if [ -n "$runit" ]; then scheme_run "$corpus" "$w" "$runit"; return; fi
-  CORE_SCHEME_RECORD=$(cat "$w/record") arbace_tool -m arbace.kernel.scheme judge "$root" "$w/judge.tsv" "@$w/dumps.list"
+  # the programs without a dump and those with one are both judged, whichever fails
+  local rc=0; scheme_nodump_held "$w" "$corpus" || rc=1
+  if [ -n "$runit" ]; then scheme_run "$corpus" "$w" "$runit" || rc=1; return $rc; fi
+  CORE_SCHEME_RECORD=$(cat "$w/record") arbace_tool -m arbace.kernel.scheme judge "$root" "$w/judge.tsv" "@$w/dumps.list" || rc=1
+  return $rc
 }
 
 # scheme_run CORPUS W: --run's half: W's dumps lowered, each run by the evaluator and by si (timed), the evaluator's runs judged
@@ -189,7 +201,16 @@ scheme_run() {
   awk -F'\t' -v who="$( [ "$how" = compiled ] && echo "the compiled programs" || echo "the evaluator")" 'NR > 1 { c += $2; s += $3; d += $7 } END { printf "core-kernel scheme --run: %d programs, %s %.2f s, si %.2f s (%.2fx); si less its dump %.2f s (%.2fx)\n", NR-1, who, c, s, (s > 0 ? c/s : 0), s-d, (s-d > 0 ? c/(s-d) : 0) }' "$w/time.tsv"
   echo "core-kernel scheme --run: $same of $n runs give si's stdout and status byte for byte"
   case $corpus in
-    check) arbace_tool -m arbace.scheme.check judge "$w/run" "${ids[@]}" ;;
+    check)
+      # an :aot-only program is none of the interpreted level's: without --aot the judge leaves it out and says nothing, so those are
+      # judged apart, against si's compiled record
+      local ints=() aots=() rc=0
+      while IFS=$'\t' read -r id x; do
+        if grep -qxF -- "$id" "$w/aot-only"; then aots+=(--only "$id"); else ints+=(--only "$id"); fi
+      done < "$w/run.tsv"
+      [ ${#ints[@]} = 0 ] || arbace_tool -m arbace.scheme.check judge "$w/run" "${ints[@]}" || rc=1
+      [ ${#aots[@]} = 0 ] || arbace_tool -m arbace.scheme.check judge "$w/run" --aot "${aots[@]}" || rc=1
+      return $rc ;;
     srfi) arbace_tool -m arbace.scheme.corpora srfi "$w/run" "${ids[@]}" ;;
     r7rs) for x in out err rc; do cp "$w/run/r7rs.$x" "$w/run/$x"; done; arbace_tool -m arbace.scheme.corpora r7rs "$w/run" ;;
     ecraven) arbace_tool -m arbace.scheme.corpora ecraven "$w/run" "${ids[@]}" ;;

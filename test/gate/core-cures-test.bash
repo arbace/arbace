@@ -3,7 +3,8 @@
 # its planted control, run small on stub lists, never on the corpora:
 #  P1 core-kernel-flat: a units' run that died (no units.tsv), an empty list, fewer rows than programs fail flat_units_whole;
 #     arbace.kernel.flat results fails on no program judged, and under --hold on a missing record, a count moved, or a
-#     not-built program the record does not list (and passes on its record, and on a not-built one it lists)
+#     not-built program the record does not list (and passes on its record, and on a not-built one it lists); a program not built
+#     but for a refusal by name fails and is never recorded
 #  P2 core-wasm: the whole testsuite's record required and held, all of it, the refused counts included (wasm_record_hold):
 #     no record, a refused count moved, no module fail; core-wasm's and core-kernel-flat's inputs name their records
 #  P3 core-managed-compile-python: the essential verb's judge (mp_judged): a throw, no rows.tsv, no program judged fail, an
@@ -80,8 +81,16 @@ row x/1.c equal > "$t/one.tsv"
 results "$t/one.tsv" --hold && no "P1: a program fewer passed" || ok "P1: a program fewer fails the hold"
 { row x/1.c equal; row x/2.c not-built "refused: k"; } > "$t/nb.tsv"
 results "$t/nb.tsv" --hold && no "P1: a not-built program the record does not list passed" || ok "P1: a not-built program the record does not list fails"
-results "$t/nb.tsv" --record > /dev/null; grep -q ':not-built-ids \["x/2.c"\]' "$fr/test/core/kernel/flat-results.edn" \
-  && ok "P1: the record lists its not-built programs" || no "P1: the record: $(cat "$fr/test/core/kernel/flat-results.edn")"
+results "$t/nb.tsv" --record && grep -q '{:id "x/2.c" :why "refused: k"}' "$fr/test/core/kernel/flat-results.edn" && grep -q 'newly refused, not in the record before: x/2.c: refused: k' "$t/r.out" \
+  && ok "P1: the record lists its not-built programs with their reasons, a new one told by name" || no "P1: the record: $(cat "$fr/test/core/kernel/flat-results.edn" "$t/r.out")"
+# tokcast-1230: a program not built by an exception, or rejected by C's reading, is no record (r3.9 of 2026-12-30: 76 of them recorded, status 0)
+cp "$fr/test/core/kernel/flat-results.edn" "$t/before.edn"
+for why in "error: java.lang.ClassCastException: Tok cannot be cast to Tok" "check-error: 3: undeclared" ""; do
+  { row x/1.c equal; row x/2.c not-built "refused: k"; row x/3.c not-built "$why"; } > "$t/er.tsv"
+  results "$t/er.tsv" --record && no "P1: --record over a program not built (${why:-no reason}) ended 0" \
+    || { cmp -s "$t/before.edn" "$fr/test/core/kernel/flat-results.edn" && grep -q 'FAIL not built, no refusal by name: x/3.c' "$t/r.out" && grep -q 'not recorded' "$t/r.out" \
+         && ok "P1: a program not built (${why:-no reason}) fails, nothing recorded" || no "P1: $why: $(cat "$t/r.out")"; }
+done
 results "$t/nb.tsv" --hold && ok "P1: a not-built program the record lists passes" || no "P1: listed not-built: $(cat "$t/r.out")"
 results "$t/one.tsv" && ok "P1: a part (no --hold) is not held" || no "P1: a part held: $(cat "$t/r.out")"
 
@@ -686,6 +695,33 @@ sc p1 p2 nosuch bad -- --step 2 && no "N9: scheme --only of a name of none, one 
   || { grep -q '^   FAIL core-kernel scheme check p2: named' "$t/sc.out" && grep -q '^   FAIL core-kernel scheme check nosuch: named' "$t/sc.out" \
          && grep -q '^   FAIL core-kernel scheme check bad: named' "$t/sc.out" && grep -q '^   no-dump bad: the expansion fails' "$t/sc.out" && [ ! -f "$t/sc.judged" ] \
          && ok "N9: scheme --only: a name of none, one --step leaves out and one of no dump fail by name, nothing judged" || no "N9: scheme --only, not by name: $(tail -4 "$t/sc.out")"; }
+# a program whose expansion fails, judged by si's own judge over the checkout's programs.edn, golden outputs and record
+# (scheme_nodump_held, proof-cures-1230): ID STATUS ERROR, what the expansion left (its stdout empty)
+scn() {
+  rm -rf "$t/scn"; mkdir -p "$t/scn/log"; local nm=${1//\//__}
+  echo "$2" > "$t/scn/log/$nm.rc"; : > "$t/scn/log/$nm.out"; printf '%s\n' "$3" > "$t/scn/log/$nm.err"
+  printf '%s\tno-dump\tthe expansion fails: status %s: %s\n' "$1" "$2" "$3" > "$t/scn/no-dump.tsv"
+  ( eval "$(fn scheme_nodump_held "$here/bin/lib/core/scheme")"; root=$here; cd "$here" && scheme_nodump_held "$t/scn" check ) > "$t/scn.out" 2>&1
+}
+scn_ok() { if scn "$@" && grep -q "^   ok   $1: no dump" "$t/scn.out"; then ok "N9: scheme, no dump: $1 ends as si's record says"; else no "N9: scheme, no dump: $1: $(tail -2 "$t/scn.out")"; fi; }
+scn_bad() { # NAME WORDS ID STATUS ERROR: a FAIL by the program's name, WORDS among what the judge found
+  local name=$1 words=$2; shift 2
+  if scn "$@"; then no "N9: scheme, no dump: $name passed"
+  elif grep -q "^   FAIL $1: no dump" "$t/scn.out" && grep -q "$words" "$t/scn.out"; then ok "N9: scheme, no dump: $name fails by name"
+  else no "N9: scheme, no dump: $name, not by name: $(tail -3 "$t/scn.out")"; fi
+}
+sc_lib='Exception in expander: cannot locate library in library-path with irritant'
+scn_ok racket/run 255 "$sc_lib (tests r6rs run)"      # :non-pass in the record, its item of the class :suite-ill-formed
+scn_ok larceny/cpoint 255 "$sc_lib (err5rs records inspection)"   # :pass, the golden's expected error
+for st in 124 126 127 137; do                         # a time limit, not started (twice), a signal: each by both judges
+  scn_bad "racket/run's status $st" "no-report racket/run status $st" racket/run $st "$sc_lib (tests r6rs run)"
+  scn_bad "larceny/cpoint's status $st" "crash larceny/cpoint status $st" larceny/cpoint $st "$sc_lib (err5rs records inspection)"
+done
+scn_bad "racket/run's other error" 'no-report racket/run status 255: .*(other lib)' racket/run 255 "$sc_lib (other lib)"
+scn_bad "larceny/cpoint's other error" 'error-differs larceny/cpoint' larceny/cpoint 255 'Exception in car: 1 is not a pair'
+scn_bad "a suite's program si runs" 'no-report racket/base status 255' racket/base 255 "$sc_lib (tests r6rs run)"
+scn_bad "a golden program si runs" 'crash si/amb status 255' si/amb 255 "$sc_lib (tests r6rs run)"
+scn_bad "a program the record lacks" 'nosuch/program' nosuch/program 255 "$sc_lib (tests r6rs run)"
 mkdir -p "$t/gr/bin/lib" "$t/gr/forms/go/test"; echo 'arbace_host_exe() { echo exe; }' > "$t/gr/bin/lib/host.bash"
 printf 'ok\ta.go\nok\tb.go\n' > "$t/gr/forms.tsv"; echo '(ns a)' > "$t/gr/forms/go/test/a.ae"
 gr() { # IDS...: run_go_run --only IDS (a has forms, b none); output in $t/gr.out, $t/gr.lowered when lowered

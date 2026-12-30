@@ -8,10 +8,10 @@
 # nofib_src_deps, nofib_c_srcs, boot_stdin_name and boot_stdin_put).
 . "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 
-# hsi_c_hash: C's builder's hash (arbace/c), which c.ok holds so that a program's C node program is rebuilt when C's builder
+# hsi_c_hash: C's builder's hash (arbace/c, and cnodes.ae with its glue, proof-cures-1230), which c.ok holds so that a program's C node program is rebuilt when C's builder
 # changes (837's review); its two users set c_hash from it, bin/lib/hsi/check and haskell-run's hs_env (H42's fix round, F1:
 # merge dbc67951f left haskell-run without one, so its empty c_hash equalled the missing c.ok and no program's C was built)
-hsi_c_hash() { (cd "$root" && find arbace/c -type f | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -c1-16); }
+hsi_c_hash() { (cd "$root" && find arbace/c test/haskell/eval/cnodes.ae test/haskell/hsi/c -type f | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -c1-16); }
 
 # hsi_plan_add ID SRC MAIN FLAGS RUN-OPTS NAME STDIN KIND: one row of the plan, into $plan (the caller's)
 hsi_plan_add() { printf '%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\n' "$@" >> "$plan"; }

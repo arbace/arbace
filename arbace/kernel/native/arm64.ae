@@ -313,14 +313,31 @@
 
 
 
+(defn- nan-jump!
+  "To l, by (to! COND), when the float register r (w32: a float in its S, else a double in its D) is a NaN, for a move of its bits, as
+  amd64's nan-jump!: an unordered compare with itself; in a program that asks for the floating exceptions its bits compared as
+  integers, for the compare raises FE_INVALID of a signaling NaN, which a move does not. X16 and X17 the scratch."
+  [w32 r to!]
+  (if (or (not *asks-flags*) (:f32-look *abi-mutants*))
+    (do (ins! (if w32 (list 'fcmp (S r) (S r)) (list 'fcmp (D r) (D r))))
+        (to! "vs"))
+    (do (if w32
+          (do (ins! (list 'fmov (Wr 16) (S r)))
+              (ins! (list 'ubfx (X 16) (X 16) (imm 0) (imm 31)))
+              (ins! (list 'movz (X 17) (imm 0x7f80) '(shift lsl (imm 16)))))
+          (do (ins! (list 'fmov (X 16) (D r)))
+              (ins! (list 'ubfx (X 16) (X 16) (imm 0) (imm 63)))
+              (ins! (list 'movz (X 17) (imm 0x7ff0) '(shift lsl (imm 48))))))
+        (ins! (list 'cmp (X 16) (X 17)))
+        (to! "hi"))))
+
 (defn- f32-round!
   "The double in dN rounded to a float and back, as crt's F32ToF64 (F64ToF32 x) (ci's Call: a float parameter, a function's
   result of RetF32): fcvt twice, or for a NaN crt's bits (its sign, the exponent's ones, the payload's top 23 bits, the
   quiet bit when they are 0; signaling kept signaling, which fcvt would quiet) in x16 and x17."
   [d]
   (let [nan (label!) done (label!) keep (label!)]
-    (ins! (list 'fcmp (D d) (D d)))
-    (when *f32-nan* (bcond! "vs" nan))
+    (when *f32-nan* (nan-jump! false d (fn [c] (bcond! c nan))))
     (ins! (list 'fcvt (S d) (D d)))
     (ins! (list 'fcvt (D d) (S d)))
     (b! done)
@@ -345,8 +362,7 @@
   native-calls-1223: before it the NaN was the call's step)."
   [widen d r]
   (let [nan (label!) done (label!)]
-    (ins! (if widen (list 'fcmp (S r) (S r)) (list 'fcmp (D r) (D r))))
-    (when *f32-nan* (bcond! "vs" nan))
+    (when *f32-nan* (nan-jump! widen r (fn [c] (bcond! c nan))))
     (ins! (if widen (list 'fcvt (D d) (S r)) (list 'fcvt (S d) (D r))))
     (b! done)
     (deflabel! nan)
@@ -2295,7 +2311,7 @@
           {:d d :t :f64 :own true})
         (#{'crt/F32ToF64 'crt/F64ToF32} h)
         (let [v (gen (first as) e env) [r own] (freg! v) d (if own r (falloc!))]
-          (nan-check! (FR v))
+          (when-not *exe* (nan-jump! (= h 'crt/F32ToF64) r (fn [c] (bcond! c (slow-label!)))))
           (cond (and *exe* (f32-moved? e)) (f32-move! (= h 'crt/F32ToF64) d r)
                 (= h 'crt/F32ToF64) (ins! (list 'fcvt (D d) (S r)))
                 :else (ins! (list 'fcvt (S d) (D r))))

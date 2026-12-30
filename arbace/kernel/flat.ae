@@ -19,7 +19,7 @@
   -main results ROOT FLAT-TSV SECONDS [--record] [--hold]
                                   bin/core-kernel flat's table judged against test/core/flat-divergences.edn (results): each
                                   difference classed or not, the summary line; --record writes test/core/kernel/flat-results.edn
-                                  (a run that passed); --hold holds a whole run's record to it, all of it (a not-built program
+                                  (a run that passed: a program not built by an exception fails it, a new refusal is named); --hold holds a whole run's record to it, all of it (a not-built program
                                   counts unless the record's :not-built-ids lists it); exit 1 on an unclassed difference, on no
                                   program judged, or on a held record that differs or is missing"
   (:require [arbace.kernel :as k]
@@ -693,11 +693,17 @@
                (str/join " " (remove str/blank? (map str/trim (remove #(str/starts-with? % ";;") (str/split-lines got)))))
                " (run with --record when the change is meant)")))
 
+(defn refusal?
+  "Whether a program not built was refused by name (its row's detail, units' STATUS): by C's reading (an option not modelled ...) or by
+  ci's lowering. Any other is a fault, an exception or a program C's reading or checking rejects, though gcc built it (tokcast-1230)."
+  [^String d]
+  (boolean (re-find #"^(read-refused|refused): " (or d ""))))
+
 (defn results
   "flat.tsv's rows (bin/core-kernel flat: ID VERDICT CI-STATUS CORE-STATUS GCC CI-S CORE-S CI-KB CORE-KB DETAIL) judged against
   the classes (test/core/flat-divergences.edn's entries): {:lines [TEXT ...] :summary TEXT :record TEXT :ok BOOLEAN}. Each
-  differing row is classed when an entry names it and its class holds the row (class-problem), otherwise unclassed; only an
-  unclassed difference fails."
+  differing row is classed when an entry names it and its class holds the row (class-problem), otherwise unclassed; an
+  unclassed difference fails, and a program not built but for a refusal by name (refusal?): neither is recorded."
   [^String tsv classes secs]
   (let [rows (vec (for [l (str/split-lines tsv) :when (not (str/blank? l))] (vec (str/split l #"\t" -1))))
         by-id (into {} (map (juxt :id identity) classes))
@@ -711,13 +717,15 @@
         mx (fn [i] (reduce max 0 (map #(Long/parseLong (nth % i)) built)))
         classed (count (remove #(= :unclassed (:class %)) judged))
         unclassed (- (count judged) classed)
+        not-built (vec (for [[id v _ _ _ _ _ _ _ d] rows :when (= "not-built" v)] [id (or d "")]))
+        errors (vec (remove (fn [[_ d]] (refusal? d)) not-built))
         equal-classed (for [{:keys [id]} classes :let [r (first (filter #(= id (first %)) rows))] :when (and r (= "equal" (second r)))] id)]
     {:lines (vec (concat
                    (for [{:keys [id class problem detail]} judged]
                      (if (= :unclassed class)
                        (str "   FAIL " id ": " detail (when problem (str "; " problem)))
                        (str "   " (name class) " " id ": " detail)))
-                   (for [[id v _ _ _ _ _ _ _ d] rows :when (= "not-built" v)] (str "   not built " id ": " d))
+                   (for [[id d] not-built] (str (if (refusal? d) "   not built " "   FAIL not built, no refusal by name: ") id ": " d))
                    (for [id equal-classed] (str "   note " id ": classed in " divergences-file ", equal to ci in this run"))))
      :summary (format "core.kernel flat: %d programs, %d equal to ci, %d differ (%d classed, %d unclassed), %d not built; ci against gcc's record: %d the same, %d not, %d without one; run seconds ci %.1f, the evaluator %.1f; peak KB ci %d, the evaluator %d; %d s in all"
                       (count rows) (cnt "equal" 0) (cnt "differs" 0) classed unclassed (cnt "not-built" 0)
@@ -731,11 +739,13 @@
                   " :differing ["
                   (apply str (for [{:keys [id class]} judged] (str "\n  {:id " (k/pr-data id) " :class " (k/pr-data class) "}")))
                   "]"
-                  (let [nb (for [[id v] rows :when (= "not-built" v)] id)]
-                    (when (seq nb) (apply str "\n :not-built-ids [" (concat (interpose " " (map k/pr-data nb)) ["]"]))))
+                  (when (seq not-built)
+                    (str "\n :not-built-ids [" (apply str (for [[id d] not-built] (str "\n  {:id " (k/pr-data id) " :why " (k/pr-data d) "}"))) "]"))
                   "}\n")
      :programs (count rows)
-     :ok (zero? unclassed)}))
+     :not-built not-built
+     :errors errors
+     :ok (and (zero? unclassed) (empty? errors))}))
 
 (defn -main [& args]
   (case (first args)
@@ -750,6 +760,11 @@
                 (doseq [l (:lines r)] (println l))
                 (println (:summary r))
                 (when none (println "   FAIL no program judged (an empty list, or the units' run died)"))
+                (when (some #{"--record"} more)
+                  (let [f (java.io.File. rec) was (when (.isFile f) (set (map #(if (map? %) (:id %) %) (:not-built-ids (first (k/read-forms (slurp f)))))))]
+                    (doseq [[id d] (:not-built r) :when (and (refusal? d) (not (contains? was id)))] (println (str "   newly refused, not in the record before: " id ": " d))))
+                  (when-not (and (:ok r) (not none)) (println (str "core.kernel flat: not recorded: the run failed"
+                                                                   (when (seq (:errors r)) (str " (" (count (:errors r)) " programs not built, no refusal by name)"))))))
                 (when held (println held))
                 (when (and (some #{"--record"} more) (:ok r) (not none))
                   (spit rec (:record r))
