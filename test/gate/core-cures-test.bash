@@ -3,7 +3,8 @@
 # its planted control, run small on stub lists, never on the corpora:
 #  P1 core-kernel-flat: a units' run that died (no units.tsv), an empty list, fewer rows than programs fail flat_units_whole;
 #     arbace.kernel.flat results fails on no program judged, and under --hold on a missing record, a count moved, or a
-#     not-built program the record does not list (and passes on its record, and on a not-built one it lists)
+#     not-built program the record does not list (and passes on its record, and on a not-built one it lists); a program not built
+#     but for a refusal by name fails and is never recorded
 #  P2 core-wasm: the whole testsuite's record required and held, all of it, the refused counts included (wasm_record_hold):
 #     no record, a refused count moved, no module fail; core-wasm's and core-kernel-flat's inputs name their records
 #  P3 core-managed-compile-python: the essential verb's judge (mp_judged): a throw, no rows.tsv, no program judged fail, an
@@ -80,8 +81,16 @@ row x/1.c equal > "$t/one.tsv"
 results "$t/one.tsv" --hold && no "P1: a program fewer passed" || ok "P1: a program fewer fails the hold"
 { row x/1.c equal; row x/2.c not-built "refused: k"; } > "$t/nb.tsv"
 results "$t/nb.tsv" --hold && no "P1: a not-built program the record does not list passed" || ok "P1: a not-built program the record does not list fails"
-results "$t/nb.tsv" --record > /dev/null; grep -q ':not-built-ids \["x/2.c"\]' "$fr/test/core/kernel/flat-results.edn" \
-  && ok "P1: the record lists its not-built programs" || no "P1: the record: $(cat "$fr/test/core/kernel/flat-results.edn")"
+results "$t/nb.tsv" --record && grep -q '{:id "x/2.c" :why "refused: k"}' "$fr/test/core/kernel/flat-results.edn" && grep -q 'newly refused, not in the record before: x/2.c: refused: k' "$t/r.out" \
+  && ok "P1: the record lists its not-built programs with their reasons, a new one told by name" || no "P1: the record: $(cat "$fr/test/core/kernel/flat-results.edn" "$t/r.out")"
+# tokcast-1230: a program not built by an exception, or rejected by C's reading, is no record (r3.9 of 2026-12-30: 76 of them recorded, status 0)
+cp "$fr/test/core/kernel/flat-results.edn" "$t/before.edn"
+for why in "error: java.lang.ClassCastException: Tok cannot be cast to Tok" "check-error: 3: undeclared" ""; do
+  { row x/1.c equal; row x/2.c not-built "refused: k"; row x/3.c not-built "$why"; } > "$t/er.tsv"
+  results "$t/er.tsv" --record && no "P1: --record over a program not built (${why:-no reason}) ended 0" \
+    || { cmp -s "$t/before.edn" "$fr/test/core/kernel/flat-results.edn" && grep -q 'FAIL not built, no refusal by name: x/3.c' "$t/r.out" && grep -q 'not recorded' "$t/r.out" \
+         && ok "P1: a program not built (${why:-no reason}) fails, nothing recorded" || no "P1: $why: $(cat "$t/r.out")"; }
+done
 results "$t/nb.tsv" --hold && ok "P1: a not-built program the record lists passes" || no "P1: listed not-built: $(cat "$t/r.out")"
 results "$t/one.tsv" && ok "P1: a part (no --hold) is not held" || no "P1: a part held: $(cat "$t/r.out")"
 
