@@ -1,0 +1,114 @@
+(ns stage0.mixed
+  "What a checkout's namespaces, run on an executable that holds an older copy of them compiled, take from the older one
+  (tokcast-1230). RT.load decides per file: a tool's source equal to the embedded copy runs compiled, a changed one is evaluated
+  from the checkout. An equal namespace B that requires a changed one A was compiled against A's older text; a var it calls is
+  looked up when it runs (guarded linking), but what it took in at compile time stays: macros expanded, :inline and definline bodies, ^:const
+  values, and the classes of A's types, records, protocols and interfaces (defined anew when A is evaluated).
+
+  arbace_tool (bin/lib/tools.bash) loads such a B from the checkout too (bin/lib/whole-load.ae); a script that starts the executable
+  itself does not. By hand: ARBACE_PATH=test EXE -m stage0.mixed ROOT.
+
+  -main ROOT   the executable's embedded sources against ROOT's: the changed namespaces; the equal ones that require a changed one
+               and run compiled; for each, what of the changed ones it names that is taken in at compile time. A macro, an
+               :inline or a constant counts when its own text, or a definition its closure names, changed (it is reached by name,
+               over every namespace read). TYPE rows: a class defined anew that the compiled namespace names, with each
+               instance? of it (false, silently, where a cast throws). The last line sums up."
+  (:require [arbace.java.io :as io] [arbace.string :as str] [arbace.walk :as walk])
+  (:import [arbace.lang LispReader$Resolver]))
+
+(def ^:private resolver
+  (reify LispReader$Resolver (currentNS [_] 'user) (resolveClass [_ s] s) (resolveAlias [_ s] s) (resolveVar [_ s] s)))
+
+(defn- forms [text f]
+  (binding [*reader-resolver* resolver *read-eval* false]
+    (let [r (java.io.PushbackReader. (java.io.StringReader. text) 64) eof (Object.)]
+      (loop [out []]
+        (let [x (try (read {:eof eof :read-cond :allow} r) (catch Exception e (throw (ex-info (str f ": " (.getMessage e)) {}))))]
+          (if (identical? x eof) out (recur (conj out x))))))))
+
+(defn- plain
+  "A form as text, its metadata with it, the reader's generated names numbered in their order."
+  [x]
+  (let [s (binding [*print-meta* true *print-length* nil *print-level* nil] (pr-str x)) seen (atom {})]
+    (str/replace s #"(p\d+__|rest__|__)\d+(#|__auto__)"
+                 (fn [[m]] (or (@seen m) (let [n (str "G" (count @seen))] (swap! seen assoc m n) n))))))
+
+(defn- syms "Every symbol of a form, its metadata's too." [x]
+  (let [out (java.util.HashSet.)]
+    ((fn w [x]
+       (when-let [m (and (instance? arbace.lang.IObj x) (meta x))] (w m))
+       (cond (symbol? x) (.add out (if (= "user" (namespace x)) (symbol (name x)) x))
+             (map? x) (doseq [[k v] x] (w k) (w v))
+             (coll? x) (doseq [y x] (w y))
+             :else nil)) x)
+    (set out)))
+
+(def ^:private type-heads '#{deftype defrecord defprotocol definterface gen-interface defclass deftype*})
+
+(defn- read-ns
+  "{:ns :requires #{ns} :alias {alias ns} :refer {sym ns} :defs {name {:text :kind :syms}} :all #{sym}} of a source."
+  [text f]
+  (let [fs (forms text f) nsf (first (filter #(and (seq? %) (= 'ns (first %))) fs))
+        specs (for [c nsf :when (and (seq? c) (#{:require :use} (first c))) s (rest c)] (if (vector? s) s [s]))
+        flat (mapcat (fn [[p & more :as s]] (if (and (seq more) (not (keyword? (first more)))) (for [q more] (let [q (if (vector? q) q [q])] (into [(symbol (str p "." (first q)))] (rest q)))) [s])) specs)
+        defs (for [x fs :when (and (seq? x) (symbol? (first x)) (symbol? (second x)) (str/starts-with? (name (first x)) "def"))]
+               (let [h (first x) n (second x) m (merge (meta n) (when (map? (nth x 3 nil)) (nth x 3)) (when (map? (nth x 2 nil)) (nth x 2)))]
+                 [(symbol (name n)) {:text (plain x) :syms (syms x)
+                                     :kind (cond (= 'defmacro h) :macro (or (= 'definline h) (:inline m)) :inline (type-heads h) :type (:const m) :const :else :other)}]))]
+    {:ns (second nsf) :requires (set (map first flat)) :alias (into {} (for [[n & o] flat :let [a (:as (apply hash-map (take (* 2 (quot (count o) 2)) o)))] :when a] [a n]))
+     :refer (into {} (for [[n & o] flat :let [r (:refer (apply hash-map (take (* 2 (quot (count o) 2)) o)))] :when (coll? r) s r] [s n]))
+     :defs (reduce (fn [m [n d]] (if-let [o (m n)] (assoc m n (merge-with (fn [a b] (cond (string? a) (str a b) (set? a) (into a b) (= a :other) b :else a)) o d)) (assoc m n d))) {} defs)
+     :all (syms (seq fs)) :forms fs}))
+
+(def ^:private tool-sources
+  "RT.toolSource's list (arbace/lang/RT.ae): the embedded sources a checkout's changed copy is loaded instead of."
+  #"arbace/(j2g|repr|build|c2j|go|c|cpp|scheme|python|classes)/.*|arbace/(c|python)")
+
+(defn- target "The definition [ns name] a symbol names inside namespace m, or nil." [nss m s]
+  (let [n (namespace s) nm (symbol (name s))
+        q (if n (get (:alias m) (symbol n) (symbol n)) (get (:refer m) s (:ns m)))]
+    (when (get-in nss [q :defs nm]) [q nm])))
+
+(defn- instance-tests [m munged tname]
+  (let [out (atom 0)]
+    (walk/postwalk (fn [x] (when (and (seq? x) (#{'instance? 'satisfies? 'extends?} (first x)) (symbol? (second x))
+                                      (let [s (str (second x))] (or (= s (str munged "." tname)) (= s tname) (str/ends-with? s (str "/" tname))))) (swap! out inc)) x)
+                   (seq (:forms m)))
+    @out))
+
+(defn -main [root]
+  (let [base (io/file root "arbace")
+        files (for [^java.io.File f (sort (file-seq base)) :when (and (.isFile f) (str/ends-with? (.getName f) ".ae"))
+                    :let [rel (str "arbace/" (.relativize (.toPath base) (.toPath f)))]
+                    :when (re-matches tool-sources (subs rel 0 (- (count rel) 3)))] [rel f])
+        got (for [[rel f] files :let [r (io/resource rel) jar? (and r (= "jar" (.getProtocol r)))] :when jar?] [rel (slurp f) (slurp r)])
+        nss (into {} (for [[rel t _] got :let [m (read-ns t rel)] :when (:ns m)] [(:ns m) (assoc m :rel rel)]))
+        olds (into {} (for [[rel t o] got :when (not= t o) :let [m (read-ns o rel)]] [(:ns m) m]))
+        changed (set (keys olds))
+        ;; the changed, added and removed definitions, and every definition whose closure names one
+        edited (set (for [n changed :let [a (:defs (olds n)) b (:defs (nss n))] d (into (set (keys a)) (keys b)) :when (not= (:text (a d)) (:text (b d)))] [n d]))
+        all (merge-with (fn [a b] (update a :defs #(merge (:defs b) %))) nss (select-keys olds changed))
+        edges (into {} (for [[n m] all [d x] (:defs m)] [[n d] (disj (set (keep #(target all m %) (:syms x))) [n d])]))
+        tainted (loop [t edited] (let [u (into t (for [[k ds] edges :when (and (not (t k)) (some t ds))] k))] (if (= u t) t (recur u))))
+        reach (fn [n] (loop [seen #{} q [n]] (if-let [x (first q)] (recur (conj seen x) (into (vec (rest q)) (remove seen (:requires (nss x))))) (disj seen n))))
+        mixed (sort (for [n (keys nss) :when (not (changed n)) :let [r (reach n)] :when (some changed r)] n))
+        rows (for [b mixed :let [m (nss b) used (set (keep #(target all m %) (:all m)))]
+                   row (concat
+                         (for [[n d :as k] (sort used) :let [kind (get-in all [n :defs d :kind])] :when (and (tainted k) (#{:macro :inline :const} kind))]
+                           [:silent (str "SILENT " b ": " (name kind) " " n "/" d (if (edited k) ", changed" ", reaches a changed definition"))])
+                         (for [a (sort changed) [d x] (sort-by key (:defs (nss a))) :when (= :type (:kind x))
+                               :let [mu (str/replace (str a) "-" "_") cls (symbol (str mu "." d))
+                                     names? (or ((:all m) cls) (contains? used [a d]) (and ((:all m) d) ((:all m) (symbol mu)) (not= b a)))] :when names?
+                               :let [i (instance-tests m mu (str d))]]
+                           [(if (pos? i) :test :type) (str "TYPE   " b ": " cls (if (edited [a d]) ", changed" ", defined anew") ", " i " instance tests")]))] row)
+        c (frequencies (map first rows))]
+    (println (str (count got) " embedded tool sources; changed " (count changed) ": " (str/join " " (sort changed))))
+    (println (str "equal and compiled, requiring a changed one: " (count mixed)))
+    (doseq [b mixed :let [r (filter changed (reach b)) d (filter changed (:requires (nss b)))]] (println (str "  " b " <- " (if (seq d) (str/join " " (sort d)) "(indirectly) ") (when (> (count r) (count d)) (str " +" (- (count r) (count d)) " further")))))
+    (println (str "changed definitions: " (count edited) "; taken in at compile time among the changed and what reaches them: "
+                  (pr-str (frequencies (keep #(#{:macro :inline :const} (get-in all [(first %) :defs (second %) :kind])) tainted)))
+                  "; types: " (str/join " " (for [[n d :as k] (sort edited) :when (= :type (get-in all [n :defs d :kind]))] (str n "/" d)))))
+    (doseq [[n d :as k] (sort tainted) :let [kd (get-in all [n :defs d :kind])] :when (and (#{:macro :inline :const} kd) (changed n))] (println (str "  " (name kd) " " n "/" d (if (edited k) " changed" " reaches a changed definition"))))
+    (doseq [[_ l] rows] (println l))
+    (println (str "stage0.mixed: " (count mixed) " mixed, " (c :silent 0) " silent, " (+ (c :type 0) (c :test 0)) " types defined anew and named, " (c :test 0) " of them tested by instance?"))
+    (flush) (System/exit 0)))
