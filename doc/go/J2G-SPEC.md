@@ -3763,7 +3763,8 @@ functions (`m/support-call-helpers`, `m/class-loader-resource-helpers`; `J2g_Cla
 rest): a loader's own override of the method first (a translated subclass's: `URLClassLoader`'s, a user's),
 else `ClassPathResources`' statics `getResource(ClassLoader, String)`, `getResources`, `getResourceAsStream` (the
 JDK's: getResource's URL opened, null when it cannot be) and `systemResource`, `systemResources`,
-`systemResourceAsStream`, which `main.ae` roots. A world whose `ClassPathResources` lacks them (forms converted
+`systemResourceAsStream`, which `main.ae` roots (`class-path-resources-roots`: until clj-small-1230 the rule asked the
+translation's world before it was bound and never held, so that only `--program`, which roots every public member, had them). A world whose `ClassPathResources` lacks them (forms converted
 before A5) keeps the stubs (`m/class-loader-resource-ready?`). Since jvm-resources-1224 `Class.getResource` and
 `Class.getResourceAsStream` ask the class's own loader by the same functions (the bootstrap loader's for a class without one),
 the name resolved as `Class.resolveName` does, and `ClassPathResources` is the one lookup behind the three methods: a loader's
