@@ -2807,6 +2807,9 @@ delayintr's `delayintr.run` starts the program in the background and sends it SI
   oicapi now gives `fstat` and `close` the host's too (errno set through musl's `__errno_location`): a stub's descriptor is the
   process's, as OCaml's `Unix.file_descr` is (fdstatus_aux.c's `fstat` of the inherited descriptors); crt's own table holds the
   standard streams alone.
+  (2026-12-30) These functions are put in musl's place by name, so cnodes.ae links with the aliases' names in the program
+  (`arbace.c.build/*by-name*`, as `bin/ci nodes --by-name`): musl's `fstat` is an alias of `__fstat`, and since C's link resolves
+  aliases (item 281, 0d15df68ff) its name was gone and cloexec's helper found every descriptor closed. `bin/oi host-fds` holds it.
 - oi's driver opens Go's poller (epoll and its eventfd) at its start while descriptors 3 to 63 are held (`highPoller`): OCaml's runtime
   holds no descriptor beyond the standard streams, so a program's descriptors are the lowest free ones and a program exec'd by
   another sees exactly what it inherited; before, the poller took the descriptor cloexec's `O_CLOEXEC` file had freed in the exec'd

@@ -16,7 +16,9 @@
 #                                  repr/go and built by TamaGo's go into .tmp/oi/bin/oi (kept by the forms'
 #                                  hash); OI_GO_SRC=DIR builds from a Go tree instead (development)
 #   bin/oi test                    go vet and go test on the printed package (its _test files' forms; the golden
-#                                  data in test/ocaml/oi/testdata/)
+#                                  data in test/ocaml/oi/testdata/), then host-fds
+#   bin/oi host-fds                a C program run by oi (oi cmain, as a test's helper) sees the descriptors the process was started
+#                                  with, with its negative control (test/ocaml/host-fds.c)
 #   bin/oi fma-check [--record]    queue 675 (674-Q3 (a), 674-Q4 (b)): oi's floats the reference's (OCaml on Alpine: C, unfused, musl's
 #                                  libm) on every host: tools/fmacheck over go/arbace/oi, oicapi and libm as printed (every float product
 #                                  a conversion of itself), its negative control (caml_mul_float's conversion taken out must be found),
@@ -811,7 +813,23 @@ cmd_build_locked() {
 cmd_test() {
   cmd_build
   (cd "$OI_DIR/mod" && GOCACHE=$OI_DIR/gocache GOFLAGS=-p=4 GOMAXPROCS=4 CGO_ENABLED=0 GOTOOLCHAIN=local GOENV=off "$GO" vet ./oi/... && \
-    GOCACHE=$OI_DIR/gocache GOFLAGS=-p=4 GOMAXPROCS=4 CGO_ENABLED=0 GOTOOLCHAIN=local GOENV=off "$GO" test ./oi)
+    GOCACHE=$OI_DIR/gocache GOFLAGS=-p=4 GOMAXPROCS=4 CGO_ENABLED=0 GOTOOLCHAIN=local GOENV=off "$GO" test ./oi) && cmd_host_fds
+}
+
+# (proof-cures-1230) a C program of oi's (oi cmain, a test's helper) sees the descriptors the process was started with: started with 5 open
+# and 6 closed, its fstat says so, EBADF for 6. Control: the same program without its aliases' names (cnodes.ae's *by-name*: musl's fstat is
+# an alias of __fstat) finds 5 closed, since the host's fstat is then put nowhere: lib-unix/common/cloexec's fault of 2026-12-29
+cmd_host_fds() {
+  local d=$OI_DIR/host-fds nodes got; [ -x "$EXE" ] || cmd_build
+  rm -rf "$d"; mkdir -p "$d"
+  nodes=$(cstubs_nodes "$root/test/ocaml" host-fds.c --program 2> "$d/err") || { grep -v '^Reflection\|^Auto-boxing\|recur arg' "$d/err" >&2; die "host-fds: cnodes"; }
+  grep -v '^(fnalias \|^(fn [0-9]* "fstat")$' "$nodes" > "$d/unnamed.nodes"
+  got=$("$EXE" cmain "$nodes" 5< "$root/test/ocaml/host-fds.c" 6<&- | sed -n 's/^\([0156]\) //p' | tr '\n' ',')
+  [ "$got" = "open,open,open,closed EBADF," ] || die "host-fds: 0, 1, 5 and 6 are $got want open,open,open,closed EBADF,"
+  got=$("$EXE" cmain "$d/unnamed.nodes" 5< "$root/test/ocaml/host-fds.c" 6<&- | sed -n 's/^5 //p')
+  [ "$got" = "closed EBADF" ] || die "host-fds: control: without the aliases' names 5 is '$got', want closed EBADF"
+  rm -rf "$d"
+  echo "ok   host-fds: descriptor 5 open and 6 closed as the process was started; control caught"
 }
 
 # fma_check [--record]: bin/oi fma-check (queue 675, si's and pyi's fma-check's way)
@@ -2493,6 +2511,7 @@ case $cmd in
   stdlib) [ $# -eq 0 ] || [ "$1" = --ocamlc ] || die "usage: bin/oi stdlib [--ocamlc]"; cmd_stdlib ;;
   build) cmd_build ;;
   test) cmd_test ;;
+  host-fds) cmd_host_fds ;;
   fma-check) fma_check "$@" ;;
   run) if [ "${1:-}" = --ocdump ]; then shift; cmd_run "$@"; else cmd_run_native "$@"; fi ;;
   run-native) cmd_run_native "$@" ;;
