@@ -686,6 +686,33 @@ sc p1 p2 nosuch bad -- --step 2 && no "N9: scheme --only of a name of none, one 
   || { grep -q '^   FAIL core-kernel scheme check p2: named' "$t/sc.out" && grep -q '^   FAIL core-kernel scheme check nosuch: named' "$t/sc.out" \
          && grep -q '^   FAIL core-kernel scheme check bad: named' "$t/sc.out" && grep -q '^   no-dump bad: the expansion fails' "$t/sc.out" && [ ! -f "$t/sc.judged" ] \
          && ok "N9: scheme --only: a name of none, one --step leaves out and one of no dump fail by name, nothing judged" || no "N9: scheme --only, not by name: $(tail -4 "$t/sc.out")"; }
+# a program whose expansion fails, judged by si's own judge over the checkout's programs.edn, golden outputs and record
+# (scheme_nodump_held, proof-cures-1230): ID STATUS ERROR, what the expansion left (its stdout empty)
+scn() {
+  rm -rf "$t/scn"; mkdir -p "$t/scn/log"; local nm=${1//\//__}
+  echo "$2" > "$t/scn/log/$nm.rc"; : > "$t/scn/log/$nm.out"; printf '%s\n' "$3" > "$t/scn/log/$nm.err"
+  printf '%s\tno-dump\tthe expansion fails: status %s: %s\n' "$1" "$2" "$3" > "$t/scn/no-dump.tsv"
+  ( eval "$(fn scheme_nodump_held "$here/bin/lib/core/scheme")"; root=$here; cd "$here" && scheme_nodump_held "$t/scn" check ) > "$t/scn.out" 2>&1
+}
+scn_ok() { if scn "$@" && grep -q "^   ok   $1: no dump" "$t/scn.out"; then ok "N9: scheme, no dump: $1 ends as si's record says"; else no "N9: scheme, no dump: $1: $(tail -2 "$t/scn.out")"; fi; }
+scn_bad() { # NAME WORDS ID STATUS ERROR: a FAIL by the program's name, WORDS among what the judge found
+  local name=$1 words=$2; shift 2
+  if scn "$@"; then no "N9: scheme, no dump: $name passed"
+  elif grep -q "^   FAIL $1: no dump" "$t/scn.out" && grep -q "$words" "$t/scn.out"; then ok "N9: scheme, no dump: $name fails by name"
+  else no "N9: scheme, no dump: $name, not by name: $(tail -3 "$t/scn.out")"; fi
+}
+sc_lib='Exception in expander: cannot locate library in library-path with irritant'
+scn_ok racket/run 255 "$sc_lib (tests r6rs run)"      # :non-pass in the record, its item of the class :suite-ill-formed
+scn_ok larceny/cpoint 255 "$sc_lib (err5rs records inspection)"   # :pass, the golden's expected error
+for st in 124 126 127 137; do                         # a time limit, not started (twice), a signal: each by both judges
+  scn_bad "racket/run's status $st" "no-report racket/run status $st" racket/run $st "$sc_lib (tests r6rs run)"
+  scn_bad "larceny/cpoint's status $st" "crash larceny/cpoint status $st" larceny/cpoint $st "$sc_lib (err5rs records inspection)"
+done
+scn_bad "racket/run's other error" 'no-report racket/run status 255: .*(other lib)' racket/run 255 "$sc_lib (other lib)"
+scn_bad "larceny/cpoint's other error" 'error-differs larceny/cpoint' larceny/cpoint 255 'Exception in car: 1 is not a pair'
+scn_bad "a suite's program si runs" 'no-report racket/base status 255' racket/base 255 "$sc_lib (tests r6rs run)"
+scn_bad "a golden program si runs" 'crash si/amb status 255' si/amb 255 "$sc_lib (tests r6rs run)"
+scn_bad "a program the record lacks" 'nosuch/program' nosuch/program 255 "$sc_lib (tests r6rs run)"
 mkdir -p "$t/gr/bin/lib" "$t/gr/forms/go/test"; echo 'arbace_host_exe() { echo exe; }' > "$t/gr/bin/lib/host.bash"
 printf 'ok\ta.go\nok\tb.go\n' > "$t/gr/forms.tsv"; echo '(ns a)' > "$t/gr/forms/go/test/a.ae"
 gr() { # IDS...: run_go_run --only IDS (a has forms, b none); output in $t/gr.out, $t/gr.lowered when lowered
