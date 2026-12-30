@@ -601,7 +601,7 @@ int main(int argc, char **argv) {
   if (argc > 1 && argv[1][0] == 'b') return (int)(bench(2000) & 0x7f);
   if (argc > 1 && argv[1][0] == 'k') return (int)(kernel(4000) & 0x7f);
   if (argc > 1 && argv[1][0] == 'f') return (int)((long)fbench(2000) & 0x7f);
-  if (argc > 1 && argv[1][0] == 'p') return (int)(kernel(100000) & 0x7f);
+  if (argc > 1 && argv[1][0] == 'p') return (int)(kernel(300000) & 0x7f);
   if (argc > 1 && argv[1][0] == 'w') return (int)(wbench(2000) & 0x7f);
   if (argc > 1 && argv[1][0] == 'c') return (int)((long)cbench(2000) & 0x7f);
   if (argc > 1 && argv[1][0] == 'B') return bitsneg();
