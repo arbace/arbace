@@ -5623,3 +5623,28 @@ Checks: `test/homogeneity/control.bash`, all held (an empty listing, an uncovere
 - **Held by** test/core/fpflags/moves.c against gcc 15.2's lines (-O0 and -O2 the same): copies, structs, arguments, results, select, volatile, atomic, variable arguments, in float, double and long double. The control `--f32-look` fails on image and executable. The 168 torture programs with floats: equal.
 - **The timer.** Nothing was lost: a text image's functions are checked at their first entry, and a first printf brings in about 30,000 instructions, 50 to 62 ms measured, against a timer of 50 ms. `bin/core-kernel native` now runs a program whose unit holds musl's `setitimer` from its sealed image, where the check has been done before the start (under 1 ms). The test and its limit are unchanged (doc/core/BACKEND-PILOT.md §35.5).
 - **Found beside it, not cured, pinned:** the passes' inliner rounds a float parameter and result by a conversion, which quiets a signaling NaN (since 85f724a771). fp-flags holds the four lines that differ from gcc's and fails when they no longer do. The passes are off by default.
+
+## 2026-12-30 05:48 UTC: j2g's roots of ClassPathResources held only with --program (clj-small-1230)
+
+- The proof row r3.18 (`bin/core-kernel clojure-emit --run`) was red: both small programs ended at arbace/core.ae:7399, where
+  `*arbace-version*` calls `getResourceAsStream` by reflection, on the stub "j2g: not translated:
+  jdk.internal.jrt.ClassPathResources.getResourceAsStream".
+- Cause: arbace.j2g.main's rule that roots ClassPathResources' statics asked `m/hand-written?` while the roots are made, before the
+  translation's world (`m/*w*`) is bound; there it is false of every class. The rule has held in no run of this repository.
+  `--program` roots every public member and so had the methods anyway. 358dac4089 (jvm-resources) sent the reflective
+  getResourceAsStream through them, where it had read the host's resource itself; that showed the fault.
+- Exposed: a translation from a few roots (`bin/j2g --root`). A Java class of one method calling getResourceAsStream directly,
+  translated with `--root 'g.Main#main'`, had the stub before and has the method after (the Go forms read, not built). Not exposed:
+  `bin/arbace-go --build` and `--build-program`, which pass `--program` (the gate build's forms of 12-29 hold no such stub).
+- Cure 0b82a511d1: the rule is a function of jrt's classes, `class-path-resources-roots`; j2g-unit's `resources` requires every static
+  the support functions call among the roots with no world bound, and fails when the rule asks `m/hand-written?` again. Alternative
+  not taken: `--root` in the row alone, which leaves the rule dead and other small programs with stubs.
+- The row's stages after it: 223 of 223 recorded cases, zip 24 of 24 and the 330 calls as evaluated, on both sides; the mutant caught.
+- goforms.edn renewed by hand from the stage's printed counts (it has no --record): arbace.core nesting 55 to 54 and uses 193 to 195,
+  cr9.forms uses 43 to 42, cr9.records uses 29 to 28. The record's commit 681854222c, emitted again and translated by today's j2g,
+  gives the new numbers of arbace.core and cr9.records and the old one of cr9.forms. So the first two moved with j2g: agent and
+  send-via by 9f9a9c312a (jrt/NNAfter); one nesting of arbace.core and the one of cr9.records are not traced to a commit. cr9.forms
+  moved with the captures' order (5ff8164c6d in the core, 600199349c in c2j; with both undone its constructors differ in two
+  classes, not one).
+- arbace/j2g is part of the executables' key: the gate build and what is keyed by it are made again. The roots of a `--program` run
+  are the same set, by reading: the statics are public and already roots.
