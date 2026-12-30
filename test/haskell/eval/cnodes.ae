@@ -9,6 +9,7 @@
 ;; cnodes); the exit status 0, else 1
 ;; with ci's reason (read-error, check-error, refused) on the standard error.
 (require '[arbace.c.run :as run]
+         '[arbace.c.build :as build]
          '[arbace.c.runtime :as rt]
          '[arbace.c.musl :as musl]
          '[arbace.repr.c.host :as host]
@@ -61,9 +62,15 @@
                    (when-not (= :ok (:status u)) (fail (str "refs: " (name (:status u)) ": " (:message u))))
                    (conj glue u)))
                glue)
-        r (try {:text (rt/link-text lib (into us glue))}
+        ;; hsi calls it by name (go/arbace/hs/cprog.ae's cFunc: a foreign call's target, cFirst's allocator), so its aliases' names stay in
+        ;; it, as in bin/ci nodes --by-name: musl's malloc and fstat are aliases, and without its name malloc was hsi's own, whose block
+        ;; the C's free took for musl's (proof-cures-1230)
+        r (try {:text (binding [build/*by-name* true] (rt/link-text lib (into us glue)))}
                (catch arbace.lang.ExceptionInfo e
-                 {:refused (or (:ci/refused (ex-data e)) :error) :message (.getMessage e)}))]
+                 {:refused (or (:ci/refused (ex-data e)) :error) :message (.getMessage e)}))
+        named (set (map second (re-seq #"(?m)^\(fn \d+ \"([^\"]*)\"\)" (or (:text r) ""))))]
+    (doseq [f (concat ["malloc" "calloc" "realloc" "free"] wanted) :when (and (:text r) (not (named f)))]
+      (fail (str "refused (:unnamed): the node program has no function named " f ", which hsi calls by name")))
     (if (:text r)
       (do (spit out (:text r)) (System/exit 0))
       (fail (str "refused (" (name (:refused r)) "): " (:message r))))))
