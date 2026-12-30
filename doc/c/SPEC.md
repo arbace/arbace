@@ -1831,8 +1831,10 @@ LLVM's lowering for llvmi (arbace.cpp.lower's `*ci*`) wrote its own `va_start` (
 `va_list`) and passed a `va_list` to libc's v* functions as its overflow_arg_area; C++'s (cppi) read clang's inline va_arg
 fields through `cx$va_f0` .. `cx$va_f3` defined onto that cursor. Both now take ci's `va_list` as the IR's own SysV `va_list`:
 llvmi lowers `llvm.va_start`, `va_end` and `va_copy` to the builtins and passes a `va_list` as its address, as for gcc, and
-cppi's macros are the fields' addresses, as for gcc. cc's checker types `va_list` as `void *`, so the annotations of a file
-whose items print a `va_list`'s type differ from cc's there: the class `cc-va-list` (`bin/ci annotations`).
+cppi's macros are the fields' addresses, as for gcc. A native in Go that C gives a `va_list` reads the cursor at the tag's 8
+too: pyi's `Py_VaBuildValue` alone (pydt-1230; it had kept the old model, and failed once its C was built again). cc's
+checker types `va_list` as `void *`, so the annotations of a file whose items print a `va_list`'s type differ from cc's
+there: the class `cc-va-list` (`bin/ci annotations`).
 
 `__builtin_huge_vall ()` is a `long double` (queue 874). The rest of the builtins in scope for eval and AOT is C5's list (the corpora's and
 musl's); a builtin outside it is a class `builtin` (deferred): since queue 854 (after-tag 151) the builder refuses a call of a
