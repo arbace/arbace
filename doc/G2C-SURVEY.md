@@ -9,7 +9,7 @@ then G0-G2 are done (`arbace/g2c/`, `tools/godump`, `tools/gocmp`, `bin/g2c`, no
 and `bin/g2a` since 2026-10-11; spec
 [go/SPEC.md](go/SPEC.md), the round trip in `bin/gate --full`), Go's BSD-3-Clause is in
 `LICENSE.md` (§9, question 8), and B1 was replanned as B1a, a static executable through c2g
-(now a2g) and jrt, and B1b, the box ([go/B1-PLAN.md](go/B1-PLAN.md), [go/BOX-SURVEY.md](go/BOX-SURVEY.md)).
+(now a2g) and jrt, and B1b, the box ([go/B1-PLAN.md](go/B1-PLAN.md), [go/BOX-SURVEY.md](https://github.com/arbace/arbace-2026/blob/arbace-2026-final/doc/go/BOX-SURVEY.md)).
 The experiments it cites ran in `.tmp/g2c/` (§10).
 
 g2c is a Go → Clojure mechanism, the counterpart of j2c (`arbace/j2c/`,

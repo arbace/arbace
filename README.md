@@ -1,251 +1,211 @@
 # Arbace
 
-Arbace is a Clojure derivative written entirely in symbolic expressions.
+**Arbace is a Lisp that reads programs of other languages into its own data, runs them, compiles them, and prints them back as source text.**
 
-An AI agent can already take any piece of software and make sense of it. Arbace intends to be a more formal representation of
-the ideas the software culture has evolved over the last decades, which sooner or later may serve as a framework for tools that
-make sense of any software **at scale**, **with precision** and **with reproducibility**, for the benefit of humans and AI agents
-alike: eighteen languages (its crops) read into one representation, evaluated, compiled ahead of time and printed back byte for
-byte, each checked over whole real corpora by the tests' own verdicts, with every external input pinned and the whole derivation
-recorded so it can be repeated.
+It comes from Clojure. A C file, a Python module or a Java class becomes nested lists, which we call **forms**. A program can be read, changed and checked as forms by the same tools, whatever language it was written in.
 
-- **Extended to represent its own implementation.** Clojure gained the Java forms
-  ([spec](doc/classes/SPEC.md)): every construct of a Java class file as idiomatic Clojure
-  (`defclass`, `method`, `switch`, `label`, ...). With them, and the Java → Java forms converter
-  repr/java, Clojure's Java half became Clojure too. Arbace is that vendored Clojure, all `.ae`,
-  bootstrapping itself in stages that rebuild each other byte for byte and pass Clojure's whole
-  test suite.
-- **Modernized for Java 26.** `invokedynamic` call sites for reflection, keywords and `str`, the
-  JDK's AOT cache (a launch in about 0.2 s), a self-contained `jlink` image, an opt-in
-  virtual-thread executor, and every class checked by the JDK's verifier (benchmarks:
-  [BENCHMARKS.md](https://github.com/arbace/arbace-2026/blob/arbace-for-java-26/doc/BENCHMARKS.md),
-  on the branch `arbace-for-java-26`).
-- **Evolving to represent its runtime too, down to the bare metal.** Arbace is leaving the JVM
-  and the `.class` format behind: a standalone ecosystem whose language is Clojure plus forms for
-  Java (kept usable at the source level through repr/java) and later Go. Its runtime is already a
-  static Go executable, translated from Arbace's own sources and a part of the JDK's. The goal
-  is a self-sustaining REPL in a virtual sandbox, written in Arbace all the way down to the ISA,
-  in the way of Go and TamaGo: /dev/kvm on amd64 and Hypervisor.framework on arm64.
+The purpose: an AI agent can already take any piece of software and make sense of it. Arbace intends to be a more formal representation of the ideas that the software culture has evolved over the last decades. Sooner or later it may
+serve as a framework for tools that make sense of any software at scale, with precision and with reproducibility, for the benefit of humans and AI agents alike.
 
-The derivation is done once, by hand, and recorded as it goes ([journal](doc/JOURNAL.md)), so it
-can be repeated. Prior art: [Clojure](https://github.com/clojure/clojure),
-[jdk26u](https://github.com/openjdk/jdk26u), [Go](https://github.com/golang/go),
-[TamaGo](https://github.com/usbarmory/tamago), [Joker](https://github.com/candid82/joker).
+Two other repositories are built on it:
 
-**This repository began on 2026-12-14 with no history** (the great-great milestone, doc/GREAT-GREAT-SURVEY.md): its first
-commit is the tree of the tag `arbace-2026-final` of [arbace-2026](https://github.com/arbace/arbace-2026), the repository that
-keeps the whole history (commit `f24b1345a3526401bb435204737429e77f9d41b3`, tree `955ca43229fb95baf7f20da1b4c025ac796c6215`; the same tree object, checkable with
-one shallow fetch of the tag), and its second commit trims the side parts: the box and the UI experiments
-([doc/ARBACE-2026.md](doc/ARBACE-2026.md)). The frozen branches and every tag this README names before
-`arbace-reaps-18-crops-v1` are arbace-2026's, and a commit SHA cited in a kept document names an arbace-2026 commit
-(`bin/arbace-2026 show SHA:PATH`).
+- [kernel-demo](https://github.com/arbace/kernel-demo): the Linux kernel's C files translated to Rust, and the kernel booted.
+- [lisp-machine](https://github.com/arbace/lisp-machine): a machine where Arbace is the only program on a Linux kernel.
 
-## Arbace for Java 26
+## What is there, and what is not
 
-The branch `arbace-for-java-26` preserves the final state of Arbace on the JVM, binary compatible
-with the Java ecosystem, before main leaves the JVM behind. Its releases are tags:
-`arbace-for-java-26-v1` (the freeze), `-v2` (a fix), `-v3` (for the server side: a runtime
-image of `java.base` and `jdk.unsupported` only, and an Alpine package, `arbace-java26`, with
-the commands `arbace` and `arb`) and `-v4` (`reduce` without an init over an
-`IReduceInit`-only reducible, `bean`'s key order). [doc/FREEZE.md](https://github.com/arbace/arbace-2026/blob/arbace-for-java-26/doc/FREEZE.md)
-and [doc/ALPINE.md](https://github.com/arbace/arbace-2026/blob/arbace-for-java-26/doc/ALPINE.md) on
-the branch describe what it holds, how to build, run and verify it, and its known limits.
+| there today | not there |
+|---|---|
+| Eighteen languages, each read, run, compiled and printed (the table below) | Every program of these languages. What is refused, or answers differently, is listed: [doc/core/LIMITS.md](doc/core/LIMITS.md) |
+| One program for Linux, on x86-64 and arm64, that builds itself again from its own sources | A download of that program. You build it, and that takes much memory ("Try it") |
+| A C compiler, an assembler and a linker of our own for x86-64, arm64 and 32-bit x86. On x86-64 they make a Linux kernel that boots | A replacement for gcc: the code is larger and slower, and only what the kernel and our tests need has been tried |
+| Checks for each language against its own test suites, with every failure in a list with its reason | A stable language or a stable command line. Names and options still change, and there are no numbered releases |
+| Clojure's own test suite, run on Arbace | Java's class files in the main program: Arbace's executable has no JVM. Clojure libraries are used from their sources |
+| The full record of how it was made: [doc/JOURNAL.md](doc/JOURNAL.md) | A manual. The pages of `doc/` are working notes, written for those who build Arbace; [doc/README.md](doc/README.md) says where to begin |
 
-Main no longer builds the JVM Arbace (since standalone S4, the milestone `arbace-seed-is-go-v1`). The
-frozen jar of `arbace-for-java-26-v4`, built from its tag and pinned by hash, stays main's
-reference for the Go build's differential tests ([doc/go/ORACLE.md](doc/go/ORACLE.md)) and the
-JVM's records (j2g's edge, the data generators). repr/java's Java front end is javac itself, held
-as Java forms and run by Arbace (javac on Arbace, a tool executable built from them): since the
-milestone JN6 (2026-10-21) nothing of repr/java starts a JVM
-([doc/classes/JAVA-FRONTEND-SURVEY.md](doc/classes/JAVA-FRONTEND-SURVEY.md)).
+It is developed on one host with Alpine Linux, and arm64 on a second one. Other systems have not been tried. macOS and Windows are not supported.
 
-## Arbace for Golang
+## The languages
 
-The branch `arbace-for-golang` (tag `arbace-for-go1.27.1-v1`, 2026-10-11) holds Arbace as one
-static executable for Linux, amd64 and arm64, with no JVM ([doc/go/B1-PLAN.md](doc/go/B1-PLAN.md),
-milestone B1a): j2g (c2g on the branch) translates Arbace's runtime and the part of jdk26u it needs (`java.base`'s
-collections, concurrency, time, text, regex, files, sockets, processes and security basics,
-among others) into Go, built with TamaGo's go1.27.1; the evaluator analyses forms and runs them
-as compiled closures; the core namespaces are prepared at build time, so it starts in about 0.2
-s. On amd64 it is about 66 MB, passes Clojure's test suite as far as it runs (on its test build,
-with the suite's Java fixtures: 76 namespaces, 20,506 of 20,520 assertions) and matches the JVM
-on 22,232 of the oracle's 22,278 cases (42 of the rest need locale data beyond root and English,
-which the default build leaves out); it leaves out `gen-class`, XML, Java serialization and
-Swing. [doc/go/FREEZE.md](https://github.com/arbace/arbace-2026/blob/arbace-for-golang/doc/go/FREEZE.md)
-on the branch describes what it holds, how to build, run and verify it, and its known limits.
-Main builds it from its own seed (next section).
+"Read" means source text to forms, "print" means forms to source text. Most readers can also keep the layout and the comments; then the printed text is the same file, byte for byte.
 
-## The seed: Arbace builds itself
+| language | checked against | read | run | compiled | printed |
+|---|---|---|---|---|---|
+| Clojure 1.13 | Clojure's own test suite, and the answers of an older Arbace on the JVM | 909 | 21,124 (5 left out) | 834 (4 left out) | 1,031 |
+| Java 26 | the JDK's tests | 7,906 | 3,291 (65 left out) | 3,306 (50 left out) | 3,356 |
+| Go 1.27.1 | the tests of Go's distribution | 12,295 (67 left out) | 1,818 (20 left out) | 1,697 (141 left out) | 2,593 (129 left out) |
+| C (C23) | gcc 15.2's tests and the C library musl | 5,507, **11 not** (8 left out) | 2,649, **18 not** (4 left out) | 2,652, **18 not** (1 left out) | 4,826, **28 not** (2 left out) |
+| C++ (C++23) | g++ 15.2's tests; of the programs that run, every 25th | 6,266 (265 left out) | 81 (1 left out) | 81 (1 left out) | 3,883, **7 not** |
+| Scheme (R6RS, R7RS) | the tests of Chez and Chibi | 1,371 | 2,878 (5 left out) | 2,556 (3 left out) | 1,364 |
+| OCaml 5.5.0 | OCaml's tests | 3,162 | 607 (69 left out) | 607 (69 left out) | 3,082 |
+| Python 3.14.10 | CPython's tests of its library; compiled: programs of our own | 3,735, **1 not** | 43,883 (4,407 left out) | 151 | 2,796 (4 left out) |
+| JavaScript, with TypeScript | test262 and TypeScript's tests | 113,462 (71 left out) | 114,562 (6,459 left out) | 114,559 (6,457 left out) | 119,117 (137 left out) |
+| Rust 1.99.1 | rustc's tests; only 6 programs are held to rustc's runs on every level | 33,346 | 6 | 6 | 33,346 |
+| Haskell (GHC 9.14.1) | GHC's libraries and tests, and programs of our own | 2,690 | 952 (18 left out) | 139 | 1,345 |
+| LLVM IR 23.1.5 | LLVM's tests | 4,269 | 561, **1 not** | 561, **1 not** | 564 |
+| MLIR | MLIR's tests | 16,541 (1,027 left out) | 1,244 (12 left out) | 1,211 (10 left out) | 17,132 (676 left out) |
+| WebAssembly | the tests of its specification | 8,453, **1 not** | 63,060 (64 left out) | 63,063 (61 left out) | 2,949 |
+| Java class files | the JDK's classes | 135,034 | 5,624, **20 not** (76 left out) | 463 | 88,528 |
+| x86-64 assembly | LLVM's tests; run: programs of our own, against the processor | 25,255 | 198 | 111 | 195,791 (723 left out) |
+| arm64 assembly | LLVM's tests; run: Go's tests and programs of our own | 6,656 | 1,784 (5 left out) | 3,189 | 12,671 |
+| RISC-V assembly | LLVM's tests | 18,626 (4 left out) | 1,306 (5 left out) | 29,611 (806 left out) | 21,845 (2 left out) |
 
-Since standalone S4 (2026-10-12; the milestone `arbace-seed-is-go-v1`, 2026-10-13) the bootstrap needs no JVM
-([doc/STANDALONE-NOTES.md](doc/STANDALONE-NOTES.md), [doc/STANDALONE-SURVEY.md](doc/STANDALONE-SURVEY.md)).
-Its seed is Arbace's own Go program as Arbace printed it, `arbace-seed-go.tar.xz` (5.4 MB
-as xz at S4, 47 MB today, pinned by its SHA-256 in `seed/arbace-seed-go.tar.xz.sha256`; since GG1 a release asset,
-`seed-<id8>`, fetched by `bin/seed --fetch` from the places `seed/arbace-seed-go.tar.xz.url` lists; the Go toolchain that
-builds it, TamaGo's go1.27.1, pinned by the hash of its sources). Go's toolchain alone builds it into stage 0, an Arbace
-executable; stage 0 runs j2g and repr/go on Arbace's sources and prints and builds the program
-again; that program does the same, and the third generation is the second byte for byte (the
-fixpoint). The seed is that fixpoint's printed source, so the executable built from it rebuilds
-itself exactly (`bin/seed --verify`). The JDK's classes Arbace needs are committed as class
-forms (`jdk/`), converted once by repr/java. Since standalone S6 the program's namespaces are compiled
-to Go (`ARBACE_AOT=1`, the default; `ARBACE_AOT=0` evaluates them from an image, as before).
+The numbers are test cases that passed; what a case is differs from language to language (a file, a function, a program), so they can't be compared with each other. "Not": known failures, each in a list with its reason. "Left out": cases that we decided not to count,
+because they ask for something that Arbace doesn't mean to have, such as the messages of one compiler, or because they take too long. The numbers are from the records of 2026-12-30 ([test/reap/matrix.edn](test/reap/matrix.edn)); `bin/reap` prints them, with the reasons.
+**A full row does not mean that every program of the language works.** It means that these tests do.
+
+## Try it
+
+**What you need**
+
+- Linux on x86-64 or arm64, with `bash`, `git`, `curl`, `wget`, `xz`, `tar` and the GNU tools (`coreutils`, `findutils`, `grep`, `sed`, `awk`, `util-linux`).
+- **About 30 GB of free memory for the build.** Go compiles very large files here. With less, the system may stop the build.
+- About 10 minutes on a machine with 64 threads; the build used 44 minutes of processor time in all. A small machine needs correspondingly longer.
+- About 5 GB of disk: 0.9 GB for the checkout, the rest for the build and Go's cache.
+- Go 1.27.1 in the version of the TamaGo project, built from its sources: https://github.com/usbarmory/tamago-go. Another Go is refused: `bin/seed` compares the sources with [seed/goroot.sha256](seed/goroot.sha256).
+
+**Build it**
 
 ```sh
-bin/seed --check && bin/seed --build    # stage 0 from the seed: target/seed/amd64/arbace
-bin/arbace-go --build --pgo             # target/arbace-go/{amd64,arm64}/arbace, built by stage 0
-bin/arbace-go                           # a REPL (with rlwrap on a terminal); also -e '(+ 1 2)', a script
-bin/arbace-go --fixpoint                # G1 by stage 0, G2 by G1, G3 by G2: G2 = G3
-bin/seed --verify                       # the seed printed again from its commit, and identical
+git clone --depth 1 https://github.com/arbace/arbace
+cd arbace
+export ARBACE_GOROOT=/path/to/tamago-go    # without it, /root/tamago-go
+bin/seed --build                           # fetches the seed (49 MB) and builds it
 ```
 
-The same through `make` (`make help` lists every target, each one a script of `bin/`):
-`make stage0`, `make build`, `make repl`, `make fixpoint`, `make seed-verify`, `make gate`.
+The **seed** is Arbace's own program, printed as Go source. Go's compiler makes the first executable from it, `target/seed/amd64/arbace` (`arm64` on arm64). We call it **stage 0**. It is a complete Arbace, and every other command here uses it.
 
-## Arbace in the box
-
-The tags `arbace-box-amd64-v1`, `arbace-box-arm64-v1` (2026-10-12) and `arbace-inside-itself-v1` (2026-10-15), in arbace-2026, mark
-the same program built with TamaGo as the guest of a small monitor on /dev/kvm and Hypervisor.framework, and rebuilding itself
-inside it; the box left this repository at its trim, to become a project of its own (the parts the core still uses stay, entangled:
-CLAUDE.md, "Parked and entangled"; [doc/go/BOX-NOTES.md](doc/go/BOX-NOTES.md)).
-
-## Fifteen crops: read, eval, AOT and print
-
-The tag `arbace-reaps-15-crops-v1` (2026-12-08, on main) marks REAP for fifteen crops: Clojure, Java 26 (jdk26u
-`baf63fbe`), Go 1.27.1, C (C23, against gcc 15.2's testsuites, with musl 1.2.6), C++ (C++23, against g++ 15.2's
-testsuite), Scheme (R6RS and R7RS, against Chez 10.3.0 and Chibi 0.12.0), OCaml 5.5.0, Python (CPython 3.14.10's
-Lib/test), LLVM IR (llvm-project 23.1.5), Rust 1.99.1, Haskell (GHC 9.14.1's boot libraries), x86-64, arm64 and RISC-V
-assembly (LLVM 23.1.5's tables) and WebAssembly (the spec's testsuite at `92a3d806`). Each language is read into Arbace's
-forms, evaluated at the REPL, compiled ahead of time into the static executable and printed back to its source, judged
-against the language's own references recorded as data: no host toolchain runs at check time (the oracle tier runs
-them, by hand). `bin/reap` prints the matrix: its 60 cells all at 100% completeness, none failing, none by design,
-deferred or pending, the cases a level cannot apply to n/a on the user's rulings
-([doc/FULL-SUPPORT-SURVEY.md](doc/FULL-SUPPORT-SURVEY.md), "REAP v4's divergences"); `bin/crops-score` puts every crop at
-100% completeness, maturity and independence ([doc/CROPS-SCORE.md](doc/CROPS-SCORE.md)). No re-seed and no clean run, by
-the user's decision: the seed is `c8aea390` (2026-11-30), and the tag stands on the essential gate.
-
-## Four crops: read, eval, AOT and print
-
-The tag `arbace-reaps-4-crops-v1` (2026-11-07, on main) marks REAP for a fourth crop, C (C23, ISO/IEC 9899:2024,
-against gcc 15.2's testsuites, with musl 1.2.6; [doc/C23-SURVEY.md](doc/C23-SURVEY.md)), beside Clojure, Java 26
-and Go 1.27.1: C read into C forms by ports of a C front end's lexer, preprocessor and parser, interpreted at the
-REPL by ci, compiled ahead of time into Go, and printed back to C, on a seed that embeds it (`d5548e72`, verified).
-`bin/reap` prints the matrix; none of its 16 cells fails, and every case that does not pass is in a recorded class
-([doc/FULL-SUPPORT-SURVEY.md](doc/FULL-SUPPORT-SURVEY.md), "REAP v3's divergences", v2's beside it). C's cases
-passing: read 5,201, eval 2,111, AOT 2,120, print 4,768. The tag stands on an audited clean run of the four crops in a
-fresh clone over GT8's compressed corpora (`test/gate/clean-arbace-reaps-4-crops-v1.edn`: 234 steps passed clean,
-every audited one with its audit ok, over three runs in two nights).
-
-The tag `arbace-reaps-3-crops-v2` (2026-11-01, on main) marks REAP for Clojure, Java 26 and Go 1.27.1 as
-v1 did, and its second round: the same four levels, each language read into Arbace's forms, evaluated at the
-REPL, compiled ahead of time into the static executable, and printed back to its source, checked against the
-language's own reference (Clojure's suite, jdk26u's jtreg tests and the JDK's runs, `$GOROOT/test` against
-gc), now with the efficient gate (GT1-GT7) run clean at the tag. `bin/reap` prints the matrix; none of its 12
-cells fails, and every case that does not pass is in a recorded class ([doc/FULL-SUPPORT-SURVEY.md](doc/FULL-SUPPORT-SURVEY.md),
-"REAP v2's divergences", v1's beside it). Java's cases passing, v1 to v2: eval 1,683 to 1,848, AOT
-1,869 to 1,921, print 2,584 to 2,598; Clojure's deferred 11 to 1.
-
-The tag `arbace-reaps-3-crops-v1` (2026-10-27, on main) marks the first round, "REAP v1's divergences".
-
-## Go forms at the REPL
-
-The tag `arbace-interprets-go1.27.1-v1` (2026-10-20, on main) marks goi, Arbace's own interpreter
-of Go forms, complete at the REPL for Go 1.27.1 ([doc/go/GOI-SPEC.md](doc/go/GOI-SPEC.md)). Go is
-written as forms beside Arbace's own code, type-checked as go/types does, and run by goi:
-functions, methods, interfaces, goroutines and channels, generics (a generic function's var
-infers its type arguments at each call), and the standard library, partly compiled into the
-executable and partly interpreted from its own Go forms. Interpreted named types are real runtime
-types to compiled code and to reflect. Go values and Arbace values cross in both directions;
-a Go panic is an Arbace exception.
-
-Over `$GOROOT/test`, run against gc, 1,471 of its 1,837 programs pass, none fail. The other 366
-fall into recorded classes, 358 of them by design: programs that are not Go forms (syntax errors,
-assembly, cgo), gc's own diagnostics (optimizer flags, `-race`, its later phases), and goi's
-frames in traces, timing and speed (`bin/goi divergences`; GOI-SPEC, "v1's divergences"). goi
-passed the same check in the box at the tag (on amd64, and on arm64 in the emulated VM).
+**Use it**
 
 ```sh
-target/arbace-go/amd64/arbace
-user=> (ns go.demo (:require [arbace.go :as go]))
-go.demo=> (go/import [strings "strings"] [fmt "fmt"])
-go.demo=> (go/func Greet ^string [^string name] (+ "hello, " (strings/ToUpper name)))
-go.demo=> (Greet "go")
-"hello, GO"
-go.demo=> (go/type Point (struct ^int X ^int Y))
-go.demo=> (go/method String ^string [^Point p] (fmt/Sprintf "(%d,%d)" (.-X p) (.-Y p)))
-go.demo=> (go/eval (fmt/Println (lit Point 1 2)))
-(1,2)
-bin/goi check          # $GOROOT/test's programs interpreted against gc
-bin/goi divergences    # every program that does not pass, in its recorded class
+arb=$PWD/target/seed/amd64/arbace          # arm64: target/seed/arm64/arbace
+$arb                                       # the prompt; Ctrl-D ends it
+$arb -e '(+ 1 2)'                          # 3
 ```
 
-## Clojure code on Arbace
+A C file as forms, as C again, as Rust, and as machine code. Save this as `.tmp/try/sum.c` (`.tmp` is not under git):
 
-repr/clojure translates Clojure source into Arbace's: the names of the Clojure Arbace vendors
-(`clojure.core` → `arbace.core`, `clojure.lang` → `arbace.lang`, ...), `.clj` and `.cljc` files
-into `.ae` files (a `.cljc` file's reader conditionals resolved for `:clj`), and the source
-changes the dialects' few divergences call for, by a table of rules; layout and comments are
-kept ([doc/REPR-CLOJURE.md](doc/REPR-CLOJURE.md)). Clojure's test suite and its libraries run on Arbace through
-it.
+```c
+struct list { int value; struct list *next; };
+
+int sum(const struct list *l) {
+	int s = 0;
+	for (; l; l = l->next)
+		s += l->value;
+	return s;
+}
+```
 
 ```sh
-bin/repr-clojure read -o lib/ae path/to/library/src          # .clj/.cljc -> .ae, into lib/ae
-ARBACE_PATH=lib/ae bin/arbace-go -e "(require 'my.lib)"
+bin/repr-c read .tmp/try/sum.c > .tmp/try/sum.c.ae         # C to forms
+bin/repr-c print .tmp/try/sum.c.ae                         # forms to C, in one fixed layout
+printf 'sum\t.tmp/try/sum.c\t\n' > .tmp/try/list.tsv       # a list of files: name, path, options
+bin/core-kernel c2r-objects .tmp/try/list.tsv .tmp/try/rust   # .tmp/try/rust/sum.rs
+bin/core-kernel native-obj .tmp/try/list.tsv .tmp/try/obj     # .tmp/try/obj/sum.o, and sum.s beside it
 ```
 
-The translators are c2j (Arbace's namespaces → Java forms: the back end, derived from Clojure's
-compiler) and j2g (Java forms → Go forms), a chain that compiles Arbace to Go for the
-executable. The bridges between a language's text and its forms are the `repr` family, one
-command each with the verbs `read` and `print`: repr/java (Java → Java forms, `bin/repr-java`),
-repr/go (Go → Go forms, and back, `bin/repr-go`) and repr/clojure (Clojure → Arbace, and back,
-`bin/repr-clojure`); the build of a program held as Go forms is `bin/build-go` (`arbace.build.go`).
-From 2026-10-11 to 2026-10-17 the bridges were j2a and g2a (the build `bin/g2a build`), j2g
-was a2g (Java forms were "class forms"), repr/clojure was c2a (`bin/c2a`) and c2j the namespace
-`arbace.aot`; and until 2026-10-11 j2c, g2c and c2g, as the frozen branches, the journals and the
-dated records name them (doc/NAMING-SURVEY.md).
+The function as forms:
 
-## Arbace's version
+```clojure
+(c/defn sum ^int [^{:tag (* (const (struct list)))} l]
+  (let [^int s 0]
+    ^:c/bare (for [] l (set! l (-> l next))
+      (set! s + (-> l value)))
+    (return s)))
+```
 
-Arbace names the commit it was built from: the REPL's banner says `Arbace <git describe>
-(<short commit>)`, and `*arbace-version*` holds `{:describe ... :commit ... :dirty ...}`
-(`(arbace-version)` the describe); `*clojure-version*` stays 1.13 for the libraries that test
-it.
+and as Rust:
+
+```rust
+pub unsafe extern "C" fn sum(mut l: *mut list) -> i32 {
+    let mut s: i32 = 0;
+    while !l.is_null() {
+        s = s.wrapping_add(unsafe {
+            (*l).value
+        });
+        l = unsafe {
+            (*l).next
+        }
+    }
+    s
+}
+```
+
+Each of these commands takes 5 to 40 seconds and up to 2 GB of memory, most of it to load the tools. They print many lines that begin with `Reflection warning`; these are harmless. The first use of C fetches musl's sources.
+
+Python the same way: `bin/repr-python read -o .tmp/try FILE.py`, then `bin/repr-python print -o .tmp/try/back .tmp/try/FILE.py.ae`. The other languages have a `bin/repr-NAME` too; each says at its head what it takes.
+
+Go at Arbace's prompt:
+
+```clojure
+(ns go.demo (:require [arbace.go :as go]))
+(go/import [strings "strings"])
+(go/func Greet ^string [^string name] (+ "hello, " (strings/ToUpper name)))
+(Greet "go")                               ; "hello, GO"
+```
+
+A Clojure library, from its sources (`.clj`, `.cljc`):
 
 ```sh
-bin/arbace-go -e '(prn *arbace-version*)'
+bin/repr-clojure read -o .tmp/try/lib path/to/library/src
+ARBACE_PATH=.tmp/try/lib $arb -e "(require 'my.lib)"
 ```
 
-In a checkout it is `git describe --tags --always --dirty` at build time (the Go executable's
-link); in a tarball made by `git archive` (GitHub's archives) the file `VERSION`, which `git
-archive` fills with the commit and its describe. Stage 0 carries the version of the commit its
-seed was printed from (the seed's `SEED.edn`).
+`bin/arbace-go` and `make repl` start another executable, built from the sources of the checkout and not from the seed. **When it is missing they build it first. That takes about 40 GB of memory and can take hours.** To try Arbace you don't need it.
 
-## Documentation
+## C, machine code and the Linux kernel
 
-- [doc/AGENDA.md](doc/AGENDA.md): where the work stands and what comes next
-- [doc/go/FREEZE.md](https://github.com/arbace/arbace-2026/blob/arbace-for-golang/doc/go/FREEZE.md)
-  (on `arbace-for-golang`): Arbace for Golang: build, run, verify, the frozen branch
-- [doc/JOURNAL.md](doc/JOURNAL.md): every decision and action, append-only (since the tag `arbace-reaps-18-crops-v1`,
-  2026-12-22; from the cut, 2026-12-14, to that tag the journal at the tag; the earlier history in arbace-2026: its journal
-  at `arbace-2026-final`, then at the tags `arbace-reaps-15-crops-v1`,
-  `arbace-reaps-4-crops-v1`, `arbace-reaps-3-crops-v2`, `arbace-reaps-3-crops-v1`, `arbace-interprets-go1.27.1-v1` and
-  `arbace-inside-itself-v1` and on the frozen branches)
-- [doc/ARBACE-2026.md](doc/ARBACE-2026.md): what the trim left in arbace-2026 (the box, and eleven documents, the UI's survey among them)
-- [CLAUDE.md](CLAUDE.md): the working contract; [doc/LAYOUT.md](doc/LAYOUT.md), the layout in detail (a reference)
-- [doc/classes/SPEC.md](doc/classes/SPEC.md): the Java forms
-- [doc/go/B1-PLAN.md](doc/go/B1-PLAN.md): the Go executable's plan; [doc/go/J2G-SPEC.md](doc/go/J2G-SPEC.md),
-  its translation; [doc/go/EXEC-NOTES.md](doc/go/EXEC-NOTES.md), the executable;
-  [doc/go/JAVA-BASE.md](doc/go/JAVA-BASE.md), how much of `java.base` it implements;
-  [doc/go/SPEED-NOTES.md](doc/go/SPEED-NOTES.md), its speed; [doc/go/BOX-NOTES.md](doc/go/BOX-NOTES.md), the box (B1b,
-  in arbace-2026) and the store; the rest of `doc/go/`, the notes of each part
-- [doc/REPR-CLOJURE.md](doc/REPR-CLOJURE.md): repr/clojure, Clojure source translated into Arbace's
-- [doc/C23-SURVEY.md](doc/C23-SURVEY.md): the survey for C23 at parity with the three crops (C forms, repr/c, ci, AOT; proposals CS1-CS24)
-- [doc/G2C-SURVEY.md](doc/G2C-SURVEY.md): the survey for repr/go (then g2c, from 2026-10-11 to 2026-10-17 g2a), Go as Arbace forms
-- [doc/STANDALONE-SURVEY.md](doc/STANDALONE-SURVEY.md) and [doc/STANDALONE-NOTES.md](doc/STANDALONE-NOTES.md):
-  the standalone Arbace, the Go-hosted bootstrap and the seed
-- [doc/VENDOR-NOTES.md](doc/VENDOR-NOTES.md): how Clojure became Arbace, and every change since
-- [doc/BENCHMARKS.md](https://github.com/arbace/arbace-2026/blob/arbace-for-java-26/doc/BENCHMARKS.md)
-  (on the branch `arbace-for-java-26`): Arbace on the JVM against Clojure 1.12
-- [doc/ARBACE.md](doc/ARBACE.md): what `arbace/` holds, and its origin
-- [LICENSE.md](LICENSE.md): the Eclipse Public License 1.0, like Clojure, and the licenses of
-  all vendored and translated code (ASM's BSD-3-Clause, the JDK's GPLv2 with the Classpath
-  Exception, Unicode's data license, and the rest)
+Most of the newest work is about C, because the Linux kernel is written in it. Arbace has for this, all in its own forms:
+
+- **A C compiler of its own.** It goes from C forms directly to machine code. No gcc and no LLVM is used. It is furthest on x86-64, where it compiles a whole kernel. For arm64 only some of a kernel's files have been compiled so far, and 32-bit x86 is used for the code that runs before the kernel proper.
+- **An assembler and a linker of its own**, for the same machines, with the parts of GNU's tools that a kernel build needs: linker scripts, archives, `objcopy`, and the kernel's own `objtool`.
+- **C to Rust.** It prints Rust that is meant to do the same as the C. This Rust is `unsafe` and stays close to the C. It is not safer or nicer than the C, and rustc must compile it.
+- **Machines in software.** Programs that act as an x86-64 or an arm64 computer, precise enough to boot Linux without `/dev/kvm`. Two kernels can be run side by side there and compared call by call. These machines are slow, and they are less strict than real hardware.
+
+What was made with it stands, with its records and its gaps, in the two repositories above:
+
+- A Linux kernel compiled, assembled and linked by these tools alone boots and runs Arbace's prompt (lisp-machine).
+- Alpine Linux's kernel for x86-64 boots with the 2,229 C files of its main part translated to Rust. The code that starts and unpacks it, and a small part that programs use (the vDSO), stay in C and assembler. There rustc, gcc and GNU's linker are used, not Arbace's own tools (kernel-demo).
+
+No source of the Linux kernel is in this repository: it is under the GPL, and each of the two fetches it.
+
+Where to read: [doc/core/GUIDE.md](doc/core/GUIDE.md), the common representation under all languages; [KERNEL-NATIVE-SURVEY.md](doc/core/KERNEL-NATIVE-SURVEY.md), the C compiler for kernel files;
+[KERNEL-LINK-SURVEY.md](doc/core/KERNEL-LINK-SURVEY.md), the linker; [KERNEL-RUST-RULES.md](doc/core/KERNEL-RUST-RULES.md), what the kernel's C may do that Rust may not; [KERNEL-EMU-SURVEY.md](doc/asm/KERNEL-EMU-SURVEY.md), the machines.
+
+## How Arbace is made
+
+- **The language.** Arbace started from Clojure's sources. Clojure's Java half was turned into forms too, so all of `arbace/` is one language, in files that end in `.ae`.
+- **The runtime.** Arbace no longer runs on the JVM. Its own runtime and the needed part of the JDK's classes are held as Java forms and translated to Go; Go's toolchain compiles them. So Go's compiler and Go's runtime are still under everything.
+- **The bootstrap.** Stage 0 builds Arbace from this checkout; the result builds it again, and again. The second and the third build must be the same, byte for byte (`bin/arbace-go --fixpoint`). `bin/seed --verify` prints the seed again from its commit and compares.
+- **How much is held in forms.** 95 % of the code in this repository, by bytes; 90 % when code converted from other projects is left out. But of the commands in `bin/` only 2 % are forms: they are shell scripts
+  ([the record](test/homogeneity/arbace.edn), measured on 2026-12-29).
+- **What comes from outside** is fixed by a digest: the Go toolchain, the JDK's sources, every test suite. `bin/` fetches it when it is needed, and it stays outside git.
+
+An earlier Arbace on the JVM (Java 26) and an earlier one for Go are kept as they were in [arbace-2026](https://github.com/arbace/arbace-2026), on the branches `arbace-for-java-26` and `arbace-for-golang`. That repository also has the history before
+2026-12-14, when this one began. A commit named in an older page is a commit of arbace-2026. The milestones until 2026-12-08, with their numbers: [doc/MILESTONES.md](doc/MILESTONES.md).
+
+## Words
+
+- **Form**: a piece of a program as Arbace's data, mostly a nested list.
+- **Crop**: one of the eighteen languages, with its reader, printer, interpreter, compiler and checks.
+- **REAP**: read, eval, AOT, print, the four things a crop does. *Eval* is to run a program directly; *AOT*, ahead of time, is to compile it first.
+- **Seed, stage 0**: Arbace printed as Go source, and the first executable made from it.
+- **Gate**: the checks that each change to the main branch must pass (`bin/gate`). It needs a large machine and is not needed to use Arbace.
+- **Record**: a file with the results of a check, written by a program. The numbers on this page come from records.
+- **The box**: an earlier experiment, Arbace on a small virtual machine without Linux. It is not part of this repository any more.
+
+## Where things are
+
+| | |
+|---|---|
+| `arbace/` | the language, its compiler, and the readers, printers and compilers of the other languages |
+| `go/`, `jdk/`, `overlay/` | the runtime: Go forms, the JDK's classes as Java forms, and what we changed in Go's and the JDK's own |
+| `bin/` | every command; each file says at its head what it does. `make help` lists about 800 targets, most of them checks |
+| `test/` | the checks and their records |
+| `asm/`, `c/`, `cpp/`, `js/`, `jvm/`, `mlir/`, `scheme/`, `wasm/` | data of single languages |
+| `seed/` | the digests of the seed and of Go's toolchain |
+| `doc/` | the pages: [doc/README.md](doc/README.md). [CLAUDE.md](CLAUDE.md) has the rules for work on Arbace, by people and by AI agents |
+
+## License
+
+The Eclipse Public License 1.0, like Clojure. The parts that come from other projects keep their own licenses; [LICENSE.md](LICENSE.md) names each part and has all the texts.

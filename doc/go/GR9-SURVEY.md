@@ -702,7 +702,7 @@ GR9a and GR9d are independent and can be built in parallel. GR9b needs GR9a.
 - yaegi v0.16.1, the host's module cache: `README.md` ("Limitations"), `interp/type.go`.
 - Arbace:
   - [GOI-SPEC.md](GOI-SPEC.md): §5.2, §5.3, §5.6, §7.1, §9, §13, and "As built" GR1-GR7a;
-  - [GO-FORMS-REPL-SURVEY.md](../GO-FORMS-REPL-SURVEY.md): §2.2, §3, G8;
+  - [GO-FORMS-REPL-SURVEY.md](https://github.com/arbace/arbace-2026/blob/arbace-2026-final/doc/GO-FORMS-REPL-SURVEY.md): §2.2, §3, G8;
   - [BUILD.md](BUILD.md): amendment B5, the overlay;
   - `overlay/go/runtime.ae`, `go/arbace/goi/types.ae` (`TNamed`, `TSetUnder`),
     `arbace/go/build.ae` (`instance-cell`, `inst-type-name`), `arbace/go/repl.ae` (`define!`),

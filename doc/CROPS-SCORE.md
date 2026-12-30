@@ -1,6 +1,6 @@
 # The crops' scores: completeness, maturity, independence
 
-`bin/crops-score` (and `make crops-score`) gives each of the eleven crops three percentages, measured from the recorded
+`bin/crops-score` (and `make crops-score`) gives each of the eighteen crops three percentages, measured from the recorded
 results alone, as `bin/reap` judges the REAP matrix: no check is run and nothing is estimated. The user asked for it on
 2026-11-06. The goal is every crop above 90% on all three. The logic is the namespace `crops.score`
 (`test/crops/score.ae`, on the tools' host). Its data are `test/crops/crops.edn` (the crops: their gate steps, their held

@@ -68,7 +68,8 @@ One line a part; each points at its README, spec or survey. The detail: doc/LAYO
 - The crops' data: `c/` (Arbace's own C target, c/README.md), `cpp/`, `asm/`, `mlir/`, `scheme/`, `wasm/`, `js/`, `jvm/`
   (alliin's harvest), `x509roots/` (x509roots/README.md).
 - `seed/`: the pins of the seed and of Go's toolchain and test tree. `tamago/`: entangled with the box (below).
-- `doc/`: the agenda, the journal, the specs, notes and surveys; `LICENSE.md`: every license.
+- `doc/`: the agenda, the journal, the specs, notes and surveys, `doc/README.md` the way into them, `doc/MILESTONES.md` the milestones;
+  `LICENSE.md`: every license.
 
 ## The crops' contract
 

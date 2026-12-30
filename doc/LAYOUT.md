@@ -618,6 +618,8 @@ Direction:
   doc/FULL-SUPPORT-SURVEY.md, "As built: REAP5"): each test's forms printed back to Java by repr/java's
   printer (`test/java/print.ae`), javac on Arbace accepting it, read again to the same forms, mode `:full`
   printed back byte for byte, its class files against the original's (`test/java/check-print.edn`; since JCV11 (b), 2026-11-08, a sub-level reported beside the pass, not counted: a test whose class files differ only by what the forms do not record passes, the difference its row's note).
+- `doc/README.md`: the way into the pages of `doc/`, for a first reader; `doc/MILESTONES.md`: the milestones until 2026-12-08 with
+  their numbers (the old README's).
 - `doc/core/GUIDE.md`: a first reading of the core (the common representation, `arbace/kernel/`, `bin/core-kernel`): what it
   is, a map of doc/core/SPEC.md, where the code lies, ten commands to run by hand, its words.
 - `doc/core/LIMITS.md`: what the core refuses by name, answers otherwise or leaves unchecked, a table a source language.

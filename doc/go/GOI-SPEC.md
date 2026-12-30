@@ -1,7 +1,7 @@
 # Go forms at the REPL: goi, the interpreter of Go forms
 
 Status: draft for the user's review, 2026-10-17: milestone GR0 of Go forms at the REPL
-([GO-FORMS-REPL-SURVEY.md](../GO-FORMS-REPL-SURVEY.md) §6.2), written at the user's decision of
+([GO-FORMS-REPL-SURVEY.md](https://github.com/arbace/arbace-2026/blob/arbace-2026-final/doc/GO-FORMS-REPL-SURVEY.md) §6.2), written at the user's decision of
 2026-10-17. It is bound by the survey's proposals G1-G17, all decided as recommended on
 2026-10-17; the choices made while writing it are S1-S55 (§13.1), the questions for the user
 GS1-GS15 (§13.2), each with the recommendation this text follows. The experiments that validate
@@ -1816,7 +1816,7 @@ Each with the recommendation this text follows.
   `TypeAssertionError`, `printpanicval`), `src/runtime/panic.go` (`printpanics`, "[recovered]"),
   `src/runtime/print.go` (`print`'s formats), `src/hash/maphash` (`Comparable`),
   `doc/go_spec.html` (go1.27), `src/cmd/internal/testdir` (actions and outputs).
-- The survey, [GO-FORMS-REPL-SURVEY.md](../GO-FORMS-REPL-SURVEY.md) (G1-G17, its measurements and
+- The survey, [GO-FORMS-REPL-SURVEY.md](https://github.com/arbace/arbace-2026/blob/arbace-2026-final/doc/GO-FORMS-REPL-SURVEY.md) (G1-G17, its measurements and
   prior art: yaegi v0.16.1, gomacro, ixgo, `go/ssa/interp`), decided 2026-10-17.
 - Arbace: [SPEC.md](SPEC.md) (§4, §6-§8, §10, §11, §13.5), [J2G-SPEC.md](J2G-SPEC.md) (§5.1,
   §5.8, §5.12, §7.9, §8.4, §9.1, §9.3, §10.7), [CLASSFORMS-REPL.md](CLASSFORMS-REPL.md),

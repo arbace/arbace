@@ -11,7 +11,7 @@ The converter of agenda step 3 (repr/java's `read`; its `print`, Java forms back
 making explicit what §7 lists. These notes say how it is built and used, what it was checked on,
 how its output compares with the spec's worked examples (§11), and where converting showed that
 the spec should change (amendments, accepted and folded into SPEC.md). The compiler side is in
-[COMPILER-NOTES.md](COMPILER-NOTES.md).
+[COMPILER-NOTES.md](https://github.com/arbace/arbace-2026/blob/arbace-2026-final/doc/classes/COMPILER-NOTES.md).
 
 ## Layout
 

@@ -18,7 +18,7 @@
 > stays the compiled pipeline's name (`ARBACE_AOT`, the packages `aot_arbace_*`, the tree `aot/`;
 > doc/NAMING-SURVEY.md, "The second rename as built").
 
-B1b's stages ([BOX-SURVEY.md](BOX-SURVEY.md) §6), as they are done. The decisions D3, D8-D14
+B1b's stages ([BOX-SURVEY.md](https://github.com/arbace/arbace-2026/blob/arbace-2026-final/doc/go/BOX-SURVEY.md) §6), as they are done. The decisions D3, D8-D14
 are the user's of 2026-10-11 (BOX-SURVEY.md §10).
 
 ## S0: go-whim's box vendored (2026-10-11)

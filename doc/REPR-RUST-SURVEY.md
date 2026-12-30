@@ -722,7 +722,7 @@ first; scheduled after repr/haskell's R2-R6, beginning with its spec.
   `CLAUDE.md`, `AGENTS.md`, `rustlisp/README.md`, `rustlisp/DESIGN.md`, `rustlisp/SPEC.md`,
   `rustlisp/check-corpus.sh`, `run-corpus.sh`, `std-from-lisp.sh`, `rustlisp/upstream/README.md`,
   `compiler/rustc_parse/src/lisp/*.rs`, `tests/ui/rust-lisp/`, `tests/run-make/rust-lisp/`.
-- ghc-lisp and go-lisp, as described in [REPR-HASKELL-SURVEY.md](REPR-HASKELL-SURVEY.md) and
+- ghc-lisp and go-lisp, as described in [REPR-HASKELL-SURVEY.md](https://github.com/arbace/arbace-2026/blob/arbace-2026-final/doc/REPR-HASKELL-SURVEY.md) and
   [G2C-SURVEY.md](G2C-SURVEY.md) §1.2, §7, §9 (question 10).
 - Arbace: [go/SPEC.md](go/SPEC.md) (principles, §3, §4.4, §7.5, §10), [go/PRINTER-NOTES.md](go/PRINTER-NOTES.md)
   ("Mode :full as built"), [go/ROUNDTRIP.md](go/ROUNDTRIP.md), [haskell/SPEC.md](haskell/SPEC.md),

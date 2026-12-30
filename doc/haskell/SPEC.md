@@ -1,7 +1,7 @@
 # Haskell forms: Haskell modules written in Clojure
 
 Status: draft for the user's review, 2026-10-17: milestone H0 of repr/haskell
-([REPR-HASKELL-SURVEY.md](../REPR-HASKELL-SURVEY.md) §5.3), written at the user's decision H13 ("the
+([REPR-HASKELL-SURVEY.md](https://github.com/arbace/arbace-2026/blob/arbace-2026-final/doc/REPR-HASKELL-SURVEY.md) §5.3), written at the user's decision H13 ("the
 spec now, in parallel with F2; the build after it"). It is bound by the survey's decisions H1-H14
 (its section "Decided (2026-10-17, the user)"); the choices made while writing it are S1-S36
 (§11.1), the questions for the user HS1-HS12 (§11.2), each with the recommendation this text
@@ -1636,7 +1636,7 @@ Each with the recommendation this text follows.
 
 ## 12. Sources
 
-- Arbace: [REPR-HASKELL-SURVEY.md](../REPR-HASKELL-SURVEY.md) (the decisions H1-H14, E1-E3),
+- Arbace: [REPR-HASKELL-SURVEY.md](https://github.com/arbace/arbace-2026/blob/arbace-2026-final/doc/REPR-HASKELL-SURVEY.md) (the decisions H1-H14, E1-E3),
   [go/SPEC.md](../go/SPEC.md) (principles, §3, §4, §8.1, §10, §12), [go/PRINTER-NOTES.md](../go/PRINTER-NOTES.md)
   ("Mode :full as built"), [go/ROUNDTRIP.md](../go/ROUNDTRIP.md), [NAMING-SURVEY.md](../NAMING-SURVEY.md),
   [ALPINE.md](../ALPINE.md); main at `f0d7fc2f`.

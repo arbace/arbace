@@ -24,7 +24,7 @@ converter on an interface over both front ends and the split measured: "As built
 built: JFS70 (2026-10-23)", with JFS72; JFS65 (b), j2g's checked array casts as a type switch: "As
 built: JFS65 (b) (2026-10-24)", at the end, with JFS80-JFS82; JN9a-JN9e, the native attribution
 provider and the read without javac: "As built: JN9a (2026-10-24)" to "As built: JN9f (2026-10-27,
-2026-10-28)", with their proposals to JFS134 (the provider's reference: [NATIVE-ATTR.md](NATIVE-ATTR.md)).
+2026-10-28)", with their proposals to JFS134 (the provider's reference: [NATIVE-ATTR.md](https://github.com/arbace/arbace-2026/blob/arbace-2026-final/doc/classes/NATIVE-ATTR.md)).
 
 Names. The milestones are numbered **JF1-JF9**, as the request named them, and the proposals
 **JFS1-JFS11**. JF1-JF5 are also the names of repr/java's printer choices of 2026-10-18
@@ -695,11 +695,11 @@ namespaces run by the tools' host, evaluated from the checkout like repr/haskell
   `jdk/forms`, `jdk/sources.txt`, `jdk/provenance.edn`, `jdk/edge.edn`,
   `go/arbace/jrt/manifest.edn`, `test/java-fixtures/README.md`, `test/repr/java/`, LICENSE.md;
   [SPEC.md](SPEC.md) (§1, §5, §6, §7), [CONVERTER-NOTES.md](CONVERTER-NOTES.md),
-  [PRINTER-NOTES.md](PRINTER-NOTES.md), [COMPILER-NOTES.md](COMPILER-NOTES.md),
+  [PRINTER-NOTES.md](PRINTER-NOTES.md), [COMPILER-NOTES.md](https://github.com/arbace/arbace-2026/blob/arbace-2026-final/doc/classes/COMPILER-NOTES.md),
   [../STANDALONE-NOTES.md](../STANDALONE-NOTES.md) (S4, O1, O2, "What stays on a JVM"),
   [../STANDALONE-SURVEY.md](../STANDALONE-SURVEY.md) (D12),
   [../go/SPEED-NOTES.md](../go/SPEED-NOTES.md),
-  [../GO-FORMS-REPL-SURVEY.md](../GO-FORMS-REPL-SURVEY.md) (§6.3, effort by record).
+  [../GO-FORMS-REPL-SURVEY.md](https://github.com/arbace/arbace-2026/blob/arbace-2026-final/doc/GO-FORMS-REPL-SURVEY.md) (§6.3, effort by record).
 - The last `bin/gate --full` run's outputs in main's `.tmp/` (2026-10-20): the conversion reports
   named above, `.tmp/gate/*.secs`, the round trip's logs (`.tmp/repr-java-roundtrip/`), the jdk
   corpus's originals (`.tmp/repr-java-roundtrip/jdk-originals/src`), the fixtures' Java
