@@ -1297,6 +1297,9 @@ were read. In a program that asks (`unit.fp-flags`) the look is now a compare of
 images and executables); any other program's code is byte for byte what it was. `double` and `long double` move without a look.
 `test/core/fpflags/moves.c` holds them: copies, structs, arguments, results, choices, atomics and variadic ones of the three types,
 and the conversions, which raise, against gcc 15.2's lines; its controls are `--f32-look`'s image and executable.
+Not cured, and pinned there: the passes' inliner (`to-f32`, arbace/kernel/passes.ae) rounds a `float` parameter or result by
+`num.conv {:round "f32"}`, which quiets a signaling NaN since 85f724a771, so a call inlined changes its bits, in a program that asks
+for no flag too. The promotion of a frame's place writes the same conversion (by reading; no run shows it).
 
 Not pinned: in c2r's programs `fmin`, `fmax`, `fminf`, `fmaxf` of zeros of two signs, and `cbrt`'s last bit, are those of
 rustc's compiler_builtins (weak symbols the `extern "C"` names bind to, not musl's), and the zero's sign changes with the
