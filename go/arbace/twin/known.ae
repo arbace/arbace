@@ -1,0 +1,133 @@
+(in-ns 'go.arbace.twin) (go/file "known.go" :imports [
+    [fmt "fmt"]
+    [io "io"]
+    [maps "maps"]
+    [os "os"]
+    [regexp "regexp"]
+    [slices "slices"]
+    [strings "strings"]])
+
+;; What is only told, not judged, has a row: its kind and a name, and how often. With --known FILE the comparison ends with a status of its own (3, when nothing differs) as long as a row
+;; is not in that file, or without one as soon as there is a row, so that nothing new is told without being seen. What a line of the output says isn't judged is a row as well, of the
+;; kind "told", by its words with N for its numbers and without the names behind them (teller), but where those names are rows of their own. A line of the file: KIND|NAME|WHY, NAME ending in * for all that begin so; a line without a reason is an error.
+
+(go/type noted (struct ^string kind ^{:tag (map string int)} of))
+
+(go/type knowing (struct ^string kind ^string name ^string why ^{:tag int} n))
+
+
+(go/func readKnown "readKnown reads such a file.\n" [^string path] :results [(slice knowing) error]
+  (let [(values b err) (os/ReadFile path)
+      ^{:tag (slice knowing)} l (zero (slice knowing))]
+    (when (!= err nil)
+      (return nil err))
+
+    (range [i s (strings/Split (conv string b) "\n")]
+      (when (or (== (strings/TrimSpace s) "") (strings/HasPrefix s "#"))
+        (continue))
+
+      (let [f (strings/SplitN s "|" 3)]
+        (when (or (!= (len f) 3) (== (strings/TrimSpace (aget f 2)) ""))
+          (return nil (fmt/Errorf "%s:%d: no line KIND|NAME|WHY" path (+ i 1))))
+
+        (set! l (append l (lit knowing (aget f 0) (aget f 1) (aget f 2) 0)))))
+
+    (return l nil)))
+
+
+(go/method note "note is n more of a row: what was told and not judged.\n" [^{:tag (* verdict)} v ^string kind ^string name ^int n]
+  (when (== (.-rows v) nil)
+    (set! (.-rows v) (lit (map string int))))
+
+  (set! (aget (.-rows v) (+ kind "|" name)) + n))
+
+
+(go/type teller "teller hands on what is printed and makes rows of it.\n" (struct
+    ^io/Writer w
+    ^{:tag (map string int)} rows))
+
+
+(go/var numbers (regexp/MustCompile "\\b(0x[0-9a-f]+|[0-9]+)\\b"))
+
+
+;; lines whose names are rows of their own, or that an option asked for
+(go/var named (lit (slice string)
+  "pointers that count as the same by" "where in the caller's frames" "and gave back that end on another" "that return in neither run" "of a number that both raised by as much"
+  "alone stored to and left as they had been" "frames that have no name" "not judged: the stores of" "that one image alone has" "of which each image has one alone" "were given in the" "run alone makes, though" "is of its caller's unit"
+  "(--apiece)" "entered through a pointer" "to a place that went with another one before" "to places where the two calls read other bytes" "pointers into the caller's frames mean"))
+
+
+(go/method Write "Write takes whole lines, as fmt gives them.\n" [^{:tag (* teller)} t ^{:tag (slice byte)} b] :results [int error]
+  (range [_ s (strings/Split (conv string b) "\n")]
+    (when (or (strings/HasPrefix s "not judged") (strings/HasPrefix s "compared up to the limit") (and (strings/HasPrefix s "asked of the machine:") (strings/Contains s " apart at ")))
+      (when (^{:inst [(slice string) string]} slices/ContainsFunc named (fn ^bool [^string n] (strings/Contains s n)))
+        (continue))
+
+      (let [(values a _ _) (strings/Cut (.ReplaceAllString numbers (strings/TrimPrefix s "not judged: ") "N") ": ")]
+        (inc! (aget (.-rows t) (+ "told|" a))))))
+
+  (.Write (.-w t) b))
+
+
+(go/method notes "notes makes rows of what the judge counted by name.\n" [^{:tag (* verdict)} v]
+  (range [_ m (lit (slice noted) (lit noted "rival" (.-rivals v)) (lit noted "single" (.-singles v)) (lit noted "helper" (.-unasked v)) (lit noted "alone" (.-unmade v)) (lit noted "key" (.-keyless v)) (lit noted "walk" (.-walked v)))]
+    (range [s n (.-of m)]
+      (.note v (.-kind m) s n)))
+
+  (when (> (.-unhoused v) 0)
+    (.note v "folded" "no --units" (.-unhoused v)))
+
+  (range [s n (.-blank v)]
+    (.note v "without a name" s n))
+
+  (range [s n (.-lots v)]
+    (.note v "stores" s n))
+
+  (range [s n (.-chosen v)]
+    (.note v "chosen" s n))
+
+  (range [s n (.-parted v)]
+    (.note v "called in a part" s n))
+
+  (range [_ m (.-swings v)]
+    (range [s n m]
+      (.note v "put back" s n)))
+
+  (range [row m (.-sorts (.-silent v))]
+    (range [s n m]
+      (.note v row s n)))
+
+  (range [s n (.-lost (.-silent v))]
+    (.note v "ended elsewhere" s n))
+
+  (range [s n (.-endless (.-silent v))]
+    (.note v "endless" s n))
+
+  (range [s n (.-raises v)]
+    (.note v "raised" s n))
+
+  (range [how m (.-alike (.-silent v))]
+    (range [s n m]
+      (.note v "alike" (+ how ": " s) n))))
+
+
+(go/method unknown "unknown tells the rows that are not in l, and the lines of l that no row has; how many rows are not.\n" ^int [^{:tag (* verdict)} v ^io/Writer w ^{:tag (slice knowing)} l]
+  (let [^{:tag (slice string)} more (zero (slice string))]
+    (range [_ s (^{:inst [string]} slices/Sorted (^{:inst [(map string int) string int]} maps/Keys (.-rows v)))]
+      (let [(values kind name _) (strings/Cut s "|")
+          i (^{:inst [(slice knowing) knowing]} slices/IndexFunc l (fn ^bool [^knowing k]
+                (let [(values p all) (strings/CutSuffix (.-name k) "*")]
+                  (and (== (.-kind k) kind) ^:go/paren (or (== (.-name k) name) (and all (strings/HasPrefix name p)))))))]
+        (if (< i 0)
+          (set! more (append more s))
+          (inc! (.-n (aget l i))))))
+
+    (range [_ s more]
+      (fmt/Fprintf w "told alone, and not known: %s|%d\n" s (aget (.-rows v) s)))
+
+    (range [_ k l]
+      (when (== (.-n k) 0)
+        (fmt/Fprintf w "known, and not told here: %s|%s\n" (.-kind k) (.-name k))))
+
+    (fmt/Fprintf w "told alone: %d rows, %d of them not known\n" (len (.-rows v)) (len more))
+    (len more)))

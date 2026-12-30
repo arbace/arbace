@@ -1,0 +1,157 @@
+# The shared crate (rule 2 of doc/core/KERNEL-IDIOM-SURVEY.md §10 and §11; KID-D9 to D17 (a), the user, 2026-12-27), sourced by bin/core-kernel.
+#
+# c2r-crate LIST OUT [THREADS [STORE [SECONDS]]]   LIST: ID tab DIR a line, a unit and where c2r-objects printed it (C2R_SHARE=1 C2R_OPAQUE=1), in the order the units came:
+#                           of two texts of a name the first unit's is the crate's. Writes OUT/kernel.rs, the crate's own shims OUT/kernel.UNIT.shim.c, the
+#                           short texts OUT/ID.rs, and items.tsv, units.tsv, keys.tsv (arbace.kernel.c2r.crate). Status 1: a unit that the
+#                           crate and its short text do not put back. STORE: a directory of what was read of each unit, so that one that did not change is not read
+#                           again; SECONDS: no unit is begun after so long, status 3: the same command goes on.
+# c2r-crate-judge [--mutants [NAME...]]
+#                           the fixture test/core/kernel/share: its three units printed whole and for the crate, factored, compiled (the pinned rustc, gcc),
+#                           each object against the whole text's (test/core/kernel/share/judge.py); then one member more in a structure that one unit
+#                           reaches through another: that unit's key alone changes, and the kept units, compiled all the same, are the objects
+#                           they were (§10.4). --mutants: each fault of the factoring (C2R_FAULT), or those of the names, said by what must
+#                           say it: half a minute each.
+# c2r-crate-cases           the factoring and what a print keeps for it, of small forms written by hand (test/core/kernel/share_cases.ae): no C, no rustc, seconds;
+#                           then each of its faults, which must fail there.
+# The options of the crate and of the units are c2r-objects' own; the crate alone has -Zcross-crate-inline-threshold=always (KID-D17).
+
+# c2r_crate LIST OUT [THREADS [STORE [SECONDS]]]: status 3 when the time was over
+c2r_crate() {
+  . "$root/bin/lib/repr-c/sysroot.bash"; c_sysroot || return 1
+  mkdir -p "$2"; rm -f "$2"/kernel.*.shim.c "$2"/units.tsv
+  (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-6GiB} arbace_tool -m arbace.kernel.c2r.crate "$1" "$2" "${@:3}") 2>&1 | { grep -v '^Reflection warning\|recur arg\|^Auto-boxing' || true; }
+  local st=("${PIPESTATUS[@]}"); [ "${st[0]}" != 3 ] || return 3
+  [ "${st[0]}" = 0 ] && [ -s "$2/units.tsv" ] && ! grep -q DIFFERS "$2/units.tsv"
+}
+
+run_c2r_crate() {
+  [[ $# -ge 2 && $# -le 5 && ${3:-1} =~ ^[1-9][0-9]*$ && ${5:-1} =~ ^[1-9][0-9]*$ ]] && [ -f "$1" ] || { echo "core-kernel c2r-crate: LIST OUT [THREADS [STORE [SECONDS]]]" >&2; return 2; }
+  . "$root/bin/lib/out-path.bash" && arbace_out_ok "core-kernel c2r-crate" "$2" || return 2
+  c2r_crate "$(cd "$(dirname "$1")" && pwd)/$(basename "$1")" "$(mkdir -p "$2" && cd "$2" && pwd)" "${3:-1}" ${4:+"$(mkdir -p "$4" && cd "$4" && pwd)"} ${5:+"$5"}
+}
+
+# c2r_crate_rustc DIR CRATE EMIT FILE [OPTION...]: one rustc run in DIR
+c2r_crate_rustc() {
+  local d=$1 n=$2 e=$3 f=$4; shift 4
+  (cd "$d" || exit; ulimit -v $((16 << 20)); RUSTC_BOOTSTRAP=1 timeout 600 "$ARBACE_RUSTC" --edition 2024 --crate-name "$n" --emit "$e" --target x86_64-alpine-linux-musl -C panic=abort \
+    -C codegen-units=1 -C opt-level=s -C code-model=kernel -C relocation-model=static -C no-redzone=y -C embed-bitcode=n -Zlocation-detail=none "${c2r_rustc_options[@]}" -A warnings "$@" "$f") >> "$d/rustc.err" 2>&1
+}
+
+# c2r_crate_objects DIR WHOLE UNIT...: DIR's crate and short texts compiled, and WHOLE/UNIT.rs beside them: DIR/UNIT.{short,whole}.o
+c2r_crate_objects() {
+  local d=$1 w=$2 u; shift 2; : > "$d/rustc.err"
+  c2r_crate_rustc "$d" kernel "link=$d/libkernel.rlib,obj=$d/kernel.o" kernel.rs --crate-type rlib -Zcross-crate-inline-threshold=always || return 1
+  for u in "$@"; do
+    c2r_crate_rustc "$d" "$u" "obj=$d/$u.short.o" "$u.rs" --crate-type lib --extern "kernel=$d/libkernel.rlib" || return 1
+    [ -z "$w" ] || { cp "$w/$u.rs" "$d/$u.whole.rs"; c2r_crate_rustc "$d" "$u" "obj=$d/$u.whole.o" "$u.whole.rs" --crate-type lib || return 1; }
+  done
+}
+
+c2r_crate_fixture=(-std=gnu11 -ffreestanding -fno-strict-overflow -fno-common)
+# c2r_crate_print DIR [OPTION...]: the fixture printed with OPTIONs, DIR/whole of gcc -E's text and DIR/share of the source itself, as the kernel's units are read
+# (which file declares a name is then our preprocessor's word), and DIR/list for c2r-crate
+c2r_crate_print() {
+  local d=$1 u; shift; mkdir -p "$d/i"; : > "$d/in"; : > "$d/src"; : > "$d/list"
+  for u in depot clerk tally; do
+    "$ARBACE_GCC" -E "${c2r_crate_fixture[@]}" "$@" "$root/test/core/kernel/share/$u.c" -o "$d/i/$u.i" || return 1
+    printf '%s\t%s\t%s\n' "$u" "$d/i/$u.i" "${c2r_crate_fixture[*]}" >> "$d/in"; printf '%s\t%s\t%s\t%s\n' "$u" "$root/test/core/kernel/share/$u.c" "${c2r_crate_fixture[*]} $*" "$root" >> "$d/src"; printf '%s\t%s\n' "$u" "$d/share" >> "$d/list"
+  done
+  C2R_LEAVE=1 c2r_objects "$d/in" "$d/whole" > "$d/log" && C2R_LEAVE=1 C2R_SHARE=1 C2R_OPAQUE=1 c2r_objects "$d/src" "$d/share" >> "$d/log" || { tail -5 "$d/log"; return 1; }
+}
+
+# c2r_crate_said DIR OUT [FAULT [ORDER]]: DIR's prints factored into OUT and judged; what says a fault, a word a line: put-back rustc code shims; ORDER last-first: the
+# units come the other way round, tally, whose structure differs, before the others; ORDER field, told: a structure of the crate's is changed before it is compiled
+# (test/core/kernel/share/plant.py), helper: a header's function in clerk's forms alone
+c2r_crate_said() {
+  local d=$1 o=$2 j=$root/test/core/kernel/share/judge.py; rm -rf "$o"; mkdir -p "$o"
+  if [ "${4:-}" = last-first ]; then tac "$d/list" > "$o/list"; else cp "$d/list" "$o/list"; fi
+  if [ "${4:-}" = helper ]; then
+    cp -r "$d/share" "$o/in"; python3 -I "${j%judge.py}plant.py" helper "$o/in/clerk.forms.ae" "$d/crate/items.tsv" clerk > "$o/planted" || { echo no-plant; return; }
+    printf '%s\t%s\n' depot "$d/share" clerk "$o/in" tally "$d/share" > "$o/list"
+  fi
+  C2R_FAULT=${3:-} c2r_crate "$o/list" "$o" > "$o/log" || echo put-back
+  [ -s "$o/kernel.rs" ] || { echo none; return; }
+  case ${4:-} in field | told) python3 -I "${j%judge.py}plant.py" "$4" "$o/kernel.rs" > "$o/planted" || { echo no-plant; return; } ;; esac
+  c2r_crate_objects "$o" "$d/whole" depot clerk tally || { echo rustc; return; }
+  python3 -I "$j" code "$o" whole short > "$o/code" 2>&1 || echo code
+  python3 -I "$j" shims "$o" whole short "$d/whole" "$d/share" "$ARBACE_GCC" "${c2r_crate_fixture[@]}" -Os > "$o/shims" 2>&1 || echo shims
+}
+
+# c2r_crate_kept A B: the units whose key is the same in both, in one line
+c2r_crate_kept() { join -t $'\t' <(grep ^unit "$1/keys.tsv" | cut -f2,3 | sort) <(grep ^unit "$2/keys.tsv" | cut -f2,3 | sort) | awk -F'\t' '$2 == $3 { print $1 }' | paste -sd' ' -; }
+
+run_c2r_crate_judge() {
+  local w=$work/c2r-crate rc=0 s u m want kept mutants
+  [ $# = 0 ] || [ "$1" = --mutants ] || { echo "core-kernel c2r-crate-judge: [--mutants [NAME...]]" >&2; return 2; }
+  mutants=${1:-}; [ $# = 0 ] || shift; local only=" $* "
+  chosen() { [ "$only" = "  " ] || [[ "$only" = *" $1 "* ]]; }
+  . "$root/bin/lib/core/c2r-objects"
+  if [ -z "${ARBACE_RUSTC:-}" ]; then . "$root/bin/lib/repr-rust/rustc-pin.bash"; rustc_pin_path; fi
+  if [ -z "${ARBACE_GCC:-}" ]; then . "$root/bin/lib/repr-c/gcc-pin.bash"; gcc_pin_env; fi
+  rm -rf "${w:?}"; mkdir -p "$w"
+  c2r_crate_print "$w/a" && c2r_crate_print "$w/b" -DWIDER || { echo "   FAIL the fixture is not printed"; return 1; }
+  s=$(c2r_crate_said "$w/a" "$w/a/crate" | paste -sd' ' -)
+  cat "$w/a/crate/log" "$w/a/crate/code" "$w/a/crate/shims" 2>&1
+  if [ -z "$s" ]; then echo "   ok   three units over the crate: put back, the same code, the same shims' entries"; else echo "   FAIL the crate is not the units' own code: $s"; grep -m3 '^error' "$w/a/crate/rustc.err"; rc=1; fi
+  # what a .c gave that two units include is theirs
+  if grep -q cellar "$w/a/crate/kernel.rs"; then echo "   FAIL the crate has what an included .c declares"; rc=1; else echo "   ok   what an included .c declares is its units'"; fi
+  # an object that a header's function in the shim keeps from call to call: each unit's own
+  if grep -q shelf_given "$w/a/crate"/kernel.*; then echo "   FAIL the crate has a function of the shim that keeps an object"; rc=1; else echo "   ok   a function of the shim that keeps an object is its units'"; fi
+  # what the header gave is the crate's: by its file, which the print says of each name
+  for u in 'fn shelf_put(' 'fn train_load(' 'struct cart' 'struct room'; do grep -qF "$u" "$w/a/crate/kernel.rs" || { echo "   FAIL the crate lacks the header's \`$u\`"; rc=1; }; done
+  # §10.4
+  s=$(c2r_crate_said "$w/b" "$w/b/crate" | paste -sd' ' -); [ -z "$s" ] || { echo "   FAIL with one member more: $s"; rc=1; }
+  kept=$(c2r_crate_kept "$w/a/crate" "$w/b/crate")
+  if [ "$kept" = "depot tally" ]; then echo "   ok   one member more: the key of clerk alone changes"; else echo "   FAIL one member more: kept are '$kept', not 'depot tally'"; rc=1; fi
+  for u in $kept; do cmp -s "$w/a/crate/$u.short.o" "$w/b/crate/$u.short.o" && echo "   ok   $u, kept, compiled all the same: the same object" || { echo "   FAIL $u is kept and its object is another"; rc=1; }; done
+  if cmp -s "$w/a/crate/clerk.short.o" "$w/b/crate/clerk.short.o"; then echo "   FAIL the member changes no object: the row shows nothing"; rc=1; fi
+  [ -n "$mutants" ] || return $rc
+  while read -r m want order; do chosen "$m" || continue
+    s=$(c2r_crate_said "$w/a" "$w/$m" "$m" "$order" | paste -sd' ' -)
+    if [[ " $s " = *" $want "* ]]; then echo "   ok   mutant $m: $want"; else echo "   FAIL mutant $m: said by '${s:-nothing}', not by $want"; rc=1; fi
+  done <<< $'share-texts put-back\nshare-names rustc\nshare-mixed rustc last-first\nshare-shim-types shims\nshare-shim-lost shims\nshare-cleanup code'
+  # planted in the crate or in what it is made of: a member's place, that and the assertion, a header's function in one unit alone, whose object alone may differ
+  while read -r m want; do chosen "$m" || continue
+    s=$(c2r_crate_said "$w/a" "$w/$m" "" "${m#planted-}" | paste -sd' ' -)
+    if [[ " $s " != *" $want "* ]]; then echo "   FAIL $m ($(cat "$w/$m/planted")): said by '${s:-nothing}', not by $want"; rc=1
+    elif [ "$m" = planted-helper ] && [ "$(sed -n 's/^ *\([a-z]*\) DIFFERS.*/\1/p' "$w/$m/code" | paste -sd' ' -)" != clerk ]; then echo "   FAIL $m: another unit than clerk differs"; rc=1
+    else echo "   ok   $m ($(cat "$w/$m/planted")): $want"; fi
+  done <<< $'planted-field rustc\nplanted-told code\nplanted-helper code'
+  if chosen share-included; then c2r_crate_said "$w/a" "$w/included" share-included > "$w/included.said"
+  if grep -q cellar "$w/included/kernel.rs"; then echo "   ok   mutant share-included: an included .c's names in the crate"; else echo "   FAIL mutant share-included: not seen"; rc=1; fi; fi
+  # (share.ae's own, so it is the print that has it)
+  if chosen share-shim-static; then C2R_FAULT=share-shim-static c2r_crate_print "$w/kept" && c2r_crate "$w/kept/list" "$w/kept/crate" > "$w/kept.log"
+  if grep -q shelf_given "$w/kept/crate"/kernel.*.shim.c; then echo "   ok   mutant share-shim-static: one object for all units in the crate's shim"; else echo "   FAIL mutant share-shim-static: not seen"; rc=1; fi; fi
+  # the files lost: every name the unit's own, and nothing to share
+  if chosen files-lost; then mkdir -p "$w/files"; for u in depot clerk tally; do cp "$w/a/share/$u".* "$w/files/"; printf '()\n[[0 "%s.c"]]\n' "$u" > "$w/files/$u.map.txt"; done
+  sed "s#$w/a/share#$w/files#" "$w/a/list" > "$w/files.list"; c2r_crate "$w/files.list" "$w/lost" > "$w/lost.log"
+  if grep -qF 'fn shelf_put(' "$w/lost/kernel.rs"; then echo "   FAIL mutant files-lost: not seen"; rc=1; else echo "   ok   mutant files-lost: the crate lacks what the header gave"; fi; fi
+  chosen share-key || return $rc
+  for m in a b; do C2R_FAULT=share-key c2r_crate "$w/$m/list" "$w/key-$m" > "$w/key-$m.log"; done
+  kept=$(c2r_crate_kept "$w/key-a" "$w/key-b")
+  if [[ " $kept " = *" clerk "* ]]; then echo "   ok   mutant share-key: clerk kept, whose object changes"; else echo "   FAIL mutant share-key: kept are '$kept'"; rc=1; fi
+  return $rc
+}
+
+run_c2r_crate_cases() {
+  local m rc=0 d=$work/crate-cases said; rm -rf "${d:?}"; mkdir -p "$d"
+  cases() { GOMEMLIMIT=${GOMEMLIMIT:-900MiB} C2R_FAULT=$1 arbace_tool -p "$root/test" -m core.kernel.share-cases "$d" 2>&1 | grep -v 'Reflection\|recur arg\|Auto-boxing\|^kernel: \|^time: \|^c2r: '; return "${PIPESTATUS[0]}"; }
+  cases "" || rc=1
+  while IFS=: read -r m said; do
+    if cases "$m" > "$d.said" 2>&1; then echo "   FAIL mutant $m: not refused"; rc=1
+    elif grep -qF "   FAIL $said" "$d.said"; then echo "   ok   mutant $m: refused"; else echo "   FAIL mutant $m: refused by other words: $(head -1 "$d.said")"; rc=1; fi
+  done <<'EOF'
+share-asserts:what an assertion names is asked
+share-derive:a type without its members, Copy in one unit
+share-rt-pub:two public types of c2r_rt are two
+share-texts:a helper with another text in one unit stays there
+share-std:the shared shim in a spelling every standard has
+share-refused:a shared shim that c2r refuses is none
+share-name-twice:a type whose name an object of the crate has too
+share-shadow:a local named as an object in sight is refused
+share-made:a declaration of what a unit's own assembly makes stays there
+share-store:a unit changed, the others' readings kept
+share-store-crate:a unit changed, the others' readings kept
+EOF
+  return $rc
+}

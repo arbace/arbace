@@ -1,0 +1,90 @@
+(ns arbace.kernel.native.aligned
+  "-mstrict-align kept in an object (native-options-1228; doc/core/KERNEL-NATIVE-SURVEY.md §13): no access of a width at an address that isn't a
+  multiple of it, for code that runs where such an access faults.
+
+  The templates write an access of a scalar as one of its size, and a copy or a fill of an aggregate in words from its start, the rest in a 4, a 2
+  and a 1. Both keep the rule by themselves where C's types put a scalar at a multiple of its size and an aggregate at one of 8 (whose size is one
+  too). What the templates are given says no alignment, so the rest is found here, in the checker's types, and refuses the unit by name; nothing
+  is written in smaller pieces. More is refused than need be, never less: a form that is only measured counts as one that is run."
+  (:require [arbace.c.build :as build]
+            [arbace.c.check :as chk]
+            [arbace.string :as str])
+  (:import (java.util IdentityHashMap Map$Entry)))
+
+(set! *warn-on-reflection* true)
+
+(def ^:private aggregates #{:struct :union :complex :vector})
+
+(defn- incomplete? [t] (nil? (chk/size-of (chk/unq t))))
+
+(defn- needs
+  "What an address of the type T must be a multiple of for the code written here: a scalar's size, an aggregate's 8, an array's its element's; at
+  most 8, since a pair of registers asks no more."
+  ^long [t]
+  (let [t (chk/unq t)]
+    (cond (= :array (:k t)) (recur (:of t))
+          (or (#{:void :fn} (:k t)) (incomplete? t)) 1
+          (aggregates (:k t)) 8
+          :else (min 8 (build/size-of t)))))
+
+(defn- natural
+  "What the declared types say the address is a multiple of, where T's own layout is what stands there: an aggregate's is its alignment."
+  ^long [t]
+  (let [t (chk/unq t)] (if (= :array (:k t)) (recur (:of t)) (if (or (= :fn (:k t)) (incomplete? t)) 1 (build/align-of t)))))
+
+(defn- element "T, or what an array T is made of." [t] (let [t (chk/unq t)] (if (= :array (:k t)) (recur (:of t)) t)))
+(defn- under-aligned? [t] (< (natural t) (needs t)))
+
+(defn- steps
+  "The members the access F goes through, [RECORD-TYPE NAME] each: (.-m x), (-> p a b)."
+  [f res]
+  (let [h (when (seq? f) (first f)) of (fn [x] (:t (res x)))]
+    (cond
+      (and (symbol? h) (str/starts-with? (name h) ".-")) (when-let [t (of (second f))] [[(chk/unq t) (subs (name h) 2)]])
+      (= '-> h) (loop [t (of (second f)) ms (drop 2 f) out []]
+                  (if (or (nil? t) (empty? ms)) out
+                      (let [rt (chk/unq (:to (chk/decay (chk/unq t)))) m (name (first ms)) mm (when (:rec rt) (#'chk/member rt m))]
+                        (recur (:t mm) (rest ms) (conj out [rt m]))))))))
+
+(defn- member-fault
+  "Why the member M of the record type RT may stand where an access of it is refused, or nil."
+  [rt m]
+  (let [mm (when (:rec rt) (#'chk/member rt m)) off (:off mm)]
+    (cond (nil? mm) nil
+          (:bits mm) (str "the bit-field " m)
+          (not (number? off)) (str "the member " m ", whose place is known when it runs")
+          ;; (an aggregate in it is asked for its own alignment here: whether it's copied whole is said of the copy)
+          :else (let [al (min 8 (natural (:t mm)) (max 1 (needs (:t mm))))]
+                  (when (or (pos? (mod (long off) al)) (< (long (chk/align-of rt)) al)) (str "the member " m " of a packed record"))))))
+
+(def ^:private in-place "Builtins written in place for a few bytes, word by word, whatever their pointers' types (arbace.c.build)."
+  #{"__builtin_memcpy" "__builtin_memmove" "__builtin_memset"})
+
+(defn fault
+  "What of the checked UNIT asks an access that -mstrict-align forbids, or can't be shown not to, in words, or nil."
+  [unit]
+  (let [^IdentityHashMap m (:results unit) res (fn [f] (when (or (seq? f) (symbol? f) (vector? f)) (.get m f)))
+        parts (IdentityHashMap.)
+        forms (for [^Map$Entry e (.entrySet m) :let [r (.getValue e)] :when (and (map? r) (map? (:t r)))] [(.getKey e) r])]
+    ;; (the object a member is taken of, or an address of, isn't read whole; a call's result and a literal are first written whole)
+    (doseq [[f _] forms :when (and (seq? f) (symbol? (first f)))]
+      (when (or (str/starts-with? (name (first f)) ".-") (#{"addr" "sizeof"} (name (first f))))
+        (let [x (second f)] (when (and (:lv (res x)) (not (and (seq? x) (= 'compound-lit (first x))))) (.put parts x true)))))
+    (binding [chk/*cx* (merge {:ldouble-size 16} chk/*cx*)]
+      (first
+        (sort
+          (keep (fn [[f {:keys [t kind linkage lv bits]}]]
+                  (let [k (:k (chk/unq t)) head (when (and (seq? f) (symbol? (first f))) (name (first f)))]
+                    (cond
+                      (and kind (not= :obj kind)) nil
+                      kind (when (and (= :n linkage) (or (aggregates k) (= :array k)) (not (incomplete? t)) (> (build/size-of t) 1) (< (natural t) 8))
+                             (str "the local object " (if (symbol? f) (name f) "of a function") ", written whole and aligned to " (natural t)))
+                      bits "a bit-field"
+                      (in-place head) (str head " of a few bytes")
+                      (some (fn [[rt m]] (member-fault rt m)) (steps f res)) (some (fn [[rt m]] (member-fault rt m)) (steps f res))
+                      (aggregates k) (when (and (not (.containsKey parts f)) (not (incomplete? t)) (> (build/size-of t) 1) (< (natural t) 8))
+                                       (str "a value of " (chk/tstr (chk/unq t)) " copied whole, aligned to " (natural t)))
+                      (and lv (not (aggregates (:k (element t)))) (under-aligned? t)) (str "an object of " (chk/tstr (chk/unq t)) " aligned to " (natural t))
+                      (= :ptr k) (let [to (:to (chk/unq t))]
+                                   (when (and to (not (aggregates (:k (chk/unq to)))) (under-aligned? to)) (str "a pointer to " (chk/tstr (chk/unq to)) " aligned to " (natural to)))))))
+                forms))))))

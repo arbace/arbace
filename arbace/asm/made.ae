@@ -1,0 +1,107 @@
+(ns arbace.asm.made
+  "The small texts a makefile's recipe writes with `echo` and `sed`, made without a shell (khost-1226; doc/core/KERNEL-HOST-SURVEY.md §6). What a text says is the makefile's; this
+  reads the shell's quoting, `echo`, and `sed -n -e SCRIPT < FILE` with addresses /RE/, `s`, `p`, `d` and { }. Anything else in the recipe is refused by name."
+  (:require [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn refuse [cls what] (throw (ex-info (str what) {:made/refused cls})))
+
+(defn commands
+  "The shell's text S as its commands, each {:words [...] :in FILE}; a variable, a pattern, a pipe or another construct of the shell is refused."
+  [^String s]
+  (let [n (count s) sb (StringBuilder.)]
+    (loop [i 0 in nil word? false ws [] acc []] ; IN: the quote we stand in
+      (let [c (when (< i n) (.charAt s i)) d (when (< (inc i) n) (.charAt s (inc i)))
+            word (fn [] (if word? (let [w (str sb)] (.setLength sb 0) (conj ws w)) ws)) put (fn [x] (.append sb x) nil)]
+        (cond
+          (= in \') (cond (nil? c) (refuse :quote "a quote nobody closes") (= c \') (recur (inc i) nil true ws acc) :else (do (put c) (recur (inc i) in true ws acc)))
+          (= in \") (cond (nil? c) (refuse :quote "a quote nobody closes") (= c \") (recur (inc i) nil true ws acc)
+                          (and (= c \\) (= d \newline)) (recur (+ i 2) in true ws acc)
+                          (and (= c \\) (#{\" \\ \$ \`} d)) (do (put d) (recur (+ i 2) in true ws acc))
+                          (#{\$ \`} c) (refuse :shell "the shell's own expansion in a text")
+                          :else (do (put c) (recur (inc i) in true ws acc)))
+          (or (nil? c) (#{\; \newline} c)) (let [w (word) [ws in] (if-let [k (first (keep-indexed #(when (= ::in %2) %1) w))] [(into (subvec w 0 k) (subvec w (+ (long k) 2))) (get w (inc (long k)))] [w nil])
+                                                 acc (if (seq ws) (conj acc {:words ws :in in}) acc)] (if c (recur (inc i) nil false [] acc) acc))
+          (and (= c \\) (= d \newline)) (recur (+ i 2) nil word? ws acc)
+          (= c \\) (do (put d) (recur (+ i 2) nil true ws acc))
+          (#{\space \tab} c) (recur (inc i) nil false (word) acc)
+          (#{\' \"} c) (recur (inc i) c true ws acc)
+          (= c \<) (recur (inc i) nil false (conj (word) ::in) acc)
+          (#{\| \& \> \$ \` \( \) \* \? \[} c) (refuse :shell (str "`" c "` in a recipe's shell: " (subs s (max 0 (- i 30)) (min n (+ i 30)))))
+          :else (do (put c) (recur (inc i) nil true ws acc)))))))
+
+(defn- pattern
+  "The basic regular expression S as Java's."
+  ^java.util.regex.Pattern [^String s]
+  (let [n (count s) sb (StringBuilder.)]
+    (loop [i 0]
+      (if (>= i n) (java.util.regex.Pattern/compile (str sb))
+          (let [c (.charAt s i) d (when (< (inc i) n) (.charAt s (inc i)))]
+            (cond
+              (= c \[) (let [from (+ i (if (= d \^) 2 1)) e (loop [j (if (and (< from n) (= \] (.charAt s from))) (inc from) from)]
+                                                              (cond (>= j n) (refuse :sed (str "a bracket nobody closes: " s)) (.startsWith s "[:" j) (recur (+ 2 (.indexOf s ":]" (int j)))) (= \] (.charAt s j)) j :else (recur (inc j))))
+                             body (-> (subs s from e) (str/replace "\\" "\\\\") (str/replace #"\[:([a-z]+):\]" (fn [[_ k]] (str "\u0001" (or ({"space" "s" "digit" "d"} k) (str "p{" (or ({"alpha" "Alpha" "alnum" "Alnum" "upper" "Upper" "lower" "Lower"} k) (refuse :sed (str "the class " k))) "}")))))
+                                      (str/replace "[" "\\[") (str/replace "&&" "&\\&") (str/replace "]" "\\]") (str/replace "\u0001" "\\"))]
+                         (.append sb (str "[" (when (= d \^) "^") body "]")) (recur (inc (long e))))
+              (= c \\) (do (cond (#{\( \)} d) (.append sb d) (#{\{ \} \| \+ \? \n \w \b \<} d) (refuse :sed (str "`\\" d "` in " s)) (and d (Character/isDigit (char d))) (.append sb (str "\\" d))
+                                 :else (.append sb (java.util.regex.Pattern/quote (str d)))) (recur (+ i 2)))
+              (#{\( \) \{ \} \| \+ \?} c) (do (.append sb (str "\\" c)) (recur (inc i)))
+              :else (do (.append sb c) (recur (inc i)))))))))
+
+(defn- upto
+  "The text of S from I to the delimiter D outside brackets, and the place behind it; `\\D` stands for D."
+  [^String s i d]
+  (loop [j (long i) in? false sb (StringBuilder.)]
+    (when (>= j (count s)) (refuse :sed (str "no end: " (subs s i))))
+    (let [c (.charAt s j)]
+      (cond (and (= c \\) (= d (.charAt s (inc j)))) (do (.append sb d) (recur (+ j 2) in? sb))
+            (and (= c \\) (not in?)) (do (.append sb c) (.append sb (.charAt s (inc j))) (recur (+ j 2) in? sb))
+            (and (= c d) (not in?)) [(str sb) (inc j)]
+            (and in? (.startsWith s "[:" j)) (let [e (+ 2 (.indexOf s ":]" (int j)))] (.append sb (subs s j e)) (recur e in? sb))
+            :else (do (.append sb c) (recur (inc j) (cond (= c \[) true (= c \]) false :else in?) sb))))))
+
+(defn- program
+  "The script S from I: [[{:at PATTERN :do ...}...] place]."
+  [^String s i inner?]
+  (loop [i (long i) at nil acc []]
+    (let [c (when (< i (count s)) (.charAt s i))]
+      (cond
+        (nil? c) (if inner? (refuse :sed "a { nobody closes") [acc i])
+        (or (#{\space \tab \newline \;} c) (.startsWith s "\\\n" i)) (recur (+ i (if (= c \\) 2 1)) at acc)
+        (= c \/) (let [[re j] (upto s (inc i) \/)] (recur (long j) (pattern re) acc))
+        (= c \{) (let [[ps j] (program s (inc i) true)] (recur (long j) nil (conj acc {:at at :do :all :of ps})))
+        (and (= c \}) inner?) [acc (inc i)]
+        (= c \p) (recur (inc i) nil (conj acc {:at at :do :print}))
+        (= c \d) (recur (inc i) nil (conj acc {:at at :do :drop}))
+        (and (= c \#) (nil? at) (not inner?)) (recur (let [e (.indexOf s "\n" (int i))] (if (neg? e) (count s) e)) nil acc)
+        (= c \s) (let [d (.charAt s (inc i)) [re j] (upto s (+ i 2) d) [to j] (upto s j d) flags (re-find #"^[a-zA-Z0-9]*" (subs s j))]
+                   (when-not (#{"" "p" "g"} flags) (refuse :sed (str "the flags " flags " of s")))
+                   (recur (+ (long j) (count flags)) nil (conj acc {:at at :do :change :re (pattern re) :to to :flags flags})))
+        :else (refuse :sed (str "the command `" c "`"))))))
+
+(defn- change [{:keys [^java.util.regex.Pattern re to flags]} ^String line]
+  (let [m (.matcher re line) put (fn [] (str/join (for [t (re-seq #"\\.|&|[^\\&]+" to)] (cond (= t "&") (.group m) (re-matches #"\\[0-9]" t) (or (.group m (Integer/parseInt (subs t 1))) "") (str/starts-with? t "\\") (subs t 1) :else t))))]
+    (loop [at 0 sb (StringBuilder.) n 0]
+      (if (and (.find m) (or (= n 0) (= flags "g"))) (let [st (.start m) e (.end m)] (.append sb (subs line at st)) (.append sb ^String (put)) (recur e sb (inc n)))
+          (do (.append sb (subs line at)) [(str sb) (pos? n)])))))
+
+(defn- put-line [^StringBuilder out line] (.append out ^String line) (.append out "\n") line)
+
+(defn sed
+  "What `sed -n -e SCRIPT` prints of TEXT; with ALL?, what `sed -e SCRIPT` does: every line it doesn't drop, too."
+  [script text & [all?]]
+  (let [[ps] (program script 0 false) out (StringBuilder.)
+        run (fn run [ps line] (reduce (fn [line {:keys [at do of flags] :as p}]
+                                        (if (or (nil? line) (and at (not (.find (.matcher ^java.util.regex.Pattern at line))))) line
+                                            (case do :drop nil :all (run of line) :print (put-line out line) :change (let [[l hit?] (change p line)] (when (and hit? (= flags "p")) (put-line out l)) l)))) line ps))]
+    (doseq [l (str/split-lines text)] (let [l (run ps l)] (when (and all? l) (put-line out l))))
+    (str out)))
+
+(defn text
+  "What the recipe's commands S write, one behind the other; FILE gives a file's text."
+  [s file]
+  (str/join (for [{[prog & as] :words in :in} (commands s)]
+              (cond (and (= prog "echo") (nil? in) (not (str/starts-with? (str (first as)) "-")) (not-any? #(str/includes? % "\\") as)) (str (str/join " " as) "\n")
+                    (and (= prog "sed") in (= "-ne" (first as)) (= 2 (count as))) (sed (second as) (file in))
+                    :else (refuse :program (str "the recipe's `" (str/join " " (take 3 (cons prog as))) "`"))))))

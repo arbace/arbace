@@ -14,6 +14,7 @@
   (:require [arbace.repr.c.lex :as lex]
             [arbace.repr.c.parse :as parse]
             [arbace.repr.c.tree :as tree]
+            [arbace.c.target :as tgt]
             [arbace.string :as str])
   (:import [arbace.repr.c.lex CFile Tok]
            [arbace.repr.c.tree PTok]
@@ -65,10 +66,34 @@
 
 (defn- main-tok? [t] (and (instance? PTok t) (some? (.-pf ^PTok t)) (identical? (.-pf ^PTok t) (cx :main-file))))
 
-;; Each node's extent: [minSeq maxSeq minMainPo maxMainEnd main? other?] over its tokens (a token from a
+;; Each node's extent: [minSeq maxSeq minMainPo maxMainEnd main? other? place] over its tokens (a token from a
 ;; file other than the main one makes other? true), computed once, bottom up, with an explicit stack (cc's
 ;; lists nest as deep as they are long).
-(def ^:private ^"[J" no-range (long-array [Long/MAX_VALUE Long/MIN_VALUE Long/MAX_VALUE Long/MIN_VALUE 0 0]))
+(def ^:private ^"[J" no-range (long-array [Long/MAX_VALUE Long/MIN_VALUE Long/MAX_VALUE Long/MIN_VALUE 0 0 -1]))
+
+;; error-place: where the first token of a node stands, any file's (the ranges' last element, -1 none): the file's number in the
+;; read's :files above the offset's 40 bits
+(defn- file-id
+  "The number of the file `f` in the read's :files, -1 when the read keeps no places (the text levels')."
+  ^long [^CFile f]
+  (if-let [^IdentityHashMap ids (cx :file-ids)]
+    (long (or (.get ids f)
+              (let [^ArrayList fs (cx :files) i (.size fs)] (.add fs f) (.put ids f (Long/valueOf i)) i)))
+    -1))
+
+(defn- place-of
+  "The place of the token `t` as the ranges hold it."
+  ^long [^PTok t]
+  (if-let [f (.-pf t)]
+    (let [i (file-id f)] (if (neg? i) -1 (bit-or (bit-shift-left i 40) (.-po t))))
+    -1))
+
+(defn- place
+  "[FILE LINE] of a place, the file's raw line, or nil."
+  [^long p]
+  (when-not (neg? p)
+    (let [^CFile f (.get ^ArrayList (cx :files) (int (bit-shift-right p 40)))]
+      [(.-name f) (lex/raw-line f (bit-and p 0xffffffffff))])))
 
 (defn- children [^HashMap n]
   (let [[_ fields] (get tree/types (.get n :node))
@@ -84,7 +109,7 @@
         main (and (some? (.-pf t)) (identical? (.-pf t) (cx :main-file)))
         po (.-po t)]
     (let [r (long-array [s s (if main po Long/MAX_VALUE) (if main (inc po) Long/MIN_VALUE)
-                         (if main 1 0) (if (or main (nil? (.-pf t))) 0 1)])]
+                         (if main 1 0) (if (or main (nil? (.-pf t))) 0 1) (place-of t)])]
       ;; CS82 (b): a concatenated string literal's extent runs to its last piece's sequence number (the macro groups of its
       ;; pieces are matched against it; its offsets stay its first piece's, where the directives are placed)
       (when-let [ps (.get ^java.util.Map (cx :piece-toks) t)]
@@ -92,6 +117,7 @@
       r)))
 
 (defn- merge-range! ^longs [^longs a ^longs b]
+  (when (< (aget b 0) (aget a 0)) (aset a 6 (aget b 6)))
   (aset a 0 (min (aget a 0) (aget b 0))) (aset a 1 (max (aget a 1) (aget b 1)))
   (aset a 2 (min (aget a 2) (aget b 2))) (aset a 3 (max (aget a 3) (aget b 3)))
   (aset a 4 (max (aget a 4) (aget b 4))) (aset a 5 (max (aget a 5) (aget b 5)))
@@ -202,11 +228,48 @@
   (let [[vs m] (fold xs)] (addm vs m)))
 
 (defn- at
-  "`form` with the line of `n`'s first main-file token (and in :full its :c/pos)."
+  "`form` with the line of `n`'s first main-file token (and in :full its :c/pos). A header's item (error-place, ci's read):
+  :c/line, the place of its first token, which unplaced takes off again."
   [n form]
-  (if (and (iobj? form) (has-main? n))
-    (vary-meta form assoc :line (line-of (min-po n)))
-    form))
+  (cond
+    (not (iobj? form)) form
+    (has-main? n) (vary-meta form assoc :line (line-of (min-po n)))
+    (cx :header-item) (let [p (aget (rng n) 6)] (if (neg? p) form (vary-meta form assoc :c/line p)))
+    :else form))
+
+(defn- name-place?
+  "Whether the name token `nt` of a header's item `node` has a place of its own (error-place)."
+  [nt node]
+  (and (instance? PTok nt) (cx :header-item) (not (has-main? node)) (not (neg? (place-of nt)))))
+
+(def ^:dynamic *fault*
+  "error-place's mutant (test/c/judge_test.ae's error-place): \"folded\", a header unit's forms without their places, as before." nil)
+
+(defn- unplaced
+  "The form `x` of a header's item as it was read, without the :c/line `at` gave its parts (the unit's name, its printing back and
+  every reader of the forms know none), each part's line in `places`, an identity map, where it stands in the item's file `file`
+  on another line than the item's, `line`. A part no place was given is kept identical."
+  [x ^IdentityHashMap places ^String file ^long line]
+  (letfn [(walk [x]
+            (cond
+              (or (seq? x) (vector? x) (symbol? x))
+              (let [m (meta x)
+                    p (when m (:c/line m))
+                    m2 (if m (walk-map (if p (not-empty (dissoc m :c/line)) m)) m)
+                    ys (cond (symbol? x) x
+                             (vector? x) (let [ys (mapv walk x)] (if (every? true? (map identical? x ys)) x ys))
+                             :else (let [ys (doall (map walk x))] (if (every? true? (map identical? x ys)) x (apply list ys))))
+                    y (if (and (identical? ys x) (identical? m2 m)) x (with-meta ys m2))]
+                (when p
+                  (let [[f l] (place p)] (when (and (= f file) (not= (long l) line)) (.put places y l))))
+                y)
+              (map? x) (walk-map x)
+              :else x))
+          (walk-map [m]
+            (if (map? m)
+              (reduce-kv (fn [o k v] (let [w (walk v)] (if (identical? v w) o (assoc o k w)))) m m)
+              m))]
+    (walk x)))
 
 (defn- sym ^arbace.lang.Symbol [^String s] (symbol s))
 
@@ -267,11 +330,19 @@
 (def ^:private uint-max 4294967295)
 (def ^:private long-max 9223372036854775807N)
 (def ^:private ulong-max 18446744073709551615N)
-(def ^:private max-of {'int int-max 'unsigned uint-max 'long long-max 'unsigned-long ulong-max
+(def ^:private max-of-64 {'int int-max 'unsigned uint-max 'long long-max 'unsigned-long ulong-max
                        'long-long long-max 'unsigned-long-long ulong-max
                        '__int128 (dec (.shiftLeft (biginteger 1) 127)) 'unsigned-__int128 (dec (.shiftLeft (biginteger 1) 128))})
 
+(def ^:private max-of-32 "Where long has 4 bytes, and no type 16." (merge max-of-64 {'long int-max 'unsigned-long uint-max}))
+(defn- max-of [t] ((if (= 4 (tgt/target :long)) max-of-32 max-of-64) t))
+
 (defn- c90? [] (#{:c89 :c94 :gnu89} (cx :std)))
+
+(defn- as-long
+  "The candidate types TS as the machine has them: where long has 4 bytes no type has 16, and long long stands in its place."
+  [ts]
+  (if (= 4 (tgt/target :long)) (distinct (map #(case % __int128 'long-long unsigned-__int128 'unsigned-long-long %) ts)) ts))
 
 (defn- decimal-candidates []
   (if (c90?) '[int long unsigned-long __int128 unsigned-__int128] '[int long __int128 unsigned-__int128]))
@@ -293,7 +364,7 @@
 (defn decimal-type
   "The type of an unsuffixed decimal constant of value `v` at the file's standard."
   [v]
-  (or (first (filter #(fits % v) (decimal-candidates))) 'unsigned-__int128))
+  (or (first (filter #(fits % v) (as-long (decimal-candidates)))) (last (as-long '[unsigned-__int128]))))
 
 (defn- bits-for ^long [v signed]
   (let [b (.bitLength (biginteger v))] (if signed (inc (max b 1)) (max b 1))))
@@ -397,7 +468,7 @@
                (let [u (not= suffix "wb")]
                  (list 'lit (list (if u 'unsigned-bit-int 'bit-int) (bits-for v (not u))) (num-form v)))
                :else
-               (let [cands (or (candidates suffix (or hex bin oct)) (refuse :literal (str "integer suffix " suffix)))
+               (let [cands (or (seq (as-long (candidates suffix (or hex bin oct)))) (refuse :literal (str "integer suffix " suffix)))
                      t (or (first (filter #(fits % v) cands)) (last cands))]
                  (if (= t (decimal-type v)) (num-form v) (list 'lit t (num-form v)))))]
     (if imag (list 'imaginary form) form))))
@@ -616,6 +687,17 @@
 
 (def ^:private unit-max {"" 0xff "u8" 0xff "u" 0xffff "U" 0xffffffff "L" 0xffffffff})
 
+(defn- wide-prefix
+  "The prefix a literal's `pfx` means: under -fshort-wchar an L literal is of unsigned short, UTF-16, as a u one (libcpp's
+  wide_cset_desc by the width of wchar_t: kernel-1226). A standard without u literals has no text its form would print as, so
+  it is refused there by name. On a machine whose wchar_t is unsigned int (aarch64: arbace.c.target's :wchar) it is as a U one."
+  [^String pfx]
+  (if-let [p (when (= pfx "L") (cond (and *cx* (cx :short-wchar)) "u" (= 'unsigned (tgt/target :wchar)) "U"))]
+    (if (and *cx* (#{:c89 :c90 :gnu89 :gnu90 :c94 :c99} (cx :std)))
+      (refuse :literal (if (= p "u") "an L literal under -fshort-wchar in a standard without u literals" "an L literal of unsigned int in a standard without U literals"))
+      p)
+    pfx))
+
 (defn- bad-escape
   "lex/bad-escape's error of a literal's body, C's; a named universal character, which gcc reads, refused by name (it was its letters)."
   [^String body]
@@ -652,6 +734,7 @@
   "A character constant's form (§8.2)."
   [^String text]
   (let [[pfx q] (prefix-of text)
+        pfx (wide-prefix pfx)
         body (subs q 1 (dec (count q)))
         bad (or (bad-escape body) (bad-char pfx body (escape-units body (not= pfx ""))))]
     (if bad (bad-lit ({"u8" 'unsigned-char "u" 'unsigned-short "U" 'unsigned} pfx 'int) text bad)
@@ -672,7 +755,7 @@
                 (if (and (= pfx "u") (vector? x) (> c 0xffff)) (+ 0xdc00 (bit-and c 0x3ff)) c))
             v (bit-and (long v) (long (unit-max pfx)))]
         (case pfx
-          "L" (char-form (int-bits v)) ; wchar_t is the target's int (after-tag 224)
+          "L" (if (= 'long (tgt/target :wchar)) (list 'lit 'long (char-form (int-bits v))) (char-form (int-bits v))) ; wchar_t is the target's int (after-tag 224), i386's long
           "u8" (list 'lit 'unsigned-char (if (< v 0x80) (char v) v))
           "u" (list 'lit 'unsigned-short (char-form v))
           "U" (list 'lit 'unsigned (char-form v))))))))
@@ -710,6 +793,7 @@
         bad (if (> (count (distinct (remove empty? (map first parsed)))) 1)
               "unsupported non-standard concatenation of string literals" ; (L"a" u"b": libcpp's lex_string; it was the first's)
               (some (fn [[_ q]] (bad-escape (subs q 1 (dec (count q))))) parsed))
+        pfx (wide-prefix pfx)
         units (if bad [] (vec (mapcat (fn [[_ q]] (escape-units (subs q 1 (dec (count q))) wide)) parsed)))
         bad (or bad (bad-units pfx (str/join " " (map second parsed)) units))
         units (if wide (mapv #(if (vector? %) % (bit-and (long %) (long (unit-max pfx)))) units) units)]
@@ -719,7 +803,7 @@
       (let [cps (map #(if (vector? %) (second %) %) units)
             bad (some #(or (> (long %) 0x10FFFF) (<= 0xD800 (long %) 0xDFFF)) cps)
             s (when-not bad (let [b (StringBuilder.)] (doseq [cp cps] (.appendCodePoint b (int cp))) (str b)))]
-        (list 'lit ({"L" 'int "u" 'unsigned-short "U" 'unsigned} pfx)
+        (list 'lit ({"L" (tgt/target :wchar) "u" 'unsigned-short "U" 'unsigned} pfx)
               (or s (cons 'code-units (vec cps)))))
       (let [bytes (vec (mapcat #(if (vector? %) (utf8-bytes (second %)) [(bit-and (long %) 0xff)]) units))
             parts (valid-utf8-runs bytes)
@@ -1474,7 +1558,7 @@
 
 (defn- plain-list? [x head]
   (and (seq? x) (= (first x) head) (> (count x) 2)
-       (empty? (dissoc (meta x) :line))))
+       (empty? (dissoc (meta x) :line :c/line))))
 
 (defn- chain-op [op l r]
   (if (and (nary op) (plain-list? (value l) op) (not (instance? Lit l)))
@@ -1645,7 +1729,7 @@
                   :PostfixExpressionPSelect
                   (let [inner (expr (g n :PostfixExpression))
                         m (sym (tsrc (g n :Token2)))]
-                    (addm (if (and (seq? inner) (= (first inner) '->) (empty? (dissoc (meta inner) :line)))
+                    (addm (if (and (seq? inner) (= (first inner) '->) (empty? (dissoc (meta inner) :line :c/line)))
                             (Lv (concat inner [m]))
                             (L '-> inner m))
                           (member-mark n)))
@@ -1852,7 +1936,8 @@
                   ;; F1: a typedef declared explicitly signed, which its uses keep under -funsigned-bitfields (a later one of the same
                   ;; name without it takes it back; a block's typedef is not undone at the block's end)
                   (when-let [st (and (symbol? nm) (cx :signed-typedefs))] (swap! st (if (:explicit-signed spec) conj disj) nm))
-                  (addm (L 'c/typedef (addm nm (dissoc m :tag)) t) {}))
+                  ;; places-1230: marked, so that the print says it (its uses' members are :c/signed by it)
+                  (addm (L 'c/typedef (addm nm (cond-> (dissoc m :tag) (and (:explicit-signed spec) (:unsigned-bitfields *cx*)) (assoc :c/signed true))) t) {}))
       ;; a function's asm label (GNU's `void *memcpy (...) __asm ("my_memcpy")`, the name its calls link to) as a variable's:
       ;; :c/asm-label on the declared name, printed after the declarator (decl-tail); it was dropped (torture-execute's
       ;; builtins/memops-asm.c and strstr-asm.c: the print's object called memcpy, the class :objects)
@@ -2077,10 +2162,12 @@
   (let [f (value f)]
     (if (and (seq? f) (= (first f) 'c/var) (= 3 (count f))
              (not (instance? Lit (nth f 2)))
-             (empty? (dissoc (meta f) :line))
+             (empty? (dissoc (meta f) :line :c/line))
              (let [m (meta (second f))] (not (or (:static m) (:extern m) (:thread_local m)))))
       ;; the declaration's line stays with the bound name (the checker's errors are located by it)
-      [(let [x (second f) ln (:line (meta f))] (if (and ln (iobj? x)) (vary-meta x assoc :line ln) x)) (nth f 2)]
+      [(let [x (second f) {ln :line p :c/line} (meta f)]
+         (if (and (or ln p) (iobj? x)) (vary-meta x assoc (if ln :line :c/line) (or ln p)) x))
+       (nth f 2)]
       [f])))
 
 (defn lets
@@ -2094,8 +2181,9 @@
         (if (= k :decl)
           (let [[ds rest] (split-with #(= :decl (first %)) items)]
             (conj out (let [l (Lv (list* 'let (V (mapcat #(binding-elems (second %)) ds)) (lets rest)))
-                            ln (some #(:line (meta (value (second %)))) ds)]
-                        (if ln (vary-meta l assoc :line ln) l))))
+                            ln (some #(:line (meta (value (second %)))) ds)
+                            p (when-not ln (some #(:c/line (meta (value (second %)))) ds))]
+                        (if (or ln p) (vary-meta l assoc (if ln :line :c/line) (or ln p)) l))))
           (recur (next items) (conj out f)))))))
 
 (defn- straddles?
@@ -2119,13 +2207,13 @@
 (defn- dirs-at [owner i] (map second (placed-at owner i)))
 
 (defn- take-pragmas!
-  "CS290 (a), CS299 (a): the queued pragmas (the converter's :pragmas, a TreeMap seq -> [[text entry] ...]) before the tokens of
-  seq in (lo, hi], removed from the queue, in order: [[seq text entry] ...]."
+  "CS290 (a), CS299 (a): the queued pragmas (the converter's :pragmas, a TreeMap seq -> [[text entry line] ...]) before the tokens of
+  seq in (lo, hi], removed from the queue, in order: [[seq text entry line] ...]."
   [^long lo ^long hi]
   (when-let [^java.util.TreeMap pq (cx :pragmas)]
     (when (< lo hi)
       (let [sub (.subMap pq (Long/valueOf lo) false (Long/valueOf hi) true)
-            out (vec (for [[sq ps] sub [t e] ps] [sq t e]))]
+            out (vec (for [[sq ps] sub [t e ln] ps] [sq t e ln]))]
         (.clear sub)
         out))))
 
@@ -2257,7 +2345,7 @@
   (let [x (expr e)]
     (cond
       (and (seq? x) (= (first x) 'set!) (= 3 (count x)) (seq? (second x)) (= 'aget (first (second x)))
-           (empty? (dissoc (meta (second x)) :line)) (empty? (dissoc (meta x) :line)))
+           (empty? (dissoc (meta (second x)) :line :c/line)) (empty? (dissoc (meta x) :line :c/line)))
       (with-meta (Lv (list* 'aset (concat (rest (second x)) [(nth x 2)]))) (meta x))
       (instance? Lit x) (L 'c/expr x)
       (not (iobj? x)) (list 'c/expr x)
@@ -2447,12 +2535,14 @@
              ps)
         m (cond-> (kept-declared (name-fn-attrs sm t) nt t) as (assoc :c/attrs as) def-attrs (assoc :c/def-attrs def-attrs)
             ;; CS160, CS172 (a): a definition's diagnostics are at the declarator's line, not the definition's first (`void` on a line of its own)
-            (and (instance? PTok nt) (has-main? node)) (assoc :line (line-of (.-po ^PTok nt))))
+            (and (instance? PTok nt) (has-main? node)) (assoc :line (line-of (.-po ^PTok nt)))
+            (name-place? nt node) (assoc :c/line (place-of nt)))
         nm (ident-tok nt)
         nm (if (seq? nm) (addm nm m) (with-meta nm m))
         vm (cond-> (assoc (meta ps) :tag r) implicit-int (assoc :c/implicit-int true)
              ;; an old-style definition's declarator line, where the checker's diagnostic is
-             (and kr (instance? PTok nt) (has-main? node)) (assoc :line (line-of (.-po ^PTok nt))))]
+             (and kr (instance? PTok nt) (has-main? node)) (assoc :line (line-of (.-po ^PTok nt)))
+             (and kr (name-place? nt node)) (assoc :c/line (place-of nt)))]
     (at node (Lv (list* 'c/defn nm (with-meta ps (if implicit-int (dissoc vm :tag) vm)) (compound-items cst))))))
 
 ;; ---------------------------------------------------------------------------------------------
@@ -2465,13 +2555,10 @@
   []
   (first (lex/tokens (lex/new-file "m" (cx :main-bytes)) (or (cx :lex-mask) false))))
 
-(defn- directive-lines
-  "The main file's directive lines, active or not: [{:off :end :tokens}], each line's tokens (the port's
-  lexer, comments in the separators) from its # to its new-line."
-  []
-  (let [^CFile f (cx :main-file)
-        ts (main-tokens)
-        out (ArrayList.)]
+(defn- directive-lines-now
+  "`directive-lines` of the main file's tokens `ts` (main-tokens')."
+  [ts]
+  (let [out (ArrayList.)]
     (loop [ts (seq ts) start true cur nil]
       (if-not ts
         (when cur (.add out cur))
@@ -2482,6 +2569,13 @@
             cur (recur (next ts) false (update cur :tokens conj t))
             :else (recur (next ts) false nil)))))
     (vec out)))
+
+(defn- directive-lines
+  "The main file's directive lines, active or not: [{:off :end :tokens}], each line's tokens (the port's
+  lexer, comments in the separators) from its # to its new-line. Read once a conversion (kread3-1227: the file was scanned again
+  for each of the three that ask, a preprocessed unit of megabytes too)."
+  []
+  (or @(cx :directives) (reset! (cx :directives) (directive-lines-now (main-tokens)))))
 
 (defn- line-text ^String [toks]
   (let [b (StringBuilder.)]
@@ -2498,6 +2592,11 @@
     (boolean (re-matches #"#line [0-9]+ /\*arbace\*/\r?\n?" (String. src (int a) (int (- e a)) "ISO-8859-1")))))
 
 (defn- verb-of [d] (when-let [^Tok t (second (:tokens d))] (.-src t)))
+
+(defn- line-directive?
+  "Whether the directive D says only where the lines after it stand: `#line N`, or a GNU linemarker `# N \"FILE\"`."
+  [d]
+  (when-let [^Tok t (second (:tokens d))] (or (= "line" (.-src t)) (boolean (re-find #"^[0-9]" (.-src t))))))
 
 (defn- define-form [toks]
   (let [[_ _ nm & body] toks
@@ -2634,6 +2733,10 @@
   left out (:full keeps it); so is any directive inside an item."
   [tu-items layer]
   (let [dls (remove line-mark? (directive-lines))
+        ;; kspeed-1226: ci's read (*include-inside*), which nothing prints, places no line directive: the lines it numbers are the
+        ;; read's :line-map, and gcc -E writes one before a branch's only statement, where a directive's form would make the branch
+        ;; a block (branch). The text levels print it. *fault* "line-place": placed
+        dls (if (and *include-inside* (not= *fault* "line-place")) (remove line-directive? dls) dls)
         executed (set (keep #(when (and (= (:file %) (cx :main-name)) (not= (:directive %) "enter")) (:off %)) layer))
         ;; conditional families: the offsets of each family's lines, by nesting
         fam (HashMap.) ; off -> family id
@@ -2968,9 +3071,11 @@
                      (= (bit-and (aget src (int p)) 0xff) (int (.charAt s i))) (recur (inc i) (inc p))
                      (and (= (.charAt s i) \newline) (= (aget src (int p)) 13) (< (inc p) n) (= (aget src (int (inc p))) 10)) (recur (inc i) (+ p 2))
                      :else false)))
-        sts (vec (remove #(= (.-ch ^Tok %) \newline) (main-tokens)))
+        mts (main-tokens)
+        sts (vec (remove #(= (.-ch ^Tok %) \newline) mts))
         nls (HashSet.)
-        _ (reduce (fn [nl? ^Tok t] (let [n? (= (.-ch t) \newline)] (when (and nl? (not n?)) (.add nls (.-po t))) n?)) false (main-tokens))
+        _ (reduce (fn [nl? ^Tok t] (let [n? (= (.-ch t) \newline)] (when (and nl? (not n?)) (.add nls (.-po t))) n?)) false mts)
+        _ (or @(cx :directives) (reset! (cx :directives) (directive-lines-now mts)))
         starts (long-array (map #(.-po ^Tok %) sts))
         ;; an invocation on a directive's line (an #embed's if_empty, prefix or suffix: embed-1.c's XIFEMPTY3, defined inside the
         ;; initializer, whose #define the print does not keep) is printed expanded
@@ -3096,13 +3201,19 @@
         (let [mid (quot (+ lo hi) 2) [s e] (nth v mid)]
           (if (<= (long s) (long sq)) (recur (inc mid) hi e) (recur lo (dec mid) r)))))))
 
+(defn root-off
+  "The place of the enter record `e` of a file the main file enters itself: its #include's offset; for one of the options' -include files
+  (kpp-1226), whose #include stands in the preprocessor's own text \"<command-line>\", a negative number in their order."
+  [e]
+  (if (= (:from e) "<command-line>") (- (long (:off e)) 1000000000) (:off e)))
+
 (defn entry-root
   "queue 157: the main file's #include an entry (an index in `layer`) descends from, by its enter records' :in, its offset, or nil."
   [layer idx]
   (loop [i idx n 0]
     (when (and i (< n 64))
       (let [e (nth layer i)]
-        (if (nil? (:in e)) (:off e) (recur (:in e) (inc n)))))))
+        (if (nil? (:in e)) (root-off e) (recur (:in e) (inc n)))))))
 
 (defn- item-file [n] (when-let [t (first (node-tokens n))] (when-let [^CFile f (.-pf ^PTok t)] (.-name f))))
 (defn- item-off [n] (when-let [t (first (node-tokens n))] (.-po ^PTok t)))
@@ -3200,12 +3311,14 @@
       (when (and (not *include-inside*) (not arbace.repr.c.pp/*reentry*)
                  (some #(and (= (:directive %) "enter") (= (:path %) main-name)) (:layer r)))
         (refuse :self-include "the main file includes itself: its tokens are the main file's twice"))
-      (binding [*cx* {:ranges ranges :main-file main-file :main-name main-name :main-bytes main-bytes :std std :unsigned-char (boolean (:unsigned-char opts)) :unsigned-bitfields (boolean (:unsigned-bitfields opts)) :lex-mask (:lex-mask opts)
+      (binding [*cx* {:ranges ranges :directives (atom nil) :main-file main-file :main-name main-name :main-bytes main-bytes :std std :unsigned-char (boolean (:unsigned-char opts)) :unsigned-bitfields (boolean (:unsigned-bitfields opts)) :short-wchar (boolean (:short-wchar opts)) :lex-mask (:lex-mask opts)
                       :pieces parse/strlit-pieces :piece-toks parse/strlit-toks
                       :fn-macros (macro-table (:layer r) main-name) :kept (:kept r) :kept-done (HashSet.) :typedefs (atom {}) :signed-typedefs (atom #{}) :claimed (HashSet.)
                       ;; queue 371: the main file's extents of the invocations whose arguments hold a directive line (compute-groups!)
                       :macro-spans (java.util.TreeMap.) :invocations (java.util.TreeMap.) :tree-toks (ArrayList.) :plain (ArrayList.)
                       :span-dirs (ArrayList.)
+                      ;; error-place (ci's read): the files of the ranges' places and their numbers
+                      :file-ids (when (and *include-inside* (not= *fault* "folded")) (IdentityHashMap.)) :files (ArrayList.)
                       :unit-of-off unit-of-off :line-starts (line-starts main-bytes) :elems (IdentityHashMap.) :list-items (IdentityHashMap.) :dir-lines (atom nil)
                       ;; CS290 (a): the re-entered copy's pragmas, [seq [text ...]] in seq order (the parser's :pragmas), placed by
                       ;; block-items before the item of the first token after them (ci's read)
@@ -3216,7 +3329,7 @@
                                  m)}]
         (compute-ranges! ranges tree)
         (let [groups (when main-file (compute-groups! (tu-tokens tree) (struct-bodies tree)))
-              eds (vec (remove #(contains? #{"<builtin>" "<predefined>"} (item-file %)) eds))
+              eds (vec (remove #(contains? #{"<builtin>" "<predefined>" "<command-line>"} (item-file %)) eds))
               ;; CS275 (a): a declaration whose other files' tokens all come from files it includes inside it is the main file's
               ;; when each such #include stands between the items of a statement list (the print writes it there, the
               ;; included items left to it: block-items), or since CS329 (a) between the elements of an initializer or an
@@ -3239,6 +3352,11 @@
               ;; review 130's findings 2, 3). Each entry of a header entered twice is judged by its own status, its forms in the unit of
               ;; the main file's #include it descends from
               hsys (java.util.HashMap.)
+              ;; error-place (ci's read): where each of a unit's forms stands, [FILE LINE], its own file's (a header a header
+              ;; includes is folded into the unit of the main file's #include, whose forms keep no place of their own); and the lines
+              ;; of the forms' parts (unplaced)
+              hpos (java.util.HashMap.)
+              places (when (cx :file-ids) (IdentityHashMap.))
               layer (vec (:layer r))
               entries (vec (:entries r))
               chg (sys-changes layer)
@@ -3263,15 +3381,17 @@
                             (.addAll out (take-pragmas! prev Long/MAX_VALUE))))
                         (vec out))
                       []))
+              pos-list (fn ^ArrayList [off] (or (.get hpos off) (let [a (ArrayList.)] (.put hpos off a) a)))
               flush-fpq! (fn [^long upto]
                            (loop []
-                             (when-let [[sq t e] (.peekFirst fpq)]
+                             (when-let [[sq t e ln] (.peekFirst fpq)]
                                (when (<= (long sq) upto)
                                  (.pollFirst fpq)
                                  (when-let [off (when e (entry-root layer e))]
                                    (let [^ArrayList a (or (.get hforms off) (let [a (ArrayList.)] (.put hforms off a) a))
                                          ^ArrayList asys (or (.get hsys off) (let [a (ArrayList.)] (.put hsys off a) a))]
                                      (.add a (list 'c/pragma t))
+                                     (when places (.add ^ArrayList (pos-list off) (when ln [(:path (nth layer e)) ln])))
                                      (.add asys (boolean (:system (nth layer e))))))
                                  (recur)))))]
           (doseq [ed eds :when (not (has-main? ed))]
@@ -3285,13 +3405,18 @@
                 (let [^ArrayList a (or (.get hforms off) (let [a (ArrayList.)] (.put hforms off a) a))
                       ^ArrayList asys (or (.get hsys off) (let [a (ArrayList.)] (.put hsys off a) a))
                       sys (sys-at (boolean (:system (nth layer e))) (get chg e) (item-off ed))
-                      fs (external ed)]
+                      pos (when places (place (aget (rng ed) 6)))
+                      fs (if pos (binding [*cx* (assoc *cx* :header-item true)] (external ed)) (external ed))
+                      fs (if pos (mapv #(unplaced % places (first pos) (second pos)) fs) fs)
+                      pos (if (and pos (= (first pos) (str main-name "#again"))) (assoc pos 0 main-name) pos)]
                   (.addAll a fs)
+                  (when places (doseq [_ fs] (.add ^ArrayList (pos-list off) pos)))
                   (doseq [_ fs] (.add asys sys))))))
           (flush-fpq! Long/MAX_VALUE)
-          (doseq [e (:layer r) :when (and (= (:directive e) "enter") (= (:from e) main-name))]
-            (let [fs (vec (or (.get hforms (:off e)) []))
-                  fsys (vec (or (.get hsys (:off e)) []))
+          (doseq [e (:layer r) :when (and (= (:directive e) "enter") (or (= (:from e) main-name) (= (:from e) "<command-line>")))]
+            (let [fs (vec (or (.get hforms (root-off e)) []))
+                  fsys (vec (or (.get hsys (root-off e)) []))
+                  fpos (when places (vec (or (.get hpos (root-off e)) [])))
                   text (str/join "\n" (map #(binding [*print-meta* true] (pr-str %)) fs))
                   ns (str "c.h." (sha16 text))
                   ;; queue 157: an include whose forms an earlier include's unit already has (an unguarded header entered twice) is a
@@ -3300,8 +3425,9 @@
                   ns (if (seq fs)
                        (loop [k 1 n ns] (if (.containsKey units n) (recur (inc k) (str "c.h." (sha16 (str text "\n#" k)))) n))
                        ns)]
-              (.put unit-of-off (:off e) ns)
-              (.put units ns {:header (:raw e) :path (:path e) :system (boolean (:system e)) :forms fs :form-sys fsys})))
+              (.put unit-of-off (root-off e) ns)
+              (.put units ns (cond-> {:header (:raw e) :path (:path e) :system (boolean (:system e)) :forms fs :form-sys fsys}
+                               places (assoc :form-pos fpos)))))
           (binding [*cx* (assoc *cx* :groups groups)]
             (let [placed (place-directives! main-eds (:layer r))
                   placed-offs (set (for [^HashMap m (vals placed) [_ ds] m [off _] ds] off))
@@ -3358,6 +3484,9 @@
                                   (do (.put multi i [(:text gr) j]) (.add ^HashSet (cx :claimed) (aget r 0)) (recur (inc j)))
                                   (recur (inc i)))))))
                       part-until (atom -1)]
+                  ;; kpp-1226: the -include files first, no text of the main file's (print-unit leaves them out)
+                  (doseq [e (:layer r) :when (and (= "enter" (:directive e)) (= "<command-line>" (:from e)))]
+                    (.add out (list 'c/include (:raw e) :unit (sym (.get unit-of-off (root-off e))) :forced true)))
                   (doseq [[i ed] (map-indexed vector main-eds)]
                     (doseq [[off df] (placed-at :top i)] (.add out df) (.add items [off df]))
                     (let [fs (external ed)
@@ -3383,7 +3512,8 @@
                   (doseq [[off df] (placed-at :top (count main-eds))] (.add out df) (.add items [off df]))
                   (macro-directives!)
                   (kept-left! (:tree r))
-                  {:forms (vec out) :units (into {} units) :items (vec items)}))))))))
+                  (cond-> {:forms (vec out) :units (into {} units) :items (vec items)}
+                    (and places (pos? (.size ^IdentityHashMap places))) (assoc :places places))))))))))
     (catch arbace.lang.ExceptionInfo e
       (cond
         (:c/refuse (ex-data e)) {:refused (:c/refuse (ex-data e)) :message (ex-message e)}

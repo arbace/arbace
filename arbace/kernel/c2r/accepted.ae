@@ -1,0 +1,153 @@
+(ns arbace.kernel.c2r.accepted
+  "gcc's own acceptance of a unit (doc/core/SPEC.md §15.55): the object it made of the very text c2r reads, with the same options, and the sums its maker wrote beside it (bin/lib/kernel-gcc-objects). gcc
+  refuses a unit for which it writes a call of a function of GNU's attribute `error`: of a function whose call it can neither expand nor drop (arbace.kernel.c2r.sites' gcc-tells?) a unit that it compiled holds no live one. Of another it says nothing. OBJECT.sums, a line each, KEY TAB SHA-256:
+    text    the bytes of the text
+    words   the options in their order, each with a line feed after it, without c2r's own --target=; not among them: gcc's name, -x and its language, -c, -o and the object's name, the text's name
+    object  the object's bytes
+  A file that the words name (`-include`) is in no sum.
+  Read only; what the object says of the unit's functions is arbace.kernel.c2r.sites' to compare."
+  (:require [arbace.asm.elf :as elf]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn refuse! "The unit is refused by name: gcc's object OBJECT isn't this unit's, WHY." [object why]
+  (let [w (str "gcc's object " (.getName (java.io.File. (str object))) " isn't this unit's: " why)] (throw (ex-info w {:c2r/accepted w}))))
+
+(defn- sum ^String [^bytes b]
+  (apply str (map #(format "%02x" (bit-and (long %) 0xff)) (.digest (java.security.MessageDigest/getInstance "SHA-256") b))))
+
+(defn words-text "The options OPTS as their sum reads them." ^String [opts]
+  (apply str (map #(str % "\n") (remove #(str/starts-with? % "--target=") opts))))
+
+(def ^:private machines "ELF's number of a machine of arbace.c.target." {:x86-64 62 :aarch64 183})
+
+(defn named
+  "TAKEN with its functions named as the unit names them, so that whoever asks it of a function asks by the name that this one's symbol has: C's name isn't the object's where an asm label (or `weakref`) gives another, `void odd (void) __asm__ (\"there\");`. LINKS: [NAME SYMBOL] of each such
+  declaration, KNOWN the unit's other names of functions. A clone's name follows its function's, `there.constprop.0` is `odd.constprop.0`; two names of one symbol are both there, and in :shared; a symbol spelled as a function that has another one is nobody's here, `the symbol odd`.
+  A name of two symbols, or of one that can't be read (nil), refuses the unit: whose it is nobody says. C2R_FAULT accepted-labels: the object's names as they are."
+  [taken links known fault?]
+  (let [links (distinct links)]
+    (if (or (nil? taken) (empty? links) (fault? "accepted-labels")) taken
+        (let [_ (when-let [n (first (sort (concat (for [[n s] links :when (nil? s)] n) (for [[n ls] (group-by first links) :when (next ls)] n))))] (refuse! (:object taken) (str "the symbol of " n " can't be told by its asm labels")))
+              back (group-by second links) labelled (set (map first links)) known (set known)
+              ;; (a symbol may hold a dot itself: the longest one that S goes on from)
+              of (fn [^String s] (let [l (last (sort-by count (filter #(or (= % s) (str/starts-with? s (str % "."))) (keys back)))) base (first (str/split s #"\\."))
+                                       own (cond (contains? labelled base) (str "the symbol " s) (or (nil? l) (contains? known base)) s)]
+                                   (cond->> (when l (map #(str (first %) (subs s (count l))) (get back l))) own (cons own))))]
+          (assoc taken :names (into #{} (mapcat of) (:names taken)) :undefined (into #{} (mapcat of) (:undefined taken)) :others (into #{} (mapcat of) (:others taken)) :hidden (into #{} (mapcat of) (:hidden taken))
+                 :calls (reduce (fn [m [f ns]] (let [ns (into #{} (mapcat of) ns)] (reduce (fn [m f] (update m f (fnil into #{}) ns)) m (of f)))) {} (:calls taken))
+                 :placed (update (:placed taken) :fns (partial mapv #(update % :names (partial mapcat of))))
+                 :shared (set (for [[s ns] back [n] ns :when (or (next ns) (contains? known s))] n)))))))
+
+(def ^:private builtins
+  "The library's functions that gcc 15.2.0 knows as builtins, each asked of its __has_builtin (every word of its cc1 and of c/target/dialect.edn, gnu11); a number type's suffix is taken off (builtin?)."
+  (set (str/split (str/trim "_Exit __clear_cache __cyg_profile_func_enter __cyg_profile_func_exit __gcc_nested_func_ptr_created __gcc_nested_func_ptr_deleted _exit abort abs acos acosh aligned_alloc alloca asin asinh atan
+    atan2 atanh bcmp bcopy bzero cabs cacos cacosh calloc carg casin casinh catan catanh cbrt ccos ccosh ceil cexp cimag clog clog10 conj copysign cos cosh cpow cproj creal csin csinh csqrt ctan ctanh
+    dcgettext dgettext drem erf erfc execl execle execlp execv execve execvp exit exp exp10 exp2 expm1 fabs fdim feclearexcept fegetenv fegetexceptflag fegetround feholdexcept feraiseexcept fesetenv
+    fesetexceptflag fesetround fetestexcept feupdateenv ffs ffsimax finite floor fma fmax fmin fmod fork fprintf fprintf_unlocked fputc fputc_unlocked fputs fputs_unlocked free frexp fscanf fwrite
+    fwrite_unlocked gamma gamma_r gammaf_r gammal_r gettext hypot ilogb imaxabs index isalnum isalpha isascii isblank iscntrl isdigit isgraph isinf islower isnan isprint ispunct isspace isupper
+    iswalnum iswalpha iswblank iswcntrl iswdigit iswgraph iswlower iswprint iswpunct iswspace iswupper iswxdigit isxdigit j0 j1 jn labs ldexp lgamma lgamma_r lgammaf_r lgammal_r llabs llrint llround
+    log log10 log1p log2 logb lrint lround malloc memchr memcmp memcpy memmove mempcpy memset modf nan nearbyint nextafter nexttoward posix_memalign pow pow10 printf printf_unlocked putc putc_unlocked
+    putchar putchar_unlocked puts puts_unlocked realloc remainder remquo rindex rint round roundeven scalb scalbln scalbn scanf signbit significand sin sincos sinh snprintf sprintf sqrt sscanf stpcpy
+    stpncpy strcasecmp strcat strchr strcmp strcpy strcspn strdup strfmon strftime strlen strncasecmp strncat strncmp strncpy strndup strnlen strpbrk strrchr strspn strstr tan tanh tgamma toascii
+    tolower toupper towlower towupper trunc uabs uimaxabs ulabs ullabs vfprintf vfscanf vprintf vscanf vsnprintf vsprintf vsscanf y0 y1 yn") #"\s+")))
+
+(defn builtin?
+  "Whether gcc may know the function NAME by its name, and so expand its call, or fold it: whatever the unit declares, -ffreestanding too, which makes it an ordinary one."
+  [^String name]
+  (boolean (or (re-find #"^__(builtin|sync|atomic)_|_chk$" name) (contains? builtins name)
+               (contains? builtins (str/replace name #"(?:f|l|f16|f32|f64|f128|f32x|f64x|f128x|f16b|d32|d64|d128|d64x)$" "")))))
+
+(defn- name-of "The name of the symbol S as C has it: elf's reader gives a character for each byte, and gcc writes UTF-8." [s] (String. (.getBytes ^String (:name s) "ISO-8859-1") "UTF-8"))
+
+(defn there? "Whether the object names the function N, as one of its own, as another unit's or as a label: then a call of it may be live there." [accepted n]
+  (boolean (some #(contains? (get accepted %) n) [:undefined :names :others])))
+
+(defn- calls-of
+  "{FUNCTION #{NAME ..}}: the names that each function of an ELF object, of which the sections that a program holds were read, comes to in its code by a relocation: a call, a jump at the end, an address. A name of another unit leaves one for certain; one of the same section may leave none.
+  A relocation is of every function whose symbol its place lies in."
+  [{:keys [symbols relocs]}]
+  (let [at (group-by :shndx (filter #(= elf/STT_FUNC (:type %)) symbols))]
+    (reduce (fn [m r] (let [n (name-of (nth symbols (:sym r))) x (long (:offset r))]
+                        (if (= "" n) m
+                            (reduce (fn [m s] (let [v (long (:value s))] (if (and (<= v x) (< x (+ v (long (:size s))))) (update m (name-of s) (fnil conj #{}) n) m))) m (get at (:target r))))))
+            {} relocs)))
+
+(defn- placed
+  "What the sections of data of an ELF object say of places (rows): {:fns [{:names (NAME) :shndx :value :size} ..] its functions, :at {NAME #{[SECTION VALUE]}} where each name is defined, nil in the set for one that isn't, :data {SECTION-NAME [{OFFSET RELOCATION} ..]}, a
+  map for each section of that name that a program reads and doesn't run, :other the names of the other sections, :tables those of the sections that hold an object or a function of the unit's C, :code {SECTION its bytes} and :went {SECTION its RELOCATIONs} of those that run}. RELOCATION {:name :sec :value}, the symbol's name, its section and its value with the addend."
+  [{:keys [symbols relocs sections]}]
+  (let [data? (fn [s] (= 2 (bit-and 6 (long (:flags s))))) by (group-by :target relocs)
+        rel (fn [r] (let [s (nth symbols (:sym r)) here (not= elf/SHN_UNDEF (:shndx s))]
+                      {:name (when-not (= elf/STT_SECTION (:type s)) (name-of s)) :sec (when here (:shndx s)) :value (+ (long (:value s)) (long (:addend r))) :base (:value s)}))]
+    {:fns (vec (for [s symbols :when (and (= elf/STT_FUNC (:type s)) (not= elf/SHN_UNDEF (:shndx s)))] {:names (list (name-of s)) :shndx (:shndx s) :value (:value s) :size (:size s)}))
+     :at (reduce (fn [m s] (if (or (= "" (:name s)) (contains? #{elf/STT_SECTION elf/STT_FILE} (:type s))) m
+                               (update m (name-of s) (fnil conj #{}) (when-not (= elf/SHN_UNDEF (:shndx s)) [(:shndx s) (:value s)])))) {} symbols)
+     :data (reduce (fn [m s] (if (data? s) (update m (:name s) (fnil conj []) (into {} (map (juxt :offset rel)) (get by (:index s)))) m)) {} sections)
+     :other (into #{} (comp (remove data?) (map :name)) sections)
+     :tables (let [held (set (for [s symbols :when (and (contains? #{elf/STT_OBJECT elf/STT_TLS elf/STT_FUNC} (:type s)) (not= elf/SHN_UNDEF (:shndx s)))] (:shndx s)))] (into #{} (comp (filter #(contains? held (:index %))) (map :name)) sections))
+     :code (into {} (for [s sections :when (= 4 (bit-and 4 (long (:flags s))))] [(:index s) (:data s)]))
+     :went (into {} (for [s sections :when (= 4 (bit-and 4 (long (:flags s))))] [(:index s) (mapv #(assoc (rel %) :offset (:offset %)) (get by (:index s)))]))}))
+
+(defn goes-to
+  "How the code of the function F comes to that of the function G in ACCEPTED's object, or of a clone of either, by a jump, a call or its address: nil, not at all; :wholly, F is so short that it may be nothing else; :also. Each place in F is read for a jump's or a call's bytes, wherever an
+  instruction begins: one too many is found, none too few. The names as arbace.kernel.c2r has them, BASE of a symbol's name its function's."
+  [accepted base f g]
+  (let [{:keys [fns code went]} (:placed accepted) a64 (= :aarch64 (:machine accepted)) of (fn [n] (filter #(some (fn [x] (= n (base x))) (:names %)) fns))
+        byte-at (fn [^bytes b ^long i] (bit-and 255 (long (aget b i))))
+        word (fn [b ^long i] (reduce (fn [v k] (bit-or (long v) (bit-shift-left (long (byte-at b (+ i (long k)))) (* 8 (long k))))) 0 (range 4)))
+        signed (fn [v bits] (let [v (long v) h (bit-shift-left 1 (dec (long bits)))] (if (zero? (bit-and v h)) v (- v (* 2 h)))))
+        goals (fn [{:keys [shndx value size]}]
+                (let [b (get code shndx) from (long value) end (min (+ from (long size)) (long (alength ^bytes b)))]
+                  (if a64 (for [i (range from (- end 3) 4) :let [w (long (word b i))] :when (= 0x14000000 (bit-and w 0x7c000000))] (+ (long i) (* 4 (long (signed (bit-and w 0x3ffffff) 26)))))
+                      (for [i (range from end) :let [i (long i) c (long (byte-at b i))]
+                            to [(when (and (or (= 0xe8 c) (= 0xe9 c) (= 0x80 (bit-and c 0xf0))) (<= (+ i 5) end)) (+ i 5 (long (signed (word b (inc i)) 32))))
+                                (when (and (or (= 0xeb c) (= 0x70 (bit-and c 0xf0))) (<= (+ i 2) end)) (+ i 2 (long (signed (byte-at b (inc i)) 8))))] :when to] to))))
+        found (for [x (of f) y (of g) :when (not= [(:shndx x) (:value x)] [(:shndx y) (:value y)])
+                    :when (or (and (= (:shndx x) (:shndx y)) (some #(= (:value y) %) (goals x)))
+                              (some (fn [{:keys [offset name sec value]}]
+                                      (and (<= (long (:value x)) (long offset)) (< (long offset) (+ (long (:value x)) (long (:size x))))
+                                           (or (contains? (set (:names y)) name) (and (= sec (:shndx y)) (<= 0 (- (long (:value y)) (long value)) 8)))))
+                                    (get went (:shndx x))))]
+                (if (<= (long (:size x)) 24) :wholly :also))]
+    (or (some #{:wholly} found) (first found))))
+
+(defn rows-at
+  "rows, each as {:in the names of the functions that its code stands in, as the object has them :off how many bytes past KEY its word names, nil where that isn't told}."
+  [accepted key {:keys [section delta bias]}]
+  (let [{:keys [fns at data other]} (:placed accepted) places (get at key)
+        key? (fn [{:keys [name sec base]}] (or (= key name) (boolean (some (fn [p] (and p (= sec (first p)) (or (nil? name) (= base (second p))))) places))))
+        ;; (a section's symbol stands at its start, so the word's distance is the section's)
+        off (fn [{:keys [name value base]}] (if name (- (long value) (long base)) (when (= 1 (count places)) (- (long value) (long (second (first places)))))))
+        ;; the clones of one function are its own
+        in (fn [{:keys [sec value]}] (let [x (when value (- (long value) (long bias)))]
+                                       (into #{} (mapcat :names) (when sec (filter #(and (= sec (:shndx %)) (<= (long (:value %)) x) (< x (+ (long (:value %)) (long (:size %))))) fns)))))]
+    (when-not (contains? other section)
+      (vec (for [d (get data section) [o r] (sort-by first d) :when (key? r)] {:in (in (get d (- (long o) (long delta)))) :off (off r)})))))
+
+(defn rows
+  "The rows that ACCEPTED's object holds of a statement which writes the symbol KEY as ROW says (arbace.kernel.c2r.asmtext/row): for each the names of the functions that its code stands in, #{} where that isn't told. Or nil, where the object can't tell: the section isn't one that is
+  read here. The assembler may name a symbol of the unit's own by its section: then each word of that section's is the key's."
+  [accepted key row]
+  (when-let [rs (rows-at accepted key row)] (mapv :in rs)))
+
+(defn taken
+  "What gcc's object at the path OBJECT says, once it is found to be of the text at PATH with the options OPTS for the MACHINE: {:sum its SHA-256, :names the functions defined in it, as they are named there, :undefined the
+  names it leaves to others, :others those it defines as no function: a label of the unit's own asm that has no `.type`, :hidden the defined ones of no other object, whatever they are, a call of which may leave no relocation, for the assembler knows the place, :sizes {SYMBOL BYTES} of the objects defined in it (a block's static is NAME.123), :calls calls-of, :placed placed}. Else the unit is refused (refuse!). DIR: PATH is a source that c2r preprocesses itself, of which no object says anything. FAULT? C2R_FAULT accepted-sums: the sums not compared; accepted-untyped: no :others; accepted-hidden: no :hidden."
+  [^String object ^String path opts dir machine fault?]
+  (let [bytes-of (fn [^String p what] (let [f (java.io.File. p)] (if (.isFile f) (java.nio.file.Files/readAllBytes (.toPath f)) (refuse! object (str "no " what " there")))))
+        o (bytes-of object "object") sums (into {} (map #(let [[k v] (str/split % #"\t" -1)] [k v])) (str/split-lines (String. ^bytes (bytes-of (str object ".sums") "sums beside it") "UTF-8")))
+        text (bytes-of path "text")
+        same (fn [k ^bytes b what] (when-not (or (fault? "accepted-sums") (= (get sums k) (sum b))) (refuse! object (str "another " what " by its sums"))))]
+    (when (or dir (re-find #"(?m)^[ \t]*#[ \t]*include" (String. ^bytes text "ISO-8859-1"))) (refuse! object "c2r preprocesses the text itself"))
+    (same "text" text "text") (same "words" (.getBytes (words-text opts) "UTF-8") "command line") (same "object" o "object")
+    (let [{:keys [header symbols] :as read} (try (elf/read-object o #(zero? (bit-and 6 (long (:flags %))))) (catch Exception e (refuse! object (str "not read as ELF: " (.getMessage e)))))]
+      (when-not (and (= 2 (:class header)) (= 1 (:type header)) (= (get machines machine) (:machine header))) (refuse! object "no relocatable ELF64 object of the unit's machine"))
+      {:object object :sum (sum o) :machine machine :calls (calls-of read) :placed (placed read)
+       :sizes (reduce (fn [m s] (if (and (contains? #{elf/STT_OBJECT elf/STT_TLS} (:type s)) (not= elf/SHN_UNDEF (:shndx s))) (assoc m (name-of s) (long (:size s))) m)) {} symbols)
+       :names (into #{} (comp (filter #(and (= elf/STT_FUNC (:type %)) (not= elf/SHN_UNDEF (:shndx %)))) (map name-of)) symbols)
+       :others (if (fault? "accepted-untyped") #{}
+                   (into #{} (comp (filter #(not (or (contains? #{elf/STT_FUNC elf/STT_SECTION elf/STT_FILE} (:type %)) (= elf/SHN_UNDEF (:shndx %))))) (map name-of) (remove #(= "" %))) symbols))
+       :hidden (if (fault? "accepted-hidden") #{} (into #{} (comp (filter #(and (= elf/STB_LOCAL (:bind %)) (not= elf/SHN_UNDEF (:shndx %)))) (map name-of) (remove #(= "" %))) symbols))
+       :undefined (into #{} (comp (filter #(= elf/SHN_UNDEF (:shndx %))) (map name-of) (remove #(= "" %))) symbols)})))

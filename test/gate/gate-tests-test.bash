@@ -9,6 +9,7 @@ set -uo pipefail
 src=$(cd "$(dirname "$0")/../.." && pwd)
 export ARBACE_HOST_EXE=${ARBACE_HOST_EXE:-$src/target/seed/amd64/arbace}
 [ -x "$ARBACE_HOST_EXE" ] || { echo "gate-tests-test: no executable $ARBACE_HOST_EXE" >&2; exit 2; }
+. "$src/bin/lib/core/ask.bash" # out_lacks, sift
 export TMPDIR=${TMPDIR:-$src/.tmp/tmp}; mkdir -p "$TMPDIR"
 scratch=$TMPDIR/gate-tests-test.$$; rm -rf "$scratch"; mkdir -p "$scratch/pass" "$scratch/fail" "$scratch/none" "$scratch/logs" "$scratch/store"
 fails=0
@@ -55,7 +56,7 @@ printf '%s\n' 'root=$(cd "$(dirname "$0")/../.." && pwd)' 'x=$root/.tmp/a b=$roo
 got=$(cd "$scratch/fx" && awk -f "$src/test/gate/fixed-scratch.awk" direct none var | tr '\n' ' ')
 [ "$got" = "direct:3 .tmp/b/c var:2 .tmp/a-test " ] && ok "controls: a fixed directory by a variable and written out named; one only read, a run's own, quoted text, a made-up root's not" || bad "the finder's controls: $got"
 # whoever runs the suite nested runs alone, so that two suites are never at once (the memory; the marks' use: the case below)
-nests=$(for f in "$src"/test/gate/*-test.bash; do grep -vE '^ *#' "$f" | grep -qE 'test/gate/gate-reads-test\.bash" 2>|bin/gate-tests" --nested --but' && echo "$f"; done)
+nests=$(for f in "$src"/test/gate/*-test.bash; do out_lacks -E 'test/gate/gate-reads-test\.bash" 2>|bin/gate-tests" --nested --but' -- sift -vE '^ *#' "$f" || echo "$f"; done)   # (one that can't be read too)
 got=$(grep -L '^# gate-tests: alone' $nests)
 [ -z "$got" ] && [ "$(grep -c . <<< "$nests")" -ge 2 ] && ok "each test that runs the suite nested is marked alone:$(sed 's|.*/| |' <<< "$nests" | tr -d '\n')" || bad "runs the suite nested beside others: ${got:-none found, and there are two}"
 mkdir -p "$scratch/al"; for x in a b c d f; do

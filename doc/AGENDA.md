@@ -1,75 +1,65 @@
 # Agenda
 
-Where the work stands (2026-12-28, morning). This file is rewritten as things change. The history is in
+Where the work stands (2026-12-30, after the kernel work's landing). This file is rewritten as things change. The history is in
 [JOURNAL.md](JOURNAL.md), which started over at the tag `arbace-reaps-18-crops-v1`, in the journals at the tags, and in arbace-2026
 (the end of this file).
 
-## Now: the core plan is built and its Block A of proofs has ended; the tag is the user's to decide
+## Now: the kernel demo is closed, then the Lisp machine begins
 
-The user's goal of 2026-12-22, **all the engineering done for the core plan** (doc/core/PLAN.md, CR0 to CR12 with CR4b and CR9b, K2 and
-K3), was reached on 2026-12-25: every slice built, read by someone other than its author, its findings fixed, and merged. What a program
-can still meet is listed in [core/LIMITS.md](core/LIMITS.md), the sizes the core was measured at in [core/BOUNDS.md](core/BOUNDS.md).
+The core plan (doc/core/PLAN.md) is built: its engineering ended on 2026-12-25, the first block of its proofs on 12-28. The tag `arbace-core-plan-v1`
+stands on 3c9a9ea710 (the user, 2026-12-29); of the 106 steps of its essential clean run 105 passed, and the tag's text names the one that failed,
+j2g-edge. The seed is new since 12-29 (13f38bee). What a program can still meet is listed in [core/LIMITS.md](core/LIMITS.md), the sizes the core was
+measured at in [core/BOUNDS.md](core/BOUNDS.md).
 
-1. **Block A** of the final proofs, allowed by the user on 2026-12-25, ran from that evening to the morning of 12-28 on both hosts (doc/JOURNAL.md, the
-   entries "The final proofs"): the records renewed; the program built from main's tree (key e44ecd181c0832098e16) and, by itself, built again
-   without a difference; the whole essential gate on it; the rows no gate step runs; the oracle's (rustc, java 26); the gate's own tests; three whole
-   Java programs; arm64's part on the Mac. Each red was read to its cause and cured, or is named in the journal's closing entry as a difference this
-   build has.
-   **The user decides on a tag here** (2026-12-25): with one, the gate's full steps run only inside its clean run.
-2. **The new seed**, on the user's word; its release is asked again. C's corpora wait for it: its stage 0 reads C faster.
-3. **Block B**, about 6 hours: what no gate step runs, the plan's exit proofs among them.
-4. **Block C**, about 14 hours: the gate's full steps, once, or the tag's clean run. Python's whole Lib/test and OCaml's opam libraries wait
-   for the next weekly run (the user, 2026-12-24).
-5. **The next build** takes the cures that lie in the executables' own sources and were kept out of the proofs: the differences named in the closing
-   entry, and the C libraries' forms with their keys.
+The user's goal of 2026-12-29: **complete kernel-demo, the Linux kernel in Rust, then spawn the Lisp machine as a repository of its own.**
 
-After them, as ruled: the hand-run checks enter the full, weekly and oracle tiers (the branch gate-steps-2-1224), each crop's own machine
-leaves the hot path crop by crop, from the records and speeds.
+1. **The kernel work is on main** as one commit (the user, 2026-12-27; what it is, what is red and what isn't proven: its journal entry).
+2. **One build with the cures of the last days** (in the night to 2026-12-31): what the reviews of 2026-12-30 found in the C reader, the printer to Rust, the
+   native compiler, the assembler and linker, the two machines and the runtime, and the older branches that had waited for a build.
+3. **Arbace's own C compiler compiled by Arbace** (the user, 2026-12-29: right after the landing): the same objects, faster; measured against the
+   evaluated one.
+4. **The final print**: all 2,229 C files of Alpine's x86-64 configuration once more, over one crate of shared headers, with small functions
+   compiled into their callers as gcc does (rustc's `-Zcross-crate-inline-threshold=always`, the user, 2026-12-30); the changed functions run again, the kernels booted
+   again. Then **kernel-demo is published** and closed.
+5. **`arbace/lisp-machine`** (the user, 2026-12-29: "Contemporary Lisp Machine", its own public repository, which depends on Arbace alone): published
+   after its start-up sessions have run once more with the new main.
+6. **The print-back**: every C unit of the kernel read into forms and printed back as C, judged by gcc's object; on the Mac, by night.
 
-## Beside the proofs: the kernel demo
+## The Lisp machine, the next goal
 
-The user, 2026-12-25: the next goal, once the core plan's engineering is done. It lies on the branch kernel-next, which goes into main as one
-commit after the proofs (the user, 2026-12-27); no kernel source enters this repository, and the demo's own repository holds the pins, the
-options and the records.
+**What it is for (the user, 2026-12-29):** an environment for Arbace and a homogeneous software stack from the ground up. What Alpine Linux does, its
+functions, its services and how it is to use, is reproduced faithfully and represented in Arbace's Lisp. The kernel is built by Arbace's own tools; the
+user's side comes in steps, the originals in Arbace's forms first, then our own, command by command. It has no end date.
 
-**What it is for (the user, 2026-12-25):** two purposes in one. The kernel in Rust exercises one of Arbace's translators. The longer aim is Alpine, the
-kernel and some of its user programs, represented in Arbace alone from the ground up: a contemporary Lisp machine whose whole software stack is of one
-kind. Both show the language and the platform. So the same forms serve both, and each step is counted twice: as Rust, and as Arbace's forms built by
-Arbace's own tools.
+- **Its application:** beside Arbace as the reader, evaluator, compiler and writer of the crops, the machine runs the Claude Code binary, installed by its
+  own script (the user, 2026-12-29). One virtual machine on this host may then open connections to the outside; nothing listens on the host.
+- **Homogeneity before performance** during the engineering, unless a thing gets more than ten times slower; when the essential functions are there, rounds
+  of optimization. The long-term aim is 100 % homogeneity with decent performance, first defined as at most twice the time of Alpine's own, the prompt
+  within 0.1 s, and our own kernel at most 1.5 times gcc's (the user, 2026-12-29 and 12-30).
+- **Order:** computed jumps in our C compiler (`goto *`), Alpine's shell compiled by Arbace alone, the network from a user's program, Alpine's whole kernel
+  configuration by our own compiler step by step, a machine that builds itself.
+- **The other host:** on macOS the machine runs over Hypervisor.framework on arm64; on amd64 KVM inside KVM is a target.
+- **The indicators** (`bin/homogeneity`) are recorded at each milestone, for Arbace and for the machine apart.
 
-**Where it stands (2026-12-28), Linux 7.3.11 with Alpine's patches:**
+## Beside them and after them, in rough order
 
-- **The minimal x86-64 kernel** boots with all 541 of its C units in Rust, and does what gcc's does, call by call, on Arbace's own amd64 machine. It also
-  boots built without gcc: every unit by Arbace's own C back end, assembler and linker.
-- **Alpine's own configuration on x86-64**, 2,229 units: 2,227 of them in Rust in one kernel, which passes its six boots (recorded 2026-12-28; 2,161 units
-  whole, 66 in part, 22 functions of six units in C by name). Those boots and our programs enter about 19,400 of its 49,748 Rust functions; the rest
-  has never run. The comparison with C, call by call, and more machines come next.
-- **On arm64**, the Mac's side prints and links: 45 units come from our own native compiler with the stack guard and the cleared registers that Alpine's
-  configuration asks for.
-- **The Lisp machine** (the user, 2026-12-26: step by step): Arbace is process 1 with its REPL at the console; its kernel has 323 units in Rust that do
-  what gcc's do, call by call, the scheduler, the page allocator and the entry code among them; one with 368 boots, its comparison is being read.
-
-**Ruled for what follows:** Alpine's 2,225 C units and its modules' 2,894 read into forms and printed back, whole (12-27); the short checks at every
-landing (12-27); a counterpart of a GPL tool is written from documentation, interfaces and output alone (12-26); Alpine's hardening options in the Rust
-units one by one (12-26); no downloads for now (12-26).
-
-## After the proofs, in rough order
-
-1. **What the tag waits for or allows**: Go's compile-only full prints in gofmt's layout (after the tag); the oracle run that records
+1. **What is left of the core plan's proofs**: the gate's full steps that belong to the other languages, whose last whole passes are from November and
+   December; in the weekly and nightly runs, not again by hand.
+2. **What had waited for the tag**: Go's compile-only full prints in gofmt's layout; the oracle run that records
    Haskell's 128 interfaces.
-2. **The box's resolution** (BX1-BX10 (a), the user 2026-12-17; decision 92, "Remove them all"): golang/std and cmd for
+3. **The box's resolution** (BX1-BX10 (a), the user 2026-12-17; decision 92, "Remove them all"): golang/std and cmd for
    `tamago/goroot/` and `tamago/cmd/`, goi's tamago configurations dropped, `arbace.store` for the store and spawn. Built on
-   2026-12-20 and 12-21 as one chain of branches (box-b0 to box-b7-1220, db6e7f2617); it is merged anew onto main after the new seed.
-3. **The extensions the user put after the goal** (2026-12-24, 12-25): Java to Go made idiomatic, with Rust's ownership design; C's inline
+   2026-12-20 and 12-21 as one chain of branches (box-b0 to box-b7-1220, db6e7f2617); it is merged anew onto main before the next seed.
+4. **The extensions the user put after the goal** (2026-12-24, 12-25): Java to Go made idiomatic, with Rust's ownership design; C's inline
    assembly (a dozen shapes on amd64); sockets for C programs, off unless a run allows them; position-independent executables; units
    shared in memory; java.xml; C++'s headers read faster, the preprocessor first; faster native code, floating point first. Built during the
    proofs and merged after them: `bin/arbace run|check|build FILE...`, a person's own files across languages, the first file the program, Haskell
    later (the user, 2026-12-26); an encoder for arm64's SVE and SME.
-4. **World code reflecting on a program's private member**: the JDK's rule (doc/classes/JAVA-CONFORMANCE-SURVEY.md); **j2g's refusal of a
+5. **World code reflecting on a program's private member**: the JDK's rule (doc/classes/JAVA-CONFORMANCE-SURVEY.md); **j2g's refusal of a
    class absent from the world** (doc/DECISION-j2g-absent-class.md, decided 2026-12-12).
-5. **The nine modules on Arbace** and java.base's completion (doc/go/JAVA-BASE-SURVEY.md), in spare capacity; java.sql's rest and java.prefs
+6. **The nine modules on Arbace** and java.base's completion (doc/go/JAVA-BASE-SURVEY.md), in spare capacity; java.sql's rest and java.prefs
    stay refused (the user, 2026-12-25).
-6. **The Ghidra demo** as capacity allows (its own repo, `/root/ghidra-demo`, Ghidra pinned and never edited).
+7. **The Ghidra demo** as capacity allows (its own repo, `/root/ghidra-demo`, Ghidra pinned and never edited).
 
 ## Left by JS11.4 for after the tag
 
@@ -93,7 +83,9 @@ units one by one (12-26); no downloads for now (12-26).
 
 ## Decisions pending for the user
 
-- **The tag** at the end of Block A, then the seed's release, as above.
+- **A ready-built executable as a release asset** (the first build needs about 30 GB of memory).
+- **For the Lisp machine:** which downloads (Alpine's patches for busybox, OpenRC and apk; the sources of zlib, OpenSSL, libcap), whether its first programs are
+  static, and when the guest with a network may run on our own kernel.
 - **The parts of the nine modules that make no sense on Arbace**, as they are measured.
 - Limits not ruled yet: the rows "not ruled" and "asked" of [core/LIMITS.md](core/LIMITS.md) that this list doesn't name. The user kept as
   limits, 2026-12-25: C's shift past a type's width, programs refused under -pedantic-errors alone, struct members of variable length, copies
@@ -103,7 +95,7 @@ units one by one (12-26); no downloads for now (12-26).
 
 These are the user's rules that still govern the work, beyond what CLAUDE.md states.
 
-- **Priorities**: the core plan's proofs, then the kernel demo (the user, 2026-12-22, 12-25). The nine modules and java.base's completion
+- **Priorities**: the kernel demo's completion, then the Lisp machine (the user, 2026-12-29). The nine modules and java.base's completion
   fill spare capacity. The Ghidra demo as capacity allows.
 - **Gates.** No `bin/gate` without the user's word, but for the milestone gates the user decided. A consolidation gate never holds
   main: pass or fail, main fast-forwards and the faults are fixed in the next cycle. Day merges go to an integration branch first,

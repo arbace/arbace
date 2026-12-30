@@ -1,0 +1,39 @@
+# the zeros between strings at an alignment of their own: empty strings, which stay where no other string ends at such a place; and what follows
+	.section .one,"aMS",@progbits,1
+	.balign 8
+	.string "abcdef"
+	.balign 8
+	.string "z"
+	.balign 8
+	.string "p12345"
+	.balign 8
+	.string "q"
+	.section .fits,"aMS",@progbits,1
+	.balign 8
+	.string "abcdef"
+	.balign 8
+	.string "xyz"
+	.balign 8
+	.string "p123"
+	.section .whole,"aMS",@progbits,1
+	.balign 8
+	.string "12345"
+	.balign 8
+	.string "p12345"
+	.balign 8
+	.section .part,"aMS",@progbits,1
+	.balign 8
+	.string "abcdef1"
+	.balign 8
+	.string "q"
+	.balign 8
+	.section .both,"aMS",@progbits,1
+	.balign 8
+	.string "12345"
+	.balign 8
+	.section .after,"a",@progbits
+	.byte 0x55
+	.text
+	.globl _start
+	nop
+_start:	ret

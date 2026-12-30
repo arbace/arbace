@@ -1,0 +1,492 @@
+(ns arbace.kernel.c2r.crate
+  "Rule 2 of doc/core/KERNEL-IDIOM-SURVEY.md §10 and §11 (KID-D9 to D17 (a), the user, 2026-12-27): the printed forms of several units (share.ae's
+  ID.forms.ae, its ID.top.txt and ID.map.txt) factored into one crate `kernel`, which holds what their headers gave them, and a shorter
+  text a unit, which names in a `use` what it takes from there. Nothing is translated: forms are moved.
+
+  A function left to the C shim that a header gave the units is the crate's too: one name, `c2r_asm_kernel_F`, and one text, OUT/kernel.UNIT.shim.c, UNIT the unit
+  that gave it, whose command compiles it; the units' own shims leave it out as they do any entry their Rust does not name.
+
+    -main LIST OUT [THREADS [STORE [SECONDS]]]   LIST: ID tab DIR a line, the unit and where c2r-objects printed it (C2R_SHARE=1 C2R_OPAQUE=1), in the order in which the units came: of two
+                     texts of a name the first unit's stays, so a new unit stands last;
+                     THREADS: units read at once (1), the same files whatever it is
+                     STORE: a directory that keeps what was read of each unit, under a digest of its files and of this program's, so that a unit that didn't change is
+                     not read again; the same files with it and without. SECONDS: with a STORE, no unit is read after so long, but for the first: status 3, and the same command goes on.
+                     The forms of THREADS units at once are in memory, the crate's own, and of every unit one line an item, a line that several units have but once
+      OUT/kernel.rs, OUT/kernel.UNIT.shim.c, OUT/ID.rs (the short text)
+      OUT/items.tsv  an item a line: unit, kind, name, crate or unit, why, how many units take it, what it names
+      OUT/units.tsv  a unit a line: lines whole and short, items whole and short, `same` or what the crate and the short text do not put back
+      OUT/keys.tsv   §10.4: `crate` and kernel.rs's SHA-256; `item`, name, its digest, that of its text and of all it reaches in the crate; `unit`, ID, the
+                     digest of its short text, of the items it names and of what it asks of c2r_rt: what its object depends on, options and rustc aside"
+  (:require [arbace.string :as str] [arbace.java.io :as io] [arbace.set :as set] [arbace.repr.rust.write :as rwr] [arbace.repr.rust.print :as rpr] [arbace.kernel.enc :as enc]))
+
+(defn- flat [x] (tree-seq coll? seq x))
+(defn- fault? [n] (= n (System/getenv "C2R_FAULT")))
+(defn- rust-text "c2r's own (arbace.kernel.c2r/rust-text), without c2r." ^String [forms] (:text (binding [rpr/*warnings* (atom {})] (rpr/print-pretty forms))))
+
+;; ---- a text's items: {:key [NS NAME] :kind K :attrs [..] :form F :more [the assertion] :impls [Sync's]}
+
+(defn- fn-name [f] (let [n (second (drop-while #(not= 'fn %) (cons (symbol (name (first f))) (rest f))))] (if (seq? n) (first n) n)))
+
+(defn- extern-items [f]
+  (loop [xs (drop 3 f) at [] r []]
+    (if-let [[x & more] (seq xs)]
+      (cond (= :attr (first x)) (recur more (conj at x) r)
+            :else (recur more [] (conj r {:key [:v (let [i (if (some #{'static} x) 'static 'fn) n (second (drop-while #(not= i %) x))]
+                                                         (if (= 'mut n) (nth (drop-while #(not= i %) x) 2) n))]
+                                          :kind :extern :attrs at :form x})))
+      r)))
+
+(defn items
+  "FORMS' items in order, {:top the crate's attributes, :rt c2r_rt's items, :items [..]}; an assertion and an `unsafe impl Sync` with their type."
+  [forms]
+  (loop [xs (drop 2 forms) at [] top [] rt [] r [] more {}]
+    (if-let [[f & xs] (seq xs)]
+      (let [h (symbol (name (first f))) t (vec (map #(if (symbol? %) (symbol (name %)) %) f))
+            put (fn [k kind] {:key k :kind kind :attrs at :form f})]
+        (cond
+          (= 'attr! h) (recur xs at (conj top f) rt r more)
+          (= 'attr h) (recur xs (conj at f) top rt r more)
+          (and (= 'const h) (= '_ (second f)))
+          (let [s (some #(when (and (seq? %) (seq? (first %)) (= :turbofish (ffirst %))) (last (first %))) (flat f))] (recur xs [] top rt r (update more s (fnil conj []) f)))
+          (= 'mod h) (recur xs [] top (into rt (drop 2 f)) r more)
+          (some #{'impl} (take 2 t)) (recur xs [] top rt r (update more [:impl (last f)] (fnil conj []) f))
+          (some #{'extern} (take 2 t)) (if (some #{'fn} (take 4 t)) (recur xs [] top rt (conj r (put [:v (fn-name f)] :fn)) more) (recur xs [] top rt (into r (extern-items f)) more))
+          (some #{'fn} (take 5 t)) (recur xs [] top rt (conj r (put [:v (fn-name f)] :fn)) more)
+          ;; (a type c2r prints without its members, SPEC §15.38, is Copy where another structure of the unit's holds one: no part of its text either.
+          ;; C2R_FAULT share-derive: a part of it)
+          (#{'struct 'union} h) (let [held? (fn [a] (and (= 'derive (second a)) (some #{:c2r_opaque} (flat f)) (not (fault? "share-derive")))) i (put [:t (second f)] :type)]
+                                  (recur xs [] top rt (conj r (assoc i :attrs (vec (remove held? at)))) (cond-> more (some held? at) (update [:impl (second f)] (fnil into []) (filter held? at)))))
+          (some #{'static} (take 2 t)) (let [n (second (drop-while #(not= 'static %) t)) n (if (= 'mut n) (nth (drop-while #(not= 'static %) t) 2) n)] (recur xs [] top rt (conj r (put [:v n] :static)) more))
+          (= 'const h) (recur xs [] top rt (conj r (put [:v (second f)] :const)) more)
+          :else (recur xs [] top rt (conj r (put [:x (count r)] :other)) more)))
+      {:top top :rt rt :items (vec (for [i r] (cond-> i (= :type (:kind i)) (assoc :more (get more (second (:key i))) :impls (get more [:impl (second (:key i))])))))})))
+
+;; ---- what an item names
+
+(defn- bound-names [f]
+  (let [un (fn [p] (let [p (if (and (seq? p) (= :has (first p))) (second p) p)] (if (and (seq? p) (= 'mut (first p))) (second p) p)))]
+    (set (concat (when-let [ps (first (filter vector? f))] (map un (take-nth 2 ps)))
+                 (for [x (flat f) :when (and (seq? x) (= 'let (first x)))] (un (second x)))))))
+
+(defn- named
+  "The symbols F names, a member's name in `(. X M)` and `offset_of!` left out, and a value's where F binds one of its name."
+  [f]
+  (let [b (bound-names f) r (volatile! (transient #{}))]
+    ((fn go [x]
+       (cond (symbol? x) (vswap! r conj! x)
+             (and (seq? x) (= '. (first x)) (= 3 (count x))) (do (go (second x)) (when-not (symbol? (nth x 2)) (go (nth x 2))))
+             (and (seq? x) (= 'core.mem/offset_of! (first x))) (go (second x))
+             ;; asm!'s operands, a text of tokens (`sym f`), its templates left out
+             (and (seq? x) (= :tt (first x))) (run! #(vswap! r conj! (symbol %)) (re-seq #"[A-Za-z_][A-Za-z0-9_]*" (str/replace (second x) #"\"(?:\\.|[^\"\\])*\"" "")))
+             (coll? x) (run! go x))) f)
+    {:names (persistent! @r) :bound b}))
+
+(defn- refs
+  "What item I names of the items KEYS, a type's assertion too (that of a structure's twin names the structure). C2R_FAULT share-asserts: the form alone."
+  [keys i]
+  (let [{:keys [names bound]} (named (:form i)) names (if (fault? "share-asserts") names (into names (mapcat (comp :names named)) (:more i)))]
+    (disj (set (concat (for [n names :when (contains? keys [:t n])] [:t n]) (for [n names :when (and (not (bound n)) (contains? keys [:v n]))] [:v n]))) (:key i))))
+
+;; ---- one text of an item: c2r's running numbers from one
+
+(defn- regular
+  "X with c2r's temporaries (c2r_t3) numbered from one in the order they stand; not the unit's own items' names (KEYS)."
+  [keys x]
+  (let [m (volatile! {}) c (volatile! {})
+        nm (fn [x b] (if (contains? keys [:v x]) x (or (get @m x) (let [n (get (vswap! c update b (fnil inc 0)) b) y (symbol (str b n))] (vswap! m assoc x y) y))))]
+    ((fn go [x]
+       (cond (symbol? x) (if-let [[_ b] (re-matches #"(c2r_[a-z]+)\d+" (str x))] (nm x b) x)
+             ;; (asm!'s operands, a text)
+             (and (seq? x) (= :tt (first x))) (with-meta (list :tt (str/replace (second x) #"\b(c2r_[a-z]+)\d+\b" (fn [[w b]] (str (nm (symbol w) b))))) (meta x))
+             (seq? x) (with-meta (apply list (doall (map go x))) (meta x))
+             (vector? x) (with-meta (vec (doall (map go x))) (meta x))
+             :else x)) x)))
+
+;; ---- the C shim's entries (share.ae's ID.shared.edn)
+
+(def ^:private entry-name #"\b(c2r_(?:asm|stmt|imm|obj))_[0-9a-f]{8}_(\w+)")
+(defn- crate-entry "An entry's name in the crate, no unit's in it." [n] (str/replace (str n) entry-name "$1_kernel_$2"))
+(defn- renamed
+  "X with each symbol of M {OLD NEW} its new one, in asm!'s operands too."
+  [m x]
+  (if (empty? m) x
+    ((fn go [x]
+       (cond (symbol? x) (if-let [y (m (str x))] (with-meta (symbol y) (meta x)) x)
+             (and (seq? x) (= :tt (first x))) (with-meta (list :tt (str/replace (second x) #"\b\w+\b" #(get m % %))) (meta x))
+             (seq? x) (with-meta (apply list (doall (map go x))) (meta x))
+             (vector? x) (with-meta (vec (doall (map go x))) (meta x))
+             :else x)) x)))
+
+(defn- digest [& xs] (enc/hex (enc/sha256 (str/join "\u0000" xs))))
+(defn- of-form [x] (binding [*print-length* nil *print-level* nil *print-meta* false] (digest (pr-str x))))
+
+(defn- words-in [x] (set (for [y (flat x) :when (or (symbol? y) (keyword? y))] (name y))))
+(defn- unseen? [i] (and (= :type (:kind i)) (some #{:c2r_unseen} (flat (:form i)))))
+(defn- holds
+  "Why item I leaves something to link, so that it stays in its unit (§10.1's condition 2), or nil."
+  [i]
+  (let [w (words-in (:attrs i))]
+    (case (:kind i)
+      :type nil :const nil
+      :extern (when (re-matches entry-name (str (second (:key i)))) "a function or object of its own shim")
+      :static "a static"
+      :fn (cond (some w ["no_mangle" "export_name"]) "a symbol of its own"
+                (and (w "link_section") (not (fault? "share-placed"))) "placed in a section"
+                (and (w "never") (not (fault? "share-noinline"))) "noinline"
+                (some w ["used" "naked"]) "kept or naked")
+      "module assembly")))
+
+;; ---- where the C declares it
+
+(defn- main-names
+  "The names the unit's own files declare, [NS NAME]: TOP's lines (LINE tab FORM) in the parts of MAP that are the unit's file, its last, or another .c
+  that it includes: no header, though two units may include it, each with its own. C2R_FAULT share-included: such a file is a header."
+  [^String top file-map]
+  (let [main (second (last file-map)) own? (fn [f] (or (= main f) (and f (not (fault? "share-included")) (str/ends-with? f ".c")))) at (fn [n] (second (last (take-while #(<= (long (first %)) n) file-map))))]
+    (set (for [l (str/split-lines top) :let [[n f] (str/split l #"\t" 2) n (parse-long n)]
+               :when (and n (own? (at n)))
+               :let [[_ h x] (re-find #"^\(c/([a-z-]+) \(?([A-Za-z_][A-Za-z_0-9]*)" f)]
+               :when (and x (not= "declare" h) (or (not (#{"struct" "union" "enum"} h)) (re-find #"\[" f)))]
+           [(if (#{"struct" "union" "enum" "typedef"} h) :t :v) x]))))
+
+(defn- bare [s] (let [s (str s)] (if (str/starts-with? s "r#") (subs s 2) s)))
+(defn- made-here
+  "The symbols of functions that the ITEMS' own module assembly makes: a return address's wrapper with room before its entry (SPEC §15.36), whose extern declaration stays beside it. C2R_FAULT share-made: none."
+  [items]
+  (when-not (fault? "share-made")
+    (set (for [i items :when (= :other (:kind i)) s (flat (:form i)) :when (string? s) [_ n] (re-seq #"\"\.type (?:\\\")?([^ ,\\\"]+)(?:\\\")?, @function\"" s)] n))))
+(defn- symbol-of "The symbol that the extern item I declares." [i] (or (some #(when (= 'link_name (second %)) (nth % 3)) (:attrs i)) (bare (second (:key i)))))
+(defn- owned?
+  "Whether an item of KEY is the unit's own: it, or what c2r named it after, is declared in the unit's file (MAIN)."
+  [main [ns n]]
+  (let [n (bare n)]
+    (or (contains? main [ns n])
+        (when-let [[_ ps] (re-matches #"c2r_[A-Za-z0-9]+_(.+)" n)] (some #(or (contains? main [:t %]) (contains? main [:v %])) (str/split ps #"__"))))))
+
+(defn unit
+  "Unit ID as printed in IN: its items whole, and :by, of each what the factoring asks."
+  [in id]
+  (let [forms (rwr/read-all (slurp (str in "/" id ".forms.ae")))
+        main (main-names (slurp (str in "/" id ".top.txt")) (second (rwr/read-all (slurp (str in "/" id ".map.txt")))))
+        ;; the shim's entries that a header gave, under the crate's names. C2R_FAULT share-shim-own: the unit's own functions too
+        f (java.io.File. (str in "/" id ".shared.edn"))
+        shim (into {} (for [[w e] (when (.exists f) (first (rwr/read-all (slurp f)))) :when (and (not (:held e)) (or (fault? "share-shim-own") (not (contains? main [:v (:fn e)]))))] [w e]))
+        names (into {} (for [w (keys shim)] [w (crate-entry w)])) entries (into {} (for [[w e] shim] [(names w) e]))
+        u (items (renamed names forms)) ks (set (map :key (:items u))) made (made-here (:items u))]
+    (when-not (= (count ks) (count (:items u))) (throw (ex-info (str id ": two items of one name: " (first (for [[k n] (frequencies (map :key (:items u))) :when (> n 1)] k))) {})))
+    (let [is (mapv #(assoc % :refs (refs ks %) :own (boolean (owned? main (:key %)))) (:items u))
+          by (into {} (map (juxt :key identity)) is)
+          ;; a type the unit's file completes and a header points to (`struct room;` there): the crate's, with the types it holds, or every header item
+          ;; that names it would be the unit's too. C2R_FAULT share-completed: the unit's
+          told (loop [s #{} todo (when-not (fault? "share-completed") (filter #(:own (by %)) (mapcat :refs (remove :own is))))]
+                 (if-let [[k & todo] (seq todo)] (if (or (s k) (not= :t (first k))) (recur s todo) (recur (conj s k) (concat (filter #(:own (by %)) (:refs (by k))) todo))) s))]
+      (assoc u :id id :in in :entries (into {} (map (fn [[a b]] [b a])) names) :head (vec (take 2 forms)) :keys ks
+             :by (into {} (for [i is] [(:key i) (assoc i :shim (when (= :extern (:kind i)) (entries (str (second (:key i)))))
+                                                       :same (of-form (regular ks [(:attrs i) (:form i) (:more i) (when (= :extern (:kind i)) (into (sorted-map) (:parts (entries (str (second (:key i)))))))])) :unseen (unseen? i)
+                                                       :object (boolean (or (#{:static :const} (:kind i)) (and (= :extern (:kind i)) (some #{'static} (:form i))))) :told (contains? told (:key i))
+                                                       :why (cond (= :other (:kind i)) "module assembly" (and (= :extern (:kind i)) (contains? made (symbol-of i))) "a function of the unit's module assembly" (and (:own i) (not (told (:key i)))) "the unit's own" :else (holds i)))]))))))
+
+;; ---- the crate
+
+(defn- line-text "The forms XS in one line (the writer escapes a string's newlines)." [xs] (str/trim (str/replace (rwr/forms-text xs) "\n" " ")))
+
+(defn- brief-lines
+  "What the factoring asks of unit U, as lines: its name and its entries' names, each form of the crate's attributes, of c2r_rt, and each item without its forms. An item's
+  line is the same text in every unit that has the same item, whatever the unit."
+  [u]
+  (concat [(pr-str [:unit (:id u) (:entries u)])]
+          (for [f (:top u)] (pr-str [:top (line-text [f])]))
+          (for [f (:rt u)] (pr-str [:rt (line-text [f])]))
+          (for [i (:items u) :let [i (get (:by u) (:key i))]]
+            (pr-str [:item (:key i) (:kind i) (:same i) (:why i) (vec (filter #(get i %) [:unseen :object :told])) (vec (sort-by str (:refs i))) (:shim i) (mapv #(line-text [%]) (:impls i))]))))
+
+(defn- line-value "What one line of brief-lines says." [^String l]
+  (let [[what a b c d e f g h] (first (rwr/read-all l)) one #(first (rwr/read-all %))]
+    (case what
+      :unit [what a b]
+      (:top :rt) [what (one a)]
+      :item [what (into {:key a :kind b :same c :why d :refs (set f) :shim g :impls (mapv one h)} (map (fn [k] [k true])) e)])))
+
+(defn- brief
+  "The unit that LINES (brief-lines) tell of: {:id :entries :top :rt :order :by}. SEEN, a map of the lines read so far, gives equal lines one value."
+  [^java.util.concurrent.ConcurrentHashMap seen lines]
+  (let [value (fn [l] (or (.get seen l) (let [v (line-value l)] (or (.putIfAbsent seen l v) v))))
+        r (reduce (fn [r [what a b]] (case what :unit (assoc r :id a :entries b) (:top :rt) (update r what conj a) (-> r (update :order conj! (:key a)) (update :by assoc! (:key a) a))))
+                  {:top [] :rt [] :order (transient []) :by (transient {})} (map value lines))]
+    (-> r (update :order persistent!) (update :by persistent!))))
+
+;; ---- what is kept of a unit from one run to the next
+
+(def ^:private stop (atom nil))
+(def ^:private made "How many readings this run has put into the store." (atom 0))
+(defn- late? "Whether the time is over; never before this run has made something, so that the next one is further on." [] (when-let [t @stop] (and (pos? (long @made)) (> (System/currentTimeMillis) (long t)))))
+(defn- file-digest [f] (let [f (io/file f)] (if (.exists f) (enc/hex (enc/sha256 (.readAllBytes (io/input-stream f)))) "-")))
+(def ^:private program "What makes the kept files: this file, and what reads and writes the forms."
+  (delay (apply digest (str (System/getenv "C2R_FAULT")) (map #(file-digest (str "arbace/" % ".ae")) ["kernel/c2r/crate" "kernel/enc" "repr/rust/write" "repr/rust/print" "repr/rust/syntax" "repr/rust/stack"]))))
+(defn- unit-key "C2R_FAULT share-store: its files not asked." [in id] (apply digest @program id (for [x [".rs" ".forms.ae" ".top.txt" ".map.txt" ".shared.edn" ".shared.c"] :when (not (fault? "share-store"))] (file-digest (str in "/" id x)))))
+
+(defn- kept
+  "The text of KIND under KEY in STORE, or MAKE's, put there, or nil where the time is over; without a STORE MAKE's."
+  [store kind key make]
+  (if-not store (make)
+    (let [f (io/file (str store "/" kind "/" key))]
+      (cond (.exists f) (slurp f)
+            (late?) nil
+            :else (let [t (make) w (io/file (str f "." (System/nanoTime)))] (.mkdirs (.getParentFile f)) (spit w t) (.renameTo w f) (swap! made inc) t)))))
+
+(defn- reached [by k] (loop [done #{} todo [k]] (if-let [x (peek todo)] (if (done x) (recur done (pop todo)) (recur (conj done x) (into (pop todo) (:refs (by x))))) done)))
+
+(defn- side-by-side "F of each of XS, N at once, in their order." [n f xs]
+  (if (= 1 n) (mapv f xs)
+      (let [xs (vec xs) at (atom -1) r (object-array (count xs))]
+        (run! deref (doall (for [_ (range n)] (future (loop [] (let [i (swap! at inc)] (when (< i (count xs)) (aset r i (f (nth xs i))) (recur))))))))
+        (vec r))))
+
+(defn- unseen-reached
+  "{KEY how many types without members the item reaches, itself among them} in the unit with the items BY, for the KEYS that reach any."
+  [by keys]
+  (when-let [open (seq (for [[k i] by :when (:unseen i)] k))]
+    (let [from (persistent! (reduce (fn [m [k i]] (reduce (fn [m r] (assoc! m r (cons k (get m r)))) m (:refs i))) (transient {}) by))]
+      (reduce (fn [n t] (reduce (fn [n k] (if (contains? keys k) (assoc n k (inc (get n k 0))) n)) n
+                                (loop [done (transient #{t}) todo (list t)]
+                                  (if-let [[x & todo] (seq todo)]
+                                    (let [new (remove #(contains? done %) (get from x))] (recur (reduce conj! done new) (into todo new)))
+                                    (persistent! done)))))
+              {} open))))
+
+(defn factor
+  "What the crate holds and what each unit takes from it: {:crate {KEY ITEM} :uses {ID #{KEY}}}. A name with two texts: the one with the fewest types without
+  members among all it reaches, of equals the one of the unit that came first (KID-D10 (a): a later unit turns no choice). An item goes to the crate as some
+  unit holds it, all it names being the crate's in that very unit too; a unit whose text is another keeps its own, and all that names it. N units at once. C2R_FAULT
+  share-mixed: what an item names is asked by name alone."
+  [units n]
+  (let [units (vec units) in (fn [at k] (get (:by (nth units at)) k))
+        ;; (a structure that a shim's function reaches: one, where both units complete it. C2R_FAULT share-shim-types: not asked)
+        types (fn [i c] (or (nil? (:shim i)) (fault? "share-shim-types") (let [a (:types (:shim i)) b (:types (:shim c))] (every? (fn [[n t]] (= t (get b n t))) a))))
+        same (fn [i c] (and c (or (and (= (:same i) (:same c)) (types i c)) (and (:unseen i) (= :type (:kind c))) (fault? "share-texts"))))
+        ;; {KEY [[ITEM AT] ...]}: the item as each unit AT that may give it holds it, the best first
+        cand (persistent! (reduce (fn [m at] (reduce (fn [m [k i]] (if (:why i) m (assoc! m k (conj (get m k []) [i at])))) m (:by (nth units at)))) (transient {}) (range (count units))))
+        several (set (for [[k is] cand :when (not (apply = (map (comp :same first) is)))] k))
+        open (side-by-side n (fn [u] (unseen-reached (:by u) several)) units)
+        cand (reduce (fn [m k] (update m k (fn [is] (vec (sort-by (fn [[i at]] [(if (:unseen i) 1 0) (get (nth open at) k 0) at]) is))))) cand several)
+        ;; (whom an item's going asks again)
+        by-ref (persistent! (reduce (fn [m [k r]] (assoc! m r (cons k (get m r)))) (transient {}) (distinct (for [[k is] cand i (distinct (map first is)) r (:refs i)] [k r]))))
+        crate (loop [c cand ask (keys cand)]
+                (let [bad (vec (for [k ask :let [[[i at]] (c k)] :when (and i (not-every? (fn [r] (let [[x] (first (c r))] (if (fault? "share-mixed") x (same (in at r) x)))) (:refs i)))] k))]
+                  (if (seq bad) (recur (reduce (fn [c k] (if-let [m (next (c k))] (assoc c k m) (dissoc c k))) c bad) (into (set bad) (mapcat by-ref) bad))
+                      (into {} (for [[k [[i at]]] c] [k (assoc i :of (:id (nth units at)) :at at)])))))]
+    {:crate crate :pick (into {} (for [[k [[i]]] cand] [k i]))
+     :uses (into {} (side-by-side n (fn [u] [(:id u) (loop [s (set (for [[k i] (:by u) :when (and (nil? (:why i)) (same i (crate k)))] k))]
+                                              (let [bad (remove #(every? s (:refs (get (:by u) %))) s)] (if (and (seq bad) (not (fault? "share-names"))) (recur (reduce disj s bad)) s)))]) units))}))
+
+(defn- why [u i {:keys [crate pick uses]}]
+  (let [k (:key i) p (or (crate k) (pick k)) used (uses (:id u))]
+    (or (:why i)
+        (when (and p (not= (:same i) (:same p)) (not (:unseen i))) "another text than the crate's")
+        (when-let [r (first (sort-by str (remove used (:refs i))))] (str "names " (second r)))
+        (when (and p (:shim i)) "a structure the shim's function reads is another than the crate's")
+        "?")))
+
+;; ---- the forms written
+
+(defn- rs1 [s] (symbol "rs" (name s)))
+(defn- pub
+  "Form F of an item public, its members too."
+  [kind f]
+  (let [open (fn [b] (with-meta (apply list :braces (mapcat (fn [[a b]] ['pub a b]) (partition 2 (remove #{'pub} (rest b))))) (meta b)))
+        h (symbol (name (first f)))]
+    (case kind
+      :type (apply list 'rs/pub h (second f) [(open (nth f 2))])
+      :extern (if (= 'pub h) f (cons 'pub f))
+      (if (= 'pub h) f (list* 'rs/pub h (rest f))))))
+
+(defn- item-forms "Item I as it stands in a text, its form FORM: what it is marked with, its assertion, its impls." [i form]
+  (let [attr? #(= "attr" (name (first %)))] (concat (:attrs i) (filter attr? (:impls i)) [form] (:more i) (remove attr? (:impls i)))))
+(defn- extern-block [is f] (when (seq is) [(apply list 'rs/unsafe 'extern "C" (mapcat #(concat (:attrs %) [(f %)]) is))]))
+
+(defn- rt-item-name
+  "An item of c2r_rt by its kind and name, a function by its name, an impl by its text. C2R_FAULT share-rt-pub: `pub` taken for the kind, so that every public type has one name."
+  [f]
+  (let [g (if (and (= 'pub (first f)) (not (fault? "share-rt-pub"))) (rest f) f)]
+    (cond (= :attr (first f)) nil (some #{'fn} f) (fn-name f) :else [(first g) (second g) (when (some #{'impl} (take 2 f)) f)])))
+(defn- rt-items "Unit U's items of c2r_rt, [NAME ATTRIBUTES FORM] each." [u]
+  (loop [xs (:rt u) at [] r []] (if-let [[f & xs] (seq xs)] (if (= :attr (first f)) (recur xs (conj at f) r) (recur xs [] (conj r [(rt-item-name f) at f]))) r)))
+(defn- rt-all
+  "c2r_rt's items of all units, {NAME [ATTRIBUTES FORM]} and their order; of two texts of one the first."
+  [units]
+  (reduce (fn [r [n at f]] (if (contains? (:by r) n) r (-> r (update :by assoc n [at f]) (update :order conj n)))) {:by {} :order []} (mapcat rt-items units)))
+(defn- rt-own
+  "What of c2r_rt unit U keeps beside the crate's RT: Cleanup, whose `drop` for a closure of the unit's is a function other objects may see when the type is the unit's
+  own and a local one when it is another crate's, which LLVM then inlines at other places (C2R_FAULT share-cleanup: the crate's); an item with another text than the
+  crate's (C2R_FAULT share-rt: the crate's)."
+  [rt u]
+  (seq (mapcat (fn [[n at f]] (when (or (and (some #{'Cleanup} (flat f)) (not (fault? "share-cleanup"))) (and (not= [at f] ((:by rt) n)) (not (fault? "share-rt")))) (conj at f))) (rt-items u))))
+
+(defn- order [is] (sort-by (fn [i] [(case (:kind i) :type 0 :const 1 2) (bare (second (:key i)))]) is))
+
+(defn- crate-items
+  "The crate's items with their forms, each read again as the unit that gave it holds it, its temporaries numbered from one; N units at once. KEYS a unit's key in STORE.
+  nil: the time was over."
+  [{:keys [crate]} ins n store keys]
+  (let [rs (side-by-side n (fn [[id ks]]
+                             (let [ks (vec (sort-by str ks))
+                                   t (kept store "gives" (when store (digest (keys id) (pr-str ks)))
+                                             #(let [u (unit (ins id) id) by (into {} (map (juxt :key identity)) (:items u))]
+                                                (str/join (for [k ks :let [i (by k)]] (str (line-text [(regular (:keys u) [(vec (:attrs i)) (:form i) (vec (:more i))])]) "\n")))))]
+                               (when t (mapv (fn [k [a f m]] (assoc (crate k) :attrs a :form f :more (seq m))) ks (rwr/read-all t)))))
+                         (reduce (fn [m [k i]] (update m (:of i) (fnil conj []) k)) (sorted-map) crate))]
+    (when (every? some? rs) (apply concat rs))))
+
+(defn crate-forms
+  "The crate's forms, of its ITEMS. A type one unit has a static of is Sync there alone (`unsafe impl Sync`): in the crate for all, as no unit may say it of
+  another crate's type; it is no part of the item's text."
+  [units rt items]
+  (let [impls (reduce (fn [m [k f]] (update m k (fnil conj []) f)) {} (for [u units [k i] (:by u) f (:impls i)] [k f]))
+        is (for [i items] (assoc i :impls (distinct (impls (:key i)))))
+        tops (distinct (mapcat :top units))]
+    (vec (concat ['(ns rs.kernel (:require [arbace.rust :as rs])) (list 'rs/file :path "kernel.rs" :crate 'kernel :edition 2024 :positions :lines)]
+                 tops
+                 (when (seq (:order rt)) [(apply list 'rs/pub 'mod 'c2r_rt (mapcat #(let [[at f] ((:by rt) %)] (conj at f)) (:order rt)))])
+                 (extern-block (order (filter #(= :extern (:kind %)) is)) #(pub :extern (:form %)))
+                 (mapcat (fn [i] (item-forms i (pub (:kind i) (:form i)))) (order (remove #(= :extern (:kind %)) is)))))))
+
+(defn- asked "What unit U's own items name of what it takes from the crate." [u {:keys [uses]}]
+  (let [used (uses (:id u))] (set (filter used (mapcat :refs (remove #(used (:key %)) (vals (:by u))))))))
+
+(defn- type-alone?
+  "Whether the unit that takes ASKED's items has of the name N the crate's type and not a value of that name which the crate has too (`struct room`, and an object `room` that another unit
+  reads): a `use` would bring both, and Rust lets no local be named as a static in sight. C2R_FAULT share-name-twice: not asked."
+  [asked used crate n]
+  (and (contains? asked [:t n]) (contains? crate [:v n]) (not (used [:v n])) (not (fault? "share-name-twice"))))
+
+(defn- unshadowed!
+  "The ITEMS written into the text WHERE, none of which may name a local or a parameter as one of SIGHT, the objects and constants of the crate that stand beside it: rustc says so too (E0530),
+  of the text and not of the unit it came from. C2R_FAULT share-shadow: not asked."
+  [where sight items]
+  (when-not (or (fault? "share-shadow") (fault? "share-name-twice"))
+    (doseq [i items :when (= :fn (:kind i)) :let [n (first (sort-by str (filter sight (bound-names (:form i)))))] :when n]
+      (throw (ex-info (str where ": " (second (:key i)) " names a local " n ", as an object that stands beside it") {}))))
+  items)
+
+(defn unit-forms [u rt {:keys [uses crate] :as x}]
+  (let [used (uses (:id u)) mine (remove #(used (:key %)) (map #(get (:by u) (:key %)) (:items u))) own (rt-own rt u) asked (asked u x)
+        {types true names false} (group-by #(boolean (type-alone? asked used crate %)) (sort-by bare (set (map second asked))))
+        _ (unshadowed! (:id u) (set (filter #(:object (crate [:v %])) names)) mine)]
+    ;; (an entry the unit keeps has its unit's name again: two units' shims may each hold one)
+    (renamed (into {} (remove #(used [:v (symbol (key %))])) (:entries u))
+     (vec (concat (:head u) (:top u)
+                 (when own [(list* 'rs/mod 'c2r_rt '(pub use kernel.c2r_rt/*) own)])
+                 (when-let [names (seq (concat (when (and (seq (:rt u)) (not own)) ['c2r_rt]) names))] [(list 'rs/use (apply list 'kernel names))])
+                 ;; (another name of the type: a name of types alone)
+                 (for [n types] (list 'rs/type n (symbol "kernel" (str n))))
+                 (extern-block (filter #(= :extern (:kind %)) mine) :form)
+                 (mapcat (fn [i] (item-forms i (:form i))) (remove #(= :extern (:kind %)) mine)))))))
+
+(defn shims
+  "The crate's own shims, {UNIT TEXT}, a file for each unit that gave one: its ID.shared.c, of its entries those the crate's text names, under the crate's names.
+  C2R_FAULT share-shim-lost: none."
+  [ins {:keys [crate]}]
+  (into (sorted-map)
+        (for [[id is] (group-by :of (filter :shim (vals crate))) :when (not (fault? "share-shim-lost"))
+              :let [has (set (map #(str (second (:key %))) is))
+                    [head & es] (str/split (slurp (str (ins id) "/" id ".shared.c")) #"\n(?=/\* c2r-(?:entry|aliases))")
+                    es (for [e es :let [n (some-> (re-find #"^/\* c2r-entry (\w+)" e) second crate-entry)] :when (has n)] [n e])]]
+          (if (= has (set (map first es))) [id (str/replace (str/join "\n" (cons head (map second es))) entry-name "$1_kernel_$2")]
+              (throw (ex-info (str id ": its shared shim lacks " (first (remove (set (map first es)) has))) {}))))))
+
+(defn- plain
+  "Item I's digest, `pub` aside, its temporaries numbered from one, for a unit with the items KEYS."
+  [keys i]
+  (let [f (:form i) f (if (= "pub" (name (first f))) (rest f) f)
+        f (if (= :type (:kind i)) (let [[a b c] f] (list a b (apply list :braces (remove #{'pub} (rest c))))) f)]
+    (of-form (regular keys [(:attrs i) (cons (symbol (name (first f))) (rest f)) (:more i)]))))
+
+(defn putting-back
+  "The items of unit U that its SHORT forms and the crate's CS {KEY ITEM} do not give back as they were: read again as items, `pub` aside."
+  [u short cs]
+  (let [ss (into {} (for [i (:items short)] [(:key i) i]))]
+    (for [i (:items u) :let [k (:key i) j (if (= :other (:kind i)) i (or (ss k) (cs k)))]
+          :when (not (and j (set/subset? (set (:impls i)) (set (:impls j))) (or (= (plain (:keys u) i) (plain (:keys u) j)) (and (unseen? i) (not (ss k)) (= :type (:kind j))))))]
+      (second k))))
+
+;; ---- §10.4: what an object depends on
+
+(defn deep-digests
+  "{KEY DIGEST} of the crate's items: an item's text and all it reaches; those that reach each other have one group's digest under their names.
+  C2R_FAULT share-key: the item's text alone."
+  [crate]
+  (let [out (fn [k] (filter crate (:refs (crate k)))) said (fn [k] (str (name (first k)) " " (second k) " " (:same (crate k))))]
+    (if (fault? "share-key") (into {} (for [k (keys crate)] [k (digest (said k))]))
+        ;; Tarjan's groups, each after all it reaches, with a stack of its own: [KEY WHAT-IS-LEFT]
+        (loop [todo (sort-by str (keys crate)) work () n 0 idx {} low {} stack () on #{} dg {}]
+          (if-let [[[k ns] & up] (seq work)]
+            (if-let [[m & ns] (seq ns)]
+              (cond (nil? (idx m)) (recur todo (conj (conj up [k ns]) [m (out m)]) (inc n) (assoc idx m n) (assoc low m n) (conj stack m) (conj on m) dg)
+                    (on m) (recur todo (conj up [k ns]) n idx (update low k min (idx m)) stack on dg)
+                    :else (recur todo (conj up [k ns]) n idx low stack on dg))
+              (let [low (if-let [[[p]] (seq up)] (update low p min (low k)) low)]
+                (if (= (low k) (idx k))
+                  (let [g (conj (vec (take-while #(not= k %) stack)) k) in? (set g)
+                        d (digest (str/join "\n" (sort (map said g))) (str/join "\n" (sort (set (for [x g y (out x) :when (not (in? y))] (dg y))))))]
+                    (recur todo up n idx low (drop (count g) stack) (reduce disj on g) (into dg (for [x g] [x (digest (str x) d)]))))
+                  (recur todo up n idx low stack on dg))))
+            (if-let [[k & todo] (seq todo)]
+              (if (idx k) (recur todo work n idx low stack on dg) (recur todo (list [k (out k)]) (inc n) (assoc idx k n) (assoc low k n) (conj stack k) (conj on k) dg))
+              dg))))))
+
+(defn- lines [^String s] (loop [n 0 at (.indexOf s "\n")] (if (neg? at) n (recur (inc n) (.indexOf s "\n" (inc at))))))
+
+(defn- short-key
+  "What the short text of the unit B, whose files' key is KEY, depends on: them, and what it takes from the crate and from c2r_rt. C2R_FAULT share-store-crate: them alone."
+  [key b rt-key {:keys [crate uses]}]
+  (digest key rt-key (str/join "\n" (sort (for [[ns n :as k] (uses (:id b)) :when (not (fault? "share-store-crate")) :let [i (crate k)]] (str ns " " n " " (:same i) " " (:object i) " " (and (= :t ns) (contains? crate [:v n]))))))))
+
+(defn- goes-on [what done of] (println (str "c2r-crate: the time is over: " what " of " done " of " of " units; the same command goes on")) (System/exit 3))
+
+(defn -main [list-file out & [threads store seconds]]
+  (.mkdirs (java.io.File. ^String out))
+  (when seconds (when-not store (throw (ex-info "SECONDS needs a STORE" {}))) (reset! stop (+ (System/currentTimeMillis) (* 1000 (parse-long seconds)))))
+  (let [t0 (atom (System/currentTimeMillis)) took (fn [what] (let [t (System/currentTimeMillis)] (println (str "time: " what ": " (quot (- t (long @t0)) 1000) " s")) (reset! t0 t)))
+        rows (vec (for [l (str/split-lines (slurp list-file)) :when (seq (str/trim l))] (str/split l #"\t"))) ins (into {} rows) ids (mapv first rows) n (parse-long (or threads "1"))
+        _ (when-not (= (count ins) (count ids)) (throw (ex-info "a unit stands twice in the list" {})))
+        keys-of (if store (into {} (side-by-side n (fn [id] [id (unit-key (ins id) id)]) ids)) {})
+        _ (took "the units' digests")
+        seen (java.util.concurrent.ConcurrentHashMap.)
+        units (side-by-side n (fn [id] (some->> (kept store "briefs" (keys-of id) #(str/join "\n" (brief-lines (unit (ins id) id)))) str/split-lines (brief seen))) ids)
+        _ (when-not (every? some? units) (goes-on "what the units hold" (count (filter some? units)) (count ids)))
+        _ (took (str "what the units hold, " (.size seen) " lines that differ"))
+        x (factor units n) rt (rt-all units) _ (took "the factoring")
+        given (or (crate-items x ins n store keys-of) (goes-on "the crate's items" "some" (count ids))) _ (took "the crate's items")
+        cf (crate-forms units rt (unshadowed! "the crate" (set (for [[[_ n] i] (:crate x) :when (:object i)] n)) given)) ct (rust-text cf)
+        cs (into {} (map (juxt :key identity)) (:items (items (mapcat (fn [f] (if (and (= 'rs/pub (first f)) (#{'struct 'union} (second f))) [(cons (rs1 (second f)) (drop 2 f))] [f])) cf))))
+        _ (took "the crate's text")
+        deep (deep-digests (:crate x)) taken (frequencies (mapcat val (:uses x))) _ (took "what each item depends on")
+        rt-key (when store (digest (line-text (for [n (:order rt) :let [[at f] ((:by rt) n)]] [(vec at) f]))))
+        ;; (a unit's short text, behind a line: its lines whole and short, its items, those of its own, what is not put back)
+        short (side-by-side n (fn [b] (let [id (:id b)]
+                                        (when-let [t (kept store "shorts" (when store (short-key (keys-of id) b rt-key x))
+                                                        #(let [u (unit (ins id) id) sf (unit-forms u rt x) st (rust-text sf)
+                                                               bad (putting-back u (items (renamed (into {} (for [[a b] (:entries u)] [b a])) sf)) cs) all (count (:items u))]
+                                                           (str (str/join "\t" [(lines (slurp (str (ins id) "/" id ".rs"))) (lines st) all (- all (count ((:uses x) id))) (if (seq bad) (str "DIFFERS " (count bad) " " (vec (take 5 bad))) "same")]) "\n" st)))]
+                                          (let [at (str/index-of t "\n")]
+                                            (spit (str out "/" id ".rs") (subs t (inc (long at))))
+                                            (subs t 0 at)))))
+                              units)
+        _ (when-not (every? some? short) (goes-on "the short texts" (count (filter some? short)) (count ids)))
+        _ (took "the short texts")]
+    (spit (str out "/kernel.rs") ct)
+    (doseq [[id t] (shims ins x)] (spit (str out "/kernel." id ".shim.c") t))
+    (println "kernel:" (count (:crate x)) "items," (frequencies (map :kind (vals (:crate x)))) (lines ct) "lines")
+    (with-open [is (java.io.FileWriter. (str out "/items.tsv")) us (java.io.FileWriter. (str out "/units.tsv")) ks (java.io.FileWriter. (str out "/keys.tsv"))]
+      (let [row (fn [& xs] (str (str/join "\t" xs) "\n"))]
+        (.write ks ^String (row "crate" "kernel" (enc/hex (enc/sha256 ct))))
+        (doseq [k (sort-by str (keys deep))] (.write ks ^String (row "item" (str (name (first k)) " " (second k)) (deep k))))
+        (doseq [[b ^String said] (map vector units short) :let [id (:id b) used ((:uses x) id)]]
+          (.write us ^String (row id said))
+          (.write ks ^String (row "unit" id (digest (slurp (str out "/" id ".rs")) (str/join "\n" (sort (map deep (asked b x)))) (of-form (vec (rt-items b))))))
+          (doseq [k (:order b) :let [i (get (:by b) k) in? (contains? used k)]]
+            (.write is ^String (row id (name (:kind i)) (second k) (if in? "crate" "unit") (if in? (cond (:unseen i) "its members unknown here" (:told i) "completed here, a header points to it" :else "") (why b i x))
+                                    (get taken k 0) (str/join " " (map second (:refs i))))))
+          (when (str/includes? said "DIFFERS") (println id (subs said (long (str/index-of said "DIFFERS"))))))))
+    (took "the tables")
+    (when (> n 1) (shutdown-agents))))

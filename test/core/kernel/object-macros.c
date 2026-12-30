@@ -40,13 +40,17 @@ spent:
 }
 
 /* the one form of such a loop c2r makes a plain one of (step-break): the label's break stands apart from what the turn does */
-int first_over(int n, int least) {
-  int seen = 0;
-  for (int k = n; k > least; ({ goto done; }))
-    if (0) { done: break; }
-    else if (k & 1) { seen = -k; continue; }
-    else seen = k * 2;
-  return seen + least;
+int paid(int purse, int price) {
+  int sum = price;
+  for (int left = purse - price; left > 0; ({ goto once; }))
+    if (0) { once: break; }
+    else {
+      sum += left * 3;
+      if (left % 4 == 1) continue;
+      left /= 2;
+      sum += left;
+    }
+  return sum;
 }
 
 /* how many times it was asked, and a hundred if that helped: the answer is chosen before the label, the value made after it */

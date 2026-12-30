@@ -1,0 +1,771 @@
+(ns arbace.asm.orc
+  "ORC, the tables the Linux kernel's unwinder reads on x86-64 (korc-1226, doc/asm/KERNEL-OBJTOOL-SURVEY.md §6): for every place in the code
+  where the caller's stack pointer and frame pointer are. A forward analysis of an object's functions over arbace.asm.amd64.decode's
+  instructions: from each function's first instruction on, every path is followed, with what is known of the stack at each instruction.
+
+  A value that is followed is [BASE OFFSET]: BASE :cfa the caller's stack pointer before the call (so the stack pointer is [:cfa -8] at a function's
+  first instruction), :bp the frame pointer as the caller left it, [:al SECTION PLACE] the stack pointer as the instruction at that place
+  rounded it down, [:at SECTION PLACE] the other stack the instruction there begins. A state is a map:
+    :r    {REGISTER VALUE}, the registers whose value is followed; of any other nothing is known
+    :kept {REGISTER VALUE}, what registers a call may change were worth before it: good only for a stack pointer put back from one, since the
+          compiler that does so knows that the function called leaves it alone
+    :m    {VALUE VALUE}, the stack's cells of 8 bytes that hold such a value, by their address
+    :base from where the row says the caller's stack pointer is found: :sp, a register's name, or [:at ADDRESS] a cell: one a frame pointer
+          names that holds it, or the one the stack pointer is at, which holds a value a distance from it, after a change of stacks
+    :bps  the cell the caller's frame pointer was saved in, or nil
+    :type 2 in a function; an annotation gives others: 0 nothing is known, 1 the end of the stack, 3 and 4 the registers an interrupt saved, all
+          or the processor's own five, which :cfa then stands for, and :signal
+  What the tool the rows are held to answers is in the survey, each rule with the experiment that shows it."
+  (:require [arbace.string :as str]
+            [arbace.asm.amd64.asm :as x]
+            [arbace.asm.amd64.decode :as d]))
+
+(set! *warn-on-reflection* true)
+
+(defn- refuse [cls what] (throw (ex-info (str what) {:objtool/refused cls})))
+
+;; ARBACE_ORC_FAULT, a rule left out by its name (test/asm/objtool/orc-rules.txt, a text each): type, an annotation of a type or signal no header has;
+;; place, a table's row of no place in the object; twice, two annotations at one place, one of a state saved or restored; both, a second handler or jump of one instruction;
+;; unread, a section that speaks of code and is read by nothing here; code, a row that speaks of a place in no code; marks, a table of the model whose places
+;; are not marked; begins, xbegin's branch and one of 16 bits; within, a call into a function's middle; ends, a replacement that ends within an instruction;
+;; clobbers, the registers more an instruction changes and does not name; shared, code of no function that several come to; cell,
+;; the caller's frame pointer named by a cell that holds it no more; unreached, code of a function that no path comes to, said; exchange, xchg with
+;; %rax; stores, a cell written over by any other store than mov's; below, a saved frame pointer in a cell no row can name; again, a frame pointer
+;; loaded back and used once more while its cell still holds the caller's; callers, the last byte of a call beside or in a replacement; nobody's, code
+;; of no function that no path comes to, said; never, a frame pointer changed and not saved, said; nearest, an annotation that restores before the save nearest to it is reached
+(def ^:dynamic *fault* (System/getenv "ARBACE_ORC_FAULT"))
+(defn- rule? [nm] (not= nm *fault*))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; one instruction's meaning for the stack
+
+(def ^:private start {:r {"RSP" [:cfa -8] "RBP" [:bp 0]} :kept {} :m {} :base :sp :bps nil :type 2 :signal 0})
+
+(defn- plus [v ^long n] (when v [(nth v 0) (+ (long (nth v 1)) n)]))
+(defn- cfa? [v] (and v (= :cfa (nth v 0))))
+
+(defn- wide
+  "The 64-bit register `r` is part of."
+  [^String r]
+  (cond (nil? r) nil
+        (re-matches #"R\d+[BWD]" r) (subs r 0 (dec (count r)))
+        (re-matches #"R(\d+|[A-D]X|[SD]I|[SB]P)" r) r
+        (re-matches #"E([A-D]X|[SD]I|[SB]P)" r) (str "R" (subs r 1))
+        (re-matches #"[A-D]X|[SD]I|[SB]P" r) (str "R" r)
+        (re-matches #"([SD]I|[SB]P)L" r) (str "R" (subs r 0 2))
+        (re-matches #"[A-D][LH]" r) (str "R" (subs r 0 1) "X")
+        :else nil))
+
+(def ^:private clobbers
+  "The registers instructions change beside their operands that name them, where one could hold a value that is followed."
+  {"CPUID" ["RAX" "RBX" "RCX" "RDX"] "RDTSC" ["RAX" "RDX"] "RDTSCP" ["RAX" "RCX" "RDX"]
+   "RDMSR" ["RAX" "RDX"] "RDPMC" ["RAX" "RDX"] "XGETBV" ["RAX" "RDX"] "CMPXCHG8B" ["RAX" "RDX"] "CMPXCHG16B" ["RAX" "RDX"] "SYSCALL" ["RCX" "R11"]
+   "CDQ" ["RDX"] "CQO" ["RDX"] "CWD" ["RDX"] "CDQE" ["RAX"] "CWDE" ["RAX"] "CBW" ["RAX"] "LAHF" ["RAX"]})
+
+(def ^:private by-calls "The registers a call may change." ["RAX" "RCX" "RDX" "RSI" "RDI" "R8" "R9" "R10" "R11"])
+
+(def ^:private more-clobbers
+  "As `clobbers`, by the start of the name (LLVM's X86InstrInfo, the lists `Defs`; a hypervisor's, a module's or the kernel's answer is in RAX)."
+  [[#"^(XCHG(16|32)ar|FNSTSW16r|VMCALL|VMMCALL|INT$|XBEGIN_|PVALIDATE|PSMASH|RMPADJUST|RMPUPDATE|SKINIT|XLAT|MOV(8|16|32|64)ao)" ["RAX"]]
+   [#"^(RDPKRU|RDPRU|RMPQUERY)" ["RAX" "RCX" "RDX"]] [#"^(ENCLS|ENCLU|ENCLV|GETSEC|PCONFIG)" ["RAX" "RBX" "RCX" "RDX"]]
+   [#"^(TDCALL|SEAMCALL|SEAMOPS)" ["RAX" "RCX" "RDX" "R8" "R9" "R10" "R11"]] [#"^V?PCMP[EI]STRI" ["RCX"]]])
+
+(defn- implicit
+  "What the instruction `inst` changes beside its operands."
+  [^String inst]
+  (or (clobbers inst)
+      (when (rule? "clobbers") (some (fn [[re rs]] (when (re-find re inst) rs)) more-clobbers))
+      (cond (re-find #"^I?(MUL|DIV)\d+[rm]" inst) ["RAX" "RDX"]
+            (re-find #"^CMPXCHG" inst) ["RAX"]
+            (re-find #"^IN\d" inst) ["RAX"]
+            (re-find #"^(ADD|SUB|AND|OR|XOR|ADC|SBB)\d+(i|ri_)" inst) ["RAX"]
+            (re-find #"^(MOVS|CMPS)[BWLQ]" inst) ["RSI" "RDI" "RCX"]
+            (re-find #"^(STOS|SCAS|INS)[BWLQ]" inst) ["RDI" "RCX"]
+            (re-find #"^LODS" inst) ["RAX" "RSI" "RCX"]
+            (re-find #"^LOOP" inst) ["RCX"]
+            :else nil)))
+
+(def ^:private kind-of
+  "By instruction, what it is here: a keyword; :other changes the registers it names first and `implicit`'s. (A map's value is made once.)"
+  (let [seen (java.util.concurrent.ConcurrentHashMap.)]
+    (fn [^String inst]
+      (or (when-not *fault* (.get seen inst))
+          (let [k (cond
+                    (re-find #"^PUSH2" inst) :push2 (re-find #"^POP2" inst) :pop2
+                    (re-find #"^PUSH(F16|FS16|GS16|16)" inst) :push16 (re-find #"^POP(F16|FS16|GS16|16)" inst) :pop16
+                    (re-find #"^PUSH64rm?r" inst) :push-reg (= inst "PUSH64r") :push-reg (re-find #"^PUSH" inst) :push
+                    (= inst "POP64r") :pop-reg (= inst "POP64rmr") :pop-reg (re-find #"^POPF|^POP64rmm|^POP[FG]S" inst) :pop
+                    (re-find #"^(ADD|SUB|AND)64ri(8|32)$" inst) :arith
+                    (re-find #"^(INC|DEC)64r" inst) :step
+                    (re-find #"^MOV64rr(_REV)?$" inst) :move
+                    (= inst "XCHG64rr") :swap (and (rule? "exchange") (= inst "XCHG64ar")) :swap-a
+                    (and (rule? "cell") (re-find #"^MOV(8|16|32)m[ri]$|^MOV64mi32$" inst)) :store-part (= inst "MOV64mr") :store (= inst "MOV64rm") :load
+                    (= inst "LEA64r") :lea
+                    (= inst "LEAVE64") :leave (= inst "ENTER") :enter
+                    (= inst "CALL64pcrel32") :call (re-find #"^CALL" inst) :call-ind (re-find #"^FARCALL" inst) :call-ind
+                    (and (rule? "begins") (re-find #"^(JMP|JCC|XBEGIN)_2$" inst)) :branch16 (and (rule? "begins") (= inst "XBEGIN_4")) :branch
+                    (re-find #"^JMP_[14]$" inst) :jump (re-find #"^JCC_[14]$|^LOOP|^J[RE]?CXZ$" inst) :branch
+                    (re-find #"^JMP|^FARJMP" inst) :jump-ind
+                    (re-find #"^RET(I)?64" inst) :ret (re-find #"^LRET" inst) :ret-far
+                    (= inst "IRET64") :iret (re-find #"^IRET" inst) :ret-far
+                    (= inst "SYSCALL") :syscall (re-find #"^(SYSENTER|SYSRET|SYSEXIT|ERET)" inst) :system
+                    (= inst "TRAP") :dead (re-find #"^UD1" inst) :dead
+                    (re-find #"^UD" inst) :dead
+                    :else :other)]
+            (when-not *fault* (.put seen inst k)) k)))))
+
+(def ^:private written
+  "By instruction, the operand its store's address begins at and the store's bytes, [OPERAND BYTES], or nil: it writes no memory it names. LLVM's table has no word for
+  a store; what it has is the operands: memory named first is written, but by those that only read there, and memory named later by three alone. An area
+  whose size the instruction doesn't tell goes on for ever."
+  (let [seen (java.util.concurrent.ConcurrentHashMap.)]
+    (fn [^String inst]
+      (let [v (.get seen inst)]
+        (if (some? v) (when-not (= v :none) v)
+          (let [ops (:ops (get (:insns x/*t*) inst)) k (first (keep-indexed (fn [i o] (when (= 5 (nth o 2)) i)) ops)) [nm cls] (when k (nth ops k))
+                reads? (if (= k 0)
+                         (or (and (#{"src" "addr" "seg" "zero" "vmxon"} nm) (not (str/starts-with? inst "STTILECFG")))
+                             (re-find #"^(C?CMP\d+m|C?TEST\d+m|BT\d+m|I?MUL\d+m|I?DIV\d+m|CALL|JMP|FARCALL|FARJMP|FLDCW|XRSTOR|PTWRITE|VMPTRLD|VMCLEAR)" inst))
+                         (not (re-find #"^(XCHG|XADD|CMPCCXADD)" inst)))
+                at (when k (reduce + 0 (map #(nth % 2) (take k ops))))
+                v (if (or (nil? k) reads?) :none
+                      [at (if-let [[_ n] (re-matches #"[if](\d+)mem" (str cls))] (quot (long (parse-long n)) 8)
+                              (cond (re-find #"^S[GI]DT" inst) 10 (= inst "FSTENVm") 28 (= inst "FSAVEm") 108 (re-find #"^FXSAVE" inst) 512 :else 0x100000000))])]
+            (.put seen inst v) (when-not (= v :none) v)))))))
+
+(defn- address
+  "The address the five operands at `i` name, as a value, or nil."
+  [st mi ^long i]
+  (let [b (nth mi i) idx (nth mi (+ i 2)) disp (nth mi (+ i 3)) seg (nth mi (+ i 4))]
+    (when (and (:reg b) (nil? (:reg idx)) (nil? (:reg seg))) (plus (get (:r st) (:reg b)) (long (or (:imm disp) 0))))))
+
+(defn- above
+  "The cells of `m` that the stack pointer `sp` still holds: those below it are free."
+  [m sp]
+  (if (or (empty? m) (nil? sp)) m
+      (let [b (nth sp 0) o (long (nth sp 1))] (reduce-kv (fn [m k _] (if (and (= b (nth k 0)) (< (long (nth k 1)) o)) (dissoc m k) m)) m m))))
+
+(defn- set-reg
+  "Register `r` gets the value `v`, or nil: nothing that is followed. A stack pointer that gets such a value (another task's, loaded from memory) is
+  taken for one of the same depth, as the tool takes it: the state says so (:assumed)."
+  [st0 r v]
+  (let [st (if (contains? (:kept st0) r) (update st0 :kept dissoc r) st0)]
+    (cond (nil? r) st
+        (and (nil? v) (= r "RSP")) (if (contains? (:r st) r) (assoc st :assumed true) st)
+        (nil? v) (if (contains? (:r st) r) (update st :r dissoc r) st)
+        :else (let [st (assoc-in st [:r r] v)] (if (= r "RSP") (update st :m above v) st)))))
+
+(defn- set-cell
+  "The cell at the address `a` gets the value `v`, or nil. Where the caller's stack pointer is given from a register and is put in a cell of the frame, it
+  is given from that cell."
+  [st a v]
+  (cond (nil? a) st
+        (nil? v) (if (contains? (:m st) a) (update st :m dissoc a) st)
+        (and (= v [:cfa 0]) (string? (:base st)) (not= "RBP" (:base st)) (= v (get-in st [:r (:base st)])) (= (nth a 0) (nth (get-in st [:r "RBP"] [nil]) 0)))
+        (assoc (assoc-in st [:m a] v) :base [:at a])
+        :else (cond-> (assoc-in st [:m a] v) (and (= v [:bp 0]) (nil? (:bps st)) (= 2 (:type st))) (assoc :bps a))))
+
+(defn- restored
+  "The state after the frame pointer got a value from the cell `a` (nil: from elsewhere): with the caller's value back its cell is no longer named."
+  [st a]
+  (if (and (:bps st) (= [:bp 0] (get-in st [:r "RBP"])) (or (nil? a) (= a (:bps st)))) (assoc st :bps nil) st))
+
+(defn- push [st v ^long n]
+  (let [sp (plus (get-in st [:r "RSP"]) (- n)) st (set-reg st "RSP" sp)] (if (= n 8) (set-cell st sp v) st)))
+
+(defn- pop-to
+  "The state after a pop of 8 bytes into the register `r`, nil for none."
+  [st r]
+  (let [sp (get-in st [:r "RSP"]) v (when sp (get (:m st) sp))]
+    (cond (= r "RSP") (set-reg st "RSP" v)
+          :else (cond-> (set-reg (set-reg st r v) "RSP" (plus sp 8)) (= r "RBP") (restored sp)))))
+
+(def ^:private frame-registers "The registers a row can name, in the order one is looked for." ["R10" "R13" "RBP" "RDI" "RDX" "RAX"])
+
+(defn- rebase
+  "The state `st` after an instruction, with the base its row is given from. `framed`: the instruction made the frame pointer the stack
+  pointer's equal. The stack pointer stays the base as long as its distance is known, but for a frame pointer that points at the caller's one;
+  a frame pointer stays it until it is given another value."
+  [st framed]
+  (if (< (long (:type st)) 2) st (let [r (:r st) base (:base st) sp (r "RSP") known (cfa? sp)
+        by-reg (fn [] (or (when (cfa? (get (:m st) sp)) [:at sp])
+                          (first (filter #(cfa? (r %)) frame-registers))
+                          (when-let [c (first (filter (fn [[k v]] (and (= v [:cfa 0]) (= (nth k 0) (nth (or (r "RBP") [nil]) 0)))) (:m st)))] [:at (key c)])))
+        now (cond
+              (= base :sp) (cond (and framed known (= 2 (:type st)) (= [:bp 0] (get (:m st) sp))) "RBP" known :sp :else (by-reg))
+              (= base "RBP") (cond (cfa? (r "RBP")) "RBP" known :sp :else (by-reg))
+              known :sp
+              (string? base) (if (cfa? (r base)) base (by-reg))
+              (vector? base) (let [v (get (:m st) (nth base 1))] (if (or (= [:cfa 0] v) (and (cfa? v) (= sp (nth base 1)))) base (by-reg)))
+              :else (by-reg))]
+    (if (= now base) st (assoc st :base now)))))
+
+(defn- overwritten
+  "The state after a store of `size` bytes of something that is not followed at the address of the operands `mi`, from the operand `k` on, by the stack or frame
+  pointer: the cells it touches hold nothing that is known."
+  ([st mi size] (overwritten st mi 0 size))
+  ([st mi ^long k ^long size]
+  (let [a (when (and (seq (:m st)) (#{"RSP" "RBP"} (:reg (nth mi k)))) (address st mi k))
+        ks (when a (filter (fn [k] (and (= (nth k 0) (nth a 0)) (< -8 (- (long (nth k 1)) (long (nth a 1))) size))) (keys (:m st))))]
+    (if (and (seq ks) (rule? "cell")) (reduce (fn [st k] (set-cell st k nil)) st ks) st))))
+
+(defn- caller's
+  "The state with the cell the caller's frame pointer was saved in only as long as that holds it: gone, the pointer is in its register again, or lost (nil). Lost is
+  one, too, whose cell no row can name: neither a distance from the caller's stack pointer nor from the frame pointer (below a realigned stack), while the
+  register holds something else. One loaded back from its cell and then used again is in a cell that still holds it."
+  [st]
+  (let [c (:bps st) m (:m st) bp (get (:r st) "RBP") home? (= [:bp 0] bp) named? (fn [k] (or (cfa? k) (and bp (= (nth k 0) (nth bp 0)))))]
+    (cond (not (rule? "cell")) st
+          (nil? c) (if (or home? (empty? m) (not= 2 (:type st)) (not (rule? "again"))) st
+                       (let [ks (keep (fn [[k v]] (when (= [:bp 0] v) k)) m)]
+                         (cond (empty? ks) st
+                               (some named? ks) (assoc st :bps (last (sort-by #(nth % 1) (or (seq (filter cfa? ks)) (filter named? ks)))))
+                               :else nil)))
+          (= [:bp 0] (get m c)) (if (or home? (named? c) (not (rule? "below"))) st nil)
+          home? (assoc st :bps nil)
+          :else nil)))
+
+(defn- after
+  "The state after the instruction {:kind :inst :mi :defs} at `at` in the section `sec`, in the state `st`, without its control flow."
+  [st i sec at]
+  (let [mi (:mi i) kind (:kind i) r (:r st) kept (:kept st) held (fn [d] (or (contains? r d) (contains? kept d))) reg #(:reg (nth mi %))]
+    (case kind
+      :other (let [ds (:defs i) w (when (and (seq (:m st)) (rule? "stores")) (written (:inst i))) st1 (if w (overwritten st mi (nth w 0) (nth w 1)) st)]
+               (cond (some held ds) (rebase (reduce (fn [s d] (set-reg s d nil)) st1 ds) false)
+                     (identical? st1 st) st
+                     :else (rebase st1 false)))
+      :push-reg (rebase (push st (get r (reg 0)) 8) false)
+      :push (rebase (push st (when (= "PUSH64rmm" (:inst i)) (some-> (address st mi 0) ((:m st)))) 8) false)
+      :push16 (rebase (push st nil 2) false)
+      :pop16 (rebase (set-reg st "RSP" (plus (r "RSP") 2)) false)
+      :push2 (rebase (push (push st (get r (reg 0)) 8) (get r (reg 1)) 8) false)
+      :pop2 (rebase (pop-to (pop-to st (reg 0)) (reg 1)) false)
+      :pop-reg (rebase (pop-to st (reg 0)) false)
+      :pop (let [st (pop-to st nil)] (rebase (if (= "POP64rmm" (:inst i)) (overwritten st mi 8) st) false))
+      :store-part (let [st2 (overwritten st mi (cond (str/starts-with? (:inst i) "MOV8") 1 (str/starts-with? (:inst i) "MOV16") 2 (str/starts-with? (:inst i) "MOV32") 4 :else 8))] (if (identical? st2 st) st (rebase st2 false)))
+      :arith (let [d (reg 0) n (long (:imm (nth mi 2))) v (r d) op (subs (:inst i) 0 3)]
+               (cond (nil? v) (set-reg st d nil)
+                     (= op "ADD") (rebase (set-reg st d (plus v n)) false)
+                     (= op "SUB") (rebase (set-reg st d (plus v (- n))) false)
+                     (and (= d "RSP") (neg? n)) (rebase (set-reg st d [[:al sec at] 0]) false)
+                     :else (rebase (set-reg st d nil) false)))
+      :step (let [d (reg 0) v (r d)] (if v (rebase (set-reg st d (plus v (if (str/starts-with? (:inst i) "INC") 1 -1))) false) (set-reg st d nil)))
+      :move (let [d (reg 0) v (or (r (reg 1)) (when (= d "RSP") (kept (reg 1))))]
+              (if (or v (held d)) (rebase (cond-> (set-reg st d v) (= d "RBP") (restored nil)) (and (= d "RBP") (= "RSP" (reg 1)))) st))
+      :swap (let [a (reg 0) b (reg 1)] (if (or (held a) (held b)) (rebase (set-reg (set-reg st a (r b)) b (r a)) false) st))
+      ;; (its other register is %rax, which it does not name)
+      :swap-a (let [a (reg 0)] (if (or (held a) (held "RAX")) (rebase (set-reg (set-reg st a (r "RAX")) "RAX" (r a)) false) st))
+      :lea (let [d (reg 0) v (address st mi 1)]
+             (if (or v (held d)) (rebase (set-reg st d v) (and (= d "RBP") (= v (r "RSP")) (some? v))) st))
+      :store (let [v (r (reg 5)) b (reg 0)
+                   ;; the stack pointer put where a register of unknown value points: that is where another stack begins
+                   st (if (and v (= "RSP" (reg 5)) b (nil? (r b)) (not (#{"RIP" "EIP"} b))) (assoc-in st [:r b] [[:at sec at] 0]) st) a (address st mi 0)
+                   ;; (a cell it touches a part of holds nothing that is known)
+                   part (if (rule? "stores") (reduce-kv (fn [s k _] (if (and a (#{"RSP" "RBP"} b) (= (nth k 0) (nth a 0)) (< 0 (abs (- (long (nth k 1)) (long (nth a 1)))) 8)) (set-cell s k nil) s)) st (:m st)) st)
+                   st (if (identical? part st) st (rebase part false))]
+               ;; (a compiler writes to a cell it saved a register in by the stack or frame pointer alone: another pointer that seems to point there
+               ;; does so on a path that is not taken, a list's end taken for one more of its elements)
+               (if (and a (or v (contains? (:m st) a)) (or (#{"RSP" "RBP"} b) (not (contains? (:m st) a)))) (rebase (set-cell st a v) false) st))
+      :load (let [d (reg 0) a (address st mi 1) v (when a (get (:m st) a))]
+              ;; (a register a row can name that got the caller's stack pointer from the cell the row names is named from there on)
+              (if (or v (held d)) (rebase (cond-> (set-reg st d v) (= d "RBP") (restored a) (and v (= (:base st) [:at a]) (#{"R10" "R13"} d)) (assoc :base d)) false) st))
+      :leave (rebase (pop-to (set-reg st "RSP" (r "RBP")) "RBP") false)
+      (:call :call-ind) (let [ds (filter #(contains? r %) by-calls)]
+                          (if (or (seq ds) (seq kept)) (rebase (assoc (reduce (fn [s d] (set-reg s d nil)) st ds) :kept (merge kept (select-keys r ds))) false) st))
+      :enter (refuse :orc (str "an enter instruction at " sec "+" at))
+      :branch16 (refuse :orc (str "a branch of 16 bits at " sec "+" at))
+      :iret (rebase (set-reg st "RSP" (plus (r "RSP") 40)) false)
+      ;; (a system call changes RCX and R11, LOOP counts RCX down: no row may name them for the stack's from there on)
+      (:syscall :branch) (let [ds (:defs i)] (if (some held ds) (rebase (reduce (fn [s d] (set-reg s d nil)) st ds) false) st))
+      st)))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; a state's row
+
+(def ^:private reg-number {"RAX" 1 "RDX" 2 :sp 3 "RBP" 4 "RDI" 5 "R10" 6 "R13" 7})
+(def ^:private none "Nothing known: the row of padding, data and code no path reaches." [0 0 0 0 0 0])
+
+(defn- row
+  "The state's row [SP-REG SP-OFFSET BP-REG BP-OFFSET TYPE SIGNAL], or nil when it has none."
+  [st]
+  (let [r (:r st) base (:base st) type (long (:type st)) from (fn [k v] (when (and v k (= (nth k 0) (nth v 0))) (- (long (nth k 1)) (long (nth v 1)))))]
+    (if (< type 2)
+      [0 0 0 0 type 0]
+      (let [[reg off] (cond (nil? base) nil
+                            (= base :sp) [3 (- (long (nth (r "RSP") 1)))]
+                            (string? base) [(reg-number base) (- (long (nth (r base) 1)))]
+                            :else (let [c (nth base 1) v (get (:m st) c)]
+                                    (if-let [o (when (= v [:cfa 0]) (from c (r "RBP")))] [10 o] (when (= c (r "RSP")) [9 (- (long (nth v 1)))]))))
+            c (:bps st)
+            [breg boff] (cond (nil? c) [0 0]
+                              (cfa? c) [8 (nth c 1)]
+                              :else (if-let [o (from c (r "RBP"))] [4 o] [0 0]))]
+        (when reg [reg off breg boff type (:signal st)])))))
+
+(defn- row-at "The row of what is kept for a place: a state, or the row itself." [x] (if (map? x) (row x) x))
+
+(defn- meet
+  "What two states that reach one place have in common, or nil when their rows differ."
+  [a b]
+  (when (= (row a) (row b))
+    (let [common (fn [x y] (if (= x y) x (reduce-kv (fn [m k v] (if (= v (get y k)) m (dissoc m k))) x x)))]
+      (assoc a :r (common (:r a) (:r b)) :kept (common (:kept a) (:kept b)) :m (common (:m a) (:m b))))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; an object's code and what its tables say of it
+
+(def ^:private no-return
+  "The functions of other objects a call to which does not come back, as the tool has them: of the 115,456 names of Alpine's kernel and
+  of the 1,043,051 a parenthesis follows in the kernel's sources these."
+  #{"__fortify_panic" "__kunit_abort" "__ubsan_handle_builtin_unreachable" "kthread_exit" "kunit_try_catch_throw" "mpt_halt_firmware" "rust_helper_BUG"
+    "__ia32_sys_exit" "__ia32_sys_exit_group" "__module_put_and_kthread_exit" "__stack_chk_fail" "__tdx_hypercall_failed"
+    "__x64_sys_exit" "__x64_sys_exit_group" "acpi_processor_ffh_play_dead" "arch_cpu_idle_dead" "cpu_bringup_and_idle" "cpu_startup_entry"
+    "do_exit" "do_group_exit" "do_task_dead" "efi_rts_park_worker" "ex_handler_msr_mce" "hlt_play_dead" "hv_ghcb_terminate"
+    "kthread_complete_and_exit" "machine_real_restart" "make_task_dead" "mwait_play_dead" "native_play_dead" "nmi_panic_self_stop" "panic"
+    "panic_smp_self_stop" "rest_init" "rewind_stack_and_make_dead" "sev_es_terminate" "start_kernel" "stop_this_cpu" "usercopy_abort" "vpanic"
+    "x86_64_start_kernel" "x86_64_start_reservations" "xen_cpu_bringup_again" "xen_start_kernel"})
+
+(defn comes-back?
+  "Whether the tool takes a call to a function of this name to come back. Rust's names are told by what follows their crate's hash (asked with 1,090 names: the
+  930 of a libcore.rlib and the 134 functions of the library's sources that return `!`; it does not know panic_const_div_by_zero, for one)."
+  [^String nm]
+  (not (or (no-return nm)
+           (and (str/starts-with? nm "_R")
+                (re-find #"_4core(9panicking(5panic|9panic_fmt|14panic_nounwind|18panic_bounds_check|18panic_nounwind_fmt|19assert_failed_inner|30panic_null_pointer_dereference|32panic_null_reference_constructed|36panic_misaligned_pointer_dereference|11panic_const24panic_const_\w+_overflow)|3num(20from_str_radix_panic|28from_ascii_bytes_radix_panic)|3str16slice_error_fail|6option13(expect|unwrap)_failed|6result13unwrap_failed|5slice5index16slice_index_fail)$|_4core9panicking13assert_failed|_7___rustc17rust_begin_unwind$" nm)))))
+
+(def ^:private SHF_EXECINSTR 4)
+(def ^:private STT_FUNC 2)
+(def ^:private STT_FILE 4)
+(def ^:private STB_LOCAL 0)
+(def ^:private STB_WEAK 2)
+
+(defn- u8 ^long [^bytes d ^long i] (bit-and 255 (long (aget d i))))
+(defn- s16 ^long [^bytes d ^long i] (long (unchecked-short (bit-or (u8 d i) (bit-shift-left (u8 d (inc i)) 8)))))
+(defn- s32 ^long [^bytes d ^long i] (long (unchecked-int (bit-or (bit-or (u8 d i) (bit-shift-left (u8 d (+ i 1)) 8)) (bit-or (bit-shift-left (u8 d (+ i 2)) 16) (bit-shift-left (u8 d (+ i 3)) 24))))))
+(defn- s8 ^long [^bytes d ^long i] (long (aget d i)))
+
+(defn cold? "Whether a function of this name is the cold part of another." [^String nm] (str/includes? nm ".cold"))
+(defn- parent-of [^String nm] (subs nm 0 (.indexOf nm ".cold")))
+
+(def ^:private tables
+  "The sections whose rows speak of a place in the code, each with what it is in the model: a place is looked up in them only where `model` marked it, which it does for
+  all of them."
+  {".discard.annotate_insn" :notes ".discard.unwind_hints" :hints ".altinstructions" :alts "__ex_table" :fixups "__jump_table" :labels})
+
+(def ^:private no-tables
+  "The other sections for the build's tools alone, which say nothing of the stack or the paths (the kernel's headers, 7.3.11)."
+  #{".discard.func_stack_frame_non_standard" ".discard.addressable" ".discard.annotate_data" ".discard.ibt_endbr_noseal" ".discard.klp_callback_ptrs" ".discard.sym_checksum"
+    ".discard.gendwarfksyms" ".discard.gendwarfksyms.kabi_rules"})
+
+(defn model
+  "What the analysis asks of the object `obj` (arbace.asm.objtool/object-of's): its code by section, its functions, its annotations, its
+  alternatives, exception and jump-label tables, each by the place [SECTION OFFSET] in the code it speaks of."
+  [obj]
+  (let [secs (:sections obj) n (count secs)
+        syms (into {} (map (juxt :key identity)) (:symbols obj))
+        relocs (object-array (for [s secs] (delay (into {} (comp (remove #(= 0 (:type %))) (map (juxt :offset identity))) (:relocs s)))))
+        place (fn [r] (let [y (syms (:sym r))] (when (number? (:shndx y)) [(:shndx y) (+ (long (:value y)) (long (:addend r)))])))
+        code? (fn [s] (and (pos? (bit-and (long (:flags s)) SHF_EXECINSTR)) (not (#{".altinstr_replacement" ".altinstr_aux"} (:name s)))))
+        exec? (fn [i] (pos? (bit-and (long (:flags (nth secs i))) SHF_EXECINSTR)))
+        named (fn [nm] (for [[i s] (map-indexed vector secs) :when (= nm (:name s))] [i s]))
+        ;; (a table's name with something after it, or a tool's section no list above has, that names a place in the code: what it says would not be seen)
+        _ (when (rule? "unread")
+            (doseq [s secs :let [nm (str (:name s))]
+                    :when (and (re-find #"^(\.discard\.|\.altinstructions|__ex_table|__jump_table)" nm) (not (tables nm)) (not (no-tables nm)))
+                    y (map (comp syms :sym) (:relocs s)) :when (and (number? (:shndx y)) (exec? (:shndx y)))]
+              (refuse :orc (str "the section " nm " speaks of code and is not read here"))))
+        ;; rows of `size` bytes: [SECTION-DATA OFFSET (fn [FIELD] PLACE)]
+        rows (fn [nm ^long size] (for [[i s] (named nm) :let [_ (when-not (zero? (rem (long (:size s)) size)) (refuse :orc (str nm ": no rows of " size " bytes")))
+                                                               rs @(aget relocs i)] o (range 0 (:size s) size)]
+                                   [(:data s) o (fn [^long f] (or (some-> (rs (+ (long o) f)) place)
+                                                                  (when (rule? "place") (refuse :orc (str nm "+0x" (Long/toHexString (+ (long o) f)) ": no place of the object")))))]))
+        rows (fn [nm size] (for [[_ o at :as row] (rows nm size) :let [[sec off] (at 0)]]
+                             (if (or (and sec (exec? sec) (< -1 (long off) (long (:size (nth secs sec))))) (not (rule? "code"))) row
+                                 (refuse :orc (str nm "+0x" (Long/toHexString o) ": no place in code")))))
+        ;; (linux/objtool_types.h's ANNOTYPE_*: 1 to 9)
+        notes (reduce (fn [m [d o at]] (let [t (s32 d (+ (long o) 4))]
+                                         (when-not (or (<= 1 t 9) (not (rule? "type"))) (refuse :orc (str ".discard.annotate_insn+0x" (Long/toHexString o) ": an annotation of type " t)))
+                                         (update m (at 0) (fnil conj #{}) (bit-and t 255))))
+                      {} (rows ".discard.annotate_insn" 8))
+        ignored (into #{} (for [[i s] (concat (named ".discard.func_stack_frame_non_standard")) r (:relocs s)] (place r)))
+        ;; the symbol of the file each local symbol is from: in a joined object functions of several files have one name
+        file-of (persistent! (first (reduce (fn [[m f] y] (let [f (if (= STT_FILE (:type y)) (:key y) f)] [(if (= STB_LOCAL (:bind y)) (assoc! m (:key y) f) m) f])) [(transient {}) nil] (:symbols obj))))
+        named-at (persistent! (reduce (fn [m y] (if (and (= STT_FUNC (:type y)) (number? (:shndx y)) (pos? (long (:size y)))) (assoc! m [(file-of (:key y)) (:name y)] [(:shndx y) (:value y)]) m)) (transient {}) (:symbols obj)))
+        funcs (for [y (:symbols obj) :when (and (= STT_FUNC (:type y)) (number? (:shndx y)) (pos? (long (:size y))) (code? (nth secs (:shndx y))))]
+                {:name (:name y) :sec (:shndx y) :at (:value y) :end (+ (long (:value y)) (long (:size y)))
+                 ;; the function it is a part of, by its place: a cold part's is the one of its name, which may be one of two names there
+                 :own (or (when (cold? (:name y)) (let [nm (parent-of (:name y))] (or (named-at [(file-of (:key y)) nm]) (named-at [nil nm])))) [(:shndx y) (:value y)])})
+        funcs (vec funcs) by-sec (group-by :sec funcs)
+        ;; by section, the functions in the order of their places; the first of those that begin at one place
+        firsts (into {} (for [[s fs] by-sec] [s (vec (vals (reduce (fn [m f] (if (get m (:at f)) m (assoc m (:at f) f))) (sorted-map) fs)))]))
+        ;; (UNWIND_HINT_TYPE_*: 0 to 7)
+        hints (reduce (fn [m [d o at]]
+                        (let [h {:off (s16 d (+ (long o) 4)) :reg (u8 d (+ (long o) 6)) :type (u8 d (+ (long o) 7)) :signal (u8 d (+ (long o) 8))} p (at 0)
+                              where #(str " at " (:name (nth secs (nth p 0))) "+0x" (Long/toHexString (nth p 1)))]
+                          (when (and (rule? "type") (or (> (long (:type h)) 7) (> (long (:signal h)) 1)))
+                            (refuse :orc (str "an annotation" (where) " of type " (:type h) ", signal " (:signal h))))
+                          ;; (the later counts, as entry code of the kernel has it; what a state saved or restored beside another means is not guessed)
+                          (when (and (rule? "twice") (not= h (get m p h)) (some #(#{6 7} (:type %)) [h (get m p)])) (refuse :orc (str "two annotations" (where) " that differ")))
+                          (assoc m p h)))
+                      {} (rows ".discard.unwind_hints" 12))
+        alts (reduce (fn [m [d o at]] (update m (at 0) (fnil conj []) {:len (u8 d (+ (long o) 12)) :to (at 4) :size (u8 d (+ (long o) 13))}))
+                     {} (rows ".altinstructions" 14))
+        more (if (rule? "both") (fnil conj []) (fn [_ x] [x]))
+        fixups (reduce (fn [m [_ _ at]] (update m (at 0) more (at 4))) {} (rows "__ex_table" 12))
+        labels (reduce (fn [m [_ _ at]] (update m (at 0) more (at 4))) {} (rows "__jump_table" 16))
+        read {:notes notes :hints hints :alts alts :fixups fixups :labels labels}
+        _ (when-let [k (first (remove (set (keys read)) (vals tables)))] (refuse :orc (str "the table " k " is not read")))
+        per-code (fn [f] (object-array (for [s secs] (when (pos? (bit-and (long (:flags s)) SHF_EXECINSTR)) (f (inc (long (:size s))))))))
+        marks (per-code (fn [n] (byte-array n)))
+        colds (group-by :own (filter (comp cold? :name) funcs))]
+    (merge read {:secs secs :syms syms :relocs relocs :place place :code? code?
+     ;; by section, for each place: the state there (or, once its function is done, its row), the instruction's length, and
+     ;; whether one of the tables below speaks of it
+     :states (per-code (fn [n] (object-array n))) :lengths (per-code (fn [n] (byte-array n)))
+     :marks (do (doseq [[_ t] (if (rule? "marks") read (dissoc read :fixups)) [k _] t :when k :let [a (aget ^objects marks (nth k 0))] :when a] (aset-byte ^bytes a (nth k 1) 1)) marks)
+     :bytes (object-array (for [s secs] (delay (mapv #(bit-and 255 (long %)) (:data s)))))
+     :ignored ignored
+     :funcs funcs
+     :begins (into {} (for [[s fs] firsts] [s (long-array (map :at fs))])) :firsts firsts
+     :starts (into {} (for [[s fs] firsts] [s (into {} (map (juxt :at identity)) fs)]))
+     :colds colds
+     ;; the state at a replacement's end, by its place
+     :ends (java.util.concurrent.ConcurrentHashMap.) :returns (java.util.concurrent.ConcurrentHashMap.) :said (java.util.concurrent.ConcurrentHashMap.)
+     :rows (java.util.concurrent.ConcurrentHashMap.) :aside (java.util.concurrent.ConcurrentHashMap.)})))
+
+(defn function-at
+  "The function the place is in: {:name :sec :at :end :own}, or nil."
+  [m sec ^long off]
+  (when-let [begins (get (:begins m) sec)]
+    (let [k (long (java.util.Arrays/binarySearch ^longs begins off)) k (if (neg? k) (- (- k) 2) k)]
+      (when-not (neg? k)
+        (let [f (nth (get (:firsts m) sec) k)] (when (< off (long (:end f))) f))))))
+
+(defn owner "The place a function's parts share." [f] (:own f))
+
+(defn- forced
+  "5 where an instruction at `off` begins with the prefix by which a guest asks its hypervisor to do it (`ud2` and the letters xen or kvm), or 0."
+  ^long [bs ^long off]
+  (if (and (= 0x0f (nth bs off)) (contains? #{[0x0b 0x78 0x65 0x6e] [0x0b 0x6b 0x76 0x6d]} (mapv #(nth bs % nil) (range (inc off) (+ off 5))))) 5 0))
+
+(defn decode-at
+  "The instruction at a place: {:kind :inst :mi :defs :end, :to PLACE for a branch, :sym NAME of the symbol it names, :weak when that is weak}."
+  [m ^long sec ^long off]
+  (let [bs @(aget ^objects (:bytes m) sec) pre (forced bs off) i (d/decode bs (+ off pre) 64)
+        ;; the byte the kernel's code jumps to for a trap where no instruction would do
+        i (if (and (:fail i) (#{0xd6 0xea} (nth bs off))) {:inst "TRAP" :mi [] :size 1} i)
+        _ (when (:fail i) (refuse :orc (str "no instruction at " (:name (nth (:secs m) sec)) "+0x" (Long/toHexString off))))
+        inst (str (:inst i)) end (+ off pre (long (:size i))) k (kind-of inst)
+        one? (contains? #{"JMP_1" "JCC_1"} inst) short? (or one? (re-find #"^LOOP|^J[RE]?CXZ" inst))
+        rs @(aget ^objects (:relocs m) sec)
+        direct? (#{:jump :branch :call} k)
+        r (when direct? (rs (- end (if short? 1 4))))
+        to (when direct?
+             (if r (let [y ((:syms m) (:sym r))] (when (number? (:shndx y)) [(:shndx y) (+ (long (:value y)) (long (:addend r)) (if short? 1 4))]))
+                 (let [^bytes d (:data (nth (:secs m) sec))] [sec (+ end (if short? (s8 d (dec end)) (s32 d (- end 4))))])))
+        ds (into (vec (implicit inst)) (keep (fn [x] (wide (:reg x)))) (take (long (or (:defs (get (:insns x/*t*) inst)) 0)) (:mi i)))
+        y (when r ((:syms m) (:sym r)))]
+    {:kind k :inst inst :mi (:mi i) :defs ds :end end :to to :sym (when (not= 3 (:type y)) (:name y)) :weak (= STB_WEAK (:bind y))}))
+
+(defn start-of "The function that begins at the place, or nil." [m to] (when to (get (get (:starts m) (nth to 0)) (nth to 1))))
+
+(defn table-of
+  "The places an indirect jump at a place goes to by a table of the function `f`: the last instruction before it, or itself, that names a table in data
+  that is not written; its rows of 64 bits as long as each is a place of the function's. Nil when there is none."
+  [m f sec off]
+  (when f
+    (let [rs @(aget ^objects (:relocs m) sec) own (owner f)
+          at (fn [^long o] (when-let [r (rs o)]
+                             (let [y ((:syms m) (:sym r)) s (:shndx y)]
+                               (when (and (number? s) (= 11 (:type r)) (str/starts-with? (:name (nth (:secs m) s)) ".rodata")) [s (+ (long (:value y)) (long (:addend r)))]))))
+          i (decode-at m sec off)
+          t (or (some at (range off (:end i))) (when (= "JMP64r" (:inst i)) (some at (range (dec (long off)) (dec (long (:at f))) -1))))]
+      (when t
+        (let [trs @(aget ^objects (:relocs m) (nth t 0))]
+          (seq (loop [o (long (nth t 1)) out []]
+                 (let [r (trs o) p (when (and r (= 1 (:type r))) ((:place m) r))]
+                   (if (and p (= own (owner (function-at m (nth p 0) (nth p 1))))) (recur (+ o 8) (conj out p)) out)))))))))
+
+(defn returns?
+  "Whether a call to the function `f` may come back: something in it, or in its cold part, reached or not, returns, jumps to another function,
+  or jumps to a place that is not known."
+  [m f]
+  (let [^java.util.concurrent.ConcurrentHashMap known (:returns m) k [(:sec f) (:at f)] v (.get known k)]
+    (if (some? v) v
+        (let [own (owner f)
+              out? (fn [to] (or (nil? to) (not= own (owner (function-at m (nth to 0) (nth to 1))))))
+              parts (cons f ((:colds m) own))
+              ;; (a jump out by a relocation tells without decoding: most functions end in one)
+              leaves? (fn [g] (let [rs @(aget ^objects (:relocs m) (:sec g)) ^bytes d (:data (nth (:secs m) (:sec g))) end (- (long (:end g)) 3)]
+                                (loop [o (inc (long (:at g)))]
+                                  (when (< o end)
+                                    (let [r (when (= 0xe9 (u8 d (dec o))) (rs o))]
+                                      (or (when (and r (= 4 (:type r)))
+                                            (let [y ((:syms m) (:sym r))] (or (not (number? (:shndx y))) (out? [(:shndx y) (+ (long (:value y)) (long (:addend r)) 4)]))))
+                                          (recur (inc o))))))))
+              read? (fn [g] (loop [o (long (:at g))]
+                              (when (< o (long (:end g)))
+                                (let [i (decode-at m (:sec g) o)]
+                                  (or (case (:kind i) (:ret :ret-far) true (:jump :branch) (out? (:to i)) :jump-ind (nil? (table-of m g (:sec g) o)) false)
+                                      (recur (long (:end i))))))))
+              r (boolean (or (some leaves? parts) (some read? parts)))]
+          (.put known k r) r))))
+
+(defn place-name [m sec ^long off]
+  (let [f (function-at m sec off)] (if f (str (:name f) "+0x" (Long/toHexString (- off (long (:at f))))) (str (:name (nth (:secs m) sec)) "+0x" (Long/toHexString off)))))
+
+(defn- note "What the analysis took on trust, kept once." [m sec off what] (do (.put ^java.util.concurrent.ConcurrentHashMap (:said m) [sec off what] true) nil))
+
+(defn- hinted
+  "The state at a place that has the annotation `h`."
+  [m h sec off]
+  (let [type (long (:type h)) v [:cfa (- (long (:off h)))] cell (fn [r o v] (let [b [:at sec off]] (assoc start :r {r [b 0]} :m {[b o] v} :base [:at [b o]])))
+        st (cond (< type 2) (assoc start :r {} :base nil)
+                 (= type 5) start
+                 :else (case (long (:reg h))
+                         3 (assoc start :r {"RSP" v} :base :sp)
+                         (1 2 4 5 6 7) (let [r (first (keep (fn [[k n]] (when (= n (long (:reg h))) k)) reg-number))] (assoc start :r {r v} :base r))
+                         9 (cell "RSP" 0 v) 10 (cell "RBP" (:off h) [:cfa 0])
+                         (refuse :orc (str "an annotation at " (place-name m sec off) " with the register " (:reg h)))))]
+    (assoc st :type (if (= type 5) 2 type) :signal (:signal h))))
+
+(defn- save-before
+  "The last place before `off` in its function that an annotation of type 6 (save) marks, or nil; with `reached?`, a function of a place, the last of those it says yes of."
+  [m sec ^long off reached?]
+  (let [f (function-at m sec off) from (if f (long (:at f)) 0)]
+    (first (filter (fn [o] (and (= 6 (:type ((:hints m) [sec o]))) (reached? o))) (range (dec off) (dec from) -1)))))
+
+(defn- saved
+  "The state at the last place before `off` in its function an annotation of type 6 (save) marks; `state-at` of a section and a place."
+  [m state-at sec ^long off]
+  (let [o (save-before m sec off (if (rule? "nearest") any? #(state-at sec %)))]
+    (cond (nil? o) (refuse :orc (str "an annotation at " (place-name m sec off) " restores what none saved"))
+          (state-at sec o) (state-at sec o)
+          :else (refuse :orc (str "an annotation at " (place-name m sec off) " restores what is saved at " (place-name m sec o) ", which no path has come to before it")))))
+
+(defn- follow
+  "Every path from the place [sec off] on in the state `st`, each instruction's state kept in the model's :states; with `done?`, when all are followed only its
+  row is, and the instructions are let go: a whole kernel's do not fit otherwise. Code that is in no function several functions may come to, with other registers: a
+  function follows it with states of its own, and only the rows must be the same (the model's :aside)."
+  [m sec0 off0 st0 done?]
+  (let [^java.util.ArrayList touched (java.util.ArrayList.)
+        home (function-at m sec0 off0) aside (java.util.HashMap.) insns (java.util.HashMap.) todo (java.util.ArrayDeque.) go (fn [sec off st blk] (.push todo [sec off st blk]))
+        ^objects states (:states m)
+        state-at (fn [sec o] (or (.get aside [sec o]) (aget ^objects (aget states sec) o)))
+        ;; what waits at an annotation that restores for the save nearest before it to be reached: which that is must not turn on the order of the paths
+        later (java.util.ArrayList.) early? (fn [sec off] (and (rule? "nearest") (when-let [o (save-before m sec off any?)] (nil? (state-at sec o)))))
+        fresh (fn [st] (and (= [:cfa -8] (get-in st [:r "RSP"])) (or (= :sp (:base st)))))]
+    (go sec0 off0 st0 nil)
+    (while (not (and (.isEmpty todo) (.isEmpty later)))
+      (let [waited? (.isEmpty todo) [sec off st blk] (if waited? (.remove later (int (or (first (keep-indexed (fn [i [s o]] (when-not (early? s o) i)) later)) 0))) (.pop todo))
+            begun (long off) sec (long sec) size (long (:size (nth (:secs m) sec))) ^objects ss (aget states sec) ^bytes marks (aget ^objects (:marks m) sec) ^bytes lengths (aget ^objects (:lengths m) sec)]
+        (loop [off (long off) st st from nil]
+          (cond
+            ;; the end of a replacement goes on after the instructions it stands for
+            (and blk (= off (long (:end blk))))
+            (do (.put ^java.util.concurrent.ConcurrentHashMap (:ends m) [sec (:at blk)] (row st)) (go (:sec blk) (:next blk) st nil))
+            (and blk (> off (long (:end blk))) (rule? "ends"))
+            (refuse :orc (str "the alternative at " (place-name m (:sec blk) (:of blk)) " ends within an instruction"))
+            ;; a path that runs into another function, or past the section's end, stops there: most often after a call that does not come back to a
+            ;; function whose name does not tell
+            (and from (or (>= off size) (when-let [g (start-of m [sec off])] (not= (owner g) (owner from)))))
+            (when-not (str/starts-with? (:name from) "__pfx_") (note m sec off (str (:name from) " runs on into " (if (< off size) (:name (start-of m [sec off])) "the section's end"))))
+            (and (< off size) (pos? (aget marks off)) (= 7 (:type ((:hints m) [sec off]))) (not (and waited? (= off begun))) (early? sec off)) (.add later [sec off st blk])
+            (>= off size) (refuse :orc (str "the code of " (:name (nth (:secs m) sec)) " runs on past the section's end"))
+            :else
+            (let [f (function-at m sec off) aside? (and home (nil? f) (rule? "shared")) marked (pos? (aget marks off)) place (when (or marked aside?) [sec off]) h (when marked ((:hints m) place))
+                  st (cond (nil? h) st (= 6 (:type h)) st (= 7 (:type h)) (saved m state-at sec off) :else (hinted m h sec off))
+                  was (if aside? (.get aside place) (aget ss off))
+                  now (cond (nil? was) st
+                            (vector? was) (if (= was (row st)) was (refuse :orc-join (str "two paths reach " (place-name m sec off) " with other stacks: " (pr-str was) " and " (pr-str (row st)))))
+                            (or (identical? was st) (= was st)) was
+                            :else (or (meet was st)
+                                      (refuse :orc-join (str "two paths reach " (place-name m sec off) " with other stacks: " (pr-str (row was)) " and " (pr-str (row st))))))]
+              ;; (nothing known: whatever is reached from here has the row of what is not reached)
+              (when-not (or (identical? was now) (= was now) (= 0 (:type now)))
+                (if aside? (.put aside place now) (do (aset ss off now) (when done? (.add touched [sec off]))))
+                (when-not (row now) (refuse :orc-lost (str "where the caller's stack is, is not known at " (place-name m sec off))))
+                (let [i (let [k (+ (* sec 0x100000000) off)] (or (.get insns k) (let [i (decode-at m sec off)] (.put insns k i) i))) notes (when marked ((:notes m) place)) own (owner f) end (long (:end i)) type (long (:type now))
+                      next (after (dissoc now :assumed) i sec off)
+                      _ (when (:assumed next) (note m sec off (str "the stack pointer gets a value that is not followed at " (place-name m sec off) ", taken for a stack of the same depth")))
+                      next (or (caller's (dissoc next :assumed)) (refuse :orc-lost (str "the caller's frame pointer is lost at " (place-name m sec off))))
+                      _ (when (and (= 2 type) (nil? (:bps next)) (= [:bp 0] (get (:r now) "RBP")) (not= [:bp 0] (get (:r next) "RBP")) (rule? "never"))
+                          (note m sec off (str "the frame pointer is changed at " (place-name m sec off) " and was never saved: the rows from there on give it as the caller's")))
+                      _ (aset-byte lengths off (- end off))
+                      jump (fn [to st]
+                             (cond (nil? to) :out
+                                   ;; (from code in no function, a replacement or what the kernel keeps beside them, a cold part is its function's)
+                                   (let [g (start-of m to)] (and g (not= own (owner g)) (or own (not (cold? (:name g)))))) :out
+                                   (let [g (function-at m (nth to 0) (nth to 1))] (and f g (= 2 type) (not= own (owner g))))
+                                   (refuse :orc (str "a jump at " (place-name m sec off) " into the middle of " (place-name m (nth to 0) (nth to 1))))
+                                   :else (do (go (nth to 0) (nth to 1) st (when (and blk (= sec (nth to 0)) (<= (long (:at blk)) (long (nth to 1)) (long (:end blk)))) blk)) nil)))
+                      leave (fn [st what] (when-not (or (nil? f) (not= 2 type) (fresh st)) (refuse :orc-frame (str what " at " (place-name m sec off) " with a frame on the stack"))))]
+                  (doseq [x (when marked ((:fixups m) place))] (go (nth x 0) (nth x 1) now nil))
+                  (when-let [xs (when marked ((:labels m) place))] (doseq [x xs] (go (nth x 0) (nth x 1) now nil)) (when (= :jump (:kind i)) (go sec end now nil)))
+                  (doseq [a (when marked ((:alts m) place)) :let [to (:to a) b {:sec sec :next (+ off (long (:len a))) :at (nth to 1) :end (+ (long (nth to 1)) (long (:size a))) :of off}]]
+                    (if (zero? (long (:size a))) (go sec (:next b) now nil) (go (nth to 0) (nth to 1) now b)))
+                  ;; (an annotation of type 6: the replacements are followed, not what they stand for)
+                  (case (if (and notes (notes 6) ((:alts m) place)) :replaced (:kind i))
+                    :replaced nil
+                    :jump (when (= :out (jump (:to i) next)) (leave next "a jump out"))
+                    :branch (do (when (= :out (jump (:to i) next)) (leave next "a jump out")) (recur end next (or f from)))
+                    :jump-ind (if-let [t (table-of m f sec off)] (doseq [p t] (go (nth p 0) (nth p 1) next nil)) (leave next "an indirect jump"))
+                    :call (cond (and notes (notes 7)) (jump (:to i) (rebase (push next nil 8) false))
+                                ;; (objtool.txt's warning 11: what the call runs there is on no path; one that names a symbol there is the kernel's own way)
+                                (and (rule? "within") (nil? (:sym i)) (let [t (:to i) g (when t (function-at m (nth t 0) (nth t 1)))] (and g (nil? (start-of m t)))))
+                                (refuse :orc (str "a call at " (place-name m sec off) " into the middle of " (place-name m (nth (:to i) 0) (nth (:to i) 1)) " without an annotation"))
+                                ;; (one called by a weak name always may: another function may stand in its place)
+                                (let [g (start-of m (:to i))] (and (comes-back? (or (:sym i) (:name g) "")) (or (nil? g) (:weak i) (returns? m g)))) (recur end next (or f from))
+                                ;; (one the kernel annotates as coming back all the same)
+                                (and notes (notes 8)) (recur end next (or f from))
+                                :else nil)
+                    :ret (leave next "a return")
+                    (:ret-far :system) nil
+                    :syscall (if (and f (= 2 type) (nil? ((:hints m) [sec end]))) (refuse :orc (str "a system call at " (place-name m sec off) " without an annotation after it")) (recur end next (or f from)))
+                    :iret (when (= 2 type) (recur end next (or f from)))
+                    :dead (when (and notes (notes 8)) (recur end next (or f from)))
+                    (recur end next (or f from))))))))))
+    (doseq [[[sec off :as place] st] aside :let [r (row-at st) was (.putIfAbsent ^java.util.concurrent.ConcurrentHashMap (:aside m) place r)]]
+      (when-not (or (nil? was) (= was r))
+        (refuse :orc-join (str "two paths reach " (place-name m sec off) " with other stacks: " (pr-str was) " and " (pr-str r)))))
+    (when done?
+      (let [^java.util.concurrent.ConcurrentHashMap known (:rows m)]
+        (doseq [[sec off] touched :let [^objects ss (aget states sec) r (row-at (aget ss off))]]
+          (aset ss off (or (.putIfAbsent known r r) r)))))))
+
+(defn- calls-in
+  "The calls that paths have come to in the `size` bytes of the section `sec` from `from` on: [LAST-BYTE ROW] each, but for those annotated as within their function, whose return
+  address is no frame's."
+  [m ^long sec ^long from ^long size]
+  (let [^objects ss (aget ^objects (:states m) sec) ^bytes lengths (aget ^objects (:lengths m) sec) ^bytes d (:data (nth (:secs m) sec))]
+    (loop [o from out []]
+      (if (>= o (+ from size)) out
+        (let [n (long (aget lengths o)) st (aget ss o)]
+          (cond (or (nil? st) (zero? n)) (recur (inc o) out)
+                (and (some #(#{0xe8 0xff} (u8 d %)) (range o (+ o n))) (#{:call :call-ind} (:kind (decode-at m sec o))) (not (some-> ((:notes m) [sec o]) (get 7))))
+                (recur (+ o n) (conj out [(+ o n -1) (row-at st)]))
+                :else (recur (+ o n) out)))))))
+
+(defn- section-rows
+  "The rows of the section `sec`: [[OFFSET ROW]], a row where it is another than the last; nil when nothing in it is known."
+  [m ^long sec]
+  (let [^objects ss (aget ^objects (:states m) sec) ^bytes marks (aget ^objects (:marks m) sec) ^bytes lengths (aget ^objects (:lengths m) sec) n (long (:size (nth (:secs m) sec)))
+        ;; what the replacements of an alternative do to the stack between two instructions of the original
+        inner (reduce (fn [t [[s off] as]]
+                        (if (= s sec)
+                          (reduce (fn [t [o r]]
+                                    (when-let [old (or (get t o) (row-at (aget ss o)))]
+                                      (when (not= old r) (refuse :orc-alternative (str "the alternatives at " (place-name m sec off) " leave other stacks at one place"))))
+                                    (assoc t o r))
+                                  t
+                                  (for [a as :let [^objects rs (aget ^objects (:states m) (nth (:to a) 0)) from (long (nth (:to a) 1))]
+                                        d (range 1 (min (inc (long (:size a))) (long (:len a))))
+                                        :let [r (if (= d (long (:size a))) (.get ^java.util.concurrent.ConcurrentHashMap (:ends m) (:to a)) (row-at (aget rs (+ from (long d)))))] :when r]
+                                    [(+ (long off) (long d)) r]))
+                          t))
+                      {} (:alts m))
+        ;; (the unwinder looks a caller up by the byte before the return address, its call's last: there the rows must be the call's own, in the original and in each replacement)
+        _ (when (rule? "callers")
+            (doseq [[[s off] as] (:alts m) :when (= s sec) :let [off (long off) len (long (reduce max 0 (map :len as)))]
+                    [in from size] (cons [sec off len] (map (fn [a] [(nth (:to a) 0) (nth (:to a) 1) (:size a)]) as))
+                    [o r] (calls-in m in from size)
+                    :let [b (+ off (- (long o) (long from)))]
+                    :when (< b (+ off len))
+                    :let [now (loop [x b] (when (>= x off) (or (row-at (aget ss x)) (get inner x) (recur (dec x)))))]]
+              (when (and now (not= now r))
+                (refuse :orc-alternative (str "the alternatives at " (place-name m sec off) " leave other stacks at the last byte of a call of one of them, at " (place-name m sec b))))))]
+    ;; (what follows a jump within an alternative keeps the last row: a replacement may stand there)
+    (loop [off 0 end 0 last none out (transient [])]
+      (if (< off n)
+        (let [st (aget ss off)]
+          (if-let [r (if st (row-at st) (get inner off))]
+            (let [[last out] (if (and (< end off) (not= last none)) [none (conj! out [end none])] [last out])
+                  e (if st (+ off (long (aget lengths off))) (max end (inc off)))
+                  e (long (reduce (fn [e a] (max (long e) (+ off (long (:len a))))) e (when (and st (pos? (aget marks off))) ((:alts m) [sec off]))))]
+              (recur (inc off) (max end e) r (if (= r last) out (conj! out [off r]))))
+            (recur (inc off) end last out)))
+        (let [out (persistent! out)]
+          (when (some #(not= none (nth % 1)) out)
+            (conj (cond-> out (and (< end n) (not= last none)) (conj [end none])) [n none])))))))
+
+(defn- unreached
+  "The first place of the section `sec` from `from` up to `end` with an instruction no path came to, or nil: padding, a trap, what an alternative replaces and what an
+  annotation says nothing is known of are none."
+  [m sec from end]
+  (let [sec (long sec) end (long end) ^bytes lengths (aget ^objects (:lengths m) sec) ^bytes marks (aget ^objects (:marks m) sec)]
+    (loop [o (long from) blind false]
+      (when (< o end)
+        (let [n (long (aget lengths o)) k [sec o] marked (pos? (aget marks o)) alt (when marked (reduce max 0 (map :len ((:alts m) k))))]
+          (cond (pos? n) (recur (+ o n) false)
+                (and alt (pos? (long alt))) (recur (+ o (long alt)) blind)
+                (or blind (and marked (= 0 (:type ((:hints m) k))))) (recur (inc o) true)
+                :else (let [i (try (decode-at m sec o) (catch arbace.lang.ExceptionInfo _ nil))]
+                        (if (and i (re-find #"^(NOOP|INT3|UD|TRAP|XCHG(16|32|64)ar$)" (:inst i))) (recur (long (:end i)) false) o))))))))
+
+(defn- nobody's
+  "The first places no path came to in each stretch of code between the functions, those that have a type and a size: [SECTION PLACE] each. Bytes of zero are none."
+  [m]
+  (vec (for [[i s] (map-indexed vector (:secs m)) :when ((:code? m) s)
+             :let [^bytes d (:data s) size (long (:size s))
+                   gaps (loop [at 0 fs (sort-by :at (filter #(= i (:sec %)) (:funcs m))) out []]
+                          (if-let [f (first fs)] (recur (max at (long (:end f))) (rest fs) (if (< at (long (:at f))) (conj out [at (:at f)]) out))
+                                  (if (< at size) (conj out [at size]) out)))]
+             [from end] gaps
+             :let [o (loop [o from] (let [p (unreached m i o end)] (if (and p (< (long p) (count d)) (zero? (u8 d p))) (recur (inc (long p))) p)))] :when o]
+         [i o])))
+
+(defn- near-name "A place by the last symbol with a name of its section at it or before, whatever its type." [m sec ^long off]
+  (let [y (last (sort-by #(long (:value %)) (filter #(and (= sec (:shndx %)) (<= (long (:value %)) off) (not (#{3 4} (:type %))) (not (contains? #{"" nil} (:name %)))) (vals (:syms m)))))]
+    (if y (str (:name y) "+0x" (Long/toHexString (- off (long (:value y))))) (place-name m sec off))))
+
+(defn reached "Says that a path comes to the instruction at `off` of the section `sec`, which ends at `end`." [m sec off end]
+  (aset-byte ^bytes (aget ^objects (:lengths m) (int sec)) (int off) (unchecked-byte (- (long end) (long off)))))
+
+(defn unowned
+  "The sentence about code that is of no function and that no path came to, [SECTION PLACE SENTENCE], with what becomes of it (`so`), or nil. The kernel's tool starts from the
+  functions alone, those a symbol names with a type and a size: that is the rule here too, but it is said."
+  [m so]
+  (let [left (nobody's m)]
+    (when-let [[sec o] (first left)]
+      [sec o (str "the code at " (near-name m sec o) (when (next left) (str " and at " (dec (count left)) " places more")) " is of no function with a type and a size: " so)])))
+
+(defn each-of
+  "`f` of each of the vector `xs`, by several threads that take `n` at a time, or by none when there are fewer than four times as many. What is thrown is what
+  the first of them in order threw."
+  [n f xs]
+  (if (< (count xs) (* 4 (long n)))
+    (doseq [x xs] (f x))
+    (let [parts (vec (partition-all n xs)) taken (java.util.concurrent.atomic.AtomicLong.) thrown (java.util.concurrent.ConcurrentSkipListMap.)
+          work (fn []
+                 (loop []
+                   (let [k (.getAndIncrement taken)]
+                     (when (and (< k (count parts)) (.isEmpty thrown))
+                       (try (doseq [x (nth parts k)] (f x)) (catch Throwable e (.put thrown k e)))
+                       (recur)))))]
+      (run! deref (doall (repeatedly (min 16 (.availableProcessors (Runtime/getRuntime))) (fn [] (future (work))))))
+      (when-let [e (.firstEntry thrown)] (throw (.getValue e))))))
+
+(defn rows
+  "The object's rows, by section in the object's order: [[SECTION [[OFFSET [SP-REG SP-OFFSET BP-REG BP-OFFSET TYPE SIGNAL]] ...]] ...], its metadata's
+  :said what was taken on trust, a sentence each."
+  [obj]
+  (binding [x/*t* (or x/*t* (x/table))]
+    (let [m (model obj) place (juxt :sec :at) state-at (fn [[sec off]] (aget ^objects (aget ^objects (:states m) sec) off))
+          ;; one function a place; those with annotations in them (a state may be asked for again) and those that overlap one after another, at the end
+          fs (vals (reduce (fn [t f] (if (or (cold? (:name f)) ((:ignored m) (place f)) (t (place f))) t (assoc t (place f) f))) (sorted-map) (:funcs m)))
+          noted (into #{} (keep (fn [[sec off]] (owner (function-at m sec off)))) (keys (:hints m)))
+          lapped (into #{} (for [[_ v] (:firsts m) [a b] (partition 2 1 v) :when (> (long (:end a)) (long (:at b))) f [a b]] (owner f)))
+          apart? (fn [f] (or (noted (owner f)) (lapped (owner f))))]
+      (each-of 50 (fn [f] (follow m (:sec f) (:at f) start true)) (vec (remove apart? fs)))
+      (doseq [f (filter apart? fs)] (follow m (:sec f) (:at f) start false))
+      (doseq [[[sec off] r] (:aside m)] (aset ^objects (aget ^objects (:states m) sec) off r))
+      (doseq [[at h] (sort-by key (:hints m)) :when (and (not= 6 (:type h)) (not (and (= 7 (:type h)) (state-at at))) ((:code? m) (nth (:secs m) (nth at 0))))]
+        (follow m (nth at 0) (nth at 1) start false))
+      ;; (objtool.txt's warning 2. One sentence an object: a trace out of such code, if it runs after all, ends there)
+      (when (rule? "unreached")
+        (let [left (vec (for [f (vals (into (sorted-map) (map (juxt place identity)) (:funcs m))) :when (not ((:ignored m) (place f))) :let [o (unreached m (:sec f) (:at f) (:end f))] :when o] [f o]))]
+          (when-let [[f o] (first left)]
+            (note m (:sec f) o (str "no path reaches the code at " (place-name m (:sec f) o) (when (next left) (str " and in " (dec (count left)) " functions more")) ": it has no rows")))))
+      (when (rule? "nobody's") (when-let [[sec o w] (unowned m "it has no rows")] (note m sec o w)))
+      (with-meta (vec (for [i (range (count (:secs m))) :when ((:code? m) (nth (:secs m) i)) :let [rs (section-rows m i)] :when rs] [i rs]))
+        {:said (vec (distinct (map #(nth % 2) (sort (keys (:said m))))))}))))

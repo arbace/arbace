@@ -1,0 +1,564 @@
+(ns arbace.kernel.native.asmrun
+  "GNU C's extended asm statement in an object of the core's own native back end (knative-1226, doc/core/KERNEL-NATIVE-SURVEY.md §6),
+  x86-64. The operands are read by c2r's layer (arbace.kernel.c2r.asm's plan, arbace.kernel.c2r.operand's facts); what is here is what a
+  compiler that emits the function itself does with them.
+
+  The road. arbace.c.build (object-asm) evaluates a statement's operands in C's order into locals and calls a function that is none,
+  key [:asm N], the statement's record in *object*'s :asms: to every pass it is unknown code that reads and writes memory, the address
+  of each result's cell among its arguments. asm! writes the record in the call's place: each input into its register, the template's text, each
+  result from its register into its cell. An asm goto's call gives the number of the label it left by, 0 the end's: each label the text
+  names is a stub that stores the results and the number.
+
+  An immediate that is a parameter (`\"i\" (bit)`, a static key's `\"i\" (key)`) is constant only at a call: variant! gives a call of such an inline
+  function a copy of its own for the constants, whose statements read the parameter as its value (env: {ENTRY-ID {:v N} | {:ref HOLE :off N}})."
+  (:require [arbace.c.check :as chk]
+            [arbace.c.target :as tgt]
+            [arbace.kernel.c2r.asm :as gasm]
+            [arbace.kernel.c2r.asm64 :as gasm64]
+            [arbace.kernel.c2r.operand :as operand]
+            [arbace.kernel.cstruct :as cs]
+            [arbace.kernel.native :as n :refer [refuse lng ins!]]
+            [arbace.string :as str]
+            [arbace.walk :as walk])
+  (:import (java.util HashMap IdentityHashMap)))
+
+(set! *warn-on-reflection* true)
+
+(def ^:dynamic *fault* "A judge's planted fault, native-obj's --mutant." nil)
+(defn- fault? [m] (= m *fault*))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; what a function's parameters and locals hold at a statement
+
+(def ^:private written-names @#'cs/written-names)
+
+(defn- inits
+  "The locals the function form F declares with an initializer, by their entries' ids, {ID FORM}: no static, volatile or cleanup's."
+  [f res-of]
+  (let [m (HashMap.)
+        ;; (nor one whose initializer names it, `int x = x`: that is no value)
+        put! (fn [nm x] (when (and (symbol? nm) (not-any? #(and (symbol? %) (= (name nm) (name %))) (tree-seq coll? seq x)))
+                          (let [r (res-of nm) e (or (:entry r) r)]
+                            (when (and (:id e) (not (:cleanup e)) (not (:static (:m e))) (not (contains? (chk/quals (or (:t e) {})) :volatile))) (.put m (:id e) x)))))]
+    (letfn [(walk [x]
+              (when (coll? x)
+                (when (and (seq? x) ('#{let for} (first x)) (vector? (second x)))
+                  (loop [xs (seq (second x))]
+                    (when xs (if (seq? (first xs)) (recur (next xs)) (do (when (next xs) (put! (first xs) (second xs))) (recur (nnext xs)))))))
+                (when (and (seq? x) (= 'c/var (first x)) (> (count x) 2)) (put! (second x) (nth x 2)))
+                (run! walk x)))]
+      (walk f))
+    m))
+
+(defn- steady-of
+  "A function of a local's name: its initializer, or :param, where no other value reaches it; else nil. WRITTEN-IN the form its writes are looked for in."
+  [f res-of written-in]
+  (let [ins (delay (inits f res-of)) written (delay (written-names written-in))]
+    (fn [y] (let [e (:entry (res-of y)) i (if (:param e) :param (when (:id e) (.get ^HashMap @ins (:id e))))]
+              (when (and i (not (contains? @written (name y)))) i)))))
+
+(defn steady-without
+  "steady-of for the function form F, the writes in the forms DEAD holds, which never run, left out."
+  [f res-of ^IdentityHashMap dead]
+  (steady-of f res-of (walk/prewalk (fn [x] (if (and (coll? x) (.containsKey dead x)) nil x)) f)))
+
+(defn- before-of
+  "steady-of for the operands of F's only asm statement: a parameter it writes too holds its first value when the statement reads it (`asm (.. : \"=r\" (p) :
+  \"i\" (p))`), in a function that never comes back to it: no loop, no goto."
+  [f res-of]
+  (let [nodes (tree-seq coll? seq f) asm? (fn [x] (and (seq? x) (= 'c/asm (first x)))) steady (steady-of f res-of f)]
+    (if (and (= 1 (count (filter asm? nodes))) (not-any? #(and (seq? %) ('#{for while do-while goto c/goto} (first %))) nodes))
+      ;; (a parameter's alone: a local's initializer may hold the statement itself)
+      (let [bare (steady-of f res-of (walk/prewalk (fn [x] (if (asm? x) nil x)) f))] (fn [y] (or (steady y) (when (= :param (bare y)) :param))))
+      steady)))
+
+(defn- chosen
+  "The operand a _Generic or a __builtin_choose_expr is by the checker's choice, else X."
+  [x res-of]
+  (let [h (when (seq? x) (str (first x)))]
+    (case h
+      "generic" (if-let [a (some #(when (= :chosen (res-of %)) %) (drop 2 x))] (recur (second a) res-of) x)
+      "__builtin_choose_expr" (let [[c a b] (rest x) v (:v (res-of c))] (if (integer? v) (recur (if (zero? v) b a) res-of) x))
+      x)))
+
+(defn- params-of "The function form's parameters, their entries." [f res-of]
+  (vec (for [p (nth f 2) :when (and (symbol? p) (not ('#{& void} p)))] (let [r (res-of p)] (or (:entry r) r)))))
+
+(defn- call-of "The form X, a call written (c/call F ARGS ...), F named as a head of the forms' own, as (F ARGS ...)." [x]
+  (if (and (seq? x) (= 'c/call (first x)) (next x)) (rest x) x))
+
+(defn- error-call? "Whether the form X calls a function its declaration makes an error." [x res-of]
+  (and (seq? x) (symbol? (first (call-of x))) (let [e (:entry (res-of (first (call-of x))))] (and (= :fn (:kind e)) (some #(= "error" (first %)) (chk/decl-attr-items (:m e)))))))
+
+(defn- barred?
+  "Whether an arm of ARMS, of a condition C, is one the source says no run takes: it calls what its declaration makes an error, or C asks __builtin_constant_p and it
+  calls __builtin_unreachable, which the code's own answer, 0, would run into."
+  [c arms res-of]
+  (let [nodes (tree-seq coll? seq arms)]
+    (boolean (or (some #(error-call? % res-of) nodes)
+                 (and (not (fault? "asm-unreachable")) (some #{'__builtin_constant_p} (tree-seq coll? seq c)) (some #(and (seq? %) (= "__builtin_unreachable" (str (first %)))) nodes))))))
+
+(defn never?
+  "Whether the arm of the form X (an if, a when or a conditional) that runs where its condition holds never does: the condition asks __builtin_constant_p,
+  which the code answers with 0 for all but a literal, and is 0 by that. What that arm asks (a constant for an immediate) nobody has to give. An arm with an
+  assertion of the source's (error-call?) is decided's to judge, one with a label may be entered from elsewhere."
+  [x res-of]
+  (let [zero (fn zero [c] (or (and (integer? (:v (res-of c))) (zero? (:v (res-of c)))) (and (seq? c) (= 'and (first c)) (boolean (zero (second c))))))
+        has (fn [f y] (some f (tree-seq coll? seq y)))]
+    (boolean (and (seq? x) (contains? '#{if when ?} (first x)) (< 2 (count x)) (or (= 'when (first x)) (= 4 (count x)))
+                  (has #{'__builtin_constant_p} (second x)) (or (fault? "asm-never") (zero (second x)))
+                  (not (has #(or (and (seq? %) (contains? '#{label c/label case default} (first %))) (error-call? % res-of)) (drop 2 x)))))))
+
+(declare returned literal-compare)
+(def ^:private ^:dynamic *defn-of* "What gives a function's definition whose call const-of may work out, or nil: none is." nil)
+(def ^:private ^:dynamic *plain* "What __builtin_constant_p gives: nil, what gcc's passes find; :code, what the code answers, the checker's; :sure, that where it is 1, else nothing." nil)
+(def ^:private ^:dynamic *deep* "How many calls const-of stands in." 0)
+
+(defn- idle? "Whether to leave the expression X out changes nothing: names, members and sums read, none of them volatile, nothing called or stored." [x res-of]
+  (and (not (contains? (chk/quals (or (:t (res-of x)) {})) :volatile))
+       (or (symbol? x) (integer? x) (and (seq? x) (= 'c/id (first x))) ; (a name that no symbol is, an enumerator called true)
+           (and (seq? x) (or (str/starts-with? (str (first x)) ".-") (contains? #{"->" "." ".-" "aget" "addr" "addr-of" "arbace.core/deref" "+" "-" "*" "bit-and" "bit-or" "bit-xor" "bit-not" "<<" ">>" "and" "or" "not" "==" "!=" "<" ">" "<=" ">="} (str (first x)))) (every? #(or (keyword? %) (symbol? %) (idle? % res-of)) (rest x)))
+           (and (seq? x) (= 'conv (first x)) (idle? (last x) res-of)))))
+
+(declare const-of)
+(defn- given?
+  "Whether __builtin_constant_p of X is 1 by the call a copy is made for: X reads a parameter env has an integer of, by itself or through locals that hold one value, and is
+  an integer by it. This is the copy's answer wherever it asks, in its conditions and its values, as gcc has it for a function laid into its caller."
+  [x res-of steady env]
+  (letfn [(reads? [y seen]
+            (some (fn [z] (when (symbol? z)
+                            (let [id (:id (:entry (res-of z)))]
+                              (or (:v (get env id)) (when (and id (not (seen id))) (let [s (steady z)] (when (and s (not= :param s)) (reads? s (conj seen id)))))))))
+                  (tree-seq coll? seq y)))]
+    (boolean (and (seq env) (not (fault? "call-answer")) (reads? x #{}) (some? (binding [*defn-of* nil] (const-of x res-of steady env)))))))
+
+(defn- answered
+  "The first __builtin_constant_p in the form X that is 1 by the call (given?), or nil."
+  [x res-of steady env]
+  (when (seq env) (first (filter #(and (seq? %) (= '__builtin_constant_p (first %)) (given? (second %) res-of steady env)) (tree-seq coll? seq x)))))
+
+(defn- const-part
+  "What initializes the place X, a const object's name or a member of one, as chk/init-member has it: of an object nobody may write; else nil."
+  [x res-of]
+  (cond (symbol? x) (let [e (:entry (res-of x)) q (chk/quals (:t e))] (when (and (contains? q :const) (not (contains? q :volatile)) (:ini (:const-init e))) (:const-init e)))
+        (and (seq? x) (= 2 (count x)) (symbol? (first x)) (str/starts-with? (name (first x)) ".-"))
+        (when-let [p (const-part (second x) res-of)] (when-let [m (chk/init-member p (subs (name (first x)) 2))] (when-not (contains? (chk/quals (:t m)) :volatile) m)))))
+
+(defn- const-of
+  "The integer the expression X is where env gives the parameters', or nil: it is none, or nothing here knows. What it knows has no effect."
+  [x res-of steady env]
+  (let [go (fn [y] (const-of y res-of steady env)) typed (fn [v] (when v (operand/wrap-int v (:t (res-of x)))))
+        bool (fn [b] (if b 1 0)) x (chosen x res-of)]
+    (cond
+      (integer? x) x
+      ;; (before the checker's own answer, 0 for all but a literal: this is what gcc's passes find, asked by a condition or an immediate; the code itself
+      ;; keeps the answer 0, as right by the builtin's meaning)
+      (and (seq? x) (= '__builtin_constant_p (first x)) (given? (second x) res-of steady env)) 1
+      (and (seq? x) (= '__builtin_constant_p (first x))) (case *plain* :code (:v (res-of x)) :sure (when (= 1 (:v (res-of x))) 1) (bool (some? (go (second x)))))
+      ;; (nor is what the checker folds over that answer)
+      (and (integer? (:v (res-of x))) (not (and (coll? x) (some #{'__builtin_constant_p} (tree-seq coll? seq x))))) (:v (res-of x))
+      (symbol? x) (let [s (steady x)] (cond (nil? s) nil (= :param s) (typed (:v (get env (:id (:entry (res-of x)))))) :else (typed (go s))))
+      (not (and (seq? x) (symbol? (first x)))) nil
+      (= 'conv (first x)) (typed (go (last x)))
+      ;; a member of a const object, a function's own among them: its initializer's
+      (when (chk/int-type? (chk/unq (or (:t (res-of x)) {}))) (const-part x res-of))
+      (let [{:keys [ini rs]} (const-part x res-of) v (cond (nil? ini) 0 (integer? ini) ini (and rs (coll? ini)) (:v (.get ^java.util.IdentityHashMap rs ini)))]
+        (when (integer? v) (typed (if (and (fault? "part-next") (< 0 v 100)) (inc v) v))))
+      (contains? '#{and or} (first x))
+      ;; (a part nothing is known of may be passed over where it has no effect, for one that decides)
+      (let [end (if (= 'and (first x)) 0 1)]
+        (loop [ys (rest x) all true]
+          (if (empty? ys) (when all (- 1 end)) (let [v (go (first ys))] (cond (nil? v) (when (idle? (first ys) res-of) (recur (rest ys) false)) (= end (bool (not (zero? v)))) end :else (recur (rest ys) all))))))
+      (and (= "bit-and" (str (first x))) (= 3 (count x)) (let [[a b] (map go (rest x))] (or (and (nil? a) (= 0 b) (idle? (second x) res-of)) (and (= 0 a) (nil? b) (idle? (nth x 2) res-of))))) 0
+      (literal-compare x) (literal-compare x)
+      (contains? #{"__builtin_expect" "__builtin_clz" "__builtin_clzl" "__builtin_clzll"} (str (first x)))
+      (when-let [v (go (second x))]
+        (case (str (first x))
+          "__builtin_expect" (when (go (nth x 2)) (typed v))
+          (let [n (if (= "__builtin_clz" (str (first x))) 32 64) b (.bitLength (.and (biginteger v) (.subtract (.shiftLeft BigInteger/ONE n) BigInteger/ONE)))] (when (pos? b) (- n b)))))
+      (and *defn-of* (symbol? (first (call-of x))) (= :fn (:kind (:entry (res-of (first (call-of x)))))))
+      (let [y (call-of x) g (*defn-of* (:entry (res-of (first y)))) vs (map go (rest y))]
+        ;; (an argument nothing is known of may be one the function doesn't ask)
+        (when (and g (< (long *deep*) 8) (every? true? (map (fn [v a] (or (some? v) (idle? a res-of))) vs (rest y)))) (when-let [v (binding [*deep* (inc (long *deep*))] (returned g vs res-of))] (typed v))))
+      (= 2 (count x)) (when-let [a (go (second x))] (case (str (first x)) "-" (typed (- (bigint a))) "bit-not" (typed (- -1 (bigint a))) "not" (bool (zero? a)) nil))
+      (and (= '? (first x)) (= 4 (count x))) (when-let [c (go (second x))] (let [v (go (nth x (if (zero? c) 3 2)))] (if (or (fault? "asm-compare") (= :ptr (:k (chk/unq (or (:t (res-of x)) {}))))) v (typed v))))
+      :else
+      (let [h (str (first x))
+            type-of (fn [y] (let [t (chk/unq (or (chk/decay (chk/unq (or (:t (res-of y)) (if (and (integer? y) (not (<= -2147483648 y 2147483647))) {:k :long} {:k :int})))) {}))] (if (= :enum (:k t)) (chk/unq (chk/enum-under t)) t)))
+            ts (when (coll? x) (mapv type-of (rest x))) ints? (every? chk/int-type? ts)
+            ;; a comparison is of its operands converted to one type (krev-1226: `-1 == 0xffffffffu` was no), a pointer's of its address
+            one (cond (fault? "asm-compare") nil (and ints? (= 2 (count ts))) (chk/usual (first ts) (second ts)) (every? #(or (= :ptr (:k %)) (chk/int-type? %)) ts) {:k :ulong})
+            two (fn [a b]
+                  (when (and a b (or ints? (fault? "asm-compare") (#{"==" "!=" "<" ">" "<=" ">="} h))) ; (a pointer's sum goes by what it points to: no number here)
+                    (let [cmp? (and one (#{"==" "!=" "<" ">" "<=" ">="} h)) a (if cmp? (or (operand/wrap-int a one) a) a) b (if cmp? (or (operand/wrap-int b one) b) b)
+                          a (biginteger a) b (biginteger b) pos (and (<= 0 (.signum a)) (<= 0 (.signum b))) small (and pos (< (.bitLength b) 7) (< (.intValue b) 64))
+                          pos (or pos (boolean cmp?))]
+                      (case h
+                        "+" (typed (.add a b)) "-" (typed (.subtract a b)) "*" (typed (.multiply a b))
+                        "bit-and" (typed (.and a b)) "bit-or" (typed (.or a b)) "bit-xor" (typed (.xor a b))
+                        "<<" (when small (typed (.shiftLeft a (.intValue b)))) ">>" (when small (typed (.shiftRight a (.intValue b))))
+                        "/" (when (and pos (pos? (.signum b))) (typed (.divide a b))) "%" (when (and pos (pos? (.signum b))) (typed (.mod a b)))
+                        "==" (bool (.equals a b)) "!=" (bool (not (.equals a b)))
+                        "<" (when pos (bool (neg? (.compareTo a b)))) ">" (when pos (bool (pos? (.compareTo a b))))
+                        "<=" (when pos (bool (<= (.compareTo a b) 0))) ">=" (when pos (bool (>= (.compareTo a b) 0)))
+                        nil))))]
+        (or
+        ;; a local that is N or more where it stands ((c/at-least N), a guard's), or a wider conversion of it, beside an integer, on either side: both are what the
+        ;; comparison's one type makes of them, the local itself (it is 0 or more, and no wider), so one below 0 is that or a large one
+        (when (and (= 3 (count x)) (contains? #{"<" ">" "<=" ">=" "==" "!="} h) ints?)
+          (let [least (fn least [y] (cond (symbol? y) (let [s (steady y)] (cond (or (nil? s) (= :param s)) nil (and (seq? s) (= 'c/at-least (first s))) (second s)
+                                                                                (= (:k (type-of y)) (:k (type-of s))) (least s)))
+                                          (and (seq? y) (= 'conv (first y)) (chk/int-type? (type-of y)) (chk/int-type? (type-of (last y))) (<= (long (chk/size-of (type-of (last y)))) (long (chk/size-of (type-of y)))))
+                                          (least (last y))))
+                right? (nil? (least (second x))) [y z] (if right? [(nth x 2) (second x)] (rest x)) h (if right? (get {"<" ">" ">" "<" "<=" ">=" ">=" "<="} h h) h)
+                n (least y) v (when n (go z)) v (if (and v one) (operand/wrap-int v one) v)]
+            (when (and v (or one (<= 0 v))) (case h ">=" (when (<= v n) 1) ">" (when (< v n) 1) "<" (when (<= v n) 0) "<=" (when (< v n) 0) "==" (when (< v n) 0) "!=" (when (< v n) 1)))))
+        ;; a value of so many bits at the most (bits-of) beside an integer
+        (when (and (= 3 (count x)) (contains? #{"<" ">" "<=" ">="} h) (not (fault? "asm-bits")))
+          (let [bits (fn bits [y] (cond (symbol? y) (let [s (steady y)] (cond (nil? s) nil (= :param s) (:bits (get env (:id (:entry (res-of y))))) :else (bits s)))
+                                        (and (seq? y) (= 'conv (first y)) (chk/int-type? (type-of y))) (bits (last y))))
+                n (bits (second x)) v (when n (go (nth x 2)))]
+            (when (and v (<= 0 v)) (let [top (dec (bit-shift-left 1 (long n)))] (case h ">" (when (<= top v) 0) ">=" (when (< top v) 0) "<" (when (< top v) 1) "<=" (when (<= top v) 1))))))
+        ;; (a sum or a product may have several operands: the reader's)
+        (when (or (= 3 (count x)) (and (< 3 (count x)) (#{"+" "-" "*" "/" "bit-and" "bit-or" "bit-xor"} h))) (reduce two (map go (rest x)))))))))
+
+(defn- returned
+  "What the function form G gives for the integers VS (nil one that isn't known), or nil: worked out where its way to a return is blocks, conditions, assignments of its own
+  names and nothing else, each value an integer const-of knows."
+  [g vs res-of]
+  (let [ps (params-of g res-of) env (volatile! {}) rt (:ret (chk/unq (or (:t (res-of (second g))) {})))
+        plain? (fn [e] (and (:id e) (chk/int-type? (chk/unq (or (:t e) {}))) (not (:static (:m e))) (not (contains? (chk/quals (or (:t e) {})) :volatile))))
+        put! (fn [e v] (when (and v (plain? e)) (vswap! env assoc (:id e) {:v (operand/wrap-int v (:t e))}) :next))
+        entry (fn [y] (let [r (res-of y)] (or (:entry r) r)))
+        val (fn [x] (const-of x res-of (fn [y] (when (contains? @env (:id (entry y))) :param)) @env))]
+    (letfn [(all [ss] (loop [ss ss] (if (empty? ss) :next (let [r (one (first ss))] (if (= :next r) (recur (rest ss)) r)))))
+            (one [s]
+              (cond
+                (nil? s) :next
+                (not (seq? s)) nil
+                :else
+                (case (str (first s))
+                  "do" (all (rest s))
+                  ;; (`do { .. } while (0)`, with no break nor continue: neither is known here)
+                  "do-while" (let [r (all (nnext s))] (if (= :next r) (when (= 0 (val (second s))) :next) r))
+                  "c/declare" :next
+                  "let" (let [bs (remove #(and (seq? %) (= 'c/declare (first %))) (second s))]
+                          (when (and (even? (count bs)) (every? symbol? (take-nth 2 bs)) (every? (fn [[y x]] (put! (entry y) (val x))) (partition 2 bs))) (all (nnext s))))
+                  "when" (when-let [c (val (second s))] (if (zero? c) :next (all (nnext s))))
+                  "if" (when-let [c (val (second s))] (one (nth s (if (zero? c) 3 2) nil)))
+                  "set!" (when (and (= 3 (count s)) (symbol? (second s)) (contains? @env (:id (entry (second s))))) (put! (entry (second s)) (val (nth s 2))))
+                  "return" (when (= 2 (count s)) (when-let [v (val (second s))] [(operand/wrap-int v rt)]))
+                  nil)))]
+      (when (and (= (count ps) (count vs)) (chk/int-type? (chk/unq (or rt {}))))
+        (dorun (map put! ps vs))
+        (let [r (all (drop 3 g))] (when (vector? r) (first r)))))))
+
+(defn idle-call?
+  "Whether the statement X calls a function of the unit's that does nothing (DEFN-OF's, no other can take its place), on arguments whose evaluation does nothing: no call is left, nor a name of its arguments."
+  [x res-of defn-of]
+  (and (seq? x) (symbol? (first (call-of x))) (not (fault? "asm-asks"))
+       (let [[f & args] (call-of x) e (:entry (res-of f)) g (when (= :fn (:kind e)) (defn-of e))]
+         (boolean (and g (every? (fn [s] (and (seq? s) (= 'when (first s)) (= 0 (:v (res-of (second s)))))) (drop 3 g)) (every? #(idle? % res-of) args))))))
+
+(defn- literal-compare "The sign a __builtin_strcmp of two literals gives, or nil." [x]
+  (when (and (seq? x) (= "__builtin_strcmp" (str (first (call-of x)))) (every? string? (rest (call-of x))) (= 3 (count (call-of x))))
+    (Integer/signum (compare (second (call-of x)) (nth (call-of x) 2)))))
+
+(defn decided
+  "The integer the condition C of the statement S of the function form F is, where a branch of S calls what its declaration makes an error or no run gets to (an assertion of
+  the source's, barred?), or where C asks a static function that gives an integer whatever is known, compares two literals or has a part that is 0 (no arm that never runs
+  names anything), or asks __builtin_constant_p of what the copy's call gives (given?); {:v V :mode M :parts [P ...]} where it is the truth V and the parts P are still evaluated, those of a conjunction (M :and) each where the one before
+  holds, of a disjunction (:or) where it doesn't, or a statement expression whose value is known; else nil: F's locals that hold one value read, the constants
+  env gives its parameters, DEFN-OF's functions worked out. STEADIES an IdentityHashMap that keeps what is known of F."
+  [c s f res-of env ^IdentityHashMap steadies defn-of]
+  (let [asserts (barred? c s res-of)
+        ;; (a static function's alone: another may take a weak one's place)
+        own (fn [e] (when (or asserts (= :i (:linkage e))) (defn-of e)))
+        asks? (fn [y] (and (seq? y) (seq y)
+                           (or (literal-compare y)
+                               (and (contains? '#{and or bit-and} (first y)) (some #(let [v (:v (res-of %))] (and (integer? v) (= (zero? v) (not= 'or (first y))))) (rest y)))
+                               (= 'stmt-expr (first y))
+                               (and (symbol? (first (call-of y))) (let [e (:entry (res-of (first (call-of y))))] (and (= :fn (:kind e)) (some? (own e))))))))]
+    (when (or asserts
+              (answered c res-of (or (.get steadies f) (let [s (steady-of f res-of f)] (.put steadies f s) s)) env)
+              (and (not (fault? "asm-asks")) (coll? c)
+                   (let [ys (tree-seq coll? seq c)] (and (not-any? #{'__builtin_constant_p} ys) (some asks? ys)))))
+      (binding [*defn-of* own]
+        (let [steady (or (.get steadies f) (let [s (steady-of f res-of f)] (.put steadies f s) s)) go (fn [x] (const-of x res-of steady env))
+              truth (fn [v] (if (zero? v) 0 1))
+              ;; {:v :mode :parts} of X, its value's truth
+              known (fn known [x]
+                      (if-let [v (go x)]
+                        {:v (truth v) :parts []}
+                        (when (and (seq? x) (seq x))
+                          (cond
+                            (contains? '#{and or} (first x))
+                            (let [mode (if (= 'and (first x)) :and :or) end (if (= :and mode) 0 1)]
+                              (loop [ps (rest x) acc []]
+                                (when-let [[p & more] (seq ps)]
+                                  (let [{:keys [v parts] m :mode :as k} (known p)]
+                                    (cond (and k (= end v) (or (empty? acc) (empty? parts) (= m mode) (= 1 (count parts)))) {:v v :mode (if (empty? acc) (or m mode) mode) :parts (into acc parts)}
+                                          (and k (not= end v) (empty? parts)) (recur more acc)
+                                          :else (recur more (conj acc p)))))))
+                            (= 'not (first x)) (when-let [k (known (second x))] (update k :v #(- 1 (long %))))
+                            (= "__builtin_expect" (str (first x))) (known (second x))
+                            (= 'conv (first x)) (when (chk/int-type? (chk/unq (or (:t (res-of x)) {}))) (when (= :bool (:k (chk/unq (:t (res-of x))))) (known (last x))))
+                            ;; (a static function that gives an integer whatever its arguments are, which are still evaluated: the call stays)
+                            (and (symbol? (first (call-of x))) (= :fn (:kind (:entry (res-of (first (call-of x)))))) (not (fault? "asm-given")))
+                            (let [y (call-of x) g (*defn-of* (:entry (res-of (first y)))) v (when g (returned g (map go (rest y)) res-of))] (when v {:v (truth v) :mode :and :parts [x]}))
+                            (= 'stmt-expr (first x)) (let [end (loop [y (last x)] (if (and (seq? y) (= 'let (first y))) (recur (last y)) y)) v (when (or (symbol? end) (seq? end)) (go end))]
+                                                       (when v {:v (truth v) :mode :and :parts [x]}))))))]
+          (or (go c) (known c)))))))
+
+(defn value
+  "The integer the code of the expression X gives where it stands in the function form F, or nil: decided's reading, without gcc's answers to __builtin_constant_p.
+  SURE leaves out the 0 of an argument that is none to the checker: a copy that has it asks again where the value is used (decided), and has 1 there."
+  [x f res-of env ^IdentityHashMap steadies defn-of sure]
+  (binding [*defn-of* (fn [e] (when (= :i (:linkage e)) (defn-of e))) *plain* (if (and sure (not (fault? "dead-asked"))) :sure :code)]
+    (const-of x res-of (.get steadies f) env)))
+
+(defn answered?
+  "Whether the form X of the function form F asks __builtin_constant_p of something the copy's call gives, which is 1 then (given?)."
+  [x f res-of env ^IdentityHashMap steadies]
+  (boolean (when (and f (seq env)) (answered x res-of (or (when steadies (.get steadies f)) (steady-of f res-of f)) env))))
+
+(defn never-here? "never? of the form X of the function form F, in a copy too: not where the call answers what its condition asks." [x f res-of env steadies]
+  (and (never? x res-of) (not (answered? (second x) f res-of env steadies))))
+
+(defn writes "The names the form X writes (cstruct's written-names)." [x] (written-names x))
+
+(defn- facts
+  "operand/facts of X with env's constants in it: an immediate over parameters its integer, an address over them its object's."
+  [x res-of steady env]
+  (let [seg (fn [t] (when (map? t) (some-> (chk/space t) name (subs 4))))
+        ;; the choices inside it made, each form written anew with the result of the one it stands for
+        ^IdentityHashMap was (IdentityHashMap.) asked res-of res-of (fn [y] (asked (or (.get was y) y)))
+        bare (fn bare [y] (let [y (chosen y asked)] (if (and (seq? y) (seq y)) (let [zs (map bare y)] (if (every? true? (map identical? y zs)) y (let [z (with-meta (apply list zs) (meta y))] (.put was z y) z))) y)))
+        x (bare x)
+        ;; (an index over parameters is its number, in an address with two of them too: `&gate[line][stop]`)
+        number (if (empty? env) res-of
+                   (fn [y] (let [r (res-of y)] (if (and (or (symbol? y) (seq? y)) (not (integer? (:v r))) (chk/int-type? (chk/unq (or (:t r) {}))) (operand/params-only? y res-of))
+                                                 (if-let [v (const-of y res-of steady env)] (assoc r :v (if (fault? "asm-index") (inc (long v)) v)) r) r))))
+        f (operand/facts x number steady {:seg-of seg})
+        ;; an address: a key's parameter the object it is, an index of parameters its number
+        whole (fn [a] (when a
+                        (let [k (when (:key a) (get env (:id (:entry (res-of (:x a)))))) [i scale] (:dyn a) i (when i (const-of i res-of steady env))]
+                          (cond-> a
+                            (:ref k) (-> (dissoc :key) (assoc :x (dissoc k :off)) (update :off + (:off k)))
+                            i (-> (dissoc :dyn) (update :off + (* (long i) (long scale))))))))
+        v (or (:v f) (when (contains? #{:bool :char :schar :uchar :short :ushort :int :uint :long :ulong :llong :ullong} (:kind f)) (const-of x res-of steady env)))
+        ;; a pointer whose parameter is a number (a null key)
+        v (or v (when-let [a (:addr f)] (let [k (when (:key a) (get env (:id (:entry (res-of (:x a))))))] (when (and (:v k) (not (:dyn a))) (+ (long (:v k)) (long (:off a)))))))]
+    (cond-> (assoc f :v v :addr (whole (:addr f)) :at (whole (:at f))) v (assoc :const false :param false :addr nil))))
+
+(defn plan
+  "The asm statement S of the function form F as a plan whose registers are named (arbace.kernel.c2r.asm/plan, OWN), or {:why ..}."
+  [s f res-of env]
+  (let [steady (before-of f res-of)
+        fs (mapv #(delay (facts (:x %) res-of steady env)) (gasm/operands s))
+        p ((if (= :aarch64 (tgt/target :asm-text)) gasm64/plan gasm/plan) s #(deref (nth fs %)) true)
+        open (first (filter #(#{:const :index :key} (:how %)) (:raise p)))]
+    (if open {:why [:imm-param (str "the operand " (pr-str (:x open)) ", a parameter that is no constant at the call")]} p)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the copies of an inline function whose statements ask constants of its parameters
+
+(defn- names-in "The entries' ids of the names the form X reads." [x res-of]
+  (set (keep #(when (symbol? %) (:id (:entry (res-of %)))) (tree-seq coll? seq x))))
+
+(defn- immediate? [c]
+  (boolean (if (= :aarch64 (tgt/target :asm-text)) (and (re-find #"[inIJKLMNZS]" c) (not (re-find #"[rQmo]" c))) (and (re-find #"[inseIJKLMNOZ]" c) (not (re-find #"[rqQRabcdSDmogVX]" c))))))
+
+(defn needs
+  "The indices of the parameters of F whose value an immediate of its statements asks, by itself or by an inline function it hands them
+  to. DEFN-OF an entry's inline definition in the unit or nil; memo a HashMap. Its metadata :soft: those only an assertion of the source's
+  asks, a condition over parameters before a call that is an error where it is left: a constant is used where the call gives one; :given those only
+  __builtin_constant_p asks (given?), or, :arm, an arm that runs only where that is 1: an integer is used where the call gives one."
+  [f defn-of res-of ^HashMap memo]
+  (or (.get memo f)
+      (let [_ (.put memo f #{}) ; (a function that calls itself asks nothing more by that)
+            ids (mapv :id (params-of f res-of)) steady (steady-of f res-of f) before (before-of f res-of)
+            ;; the parameters X reads, through locals that hold one value; what is an integer by itself reads none (a sizeof's operand is not evaluated; __builtin_constant_p's is asked)
+            open? (fn [y] (and (coll? y) (or (not (integer? (:v (res-of y)))) (some #{'__builtin_constant_p} (tree-seq coll? seq y)))))
+            reads (fn reads [steady x seen] (into #{} (mapcat (fn [y] (when (symbol? y)
+                                                                 (let [id (:id (:entry (res-of y))) s (when (and id (not (seen id))) (steady y))]
+                                                                   (cond (nil? s) nil (= :param s) [id] :else (reads steady s (conj seen id)))))))
+                                           (tree-seq open? seq x)))
+            asked (volatile! #{}) soft (volatile! #{}) conds (volatile! #{}) asserts (volatile! false) given (volatile! #{}) arm (volatile! #{}) never (volatile! false)
+            class-of (fn [ns i] (let [m (meta ns)] (cond (contains? (:arm m) i) arm (contains? (:given m) i) given @never arm (contains? (:soft m) i) soft :else asked)))
+            ;; whether an assertion of the condition X asks a constant: not where it holds already, whatever the call gives (const-of without one)
+            asks? (fn [x] (and (barred? (second x) (drop 2 x) res-of)
+                               (let [v (when (and (contains? '#{if when ?} (first x)) (not (fault? "asm-held"))) (const-of (second x) res-of steady {}))]
+                                 (or (nil? v) (barred? (second x) (if (zero? v) (when-not (= 'when (first x)) (drop 3 x)) (if (= 'when (first x)) (drop 2 x) (take 1 (drop 2 x)))) res-of)))))]
+        (letfn [(walk [x]
+                  (when (coll? x)
+                    (when (and (seq? x) (seq x))
+                      (when (and (contains? '#{if when when-not ? switch} (first x)) (< 1 (count x)))
+                        (let [ps (reads steady (second x) #{})]
+                          (vswap! conds into ps)
+                          (when (and (seq ps) (asks? x)) (vreset! asserts true))))
+                      (when (= 'cond (first x)) ; (a chain of them: each condition, before every arm)
+                        (let [ps (into #{} (mapcat #(when-not (= :else %) (reads steady % #{})) (take-nth 2 (rest x))))]
+                          (vswap! conds into ps)
+                          (when (and (seq ps) (barred? (take-nth 2 (rest x)) (rest x) res-of)) (vreset! asserts true))))
+                      ;; (a switch on a parameter, an assertion in one of its arms)
+                      (when (and (= 'switch (first x)) (< 2 (count x)))
+                        (let [ps (reads steady (second x) #{})]
+                          (when (and (seq ps) (barred? (second x) (drop 2 x) res-of)) (vswap! soft into ps))))
+                      (cond
+                        (= 'c/asm (first x)) (doseq [o (gasm/operands x) :when (and (not (:out o)) (immediate? (:c o)))] (vswap! (if @never arm asked) into (reads before (:x o) #{})))
+                        (and (= '__builtin_constant_p (first x)) (next x)) (vswap! given into (reads (fn [y] (or (steady y) (when (some #{(:id (:entry (res-of y)))} ids) :param)))
+                                                                                                         (second x) #{})) ; (one written later too: asked before that, it is the call's)
+                        (symbol? (first (call-of x))) (let [x (call-of x) e (:entry (res-of (first x)))]
+                                              (when-let [g (when (= :fn (:kind e)) (defn-of e))]
+                                                (when-not (identical? g f)
+                                                  (let [args (vec (rest x))]
+                                                    (let [ns (needs g defn-of res-of memo)]
+                                                      (doseq [i ns :when (< (long i) (count args))] (vswap! (class-of ns i) into (reads steady (nth args i) #{}))))))))))
+                    ;; (a conjunction: what stands behind a part that asks __builtin_constant_p and is 0 by the code runs only where the call answers it)
+                    (if-let [[now later] (when (and (seq? x) (= 'and (first x)) (not @never) (not (fault? "asm-never")))
+                                           (let [i (first (keep-indexed (fn [i y] (when (and (some #{'__builtin_constant_p} (tree-seq coll? seq y)) (let [v (:v (res-of y))] (and (integer? v) (zero? v)))) i)) x))]
+                                             (when i (split-at (inc (long i)) x))))]
+                      (do (run! walk now) (vreset! never true) (run! walk later) (vreset! never false))
+                    (if (and (never? x res-of) (not @never))
+                      (do (run! walk (cons (second x) (drop 3 (if (= 'when (first x)) nil x))))
+                          (when-not (fault? "call-answer") (vreset! never true) (run! walk (if (= 'when (first x)) (drop 2 x) [(nth x 2)])) (vreset! never false)))
+                      (run! walk x)))))]
+          (walk (drop 3 f)))
+        (when @asserts (vswap! soft into @conds))
+        (let [at (fn [s] (into (sorted-set) (keep-indexed (fn [i id] (when (and id (s id)) i)) ids)))
+              only (fn [s & others] (at (reduce (fn [s o] (reduce disj s o)) s others)))
+              r (with-meta (if (fault? "call-answer") (at (into @asked @soft)) (at (reduce into @asked [@soft @given @arm])))
+                           {:soft (only @soft @asked) :given (only (into @given @arm) @soft @asked) :arm (only @arm @soft @asked)})]
+          (.put memo f r)
+          r))))
+
+(defn- bits-of
+  "How many low bits the integer X of the function F has at the most, 30 or fewer, or nil: a constant's, a truth's, those of what a choice, an or or an and joins, and of a local's
+  every value where each of its writes is an assignment."
+  [x f res-of steady env]
+  (let [names (delay (written-names (walk/prewalk (fn [y] (if (and (seq? y) (= 'set! (first y)) (symbol? (second y))) (list 'do (last y)) y)) f))) starts (delay (inits f res-of))
+        joined (fn [bs] (when (and (seq bs) (every? some? bs)) (reduce max bs)))]
+    (letfn [(bits [x seen]
+              (let [v (const-of x res-of steady env) h (when (seq? x) (str (first x)))]
+                (cond
+                  v (when (<= 0 v) (let [n (.bitLength (biginteger v))] (when (<= n 30) n)))
+                  (= :bool (:k (chk/unq (or (:t (res-of x)) {})))) 1
+                  (symbol? x) (let [s (steady x) e (:entry (res-of x)) i (when (:id e) (.get ^HashMap @starts (:id e)))]
+                                (cond (= :param s) (:bits (get env (:id e)))
+                                      s (bits s seen)
+                                      (contains? seen (name x)) 0
+                                      (and i (not (contains? @names (name x))))
+                                      (joined (cons (bits i (conj seen (name x)))
+                                                    (for [y (tree-seq coll? seq f) :when (and (seq? y) (= 'set! (first y)) (= (name x) (when (symbol? (second y)) (name (second y)))))]
+                                                      (case (count y)
+                                                        3 (bits (nth y 2) (conj seen (name x)))
+                                                        4 (case (str (nth y 2)) ("bit-or" "bit-xor") (bits (nth y 3) (conj seen (name x))) "bit-and" 0 nil)
+                                                        nil))))))
+                  (nil? h) nil
+                  (= "conv" h) (when (chk/int-type? (chk/unq (or (:t (res-of x)) {}))) (bits (last x) seen))
+                  (and (= "?" h) (= 4 (count x))) (joined [(bits (nth x 2) seen) (bits (nth x 3) seen)])
+                  (contains? #{"bit-or" "bit-xor"} h) (joined (map #(bits % seen) (rest x)))
+                  (contains? #{"==" "!=" "<" ">" "<=" ">=" "not" "and" "or"} h) 1)))]
+      (bits x #{}))))
+
+(defn demands?
+  "Whether an asm statement of the inline function G, or of one it calls, demands a constant of a parameter: without one there is no code of it. Else a constant only decides what
+  its conditions or __builtin_constant_p say."
+  [g defn-of res-of memo]
+  (let [ns (needs g defn-of res-of memo) m (meta ns)] (boolean (some #(not (or (contains? (:soft m) %) (contains? (:given m) %))) ns))))
+
+(defn constants
+  "The env of a call of the inline function G with ARGS from the function F under env, or nil when an argument its statements ask is no
+  constant here. REF gives the hole of a named object or function."
+  [g args f defn-of res-of env ref memo]
+  (let [ns (needs g defn-of res-of memo)]
+    (when (seq ns)
+      (let [ps (params-of g res-of) steady (steady-of f res-of f)]
+        (reduce (fn [m i]
+                  (let [x (nth args i nil) fx (when (some? x) (facts x res-of steady env)) a (:addr fx) t (chk/unq (or (:t (nth ps i)) {}))]
+                    (cond (:v fx) (assoc m (:id (nth ps i)) {:v (if (= :ptr (:k t)) (:v fx) (or (operand/wrap-int (:v fx) t) (:v fx)))})
+                          (and (contains? (:given (meta ns)) i) (not (contains? (:arm (meta ns)) i))) m
+                          (:sym fx) (assoc m (:id (nth ps i)) {:ref (ref (:sym fx)) :off 0})
+                          (and a (not (:key a)) (not (:dyn a))) (assoc m (:id (nth ps i)) {:ref (if (map? (:x a)) (:ref (:x a)) (ref (:x a))) :off (:off a)})
+                          (contains? (:given (meta ns)) i) m
+                          (contains? (:soft (meta ns)) i) (if-let [n (when (chk/int-type? t) (bits-of x f res-of steady env))] (assoc m (:id (nth ps i)) {:bits n}) m)
+                          :else (reduced :open))))
+                {} ns)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the statement in the function's code
+
+(def ^:private starred
+  "A register the emitter's templates may not name, as the asm statements' code writes it (arbace.kernel.native.obj/place)."
+  '{rsi RSI* rbx RBX* r12 R12* r13 R13*})
+(defn- reg [base] (let [q (symbol (gasm/reg-name base 8))] (get starred q q)))
+(defn- sized [base w] (let [r (gasm/reg-name base w)] (get '{8 nil} w (symbol r))))
+(defn- slot-mem "Where the slot is: in the frame, or in the register that holds it across the statement (native's with-kept!)." [s]
+  (if-let [q (n/mapped s)] (list 'reg q) (list 'mem (if (zero? (long s)) {:base 'rsi} {:base 'rsi :disp (* 8 (long s))}))))
+
+(defn text-item
+  "Lines of assembler as one item: :regs the registers it holds, :to the labels it may jump to, :names its places' symbols (a function's
+  or an object's by the unit's number, a label's by the emitter's)."
+  [lines regs to names]
+  (list 'asm/lines {:lines (vec lines) :regs (vec regs) :to (vec to) :names names}))
+
+(defn filled
+  "The item's text, its places filled: `{NAME}` a name's symbol, `{{` a brace. LAB a label's symbol."
+  [{:keys [lines names]} lab]
+  (str/replace (str (str/join "\n" lines) "\n") #"\{\{|\}\}|\{([A-Za-z_][A-Za-z0-9_]*)\}"
+               (fn [[w nm]] (cond (= "{{" w) "{" (= "}}" w) "}"
+                                  :else (let [x (or (get names nm) (refuse "native" nil "the asm text's place " w))]
+                                          (java.util.regex.Matcher/quoteReplacement (str (if (keyword? x) (lab x) x))))))))
+
+(defn- one-instruction!
+  "An access in a segment, {:segment \"gs\" :load|:store TYPE}, or the value of a register, {:register \"rsp\"|\"rbp\"}."
+  [{:keys [segment load store register]} operands res]
+  (let [slot (fn [v] (slot-mem (n/slot-of v))) seg (if (fault? "seg-plain") "" (str "%" segment ":"))]
+    (n/spill-all!)
+    (cond
+      register (ins! (list 'movq '(reg rax) (list 'reg (case register "rsp" 'RSP* "rbp" 'rbp))))
+      load (do (ins! (list 'movq '(reg rax) (slot (first operands))))
+               (ins! (text-item [(case (str load) ("i64" "u64" "p") (str "movq " seg "(%rax), %rax") "i32" (str "movslq " seg "(%rax), %rax") "u32" (str "movl " seg "(%rax), %eax")
+                                   "i16" (str "movswq " seg "(%rax), %rax") "u16" (str "movzwl " seg "(%rax), %eax") "i8" (str "movsbq " seg "(%rax), %rax")
+                                   ("u8" "b") (str "movzbl " seg "(%rax), %eax") (refuse "flat.load" nil "a load in a segment of the type " load))] '[rax] [] {})))
+      store (do (ins! (list 'movq '(reg rax) (slot (first operands)))) (ins! (list 'movq '(reg rdx) (slot (second operands))))
+                (ins! (text-item [(case (str store) ("i64" "u64" "p") (str "movq %rdx, " seg "(%rax)") ("i32" "u32") (str "movl %edx, " seg "(%rax)")
+                                    ("i16" "u16") (str "movw %dx, " seg "(%rax)") ("i8" "u8" "b") (str "movb %dl, " seg "(%rax)")
+                                    (refuse "flat.store" nil "a store in a segment of the type " store))] '[rax rdx] [] {}))))
+    (when res (ins! (list 'movq (slot res) '(reg rax))))))
+
+(defn asm!
+  "The statement REC in the place of its call: ARGS' slots its operands, RES the call's result or nil. NAME-OF a hole's symbol."
+  [{:keys [plan args cells ret refs] :as rec} operands res name-of]
+  (if-not plan
+    (one-instruction! rec operands res)
+  (let [{:keys [template labels own]} plan {:keys [regs widths flags clobbers names]} own
+        slot (fn [i] (slot-mem (n/slot-of (nth operands i))))
+        all (distinct (concat (map reg (vals regs)) (map reg clobbers)))
+        outs (set (keep regs (map first cells)))
+        ;; a register for a cell's address: no result's
+        held (set (vals (:i n/*rmap*)))
+        via (when (seq cells) (or (first (remove #(or (outs %) (held (symbol (gasm/reg-name % 8)))) ["ax" "cx" "dx" "di" "r8" "r9" "r10" "r11" "bx" "r12" "r13" "r14" "r15"])) (refuse "core.call" nil "an asm statement whose results fill the registers")))
+        store! (fn []
+                 (doseq [[op cc] flags] (ins! (text-item [(str "set" (if (fault? "asm-cc") "o" cc) " %" (gasm/reg-name (regs op) 1))] [(reg (regs op))] [] {})))
+                 (doseq [[k [op]] (map-indexed vector cells)]
+                   (let [w (if (contains? flags op) 1 (get widths op 8))]
+                     (ins! (list 'movq (list 'reg (reg via)) (slot (+ (count args) (long k)))))
+                     (ins! (text-item [(str "mov" ({1 "b" 2 "w" 4 "l" 8 "q"} w) " %" (gasm/reg-name (regs op) w) ", (%" (gasm/reg-name via 8) ")")] [(reg via) (reg (regs op))] [] {})))))
+        stubs (mapv (fn [_] (n/label!)) labels) end (n/label!)
+        syms (into {} (for [[op h] refs] [(nth names op) (name-of h)]))
+        text (text-item (cond-> template (fault? "asm-drop") (subvec 1)) all stubs (into syms (map-indexed (fn [i l] [(str "l" i "_") (if (fault? "asm-goto-swap") (peek stubs) l)]) stubs)))
+        left! (fn [k] (when res (ins! (list 'movq (slot-mem (n/slot-of res)) (list 'imm k)))))]
+    (n/spill-all!)
+    (doseq [[i [op how]] (map-indexed vector args)]
+      (ins! (list 'movq (list 'reg (reg (regs op))) (slot i)))
+      (when (and (= :addr how) (fault? "asm-mem")) (ins! (list 'addq (list 'reg (reg (regs op))) '(imm 1)))))
+    (ins! (if (fault? "asm-clobber") (list 'asm/lines (assoc (second text) :regs [])) text))
+    (store!) (if ret (ins! (list 'movq (slot-mem (n/slot-of res)) (list 'reg (reg (regs (if (fault? "asm-ret") (ffirst args) ret)))))) (left! 0))
+    (when (seq stubs)
+      (n/br! end (fn [l] (list 'jmp (list 'mem {:disp l}))))
+      (doseq [[k l] (map-indexed vector stubs)]
+        (n/deflabel! l) (when-not (fault? "asm-goto-out") (store!)) (left! (inc (long k)))
+        (n/br! end (fn [l] (list 'jmp (list 'mem {:disp l})))))
+      (n/deflabel! end)))))

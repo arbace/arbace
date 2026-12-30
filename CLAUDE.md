@@ -96,9 +96,9 @@ There are eighteen crops (`test/crops/crops.edn`); the REAP matrix has eighteen 
   arm64-host, repr-go-carry, core-control, core-scheme-sample, core-wasm-sample, core-ocaml-sample, core-go-sample,
   core-python-sample, core-js-sample, core-kernel, core-kernel-cstruct-sample, core-cstruct-units-sample, core-flat-sample,
   core-flat-compile-sample, core-kernel-llvm-sample, core-units-managed, core-inventory, core-asm-sample,
-  core-native-template-meaning, gate-tests-light) and the crops' essential subsets, each run when its crop's paths changed.
-  diffcheck, java-compiled and C's two run lists take a part of their cases that rotates (`:spread N`); the whole is the
-  full tier's.
+  core-native-template-meaning, gate-tests-light, quiet-grep) and the crops' essential subsets, each run when its crop's
+  paths changed. diffcheck, java-compiled and C's two run lists take a part of their cases that rotates (`:spread N`); the
+  whole is the full tier's.
 - Heavy steps run under the host's big-job lock (`bin/heavy-lock`); run a heavy command by hand as `bin/heavy-lock CMD`, or with
   `ARBACE_HEAVY_CMD="$PWD/bin/heavy-lock"`, an absolute path.
 - Who runs which gate, and when, is the user's rule (doc/AGENDA.md, "Standing rules"). The mechanics: doc/GATE-SURVEY.md,

@@ -3,11 +3,11 @@
    by a local's constant, the fold c2r's default since (the switch C2R_ASSERT_FOLD gone). Judged by core-kernel c2r-objects-judge
    against gcc's object of this file, linked with object-assert.main.c; without the fold the object names a function nothing
    defines. note's local, outside an assertion, is no constant (K3-D4 (a)): its arm left out of the text, where the mutant
-   assert-fold-all, the fold applied outside an assertion's condition too, keeps it. Arbace's own, EPL-1.0. */
+   cp-locals, 1 of a function's own locals in ordinary code too, keeps it. Arbace's own, EPL-1.0. */
 /* c2r-no-undef: no_mesh */
 /* c2r-text: pub extern "C" fn note() */
-/* c2r-no-text: (&raw mut kept).write */
-/* c2r-mutant: assert-fold-all */
+/* c2r-no-text: kept = */
+/* c2r-mutant: cp-locals */
 void no_mesh(void) __attribute__((__error__("these wheels do not mesh")));
 /* how well a wheel is known: 3 of a number of teeth known to be even, 1 of any other, 5 of a wide one. Two mesh from 4 on, so `driven` has to be known, 48,
    for the unit to build at all, whatever `driver` is */

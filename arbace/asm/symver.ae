@@ -1,0 +1,294 @@
+(ns arbace.asm.symver
+  "The version of each symbol a kernel exports under CONFIG_MODVERSIONS: the CRC-32 of its declaration with every type in it written out, as the kernel's genksyms reckons it (korc-1226;
+  doc/core/KERNEL-HOST-SURVEY.md §7). The number is of the words as they are written, a typedef's name, an attribute's place and a constant's expression among them, so this is a reader of declarations of its own, not the C front
+  end's types; the unit's text is our preprocessor's (arbace.repr.c.pp). What is written out, once in a symbol: a typedef's name, a struct's, union's or enum's tag, an enumerator in brackets or in another's value. What is left out:
+  extern, static, inline, register, restrict, the names of parameters, initializers, bodies. Learnt from the tool's own dumps of small texts (test/asm/symver/); its source wasn't read. A text on which the tool stumbles (a syntax error, a
+  declaration of several names behind a function's) has no answer here but a refusal by name."
+  (:require [arbace.asm.elf :as elf]
+            [arbace.asm.gccas :as gccas]
+            [arbace.asm.made :as made]
+            [arbace.asm.shell :as shell]
+            [arbace.repr.c.host :as host]
+            [arbace.repr.c.pp :as pp]
+            [arbace.string :as str])
+  (:import [arbace.repr.c.lex CFile Tok]
+           [java.util ArrayList HashMap IdentityHashMap]))
+
+(set! *warn-on-reflection* true)
+
+(defn refuse [cls what] (throw (ex-info (str what) {:symver/refused cls})))
+
+;; the words ---------------------------------------------------------------------------------
+
+(def ^:private pieces
+  "A word of C's as the tool takes it: some of C's signs, and some numbers with a suffix, are two or more of its words."
+  #"(?s)L?\"(?:[^\"\\]|\\.)*\"|L?'(?:[^'\\]|\\.)*'|[A-Za-z_$][\w$]*|(?:[0-9]+\.[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?[fFlL]?|[0-9]+[eE][+-]?[0-9]+[fFlL]?|(?:0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)(?:[uU][lL]?|[lL][uU]?)?|\.\.\.|<<|>>|->|&&|\|\||[=<>+*/%&^|-]=|.")
+
+(defn words "The tool's words of the text S, one of C's words." [^String s]
+  (if (or (= 1 (count s)) (re-matches #"[A-Za-z_][\w$]*" s)) [s] (vec (re-seq pieces s))))
+
+(deftype Words [^objects ws ^java.util.BitSet own]) ; WS the words; OWN: which of them stand in the unit's own file, not in one it includes
+
+(defn tokens
+  "The words of a unit's tokens (arbace.repr.c.pp's), MAIN the unit's file."
+  [toks main]
+  (let [out (ArrayList.) known (HashMap.) own (java.util.BitSet.) files (IdentityHashMap.)]
+    (doseq [^Tok t toks :let [k (.-ch t)] :when (not (or (= k \space) (= k \newline)))]
+      (let [s (.-src t) ^java.util.List ws (or (.get known s) (let [w (java.util.ArrayList. ^java.util.Collection (words s))] (.put known s w) w)) f (.-pf t) b (.size out)
+            own? (when f (let [x (.get files f)] (if (nil? x) (let [y (= (.-name ^CFile f) main)] (.put files f y) y) x)))]
+        (.addAll out ws) (when own? (.set own b (.size out)))))
+    (Words. (.toArray out) own)))
+
+(def ^:private of-headers "Lines of headers, which many units have, each with its words." (java.util.concurrent.ConcurrentHashMap.))
+
+(defn text-tokens
+  "The words of the text S, a unit already preprocessed, its lines' places said as gcc says them (# LINE \"FILE\"), the first the unit's own. The words of a header's line are kept for the next unit."
+  [^String s]
+  (let [out (ArrayList.) n (.length s) own (java.util.BitSet.) ^java.util.concurrent.ConcurrentHashMap kept of-headers
+        of (fn [^String l] (let [ws (ArrayList.) m (re-matcher pieces l)] (while (.find m) (let [w (.group m)] (when-not (Character/isWhitespace (.charAt w 0)) (.add ws (.intern w))))) ws))]
+    (loop [i 0 main nil own? false]
+      (when (< i n)
+        (let [e (.indexOf s "\n" (int i)) e (if (neg? e) n e) l (subs s i e)]
+          (cond
+            (= e i) (recur (inc e) main own?)
+            (= (.charAt l 0) \#) (if-let [[_ f] (re-find #"^# \d+ \"((?:[^\"\\]|\\.)*)\"" l)] (recur (inc e) (or main f) (or (nil? main) (= main f))) (recur (inc e) main own?))
+            :else (let [b (.size out)]
+                    (.addAll out ^java.util.List (if (and main (not own?)) (or (.get kept l) (let [w (of l)] (.put kept l w) w)) (of l)))
+                    (when own? (.set own b (.size out)))
+                    (recur (inc e) main own?))))))
+    (Words. (.toArray out) own)))
+
+;; the declarations ----------------------------------------------------------------------------
+
+;; a name of the unit's: KIND :typedef, :name, :const, :struct, :union or :enum; DEF a list of words and of names to write out
+(deftype Sym [kind ^String name ^:volatile-mutable def]
+  arbace.lang.IDeref (deref [_] def)
+  arbace.lang.IFn (invoke [_ d] (set! def d) d))
+
+(def ^:private dropped #{"extern" "static" "inline" "__inline" "__inline__" "register" "auto" "restrict" "__restrict" "__restrict__"})
+(def ^:private qualifiers #{"const" "__const" "__const__" "volatile" "__volatile" "__volatile__" "__seg_gs" "__seg_fs"})
+(def ^:private types #{"void" "char" "short" "int" "long" "float" "double" "signed" "__signed" "__signed__" "unsigned" "_Bool" "__int128" "__int128_t" "__uint128_t" "__builtin_va_list"})
+(def ^:private typeofs #{"typeof" "__typeof" "__typeof__" "typeof_unqual" "__typeof_unqual" "__typeof_unqual__"})
+(def ^:private attributes #{"__attribute__" "__attribute"})
+(def ^:private asms #{"asm" "__asm" "__asm__"})
+(def ^:private tags {"struct" :struct "union" :union "enum" :enum})
+(def ^:private kinds
+  (let [m (HashMap.)] (doseq [[k s] {:dropped dropped :qualifier qualifiers :type types :typeof typeofs :attribute attributes :asm asms} w s] (.put m w k))
+    (doseq [w (keys tags)] (.put m w :tag)) (.put m "typedef" :typedef) (.put m "__extension__" :extension) m))
+
+(defn- name? [^String w] (and w (let [c (.charAt w 0)] (and (or (Character/isLetter c) (= c \_) (= c \$)) (not (re-find #"[\"']" w)) (nil? (.get ^HashMap kinds w))))))
+
+(defn- unknown!
+  "The tag S as one of whose type nothing is known, and so for good: a type nobody described when it was written out, and every type the unit's own file describes, which nobody outside it sees."
+  [^Sym s]
+  (s (doto (ArrayList.) (.add (name (.-kind s))) (.add (.-name s)) (.add "{") (.add "UNKNOWN") (.add "}"))))
+
+(defn unit
+  "What the declarations among WORDS say: {:names {NAME Sym} :tags {...} :exports [[NAME F]...]}; F is called with the symbol as each export is met, for what is declared later isn't seen by it; its answers are :exports."
+  [^Words words f]
+  (let [^objects ts (.-ws words) n (alength ts) at (long-array 1) names (HashMap.) tagged (HashMap.) exports (ArrayList.) errors (ArrayList.)
+        peek! (fn [] (let [i (aget at 0)] (when (< i n) (aget ts i)))) ahead (fn [^long k] (let [i (+ (aget at 0) k)] (when (< i n) (aget ts i))))
+        step! (fn [] (let [i (aget at 0)] (aset at 0 (inc i)) (when (< i n) (aget ts i))))
+        bad! (fn [what] (throw (ex-info (str what) {::syntax true})))
+        want! (fn [w] (let [x (step!)] (when-not (= x w) (bad! (str x " for " w))) w))
+        ;; from an opening bracket to the one that closes it, F called with each word
+        phrase! (fn [f] (loop [d 0] (let [w (step!)] (when (nil? w) (bad! "the text ends")) (f w)
+                                      (let [d (case w ("(" "[" "{") (inc d) (")" "]" "}") (dec d) d)] (when (pos? d) (recur d))))))
+        ;; an enumerator is a name to write out wherever it stands, the tag of a struct's body among them
+        constant (fn [w] (let [s (.get names w)] (if (and s (= :const (.-kind ^Sym s))) s w)))
+        put (fn [^ArrayList o] (fn [w] (.add o (constant w)))) skip (fn [_] nil)
+        declare! (fn [kind nm d] (when-not (.get names nm) (.put names nm (Sym. kind nm d))))
+        tag (fn [kind nm] (let [k (str kind nm)] (or (.get tagged k) (let [s (Sym. kind nm nil)] (.put tagged k s) s))))
+        value! (fn [f] (loop [] (let [w (peek!)] (when-not (contains? #{nil "," ";" "}"} w) (if (contains? #{"(" "[" "{"} w) (phrase! f) (f (step!))) (recur)))))
+        attributes! (fn [o] (while (contains? attributes (peek!)) (.add ^ArrayList o (step!)) (phrase! (put o))))
+        enum! (fn [^ArrayList o] ; behind the opening brace
+                (loop [base nil k 0]
+                  (if (= "}" (peek!)) (.add o (step!))
+                      (let [nm (step!) _ (when-not (name? nm) (bad! (str nm " in an enum"))) _ (.add o nm)
+                            [base k] (if (= "=" (peek!))
+                                       (let [e (ArrayList.)] (.add o (step!)) (value! (put e)) (.addAll o e) (declare! :const nm e) [e 1])
+                                       (let [e (ArrayList.)] (if base (doto e (.add "(") (.addAll ^ArrayList base) (.add ")") (.add "+") (.add (str k))) (.add e (str k))) (declare! :const nm e) [base (inc (long k))]))]
+                        (case (peek!) "," (.add o (step!)) "}" nil (bad! (str (peek!) " in an enum")))
+                        (recur base (long k))))))
+        self (object-array 3) specs! (fn [o] ((aget self 0) o)) declarator! (fn [o where] ((aget self 1) o where)) members! (fn [o] ((aget self 2) o))
+        tag! (fn [^ArrayList o]
+               (let [own? (.get ^java.util.BitSet (.-own words) (int (aget at 0))) w (step!) kind (tags w) as (ArrayList.) _ (.add as w) _ (attributes! as) nm (when-not (= "{" (peek!)) (step!)) ]
+                 (when-not (or (nil? nm) (name? nm)) (bad! (str nm " for a tag"))) (when nm (.add as (constant nm)))
+                 (if (= "{" (peek!))
+                   (do (.add as (step!)) (if (= kind :enum) (enum! as)
+                                                 (try (members! as) (catch arbace.lang.ExceptionInfo e (if (::syntax (ex-data e)) (refuse :syntax (str "a member of " (or nm w) " that the tool doesn't understand: " (ex-message e))) (throw e)))))
+                       (if nm (let [^Sym s (tag kind nm)] (when-not @s (if own? (unknown! s) (s as))) (.add o s)) (.addAll o as)))
+                   (.add o (tag kind nm)))))
+        type? (fn [w] (or (contains? #{:type :tag :typeof :qualifier :attribute :dropped} (.get ^HashMap kinds w)) (let [s (.get names w)] (and s (= :typedef (.-kind ^Sym s))))))
+        abstract? (fn [w] (or (= w ")") (= w "...") (type? w)))
+        ;; a type is read as one; of anything else the words are taken, and the tool loses the opening bracket when no name follows it
+        typeof! (fn [^ArrayList o]
+                  (.add o (step!)) (when-not (= "(" (peek!)) (bad! "typeof without a bracket"))
+                  (let [w (ahead 1)]
+                    (cond (nil? w) (bad! "the text ends")
+                          (type? w) (do (.add o (step!)) (specs! o) (declarator! o :parameter) (.add o (want! ")")) true)
+                          :else (let [k (.size o)] (phrase! (put o)) (when-not (name? w) (.remove o (int k))) nil))))
+        parameters! (fn [^ArrayList o] ; behind the opening bracket
+                      (loop []
+                        (case (peek!)
+                          ")" nil
+                          "..." (.add o (step!))
+                          (do (when-not (:type (specs! o)) (when (name? (peek!)) (.add o (step!)))) (declarator! o :parameter)))
+                        (case (peek!) "," (do (.add o (step!)) (recur)) ")" (.add o (step!)) (bad! (str (peek!) " behind a parameter")))))]
+    ;; the words before a name: {:type whether a type was among them (:of for typeof of a type), :typedef}
+    (aset self 0 (fn [^ArrayList o]
+                   (loop [type nil typedef nil]
+                     (let [w (peek!)]
+                       (case (when w (.get ^HashMap kinds w))
+                         :dropped (do (step!) (recur type typedef))
+                         :typedef (do (.add o (step!)) (recur type true))
+                         ;; (the tool knows it before a typedef alone)
+                         :extension (if (= "typedef" (ahead 1)) (do (.add o (step!)) (recur type typedef)) (bad! "__extension__"))
+                         :qualifier (do (.add o (step!)) (recur type typedef))
+                         :type (do (.add o (step!)) (recur true typedef))
+                         :attribute (do (attributes! o) (recur type typedef))
+                         :typeof (recur (if (typeof! o) :of true) typedef)
+                         :tag (do (tag! o) (recur true typedef))
+                         (let [s (when (and w (not type)) (.get names w))]
+                           (if (and s (= :typedef (.-kind ^Sym s))) (do (step!) (.add o s) (recur true typedef)) {:type type :typedef typedef})))))))
+    ;; a declarator; WHERE :parameter, its name is left out, :member or :name. Its name, and whether it is a function's: [NAME FUNCTION?]
+    (aset self 1 (fn [^ArrayList o where]
+                   (loop [] (let [w (peek!) k (when w (.get ^HashMap kinds w))]
+                              (cond (= w "*") (do (.add o (step!)) (recur)) (= k :dropped) (do (step!) (recur)) (= k :qualifier) (do (.add o (step!)) (recur)) (= k :attribute) (do (attributes! o) (recur)))))
+                   (let [w (peek!)
+                         nm (cond (name? w) (do (step!) (case where :parameter nil :member (.add o (constant w)) (.add o w)) w)
+                                  (and (= w "(") (not (and (= where :parameter) (abstract? (ahead 1))))) (do (.add o (step!)) (let [[nm] (declarator! o where)] (.add o (want! ")")) nm)))]
+                     (loop [function? nil]
+                       (case (peek!)
+                         "(" (do (.add o (step!)) (parameters! o) (recur true))
+                         "[" (do (phrase! (put o)) (recur function?))
+                         (do (attributes! o) [nm function?]))))))
+    (aset self 2 (fn [^ArrayList o]
+                   (loop []
+                     (case (peek!)
+                       "}" (.add o (step!)) ";" (do (.add o (step!)) (recur)) nil (bad! "the text ends")
+                       "_Static_assert" (do (.add o (step!)) (phrase! (put o)) (recur))
+                       (do (specs! o)
+                           (loop []
+                             (when-not (contains? #{";" ":" ","} (peek!)) (declarator! o :member))
+                             (when (= ":" (peek!)) (.add o (step!)) (value! (put o))) (attributes! o)
+                             (case (peek!) "," (do (.add o (step!)) (recur)) ";" (.add o (step!)) (bad! (str (peek!) " behind a member"))))
+                           (recur))))))
+    (letfn [(declaration []
+              (let [w (peek!)]
+                (cond
+                  (= w ";") (step!)
+                  (= w "__GENKSYMS_EXPORT_SYMBOL") (do (step!) (want! "(") (let [nm (step!) s (.get names nm)] (want! ")") (.add exports [nm (if s (f s) (refuse :undefined (str nm " is exported, and " (if (seq errors) (str "no declaration was read of it: " (first errors)) "nothing declares it"))))])))
+                  (= w "_Static_assert") (do (step!) (phrase! skip))
+                  (contains? asms w) (do (loop [] (when-not (= "(" (peek!)) (step!) (recur))) (phrase! skip))
+                  :else
+                  (let [o (ArrayList.) {:keys [type typedef]} (specs! o)]
+                    (if (= ";" (peek!)) (step!)
+                        (loop [behind nil]
+                          (let [d (ArrayList. o) [nm function?] (declarator! d :name)]
+                            (when (nil? nm) (bad! "a declaration without a name"))
+                            (when (contains? asms (peek!)) (.add d (step!)) (phrase! (put d)))
+                            (attributes! d)
+                            (when (= "=" (peek!)) (step!) (value! skip))
+                            (declare! (if typedef :typedef :name) nm (if behind (do (.clear d) (.add d behind) d) d))
+                            (case (peek!)
+                              ";" (step!)
+                              "," (do (step!) (recur (or behind (when (or function? (= type :of)) (Sym. :several nm nil)))))
+                              "{" (phrase! skip)
+                              (bad! (str (peek!) " behind the declaration of " nm))))))))))]
+      (loop []
+        (when (peek!)
+          (try (declaration)
+               (catch arbace.lang.ExceptionInfo e
+                 (when-not (::syntax (ex-data e)) (throw e))
+                 ;; the tool goes on behind the next `;` or `}`
+                 (.add errors (str (ex-message e) ", near " (str/join " " (map #(aget ts %) (range (max 0 (- (aget at 0) 8)) (min n (+ (aget at 0) 4)))))))
+                 (loop [] (when-not (contains? #{nil ";" "}"} (step!)) (recur)))))
+          (recur)))
+      {:names names :tags tagged :exports (vec exports) :errors (vec errors)})))
+
+;; the number -----------------------------------------------------------------------------------
+
+(defn written
+  "Calls OUT with each word of the symbol S written out."
+  [^Sym s out]
+  (let [seen (IdentityHashMap.) short (fn [^Sym s] (when (tags (name (.-kind s))) (out (name (.-kind s)))) (out (.-name s)))]
+    ((fn all [^Sym s]
+       (.put seen s true)
+       ;; a tag nobody described
+       (when-not @s (when (= :several (.-kind s)) (refuse :several (str "a declaration of several names, the first a function's or its type a typeof: " (.-name s)))) (unknown! s))
+       (let [^ArrayList d @s n (.size d)]
+         (loop [i 0] (when (< i n) (let [w (.get d i)] (if (string? w) (out w) (if (.containsKey seen w) (short w) (all w)))) (recur (inc i))))))
+     s)))
+
+(defn crc
+  "The version of the symbol S: the CRC-32 of its words, each with a blank behind it. KEPT: the words' bytes, a map to fill."
+  [^HashMap kept s]
+  (let [c (java.util.zip.CRC32.)]
+    (written s (fn [^String w] (let [^bytes b (or (.get kept w) (let [b (.getBytes (str w " ") "ISO-8859-1")] (.put kept w b) b))] (.update c b 0 (alength b)))))
+    (.getValue c)))
+
+(defn versions
+  "[[NAME NUMBER]...] of what the words TS export."
+  [ts] (let [kept (HashMap.)] (:exports (unit ts #(crc kept %)))))
+
+(defn source
+  "The words of the C source PATH as the tool is given it, by the command of a compiler in DIR with the options OPTS (words); H the headers' host. AS: a text in place of a file."
+  [h opts ^String dir ^String path & [as]]
+  (if as
+    (let [f (java.io.File/createTempFile "symver" ".c")] (try (spit f as) (source h opts dir (str f)) (finally (.delete f))))
+    (let [fc (host/file-config opts "gnu23")]
+      (when-let [why (host/config-refusal fc)] (refuse :option why))
+      (let [r (binding [pp/*stable* true] (pp/preprocess (host/config h fc dir) path))]
+        (when (or (seq (:errors r)) (:panic r)) (refuse :text (str "the preprocessor: " (or (first (:errors r)) "stopped"))))
+        (tokens (:tokens r) path)))))
+
+(defn lines "What the tool says: a line for each of `versions`' answers." [vs] (str/join (map (fn [[n v]] (format "#SYMVER %s 0x%08x\n" n v)) vs)))
+
+;; as kbuild asks for it -------------------------------------------------------------------------
+
+(defn command
+  "{:object O :to F :cc COMMAND :before TEXT :say SCRIPT} of the command C that puts an object's versions behind its record, or nil: is there in what nm says of O a mark of an exported symbol, a compiler's text goes to
+  genksyms and its answer to F. :before and :say, for an assembler's unit, whose C text is made up: the lines before the exports in it, and sed's script that makes a line of each that nm shows."
+  [c]
+  (when (str/includes? c "genksyms")
+    (let [mark " __export_symbol_"
+          {o '?o parts '?parts} (shell/like ['{:if {:list [{:pipe [{:ws ["nm" ?o] :err "/dev/null"} {:ws ["grep" "-q" ?mark]}]}]} :then {:list [{:pipe ?parts}]}}] (:list (shell/parsed c)))
+          {tool '?tool to '?to} (when parts (shell/like '{:ws [?tool] :more ?to} (peek parts))) [a b & more] (when to (pop parts))
+          asks? (when o (shell/like {'?mark mark} '[{:if {:list [{:pipe [_ {:ws ["grep" "-q" ?mark]}]}]}}] (:list (shell/parsed c))))]
+      (when (and asks? tool (re-find #"(^|/)genksyms$" tool) (nil? more))
+        (cond
+          (and (:ws a) (nil? b)) {:object o :to to :cc (:src a)}
+          (and (:list a) (= ["-xc" "-"] (take-last 2 (:ws b))))
+          (let [heads (pop (:list a)) {say '?say} (shell/like {'?o o} '{:pipe [{:ws ["nm" ?o]} {:ws ["sed" "-n" ?say]}]} (peek (:list a)))]
+            (when (and say (every? #(and (= "echo" (first (:ws %))) (= 2 (count (:ws %))) (string? (second (:ws %)))) heads))
+              {:object o :to to :cc (str/replace (:src b) #"\s+-xc\s+-$" "") :before (str/join (map #(str (second (:ws %)) "\n") heads)) :say say})))))))
+
+(defn exported
+  "The symbols the object with the bytes B exports, in nm's order; nil when none."
+  [^bytes b]
+  (when (re-find #"__export_symbol_" (String. b "ISO-8859-1"))
+    (seq (sort (keep #(second (re-matches #"__export_symbol_(.*)" (str (:name %)))) (:symbols (elf/read-object b (constantly true) true)))))))
+
+(defn- by-compiler
+  "The text the command CC, a compiler's -E, makes in DIR of its file or of the text AS; nothing else is written (its list of what it read is left out)."
+  [^String dir ^String cc as]
+  (let [f (java.io.File/createTempFile "symver" ".i") cc (str/replace cc #" -Wp,-MM?D,\S+" "")
+        ^java.util.List run ["/bin/sh" "-c" (str "ulimit -v 4194304; exec " cc (when as " -xc -") " -o '" f "'")]
+        p (.start (doto (ProcessBuilder. run) (.directory (java.io.File. dir)) (.redirectErrorStream true)))]
+    (try
+      (with-open [o (.getOutputStream p)] (when as (.write o (.getBytes ^String as "ISO-8859-1"))))
+      (let [said (slurp (.getInputStream p))] (when-not (zero? (.waitFor p)) (refuse :text (str "the compiler: " (first (str/split-lines said))))))
+      (slurp f :encoding "ISO-8859-1")
+      (finally (.delete f)))))
+
+(defn of-command
+  "What the command C (`command`'s) says in DIR, its object's bytes B: the text it puts behind the object's record, \"\" when the object exports nothing. H: the headers' host, for our preprocessor; nil: the compiler the
+  command names makes the text."
+  [h ^String dir {:keys [cc before say]} b]
+  (if-let [names (exported b)]
+    (let [{:keys [file pp]} (gccas/split (remove #(re-matches #"-W.*|--param.*|-pipe" %) (next (gccas/words cc)))) as (when before (str before (made/sed say (str/join (map #(str "0 r __export_symbol_" % "\n") names)))))
+          vs (versions (if h (source h pp dir file as) (text-tokens (by-compiler dir cc as)))) more (remove (set (map first vs)) names)]
+      (when (seq more) (refuse :undefined (str "exported by the object and not by its source: " (str/join " " more))))
+      (lines vs))
+    ""))

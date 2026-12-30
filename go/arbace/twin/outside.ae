@@ -1,0 +1,132 @@
+(in-ns 'go.arbace.twin) (go/file "outside.go" :imports [
+    [fmt "fmt"]
+    [io "io"]
+    [slices "slices"]
+    [strings "strings"]])
+
+;; What each run writes that is no memory: to a port, to a register of the processor's or the board's, to a device's memory. The judge sees none of it among a call's stores, so the two
+;; runs' writes are held together one by one, each by its place, its width and its value; one that another function does, since a compiler made it part of its caller, is the same.
+
+(go/type Wrote "Wrote is one such write: Kind tells what At is a place of, by the words of the machine's (Writer); Free are the value's bits that\nmay differ since they say where in its code, or with which flags, the program was that an interrupt came to.\n" (struct ^uint8 Kind ^uint64 At ^int Size ^uint64 Value ^uint64 Free))
+
+(go/type Writer "Writer is a machine that tells what its last step wrote so, none twice, and the words for a place.\n" (interface
+    (Wrote ^{:tag (slice Wrote)} [])
+    (^{:doc "Row is the address by which a kernel has a place of the physical memory in its row of all of it; from is the image's first.\n"} Row ^uint64 [^uint64 at ^uint64 from])
+    (Place ^string [^Wrote w])))
+
+(go/type written (struct
+    Wrote
+    ^{:tag uint64} step ^uint64 at
+    ^{:tag int} ev)) ; so many events before it
+
+(go/func width "width is the bits that a write of so many bytes has.\n" ^uint64 [^int size]
+  (when (>= size 8)
+    (return (bit-not (conv uint64 0))))
+
+  (- (<< (conv uint64 1) (* 8 (conv uint size))) 1))
+
+
+(go/func behind "behind names the thing of the image's, or of one of its processors', that a number is the physical address of; \"\" when it is none's.\n" ^string [^Writer m ^{:tag (* symbols)} y ^uint64 at]
+  (let [(values g ok) (assert Machine m)]
+    (when (not ok)
+      (return ""))
+
+    (let [(values a via) (.near (addr (lit keep :cpus (processors g y nil))) g y (.Row m at (.-from y)))
+        s (.lies y a)]
+      (when (or (== via 0) (== s ""))
+        (return ""))
+
+      (fmt/Sprintf "%s, %d" s via))))
+
+
+(go/func likewise "likewise tells whether two writes are the same but for where the images have the thing that both values lead to, by its address or, for one of eight bytes, by its physical one.\n" ^bool [^{:tag (* symbols)} y ^Writer m ^written a ^{:tag (* symbols)} z ^Writer o ^written b]
+  (when (== (bit-and (bit-xor (.-Value a) (.-Value b)) (width (.-Size a)) (bit-not (bit-and (.-Free a) (.-Free b)))) 0)
+    (return true))
+
+  (let [(values s t) (values (.lies y (.-Value a)) (.lies z (.-Value b)))]
+    (when (and (!= s "") (== s t))
+      (return true)))
+
+  (when (< (.-Size a) 8)
+    (return false))
+
+  (let [(values s t) (values (behind m y (.-Value a)) (behind o z (.-Value b)))]
+    (and (!= s "") (== s t))))
+
+(go/func outsides "outsides holds the two runs' writes together and tells the first first that differ; false when any does.\n" ^bool [^io/Writer w ^{:tag (* names)} n ^{:tag (array 2 (* run))} r ^{:tag (array 2 Writer)} m ^int first]
+  (let [a (.-outs (aget r 0))
+      b (.-outs (aget r 1))
+      place (fn ^bool [^int i ^int j] (and (== (.-Kind (aget a i)) (.-Kind (aget b j))) (== (.-At (aget a i)) (.-At (aget b j))) (== (.-Size (aget a i)) (.-Size (aget b j)))))
+      same (fn ^bool [^int i ^int j] ; from here on for a while
+        (for [k 0] (< k alike) (inc! k)
+          (when (or (>= (+ i k) (len a)) (>= (+ j k) (len b)))
+            (return (or (> k 0) (and (== i (len a)) (== j (len b))))))
+
+          (when (or (not (place (+ i k) (+ j k))) (not (likewise (.-y (aget r 0)) (aget m 0) (aget a (+ i k)) (.-y (aget r 1)) (aget m 1) (aget b (+ j k)))))
+            (return false)))
+
+        true)
+      say (fn ^string [^int k ^written q]
+        (let [^{:tag (slice string)} l (zero (slice string))
+            r (aget r k)]
+          (for [i (- (.-ev q) 1)] (and (>= i 0) (< (len l) 12)) (set! i (conv int (.-in (aget (.-ev r) i))))
+            (let [e (addr (aget (.-ev r) i))]
+              (when (and (>= (.-what e) 0) (or (== (.-after e) 0) (>= (conv int (.-after e)) (.-ev q))))
+                (set! l (append l (aget (.-is n) (.-what e)))))))
+
+          (fmt/Sprintf "%s: %#x (%d bytes, instruction %d, at %s, in: %s)" (.Place (aget m k) (.-Wrote q)) (bit-and (.-Value q) (width (.-Size q))) (.-Size q) (.-step q) (.where (.-y r) (.-at q)) (strings/Join l " < "))))
+      (values i j held apart) (values 0 0 0 0)
+      free (lit (map string int))
+      ^{:tag (slice string)} told (zero (slice string))
+      tell (fn [^string s]
+        (when [(inc! apart)] (<= apart first)
+          (fmt/Fprintf w "written elsewhere than to the memory, difference %d, after %d the same: %s\n" apart held s)))]
+    (when (and (== (len a) 0) (== (len b) 0))
+      (return true))
+
+    (label :walk
+      (while (and (< i (len a)) (< j (len b)))
+        (when (place i j)
+          (when (likewise (.-y (aget r 0)) (aget m 0) (aget a i) (.-y (aget r 1)) (aget m 1) (aget b j))
+            (inc! i)
+            (inc! j)
+            (inc! held)
+            (when (!= (bit-and (bit-xor (.-Value (aget a (- i 1))) (.-Value (aget b (- j 1)))) (.-Free (aget a (- i 1))) (.-Free (aget b (- j 1)))) 0)
+              (inc! (aget free (.Place (aget m 0) (.-Wrote (aget a (- i 1)))))))
+            (continue))
+
+          (when (or (>= (+ i 1) (len a)) (>= (+ j 1) (len b)) (place (+ i 1) (+ j 1))) ; another value alone
+            (tell (fmt/Sprintf "%s in the first; %s in the second" (say 0 (aget a i)) (say 1 (aget b j))))
+            (inc! i)
+            (inc! j)
+            (continue)))
+
+        (for [d 1] (<= d far) (inc! d)
+          (for [x 0] (<= x d) (inc! x)
+            (when (and (<= (+ i x) (len a)) (<= (+ j (- d x)) (len b)) (same (+ i x) (+ j (- d x))))
+              (for [k i] (< k (+ i x)) (inc! k)
+                (tell (+ "in the first alone, " (say 0 (aget a k)))))
+
+              (for [k j] (< k (+ j (- d x))) (inc! k)
+                (tell (+ "in the second alone, " (say 1 (aget b k)))))
+
+              (set! (values i j) (values (+ i x) (+ j (- d x))))
+              (continue :walk))))
+
+        (tell (fmt/Sprintf "and not together again: %s in the first; %s in the second" (say 0 (aget a i)) (say 1 (aget b j))))
+        (set! (values i j) (values (len a) (len b)))))
+
+    (range [k l (lit (array 2 (slice written)) a b)]
+      (let [at (aget (lit (array 2 int) i j) k)]
+        (when (and (< at (len l)) (not (.-cut (aget r (- 1 k))))) ; what comes after the other run's limit is no difference
+          (tell (fmt/Sprintf "%d more in the %s alone, the first: %s" (- (len l) at) (aget (lit (array 2 string) "first" "second") k) (say k (aget l at)))))))
+
+    (fmt/Fprintf w "written elsewhere than to the memory: %d and %d times, %d the same by place, width and value, %d differences\n" (len a) (len b) held apart)
+    (range [k v free]
+      (set! told (append told (fmt/Sprintf "%s %d" k v))))
+
+    (when (> (len told) 0)
+      (^{:inst [(slice string) string]} slices/Sort told)
+      (fmt/Fprintf w "not judged: where in the code, or with which flags, an interrupt came that both had at the same place of their ways: %s\n" (strings/Join told ", ")))
+
+    (== apart 0)))

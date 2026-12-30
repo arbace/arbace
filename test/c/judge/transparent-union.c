@@ -1,16 +1,16 @@
 /* { dg-do compile } */
 /* { dg-options "-std=gnu23" } */
 /* Queue 158: a redeclaration through a union parameter (c-typeck.cc's type_lists_compatible_p): a transparent union, or a
-   union with no name, of the other parameter's size with a member of its type. Reduced from torture-compile's pr34885.c
-   (a transparent typedef) and pr46866.c (an anonymous union, transparent). */
-struct sockaddr;
-typedef union {
-  const struct sockaddr *__restrict sa;
-} A __attribute__ ((__transparent_union__));
-extern int sendto (A addr);
-int sendto (const struct sockaddr *to) { return 0; }
-void destroy (union { void *this; } __attribute__ ((transparent_union)));
-void destroy (void *this);
+   union with no name, of the other parameter's size with a member of its type: a transparent typedef by either of its
+   members (unlock, enter), a transparent union with no name (lend). */
+struct key; struct card;
+typedef union { struct key *key; struct card *card; } pass __attribute__ ((transparent_union));
+int unlock (int, pass);
+int unlock (int, struct key *);
+int enter (pass, int);
+int enter (struct card *, int);
+void lend (union { struct card *card; long *tag; } __attribute__ ((transparent_union)));
+void lend (struct card *);
 union U { int *p; long *l; } __attribute__ ((transparent_union));
 void t1 (union U);
 void t1 (int *);

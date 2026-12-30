@@ -1,0 +1,170 @@
+(ns arbace.kernel.c2r.asmtext
+  "The symbols of an assembly text in AT&T's syntax (doc/core/SPEC.md §15.34): what c2r must know of a text it hands to Rust's asm!
+  and global_asm! whole. An internal function or object of the unit has a mangled Rust symbol, so its name in the text becomes a
+  `sym` operand; a word that only looks like it (a mnemonic after a prefix, a section's name, `@function`, a macro's argument, a
+  comment's word) must stay. The text is x86's as gas takes it, read no further than this needs; or aarch64's (arbace.c.target's :asm-text), where a
+  register, a condition, a barrier's or a system register's name is a word like any: a symbol is then what a directive, a branch or an address's
+  instruction names, or stands after `:lo12:` or `=`; `#` begins a number, not a comment, but at a line's start, and `//` is a comment."
+  (:require [arbace.c.target :as tgt]
+            [arbace.string :as str]))
+
+(def ^:private prefixes
+  "The words after which another mnemonic follows in one statement."
+  #{"lock" "rep" "repe" "repz" "repne" "repnz" "data16" "data32" "addr16" "addr32" "notrack" "bnd" "xacquire" "xrelease"
+    "cs" "ds" "es" "fs" "gs" "ss" "rex" "rex.w" "rex64"})
+
+(def ^:private nameless
+  "The directives none of whose operands is a symbol of the program: a macro's head and the loops over its arguments' heads, texts."
+  #{".macro" ".purgem" ".irp" ".irpc" ".ifc" ".ifnc" ".ifb" ".ifnb" ".error" ".warning" ".print" ".arch" ".code16" ".code32" ".code64"
+    ".altmacro" ".noaltmacro" ".exitm" ".endm" ".endr" ".ident" ".file" ".att_syntax" ".intel_syntax"})
+
+(def ^:private quoted-names
+  "The directives whose quoted operand is a symbol's name, not a text."
+  #{".quad" ".8byte" ".long" ".4byte" ".type" ".size" ".globl" ".global" ".local" ".weak" ".hidden" ".protected" ".internal" ".set" ".equ"})
+
+(def ^:private sectioned "The directives whose first operand is a section's name." #{".section" ".pushsection"})
+
+(def ^:private a64-named "aarch64's instructions one of whose operands is a label or a symbol's address." #"b|bl|b\.[a-z]+|bc\.[a-z]+|cbn?z|tbn?z|adrp?")
+(def ^:private a64-register #"(?i)[wxbhsdqv](?:[0-9]|[12][0-9]|3[01])|[wx]zr|w?sp|fp|lr")
+
+(defn pieces
+  "TEXT's pieces in order, [:sym NAME] where a symbol is named or defined, else [:text S]; the pieces' strings joined are TEXT (a
+  quoted symbol's quotes pieces of text beside it). A character of the private use area (U+E000 on) is an operand's place, the
+  caller's: text, no part of a name. Not symbols: a string's contents, a comment, a register, a directive, a statement's mnemonic
+  (that after a prefix too), a section's name, what follows `@` or `\\`, an argument's name (`type=`), a number and its suffix."
+  [^String text]
+  (let [n (.length text) a64 (= :aarch64 (tgt/target :asm-text))
+        comment-at? (fn [i] (if a64
+                              (or (and (= \/ (.charAt text (int i))) (< (inc (long i)) n) (= \/ (.charAt text (int (inc (long i))))))
+                                  (and (= \# (.charAt text (int i))) (str/blank? (subs text (inc (.lastIndexOf text "\n" (int i))) i))))
+                              (= \# (.charAt text (int i)))))
+        ;; an operand's word that is no symbol on aarch64: HEAD the statement's first word, I the word's place
+        a64-word? (fn [w head i]
+                    (and a64 (not (str/starts-with? (str head) ".")) (not= "=" head)
+                         (or (re-matches a64-register w)
+                             (not (or (re-matches a64-named (str head)) (re-find #":[a-z0-9_]+:$|=[ \t]*$" (subs text 0 i)))))))
+        run (fn [re i] (let [m (re-matcher re text)] (.region m (int i) n) (when (.lookingAt m) (.group m))))
+        letter? (fn [c] (or (<= (int \a) (int c) (int \z)) (<= (int \A) (int c) (int \Z)) (= \_ c)))
+        ;; HEAD: nil at a statement's start, else its first word; ARG: the operands' commas passed
+        step (fn [i head arg]
+               (let [c (.charAt text (int i))]
+                 (cond
+                   (or (= c \newline) (= c \;)) [[[:text (str c)]] nil 0]
+                   (= c \,) [[[:text ","]] head (inc (long arg))]
+                   (comment-at? i) [[[:text (run #"[^\n]*" i)]] head arg]
+                   (and (= c \/) (< (inc i) n) (= \* (.charAt text (int (inc i))))) [[[:text (run #"(?s)/\*.*?(\*/|\z)" i)]] head arg]
+                   (= c \") (let [q (run #"(?s)\"(?:\\.|[^\"\\])*\"?" i) w (second (re-matches #"\"([A-Za-z_.$][A-Za-z0-9_.$]*)\"" q))]
+                              [(if (and w (contains? quoted-names head)) [[:text "\""] [:sym w] [:text "\""]] [[:text q]]) (or head "") arg])
+                   (= c \') [[[:text (run #"'(\\.|.)?'?" i)]] head arg]
+                   (or (= c \@) (= c \\) (= c \%)) [[[:text (run #".[A-Za-z0-9_.$]*" i)]] (or head "") arg]
+                   (Character/isDigit c) (let [w (run #"[0-9][A-Za-z0-9_]*" i)]
+                                           ;; (a numeric label: a statement follows it)
+                                           (if (and (nil? head) (run #"\s*:" (+ i (count w)))) [[[:text (str w (run #"\s*:" (+ i (count w))))]] nil 0] [[[:text w]] (or head "") arg]))
+                   (or (letter? c) (= c \.))
+                   (let [w (run #"[A-Za-z0-9_.$]+" i) e (+ i (count w)) after (or (run #"[ \t]*" e) "")
+                         nx0 (when (< e n) (.charAt text (int e))) e2 (+ e (count after)) nx (when (< e2 n) (.charAt text (int e2))) nx2 (when (< (inc e2) n) (.charAt text (int (inc e2))))
+                         assign? (and (= \= nx) (not= \= nx2))]
+                     (cond
+                       (and (nil? head) (= \: nx)) [[(if (= "." w) [:text w] [:sym w]) [:text (str after ":")]] nil 0]
+                       (and (nil? head) assign?) [[(if (= "." w) [:text w] [:sym w])] "=" 0]
+                       (nil? head) [[[:text w]] (when-not (contains? prefixes (str/lower-case w)) (str/lower-case w)) 0]
+                       (a64-word? w head i) [[[:text w]] head arg]
+                       (or (= "." w) assign? (= \\ nx0) (and nx0 (<= 0xE000 (int nx0) 0xF8FF)) (contains? nameless head) (contains? sectioned head) (and (= ".type" head) (= 1 (long arg))))
+                       [[[:text w]] head arg]
+                       :else [[[:sym w]] head arg]))
+                   (Character/isWhitespace c) [[[:text (run #"[^\S\n]+" i)]] head arg]
+                   :else [[[:text (str c)]] (or head "") arg])))]
+    (loop [i 0 head nil arg 0 out []]
+      (if (>= i n)
+        out
+        (let [[ps h a] (step i head arg)]
+          (recur (long (+ i (reduce + (map #(count (second %)) ps)))) h a (into out ps)))))))
+
+(defn names "The symbols TEXT names, a set." [text] (set (for [[k w] (pieces text) :when (= :sym k)] w)))
+
+(def ^:private leaves "A word that leaves the section a text is in." #"(?i)\.(?:pushsection|popsection|section|previous|subsection|text|data|bss|struct)\b")
+(defn sections
+  "Where the asm TEXT writes, read by itself: {:names #{SECTION}, those that it goes to, :whole? whether it ends in the section it began in, leaves none that it didn't enter, and all of this was read}. Not read: a section's name that isn't plain, such a word where no statement begins (in a comment, a text, a macro's body, behind `{`), a loop or
+  an arm of an `.if` that ends in another section than it began in."
+  [^String text]
+  (let [strings (atom []) hidden? (volatile! false)
+        text (str/replace text #"(?s)\"((?:\\.|[^\"\\])*)\"" (fn [[_ in]] (when (re-find leaves in) (when-not (re-matches #"[\w.$-]+" in) (vreset! hidden? true))) (swap! strings conj in) (str "\"" (dec (count @strings)) "\"")))
+        named (fn [arg] (let [[_ q w] (re-find #"^\s*(?:\"([0-9]+)\"|([\w.$-]+))\s*(?:,|$)" arg) w (if q (nth @strings (parse-long q)) w)] (when (and w (re-matches #"[\w.$-]+" w)) w)))
+        dirs (for [line (str/split text #"\n") part (str/split line #";")] (str/replace part #"^(?:\s*(?:[\w.$]+|%[a-zA-Z]?(?:[0-9]+|\[\w+\]))+\s*:)*\s*" ""))
+        bad? (or @hidden? (re-find #"/\*" text) (some #(re-find leaves (str (second (re-find #"(?:#|//|\{)(.*)" %)))) (str/split text #"\n")))
+        same (fn [st [cur stack prev]] (when (and (= cur (:cur st)) (= stack (:stack st))) (if (= prev (:prev st)) st (assoc st :prev nil))))
+        ;; CUR and PREV the sections, nil one that isn't known, :own the one that the text began in
+        step (fn [{:keys [cur prev stack open names] :as st} d]
+               (let [[_ w arg] (re-find #"(?s)^\.(\w+)(.*)$" d) w (some-> w str/lower-case) go (fn [st n] (when n (assoc st :prev cur :cur n :names (conj names (first n))))) [[kind & at] & more] open]
+                 (cond (= "macro" kind) (cond (= "endm" w) (assoc st :open more) (or (= "macro" w) (re-find leaves d)) nil :else st)
+                       (nil? w) (when-not (re-find leaves d) st)
+                       (= "macro" w) (assoc st :open (cons ["macro"] open))
+                       (= "section" w) (go st (some-> (named arg) vector))
+                       (= "pushsection" w) (some-> (go st (some-> (named arg) vector)) (assoc :stack (cons [cur prev] stack)))
+                       (= "popsection" w) (when (and (seq stack) (or (nil? kind) (not= stack (second at)))) (let [[c p] (first stack)] (assoc st :cur c :prev p :stack (rest stack))))
+                       (= "previous" w) (when prev (assoc st :cur prev :prev cur))
+                       (= "subsection" w) (assoc st :prev cur :cur [(first cur) (str/trim arg)])
+                       (contains? #{"text" "data" "bss"} w) (go st [(str "." w)])
+                       (re-find leaves d) nil
+                       (str/starts-with? w "if") (assoc st :open (cons ["if" cur stack prev] open))
+                       (contains? #{"rept" "irp" "irpc"} w) (assoc st :open (cons ["rept" cur stack prev] open))
+                       (str/starts-with? w "else") (when (= "if" kind) (same st at))
+                       (= "endif" w) (when (= "if" kind) (some-> (same st at) (assoc :open more)))
+                       (= "endr" w) (when (= "rept" kind) (some-> (same st at) (assoc :open more)))
+                       :else st)))
+        st0 {:cur [:own] :prev nil :stack () :open () :names #{}}
+        [st names] (reduce (fn [[st names] d] (if-let [st* (step st d)] [st* (into names (:names st*))] (reduced [nil names]))) [st0 #{}] dirs)]
+    {:names (into (disj names :own) (keep (fn [d] (when-let [[_ arg] (re-find #"(?i)^\.(?:push)?section\b(.*)" d)] (named arg)))) dirs)
+     :whole? (boolean (and st (not bad?) (= [:own] (:cur st)) (empty? (:stack st)) (empty? (:open st))))}))
+(defn defines? "Whether TEXT gives the assembler a word of its own, or takes another file in, so that another text of the unit may mean another thing than it says: a macro that it doesn't take back (`.purgem`); of a FILE?-scope text any macro, and a symbol by `.set`, `.equ` or `=`." [text file?]
+  (boolean (or (re-find #"(?i)\.(?:include|altmacro)\b" text)
+               (if file? (re-find #"(?im)\.(?:macro|set|equ|equiv|eqv)\b|(?:^|[;:])[ \t]*[a-z_.$][\w.$]*[ \t]*==?(?!=)" text)
+                   (let [of (fn [w] (map second (re-seq (re-pattern (str "(?i)\\." w "\\s+([^\\s,;]+)")) text)))] (not= (sort (distinct (of "macro"))) (sort (distinct (of "purgem")))))))))
+(defn own-names "The symbols that the C template TEXT names by itself, not by an operand or a label of the C (`%l[far]`)." [text] (names (str/replace text #"%[A-Za-z]?(?:[0-9]+|\[[A-Za-z_0-9]+\])" "0")))
+(defn mentions "How often the C template TEXT has its operand I (its name NAME, or nil)." [text i name]
+  (count (re-seq (re-pattern (str "%[A-Za-z]?(?:" i "(?![0-9])" (when name (str "|\\[" (java.util.regex.Pattern/quote name) "\\]")) ")")) text)))
+
+(defn row
+  "Where the statement of the C template TEXT writes its operand I (its name NAME, or nil) into a section of data beside its own place: {:section S :delta D :bias B :plain P}, the operand's word D bytes after (D negative: before) one that holds a label of the
+  statement's code (`.long 1b - .`), that word's value B more than the label's distance from the word itself. P: the operand's word is the operand alone, or its distance from the word. nil where the text isn't that plain: no such words, a directive between them whose size isn't read here, a section by another way."
+  [^String text i name]
+  (let [a64 (= :aarch64 (tgt/target :asm-text))
+        ;; a string as long as its bytes, of no character that means anything here; a backslash in one whose bytes aren't counted
+        text (str/replace text #"(?s)\"((?:\\.|[^\"\\])*)\"" (fn [[w x]] (let [y (str/replace x #"\\(?:[0-7]{1,3}|[bfnrt\"\\])" "x")]
+                                                                 (cond (re-matches #"[A-Za-z0-9_.$ ]*" x) w (re-find #"[^ -~\t]|[\\%]" y) "\"\\\"" :else (str "\"" (apply str (repeat (count y) "x")) "\"")))))
+        text (-> text (str/replace #"(?s)/\*.*?\*/" " ") (str/replace (if a64 #"//[^\n]*|(?m)^[ \t]*#[^\n]*" #"#[^\n]*") ""))
+        key (re-pattern (str "%[A-Za-z]?(?:" i "(?![0-9])" (when name (str "|\\[" (java.util.regex.Pattern/quote name) "\\]")) ")"))
+        sizes {".long" 4 ".4byte" 4 ".int" 4 ".quad" 8 ".8byte" 8 ".xword" 8 ".short" 2 ".2byte" 2 ".hword" 2 ".byte" 1 ".word" (if a64 4 2)}
+        ;; :in the part the text is in, 0 the code; :parts each part's section, its bytes so far (nil: not known), its alignment; :labels {NUMBER [PART PLACE]}; :words
+        enter (fn [st s] (let [n (count (:parts st))] (assoc st :in n :before (:in st) :parts (conj (:parts st) {:section (str/replace (str/trim s) "\"" "") :at 0 :align 1}))))
+        word (fn [{:keys [in labels] :as st} e size]
+               (let [at (get-in st [:parts in :at]) [_ l dot m] (re-matches #"\(?\s*([0-9]+)b\s*\)?(?:\s*-\s*(?:(\.)|([0-9]+)b))?" e) [mp mat] (get labels m)
+                     bias (cond (nil? l) nil (nil? at) nil (not= 0 (first (get labels l))) nil (nil? m) 0 (and (= mp in) mat) (- (long at) (long mat)))]
+                 (-> st (update :words conj {:part in :at at :key (boolean (re-find key e)) :bias bias :plain (boolean (re-matches (re-pattern (str key "\\s*(?:-\\s*\\.)?")) (str/trim e)))}) (assoc-in [:parts in :at] (when at (+ (long at) (long size)))))))
+        step (fn step [{:keys [in] :as st} s]
+               (let [s (str/trim s) [_ l more] (re-matches #"(?s)([A-Za-z0-9_.$]+)\s*:(.*)" s) [_ d args] (re-matches #"(?s)(\S+)\s*(.*)" s) at (get-in st [:parts in :at])]
+                 (cond (= "" s) st
+                       l (step (assoc-in st [:labels l] [in at]) more)
+                       (= ".pushsection" d) (enter (update st :stack conj [in (:before st)]) (first (str/split args #",")))
+                       (= ".popsection" d) (if-let [[i b] (peek (:stack st))] (assoc st :in i :before b :stack (pop (:stack st))) (reduced nil))
+                       (= ".section" d) (enter st (first (str/split args #",")))
+                       (= ".previous" d) (if (:before st) (assoc st :in (:before st) :before in) (reduced nil))
+                       (contains? #{".text" ".data" ".bss" ".subsection" ".macro" ".rept" ".irp" ".irpc" ".org"} d) (reduced nil)
+                       (str/starts-with? d ".if") (reduced nil)
+                       (= 0 in) st
+                       (contains? sizes d) (reduce (fn [st e] (word st (str/trim e) (sizes d))) st (str/split args #","))
+                       (contains? #{".ascii" ".asciz" ".string"} d)
+                       (let [xs (re-seq #"\"([^\"]*)\"" args)]
+                         (assoc-in st [:parts in :at] (when (and at (not (str/includes? args "\\"))) (reduce + at (map #(+ (count (second %)) (if (= ".ascii" d) 0 1)) xs)))))
+                       (contains? #{".zero" ".skip" ".space"} d) (assoc-in st [:parts in :at] (when (and at (re-matches #"[0-9]{1,6}" (str/trim args))) (+ (long at) (long (parse-long (str/trim args))))))
+                       (contains? #{".balign" ".p2align" ".align"} d)
+                       (let [n (some-> (re-matches #"([0-9]{1,2})\s*" args) second parse-long) n (when n (if (or (= ".p2align" d) (and a64 (= ".align" d))) (bit-shift-left 1 (min 32 (long n))) n))]
+                         (cond (or (nil? n) (nil? at) (zero? (long n))) (assoc-in st [:parts in :at] nil)
+                               (zero? (long at)) (assoc-in st [:parts in :align] n)
+                               (and (<= (long n) (long (get-in st [:parts in :align]))) (zero? (rem (long at) (long n)))) st
+                               :else (assoc-in st [:parts in :at] nil)))
+                       :else (assoc-in st [:parts in :at] nil))))
+        st (reduce (fn [st s] (let [st (step st s)] (if (reduced? st) st (or st (reduced nil))))) {:in 0 :before nil :stack [] :parts [{:section nil :at nil}] :labels {} :words []} (str/split text #"[\n;]"))]
+    (first (for [k (:words st) :when (and (:key k) (:at k)) c (:words st) :when (and (:bias c) (= (:part c) (:part k)))
+                 :let [s (:section (nth (:parts st) (:part k)))] :when (not (re-find #"[%\\]" s))]
+             {:section s :delta (- (long (:at k)) (long (:at c))) :bias (:bias c) :plain (:plain k)}))))

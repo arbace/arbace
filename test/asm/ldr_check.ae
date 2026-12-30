@@ -1,0 +1,226 @@
+(ns asm.ldr-check
+  "bin/repr-asm ldr-check (khost-1226; doc/core/KERNEL-HOST-SURVEY.md §4): objects joined (arbace.asm.gldr), archives written (arbace.asm.ar) and objcopy's options
+  (arbace.asm.objcopy), held to what the pinned binutils 2.45.1 wrote. test/asm/ldr/NAME/ holds objects in assembly and ld.txt, `ld -r`'s object of them as arbace.asm.gld/dump
+  shows it, its SHA-256 last, and `prefix`, that of the object objcopy --prefix-symbols=own_ makes of it. test/asm/ar/calls.txt holds ar's calls, one after another in one
+  directory, want.txt the SHA-256 of the archive or the names each leaves, or `refused`. test/asm/gld/NAME/less.txt (norel.txt: without its relocations) holds that of ld's file without the sections .n1 and
+  .comment and the symbols named *1 or a*, for the links it is there for. test/asm/gld-retain/sections.txt holds the sections of three of ld's files, as readelf showed them. The controls: refusals by name, and each rule replaced by a plausible other one, which a fixture must tell."
+  (:require [arbace.string :as str]
+            [arbace.asm.amd64.obj :as obj]
+            [arbace.asm.ar :as ar]
+            [arbace.asm.dyn :as dyn]
+            [arbace.asm.elf :as elf]
+            [arbace.asm.gld :as gld]
+            [arbace.asm.gldr :as gldr]
+            [arbace.asm.ldscript :as ls]
+            [arbace.asm.obj :as o]
+            [arbace.asm.objcopy :as objcopy]))
+
+(defn- files [dir ext] (sort (for [^java.io.File f (.listFiles (java.io.File. ^String dir)) :when (str/ends-with? (.getName f) ext)] (.getName f))))
+(defn- write! [^String path ^bytes b] (.mkdirs (.getParentFile (java.io.File. path))) (with-open [o (java.io.FileOutputStream. path)] (.write o b)))
+(defn- read! ^bytes [^String path] (java.nio.file.Files/readAllBytes (.toPath (java.io.File. path))))
+(defn- sha [^bytes b] (str/join (map #(format "%02x" %) (.digest (java.security.MessageDigest/getInstance "SHA-256") b))))
+(defn- assemble
+  "The object of the file at PATH as GNU as makes it; without the note of what its code uses, which as adds, when the file's name begins with quiet_, and
+  without the empty line table as puts beside a .debug_info that has none and with an object's own names where they are first used, not last: ld's records
+  are of objects made before ours had either."
+  [path] (let [r (with-redefs [o/emit-gas-line! (constantly nil) o/late-name? (constantly false)] (obj/assemble-file path {:backend (cond-> {:gas true} (re-find #"/quiet_[^/]*$" path) (assoc :used-note false))}))] (or (:bytes r) (throw (ex-info (str path ": " (dissoc r :bytes)) {})))))
+(defn- objects! [dir work] (vec (for [f (files dir ".s") :let [o (str work "/" (str/replace f #"\.s$" ".o"))]] (do (write! o (assemble (str dir "/" f))) o))))
+(defn- link "One object of OBJS; without their debugging sections, as `ld -r -S`, when the fixture's name says so." ^bytes [objs] (gldr/link (:inputs (gld/parse-args (list* "-r" objs))) (boolean (some #(re-find #"-nodebug/" %) objs))))
+(defn- refusal [f] (try (f) "done" (catch arbace.lang.ExceptionInfo e (let [d (ex-data e)] (cond (:gld/refused d) (name (:gld/refused d)) (:objcopy/refused d) (name (:objcopy/refused d)) (:ar/refused d) "ar" (:gld/error d) "error" :else (throw e))))))
+
+(def ^:private less ["-w" "-R" ".n1" "--remove-section=.comment" "--strip-unneeded-symbol=*1" "--strip-unneeded-symbol=a*"])
+(def ^:private norel ["--remove-section=.rel*" "--remove-section=!.plai?" "--remove-section=.rel.*" "--remove-section=.pl*" "-w" "--strip-unneeded-symbol=sma*"])
+
+(defn- link-of
+  "The file of the test/asm/gld fixture N's link by ours, written under WORK."
+  [root work n]
+  (let [dir (str root "/test/asm/gld/" n) args (let [f (java.io.File. (str dir "/args"))] (if (.exists f) (str/split (str/trim (slurp f)) #"\s+") []))
+        os (vec (for [f (files dir ".s") :let [o (str work "/gld/" n "/" (str/replace f ".s" ".o"))]] (do (write! o (:bytes (obj/assemble-file (str dir "/" f) {}))) o)))
+        in (str work "/gld/" n "/l.elf")]
+    (write! in (gld/link (assoc (gld/parse-args (concat ["-m" "elf_x86_64" "-z" "max-page-size=0x1000" "--no-warn-rwx-segments" "--build-id=none"] args os)) :script (ls/read-script (slurp (str dir "/link.lds"))))))
+    in))
+
+(defn- kept-rows
+  "The sections of test/asm/gld-retain linked, joined and joined the other way round, as sections.txt says ld's: the header's EI_OSABI, then a section a line."
+  [root work]
+  (let [dir (str root "/test/asm/gld-retain") [a b] (objects! dir (str work "/retain"))
+        linked (gld/link (assoc (gld/parse-args ["-m" "elf_x86_64" "-z" "max-page-size=0x1000" "--no-warn-rwx-segments" "--build-id=none" "-z" "noexecstack" a b]) :script (ls/read-script (slurp (str dir "/link.lds")))))]
+    (vec (for [[what bs] [["link" linked] ["join" (link [a b])] ["back" (link [b a])]] :let [o (elf/read-object bs)]
+               row (cons ["abi" (:osabi (:header o))]
+                         (for [s (rest (:sections o))] (concat ((juxt :name :type) s) (map #(gld/hex (% s)) [:addr :offset :size]) [(:entsize s) (gld/hex (:flags s))] ((juxt :link :info :align) s))))]
+           (str/join " " (cons what row))))))
+
+(def ^:private kept-mutants
+  [["kept when any input is" #'gld/handed-on (fn [f] (fn [is info fl] (bit-or (long (f is info fl)) (if (some #(gld/on? (:flags %) gld/RETAIN) is) (long gld/RETAIN) 0))))]
+   ["never kept" #'gld/handed-on (fn [f] (fn [is info fl] (bit-and-not (long (f is info fl)) (long gld/RETAIN))))]
+   ["one section of what is to be kept and what isn't" #'gldr/retained? (fn [_] (constantly false))]
+   ["a header that never says GNU's" #'gldr/gnu-marked? (fn [_] (constantly false))]])
+
+(defn- lessened "The SHA-256 of the linked file IN without what `less`, or WORDS, names." [^String in & [words]]
+  (let [out (str in ".less")] (objcopy/run (concat (or words less) [in out])) (sha (read! out))))
+
+(defn- refusal-or [f] (try (f) (catch arbace.lang.ExceptionInfo e (ex-message e))))
+
+(defn- ar-files!
+  "The files the calls of ar name, under WORK."
+  [dir work]
+  (let [[one two none ab] (map #(assemble (str dir "/" % ".s")) ["one" "two" "none" "odd"])]
+    (doseq [f ["one.o" "d/a_name_longer_than_15.o" "abcdefghijklm.o" "name_of_16_chars" "abcdefghijk.o" "d/abcdefghijk.o"]] (write! (str work "/" f) one))
+    (doseq [f ["two.o" "d/two.o" "d/abcdefghijklm.o"]] (write! (str work "/" f) two))
+    (write! (str work "/none.o") none) (write! (str work "/odd.o") ab) (write! (str work "/text") (.getBytes "odd" "ISO-8859-1"))))
+
+(defn- calls
+  "What each call of calls.txt leaves, by ours."
+  [dir work]
+  (ar-files! dir work)
+  (vec (for [l (str/split-lines (slurp (str dir "/calls.txt")))
+             :let [ws (str/split l #" ") a (nth ws (if (re-find #"[iab]" (first ws)) 2 1))]]
+         (try (let [{bs :write ns :names} (ar/run work ws)]
+                (when bs (write! (str work "/" a) bs))
+                (sha (if ns (.getBytes ^String (str/join (map #(str % "\n") ns)) "ISO-8859-1") (read! (str work "/" a)))))
+              (catch arbace.lang.ExceptionInfo e (if (:ar/refused (ex-data e)) "refused" (throw e)))))))
+
+(def ^:private copies
+  "[ARGS, an object's text, its link's script, the sections the copy has, or its size, or the refusal's name]: what the recorded fixtures have none of (kernel-obj-read-1226)."
+  (let [two "SECTIONS { . = 0x1000; .text : { *(.text) } .data : AT(%s) { *(.data) } .comment 0 : { *(.comment) } .debug_info 0 : { *(.debug_info) } .debug_line 0 : { *(.debug_line) } /DISCARD/ : { *(*) } }"
+        text ".text\nnop\nnop\nnop\nnop\n.data\n.long 1\n.section .comment,\"\"\n.byte 1\n.section .debug_info,\"\"\n.byte 1\n.section .debug_line,\"\"\n.byte 2\n"]
+    [[["-S"] text (str/replace two "%s" "0x2000") ".text .data .comment .shstrtab"]
+     [["-S"] (str text ".section .gdb_index,\"\"\n.byte 1\n.section .gnu.debuglto_.debug_info,\"\"\n.byte 1\n")
+      (str/replace two "%s) { *(.data) }" "0x2000) { *(.data) } .gdb_index 0 : { *(.gdb_index) } .gnu.debuglto_.debug_info 0 : { *(.gnu.debuglto_.debug_info) }") ".text .data .comment .shstrtab"]
+     [["-R" ".comment"] text (str/replace two "%s" "0x2000") ".text .data .debug_info .debug_line .shstrtab"] ; (no symbol, no table: objcopy 2.45.1 of ld's link)
+     [["-R" ".comment"] (str text ".globl a\na:\n") (str/replace two "%s" "0x2000") ".text .data .debug_info .debug_line .symtab .strtab .shstrtab"]
+     [["-O" "binary"] text (str/replace two "%s" "0x2000") 4100]
+     [["-O" "binary"] text "PHDRS { a PT_LOAD; b PT_LOAD; } SECTIONS { . = 0x1000; .text : { *(.text) } :a .data 0x3000 : AT(0x5002) { *(.data) } :b /DISCARD/ : { *(*) } }" "overlap"]]))
+
+(defn- copy-of "What the copy ARGS makes of TEXT linked by SCRIPT, as `copies` says it." [work [args text script]]
+  (let [s (str work "/copy.s") in (str work "/copy.elf") out (str in ".out")]
+    (write! s (.getBytes ^String text "ISO-8859-1")) (write! (str s ".o") (assemble s))
+    (let [^bytes b (gld/link (assoc (gld/parse-args ["-m" "elf_x86_64" "-z" "max-page-size=0x1000" "--no-warn-rwx-segments" "--build-id=none" "-z" "noexecstack" (str s ".o")]) :script (ls/read-script script)))]
+      ;; two segments: the second's load address becomes 0x1002, inside the first, which neither ld nor ours links
+      (when (str/includes? script "PHDRS") (aset-byte b (+ 64 56 25) (unchecked-byte 0x10)))
+      (write! in b))
+    (let [end (refusal #(objcopy/run (concat args [in out])))]
+      (cond (not= end "done") end
+            (some #{"binary"} args) (alength (read! out))
+            :else (str/join " " (map :name (rest (:sections (elf/read-object (read! out))))))))))
+
+(def ^:private refusals
+  ;; the end, a file's text or two files'
+  [["common" ".comm c,4,4\n"]
+   ["section-flags" ".section .tdata,\"awT\",@progbits\n.long 1\n"]
+   ["section-flags" ".section wx,\"awx\",@progbits\n.long 1\n"]
+   ["section-flags" ".section one,\"a\",@progbits\n.long 1\n" ".section one,\"\",@progbits\n.long 1\n"]
+   ["section-flags" ".section one,\"aw\",@nobits\n.long 0\n" ".section one,\"aw\",@progbits\n.long 1\n"]
+   ["section-type" ".section tt,\"aw\",@progbits\n.long 1\n" ".section tt,\"aw\",@init_array\n.quad 1\n"]
+   ["script-name" ".section .gnu.warning.f,\"a\",@progbits\n.long 1\n"]
+   ["script-name" ".section .gnu.linkonce.t.f,\"ax\",@progbits\nf: nop\n" ".section .gnu.linkonce.t.f,\"ax\",@progbits\nf: nop\n"]
+   ["error" ".globl f\nf: nop\n" ".globl f\nf: nop\n"]
+   ["discarded" ".section .text.g,\"axG\",@progbits,g,comdat\nl: nop\n" ".section .text.g,\"axG\",@progbits,g,comdat\nl: nop\n.data\n.quad l\n"]
+   ["done" ".globl f\nf: nop\n" ".weak f\nf: nop\n"]])
+
+(def ^:private mutants
+  ;; the rule, its var, what stands in its place, the fixture that must tell
+  [["the frame before a gap as it was" #'gldr/grown (fn [_] (fn [s _] s)) "frames"]
+   ["the last frame with its padding" #'dyn/last-word? (fn [_] (constantly false)) "frames"]
+   ["debugging information behind .comment, as what else isn't loaded" #'gld/debug-section? (fn [_] (constantly false)) "unnamed"]
+   ["the global symbols in the order they were first seen" #'gld/table-order (fn [_] distinct) "groups"]
+   ["every note of properties" #'gldr/one-note (fn [_] (fn [_ s] s)) "names"]
+   ["a name in a dropped group's section as nothing in debugging information" #'gld/twin (fn [_] (constantly nil)) "twins"]
+   ["the last object's type" #'gld/joined-type (fn [_] (fn [_ new _ _] new)) "told"]
+   ["a property with no bit set written" #'gldr/said? (fn [_] (constantly true)) "naught"]
+   ["no property with no bit set" #'gldr/said? (fn [_] (fn [_ v] (not (zero? (long v))))) "naught"]
+   ["every group once" #'gldr/once? (fn [_] (constantly true)) "apart"]
+   ["entries of two sizes merged" #'gldr/alike? (fn [_] (constantly true)) "apart"]
+   ["a file's symbols without a file" #'gld/basename (fn [_] (constantly "")) "unnamed"]
+   ["the relocations in the files' order" #'gldr/by-place (fn [_] identity) "kinds"]])
+
+(def ^:private ar-mutants
+  ;; the calls (calls.txt, want.txt) must tell each
+  [["a thin archive's names as the call gives them" #'ar/relative (fn [_] (fn [_ to] to))]
+   ["a member by the whole path without P" #'ar/basename (fn [_] identity)]
+   ["no table of what the members define" #'ar/defined-names (fn [_] (constantly nil))]
+   ["a name of 16 bytes in its header" #'ar/in-table? (fn [_] (fn [thin nm] (boolean (or thin (> (count nm) 16)))))]
+   ["a name said twice twice in the table" #'ar/same-place? (fn [_] (constantly false))]
+   ["names shared in an ordinary archive too" #'ar/same-place? (fn [_] (fn [_ nm before] (= nm before)))]
+   ["a moved member's field without its own /" #'ar/thin-members (fn [f] (fn [b] (mapv #(subvec % 0 2) (f b))))]])
+
+(def ^:private objcopy-mutants
+  ;; and what must tell: a link lessened, its loaded bytes, an object with its names prefixed
+  [["what isn't in memory at no alignment" #'ls/align-up (fn [_] (fn [a _] a)) :less "counter"]
+   ["a name that ends another written again" #'gld/strings
+    (fn [_] (fn [ns] (let [o (java.io.ByteArrayOutputStream.) m (java.util.HashMap.)]
+                       (doseq [^String n (cons "" ns) :when (not (.containsKey m n))] (.put m n (.size o)) (let [b (.getBytes (str n "\u0000") "ISO-8859-1")] (.write o b 0 (alength b))))
+                       {:bytes (.toByteArray o) :at m}))) :less "counter"]
+   ["a symbol left when its section goes" #'objcopy/goes-too? (fn [_] (constantly false)) :less "counter"]
+   ["the loaded bytes by their addresses" #'gld/phdrs-of (fn [f] (fn [b] (mapv #(assoc (vec %) 4 (nth % 3)) (f b)))) :binary "segments"]
+   ["a prefixed object's sections at no alignment" #'ls/align-up (fn [_] (fn [a _] a)) :prefix "kinds"]])
+
+(def ^:private wanted "How many fixtures, calls of ar and their answers, and records of objcopy's there are." {:objects 14 :calls 34 :answers 34 :cut 1 :added 3})
+
+(defn -main
+  "ROOT WORK: the check. ROOT WORK objects: the objects of every fixture under WORK, for the recording; record NAME LD PREFIXED; ar-files."
+  [root work & [verb nm a b]]
+  (let [base (str root "/test/asm/ldr/") ar-dir (str root "/test/asm/ar") names (sort (for [^java.io.File f (.listFiles (java.io.File. base))] (.getName f)))
+        bad (atom 0) right (atom #{}) fail (fn [& xs] (swap! bad inc) (println (str "FAIL ldr-check " (str/join xs))))
+        shown (fn [^bytes ld ^bytes pre] (conj (gld/dump ld) (str "prefix " (sha pre))))]
+    (case verb
+      "objects" (do (doseq [n names] (println n (str/join " " (map #(last (str/split % #"/")) (objects! (str base n) (str work "/" n)))))) (ar-files! ar-dir (str work "/ar")))
+      "record" (spit (str base nm "/ld.txt") (str (str/join "\n" (shown (read! a) (read! b))) "\n"))
+      (let [objs (into {} (for [n names] [n (objects! (str base n) (str work "/" n))]))
+            check (fn [n] (gld/differences (let [b (link (objs n))] (shown b (objcopy/prefix b "own_"))) (str/split-lines (slurp (str base n "/ld.txt")))))]
+        (doseq [n names :let [ds (try (check n) (catch arbace.lang.ExceptionInfo e [(ex-message e)]))]]
+          (if (seq ds) (fail n ": " (count ds) " lines differ (< ours, > ld's)\n  " (str/join "\n  " (take 12 ds))) (swap! right conj n)))
+        ;; (asked of ld with 65,279 and 65,280 headers: in the second the header of the file says 0; too large to stand here)
+        (when-not (= [false true] (map @#'gldr/too-many? [65279 65280])) (fail "the most section headers a file's header can say"))
+        ;; (lists walked side by side end with the shorter, and a file that is gone asks nothing: how many there are is said here)
+        (let [lines #(count (str/split-lines (slurp (str ar-dir %)))) having (fn [f] (count (filter #(.isFile (java.io.File. (str base % f))) names)))
+              got {:objects (count names) :calls (lines "/calls.txt") :answers (lines "/want.txt") :cut (having "/cut.txt") :added (having "/added.txt")}]
+          (when-not (= wanted got) (fail "what is recorded: " got ", not " wanted)))
+        (doseq [[l got want] (map vector (str/split-lines (slurp (str ar-dir "/calls.txt"))) (calls ar-dir (str work "/ar")) (str/split-lines (slurp (str ar-dir "/want.txt"))))]
+          (when-not (= got want) (fail "ar " l ": " got ", not " want)))
+        (doseq [[n file words] [["counter" "less.txt" less] ["merge" "less.txt" less] ["relocs64-nodebug" "norel.txt" norel]]
+                :let [got (refusal-or #(lessened (link-of root work n) words)) want (str/trim (slurp (str root "/test/asm/gld/" n "/" file)))]]
+          (when-not (= got want) (fail "objcopy of " n " with less: " got ", not " want)))
+        ;; an object without a section of its own, by the record cut.txt
+        (doseq [n names :let [f (java.io.File. (str base n "/cut.txt"))] :when (.isFile f)]
+          (let [p (str work "/" n "/whole.o") got (refusal-or #(do (write! p (link (objs n))) (objcopy/run ["--remove-section=.debug_ours" p (str p ".cut")]) (sha (read! (str p ".cut")))))]
+            (when-not (= got (str/trim (slurp f))) (fail "objcopy of the object " n ": " got ", not " (str/trim (slurp f))))))
+        ;; an object with its first text added as a section, by the record added.txt; without the others' numbers of its tables moved another
+        (doseq [n names :let [f (java.io.File. (str base n "/added.txt"))] :when (.isFile f)]
+          (let [p (str work "/" n "/whole.o") add #(refusal-or (fn [] (write! p (link (objs n))) (objcopy/run ["--add-section" (str ".our=" base n "/a.s") p (str p ".more")]) (sha (read! (str p ".more")))))]
+            (when-not (= (add) (str/trim (slurp f))) (fail "objcopy --add-section of the object " n ": " (add) ", not " (str/trim (slurp f))))
+            (when (= (add) (with-redefs-fn {#'objcopy/behind-added? (constantly false)} add)) (fail "control: the tables' numbers left when a section is added: not caught by " n))))
+        ;; the loaded bytes hold no symbols: -S beside -O binary says nothing more
+        (let [in (link-of root work "counter2") out (str in ".bin")]
+          (objcopy/run ["-S" "-O" "binary" in out])
+          (when-not (str/includes? (slurp (str root "/test/asm/gld/counter2/objcopy.txt")) (str "binary " (sha (read! out)))) (fail "objcopy -S -O binary of counter2")))
+        (doseq [[k [end & texts]] (map-indexed vector refusals)]
+          (let [os (vec (for [[i t] (map-indexed vector texts) :let [s (str work "/refused/" k "-" i ".s")]] (do (write! s (.getBytes ^String t "ISO-8859-1")) (write! (str s ".o") (assemble s)) (str s ".o"))))
+                got (refusal #(link os))]
+            (when-not (= got end) (fail (pr-str texts) ": " got ", not " end))))
+        (doseq [c copies :let [got (copy-of work c)]] (when-not (= got (last c)) (fail "objcopy " (first c) ": " (pr-str got) ", not " (pr-str (last c)))))
+        (when (= "overlap" (with-redefs-fn {#'objcopy/overlap (constantly nil)} #(copy-of work (last copies)))) (fail "control: two sections at one place let pass: not caught"))
+        (when (= (last (first copies)) (with-redefs-fn {#'gld/debug-section? (constantly false)} #(copy-of work (first copies)))) (fail "control: -S with the debugging information left: not caught"))
+        (let [o (link (objs "names"))]
+          (doseq [[end args] [["option" ["--prefix-symbols=x" "-S"]] ["input-kind" ["-S"]] ["dump" ["--dump-section" ".nope=x"]] ["alone" ["--strip-unneeded-symbol=loc"]] ["symbols" []] ["option" ["-j" ".data"]]]]
+            (write! (str work "/o.o") o)
+            (let [got (refusal #(objcopy/run (concat args [(str work "/o.o") (if (= end "dump") "/dev/null" (str work "/o.out"))])))] (when-not (= got end) (fail "objcopy " args ": " got ", not " end)))))
+        (let [want (str/split-lines (slurp (str root "/test/asm/gld-retain/sections.txt"))) got (kept-rows root work)]
+          (doseq [[g w] (map vector (concat got (repeat (- (count want) (count got)) nil)) (concat want (repeat nil))) :when (not= g w)] (fail "gld-retain: " g ", not " w))
+          (doseq [[what v f] kept-mutants] (when (= want (with-redefs-fn {v (f @v)} (fn [] (try (kept-rows root work) (catch Exception _ nil))))) (fail "control: " what ": not caught by gld-retain"))))
+        (doseq [[what v f n] mutants]
+          ;; (caught only where the rule as it is gives ld's object)
+          (when-not (and (@right n) (with-redefs-fn {v (f @v)} (fn [] (try (seq (check n)) (catch arbace.lang.ExceptionInfo _ true))))) (fail "control: " what ": not caught by " n)))
+        (let [text (slurp (str ar-dir "/calls.txt")) want (str/split-lines (slurp (str ar-dir "/want.txt")))]
+          (when-not (= want (calls ar-dir (str work "/ar-as-it-is"))) (fail "control: ar: the calls as they are don't give what is recorded: no control counts"))
+          (doseq [[[what v f] k] (map vector ar-mutants (range))]
+            (when (with-redefs-fn {v (f @v)} (fn [] (= want (try (calls ar-dir (str work "/ar-" k)) (catch Exception _ nil))))) (fail "control: ar: " what ": not caught by a call"))))
+        (doseq [[what v f by n] objcopy-mutants]
+          (let [in (if (= by :prefix) (let [p (str work "/p.o")] (write! p (link (objs n))) p) (link-of root work n))
+                make #(try (case by :less (lessened in) :binary (sha (objcopy/binary (read! in) #{})) :prefix (sha (objcopy/prefix (read! in) "own_"))) (catch Exception _ nil))]
+            (when (= (make) (with-redefs-fn {v (f @v)} make)) (fail "control: objcopy: " what ": not caught by " n))))
+        (println (str "ldr-check: " (count names) " objects joined, " (count (str/split-lines (slurp (str ar-dir "/calls.txt")))) " calls of ar, the renamed symbols and sections to be kept against binutils 2.45.1's, "
+                      (+ 6 (count refusals)) " ends by name, " (+ 1 (count kept-mutants) (count mutants) (count ar-mutants) (count objcopy-mutants)) " mutants: " (if (zero? (long @bad)) "ok" (str @bad " failed"))))))
+    (flush)
+    (when (pos? (long @bad)) (System/exit 1))
+    (shutdown-agents)))

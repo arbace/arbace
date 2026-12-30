@@ -1,0 +1,290 @@
+(ns arbace.asm.genmake
+  "The files a Linux build has awk, bc, its own conf and make for, made without them (korc-1226; doc/core/KERNEL-HOST-SURVEY.md §6): the constants between the clock's ticks and seconds, the masks
+  of the processor's features a configuration takes for granted or leaves out, the instruction decoder's tables, the versions' headers, and the configuration as make, C and rustc read it. Written
+  from what each is for, from the texts a build has, and from what the kernel's scripts answer to inputs of our own (test/asm/genmake). The fixed words of a file are in none of our sources: they
+  are read, when a file is made, from the script that says them, the first argument of each function here (arbace.asm.said). An input that no such answer covers, and a script that writes other sentences than those
+  known of it, is refused by name."
+  (:require [arbace.asm.said :as said]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn refuse [cls what] (throw (ex-info (str what) {:gentext/refused cls})))
+
+;; ---- include/generated/timeconst.h: HZ ticks a second
+
+(defn- gcd [a b] (if (zero? b) a (recur b (mod a b))))
+
+(defn ticks
+  "The header that turns ticks into milli-, micro- and nanoseconds and back, for HZ ticks a second: N/D in lowest terms, and x*N/D as (x*MUL + ADJ) >> SHR, MUL the 32 bits that hold N/D best, rounded up. Which of
+  them, of which unit and in which order, SCRIPT says, in bc's language: a sentence's hole names the number it asks for and the ratio, hz a name in it."
+  [^String script ^long hz]
+  (let [what "timeconst.bc" ratio (fn [n d] (let [g (gcd n d)] [(quot n g) (quot d g)]))
+        fixed (fn [n d] (loop [s 0 n' (bigint n)] (let [m (quot (+' n' (dec d)) d)] (if (< m 0x80000000) (recur (inc s) (*' 2 n')) [m (quot (*' (dec d) (reduce *' 1N (repeat s 2))) d) s]))))
+        hex #(str/upper-case (.toString (biginteger %) 16)) number (fn [s] (if (= s "hz") hz (parse-long s)))
+        sts (said/sentences :bc script) _ (when (< (count sts) 12) (refuse :script (str what " writes " (count sts) " sentences")))
+        head (said/known what (subvec sts 0 10) [[] ["hz"] [] [] [] [] [] ["hz"] [] []]) [bogus] (said/known what (subvec sts 10 11) [[]])]
+    (when-not (<= 1 hz 5000000) (refuse :config (str "CONFIG_HZ=" hz)))
+    (str (str/join (map #(said/say % (map (constantly hz) (said/holes %))) head))
+         (if (= hz 1)
+           (said/say bogus [])
+           ;; OF: the ratio a multiplier was last said of, whose shift follows; HALF: the numerator said, whose denominator is next
+           (loop [[st & more] (subvec sts 11) of nil half nil acc []]
+             (if (nil? st) (if half (refuse :script (str what ": a numerator without its denominator")) (str/join acc))
+                 (let [[h & none] (said/holes st) [_ f n d] (when h (re-matches #"(fmul|fadj)\(s,(hz|[0-9]+),(hz|[0-9]+)\)" h)) [_ part] (when h (re-matches #"(hz|[0-9]+)/cd" h))
+                       next-half (when part (first (keep #(second (re-matches #"(hz|[0-9]+)/cd" (str %))) (mapcat said/holes (take 1 more)))))]
+                   (cond none (refuse :script (str what ": a sentence of two numbers"))
+                         (nil? h) (recur more of half (conj acc (said/say st [])))
+                         f (let [[n d] (ratio (number n) (number d)) [m adj] (fixed n d)] (recur more [n d] half (conj acc (said/say st [(hex (if (= f "fmul") m adj))]))))
+                         (and of (= h "s")) (recur more of half (conj acc (said/say st [(nth (apply fixed of) 2)])))
+                         (and part half) (recur more of nil (conj acc (said/say st [(second (ratio (number half) (number part)))])))
+                         (and part next-half) (recur more of part (conj acc (said/say st [(first (ratio (number part) (number next-half)))])))
+                         :else (refuse :script (str what ": a sentence of " h))))))))))
+
+;; ---- arch/x86/include/generated/asm/cpufeaturemasks.h
+
+(defn masks
+  "The header with the features the configuration CONFIG (.config's text) says every processor it is for has, and those it leaves out, as 32 bits a word, of the header HEADER that gives each feature its bit; in SCRIPT's words, awk's."
+  [^String script ^String header ^String config]
+  (let [[open define comment heads star names-on names-end word-of asks asks-open asked asks-none asks-close end]
+        (said/known "cpufeaturemasks.awk" (said/sentences :awk script) [[] [] [] ["s"] [] ["fstr"] ["fstr"] ["s" "i" "masks[i]"] ["s"] [] ["i" "s" "i"] [] [] []])
+        words (or (some-> (re-find #"(?m)^#define[ \t]+NCAPINTS[ \t]+([0-9]+)\b" header) second parse-long) (refuse :header "NCAPINTS isn't defined"))
+        ls (str/split-lines config) _ (when (re-find #"^CONFIG_" (str (first ls))) (refuse :config "a configuration that begins with an option"))
+        ;; (a feature that is another's name, or has a place the header reckons, would count otherwise or not at all)
+        bits (reduce (fn [m [l nm more]]
+                       (let [[_ w b] (or (re-find #"^[ \t]+\([ ]*([0-9]+)\*32[ ]*\+[ ]*([0-9]+)\)" more) (refuse :header (str "a feature's line: " l))) at (+ (* 32 (long (parse-long w))) (long (parse-long b)))]
+                         (when-not (and (< (long (parse-long b)) 32) (< at (* 32 (long words)))) (refuse :header (str "a feature's place: " l)))
+                         (when (m at) (refuse :header (str "two features of one place: " (m at) " and " nm)))
+                         (assoc m at nm)))
+                     (sorted-map) (re-seq #"(?m)^#define[ \t]+X86_FEATURE_([A-Za-z0-9_]+)(.*)$" header))
+        part (fn [kind]
+               (let [on (set (keep #(second (re-matches (re-pattern (str "CONFIG_X86_" kind "_FEATURE_([A-Za-z0-9_]+)=y")) %)) ls)) here (filter #(on (val %)) bits)
+                     value (fn [w] (reduce (fn [^long v [at _]] (if (= w (quot (long at) 32)) (bit-or v (bit-shift-left 1 (rem (long at) 32))) v)) 0 here))
+                     rows (reduce (fn [ls nm] (if (<= (+ (count (peek ls)) 1 (count nm)) 72) (conj (pop ls) (str (peek ls) " " nm)) (conj ls (str " " nm)))) [""] (map val here))
+                     used (filterv #(pos? (long (value %))) (range words)) say (fn [st & vs] (said/say st vs))]
+                 (str (say comment) (say heads kind) (say star) (str/join (map #(say names-on %) (pop rows))) (say names-end (peek rows))
+                      (str/join (for [w (range words)] (say word-of kind w (value w))))
+                      (say asks kind) (say asks-open) (str/join (for [w used] (say asked w kind w))) (say asks-none) (say asks-close))))]
+    (str (said/say open []) (said/say define []) (part "REQUIRED") (part "DISABLED") (said/say end []))))
+
+;; ---- arch/x86/lib/inat-tables.c: what the kernel's decoder must know of an opcode, from the map of the opcodes, whose head says how it is written
+
+(def ^:private remarks
+  "What may stand in parentheses behind an instruction; those of no effect with them: a ModRM byte's fields, a mode's width."
+  #{"66" "F3" "F2" "!F3" "66&F2" "v" "v1" "ev" "es" "evo" "xop" "i64" "o64" "d64" "f64" "!REX2" "REX2" "Prefix" "1A" "1B" "1C" "11B" "!11B" "10B" "01B" "00B" "000" "001" "010" "011" "100" "101" "110" "111" "W=0" "W=1"})
+
+(defn- attributes
+  "[WORDS REMARKS] of one instruction A of the opcode's line LINE: the decoder's words for it, in their order; GROUP gives a group its number, XOP? whether the table is one of XOP's;
+  IMMEDIATES and PREFIXES are the script's rows: the word for an operand that stands in the instruction, and for a prefix's name."
+  [a line group xop? {:keys [immediates prefixes]}]
+  (let [[_ nm more] (re-matches #"(\S+)\s*(.*)" a) ex (set (map second (re-seq #"\(([^)]*)\)" more)))
+        ops (remove #{""} (str/split (str/trim (str/replace more #"\([^)]*\),?" "")) #"[,\s]+")) [places imm] ((juxt filter remove) #(str/starts-with? % "O") (filter immediates ops))
+        _ (when-let [r (first (remove remarks ex))] (refuse :map (str "(" r ") in: " line)))
+        _ (when-let [o (first (remove immediates (filter #(re-find #"^[AIJLO][a-z]" %) ops)))] (refuse :map (str "an operand in the instruction that nobody knows, " o ", in: " line)))
+        ;; (the tool takes a second one behind a word of 16 bits, enter's, and behind a byte, extrq's)
+        _ (when (or (next (next imm)) (and (next imm) (not (and (= "Ib" (second imm)) (#{"Iw" "Ib"} (first imm)))))) (refuse :map (str "two immediates in: " line)))
+        ex? (fn [& xs] (some ex xs))]
+    [(remove nil?
+             [(when-let [i (first imm)] (immediates i)) (when (next imm) "INAT_SCNDIMM") (when-let [p (first places)] (immediates p))
+              (when (some #(re-find #"^([CDEGMNPQRSUVW][a-z]|T[012]|NTA)" %) ops) "INAT_MODRM")
+              (when (str/starts-with? nm "Grp") (str "INAT_MAKE_GROUP(" (group nm) ")"))
+              (when (ex? "f64" "d64") "INAT_FORCE64") (when (and (ex "i64") (not (str/includes? line "(o64)"))) "INAT_INV64") (when (ex "!REX2") "INAT_NO_REX2")
+              (when (= nm "ESC") "INAT_MODRM") (when (re-matches #"REX(\.[WRXB]+)?" nm) "INAT_MAKE_PREFIX(INAT_PFX_REX)")
+              (cond (or (ex "ev") (ex "es")) (str/join " | " (cond-> ["INAT_VEXOK" "INAT_EVEXONLY"] (ex "es") (conj "INAT_EVEX_SCALABLE"))) (ex "v") (str/join " | " ["INAT_VEXOK" "INAT_VEXONLY"])
+                    (or (ex "v1") (re-find #"^[vk]" nm)) "INAT_VEXOK" (or xop? (ex "xop")) "INAT_XOPOK")
+              (when (ex "Prefix") (str "INAT_MAKE_PREFIX(" (or (prefixes nm) (refuse :map (str "a prefix nobody knows: " line))) ")"))])
+     ex]))
+
+(defn- opcode
+  "The words of the opcode whose line is LINE by the table they stand in, 0 or one of the last prefixes 66, F3 and F2: {TABLE [WORDS]}."
+  [line group xop? rows]
+  (let [found (reduce (fn [m a]
+                        (let [[ws ex] (attributes a line group xop? rows) w (str/join " | " ws) last? (some ex ["66" "F3" "F2"])
+                              in (cond-> #{} (ex "66") (conj 1) (ex "F3") (conj 2) (ex "F2") (conj 3) (ex "!F3") (into [1 3]) (ex "66&F2") (conj 3) (and (some ex ["!F3" "66&F2"]) (not last?)) (conj 0))]
+                          (if (= w "") m
+                              (reduce (fn [m t] (update-in m [:of t] (fnil conj []) w))
+                                      (cond-> m (ex "REX2") (update-in [:of 0] (fnil conj []) "INAT_REX2_VARIANT") (seq in) (assoc :variant true))
+                                      (if (empty? in) [0] (sort in))))))
+                      {:of {}} (remove str/blank? (map str/trim (str/split line #" \| "))))]
+    (cond-> (:of found) (:variant found) (update 0 (fnil conj []) "INAT_VARIANT"))))
+
+(defn decoder
+  "The decoder's tables in C, of the text MAP of the opcodes' map; the words of the C text and the names of the tables are SCRIPT's, awk's."
+  [^String script ^String text]
+  (let [what "gen-insn-attr-x86.awk" rows {:immediates (said/rows script "imm_flag") :prefixes (said/rows script "prefix_num")} _ (when (some empty? (vals rows)) (refuse :script (str what " has no rows of operands or of prefixes")))
+        n4 (fn [x] (repeat 4 x)) ways ["etable[i,j]" "gtable[i,j]" "atable[i,j]"] row-shapes (conj (mapv #(vector "i" "j" %) ways) ["i" "xoptable[i]"])
+        sts (said/known what (said/sentences :awk script "print_table")
+                        (concat [[] [] :any ["$0"] ["$0"] ["name"] ["id" "tbl[id]"] []] (repeat 8 "print_table") [[] []] (mapcat (fn [r] [[] [] r []]) row-shapes) [[]] (apply concat (n4 [[] [] []])) [[] []] (butlast (mapcat (fn [r] [[] r []]) row-shapes)) [[] []]))
+        say (fn [i & vs] (said/say (nth sts i) vs)) named (said/known what (said/assigned :awk script "tname") [[] ["eid"] ["$2"] [] ["$2"] [] ["gid"]]) name-of (fn [i & vs] (said/say (named i) vs))
+        ;; the calls that print a table: four of a group's, four of the others, by the last prefix
+        heads (vec (for [{[_ nm form n] :args} (subvec sts 8 16)] (do (when-not (and (= 2 (count nm)) (string? (second nm)) (= 1 (count form)) (re-matches #"[^%]*%0?2?x" (str (first form)))) (refuse :script (str what ": a table's head"))) {:nm {:parts nm} :form (first form)})))
+        groups (volatile! {}) escapes (volatile! {}) group (fn [nm] (or (@groups nm) (let [n (inc (count @groups))] (vswap! groups assoc nm n) n)))
+        number (fn [^String s] (or (parse-long s) (refuse :map (str "no number: " s))))
+        hex (fn [s l] (try (Long/parseLong s 16) (catch NumberFormatException _ (refuse :map (str "a line of the map: " l)))))
+        ;; a table ends: its C, and where it stands in the arrays below
+        closed (fn [{:keys [group? title line of escape avx xop]}]
+                 (let [[kind n nm] (cond group? (let [n (or (@groups title) (refuse :map (str "a group no opcode names: " title)))] [:group n (name-of 6 n)])
+                                         escape (let [n (or (@escapes escape) (refuse :map (str "a table no opcode leads to: " escape)))] [:escape n (name-of 1 n)])
+                                         xop [:xop xop (name-of 4 xop)] avx [:avx avx (name-of 2 avx)] :else [:first 0 (name-of 3)])
+                       head (fn [^long t] (nth heads (+ (if group? 0 4) t))) first-of (fn [^String s] (subs s 0 (.indexOf s "[")))
+                       ts (for [t (range 4) :let [rows (into (sorted-map) (for [[op m] of :when (m t)] [op (m t)]))] :when (seq rows)] [t (said/say (:nm (head t)) [nm]) rows])]
+                   {:c (str (say (if group? 4 3) line)
+                            (str/join (for [[t nm rows] ts]
+                                        (str (say 5 nm) (str/join (for [[op ws] rows] (say 6 (format (:form (head t)) op) (str/join " | " ws)))) (say 7))))
+                            (say 16))
+                    :in (for [[t whole] ts :let [nm (first-of whole)] k (cond-> [kind] (and (= kind :escape) avx) (conj :avx)) :when (not (or (= k :first) (and (= k :xop) (pos? (long t)))))] [k n t nm])}))
+        [open made] (reduce (fn [[cur made] ^String l]
+                              (let [[_ key v] (re-matches #"(Table|GrpTable|Referrer|AVXcode|XOPcode):\s*(.*?)\s*" l) v (when-not (= v "") v)]
+                                (cond
+                                  (or (str/blank? l) (str/starts-with? l "#")) [cur made]
+                                  (#{"Table" "GrpTable"} key) (do (when (or cur (nil? v)) (refuse :map (str "a table in a table: " l))) [{:group? (= key "GrpTable") :title v :line l :of {}} made])
+                                  (nil? cur) (refuse :map (str "outside of a table: " l))
+                                  (= l "EndTable") [nil (conj made (closed cur))]
+                                  key (do (when (or (:group? cur) (and (= key "XOPcode") (:led cur))) (refuse :map (str "in a group, or a table already another's: " l)))
+                                          [(cond-> cur (= key "AVXcode") (assoc :led true) v (assoc ({"Referrer" :escape "AVXcode" :avx "XOPcode" :xop} key) (if (= key "Referrer") v (number v)))) made])
+                                  :else (let [[_ op line] (or (re-matches #"([0-9a-f]+):(|\s.*)" l) (refuse :map (str "a line of the map: " l))) op (hex op l) line (str/trim line)
+                                              _ (when (or (get-in cur [:of op]) (>= (long op) (if (:group? cur) 8 256))) (refuse :map (str "a second line of an opcode, or none's: " l)))
+                                              ws (if-let [[_ to] (re-matches #"escape # (.*)" line)]
+                                                   (do (when (@escapes to) (refuse :map (str "a second way to: " to))) (vswap! escapes assoc to (inc (count @escapes))) {0 [(str "INAT_MAKE_ESCAPE(" (@escapes to) ")")]})
+                                                   (opcode line group (:xop cur) rows))]
+                                          [(assoc-in cur [:of op] ws) made]))))
+                            [nil []] (str/split-lines text))
+        _ (when open (refuse :map (str "a table without an end: " (:title open))))
+        of (fn [k] (sort (keep (fn [[kind & more]] (when (= kind k) (vec more))) (mapcat :in made))))
+        arrays (map of [:escape :group :avx :xop]) row (fn [i k [n t c]] (if (= k 3) (say i n c) (say i n t c)))]
+    (str (say 0) (say 1) (str/join (map :c made)) (say 17)
+         (str/join (map-indexed (fn [k rows] (let [i (+ 18 (* 4 (long k)))] (str (say i) (say (+ i 1)) (str/join (map #(row (+ i 2) k %) rows)) (say (+ i 3))))) arrays))
+         (str/join (map say (range 34 49)))
+         (str/join (map-indexed (fn [k rows] (let [i (+ 49 (* 3 (long k)))] (str (say i) (str/join (map #(row (+ i 1) k %) rows)) (when (< (long k) 3) (say (+ i 2)))))) arrays))
+         (say 60) (say 61))))
+
+;; ---- drivers/tty/vt/consolemap_deftbl.c: the characters a console's glyphs stand for
+
+(defn font-map
+  "The table in C of the TEXT of a font's map: a line a glyph, 0xNN, and the characters it stands for, U+XXXX each. Ranges and `idem`, which the kernel's program knows, aren't done. In the words of
+  SCRIPT, the C source of that program: its last ten sentences."
+  [^String script ^String text]
+  (let [[head one end-row on-row comma units unit end-units on-units comma2]
+        (said/known "conmakehash.c" (vec (take-last 10 (said/sentences :c script))) [["fontlen"] [#"unicount"] [] [] [] ["nuni"] [#"unitable"] [] [] []])
+        table (fn [number end on-row comma xs] (str (str/join (said/say on-row []) (map #(str/join (said/say comma []) (map (fn [x] (said/say number [x])) %)) (partition-all 8 xs))) (said/say end [])))
+        glyphs (reduce (fn [m l]
+                         (let [[_ g us] (or (re-matches #"\s*0x([0-9a-fA-F]{1,2})((?:\s+U\+[0-9a-fA-F]{4})+)\s*(?:#.*)?" l) (refuse :map (str "a line of the font's map: " l)))]
+                           (update m (Long/parseLong g 16) (fnil into []) (map #(str/lower-case (second %)) (re-seq #"U\+([0-9a-fA-F]{4})" us)))))
+                       {} (remove #(re-matches #"\s*(#.*)?" %) (str/split-lines text)))
+        of (fn [g] (distinct (glyphs g))) all (mapcat of (range 256))]
+    (when (empty? all) (refuse :map "a font's map without a character"))
+    (str (said/say head [256]) (table one end-row on-row comma (map (comp count of) (range 256))) (said/say units [(count all)]) (table unit end-units on-units comma2 (map #(Long/parseLong % 16) all)))))
+
+;; ---- the versions' headers
+
+(defn- fits [^String s] (if (or (> (count s) 64) (re-find #"[\"\\\n]" s)) (refuse :version (str "not a version of 64 characters: " s)) s))
+
+(defn- by-recipe "The sentences the makefile MAKEFILE has its variable NAME write, as SHAPE says." [makefile name shape] (said/known name (said/sentences :sh (said/recipe "the makefile" makefile name)) shape))
+
+(defn release "include/generated/utsrelease.h, in the words of the sources' first makefile." [makefile r] (said/say (first (by-recipe makefile "filechk_utsrelease.h" [["KERNELRELEASE"]])) [(fits r)]))
+
+(defn version-code
+  "include/generated/uapi/linux/version.h, of the version V, PATCH and SUB (numbers), in the words of the sources' first makefile."
+  [makefile ^long v ^long patch ^long sub]
+  (let [[most code & more] (by-recipe makefile "filechk_version.h" [[#"255"] [#"SUBLEVEL"] [] ["VERSION"] ["PATCHLEVEL"] ["SUBLEVEL"]])]
+    (str (said/say (if (> sub 255) most code) [(+ (* v 65536) (* patch 256) (min sub 255))]) (str/join (map #(said/say % {"VERSION" v "PATCHLEVEL" patch "SUBLEVEL" sub}) more)))))
+
+(defn- on? "What the text of the configuration says of the option K: its words, without a string's quotes, or nil." [^String config k]
+  (when-let [[_ v] (re-find (re-pattern (str "(?m)^CONFIG_" k "=(.*)$")) config)] (str/replace v #"^\"|\"$" "")))
+
+(defn hz "CONFIG's clock ticks a second." [config] (or (some-> (on? config "HZ") parse-long) (refuse :config "no CONFIG_HZ")))
+
+(defn version "[VERSION PATCHLEVEL SUBLEVEL EXTRAVERSION] of the text of the sources' first makefile: three numbers and a string."
+  [makefile]
+  (let [of (fn [k] (str/trim (or (second (re-find (re-pattern (str "(?m)^" k "[ \t]*=(.*)$")) makefile)) (refuse :version (str "no " k)))))]
+    (conj (mapv #(or (parse-long (of %)) (refuse :version (str % " = " (of %)))) ["VERSION" "PATCHLEVEL" "SUBLEVEL"]) (of "EXTRAVERSION"))))
+
+(defn release-name
+  "include/config/kernel.release's name, of `version`'s answer, the texts FILES of the localversion files (the build's directory's in the order of their names, then the sources') and CONFIG: the version and what each adds. One that asks git for the
+  state of the sources is refused."
+  [[v patch sub more] files config]
+  (when (on? config "LOCALVERSION_AUTO") (refuse :version "CONFIG_LOCALVERSION_AUTO: the sources' state is git's to say"))
+  (doseq [f files] (when-not (re-matches #"[!-~]*\n?" f) (refuse :version (str "a localversion file of more than a word: " f))))
+  (str v "." patch "." sub more (str/join (map str/trim files)) (on? config "LOCALVERSION")))
+
+(defn build-version
+  "init/utsversion-tmp.h and include/generated/utsversion.h: the build's number N and date, and how the kernel of CONFIG shares the processor; in the words of MAKEFILE, init's."
+  [makefile config n date]
+  (said/say (first (by-recipe makefile "filechk_uts_version" [["utsver"]]))
+       [(let [s (str/join " " (remove nil? [(str "#" n) (when (on? config "SMP") "SMP") (cond (on? config "PREEMPT_RT") "PREEMPT_RT" (on? config "PREEMPT_DYNAMIC") "PREEMPT_DYNAMIC" (on? config "PREEMPT_BUILD") "PREEMPT") date]))]
+         (when (re-find #"[\"\\\n]" s) (refuse :version s)) (subs s 0 (min 64 (count s))))]))
+
+(defn compiled
+  "include/generated/compile.h: the MACHINE's name, who built it and where, and the compiler and the linker CONFIG was made for: the script asks the linker its name, here it is the one of binutils of the
+  version the configuration has. In the words of SCRIPT's here-document."
+  [script config machine by host]
+  (doseq [s [machine by host]] (when (re-find #"[\"\\\n]" (str s)) (refuse :version s)))
+  (let [ld (long (or (when (on? config "LD_IS_BFD") (some-> (on? config "LD_VERSION") parse-long)) (refuse :config "a linker that isn't binutils'")))]
+    (said/say (said/document "mkcompile_h" script "EOF")
+         {"UTS_MACHINE" machine "LINUX_COMPILE_BY" by "LINUX_COMPILE_HOST" host "CC_VERSION" (or (on? config "CC_VERSION_TEXT") (refuse :config "no CC_VERSION_TEXT"))
+          "LD_VERSION" (str "GNU ld (GNU Binutils) " (quot ld 10000) "." (rem (quot ld 100) 100) (when (pos? (rem ld 100)) (str "." (rem ld 100))))})))
+
+;; ---- the configuration for make, C and rustc: include/config/auto.conf, include/generated/autoconf.h and rustc_cfg
+
+(defn- outside-of-macros "The line L with what stands in $(...) taken out." [^String l]
+  (loop [i 0 depth 0 out (StringBuilder.)]
+    (if (>= i (count l)) (str out)
+        (let [c (.charAt l i)]
+          (cond (and (= c \$) (< (inc i) (count l)) (= \( (.charAt l (inc i)))) (recur (+ i 2) (inc depth) out)
+                (and (pos? depth) (= c \()) (recur (inc i) (inc depth) out)
+                (and (pos? depth) (= c \))) (recur (inc i) (dec depth) out)
+                :else (recur (inc i) depth (if (zero? depth) (.append out c) out)))))))
+
+(def ^:private attribute-words "The words a line of a Kconfig file may begin with that names options, or says something of them."
+  #{"config" "menuconfig" "depends" "select" "imply" "default" "def_bool" "def_tristate" "range" "bool" "tristate" "int" "hex" "string" "prompt" "visible" "if" "comment"})
+(def ^:private other-words #{"mainmenu" "menu" "endmenu" "endif" "choice" "endchoice" "modules" "transitional" "help" "source"})
+
+(defn options
+  "The options the Kconfig files name, in the order they are first named: from the file Kconfig on, READ giving a file's text by its name, ARCH the architecture's directory.
+  What a macro's call says isn't known here: one that gave an option's name would be a place where it is named, and none does in the kernel's files (their answers are y, n, numbers and strings)."
+  [read arch]
+  (let [seen (java.util.LinkedHashSet.) width (fn [^String l] (loop [i 0 w 0] (case (when (< i (count l)) (.charAt l i)) \space (recur (inc i) (inc w)) \tab (recur (inc i) (* 8 (inc (quot w 8)))) w)))
+        file (fn file [nm]
+               (loop [ls (seq (str/split-lines (read nm))) help nil] ; HELP: how far a help text stands in, :new before its first line
+                 (when-let [[^String l & more] ls]
+                   (let [blank? (str/blank? l) w (long (width l))]
+                     (cond
+                       (and help blank?) (recur more help)
+                       (and (= help :new) (pos? w)) (recur more w)
+                       (and (number? help) (>= w (long help))) (recur more help)
+                       (and (str/ends-with? l "\\") more) (recur (cons (str (subs l 0 (dec (count l))) " " (first more)) (next more)) nil)
+                       (or blank? (re-find #"^\s*#" l)) (recur more nil)
+                       (or (re-find #"^\s*[A-Za-z0-9_-]+\s*(:=|\+=|=)" l) (re-find #"^\s*\$\(" l)) (recur more nil) ; a macro, or a call of one
+                       :else
+                       (let [[_ word rest-of] (re-matches #"\s*(\S+)(.*)" l)]
+                         (cond
+                           (= word "help") (recur more :new)
+                           (= word "source") (do (file (-> (or (second (re-find #"\"([^\"]*)\"" rest-of)) (refuse :kconfig (str nm ": " l))) (str/replace "$(SRCARCH)" arch))) (recur more nil))
+                           (attribute-words word) (do (doseq [w (cond-> (re-seq #"[A-Za-z0-9_]+" (str/replace (str/replace (outside-of-macros rest-of) #"\"(\\.|[^\"\\])*\"|'[^']*'" " ") #"#.*" "")) (= word "depends") next)
+                                                              :when (not (#{"if" "y" "n" "m"} w))] (.add seen w))
+                                                      (recur more nil))
+                           (other-words word) (recur more nil)
+                           :else (refuse :kconfig (str nm ": a line of Kconfig: " l)))))))))]
+    (file "Kconfig")
+    (into {} (map-indexed (fn [i o] [o i])) seen)))
+
+(defn- bucket "Where conf keeps the option NM: the low 14 bits of its 32-bit FNV-1a." ^long [^String nm]
+  (let [bs (.getBytes nm "ISO-8859-1")]
+    (loop [i 0 h 2166136261]
+      (if (= i (alength bs)) (bit-and h 0x3fff) (recur (inc i) (bit-and 0xffffffff (* 0x01000193 (bit-xor h (bit-and 255 (long (aget bs i)))))))))))
+
+(defn configuration
+  "What the options CONFIG sets (.config's text) are for make, for C and for rustc: {:make :c :rustc}. They stand in the order conf walks its table of them: by `bucket`, and in one the last named first,
+  by NAMED, `options`' map. The heading is in the words of SCRIPT, conf's source."
+  [script ^String config named]
+  (let [title (or (second (re-find #"\A#\n# [^\n]*\n# (\S[^\n]*)\n#\n" config)) (refuse :config "no title")) ; (behind the heading's own words)
+        heads (said/known "confdata.c" (said/sentences :c (said/body "confdata.c" script "conf_write_heading")) [[#"prefix"] [#"decoration"] [#"decoration" #"prompt"] [#"postfix"]])
+        heading (fn [open before close] (str/join (map said/say heads [[open] [before] [before title] [close]])))
+        ls (remove #(or (str/blank? %) (str/starts-with? % "#")) (str/split-lines config))
+        os (for [l ls :let [[_ nm v] (or (re-matches #"CONFIG_([A-Za-z0-9_]+)=(y|m|-?[0-9]+|0x[0-9a-fA-F]+|\"[^\"\\]*\")" l) (refuse :config (str "a line of the configuration: " l)))]]
+             [nm v (or (named nm) (refuse :config (str "an option no Kconfig file names: " nm)))])
+        _ (when-not (or (empty? os) (apply distinct? (map first os))) (refuse :config "an option set twice"))
+        os (sort-by (fn [[nm _ n]] [(bucket nm) (- (long n))]) os) bare #(str/replace % #"^\"|\"$" "")]
+    {:make (str (heading "#" "#" "#") (str/join (for [[nm v] os] (str "CONFIG_" nm "=" (bare v) "\n"))))
+     :c (str (heading "/*" " *" " */") (str/join (for [[nm v] os] (str "#define CONFIG_" nm (case v "y" " 1" "m" "_MODULE 1" (str " " v)) "\n"))))
+     :rustc (str/join (for [[nm v] os] (str (when (#{"y" "m"} v) (str "--cfg=CONFIG_" nm "\n")) "--cfg=CONFIG_" nm "=\"" (bare v) "\"\n")))}))

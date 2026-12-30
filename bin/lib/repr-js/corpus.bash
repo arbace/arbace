@@ -200,7 +200,7 @@ corpus_selftest() {
     jscorp_root $n > "$t/o" 2>&1 && bad "root with no tree should fail" || { grep -q 'corpus fetch' "$t/o" && ok "no tree: refused, naming the fetch" || bad "no tree: message ($(cat "$t/o"))"; }
     jscorp_fetch $n "$t/repo" > "$t/o" 2>&1 && ok "fetch from a local repository" || bad "fetch ($(tail -3 "$t/o"))"
     [ "$(jscorp_root $n 2>&1)" = "$t/store/$n/$c" ] && ok "the fetched tree resolved" || bad "root after the fetch"
-    jscorp_fetch $n "$t/repo" 2>&1 | grep -q 'at the pin already' && ok "a second fetch does nothing" || bad "second fetch"
+    jscorp_fetch $n "$t/repo" > "$t/o" 2>&1 && grep -q 'at the pin already' "$t/o" && ok "a second fetch does nothing" || bad "second fetch"
     [ "$(git -C "$t/store/$n/$c" remote get-url origin)" = "file://$t/repo" ] && ok "origin set to the pin's URL" || bad "origin"
     # sparse
     JSC_SPARSE[sp]="/keep/"; JSC_COMMIT[sp]=$c; JSC_TREE[sp]=$tr; JSC_URL[sp]=file://$t/repo

@@ -369,7 +369,7 @@ Direction:
     `bin/lib/version.bash`'s `arbace_crop_paths` (the namespaces no executable embeds: repr/haskell, repr/rust, repr/ocaml, rsi's
     `arbace/rust`, llvmi's `arbace/llvm`, repr/asm, `arbace/asm/`, the shared TableGen `arbace/tablegen.ae` (MLS6 (a)), repr/wasm, `arbace/wasm/`, repr/js, `arbace/js/` (JS0, queue 658), and C++'s oracle check tools
     `arbace/repr/cpp/{ncheck,tcheck}.ae` and `arbace/repr/llvm/{mutate,expect}.ae`, W-P4 (a); the Go forms `go/arbace/{oicapi,expat,
-    pyexpat,hs,coreworlds,coreunits,corecheck,x86i,emu,mliri,rv64i,js,jsi,a64i,wai,cix86,corewasm,coreocaml,corepy,corehs,hscompiled}`, pyi's lazy modules `go/arbace/{pyssl,pysqlite3}` (`go/arbace/{pybz2,pylzma,pyzstd}` listed in goi's table since py-speed-1126,
+    pyexpat,hs,coreworlds,coreunits,corecheck,x86i,x86m,a64m,twin,emu,mliri,rv64i,js,jsi,a64i,wai,cix86,corewasm,coreocaml,corepy,corehs,hscompiled}`, pyi's lazy modules `go/arbace/{pyssl,pysqlite3}` (`go/arbace/{pybz2,pylzma,pyzstd}` listed in goi's table since py-speed-1126,
     out of `arbace_runtime_key` alone by `arbace_runtime_not`), OCaml's
     `jdk/ocaml/`, the crops' script libraries `bin/lib/{oi,repr-cpp,cppi,rsi,hsi,si,pyi,repr-haskell,repr-rust,repr-ocaml,repr-scheme,repr-python,repr-llvm,crops,repr-mlir,mliri,rv64i,rv64i-torture,repr-js,jsi,core,repr-wasm,wai}`), is left out by `gate_key`,
     `gate_rest_key`, `arbace_runtime_key`, `arbace_embedded_sources`, `arbace_javac_key` and `arbace_javac_rest_key`, and the audit's
@@ -466,6 +466,14 @@ Direction:
     (`arbace/tablegen.ae`, `arbace.tablegen`, shared with MLIR's crop since MLS6 (a))
     and x86i's and a64i's CPU runs (light drivers, `go/arbace/{x86i,a64i,emu}`); judged by the tests' own verdicts, no host assembler (llvm-mc only in the
     oracle tier); their gate steps are `test/gate/crops/asm.edn`'s (AX10).
+  - The kernel work (its limits: doc/core/LIMITS.md, "The kernel's C"; a check that needs its sources or a finished build is run by hand):
+    `arbace/kernel/c2r{.ae,/}`, kernel C printed as Rust (doc/core/SPEC.md §15; doc/core/KERNEL-IDIOM-SURVEY.md, KERNEL-RUST-RULES.md; `bin/lib/core/c2r-*`, the ABI's probe `tools/abiprobe/`);
+    `arbace/kernel/native{.ae,/}`, C units through our own back end into objects for amd64, arm64 and i386 (doc/core/KERNEL-NATIVE-SURVEY.md; `bin/lib/core/native-obj*`, `test/core/native-obj/`);
+    `arbace/asm/`, a build's tools: the linker with scripts and `ld -r` (`gld`, `gld_arm64`, `gldr`, `dyn`, `ldscript`), assembler sources as gcc takes them (`gccas`), `objcopy`, objtool's part
+    (`objtool`, `orc`, `regions`), BTF (`btf`, with `arbace/c/btf.ae`; doc/core/BTF.md), exports' versions (`symver`), the guard's place (`guard`), the build without make (`makefile`, `kmake`, `kunits`,
+    `kbuild`, `recorded`, `shell`, `said`, `made`, `gentext`, `genmake`), the last link (`vmlinux`, `linux`) (doc/core/KERNEL-LINK-SURVEY.md, KERNEL-HOST-SURVEY.md, doc/asm/KERNEL-OBJTOOL-SURVEY.md),
+    with what the tools answered in `asm/{kbuild,amd64,arm64}/` and `c/target-{aarch64,i386}/`; `bin/lib/kernel-{build,link,objects,objtool,hostprog,gcc-objects,modpost-check,xz}`, by hand (`tools/kernel-link/xz.c`);
+    the machines `go/arbace/x86m` and `go/arbace/a64m` and the comparison of two kernels' runs `go/arbace/twin` (doc/asm/KERNEL-EMU-SURVEY.md); the programs above a kernel: doc/core/KERNEL-USERLAND-SURVEY.md.
   - `arbace/repr/clojure{.ae,/}`: `arbace.repr.clojure`, Clojure's bridge (`doc/REPR-CLOJURE.md`;
     `bin/repr-clojure read`, `print`, `roundtrip`, `check`): Clojure source into Arbace's, the
     names of the vendored Clojure, `.clj`/`.cljc` into `.ae`, a table of rules for the dialects'
@@ -750,7 +758,7 @@ Direction:
   caches-table, arm64-host, repr-go-carry, core-control, core-scheme-sample, core-wasm-sample, core-ocaml-sample, core-go-sample,
   core-python-sample, core-js-sample, core-kernel, core-kernel-cstruct-sample, core-cstruct-units-sample, core-flat-sample,
   core-flat-compile-sample, core-kernel-llvm-sample, core-units-managed, core-inventory, core-asm-sample,
-  core-native-template-meaning, gate-tests-light): a crop's essential subset (`:essential-when-changed CROP`, its own paths the table's `:crop-paths CROP`:
+  core-native-template-meaning, gate-tests-light, quiet-grep): a crop's essential subset (`:essential-when-changed CROP`, its own paths the table's `:crop-paths CROP`:
   namespaces, Go forms, scripts, records, fragment) runs in it only when those paths, its declaration or its environment changed since
   its latest pass, else it is deferred to the night's gate (the plan's and the summary's `night`, "deferred: no change to the crop's
   paths"; no run, no failure, no pass; a step that runs wakes a deferred one it needs; `--rerun` and `GATE_CROP_DEFER=0` defer

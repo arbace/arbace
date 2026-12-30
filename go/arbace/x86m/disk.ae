@@ -1,0 +1,267 @@
+(in-ns 'go.arbace.x86m) (go/file "disk.go" :imports [
+
+
+    ^{:line 4} [binary "encoding/binary"]
+    ^{:line 5} [fmt "fmt"]])
+
+
+;; The disk (AddDisk): a virtio block device on virtio's MMIO transport (Virtual I/O Device 1.2, 4.2 and 5.2), version 2 of its registers, one
+;; queue, split rings; the kernel demo's (kernel-demo, vmm/disk.go at 29482ed), whose next change comes from here. The guest learns of
+;; it from its command line, "virtio_mmio.device=4K@0xd0000000:5", which Boot adds: there is no ACPI and no device tree here. What the guest
+;; writes stays in memory.
+;;
+;; A request is served where the queue is notified: complete before the guest's next instruction, so at the same place of its run each
+;; time. Nothing of the guest's is believed: a descriptor outside memory, a chain with a loop or a request of another shape ends the run
+;; by name.
+
+(go/const
+  ^{:line 18} [^{:val 3489660928} diskAddr 0xd0000000]
+  ^{:line 19} [^{:val 5} diskIRQ 5]
+  ^{:line 20} [^{:val 128} diskQueue 128] ; the most descriptors the queue may have
+
+  ^{:line 22} [^{:val 32} featRO (<< 1 5)] ; VIRTIO_BLK_F_RO
+  ^{:line 23} [^{:val 512} featFlush (<< 1 9)] ; VIRTIO_BLK_F_FLUSH
+  ^{:line 24} [^{:val 4294967296} featV1 (<< 1 32)])
+
+
+(go/type disk (struct
+    ^{:line 28 :tag (slice byte)} mem ^{:tag (slice byte)} data
+    ^{:line 29 :tag bool} ro
+    ^{:line 30 :tag (func [^bool level])} line
+
+    ^{:line 32 :tag uint32} devSel ^uint32 drvSel
+    ^{:line 33 :tag uint32} status ^uint32 isr
+    ^{:line 34 :tag uint32} num ^uint32 ready
+    ^{:line 35 :tag uint64} desc ^uint64 avail ^uint64 used
+    ^{:line 36 :tag uint16} seen
+    ^{:line 37 :tag (array 3 int)} requests)) ; reads, writes, flushes
+
+
+^{:go/end 46} (go/method features ^uint64 [^{:tag (* disk)} d]
+  (let [f (conv uint64 (bit-or featV1 featFlush))]
+    (when (.-ro d)
+      (set! f bit-or featRO))
+
+    ^{:line 45} f))
+
+
+^{:go/breaks [[5 79]] :go/end 80} (go/method read ^uint32 [^{:tag (* disk)} d ^uint64 off ^int size]
+  (switch off
+    (case [0x000]
+      (return 0x74726976)) ; "virt"
+    (case [0x004]
+      (return 2))
+    (case [0x008]
+      (return 2)) ; a block device
+    (case [0x00c]
+      (return 0x4d56444b)) ; "KDVM"
+    (case [0x010]
+      (when (> (.-devSel d) 1)
+        (return 0))
+
+      (return (conv uint32 (>> (.features d) (* 32 (.-devSel d))))))
+    (case [0x034]
+      (return diskQueue))
+    (case [0x044]
+      (return (.-ready d)))
+    (case [0x060]
+      (return (.-isr d)))
+    (case [0x070]
+      (return (.-status d)))
+    (case [0x0fc]
+      (return 0)))
+
+  (when (and (>= off 0x100) (< off 0x108)) ; the capacity, in sectors of 512; the rest of the configuration reads as zeros
+    (let [^{:tag (array 16 byte)} c (zero (array 16 byte))]
+      (.PutUint64 binary/LittleEndian (subslice c) (conv uint64 (/ (len (.-data d)) 512)))
+      (return (bit-and (.Uint32 binary/LittleEndian (subslice c (- off 0x100))) (conv uint32 (- ^uint32 (<< 1 (* 8 size)) 1))))))
+
+  0)
+
+
+^{:go/end 130} (go/method write [^{:tag (* disk)} d ^uint64 off ^uint32 v] :results [^error err]
+  ^{:go/breaks [[3 129]]} (let [part ^{:go/end 89} (fn [^{:tag (* uint64)} p ^bool high]
+        (if high
+          (set! @p (bit-or (bit-and @p 0xffffffff) (<< (conv uint64 v) 32)))
+
+          (set! @p (bit-or (bit-and-not @p 0xffffffff) (conv uint64 v)))))]
+
+
+    (switch off
+      (case [0x014]
+        (set! (.-devSel d) v))
+      (case [0x020]
+        (when (or (and (> (.-drvSel d) 1) (!= v 0)) (and (<= (.-drvSel d) 1) (!= (bit-and-not (<< (conv uint64 v) (* 32 (.-drvSel d))) (.features d)) 0)))
+          (return (fmt/Errorf "the driver takes features %#x (word %d) that were not offered" v (.-drvSel d)))))
+
+      (case [0x024]
+        (set! (.-drvSel d) v))
+      (case [0x030]
+        (when (!= v 0)
+          (return (fmt/Errorf "queue %d of one" v))))
+
+      (case [0x038]
+        (set! (.-num d) v))
+      (case [0x044]
+        (when (and (== v 1) ^:go/paren (or (== (.-num d) 0) (> (.-num d) diskQueue) (!= (bit-and (.-num d) (- (.-num d) 1)) 0)))
+          (return (fmt/Errorf "a queue of %d" (.-num d))))
+
+        (set! (.-ready d) v))
+      (case [0x050]
+        (return (.serve d)))
+      (case [0x064]
+        (set! (.-isr d) bit-and-not v)
+        (when (== (.-isr d) 0)
+          ((.-line d) false)))
+
+      (case [0x070]
+        (when [(set! (.-status d) v)] (== v 0) ; reset
+          (set! (values (.-num d) (.-ready d) (.-desc d) (.-avail d) (.-used d) (.-seen d) (.-isr d)) (values 0 0 0 0 0 0 0))
+          ((.-line d) false)))
+
+      (case [0x080 0x084]
+        (part (addr (.-desc d)) (!= (bit-and off 4) 0)))
+      (case [0x090 0x094]
+        (part (addr (.-avail d)) (!= (bit-and off 4) 0)))
+      (case [0x0a0 0x0a4]
+        (part (addr (.-used d)) (!= (bit-and off 4) 0))))
+
+    nil))
+
+
+^{:go/end 137} (go/method at [^{:tag (* disk)} d ^uint64 addr ^uint64 n] :results [(slice byte) error]
+  (when [size (conv uint64 (len (.-mem d)))] (or (> addr size) (> n (- size addr)))
+    (return nil (fmt/Errorf "%d bytes at %#x are no memory" n addr)))
+
+  (return (subslice (.-mem d) addr (+ addr n)) nil))
+
+
+(go/type piece (struct
+    ^{:line 140 :tag (slice byte)} b
+    ^{:line 141 :tag bool} device)) ; the device writes it
+
+
+
+^{:go/end 201} (go/method serve "serve answers every request in the available ring.\n" ^error [^{:tag (* disk)} d]
+  (when (== (.-ready d) 0)
+    (return (fmt/Errorf "a notification of a queue that is not ready")))
+
+  (let [(values le n) (values binary/LittleEndian (conv uint64 (.-num d)))
+      (values desc err) (.at d (.-desc d) (* 16 n))]
+    (when (!= err nil)
+      (return err))
+
+    (let [(values avail ^:assign err) (.at d (.-avail d) (+ 6 (* 2 n)))]
+      (when (!= err nil)
+        (return err))
+
+      (let [(values used ^:assign err) (.at d (.-used d) (+ 6 (* 8 n)))]
+        (when (!= err nil)
+          (return err))
+
+        ^{:go/breaks [[4 200]]} (let [done false]
+          (for [] (!= (.-seen d) (.Uint16 le (subslice avail 2))) (inc! (.-seen d))
+            (let [head (.Uint16 le (subslice avail (+ 4 (* 2 (% (conv uint64 (.-seen d)) n)))))
+                ^{:line 165 :tag (slice piece)} chain (zero (slice piece))]
+              (for [(values i left) (values head n)] _ (dec! left)
+                (when (or (>= (conv uint64 i) n) (== left 0))
+                  (return (fmt/Errorf "a chain that leaves the table or does not end")))
+
+                (let [e (subslice desc (* 16 (conv uint64 i)))
+                    (values b err) (.at d (.Uint64 le e) (conv uint64 (.Uint32 le (subslice e 8))))]
+                  (when (!= err nil)
+                    (return err))
+
+                  (let [flags (.Uint16 le (subslice e 12))]
+                    (when (!= (bit-and flags 4) 0)
+                      (return (fmt/Errorf "an indirect table, which was not offered")))
+
+                    (set! chain (append chain (lit piece b (!= (bit-and flags 2) 0))))
+                    (when (== (bit-and flags 1) 0)
+                      (break))
+
+                    (set! i (.Uint16 le (subslice e 14))))))
+
+              (let [(values wrote err) (.request d chain)]
+                (when (!= err nil)
+                  (return err))
+
+                (let [at (.Uint16 le (subslice used 2))
+                    ^{:line 190} u (subslice used (+ 4 (* 8 (% (conv uint64 at) n))))]
+                  (.PutUint32 le u (conv uint32 head))
+                  (.PutUint32 le (subslice u 4) (conv uint32 wrote))
+                  (.PutUint16 le (subslice used 2) (+ at 1)) ; the guest does not run meanwhile: no barrier is needed
+                  (set! done true)))))
+
+          (when (and done (== (bit-and (.Uint16 le avail) 1) 0))
+            (set! (.-isr d) bit-or 1)
+            ((.-line d) true))
+
+          nil)))))
+
+
+
+^{:go/end 254} (go/method request "request serves one chain: a header of 16 bytes, the data, a status byte. It returns how many bytes it wrote into the guest's memory.\n" [^{:tag (* disk)} d ^{:tag (slice piece)} chain] :results [int error]
+  (let [last (- (len chain) 1)]
+    (when (or (< last 1) (!= (len (.-b (aget chain 0))) 16) (.-device (aget chain 0)) (!= (len (.-b (aget chain last))) 1) (not (.-device (aget chain last))))
+      (return 0 (fmt/Errorf "a request of another shape (%d pieces)" (len chain))))
+
+    (let [kind (.Uint32 binary/LittleEndian (.-b (aget chain 0)))
+        ^{:line 210} sector (.Uint64 binary/LittleEndian (subslice (.-b (aget chain 0)) 8))
+        (values status wrote) (values (conv byte 0) 1)
+        (values ^:const ^{:val 1} ioerr ^:const ^{:val 2} unsupported) (values 1 2)]
+      (switch kind
+        (case [0 1] ; to read, to write
+          (inc! (aget (.-requests d) kind))
+          (when (and (== kind 1) (.-ro d))
+            (set! status ioerr)
+            (break))
+
+          (when (> sector (conv uint64 (/ (len (.-data d)) 512)))
+            (set! status ioerr)
+            (break))
+
+          (let [at (* sector 512)]
+            (range [_ p (subslice chain 1 last)]
+              (when (!= (.-device p) (== kind 0))
+                (return 0 (fmt/Errorf "data of request %d in the other direction" kind)))
+
+              (when (> (conv uint64 (len (.-b p))) (- (conv uint64 (len (.-data d))) at))
+                (set! status ioerr)
+                (break))
+
+              (if (== kind 0)
+                (set! wrote + (copy (.-b p) (subslice (.-data d) at)))
+
+                (copy (subslice (.-data d) at) (.-b p)))
+
+              (set! at + (conv uint64 (len (.-b p)))))))
+
+        (case [4] ; flush
+          (inc! (aget (.-requests d) 2)))
+        (case [8] ; its name, 20 bytes
+          (when (or (!= last 2) (not (.-device (aget chain 1))))
+            (return 0 (fmt/Errorf "a request for the name of another shape")))
+
+          (clear (.-b (aget chain 1)))
+          (copy (.-b (aget chain 1)) "kdvmm")
+          (set! wrote + (len (.-b (aget chain 1)))))
+        (default
+          (set! status unsupported)))
+
+      (aset (.-b (aget chain last)) 0 status)
+      (return wrote nil))))
+
+
+
+^{:go/breaks [[6 267]] :go/end 268} (go/method AddDisk "AddDisk plugs in a disk of data's bytes, which the guest may read and, unless ro, write; before Boot.\n" ^error [^{:tag (* Machine)} m ^{:tag (slice byte)} data ^bool ro]
+  (when (or (== (len data) 0) (!= (% (len data) 512) 0))
+    (return (fmt/Errorf "%d bytes are no disk of whole sectors" (len data))))
+
+  (set! (.-disk m) (addr (lit disk :mem (.-Mem m) :data data :ro ro :line ^{:go/end 266} (fn [^bool level]
+          (when level
+            (.raise (aget (.-pic m) 0) diskIRQ)
+            (set! (.-Attn (.-Sys (.-CPU m))) true))))))
+
+
+  nil)

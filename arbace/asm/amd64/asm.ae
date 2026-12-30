@@ -84,6 +84,9 @@
 (def ^:dynamic *t* nil)
 ;; .code16gcc: 16-bit mode, matched as 32-bit (X86AsmParser's Code16GCC)
 (def ^:dynamic *gcc* false)
+;; kasm-1226: the encodings GNU as chooses where they are not llvm-mc's: a symbolic immediate never in the short form, no VEX prefix
+;; shortened by exchanging the sources of a commutative instruction
+(def ^:dynamic *gas* false)
 ;; the statement's syntax: Intel's forms (arbace.repr.asm.amd64.intel, the operands in the text's order) when true (AX3)
 (def ^:dynamic *intel* false)
 ;; the matcher's variant: MatchTable0 (AT&T) or MatchTable1 (Intel), with its mnemonic aliases
@@ -116,6 +119,16 @@
 ;; operands' own calculator (InfixCalculator's IC_RSHIFT, an int64_t's)
 (def ^:dynamic *ashr* false)
 
+(defn equated-reg
+  "The name of the register the expression `x` is, written (`(pct rsp)`) or through symbols equated to it (`.set r, %rsp`), in lower
+  case, or nil (kasm-1226)."
+  [x syms]
+  (loop [x x n 0]
+    (let [s (cond (symbol? x) (name x) (and (seq? x) (= 'sym (first x))) (str (second x)))]
+      (cond s (when-let [v (get syms s)] (when (< n 32) (recur v (inc n))))
+            (and (seq? x) (#{'reg 'pct} (first x)) (= 2 (count x))) (str/lower-case (str (second x)))
+            :else nil))))
+
 (defn const-value
   "The integer value of the expression `e` with the constant symbols `syms`, or nil when it is symbolic."
   [e syms]
@@ -129,14 +142,19 @@
         (when-let [x (const-value a syms)]
           (case op - (unchecked-negate (long x)) + x bnot (bit-not x) lnot (if (zero? x) 1 0) nil))
         (let [x (const-value a syms) y (const-value b syms)]
-          (when (and x y (#{'+ '- '* '/ '% '<< '>> '| '& 'xor 'ornot '== '!= '< '<= '> '>= '&& '||} op))
+          (or (when (and x y (#{'+ '- '* '/ '% '<< '>> '| '& 'xor 'ornot '== '!= '< '<= '> '>= '&& '||} op))
             (case op
               + (unchecked-add (long x) (long y)) - (unchecked-subtract (long x) (long y)) * (unchecked-multiply (long x) (long y)) / (when-not (zero? y) (quot x y)) % (when-not (zero? y) (rem x y))
-              << (bit-shift-left x y) >> (if *ashr* (bit-shift-right x y) (unsigned-bit-shift-right x y)) | (bit-or x y) & (bit-and x y) xor (bit-xor x y)
+              ;; (a count past the word's bits: llvm-mc takes it modulo 64, GNU as warns and makes 0, which is refused here)
+              << (when (or (not *gas*) (<= 0 (long y) 63)) (bit-shift-left x y)) >> (when (or (not *gas*) (<= 0 (long y) 63)) (if *ashr* (bit-shift-right x y) (unsigned-bit-shift-right x y))) | (bit-or x y) & (bit-and x y) xor (bit-xor x y)
               ornot (bit-or x (bit-not y))
               == (if (= x y) -1 0) != (if (= x y) 0 -1) < (if (< x y) -1 0) <= (if (<= x y) -1 0)
               > (if (> x y) -1 0) >= (if (>= x y) -1 0) && (if (and (not (zero? x)) (not (zero? y))) 1 0)
-              || (if (or (not (zero? x)) (not (zero? y))) 1 0))))))
+              || (if (or (not (zero? x)) (not (zero? y))) 1 0)))
+          ;; two registers compared (`.if \r == %rsp`): X86MCExpr::isEqualTo in MCBinaryExpr's evaluation, gas alike (kasm-1226, test/asm/gas/symbols.s)
+          (when (#{'== '!=} op)
+            (let [ra (equated-reg a syms) rb (equated-reg b syms)]
+              (when (and ra rb) (if (= (= op '==) (= ra rb)) -1 0))))))))
     :else nil))
 
 ;; ---------------------------------------------------------------------------------------------------------------------
@@ -218,6 +236,12 @@
         [base index] (if (and (#{"SI" "DI"} base) (#{"BX" "BP"} index)) [index base] [base index])]
     [base index]))
 
+(defn- name-alone?
+  "Whether the address `m` as read is a name and nothing else but a mask beside it, so a register where the name is equated to one
+  (`R{%k1}{z}`: aes-ctr-avx-x86_64.S; not in parentheses, `(R)`)."
+  [m]
+  (and (contains? m :disp) (every? #{:disp :k :z} (keys m))))
+
 (defn- operands
   "The X86Operands of the form's operands (the SDM's order in the form, the text's here: AT&T's reversed, Intel's as they
   are); `mn` the mnemonic (Intel's jmp and call: a bracketed or sized memory operand is no direct branch target)."
@@ -226,11 +250,12 @@
         (fn [x]
           (let [deco (fn [m] (concat (when-let [k (:k m)] [{:k :tok :t "{"} {:k :reg :reg (reg-of (list 'reg k))} {:k :tok :t "}"}])
                                      (when (:z m) [{:k :tok :t "{z}"}])))
-                eq-reg (when (and (= 'mem (first x)) (= [:disp] (keys (second x))) (symbol? (:disp (second x))))
-                         (let [v (get syms (name (:disp (second x))))]
-                           (when (and (seq? v) (#{'reg 'pct} (first v)) (= 2 (count v))) (reg-of (list 'reg (second v))))))]
+                ;; a symbol equated to a register (`v = %ecx`: its value (pct ecx)), as X86AsmParser reads it; one assigned again
+                ;; after a use stands here as its value of now (o/resolve-expr; kasm-1226: it had been refused)
+                eq-reg-of (fn [e] (when-let [r (equated-reg e syms)] (reg-of (list 'reg (symbol r)))))
+                eq-reg (when (and (= 'mem (first x)) (name-alone? (second x))) (eq-reg-of (:disp (second x))))]
             (if eq-reg
-              (do (check-reg-mode eq-reg mode) [{:k :reg :reg eq-reg}])
+              (do (check-reg-mode eq-reg mode) (cons {:k :reg :reg eq-reg} (deco (second x))))
             (case (first x)
               reg (let [r (reg-of x) m (first (filter map? (rest x)))]
                     (check-reg-mode r mode)
@@ -259,19 +284,16 @@
                          (.startsWith t "r") (fail "Invalid rounding mode.")
                          :else (fail "unknown token in expression")))
               mem (let [m (second x)
-                        ;; a symbol equated to a register (`v = %ecx`: its value (pct ecx)), as X86AsmParser reads it
-                        reg-val (fn [v] (when (and (seq? v) (#{'reg 'pct} (first v)) (= 2 (count v))) (reg-of (list 'reg (second v)))))
                         rg (fn [r] (cond (nil? r) nil
-                                         (and (seq? r) (= 'asm/eq (first r))) (or (reg-val (get syms (name (second r)))) (fail "invalid register name"))
+                                         (and (seq? r) (= 'asm/eq (first r))) (or (eq-reg-of (second r)) (fail "invalid register name"))
                                          :else (reg-of (list 'reg r))))
                         ;; `%fs:(v_ecx)`: a register equate in the parentheses, read as the displacement, is the base
-                        eq-base (when (and (nil? (:base m)) (nil? (:index m)) (symbol? (:disp m)))
-                                  (reg-val (get syms (name (:disp m)))))
+                        eq-base (when (and (nil? (:base m)) (nil? (:index m)) (contains? m :disp)) (eq-reg-of (:disp m)))
                         m (if eq-base (-> m (assoc :base (list 'asm/eq (:disp m))) (dissoc :disp)) m)
                         base (rg (:base m)) index (rg (:index m))
                         [base index] (if *intel* (intel-mem base index (contains? m :scale)) [base index])
                         seg (cond (:seg m) (reg-of (list 'reg (:seg m)))
-                                  (:segsym m) (or (reg-val (get syms (name (:segsym m)))) (fail "invalid register name")))
+                                  (:segsym m) (or (eq-reg-of (:segsym m)) (fail "invalid register name")))
                         scale (if (contains? m :scale) (const-value (:scale m) syms) 1)
                         disp (if (contains? m :disp) (:disp m) 0)
                         disp (if *intel* (intel-value disp syms) disp)]
@@ -325,9 +347,9 @@
         mm (fn [s] (mem? o s))]
     (case m
       "isImm" imm?
-      "isImmSExti16i8" (and imm? (or (nil? v) (s16i8? v)))
-      "isImmSExti32i8" (and imm? (or (nil? v) (s32i8? v)))
-      "isImmSExti64i8" (and imm? (or (nil? v) (int8? v)))
+      "isImmSExti16i8" (and imm? (if (nil? v) (not *gas*) (s16i8? v)))
+      "isImmSExti32i8" (and imm? (if (nil? v) (not *gas*) (s32i8? v)))
+      "isImmSExti64i8" (and imm? (if (nil? v) (not *gas*) (int8? v)))
       "isImmSExti64i32" (and imm? (or (nil? v) (int32? v)))
       "isImmUnsignedi8" (and imm? (or (nil? v) (uint? v 8) (int8? v)))
       "isImmUnsignedi4" (and imm? (some? v) (uint? v 4))
@@ -581,7 +603,7 @@
                       (and (fl :commutable) (= "EncVEX" (:enc info)) (= "TB" (:map info)) (= "MRMSrcReg" (:form info))
                            (not (fl :w)) (fl :4v) (= 3 (count mi)) (not (#{"VMOVHLPSrr" "VUNPCKHPDrr"} inst)))
                       [nil 1 2])]
-    (when (and i1 (not (ext? (:reg (nth mi i1)))) (ext? (:reg (nth mi i2))))
+    (when (and i1 (or new (not *gas*)) (not (ext? (:reg (nth mi i1)))) (ext? (:reg (nth mi i2))))
       (if new
         [new mi]
         [inst (assoc mi i1 (nth mi i2) i2 (nth mi i1))]))))
@@ -602,6 +624,28 @@
     (let [n (str/replace inst #"([rm])i(_|$)" "$11$2")]
       (if (get (:insns *t*) n) [n (pop mi)] [inst mi]))
     :else [inst mi]))
+
+(defn- directed
+  "[INST OPERANDS] the instruction `inst` between two registers in the encoding of the form `dir` (`{load}`'s MRMSrcReg, the
+  register field the destination; `{store}`'s MRMDestReg, the source), itself where it has no other; a masked move's other form
+  has no operand for what the mask keeps. PATS, the written operands' classes: xchg's and test's two registers change places, and the short
+  xchg with the accumulator is left (main's answers, obj-read-3)."
+  [^String inst mi dir pats]
+  (let [accumulator (re-matches #"XCHG(16|32|64)ar" inst)
+        [inst mi] (if accumulator
+                    (let [size (second accumulator) a {:k :reg :reg ({"16" "AX" "32" "EAX" "64" "RAX"} size)} b (first mi)
+                          two (if (re-find #":GR(16|32|64)$" (str (last pats))) [b a] [a b])]
+                      [(str "XCHG" size "rr") (into two two)])
+                    [inst mi])
+        form #(:form (get (:insns *t*) %))
+        other (or ({"MOVPQI2QIrr" "MOVZPQILo2PQIrr" "MOVZPQILo2PQIrr" "MOVPQI2QIrr"
+                    "VMOVPQI2QIrr" "VMOVZPQILo2PQIrr" "VMOVZPQILo2PQIrr" "VMOVPQI2QIrr"} inst)
+                  (if (.endsWith inst "_REV") (subs inst 0 (- (count inst) 4)) (str inst "_REV")))]
+    (if (and (not= dir (form inst)) (= dir (form other)))
+      [other (if (< (count (:ops (get (:insns *t*) other))) (count (:ops (get (:insns *t*) inst)))) (into (subvec (vec mi) 0 1) (subvec (vec mi) 2)) mi)]
+      (if (and (not= dir (form inst)) (re-matches #"(XCHG|TEST)(8|16|32|64)rr" inst))
+        [inst (vec (mapcat (fn [[a b]] [b a]) (partition 2 mi)))]
+        [inst mi]))))
 
 ;; ---------------------------------------------------------------------------------------------------------------------
 ;; the encoder (X86MCCodeEmitter)
@@ -646,9 +690,19 @@
 (defn- imm-size ^long [info]
   (case (:imm info)
     ("Imm8" "Imm8PCRel" "Imm8Reg") 1 ("Imm16" "Imm16PCRel") 2 ("Imm32" "Imm32PCRel" "Imm32S") 4 "Imm64" 8 0))
+(defn- lossy?
+  "Whether the constant V in SIZE bytes of the instruction INST loses more than copies of its sign or zeros (`movb $0x1ff, %al`; `andl $~0x80000000, %eax` loses none that count); llvm-mc cuts it, for GNU as it is
+  refused. A byte that a wider instruction extends (CMP32ri8) was held to its width where it was matched."
+  [inst v ^long size]
+  (and *gas* (< size 8) (not (and (= 1 size) (re-find #"(16|32|64)[a-z]*i8(_|$)" (str inst)))) (not (<= -1 (bit-shift-right (long v) (* 8 size)) 0))))
 (defn- imm-kind [info] (when (= "Imm32S" (:imm info)) :signed))
 ;; an expression that is a symbol's reference with no specifier (isPCRel32Branch's MCSymbolRefExpr)
 (defn- symbol-ref? [e] (or (symbol? e) (and (seq? e) (#{'sym 'local} (first e)))))
+(defn- branch-to?
+  "Whether a branch to the expression E is a branch's fixup: to a symbol; for GNU as also to a symbol and a number, which its relocation is
+  chosen by in the end (arbace.asm.amd64.obj/branch-kind: a number that comes to nought is none)."
+  [e]
+  (or (symbol-ref? e) (and *gas* (seq? e) (not-any? #(and (seq? %) (= 'at (first %))) (tree-seq seq? seq e)))))
 ;; emitMemModRMByte's RIP-relative fixup kind (AX4): the relaxable GOT loads by opcode, for a symbol's reference alone
 (def ^:private riprel-relax
   #{"ADC32rm" "ADD32rm" "AND32rm" "CMP32rm" "MOV32rm" "OR32rm" "SBB32rm" "SUB32rm" "TEST32mr" "XOR32rm" "CALL64m" "JMP64m"
@@ -825,7 +879,8 @@
         ;; FK_Data_SIZE, ADJ the ImmOffset added to EXPR)
         imm! (fn [o ^long size pcrel? & [kind adj]]
                (if (and (some? (:imm o)) (not pcrel?))
-                 (constant! (:imm o) size)
+                 (do (when (lossy? inst (:imm o) size) (unsupported :immediate (str (:imm o) " in " size " byte" (when (> size 1) "s") ": whether as takes it, cut, isn't known")))
+                     (constant! (:imm o) size))
                  (do (.add fixups [(.size out) size (if (some? (:imm o)) (:imm o) (:expr o)) kind (boolean pcrel?) (or adj 0)])
                      (dotimes [_ size] (.add out :fixup)))))
         m64 (= mode 64)
@@ -965,12 +1020,12 @@
           ("RawFrmDstSrc" "RawFrmSrc" "RawFrmDst" "PrefixByte") (do (byte! base-op) c0)
           "AddCCFrm" (do (vreset! nops-used (dec nops)) (byte! (+ base-op (cc (dec nops))))
                          ;; RawFrm's case after the fallthrough: JCC_4 to a symbol's reference, reloc_branch_4byte_pcrel
-                         (if (and m64 (= "JCC_4" inst) (symbol-ref? (:expr (op c0))))
+                         (if (and m64 (= "JCC_4" inst) (branch-to? (:expr (op c0))))
                            (do (imm! (op c0) 4 true :branch) (inc c0))
                            c0))
           "RawFrm" (do (byte! base-op)
                        (if (and m64 (#{"CALL64pcrel32" "JMP_4" "JCC_4"} inst) (:expr (op c0)))
-                         (do (imm! (op c0) 4 true (when (symbol-ref? (:expr (op c0))) :branch)) (inc c0))
+                         (do (imm! (op c0) 4 true (when (branch-to? (:expr (op c0))) :branch)) (inc c0))
                          c0))
           "RawFrmMemOffs" (do (byte! base-op) (imm! (op c0) (imm-size info) (imm-pcrel? info) (imm-kind info)) (+ c0 2))
           "RawFrmImm8" (do (byte! base-op) (imm! (op c0) (imm-size info) (imm-pcrel? info) (imm-kind info)) (imm! (op (inc c0)) 1 false) (+ c0 2))
@@ -1046,8 +1101,11 @@
             (when p [(str "vpcom" (when (= k 2) "u") (last n)) p])))
         [n nil])))
 
-(defn- default-si [^long mode] {:k :mem :seg nil :base (case (if *gcc* 32 mode) 64 "RSI" 32 "ESI" "SI") :index nil :scale 1 :disp 0 :dv 0 :size 0 :mode mode})
-(defn- default-di [^long mode] {:k :mem :seg nil :base (case (if *gcc* 32 mode) 64 "RDI" 32 "EDI" "DI") :index nil :scale 1 :disp 0 :dv 0 :size 0 :mode mode})
+;; (after .code16gcc GNU as gives a string instruction without operands 16-bit addresses, llvm-mc 32-bit ones: test/asm/gas/code16gcc.s)
+(def ^:dynamic *near-strings* true)
+(defn- string-mode ^long [^long mode] (if (and *gcc* (not (and *gas* *near-strings*))) 32 mode))
+(defn- default-si [^long mode] {:k :mem :seg nil :base (case (string-mode mode) 64 "RSI" 32 "ESI" "SI") :index nil :scale 1 :disp 0 :dv 0 :size 0 :mode mode})
+(defn- default-di [^long mode] {:k :mem :seg nil :base (case (string-mode mode) 64 "RDI" 32 "EDI" "DI") :index nil :scale 1 :disp 0 :dv 0 :size 0 :mode mode})
 
 (defn- dx-reg [o] (if (and (= :mem (:k o)) (= "DX" (:base o)) (nil? (:index o)) (= 0 (:dv o)) (nil? (:seg o))) {:k :reg :reg "DX"} o))
 
@@ -1226,7 +1284,88 @@
     (when (and (pfx "notrack") (not (and (#{"call" "jmp"} base) (re-matches #"MRM[24][rm]" form))))
       (fail "expecting indirect branch instruction after `notrack'"))))
 
+(def ^:private rex-words
+  "GNU as's words for a REX prefix, and the byte each is."
+  (into {} (for [i (range 16)]
+             [(str "rex" (when (pos? (long i)) ".") (apply str (keep (fn [[b c]] (when (pos? (bit-and (long i) (long b))) c)) [[8 "w"] [4 "r"] [2 "x"] [1 "b"]])))
+              (bit-or 0x40 (long i))])))
+
+(defn- gas-spelling
+  "GNU as's own spellings of the form `f`, as the form the matcher knows: AT&T's movsxd to a 64-bit register, and a loop with the
+  size of its counter (loopl counts %ecx: an address-size prefix where that is not the mode's)."
+  [f ^long mode]
+  (let [[mn & r] f
+        attrs (when (map? (first r)) (first r))
+        ops (if attrs (rest r) r)
+        [_ lp sz] (re-matches #"(loop(?:n?[ez])?)([wlq])" (name mn))]
+    (cond
+      (and (= mn 'movsxd) (not *intel*) (= 'reg (first (first ops))) (in-class? (reg-of (first ops)) "GR64")) (apply list 'movslq r)
+      lp (let [bits (long ({"w" 16 "l" 32 "q" 64} sz))]
+           (when (or (and (= bits 64) (not= mode 64)) (and (= bits 16) (= mode 64))) (fail (str "invalid instruction suffix for `" lp "'")))
+           (apply list (symbol lp)
+                  (if (= bits mode) r (cons (update attrs :prefix #(vec (cons (if (= bits 16) 'addr16 'addr32) %))) ops))))
+      :else f)))
+
+;; the instructions that do in 64 bits what they do in 32, whose REX.W GNU as leaves out: a selector's move to and from a register, its
+;; limit and its rights, LDTR's and TR's. smsw keeps its own. Measured by the pinned as: test/asm/gas/selectors.s
+(def ^:private wide-for-nothing #{"MOV64rs" "MOV64sr" "LAR64rr" "LAR64rm" "LSL64rr" "LSL64rm" "SLDT64r" "STR64r"})
+(defn- without-w
+  "The encodings ES, REX.W taken from the instruction's where it says nothing."
+  [es]
+  (let [e (peek es) bs (vec (:bytes e)) rex (first bs)]
+    (if-not (and (wide-for-nothing (:inst e)) (number? rex) (= 0x48 (bit-and (long rex) 0xf8)))
+      es
+      (let [left (bit-and (long rex) 0xf7)]
+        (if (= left 0x40)
+          (conj (pop es) (assoc e :bytes (subvec bs 1) :fixups (mapv (fn [x] (update x 0 #(dec (long %)))) (:fixups e))))
+          (conj (pop es) (assoc e :bytes (assoc bs 0 left))))))))
+
+(defn- with-rex
+  "The encodings `es` of an instruction with the written REX byte `b`: a byte before it, or, since a REX prefix is the last of the
+  prefixes, one after its legacy ones; one with the instruction's own REX, whose bits may not be the written ones."
+  [es ^long b]
+  (let [e (peek es) bs (vec (:bytes e))
+        at (count (take-while #(and (number? %) (#{0x66 0x67 0xf0 0xf2 0xf3 0x2e 0x36 0x3e 0x26 0x64 0x65} %)) bs))
+        own (get bs at)
+        own (when (and (number? own) (= 0x40 (bit-and (long own) 0xf0))) (long own))]
+    (cond
+      (or (:error e) (:unsupported e)) es
+      (= "EncVEX" (:enc (get (:insns *t*) (:inst e)))) [{:error "REX prefix invalid with VEX"}]
+      (and own (not (zero? (bit-and own b 0xf)))) [{:error "same type of prefix used twice"}]
+      own (conj (pop es) (assoc e :bytes (assoc bs at (bit-or own b))))
+      (zero? at) (conj (pop es) (assoc (assemble-one '(rex64) 64 {}) :bytes [b]) e)
+      :else (conj (pop es) (assoc e :bytes (vec (concat (take at bs) [b] (drop at bs)))
+                                  :fixups (mapv (fn [x] (update x 0 #(if (>= (long %) at) (inc (long %)) %))) (:fixups e)))))))
+
+(declare assemble-words)
+
 (defn assemble-insn
+  "The encodings of the statement `f` in `mode` with the constant symbols `syms` (assemble-words), GNU as's own words among them:
+  its spellings (gas-spelling), rex.W and its like, and bnd, which it no longer takes."
+  [f ^long mode syms]
+  (if-not *gas*
+    (assemble-words f mode syms)
+    (binding [*t* (or *t* (table))]
+      (try
+        (let [[mn & r] f
+              attrs (when (map? (first r)) (first r))
+              ws (map name (:prefix attrs))
+              rexes (keep rex-words ws)
+              rest-form (fn [] (apply list mn (assoc attrs :prefix (vec (remove #(rex-words (name %)) (:prefix attrs)))) (if attrs (rest r) r)))]
+          (cond
+            (and (rex-words (name mn)) (empty? r))
+            (if (= mode 64) [(assoc (assemble-one '(rex64) 64 {}) :bytes [(rex-words (name mn))])] [{:error (str "`" (name mn) "' is only supported in 64-bit mode")}])
+            ;; (binutils 2.45.1's answer to every use of it, main's of 2026-12-26: obj-read-3)
+            (or (= 'bnd mn) (some #{"bnd"} ws)) [{:error (str "`bnd' is not supported on `" (if (= mode 64) "x86_64" "i386") "'")}]
+            (seq rexes)
+            (cond (not= mode 64) [{:error (str "`" (first (filter rex-words ws)) "' is only supported in 64-bit mode")}]
+                  (next rexes) [{:error "same type of prefix used twice"}]
+                  :else (with-rex (vec (assemble-insn (rest-form) mode syms)) (first rexes)))
+            :else (without-w (vec (assemble-words (gas-spelling f mode) mode syms)))))
+        (catch arbace.lang.ExceptionInfo ex
+          (if-let [m (:asm/error (ex-data ex))] [{:error m}] (throw ex)))))))
+
+(defn- assemble-words
   "The encodings of the statement `f` in `mode` with the constant symbols `syms`: a prefix word (cs, rex64, data16,
   xrelease, ...) is an instruction of its own before the rest, as parseInstruction leaves the rest to the next statement."
   [f ^long mode syms]
@@ -1263,6 +1402,10 @@
                                      "rex" (assoc o :force :rex) "rex2" (assoc o :force :rex2) "vex" (assoc o :force :vex)
                                      "vex2" (assoc o :force :vex2) "vex3" (assoc o :force :vex3) "evex" (assoc o :force :evex)
                                      "disp8" (assoc o :disp :disp8) "disp32" (assoc o :disp :disp32) "nf" (assoc o :nf true)
+                                     ;; GNU as's: which of a register's two encodings, and no optimization of its own
+                                     "load" (if *gas* (assoc o :dir "MRMSrcReg") (fail "unknown prefix"))
+                                     "store" (if *gas* (assoc o :dir "MRMDestReg") (fail "unknown prefix"))
+                                     "nooptimize" (if *gas* o (fail "unknown prefix"))
                                      (fail "unknown prefix")))
                          {} pseudo)
             [n opts] (cond (.endsWith n ".d32") [(subs n 0 (- (count n) 4)) (assoc opts :disp :disp32)]
@@ -1316,6 +1459,8 @@
                   (fail (str "can't encode '" (str/lower-case h) "' in an instruction requiring EVEX/REX2/REX prefix"))))
             _ (prefix-allowed! (nth e 2) pfx (:force opts))
             [inst mi ccmp] (process (nth e 2) mi flags)
+            ;; (of xchg's two registers GNU as puts the source, the first in AT&T, in the register field: test/asm/gas/selectors.s)
+            [inst mi] (if-let [d (or (:dir opts) (when (and *gas* (re-matches #"XCHG(8|16|32|64)rr" inst)) "MRMDestReg"))] (directed inst mi d (nth e 1)) [inst mi])
             flags (if ccmp (disj flags :use-evex) flags)]
         (cond-> (assoc (encode inst mi mode flags) :mi mi :pflags flags)
           wait (assoc :wait true)))

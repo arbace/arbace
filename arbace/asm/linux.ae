@@ -1,0 +1,251 @@
+(ns arbace.asm.linux
+  "What the build of a Linux x86-64 image does to the linked file itself (doc/core/KERNEL-LINK-SURVEY.md, KL2): the exception table in the order of its
+  addresses. An entry is three 32-bit words: the distances from each of the first two words to the place that may fault and to its handler, and a
+  word of data; an entry that moves has its distances corrected by the way it moved.
+
+  And what the boot image's parts tell each other (KL3, KL4): the symbols of one as text for another, in the words the build's own recorded command
+  gives them (`symbols-by`), the real-mode blob's places to correct as a table (`realmode-relocs`), and the image put together (`image`). A text the
+  kernel's own programs write (the assembly that carries the payload, the C file that carries the vDSO) is theirs to write: ci runs them
+  (bin/lib/kernel-hostprog)."
+  (:require [arbace.asm.elf :as elf]
+            [arbace.asm.gld :as gld]
+            [arbace.asm.made :as made]
+            [arbace.asm.shell :as shell]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- put! [^bytes b ^long at ^long v] (dotimes [i 4] (aset-byte b (+ at i) (unchecked-byte (bit-shift-right v (* 8 i))))))
+(defn- s32 ^long [^bytes b ^long at] (long (unchecked-int (gld/u b at 4))))
+
+(def ^:private STB_GNU_UNIQUE 10)
+(def ^:private STT_GNU_IFUNC 10)
+(def ^:private SHN_COMMON 0xfff2)
+
+(defn- symbol-place
+  "The place in the file of what the symbol NM of the read file O names, SIZE bytes of it; nil without the symbol. Refused: two of the name, one in no section of the
+  file's bytes, or whose bytes aren't all in it."
+  [o nm size]
+  (when-let [[s & more] (seq (filter #(= nm (:name %)) (:symbols o)))]
+    (let [t (get (:sections o) (:shndx s)) at (when t (- (long (:value s)) (long (:addr t))))]
+      (when (or more (nil? t) (zero? (long (:shndx s))) (= elf/SHT_NOBITS (:type t)) (neg? (long at)) (> (+ (long at) (long size)) (long (:size t))))
+        (throw (ex-info (str "the symbol " nm (if more ", which stands twice" " names no bytes of the file")) {:linux/refused :symbol})))
+      (+ (long (:offset t)) (long at)))))
+
+(defn- distance ^long [^long v] (if (= v (long (unchecked-int v))) v (throw (ex-info (str "a distance of " v " bytes in a table, more than 32 bits hold") {:linux/refused :distance}))))
+
+(defn sort-exceptions
+  "The linked file B with __ex_table sorted, and the kernel told so: main_extable_sort_needed, which makes it sort the table at the start, set to 0."
+  ^bytes [^bytes b]
+  (let [o (elf/read-object b (constantly true)) out (java.util.Arrays/copyOf b (alength b))
+        t (or (first (filter #(= "__ex_table" (:name %)) (:sections o))) (throw (ex-info "no section __ex_table" {:linux/refused :no-table})))
+        size (long (:size t)) base (long (:offset t))
+        _ (when-not (zero? (rem size 12)) (throw (ex-info (str "__ex_table has " size " bytes, no whole number of entries") {:linux/refused :table-size})))
+        rows (sort-by first (for [at (range 0 size 12) :let [p (+ base (long at))]]
+                              [(+ (long at) (s32 b p)) (+ (long at) 4 (s32 b (+ p 4))) (s32 b (+ p 8))]))
+        flag (or (symbol-place o "main_extable_sort_needed" 4) (throw (ex-info "no symbol main_extable_sort_needed" {:linux/refused :no-flag})))]
+    (doseq [[i [insn fix data]] (map-indexed vector rows) :let [at (* 12 (long i)) p (+ base at)]]
+      (put! out p (distance (- (long insn) at))) (put! out (+ p 4) (distance (- (long fix) at 4))) (put! out (+ p 8) (long data)))
+    (put! out flag 0)
+    out))
+
+(defn gzip
+  "The bytes of the PARTS, one behind the other, as one gzip member of deflate's best level (RFC 1952: no name, no time, Unix). Another compressor's stream of the same bytes is as
+  valid and need not be this one: busybox's and GNU gzip's aren't zlib's, whose choices java.util.zip.Deflater makes."
+  ^bytes [parts]
+  (let [d (java.util.zip.Deflater. 9 true) c (java.util.zip.CRC32.) out (java.io.ByteArrayOutputStream.) buf (byte-array 65536) end (byte-array 8)]
+    (.write out (byte-array (map unchecked-byte [0x1f 0x8b 8 0 0 0 0 0 2 3])))
+    (let [pull (fn [] (loop [] (let [n (.deflate d buf)] (when (pos? n) (.write out buf 0 n) (recur)))))]
+      (doseq [^bytes p parts] (.update c p 0 (alength p)) (.setInput d p 0 (alength p)) (pull))
+      (.finish d) (pull) (.end d))
+    (put! end 0 (.getValue c)) (put! end 4 (long (reduce + 0 (map #(alength ^bytes %) parts))))
+    (.write out end)
+    (.toByteArray out)))
+
+(defn load-relocs
+  "What a kernel that may be loaded elsewhere corrects in itself, of the linked file B with its relocations kept (--emit-relocs), as the words that stand behind the packed image: 0, the
+  places of the 64-bit addresses, 0, those of the 32-bit ones with a sign, each list sorted. A distance (PC32, PLT32, PC64) needs nothing. An address that would not
+  move with the kernel (an absolute symbol's), and a relocation of another type, is refused: no build of ours has shown what becomes of it."
+  ^bytes [^bytes b]
+  (let [secs (:sections (elf/read-object b (constantly true))) symtab (first (filter #(= elf/SHT_SYMTAB (:type %)) secs)) lists {1 (java.util.ArrayList.) 11 (java.util.ArrayList.)}]
+    (doseq [s secs :when (and (= elf/SHT_RELA (:type s)) (not (zero? (bit-and (long (:flags (nth secs (:info s)))) (long elf/SHF_ALLOC))))) i (range (quot (long (:size s)) 24))
+            :let [at (+ (long (:offset s)) (* 24 (long i))) t (gld/u b (+ at 8) 4)] :when (not (#{0 2 4 24} t))]
+      (let [y (+ (long (:offset symtab)) (* 24 (gld/u b (+ at 12) 4))) no (fn [cls w] (throw (ex-info (str w " at 0x" (Long/toHexString (gld/u b at 8))) {:linux/refused cls})))]
+        (when (#{elf/SHN_ABS elf/SHN_UNDEF} (gld/u b (+ y 6) 2)) (no :absolute (str "a relocation of type " t " to a symbol of no section")))
+        (.add ^java.util.ArrayList (or (lists t) (no :relocation (str "a relocation of type " t))) (gld/u b at 8))))
+    (let [out (byte-array (* 4 (+ 2 (reduce + (map count (vals lists))))))]
+      (loop [k 4 ws (concat (sort (lists 1)) [0] (sort (lists 11)))] (when (seq ws) (put! out k (long (first ws))) (recur (+ k 4) (rest ws))))
+      out)))
+
+(defn- in-order "The addresses ADDRS in their order, unsigned." [addrs] (sort (fn [a b] (Long/compareUnsigned a b)) addrs))
+
+(defn- functions
+  "The functions of the read file O as the kernel's sorttable takes them from `nm -S`: [START END] of each symbol that has a size and is of code (nm's T and t) or weak and no
+  object (its W), by their starts."
+  [o]
+  (let [secs (:sections o)]
+    (sort (fn [[a b] [c d]] (let [k (Long/compareUnsigned (long a) (long c))] (if (zero? k) (Long/compareUnsigned (long b) (long d)) k)))
+          (for [y (:symbols o) :let [n (long (:shndx y)) s (when (< 0 n (count secs)) (nth secs n)) size (long (:size y)) weak (= elf/STB_WEAK (:bind y))]
+                :when (and s (pos? size) (not (contains? #{elf/STT_FILE elf/STT_SECTION} (:type y)))
+                           (if weak (not= elf/STT_OBJECT (:type y)) (not (zero? (bit-and (long (:flags s)) (long elf/SHF_EXECINSTR))))))]
+            [(:value y) (+ (long (:value y)) size)]))))
+
+(defn- live
+  "ADDRS with 0 for each that lies in none of the functions FS (`functions`): the call of the tracer in code that no symbol names, as a weak function leaves it when another takes its
+  place, which the tracer would take for the function before it. All of them as they are without a function. Refused: one that lies in a function and not in another that starts with it
+  or stands nearer before it; what the kernel's tool makes of that depends on the order of its list."
+  [addrs fs]
+  (if (empty? fs)
+    addrs
+    (let [at (java.util.TreeMap. (comparator (fn [a b] (neg? (Long/compareUnsigned (long a) (long b)))))) before? (fn [a b] (neg? (Long/compareUnsigned (long a) (long b))))]
+      ;; at each start the nearest end of those that start there, and the farthest end of all up to there
+      (reduce (fn [far [from to]] (let [far (if (and far (before? to far)) far to)] (.put at from [(first (get at from [to])) far]) far)) nil fs)
+      (mapv (fn [a] (let [[near far] (some-> (.floorEntry at a) .getValue)]
+                      (cond (nil? near) 0 (before? a near) a (not (before? a far)) 0
+                            :else (throw (ex-info (str "the tracer's table: 0x" (Long/toHexString a) " lies in one function and not in another that is as near") {:linux/refused :functions})))))
+            addrs))))
+
+(defn sort-mcount
+  "The linked file B with the tracer's table, the 64-bit addresses between __start_mcount_loc and __stop_mcount_loc, in the order of the addresses, those in no function 0 and so
+  first (`live`), as the kernel's sorttable -s leaves it. A kernel of CONFIG_BUILDTIME_MCOUNT_SORT takes it as sorted; any other sorts it at its start, which changes nothing then.
+  B itself without the table."
+  ^bytes [^bytes b]
+  (let [o (elf/read-object b (constantly true)) from (symbol-place o "__start_mcount_loc" 0) to (symbol-place o "__stop_mcount_loc" 0)]
+    (if-not (and from to)
+      b
+      (let [size (- (long to) (long from)) out (java.util.Arrays/copyOf b (alength b))]
+        (when-not (and (>= size 0) (zero? (rem size 8))) (throw (ex-info (str "the tracer's table has " size " bytes, no whole number of addresses") {:linux/refused :table-size})))
+        (doseq [[i a] (map-indexed vector (in-order (live (for [at (range 0 size 8)] (gld/u b (+ (long from) (long at)) 8)) (functions o))))]
+          (dotimes [k 8] (aset-byte out (+ (long from) (* 8 (long i)) k) (unchecked-byte (unsigned-bit-shift-right (long a) (* 8 k))))))
+        out))))
+
+(defn sort-orc
+  "The linked file B with the unwinder's tables (arbace.asm.orc's rows, of all its objects) sorted together by the place each row speaks of; at one place
+  the row of zeroes, where a section's code ended, first, since the unwinder takes the last row that is not after an address. B itself without the tables (korc-1226)."
+  ^bytes [^bytes b]
+  (let [secs (:sections (elf/read-object b (constantly true))) named (fn [nm] (first (filter #(= nm (:name %)) secs))) ip (named ".orc_unwind_ip") orc (named ".orc_unwind")]
+    (if-not (and ip orc)
+      b
+      (let [n (quot (long (:size ip)) 4) i0 (long (:offset ip)) o0 (long (:offset orc)) out (java.util.Arrays/copyOf b (alength b))
+            _ (when-not (and (zero? (rem (long (:size ip)) 4)) (= (* 6 n) (long (:size orc))))
+                (throw (ex-info (str ".orc_unwind_ip and .orc_unwind have " (:size ip) " and " (:size orc) " bytes: not as many rows") {:linux/refused :table-size})))
+            rows (sort-by (juxt first second) (for [k (range n) :let [at (* 4 (long k)) p (+ o0 (* 6 (long k)))]]
+                                                [(+ at (s32 b (+ i0 at))) (if (every? #(zero? (aget b (+ p (long %)))) (range 6)) 0 1) p]))]
+        (doseq [[k [place _ p]] (map-indexed vector rows) :let [at (* 4 (long k))]]
+          (put! out (+ i0 at) (distance (- (long place) at)))
+          (System/arraycopy b (int p) out (int (+ o0 (* 6 (long k)))) 6))
+        out))))
+
+(defn- kind
+  "The letter nm has for the symbol Y of a file with the sections SECS, for a name that doesn't leave its object the small one."
+  [y secs]
+  (let [n (long (:shndx y)) gone (= n (long elf/SHN_UNDEF)) s (when (< 0 n (count secs)) (nth secs n)) on? (fn [f] (not (zero? (bit-and (long (:flags s)) (long f))))) bind (:bind y)
+        by-name (when s (second (re-find #"^\.(edata|pdata|idata|drectve)(?:$|[.$0-9])" (str (:name s))))) all #(if (= elf/STB_LOCAL bind) (str/lower-case %) %)]
+    (cond (= elf/STB_WEAK bind) (cond gone (if (= elf/STT_OBJECT (:type y)) "v" "w") (= STT_GNU_IFUNC (:type y)) "i" (= elf/STT_OBJECT (:type y)) "V" :else "W")
+          gone "U" (= n (long elf/SHN_ABS)) (all "A") (nil? s) "C"
+          (= STT_GNU_IFUNC (:type y)) "i" (= STB_GNU_UNIQUE bind) "u"
+          by-name (all ({"edata" "E" "pdata" "P"} by-name "I"))
+          (on? elf/SHF_EXECINSTR) (all "T") (= elf/SHT_NOBITS (:type s)) (all "B")
+          (on? elf/SHF_ALLOC) (all (if (on? elf/SHF_WRITE) "D" "R"))
+          (or (gld/debug-section? (:name s)) (str/starts-with? (str (:name s)) ".line")) "N" (on? elf/SHF_WRITE) "?" :else (all "N"))))
+
+(defn- symbol-lines
+  "The symbols of the object or linked file B a line each, as nm prints them: value, letter, name; those of files and sections left out. By their names, those of one name as
+  the file has them (nm leaves that to the C library's sort), or BY-VALUE? (nm -n), the undefined first."
+  [^bytes b & [by-value?]]
+  (let [o (elf/read-object b (constantly true)) secs (:sections o) wide (if (= 1 (:class (:header o))) 8 16) gone? #(= (long (:shndx %)) (long elf/SHN_UNDEF))
+        ;; of a common one its size is said
+        value #(if (= (long (:shndx %)) SHN_COMMON) (:size %) (:value %))
+        by-value (fn [x y] (cond (not= (gone? x) (gone? y)) (if (gone? x) -1 1) (or (gone? x) (= (value x) (value y))) (compare (:name x) (:name y)) :else (Long/compareUnsigned (long (value x)) (long (value y)))))]
+    (for [y (if by-value? (sort by-value (rest (:symbols o))) (sort-by :name (rest (:symbols o)))) :when (not (contains? #{elf/STT_FILE elf/STT_SECTION} (:type y)))]
+      (str (if (gone? y) (str/join (repeat wide " ")) (format (str "%0" wide "x") (value y))) " " (kind y secs) " " (:name y)))))
+
+(defn- substitution
+  "The one substitution s/PATTERN/WITH/p of the sed SCRIPT, as a function of a line: the line made anew, or nil. A pattern is sed's
+  basic one, or with EXTENDED its extended one; what else a sed script can say is refused."
+  [script extended]
+  (let [no (fn [w] (throw (ex-info (str "a sed command not read: " w) {:linux/refused :sed})))
+        [_ pat with] (or (re-matches #"s/((?:[^/\\]|\\.)*)/((?:[^/\\]|\\.)*)/p" script) (no script))
+        meta? #{"(" ")" "|" "?" "+" "{" "}"}
+        re (str/join (map (fn [[t]] (cond (str/starts-with? t "[") (if (re-find #"\\|&&|.\[[.:=]" t) (no t) t)
+                                          (and (= 2 (count t)) (not extended) (meta? (subs t 1))) (subs t 1)
+                                          (and (= 2 (count t)) (re-matches #"\\[A-Za-z0-9<>]" t)) (no t)
+                                          (and (meta? t) (not extended)) (str "\\" t)
+                                          :else t))
+                          (re-seq #"(\[[^\]]*\]|\\.|.)" pat)))
+        p (re-pattern re) parts (map first (re-seq #"(\\.|.)" with))]
+    (doseq [t parts :when (or (= t "&") (re-matches #"\\[^0-9./&]" t))] (no t))
+    (fn [line]
+      (let [m (re-matcher p line)]
+        (when (.find m)
+          (str (subs line 0 (.start m)) (str/join (for [t parts] (if (re-matches #"\\[0-9]" t) (or (.group m (Integer/parseInt (subs t 1))) "") (if (= 2 (count t)) (subs t 1) t)))) (subs line (.end m))))))))
+
+(defn symbol-command
+  "The shell's text COMMAND as what it does with nm's lines: {:files [FILE...] :by-value? BOOL :line F :sorted? BOOL :once? BOOL :out FILE}. It is `nm [-n] FILE... | sed -n 's/.../.../p'`, then `sort`, `sort -u`,
+  `uniq` or `sort | uniq`, or none; a pipe with another part, or another option, is refused by name."
+  [command]
+  (let [no (fn [w] (throw (ex-info (str "a command of nm's not read: " w) {:linux/refused :command}))) x (shell/parsed command) x (when (= 1 (count (:list x))) (first (:list x)))
+        parts (:pipe x) [nm sed & behind] (map #(vec (:ws %)) parts) words? #(and (seq %) (every? string? %))]
+    (when-not (and (seq parts) (= "nm" (first nm)) (= "sed" (first sed)) (every? words? (list* nm sed behind))
+                   (every? #(not-any? % [:in :err :said :more]) parts) (every? #(nil? (:out %)) (butlast parts)))
+      (no command))
+    (let [files (remove #{"-n"} (rest nm)) opts (filter #(re-matches #"-[nrEe]+" %) (rest sed)) scripts (remove #(re-matches #"-[nrEe]+" %) (rest sed))]
+      (when (or (empty? files) (some #(str/starts-with? % "-") files)) (no (str/join " " nm)))
+      (when-not (and (= 1 (count scripts)) (some #(str/includes? % "n") opts) (every? #(re-matches #"-[nrE]*e?" %) opts)) (no (str/join " " sed)))
+      (let [[sorted? once?] (case (vec behind) [] [false false] [["sort"]] [true false] [["sort" "-u"]] [true true] [["uniq"]] [false true] [["sort"] ["uniq"]] [true true] (no (str/join " | " (map #(str/join " " %) behind))))]
+        {:files files :by-value? (boolean (some #{"-n"} nm)) :line (substitution (first scripts) (some #(re-find #"[rE]" %) opts)) :sorted? sorted? :once? once? :out (:out (last parts))}))))
+
+(defn symbols-by
+  "The text a recorded command of kbuild's (.NAME.cmd, its TEXT) makes of the symbols of its files, whose bytes FILES are (`symbol-command`): what the parts of an image tell each other.
+  Which symbols and in which words is the build's to say, not ours."
+  ^String [text files]
+  (let [l (first (str/split-lines text)) i (.indexOf ^String l ":= ") _ (when (neg? i) (throw (ex-info "no recorded command of nm" {:linux/refused :command})))
+        {:keys [by-value? line sorted? once?] names :files} (symbol-command (-> (subs l (+ i 3)) (str/replace "$(pound)" "#") (str/replace "$$" "$")))
+        ;; of more files than one nm says which it is at
+        ls (keep line (if (next names) (mapcat (fn [n b] (list* "" (str n ":") (symbol-lines b by-value?))) names files) (symbol-lines (first files) by-value?)))
+        ls (if sorted? (sort ls) ls)]
+    (when-not (= (count names) (count files)) (throw (ex-info (str (count names) " files of the command, " (count files) " given") {:linux/refused :command})))
+    (str/join (map #(str % "\n") (if once? (dedupe ls) ls)))))
+
+(defn system-map
+  "The linked file B's symbols by address, `nm -n B | sed -f SCRIPT`: which of them are left out is the SCRIPT's text to say."
+  ^String [^bytes b script]
+  (made/sed script (str/join (map #(str % "\n") (symbol-lines b true))) true))
+
+(defn realmode-relocs
+  "The table of the linked real-mode blob B (its relocations kept): how many 16-bit fields hold the segment (real_mode_seg), where; how many 32-bit
+  fields hold a physical address (a symbol pa_NAME), where. Every other address in it is counted from its start and needs nothing."
+  ^bytes [^bytes b]
+  (let [o (elf/read-object b) in-memory (fn [r] (not (zero? (bit-and (long (:flags (nth (:sections o) (:target r)))) (long elf/SHF_ALLOC)))))
+        rs (for [r (:relocs o) :when (in-memory r)] [(long (:type r)) (nth (:symbols o) (:sym r)) (:offset r)])
+        physical? (fn [y] (str/starts-with? (:name y) "pa_")) seg? (fn [y] (= "real_mode_seg" (:name y)))
+        _ (doseq [[t y at] rs :when (or (and (physical? y) (not= t 1)) (and (seg? y) (not= t 20)))]
+            (throw (ex-info (str "a relocation of type " t " to " (:name y) " at 0x" (Long/toHexString (long at))) {:linux/refused :relocation})))
+        words (fn [k?] (sort (for [[_ y at] rs :when (k? y)] at))) w16 (words seg?) w32 (words physical?)
+        ws (concat [(count w16)] w16 [(count w32)] w32) out (byte-array (* 4 (count ws)))]
+    (doseq [[i w] (map-indexed vector ws)] (put! out (* 4 (long i)) (long w)))
+    out))
+
+(defn image
+  "bzImage: the setup part, zeros to the end of its last 4 KiB, the wrapper."
+  ^bytes [^bytes setup ^bytes wrapper]
+  (let [n (* 4096 (quot (+ (alength setup) 4095) 4096)) out (byte-array (+ n (alength wrapper)))]
+    (System/arraycopy setup 0 out 0 (alength setup)) (System/arraycopy wrapper 0 out (int n) (alength wrapper))
+    out))
+
+(defn -main
+  "sort-exceptions FILE (in place, and the unwinder's and the tracer's tables where it has them); load-relocs FILE OUT; system-map FILE SCRIPT OUT; symbols-by CMD-FILE OUT FILE...; realmode-relocs BLOB OUT; payload FILE.xz SIZE-OF OUT (the length of the file
+  SIZE-OF, what FILE.xz unpacks to, behind it); image SETUP WRAPPER OUT."
+  [verb & args]
+  (let [[a b c] args
+        read! (fn ^bytes [^String p] (java.nio.file.Files/readAllBytes (.toPath (java.io.File. p))))
+        write! (fn [^String p x] (with-open [o (java.io.FileOutputStream. p)] (.write o (if (string? x) (.getBytes ^String x "ISO-8859-1") (bytes x)))))]
+    (case verb
+      "sort-exceptions" (write! a (sort-mcount (sort-orc (sort-exceptions (read! a)))))
+      "load-relocs" (write! b (load-relocs (read! a)))
+      "system-map" (write! c (system-map (read! a) (String. (bytes (read! b)) "ISO-8859-1")))
+      "symbols-by" (write! b (symbols-by (String. (bytes (read! a)) "ISO-8859-1") (map read! (nnext args))))
+      "realmode-relocs" (write! b (realmode-relocs (read! a)))
+      "payload" (let [x (bytes (read! a)) out (java.util.Arrays/copyOf x (+ 4 (alength x)))] (put! out (alength x) (.length (java.io.File. ^String b))) (write! c out))
+      "image" (write! c (image (read! a) (read! b)))))
+  (shutdown-agents))

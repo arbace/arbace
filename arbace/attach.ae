@@ -11,7 +11,8 @@
   (:require [arbace.kernel :as k]
             [arbace.kernel.enc :as enc]
             [arbace.string :as str])
-  (:import (java.util.concurrent LinkedBlockingQueue TimeUnit)))
+  (:import (java.util IdentityHashMap)
+           (java.util.concurrent LinkedBlockingQueue TimeUnit)))
 
 (set! *warn-on-reflection* true)
 
@@ -312,14 +313,71 @@
                          ": CR10-A15 (a), no sorted map or set crosses the pipe (CR6 keeps no order): a plain map, whose printers sort, or a vector of pairs")
                     {:attach/sorted path}))))
 
+;; A value's :places (error-place, arbace.repr.c.convert: ci's C read): an identity map from a part of a header unit's forms to its line,
+;; which says nothing in another process, whose forms are other objects; and CR6 gives equal subtrees back as one object, so no count of the
+;; forms names a part either. It crosses in the forms: each part carries its line, and the receiver takes the lines off again into an
+;; identity map of its own forms (§17.4).
+
+(defn- rebuilt
+  "The form `x` with each of its parts (the ones convert's `unplaced` walks: lists, vectors, symbols, their metadata, maps' values) given
+  to `f` as [PART PART' META'], the part as it was, rebuilt and its metadata rebuilt; a part nothing changed in is kept identical."
+  [f x]
+  (letfn [(walk [x]
+            (cond
+              (or (seq? x) (vector? x) (symbol? x))
+              (let [m (meta x) m2 (walk-map m)
+                    ys (if (symbol? x) x (let [ys (mapv walk x)] (cond (every? true? (map identical? x ys)) x (vector? x) ys :else (apply list ys))))]
+                (f x ys m2))
+              (map? x) (walk-map x)
+              :else x))
+          (walk-map [m]
+            (if (map? m)
+              (reduce-kv (fn [o k v] (let [w (walk v)] (if (identical? v w) o (assoc o k w)))) m m)
+              m))]
+    (walk x)))
+
+(defn- kept [x y m] (if (and (identical? x y) (identical? m (meta x))) x (with-meta y m)))
+
+(defn- over-units [v f]
+  (assoc v :units (into {} (for [[nm u] (:units v)] [nm (assoc u :forms (mapv f (:forms u)))]))))
+
+(defn places-out
+  "A read's value as it crosses: with :places an identity map, each part it holds has the metadata {:attach/line LINE}, its own metadata
+  whole under :attach/meta, and :places is :in-forms. A line whose part no header unit holds is refused: it would be lost."
+  [v]
+  (if-not (and (map? v) (instance? IdentityHashMap (:places v)))
+    v
+    (let [^IdentityHashMap ps (:places v) met (IdentityHashMap.)
+          w (over-units v (fn [form] (rebuilt (fn [x y m]
+                                                (if-let [l (.get ps x)]
+                                                  (do (.put met x l) (with-meta y (cond-> {:attach/line l} m (assoc :attach/meta m))))
+                                                  (kept x y m)))
+                                              form)))]
+      (when-not (= (.size met) (.size ps))
+        (throw (ex-info (str "the value's :places: " (- (.size ps) (.size met)) " of " (.size ps) " lines are of parts no header unit holds") {})))
+      (assoc w :places :in-forms))))
+
+(defn places-in
+  "places-out's inverse, on the receiver's side: the forms as they were read, :places an identity map of the receiver's own forms."
+  [v]
+  (if-not (and (map? v) (= :in-forms (:places v)))
+    v
+    (let [ps (IdentityHashMap.)
+          w (over-units v (fn [form] (rebuilt (fn [x y m]
+                                                (if-let [l (:attach/line m)]
+                                                  (let [z (with-meta y (:attach/meta m))] (.put ps z l) z)
+                                                  (kept x y m)))
+                                              form)))]
+      (assoc w :places ps))))
+
 (defn encode-message
   "A message: its kind (:hello :request :reply), its head map and value, as one .aeb's bytes; a sorted map or set in either
-  refused by name (refuse-sorted)."
+  refused by name (refuse-sorted); a value's :places in its forms (places-out)."
   ^bytes [reg crop kind head v]
   (refuse-sorted (str "the " (name kind) "'s head") head)
   (refuse-sorted (str "the " (name kind) "'s value") v)
   (let [ds (dialects-of reg crop)
-        [vh named] (value-units v)
+        [vh named] (value-units (places-out v))
         us (into [{:name [kind] :header nil :forms [(assoc head :value-head vh)] :dialects ds}]
                  (for [[nm fs] named] {:name nm :header nil :forms fs :dialects ds}))]
     (:bytes (enc/encode-file us))))
@@ -333,7 +391,7 @@
     (when-not (and (vector? nm) (#{:hello :request :reply} (first nm)) (map? (first (:forms u))))
       (throw (ex-info (str "the first unit is " (k/pr-data nm) ", not a head") {:attach/head nm})))
     (let [head (first (:forms u))]
-      [(first nm) (dissoc head :value-head) (units-value (:value-head head) (into {} (map (juxt :name :forms) more)))])))
+      [(first nm) (dissoc head :value-head) (places-in (units-value (:value-head head) (into {} (map (juxt :name :forms) more))))])))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the client (§17.1, §17.5, §17.6)
@@ -373,6 +431,14 @@
   [^String exe]
   (let [canon (fn [^String f] (.getCanonicalPath (java.io.File. f)))]
     (not= (canon exe) (canon (self-exe)))))
+
+(defn- server-command
+  "The server's words. This process's own executable takes the tools' first form (bin/lib/whole-load.ae) as arbace_tool does: a namespace
+  equal to the executable's over one the checkout has changed is loaded from the checkout too. A compiled program loads none."
+  [^String exe crop args]
+  (let [f (java.io.File. (root) "bin/lib/whole-load.ae")
+        whole (when (and (System/getenv "ARBACE_PATH") (not (program-exe? exe)) (.isFile f)) ["-e" (str "(load-file " (pr-str (.getPath f)) ")")])]
+    (-> [exe] (into whole) (into ["-m" "arbace.attach.server" (name crop)]) (into args))))
 
 (defn- tail-buffer [] (StringBuilder.))
 
@@ -470,7 +536,7 @@
                       (catch Throwable e
                         (refuse crop :start (str "the checkout's key is not computed, no server started: " (.getMessage e)))))
          start-ms (long (or (:start-ms opts) (default-start)))
-         pb (ProcessBuilder. ^java.util.List (into [exe "-m" "arbace.attach.server" (name crop)] (:args opts)))
+         pb (ProcessBuilder. ^java.util.List (server-command exe crop (:args opts)))
          ;; CR10-A30 (review 813, L5): a compiled program is its embedded code, what its key names; it reads no overlay
          _ (when (program-exe? exe) (.remove (.environment pb) "ARBACE_PATH"))
          _ (doseq [[kk v] (:env opts)] (.put (.environment pb) (str kk) (str v)))

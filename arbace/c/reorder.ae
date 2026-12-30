@@ -81,7 +81,7 @@
 
 (defn- parts
   "How the form f is taken: [:const], [:leaf], [:op] every operand, [:at I] its operand I alone, [:comma], [:elt] an element's address,
-  [:same] a conditional of one value, or [:arms]."
+  [:same] a conditional of one value, [:decided V] an effect and then the value V (build/decided-form), or [:arms]."
   [f]
   (let [r (result f) h (when (seq? f) (first f)) n (if (seq? f) (count f) 0) ints? (fn [] (every? form-class (rest f)))]
     (cond
@@ -89,12 +89,17 @@
       (and (number? (:v r)) (not= :ci (get (form-class f) 2))) [:const]
       (char? (:v r)) [:const]
       (nil? h) [:leaf]
+      (build/decided-form *res* f) [:decided (build/decided-form *res* f)]
       (element? f) [:elt]
       (and (contains? operations h) (or (> n 3) (= n 3) (and (= n 2) ('#{+ -} h))) (ints?)) [:op]
       (and ('#{bit-not not real imag} h) (= n 2) (ints?)) [:op]
       (and (= h 'conv) (= n 3) (form-class (nth f 2))) [:at 2]
       (and (chosen-at f) (form-class (kid f (chosen-at f)))) [:at (chosen-at f)]
       (and (= h 'comma) (> n 2) (form-class (last f))) [:comma]
+      ;; ({ e; }) of one expression is e (order/block), a variable's name too, and 0 ?: e
+      (and (= h 'stmt-expr) (= n 2) (form-class (second f))
+           (if (seq? (second f)) (not ('#{let do if while for do-while switch return} (first (second f)))) (and (symbol? (second f)) (not (array? (:t (result (second f)))))))) [:at 1]
+      (and (= h '?) (= n 3) (form-class (nth f 2)) (let [c (:v (result (nth f 1)))] (and (number? c) (zero? c)))) [:at 2]
       (and (= h '?) (= n 4) (form-class (nth f 2)) (form-class (nth f 3)))
       (let [c (:v (result (nth f 1)))]
         (cond (number? c) [:at (if (zero? c) 3 2)]
@@ -139,8 +144,10 @@
       :const (let [v (:v (result f))] (order/konst (cond (char? v) (int (char v)) :else v) (form-class f)))
       ;; the size of a variably modified type is evaluated before the whole operation, as a comma's left part
       :leaf (let [l (leaf! ids f true)] (if (build/hoisted-form? *res* f) (order/comma l [:m (l 1) f #{}]) l))
-      :at (case (first f) ? (order/chosen (order/casted (form-class f) (at i))) conv (order/casted (form-class f) (at i)) (at i))
+      :at (case (first f) ? (order/chosen (order/casted (form-class f) (at i))) conv (order/casted (form-class f) (at i)) stmt-expr (order/block (at i)) (at i))
       :comma (let [ls (mapv #(leaf! ids % false) (butlast (rest f)))] (reduce (fn [x l] (order/comma l x)) (tree ids (last f)) (rseq ls)))
+      ;; f () || 3 is f (), 1: evaluated as it is written, its value the constant
+      :decided (order/comma (leaf! ids f false) (order/konst i (form-class f)))
       ;; f () ? x : x is f (), x
       :same (let [l (leaf! ids (nth f 1) false)] (order/after l (order/casted (form-class f) (at 2))))
       ;; the condition a leaf of its own, before the arms, where the model has its type
@@ -175,7 +182,7 @@
   (let [[k i] (parts f)]
     (case k
       :const []
-      :leaf [(.next ids)]
+      (:leaf :decided) [(.next ids)]
       :arms (let [i (.next ids)] (if (own-condition? f) [i (.next ids)] [i]))
       :same (let [c (.next ids)] (into [c] (today ids (nth f 2))))
       :at (today ids (kid f i))
@@ -239,6 +246,7 @@
     (case k
       :const f
       :leaf (.next names)
+      :decided (let [n (.next names)] (if held? (list 'conv 'int i) n))
       :arms (let [n (.next names)] (if (own-condition? f) (.next names) n))
       :at (with-kid f i (rebuilt names (kid f i) held?))
       :comma (let [ls (mapv (fn [_] (.next names)) (butlast (rest f))) x (rebuilt names (last f) held?)]
@@ -288,7 +296,7 @@
     (and (seq? x) (contains? unevaluated (first x)) (not (chosen-at x))) x
     ;; no effect another evaluation can see: no order either
     (and (seq? x) (form-class x) (not (first (build/form-sight *res* *addressed* x)))) x
-    (and (seq? x) (not inside?) (form-class x) (#{:op :at :arms :comma :elt :same} (first (parts x))))
+    (and (seq? x) (not inside?) (form-class x) (#{:op :at :arms :comma :elt :same :decided} (first (parts x))))
     (let [rg (region x) [t bits] (or (target x) outer)
           ;; a bit-field's store converts to the machine's type that holds it
           to (when t (let [c (class-of t bits)] (if (and c bits) (assoc c 0 (or (first (filter #(<= (long (c 0)) (long %)) [8 16 32 64])) (c 0))) c)))]
@@ -322,11 +330,12 @@
 (defn- forms [fs] (let [xs (mapv top fs)] (if (every? true? (map identical? fs xs)) fs xs)))
 
 (defn reordered
-  "The read rd, checked with the results res, its operations in gcc's order: identical where none changes."
-  [rd res unsigned-char?]
+  "The read rd, checked with the results res, its operations in gcc's order: identical where none changes. wraps: [SIGNED? POINTERS?], what an
+  option lets wrap (arbace.c.run/wrapping)."
+  [rd res unsigned-char? wraps]
   (if fault?
     rd
-    (binding [*res* res chk/*cx* {:ldouble-size 16 :unsigned-char unsigned-char?}]
+    (binding [*res* res chk/*cx* {:ldouble-size 16 :unsigned-char unsigned-char?} order/*signed-wraps* (boolean (first wraps)) order/*pointers-wrap* (boolean (second wraps))]
       (let [fs (forms (:forms rd)) us (when-let [us (:units rd)] (into {} (for [[k u] us :let [x (forms (:forms u))] :when (not (identical? x (:forms u)))] [k (assoc u :forms x)])))]
         (cond-> rd
           (not (identical? fs (:forms rd))) (assoc :forms fs)

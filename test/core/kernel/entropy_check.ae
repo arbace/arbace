@@ -1,0 +1,70 @@
+(ns core.kernel.entropy-check
+  "bin/core-kernel c2r-entropy-check: the objects C marks latent_entropy (doc/core/SPEC.md §15.89), in one process, no gcc and no rustc: the fixture entropy.c and a few small
+  texts printed for both machines, with a file of bytes and without, and each rule's control (C2R_FAULT) seen where that rule is asked."
+  (:require [arbace.c.target :as tgt] [arbace.kernel.c2r :as c2r] [arbace.kernel.c2r.entropy :as entropy] [arbace.repr.c.host :as host] [arbace.string :as str]))
+
+(def ^:private var-of {:entropy (ns-resolve 'arbace.kernel.c2r.entropy 'fault)})
+(defn- fault! [m] (alter-var-root (:entropy var-of) (constantly m)))
+(def ^:private machines {"x86-64" ["-funsigned-char" "-ffreestanding"] "aarch64" ["--target=aarch64-linux-gnu" "-ffreestanding" "-mgeneral-regs-only"]})
+(defn- close [s] (str/replace (str s) #"\s+" ""))
+
+(defn -main [root out]
+  (tgt/strict!)
+  (.mkdirs (java.io.File. (str out)))
+  (let [bad (atom 0) n (atom 0)
+        say (fn [ok & what] (swap! n inc) (when-not ok (swap! bad inc)) (println (str (if ok "   ok   " "   FAIL ") (apply str what))))
+        file (fn [nm bs] (let [f (java.io.File. (str out "/" nm))] (java.nio.file.Files/write (.toPath f) (byte-array (map unchecked-byte bs)) ^"[Ljava.nio.file.OpenOption;" (make-array java.nio.file.OpenOption 0)) (str f)))
+        text (fn [nm s] (spit (str out "/" nm) s) (str out "/" nm))
+        seed-path (file "seed" (range 64)) seed (entropy/seed seed-path)
+        fixture (str root "/test/core/kernel/entropy.c") c (slurp fixture)
+        heads (fn [k] (mapv second (re-seq (re-pattern (str "(?m)^/\\* " k ": (.*) \\*/$")) c)))
+        ;; {:row :rs :rows :zeros} of the unit ID, the C file PATH, on the machine M
+        raise (fn [m id path sd & more]
+                (let [[mc opts] (c2r/unit-machine (into ["-std=gnu11"] (concat (machines m) more)))]
+                  (binding [*out* (java.io.StringWriter.) tgt/*target* mc]
+                    (doseq [k ["rs" "entropy.tsv"]] (.delete (java.io.File. (str out "/" id "." k))))
+                    (let [row (try (c2r/object-unit (host/target-host root) root (str out) id path opts nil nil nil sd) (catch Throwable e ["refused" (.getMessage e)]))
+                          of (fn [k] (let [f (java.io.File. (str out "/" id "." k))] (when (.exists f) (slurp f))))]
+                      {:row (mapv str row) :zeros (:zeros (meta row)) :rs (of "rs") :rows (of "entropy.tsv")}))))
+        ;; what an answer of the fixture lacks of its heads, nil for nothing
+        off (fn [r] (let [rs (close (:rs r)) rows (str/split-lines (str (:rows r)))]
+                      (or (when-not (= "ok" (first (:row r))) (str "not printed: " (str/join " " (:row r))))
+                          (first (for [l (heads "drawn") :when (not (str/includes? rs (close l)))] (str "no " (subs l 0 (min 60 (count l))))))
+                          (when (not= rows (for [w (heads "row")] (str (str/replace w " " "\t") "\tdrawn\t" (:sha seed)))) (str "another table: " (vec rows))))))
+        ;; what refuses the C text S, nil where it is printed
+        why (fn [m s] (let [r (raise m "small" (text "small.c" (str "typedef unsigned long u64;\nextern void mix(const void *, u64);\n#define DRAWN __attribute__((latent_entropy))\n" s "\n")) seed)] (when-not (= "ok" (first (:row r))) (peek (:row r)))))
+        file-why (fn [p] (try (entropy/seed p) nil (catch arbace.lang.ExceptionInfo e (.getMessage e))))
+        refusals {"entropy-given" ["static u64 a DRAWN = 5; void f(void) { mix(&a, 8); }" "has an initializer of its own"]
+                  "entropy-local" ["void f(void) { u64 a DRAWN; mix(&a, 8); }" "not of static storage"]
+                  "entropy-kind" ["static void *a DRAWN; void f(void) { mix(&a, 8); }" "holds a pointer, not integers alone"]}
+        files {"entropy-short" [(file "short" (range 31)) "holds 31 bytes, fewer than 32"] "entropy-device" ["/dev/null" "is no regular file"]}]
+    (say (= (:sha seed) "fdeab9acf3710362bd2658cdc9a29e8f9c757fcf9811603a8c447cd1d9151108") "the file's SHA-256")
+    (doseq [m (sort (keys machines))]
+      (let [r (raise m "lib-cards" fixture seed) o (off r) z (raise m "lib-cards" fixture nil) p (raise m "lib-cards" fixture nil "-DPLAIN")]
+        (say (nil? o) m ": the unit's nine objects: " (or o "the bytes Python computes"))
+        (say (and (:rs z) (= (:rs z) (:rs p))) m ": without a file: the text of the C with nothing marked")
+        (say (= 9 (count (:zeros z)) (count (re-seq #"\tzero\n" (str (:rows z))))) m ": without a file: nine objects said to be zero")
+        (say (and (nil? (:zeros p)) (nil? (:rows p))) m ": nothing marked, nothing said")
+        (doseq [[k [s w]] (sort refusals) :let [g (why m s)]] (say (str/includes? (str g) w) m ": refused: " (or g (str "not, for " k))))))
+    (doseq [[k [f w]] (sort files) :let [g (file-why f)]] (say (str/includes? (str g) w) "refused: " (when g (str/replace g (str out "/") ""))))
+    (say (str/includes? (str (file-why (str out "/none"))) "is not there") "refused: a file that is not there")
+    ;; other spellings: C23's, and one of a list with another attribute, on the second name of a declaration
+    (doseq [[s want] [["[[gnu::latent_entropy]] static u64 a; void f(void) { mix(&a, 8); }" "a\t8"] ["static u64 b, a __attribute__((aligned(16), latent_entropy)); void f(void) { mix(&a, 8); mix(&b, 8); }" "a\t8"]]]
+      (let [r (do (raise "x86-64" "small" (text "small.c" "") seed) (why "x86-64" s)) rows (slurp (str out "/small.entropy.tsv")) rs (slurp (str out "/small.rs"))]
+        (say (and (nil? r) (= rows (str want "\tdrawn\t" (:sha seed) "\n")) (re-find #"static mut a: \S+ = (?!0;|\S+\(0\))" rs)) "found: " (subs s 0 60) (when r (str ": " r)))))
+    ;; what must not move the bytes, and what must
+    (let [m "x86-64" other (text "cards.i" c)]
+      (say (nil? (off (raise m "lib-cards" other seed))) "the same bytes from a text of another file name")
+      (raise m "lib-other" fixture seed)
+      (say (nil? (off (raise m "lib-cards" fixture seed))) "the same bytes after another unit")
+      (say (off (raise m "lib-other" fixture seed)) "other bytes in a unit of another ID")
+      (say (off (raise m "lib-cards" fixture (entropy/seed (file "seed2" (range 1 65))))) "other bytes of another file")
+      ;; the controls
+      (doseq [k ["entropy-extern" "entropy-name" "entropy-digest" "entropy-order" "entropy-road" "entropy-unit" "entropy-scope"]]
+        (fault! k)
+        (let [g (off (raise m "lib-cards" fixture seed)) g (or g (when (= k "entropy-order") (off (raise m "lib-cards" fixture seed))))] (fault! nil) (say g "mutant " k ": " (or g "not seen"))))
+      (doseq [[k [s w]] (sort refusals)] (fault! k) (let [g (why m s)] (fault! nil) (say (not (str/includes? (str g) w)) "mutant " k ": " (or g "printed"))))
+      (doseq [[k [f w]] (sort files)] (fault! k) (let [g (file-why f)] (fault! nil) (say (not (str/includes? (str g) w)) "mutant " k ": " (if g "another reason" "taken"))))
+      (fault! "entropy-silent") (let [r (raise m "lib-cards" fixture nil)] (fault! nil) (say (nil? (:zeros r)) "mutant entropy-silent: the zeros unsaid")))
+    (println (str "core.kernel c2r-entropy-check: " @n " answers, " @bad " failed"))
+    (shutdown-agents) (System/exit (if (zero? @bad) 0 1))))

@@ -1,0 +1,177 @@
+(ns core.kernel.wayout-check
+  "bin/core-kernel c2r-wayout-check: arbace.kernel.c2r.wayout, the way through gcc's code of a function that passes no call of another (doc/core/SPEC.md §15.56, the way out), over small
+  assembler texts, assembled here: one for each thing that ends a way or doesn't, for x86-64 and for aarch64, the answer each must get, and each rule's control: the rule left out, by its
+  name, an end becomes a pass and the answer another. No gcc, no host tool."
+  (:require [arbace.asm.amd64.asm :as x] [arbace.asm.amd64.obj :as xo] [arbace.asm.arm64.obj :as ao] [arbace.asm.elf :as elf] [arbace.kernel.c2r.wayout :as wayout] [arbace.string :as str]))
+
+(defn- fun "The text of the function NM, of the lines BODY." [nm & body] (str "\t.type " nm ", %function\n" nm ":\n" (apply str (map #(str (if (re-find #"^\S+:" %) "" "\t") % "\n") body)) "\t.size " nm ", . - " nm "\n"))
+
+;; [NAME ANSWER RULE {:x86-64 LINES :aarch64 LINES} OPTS]: LINES a function f's, or a map of functions' and a text :more; asked of f and `later`. RULE, where one is named: left out, the answer
+;; is another; a way that :way says without the rule is the wrong one that the rule keeps out
+(def ^:private cases
+  [["one arm calls, the other returns" :way nil
+    {:x86-64 ["testl %edi, %edi" "je 1f" "call later" "1: ret"] :aarch64 ["cbz w0, 1f" "stp x29, x30, [sp, -16]!" "bl later" "ldp x29, x30, [sp], 16" "1: ret"]}]
+   ["both arms call" :none "called"
+    {:x86-64 ["testl %edi, %edi" "je 1f" "call later" "ret" "1: incl %edi" "call later" "ret"]
+     :aarch64 ["str x30, [sp, -16]!" "cbz w0, 1f" "bl later" "b 2f" "1: add w0, w0, 1" "bl later" "2: ldr x30, [sp], 16" "ret"]}]
+   ["a return through the kernel's thunk" :way nil {:x86-64 ["testl %edi, %edi" "je 1f" "call later" "1: jmp __x86_return_thunk"]}]
+   ["the last call is a jump" :none nil {:x86-64 ["testl %edi, %edi" "je 1f" "jmp later" "1: jmp later"] :aarch64 ["cbz w0, 1f" "b later" "1: b later"]}]
+   ["a jump to a function of another object" :unsure "away" {:x86-64 ["testl %edi, %edi" "je 1f" "jmp later" "1: jmp sooner"] :aarch64 ["cbz w0, 1f" "b later" "1: b sooner"]}]
+   ["a call through a register" :unsure "through"
+    {:x86-64 ["testl %edi, %edi" "je 1f" "call later" "ret" "1: call *%rsi" "ret"] :aarch64 ["str x30, [sp, -16]!" "cbz w0, 1f" "bl later" "ldr x30, [sp], 16" "ret" "1: blr x1" "ldr x30, [sp], 16" "ret"]}]
+   ["a call through memory" :unsure "through" {:x86-64 ["testl %edi, %edi" "je 1f" "call later" "ret" "1: call *ways(%rip)" "ret"]}]
+   ["a jump by a table" :unsure nil {:x86-64 ["movl %edi, %edi" "jmp *ways(,%rdi,8)" "1: ret" "2: call later" "ret"] :aarch64 ["adr x1, 1f" "add x1, x1, w0, uxtw 2" "br x1" "1: ret" "2: b later"]}]
+   ["a call through a thunk" :unsure "thunk" {:x86-64 ["testl %edi, %edi" "je 1f" "call later" "ret" "1: call __x86_indirect_thunk_rax" "ret"]}]
+   ["a static call" :unsure "thunk" {:x86-64 ["testl %edi, %edi" "je 1f" "call later" "ret" "1: call __SCT__sooner" "ret"]}]
+   ["a jump into another section, no function's start" :unsure "into"
+    {:x86-64 {"f" ["testl %edi, %edi" "je 1f" "call later" "ret" "1: jmp aside + 1"] :more "\t.section .text.aside,\"ax\",@progbits\naside:\tnop\n\tret\n"}
+     :aarch64 {"f" ["cbz w0, 1f" "b later" "1: b aside + 4"] :more "\t.section .text.aside,\"ax\",@progbits\naside:\tnop\n\tret\n"}}]
+   ["a jump into the middle of an instruction" :unsure "into" {:x86-64 ["testl %edi, %edi" "je 1f" "call later" "ret" "1: jmp 2f + 1" "2: movl $0xc3c3c3c3, %eax" "call later" "ret"]}]
+   ["bytes that are no instruction" :unsure nil {:x86-64 ["testl %edi, %edi" "je 1f" "call later" "ret" "1: .byte 0x06" "ret"] :aarch64 ["cbz w0, 1f" "b later" "1: .inst 0xffffffff" "ret"]}]
+   ["the cold part of f, and back" :way "cold"
+    {:x86-64 {"f" ["testl %edi, %edi" "jne f.cold" "call later" ".Lb: ret"] "f.cold" ["movl $1, %eax" "jmp .Lb"]}
+     :aarch64 {"f" ["cbnz w0, f.cold" "b later" ".Lb: ret"] "f.cold" ["mov w0, 1" "b .Lb"]}}]
+   ["a call that doesn't come back, its code's end behind it" :unsure nil
+    {:x86-64 {"f" ["testl %edi, %edi" "je 1f" "call later" "ret" "1: call stop"] "g" ["ret"]} :aarch64 {"f" ["cbz w0, 1f" "b later" "1: bl stop"] "g" ["ret"]}}]
+   ["a call that doesn't come back, another place behind it" :unsure "comes-back"
+    {:x86-64 ["testl %edi, %edi" "jne 3f" "call stop" "2: ret" "3: call later" "jmp 2b"]
+     :aarch64 ["str x30, [sp, -16]!" "cbnz w0, 3f" "bl stop" "2: ldr x30, [sp], 16" "ret" "3: bl later" "b 2b"]}]
+   ["the same with padding between" :unsure "comes-back"
+    {:x86-64 ["testl %edi, %edi" "jne 3f" "call stop" "nopl (%rax)" "2: ret" "3: call later" "jmp 2b"]
+     :aarch64 ["str x30, [sp, -16]!" "cbnz w0, 3f" "bl stop" "nop" "2: ldr x30, [sp], 16" "ret" "3: bl later" "b 2b"]}]
+   ["the same, a table leads to the place behind" :unsure "comes-back"
+    {:x86-64 {"f" ["testl %edi, %edi" "jne 3f" "call stop" ".Lp: ret" "3: call later" "ret"] :more "\t.section .rodata\n\t.quad .Lp\n"}
+     :aarch64 {"f" ["str x30, [sp, -16]!" "cbnz w0, 3f" "bl stop" ".Lp: ldr x30, [sp], 16" "ret" "3: bl later" "ldr x30, [sp], 16" "ret"] :more "\t.section .rodata\n\t.quad .Lp\n"}}]
+   ["the same, a table of numbers leads to it" :unsure "tables"
+    {:x86-64 {"f" ["testl %edi, %edi" "je 1f" "leaq table(%rip), %rax" "movslq (%rax,%rdi,4), %rcx" "addq %rcx, %rax" "jmp *%rax" "1: call stop" ".Lp: ret" ".Lq: call later" "ret"] :more "\t.section .rodata\ntable:\t.long .Lq - table, .Lp - table\n"}
+     :aarch64 {"f" ["str x30, [sp, -16]!" "cbz w0, 1f" "adr x1, .Lr" "adrp x2, table" "add x2, x2, :lo12:table" "ldrb w2, [x2, w0, uxtw]" "add x1, x1, w2, sxtb 2" "br x1" ".Lr:" "1: bl stop"
+                     ".Lp: ldr x30, [sp], 16" "ret" ".Lq: bl later" "ldr x30, [sp], 16" "ret"]
+               :more "\t.section .rodata\ntable:\t.byte (.Lp - .Lr) / 4, (.Lq - .Lr) / 4\n"}}]
+   ["a call that comes back" :way nil
+    {:x86-64 ["pushq %rbx" "movl %edi, %ebx" "call sooner" "testl %ebx, %ebx" "je 1f" "call later" "1: popq %rbx" "ret"]
+     :aarch64 ["stp x19, x30, [sp, -16]!" "mov w19, w0" "bl sooner" "cbz w19, 1f" "bl later" "1: ldp x19, x30, [sp], 16" "ret"]}]
+   ["a call that comes back twice" :unsure "twice"
+    {:x86-64 ["testl %edi, %edi" "je 1f" "call later" "ret" "1: call setjmp" "xorl %eax, %eax" "ret"]
+     :aarch64 ["str x30, [sp, -16]!" "cbz w0, 1f" "bl later" "ldr x30, [sp], 16" "ret" "1: bl setjmp" "mov w0, 0" "ldr x30, [sp], 16" "ret"]}]
+   ["a trap" :none "trap"
+    {:x86-64 ["testl %edi, %edi" "jne 3f" "ud2" "2: ret" "3: call later" "jmp 2b"] :aarch64 ["str x30, [sp, -16]!" "cbnz w0, 3f" "brk 0x800" "2: ldr x30, [sp], 16" "ret" "3: bl later" "b 2b"]}]
+   ["a loop that gcc ends where the array does, another arm's end behind it" :unsure "falls"
+    {:x86-64 ["cmpl marks(%rip), %edi" "je 3f" "movl $1, seen(%rip)" "2: movl $5, %eax" "ret" "3: call later" "jmp 2b"]
+     :aarch64 ["str x30, [sp, -16]!" "ldr w1, [x1]" "cmp w1, w0" "b.eq 3f" "mov w1, 1" "str w1, [x2]" "2: mov w0, 5" "ldr x30, [sp], 16" "ret" "3: bl later" "b 2b"]}]
+   ["a function that shouldn't come back and does, taken in, the end shared by two arms behind it" :unsure "falls"
+    {:x86-64 ["pushq %rbx" "movl %edi, %ebx" "cmpl $1, %edi" "je 3f" "testl %esi, %esi" "je 4f" "call sooner" "movl %ebx, seen(%rip)" "nopl (%rax)" "2: popq %rbx" "ret" "3: call later" "jmp 2b" "4: call later" "jmp 2b"]
+     :aarch64 ["stp x19, x30, [sp, -16]!" "mov x19, x1" "cmp w0, 1" "b.eq 3f" "cbz w2, 4f" "bl sooner" "str w0, [x19]" "nop" "2: ldp x19, x30, [sp], 16" "ret" "3: bl later" "b 2b" "4: bl later" "b 2b"]}]
+   ["an arm that makes a number for what stands behind it" :way "made"
+    {:x86-64 ["pushq %rbx" "testl %edi, %edi" "je 2f" "call sooner" "leal 1(%rax), %ebx" "1: call sooner" "movl %ebx, seen(%rip)" "popq %rbx" "ret" "2: call later" "movl $4, %ebx" "jmp 1b"]
+     :aarch64 ["stp x19, x30, [sp, -16]!" "cbz w0, 2f" "bl sooner" "add w19, w0, 1" "1: bl sooner" "add w0, w0, w19" "ldp x19, x30, [sp], 16" "ret" "2: bl later" "mov w19, 4" "b 1b"]}]
+   ["one that makes it for nothing, as an asm statement may" :unsure "read"
+    {:x86-64 ["pushq %rbx" "testl %edi, %edi" "je 2f" "call sooner" "leal 1(%rax), %ebx" "1: movl $3, %ebx" "movl %ebx, seen(%rip)" "popq %rbx" "ret" "2: call later" "jmp 1b"]
+     :aarch64 ["stp x19, x30, [sp, -16]!" "cbz w0, 2f" "bl sooner" "add w19, w0, 1" "1: mov w19, 3" "add w0, w0, w19" "ldp x19, x30, [sp], 16" "ret" "2: bl later" "b 1b"]}]
+   ["a function that is called: its second instruction is led to by nothing" :way nil
+    {:x86-64 {"f" ["testl %edi, %edi" "je 1f" "jmp later" "1: call g" "xorl %eax, %eax" "ret"] "g" ["pushq %rbx" "movl %edi, seen(%rip)" "popq %rbx" "ret"]}
+     :aarch64 {"f" ["str x30, [sp, -16]!" "cbz w0, 1f" "bl later" "ldr x30, [sp], 16" "ret" "1: bl g" "mov w0, 0" "ldr x30, [sp], 16" "ret"] "g" ["str w0, [x1]" "add w0, w0, 1" "ret"]}}]
+   ["a function of the unit that calls on every way" :none "called"
+    {:x86-64 {"f" ["testl %edi, %edi" "je 1f" "call later" "ret" "1: call g.part.0" "xorl %eax, %eax" "ret"] "g.part.0" ["pushq %rbx" "call later" "popq %rbx" "ret"]}
+     :aarch64 {"f" ["str x30, [sp, -16]!" "cbz w0, 1f" "bl later" "b 2f" "1: bl g.part.0" "mov w0, 0" "2: ldr x30, [sp], 16" "ret"] "g.part.0" ["str x30, [sp, -16]!" "bl later" "ldr x30, [sp], 16" "ret"]}}]
+   ["a function of the unit that has a way" :way nil
+    {:x86-64 {"f" ["pushq %rbx" "movl %edi, %ebx" "call g.isra.0" "movl %ebx, %eax" "popq %rbx" "ret"] "g.isra.0" ["cmpl $3, %edi" "jg 1f" "ret" "1: jmp later"]}
+     :aarch64 {"f" ["stp x19, x30, [sp, -16]!" "mov w19, w0" "bl g.isra.0" "mov w0, w19" "ldp x19, x30, [sp], 16" "ret"] "g.isra.0" ["cmp w0, 3" "b.gt 1f" "ret" "1: b later"]}}]
+   ["a function that calls itself" :unsure nil
+    {:x86-64 ["testl %edi, %edi" "je 1f" "call later" "ret" "1: call f" "xorl %eax, %eax" "ret"] :aarch64 ["str x30, [sp, -16]!" "cbz w0, 1f" "bl later" "b 2f" "1: bl f" "mov w0, 0" "2: ldr x30, [sp], 16" "ret"]}]
+   ["a part that gcc made of the function asked about" :none "clone"
+    {:x86-64 {"f" ["testl %edi, %edi" "je 1f" "call later" "ret" "1: call later.part.0" "xorl %eax, %eax" "ret"] "later.part.0" ["ret"]}
+     :aarch64 {"f" ["str x30, [sp, -16]!" "cbz w0, 1f" "bl later" "b 2f" "1: bl later.part.0" "mov w0, 0" "2: ldr x30, [sp], 16" "ret"] "later.part.0" ["ret"]}}]
+   ["the function asked about has its code here, and gcc has seen what it does" :unsure "undefined"
+    {:x86-64 {"f" ["testl %edi, %edi" "je 1f" "call later" "1: ret"] "later" ["ret"]} :aarch64 {"f" ["cbz w0, 1f" "b later" "1: ret"] "later" ["ret"]}}]
+   ["no function of the name is in the object, as where gcc took it in whole" :unsure "undefined" {:x86-64 ["testl %edi, %edi" "je 1f" "call later" "1: ret"] :aarch64 ["cbz w0, 1f" "b later" "1: ret"]} {:ask "latter"}]
+   ["a weak function of the unit" :unsure "weak"
+    {:x86-64 {"f" ["testl %edi, %edi" "je 1f" "call later" "ret" "1: call g" "movl $1, %eax" "ret"] "g" ["jmp later"] :more "\t.weak g\n"}
+     :aarch64 {"f" ["str x30, [sp, -16]!" "cbz w0, 1f" "bl later" "ldr x30, [sp], 16" "ret" "1: bl g" "mov w0, 0" "ldr x30, [sp], 16" "ret"] "g" ["b later"] :more "\t.weak g\n"}}]
+   ["data behind a call that doesn't come back" :unsure "marks" {:aarch64 ["str x30, [sp, -16]!" "cbz w0, 1f" "bl later" "ldr x30, [sp], 16" "ret" "1: bl stop" ".word 0xf84107fe, 0xd65f03c0"]}]
+   ["a jump label's way" :way "labels"
+    {:x86-64 {"f" ["1: .byte 0x0f, 0x1f, 0x44, 0, 0" "call later" "ret" "2: ret" ".pushsection __jump_table,\"aw\"" ".long 1b - ., 2b - ." ".quad key - ." ".popsection"]}
+     :aarch64 {"f" ["1: nop" "b later" "2: ret" ".pushsection __jump_table,\"aw\"" ".long 1b - ., 2b - ." ".quad key - ." ".popsection"]}}]
+   ["one key asked twice" :unsure "conditions"
+    {:x86-64 {"f" ["1: .byte 0x0f, 0x1f, 0x44, 0, 0" "movl $1, %eax" "3: .byte 0x0f, 0x1f, 0x44, 0, 0" "call later" "ret" "2: call later" "ret" "4: ret"
+                   ".pushsection __jump_table,\"aw\"" ".long 1b - ., 2b - ." ".quad key - ." ".long 3b - ., 4b - ." ".quad key - ." ".popsection"]}
+     :aarch64 {"f" ["1: nop" "mov w0, 1" "3: nop" "b later" "2: b later" "4: ret" ".pushsection __jump_table,\"aw\"" ".long 1b - ., 2b - ." ".quad key - ." ".long 3b - ., 4b - ." ".quad key - ." ".popsection"]}}]
+   ["a jump the kernel replaces" :unsure "patched"
+    {:x86-64 {"f" ["1: jmp 3f" "2: call later" "ret" "3: ret" ".pushsection .altinstructions,\"a\"" ".long 1b - ., 4f - ." ".long 0" ".byte 2b - 1b, 5f - 4f" ".popsection"
+                   ".pushsection .altinstr_replacement,\"ax\"" "4: nop" "nop" "5:" ".popsection"]}
+     :aarch64 {"f" ["str x30, [sp, -16]!" "1: bl sooner" "2: cbz w0, 3f" "ldr x30, [sp], 16" "b later" "3: ldr x30, [sp], 16" "ret" ".pushsection .altinstructions,\"a\"" ".word 1b - ., 4f - ." ".hword 3" ".byte 4, 4" ".popsection"
+                     ".pushsection .altinstr_replacement,\"ax\"" "4: nop" ".popsection"]}}]
+   ["a nop the kernel replaces by a call" :unsure "replaced"
+    {:x86-64 {"f" ["testl %edi, %edi" "jne 3f" "1: .byte 0x0f, 0x1f, 0x44, 0, 0" "2: ret" "3: call later" "ret" ".pushsection .altinstructions,\"a\"" ".long 1b - ., 4f - ." ".long 0" ".byte 2b - 1b, 5f - 4f" ".popsection"
+                   ".pushsection .altinstr_replacement,\"ax\"" "4: call later" "5:" ".popsection"]}
+     :aarch64 {"f" ["str x30, [sp, -16]!" "cbnz w0, 3f" "1: nop" "2: ldr x30, [sp], 16" "ret" "3: bl later" "ldr x30, [sp], 16" "ret" ".pushsection .altinstructions,\"a\"" ".word 1b - ., 4f - ." ".hword 3" ".byte 4, 4" ".popsection"
+                     ".pushsection .altinstr_replacement,\"ax\"" "4: bl later" ".popsection"]}}]
+   ["one it replaces by what goes nowhere" :way nil
+    {:x86-64 {"f" ["testl %edi, %edi" "jne 3f" "1: .byte 0x0f, 0x1f, 0" "2: ret" "3: call later" "ret" ".pushsection .altinstructions,\"a\"" ".long 1b - ., 4f - ." ".long 0" ".byte 2b - 1b, 5f - 4f" ".popsection"
+                   ".pushsection .altinstr_replacement,\"ax\"" "4: lfence" "5:" ".popsection"]}
+     :aarch64 {"f" ["str x30, [sp, -16]!" "cbnz w0, 3f" "1: nop" "2: ldr x30, [sp], 16" "ret" "3: bl later" "ldr x30, [sp], 16" "ret" ".pushsection .altinstructions,\"a\"" ".word 1b - ., 4f - ." ".hword 3" ".byte 4, 4" ".popsection"
+                     ".pushsection .altinstr_replacement,\"ax\"" "4: isb" ".popsection"]}}]
+   ["one that a function writes" :unsure "replaced"
+    {:aarch64 {"f" ["str x30, [sp, -16]!" "cbnz w0, 3f" "1: nop" "2: ldr x30, [sp], 16" "ret" "3: bl later" "ldr x30, [sp], 16" "ret" ".pushsection .altinstructions,\"a\"" ".word 1b - ., writer - ." ".hword 3" ".byte 4, 0" ".popsection"]}}]
+   ["one that the function for nops writes" :way nil
+    {:aarch64 {"f" ["str x30, [sp, -16]!" "cbnz w0, 3f" "1: nop" "2: ldr x30, [sp], 16" "ret" "3: bl later" "ldr x30, [sp], 16" "ret" ".pushsection .altinstructions,\"a\"" ".word 1b - ., alt_cb_patch_nops - ." ".hword 3" ".byte 4, 0" ".popsection"]}}]
+   ["what an exception's row leads to" :none nil
+    {:x86-64 {"f" ["1: movl (%rdi), %eax" "call later" "ret" "2: ret" ".pushsection __ex_table,\"a\"" ".long 1b - ., 2b - ., 3" ".popsection"]}
+     :aarch64 {"f" ["1: ldr w0, [x0]" "b later" "2: ret" ".pushsection __ex_table,\"a\"" ".long 1b - ., 2b - ." ".short 3, 0" ".popsection"]}}]
+   ["a register asked twice" :unsure "conditions"
+    {:x86-64 ["testl %edi, %edi" "je 1f" "movl $1, %eax" "testl %edi, %edi" "je 2f" "1: call later" "2: ret"] :aarch64 ["cbz w0, 1f" "mov w1, 1" "cbz w0, 2f" "1: b later" "2: ret"]}]
+   ["one asked for two ranges" :unsure "conditions"
+    {:x86-64 ["cmpl $7, %edi" "jle 1f" "cmpl $5, %edi" "jl 2f" "1: call later" "2: ret"] :aarch64 ["cmp w0, 7" "b.le 1f" "cmp w0, 5" "b.lt 2f" "1: b later" "2: ret"]}]
+   ["one asked for two ranges that go together" :way nil
+    {:x86-64 ["cmpl $-7, %edi" "jle 1f" "cmpl $9, %edi" "jl 2f" "1: call later" "2: ret"] :aarch64 ["cmp w0, 1" "b.lt 1f" "cmp w0, 9" "b.lt 2f" "1: b later" "2: ret"]}]
+   ["a truth and four, asked for more than five" :unsure "narrow"
+    {:x86-64 ["movzbl (%rdi), %eax" "addl $4, %eax" "cmpl $5, %eax" "ja 2f" "call later" "2: ret"] :aarch64 ["ldrb w1, [x0]" "add w1, w1, 4" "cmp w1, 5" "b.hi 2f" "b later" "2: ret"]}]
+   ["the same, asked for more than four" :way nil
+    {:x86-64 ["movzbl (%rdi), %eax" "addl $4, %eax" "cmpl $4, %eax" "ja 2f" "call later" "2: ret"] :aarch64 ["ldrb w1, [x0]" "add w1, w1, 4" "cmp w1, 4" "b.hi 2f" "b later" "2: ret"]}]
+   ["a number of a range that gcc may know, five times it" :unsure "narrow"
+    {:x86-64 ["leal (%rdi,%rdi,4), %eax" "cmpl $20, %eax" "ja 2f" "call later" "2: ret"] :aarch64 ["add w1, w0, w0, lsl 2" "cmp w1, 20" "b.hi 2f" "b later" "2: ret"]}]
+   ["one of three numbers, asked behind a call" :unsure "narrow"
+    {:x86-64 ["pushq %rbx" "movl %edi, %ebx" "call sooner" "cmpl $2, %ebx" "jg 1f" "call later" "1: popq %rbx" "ret"]
+     :aarch64 ["stp x19, x30, [sp, -16]!" "mov w19, w0" "bl sooner" "cmp w19, 2" "b.gt 1f" "bl later" "1: ldp x19, x30, [sp], 16" "ret"]}]
+   ["a pointer asked for its low bit" :unsure "pointer"
+    {:x86-64 ["movl (%rdi), %eax" "testb $1, %dil" "jne 2f" "call later" "2: ret"] :aarch64 ["ldr w1, [x0]" "tbnz w0, 0, 2f" "b later" "2: ret"]}]
+   ["a pointer asked whether it is none, and read through" :way nil
+    {:x86-64 ["testq %rdi, %rdi" "je 1f" "movl (%rdi), %eax" "testl %eax, %eax" "je 2f" "1: call later" "2: ret"] :aarch64 ["cbz x0, 1f" "ldr w1, [x0]" "cbz w1, 2f" "1: b later" "2: ret"]}]
+   ["a bit, and the number it is in" :unsure "conditions"
+    {:x86-64 ["testb $4, %dil" "je 1f" "andl $6, %edi" "cmpl $2, %edi" "je 2f" "1: call later" "2: ret"] :aarch64 ["tbz w0, 2, 1f" "and w0, w0, 6" "cmp w0, 2" "b.eq 2f" "1: b later" "2: ret"]}]
+   ["a truth asked for 1 and for 0" :unsure "narrow"
+    {:x86-64 ["movzbl 4(%rdi), %eax" "cmpb $1, %al" "je 1f" "testb %al, %al" "je 1f" "ret" "1: jmp later"] :aarch64 ["ldrb w1, [x0, 4]" "cmp w1, 1" "b.eq 1f" "cbz w1, 1f" "ret" "1: b later"]}]
+   ["a place of the stack over a call" :unsure "conditions"
+    {:x86-64 ["subq $24, %rsp" "movl %edi, 12(%rsp)" "testl %edi, %edi" "je 1f" "call sooner" "movl 12(%rsp), %eax" "testl %eax, %eax" "je 2f" "1: call later" "2: addq $24, %rsp" "ret"]
+     :aarch64 ["sub sp, sp, 32" "stp x29, x30, [sp, 16]" "str w0, [sp, 12]" "cbz w0, 1f" "bl sooner" "ldr w1, [sp, 12]" "cbz w1, 2f" "1: bl later" "2: ldp x29, x30, [sp, 16]" "add sp, sp, 32" "ret"]}]
+   ["a truth kept in a register" :unsure "conditions"
+    {:x86-64 ["xorl %eax, %eax" "cmpl $3, %edi" "sete %al" "je 1f" "testl %eax, %eax" "jne 2f" "1: call later" "2: ret"] :aarch64 ["cmp w0, 3" "cset w1, eq" "b.eq 1f" "cbnz w1, 2f" "1: b later" "2: ret"]}]
+   ["three rounds, the first asked for" :unsure "conditions"
+    {:x86-64 ["pushq %rbx" "xorl %ebx, %ebx" "1: cmpl $3, %ebx" "jge 2f" "call later" "incl %ebx" "jmp 1b" "2: popq %rbx" "ret"]
+     :aarch64 ["stp x19, x30, [sp, -16]!" "mov w19, 0" "1: cmp w19, 3" "b.ge 2f" "bl later" "add w19, w19, 1" "b 1b" "2: ldp x19, x30, [sp], 16" "ret"]}]
+   ["three rounds of another call" :way nil
+    {:x86-64 ["pushq %rbx" "movl $3, %ebx" "testl %edi, %edi" "je 1f" "call later" "1: call sooner" "subl $1, %ebx" "jne 1b" "popq %rbx" "ret"]
+     :aarch64 ["stp x19, x30, [sp, -16]!" "mov w19, 3" "cbz w0, 1f" "bl later" "1: bl sooner" "subs w19, w19, 1" "b.ne 1b" "ldp x19, x30, [sp], 16" "ret"]}]
+   ["a condition on what isn't followed" :unsure "murk"
+    {:x86-64 ["popcntl %edi, %eax" "cmpl $40, %eax" "ja 2f" "call later" "2: ret"] :aarch64 ["clz w1, w0" "cmp w1, 40" "b.hi 2f" "b later" "2: ret"]}]
+   ["two places of memory that are one" :unsure "apart"
+    {:x86-64 ["cmpq %rdi, %rsi" "jne 1f" "movl (%rdi), %eax" "testl %eax, %eax" "je 1f" "movl (%rsi), %eax" "testl %eax, %eax" "je 2f" "1: call later" "2: ret"]
+     :aarch64 ["cmp x0, x1" "b.ne 1f" "ldr w2, [x0]" "cbz w2, 1f" "ldr w2, [x1]" "cbz w2, 2f" "1: b later" "2: ret"]}]
+   ["a return to a place it was given" :unsure "home" {:x86-64 ["testl %edi, %edi" "je 1f" "call later" "ret" "1: pushq %rsi" "ret"] :aarch64 ["cbz w0, 1f" "b later" "1: mov x30, x1" "ret"]}]
+   ["a function gcc knows" :unsure nil {:x86-64 ["testl %edi, %edi" "je 1f" "call memcpy" "1: ret"] :aarch64 ["cbz w0, 1f" "b memcpy" "1: ret"]} {:ask "memcpy"}]])
+
+(defn- object [machine out k src]
+  (let [fs (if (map? src) src {"f" src}) p (str out "/" k ".s")]
+    (spit p (str "\t.text\n" (apply str (map (fn [nm] (apply fun nm (fs nm))) (cons "f" (sort (remove #{"f"} (filter string? (keys fs))))))) (:more fs)))
+    (let [r (if (= machine :x86-64) (xo/assemble-file p (first (xo/gas-options []))) (ao/assemble-gas p))]
+      (if (:bytes r) (elf/read-object (:bytes r)) (throw (ex-info (str k ": not assembled: " (pr-str (dissoc r :bytes))) {}))))))
+
+(defn -main [_ out]
+  (.mkdirs (java.io.File. (str out)))
+  (let [bad (atom 0) n (atom 0) say (fn [ok & what] (swap! n inc) (when-not ok (swap! bad inc)) (println (str (if ok "   ok   " "   FAIL ") (apply str what))))]
+    (binding [x/*t* (x/table)]
+      (doseq [m [:x86-64 :aarch64] [i [nm want rule srcs opts]] (map-indexed vector cases) :when (srcs m)]
+        (let [o (object m out (str (name m) "-" i) (srcs m)) ask #(binding [wayout/*fault* %] (wayout/way-out o "f" (:ask opts "later"))) r (ask nil) k (first (keys r))]
+          (say (= want k) (name m) ": " nm ": " (name k) (when-not (= k :way) (str ", " (k r))))
+          (when rule (let [w (first (keys (ask rule)))] (say (not= w want) (name m) ": mutant " rule ": " (name w)))))))
+    (println (str "core.kernel c2r-wayout-check: " @n " answers, " @bad " failed"))
+    (shutdown-agents) (System/exit (if (zero? @bad) 0 1))))

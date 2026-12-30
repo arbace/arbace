@@ -1,0 +1,132 @@
+(ns arbace.c.target
+  "The machine a C unit is compiled for, as one value (doc/c/SPEC.md §11.3): each fact that gcc 15.2 decides by its target, asked by its key
+  from here and nowhere written as a condition on the machine's name. Read by the reader (arbace.repr.c.host, convert, pp), the checker
+  (arbace.c.check) and arbace.kernel.c2r. x86-64 is the default, and the only machine ci builds and runs for (arbace.c.build refuses a
+  unit of another by name); aarch64 is read, checked and printed by c2r alone (doc/core/SPEC.md §15.69).
+
+  *target* is bound around the whole work on a unit, its read, its check, its raise and its print, so that no reader of a fact is handed it
+  and none can be left out. A fact asked where none is bound is x86-64's, silently; under `strict!`, which c2r's objects set, it is an error."
+  (:require [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(def targets
+  "The machines by name. The aarch64 column is gcc 15.2.0's for aarch64-linux, asked (test/c/target-aarch64.c, whose head says how); i386's is
+  gcc 15.2.0's for -m16 -march=i386, asked (test/c/target-i386.c), and arbace.kernel.native.obj alone builds for it.
+  :psabi          the calling and layout rules' name, for a refusal's words
+  :char-unsigned  whether plain char is unsigned, without an option
+  :wchar          wchar_t's type (and a wide literal's elements'), a type form
+  :va-tag         the tag of __builtin_va_list's structure
+  :va-list        its type form: an array of one structure (a parameter is then the caller's), or the structure (a parameter is a copy)
+  :unnamed-bits   whether an unnamed bit-field's type aligns its record: one of a width as a named one, one of width 0 whatever packs the record
+  :ms-struct      whether the attribute ms_struct lays a record out Microsoft's way (else gcc ignores it, with a warning)
+  :bitint-limb    the bits of a _BitInt's limb past 64 bits: its size a multiple of them, its alignment theirs
+  :vector-align   the largest alignment of a vector type, nil for its size
+  :fn-align       __alignof__ of a function
+  :long-double    long double's format and _Float64x's: :x87, the 64-bit significand, or :binary128, _Float128's
+  :no-types       type names of GNU's that the machine lacks
+  :no-builtins    the first words of builtins that are another machine's: such a name is of a function not declared; nil, none
+  :host           the directory of its description (arbace.repr.c.host/load-host), under the repository
+  :stds           the standards that description holds the predefined macros of, nil for all; a unit of another is refused by name
+  :options        the options it reads otherwise than arbace.repr.c.host/option-rules, which are x86-64's: rows [SPELLING VERDICT WHY MACROS],
+                  SPELLING a text or a pattern, VERDICT :modelled, :taken or :refused, MACROS {NAME TEXT-or-nil} the predefined macros it
+                  changes (gcc's -dM difference); the first row that matches decides, and the last refuses every other -m option
+  What arbace.kernel.c2r's objects ask besides (doc/core/SPEC.md §15.69):
+  :needs          options without which its object is refused: what the unit then holds has no rule yet
+  :by-value       whose rules place a value in registers or on the stack (c2r's passed-apart): :sysv or :aapcs64
+  :array-align    whether an object of 8 bytes or more is aligned for its size, over its type (c2r's seen-align)
+  :asm-syntax     the option rustc's assembler text is written with, nil for the machine's one syntax
+  :asm-text       whose operands and whose words an asm statement's text is read by: :x86-64 or :aarch64 (c2r's asm-plan, c2r.asmtext)
+  :args           the order gcc evaluates a call's arguments in there, :right to left or :left to right, the callee first (doc/core/SPEC.md §15.69)
+  :div-trap       whether the machine's division traps, by zero and of the least value by -1; else x / 0 is 0, x % 0 is x, and the least by -1 itself, remainder 0
+  :sync-barrier   whether a __sync_ builtin is a full barrier by an instruction of its own after the exchange (x86-64's `lock` is one itself)
+  The data model (k16-1227; x86-64's and aarch64's are LP64):
+  :long           the bytes of long and of a pointer
+  :size-t :ptrdiff-t  the kinds of the checker's types size_t and ptrdiff_t name
+  :ldouble-size   long double's bytes
+  :field-align    the largest alignment a member of an integer's or a double's machine mode asks of its record, nil for its type's own
+  :lacks          what c2r has no rule for on the machine, by what it is, in a refusal's words (c2r's lacks!)"
+  {:x86-64
+   {:name :x86-64 :psabi "x86-64's psABI" :char-unsigned false :wchar 'int :va-tag "__va_list_tag"
+    ;; (i386.cc's ix86_build_builtin_va_list_64)
+    :va-list '(array 1 (struct __va_list_tag [^{:tag unsigned} gp_offset ^{:tag unsigned} fp_offset
+                                              ^{:tag (* void)} overflow_arg_area ^{:tag (* void)} reg_save_area]))
+    :unnamed-bits false :ms-struct true :bitint-limb 64 :vector-align nil :fn-align 1 :long-double :x87 :no-types #{} :no-builtins nil :host "c/target"
+    :by-value :sysv :array-align true :asm-syntax "att_syntax" :asm-text :x86-64 :args :right :div-trap true :sync-barrier false :lacks {}
+    :long 8 :size-t :ulong :ptrdiff-t :long :ldouble-size 16 :field-align nil}
+   :i386
+   {:name :i386 :psabi "i386's psABI" :char-unsigned false :wchar 'long :va-tag "__i386_va_list"
+    ;; (i386.cc's ix86_build_builtin_va_list: a pointer to char)
+    :va-list '(* char)
+    :unnamed-bits false :ms-struct true :bitint-limb 32 :vector-align nil :fn-align 1 :long-double :x87
+    :no-types #{"__int128" "unsigned-__int128"} :no-builtins nil :host "c/target-i386" :stds #{"gnu11"}
+    :needs ["-march=i386"] :by-value :regparm :array-align false :asm-syntax "att_syntax" :asm-text :x86-64 :args :right :div-trap true :sync-barrier false
+    :long 4 :size-t :uint :ptrdiff-t :int :ldouble-size 12 :field-align 4
+    :lacks {}
+    :options
+    [[#"-m16|-m32|-march=i386|-mtune=i386" :taken "what the machine's own macros are recorded at"]
+     [#"-mregparm=[0-3]" :taken "the convention"]
+     [#"-mno-(mmx|sse|sse2|avx|avx2|3dnow)" :taken "an i386 has none, or the option only takes away what no code here uses"]
+     [#"-mpreferred-stack-boundary=\d+" :taken "code generation: how the stack is kept aligned"]
+     [#"-fcf-protection=none|-mno-red-zone|-m(no-)?omit-leaf-frame-pointer" :taken "code generation"]
+     [#"-m.*|-fcf-protection.*" :refused "its table has no row for it"]]}
+   :aarch64
+   {:name :aarch64 :psabi "AArch64's psABI" :char-unsigned true :wchar 'unsigned :va-tag "__va_list"
+    ;; (the Procedure Call Standard for the Arm 64-bit Architecture, Appendix: Variable argument lists)
+    :va-list '(struct __va_list [^{:tag (* void)} __stack ^{:tag (* void)} __gr_top ^{:tag (* void)} __vr_top
+                                 ^{:tag int} __gr_offs ^{:tag int} __vr_offs])
+    :unnamed-bits true :ms-struct false :bitint-limb 128 :vector-align 16 :fn-align 4 :long-double :binary128
+    :no-types #{"__float80" "__float128"} :no-builtins "__builtin_ia32_" :host "c/target-aarch64" :stds #{"gnu11"}
+    :needs ["-mgeneral-regs-only"] :by-value :aapcs64 :array-align false :asm-syntax nil :asm-text :aarch64 :args :left
+    :div-trap false :sync-barrier true
+    :long 8 :size-t :ulong :ptrdiff-t :long :ldouble-size 16 :field-align nil
+    :lacks {:asm "an asm statement in a function of the C shim's"
+            :space "a named address space (gcc has none for it)"
+            :ms-abi "the attribute ms_abi (gcc ignores it there)"
+            :features "the attribute target"
+            :volatile-under "a volatile structure moved in pieces under their alignment (one access of gcc's, bytes in rustc's for +strict-align)"
+            :trap "the trap of a unit compiled -fPIC"}
+    :options
+    [["-mgeneral-regs-only" :modelled "no floating or vector value in a register: the checker refuses one by name (arbace.repr.c.host/no-fp?)"
+      {"__ARM_FEATURE_FMA" nil "__ARM_FEATURE_NUMERIC_MAXMIN" nil "__ARM_FP" nil "__ARM_FP16_ARGS" nil "__ARM_FP16_FORMAT_IEEE" nil "__ARM_NEON" nil
+       "__FP_FAST_FMA" nil "__FP_FAST_FMAF" nil "__FP_FAST_FMAF32" nil "__FP_FAST_FMAF32x" nil "__FP_FAST_FMAF64" nil
+       "__GCC_IEC_559" "0" "__GCC_IEC_559_COMPLEX" "0" "__STDC_IEC_559__" nil}]
+     [#"-mabi=lp64|-mlittle-endian|-mcmodel=small|-mno-strict-align|-mbranch-protection=none|-fcf-protection=none" :taken "the default restated"]
+     ;; what these ask of the code c2r says of an object that lacks it (its unkept-options)
+     ["-mbranch-protection=pac-ret" :taken "code generation" {"__ARM_FEATURE_PAC_DEFAULT" "1"}]
+     ["-mbranch-protection=bti" :taken "code generation" {"__ARM_FEATURE_BTI_DEFAULT" "1"}]
+     ["-mbranch-protection=pac-ret+leaf+bti" :taken "code generation" {"__ARM_FEATURE_PAC_DEFAULT" "5" "__ARM_FEATURE_BTI_DEFAULT" "1"}]
+     ["-mbranch-protection=standard" :taken "code generation" {"__ARM_FEATURE_PAC_DEFAULT" "1" "__ARM_FEATURE_BTI_DEFAULT" "1" "__ARM_FEATURE_GCS_DEFAULT" "1"}]
+     [#"-mstack-protector-guard=sysreg|-mstack-protector-guard-reg=[a-z0-9_]+|-mstack-protector-guard-offset=-?\d+" :taken "where the guard word of a frame is read"]
+     ["-mstrict-align" :taken "code generation: no access of a width at an address not a multiple of it"]
+     ["-mcmodel=tiny" :taken "code generation" {"__AARCH64_CMODEL_SMALL__" nil "__AARCH64_CMODEL_TINY__" "1"}]
+     [#"-ffixed-x(?:[0-9]|[12][0-9]|30)" :taken "code generation: the register is not allocated"]
+     [#"-m.*|-fcf-protection.*" :refused "its table has no row for it"]]}})
+
+(def ^:dynamic *target* "The machine of the unit in work, a value of `targets`; nil, none bound: x86-64." nil)
+
+(def ^:private strict (atom false))
+
+(defn strict!
+  "From here on, in this process, a fact asked where no target is bound is an error (ON false: x86-64's again)."
+  ([] (strict! true))
+  ([on] (reset! strict (boolean on))))
+
+(defn target
+  "The machine of the unit in work, or its fact `k`."
+  ([] (or *target* (if @strict (throw (ex-info "a fact of the C target asked where no target is bound" {:c/no-target true})) (:x86-64 targets))))
+  ([k] (let [v (get (target) k ::none)]
+         (if (= v ::none) (throw (ex-info (str "the C target has no fact " k) {:c/no-target true})) v))))
+
+(defn named
+  "The machine named `n` (a keyword of `targets`; nil the default), an error where there is none of the name."
+  [n]
+  (or (targets (or n :x86-64)) (throw (ex-info (str "no C target is named " n) {:c/no-target true}))))
+
+(defn of-option
+  "The machine an option --target=TRIPLE names (Clang's spelling, c2r's own word: gcc has none), or nil for a triple not known; gcc's -m16 and -m32
+  are i386's."
+  [^String o]
+  (if (contains? #{"-m16" "-m32"} o) (:i386 targets)
+  (when-let [[_ arch] (re-matches #"--target=([a-z0-9_]+)(-[a-z0-9_.-]+)?" o)]
+    (case arch "x86_64" (:x86-64 targets) "aarch64" (:aarch64 targets) "i386" (:i386 targets) nil))))

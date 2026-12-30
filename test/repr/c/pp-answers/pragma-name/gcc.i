@@ -1,0 +1,2 @@
+int there;
+int gone;

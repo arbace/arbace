@@ -9,12 +9,14 @@ extern const char digits[];
 extern int *const hidden_at;
 int rows_sum(int);
 int even(int);
+int digit(int);
 int hidden_next(void);
 int part_sum(struct part *);
 int count_digits(const char *);
 
 struct handle;
-struct ops { int (*open)(struct handle *); int (*id)(int); };
+struct latch;
+struct ops { int (*open)(struct handle *); int (*id)(int); int (*shut)(struct latch *, int); };
 int call_id(const struct ops *, int);
 struct buf { char on; char data[7] __attribute__((__aligned__(8))); };
 int buf_at(struct buf *, int);
@@ -34,13 +36,21 @@ static int said(char *to, const char *fmt, ...) {
   va_end(s.args);
   return n;
 }
+struct line { const char *name; const void *at; };
+extern const struct line *__start_listing[], *__stop_listing[];
+/* the listing's line of this address, wherever it stands */
+static const char *listed(const void *at) {
+  for (const struct line **l = __start_listing; l < __stop_listing; l++)
+    if ((*l)->at == at) return (*l)->name;
+  return "not listed";
+}
 static int twice(int v) { return 2 * v; }
 
 int main(void) {
   struct ops o = { 0, twice };
   struct part p = { 3, {}, 0, 0, 4 };
   printf("%d %s %s\n", rows_sum(3), rows[2].name, digits);
-  printf("%d %d\n", even(4), even(7));
+  printf("%d %d %c %c %d\n", even(4), even(7), digit(0), digit(9), digit(10));
   *hidden_at += 100;
   printf("%d\n", hidden_next());
   printf("%d %u %u\n", part_sum(&p), p.on, p.level);
@@ -54,5 +64,6 @@ int main(void) {
   struct tables t = { &cols };
   printf("%d %s %d\n", said(s, "%d/%s", 12, "x"), s, col(&t, 2));
   printf("%lu\n", mask);
+  printf("%d lines: %s; %s; %s; %s\n", (int)(__stop_listing - __start_listing), listed(rows), listed((void *)even), listed((void *)put), listed((void *)col));
   return 0;
 }

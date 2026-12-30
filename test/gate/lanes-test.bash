@@ -396,7 +396,7 @@ if grep -q 'mem_lane=1; export GATE_LANES=free' "$here/bin/gate" && grep -q '"${
 else no "bin/gate does not set the essential lane"; fi
 # review 1113 finding 3: nor with --concurrent and GATE_LANES=0 (GTS37 (a)'s private lock, no lane): the condition that turns
 # the essential lane on tests --concurrent itself, not only the lanes' variable
-if grep -B1 'mem_lane=1; export GATE_LANES=free' "$here/bin/gate" | grep -q '\[ -z "\$lanes" \] && \[ -z "\$concurrent" \]'; then
+if grep -q '\[ -z "\$lanes" \] && \[ -z "\$concurrent" \]' <<< "$(grep -B1 'mem_lane=1; export GATE_LANES=free' "$here/bin/gate")"; then
   ok "bin/gate: no essential memory lane under --concurrent with GATE_LANES=0"
 else no "bin/gate: the essential lane's condition does not test --concurrent"; fi
 

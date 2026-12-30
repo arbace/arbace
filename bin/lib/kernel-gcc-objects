@@ -1,0 +1,31 @@
+#!/bin/bash
+# gcc's objects of the texts c2r reads, for gcc's own acceptance of a unit (doc/core/SPEC.md §15.55; arbace.kernel.c2r.accepted): gcc compiles each unit's very text with the unit's options, nothing added.
+# Usage: bin/lib/kernel-gcc-objects LIST OUT
+#   LIST           c2r-objects' (ID PATH OPTS [DIR [GCC]], tab-separated); a unit with a DIR is a source and has no such object
+#   OUT/ID.o       gcc WORDS -x LANGUAGE -c -o OUT/ID.o PATH; WORDS OPTS without --target=..., LANGUAGE cpp-output, of a PATH that ends in .c c
+#   OUT/ID.o.sums  text, words and object, a line each: KEY TAB SHA-256, as arbace.kernel.c2r.accepted's head has them
+#   OUT/ID.o.log   what gcc said
+#   OUT/list.tsv   LIST with the object of each unit gcc took in its fifth column: the list for c2r-objects
+# gcc: ARBACE_GCC, else the pinned one (bin/lib/repr-c/gcc-pin.bash); the machine is its own. A unit gcc refuses is named and has no object; exit 1 then. A LIST of no unit, or with two of one ID: exit 2.
+# The sums cover the text and the words, not a file that the words name (-include, -imacros) or the text takes in: a preprocessed text has none.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/../.." && pwd); . "$root/bin/lib/tmpdir.bash"
+[ $# = 2 ] && [ -f "$1" ] || { sed -n 's|^# Usage: ||p' "$0" >&2; exit 2; }
+if [ -z "${ARBACE_GCC:-}" ]; then . "$root/bin/lib/repr-c/gcc-pin.bash"; gcc_pin_env; fi
+command -v "$ARBACE_GCC" > /dev/null || { echo "kernel-gcc-objects: no $ARBACE_GCC" >&2; exit 2; }
+mkdir -p "$2"; out=$(cd "$2" && pwd); bad=0
+[ "$(cd "$(dirname "$1")" && pwd)/$(basename "$1")" != "$out/list.tsv" ] || { echo "kernel-gcc-objects: $out/list.tsv is what it writes" >&2; exit 2; }
+. "$root/bin/lib/core/unit-list.bash"; unit_list_ok kernel-gcc-objects "$1" || exit 2
+: > "$out/list.tsv"
+while IFS= read -r l || [ -n "$l" ]; do
+  [ -n "$l" ] || continue
+  id=$(cut -f1 <<< "$l"); f=$(cut -f2 <<< "$l"); o=$(cut -f3 <<< "$l"); d=$(cut -s -f4 <<< "$l"); g=; rm -f "$out/$id.o" "$out/$id.o.sums" "$out/$id.o.log"
+  words=(); read -r -a all <<< "$o"; for w in "${all[@]}"; do [[ $w == --target=* ]] || words+=("$w"); done
+  if [ -n "$d" ]; then echo "no object $id: a source, not its preprocessed text"; bad=1
+  elif "$ARBACE_GCC" "${words[@]}" -x "$([[ $f == *.c ]] && echo c || echo cpp-output)" -c -o "$out/$id.o" "$f" < /dev/null 2> "$out/$id.o.log"; then
+    printf 'text\t%s\nwords\t%s\nobject\t%s\n' "$(sha256sum < "$f" | cut -c1-64)" "$({ [ ${#words[@]} = 0 ] || printf '%s\n' "${words[@]}"; } | sha256sum | cut -c1-64)" "$(sha256sum < "$out/$id.o" | cut -c1-64)" > "$out/$id.o.sums"
+    g=$out/$id.o; echo "made      $id"
+  else rm -f "$out/$id.o"; echo "refused   $id: $(grep -m1 'error' "$out/$id.o.log" | cut -c1-300)"; bad=1; fi
+  printf '%s\t%s\t%s\t%s\t%s\n' "$id" "$f" "$o" "$d" "$g" >> "$out/list.tsv"
+done < "$1"
+exit $bad

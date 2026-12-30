@@ -5,7 +5,8 @@
   its search list, gcc's include directory before musl's, CS32 (a); its answers to __has_attribute,
   __has_c_attribute, __has_builtin, __has_feature), never asked at read time, and a file's own options
   (a corpus file's dg-options: -std, -D, -U, -I, --embed-dir, -O) as the reference applies them."
-  (:require [arbace.string :as str]))
+  (:require [arbace.c.target :as tgt]
+            [arbace.string :as str]))
 
 (set! *warn-on-reflection* true)
 
@@ -40,9 +41,12 @@
   name gcc answers with something other than 0 (c/target/probes.tsv), so a name it lacks is 0."
   [^String dir]
   ;; Arbace's target (c/README.md): ARBACE_C_HOST names the description every reader reads, Arbace's c/target or gcc's
-  ;; recorded test/c/host (bin/lib/repr-c/sysroot.bash's c_target_host), over the directory a caller names
-  (let [dir (let [e (System/getenv "ARBACE_C_HOST")] (if (and e (not= e "")) e dir))
+  ;; recorded test/c/host (bin/lib/repr-c/sysroot.bash's c_target_host), over the directory a caller names; both are x86-64's, and
+  ;; another machine's (arbace.c.target) is the directory its caller names (target-host)
+  (let [dir (let [e (System/getenv "ARBACE_C_HOST")] (if (and e (not= e "") (= :x86-64 (tgt/target :name))) e dir))
         edn (read-string (slurp (str dir "/host.edn")))
+        _ (when (not= (tgt/target :name) (:target edn :x86-64))
+            (throw (ex-info (str dir " describes " (name (:target edn :x86-64)) ", the unit is " (name (tgt/target :name)) "'s") {:c/no-target true})))
         rows (mapv #(str/split % #"\t") (slurp-lines (str dir "/has.tsv")))]
     {:search (vec (slurp-lines (str dir "/search.txt")))
      :predefined (into {} (for [s stds :let [f (java.io.File. (str dir "/predefined/" s ".h"))] :when (.exists f)]
@@ -50,7 +54,14 @@
      :has (into {} (for [[op nm v] rows] [[op nm] (Long/parseLong v)]))
      :has-not (into {} (for [[op nm _ z] rows :when z] [[op nm] (set (map keyword (str/split z #",")))]))
      :epoch (:epoch edn)
+     :target (:target edn :x86-64)
      :edn edn}))
+
+(defn target-host
+  "The description of the bound machine (arbace.c.target) in the repository at `root`: x86-64's as every road names it (test/c/host, or what
+  ARBACE_C_HOST says), another's its own directory."
+  [^String root]
+  (load-host (str root "/" (if (= :x86-64 (tgt/target :name)) "test/c/host" (tgt/target :host)))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; A file's options
@@ -179,7 +190,8 @@
    ["-fpack-struct" :layout #{:c :cpp} "every member packed"]
    [#"-fpack-struct=\d+" :layout #{:c :cpp} "every member aligned to at most N"]
    ["-fshort-enums" :layout #{:c :cpp} "an enumeration the smallest type that holds its values"]
-   ["-fshort-wchar" :layout #{:c :cpp} "wchar_t of 16 bits"]
+   ;; C's reads model it since kernel-1226 (short-wchar?); C++'s route does not
+   ["-fshort-wchar" :layout #{:cpp} "wchar_t of 16 bits"]
    ["-mlong-double-64" :layout #{:c :cpp} "long double of 64 bits"]
    ["-mlong-double-128" :layout #{:c :cpp} "long double of 128 bits"]
    ["-m96bit-long-double" :layout #{:c :cpp} "long double of 12 bytes, i386's"]
@@ -234,6 +246,63 @@
   C3, built as recommended, not ruled by the user). -fpermissive and -w follow them there and change nothing the read
   decides (check-read's :permissive is the run route's own)."
   ["-O0" "-fno-stack-protector"])
+
+(defn ms-extensions?
+  "Whether a file's modelled options `args` (file-config's) have -fms-extensions, the last of its spellings (kernel-1226)."
+  [args]
+  (boolean (some #{"-fms-extensions"} args)))
+
+(defn unsigned-char?
+  "Whether plain char is unsigned to a file whose modelled options are `args` (file-config's): by the last of its spellings, else as the
+  machine has it (arbace.c.target)."
+  [args]
+  (case (last (filter #{"-funsigned-char" "-fsigned-char"} args)) "-funsigned-char" true "-fsigned-char" false (boolean (tgt/target :char-unsigned))))
+
+(defn short-wchar?
+  "Whether a file's modelled options `args` (file-config's) make wchar_t 16 bits: -fshort-wchar, the last of its spellings (kernel-1226)."
+  [args]
+  (boolean (some #{"-fshort-wchar"} args)))
+
+(def short-wchar-macros
+  "What -fshort-wchar changes of gcc 15.2's predefined macros (-dM's difference, gnu11's and gnu23's: c-cppbuiltin.cc)."
+  ["#undef __WCHAR_TYPE__" "#define __WCHAR_TYPE__ short unsigned int" "#undef __WCHAR_MAX__" "#define __WCHAR_MAX__ 0xffff"
+   "#undef __WCHAR_MIN__" "#define __WCHAR_MIN__ 0" "#undef __WCHAR_WIDTH__" "#define __WCHAR_WIDTH__ 16"
+   "#undef __SIZEOF_WCHAR_T__" "#define __SIZEOF_WCHAR_T__ 2"
+   "#undef __GNUC_WIDE_EXECUTION_CHARSET_NAME" "#define __GNUC_WIDE_EXECUTION_CHARSET_NAME \"UTF-16LE\""])
+
+(defn macro-prefix-maps
+  "The [OLD NEW] of a file's -fmacro-prefix-map= options (file-config's :args), the last given first, as gcc looks them up (kernel-1226)."
+  [args]
+  (vec (reverse (keep #(when-let [[_ o n] (re-matches #"-fmacro-prefix-map=([^=]+)=([^=]*)" %)] [o n]) args))))
+
+(defn no-fp?
+  "Whether a file's modelled options `args` (file-config's) take away a register file floating values are passed or computed in: the
+  checker then refuses a unit with a floating or vector value (kernel-1226; gcc's own error where one would be passed in SSE's).
+  :memory under -mno-80387, where a constant has its own type's precision whatever the standard (i386.cc's ix86_get_excess_precision;
+  x87's without SSE, ISO C's evaluation is long double's): an object only memory holds may stand (the checker's fp-stands?)."
+  [args]
+  (cond (some #{"-mno-80387"} args) :memory
+        (some #{"-mno-sse" "-mno-sse2" "-mno-fp-ret-in-387" "-mgeneral-regs-only"} args) true
+        :else false))
+
+(def zero-init-options
+  "The options that give a value to what C leaves without one (kernel-1226)."
+  #{"-ftrivial-auto-var-init=zero" "-fzero-init-padding-bits=all"})
+
+(def tracer-options
+  "The options of gcc's calls at a function's entry, for a kernel's tracer."
+  #{"-pg" "-mfentry" "-mrecord-mcount" "-mnop-mcount"})
+
+(defn entropy-plugin?
+  "Whether the option `o` is the Linux kernel's own gcc plugin, latent_entropy_plugin.so: it writes a mix of random numbers into the functions
+  marked `latent_entropy`, and changes no meaning (kflags-1226, built as recommended, not ruled by the user). Any other plugin is refused."
+  [^String o]
+  (boolean (re-matches #"-fplugin=(?:.*/)?latent_entropy_plugin\.so" o)))
+
+(defn zero-init?
+  "Whether a file's modelled options `args` (file-config's) have one of zero-init-options."
+  [args]
+  (boolean (some zero-init-options args)))
 
 (defn unsigned-bitfields?
   "Whether a file's modelled options `args` (file-config's) make a plain bit-field unsigned: -funsigned-bitfields, which
@@ -353,6 +422,23 @@
    ["-fbuiltin" :modelled #{:c :cpp} "the default, builtins on"]
    [#"-f(no-)?common" :modelled #{:c} "tentative definitions common ones or not (arbace.c.run/unit-options' :common, crops-silent-2-1223; every C road, the raise's :c.common: c-options-1224)"]
    [#"-fexec-charset=.+" :modelled #{:c} "the read judges no character constant (:exec-charset); every run road refuses it by name, the last spelling, but UTF-8 in any spelling, which changes nothing (arbace.c.run/run-refusal: ci, AOT, c2r and cgo, c-options-1224)"]
+   ;; kernel-1226 (built as recommended, not ruled by the user): the options the Linux kernel gives every unit
+   ["-fms-extensions" :modelled #{:c} "a member of a structure or union type alone, tagged or a typedef's name, is an unnamed member (c/c-decl.cc grokfield; ms-extensions?)"]
+   ["-fno-ms-extensions" [:taken :T-V] #{:c} "the default restated"]
+   ["-fshort-wchar" :modelled #{:c} "wchar_t unsigned short: its macros and the L literals (short-wchar?)"]
+   [#"-fmacro-prefix-map=[^=]+=[^=]*" :modelled #{:c} "a file's name in __FILE__ and __BASE_FILE__, the last matching map's (gcc/file-prefix-map.cc; macro-prefix-maps); one `=`, whose place gcc and we agree on"]
+   [#"-f(no-)?canonical-system-headers" :modelled #{:c} "whether __FILE__ in a system header is its file's own name where that is shorter (libcpp's maybe_shorter_path; the default: yes)"]
+   [#"-mno-sse|-mno-sse2|-mno-80387" :macros #{:c} "its macros; the unit has no floating or vector value but one in memory alone, which the checker refuses by name (no-fp?): how one is passed and computed changes"]
+   ["-mno-fp-ret-in-387" :modelled #{:c} "where a function's floating result stands: the unit has none (no-fp?)"]
+   [#"-fstrict-flex-arrays=[0-3]" [:taken :T-O] #{:c}
+    "which last arrays are flexible members to __builtin_object_size and the bounds' warnings: gcc -O0's answers, which ci gives, are the same at 0 and 3 (gcc 15.2: test/c/options/flex-size.c), and c2r answers the unknown for what a pointer names at every level, as ci (-O2 knows more: SPEC §9.1)"]
+   ;; (C's alone: C++'s table, gxx-macros, has not measured it, and the T-C row below still takes it there)
+   [#"-mcmodel=(small|kernel|medium|large)" :macros #{:c} "__code_model_NAME__ (i386-c.cc); the code itself no conforming program sees"]
+   ["-fno-builtin-wcslen" [:taken :T-V] #{:c} "wcslen is a function as any to every C road: none expands it"]
+   [#"-ftrivial-auto-var-init=zero|-fzero-init-padding-bits=all" :modelled #{:c}
+    "no diagnostic's; a translation's: an automatic object without an initializer is zero at its declaration, the bytes an initializer leaves are zero. c2r's object prints them so (zero-init?); every other road refuses it by name (arbace.c.run/run-refusal)"]
+   ;; kpp-1226 (built as recommended, not ruled by the user)
+   ["-include" :modelled #{:c} "FILE read before the main file, in their order, looked for from the working directory (config's :forced); in the forms a c/include that is :forced, its declarations its unit's, which the print leaves to the option"]
    ["-nostdinc" :modelled #{:c} "no standard directory searched, stdc-predef.h's macros not defined (:nostdinc, c-reads-1224)"]
    ;; c-options-cpp-1223 (main's rulings 4 and 6, built as recommended, not ruled by the user): C++'s options the run lists met
    ;; (bin/lib/cppi/lists.bash's cppi_opts gives the refused ones, the run route refuses them by name: bin/lib/cppi/route.bash)
@@ -397,6 +483,11 @@
    [#"-fexcess-precision=.*|-fpermitted-flt-eval-methods=.*|-mrecip(=.*)?|-mdaz-ftz|-mno-fancy-math-387|-mno-80387|-msoft-float|-mno-ieee-fp"
     [:refused :fp] #{:c :cpp} "the evaluation's precision or x87's library of long double changed"]
    [#"-mno-sse|-mno-sse2|-mgeneral-regs-only" [:refused :layout] #{:c :cpp} "floating values passed without SSE's registers"]
+   ;; kernel-1226's tracer flags (built as recommended, not ruled by the user): C's alone
+   [#"-pg|-mfentry|-mrecord-mcount|-mnop-mcount" :modelled #{:c}
+    "a call of __fentry__ or mcount at each function's entry (config/i386/i386.opt), which no node shows: c2r's object names what it lacks (tracer-options); every other road refuses it by name (arbace.c.run/run-refusal), as the program calls what it does not define"]
+   [#"-fplugin=(?:.*/)?latent_entropy_plugin\.so" :modelled #{:c}
+    "the kernel's plugin that mixes random numbers in the functions marked latent_entropy (entropy-plugin?): c2r's object names it as left out; every other road refuses it by name (arbace.c.run/run-refusal)"]
    ;; refused: instrumentation
    [#"-finstrument-functions.*|-f(no-)?sanitize.*|-fprofile-arcs|-ftest-coverage|--coverage|-fprofile-generate.*|-fcondition-coverage|-fpath-coverage|-coverage|-pg|-p|-mfentry.*|-mrecord-mcount|-mnop-mcount|-minstrument-return=.*|-mrecord-return"
     [:refused :instr] #{:c :cpp} "calls the program does not make (__cyg_profile_func_enter, the sanitizers', mcount)"]
@@ -544,6 +635,19 @@
           :else (= (cond (= o "-fstrong-eval-order") "all" (= o "-fno-strong-eval-order") "none" :else (subs o 20))
                    (if (>= y 2017) "all" "some")))))
 
+(defn- target-verdict
+  "The bound machine's own verdict on the option spelling `o` (arbace.c.target's :options: the machine options, -m and what else gcc gives
+  another machine otherwise), option-verdict's map, its :lines the predefined macros' lines it changes; nil where the machine has no
+  table (x86-64: option-rules below are its) or no row for `o`."
+  [^String o]
+  (some (fn [[m v why macros]]
+          (when (if (string? m) (= m o) (re-matches m o))
+            (case v
+              :refused {:verdict :refused :rule :target :why (str "an option not read for " (name (tgt/target :name)) " (" why "), " o)}
+              {:verdict v :rule :target :why why
+               :lines (vec (for [[n x] (sort-by key macros)] (if x (str "#undef " n "\n#define " n " " x) (str "#undef " n))))})))
+        (:options (tgt/target))))
+
 (defn option-verdict
   "The allow-list's verdict on the option spelling `o` (one word; a Separate option's argument apart) for `lang`'s read (:c
   by default): {:verdict :modelled|:taken|:refused :rule R :why W}, :refused's :why the refusal's words. unmodelled-options
@@ -556,7 +660,8 @@
   ([^String o] (option-verdict o :c))
   ([^String o lang] (option-verdict o lang nil))
   ([^String o lang std]
-   (or (some (fn [[m kind langs why]]
+   (or (target-verdict o)
+       (some (fn [[m kind langs why]]
                (when (and (contains? langs lang) (if (string? m) (= m o) (re-matches m o)))
                  {:verdict :refused :rule kind :why (refusal-words kind o why)}))
              unmodelled-options)
@@ -628,6 +733,16 @@
         (recur (next os) (conj out [o nil])))
       out)))
 
+(defn split-options
+  "A command line's words as [OPTIONS FILES]: the words before the first that is no option nor the argument of one before it
+  (`-include F`, `-I D`: separate?; kpp-1226, the argument was taken for the first file)."
+  [args]
+  (let [args (vec args)]
+    (loop [i 0]
+      (if (and (< i (count args)) (.startsWith ^String (args i) "-"))
+        (recur (if (and (separate? (args i)) (< (inc i) (count args))) (+ i 2) (inc i)))
+        [(subvec args 0 i) (subvec args i)]))))
+
 (defn- option-family
   "The family of a spelling whose last spelling wins (D3), or nil when each one counts (-D, -U, -I, -Werror=, -fsanitize=):
   -O's levels, a Negative() chain of the .opt files (-m16/-m32/-m64/-mx32, the long doubles, -fpic/-fpie/-fPIC/-fPIE), the
@@ -644,6 +759,8 @@
     (#{"-funsigned-bitfields" "-fno-signed-bitfields" "-fsigned-bitfields" "-fno-unsigned-bitfields"} o) "-fsigned-bitfields"
     (re-matches #"-f(no-)?stack-protector(-all|-strong|-explicit)?" o) "-fstack-protector"
     (#{"-ffreestanding" "-fhosted"} o) "-fhosted"
+    ;; another machine's options are in no record of gcc-options: one of a value is one variable (-mbranch-protection=, -mcmodel=)
+    (and (:options (tgt/target)) (re-matches #"-m[^=]+=.*" o)) (second (re-matches #"(-m[^=]+)=.*" o))
     (re-matches #"-([fmW])(no-)?([^=,]+)" o) (let [[_ p _ n] (re-matches #"-([fmW])(no-)?([^=,]+)" o)] (str "-" p n))
     :else (when-let [r (and (nil? (own-option o)) (gcc-record o))]
             (when (and (:arg r) (contains? (:flags (:rec r)) :single)) (str "-" (:name r))))))
@@ -654,14 +771,20 @@
   -fno-strict-overflow (a300 and its reader's C1, built as recommended, not ruled by the user: opts.cc 3357-3372, -fwrapv
   clears flag_trapv, -ftrapv flag_wrapv, -fno-strict-overflow clears flag_trapv and sets flag_wrapv; -fno-wrapv only sets
   flag_wrapv 0): an -ftrapv with a later -fwrapv or -fno-strict-overflow, and an -fwrapv with a later -ftrapv, are
-  dropped before the families' last spellings are taken, so -ftrapv -fwrapv -fno-wrapv keeps neither, as gcc."
+  dropped before the families' last spellings are taken, so -ftrapv -fwrapv -fno-wrapv keeps neither, as gcc. -fno-strict-overflow
+  is -fwrapv and -fwrapv-pointer: with a later -fno- of the one it is spelled as the other, and a later -fstrict-overflow drops all
+  three (gcc 15.2 and 16.2 run, c-order-wraps-1226)."
   [toks]
   (let [toks (vec toks)
         later? (fn [i os] (some (fn [[o _]] (contains? os o)) (subvec toks (inc i))))
         toks (vec (keep-indexed (fn [i [o _ :as t]]
                                   (when-not (or (and (= o "-ftrapv") (later? i #{"-fwrapv" "-fno-strict-overflow"}))
-                                                (and (= o "-fwrapv") (later? i #{"-ftrapv"})))
-                                    t))
+                                                (and (= o "-fwrapv") (later? i #{"-ftrapv"}))
+                                                (and (contains? #{"-fwrapv" "-fwrapv-pointer"} o) (later? i #{"-fstrict-overflow"})))
+                                    (if (and (= o "-fno-strict-overflow") (not (later? i #{"-fno-strict-overflow" "-fstrict-overflow"})))
+                                      (case [(boolean (later? i #{"-fno-wrapv"})) (boolean (later? i #{"-fno-wrapv-pointer"}))]
+                                        [true false] ["-fwrapv-pointer" nil] [false true] ["-fwrapv" nil] [true true] nil t)
+                                      t)))
                                 toks))
         fam (mapv (fn [[o _]] (option-family o)) toks)
         last-at (into {} (keep-indexed (fn [i f] (when f [f i])) fam))]
@@ -677,7 +800,7 @@
   [^String o]
   (when-let [{:keys [define undef]} (get (:macros @gcc-macros) o)]
     (concat (map #(str "#undef " %) (sort (remove alpine-macros undef)))
-            (map (fn [[n v]] (str "#undef " n "\n#define " n " " v)) (sort-by key (remove (comp alpine-macros key) define))))))
+            (map (fn [[n v]] (str "#undef " (str/replace n #"\(.*" "") "\n#define " n " " v)) (sort-by key (remove (comp alpine-macros key) define))))))
 
 (defn- run-only?
   "Whether the refused option `o` changes only what a run computes or calls, no diagnostic of the read (judge-config): the calls
@@ -718,7 +841,8 @@
         ;; baseline, and the deltas of two do not add up (-mavx2 -mno-avx keeps neither __AVX2__ nor __AVX__ in gcc): two ISA
         ;; options on one line (ix86_isa_flags' records, -march=) are refused by name unless the pair was measured, its key
         ;; the spellings joined by a space
-        isa? (fn [^String o] (or (.startsWith o "-march=") (some-> (gcc-record o) :rec :flags :isa)))
+        ;; (-mno-80387 with them: __FLT_EVAL_METHOD__ is of both register files, kernel-1226)
+        isa? (fn [^String o] (or (.startsWith o "-march=") (= o "-mno-80387") (some-> (gcc-record o) :rec :flags :isa)))
         taken? (fn [o] (= :taken (:verdict (option-verdict o))))
         ;; a300's reader, C4: a taken one (-m64 the default restated, -march=x86-64 no macro changed) is none
         isa0 (vec (for [[^String o _] toks :when (and (isa? o) (not (taken? o)))] o))
@@ -785,6 +909,8 @@
               (#{"-fsigned-char" "-fno-unsigned-char"} o) (-> s (pre+ "#undef __CHAR_UNSIGNED__") (keep "-fsigned-char"))
               ;; F1 (crops-silent-2-1223): a plain bit-field's signedness (unsigned-bitfields?); gcc defines no macro for it
               (#{"-funsigned-bitfields" "-fno-signed-bitfields"} o) (keep s "-funsigned-bitfields")
+              ;; kernel-1226: a 16-bit wchar_t, its macros here, its literals the reader's (short-wchar?)
+              (= o "-fshort-wchar") (-> (reduce pre+ s short-wchar-macros) (keep o))
               ;; -fgnu89-inline (c-options-1223, built as recommended, not ruled by the user): gnu89's inline (the builder's inline-only: an extern inline
               ;; definition emits no body), and its macros (gcc's -dM: __GNUC_GNU_INLINE__ for __GNUC_STDC_INLINE__)
               (= o "-fgnu89-inline") (-> s (pre+ "#undef __GNUC_STDC_INLINE__" "#define __GNUC_GNU_INLINE__ 1") (keep o))
@@ -803,8 +929,9 @@
                 (if (and (contains? isa-refused o) (not= :refused (:verdict v)))
                   (refuse s (refusal-words :isa-pair o isa-key))
                   (case (:verdict v)
-                    :taken s
+                    :taken (cond-> s (seq (:lines v)) (update :macros into (:lines v)))
                     :modelled (cond-> (apply keep s (if a [o a] [o]))
+                                (seq (:lines v)) (update :macros into (:lines v))
                                 ;; a measured pair's macros are the pair's own (below)
                                 (and (= :macros (:rule v)) (not (and isa-measured (some #{o} isa))))
                                 (update :macros into (macro-lines o)))
@@ -820,6 +947,10 @@
         gnu-no-asm (and (some #{"-fno-asm"} final) (.startsWith ^String std "gnu"))
         refused (cond-> (:refused s) gnu-no-asm (conj ["-fno-asm" (refusal-words :lang "-fno-asm" nil)]))
         args (cond-> (:args s) gnu-no-asm (conj "-fno-asm"))
+        ;; another machine's description holds the macros of some standards alone (arbace.c.target's :stds)
+        refused (cond-> refused
+                  (when-let [ss (:stds (tgt/target))] (not (contains? ss std)))
+                  (conj [(str "-std=" std) (str "a standard whose predefined macros are not recorded for " (name (tgt/target :name)) ", -std=" std)]))
         incs (:incs s) embed (:embed s)]
     {:std std :pre (str/join (map #(str % "\n") (concat (when (some #{"-nostdinc"} final)
                                                           (map #(str "#undef " %) ["_STDC_PREDEF_H" "__STDC_IEC_559__" "__STDC_ISO_10646__"]))
@@ -835,6 +966,8 @@
      :run-unsupported (vec (filter #(.startsWith ^String % "-fexec-charset=") final))
      ;; CS231: -isystem DIR (or -isystemDIR): searched after -I, and a system directory (gcc ignores -isystem=DIR, a sysroot's)
      :isystem (dir-opts final "-isystem")
+     ;; kpp-1226: -include FILE: read before the main file (config's :forced)
+     :forced (vec (keep (fn [[o a]] (when (= o "-include") a)) toks))
      ;; review 079's finding 2: -iquote DIR (quoted includes only, after the including file's directory) and -idirafter DIR
      ;; (a system directory searched after the others)
      :iquote (dir-opts final "-iquote")
@@ -886,9 +1019,21 @@
             (if (= "c89" std) 131072 0))))
 
 (defn- norm-dir
-  "A directory name cleaned for comparison (./sys, sys/ and sys are one)."
-  [^String d]
-  (let [n (str (.normalize (java.nio.file.Paths/get d (make-array String 0))))] (if (= n "") "." n)))
+  "What the directory `d`, read from `base`, is compared by: its own name where it is there (./sys, sys/, sys and a link to it are one, as
+  gcc has them), else its name's text."
+  [^String base ^String d]
+  (let [f (java.io.File. d) f (if (.isAbsolute f) f (java.io.File. base d))]
+    (if (.isDirectory f)
+      (str (.toRealPath (.toPath f) (make-array java.nio.file.LinkOption 0)))
+      (str "?" (.normalize (java.nio.file.Paths/get d (make-array String 0)))))))
+
+(defn- unlike
+  "The directories `ds` in their order, each once and none of `known` (norm-dir's names): a second one of the same name is dropped, as gcc's."
+  [base known ds]
+  (loop [ds (seq ds) seen known out []]
+    (if ds
+      (let [k (norm-dir base (first ds))] (if (contains? seen k) (recur (next ds) seen out) (recur (next ds) (conj seen k) (conj out (first ds)))))
+      out)))
 
 (defn sys-dirs
   "The system directories of a file read with `fc`, in gcc's order: -isystem, the host's list (none under -nostdinc), -idirafter."
@@ -899,23 +1044,51 @@
   "The preprocessor's configuration (arbace.repr.c.pp) for a file of configuration `fc` (file-config's)
   read from `base`."
   [host fc ^String base]
-  {:predefined (str (get (:predefined host) (:std fc)) (:pre fc))
-   ;; gcc's chains (review 079's finding 2): a -I directory that names a system directory (the -isystem ones, the host's list,
-   ;; -idirafter) is dropped, a duplicate keeps its first place; -iquote's directories come after the including file's own
-   :include (let [sys (set (map norm-dir (sys-dirs host fc)))]
-              (vec (distinct (remove #(contains? sys (norm-dir %)) (:inc fc)))))
-   :iquote (let [sys (set (map norm-dir (sys-dirs host fc)))]
-             (vec (distinct (remove #(contains? sys (norm-dir %)) (:iquote fc)))))
-   :sys (vec (distinct (sys-dirs host fc)))
-   :std (keyword (:std fc))
-   :has (:has host)
-   :has-not (:has-not host)
-   :embed-dirs (:embed-dirs fc)
-   :pedantic (:pedantic fc)
-   :preprocessed (:preprocessed fc)
-   ;; c-rows: gcc's -traditional-cpp, of which the preprocessor models only the C23 directives traditional C lacks (#embed,
-   ;; __has_embed: gcc's errors)
-   :traditional (:traditional fc)
-   ;; the lexer's argument: trigraphs, and since CS325 (a) the GNU modes' raw strings (a mask then)
-   :trigraphs (lex-mask fc)
-   :base base})
+  (let [sys (set (map #(norm-dir base %) (sys-dirs host fc)))]
+    {:predefined (str (get (:predefined host) (:std fc)) (:pre fc))
+     ;; gcc's chains (review 079's finding 2): a -I directory that names a system directory (the -isystem ones, the host's list,
+     ;; -idirafter) is dropped, a duplicate keeps its first place; -iquote's directories come after the including file's own
+     :include (unlike base sys (:inc fc))
+     :iquote (unlike base sys (:iquote fc))
+     :sys (unlike base #{} (sys-dirs host fc))
+     :std (keyword (:std fc))
+     :has (:has host)
+     :has-not (:has-not host)
+     :embed-dirs (:embed-dirs fc)
+     :forced (:forced fc)
+     :pedantic (:pedantic fc)
+     :preprocessed (:preprocessed fc)
+     ;; c-rows: gcc's -traditional-cpp, of which the preprocessor models only the C23 directives traditional C lacks (#embed,
+     ;; __has_embed: gcc's errors)
+     :traditional (:traditional fc)
+     ;; kernel-1226: -fshort-wchar's wchar_t, an L constant's sign in #if
+     :short-wchar (short-wchar? (:args fc))
+     :unsigned-char (unsigned-char? (:args fc)) ; a character constant's sign in #if
+     :system-as-written (= "-fno-canonical-system-headers" (last (filter #{"-fcanonical-system-headers" "-fno-canonical-system-headers"} (:args fc))))
+     :macro-prefix-map (seq (macro-prefix-maps (:args fc)))
+     ;; the lexer's argument: trigraphs, and since CS325 (a) the GNU modes' raw strings (a mask then)
+     :trigraphs (lex-mask fc)
+     :base base}))
+
+(defn asm-file-config
+  "file-config's answer for an assembler source: 80386 code's -m16 and -m32, which C is refused for its layout and calls, are taken with
+  the machine options beside them where gcc's macros for them together are recorded (gcc-macros), and the options of the calls alone,
+  -mregparm= and -mpreferred-stack-boundary=, are nothing to it."
+  [opts std]
+  (let [calls? (fn [^String o] (re-matches #"-mregparm=\d+|-mpreferred-stack-boundary=\d+" o))
+        machine? (fn [^String o] (re-matches #"-m16|-m32|-march=.*|-mno-(?:mmx|sse|80387).*" o))
+        opts (vec (remove calls? opts))
+        k (when (some #{"-m16" "-m32"} opts) (str/join " " (filter machine? opts)))]
+    (if (and k (contains? (:checked @gcc-macros) k))
+      (update (file-config (vec (remove machine? opts)) std) :pre #(str (str/join (map (fn [l] (str l "\n")) (macro-lines k))) %))
+      (file-config opts std))))
+
+(defn asm-config
+  "The configuration `cfg` (config's) for an assembler source, a file named .S, as gcc's assembler-with-cpp reads it (klink-1226):
+  __ASSEMBLER__ defined and no __STDC_VERSION__ whatever the -std; `$` in no identifier; a # before no parameter is text and a paste
+  that makes no token no error."
+  [cfg]
+  (-> cfg
+      (update :predefined str "#undef __STDC_VERSION__\n#define __ASSEMBLER__ 1\n")
+      (update :trigraphs bit-or 262144) ; (lex/F-ASM)
+      (assoc :asm true)))

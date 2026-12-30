@@ -1,0 +1,403 @@
+(in-ns 'go.arbace.a64mdriver) (go/file "compare.go" :imports [
+
+
+    ^{:line 4} [binary "encoding/binary"]
+    [fmt "fmt"]
+    [io "io"]
+    ^{:line 5} [strings "strings"]
+
+    ^{:line 7} [a64i "arbace/a64i"]
+    ^{:line 8} [a64m "arbace/a64m"]
+    ^{:line 9} [twin "arbace/twin"]])
+
+
+
+(go/type processor "What the comparison of two images (arbace/twin) asks of an arm64 processor.\n" (struct))
+
+^{:go/end 17} (go/method Shape ^twin/Shape [processor]
+  (lit twin/Shape :Align 4 :Call 4 :Args 8 :Switch "cpu_switch_to" :Copy "arch_dup_task_struct"))
+
+
+^{:go/end 36} (go/method Jump ^twin/Jump [processor ^{:tag (slice byte)} b ^uint64 at]
+  (when (< (len b) 4)
+    (return (lit twin/Jump)))
+
+  (let [w (.Uint32 binary/LittleEndian b)
+      ^{:line 24} far ^{:go/end 24} (fn ^uint64 [^int low ^int bits] (<< (conv uint64 (>> (<< (conv int64 w) (- 64 low bits)) (- 64 bits))) 2))]
+    (switch
+      (case [(== (>> w 26) 0x25)]
+        (return (lit twin/Jump :What "a call of " :To (+ at (far 0 26)) :Len 4)))
+      (case [(== (>> w 26) 5)]
+        (return (lit twin/Jump :What "a jump to " :To (+ at (far 0 26)) :Len 4)))
+      (case [(or (== (>> w 24) 0x54) (== (bit-and (>> w 25) 0x3f) 0x1a))] ; b.cond, cbz, cbnz
+        (return (lit twin/Jump :What "a jump on a condition to " :To (+ at (far 5 19)) :Len 4 :If true)))
+      (case [(== (bit-and (>> w 25) 0x3f) 0x1b)] ; tbz, tbnz
+        (return (lit twin/Jump :What "a jump on a bit to " :To (+ at (far 5 14)) :Len 4 :If true))))
+
+    (lit twin/Jump)))
+
+
+
+^{:go/end 39} (go/method Rest "Rest: a call is one word, which is written whole.\n" [processor (slice byte) uint64] :results [uint64 bool] (return 0 false))
+
+^{:go/end 44} (go/method Leaps ^bool [^processor p ^{:tag (slice byte)} b]
+  (let [j (.Jump p b 0)]
+    (and (> (.-Len j) 0) (== (.-What j) "a jump to "))))
+
+
+(go/method Points "Points: br and blr, also with a signed pointer (their a and b kinds).\n" ^bool [processor ^{:tag (slice byte)} b]
+  (and (>= (len b) 4) (== (bit-and (.Uint32 binary/LittleEndian b) 0xfedf0000) 0xd61f0000)))
+
+
+
+^{:go/end 47} (go/method Saves "Saves: no instruction puts the flags on a stack.\n" ^bool [processor (slice byte)] false)
+
+^{:go/end 55} (go/method Opcode ^string [processor ^{:tag (func [^uint64 at ^int n] [(slice byte)])} code ^uint64 at]
+  (let [b (code at 4)]
+    (when (< (len b) 4)
+      (return ""))
+
+    (conv string (subslice b 3))))
+
+
+^{:go/end 57} (go/method Noted [processor uint64] :results [^uint64 at ^uint64 to ^bool ok] (return 0 0 false))
+
+
+^{:go/end 69} (go/method Filled "Filled: a pointer stands in the 16-bit parts of movz and three movk, a shift in lsr's immr.\n" ^{:tag (slice byte)} [processor ^string kind]
+  ^{:go/breaks [[3 68]]} (let [imm16 (lit (slice byte) 0xe0 0xff 0x1f 0)]
+    (switch kind
+      (case ["ptr"]
+        (return (append (append (append (append (lit (slice byte)) (spread imm16)) (spread imm16)) (spread imm16)) (spread imm16))))
+      (case ["shift"]
+        (return (lit (slice byte) 0 0 0x3f 0))))
+
+    nil))
+
+
+
+^{:go/end 72} (go/method Prefixed "Prefixed: no instruction has a prefix.\n" ^bool [processor (slice byte)] false)
+
+^{:go/breaks [3] :go/end 76} (go/method Alternatives ^{:tag (map string int)} [processor (func [^uint64 at ^int n] [(slice byte)]) (slice byte) uint64]
+  nil)
+
+
+
+^{:go/end 81} (go/method Second "Second: what the start's code and the EFI stub call the functions they share with the kernel, and the marks around some.s text.\n" ^bool [processor ^string name]
+  (or (strings/HasPrefix name "__pi_") (strings/HasPrefix name "__efistub_") (strings/HasSuffix name "_text_start") (strings/HasSuffix name "_text_end")))
+
+
+^{:go/end 85} (go/method Reads ^bool [^processor p ^{:tag (func [^uint64 at ^int n] [(slice byte)])} code ^{:tag (func [^uint64 a] [bool])} begins ^uint64 entry ^int n]
+  (.reads p code begins entry (conv uint32 n) 4))
+
+
+
+^{:go/end 134} (go/method reads "reads tells it of register g, following calls so deep.\n" ^bool [^processor p ^{:tag (func [^uint64 at ^int n] [(slice byte)])} code ^{:tag (func [^uint64 a] [bool])} begins ^uint64 entry ^uint32 g ^int deep]
+  ^{:go/breaks [[3 133]]} (let [seen (lit (map uint64 bool))
+      ^{:line 90} todo (lit (slice uint64) entry)]
+    (while (> (len todo) 0)
+      (let [at (aget todo (- (len todo) 1))]
+        (set! todo (subslice todo _ (- (len todo) 1)))
+        (while (not (aget seen at))
+          (when [(aset seen at true)] (> (len seen) 4096)
+            (return true))
+
+          (let [b (code at 4)]
+            (when (< (len b) 4)
+              (return true))
+
+            (let [w (.Uint32 binary/LittleEndian b)]
+              (when [j (.Jump p b at)] (> (.-Len j) 0)
+                (when (and (.-If j) (!= (>> w 24) 0x54) (== (bit-and w 31) g))
+                  (return true))
+
+                (when (== (.-What j) "a call of ") ; the callee's to read; after it the register holds nothing
+                  (when (or (== deep 0) (not (begins (.-To j))) (.reads p code begins (.-To j) g (- deep 1)))
+                    (return true))
+
+                  (break))
+
+                (set! todo (append todo (.-To j)))
+                (when (not (.-If j))
+                  (break))
+
+                (set! at + 4)
+                (continue))
+
+              (when (== w 0xd65f03c0) ; ret
+                (break))
+
+              (let [(values uses writes) (touches w g)]
+                (when uses
+                  (return true))
+
+                (when writes
+                  (break))
+
+                (set! at + 4)))))))
+
+
+    false))
+
+
+
+^{:go/end 197} (go/func touches "touches tells whether an instruction that is no direct jump reads register g, and whether it writes it, of X0 to X30; one it does not follow reads it.\n" [^uint32 w ^uint32 g] :results [^bool uses ^bool writes]
+  (let [(values d n a m) (values (== (bit-and w 31) g) (== (bit-and (>> w 5) 31) g) (== (bit-and (>> w 10) 31) g) (== (bit-and (>> w 16) 31) g))]
+    (switch (bit-and (>> w 25) 15)
+      (case [8 9] ; immediates
+        (switch (bit-and (>> w 23) 7)
+          (case [0 1] ; adr, adrp
+            (return false d))
+          (case [5] ; movn, movz, movk
+            (return (and d (== (bit-and (>> w 29) 3) 3)) d))
+          (case [6] ; a bit field; bfm keeps the rest
+            (return (or n (and d (== (bit-and (>> w 29) 3) 1))) d))
+          (case [7] ; extr
+            (return (or n m) d)))
+
+        (return n d))
+      (case [5 13] ; registers
+        (switch
+          (case [(== (bit-and (>> w 24) 31) 0x1b)] ; a product and a third
+            (return (or n m a) d))
+          (case [(and (== (bit-and (>> w 21) 0xff) 0xd6) (== (bit-and (>> w 30) 1) 1))] ; of one
+            (return n d))
+          (case [(== (bit-and (>> w 21) 0xff) 0xd2)] ; ccmp, ccmn
+            (return (or n (and m (== (bit-and (>> w 11) 1) 0))) false)))
+
+        (return (or n m) d))
+      (case [10 11] ; the system's; svc, br, blr and what is alike end what is followed
+        (when (== (>> w 22) 0x354) ; msr, mrs, hints, barriers
+          (when (and (== (bit-and (>> w 20) 3) 3) (== (bit-and (>> w 21) 1) 1))
+            (return false d))
+
+          (return d false))
+
+        (return (!= (>> w 21) 0x6a1) false)) ; brk
+      (case [4 6 12 14] ; memory
+        (when (and (== (bit-and (>> w 27) 7) 3) (== (bit-and (>> w 24) 3) 0)) ; of a place beside the code
+          (return false (and d (== (bit-and (>> w 26) 1) 0))))
+
+        (let [(values simd load) (values (== (bit-and (>> w 26) 1) 1) (== (bit-and (>> w 22) 1) 1))]
+          (switch
+            (case [(== (bit-and (>> w 27) 7) 5)] ; pairs
+              (when simd
+                (return n false))
+
+              (return (or n (and (not load) ^:go/paren (or d a))) (and load ^:go/paren (or d a))))
+            (case [(and (== (bit-and (>> w 27) 7) 7) (== (bit-and (>> w 24) 1) 1))] ; an immediate
+              (set! load (!= (bit-and (>> w 22) 3) 0))
+              (when (or simd (== (>> w 22) 0x3e6)) ; prfm
+                (return n false))
+
+              (return (or n (and (not load) d)) (and load d)))
+            (case [(and (== (bit-and (>> w 27) 7) 7) ^:go/paren (or (== (bit-and (>> w 21) 1) 0) (== (bit-and (>> w 10) 3) 2)))] ; an immediate of 9 bits; a register
+              (set! load (!= (bit-and (>> w 22) 3) 0))
+              (let [by (and (== (bit-and (>> w 21) 1) 1) m)]
+                (when (or simd (and (== (>> w 30) 3) (== (bit-and (>> w 22) 3) 2)))
+                  (return (or n by) false))
+
+                (return (or n by (and (not load) d)) (and load d))))))))
+
+
+    (return (or d n a m) false)))
+
+
+
+(go/type running "running is one image's run, as one of its processors sees it: c, which has turns with others inside Step when there are any. While other runs, c is theirs.\n" (struct
+    ^{:tag (* a64i/CPU)} c
+    ^{:tag bool} apart ; with others
+    ^{:tag (func [])} other
+    ^{:tag (slice twin/Wrote)} wrote ; since the last Wrote
+    ^{:line 201 :tag (* a64m/Machine)} m
+    ^{:line 202 :tag uint8} el))
+
+
+^{:go/end 208} (go/method Step ^bool [^{:tag (* running)} r]
+  (set! (.-el r) (.-EL (.-Sys (.-c r))))
+  (when (not (.-apart r))
+    (return (== (.Step (.-m r)) a64i/StepOK)))
+
+  (let [(values m c el) (values (.-m r) (.-c r) (.-el r))]
+    (when (and (== (.-CPU m) c) (!= (.Step m) a64i/StepOK))
+      (return false))
+
+    (while (!= (.-CPU m) c)
+      (set! (.-c r) (.-CPU m))
+      (set! (.-el r) (.-EL (.-Sys (.-CPU m))))
+      (let [ok (== (.Step m) a64i/StepOK)]
+        (when (!= (.-other r) nil)
+          ((.-other r)))
+
+        (set! (values (.-c r) (.-el r)) (values c el))
+        (when (not ok)
+          (return false))))
+
+    true))
+
+
+(go/const ^{:doc "The places that a write can be to: a device's memory, a register of the processor's.\n"} toDevice 0)
+(go/const toRegister 1)
+
+(go/method watch "watch notes what c writes elsewhere than to the memory.\n" [^{:tag (* running)} r ^{:tag (* a64i/CPU)} c]
+  (set! (.-OnStore (.-m r)) (fn [^uint64 pa ^int size ^uint64 v]
+      (when (== (.-CPU (.-m r)) c)
+        (set! (.-wrote r) (append (.-wrote r) (lit twin/Wrote toDevice pa size v 0))))))
+  (set! (.-OnReg (.-Sys c)) (fn [^uint32 n ^uint64 v ^bool w]
+      (when w
+        (let [^uint64 free (zero uint64)]
+          (cond (and (== n a64i/SysELR) (== (>> v 47) 0x1ffff)) ; a return into the kernel's code
+            (set! free (bit-not (conv uint64 0)))
+            (and (== n a64i/SysSPSR) (!= (bit-and v 15) 0)) ; with these flags
+            (set! free (<< 15 28)))
+
+          (set! (.-wrote r) (append (.-wrote r) (lit twin/Wrote toRegister (conv uint64 n) 8 v free))))))))
+
+
+(go/method Wrote "Wrote and Place are twin's Writer.\n" ^{:tag (slice twin/Wrote)} [^{:tag (* running)} r]
+  (let [l (.-wrote r)]
+    (when (> (len l) 0)
+      (set! (.-wrote r) nil))
+
+    l))
+
+
+(go/method Row "Row knows the image alone: where the row of all memory begins is the kernel's choice.\n" ^uint64 [^{:tag (* running)} r ^uint64 at ^uint64 from]
+  (let [(values pa ok) (.Look (.-Sys (.-c r)) from)]
+    (when (not ok)
+      (return at))
+
+    (- (+ from at) pa)))
+
+
+(go/method Place ^string [^{:tag (* running)} r ^twin/Wrote w]
+  (when (== (.-Kind w) toRegister)
+    (return (+ "register " (a64i/RegName (conv uint32 (.-At w))))))
+
+  (fmt/Sprintf "the device's %#x" (.-At w)))
+
+
+(go/method Other [^{:tag (* running)} r ^{:tag (func [])} f] (set! (.-other r) f))
+
+
+^{:go/end 210} (go/method Why ^string [^{:tag (* running)} r] (.-Why (.-Sys (.-CPU (.-m r)))))
+^{:go/end 211} (go/method Steps ^uint64 [^{:tag (* running)} r] (.-Steps (.-c r)))
+^{:go/end 212} (go/method Time [^{:tag (* running)} r] :results [^uint64 ticks ^uint64 forced] (return (.Count (.-Sys (.-CPU (.-m r)))) (+ (.-Forced (.-Sys (.-c r))) (.-Forced (.-m r)))))
+^{:go/end 213} (go/method PC ^uint64 [^{:tag (* running)} r] (.-PC (.-c r)))
+^{:go/end 214} (go/method SP ^uint64 [^{:tag (* running)} r] (aget (.-X (.-c r)) 31))
+
+^{:go/end 221} (go/method Arg ^uint64 [^{:tag (* running)} r ^int n]
+  (when (< n 8)
+    (return (aget (.-X (.-c r)) n)))
+
+  (twin/Word r (+ (.SP r) (* 8 (conv uint64 (- n 8))))))
+
+
+^{:go/end 223} (go/method Return ^uint64 [^{:tag (* running)} r] (aget (.-X (.-c r)) 30))
+
+
+^{:go/end 229} (go/method Left "Left: a function returns with the stack as it was, so only its return address tells that it did.\n" [^{:tag (* running)} r ^uint64 sp ^uint64 ret] :results [^bool over ^bool back]
+  (set! back (and (== (.-PC (.-c r)) ret) (== (.SP r) sp)))
+  (return (or back (< sp (.SP r))) back))
+
+
+
+^{:go/end 232} (go/method Empties "Empties: what a program enters the kernel with next begins at the same place of the stack as what it left.\n" ^bool [^{:tag (* running)} r] (and (!= (.-el r) 0) (== (.-EL (.-Sys (.-c r))) 0)))
+
+^{:go/end 234} (go/method Result ^uint64 [^{:tag (* running)} r] (aget (.-X (.-c r)) 0))
+^{:go/end 235} (go/method SetResult [^{:tag (* running)} r ^uint64 v] (aset (.-X (.-c r)) 0 v))
+^{:go/end 236} (go/method Fault ^uint64 [^{:tag (* running)} r] (.-FAR (.-Sys (.-c r))))
+^{:go/end 237} (go/method Memory ^{:tag (slice byte)} [^{:tag (* running)} r] (.-Mem (.-m r)))
+^{:go/end 238} (go/method Physical ^uint64 [^{:tag (* running)} r] (+ a64m/Base (conv uint64 (len (.-Mem (.-m r))))))
+
+^{:go/end 246} (go/method Page ^{:tag (slice byte)} [^{:tag (* running)} r ^uint64 va ^int n]
+  (let [(values pa ok) (.Look (.-Sys (.-c r)) va)]
+    (when [(set! pa - a64m/Base)] (or (not ok) (>= pa (conv uint64 (len (.-Mem (.-m r))))))
+      (return nil))
+
+    (subslice (.-Mem (.-m r)) pa (min (+ pa (conv uint64 n)) (conv uint64 (len (.-Mem (.-m r)))) (+ (bit-or pa 4095) 1)))))
+
+
+
+^{:go/end 263} (go/method Alias "Alias: the first half of the kernel's addresses is all of memory in a row. The image's own address counts while it leads to the same place.\n" ^uint64 [^{:tag (* running)} r ^uint64 va ^uint64 from]
+  (let [s (.-Sys (.-c r))]
+    (when (!= (>> va 47) 0x1fffe)
+      (return va))
+
+    (let [(values pa ok) (.Look s va)
+        (values at here) (.Look s from)]
+      (when (or (not ok) (not here) (< pa at) (>= (- pa at) (<< 1 26)))
+        (return va))
+
+      (when [(values p ok) (.Look s (- (+ from pa) at))] (or (not ok) (!= p pa))
+        (return va))
+
+      (- (+ from pa) at))))
+
+
+
+^{:go/end 273} (go/method Leads "Leads: a table's entry has bits 47 to 12 of a page's place in the memory; none above them has a meaning before 52 with pages of 4 KiB.\n" [^{:tag (* running)} r ^uint64 w ^uint64 from] :results [^uint64 at ^uint64 bits ^bool ok]
+  (let [^:const ^{:val 281474976706560} pa 0x0000fffffffff000]
+    (when (or (!= (bit-and w 3) 3) (!= (bit-and (>> w 48) 15) 0))
+      (return 0 0 false))
+
+    (let [(values first ^:assign ok) (.Look (.-Sys (.-c r)) from)]
+      (return (- (+ (bit-and-not from 0xfff) (bit-and w pa)) (bit-and-not first 0xfff)) (bit-and-not w pa) ok))))
+
+
+
+^{:go/breaks [[5 282]] :go/end 283} (go/method Stores "Stores: an instruction's go to one view of memory.\n" ^{:tag (slice uint64)} [^{:tag (* running)} r]
+  (range [_ as (.Views (.-Sys (.-c r)))]
+    (when (> (len (.-Stores as)) 0)
+      (return (.-Stores as))))
+
+
+  nil)
+
+
+^{:go/end 289} (go/method Forget [^{:tag (* running)} r]
+  (range [_ as (.Views (.-Sys (.-c r)))]
+    (set! (.-Stores as) (subslice (.-Stores as) _ 0))))
+
+
+
+^{:go/end 295} (go/method Log [^{:tag (* running)} r ^bool on]
+  (range [_ c (.-All (.-m r))]
+    (range [_ as (.Views (.-Sys c))]
+      (set! (.-Log as) on))))
+
+
+
+(go/type turn "turn is the end of a processor's turn that went to another: why (a64i's Away), after how many of its instructions, and where.\n" (struct
+    ^{:tag int} from
+    ^{:tag uint8} why
+    ^{:tag uint64} step
+    ^{:tag string} at))
+
+
+(go/var ^{:doc "whys are why a turn ends, by a64i's Away.\n"} whys (lit (slice string) "too many instructions" "wfi" "wfe" "yield" "the tick" "switched off" "time"))
+
+
+(go/func orders "orders compares the turns of the two runs in order, and tells how many ended for which reason, or the first that differs.\n" ^bool [^io/Writer w ^{:tag (array 2 (slice turn))} l]
+  (let [n (min (len (aget l 0)) (len (aget l 1)))
+      of (make (slice int) (len whys))]
+    (for [i 0] (< i n) (inc! i)
+      (let [(values a b) (values (aget (aget l 0) i) (aget (aget l 1) i))]
+        (when (or (!= (.-from a) (.-from b)) (!= (.-why a) (.-why b)))
+          (fmt/Fprintf w "the turns: %d in the same order, then in the first processor %d's ends by %s (instruction %d, %s), in the second processor %d's by %s (instruction %d, %s); %d and %d in all\n"
+            i (.-from a) (aget whys (.-why a)) (.-step a) (.-at a) (.-from b) (aget whys (.-why b)) (.-step b) (.-at b) (len (aget l 0)) (len (aget l 1)))
+          (return false))
+
+        (inc! (aget of (.-why a)))))
+
+
+    (when (!= (len (aget l 0)) (len (aget l 1)))
+      (fmt/Fprintf w "the turns: %d in the same order, then there are more in one: %d and %d\n" n (len (aget l 0)) (len (aget l 1)))
+      (return false))
+
+    (fmt/Fprintf w "the turns: %d, in the same order, ended by" n)
+    (range [k c of]
+      (when (> c 0)
+        (fmt/Fprintf w " %s %d" (aget whys k) c)))
+
+    (fmt/Fprintln w)
+    true))

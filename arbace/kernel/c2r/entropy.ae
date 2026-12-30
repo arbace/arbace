@@ -1,0 +1,150 @@
+(ns arbace.kernel.c2r.entropy
+  "The objects that C marks `latent_entropy`, given bytes drawn for the build (kentropy-1227; doc/core/SPEC.md §15.89). An operating system's build may run
+  gcc with a plugin that does two things for its random number generator: an object of static storage marked so begins with random bytes, and a
+  function marked so mixes a random number into one of them. This is the first alone, for c2r's objects; the second no Rust text says.
+
+  The bytes are of a file the build gives (`seed`). Whose bytes an object gets is said by the unit's ID, the object's name and its function's, so neither
+  the order of the units nor the text's road (a source, a preprocessed text, one cut or whole) moves them:
+    block I of an object = SHA-256(label, the file's length, the file, ID, 0, FUNCTION, 0, NAME, 0, N, I),
+  N the declarations of that name before it in that function; the lengths and numbers 8 bytes, the highest first. The file stands in the digest itself and never by its
+  own SHA-256 alone, which a build's record shows: from the record nobody finds the bytes. No device is read: a seed that is no regular file is refused.
+
+  An object is found by the attribute where it stands, never by a name. What the plugin's documentation of gcc's attributes lets a handler ask is asked:
+  a definition without an initializer, of static storage, of integers (an array or a structure of them); else the unit is refused by name. A declaration (`extern`)
+  defines nothing and stays as it is. The initializer is written into the C's forms, which are checked again, so the Rust, the constants the checker folds and the
+  C shim hold the same bytes; the attribute goes with it (gcc's plugin takes no marked object with an initializer)."
+  (:require [arbace.c.check :as chk] [arbace.string :as str])
+  (:import [java.io ByteArrayOutputStream DataOutputStream File] [java.security MessageDigest] [java.util HashMap IdentityHashMap]))
+
+(set! *warn-on-reflection* true)
+
+;; C2R_FAULT (test/core/kernel/entropy_check.ae), each a rule dropped: entropy-extern, a declaration is filled; entropy-name, an object is found by the word in its
+;; name; entropy-digest, the bytes come from the file's digest alone; entropy-order, the count of the objects filled before in the process is in them; entropy-road,
+;; the text's file name is; entropy-unit, the ID is not; entropy-scope, FUNCTION and N are not; entropy-given, an initialized object is taken; entropy-local, an automatic
+;; one; entropy-kind, a type of others than integers; entropy-short, a file of any length; entropy-device, a file of any kind; entropy-silent, zeros are not said
+(def ^:private fault (System/getenv "C2R_FAULT"))
+(defn- fault? [nm] (= fault nm))
+(def ^:private filled (atom 0)) ; for entropy-order alone
+
+(def least "The bytes a seed holds at least: a SHA-256's." 32)
+(def ^:private most 1048576)
+(def ^:private rule "arbace latent entropy 1")
+
+(defn- no! [& words] (throw (ex-info (apply str words) {:c2r/machine :entropy})))
+(defn- hex [^bytes b] (apply str (map #(format "%02x" (bit-and (long %) 0xff)) b)))
+(defn- digest ^bytes [^bytes b] (.digest (MessageDigest/getInstance "SHA-256") b))
+
+(defn seed
+  "The file at PATH as a seed: {:bytes, :sha its SHA-256 in hex, :n}. Refused by name where it isn't a regular file, is shorter than `least` or longer than 1 MiB."
+  [path]
+  (let [f (File. (str path))]
+    (when-not (.exists f) (no! "the entropy file " path " is not there"))
+    (when-not (or (.isFile f) (fault? "entropy-device")) (no! "the entropy file " path " is no regular file: the build draws the bytes, not c2r"))
+    (when (> (.length f) (long most)) (no! "the entropy file " path " holds more than " most " bytes"))
+    (let [b (java.nio.file.Files/readAllBytes (.toPath f)) n (alength b)]
+      (when (and (< n (long least)) (not (fault? "entropy-short"))) (no! "the entropy file " path " holds " n " bytes, fewer than " least))
+      {:bytes b :sha (hex (digest b)) :n n})))
+
+(defn- stream
+  "A function of N: the next N bytes of the object WHO, [ID FUNCTION NAME N], from the seed, as a number, the first byte its lowest."
+  [{:keys [^bytes bytes ^String sha]} [id function nm n]]
+  (let [bytes (if (fault? "entropy-digest") (.getBytes sha "US-ASCII") bytes) at (atom [nil 0 0]) ; [BLOCK its next byte, the next block's number]
+        block (fn [i] (let [b (ByteArrayOutputStream.) d (DataOutputStream. b)
+                            word (fn [s] (.write d (.getBytes (str s) "UTF-8")) (.write d 0))]
+                        (word rule) (.writeLong d (alength ^bytes bytes)) (.write d ^bytes bytes)
+                        (when-not (fault? "entropy-unit") (word id)) (word function) (word nm) (.writeLong d (long n)) (.writeLong d (long i))
+                        (digest (.toByteArray b))))
+        one (fn [] (let [[^bytes b k i] @at]
+                     (if (and b (< (long k) 32)) (do (reset! at [b (inc (long k)) i]) (bit-and (long (aget b (int k))) 0xff))
+                         (do (reset! at [(block i) 0 (inc (long i))]) (recur)))))]
+    (fn [n] (reduce (fn [acc k] (+' acc (*' (one) (bigint (.shiftLeft BigInteger/ONE (int (* 8 (long k)))))))) 0 (range n)))))
+
+(defn- initializer
+  "The C initializer of an object of the checker's type T, its bytes by TAKE; WHAT names the object in a refusal."
+  [t take what]
+  (let [no (fn [w] (no! "the object " what ", marked latent_entropy, holds " w ", not integers alone"))]
+    (case (:k t)
+      (:char :schar :uchar :short :ushort) (long (take (chk/size-of t)))
+      (:int :uint) (list 'lit 'unsigned (take 4))
+      (:long :ulong :llong :ullong) (list 'lit 'unsigned-long (take 8))
+      :array (if (integer? (:n t)) (apply list 'init (doall (repeatedly (:n t) #(initializer (:of t) take what)))) (no "an array of no known length"))
+      :struct (let [ms (when (instance? HashMap (:rec t)) (remove #(and (:bits %) (nil? (:name %))) (.get ^HashMap (:rec t) :members)))]
+                (when (empty? ms) (no "a structure of no members"))
+                (apply list 'init (doall (for [m ms] (if (:bits m)
+                                                       (let [v (bigint (take (chk/size-of (:t m)))) w (long (:bits m))]
+                                                         (list 'lit 'unsigned-long (mod v (bigint (.shiftLeft BigInteger/ONE (int w))))))
+                                                       (initializer (:t m) take what))))))
+      (if (fault? "entropy-kind") 0
+          (no (case (:k t) (:ptr :nullptr) "a pointer" :union "a union" :bool "a _Bool" :enum "an enumeration" (:int128 :uint128) "an __int128" "another type"))))))
+
+(defn- entropy-item? [a] (and (string? (first a)) (= "latent_entropy" (first a))))
+(defn- marked? [sym]
+  (and (symbol? sym) (or (boolean (some entropy-item? (when-let [m (meta sym)] (chk/decl-attr-items m)))) (and (fault? "entropy-name") (str/includes? (name sym) "entropy")))))
+
+(defn- unmarked
+  "The declared symbol SYM without the attribute, every other one kept."
+  [sym]
+  (let [word? (fn [a] (let [w (if (vector? a) (first a) a)] (and (or (symbol? w) (string? w)) (re-matches #"(?:gnu::|__gnu__::)?(?:__)?latent_entropy(?:__)?" (str w)))))
+        less (fn [as] (vec (keep (fn [a] (if (seq? a) (let [r (remove word? (rest a))] (when (seq r) (with-meta (apply list (first a) r) (meta a)))) a)) as)))]
+    (vary-meta sym (fn [m] (reduce-kv (fn [m k v] (if (and (keyword? k) (= "c" (namespace k)) (sequential? v) (some #(and (seq? %) (some word? (rest %))) v))
+                                                    (let [l (less v)] (if (seq l) (assoc m k l) (dissoc m k)))
+                                                    m)) m m)))))
+
+(defn- walk-vars
+  "The read RD with every declaration of a marked variable, (c/var SYM [INIT]) or SYM in a block's bindings, answered by F: (F FORM SYM WHO), WHO [FUNCTION NAME N]; FORM where
+  F gives nil. The parts nothing changed are the ones that were."
+  [rd f]
+  (let [seen (HashMap.)
+        who (fn [function sym] (let [k [function (str sym)] n (.getOrDefault seen k 0)] (.put seen k (inc (long n))) (conj k n)))
+        ask (fn [function form sym] (or (f form sym (who function sym)) form))]
+    (letfn [(each [function xs] (let [ys (mapv #(go function %) xs)] (if (every? true? (map identical? xs ys)) nil ys)))
+            (go [function x]
+              (cond
+                (seq? x)
+                (cond (and (= 'c/var (first x)) (marked? (second x))) (ask function x (second x))
+                      (= 'c/defn (first x)) (if-let [ys (each (str (some #(when (symbol? %) %) (rest x))) x)] (with-meta (apply list ys) (meta x)) x)
+                      :else (if-let [ys (each function x)] (with-meta (apply list ys) (meta x)) x))
+                (vector? x) (if-let [ys (seq (mapv #(if (and function (marked? %)) (ask function % %) (go function %)) x))]
+                              (if (every? true? (map identical? x ys)) x (with-meta (vec ys) (meta x))) x)
+                :else x))]
+      (let [fs (mapv #(go nil %) (:forms rd))
+            us (into {} (for [k (sort-by str (keys (:units rd)))] [k (update (get (:units rd) k) :forms (fn [fs] (mapv #(go nil %) fs)))]))]
+        (cond-> (assoc rd :forms fs) (:units rd) (assoc :units (into (empty (:units rd)) us)))))))
+
+(defn marks
+  "The marked variables of the checked UNIT (cs/read-tu's :unit), in the order of walk-vars: [WHO {:entry the checker's, :init? :bare? (a binding's own symbol, automatic)}]."
+  [unit]
+  (let [^IdentityHashMap res (:results unit) out (atom [])]
+    (walk-vars (:rd unit) (fn [form sym who] (swap! out conj [who {:entry (.get res sym) :init? (and (seq? form) (< 2 (count form))) :bare? (symbol? form) :m (meta sym)}]) nil))
+    @out))
+
+(defn plan
+  "What becomes of the marked variables MS of the unit ID: [ROWS FILL], a row [NAME BYTES STATE] an object, NAME `FUNCTION.NAME` where it is a block's, STATE `drawn` or `zero`; FILL
+  {WHO INITIALIZER}, nil without a SEED. ROAD: the text's file name (the control's alone)."
+  [ms seed id road]
+  (let [seen (atom #{})
+        rows (vec (for [[[function nm n :as who] {:keys [entry init? bare? m]}] ms
+                        :let [what (str (when function (str function ".")) nm) static? (or (nil? function) (:static m)) t (:t entry)]
+                        ;; a declaration that defines nothing here; a second tentative definition of one object
+                        :when (not (and (:extern m) (not init?) (not (fault? "entropy-extern"))))
+                        :when (or function (not (contains? @seen nm)))
+                        :let [_ (when-not function (swap! seen conj nm))
+                              _ (when seed
+                                  (when-not (or static? (fault? "entropy-local")) (no! "the variable " what ", marked latent_entropy, is of a block's own, not of static storage"))
+                                  (when (and init? (not (fault? "entropy-given"))) (no! "the object " what ", marked latent_entropy, has an initializer of its own")))]
+                        :when (and static? (not init?) (not bare?) t)]
+                    [who what (chk/size-of t) t]))
+        fill (when seed
+               (into {} (for [[[function nm n :as who] what _ t] rows]
+                          [who (initializer t (stream seed (if (fault? "entropy-scope") [id nil nm 0]
+                                                               [(cond (fault? "entropy-order") (str id (swap! filled inc)) (fault? "entropy-road") (str id "/" road) :else id) function nm n])) what)])))]
+    [(vec (for [[_ what size] rows] [what size (if seed "drawn" "zero")])) fill]))
+
+(defn fill
+  "The read RD, its marked objects with the initializers of FILL (plan's) and without the attribute."
+  [rd fill]
+  (walk-vars rd (fn [form sym who]
+                  (when-let [i (get fill who)]
+                    (with-meta (list 'c/var (cond-> (unmarked sym) (fault? "entropy-extern") (vary-meta dissoc :extern)) i) (meta form))))))
+
+(defn silent? "Whether the control entropy-silent stands: the zeros unsaid." [] (fault? "entropy-silent"))

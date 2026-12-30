@@ -39,7 +39,7 @@ cc=${CC:-gcc}
 # lib.conf's flags less the -U of ci's host (they undefine the host's architecture for ci's builder alone)
 flags=()
 for f in $cflags; do case $f in -U*) ;; *) flags+=("$f") ;; esac; done
-key=$( { echo "$sha256 $cc $ext $mdefs"; "$cc" --version | head -1; sha256sum "$0" "$conf" "$inc/pyconfig.h"
+key=$( { echo "$sha256 $cc $ext $mdefs"; "$cc" --version | sed -n 1p; sha256sum "$0" "$conf" "$inc/pyconfig.h"
          (cd "$py" && sha256sum $(for s in $msrc; do echo "$mdir/$s"; done) "$mdir"/*.h "$mdir"/clinic/*.h); } | sha256sum | cut -c1-16)
 if [ -f "$out/$mod$ext" ] && [ "$(cat "$out/refmod-$lib.key" 2>/dev/null)" = "$key" ]; then echo "$out"; exit 0; fi
 w=$out/.build-$lib; rm -rf "$w"; mkdir -p "$w/src" "$w/obj"

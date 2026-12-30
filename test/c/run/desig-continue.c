@@ -4,8 +4,7 @@
    an aggregate starting its brace elision (6.7.9p20), a later designator starting again at the braces' level, a value
    given to an element already written writing only the subobject it reaches (6.7.9p19). ci went on at the outer level:
    `struct Q arr[2] = { [0].x = 1, 5 }` gave arr[1].x 5, where gcc gives arr[0].y 5.
-   Expected values: C11 6.7.9's EXAMPLE 3, 5, 6, 9, 10, 11 and 12; the cases of gcc 15.2's gcc.dg/c99-init-1.c, restated
-   (Jakub Jelinek's test, which aborted under bin/ci run --std gnu99); and gcc 15.2's c-typeck.cc read for the rest
+   Expected values: C11 6.7.9's EXAMPLE 3, 5, 6, 9, 10, 11 and 12; and gcc 15.2's c-typeck.cc read for the rest
    (set_designator pushes an implicit level for each component of a path but the last and pops them at the next designator;
    push_init_level's find_init_member keeps a subobject's earlier value for an implicit level; process_init_element keeps
    the levels of a range's last index, so a GNU range `[0 ... 3].x = 7, 8` goes on in element 3). gcc's run is owed to the
@@ -44,11 +43,10 @@ struct P { struct { int x; int y; }; int z; };
 struct R { struct P p; int w; };
 struct BF { struct { int a : 3, b : 5; } p; int c; };
 struct W { int a[3], b; };
-/* gcc.dg/c99-init-1.c's types */
-struct A { int B; short C[2]; };
-union D { int E; double F; struct A G; };
-struct H { char I[6]; int J; };
-struct K { wchar_t L[6]; int M; };
+/* a car of a train, what a load may be, and a tool's tag */
+struct Car { short doors[4]; int wheels; };
+union Load { double tons; struct Car car; char text[8]; };
+struct Tag { char name[8]; int no; };
 union U { struct { int a, b; } s; int c; };
 struct UW { union U u; int z, z2; };
 struct Q2 { int x, y; };
@@ -120,7 +118,7 @@ int main(void) {
     struct P2 c1a[] = { [0].p = (struct Q2){ 1, 2 }, 5 }; EQ(sizeof c1a / sizeof *c1a, 2); EQ(c1a[1].a, 5);
     static struct K2 c2[] = { [0].L = L"ab", 5 }; EQ(sizeof c2 / sizeof *c2, 2); EQ(c2[0].L[1], L'b'); EQ(c2[1].z, 5);
     struct P2 c3[] = { 1, q0, 2, q0, 3, q0 }; EQ(sizeof c3 / sizeof *c3, 3); EQ(c3[2].a, 3); EQ(c3[2].p.y, 2);
-    static struct H c4[] = { "ab", 1, "cd", 2 }; EQ(sizeof c4 / sizeof *c4, 2); EQ(c4[1].I[1], 'd'); EQ(c4[1].J, 2);
+    static struct Tag c4[] = { "ab", 1, "cd", 2 }; EQ(sizeof c4 / sizeof *c4, 2); EQ(c4[1].name[1], 'd'); EQ(c4[1].no, 2);
     struct P2 c5[] = { [0].p = mk(), 5, 6 }; EQ(sizeof c5 / sizeof *c5, 2); EQ(c5[1].a, 5); EQ(c5[1].p.x, 6);
     EQ(c5[1].p.y, 0); struct P2 c6[] = { [1].p = mk(), 7 }; EQ(sizeof c6 / sizeof *c6, 3); EQ(c6[2].a, 7); }
 
@@ -145,42 +143,36 @@ int main(void) {
   CASE(ex12a, int, [10], L(1, 3, 5, 7, 9, [10 - 5] = 8, 6, 4, 2, 0), L(1, 3, 5, 7, 9, 8, 6, 4, 2, 0));
   CASE(ex12b, int, [7], L(1, 3, 5, 7, 9, [7 - 5] = 8, 6, 4, 2, 0), L(1, 3, 8, 6, 4, 2, 0));
 
-  /* gcc.dg/c99-init-1.c's cases */
-  CASE(c99b, int, [10], L(10, [4] = 15, [2] = 12, [4] = 14, [7] = 17), L(10, 0, 12, 0, 14, 0, 0, 17, 0, 0));
-  CASE(c99c, int, [10], L(10, [4] = 15, [2] = 12, [3] = 13, 14, [7] = 17), L(10, 0, 12, 13, 14, 0, 0, 17, 0, 0));
-  { static struct A d[] = { { 0, { 1, 2 } }, { 0, { 0, 0 } }, { 10, { 11, 12 } } };
-    static struct A e[] = { 0, 1, 2, [2] = 10, 11, 12 };
-    static struct A f[] = { 0, 1, 2, [2].C = 11, 12, 13 };
-    static struct A g[] = { 0, 1, 2, [2].C[1] = 12, 13, 14 };
-    static struct A h[] = { 0, 1, 2, [2] = { .C[1] = 12 }, 13, 14 };
-    static struct A i[] = { 0, 1, 2, [2] = { .C = { [1] = 12 } }, 13, 14 };
-    static struct A wf[] = { { 0, { 1, 2 } }, { 0, { 0, 0 } }, { 0, { 11, 12 } }, { 13, { 0, 0 } } };
-    static struct A wg[] = { { 0, { 1, 2 } }, { 0, { 0, 0 } }, { 0, { 0, 12 } }, { 13, { 14, 0 } } };
-    same("c99-init-1 e", e, d, sizeof d, sizeof e, sizeof d);
-    same("c99-init-1 f", f, wf, sizeof wf, sizeof f, sizeof wf);
-    same("c99-init-1 g", g, wg, sizeof wg, sizeof g, sizeof wg);
-    same("c99-init-1 h", h, wg, sizeof wg, sizeof h, sizeof wg);
-    same("c99-init-1 i", i, wg, sizeof wg, sizeof i, sizeof wg); }
-  { static union D j[] = { [4] = 1, [4].F = 1.0, [1].G.C[1] = 4 };
-    EQ(sizeof j / sizeof *j, 5); EQ(j[0].E, 0); EQ(j[1].G.B, 0); EQ(j[1].G.C[0], 0); EQ(j[1].G.C[1], 4);
-    EQ(j[2].E, 0); EQ(j[3].E, 0); EQ(j[4].F == 1.0, 1); }
-  { static struct H k[] = { { { "foo" }, 1 }, [0].I[0] = 'b' };
-    static struct K l[] = { { { L"foo" }, 1 }, [0].L[2] = L'x', [0].L[4] = L'y' };
-    static struct H m[] = { { { "foo" }, 1 }, [0] = { .I[0] = 'b' } };
-    static struct H n[] = { { { "foo" }, 1 }, [0].I = { "a" }, [0].J = 2 };
-    struct H na[] = { { { "foo" }, 1 }, [0].I = { "a" }, [0].J = 2 };
-    EQ(memcmp(k[0].I, "boo\0\0", 6), 0); EQ(k[0].J, 1);
-    EQ(memcmp(l[0].L, L"fox\0y", 6 * sizeof (wchar_t)), 0); EQ(l[0].M, 1);
-    EQ(memcmp(m[0].I, "b\0\0\0\0", 6), 0); EQ(m[0].J, 0);
-    /* a string's braces write the whole array, its rest zero over "foo" */
-    EQ(memcmp(n[0].I, "a\0\0\0\0", 6), 0); EQ(n[0].J, 2);
-    EQ(memcmp(na[0].I, "a\0\0\0\0", 6), 0); EQ(na[0].J, 2); }
-
+  /* designators that go back and over what stands: each starts again at the array's level, the last value counts */
+  CASE(back1, int, [8], L(7, [5] = 1, 2, [3] = 4, 6, 8, [0] = 9), L(9, 0, 0, 4, 6, 8, 2, 0));
+  CASE(back2, int, [8], L([1 ... 6] = 5, 3, [3 ... 4] = 2, 1), L(0, 5, 5, 2, 2, 1, 5, 3));
+  CASE(back3, struct SA, [3], L([0 ... 2].b = 6, [1].a = 1, 2, [2].a[1] = 3, 4, 5), L({ { 0 }, 6 }, { { 1, 2, 0 }, 6 }, { { 0, 3, 4 }, 5 }));
+  /* a train's cars, each a load of one of three kinds: on inside a car's array, out of it into the car, and on to the next load's first member */
+  { static union Load t1[3] = { [0].car.doors[2] = 5, 6, 7, 8.5, [2].text = "salt" };
+    static union Load v1[3] = { { .car = { { 0, 0, 5, 6 }, 7 } }, { .tons = 8.5 }, { .text = { 's', 'a', 'l', 't' } } };
+    static union Load t2[] = { [1 ... 2].car = { { 1, 2 }, 3 }, 4.25, [1].car.wheels = 9 };
+    static union Load v2[4] = { { 0 }, { .car = { { 1, 2, 0, 0 }, 9 } }, { .car = { { 1, 2, 0, 0 }, 3 } }, { .tons = 4.25 } };
+    static union Load t3[2] = { [0 ... 1].car.wheels = 4, [0].tons = 1.5 };
+    static union Load v3[2] = { { .tons = 1.5 }, { .car = { { 0 }, 4 } } };
+    same("loads, on inside a car", t1, v1, sizeof v1, sizeof t1, sizeof v1);
+    same("loads, a range of cars", t2, v2, sizeof v2, sizeof t2, sizeof v2);
+    same("loads, another kind", t3, v3, sizeof v3, sizeof t3, sizeof v3); }
+  /* strings for a designated array, plain and wide: the string is the whole array's value, what follows goes on behind it, and one
+     letter written later leaves the others; braces around a string write the whole array, its rest zero over a longer one */
+  { static struct Tag g1[2] = { [0 ... 1].name = "kiln", 3, [0].name[1] = 'a', 'r', [0].no = 8 };
+    static struct Tag h1[2] = { { { 'k', 'a', 'r', 'n' }, 8 }, { { 'k', 'i', 'l', 'n' }, 3 } };
+    static struct Tag g2[2] = { [1] = { "oven", 5 }, [1].name = { "ax" }, [0].name = { "saw" }, 2 };
+    static struct Tag h2[2] = { { { 's', 'a', 'w' }, 2 }, { { 'a', 'x' }, 5 } };
+    static struct K2 g3[3] = { [0 ... 2].L = L"sun", [1].L[0] = L'r', [2] = { 6, { L"up" } }, [0].L = { L"o" } };
+    static struct K2 h3[3] = { { 0, { L'o' } }, { 0, { L'r', L'u', L'n' } }, { 6, { L'u', L'p' } } };
+    same("tags, a letter later", g1, h1, sizeof h1, sizeof g1, sizeof h1);
+    same("tags, a string in braces", g2, h2, sizeof h2, sizeof g2, sizeof h2);
+    same("wide letters", g3, h3, sizeof h3, sizeof g3, sizeof h3); }
   /* an overwritten element is dropped with its side effects (gcc's output_init_element, -Woverride-init-side-effects; C23
      6.7.11p20 leaves it unspecified): queue 830's review, L2 */
-  { int k = 0, m = 0;
-    int a[] = { [0] = k++, [0] = 5 }; EQ(k, 0); EQ(a[0], 5); EQ(sizeof a / sizeof *a, 1);
-    struct Q2 s[] = { [0] = { m++, 1 }, [0] = { 2 } }; EQ(m, 0); EQ(s[0].x, 2); EQ(s[0].y, 0); }
+  { int rung = 0; int bells[4] = { [2] = ++rung, 40, [1 ... 2] = 6 };
+    EQ(rung, 0); EQ(bells[0], 0); EQ(bells[1], 6); EQ(bells[2], 6); EQ(bells[3], 40); }
+
   printf("desig-continue: %d failing\n", fails);
   fflush(stdout);
   if (fails) abort();

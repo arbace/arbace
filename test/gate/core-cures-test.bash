@@ -46,6 +46,7 @@ export ARBACE_HOST_EXE=${ARBACE_HOST_EXE:-$here/target/seed/amd64/arbace}
 export TMPDIR=${TMPDIR:-$here/.tmp/tmp}; mkdir -p "$TMPDIR"
 t=$(mktemp -d "$TMPDIR/core-cures-test.XXXXXX"); trap 'rm -rf "$t"' EXIT
 root=$here; . "$here/bin/lib/tools.bash"
+. "$here/bin/lib/core/ask.bash" # out_has, out_lacks
 n=0 fail=0
 ok() { n=$((n + 1)); echo "ok   $1"; }
 no() { n=$((n + 1)); fail=1; echo "FAIL $1"; planted_missing_all; }
@@ -153,7 +154,7 @@ eval "$(fn klass_skip "$here/bin/lib/core/java-klass")"
   || { grep -q '^FAIL klass:permits' "$t/o" && ok "P4: under the gate an unlisted skip fails" || no "P4: $(cat "$t/o")"; }
 (GATE_OUT=$t/out CORE_KERNEL_SKIPS="klass:other"; klass_skip klass:permits "x") > /dev/null && no "P4: a skip listed under another name passed" || ok "P4: only the name listed is allowed"
 (GATE_OUT=$t/out CORE_KERNEL_SKIPS="klass:permits"; klass_skip klass:permits "x") > /dev/null && ok "P4: a skip the step lists passes" || no "P4: a listed skip failed"
-grep -E '^  \{:name core-java-klass ' -A2 "$here/test/gate/steps.edn" | grep -q 'CORE_KERNEL_SKIPS=klass:permits bin/core-kernel java-klass controls' \
+out_has 'CORE_KERNEL_SKIPS=klass:permits bin/core-kernel java-klass controls' -- grep -E '^  \{:name core-java-klass ' -A2 "$here/test/gate/steps.edn" \
   && ok "P4: core-java-klass's command lists klass:permits, its reason in the step's comment" || no "P4: core-java-klass lists no skip"
 
 # ---- P5: core-bound's worlds (bin/lib/core/bound-sample)
@@ -230,7 +231,7 @@ rb_case own 124 own
 rb_case grand timeout
 o=$(budget_run st 1 - "$r33/partial" < /dev/null; echo " $st")
 [ "$o" = "partial timeout" ] && ok "R33: budget_run, ERR -: the program's error output with its output, timeout's apart" || no "R33: budget_run, ERR -: '$o'"
-ls "$TMPDIR" | grep -q '^budget-run\.' && no "R33: budget_run left its file of timeout's words in TMPDIR" || ok "R33: budget_run leaves no file of its own"
+out_lacks '^budget-run\.' -- ls "$TMPDIR" && ok "R33: budget_run leaves no file of its own" || no "R33: budget_run left its file of timeout's words in TMPDIR"
 # r33_case WHAT STATUS-WANTED STATUS-GOT ERR-FILE ERR-WANT: the status, and the program's error output as it wrote it
 r33_case() {
   if [ "$3" = "$2" ] && [ "$(cat "$4" 2>&1)" = "$5" ]; then ok "R33: $1: $2"
@@ -388,12 +389,12 @@ done
 # the rule's helper (bin/lib/core/named.bash, judges-named-1223's review, F7), and a made-up checkout for the drivers that are scripts
 [ ! -f "$here/bin/lib/core/named.bash" ] || . "$here/bin/lib/core/named.bash"
 plant() { # DIR SCRIPT...: a made-up checkout DIR: its tool a stub that writes its arguments into DIR/tool.calls and fails, the libraries the
-  # scripts read stubs (the C sysroot, musl's hold, the code stamp, the budget), the root guard and bin/lib/core's named.bash, native-floor and workdir-lock.bash the
-  # checkout's, flat-build a stub that passes, llvmi's modules two (m.a, m.b); SCRIPT... (bin/lib/core's) copied in
+  # scripts read stubs (the C sysroot, musl's hold, the code stamp, the budget), the root guard and bin/lib/core's named.bash, native-floor, workdir-lock.bash and
+  # ask.bash the checkout's, flat-build a stub that passes, llvmi's modules two (m.a, m.b); SCRIPT... (bin/lib/core's) copied in
   local d=$1 s; shift
   mkdir -p "$d/bin/lib/core" "$d/bin/lib/repr-c" "$d/bin/lib/crops" "$d/test/oracle-records"; echo v > "$d/VERSION"
   cp "$here/bin/lib/root-guard.bash" "$here/bin/lib/atomic-build.bash" "$d/bin/lib/"; local l
-  for l in named.bash native-floor workdir-lock.bash; do [ ! -f "$here/bin/lib/core/$l" ] || cp "$here/bin/lib/core/$l" "$d/bin/lib/core/"; done
+  for l in named.bash native-floor workdir-lock.bash ask.bash; do [ ! -f "$here/bin/lib/core/$l" ] || cp "$here/bin/lib/core/$l" "$d/bin/lib/core/"; done
   : > "$d/bin/lib/tmpdir.bash"; : > "$d/bin/lib/budget-run.bash"
   echo 'arbace_tool() { echo "$*" >> "$root/tool.calls"; return 1; }' > "$d/bin/lib/tools.bash"
   echo 'c_sysroot() { :; }; c_target_host() { :; }' > "$d/bin/lib/repr-c/sysroot.bash"; echo 'ci_musl_hold() { :; }' > "$d/bin/lib/crops/musl-hold.bash"
@@ -519,7 +520,7 @@ bdv 2 1 && no "N5: bound-diff's verdict passed a fault" || ok "N5: bound-diff's 
 # a list of roads that names none, or a road of none, is a usage error (status 2) before any work (F5): on a
 # made-up checkout whose tool fails, so that a run that is not refused stops at its first program
 plant "$t/bdr" bound-diff; mkdir -p "$t/bdr/work"; echo planted > "$t/bdr/work/flat.nodes"
-bdr() { (cd "$t/bdr" && BOUND_DIFF_CORE=$bd/core timeout 60 bash bin/lib/core/bound-diff --work "$t/bdr/work" "$@" 2>&1 | head -c 4000 > "$t/bdr.out"; exit "${PIPESTATUS[0]}"); }
+bdr() { (cd "$t/bdr" && BOUND_DIFF_CORE=$bd/core timeout 60 bash bin/lib/core/bound-diff --work "$t/bdr/work" "$@" 2>&1 | { head -c 4000 > "$t/bdr.out"; cat > /dev/null; }; exit "${PIPESTATUS[0]}"); }
 bdr --roads ,; s=$?; [ $s = 2 ] && grep -q "^bound-diff: --roads ',' names no road" "$t/bdr.out" && [ ! -f "$t/bdr/tool.calls" ] \
   && ok "N5: bound-diff --roads , names no road: status 2, nothing made" || no "N5: bound-diff --roads ,: status $s: $(tail -1 "$t/bdr.out")"
 bdr --roads core,nosuch; s=$?; [ $s = 2 ] && grep -q '^bound-diff: --roads names nosuch, no road' "$t/bdr.out" && [ ! -f "$t/bdr/tool.calls" ] \
@@ -961,7 +962,7 @@ picks() { awk -v a="$2" -v b="$3" 'index($0, a) { on = 1 } on { print } on && in
 held() { # LABEL NAME-SAID SCRIPT-TEXT: SCRIPT fails and names NAME
   local out rc
   out=$( root=$here; set +u; [ -n "$3" ] || exit 0; eval "$3" 2>&1 ); rc=$?
-  [ $rc != 0 ] && printf '%s\n' "$out" | grep -q "FAIL.*$2" && ok "N12: $1 fails a name of none" || no "N12: $1: rc $rc $(printf '%s\n' "$out" | tail -2)"
+  [ $rc != 0 ] && grep -q "FAIL.*$2" <<< "$out" && ok "N12: $1 fails a name of none" || no "N12: $1: rc $rc $(printf '%s\n' "$out" | tail -2)"
 }
 sel=$t/sel; mkdir -p "$sel"; printf 'a\nnosuch\n' > "$sel/only"; printf 'a\t/a\tc\nb\t/b\tc\n' > "$sel/lst"
 f=$here/bin/repr-asm

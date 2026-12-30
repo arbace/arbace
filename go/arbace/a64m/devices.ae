@@ -1,0 +1,418 @@
+(in-ns 'go.arbace.a64m) (go/file "devices.go" :imports [
+
+    ^{:line 3} [bits "math/bits"]])
+
+(go/const
+  ^{:line 6} [^{:val 288} lines 288]
+  ^{:line 7} [^{:val 9} words (/ lines 32)])
+
+
+
+
+(go/type gic "gic is a GICv2 with 288 interrupts (IHI 0048B): 0 to 15 the software's, 16 to 31 the processor's own, the shared ones from 32. One group, no\nsecurity. What each processor has of its own is here for the one whose turn it is, and in banks for the others (bank).\n" (struct
+    ^{:line 13 :tag bool} distOn ^bool cpuOn ^bool split ; split: EOImode, a priority's drop apart from the deactivation
+    ^{:line 14 :tag (array words uint32)} enable ^{:tag (array words uint32)} latch ^{:tag (array words uint32)} active ^{:tag (array words uint32)} high ^{:tag (array words uint32)} edge
+    ^{:line 15 :tag (array lines uint8)} prio
+    ^{:line 16 :tag uint8} pmr ^uint8 bpr
+    ^{:line 17 :tag (slice uint8)} running ; the priorities of what is being handled, the last the highest
+    ^{:tag (array 16 uint8)} src ; the processors that sent each of the software's interrupts that is pending
+
+    ^{:tag int} cpus ^int cur
+    ^{:tag bool} astray ; the fault: an interrupt sent goes to the next processor
+    ^{:tag (array 8 own)} banks
+    ^{:tag (array lines uint8)} target ; the processors a shared interrupt goes to
+    ^{:tag (array words uint32)} mine)) ; the interrupts that go to this one
+
+
+(go/type own "own is what a processor has of its own of the controller.\n" (struct
+    ^{:tag bool} cpuOn ^bool split
+    ^{:tag uint32} enable ^uint32 latch ^uint32 active ^uint32 high ^uint32 edge
+    ^{:tag (array 32 uint8)} prio
+    ^{:tag uint8} pmr ^uint8 bpr
+    ^{:tag (slice uint8)} running
+    ^{:tag (array 16 uint8)} src))
+
+
+(go/const ^{:val 1023} spurious 1023)
+
+^{:go/end 26} (go/method reset [^{:tag (* gic)} g ^int cpus]
+  (set! @g (lit gic :cpus cpus))
+  (aset (.-edge g) 0 65535)
+  (aset (.-enable g) 0 65535)
+  (range [k (.-banks g)]
+    (set! (values (.-edge (aget (.-banks g) k)) (.-enable (aget (.-banks g) k))) (values 65535 65535)))
+
+  (.aim g))
+
+
+(go/method bank "bank makes the controller show processor k its own part.\n" [^{:tag (* gic)} g ^int k]
+  (when (== k (.-cur g))
+    (return))
+
+  (let [b (addr (aget (.-banks g) (.-cur g)))]
+    (set! @b (lit own (.-cpuOn g) (.-split g) (aget (.-enable g) 0) (aget (.-latch g) 0) (aget (.-active g) 0) (aget (.-high g) 0) (aget (.-edge g) 0) (lit (array 32 uint8)) (.-pmr g) (.-bpr g) (.-running g) (.-src g)))
+    (copy (subslice (.-prio b)) (subslice (.-prio g) _ 32))
+    (set! b (addr (aget (.-banks g) k)))
+    (set! (values (.-cpuOn g) (.-split g) (.-pmr g) (.-bpr g) (.-running g) (.-src g)) (values (.-cpuOn b) (.-split b) (.-pmr b) (.-bpr b) (.-running b) (.-src b)))
+    (set! (values (aget (.-enable g) 0) (aget (.-latch g) 0) (aget (.-active g) 0) (aget (.-high g) 0) (aget (.-edge g) 0)) (values (.-enable b) (.-latch b) (.-active b) (.-high b) (.-edge b)))
+    (copy (subslice (.-prio g) _ 32) (subslice (.-prio b)))
+    (set! (.-cur g) k)
+    (.aim g)))
+
+
+(go/method aim "aim is which interrupts go to the processor: its own, and of the shared ones those aimed at it; all with one processor.\n" [^{:tag (* gic)} g]
+  (range [w (.-mine g)]
+    (aset (.-mine g) w (bit-not (conv uint32 0))))
+
+  (when (> (.-cpus g) 1)
+    (for [n 32] (< n lines) (inc! n)
+      (when (== (bit-and (>> (aget (.-target g) n) (.-cur g)) 1) 0)
+        (set! (aget (.-mine g) (>> n 5)) bit-and-not ^uint32 (<< 1 (bit-and n 31)))))))
+
+
+(go/method send "send is a software's interrupt n for processor k, from the one whose turn it is.\n" [^{:tag (* gic)} g ^int k ^uint32 n]
+  (let [from (<< (conv uint8 1) (.-cur g))]
+    (if (== k (.-cur g)) (do
+        (set! (aget (.-latch g) 0) bit-or ^uint32 (<< 1 n))
+        (set! (aget (.-src g) n) bit-or from))
+
+      (do
+        (set! (.-latch (aget (.-banks g) k)) bit-or ^uint32 (<< 1 n))
+        (set! (aget (.-src (aget (.-banks g) k)) n) bit-or from)))))
+
+
+
+^{:go/end 39} (go/method line "line is an interrupt's input: an edge is latched, a level holds as long as it is there.\n" [^{:tag (* gic)} g ^int n ^bool level]
+  (let [(values w b) (values (>> n 5) (<< (conv uint32 1) (bit-and n 31)))]
+    (when (and level (== (bit-and (aget (.-high g) w) b) 0) (!= (bit-and (aget (.-edge g) w) b) 0))
+      (set! (aget (.-latch g) w) bit-or b))
+
+    (if level
+      (set! (aget (.-high g) w) bit-or b)
+
+      (set! (aget (.-high g) w) bit-and-not b))))
+
+
+
+^{:go/end 41} (go/method pending ^uint32 [^{:tag (* gic)} g ^int w] (bit-or (aget (.-latch g) w) (bit-and-not (aget (.-high g) w) (aget (.-edge g) w))))
+
+
+^{:go/end 55} (go/method next "next is the enabled pending interrupt of the highest priority that is not active, -1 without one.\n" ^int [^{:tag (* gic)} g]
+  (let [at -1]
+    (range [w (.-enable g)]
+      (for [p (bit-and-not (bit-and (.pending g w) (aget (.-enable g) w) (aget (.-mine g) w)) (aget (.-active g) w))] (!= p 0) (set! p bit-and (- p 1))
+        (let [n (bit-or (<< w 5) (bits/TrailingZeros32 p))]
+          (when (or (< at 0) (< (aget (.-prio g) n) (aget (.-prio g) at)))
+            (set! at n)))))
+
+
+
+    ^{:line 54} at))
+
+
+
+^{:go/end 73} (go/method best "best is the interrupt the processor is signalled: the next one, when the mask and what is being handled let it pass.\n" ^int [^{:tag (* gic)} g]
+  (when (or (not (.-distOn g)) (not (.-cpuOn g)))
+    (return -1))
+
+  (let [n (.next g)]
+    (when (or (< n 0) (>= (aget (.-prio g) n) (.-pmr g)))
+      (return -1))
+
+    (when [k (len (.-running g))] (> k 0)
+      (let [group (<< (conv uint8 254) (bit-and (.-bpr g) 7))]
+        (when (>= (bit-and (aget (.-prio g) n) group) (bit-and (aget (.-running g) (- k 1)) group))
+          (return -1))))
+
+
+    ^{:line 72} n))
+
+
+^{:go/end 85} (go/method ack ^uint32 [^{:tag (* gic)} g]
+  (let [n (.best g)]
+    (when (< n 0)
+      (return spurious))
+
+    (let [(values w b) (values (>> n 5) (<< (conv uint32 1) (bit-and n 31)))]
+      (set! (aget (.-latch g) w) bit-and-not b)
+      (set! (aget (.-active g) w) bit-or b)
+      (set! (.-running g) (append (.-running g) (aget (.-prio g) n)))
+      (when (and (< n 16) (!= (aget (.-src g) n) 0)) ; one sender at a time, and who it is
+        (let [from (bits/TrailingZeros8 (aget (.-src g) n))]
+          (set! (aget (.-src g) n) bit-and (- (aget (.-src g) n) 1))
+          (when (!= (aget (.-src g) n) 0)
+            (set! (aget (.-latch g) w) bit-or b))
+
+          (return (bit-or (conv uint32 n) (<< (conv uint32 from) 10)))))
+
+      (conv uint32 n))))
+
+
+^{:go/end 97} (go/method end [^{:tag (* gic)} g ^uint32 n]
+  (when (>= n lines)
+    (return))
+
+  (when [k (len (.-running g))] (> k 0)
+    (set! (.-running g) (subslice (.-running g) _ (- k 1))))
+
+  (when (not (.-split g))
+    (set! (aget (.-active g) (>> n 5)) bit-and-not ^uint32 (<< 1 (bit-and n 31)))))
+
+
+
+^{:go/breaks [[4 122]] :go/end 123} (go/method cpuRead ^uint32 [^{:tag (* gic)} g ^uint64 o]
+  (switch o
+    (case [0]
+      (return (bit-or (flag (.-cpuOn g)) (<< (flag (.-split g)) 9))))
+    (case [4]
+      (return (conv uint32 (.-pmr g))))
+    (case [8]
+      (return (conv uint32 (.-bpr g))))
+    (case [12]
+      (return (.ack g)))
+    (case [20]
+      (when [k (len (.-running g))] (> k 0)
+        (return (conv uint32 (aget (.-running g) (- k 1)))))
+
+      (return 255))
+    (case [24]
+      (when [n (.best g)] (>= n 0)
+        (return (conv uint32 n)))
+
+      (return spurious))
+    (case [252] ; GICC_IIDR: architecture 2, the implementer Arm
+      (return 132155)))
+
+  0)
+
+
+^{:go/end 140} (go/method cpuWrite [^{:tag (* gic)} g ^uint64 o ^uint32 v]
+  (switch o
+    (case [0]
+      (set! (values (.-cpuOn g) (.-split g)) (values (!= (bit-and v 1) 0) (!= (bit-and (>> v 9) 1) 0))))
+    (case [4]
+      (set! (.-pmr g) (conv uint8 v)))
+    (case [8]
+      (set! (.-bpr g) (conv uint8 (bit-and v 7))))
+    (case [16]
+      (.end g (bit-and v 1023)))
+    (case [4096] ; GICC_DIR
+      (when [n (bit-and v 1023)] (< n lines)
+        (set! (aget (.-active g) (>> n 5)) bit-and-not ^uint32 (<< 1 (bit-and n 31)))))))
+
+
+
+
+^{:go/breaks [[4 146]] :go/end 147} (go/func flag ^uint32 [^bool b]
+  (when b
+    (return 1))
+
+  0)
+
+
+
+^{:go/end 190} (go/method distRead "distRead and distWrite are the distributor's registers: bits, bytes or pairs of bits by interrupt.\n" ^uint32 [^{:tag (* gic)} g ^uint64 o ^int size]
+  (when (and (>= o 1024) (< o 3072)) ; GICD_IPRIORITYR, GICD_ITARGETSR: bytes
+    (let [^uint32 v (zero uint32)]
+      (for [k 0] (< k size) (inc! k)
+        (let [n (bit-and (+ (conv int o) k) 1023)]
+          (when (>= n lines)
+            (continue))
+
+          (cond (< o 2048)
+            (set! v bit-or (<< (conv uint32 (aget (.-prio g) n)) (* 8 k)))
+            (and (> (.-cpus g) 1) (< n 32)) ; with one processor the targets read as zero (4.3.12)
+            (set! v bit-or (<< (conv uint32 1) (+ (.-cur g) (* 8 k))))
+            (> (.-cpus g) 1)
+            (set! v bit-or (<< (conv uint32 (aget (.-target g) n)) (* 8 k))))))
+
+
+      (return v)))
+
+  (let [w (bit-and (conv int (>> o 2)) 31)
+      ^{:line 165 :tag uint32} v (zero uint32)]
+    (switch [r (bit-and-not o 127)]
+      (case [(== (bit-and-not o 3) 0)]
+        (set! v (flag (.-distOn g))))
+      (case [(== (bit-and-not o 3) 4)]
+        (set! v (bit-or (- words 1) (<< (conv uint32 (- (.-cpus g) 1)) 5))))
+      (case [(== (bit-and-not o 3) 8)]
+        (set! v 1083))
+      (case [(and (>= o 128) (< o 1024) (< w words))]
+        (switch r
+          (case [256 384]
+            (set! v (aget (.-enable g) w)))
+          (case [512 640]
+            (set! v (.pending g w)))
+          (case [768 896]
+            (set! v (aget (.-active g) w)))))
+
+      (case [(and (== r 3072) (< w (* 2 words)))]
+        (for [k 0] (< k 16) (inc! k)
+          (set! v bit-or (<< (bit-and (>> (aget (.-edge g) (>> w 1)) (+ k (* (bit-and w 1) 16))) 1) (+ (* 2 k) 1)))))
+
+      (case [(== (bit-and-not o 3) 4072)] ; the version, 2
+        (set! v 43)))
+
+    (bit-and (>> v (* 8 (bit-and o 3))) (>> (bit-not (conv uint32 0)) (- 32 (* 8 size))))))
+
+
+^{:go/end 237} (go/method distWrite [^{:tag (* gic)} g ^uint64 o ^int size ^uint32 v]
+  (when (and (>= o 1024) (< o 3072))
+    (for [k 0] (< k size) (inc! k)
+      (when [n (bit-and (+ (conv int o) k) 1023)] (< n lines)
+        (cond (< o 2048)
+          (aset (.-prio g) n (conv uint8 (>> v (* 8 k))))
+          (and (> (.-cpus g) 1) (>= n 32)) (do
+            (aset (.-target g) n (bit-and (conv uint8 (>> v (* 8 k))) (- (<< (conv uint8 1) (.-cpus g)) 1)))
+            (.aim g)))))
+
+
+
+    (return))
+
+  (let [w (bit-and (conv int (>> o 2)) 31)]
+    (switch [r (bit-and-not o 127)]
+      (case [(== o 0)]
+        (set! (.-distOn g) (!= (bit-and v 1) 0)))
+      (case [(and (>= o 256) (< o 1024) (< w words))]
+        (switch r
+          (case [256]
+            (set! (aget (.-enable g) w) bit-or v))
+          (case [384]
+            (set! (aget (.-enable g) w) bit-and-not v)
+            (when (== w 0)
+              (set! (aget (.-enable g) 0) bit-or 65535)))
+
+          (case [512]
+            (set! (aget (.-latch g) w) bit-or v))
+          (case [640]
+            (set! (aget (.-latch g) w) bit-and-not v))
+          (case [768]
+            (set! (aget (.-active g) w) bit-or v))
+          (case [896]
+            (set! (aget (.-active g) w) bit-and-not v))))
+
+      (case [(and (== r 3072) (>= w 2) (< w (* 2 words)))]
+        (for [k 0] (< k 16) (inc! k)
+          (let [b (<< (conv uint32 1) (+ k (* (bit-and w 1) 16)))]
+            (when [(set! (aget (.-edge g) (>> w 1)) bit-and-not b)] (== (bit-and (>> v (+ (* 2 k) 1)) 1) 1)
+              (set! (aget (.-edge g) (>> w 1)) bit-or b)))))
+
+
+      (case [(== o 3840)] ; GICD_SGIR: to those named, to all but this one, to this one
+        (for [k 0] (< k (.-cpus g)) (inc! k)
+          (let [to false]
+            (switch (bit-and (>> v 24) 3)
+              (case [0]
+                (set! to (== (bit-and (>> v (+ 16 k)) 1) 1)))
+              (case [1]
+                (set! to (!= k (.-cur g))))
+              (case [2]
+                (set! to (== k (.-cur g)))))
+
+            (when to
+              (let [at k]
+                (when (.-astray g)
+                  (set! at (% (+ k 1) (.-cpus g))))
+
+                (.send g at (bit-and v 15))))))))))
+
+
+
+
+
+(go/type uart "uart is a PL011 (DDI 0183) that sends at once and receives nothing.\n" (struct
+    ^{:line 241 :tag uint32} ibrd ^uint32 fbrd ^uint32 lcrh ^uint32 cr ^uint32 ifls ^uint32 imsc ^uint32 ris ^uint32 dmacr))
+
+
+^{:go/end 244} (go/method reset [^{:tag (* uart)} u] (set! @u (lit uart :cr 768 :ifls 18))) ; it sends whether it is switched on or not
+
+^{:go/end 246} (go/method raised ^bool [^{:tag (* uart)} u] (!= (bit-and (.-ris u) (.-imsc u)) 0))
+
+(go/const ^{:val 32} uartTX (<< 1 5))
+
+^{:go/breaks [[5 276]] :go/end 277} (go/method read ^uint32 [^{:tag (* uart)} u ^uint64 o]
+  (switch o
+    (case [24] ; both buffers empty
+      (return 144))
+    (case [36]
+      (return (.-ibrd u)))
+    (case [40]
+      (return (.-fbrd u)))
+    (case [44]
+      (return (.-lcrh u)))
+    (case [48]
+      (return (.-cr u)))
+    (case [52]
+      (return (.-ifls u)))
+    (case [56]
+      (return (.-imsc u)))
+    (case [60]
+      (return (.-ris u)))
+    (case [64]
+      (return (bit-and (.-ris u) (.-imsc u))))
+    (case [72]
+      (return (.-dmacr u))))
+
+  (when (>= o 4064) ; the part's number 0x011, Arm's, revision 1; a PrimeCell
+    (return (aget (lit (array 8 uint32) 17 16 20 0 13 240 5 177) (>> (- o 4064) 2))))
+
+  0)
+
+
+^{:go/end 302} (go/method write [^{:tag (* uart)} u ^uint64 o ^uint32 v] :results [^byte b ^bool sent]
+  (switch o
+    (case [0] ; the byte is sent at once, so the buffer has passed its level again
+      (set! (.-ris u) bit-or uartTX)
+      (return (conv byte v) true))
+    (case [36]
+      (set! (.-ibrd u) (bit-and v 65535)))
+    (case [40]
+      (set! (.-fbrd u) (bit-and v 63)))
+    (case [44]
+      (set! (.-lcrh u) (bit-and v 255)))
+    (case [48]
+      (set! (.-cr u) (bit-and v 65415)))
+    (case [52]
+      (set! (.-ifls u) (bit-and v 63)))
+    (case [56]
+      (set! (.-imsc u) (bit-and v 2047)))
+    (case [68]
+      (set! (.-ris u) bit-and-not v))
+    (case [72]
+      (set! (.-dmacr u) (bit-and v 7))))
+
+  (return 0 false))
+
+
+
+(go/type rtc "rtc is a PL031 (DDI 0224): a count of seconds that can be set. Its alarm never rings.\n" (struct ^uint32 add ^uint32 match ^uint32 load ^uint32 imsc))
+
+^{:go/breaks [[5 323]] :go/end 324} (go/method read ^uint32 [^{:tag (* rtc)} c ^uint64 o ^uint64 now]
+  (switch o
+    (case [0]
+      (return (+ (conv uint32 now) (.-add c))))
+    (case [4]
+      (return (.-match c)))
+    (case [8]
+      (return (.-load c)))
+    (case [12] ; it runs from the start
+      (return 1))
+    (case [16]
+      (return (.-imsc c))))
+
+  (when (>= o 4064) ; the part's number 0x031, Arm's; a PrimeCell
+    (return (aget (lit (array 8 uint32) 49 16 4 0 13 240 5 177) (>> (- o 4064) 2))))
+
+  0)
+
+
+^{:go/end 335} (go/method write [^{:tag (* rtc)} c ^uint64 o ^uint32 v ^uint64 now]
+  (switch o
+    (case [4]
+      (set! (.-match c) v))
+    (case [8]
+      (set! (values (.-load c) (.-add c)) (values v (- v (conv uint32 now)))))
+    (case [16]
+      (set! (.-imsc c) (bit-and v 1)))))

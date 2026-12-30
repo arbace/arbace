@@ -1,48 +1,39 @@
-//! rungs-by-hand, shape 1: a scan over an array with a length (../c/r1_scan.c, the fixture's own code in the shape of
-//! CompCert's bisect.c:44 sturm and :319 test_matrix). The length parameter is folded into the slices: every caller passes
-//! arrays of at least n elements and n itself, so the call passes `&a[..n]` and the callee's `n` is `c.len()`.
-//! Expected output: ../expected/r1_scan.out (ci's run of the C).
+//! rungs-by-hand, shape 1: a scan over an array with a length (../c/r1_scan.c, the fixture's own code and task).
+//! - short_days' three `const double *` are only indexed below n and never kept: `&[f64]`; every caller gives n places of each,
+//!   so the length is the slice's own (`shelf.len()`) and a prefix is cut at the call.
+//! - fill writes two arrays that no caller gives twice: `&mut [f64]` each.
+//! Expected output: ../expected/r1_scan.out.
 
-/// How many of the running quotients fall below zero: `c`, `b` and `w` read only (`&[f64]`), of one length.
-pub fn below(c: &[f64], b: &[f64], w: &[f64], x: f64) -> i32 {
-    let mut k = 0;
-    let mut q = 1.0;
-    for (i, &ci) in c.iter().enumerate() {
-        if q != 0.0 {
-            q = (ci - x) - w[i] / q;
-        } else {
-            q = (ci - x) - b[i] * 4.0;
-        }
-        if q < 0.0 {
-            k += 1;
+pub fn short_days(shelf: &[f64], sold: &[f64], broken: &[f64], mark: f64) -> i32 {
+    let mut days = 0;
+    for (i, &morning) in shelf.iter().enumerate() {
+        if morning - sold[i] - broken[i] < mark {
+            days += 1;
         }
     }
-    k
+    days
 }
 
-/// The test matrix: written only (`&mut [f64]`), the two slices of one length and distinct.
-pub fn diag(c: &mut [f64], b: &mut [f64]) {
-    for (i, ci) in c.iter_mut().enumerate() {
-        b[i] = i as f64 * 0.5;
-        *ci = (i + 1) as f64 * (i + 2) as f64;
+pub fn fill(shelf: &mut [f64], sold: &mut [f64]) {
+    for (i, (morning, day)) in shelf.iter_mut().zip(sold.iter_mut()).enumerate() {
+        *morning = (40 - (i * 7 % 23) as i32) as f64;
+        *day = (i % 4) as f64 * 2.5 + 3.0;
     }
 }
 
 fn main() {
-    const N: usize = 12;
-    let mut c = [0.0f64; N];
-    let mut b = [0.0f64; N];
-    let mut w = [0.0f64; N];
+    const DAYS: usize = 12;
+    let mut shelf = [0.0; DAYS];
+    let mut sold = [0.0; DAYS];
+    let mut broken = [0.0; DAYS];
 
-    diag(&mut c, &mut b);
-    for i in 0..N {
-        w[i] = b[i] * b[i];
+    fill(&mut shelf, &mut sold);
+    for (b, s) in broken.iter_mut().zip(&sold) {
+        *b = s * 0.125;
     }
-    for j in 0..=8 {
-        let x = j as f64 * 20.0 - 1.0;
-        println!("below({}) = {}", j, below(&c, &b, &w, x));
+    for mark in (5..=35).step_by(5) {
+        println!("under {mark}: {} days", short_days(&shelf, &sold, &broken, f64::from(mark)));
     }
-    // a prefix: the length is the caller's, smaller than the arrays
-    println!("below prefix 5 = {}", below(&c[..5], &b[..5], &w[..5], 30.0));
-    println!("c[{}] {:.1} b[{}] {:.1}", N - 1, c[N - 1], N - 1, b[N - 1]);
+    println!("the first 5 days: {}", short_days(&shelf[..5], &sold[..5], &broken[..5], 22.5));
+    println!("the last: {:.1} less {:.1}", shelf[DAYS - 1], sold[DAYS - 1]);
 }

@@ -1,9 +1,9 @@
 /* K3-S6's harder shims (queue 865; doc/core/SPEC.md §15.18): `asm goto`. Its statement outlined into the C shim
-   (c2r_stmt_U_F_K) returns which label was taken (0 none, I the I-th) and the Rust branches on it (goto's tiers). The
-   kernel's shapes: arch_static_branch (a nop: its template empty here, falling through) and arch_static_branch_jump (`jmp
-   %l[l_yes]`), and a label list of two; each function also calls one of the unit's, which the shim does not hold whole. ci
-   runs an asm goto of an empty template or one `jmp` to its label (arbace.c.build's asm-goto-lowered). ci prints
-   `1 0 2 1 0 6 9`.
+   (c2r_stmt_U_F_K) returns which label was taken (0 none, I the I-th) and the Rust branches on it (goto's tiers). A jump that
+   is always taken to a label with two ways out, an empty template that falls through beside a goto of C's to the same label,
+   and a label list of two; each function also calls one of the unit's, which the shim does not hold whole. ci runs an asm
+   goto of an empty template or one `jmp` to its label (arbace.c.build's asm-goto-lowered). ci prints
+   `36 -29 2 12 6 6 9`.
    c2r-run: equal
    Arbace's own, EPL-1.0. */
 #include <stdio.h>
@@ -13,20 +13,27 @@ static int key = 3;
 
 static void count(void) { hits++; }
 
-static int branch_jump(int k) {
+/* carts over a bridge: the toll is a coin a cart, or a number of coins for more than two */
+static int bridge(int carts) {
+  int coins = 12;
   count();
-  asm goto("jmp %l[l_yes]" : : "r"(k) : : l_yes);
-  return 0;
-l_yes:
-  return 1;
+  asm goto("jmp %l[across]" : : "r"(carts) : : across);
+  return coins + carts * 100;
+across:
+  if (carts > 2) return coins * carts;
+  return coins - carts;
 }
 
-static int branch_nop(int k) {
+/* carts on a ferry, which takes no more than three */
+static int ferry(int carts) {
+  int left = carts;
   count();
-  asm goto("" : : "r"(k) : : l_yes);
-  return 0;
-l_yes:
-  return 1;
+  asm goto("" : : "r"(carts) : : ashore);
+  left = carts * 5 + 1;
+  if (carts > 3) goto ashore;
+  return left;
+ashore:
+  return left - 50;
 }
 
 static int pick(int v) {
@@ -48,11 +55,11 @@ int main(void) {
   skip:
     s += i;
   }
-  int a = branch_jump(key);
-  int b = branch_nop(key);
+  int a = bridge(key);
+  int b = ferry(key + 1);
   int c = pick(0) + 1;
-  int d = branch_jump(0);
-  int e = branch_nop(1);
+  int d = bridge(0);
+  int e = ferry(1);
   int f = s + pick(5);
   printf("%d %d %d %d %d %d %d\n", a, b, c, d, e, hits, f);
   return 0;

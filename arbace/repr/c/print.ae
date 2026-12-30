@@ -251,6 +251,54 @@
       (let [n (- (count da) (count ta))] (when (pos? n) (vec (take n da))))
       da)))
 
+;; places-1230: marks the converter puts for the checker which a print must keep in its text, or refuse by name: :c/place (typedef-attrs),
+;; :c/signed (signed-str), :c/grouped (grouped-hidden!)
+
+(defn- aligned-attr
+  "nil for an attribute with no `aligned` gcc knows; else 1 for GNU's spelling, 0 for C23's [[gnu::aligned]]."
+  [a]
+  (let [nm (fn [i] (let [n (if (vector? i) (first i) i)] (when (symbol? n) n)))
+        al? (fn [n] (and n (#{"aligned" "__aligned__"} (name n))))]
+    (if (and (seq? a) (= '__attribute__ (first a)))
+      (when (some #(al? (nm %)) (rest a)) 1)
+      (let [n (nm a)] (when (and (al? n) (#{"gnu" "__gnu__"} (namespace n))) 0)))))
+
+(defn- place-choice
+  "The index of the attribute whose `aligned` a typedef or a type name takes, gcc 15.2's rule (arbace.c.check/first-aligned): the last one
+  of the first place that has one, C23's before GNU's in one; place gives an attribute's place by its index. nil when none has one."
+  [as place]
+  (first (reduce (fn [[_ bk :as best] [i a]]
+                   (if-let [g (aligned-attr a)]
+                     (let [k (+ (* 2 (long (place i))) (long g))] (if (or (nil? best) (<= k (long bk))) [i k] best))
+                     best))
+                 nil (map-indexed vector as))))
+
+(defn- lead-parts
+  "The attributes `lead-attrs` of a typedef's or a type name's specifiers `m`, [BEFORE AFTER] the word `typedef` (typedef?): all before it,
+  but where the places they were written in (:c/place, the converter's) then choose another `aligned`, those of a later place after it. Where
+  that does not keep the choice either, or a type name has no such word, refused by name."
+  [m typedef?]
+  (let [as (vec (:c/decl-attrs m)) lead (vec (lead-attrs m)) n (count lead)
+        own (fn [i] (long (or (:c/place (meta (nth as i))) 0)))
+        want (place-choice as own)
+        late (fn [i] (pos? (long (own i))))
+        [before after] [(vec (keep-indexed #(when-not (late %1) %2) lead)) (vec (keep-indexed #(when (late %1) %2) lead))]]
+    (cond
+      (or (nil? want) (= want (place-choice as #(if (< (long %) n) 0 1)))) [(lead-attrs m) nil]
+      (and typedef? (seq before) (= want (place-choice as #(cond (>= (long %) n) 2 (late %) 1 :else 0)))) [before after]
+      :else (fail "attributes in several places among the specifiers (:c/place), whose `aligned` the print would change" as))))
+
+(defn- signed-str
+  "The specifiers `s` of a member or a typedef whose own say `signed` (:c/signed, the converter's under -funsigned-bitfields, where a plain int bit-field is
+  unsigned) with the word; a typedef's name says it itself."
+  ^String [m ^String s]
+  (cond
+    (not (:c/signed m)) s
+    (re-find #"(^|\s)signed(\s|$)" s) s
+    (re-find #"(^|\s)(char|short|int|long|__int128|_BitInt\(.*\))$" s) (str "signed " s)
+    (re-find #"(^|\s)[A-Za-z_$][\w$]*$" s) s
+    :else (fail "a declaration written signed (:c/signed), whose type the print does not write so" s)))
+
 (defn- type-attrs-str ^String [m] (when (seq (:c/type-attrs m)) (attrs-str (:c/type-attrs m))))
 
 (defn- alignas-more-str
@@ -261,7 +309,7 @@
 
 (defn- spec-meta-str ^String [m]
   (when (seq m)
-    (join-sp (attrs-str (lead-attrs m))
+    (join-sp (attrs-str (first (lead-parts m false)))
              (when (contains? m :c/alignas) (str "_Alignas(" (expr-str (:c/alignas m) 15 nil nil) ")"))
              (when-let [a (:c/alignas-type m)] (str "_Alignas(" (type-name a) ")"))
              (alignas-more-str m))))
@@ -381,7 +429,7 @@
                    (str " : " (if-let [bm (:c/bits-meta mm)]
                                 (if-let [t (:c/macro bm)] t (str "(" (expr-str (:c/bits mm) 16 nil nil) ")"))
                                 (expr-str (:c/bits mm) 15 nil nil))))]
-        [s (join-sp (str d bits) (attrs-str (:c/after-attrs mm)))]))))
+        [(signed-str mm s) (join-sp (str d bits) (attrs-str (:c/after-attrs mm)))]))))
 
 (def ^:dynamic *indent* 0)
 
@@ -648,15 +696,16 @@
   function specifiers."
   ^String [m]
   (when m
-    (join-sp (attrs-str (lead-attrs m))
+    (let [[lead late] (if (:typedef m) (lead-parts m true) [(lead-attrs m) nil])]
+    (join-sp (attrs-str lead)
              (when (contains? m :c/alignas) (str "_Alignas(" (expr-str (:c/alignas m) 15 nil nil) ")"))
              (when-let [a (:c/alignas-type m)] (str "_Alignas(" (type-name a) ")"))
              (alignas-more-str m)
-             (when (:typedef m) "typedef")
+             (when (:typedef m) "typedef") (attrs-str late)
              (when (:extern m) "extern") (when (:static m) "static") (when (:thread_local m) "_Thread_local")
              (when (:auto m) "auto") (when (:register m) "register") (when (:constexpr m) "constexpr")
              (when (:inline m) "inline") (when (:noreturn m) "_Noreturn")
-             (attrs-str (:c/list-attrs m)))))
+             (attrs-str (:c/list-attrs m))))))
 
 (defn- nm-str
   "A declared name's text, `(W)` for a function's that is a macro's too (:c/paren-name)."
@@ -668,7 +717,7 @@
   [x base]
   (let [m (meta x)
         [s d] (split-type (:tag m) (str (nm-str x) (when-let [a (:c/attrs m)] (str " " (attrs-str a)))) base (:c/bad-specs m))]
-    [(join-sp (decl-head m) (implicit s m) (type-attrs-str m)) d]))
+    [(join-sp (decl-head m) (implicit (signed-str m s) m) (type-attrs-str m)) d]))
 
 (defn- decl-tail ^String [m]
   (join-sp (:c/asm-label m) (attrs-str (:c/after-attrs m))))
@@ -834,6 +883,30 @@
           (recur (next v) (conj out x))
           (recur (nnext v) (conj out (with-meta (list 'c/var x (second v)) (meta v)))))))))
 
+(defn- spec-names
+  "The ordinary names a declarator's specifiers are written with (a typedef's, the ones in a typeof's operand; not a tag, nor what stands in the
+  declarator: an array's bound, the parameters): those of its type form's base."
+  [t]
+  (let [b (loop [t t] (if (and (seq? t) (or (quals (first t)) ('#{* array fn atomic} (first t))) (not (:c/of (meta t)))) (recur (last t)) t))]
+    (set (keep #(when (symbol? %) (name %))
+               (tree-seq coll? seq (if (and (seq? b) ('#{struct union enum} (first b))) nil b))))))
+
+(defn- grouped-hidden!
+  "The declaration forms `fs` of a block, each declarator printed as a declaration of its own: a later declarator of one declaration
+  (:c/grouped) whose specifiers hold a name an earlier one of it declared is refused. `tag tag, more;` is two objects of the type tag;
+  `tag tag; tag more;` is not C (C23 6.2.1p7: the specifiers stand before every declarator's name)."
+  [fs]
+  (reduce (fn [hid f]
+            (if (or (not (and (seq? f) ('#{c/var c/declare c/typedef} (first f)))) (:c/macro-stmt (meta f)) (:c/macro-part (meta f)))
+              hid
+              (let [x (second f) m (meta x) hid (if (:c/grouped m) hid #{})
+                    t (case (first f) c/typedef (nth f 2 nil) c/declare (or (:tag m) (:tag (meta (nth f 2 nil)))) (:tag m))]
+                (when-let [n (and (seq hid) (some hid (spec-names t)))]
+                  (fail (str "a declarator after one of the same declaration that hides the name " n " in their type (:c/grouped)") f))
+                (conj hid (name (if (seq? x) (second x) x))))))
+          #{} fs)
+  fs)
+
 (defn- for-init ^String [v]
   (cond
     (empty? v) ";"
@@ -871,7 +944,7 @@
                   ;; CS194 (a): the block a C2y selection statement's declaration made, printed as that statement
                   ;; (`if (int i = 42; i > 10)`), which the read makes the same block again
                   (stmt! b (vary-meta sel assoc ::sel-init (for-init v)) nxt)
-                  (do (doseq [f (binding-forms v)]
+                  (do (doseq [f (grouped-hidden! (binding-forms v))]
                         (if (directive? f) (stmt! b f nil) (line b (decl-str f))))
                       (stmts-str b body))))
           when (do (line b (str "if (" (sel-init m) (expr-str (first args) 16 m 1) ")")) (block! b (rest args) (:c/bare m)))
@@ -972,6 +1045,8 @@
             (cond
               ;; CS274 (a): an item the invocation printed before it made (the first form's :c/macro-stmt)
               (:c/macro-part (meta f)) nil
+              ;; kpp-1226: a file the option -include reads (c/file's :args)
+              (and (seq? f) (= (first f) 'c/include) (some #{:forced} f)) nil
               (directive? f) (.append b (str (directive-str f) "\n"))
               ;; c-tails (SPEC §9.6): an assembler unit's text, as written
               (and (seq? f) (= (first f) 'c/asm-text)) (.append b ^String (second f))

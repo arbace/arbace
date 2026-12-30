@@ -23,6 +23,7 @@
   groups taken or not, the main file's macro invocations), what doc/c/SPEC.md §9 and §10.2 need
   of phases 1-4 (C3b settles their encoding)."
   (:require [arbace.repr.c.lex :as lex]
+            [arbace.c.target :as tgt]
             [arbace.string :as str])
   (:import [arbace.repr.c.lex Tok CFile]
            [java.util ArrayList HashMap HashSet]))
@@ -168,12 +169,13 @@
             (recur (dec k))))))))
 
 
-(declare next-line slot slot! OFF LOOK)
+(declare next-line slot slot! OFF READ-ON LOOK)
 
 (defn- tkz-fill [^Tkz t]
   (let [c (.-cpp t) off (slot c OFF)]
     ;; the directives before the line are read with every macro on: a look past an expansion's end for a `(` comes here before it ends
     (slot! c OFF (HashSet.))
+    (slot! c READ-ON true)
     ;; (nil: a directive stood in the way of a look for a `(`, look-for-paren)
     (when-let [line (try (next-line c) (finally (slot! c OFF off)))]
       (.addAll ^ArrayList (.-in t) ^java.util.Collection (tokens->cpp line false (macros-of c)))
@@ -333,10 +335,29 @@
 (def ^:const KEPT 18)
 ;; the files whose first `//` comment strict C89 or C94 reported, a set (c-pp-dg-1224)
 (def ^:const C90-COMMENTS 19)
+;; kpp-1226: the key a text line's expansion is shared under (Replay), nil for a stream that shares none; and while one is recorded the
+;; names ## made, an ArrayList; whether a line was read since the recording began
+(def ^:const SHARE 20) (def ^:const PASTED 21) (def ^:const READ-ON 22)
+;; pp-line-1227: the name in the text whose expansion is being read; and, while the arguments of a call are expanded, that name when
+;; it is no function-like macro's (at-line), else false: every __LINE__ in them is that name's line, or its own (line-of); nil outside a
+;; call's arguments
+(def ^:const TOP 23) (def ^:const LINE-AT 24)
+;; true while the arguments of a call of the text are read: an included file's end is then a token, :FILE-END, which ends them (next-line)
+(def ^:const ARGS 25)
 
 (def ^:private marked
   "The pragmas that change what a program means and are no preprocessor's: marked in the stream."
   #"^\s*(?:pack|weak|redefine_extname)\b")
+
+(def ^:private libcpp-pragma
+  "The pragmas that are the preprocessor's own (libcpp's _cpp_init_internal_pragmas): it executes them, and gcc -E prints none."
+  #"^\s*(?:once|push_macro|pop_macro|GCC\s+(?:poison|system_header|dependency|warning|error))\b")
+
+(defn- marked?
+  "Whether the pragma of text `s` is marked in the stream under the configuration's :pragma-marks: the `marked` ones, or (:all, kpp-1226)
+  every one that gcc -E's text has, where it was met."
+  [cfg ^String s]
+  (when-let [m (:pragma-marks cfg)] (if (= m :all) (not (re-find libcpp-pragma s)) (some? (re-find marked s)))))
 
 (deftype Cpp [cfg ^HashMap macros ^HashMap mstack ^HashMap groups ^HashSet undefs ^ArrayList stack
               ^objects o ^ArrayList errs ^ArrayList warns ^ArrayList layer ^HashMap files ^HashSet once])
@@ -371,13 +392,15 @@
   (slot! c TOS v))
 
 ;; queue 157 (review 130's finding 4): `entry` the index in the layer of the enter record that entered the file (nil for the main
-;; file), which tells the entries of a header entered twice apart (their tokens share one CFile)
-(deftype Included [^String using sys ^String path entry])
+;; file), which tells the entries of a header entered twice apart (their tokens share one CFile). `written`: the file's name as gcc
+;; makes it, __FILE__'s (written-name; `path` is the cleaned one, by which a file is known). `place`: where it was found, its directory's
+;; index in the chain (new-cpp's :chain), -1 beside its includer, nil for a file no search found
+(deftype Included [place sys ^String path entry ^String written])
 
 ;; the main file's Included: no directory (an #include_next there searches the whole chain, as gcc's does) and not a system
 ;; header. enter! pushes it for the main file, so the main file's status comes back when its first header is left (before, the
 ;; slot kept the last header's, and a header the main file included after a system header was taken for a system header)
-(def ^:private main-included (Included. nil false nil nil))
+(def ^:private main-included (Included. nil false nil nil nil))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Paths (Go's path/filepath on Unix)
@@ -400,10 +423,6 @@
           s (str/join "/" parts)]
       (cond rooted (str "/" s) (= s "") "." :else s))))
 
-(defn join ^String [& elems]
-  (let [es (remove #(= "" %) elems)]
-    (if (empty? es) "" (clean (str/join "/" es)))))
-
 (defn- real-file
   "The name of the file token t was read from, as it was opened: a quoted #include, __has_include, #embed and __has_embed search its
   directory, never the presumed name a #line gave (gcc; leftovers-1222 row 22: `#line 500 \"tw2.h\"` then `#include \"tw2.h\"` in
@@ -412,9 +431,9 @@
   (if-let [^CFile f (.-pf t)] (.-name f) ""))
 
 (defn- dir-of
-  "filepath.Split's directory, cleaned."
+  "The directory of the file name `p`, as it is written there."
   ^String [^String p]
-  (let [i (.lastIndexOf p "/")] (clean (if (neg? i) "" (subs p 0 (inc i))))))
+  (let [i (.lastIndexOf p "/")] (if (neg? i) "." (subs p 0 (inc i)))))
 
 ;; ORS9 (a) (doc/ORACLE-RECORDS-SURVEY.md on mac/oracle-records-cpp2, "As built: the tooling and C"), carried for Arbace's own
 ;; target (c/README.md): ARBACE_C_SYSROOT names a directory holding the headers under their absolute paths with roots.txt (the
@@ -441,8 +460,61 @@
       (or (sysroot-file (.getPath f)) f)
       (java.io.File. (str (:base (.-cfg c))) name))))
 
+(def ^:dynamic *fault*
+  "A control's mutant: \"file-by-hash\", a file taken for the one read before by its hash and length alone; \"absolute-joined\"
+  (include-absolute), an absolute header name sought under each directory, as before; \"once-by-text\", a once file known by
+  its name's text, the links in it not followed; \"memo-any-unit\", a #define's macro taken from a unit read with other options (define!);
+  \"replay-any-macros\", a line's expansion taken from a unit whose macros differ; \"line-alias\", __LINE__ in a call's arguments its own line
+  whatever began the call (line-of), as before. Of pp-cures-1228 (test/repr/c/pp-answers), each the rule as it was: \"header-as-tokens\", the
+  <...> of __has_include, __has_embed and #import read as ordinary tokens; \"header-blank-lost\", a blank behind a header name's < that a
+  macro made dropped; \"header-behind-blank\", no name behind a macro of nothing; \"next-by-name\", an #include_next from a header found
+  beside its includer going on behind that directory's own place in the chain; \"next-past-quote\", one from anywhere passing the -iquote
+  directories; \"args-past-header\", a call's arguments read on past the end of a header among them; \"forced-bare\", an -include file's
+  name without gcc's \"./\"; \"opt-dropped-unread\", an argument in a __VA_OPT__ that is left out not expanded;
+  \"line-undefined\", __LINE__ its own line in the arguments that undefine the macro they are for;
+  \"blanks-at-ends\", a blank at the ends of the variable arguments kept and one at the ends of a __VA_OPT__'s tokens dropped; \"opt-blank-pasted\",
+  those at its beginning and before a ## kept; \"paste-twice\",
+  the second of two ## in a row, behind an empty argument, a paste of its own; \"dots-as-text\", a .. in a header's or a
+  directory's name taken off with the word before it, whatever the file system has there; \"system-as-written\", a system header's name in
+  __FILE__ never the shorter one of its file; \"small-ends\", of
+  the rest: the escapes of a #line's file name read as the letters after their backslashes, a builtin macro's undefinition not undone by
+  #pragma pop_macro, _Pragma no defined name, a raw string's new-line as it is in the string # makes" nil)
+
+(defn- plain-dir?
+  "Whether `name` is a directory and no symbolic link to one, so that a .. behind it is the directory it stands in."
+  [^Cpp c ^String name]
+  (let [f (resolve-file c name)] (and (.isDirectory f) (not (java.nio.file.Files/isSymbolicLink (.toPath f))))))
+
+(defn- join
+  "The name of the file or directory `nm` in the directory `dir`, the shortest that names the same: what a .. takes off must be there and
+  no link, for `no/../a.h` is no file where there is no directory no, and `l/../a.h` lies beside what l leads to; else the two stay, and
+  the file system answers as it does gcc. A name in the sysroot's tree is taken as text: a compiler's recorded directories pass through its
+  own (`/usr/lib/gcc/TARGET/15.2.0/../../../../include/c++/15.2.0`), which the tree hasn't."
+  ^String [^Cpp c ^String dir ^String nm]
+  (let [p (if (= dir "") nm (str dir "/" nm))]
+    (if (or (neg? (.indexOf p "..")) (sysroot-file (clean p)) (= *fault* "dots-as-text"))
+      (clean p)
+      (let [rooted (.startsWith p "/") root (if rooted "/" "")
+            parts (reduce (fn [acc ^String part]
+                            (cond (or (= part "") (= part ".")) acc
+                                  (not= part "..") (conj acc part)
+                                  (empty? acc) (if rooted acc (conj acc part))
+                                  (and (not= (peek acc) "..") (plain-dir? c (str root (str/join "/" acc)))) (pop acc)
+                                  :else (conj acc part)))
+                          [] (str/split p #"/"))]
+        (if (and (empty? parts) (not rooted)) "." (str root (str/join "/" parts)))))))
+
 (defn- has-file? [^Cpp c ^String name]
   (let [f (resolve-file c name)] (and (.exists f) (not (.isDirectory f)))))
+
+(defn- once-key
+  "The name `#pragma once` and #import know the file `pth` by: its own, whichever name entered it, an absolute one, a relative one or
+  a symbolic link's (`D/link/../h.h` is no D/h.h where D/link leads elsewhere: cleaned as a text, the one's `once` hid the other)."
+  ^String [^Cpp c ^String pth]
+  (let [f (resolve-file c pth)]
+    (if (or (= *fault* "once-by-text") (not (.exists f)))
+      (clean (.getAbsolutePath f))
+      (str (.toRealPath (.toPath f) (make-array java.nio.file.LinkOption 0))))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; The groups of a file (cppParser)
@@ -450,6 +522,19 @@
 ;; A group is a vector of group parts: [:control line] [:text line] [:eof tok] [:nondir line] or an
 ;; if-section {:if [line group] :elifs [[line group] ...] :else [line group] :endif line}; a line is
 ;; the vector of its tokens, its new-line last.
+
+;; kpp-1226: what a text line or a #define is once its file is parsed is the same each time the file is entered, in this unit and in
+;; the others of the process (file-cache): kept with the line, in its metadata's :memo, an AtomicReference (the threads of a run share
+;; the lines; two that make the value at once make equal ones). A text line's is its TextInfo, a #define's [MEMO-KEY MACRO].
+(defn- memo-line [line] (with-meta line {:memo (java.util.concurrent.atomic.AtomicReference.)}))
+(defn- memo-of ^java.util.concurrent.atomic.AtomicReference [line] (:memo (meta line)))
+
+;; toks: the line as tokens->cpp gives it; names: its identifiers, once each; special: whether it must be read token by token whatever
+;; the macros are (a name the preprocessor answers itself, one spelled with a universal character name, a user-defined literal, the end)
+(deftype TextInfo [^ArrayList toks ^objects names special ^objects replay])
+;; kpp-1226: what a text line's expansion came to in one unit, for the next: `toks` the tokens, `macros` the macro each of `names` was
+;; (nil: none), every name the expansion could meet; `kept` its KEPT entries; `key` the unit's SHARE
+(deftype Replay [key ^objects names ^objects macros ^ArrayList toks ^HashSet kept])
 
 (def ^:private elif-verbs #{"elif" "elifdef" "elifndef"}) ; Arbace: C23's #elifdef, #elifndef
 
@@ -518,17 +603,34 @@
           (when (not= v (.get is (dec i))) (.set is (int (dec i)) v))
           (.add is (int i) v))))))
 
+(defn- file-name-of
+  "The file name the string literal `s` of a #line or linemarker says, its escapes read as in any narrow string, up to a null character."
+  ^String [^String s]
+  (let [s (subs s 1 (dec (count s)))]
+    (cond
+      (neg? (.indexOf s "\\")) s
+      (= *fault* "small-ends") (str/replace s #"\\(.)" "$1")
+      :else
+      (let [s (str/replace s #"\\(?:x([0-9a-fA-F]+)|([0-7]{1,3})|u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8})|(.))"
+                           (fn [[_ ^String x ^String o ^String u ^String l ^String e]]
+                             (cond x (str (char (bit-and (.intValue (BigInteger. x 16)) 0xff)))
+                                   o (str (char (bit-and (Long/parseLong o 8) 0xff)))
+                                   (or u l) (String. (Character/toChars (int (Long/parseLong (or u l) 16))))
+                                   :else (case e "a" "\u0007" "b" "\b" "f" "\f" "n" "\n" "r" "\r" "t" "\t" "v" "\u000b" ("e" "E") "\u001b" e))))
+            i (.indexOf ^String s "\u0000")]
+        (if (neg? i) s (subs s 0 i))))))
+
 (defn- line-info!
   "A #line's or linemarker's alternative position, from the line after its new-line on: its number `ln`, its string literal
-  `t-name`'s file name or the directive's own presumed one. [the offset it applies from, ln], or nil."
+  `t-name`'s file name or the directive's own presumed one. [the offset it applies from, ln, the name], or nil."
   [ln ^Tok t-name line]
   (when ln
     (let [fname (if (and t-name (= (ch t-name) :STRINGLITERAL))
-                  (let [s (src t-name)] (str/replace (subs s 1 (dec (count s))) #"\\(.)" "$1")) ; (`"a\\\\b"` names a\\b: __FILE__ spells it again)
+                  (file-name-of (src t-name)) ; (`"a\\\\b"` names a\\b: __FILE__ spells it again)
                   (nth (lex/tok-position (line 0)) 0))
           ^Tok nl (peek line)]
       (when-let [f (.-pf nl)] (put-line-info! f (inc (.-po nl)) fname ln))
-      [(inc (.-po nl)) ln])))
+      [(inc (.-po nl)) ln fname])))
 
 (defn- line-directive
   "A #line's alternative position, as cppParser.groupPart records it while it parses the file. Arbace (item 414, gcc's answers
@@ -574,7 +676,7 @@
           (#{"include" "include_next" "import" "define" "undef" "line" "error" "pragma" "\n" "warning" "embed"} verb)
           (let [gp (p-shift p)]
             (when (= verb "line") (line-directive gp in-if))
-            [:control gp])
+            [:control (memo-line gp)])
           (or (elif-verbs verb) (#{"else" "endif"} verb))
           (if in-if
             nil
@@ -585,7 +687,7 @@
                   (when (and *deferred* (line-number (nth gp 1 lex/eof-tok))) (vreset! *deferred* true))
                   [:nondir gp])))
       (= c :eof) [:eof (first (p-shift p))]
-      :else [:text (p-shift p)])))
+      :else [:text (memo-line (p-shift p))])))
 
 (defn- p-group [^Parser p in-if]
   (loop [acc (transient [])]
@@ -601,18 +703,35 @@
   have one hash (`Aa` and `BB`; memo-sweep-1224)."
   (java.util.concurrent.ConcurrentHashMap.))
 
-(def ^:dynamic *fault* "A control's mutant: \"file-by-hash\", a file taken for the one read before by its hash and length alone" nil)
+(def ^:dynamic *stable*
+  "While true, the caller's word that no file changes: a file read once is not read again (bin/repr-c pp-units; kpp-1226)." false)
+(def ^:private stable-files "parse-file's results under *stable*, by name, path and mask." (java.util.concurrent.ConcurrentHashMap.))
+
+(defn- absolute-name?
+  "include-absolute: whether a header name is an absolute path, opened as it stands and sought in no directory (libcpp's
+  search_path_head: IS_ABSOLUTE_PATH, no_search_path)."
+  [^String nm]
+  (and (.startsWith nm "/") (not= *fault* "absolute-joined")))
+
+(defn- next-search?
+  "Whether an #include_next or a __has_include_next goes on along the chain: not in a file no directory of a search found (the main
+  file, one entered by an absolute name), where it is an #include (libcpp's search_path_head: file->dir != &no_search_path)."
+  [^Cpp c]
+  (let [^Included cur (slot c INCLUDED)] (boolean (and cur (.-place cur)))))
+
 
 (def opened
   "The paths of the files the preprocessor read (the token check records the headers' digests)."
   (java.util.concurrent.ConcurrentHashMap/newKeySet))
 
-(defn- parse-file
-  "The groups of `name` (read from `file`), and its errors."
-  [^String name ^java.io.File file trigraphs?]
+(def ^:dynamic *read-as* "[NAME TEXT]: the file NAME read as TEXT, its places the text's (khost-1226: arbace.asm.gccas's tables)." nil)
+
+(defn- parse-file-now
+  "The groups of `name` (read from `file`), and its errors; `keep?`: kept for the units to come."
+  [^String name ^java.io.File file trigraphs? keep?]
   (.add ^java.util.Set opened (let [p (.getAbsolutePath file)]
                                 (if (and sysroot (.startsWith p (str sysroot "/"))) (subs p (count sysroot)) p)))
-  (let [bs (lex/read-bytes (.getPath file))
+  (let [bs (if (and *read-as* (= name (first *read-as*))) (.getBytes ^String (second *read-as*) "ISO-8859-1") (lex/read-bytes (.getPath file)))
         key [name (java.util.Arrays/hashCode bs) (alength bs) (if (number? trigraphs?) trigraphs? (boolean trigraphs?))]
         [^bytes bs0 r0] (.get ^java.util.concurrent.ConcurrentHashMap file-cache key)]
     (or (when (and bs0 (or (= *fault* "file-by-hash") (java.util.Arrays/equals bs0 ^bytes bs))) r0)
@@ -626,7 +745,19 @@
           ;; row 6: and for each entry (group: its third element true)
           (if @deferred
             (conj r true)
-            (do (.put ^java.util.concurrent.ConcurrentHashMap file-cache key [bs r]) r))))))
+            (do (when keep? (.put ^java.util.concurrent.ConcurrentHashMap file-cache key [bs r])) r))))))
+
+(defn- parse-file
+  "parse-file-now's result, under *stable* the one kept for the name, path and mask; a unit's main file is kept nowhere, no other unit
+  has it: in file-cache each stayed for the process's life, 1.6 GB after nine units of the kernel's lib/ (file-cache-1227)."
+  [^String name ^java.io.File file mask main?]
+  (if (and *stable* (not main?))
+    (let [k [name (.getPath file) mask]]
+      (or (.get ^java.util.concurrent.ConcurrentHashMap stable-files k)
+          (let [r (parse-file-now name file mask true)]
+            (when-not (get r 2) (.put ^java.util.concurrent.ConcurrentHashMap stable-files k r)) ; (one read anew each time)
+            r)))
+    (parse-file-now name file mask (or (not main?) (= *fault* "keeps-main")))))
 
 (def ^:dynamic *reentry*
   "Arbace (CS275 (b)): when true (ci's read, arbace.c.run), the main file entered again (#include __FILE__) is read as a file
@@ -634,7 +765,7 @@
   file; false (the text levels, the token and tree checks): cc's single file."
   false)
 
-(defn- own-text? "Whether a file's name is one of the reader's own texts." [nm] (contains? #{"<builtin>" "<predefined>"} nm))
+(defn- own-text? "Whether a file's name is one of the reader's own texts." [nm] (contains? #{"<builtin>" "<predefined>" "<command-line>"} nm))
 
 (defn- group
   "cpp.group: the groups of the source `name` (the text `text` when given), parsed once a unit; nil
@@ -642,12 +773,14 @@
   [^Cpp c ^String name0 text sys?]
   (let [again (and *reentry* (nil? text) (= name0 (slot c MAIN)) (slot c MAIN-MADE))
         name (if again (str name0 "#again") name0)
-        mask (:trigraphs (.-cfg c))
+        mask0 (:trigraphs (.-cfg c))
+        mask0 (if (= *fault* "header-as-tokens") mask0 (bit-or (long (if (number? mask0) mask0 (if mask0 1 0))) lex/F-HEADERS))
+        mask mask0
         mask (cond (not (and (number? mask) (not (zero? (bit-and (long mask) lex/F-NOPEXP))))) mask
                    (or sys? (own-text? name0)) (bit-or (long mask) lex/F-SYS)
                    (= name0 (slot c MAIN)) mask
                    :else (bit-or (long mask) lex/F-INCL))
-        gkey (if (and sys? (not= mask (:trigraphs (.-cfg c)))) (str name "#sys") name)]
+        gkey (if (and sys? (not= mask mask0)) (str name "#sys") name)]
   (or (.get ^HashMap (.-groups c) gkey)
       (let [_ (when (slot c MAIN-MADE) (slot! c EOF-NOPOS true))
             _ (when (= name (slot c MAIN)) (slot! c MAIN-MADE true))
@@ -657,8 +790,9 @@
                       p (Parser. (lex/scanner f (fn [m] (.add errs m)) mask) (object-array 2) (fn [m] (.add errs m)))]
                   [(p-group p false) (vec errs)])
                 (let [f (resolve-file c name0)]
-                  (when (and (.isFile f) (.canRead f))
-                    (parse-file name f mask))))]
+                  ;; (/dev/null, no regular file, is an empty header, as __has_include says and libcpp's open_file has it)
+                  (when (and (or (.isFile f) (= "/dev/null" (.getPath f))) (.canRead f))
+                    (parse-file name f mask (= name0 (slot c MAIN))))))]
         (when r
           (doseq [e (r 1)] (eh c e))
           ;; leftovers-1222 row 6: a file whose executed #line numbers its lines (parse-file's third element) is parsed anew for each
@@ -672,7 +806,9 @@
 
 (defn- new-macro
   [^Tok nm params rl min-args var-arg fn-like]
-  {:name nm :params (mapv src params) :ptoks params :rl (vec rl) :min min-args :var var-arg :fn fn-like})
+  {:name nm :params (mapv src params) :ptoks params :rl (vec rl) :min min-args :var var-arg :fn fn-like
+   ;; an object-like one with no ##: its replacement list is its substitution (kpp-1226)
+   :plain (and (not fn-like) (not-any? #(= (ch %) :PPPASTE) rl))})
 
 (defn- m-is
   "Macro.is: the index of parameter `s` (__VA_ARGS__ the variable one's), -1."
@@ -687,14 +823,44 @@
       :else -1)))
 
 (defn- go-quote
-  "Go's %q of a file name (its \\ and \" escaped, the rest as is: the names are of printable bytes)."
+  "Go's %q of a file name (its \\ and \" escaped and a new-line written \\n, as gcc does; the rest as is)."
   ^String [^String s]
-  (str "\"" (-> s (.replace "\\" "\\\\") (.replace "\"" "\\\"")) "\""))
+  (str "\"" (-> s (.replace "\\" "\\\\") (.replace "\"" "\\\"") (.replace "\n" "\\n")) "\""))
 
 (defn- builtin-macro
   "An object-like macro of one token, as cc makes __FILE__ and __LINE__: `t` respelled."
   [^Tok t kind ^String text]
   (new-macro t nil [(Tok. kind text (.-sep t) (.-pf t) (.-po t) nil nil)] 0 -1 false))
+
+(defn mapped-name
+  "The file name `f` under the -fmacro-prefix-map= options of the configuration `cfg`: the first of :macro-prefix-map whose OLD begins it (kernel-1226)."
+  [cfg ^String f]
+  (if-let [[^String o n] (some (fn [[^String o _ :as m]] (when (.startsWith f o) m)) (:macro-prefix-map cfg))]
+    (str n (subs f (count o)))
+    f))
+
+(defn- mapped-file [^Cpp c ^String f] (mapped-name (.-cfg c) f))
+
+(defn- current-file
+  "The name `f` of the file a token stands in as __FILE__ has it: a header's as gcc makes it from its #include (written-name), any other
+  name, the main file's and a #line's, as it is."
+  ^String [^Cpp c ^String f]
+  (let [^Included cur (slot c INCLUDED)]
+    (if (and cur (.-written cur) (= f (.-path cur)) (not= *fault* "file-cleaned")) (.-written cur) f)))
+
+(defn- line-of
+  "The line __LINE__ is at `t`. In a call's arguments it is its own line in the text, unless an object-like macro in the text began the
+  call, `#define ALIAS F` with `ALIAS(` and the arguments on the lines after it, or the name that began it is no macro any more, an #undef
+  among the arguments: then the line of that name, for each __LINE__ of the arguments however deep. So gcc's (measured on 15.2.0, test/repr/c/pp-line); 6.10.10.2 says only \"the presumed line number (within the
+  current source file) of the current source line\"."
+  ^String [^Cpp c ^Tok t]
+  (str (nth (lex/tok-position (or (slot c LINE-AT) t)) 1)))
+
+(defn- at-line
+  "LINE-AT for the arguments of a call that the text's name `top` began: `top` where it is an object-like macro's or, by now, none's."
+  [^Cpp c ^Tok top]
+  (let [m (when top (.get ^HashMap (.-macros c) (mkey (.-src top))))]
+    (if (or (nil? top) (:fn m) (and (nil? m) (= *fault* "line-undefined"))) false top)))
 
 (defn- user-macro?
   "Whether the text defined the builtin macro or operator `nm` itself, or undefined it (libcpp warns and does as told)."
@@ -708,8 +874,8 @@
     (case (if (:user m) "" nm)
       "__FILE__" (builtin-macro t :STRINGLITERAL (go-quote (let [^String f (nth (lex/tok-position t) 0)]
                                                              ;; the main file entered again (*reentry*) is still the main file
-                                                             (if (.endsWith f "#again") (subs f 0 (- (count f) 6)) f))))
-      "__LINE__" (builtin-macro t :PPNUMBER (str (nth (lex/tok-position t) 1)))
+                                                             (mapped-file c (if (.endsWith f "#again") (subs f 0 (- (count f) 6)) (current-file c f))))))
+      "__LINE__" (builtin-macro t :PPNUMBER (line-of c t))
       m)
     (cond
       (.contains ^HashSet (.-undefs c) nm) nil
@@ -719,16 +885,16 @@
         m)
       (#{"defined" "__has_extension" "__has_feature" "__has_builtin"} nm) nil
       ;; Arbace: gcc's builtin macros cc does not know
-      (= nm "__BASE_FILE__") (builtin-macro t :STRINGLITERAL (str "\"" (slot c MAIN) "\""))
+      (= nm "__BASE_FILE__") (builtin-macro t :STRINGLITERAL (str "\"" (mapped-file c (slot c MAIN)) "\""))
       (= nm "__INCLUDE_LEVEL__") (builtin-macro t :PPNUMBER (str (slot c DEPTH)))
       (= nm "__FILE_NAME__") (let [f ^String (nth (lex/tok-position t) 0)]
                                (builtin-macro t :STRINGLITERAL (go-quote (subs f (inc (.lastIndexOf f "/"))))))
       (not (protected-macros nm)) nil
       :else
       (case nm
-        "__FILE__" (let [m (builtin-macro t :STRINGLITERAL (go-quote (nth (lex/tok-position t) 0)))]
+        "__FILE__" (let [m (builtin-macro t :STRINGLITERAL (go-quote (mapped-file c (current-file c (nth (lex/tok-position t) 0)))))]
                      (.put ^HashMap (.-macros c) nm m) m)
-        "__LINE__" (let [m (builtin-macro t :PPNUMBER (str (nth (lex/tok-position t) 1)))]
+        "__LINE__" (let [m (builtin-macro t :PPNUMBER (line-of c t))]
                      (.put ^HashMap (.-macros c) nm m) m)
         ("__STDC__" "__STDC_VERSION__") nil
         ;; __DATE__ and __TIME__ are predefined from the fixed epoch (CS43 (a)), the rest cc's todo
@@ -739,12 +905,35 @@
   #{"__has_attribute" "__has_c_attribute" "__has_builtin" "__has_feature" "__has_extension"
     "__has_cpp_attribute"})
 
+(def ^{:private true :tag 'java.util.HashSet} special-names
+  "The names expand looks at, and a text line is read token by token for, whatever the macros are."
+  (HashSet. ^java.util.Collection (into (into builtin-names protected-macros) (conj has-ops "__has_include__" "__has_embed" "_Pragma"))))
+
 (def ^:private alt-tokens
   "Arbace (CX2): C++'s alternative tokens (5.5, [lex.digraph]) other than the digraphs: name, kind and
   spelling of the operator."
   {"and" [:ANDAND "&&"] "or" [:OROR "||"] "not" [\! "!"] "xor" [\^ "^"] "bitand" [\& "&"] "bitor" [\| "|"]
    "compl" [\~ "~"] "not_eq" [:NEQ "!="] "and_eq" [:ANDASSIGN "&="] "or_eq" [:ORASSIGN "|="]
    "xor_eq" [:XORASSIGN "^="]})
+
+(defn- text-info
+  "The TextInfo of a text line, made at its first use; nil for a line no file has."
+  ^TextInfo [line]
+  (when-let [r (memo-of line)]
+    (or (.get r)
+        (let [names (java.util.LinkedHashSet.)
+              special (boolean-array 1)
+              ^ArrayList ts (tokens->cpp line false)]
+          (dotimes [i (.size ts)]
+            (let [^Tok t (.get ts i) k (.-ch t)]
+              (cond
+                (= k :IDENTIFIER) (let [s (.-src t)]
+                                    (when (or (.contains ^HashSet special-names s) (>= (.indexOf ^String s "\\") 0)) (aset special 0 true))
+                                    (.add names s))
+                (or (= k :eof) (= k :UDLSTRING) (= k :UDLCHAR)) (aset special 0 true))))
+          (let [v (TextInfo. ts (.toArray names) (aget special 0) (object-array 1))]
+            (.set r v)
+            v)))))
 
 (defn- alt-name-error
   "Arbace (CX2): whether `nm` is an alternative token in a C++ unit (g++: it cannot be used as a macro
@@ -763,12 +952,13 @@
         (and (not (.contains ^HashSet (.-undefs c) nm))
              (or (#{"__has_include" "__has_include__" "__has_include_next"} nm)
         ;; Arbace: gcc's other operators are defined too (cc: not)
-        (has-ops nm) (= nm "__has_embed"))))))
+        (has-ops nm) (= nm "__has_embed")
+        (and (= nm "_Pragma") (not= *fault* "small-ends")))))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Expansion (cc's expand and subst; [1] Spinellis, pp. 1-3)
 
-(declare args-fault macro-pragma! look-for-paren kept! painted! push-operator! pragma-line parse-defined parse-has parse-pragma parse-macro-args subst include-next-paths expression uv u?)
+(declare args-fault macro-pragma! look-for-paren kept! painted! push-operator! pragma-line parse-defined parse-has parse-pragma parse-macro-args subst header-places expression uv u?)
 
 (def ^:dynamic *paste-at*
   "Arbace: the invocation's macro name token while its replacement list is substituted: where gcc places a pasting error
@@ -779,17 +969,88 @@
   (java.util.Collections/synchronizedMap (java.util.WeakHashMap.)))
 (defn- stringized! [^Tok t] (.put ^java.util.Map stringized t true) t)
 
+;; klink-1226: in an assembler source's stream the tokens at the two ends of what an expansion or an argument put there have a mark in
+;; their separator, before the first and after the last: whether a space parts two tokens there is the text's question (parted?), and
+;; one the source did not write is seen by the assembler, whose macros' arguments a space parts.
+(defn- ends-marked "The tokens `v` of an expansion or an argument, its ends marked in an assembler source." [^Cpp c v]
+  (if (and (:asm (.-cfg c)) (seq v))
+    (let [v (vec v) mark (fn [v i m] (let [^Tok t (v i)] (assoc v i (Tok. (.-ch t) (.-src t) (str (.-sep t) m) (.-pf t) (.-po t) (.-m t) (.-hs t)))))]
+      (-> v (mark 0 "\u0001") (mark (dec (count v)) "\u0002")))
+    v))
+
+(defn- paste-marked
+  "The tokens `v` whose last is what a ## made or left, or the last of an argument beside one, marked behind it in an assembler source: gcc asks the
+  same question there."
+  [^Cpp c v]
+  (if (and (:asm (.-cfg c)) (seq v) (not= :PLACEMARKER (.-ch ^Tok (peek v))) (not= *fault* "asm-paste"))
+    (let [^Tok t (peek v)] (conj (pop v) (Tok. (.-ch t) (.-src t) (str (.-sep t) "\u0002") (.-pf t) (.-po t) (.-m t) (.-hs t))))
+    v))
+
+(defn parted?
+  "Whether the token `t` right after `p` in an assembler source's stream was not right after it in one text: an expansion or an argument
+  begins or ends between them."
+  [^Tok p ^Tok t]
+  (and (not= *fault* "asm-unparted")
+   (or (str/includes? (.-sep p) "\u0002") (str/includes? (.-sep t) "\u0001")
+      (not (and (identical? (.-pf p) (.-pf t)) (or (= (.-po p) (.-po t)) (= (.-po t) (+ (.-po p) (count (.-src p))))))))))
+
+(defn- plain-token?
+  "Whether the token `t` is itself in any expansion: no name of a macro nor one the preprocessor answers, no end and no pragma's token."
+  [^HashMap macros ^Tok t]
+  (let [k (.-ch t)]
+    (cond (= k :IDENTIFIER) (let [s (.-src t)] (not (or (.containsKey macros s) (.contains special-names s) (>= (.indexOf ^String s "\\") 0))))
+          (= k :eof) false
+          (= k :PRAGMA-MARK) false
+          (= k :PRAGMA-NOW) false
+          :else true)))
+
+(def ^:private header-ops "The operators whose operand is a header name." #{"__has_include" "__has_include_next" "__has_embed"})
+
+(defn- header-tokens!
+  "The tokens of the text from a `<` to its `>`, where they follow a header-ops name an expansion gave (`#define HI __has_include`,
+  `HI(<sys/a.h>)`) or a comment, made the one header name gcc reads there; the lexer joined the others."
+  [ts]
+  (let [[^Tok p i] (ts-peek-non-blank ts)
+        [^Tok a i] (if (= (.-ch p) \()
+                     (loop [i (inc (long i))] (let [^Tok t (ts-peek ts i)] (if (blank? t) (recur (inc i)) [t i])))
+                     [p i])
+        i (long i)]
+    (when (and (= (.-ch a) \<) (nil? (.-hs a)) (not= *fault* "header-as-tokens"))
+      (let [b (StringBuilder. "<")]
+        (loop [j (inc i)]
+          (let [^Tok t (ts-peek ts j) k (.-ch t)]
+            (cond
+              (blank? t) (recur (inc j))
+              (or (= k :eof) (some? (.-hs t))) nil
+              :else
+              (do (doto b (.append (.-sep t)) (.append (.-src t)))
+                  (if (= k \>)
+                    (let [head (mapv #(ts-peek ts %) (range i))]
+                      (ts-skip ts (inc j))
+                      (ts-prepend ts (conj head (Tok. :HEADER_NAME (.toString b) (.-sep a) (.-pf a) (.-po a) nil nil))))
+                    (recur (inc j)))))))))))
+
+(defn- directive-list
+  "The macro `m`'s replacement list as a directive's operands take it (`eval`): its first token without the blank that parts the list from
+  the macro's name, so that a token's separator tells whether the text or a list has a blank before it (angled-name)."
+  [eval m]
+  (let [rl (:rl m) ^Tok t (when eval (first rl))] (if (and t (has-sep? t)) (assoc rl 0 (lex/with-texts t (.-ch t) (.-src t) "")) rl)))
+
 (defn expand
   "cpp.expand: the tokens of `ts` expanded into `w` (an ArrayList); `outer`: one token at a time
   (the tokenizer's), `eval`: in a #if (defined and the __has_ operators)."
   [^Cpp c outer eval ts ^ArrayList w]
   (loop [ts ts]
     (let [^Tok t (ts-shift ts)]
-      (if (= (.-ch t) :eof)
+      (cond
+        (plain-token? (.-macros c) t) (do (.add w t) (when-not outer (recur ts)))
+        (= (.-ch t) :eof)
         (when outer (.add w t))
+        :else
         (let [s (.-src t)
               ret (fn [] (.add w t) (if outer nil ::more))
               ;; Arbace (CS143): gcc: \"'defined' in '#embed' parameter\", __has_embed's too
+              _ (when (and eval (not= eval :arg) (header-ops s) (not (user-macro? c s))) (header-tokens! ts))
               _ (when (and eval (= s "__has_embed"))
                   (loop [i 0 level 0]
                     (let [x (ts-peek ts i)]
@@ -853,6 +1114,8 @@
             (.contains ^HashSet (slot c OFF) s) (do (when outer (painted! c ts t s)) (.add w (lex/with-hs t true)) (when-not outer (recur ts)))
             :else
             (let [m (macro c t s)]
+              ;; (hs nil: a token of the text, none an expansion put there)
+              (when (and m (nil? (.-hs t)) (nil? (slot c LINE-AT))) (slot! c TOP (when-not (= *fault* "line-alias") t)))
               (cond
                 (nil? m) (when (= (ret) ::more) (recur ts))
                 (not (:fn m))
@@ -861,14 +1124,18 @@
                             (slot! c COUNTER (inc n))
                             (assoc m :rl [(Tok. :PPNUMBER (str n) (.-sep t) (.-pf t) (.-po t) nil nil)]))
                           m)
-                      sub (binding [*paste-at* t] (subst c eval m (:rl m) nil nil []))]
-                  (ts-enter ts (mapv #(lex/with-pos-m % t m) sub) s (slot c OFF))
+                      rl (directive-list eval m)
+                      sub (if (:plain m) rl (binding [*paste-at* t] (subst c eval m rl nil nil [])))]
+                  (ts-enter ts (ends-marked c (mapv #(lex/with-pos-m % t m) sub)) s (slot c OFF))
                   (recur ts))
                 :else
                 (let [[^Tok t2 skip] (look-for-paren c ts)]
                   (if (= (.-ch t2) \()
                     (do (ts-skip ts (inc (long skip)))
-                        (let [[args ^Tok rparen ok] (parse-macro-args c ts t) fault (when ok (args-fault m args))]
+                        (let [top (slot c TOP)
+                              [args ^Tok rparen ok] (parse-macro-args c ts t)
+                              _ (slot! c TOP top) ; (a directive among the arguments' lines expanded its own)
+                              fault (when ok (args-fault m args))]
                           (cond
                             (not ok) (when (= (ret) ::more) (recur ts))
                             ;; (too few passed without a word, their parameters empty)
@@ -882,8 +1149,11 @@
                                   _ (when (and (pos? (long (:var m))) (<= (count args) (long (:var m)))
                                                (cxx20-pedwarn? c rparen) (cxx20-pedwarn? c (:name m)))
                                       (eh c (str (pos-str rparen) ": ISO C++11 requires at least one argument for the \"...\" in a variadic macro")))
-                                  sub (binding [*paste-at* t] (subst c eval m (:rl m) (:params m) args []))]
-                              (ts-enter ts (mapv #(lex/with-pos % t) sub) s (slot c OFF))
+                                  top? (nil? (slot c LINE-AT))
+                                  _ (when top? (slot! c LINE-AT (at-line c top)))
+                                  sub (try (binding [*paste-at* t] (subst c eval m (directive-list eval m) (:params m) args []))
+                                        (finally (when top? (slot! c LINE-AT nil))))]
+                              (ts-enter ts (ends-marked c (mapv #(lex/with-pos % t) sub)) s (slot c OFF))
                               (recur ts)))))
                     (do (when outer (kept! c t s)) (when (= (ret) ::more) (recur ts)))))))))))))
 
@@ -1051,6 +1321,10 @@
 
 (def ^:private ^Tok nl-blank "parse-macro-args' blank for a new-line." (Tok. \space " " "" nil 0 nil nil))
 
+(defn- lexed-header "The header name `t` as the ordinary tokens of its text, blanks among them." [^Tok t]
+  (let [[ts _] (lex/tokens (lex/new-file "<header>" (.getBytes ^String (.-src t) "ISO-8859-1")))]
+    (mapv (fn [^Tok x] (lex/with-pos x t)) (tokens->cpp (remove #(= (ch %) \newline) ts) true))))
+
 (defn- parse-macro-args
   "cpp.parseMacroArgs: the arguments to the closing parenthesis, the new-lines dropped, each trimmed:
   [args rparen ok]. Arbace: a new-line is a blank between its neighbours (libcpp's PREV_WHITE; cc's port had nothing left of it),
@@ -1060,8 +1334,10 @@
   (let [args (ArrayList.)
         add! (fn [arg]
                (.add args (with-meta (trim arg) {:before (boolean (and (seq arg) (blank? (first arg))))
-                                                 :after (boolean (and (seq arg) (blank? (peek arg))))})))]
-    (loop [arg [] level 0]
+                                                 :after (boolean (and (seq arg) (blank? (peek arg))))})))
+        text? (not (instance? Toks ts)) ; (a directive's own calls, among the arguments' lines, leave ARGS as it is)
+        _ (when text? (slot! c ARGS true))]
+    (try (loop [arg [] level 0]
       (let [^Tok t (ts-shift ts)
             k (.-ch t)
             ;; a name whose macro is off here is marked, though the argument is expanded after the macro's end
@@ -1069,6 +1345,8 @@
         (cond
           (= k \,) (if (zero? level) (do (add! arg) (recur [] level)) (recur (conj arg t) level))
           (= k \() (recur (conj arg t) (inc level))
+          ;; (an argument's `<...>` is no header name but tokens, `W(__has_include(<sys/a.h>))`)
+          (= k :HEADER_NAME) (recur (into arg (lexed-header t)) level)
           (= k \)) (if (zero? level)
                      (do (add! arg)
                          (let [as (vec args)
@@ -1084,7 +1362,10 @@
                        (throw (ex-info "unterminated argument list invoking macro" {:panic true}))
                        (do (eh c (str (end-position at) ": unterminated argument list invoking macro '" (.-src at) "'"))
                            [[] t false]))
-          :else (recur (conj arg t) level))))))
+          ;; (a header included among them ended: gcc's error too, whatever the header holds, and the text goes on after it)
+          (= k :FILE-END) (do (eh c (str (end-position t) ": unterminated argument list invoking macro '" (.-src at) "'")) [[] t false])
+          :else (recur (conj arg t) level))))
+      (finally (when text? (slot! c ARGS nil))))))
 
 (defn- var-args
   "cpp.varArgs: the variable arguments joined by commas. Arbace: a blank before a comma and one after it stay, as gcc's (libcpp keeps
@@ -1097,8 +1378,9 @@
               {:keys [before after]} (meta v)
               r (if (zero? i) r (cond-> (conj r comma) before (conj sp-tok)))
               r (into r v)]
-          (recur (inc i) (next aps) (if (and after (next aps) (not (and before (empty? v) (pos? i)))) (conj r sp-tok) r)))
-        r))))
+          (recur (inc i) (next aps) (if (and after (next aps) (not (and before (empty? v) (or (pos? i) (not= *fault* "blanks-at-ends"))))) (conj r sp-tok) r)))
+        ;; (a blank before the first comma or behind the last is one at the arguments' ends, no part of them)
+        (if (= *fault* "blanks-at-ends") r (trim r))))))
 
 (defn- ap-select
   [m ^Tok t aps ^long i]
@@ -1142,8 +1424,8 @@
 (defn- glue
   "cpp.glue: the last of `ls` pasted to the first of `rs`. Arbace: a placemarker (__VA_OPT__'s) pastes
   to nothing; a paste that does not make one token leaves the two (gcc's recovery from the error;
-  cc joins their texts)."
-  [^Cpp c ls rs]
+  cc joins their texts). In a directive (`eval`) what it makes has the left one's blank."
+  [^Cpp c eval ls rs]
   (let [ls (vec ls) rs (vec rs)]
     (cond
       (empty? ls) rs
@@ -1153,7 +1435,7 @@
       (let [^Tok t (peek ls)
             ^Tok r0 (if (seq rs) (rs 0) lex/eof-tok)
             cxx (:cxx (.-cfg c))
-            c23 (let [std (:std (.-cfg c))] (or (nil? std) (#{:c23 :c2y} std) (str/starts-with? (name std) "gnu"))) ; (libcpp's scope)
+            c23 (let [std (:std (.-cfg c))] (and (not (:asm (.-cfg c))) (or (nil? std) (#{:c23 :c2y} std) (str/starts-with? (name std) "gnu")))) ; (libcpp's scope)
             ;; Arbace (queue 173's digraphs): C23's `::` (6.4.7) is one token to gcc, two adjacent `:` to the C lexer;
             ;; pasted, its text is the left operand's (`::` ## `>` is "::>", no token, as gcc says, not the digraph `:>`)
             scope? (and c23 (not cxx) (= (.-src t) ":") (>= (count ls) 2)
@@ -1161,18 +1443,22 @@
             text (str (when scope? ":") (.-src t) (.-src r0))
             ;; Arbace (CX2): a paste gives whatever the lexer reads the text as; C's too since c-front-silent-1224 (the token kept its
             ;; left operand's kind, `!` pasted to `=` a `!` spelled "!=")
-            lexed (when (and (seq rs) (pos? (.length ^String (.-src r0)))) (lexed-token text (:trigraphs (.-cfg c))))
+            lexed (when (and (seq rs) (pos? (.length ^String (.-src r0)))
+                             (not (and (:asm (.-cfg c)) (#{"%:" "<:" ":>" "<%" "%>"} text)))) ; (an assembler source has no digraphs)
+                    (lexed-token text (:trigraphs (.-cfg c))))
             k (if lexed (.-ch ^Tok lexed) (.-ch t))]
         (if (and (seq rs) (pos? (.length ^String (.-src r0)))
                  (not lexed)
                  ;; Arbace (CS143): `::` is a token in C23 (6.4.7)
                  (not (and (= text "::") c23)))
+          (if (:asm (.-cfg c)) (into (paste-marked c ls) rs) ; (in an assembler source no error: the two stay, side by side)
           (do (eh c (str (pos-str (if (and *paste-at* (or *in-va-opt* (.containsKey ^java.util.Map stringized t))) *paste-at* t))
                          ": pasting \"" (.-src t) "\" and \"" (.-src r0)
                          "\" does not give a valid preprocessing token"))
-              (-> ls (conj sp-tok) (into rs)))
-          (let [t2 (Tok. k text "" (.-pf t) (.-po t) (.-m t) (when-not lexed (.-hs t)))] ; a pasted name is a new one, not marked
-            (-> (pop ls) (conj t2) (into (if (seq rs) (subvec rs 1) [])))))))))
+              (-> ls (conj sp-tok) (into rs))))
+          (let [t2 (Tok. k text (if eval (.-sep t) "") (.-pf t) (.-po t) (.-m t) (when-not lexed (.-hs t)))] ; a pasted name is a new one, not marked
+            (when-let [^ArrayList ps (slot c PASTED)] (when (= k :IDENTIFIER) (.add ps text)))
+            (-> (paste-marked c (conj (pop ls) t2)) (into (if (seq rs) (subvec rs 1) [])))))))))
 
 (defn- unescaped-end "The text without its last backslash when that one escapes nothing." [^String t]
   (if (odd? (count (take-while #(= \\ %) (rseq (vec t))))) (subs t 0 (dec (count t))) t))
@@ -1200,7 +1486,8 @@
                    ;; (`S(\)`: libcpp's stringify_arg drops the last of an odd number of backslashes, "invalid string literal")
                    (unescaped-end (apply str (map (fn [^Tok v]
                                      (if (#{:CHARCONST :STRINGLITERAL :LONGCHARCONST :LONGSTRINGLITERAL :UDLSTRING :UDLCHAR} (.-ch v)) ; Arbace (CX2): user-defined literals too
-                                       (-> (src v) (.replace "\\" "\\\\") (.replace "\"" "\\\""))
+                                       ;; (a new-line there is a raw string's)
+                                       (-> (src v) (.replace "\\" "\\\\") (.replace "\"" "\\\"") (.replace "\n" (if (= *fault* "small-ends") "\n" "\\n")))
                                        (.-src v)))
                                    s)))
                    "\"")
@@ -1214,6 +1501,9 @@
       (if (< k n)
         (let [^Tok v (is k)] (if (blank? v) (recur (inc k)) [v (- k i)]))
         [lex/eof-tok -1]))))
+
+(defn- past-pastes "The index behind the ## that stand in a row from `i` on: several are one (gcc.dg/cpp/paste16.c)." ^long [is ^long i]
+  (loop [i i] (let [[t k] (peek-non-blank-v is i)] (if (= (ch t) :PPPASTE) (recur (+ i (long k) 1)) i))))
 
 (defn- va-opt
   "Arbace: C23's __VA_OPT__ (6.10.5.2): at `i` (the token after __VA_OPT__) its parenthesized tokens,
@@ -1246,25 +1536,21 @@
 (declare va-present?)
 
 (defn- expand-ahead!
-  "The arguments a list with a __VA_OPT__ expands, in the order of their places as gcc's replace_args takes them: a parameter with no #
-  before it and no ## beside it, and the variable ones after the first token of a __VA_OPT__'s own; one whose variable arguments are
-  empty expands nothing."
+  "The arguments a list with a __VA_OPT__ expands, in the order gcc has: each parameter's with no # before it and no ## beside it, in the
+  order of their places, those in a __VA_OPT__ that is left out too (what they say or count is said and counted); then the variable ones',
+  which the __VA_OPT__ asks for."
   [^Cpp c eval m is aps]
-  (let [ts (vec (remove blank? is)) n (count ts) va (long (:var m))
-        plain (fn [i] (let [^Tok t (get ts i)]
-                        (when (and t (= (.-ch t) :IDENTIFIER) (not= (.-src t) "__VA_OPT__")
-                                   (not (#{\# :PPPASTE} (ch (get ts (dec (long i)) lex/eof-tok)))) (not= :PPPASTE (ch (get ts (inc (long i)) lex/eof-tok))))
-                          (let [k (long (m-is m (.-src t)))] (when (>= k 0) (expanded-arg c eval m t aps k))))))]
-    (loop [i 0]
+  (let [ts (vec (remove blank? is)) n (count ts) kind (fn [^long i] (ch (get ts i lex/eof-tok)))
+        left-out? (and (= *fault* "opt-dropped-unread") (not (va-present? c eval m aps)))]
+    (loop [i 0 depth 0] ; depth: of the parentheses within a __VA_OPT__, for the fault
       (when (< i n)
-        (if (and (= (.-src ^Tok (ts i)) "__VA_OPT__") (= (ch (get ts (inc i) lex/eof-tok)) \())
-          (do (plain (+ i 2))
-              (recur (if (va-present? c eval m aps)
-                       (+ i 2)
-                       (loop [j (+ i 2) level 0]
-                         (if (>= j n) n
-                             (case (ch (ts j)) \( (recur (inc j) (inc level)) \) (if (zero? level) (inc j) (recur (inc j) (dec level))) (recur (inc j) level)))))))
-          (do (plain i) (recur (inc i))))))))
+        (let [^Tok t (ts i) opt? (= (.-src t) "__VA_OPT__")
+              k (if (and (= (.-ch t) :IDENTIFIER) (not opt?) (not (#{\# :PPPASTE} (kind (dec i)))) (not= :PPPASTE (kind (inc i)))
+                         (not (and left-out? (pos? depth))))
+                  (long (m-is m (.-src t))) -1)]
+          (when (>= k 0) (expanded-arg c eval m t aps k))
+          (recur (inc i) (long (cond (pos? depth) (case (.-ch t) \( (inc depth) \) (if (= depth 2) 0 (dec depth)) depth) opt? 1 :else 0))))))
+    (va-present? c eval m aps)))
 
 (defn- va-present?
   "Arbace: whether the variable arguments have tokens once macro-expanded, for __VA_OPT__ (gcc's
@@ -1291,9 +1577,13 @@
                   nm (str "__VA_OPT__\u0000" k)
                   body (if (va-present? c eval m aps)
                          (binding [*in-va-opt* true] (subst c eval (assoc (dissoc m :opt :opt-bodies :opt-base) :pm true) content fp aps []))
-                         [])]
+                         [])
+                  ;; (no blank begins it, and one at its end is there only when no ## follows)
+                  body (cond (= *fault* "opt-blank-pasted") body
+                             (or (= *fault* "blanks-at-ends") (= (ch (first (peek-non-blank-v is j))) :PPPASTE)) (trim body)
+                             :else (vec (drop-while blank? body)))]
               (recur (long j) (conj out (Tok. :IDENTIFIER nm (.-sep t) (.-pf t) (.-po t) (.-m t) (.-hs t)))
-                     (assoc opt nm (+ 1000000 (count aps) k)) (conj bodies (trim body))))
+                     (assoc opt nm (+ 1000000 (count aps) k)) (conj bodies body)))
             (recur (inc i) (conj out t) opt bodies)))))))
 
 (defn subst
@@ -1323,8 +1613,7 @@
                                                    [t i false])]
                     (cond
                       (= (.-ch t) :PPPASTE)
-                      (let [;; several ## in a row are one (gcc.dg/cpp/paste16.c)
-                            i (long (loop [i i] (let [[t2 k] (peek-non-blank-v is i)] (if (= (ch t2) :PPPASTE) (recur (+ i (long k) 1)) i))))
+                      (let [i (past-pastes is i)
                             [^Tok t2 skip] (peek-non-blank-v is i)
                             skip (long skip)
                             k (if (= (.-ch t2) :IDENTIFIER) (m-is m (.-src t2)) -1)]
@@ -1335,20 +1624,20 @@
                                  (and (= (.-ch t3) :IDENTIFIER) (>= (m-is m (.-src t3)) 0))))
                           (let [[^Tok t3 skip3] (peek-non-blank-v is (+ i skip 1))]
                             [(+ i skip 1 (long skip3) 1)
-                             (glue c os [(stringized! (stringize t2 (ap-select m t3 aps (m-is m (.-src t3)))))])])
+                             (glue c eval os [(stringized! (stringize t2 (ap-select m t3 aps (m-is m (.-src t3)))))])])
                           (>= k 0)
                           (if (arg-empty? m aps k)
                             [(+ i skip 1)
                              (if (and (= k (long (:var m))) (seq os) (= (ch (peek os)) \,) (args-missing? c m aps)
                                       (not= (ch (first (peek-non-blank-v is (+ i skip 1)))) :PPPASTE)) ; (kept before one more ##)
-                               (pop os) os)]
+                               (pop os) (paste-marked c os))]
                             [(+ i skip 1)
                              ;; GNU's `, ## args`: no paste, the arguments with the blank written before them
                              ;; (a ## after them: the comma is pasted, copy_paste_flag's PASTE_LEFT: libcpp's error)
                              (if (and (= k (long (:var m))) (seq os) (= (ch (peek os)) \,)
                                       (not= (ch (first (peek-non-blank-v is (+ i skip 1)))) :PPPASTE))
-                               (into (if (:before (meta (aps k))) (conj os sp-tok) os) (ap-select m t2 aps k))
-                               (glue c os (ap-select m t2 aps k)))])
+                               (paste-marked c (into (if (:before (meta (aps k))) (conj os sp-tok) os) (ap-select m t2 aps k)))
+                               (paste-marked c (glue c eval os (ap-select m t2 aps k))))])
                           :else
                           ;; GNU's `, ## args` drops its comma when the arguments are left out, a ## before the comma too (libcpp's
                           ;; replace_args; `x##,##__VA_ARGS__`, gcc.dg/cpp/pr30805.c: a false error, c-pp-dg-1224)
@@ -1358,7 +1647,7 @@
                             (if (and t4 (= (.-ch t4) :IDENTIFIER) (= (m-is m (.-src t4)) (long (:var m))) (args-missing? c m aps)
                                      (not= :PPPASTE (ch (first (peek-non-blank-v is (+ i3 (long s4) 1))))))
                               [(+ i3 (long s4) 1) os]
-                              [(+ i skip 1) (glue c os [t2])]))))
+                              [(+ i skip 1) (glue c eval os [t2])]))))
                       (= (.-ch t) :IDENTIFIER)
                       (let [[^Tok t2 skip] (peek-non-blank-v is i)
                             skip (long skip)
@@ -1366,7 +1655,7 @@
                         (cond
                           (and (= (.-ch t2) :PPPASTE) (>= k 0))
                           (if (arg-empty? m aps k)
-                            (let [i2 (+ i skip 1)
+                            (let [i2 (+ i skip 1) i2 (if (= *fault* "paste-twice") i2 (past-pastes is i2))
                                   [^Tok t3 skip3] (peek-non-blank-v is i2)
                                   j (m-is m (.-src t3))]
                               (if (>= j 0)
@@ -1375,7 +1664,7 @@
                                   ;; pasted c to the token before a, c-pp-dg-1224)
                                   [(+ i2 (long skip3) 1) (if (empty? sel)
                                                            (conj os (Tok. :PLACEMARKER "" "" (.-pf t) (.-po t) nil nil))
-                                                           (into os sel))])
+                                                           (paste-marked c (into os sel)))])
                                 ;; (the blank after the ## is no blank of the text: `[p ## x]` is "[x]")
                                 [(+ i2 (max 0 (long skip3))) os]))
                             [i (into os (ap-select m t aps k))])
@@ -1384,7 +1673,7 @@
                             ;; Arbace: in a __VA_OPT__'s body an empty argument is a placemarker (gcc)
                             [i (if (and (:pm m) (empty? v))
                                  (conj os (Tok. :PLACEMARKER "" "" (.-pf t) (.-po t) nil nil))
-                                 (into os v))])
+                                 (into os (ends-marked c v)))])
                           :else [i (conj os t)]))
                       :else [i (conj os t)])))]
           (recur (long (r 0)) (r 1)))))))
@@ -1405,7 +1694,7 @@
       (let [i (int (loop [i (.size s)] (if (and (pos? i) (waiting? (.get s (int (dec i))))) (recur (dec i)) i)))]
         (.add s i v)))))
 
-(declare pragma!)
+(declare pragma! line-text)
 
 (defn- pragma-line
   "The control line `#pragma TEXT`, its tokens at the token t."
@@ -1475,7 +1764,7 @@
             (when-not (= (.-ch t3) \)) (eh c (str (pos-str t3) ": expected '('")))
             (let [s (-> (subs s 1 (dec (count s))) (.replace "\\\"" "\"") (.replace "\\\\" "\\"))
                   now? (re-find #"^\s*(?:push|pop)_macro\b" s)
-                  pack? (and (:pragma-marks (.-cfg c)) (not eval) (re-find marked s))
+                  pack? (and (not eval) (marked? (.-cfg c) s))
                   mark (when pack? (Tok. :PRAGMA-MARK s "" (.-pf t) (.-po t) nil nil))]
               (when (slot c MAIN-MADE) (slot! c EOF-NOPOS true))
               (when (and outer (not (:cxx (.-cfg c)))) (poison-rest! c ts s))
@@ -1541,7 +1830,7 @@
   (and (.startsWith s "u8") (or (not (:cxx (.-cfg c))) (some? (.get ^HashMap (.-macros c) (mkey "__cpp_char8_t"))))))
 
 (defn- char-const-value
-  "charConstValue: a character constant's value (char signed, as on linux/amd64)."
+  "charConstValue: a character constant's value."
   ^long [^Cpp c ^Tok t]
   (let [s (.-src t)
         long? (= (.-ch t) :LONGCHARCONST)
@@ -1606,7 +1895,9 @@
       u8? (do (when (> n 1)
                 (err (if (some #(>= (long %) 0x80) units) "character not encodable in a single code unit" "multi-character literal cannot have an encoding prefix")))
               (peek units))
-      (= n 1) (long (unchecked-byte (long (units 0))))
+      ;; (a plain char's value, unsigned where plain char is, as gcc 15.2 answers; `#if '\xff' < 0` held under
+      ;; -funsigned-char too, kernel-arm64-c2r-1226)
+      (= n 1) (if (:unsigned-char (.-cfg c)) (long (units 0)) (long (unchecked-byte (long (units 0)))))
       :else (long (unchecked-int (reduce (fn [a b] (bit-or (bit-shift-left (bit-and (long a) 0xffffffff) 8) (long b))) 0 units))))))
 
 (defn- int-const
@@ -1646,6 +1937,23 @@
       (let [n (.longValue (java.math.BigInteger. ^String (str digits) (int radix)))]
         (if (or (neg? n) (re-find #"[uU]" rest)) (UVal. n) n))))))
 
+(defn- angled-name
+  "The header name of a directive's expanded tokens from the `<` on, as gcc's: each token's text, a blank before it where the text or the
+  replacement list it comes from has one before it, the first one behind the `<` too (`#define A <`, `#include A stdio.h>` names \" stdio.h\"),
+  and none that stands before a macro's name or a parameter (`#define B stdio.h>`, `#include A B` names \"stdio.h\"), nor before the `>`.
+  `next!` gives the tokens that are no blanks; without a `>` the name has none."
+  ^String [next!]
+  (let [b (StringBuilder. "<")]
+    (loop []
+      (let [^Tok t (next!) k (.-ch t)]
+        (when-not (or (= k :eof) (= k \newline))
+          (when (and (not= k \>) (re-find #"[^\u0001\u0002]" (.-sep t)) ; (ends-marked's are no blanks)
+                     (not (and (= *fault* "header-blank-lost") (= 1 (.length b)))))
+            (.append b " "))
+          (.append b (.-src t))
+          (when-not (= k \>) (recur)))))
+    (.toString b)))
+
 (defn- has-include?
   "cpp.hasInclude: whether #include (or #include_next, `next`) would find `raw`."
   [^Cpp c ^Tok t ^String raw next]
@@ -1654,15 +1962,7 @@
         nm (when (or quoted angled) (subs raw 1 (dec (count raw))))]
     (cond
       (nil? nm) (do (eh c (str (pos-str t) ": invalid argument")) false)
-      next (boolean (some #(has-file? c (join % nm)) (include-next-paths c)))
-      quoted (boolean (some (fn [v] (has-file? c (join (if (= v "") (let [f (real-file t)
-                                                                         i (.lastIndexOf f "/")]
-                                                                     (if (neg? i) "" (subs f 0 (inc i))))
-                                                             v)
-                                                       nm)))
-                            (:include-paths (.-cfg c))))
-      ;; an angled include searches the -I directories, then the system ones (review 057's finding 3)
-      :else (boolean (some #(has-file? c (join % nm)) (concat (:include (.-cfg c)) (:sys (.-cfg c))))))))
+      :else (boolean (some (fn [[dir place]] (has-file? c (if place (join c dir nm) nm))) (header-places c t nm angled next))))))
 
 (declare embed-resource parse-embed-params)
 
@@ -1679,6 +1979,10 @@
                                         ;; (queue 874); an L one is the target's wchar_t, an int: from 0x80000000 negative (libcpp's
                                         ;; wide_str_to_charconst)
                                         (cond (= (ch t) :CHARCONST) (if (u8-unsigned? c (src t)) (UVal. v) v)
+                                              ;; -fshort-wchar's wchar_t is unsigned short: as a u one (kernel-1226)
+                                              (and (.startsWith ^String (src t) "L") (:short-wchar (.-cfg c))) (UVal. (bit-and (long v) 0xffff))
+                                              ;; (aarch64's wchar_t is unsigned int: arbace.c.target)
+                                              (and (.startsWith ^String (src t) "L") (= 'unsigned (tgt/target :wchar))) (UVal. v)
                                               (.startsWith ^String (src t) "L") (if (>= (long v) 0x80000000) (- (long v) 0x100000000) v)
                                               :else (UVal. v))))
       :IDENTIFIER
@@ -1699,16 +2003,8 @@
                           (do (ts-shift s) (src t1))
                           (= (ch t1) :HEADER_NAME) (do (ts-shift s) (src t1))
                           (= (ch t1) \<)
-                          (let [b (StringBuilder.)]
-                            (ts-shift s)
-                            (.append b "<")
-                            (loop []
-                              (let [x (token s)]
-                                (cond
-                                  (= (ch x) :eof) (do (eh c (str (pos-str t1) ": missing terminating '>' character")) (.append b ">"))
-                                  (= (ch x) \>) (do (ts-shift s) (.append b ">"))
-                                  :else (do (ts-shift s) (.append b (src x)) (recur)))))
-                            (.toString b))
+                          (let [_ (ts-shift s) r (angled-name #(do (skip-blank s) (ts-shift s)))]
+                            (if (.endsWith r ">") r (do (eh c (str (pos-str t1) ": missing terminating '>' character")) (str r ">"))))
                           :else
                           (do (eh c (str (pos-str at1) ": operator '__has_embed' requires a header-name"))
                               (ts-shift s) (when paren (ts-shift s)) nil))]
@@ -1727,18 +2023,12 @@
                     (loop [] (ts-shift s) (case (ch (token s)) \) (do (ts-shift s) 0) :eof 0 (recur))))
                 (do (ts-shift s)
                     (let [t1 (token s)
-                          arg (if (#{:STRINGLITERAL :HEADER_NAME} (ch t1))
-                                (do (ts-shift s) (src t1))
-                                (let [b (StringBuilder.)]
-                                  (loop [t1 t1]
-                                    (.append b (src t1))
-                                    (ts-shift s)
-                                    (let [t1 (token s)]
-                                      (if (or (#{\) :eof} (ch t1))
-                                              ;; Arbace: __has_embed's parameters follow the resource
-                                              (and (= nm "__has_embed") (= (ch t1) \>)))
-                                        (do (when (= (ch t1) \>) (.append b ">") (ts-shift s)) (.toString b))
-                                        (recur t1))))))]
+                          arg (case (ch t1)
+                                (:STRINGLITERAL :HEADER_NAME) (do (ts-shift s) (src t1))
+                                \< (do (ts-shift s) (angled-name #(do (skip-blank s) (ts-shift s))))
+                                (loop [r (do (ts-shift s) (src t1))]
+                                  (let [t1 (token s)]
+                                    (if (#{\) :eof} (ch t1)) r (recur (do (ts-shift s) (str r (src t1))))))))]
                       (if (= (ch (token s)) \))
                         (do (ts-shift s) (if (has-include? c t arg (= nm "__has_include_next")) 1 0))
                         (do (eh c (str (pos-str (token s)) ": expected ')'")) 0)))))
@@ -1968,18 +2258,24 @@
 ;; ---------------------------------------------------------------------------------------------
 ;; #include, #include_next, #embed
 
-(defn include-next-paths
-  "cpp.includeNextPaths: the directories of the search chain (-I, then the system ones) after the one the current file was
-  found in; the whole chain when it was found elsewhere (review 079's finding 2: a -I header's #include_next continues in -I)."
-  [^Cpp c]
-  (let [chain (vec (concat (:include (.-cfg c)) (:sys (.-cfg c))))
-        ^Included cur (slot c INCLUDED)]
-    (or (when (and cur (.-using cur))
-          (let [using (clean (.-using cur))
-                ;; Arbace (CX2): the list's entries compared cleaned (C++'s has .. in libstdc++'s)
-                i (long (.indexOf ^java.util.List (mapv clean chain) using))]
-            (when (>= i 0) (subvec chain (inc i)))))
-        chain)))
+(defn- header-places
+  "Where the header `nm` that the token `t`'s line names is looked for, in order: [DIRECTORY PLACE WRITTEN], PLACE as Included has it and
+  WRITTEN the directory as gcc writes it (written-name). gcc has one chain, the -iquote directories, the -I ones, the system's: a name in
+  quotes is sought beside its file and then in all of it, one in < and > from the -I directories on, and an #include_next's (`next`) from
+  behind the place where its own file was found, whose own directory stands before the whole chain."
+  [^Cpp c ^Tok t nm angled next]
+  (let [{:keys [chain bracket]} (.-cfg c)
+        from (fn [^long k] (map (fn [i] (let [d (chain i)] [d i d])) (range k (count chain))))]
+    (cond
+      (absolute-name? nm) [[nil nil nil]]
+      (and next (next-search? c))
+      (let [^Included cur (slot c INCLUDED) place (long (.-place cur))
+            place (if (and (neg? place) (= *fault* "next-by-name"))
+                    (let [i (long (.indexOf ^java.util.List (mapv clean (subvec chain bracket)) (clean (dir-of (.-path cur)))))] (if (neg? i) i (+ i (long bracket))))
+                    place)]
+        (from (cond-> (inc place) (#{"next-by-name" "next-past-quote"} *fault*) (max (long bracket)))))
+      angled (from bracket)
+      :else (cons [(dir-of (real-file t)) -1 ""] (from 0)))))
 
 (defn- include-arg
   "cpp.includeArg: the header name of an #include's expanded tokens: \"...\", <...>, or \"\"."
@@ -1987,28 +2283,54 @@
   (let [^Tok t (first s)]
     (case (ch t)
       (:STRINGLITERAL :HEADER_NAME) (src t)
-      ;; libcpp's dequote: a blank before a token of the name stays one, but the one before the name's first token and the closing >
-      ;; (`#define A <`, `#define B stdio.h>`, `#include A B` names stdio.h)
-      \< (let [b (StringBuilder. (src t))]
-           (loop [s (next s) white false]
-             (when s
-               (let [^Tok t (first s)]
-                 (if (blank? t)
-                   (recur (next s) (> (.length b) 1))
-                   (do (when (and white (not= (ch t) \>)) (.append b " "))
-                       (.append b (src t))
-                       (when-not (= (ch t) \>) (recur (next s) false)))))))
-           (.toString b))
+      \< (let [r (toks (remove blank? (rest s)))] (angled-name #(ts-shift r)))
       "")))
 
+(defn- operands
+  "A directive's expanded tokens `w` from the first that is no blank on: one stands there behind a macro of nothing."
+  [w]
+  (if (= *fault* "header-behind-blank") (vec w) (vec (drop-while blank? w))))
+
 (defn- enter!
-  "A file's groups pushed after the included marker, as cpp.include does (`pth` the file's path, its CFile's name)."
-  [^Cpp c g ^String using sysdir ^String pth entry]
+  "A file's groups pushed after the included marker, as cpp.include does (`pth` the file's path, its CFile's name; `written` as
+  gcc writes it)."
+  [^Cpp c g place sysdir ^String pth entry written]
   (push! c (or (slot c INCLUDED) main-included))
-  (slot! c INCLUDED (Included. using (boolean sysdir) pth entry))
+  (slot! c INCLUDED (Included. place (boolean sysdir) pth entry written))
   (push! c [:leave])
   (slot! c DEPTH (inc (long (slot c DEPTH))))
   (push! c g))
+
+(defn- written-name
+  "The name gcc gives the header `nm` found in the directory `dir` (libcpp's append_file_to_dir): the two as they are written, a slash
+  between them when the directory ends in none, nothing cleaned: `-I./inc` and <a//b.h> are ./inc/a//b.h. `dir` nil: the name alone, an
+  absolute one; \"\": the directory of the including file (the token `t`'s), as that file's own name has it, none for a file beside the
+  compiler."
+  ^String [^Cpp c ^Tok t ^String dir ^String nm]
+  (cond
+    (nil? dir) nm
+    (= dir "") (let [f (current-file c (real-file t))
+                     f (if (.endsWith f "#again") (subs f 0 (- (count f) 6)) f)]
+                 (if (and (= f "<command-line>") (not= *fault* "forced-bare"))
+                   (str "./" nm) ; (an -include file's: the working directory, as gcc writes it)
+                   (str (subs f 0 (inc (.lastIndexOf f "/"))) nm)))
+    (.endsWith dir "/") (str dir nm)
+    :else (str dir "/" nm)))
+
+(def ^:private sysroot-real
+  (delay (str (.toRealPath (.toPath (java.io.File. ^String sysroot)) (make-array java.nio.file.LinkOption 0)))))
+
+(defn- system-name
+  "The name gcc gives a header found in a system directory (libcpp's maybe_shorter_path): `written`, or its file's own absolute name, the ..
+  and the links gone, where that is shorter (the file `pth`); a file of the sysroot's tree has the name it has there."
+  ^String [^Cpp c ^String pth ^String written]
+  (if (or (:system-as-written (.-cfg c)) (= *fault* "system-as-written"))
+    written
+    (let [real (str (.toRealPath (.toPath (resolve-file c pth)) (make-array java.nio.file.LinkOption 0)))
+          ^String real (cond (nil? (sysroot-file pth)) real
+                             (.startsWith real (str @sysroot-real "/")) (subs real (count @sysroot-real))
+                             :else (clean pth))] ; (a link out of the tree)
+      (if (< (count real) (count written)) real written))))
 
 (defn- include!
   "cpp.include and cpp.includeNext: an #include's file found and entered (an error when not, the
@@ -2025,7 +2347,7 @@
       :else
       (let [w (ArrayList.)
             _ (expand c false true (toks (tokens->cpp (subvec line 2) true (macros-of c))) w)
-            s (vec w)]
+            s (operands w)]
         (if (empty? s)
           (do (eh c (str (pos-str verb) ": #include expects \"FILENAME\" or <FILENAME>")) (slot! c CLOSED true))
           (let [raw (include-arg s)
@@ -2043,30 +2365,24 @@
               (not nm)
               (do (eh c (str (pos-str s0) ": invalid argument")) (slot! c CLOSED true))
               :else
-              (let [sysset (set (map clean (:sys (.-cfg c))))
-                    ;; review 079's finding 3: a header is a system header by the directory it was found through
-                    ;; the including file's own directory has the includer's status (libcpp search_path_head, review 086's finding 1)
+              (let [;; the including file's own directory has the includer's status (libcpp search_path_head, review 086's finding 1); review
+                    ;; 079's finding 3: a header is a system header by the directory it was found through
                     cur-sys (let [^Included cur (slot c INCLUDED)] (boolean (and cur (.-sys cur))))
-                    sys? (fn [v] (if (or (= v "") (= v "@")) cur-sys (contains? sysset (clean v))))
-                    paths (cond
-                            next (map (fn [v] [(clean v) (clean v) (sys? v)]) (include-next-paths c))
-                            quoted (map (fn [v] (let [d (if (or (= v "") (= v "@"))
-                                                          (dir-of (real-file (line 2)))
-                                                          v)]
-                                                  [d d (sys? v)]))
-                                        (:include-paths (.-cfg c)))
-                            :else (map (fn [v] [v v (sys? v)]) (concat (:include (.-cfg c)) (:sys (.-cfg c)))))
-                    found (some (fn [[dir using sys]]
-                                  (let [pth (join dir nm)]
-                                    (when-let [g (group c pth nil (or sys cur-sys))] [g pth using sys])))
-                                paths)]
-                (if-let [[g pth using sysdir] found]
+                    sys? (fn [place dir] (cond (nil? place) false (neg? (long place)) cur-sys :else (contains? (:sysset (.-cfg c)) (clean dir))))
+                    found (some (fn [[dir place written]]
+                                  (let [pth (if place (join c dir nm) nm) sys (sys? place dir)]
+                                    (when-let [g (group c pth nil (or sys cur-sys))] [g pth place sys written])))
+                                (header-places c (line 2) nm angled next))]
+                (if-let [[g pth place sysdir dir] found]
                   ;; review 110's finding 1: a file entered from a system header is a system header whatever directory found
                   ;; it (libcpp's _cpp_stack_file: sysp the larger of the directory's and the includer's)
-                  (let [sysdir (or sysdir cur-sys)]
-                  (if (or (.contains ^HashSet (.-once c) pth)
-                          (and import? (do (.add ^HashSet (.-once c) pth)
-                                           (some #(and (= (:directive %) "enter") (= (:path %) pth)) (.-layer c)))))
+                  (let [written (written-name c (line 2) dir nm)
+                        written (if sysdir (system-name c pth written) written) ; (by its directory alone: not one of -I, whoever includes it)
+                        sysdir (or sysdir cur-sys)]
+                  (if (or (and (not (.isEmpty ^HashSet (.-once c))) (.contains ^HashSet (.-once c) (once-key c pth)))
+                          (and import? (let [k (once-key c pth)]
+                                         (.add ^HashSet (.-once c) k)
+                                         (some #(and (= (:directive %) "enter") (= (once-key c (:path %)) k)) (.-layer c)))))
                     nil ; Arbace: #pragma once (gcc's), which cc ignores
                     ;; Arbace (C3b): the inclusion recorded for the converter's header units; queue 157 (review 130's finding 4): with
                     ;; :in, the includer's entry (its enter record's index in the layer, nil for the main file), and the new entry's index
@@ -2075,7 +2391,7 @@
                       (record! c {:directive "enter" :path pth :raw raw :system (boolean sysdir) :off (.-po ^Tok (line 0))
                                   :from (when-let [^CFile f (.-pf ^Tok (line 0))] (.-name f))
                                   :in (when-let [^Included cur (slot c INCLUDED)] (.-entry cur))})
-                      (enter! c g using sysdir pth entry))))
+                      (enter! c g place sysdir pth entry written))))
                   (do (eh c (str (pos-str s0) ": include file not found: " raw)) (slot! c CLOSED true)))))))))))
 
 (declare param-value offset-value)
@@ -2169,7 +2485,7 @@
               dirs (if (.startsWith nm "/")
                      [""]
                      (concat (when quoted [(dir-of cur)]) (:embed-dirs (.-cfg c))))
-              f (some (fn [d] (let [p (join d nm)] (when (has-file? c p) p))) dirs)
+              f (some (fn [d] (let [p (join c d nm)] (when (has-file? c p) p))) dirs)
               limit (:limit r)
               offset (:offset r)
               bs (when f (lex/read-bytes (.getPath (resolve-file c f))))
@@ -2317,7 +2633,7 @@
         _ (doseq [t (take 1 (filter #(and (= (ch %) :IDENTIFIER) (= (src %) "defined")) (subvec (pop line) 2)))]
             (eh c (str (pos-str t) ": 'defined' in '#embed' parameter")))
         _ (expand c false true (toks (tokens->cpp (subvec (pop line) 2) true (macros-of c))) w)
-        s (vec w)
+        s (operands w)
         raw (if (seq s) (include-arg s) "")
         ;; gcc's _cpp_bracket_include: a < without its > takes the rest of the line ("missing terminating '>' character")
         raw (if (and (.startsWith ^String raw "<") (or (= 1 (count raw)) (not (.endsWith ^String raw ">"))))
@@ -2443,7 +2759,7 @@
                     (recur (inc end))))))
             (recur (inc i))))))))
 
-(defn- define! [^Cpp c line]
+(defn- define-new! [^Cpp c line]
   (let [^Tok def (line 1)
         ln (subvec line 2)]
     (if-let [e (name-fault (first ln) "define")]
@@ -2464,6 +2780,22 @@
                 (eh c (str (pos-str v) ": __VA_OPT__ is not available until C++20")))))
           (do (when-let [[t e] (replacement-fault nil -1 false (pop ln))] (eh c (str (pos-str t) ": " e)))
               (define-macro! c nm nil (tokens->cpp (trim (pop ln)) true (macros-of c)) -1 -1 false)))))))
+
+(defn- define!
+  "A #define executed: define-new!'s macro, kept with the line for the file's next entry when it had no error and its name is none the
+  preprocessor has an answer for (kpp-1226)."
+  [^Cpp c line]
+  (let [r (memo-of line)
+        [k nm m] (when r (.get r))
+        mine (:memo-key (.-cfg c))]
+    (if (and m (or (= k mine) (= *fault* "memo-any-unit")))
+      (do (.remove ^HashSet (.-undefs c) nm) (.put ^HashMap (.-macros c) nm m))
+      (let [n (.size ^ArrayList (.-errs c))]
+        (define-new! c line)
+        (when (and r (not (:cxx (.-cfg c))) (= n (.size ^ArrayList (.-errs c))))
+          (let [s (src (line 2))]
+            (when (and (neg? (.indexOf s "\\")) (not (.contains ^HashSet special-names s)))
+              (when-let [m (.get ^HashMap (.-macros c) s)] (.set r [mine s m])))))))))
 
 (defn- undef! [^Cpp c line]
   (if-let [e (name-fault (get line 2) "undef")]
@@ -2488,15 +2820,18 @@
       (eh c (str (pos-str (x 3)) ": '#pragma GCC dependency' expects '\"FILENAME\"' or '<FILENAME>'")))
     (case verb
       "push_macro" (when-let [n (nm)]
-                     (.put ^HashMap (.-mstack c) n (conj (or (.get ^HashMap (.-mstack c) n) []) (.get ^HashMap (.-macros c) n))))
+                     (.put ^HashMap (.-mstack c) n (conj (or (.get ^HashMap (.-mstack c) n) [])
+                                                         [(.get ^HashMap (.-macros c) n) (.contains ^HashSet (.-undefs c) n)])))
       "pop_macro" (when-let [n (nm)]
                     (let [s (.get ^HashMap (.-mstack c) n)]
                       (when (seq s)
-                        (let [m (peek s)]
+                        ;; (a builtin macro's name too: whether it was undefined is given back)
+                        (let [[m undef?] (peek s)]
+                          (when-not (= *fault* "small-ends") (if undef? (.add ^HashSet (.-undefs c) n) (.remove ^HashSet (.-undefs c) n)))
                           (if (nil? m) (.remove ^HashMap (.-macros c) n) (.put ^HashMap (.-macros c) n m))
                           (.put ^HashMap (.-mstack c) n (pop s))))))
       ;; Arbace: #pragma once (gcc's; cc ignores it), by the file's name
-      "once" (when-let [^CFile f (.-pf ^Tok (x 0))] (.add ^HashSet (.-once c) (.-name f)))
+      "once" (when-let [^CFile f (.-pf ^Tok (x 0))] (.add ^HashSet (.-once c) (once-key c (.-name f))))
       ;; Arbace (queue 136, review 130's finding 1): #pragma GCC system_header (and its _Pragma) makes the rest of the current
       ;; file a system header, so a header it includes after the pragma is one (libcpp's cpp_make_system_header sets the buffer's
       ;; sysp, which _cpp_stack_file takes), and one it included before is not; ignored in the main file (gcc warns)
@@ -2528,8 +2863,8 @@
                 (slot! c POISON (into (or (slot c POISON) #{}) (keep (fn [^Tok t] (when (= (.-ch t) :IDENTIFIER) (.-src t)))) (subvec x 4))))
             (and (> (count x) 3) (= (src (x 3)) "system_header"))
               (let [^Included cur (slot c INCLUDED)]
-                (when (and cur (.-using cur))
-                  (slot! c INCLUDED (Included. (.-using cur) true (.-path cur) (.-entry cur)))
+                (when (and cur (.-path cur)) ; (no :using: a file an absolute name entered)
+                  (slot! c INCLUDED (Included. (.-place cur) true (.-path cur) (.-entry cur) (.-written cur)))
                   (let [^Tok t (x 0)]
                     (when (= (some-> ^CFile (.-pf t) .-name) (.-path cur))
                       (record! c {:directive "system" :file (.-path cur) :entry (.-entry cur) :off (.-po t) :system true})))))))
@@ -2568,8 +2903,8 @@
   (let [s (linemarker-sys line)
         ^Included cur (slot c INCLUDED)
         ^Tok t (first line)]
-    (when (and (some? s) cur (.-using cur) (= (some-> ^CFile (.-pf t) .-name) (.-path cur)))
-      (slot! c INCLUDED (Included. (.-using cur) s (.-path cur) (.-entry cur)))
+    (when (and (some? s) cur (.-path cur) (= (some-> ^CFile (.-pf t) .-name) (.-path cur)))
+      (slot! c INCLUDED (Included. (.-place cur) s (.-path cur) (.-entry cur) (.-written cur)))
       (record! c {:directive "system" :file (.-path cur) :entry (.-entry cur) :off (.-po t) :system s}))))
 
 (defn- line-executed!
@@ -2743,8 +3078,15 @@
               (do (pop-tos! c) (recur))
               (do (slot! c TOS (subvec x 1)) (push! c (x 0)) (recur)))
             (case (x 0)
-              :leave (do (slot! c DEPTH (dec (long (slot c DEPTH)))) (pop-tos! c) (recur))
-              :text (do (pop-tos! c) (ucn-dollar-check! c (x 1)) (text-check! c (x 1)) (poison-check! c (x 1)) (x 1))
+              :leave (if (and (slot c ARGS) (not= *fault* "args-past-header"))
+                       (let [^Tok e (slot c EOFLINE)] (slot! c ARGS nil) [(Tok. :FILE-END "" "" (.-pf e) (.-po e) nil nil)])
+                       (do (slot! c DEPTH (dec (long (slot c DEPTH)))) (pop-tos! c) (recur)))
+              :text (let [line (x 1) i (text-info line)]
+                      (pop-tos! c)
+                      ;; (what the two look for makes a line special, but strict C89's and C94's comments)
+                      (when (or (nil? i) (.-special i) (#{:c89 :c94} (:std (.-cfg c)))) (ucn-dollar-check! c line) (text-check! c line))
+                      (poison-check! c line)
+                      line)
               ;; c-tails: an assembler source (.S, gcc's assembler-with-cpp, libcpp's CLK_ASM, as tools/ppref takes a main file
               ;; named .S): a line whose `#` begins no directive is text, kept and expanded (_cpp_handle_directive: "# may introduce
               ;; assembler pseudo-ops"), and `# 33` no linemarker (tcc-pp's 13.S)
@@ -2752,8 +3094,8 @@
                         (do (pop-tos! c) (x 1))
                         (do (pop-tos! c)
                             ;; item 414: the linemarker's numbering recorded too (arbace.repr.c/line-map, the checker's lines)
-                            (let [[at n] (linemarker-executed! (x 1))]
-                              (if n (record-directive! c (x 1) :next at :presumed n) (record-directive! c (x 1))))
+                            (let [[at n f] (linemarker-executed! (x 1))]
+                              (if n (record-directive! c (x 1) :next at :presumed n :presumed-file f) (record-directive! c (x 1))))
                             (nondirective-check! c (x 1))
                             (linemarker! c (x 1)) (recur)))
               :eof (do (slot! c EOFLINE (x 1))
@@ -2771,8 +3113,8 @@
                   (let [verb (src (line 1))
                         ;; item 414: a #line numbers the lines after it as it is executed, its numbering recorded too
                         ;; (arbace.repr.c/line-map, the checker's lines: one source)
-                        [at n] (when (= verb "line") (line-executed! c line))]
-                    (when-not (>= (count x) 3) (if n (record-directive! c line :next at :presumed n) (record-directive! c line)))
+                        [at n f] (when (= verb "line") (line-executed! c line))]
+                    (when-not (>= (count x) 3) (if n (record-directive! c line :next at :presumed n :presumed-file f) (record-directive! c line)))
                     (case verb
                       "define" (define! c line)
                       "undef" (undef! c line)
@@ -2787,8 +3129,9 @@
                                    (when (and *reentry* (some-> ^CFile (.-pf ^Tok (line 0)) .-name
                                                                 (#(and (not= % (slot c MAIN)) (not (.startsWith ^String % "<"))))))
                                      (.add ^ArrayList (slot c PRAGMAS)
-                                           [(line-text (drop 2 line)) (when-let [^Included i (slot c INCLUDED)] (.-entry i))]))
-                                   (when (and (:pragma-marks (.-cfg c)) (< (count x) 3) (> (count line) 2) (re-find marked (src (line 2))))
+                                           [(line-text (drop 2 line)) (when-let [^Included i (slot c INCLUDED)] (.-entry i))
+                                            (let [^Tok t (line 0)] (lex/raw-line (.-pf t) (.-po t)))]))
+                                   (when (and (:pragma-marks (.-cfg c)) (< (count x) 3) (> (count line) 2) (marked? (.-cfg c) (line-text (drop 2 line))))
                                      (let [^Tok t (line 0)]
                                        (.add ^ArrayList (slot c MARKS) (Tok. :PRAGMA-MARK (line-text (drop 2 line)) "" (.-pf t) (.-po t) nil nil))))
                                    (when-not (= :done (nth x 3 nil)) (pragma! c line)))
@@ -2814,7 +3157,7 @@
 ;; The stream (cpp.rune, cpp.shift, tokenizer.token; cc's Preprocess)
 
 (defn- new-cpp ^Cpp [cfg sources ^String main]
-  (let [o (object-array 20)]
+  (let [o (object-array 26)]
     (aset o SOURCES sources)
     (aset o PRAGMAS (ArrayList.))
     (aset o MARKS (ArrayList.))
@@ -2823,29 +3166,160 @@
     (aset o DEPTH (Long/valueOf 0))
     (aset o MAIN main)
     (aset o EOFLINE lex/eof-tok)
-    (let [c (Cpp. (assoc cfg :include-paths (into [""] (concat (:iquote cfg) (:include cfg) (:sys cfg))))
+    (let [behind (vec (concat (:include cfg) (:sys cfg)))
+          ;; (the last -iquote directory that is the first -I one too stands once: gcc's join of the two)
+          quote (let [q (vec (:iquote cfg))] (if (and (seq q) (seq behind) (= (clean (peek q)) (clean (behind 0)))) (pop q) q))
+          c (Cpp. (assoc cfg :chain (into quote behind) :bracket (count quote) ; the header's search (header-places)
+                         :sysset (set (map clean (:sys cfg)))
+                         ;; what define-new! reads of the unit beside the line
+                         :memo-key [(:pedantic cfg) (boolean (:traditional cfg)) (.endsWith (str main) ".S") (boolean (:cxx cfg))])
                   (HashMap.) (HashMap.) (HashMap.) (HashSet.) (ArrayList.) o (ArrayList.) (ArrayList.)
                   (ArrayList.) (HashMap.) (HashSet.))
           q (ArrayList.)
-          tz (Tkz. c (ArrayList.) (long-array 1) (ArrayList.) (long-array 1) nil)]
+          tz (Tkz. c (ArrayList.) (long-array 1) (ArrayList.) (long-array 2) nil)]
       (.add q tz)
       (aset o TOKENIZER [tz (Dq. q)])
       c)))
+
+(defn- drained?
+  "Whether nothing of the line is left in the tokenizer: the next read is a new line's."
+  [^Tkz tz ^Dq dq]
+  (let [^ArrayList q (.-q dq)]
+    (and (= 1 (.size q)) (identical? tz (.get q 0)) (>= (aget ^longs (.-h tz) 0) (.size ^ArrayList (.-in tz))))))
+
+(defn- drain!
+  "The tokens already read that are plain (plain-token?) moved to `out`, up to the first that is not or the end of what is read: no line
+  is read and no macro looked at here, so what a reader sees between two tokens (the file's entry, the pragmas, the errors) is the same."
+  [^Cpp c ^Dq dq ^ArrayList out]
+  (let [^ArrayList q (.-q dq) ^HashMap ms (.-macros c)]
+    (loop []
+      (let [n (.size q) e (when (pos? n) (.get q (dec n)))]
+        (cond
+          (nil? e) nil
+          (instance? Tkz e)
+          (let [^ArrayList in (.-in ^Tkz e) ^longs h (.-h ^Tkz e) m (.size in)]
+            (loop [i (aget h 0)]
+              (if (and (< i m) (plain-token? ms (.get in (int i))))
+                (do (.add out (.get in (int i))) (recur (inc i)))
+                (aset h 0 i))))
+          (zero? (.size ^ArrayList (.-a ^Toks e))) (do (end-contexts! e) (.remove q (int (dec n))) (recur))
+          :else
+          (let [^ArrayList a (.-a ^Toks e) m (dec (.size a)) t (.get a m)]
+            (when (plain-token? ms t)
+              (when (pos? (.size ^ArrayList (.-cx ^Toks e))) (end-contexts! e))
+              (.remove a (int m))
+              (.add out t)
+              (recur))))))))
+
+(defn- names-met
+  "Every name the expansion of a line of `names` could meet, `pasted` those ## made in it: these and the names of the replacement lists of
+  those that are macros, through; nil when one is a name the preprocessor answers itself (its place or the count decides)."
+  [^HashMap ms ^objects names ^ArrayList pasted]
+  (let [met (java.util.LinkedHashSet.) todo (java.util.ArrayDeque.)
+        add (fn [^String s] (when (.add met s) (.add todo s)))]
+    (dotimes [k (alength names)] (add (aget names k)))
+    (dotimes [k (.size pasted)] (add (.get pasted k)))
+    (loop []
+      (if-let [^String s (.poll todo)]
+        (when-not (or (.contains ^HashSet special-names s) (>= (.indexOf s "\\") 0))
+          (when-let [m (.get ms s)] (doseq [^Tok t (:rl m)] (when (= (.-ch t) :IDENTIFIER) (add (.-src t)))))
+          (recur))
+        (.toArray met)))))
+
+(defn- replay!
+  "A text line's expansion put into `out` as an earlier unit had it, when every name it could meet is the same macro here, or none as
+  there (define! gives one line's macro to every unit); nil when there is none such."
+  [^Cpp c ^TextInfo i ^ArrayList out]
+  (when-let [key (slot c SHARE)]
+    (when-let [^Replay r (aget ^objects (.-replay i) 0)]
+      (let [^objects names (.-names r) ^objects macros (.-macros r) ^HashMap ms (.-macros c) n (alength names)]
+        (when (or (and (identical? key (.-key r))
+                       (loop [k 0] (cond (>= k n) true (identical? (.get ms (aget names k)) (aget macros k)) (recur (inc k)) :else false)))
+                  (= *fault* "replay-any-macros"))
+          (.addAll out (.-toks r))
+          (when-let [k (.-kept r)] (.addAll ^HashSet (slot c KEPT) k))
+          true)))))
+
+(defn- expand-line!
+  "The text line in the tokenizer expanded to its end into `out`, and kept for replay! when nothing but its own tokens and macros made it: no
+  further line was read, no error, warning or pragma came. A step that did read on, or closed the stream, is the last here, and the
+  tokens before it have gone into `out` first: its beginning is oh's second element (fill-out!, preprocess)."
+  [^Cpp c ^Tkz tz ^Dq dq ^ArrayList out ^TextInfo i]
+  (let [^longs oh (.-oh tz) ^ArrayList marks (slot c MARKS) kept (slot c KEPT) mine (HashSet.) pasted (ArrayList.)
+        faults (fn [] (+ (.size ^ArrayList (.-errs c)) (.size ^ArrayList (.-warns c)) (.size ^ArrayList (.-layer c)) (.size ^ArrayList (slot c PRAGMAS))))
+        n0 (long (faults))]
+    (slot! c READ-ON nil) (slot! c PASTED pasted) (slot! c KEPT mine)
+    (let [whole (try (loop []
+                       (drain! c dq out)
+                       (cond (drained? tz dq) true
+                             (or (slot c READ-ON) (slot c CLOSED) (pos? (.size marks))) false
+                             :else (do (aset oh 1 (.size out)) (expand c true false dq out) (recur))))
+                     (finally (slot! c PASTED nil) (slot! c KEPT kept) (.addAll ^HashSet kept mine)))]
+      (when (and whole (not (slot c READ-ON)) (not (slot c CLOSED)) (zero? (.size marks)) (= n0 (long (faults))))
+        (when-let [^objects names (names-met (.-macros c) (.-names i) pasted)]
+          (aset ^objects (.-replay i) 0
+                (Replay. (slot c SHARE) names (object-array (map (fn [s] (.get ^HashMap (.-macros c) s)) names)) (ArrayList. out)
+                         (when-not (.isEmpty mine) mine))))))))
+
+(defn- fill-plain!
+  "The stream's next text line read when nothing of the last one is left: its tokens before the first that is a macro's name put into
+  `out` as they are, the rest into the tokenizer, for `expand` (kpp-1226: most lines name no macro). Only the reading differs from
+  tkz-fill and expand's one token at a time; a special line (TextInfo) is left to them whole."
+  [^Cpp c ^Tkz tz ^Dq dq ^ArrayList out]
+  (let [^ArrayList q (.-q dq) ^ArrayList in (.-in tz) ^longs h (.-h tz)]
+    (when (and (= 1 (.size q)) (identical? tz (.get q 0)) (>= (aget h 0) (.size in)))
+      (.clear in) (aset h 0 0)
+      (let [off (slot c OFF)
+            line (do (slot! c OFF (HashSet.)) (try (next-line c) (finally (slot! c OFF off))))
+            i (text-info line)]
+        (if (or (nil? i) (.-special i))
+          (.addAll in ^java.util.Collection (tokens->cpp line false (macros-of c)))
+          (let [^HashMap ms (.-macros c) ^objects names (.-names i) ^ArrayList ts (.-toks i) n (alength names)]
+            (cond
+              (loop [k 0] (cond (>= k n) true (.containsKey ms (aget names k)) false :else (recur (inc k))))
+              (.addAll out ts)
+              (replay! c i out) nil
+              (and (slot c SHARE) (.isEmpty ^ArrayList (slot c MARKS))) (do (.addAll in ts) (expand-line! c tz dq out i))
+              :else
+              (let [m (.size ts)
+                    k (int (loop [k 0] (let [^Tok t (.get ts k)] (if (and (= (.-ch t) :IDENTIFIER) (.containsKey ms (.-src t))) k (recur (inc k))))))]
+                (.addAll out (.subList ts 0 k))
+                (.addAll in (.subList ts k m))))))))))
+
+(defn- fill-out!
+  "The tokenizer's `out` filled again with the stream's next tokens, one at least (the end's again and again)."
+  [^Cpp c ^Tkz tz dq ^ArrayList out ^longs oh]
+  (loop []
+    (when (>= (aget oh 0) (.size out))
+      (.clear out) (aset oh 0 0) (aset oh 1 0)
+      (fill-plain! c tz dq out)
+      (when (.isEmpty out) (expand c true false dq out))
+      (drain! c dq out)
+      (let [^ArrayList ms (slot c MARKS)] (when (pos? (.size ms)) (.addAll out (int (aget oh 1)) ms) (.clear ms)))
+      (recur))))
 
 (defn- next-token
   "tokenizer.token: the next token of the stream."
   ^Tok [^Cpp c]
   (let [[^Tkz tz dq] (slot c TOKENIZER)
         ^ArrayList out (.-out tz) ^longs oh (.-oh tz)]
-    (loop []
-      (when (>= (aget oh 0) (.size out))
-        (.clear out) (aset oh 0 0)
-        (expand c true false dq out)
-        (let [^ArrayList ms (slot c MARKS)] (when (pos? (.size ms)) (.addAll out 0 ms) (.clear ms)))
-        (recur)))
+    (fill-out! c tz dq out oh)
     (let [^Tok t (.get out (int (aget oh 0)))]
       (when-not (= (.-ch t) :eof) (aset oh 0 (inc (aget oh 0))))
       t)))
+
+(defn forced-source
+  "The source that enters the -include files of the configuration (its :forced, in their order) before the main file, or nil (kpp-1226):
+  libcpp's push_command_line_include, a quoted #include each, looked for from the working directory (:base) and not from the main file's."
+  [cfg]
+  (when-let [fs (seq (:forced cfg))]
+    ["<command-line>" (str/join (map #(str "#include \"" % "\"\n") fs))]))
+
+(def ^:private share-keys (java.util.concurrent.ConcurrentHashMap.))
+(defn- share-key
+  "What of a configuration an expansion reads beside the macros: one object for equal ones."
+  [cfg]
+  (let [k [(:std cfg) (:trigraphs cfg) (:pedantic cfg)]] (or (.putIfAbsent ^java.util.concurrent.ConcurrentHashMap share-keys k k) k)))
 
 (defn preprocess
   "The translation unit of the file `name` (read relative to (:base cfg)) preprocessed as cc does it,
@@ -2853,17 +3327,20 @@
   tokens are the stream cc's Preprocess writes (with its `\\space` and `\\newline` tokens), the eof
   not among them."
   [cfg ^String name]
-  (let [c (new-cpp cfg [["<predefined>" (:predefined cfg)] [name nil]] name)
+  (let [c (new-cpp cfg (remove nil? [["<predefined>" (:predefined cfg)] (forced-source cfg) [name nil]]) name)
         out (ArrayList.)
         closed-tok (boolean-array 1)]
+    (when (and *stable* (not (:cxx cfg)) (not (:traditional cfg))) (slot! c SHARE (share-key cfg)))
     (try
-      (loop []
-        (when-not (slot c CLOSED)
-          (let [t (next-token c)]
-            (when-not (= (ch t) :eof)
-              (when (slot c CLOSED) (aset closed-tok 0 true))
-              (.add out t)
-              (recur)))))
+      ;; (each filling's tokens together, kpp-1226; of the one that closed the stream its first alone, as when they were taken one by one)
+      (let [[^Tkz tz dq] (slot c TOKENIZER) ^ArrayList o (.-out tz) ^longs oh (.-oh tz)]
+        (loop []
+          (when-not (slot c CLOSED)
+            (fill-out! c tz dq o oh)
+            (cond
+              (slot c CLOSED) (let [k (int (aget oh 1)) ^Tok t (.get o k)] (.addAll out (.subList o 0 k)) (when-not (= (.-ch t) :eof) (aset closed-tok 0 true) (.add out t)))
+              (= (.-ch ^Tok (.get o (dec (.size o)))) :eof) (.addAll out (.subList o 0 (dec (.size o))))
+              :else (do (.addAll out o) (aset oh 0 (.size o)) (recur))))))
       (catch StackOverflowError _ (slot! c CLOSED :panic) (eh c "stack overflow"))
       (catch Exception e
         (if (:panic (ex-data e)) (do (.add ^ArrayList (.-warns c) (str "panic: " (ex-message e))) (slot! c CLOSED :panic)) (throw e))))

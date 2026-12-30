@@ -31,12 +31,11 @@ static int typedefd(int n) {
 static int unused(int n) { typedef int T[n++]; return n; }
 static int tagged(int n) { struct S { int a[n++]; }; return n; }
 static int nested(int n) {
-  int a[n];
-  int get(int i) { return a[i]; }
-  a[1] = 5;
-  return get(1);
+  int marks[n];
+  int get(int from) { int sum = 0; for (int i = from; i < n; i += 2) sum += marks[i]; return sum; }
+  for (int i = 0; i < n; i++) marks[i] = i * i + 4;
+  return get(0) * 100 + get(1);
 }
-
 int main(void) {
   char x[8] = {0};
   int r = stride(4, x);

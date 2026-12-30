@@ -48,10 +48,11 @@
 (defn result-type [op] (let [t (:type (k/op-opts op))] (when (seq? t) (first (nth t 2 nil)))))
 (defn ptr-result? [op] (= cs/ptr-type (result-type op)))
 
-(defn walk
-  "Every operation under op's regions: [[OP PARENTS BLOCKS] ...] in the text's order, PARENTS the enclosing operations
-  (nearest last, op first), BLOCKS the enclosing blocks' ids (nearest last)."
-  [op]
+(def ^:dynamic *walks*
+  "nil, or an IdentityHashMap of one thread's: the walks of the unit's operations (unit.tu, unit.defn, unit.var, ...) already made
+  (kspeed-1226: a print asks a translation unit's some thirty times). The operations are immutable; the map is dropped with the print." nil)
+
+(defn- walk-now [op]
   (let [out (ArrayList.)]
     (letfn [(step [o parents blocks]
               (doseq [r (regions o) b (rest r) :when (seq? b)
@@ -61,6 +62,20 @@
                 (step x ps bs)))]
       (step op [] []))
     (vec out)))
+
+(defn walk
+  "Every operation under op's regions: [[OP PARENTS BLOCKS] ...] in the text's order, PARENTS the enclosing operations
+  (nearest last, op first), BLOCKS the enclosing blocks' ids (nearest last)."
+  [op]
+  (let [^java.util.IdentityHashMap m *walks*]
+    (if (and m (.startsWith (oname op) "unit."))
+      (or (.get m op) (let [w (walk-now op)] (.put m op w) w))
+      (walk-now op))))
+
+(defn every-op
+  "Every operation of FORMS, in the text's order, without the paths k/all-ops writes for a message."
+  [forms]
+  (into [] (mapcat (fn [x] (when (k/op? x) (cons x (map first (walk x)))))) forms))
 
 (defn uses
   "value -> [[OP OPERAND-INDEX] ...] over the operations ops."
@@ -121,7 +136,7 @@
    (let [t (chk/unq (un t))]
      (or (= :bool (:k t))
          (and (= :enum (:k t)) (not enum-byte-fault?)
-              (let [u (:under (rec-of recs t))] (and (map? u) (= :bool (:k (chk/unq u))))))))))
+              (let [u (un (:under (rec-of recs t)))] (and (map? u) (= :bool (:k (chk/unq u))))))))))
 (defn has-union? [recs t]
   (let [t (un t)]
     (case (:k t)
@@ -477,7 +492,7 @@
   holds them."
   [u]
   (let [forms (:forms u)
-        recs (into {} (for [[_ o] (k/all-ops forms) :when (= "type.layout" (oname o)) :let [a (attrs o)]] [(:c.key a) (:c.rec a)]))
+        recs (into {} (for [o (every-op forms) :when (= "type.layout" (oname o)) :let [a (attrs o)]] [(:c.key a) (:c.rec a)]))
         tus (filter #(and (k/op? %) (= "unit.tu" (oname %))) forms)
         tops (vec (for [t tus [o] (walk t) :when (#{"unit.defn" "unit.var"} (oname o))] o))
         file-types (reduce (fn [m o] (let [e (get-in (attrs o) [:c.sub [1]])] (update m (:name e) conj (:t e))))
@@ -506,7 +521,7 @@
   :undefined-callees {NAME N} :unit-ops N}."
   [u]
   (let [forms (:forms u)
-        recs (into {} (for [[_ o] (k/all-ops forms) :when (= "type.layout" (oname o)) :let [a (attrs o)]] [(:c.key a) (:c.rec a)]))
+        recs (into {} (for [o (every-op forms) :when (= "type.layout" (oname o)) :let [a (attrs o)]] [(:c.key a) (:c.rec a)]))
         tus (filter #(and (k/op? %) (= "unit.tu" (oname %))) forms)
         defs (vec (for [t tus :let [tu (:c.tu (attrs t))] [o] (walk t) :when (#{"unit.defn" "unit.var"} (oname o))] [tu o]))
         vasm (asm-volatile-ops u)
@@ -556,7 +571,7 @@
      :block-statics (reduce (fn [m [[kind cls] n]] (if (= kind :static) (update m (if (= cls :crt) :crt :go-variable) (fnil + 0) n) m))
                             {} (mapcat :local-objects rungs))
      :undefined-callees (frequencies (for [f rungs c (:callees f) :when (not (defined c))] c))
-     :unit-ops (count (k/all-ops forms))}))
+     :unit-ops (count (every-op forms))}))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; sizes and layouts, the checker's (over *ctx*'s records)
@@ -573,10 +588,16 @@
   "A unit.defn's name, type and body."
   [op]
   (let [a (attrs op) sub (get (:c.sub a) [1])]
-    {:name (:name sub) :t (:t sub) :op op}))
+    {:name (:name sub) :t (un (:t sub)) :op op}))
+
+(def ^:private wrapped? (boolean (some #(= "type-names" (System/getenv %)) ["CGO_FAULT" "C2R_FAULT"])))
+(defn- bare
+  "The type t alone: no qualifiers, nor the datum's wrapping (a checker's mark on it: cstruct's enc-meta). Fault type-names: the wrapped
+  one as it stands, which has no :k (test/core/kernel/object-refused-typedef-size.c)."
+  [t] (chk/unq (if wrapped? t (un t))))
 
 (defn vm-type? "Whether type t is variably modified (6.7.7: an array's length, or one within it, evaluated)." [t]
-  (let [u (chk/unq t)]
+  (let [u (bare t)]
     (case (:k u)
       :array (boolean (or (:vla u) (vm-type? (:of u)))) :ptr (vm-type? (:to u))
       (:struct :union) (boolean (:var-size (rec-of u)))
@@ -585,9 +606,9 @@
 (defn ctype
   "A C type map without its qualifiers, an enumeration as its compatible type."
   [t]
-  (let [t (chk/unq t)]
+  (let [t (bare t)]
     (if (= :enum (:k t))
-      (let [r (rec-of t) u (:under r)]
+      (let [r (rec-of t) u (un (:under r))]
         (if (map? u) (ctype u) (machine! "an enumeration without its compatible type")))
       t)))
 
@@ -595,7 +616,7 @@
   "Whether an object of type t has a size of the run time's: a VLA, GNU's structure or union holding one, an array of either
   (a pointer to one, variably modified too, has a pointer's)."
   [t]
-  (let [u (chk/unq t)]
+  (let [u (bare t)]
     (case (:k u)
       :array (boolean (or (:vla u) (dyn-type? (:of u))))
       (:struct :union) (boolean (:var-size (rec-of u)))
@@ -640,9 +661,9 @@
   "Whether t is a scalar's type: arithmetic (complex too), an enumeration's or a pointer's."
   [t] (#{:bool :char :schar :uchar :short :ushort :int :uint :long :ulong :llong :ullong :float :double :ptr :nullptr :enum
                       :ldouble :float64x :int128 :uint128 :float128 :dec32 :dec64 :dec128 :dec64x :complex}
-                    (:k (chk/unq t))))
+                    (:k (bare t))))
 
-(defn rec-key "The key of a record type's record in :recs." [t] (let [r (:rec (chk/unq t))] (when (and (seq? r) (= 'd/rec (first r))) (second r))))
+(defn rec-key "The key of a record type's record in :recs." [t] (let [r (:rec (bare t))] (when (and (seq? r) (= 'd/rec (first r))) (second r))))
 
 (defn unnamed-bits? "Whether member m is an unnamed bit-field (padding)." [m] (and (:bits m) (nil? (:name m))))
 
@@ -654,7 +675,7 @@
 (defn anonymous? "Whether member m has no name in C; a raiser that gives it one marks it :anon." [m] (or (nil? (:name m)) (boolean (:anon m))))
 (defn sub-named? "Whether member m is named nm, or an anonymous one holding nm." [m nm]
   (or (= nm (:name m))
-      (and (anonymous? m) (#{:struct :union} (:k (chk/unq (:t m)))) (boolean (some #(sub-named? % nm) (subs-of (chk/unq (:t m))))))))
+      (and (anonymous? m) (#{:struct :union} (:k (bare (:t m)))) (boolean (some #(sub-named? % nm) (subs-of (bare (:t m))))))))
 
 (defn char-array? "An array a string literal may initialize." [u]
   (and (= :array (:k u)) (contains? #{:char :schar :uchar :short :ushort :int :uint :long :ulong :bool} (:k (ctype (:of u))))))
@@ -846,7 +867,9 @@
   (cond (:init-list v) (mapcat list-values (remove :desig (:els v))) (or (nil? v) (:str v)) nil :else [v]))
 
 (defn init-node
-  "Initializer value v (a list, a string literal, a value) of type t as its node."
+  "Initializer value v (a list, a string literal, a value) of type t as its node; its :zeros the bytes [OFFSET LENGTH] a braced element was
+  given whole before a designator wrote into it again (`{ {}, .a.b = 3 }`), padding among them; its :flex the bytes the list gives the
+  flexible array member at its end, those of an element with no value (`{ }`) too, which no leaf tells of."
   [v t]
   (let [{:keys [whole? const?]} (:init *ctx*)
         ;; { "abc" } for a character array is "abc" (the walk's caller's to see at the object's own braces, as ci's builder does)
@@ -860,19 +883,25 @@
                                 (and *static-object* (map? x)) (list 'compound-lit x)
                                 :else x))
         value (fn [x] (if (and (seq? x) ('#{byte-string compound-lit} (first x))) (second x) x))
-        wt (walk-type t (HashMap.))
-        [evs] (chk/init-walk wt (form v) {:paths true :static *static-object* :ival identity :vtype (constantly nil) :refuse (fn [& msg] (apply machine! msg))
+        ;; (SPEC §15.63) a bit-field's designated value keeps its braces, `.b = { 3 }`: its one element. C2R_FAULT bits-braced: left out
+        leaf (fn leaf [x] (cond (not (and (seq? x) (= 'init (first x)))) (value x)
+                                (fault? "bits-braced") nil
+                                (next x) (leaf (second x))
+                                :else (machine! "a bit-field initialized by an empty list")))
+        wt (walk-type t (HashMap.)) flex (atom 0)
+        [evs] (chk/init-walk wt (form v) {:paths true :flex flex :static *static-object* :ival identity :vtype (constantly nil) :refuse (fn [& msg] (apply machine! msg))
                                           :whole? (fn [t x] (let [x (value x)] (and (map? x) (not (:str x)) (whole? (:raised t) x))))
                                           :const (fn const [x] (if (seq? x) (case (first x) init (every? const (rest x)) compound-lit (const? (second x)) true) (const? x)))})
+        zeros (vec (for [[k [at] n] evs :when (= :zero k)] [at n]))
         node (reduce (fn [x [n [k [_ at] _ y]]]
                        (case k
                          :zero x ; what stood there is in no event
                          :string (lay x at {:str (:str (value y)) :ord n})
-                         (:store :bits :copy) (if (nil? y) x (lay x at {:v (value y) :ord n})) ; (none: a scalar's `{}`, zero)
+                         (:store :bits :copy) (let [y (leaf y)] (if (nil? y) x (lay x at {:v y :ord n}))) ; (none: a scalar's `{}`, zero)
                          (machine! "an initializer's " (name k))))
                      (when (and (:init-list v) (#{:array :struct :union :vector} (:k wt))) {:tree {}})
                      (map-indexed vector evs))]
-    node))
+    (cond-> node (and (:tree node) (seq zeros)) (assoc :zeros zeros) (and (:tree node) (pos? (long @flex))) (assoc :flex @flex))))
 
 (defn held-values
   "Of vs, a list's leaves' values in their places' order, those a raiser must evaluate once, into a variable, each at the first leaf
@@ -1057,10 +1086,73 @@
   "The names of the file's objects op's function names, in a VLA's size too: one a machine function reads stays in crt."
   [op] (into (set (map second (file-obj-refs op))) (vla-names op)))
 
-(def ^:private pure-size-heads
-  "The heads of an array size's C form with no effect of their own: their operands decide. Any other, a call's too, may have one."
-  '#{+ - * / % << >> == != < <= > >= and or not bit-and bit-or bit-xor bit-not aget -> conv ? comma addr deref arbace.core/deref lit
-     real imag})
+;; type-body, a control of size-effect? (C2R_FAULT, CGO_FAULT): a structure's body unread
+(def ^:private body-fault? (boolean (some #(= "type-body" (System/getenv %)) ["CGO_FAULT" "C2R_FAULT"])))
+
+(defn- size-effect?
+  "Whether the C type form X, at PATH of a leaf whose checked parts are SUBS, holds an array size with an effect that C evaluates where the type stands (param-size-effect's words);
+  MODE :bodies: one in the body of a structure or union defined there alone, whose members' sizes cstruct raises nowhere (`(struct { char a[f ()]; } *)p`); :pointed: one below a pointer
+  or in a typeof alone (pointed-size-effect?)."
+  [subs x path & [mode]]
+  (let [vla? (fn [path] (let [t (:t (get subs path))] (and t (vm-type? t))))
+        volatile-read? (fn [path] (some (fn [[p r]] (and (map? r) (:lv r) (contains? (:q (if wrapped? (:t r) (un (:t r)))) :volatile) (vector? p) (<= (count path) (count p))
+                                                         (= path (subvec p 0 (count path)))))
+                                        subs))]
+    (letfn [(kids [f x path] (some (fn [[i y]] (f y (conj path i))) (rest (map-indexed vector x))))
+            (effect? [x path]
+              (let [x (un x)]
+                (when (seq? x)
+                  (let [h (un (first x))]
+                    (cond (and (symbol? h) (or (contains? cs/pure-size-heads h) (str/starts-with? (name h) ".-"))) (kids effect? x path)
+                          (#{'sizeof 'typeof 'alignof} h) (and (vla? (conj path 1)) (effect? (second x) (conj path 1)))
+                          (#{'sizeof-type 'offsetof} h) (in-type? (second x) (conj path 1) true)
+                          (#{'alignof-type 'c/id 'quote} h) false
+                          :else true)))))
+            (size? [n path]
+              (and (not= '* (un n)) (not (number? (un n))) (nil? (:v (get subs path)))
+                   (or (effect? n path) (volatile-read? path))))
+            ;; (a member's type is its name's tag; an unnamed one's stands alone)
+            (member? [m path ask?]
+              (let [md (when (and (seq? m) (= 'd/meta (first m))) (nth m 2 nil))]
+                (or (and (:tag md) (in-type? (:tag md) (conj path "^" :tag) ask?)) (in-type? m path ask?))))
+            ;; ASK?: the sizes of the arrays here, not those alone that MODE asks for
+            (in-type? [x path ask?]
+              (let [x (un x)]
+                (when (seq? x)
+                  (case (un (first x))
+                    array (or (and ask? (= 3 (count x)) (size? (second x) (conj path 1))) (in-type? (last x) (conj path (dec (count x))) ask?))
+                    (typeof typeof-unqual) (and (or ask? (= :pointed mode)) (vla? (conj path 1)) (effect? (second x) (conj path 1)))
+                    (const volatile restrict atomic _Nonnull __seg_gs __seg_fs typeof-type typeof-unqual-type) (in-type? (second x) (conj path 1) ask?)
+                    * (in-type? (second x) (conj path 1) (or ask? (= :pointed mode)))
+                    (struct union c/struct c/union)
+                    (when-not body-fault?
+                      (some (fn [[i y]] (when (vector? y) (some (fn [[j m]] (member? m (conj path i j) (or ask? (not= :pointed mode)))) (map-indexed vector y)))) (map-indexed vector x)))
+                    fn (in-type? (nth x 2 nil) (conj path 2) (or ask? (= :pointed mode))) ; (what a pointer to a function gives: `char (*(*f)(void))[g()]`; its prototype's sizes aren't evaluated)
+                    nil))))]
+      (in-type? x path (nil? mode)))))
+
+(defn- type-effect?
+  "size-effect? of MODE, asked of the type that the operation OP writes: a cast's, a compound literal's, a va_arg's, a query's, an object's or a block's definition's."
+  [op mode]
+  (let [a (attrs op) subs (:c.sub a) f (un (:c.form a)) in? (fn [x path] (boolean (size-effect? subs x path mode)))]
+    (case (oname op)
+      ("num.conv" "place.compound-lit" "unit.group") (in? (get (:c.data a) 1) [1])
+      "core.va-arg" (in? (get (:c.data a) 2) [2])
+      "core.query" (and (seq? f) (= 'sizeof-type (un (first f))) (in? (second f) [1]))
+      "place.local" (in? (:tag (nth (:c.form a) 2 nil)) ["^" :tag])
+      "type.tag" (in? (:c.form a) [])
+      "type.typedef" (in? (nth f 2 nil) [2])
+      false)))
+
+(defn body-size-effect?
+  "Whether the type that a cast, a compound literal, a va_arg or a block's definition OP writes defines a structure or union with a member's array size
+  of an effect, which C evaluates there and cstruct raises no operation of: a raiser that prints the operation loses it in silence."
+  [op] (type-effect? op :bodies))
+
+(defn pointed-size-effect?
+  "Whether the type that OP writes holds an array size of an effect below a pointer, `char (*q)[f ()]`, `struct { char (*a)[f ()]; }`, or in a typeof: what a raiser loses
+  that evaluates the sizes an object's own room needs and no other (cgo)."
+  [op] (type-effect? op :pointed))
 
 (defn param-size-effect
   "The first parameter of a definition whose declared type holds an array size with an effect, by name (a number for an unnamed
@@ -1069,39 +1161,26 @@
   loses the effect in silence. A size of a constant value has none, nor has what no evaluation reaches (a sizeof's or a typeof's
   operand of no variable length, a function type's prototype); a read of a volatile object is one."
   [op]
-  (let [a (attrs op) subs (:c.sub a) ps (un (get (:c.data a) 2))
-        vla? (fn [path] (let [t (:t (get subs path))] (and t (vm-type? t))))
-        volatile-read? (fn [path] (some (fn [[p r]] (and (map? r) (:lv r) (contains? (:q (:t r)) :volatile) (vector? p) (<= (count path) (count p))
-                                                         (= path (subvec p 0 (count path)))))
-                                        subs))]
-    (letfn [(kids [f x path] (some (fn [[i y]] (f y (conj path i))) (rest (map-indexed vector x))))
-            (effect? [x path]
-              (let [x (un x)]
-                (when (seq? x)
-                  (let [h (un (first x))]
-                    (cond (and (symbol? h) (or (contains? pure-size-heads h) (str/starts-with? (name h) ".-"))) (kids effect? x path)
-                          (#{'sizeof 'typeof 'alignof} h) (and (vla? (conj path 1)) (effect? (second x) (conj path 1)))
-                          (#{'sizeof-type 'offsetof} h) (in-type? (second x) (conj path 1))
-                          (#{'alignof-type 'c/id 'quote} h) false
-                          :else true)))))
-            (size? [n path]
-              (and (not= '* (un n)) (not (number? (un n))) (nil? (:v (get subs path)))
-                   (or (effect? n path) (volatile-read? path))))
-            (in-type? [x path]
-              (let [x (un x)]
-                (when (seq? x)
-                  (case (un (first x))
-                    array (or (and (= 3 (count x)) (size? (second x) (conj path 1))) (in-type? (last x) (conj path (dec (count x)))))
-                    (typeof typeof-unqual) (and (vla? (conj path 1)) (effect? (second x) (conj path 1)))
-                    (* const volatile restrict atomic typeof-type typeof-unqual-type) (in-type? (second x) (conj path 1))
-                    nil))))]
-      (when (vector? ps)
-        (some (fn [[i p]]
-                (let [m (when (and (seq? p) (= 'd/meta (first p))) (nth p 2 nil))]
-                  (if (:tag m)
-                    (when (in-type? (:tag m) [2 i "^" :tag]) (let [n (second p)] (str (if (seq? n) (second n) n))))
-                    (when (in-type? p [2 i]) i))))
-              (map-indexed vector ps))))))
+  (let [a (attrs op) subs (:c.sub a) ps (un (get (:c.data a) 2)) in-type? (partial size-effect? subs)]
+    (when (vector? ps)
+      (some (fn [[i p]]
+              (let [m (when (and (seq? p) (= 'd/meta (first p))) (nth p 2 nil))]
+                (if (:tag m)
+                  (when (in-type? (:tag m) [2 i "^" :tag]) (let [n (second p)] (str (if (seq? n) (second n) n))))
+                  (when (in-type? p [2 i]) i))))
+            (map-indexed vector ps)))))
+
+(defn local-size-effect?
+  "Whether a block's object, or a sizeof, holds in its type an array size with an effect that cstruct raises no operation of: every one but those a region holds, the sizes of the array
+  the declarator writes, or of the one its pointer leads to, `char (*t)[f()]`. gcc evaluates it where the declaration stands: `char (**t)[f()]`, `char (*const t)[f()]`, `typeof (char (*)[f()]) t`."
+  [op]
+  (let [a (attrs op) subs (:c.sub a) f (un (:c.form a)) query? (= "core.query" (oname op))
+        [x path] (if query? [(when (and (seq? f) (= 'sizeof-type (un (first f)))) (second f)) [1]] [(:tag (nth (:c.form a) 2 nil)) ["^" :tag]])
+        head (fn [x] (let [x (un x)] (when (seq? x) (un (first x)))))
+        under (fn [x path] (let [x (un x)] (if (and (= 'array (head x)) (= 3 (count x))) (recur (nth x 2) (conj path 2)) [x path])))]
+    (when (or (not query?) (seq (regions op)))
+      (let [[x path] (cond (empty? (regions op)) [x path] (= '* (head x)) (under (second (un x)) (conj path 1)) :else (under x path))]
+        (boolean (size-effect? subs x path))))))
 
 (defn param-slots
   "A definition's parameters by position, [place.param operation or nil, type]: nil for one with no name (C23 6.9.2p6: `int f(int,
@@ -1109,7 +1188,7 @@
   [op]
   (let [a (attrs op)
         ps (filterv #(= 'place.param (op-nm %)) (region-ops (first (regions op))))
-        ts (:params (or (:t (get (:c.sub a) [1])) (get (:c.sub a) [2])))
+        ts (:params (un (or (:t (get (:c.sub a) [1])) (get (:c.sub a) [2]))))
         fs (un (get (:c.data a) 2))
         fs (when (vector? fs) (filterv #(not (#{'& 'void} (un %))) fs))]
     (if (or (= (count ps) (count ts)) (not= (count fs) (count ts)))
@@ -1282,10 +1361,11 @@
             :else (conj out [:unknown t nm m])))))
 
 (defn- shared-type?
-  "Whether an object of type t is one other threads and signal handlers may see change, or has such a part: volatile or atomic."
+  "Whether an object of type t is one other threads and signal handlers may see change, or has such a part: volatile, atomic or in a
+  named address space (seg-gs-1225: no reference of Rust's reaches one)."
   [t]
   (let [t (un t)]
-    (boolean (or (some #{:volatile :atomic} (:q t))
+    (boolean (or (some #{:volatile :atomic :seg-gs :seg-fs} (:q t))
                  (case (:k t)
                    :array (shared-type? (:of t))
                    (:struct :union) (some #(shared-type? (:t %)) (:members (rec-of t)))
@@ -1317,7 +1397,7 @@
                   (fn [[op i]]
                     (let [n (oname op) r (first (results op)) a (attrs op)
                           other (fn [] (use! :other at op :detail n))
-                          volatile (fn [] (when (some #{:volatile :atomic} (:q (un (op-type (or (.get prod v) op))))) (use! :volatile at op)))]
+                          volatile (fn [] (when (some #{:volatile :atomic :seg-gs :seg-fs} (:q (un (op-type (or (.get prod v) op))))) (use! :volatile at op)))]
                       (if (= kind :ptr)
                         (case n
                           "flat.deref" [[:place r at]]
@@ -1455,9 +1535,11 @@
    "place.arrow" :access "place.init" :access "flat.load" :access "flat.store" :access "flat.update" :access
    "flat.addr" :still "flat.decay" :still "flat.deref" :still "flat.offset" :still "flat.ptr-diff" :still "flat.string" :still
    "num.arith" :still "num.bit-cast" :still "num.cmp" :still "num.conv" :still "num.not" :still "num.part" :still "num.unary" :still
-   "core.lit" :still "core.enum-ref" :still "core.init-list" :still "core.query" :still "core.generic" :still "core.label-addr" :still
+   "core.lit" :still "core.enum-ref" :still "core.init-list" :still "core.query" :still "core.label-addr" :still
    "core.hint" :still "core.return" :still "core.va-arg" :still
    "core.call" :call "core.builtin" :builtin "core.call-indirect" :unknown "core.form" :unknown "mach.asm" :unknown "scf.cleanup" :unknown
+   ;; an asm statement raised by its plan (cs/*asm-plan*), inside mach.asm's region: an address given names, the statement itself, its jumps
+   "mach.asm-bind" :still "mach.asm-run" :unknown "mach.asm-jump" :still
    "scf.and" :still "scf.or" :still "scf.if" :still "scf.elvis" :still "scf.comma" :still "scf.stmt-expr" :still "scf.scope" :still
    "scf.for" :still "scf.switch" :still "scf.case" :still "scf.default" :still "scf.break" :still "scf.continue" :still "scf.yield" :still
    "cf.br" :still "cf.label" :still "cf.indirect-br" :still})
@@ -1468,7 +1550,7 @@
   (let [made (fn [v] (.get prod v)) x (made (first (operands op)))]
     (boolean (if (= "place.arrow" (oname op))
                ;; a layout's member does not say what its structure is; the checker's type of a place does
-               (some (fn [[k t _ m]] (and (= k :load) (or (some #{:volatile :atomic} (:q (un t))) (shared-type? (:t m)))))
+               (some (fn [[k t _ m]] (and (= k :load) (or (some #{:volatile :atomic :seg-gs :seg-fs} (:q (un t))) (shared-type? (:t m)))))
                      (arrow-steps op (ptr-to (op-type x))))
                (or (nil? x) (shared-type? (op-type x)))))))
 
@@ -1778,9 +1860,9 @@
       (:struct :union) (let [r (rec-of recs to)]
                          (cond (nil? (:size r)) (found :incomplete-target)
                                (:var-size r) (found :variable-size)
-                               (some #{:volatile :atomic} (:q to)) (found :volatile)))
+                               (some #{:volatile :atomic :seg-gs :seg-fs} (:q to)) (found :volatile)))
       :array (if (or (:vla to) (not (integer? (:n to)))) (found :variable-size) (type-cause recs {:k :ptr :to (:of to)}))
-      (when (some #{:volatile :atomic} (:q to)) (found :volatile)))))
+      (when (some #{:volatile :atomic :seg-gs :seg-fs} (:q to)) (found :volatile)))))
 
 (def ^:private use-causes
   "The uses no shape allows: the pointer kept, or read as something other than its target."

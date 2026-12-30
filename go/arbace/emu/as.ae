@@ -18,7 +18,8 @@
   ^{:line 16} [^{:val 2} PermW 2]
   ^{:line 17} [^{:val 4} PermX 4]
 
-  ^{:line 19} [^{:val 8 :doc "PermCode marks a page x86i holds decoded instructions of: a store into it goes the slow way and invalidates them.\n"} PermCode 8])
+  ^{:line 19} [^{:val 8 :doc "PermCode marks a page x86i holds decoded instructions of: a store into it goes the slow way and invalidates them.\n"} PermCode 8]
+  [^{:val 16 :doc "PermSeen is PermR of a page whose reads are written down (Watch): a read there goes the slow way, and no other read asks.\n"} PermSeen 16])
 
 
 
@@ -45,6 +46,14 @@
 
 
 
+;; A kernel's machine (x86i's Sys, doc/asm/KERNEL-EMU-SURVEY.md) has page tables of its own: with P set the address space is what they
+;; say, crt's memory and the mappings unused, and the TLB holds what Page answers until Flush.
+(go/type Pager "Pager is a kernel's translation, behind the TLB: Page the page's bytes at addr (page-aligned or not) for an access of the kind\n(FaultRead, FaultWrite, FaultFetch) with the permissions the TLB may keep; no bytes and dev, a device answers there (Load, Store);\nno bytes and not dev, a fault.\n" (interface
+    (Page [^uint64 addr ^uint8 kind] :results [^{:tag (slice byte)} b ^uint8 perm ^bool dev])
+    (Load ^uint64 [^uint64 addr ^int size])
+    (Store [^uint64 addr ^int size ^uint64 v])))
+
+
 (go/type AS "AS is a process's address space.\n" (struct
     ^{:line 47 :tag (* crt/Mem)} M ^{:tag (slice vma)} vmas ^{:tag (map uint64 bool)} code ; sorted by base, disjoint (queue 311)
     ^{:line 48 :tag (array 256 tlbEntry)} tlb
@@ -59,8 +68,12 @@
     ^{:line 57 :tag bool :doc "Log, when set, records each store's address and size in Stores (the lockstep's step mode compares the bytes stored)\n"} Log
     ^{:line 58 :tag (slice uint64)} Stores
 
+    ^{:tag (func [^uint64 page] [bool]) :doc "Watch, when set, names the pages of a kernel's machine whose reads Loads records, an address and a size each; Flush after its answers change\n"} Watch
+    ^{:tag (slice uint64)} Loads
+
     ^{:tag bool :doc "files is whether a shared file mapping was ever made (hostMap): Swap asks for no other's sake.\n"} files
-    ^{:tag uint64 :doc "mgen is crt's Gen the TLB was emptied at (Sync).\n"} mgen))
+    ^{:tag uint64 :doc "mgen is crt's Gen the TLB was emptied at (Sync).\n"} mgen
+    ^{:tag Pager :doc "P is a kernel's translation (Pager); nil: a process's address space\n"} P))
 
 
 
@@ -73,6 +86,23 @@
   (set! (.-mgen a) (.-Gen (.-M a)))
   (range [i (.-tlb a)]
     (aset (.-tlb a) i (lit tlbEntry))))
+
+
+(go/method Flush "Flush empties the TLB (a kernel's machine: its tables or its privilege changed).\n" [^{:tag (* AS)} a] (.flush a))
+
+
+(go/method pagerFill "pagerFill makes the TLB entry of addr's page from the kernel's tables for an access of the kind: nil when a device answers\n(dev) or it faults.\n" [^{:tag (* AS)} a ^uint64 addr ^uint8 kind] :results [^{:tag (* tlbEntry)} e ^bool dev]
+  (let [(values b perm at) (.Page (.-P a) addr kind)]
+    (when (== b nil)
+      (return nil at))
+
+    (let [p (bit-and-not addr pageMask)]
+      (when (and (!= (.-Watch a) nil) (!= (bit-and perm PermR) 0) ((.-Watch a) p))
+        (set! perm (bit-or (bit-and-not perm PermR) PermSeen)))
+
+      (set! e (addr (aget (.-tlb a) (bit-and (>> p 12) 255))))
+      (set! @e (lit tlbEntry :page (+ p 1) :b b :perm perm))
+      (return e false))))
 
 
 (go/method Bus "Bus is whether the fault at addr, a write's or not, is a page past the end of the file mapped there, which the mapping's protection
@@ -289,6 +319,10 @@ allows: SIGBUS, BUS_ADRERR, where every other is SIGSEGV (emu-host-map-1225).
 
 
 ^{:go/end 240} (go/method Perm "Perm is the page's permissions (0: unmapped).\n" ^uint8 [^{:tag (* AS)} a ^uint64 addr]
+  (when (!= (.-P a) nil)
+    (let [(values _ pr _) (.Page (.-P a) addr FaultRead)]
+      (return pr)))
+
   (let [p (bit-and-not addr pageMask)
       (values pr _) (.lookup a p)]
     (when (aget (.-code a) p)
@@ -327,6 +361,10 @@ allows: SIGBUS, BUS_ADRERR, where every other is SIGSEGV (emu-host-map-1225).
 
 
 (go/method fill "fill makes e the TLB entry of the page p from crt's slab (slab: its bytes and its permissions), nil when unmapped.\n" ^{:tag (* tlbEntry)} [^{:tag (* AS)} a ^uint64 p ^{:tag (* tlbEntry)} e]
+  (when (!= (.-P a) nil)
+    (let [(values pe _) (.pagerFill a p FaultRead)]
+      (return pe)))
+
   (let [(values s pr) (.slab a p)]
     (when (and (!= s nil) (.-Bus s)) ; past its file's end, unless the file has the page by now: no entry kept, each access looks (emu-host-map-1225)
       (when (.PastFile (.-M a) p false)
@@ -359,9 +397,16 @@ allows: SIGBUS, BUS_ADRERR, where every other is SIGSEGV (emu-host-map-1225).
     (when (<= (+ o (conv uint64 size)) pageSize)
       (let [e (.entry a addr)]
         (when (or (== e nil) (== (bit-and (.-perm e) PermR) 0))
-          (set! (.-FaultAddr a) addr)
-          (set! (.-FaultKind a) FaultRead)
-          (return 0 false))
+          (if (and (!= e nil) (!= (bit-and (.-perm e) PermSeen) 0))
+            (set! (.-Loads a) (append (.-Loads a) addr (conv uint64 size)))
+            (do
+              (when (!= (.-P a) nil)
+                (when [(values _ _ dev) (.Page (.-P a) addr FaultRead)] dev
+                  (return (.Load (.-P a) addr size) true)))
+
+              (set! (.-FaultAddr a) addr)
+              (set! (.-FaultKind a) FaultRead)
+              (return 0 false))))
 
         ;; RV9+ (the speed): encoding/binary's little-endian reads, one load each (the bytes composed one by one before)
         (let [b (subslice (.-b e) o)]
@@ -377,12 +422,13 @@ allows: SIGBUS, BUS_ADRERR, where every other is SIGSEGV (emu-host-map-1225).
 
 
     (let [^uint64 v (zero uint64)]
-      (for [k (- size 1)] (>= k 0) (dec! k)
+      ;; upwards: the fault is the first byte's that cannot be read, as the processor reports it (ksim-1226, compared with KVM)
+      (for [k 0] (< k size) (inc! k)
         (let [(values x ok) (.Read a (+ addr (conv uint64 k)) 1)]
           (when (not ok)
             (return 0 false))
 
-          (set! v (bit-or (<< v 8) x))))
+          (set! v (bit-or v (<< x (* 8 k))))))
 
       (return v true))))
 
@@ -392,7 +438,12 @@ allows: SIGBUS, BUS_ADRERR, where every other is SIGSEGV (emu-host-map-1225).
   (range [_ p (lit (slice uint64) addr (- (+ addr (conv uint64 size)) 1))]
     (let [e (.entry a p)]
       (when (or (== e nil) (== (bit-and (.-perm e) PermW) 0))
-        (set! (.-FaultAddr a) p)
+        (when (!= (.-P a) nil)
+          (let [(values pe dev) (.pagerFill a p FaultWrite)]
+            (when (or (!= pe nil) dev)
+              (continue))))
+
+        (set! (.-FaultAddr a) (max addr (bit-and-not p pageMask)))
         (set! (.-FaultKind a) FaultWrite)
         (return false))))
   true)
@@ -439,9 +490,18 @@ between processes (doc/core/LIMITS.md).
     (when (<= (+ o (conv uint64 size)) pageSize)
       (let [e (.entry a addr)]
         (when (or (== e nil) (== (bit-and (.-perm e) PermW) 0))
-          (set! (.-FaultAddr a) addr)
-          (set! (.-FaultKind a) FaultWrite)
-          (return false))
+          (let [dev false]
+            (when (!= (.-P a) nil)
+              (set! (values e dev) (.pagerFill a addr FaultWrite)))
+
+            (when dev
+              (.Store (.-P a) addr size v)
+              (return true))
+
+            (when (or (== (.-P a) nil) (== e nil))
+              (set! (.-FaultAddr a) addr)
+              (set! (.-FaultKind a) FaultWrite)
+              (return false))))
 
         (when (and (!= (bit-and (.-perm e) PermCode) 0) (!= (.-OnCode a) nil))
           ((.-OnCode a) (bit-and-not addr pageMask))

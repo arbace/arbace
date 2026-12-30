@@ -1,0 +1,141 @@
+(ns core.kernel.a64-texts
+  "bin/core-kernel c2r-objects-a64: the fixtures test/core/kernel/a64-ID.c printed for aarch64 (doc/core/SPEC.md §15.69) and their texts held to the lines
+  of their heads, in one process:
+    /* c2r-text: WORDS */       the Rust text holds WORDS (c2r-no-text: does not)
+    /* c2r-refuses: NAME WORDS */  the function NAME is not printed, its class and reason, `CLASS: WHY`, hold WORDS; without such a line the unit is printed whole
+    /* c2r-left: NAME WORDS */  the unit is printed as with C2R_LEAVE=1, whole but for the functions of such lines, which are left in C, and no others; its reason holds WORDS
+    /* c2r-printed: NAMES */    of a unit with such lines, the functions printed, and no others
+    /* c2r-machine: FACT */     with that one fact of the machine (arbace.c.target) set to x86-64's, the unit is another text, or none
+    /* c2r-flags: OPTIONS */    with these options too
+    /* c2r-mutant: FAULT */     with C2R_FAULT=FAULT, too
+    /* c2r-gcc-object: FILE */  with gcc's object FILE of the unit (test/core/kernel/, its sums beside it; SPEC.md §15.55); with one option more the unit is refused: another command line
+    /* c2r-accepted: FUNCTION CALLEE WHICH CALLERS ABSENT */  a row of the table a64-ID.accepted.tsv without its line, these rows and no others, all counted in the unit's row (WHICH `read`: by c2r's reading alone)
+    /* c2r-agreed: N */         of a unit with gcc's object, the assertions that c2r's own reading leaves out too, by the unit's row
+    /* c2r-place: FUNCTION CALLEE HOW */  a row of the table a64-ID.traps.tsv without its line, these and no others: where the call of an assertion is left out and its place is in the text, HOW `trap` or `empty`; the traps counted in the unit's row
+    /* c2r-proof: FUNCTION CALLEE ARGUMENT PROOF NAMES */  a row of the table a64-ID.proofs.tsv without its line, these and no others: which proof a call has that hands a constant; `none`: no such table
+    /* c2r-lost: FUNCTIONS */   the functions with a size that gcc may know and c2r doesn't (the rows `lost` of a64-ID.sizes.tsv), counted in the unit's row
+    /* c2r-refuses-unit: WORDS */  the unit is refused, its row says WORDS
+    /* c2r-mutant-refused: FAULT WORDS */  with C2R_FAULT=FAULT the unit isn't printed whole, and its row, a function's reason or what c2r says of the unit holds WORDS
+    /* c2r-mutant-shim: FAULT WORDS */  with C2R_FAULT=FAULT the unit has a C shim that holds WORDS, and without it it has none that does
+    /* c2r-says: WORDS */  the unit's line ends in WORDS
+    /* c2r-mutant-ends: FAULT WORDS */  with C2R_FAULT=FAULT it ends in WORDS
+    /* c2r-mutant-says: FAULT WORDS */  with C2R_FAULT=FAULT the unit's line says WORDS, and without it it doesn't
+    /* c2r-beside: FAULT N THREADS */  with C2R_FAULT=FAULT the unit is printed whole, and so are N copies of it that THREADS threads raise at once, each the same as the one alone
+  A line `c2r-` of another key or shape is a fault, and a control (c2r-machine, c2r-mutant and its kin) counts only where the fixture's own lines held without it.
+  No gcc, no rustc: what the Rust text does no one has asked here. Besides: what a unit's options may say, and that no fact is asked unbound."
+  (:require [arbace.kernel.c2r :as c2r] [arbace.c.target :as tgt] [arbace.string :as str] [arbace.repr.c.host :as host] arbace.kernel.c2r.asm [arbace.kernel.c2r.asm64 :as gasm64]))
+
+(def ^:private faults '[arbace.kernel.c2r/fault arbace.kernel.c2r.asm/fault arbace.kernel.c2r.asm64/fault arbace.kernel.c2r.operand/fault])
+(defn- fault! [m] (doseq [s faults] (alter-var-root (ns-resolve (symbol (namespace s)) (symbol (name s))) (constantly m))))
+
+(def ^:private flags ["--target=aarch64-linux-gnu" "-std=gnu11" "-ffreestanding" "-mgeneral-regs-only"])
+
+(defn- heads "The WORDS of the lines /* c2r-KEY: WORDS */ of the text S." [s key]
+  (mapv second (re-seq (re-pattern (str "(?m)^/\\* c2r-" key ": (.*) \\*/$")) s)))
+
+;; the keys read here, and those of --gcc alone
+(def ^:private head-line
+  (re-pattern (str "/\\* c2r-(?:(?:text|no-text|refuses|left|printed|machine|flags|mutant|gcc-object|accepted|agreed|place|proof|lost|refuses-unit|mutant-refused|mutant-shim|says|mutant-ends|mutant-says|beside"
+                   "|gcc-refuses|gcc-made-of|plan-mutants|plan-apart): .*|gcc-sums-as-if) \\*/")))
+
+(defn -main [root out & ids]
+  (tgt/strict!)
+  (.mkdirs (java.io.File. (str out)))
+  (let [bad (atom 0) n (atom 0)
+        say (fn [ok what] (swap! n inc) (when-not ok (swap! bad inc)) (println (str (if ok "   ok   " "   FAIL ") what)))
+        dir (str root "/test/core/kernel")
+        ids (or (seq ids) (sort (keep #(second (re-matches #"a64-([a-z0-9-]+)\.c" (str %))) (.list (java.io.File. dir)))))
+        gcc-of (fn [id] (when-let [o (first (heads (slurp (str dir "/a64-" id ".c")) "gcc-object"))] (str dir "/" o)))
+        left-of (fn [id] (map #(str/split % #" " 2) (heads (slurp (str dir "/a64-" id ".c")) "left")))
+        raise (fn [id sub opts change]
+                (let [d (str out "/" sub) [m opts] (c2r/unit-machine opts)]
+                  (.mkdirs (java.io.File. d))
+                  (doseq [k ["rs" "shim.c" "fns.tsv" "asm.tsv" "accepted.tsv" "sizes.tsv" "traps.tsv" "proofs.tsv" "left.tsv"]] (.delete (java.io.File. (str d "/" id "." k))))
+                  (let [row* (atom nil) said (java.io.StringWriter.)
+                        row (try (binding [*out* said tgt/*target* m c2r/*leave* (boolean (seq (left-of id)))]
+                                   (let [h (host/target-host root)]
+                                     (binding [tgt/*target* (change m)] (mapv str (reset! row* (c2r/object-unit h root d id (str dir "/a64-" id ".c") opts nil nil (when (not= sub "options") (gcc-of id))))))))
+                                 (catch Throwable e ["error" (str e)]))
+                        text (fn [k] (let [f (java.io.File. (str d "/" id "." k))] (when (.exists f) (slurp f))))]
+                    (with-meta {:row row :rs (text "rs") :shim (text "shim.c") :left (text "left.tsv") :fns (text "fns.tsv") :accepted (text "accepted.tsv") :places [(:traps (meta @row*)) (text "traps.tsv")] :proofs (text "proofs.tsv") :agreed (:agreed (meta @row*)) :counts (+ (long (or (:accepted (meta @row*)) 0)) (long (or (:read (meta @row*)) 0)) (long (or (:inlined (meta @row*)) 0)))
+                     :lost (when (seq (heads (slurp (str dir "/a64-" id ".c")) "lost")) [(:lost (meta @row*)) (text "sizes.tsv")])} {:said (str said)}))))]
+    (doseq [id ids]
+      (let [c (slurp (str dir "/a64-" id ".c")) flags (into flags (mapcat #(str/split % #" ") (heads c "flags"))) p (raise id "base" flags identity)
+            fns (into {} (for [l (str/split-lines (or (:fns p) "")) :let [[f _ _ cls why] (str/split l #"\t" -1)]] [f [cls why]]))
+            refuses (map #(str/split % #" " 2) (heads c "refuses")) texts (heads c "text") before @bad
+            ends? (fn [q w] (some #(and (str/starts-with? % (str "c2r: " id ": ")) (str/ends-with? % w)) (str/split-lines (str (:said (meta q))))))]
+        (doseq [l (str/split-lines c) :when (and (re-find #"^\s*/\* c2r-" l) (not (re-matches head-line l)))] (say false (str id ": a line not read: " l)))
+        (when (or (gcc-of id) (seq (heads c "accepted")))
+          (let [got (sort (for [l (remove str/blank? (str/split-lines (or (:accepted p) ""))) :let [[f g _ & more] (str/split l #"\t" -1)]] (str/join " " (concat [f g] (take 3 more)))))]
+            (say (and (= got (sort (heads c "accepted"))) (or (not= "ok" (first (:row p))) (= (:counts p) (count got)))) (str id ": assertions left out: " (str/join "; " got)))))
+        (when (gcc-of id)
+          (let [q (raise id "words" (conj flags "-fno-tree-dce") identity)]
+            (say (and (= "error" (first (:row q))) (str/includes? (peek (:row q)) "by its sums")) (str id ": with an option more: " (peek (:row q))))))
+        (when-let [w (first (heads c "agreed"))] (say (= w (str (:agreed p))) (str id ": by c2r's own reading and gcc's object alike: " (:agreed p))))
+        (when-let [w (seq (sort (heads c "place")))]
+          (let [[k t] (:places p) got (sort (for [l (str/split-lines (or t "")) :let [[f g _ how] (str/split l #"\t" -1)]] (str f " " g " " how)))]
+            (say (and (= w got) (or (not= "ok" (first (:row p))) (= k (count (filter #(str/ends-with? % " trap") got))))) (str id ": places of calls left out: " (str/join "; " got)))))
+        (when-let [w (seq (sort (heads c "proof")))]
+          (let [got (or (seq (sort (for [l (str/split-lines (or (:proofs p) "")) :when (not= "" l) :let [[f _ & more] (str/split l #"\t" -1)]] (str/join " " (cons f more))))) ["none"])]
+            (say (= w got) (str id ": the proofs of constants handed: " (str/join "; " got)))))
+        (when-let [w (first (heads c "lost"))]
+          (let [[k t] (:lost p) got (sort (for [l (str/split-lines (or t "")) :let [[f _ _ how] (str/split l #"\t" -1)] :when (= "lost" how)] f))]
+            (say (and (= got (sort (str/split w #" "))) (= k (count got))) (str id ": sizes that gcc may know and c2r doesn't: " k ": " (str/join " " got)))))
+        (if-let [w (first (heads c "refuses-unit"))]
+          (say (and (= "error" (first (:row p))) (str/includes? (peek (:row p)) w)) (str id ": the unit refused: " (peek (:row p))))
+        (if (seq refuses)
+          (do (say (= "partial" (first (:row p))) (str id ": a unit of refused functions: " (first (:row p))))
+              (doseq [[f w] refuses :let [[cls why] (get fns f)]] (say (and cls (not= "-" cls) (str/includes? (str cls ": " why) w)) (str id ": " f ": " cls ": " (subs (str why) 0 (min 150 (count (str why)))))))
+              (let [got (sort (for [[f [cls]] fns :when (= "-" cls)] f)) want (sort (mapcat #(str/split % #" ") (heads c "printed")))]
+                (say (= got want) (str id ": printed: " (str/join " " got)))))
+          (say (and (= "ok" (first (:row p))) (= "same" (nth (:row p) 10 nil))) (str id ": " (first (:row p)) ", the round trip " (nth (:row p) 10 nil) ", " (count fns) " functions " (peek (:row p))))))
+        (when-let [left (seq (left-of id))]
+          (let [got (into (sorted-map) (for [l (str/split-lines (or (:fns p) "")) :let [[f rung _ _ why] (str/split l #"\t" -1)] :when (= "C" rung)] [f why]))]
+            (say (= (keys got) (sort (map first left))) (str id ": left in C: " (str/join " " (keys got))))
+            (doseq [[f w] left] (say (str/includes? (str (get got f)) w) (str id ": " f " in C: " (get got f))))))
+        (when (:rs p) (say (and (:left p) (= (str/blank? (:left p)) (nil? (:shim p)))) (str id ": what the C shim holds: " (if (:left p) (count (remove str/blank? (str/split-lines (:left p)))) "no table of") " rows, " (if (:shim p) "a shim" "no shim"))))
+        (doseq [w texts] (say (str/includes? (str (:rs p)) w) (str id ": the text holds " w)))
+        (doseq [w (heads c "no-text")] (say (and (:rs p) (not (str/includes? (:rs p) w))) (str id ": the text holds no " w)))
+        (doseq [w (heads c "says")] (say (ends? p w) (str id ": the unit's line ends in " w)))
+        (let [right? (or (= before @bad) (= "controls" (System/getenv "C2R_LISTS_FAULT")))
+              say (fn [ok what] (if right? (say ok what) (say false (str what ": not judged, the fixture is wrong without it"))))]
+        (doseq [k (map read-string (heads c "machine"))]
+          (let [q (raise id (str "machine" k) flags #(assoc % k (get-in tgt/targets [:x86-64 k])))]
+            (say (not= (dissoc p :row) (dissoc q :row)) (str id ": with x86-64's " k ": " (if (:rs q) "another text" (str (first (:row q)) " " (peek (:row q))))))))
+        (doseq [m (heads c "mutant")]
+          (fault! m)
+          (let [q (raise id m flags identity)] (fault! nil) (say (not= (dissoc p :row) (dissoc q :row)) (str id ", mutant " m ": another text or table"))))
+        (doseq [[m w] (map #(str/split % #" " 2) (heads c "mutant-refused"))]
+          (fault! m)
+          (let [q (raise id m flags identity)] (fault! nil)
+            (say (and (not= "ok" (first (:row q))) (some #(str/includes? (str %) w) [(peek (:row q)) (:fns q) (:said (meta q))])) (str id ", mutant " m ": " (first (:row q)) ", says " w))))
+        (doseq [[m w] (map #(str/split % #" " 2) (heads c "mutant-shim"))]
+          (fault! m)
+          (let [q (raise id m flags identity) held? #(str/includes? (str (:shim %)) w)] (fault! nil) (say (and (held? q) (not (held? p))) (str id ", mutant " m ": the C shim holds " w))))
+        (doseq [[m w] (map #(str/split % #" " 2) (heads c "mutant-ends"))]
+          (fault! m)
+          (let [q (raise id m flags identity)] (fault! nil) (say (and (ends? q w) (not (ends? p w))) (str id ", mutant " m ": the unit's line ends in " w))))
+        (doseq [[m w] (map #(str/split % #" " 2) (heads c "mutant-says"))]
+          (fault! m)
+          (let [q (raise id m flags identity) says? #(str/includes? (str (:said (meta %))) w)] (fault! nil) (say (and (says? q) (not (says? p))) (str id ", mutant " m ": the unit's line says " w)))))
+        (doseq [w (heads c "beside") :let [[m k t] (str/split w #" ") [k t] [(parse-long k) (parse-long t)]]]
+          (fault! m)
+          (let [alone (raise id m flags identity) left (atom (range k)) told (atom [])
+                go (fn [] (loop [] (when-let [i (first (first (swap-vals! left rest)))] (let [q (raise id (str m "-" i) flags identity)] (swap! told conj [q (:said (meta q))])) (recur))))
+                _ (doseq [x (doall (repeatedly t #(future (go))))] @x) odd (count (remove #(= % [alone (:said (meta alone))]) @told))]
+            (fault! nil) (say (and (= "ok" (first (:row alone))) (= k (count @told)) (zero? odd)) (str id ", with " m ": " (first (:row alone)) " alone, " odd " of " (count @told) " otherwise beside each other in " t " threads"))))
+        (say (= p (raise id "base" flags identity)) (str id ": printed again, the same"))))
+    ;; the immediates each constraint takes, as gcc answered (--gcc asks it again)
+    (let [rows (for [l (str/split-lines (slurp (str dir "/a64-imms.tsv"))) :when (not (str/starts-with? l "#"))] (str/split l #"\t"))
+          off (for [[t v ls] rows :let [g (apply str (filter #(gasm64/imm-fits? (str %) (bigint v)) "IJKLMNZ"))] :when (not= ls (if (= "" g) "-" g))] [t v ls g])]
+      (say (and (< 600 (count rows)) (empty? off)) (str (count rows) " constants under seven constraints as gcc takes them" (when (seq off) (str ": but " (vec (take 3 off)))))))
+    ;; what the options say of the machine
+    (let [id (first ids) row (fn [opts] (:row (raise id "options" opts identity)))
+          r1 (row ["--target=aarch64-linux-gnu" "-std=gnu11"]) r2 (row (conj flags "-mno-red-zone"))]
+      (say (and (= "refused" (first r1)) (str/includes? (peek r1) "without -mgeneral-regs-only")) (str "without -mgeneral-regs-only: " (peek r1)))
+      (say (and (not= "ok" (first r2)) (str/includes? (str r2) "-mno-red-zone")) (str "an option of x86-64's: " (first r2) " " (peek r2)))
+      (say (try (c2r/unit-machine ["--target=riscv64-linux-gnu"]) false (catch Throwable _ true)) "a machine not known is an error")
+      (say (= [:x86-64 ["-O2"]] (let [[m o] (c2r/unit-machine ["-O2"])] [(:name m) o])) "no --target: x86-64")
+      (say (try (tgt/target :wchar) false (catch Throwable e (boolean (:c/no-target (ex-data e))))) "a fact asked with no machine bound is an error"))
+    (println (str "core.kernel c2r-objects-a64: " (count ids) " fixtures, " @n " answers, " @bad " failed"))
+    (shutdown-agents) (System/exit (if (zero? @bad) 0 1))))

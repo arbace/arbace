@@ -52,6 +52,7 @@
          :c.read "on a top-level form ci's check-read rewrote (build/lower-asms, patch-fmt-fp): the reader's form, as data"
          :c.inserted "on a top-level form ci's check-read added (patch-fmt-fp's declaration of __ci_fmt_fp): no reader's form"
          :c.wrap "on an expression statement's operation: its c/expr form's attributes"
+         :c.choose "[ATTRIBUTES ...]: on the operation of an operand __builtin_choose_expr or _Generic chose, the form's own (its condition and what was not chosen in :c.data), the inner call's first"
          :c.var "on a place.local of a c/var form: the form's attributes (place.local's own are the declarator's)"
          :c.pair "on a place.local of a binding pair (a declarator and its initializer)"
          :c.bind "on a let's scf.scope: its binding vector's length, the first items of its region"
@@ -66,11 +67,12 @@
          :c.std "unit.tu: the standard" :c.unsigned-char "unit.tu: -funsigned-char" :c.no-builtin "unit.tu: -fno-builtin"
          :c.trapv "unit.tu: -ftrapv, when the unit has it" :c.common "unit.tu: -fcommon, when the unit has it"
          :c.gnu89-inline "unit.tu: -fgnu89-inline (true) or -fno-gnu89-inline (false), when the unit has one"
+         :c.space "unit.tu: a named address space (__seg_gs) the unit's types name, when they do"
          :c.cdtors "unit.tu: the constructors and destructors, the checker's list ([[NAME {:ctor PRIORITY :dtor PRIORITY} ...] ...]), when there are any"
          :c.ns "unit.tu: the file's namespace" :c.file "unit.tu: its c/file form"
          :c.key "type.layout: its record's number" :c.rec "type.layout: the record"
          :c.name "place.param: the parameter's name"
-         :c.assoc "core.generic: each association's type name (:c.type-name), metadata and results"
+         :c.assoc "in a :c.choose of a _Generic: the chosen association's type name (:c.type-name), metadata and results"
          :c.builtin "on a core.lit of a builtin's name used as a value"
          :implicit "true on a load, a decay or a conversion C applies implicitly: the printers drop it"
          :c.fold "true on an inner step of an operator's fold (a + b + c): no form of its own, its operands the outer form's"
@@ -113,8 +115,8 @@
   {:name core.enum-ref :candidates [core/const] :forms ["an enumerator's identifier"] :family :value :control #{}
    :operands [] :result :value :regions [] :rule :lit :doc "an enumeration constant: its value and type"}
   {:name num.conv :candidates [num/conv flat/ptr-int flat/int-ptr] :forms [conv "an implicit conversion"] :family :value :control #{}
-   :operands [[:optional :value]] :result :value-or-none :regions [[:optional :operand]] :rule :conv
-   :doc "a conversion to :c.type: a cast (conv; to void: its operand in a region), or with :implicit one C applies (promotion, usual arithmetic, as if by assignment, default argument promotion)"}
+   :operands [[:optional :value]] :result :value-or-none :regions [[:rest :operand]] :rule :conv
+   :doc "a conversion to :c.type: a cast (conv; to void: its operand in a region; to a variably modified type: a region each size with an effect, evaluated before), or with :implicit one C applies (promotion, usual arithmetic, as if by assignment, default argument promotion)"}
   {:name num.arith :candidates [num/int num/float] :forms [+ - * / % << >> bit-and bit-or bit-xor] :family :value :control #{:unwind} :overflow :wrap
    :operands [:value :value] :result :value :regions [] :rule :arith
    :doc "a binary operator at the operation's type (:c.type): both operands of that type (a shift's count any integer type); signed overflow wraps (gcc -O0's, CRS9 (b)); integer division by zero traps"}
@@ -136,9 +138,6 @@
   {:name core.query :candidates [core/const] :forms [sizeof alignof sizeof-type alignof-type offsetof types-compatible? classify-type has-attribute?]
    :family :value :control #{} :operands [] :result :value :regions [[:rest :unevaluated]] :rule :lit
    :doc "a constant the checker computed from a type or an unevaluated operand (:value; a VLA's sizeof evaluates its region; sizeof a VLA's type name its sizes, a region each, outermost first)"}
-  {:name core.generic :candidates [] :forms [generic] :family :value :control #{} :operands [] :result :value-or-none
-   :regions [:controlling [:rest :association]] :recursive true :rule :generic
-   :doc "_Generic: its controlling expression's region (unevaluated; none when a type name controls), then each association's value's region; :c.assoc each association's type name and metadata; the checker's choice its result"}
   {:name core.init-list :candidates [core/tuple] :forms [init] :family :value :control #{} :operands [[:rest :value]] :result :value :regions []
    :rule :init-list :doc "an initializer list: its elements' values in order, :c.designators where the form writes them"}
   {:name core.label-addr :candidates [core/const] :forms [label-addr] :family :value :control #{} :operands [] :result :value :regions []
@@ -182,11 +181,11 @@
    :effects [[:write :default [:operand 0]]] :operands [:place :value] :result :none :regions [] :rule :init
    :doc "the initializer's value stored in its object (aggregates by the checker's filling, 6.7.11)"}
   {:name place.compound-lit :candidates [flat/stack-alloc core/tuple] :forms [compound-lit] :family :place :control #{}
-   :effects [[:alloc :default :op] [:write :default :op]] :operands [[:rest :value]] :result :place :regions [] :rule :init
-   :doc "(T){...}: an object initialized by its list (static storage at file scope or with :static)"}
+   :effects [[:alloc :default :op] [:write :default :op]] :operands [[:rest :value]] :result :place :regions [[:rest :operand]] :rule :init
+   :doc "(T){...}: an object initialized by its list (static storage at file scope or with :static); its type's sizes as num.conv's"}
   {:name core.va-arg :candidates [core/varargs] :forms [va-arg] :family :place :control #{:unwind}
-   :effects [[:read :default [:operand 0]] [:write :default [:operand 0]]] :operands [:place] :result :place :regions [] :rule :va-arg
-   :doc "the next variadic argument's place at :c.type, the va_list advanced; its value is flat.load's"}
+   :effects [[:read :default [:operand 0]] [:write :default [:operand 0]]] :operands [:place] :result :place :regions [[:rest :operand]] :rule :va-arg
+   :doc "the next variadic argument's place at :c.type, the va_list advanced; its type's sizes as num.conv's; its value is flat.load's"}
   ;; unknown
   {:name core.call :candidates [core/call] :forms ["a call of a function by its name" c/call] :family :place :control #{:capture :suspend :unwind} :effects :unknown
    :operands [[:rest :value]] :result :value-or-none :regions [] :sequenced :call :rule :call

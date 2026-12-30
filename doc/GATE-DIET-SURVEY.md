@@ -942,7 +942,11 @@ and the table, so gate-tests' key does not take `bin/` whole.
 **Shared by key: musl's forms.** `bin/lib/ci/musl read` takes the main checkout's `.tmp/shared/ci-musl-forms/KEY` when it is there
 and whole (its key, its index listing its units), copying 11 MiB in place of the read that cost a worktree 5 h on 2026-11-13, and
 publishes its own after a read, through a temporary name. The forms hold no checkout path. The clean run's clone neither takes nor
-publishes (`CI_MUSL_NO_SHARED`). `test/c/musl-lock-test.bash` gains the case and keeps its first three cases on their own copy.
+publishes (`CI_MUSL_NO_SHARED`). A limit, found on 2026-12-26: beside the forms the copy holds `index.edn`, which `arbace.c.musl/index` makes with four functions
+of the checker (`decl-meta`, `asm-label`, `decl-attr-items`, `cleanup-handlers`, `arbace/c/check.ae`), and the key doesn't hold that file:
+the forms are the key's, but after a change to one of the four the index of a copy there is the old one, and nothing says so. Then the
+index must be made again (minutes, no unit is read), or the key take the file in, at the price of a whole read at each change of the
+checker. `test/c/musl-lock-test.bash` gains the case and keeps its first three cases on their own copy.
 j2g's and repr/go's hosts (197 MiB a worktree, §3.1) were left: their scripts are in `gate_key`.
 
 **records-check (GDS15 (a)).** `bin/records-check` (`records.check`, `test/records/check.ae`; essential step `records-check` on stage

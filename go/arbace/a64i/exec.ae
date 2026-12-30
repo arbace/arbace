@@ -267,9 +267,14 @@
               (set! (.-PC c) (.-Target in)))))
 
         (case [OpBR OpRET]
-          (set! (.-PC c) (.reg c (.-Rn in) false)))
+          (set! (.-PC c) (.reg c (.-Rn in) false))
+          (when (and (!= (.-Sys c) nil) (!= (>> (+ (>> (.-PC c) 55) 1) 1) 0))
+            (set! (.-PC c) (.target (.-Sys c) (.-PC c)))))
         (case [OpBLR]
           (let [t (.reg c (.-Rn in) false)]
+            (when (and (!= (.-Sys c) nil) (!= (>> (+ (>> t 55) 1) 1) 0))
+              (set! t (.target (.-Sys c) t)))
+
             (aset (.-X c) 30 (+ pc 4))
             (set! (.-PC c) t)))
         (case [OpCSEL OpCSINC OpCSINV OpCSNEG]
@@ -419,7 +424,14 @@
           (.flagM c in))
         (case [OpSVC]
           (.svc c))
-        (case [OpHINT OpBARRIER])
+        (case [OpHINT] ; yield, wfe: with other processors, one's turn
+          (when (and (!= (.-Sys c) nil) (!= (.-Peers (.-Sys c)) nil))
+            (switch (.-Sys in)
+              (case [1]
+                (set! (.-Away (.-Sys c)) AwayYield))
+              (case [2]
+                (set! (.-Away (.-Sys c)) AwayEvent)))))
+        (case [OpBARRIER])
         (case [OpCLREX]
           (set! (.-exclValid c) false))
         (case [OpMRS]
@@ -621,6 +633,12 @@
         (when [(set! (values addr wb ok) (.address c in))] (not ok)
           (return))))
     (let [pair (or (== (.-Op in) OpLDP) (== (.-Op in) OpSTP))]
+      (when (!= (bit-and addr (- n 1)) 0)
+        (let [total n]
+          (when pair
+            (set! total * 2))
+          (when (not (.sound c addr n total (and (!= (.-Op in) OpLDR) (!= (.-Op in) OpLDRLIT) (!= (.-Op in) OpLDP))))
+            (return))))
       (switch (.-Op in)
         (case [OpLDR OpLDRLIT OpLDP]
           (let [(values lo hi ok) (.elemLoad c addr (.-Size in))]
@@ -679,7 +697,7 @@
       (.raise c SIGBUS ":sp-alignment")
       (return 0 false))
     (let [addr (+ base (conv uint64 (.-Imm in)))]
-      (return addr (.aligned c addr total)))))
+      (return addr (and (.aligned c addr total) (.sound c addr total total false))))))
 
 
 
@@ -862,6 +880,9 @@
   (let [x (.reg c (.-Rd in) false)]
     (when (== (.-Sys in) 4)
       (let [base (bit-and-not x (- dczBlock 1))]
+        (when (and (!= (.-Sys c) nil) (.rough (.-Sys c) base 0 dczBlock))
+          (.unaligned c x true)
+          (return))
         (when (not (.Probe (.-AS c) base (conv int dczBlock)))
           (.segvW c x)
           (return))

@@ -1,0 +1,935 @@
+(ns arbace.kernel.native.obj-i386
+  "i386's part of a relocatable object (k16-1227; doc/core/KERNEL-HOST-SURVEY.md §13): the table arbace.kernel.native.obj asks as its *side*.
+
+  A function is not written by the shared templates, whose slots are words of 64 bits: `emit` lowers the structured operations to instructions
+  over registers without number (a value one of its own, a place one it keeps), whose addresses, constants and comparisons stay open until an
+  instruction takes them; works them over (peep); gives them the machine's seven (color: moves joined where nothing is lost, then a coloring, what
+  finds none in the frame); and writes them with the frame off ESP. No instruction is past the i386.
+
+  An instruction is [OP D S ...]; an operand a register's number (0 to 7 the machine's, EAX ECX EDX EBX ESP EBP ESI EDI), [:i N SYMBOL] an
+  immediate, or [:m {:b BASE :x INDEX :s SCALE :d DISPLACEMENT :y SYMBOL :at :frame|:params}] memory.
+
+  The convention is gcc's under -mregparm=N: the first N words in EAX, EDX, ECX, then the stack, from right to left; the result in EAX (two words:
+  EDX and EAX); EBX, ESI, EDI and EBP kept. What it hasn't is refused by name: floating values, an aggregate by value, atomics, computed goto."
+  (:require [arbace.asm.amd64.obj :as ao]
+            [arbace.c.target :as tgt]
+            [arbace.kernel :as k]
+            [arbace.kernel.native :as n :refer [refuse lng]]
+            [arbace.kernel.native.asmrun :as ar]
+            [arbace.kernel.native.obj :as obj]
+            [arbace.repr.asm :as asm]
+            [arbace.string :as str])
+  (:import (java.util ArrayList BitSet HashMap HashSet)))
+
+(set! *warn-on-reflection* true)
+
+(def ^:private mutant? @#'obj/mutant?)
+(def ^:private callee-sym @#'obj/callee-sym)
+(def ^:private trap-name? @#'obj/trap-name?)
+(defn- unit [k] (get obj/*unit* k))
+
+(def ^:private names32 '[eax ecx edx ebx esp ebp esi edi])
+(def ^:private names16 '[ax cx dx bx sp bp si di])
+(def ^:private names8 '[al cl dl bl])
+(def ^:private phys-of {"ax" 0 "cx" 1 "dx" 2 "bx" 3 "bp" 5 "si" 6 "di" 7})
+(def ^:private first-virtual 8)
+(def ^:private arg-regs [0 2 1])
+(def ^:private kept-regs [3 6 7 5])
+
+(defn- regparm "The words the convention gives registers, by the unit's options." ^long []
+  (long (or (some (fn [o] (when-let [[_ d] (re-matches #"-mregparm=([0-3])" o)] (parse-long d))) (unit :options)) 0)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; operands and what an instruction reads and writes
+
+(defn- mem? [o] (and (vector? o) (= :m (get o 0))))
+(defn- imm? [o] (and (vector? o) (= :i (get o 0))))
+(defn- mem-regs [o] (let [m (nth o 1) b (:b m) x (:x m)] (if b (if x [b x] [b]) (if x [x] []))))
+(defn- reads "The registers the operand o read as a source needs." [o] (cond (int? o) [o] (mem? o) (mem-regs o) :else []))
+
+(defn- effects "[WRITTEN READ] of an instruction, its registers." [ins]
+  (let [[op d s] ins]
+    (case op
+      (:mov :movz8 :movz16 :movs8 :movs16 :lea) (if (int? d) [[d] (reads s)] [[] (into (mem-regs d) (reads s))])
+      (:st8 :st16) [[] (into (mem-regs d) (reads s))]
+      (:add :sub :and :or :xor :adc :sbb :imul :shl :shr :sar) (if (int? d) [[d] (conj (reads s) d)] [[] (into (mem-regs d) (reads s))])
+      (:neg :not) (if (int? d) [[d] [d]] [[] (mem-regs d)])
+      (:cmp :test) [[] (into (reads s) (reads (nth ins 3)))]
+      :imul3 [[d] (reads s)]
+      (:shld :shrd) [[d] (into [d] (into (reads s) (reads (nth ins 3))))]
+      :cdq [[2] [0]]
+      (:div :idiv) [[0 2] (into [0 2] (reads d))]
+      :mul [[0 2] (into [0] (reads d))]
+      :setcc [[s] []]
+      :call [[0 1 2] (into (vec s) (reads d))]
+      :push [[] (reads d)]
+      :string [[1 6 7] (if (= :copy d) [1 6 7] [0 1 7])]
+      :asm [(:defs d) (:uses d)]
+      :ret [[] d]
+      [[] []])))
+
+(defn- volatile-ins? [ins] (= :v (peek ins)))
+(defn- pure? "Whether the instruction does nothing but write its register." [ins]
+  (and (not (volatile-ins? ins))
+       (case (nth ins 0)
+         (:mov :movz8 :movz16 :movs8 :movs16 :lea :add :sub :and :or :xor :imul :shl :shr :sar :neg :not :imul3 :setcc) (int? (nth ins (if (= :setcc (nth ins 0)) 2 1)))
+         false)))
+(defn- writes-memory? [ins]
+  (case (nth ins 0)
+    (:st8 :st16 :call :asm :string :push) true
+    (:mov :add :sub :and :or :xor :adc :sbb :shl :shr :sar :neg :not) (not (int? (nth ins 1)))
+    false))
+
+(defn- with-regs "The operand o with each register r as (f r)." [f o]
+  (cond (int? o) (f o)
+        (mem? o) (let [m (nth o 1)] [:m (cond-> m (:b m) (assoc :b (f (:b m))) (:x m) (assoc :x (f (:x m))))])
+        :else o))
+(defn- map-regs "The instruction with each register r as (f r)." [f ins]
+  (case (nth ins 0)
+    (:label :jmp :jcc :pop-args :trap :cdq :string) ins
+    :asm [:asm (-> (nth ins 1) (update :defs #(mapv f %)) (update :uses #(mapv f %)))]
+    :ret [:ret (mapv f (nth ins 1))]
+    :call [:call (with-regs f (nth ins 1)) (mapv f (nth ins 2))]
+    (into [(nth ins 0)] (map #(with-regs f %)) (subvec ins 1))))
+
+(defn- bytes-asked "The registers whose low byte the instruction names: EAX, ECX, EDX or EBX." [ins]
+  (let [[op d s q] ins]
+    (case op
+      :st8 (when (int? s) [s])
+      (:movz8 :movs8) (when (int? s) [s])
+      :setcc [s]
+      (:cmp :test) (when (= 1 d) (filterv int? [s q]))
+      nil)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the lowering
+
+(def ^:private ^:dynamic *f* "The function in work: {:out ArrayList :next atom :env HashMap :slots HashMap :uses HashMap :lo HashMap :kind HashMap}." nil)
+(defn- fget [k] (get *f* k))
+(defn- out! [ins] (.add ^ArrayList (fget :out) ins))
+(defn- new! ^long [] (long (swap! (fget :next) inc)))
+(defn- label! [] [:l (new!)])
+(defn- place! "A label where the code stands." [l] (out! [:label l]))
+
+(def ^:private cc-of {["eq" false] :e ["ne" false] :ne ["lt" false] :l ["le" false] :le ["gt" false] :g ["ge" false] :ge
+                      ["eq" true] :e ["ne" true] :ne ["lt" true] :b ["le" true] :be ["gt" true] :a ["ge" true] :ae})
+(def ^:private inverse {:e :ne :ne :e :l :ge :ge :l :g :le :le :g :b :ae :ae :b :a :be :be :a :s :ns :ns :s :o :no :no :o :p :np :np :p :c :nc :nc :c :z :nz :nz :z})
+(def ^:private swapped {:e :e :ne :ne :l :g :g :l :le :ge :ge :le :b :a :a :b :be :ae :ae :be})
+
+(defn- s32 ^long [v] (long (unchecked-int (lng v))))
+(defn- power "The k of 2^k, or nil." [^long n] (when (and (pos? n) (zero? (bit-and n (dec n)))) (Long/numberOfTrailingZeros n)))
+
+(declare branch! block! region-value!)
+
+(defn- truth! "The condition v as 0 or 1 in a register." [v]
+  (let [t (new!)]
+    (if (= :cmp (first v))
+      (let [[_ cc w a b] v] (let [x (new!)] (out! [:cmp w a b]) (out! [:setcc cc x]) (out! [:movz8 t x]) (.put ^HashMap (fget :lo) t [x 8])))
+      (let [no (label!) yes (label!) end (label!)]
+        (branch! v yes no yes) (place! yes) (out! [:mov t [:i 1]]) (out! [:jmp end]) (place! no) (out! [:mov t [:i 0]]) (place! end)))
+    (.put ^HashMap (fget :kind) t "b")
+    t))
+
+(defn- mem-of "The memory at the address v." [v]
+  (cond (int? v) [:m {:b v}]
+        (imm? v) [:m (let [[_ d y] v] (cond-> {:d d} y (assoc :y y)))]
+        (= :a (first v)) [:m (second v)]
+        :else (refuse "flat.load" nil "an address that is a condition")))
+
+(defn- operand "The value v as an instruction takes it: a register or an immediate." [v]
+  (cond (int? v) v
+        (imm? v) v
+        (= :a (first v)) (let [t (new!)] (out! [:lea t [:m (second v)]]) t)
+        (= :w (first v)) (refuse "native" nil "a value of 64 bits where one of 32 is asked")
+        :else (truth! v)))
+(defn- reg! "The value v in a register." [v] (let [o (operand v)] (if (int? o) o (let [t (new!)] (out! [:mov t o]) t))))
+
+(defn- set-reg! "The register t the value v." [t v] (if (and (vector? v) (= :a (first v))) (out! [:lea t [:m (second v)]]) (out! [:mov t (operand v)])))
+
+(defn- pair "The two words of the wide value v." [v] (if (and (vector? v) (= :w (first v))) (rest v) (refuse "native" nil "a value of 32 bits where one of 64 is asked")))
+
+(defn- add-to "The address v and D bytes." [v ^long d]
+  (cond (zero? d) v
+        (int? v) [:a {:b v :d d}]
+        (imm? v) (let [[_ c y] v] (cond-> [:i (s32 (+ (long c) d))] y (conj y)))
+        (= :a (first v)) [:a (update (second v) :d (fn [x] (s32 (+ (long (or x 0)) d))))]
+        :else (recur (reg! v) d)))
+
+(defn- add-reg "The address v and the register x times s." [v x ^long s]
+  (cond (and (imm? v) (= 1 s)) (let [[_ c y] v] [:a (cond-> {:b x :d c} y (assoc :y y))])
+        (imm? v) (let [[_ c y] v] [:a (cond-> {:x x :s s :d c} y (assoc :y y))])
+        (int? v) [:a {:b v :x x :s s}]
+        (and (= :a (first v)) (nil? (:x (second v)))) (let [m (second v)] (if (and (nil? (:b m)) (= 1 s) (nil? (:at m))) [:a (assoc m :b x)] [:a (assoc m :x x :s s)]))
+        (and (= :a (first v)) (nil? (:b (second v))) (= 1 s) (nil? (:at (second v)))) [:a (assoc (second v) :b x)]
+        :else (recur (reg! v) x s)))
+
+(defn- times "The register a times the constant c." [a ^long c]
+  (let [t (new!)]
+    (cond (zero? c) [:i 0] (= 1 c) a
+          (power c) (do (out! [:mov t a]) (out! [:shl t [:i (power c)]]) t)
+          :else (do (out! [:imul3 t a [:i c]]) t))))
+
+(defn- offset! "flat.offset: a and b SCALE times." [a b ^long scale]
+  (cond (zero? scale) a
+        (and (imm? b) (nil? (nth b 2 nil))) (add-to a (s32 (* (s32 (nth b 1)) scale)))
+        (and (= 1 scale) (vector? b) (= :a (first b)) (nil? (:at (second b))) (nil? (:x (second b))) (nil? (:y (second b)))) (add-to (add-reg a (:b (second b)) 1) (long (or (:d (second b)) 0)))
+        (and (= 1 scale) (imm? b)) (if (imm? a) (add-reg a (reg! b) 1) (add-reg b (reg! a) 1))
+        :else (let [x (reg! b)] (if (contains? #{1 2 4 8} scale) (add-reg a x scale) (let [y (times x scale)] (if (int? y) (add-reg a y 1) a))))))
+
+(def ^:private narrow {"u8" [8 false] "b" [8 false] "i8" [8 true] "u16" [16 false] "i16" [16 true]})
+(def ^:private within {"b" #{"b" "u8" "u16" "i16" "i8"} "u8" #{"u8" "u16" "i16"} "i8" #{"i8" "i16"} "u16" #{"u16"} "i16" #{"i16"}})
+
+(defn- wrap [v ty]
+  (let [v (lng v)] (case ty "u8" (bit-and v 255) "i8" (long (unchecked-byte v)) "u16" (bit-and v 65535) "i16" (long (unchecked-short v)) "b" (if (zero? v) 0 1) (s32 v))))
+
+(defn- conv! "The value v as the type ty of 32 bits or fewer." [v ty]
+  (cond
+    (contains? #{"i32" "u32"} ty) v
+    (and (imm? v) (nil? (nth v 2 nil))) [:i (wrap (nth v 1) ty)]
+    (= "b" ty) (cond (and (vector? v) (contains? #{:cmp :lazy :not} (first v))) v
+                     (and (int? v) (= "b" (.get ^HashMap (fget :kind) v))) v
+                     :else [:cmp :ne 4 (reg! v) [:i 0]])
+    (and (vector? v) (contains? #{:cmp :lazy :not} (first v))) v
+    (not (narrow ty)) (refuse "num.conv" nil "a conversion to " ty)
+    :else (let [a (reg! v) kd (.get ^HashMap (fget :kind) a)]
+            (if (contains? (within kd) ty) a
+              (let [t (new!) [w sg] (narrow ty) [a0 w0] (.get ^HashMap (fget :lo) a) a (if (and a0 (<= (long w) (long w0))) a0 a)]
+                (out! [(if (= 8 w) (if (and sg (not (mutant? "i386-zero-extend"))) :movs8 :movz8) (if sg :movs16 :movz16)) t a])
+                (.put ^HashMap (fget :kind) t ty) (.put ^HashMap (fget :lo) t [a w])
+                t)))))
+
+(defn- low "The value v for a store of W bits: what a conversion cut it from." [v ^long w]
+  (let [o (operand v)] (if-let [[a w0] (when (int? o) (.get ^HashMap (fget :lo) o))] (if (<= w (long w0)) a o) o)))
+
+(defn- cell-at "The register the place at the address a is, where it is no memory (cells-of)." [a]
+  (when (and (vector? a) (= :a (first a))) (let [m (second a)] (when (and (= :frame (:at m)) (nil? (:b m)) (nil? (:x m))) (get (fget :cells) (long (or (:d m) 0)))))))
+
+(defn- load! [ty a vol]
+  (let [v (if vol [:v] [])]
+    (if-let [cell (when-not (contains? #{"u64" "s64"} ty) (cell-at a))]
+      (let [t (new!)] (out! [:mov t cell]) (if (contains? #{"i8" "i16" "b"} ty) (conv! t ty) (do (when (narrow ty) (.put ^HashMap (fget :kind) t ty)) t)))
+      (case ty
+        ("u64" "s64") (do (when vol (refuse "flat.load" nil "a volatile access of 64 bits")) (let [l (load! "u32" a false) h (load! "u32" (add-to a 4) false)] [:w l h]))
+        (let [m (mem-of a) t (new!)]
+          (case ty
+            ("i32" "u32" "p") (out! (into [:mov t m] v))
+            ("u8" "b") (out! (into [:movz8 t m] v)) "i8" (out! (into [:movs8 t m] v)) "u16" (out! (into [:movz16 t m] v)) "i16" (out! (into [:movs16 t m] v))
+            (refuse "flat.load" nil "a load of the type " ty))
+          (when (narrow ty) (.put ^HashMap (fget :kind) t ty))
+          t)))))
+
+(defn- store! [ty a v vol]
+  (let [vl (if vol [:v] [])]
+    (if-let [cell (when-not (contains? #{"u64" "s64"} ty) (cell-at a))]
+      (out! [:mov cell (operand (conv! v (get {"i8" "u8" "i16" "u16"} ty ty)))])
+      (case ty
+        ("i32" "u32" "p") (out! (into [:mov (mem-of a) (operand v)] vl))
+        ("u8" "i8" "b") (let [o (low v 8)] (out! (into [:st8 (mem-of a) o] vl)))
+        ("u16" "i16") (let [o (low v 16)] (out! (into [:st16 (mem-of a) o] vl)))
+        ("u64" "s64") (let [[l h] (map operand (pair v))] (when vol (refuse "flat.store" nil "a volatile access of 64 bits")) (store! "u32" a l false) (store! "u32" (add-to a 4) h false))
+        (refuse "flat.store" nil "a store of the type " ty)))))
+
+(defn- compare! "The condition of two values." [op unsigned a b]
+  (let [cc (cc-of [op unsigned]) a (operand a) b (operand b) const? (fn [x] (and (imm? x) (nil? (nth x 2 nil))))]
+    (cond (and (const? a) (const? b))
+          (let [x (s32 (nth a 1)) y (s32 (nth b 1)) c (if unsigned (Integer/compareUnsigned (int x) (int y)) (compare x y))]
+            [:i (if (case op "eq" (zero? c) "ne" (not (zero? c)) "lt" (neg? c) "le" (<= c 0) "gt" (pos? c) "ge" (>= c 0)) 1 0)])
+          (imm? a) (if (imm? b) [:cmp cc 4 (reg! a) b] [:cmp (swapped cc) 4 b a])
+          :else [:cmp cc 4 a b])))
+
+(defn- negated [v]
+  (cond (and (imm? v) (nil? (nth v 2 nil))) [:i (if (zero? (s32 (nth v 1))) 1 0)]
+        (and (vector? v) (= :cmp (first v))) (update v 1 inverse)
+        (and (vector? v) (= :not (first v))) (second v)
+        (and (vector? v) (= :lazy (first v))) [:not v]
+        :else [:cmp :e 4 (reg! v) [:i 0]]))
+
+(defn- branch!
+  "Jumps to the label yes where v holds, to no where it doesn't; next the one that follows, or nil."
+  [v yes no next]
+  (cond
+    (and (imm? v) (nil? (nth v 2 nil))) (let [to (if (zero? (s32 (nth v 1))) no yes)] (when-not (= to next) (out! [:jmp to])))
+    (imm? v) (when-not (= yes next) (out! [:jmp yes]))
+    (int? v) (branch! [:cmp :ne 4 v [:i 0]] yes no next)
+    (= :a (first v)) (branch! (reg! v) yes no next)
+    (= :not (first v)) (branch! (second v) no yes next)
+    (= :lazy (first v)) (let [[_ op a region] v mid (label!)]
+                          (if (= 'scf.and op) (branch! a mid no mid) (branch! a yes mid mid))
+                          (place! mid)
+                          (branch! (binding [*f* (assoc *f* :yield-lazy true)] (region-value! region)) yes no next))
+    (= :cmp (first v)) (let [[_ cc w a b] v]
+                         (out! [:cmp w a b])
+                         (cond (= next no) (out! [:jcc cc yes]) (= next yes) (out! [:jcc (inverse cc) no]) :else (do (out! [:jcc cc yes]) (out! [:jmp no]))))
+    :else (refuse "native" nil "a wide value as a condition")))
+
+(defn- divide! [rem signed a b]
+  (let [c (when (and (imm? b) (nil? (nth b 2 nil))) (s32 (nth b 1))) t (new!)]
+    (if-let [p (when (and c (not signed)) (power c))]
+      (do (out! [:mov t (operand a)]) (out! (if rem [:and t [:i (dec (long c))]] [:shr t [:i p]])) t)
+      (let [d (reg! b) a (operand a)]
+        (out! [:mov 0 a]) (out! (if signed [:cdq] [:mov 2 [:i 0]])) (out! [(if signed :idiv :div) d]) (out! [:mov t (if rem 2 0)]) t))))
+
+(defn- shift! [op a b]
+  (let [t (new!) a (operand a) b (operand b)]
+    (if (imm? b) (let [c (bit-and 31 (long (nth b 1)))] (out! [:mov t a]) (when-not (zero? c) (out! [op t [:i c]])))
+      (do (out! [:mov t a]) (out! [:mov 1 b]) (out! [op t 1])))
+    t))
+
+;; two words: the operations whose words go by themselves, sums with their carry, a shift by a constant, a product; no quotient
+(defn- wide-op! [op signed a b]
+  (let [two! (fn [lo hi] (let [[al ah] (pair a) [bl bh] (pair b) x (new!) y (new!)]
+                           (let [al (operand al) ah (operand ah) bl (operand bl) bh (operand bh)]
+                             (out! [:mov x al]) (out! [:mov y ah]) (out! [lo x bl]) (out! [hi y bh])) [:w x y]))]
+    (case op
+      "add" (two! :add (if (mutant? "i386-carry") :add :adc)) "sub" (two! :sub :sbb)
+      ;; (each word by itself, a constant's that changes nothing or leaves nothing written as what it is)
+      ("and" "or" "xor") (let [one! (fn [x y] (let [[x y] (if (imm? x) [y x] [x y]) c (when (and (imm? y) (nil? (nth y 2 nil))) (s32 (nth y 1)))]
+                                                (cond (and (= "and" op) (= 0 c)) [:i 0] (or (and (= "and" op) (= -1 c)) (and (not= "and" op) (= 0 c))) x
+                                                      :else (let [t (new!)] (out! [:mov t x]) (out! [(keyword op) t y]) t))))
+                               [al ah] (map operand (pair a)) [bl bh] (map operand (pair b))]
+                           [:w (one! al bl) (one! ah bh)])
+      "mul" (let [[al ah] (map operand (pair a)) [bl bh] (map operand (pair b)) h (new!) u (new!) x (new!) y (new!)
+                  bl (reg! bl) al (reg! al)]
+              (out! [:mov h (reg! ah)]) (out! [:imul h bl]) (out! [:mov u (reg! bh)]) (out! [:imul u al]) (out! [:add h u])
+              (out! [:mov 0 al]) (out! [:mul bl]) (out! [:mov x 0]) (out! [:mov y 2]) (out! [:add y h]) [:w x y])
+      ("shl" "shr") (let [b (if (and (vector? b) (= :w (first b))) (second b) b) _ (when-not (imm? b) (refuse "num.int" nil "a shift of 64 bits by a count that is no constant"))
+                          c (bit-and 63 (long (nth b 1))) [al ah] (map operand (pair a)) x (new!) y (new!)]
+                      (cond (zero? c) a
+                            (= "shl" op) (if (>= c 32) (do (out! [:mov y al]) (when (> c 32) (out! [:shl y [:i (- c 32)]])) [:w [:i 0] y])
+                                             (let [al (reg! al)] (out! [:mov y ah]) (out! [:shld y al [:i c]]) (out! [:mov x al]) (out! [:shl x [:i c]]) [:w x y]))
+                            :else (let [sh (if signed :sar :shr)]
+                                    (if (>= c 32) (do (out! [:mov x ah]) (when (> c 32) (out! [sh x [:i (- c 32)]]))
+                                                      (if signed (do (out! [:mov y ah]) (out! [:sar y [:i 31]]) [:w x y]) [:w x [:i 0]]))
+                                      (let [ah (reg! ah)] (out! [:mov x al]) (out! [:shrd x ah [:i c]]) (out! [:mov y ah]) (out! [sh y [:i c]]) [:w x y])))))
+      "neg" (let [[al ah] (map operand (pair a)) x (new!) y (new!)] (out! [:mov x al]) (out! [:mov y ah]) (out! [:neg x]) (out! [:adc y [:i 0]]) (out! [:neg y]) [:w x y])
+      "bnot" (let [[al ah] (map operand (pair a)) x (new!) y (new!)] (out! [:mov x al]) (out! [:mov y ah]) (out! [:not x]) (out! [:not y]) [:w x y])
+      (refuse "num.int" nil "an operation of 64 bits: " op))))
+
+(defn- wide-compare! [op signed a b]
+  (let [[al ah] (map operand (pair a)) [bl bh] (map operand (pair b)) x (new!) y (new!)]
+    (case op
+      ("eq" "ne") (let [differ! (fn [t a b] (cond (= a b) [:i 0] (= [:i 0] b) a (= [:i 0] a) b :else (do (out! [:mov t a]) (out! [:xor t b]) t))) p (differ! x al bl) q (differ! y ah bh) cc (if (= "eq" op) :e :ne) z [:i 0]]
+                    (cond (and (= z p) (= z q)) [:i (if (= "eq" op) 1 0)]
+                          (= z p) [:cmp cc 4 (reg! q) z] (= z q) [:cmp cc 4 (reg! p) z]
+                          :else (let [t (new!)] (out! [:mov t p]) (out! [:or t q]) [:cmp cc 4 t z])))
+      ;; the words subtracted with the borrow: below, or less; the others by the exchange or the inverse
+      ("lt" "ge" "gt" "le") (let [sw (contains? #{"gt" "le"} op) [al ah bl bh] (if sw [bl bh al ah] [al ah bl bh]) t (new!)]
+                              (out! [:mov y ah]) (out! [:cmp 4 (reg! al) bl]) (out! [:sbb y bh]) (out! [:setcc (if signed :l :b) t]) (out! [:movz8 t t])
+                              (.put ^HashMap (fget :kind) t "b")
+                              (if (contains? #{"ge" "le"} op) [:cmp :e 4 t [:i 0]] t)))))
+
+(defn- arith! [op ty a b]
+  (let [unsigned (contains? #{"u32" "p"} ty) const? (fn [x] (and (imm? x) (nil? (nth x 2 nil)))) c (when (and b (const? b)) (s32 (nth b 1)))
+        two! (fn [o] (let [t (new!) a (operand a) b (operand b)] (out! [:mov t a]) (out! [o t b]) t))]
+    (when-not (contains? #{"i32" "u32" "p"} ty) (refuse "num.int" nil "an operation of the type " ty))
+    (if (and (const? a) (or c (nil? b)) (not (contains? #{"div" "rem"} op)))
+      (let [x (s32 (nth a 1)) y (long (or c 0))]
+        [:i (s32 (case op "add" (+ x y) "sub" (- x y) "mul" (* x y) "and" (bit-and x y) "or" (bit-or x y) "xor" (bit-xor x y) "neg" (- x) "bnot" (bit-not x)
+                          "shl" (bit-shift-left x (bit-and 31 y)) "shr" (if unsigned (unsigned-bit-shift-right (bit-and x 0xffffffff) (bit-and 31 y)) (bit-shift-right x (bit-and 31 y)))
+                          (refuse "num.int" nil "the operation " op)))])
+      (case op
+        "add" (cond c (add-to (if (and (vector? a) (= :cmp (first a))) (operand a) a) c)
+                    (const? a) (add-to (if (and (vector? b) (= :cmp (first b))) (operand b) b) (s32 (nth a 1)))
+                    :else (let [a (if (and (vector? a) (= :a (first a))) a (operand a))] (offset! a b 1)))
+        "sub" (if c (add-to (if (and (vector? a) (= :cmp (first a))) (operand a) a) (s32 (- (long c)))) (two! :sub))
+        ("and" "or" "xor") (if (const? a) (recur op ty b a) (two! (keyword op)))
+        "mul" (cond c (times (reg! a) c) (const? a) (times (reg! b) (s32 (nth a 1))) :else (two! :imul))
+        ("div" "rem") (divide! (= "rem" op) (not unsigned) a b)
+        "shl" (shift! :shl a b)
+        "shr" (shift! (if (or unsigned (mutant? "i386-shift-logical")) :shr :sar) a b)
+        "neg" (let [t (new!)] (out! [:mov t (operand a)]) (out! [:neg t]) t)
+        "bnot" (let [t (new!)] (out! [:mov t (operand a)]) (out! [:not t]) t)
+        (refuse "num.int" nil "the operation " op)))))
+
+(defn- slot! "The place's register." [s] (let [^HashMap m (fget :slots) s (lng s)] (or (.get m s) (let [t (new!)] (.put m s t) t))))
+
+(defn- to-args!
+  "The words of a call's arguments where the convention has them: the stack's pushed from the last on, then the registers' written. Gives [REGISTERS WORDS]."
+  [words ^long regs]
+  (let [in (vec (take regs words)) on (vec (drop regs words)) rs (cond-> (vec (take (count in) arg-regs)) (and (mutant? "i386-regparm") (< 1 (count in))) (assoc 0 2 1 0))]
+    (doseq [w (rseq on)] (out! [:push w]))
+    (doseq [[r w] (map vector rs in)] (out! [:mov r w]))
+    [rs (count on)]))
+
+(defn- asm-statement! [{:keys [plan args cells register return2] :as rec} operands res]
+  (cond
+    return2 (let [[a b] (mapv operand operands)] (out! [:mov 0 a]) (out! [:mov 2 b]) (out! [:ret [0 2]]))
+    register (case register "esp" (out! [:mov res 4]) "args" (out! [:lea res [:m {:at :params :d (:params-end *f*)}]]) (refuse "core.call" nil "the register " register " as a value"))
+    (nil? plan) (refuse "core.call" nil "a statement of the kinds " (str/join " " (map name (keys rec))))
+    :else
+    (let [{:keys [template labels own]} plan {:keys [regs widths flags clobbers names]} own reg (fn [i] (phys-of (regs i)))
+          _ (when-let [r (first (remove phys-of (concat (vals regs) clobbers)))] (refuse "core.call" nil "an asm statement with the register " r))
+          vs (mapv operand (take (count args) operands)) at (vec (drop (count args) operands)) stubs (mapv (fn [_] (label!)) labels) end (label!)
+          given (mapv (fn [[i]] (reg i)) args)
+          syms (into {} (for [[i h] (:refs rec)] [(nth names i) ((unit :name-of) h)]))
+          syms (into syms (map-indexed (fn [i l] [(str "l" i "_") (if (mutant? "i386-goto") (peek stubs) l)]) stubs))
+          store! (fn [] (doseq [[i cc] flags] (out! [:setcc (if (mutant? "i386-cc") :o (keyword cc)) (reg i)]))
+                   (doseq [[[i] a] (map vector cells at)]
+                     (let [w (if (contains? flags i) 1 (long (get widths i 4))) cell (cell-at a)]
+                       ;; (a cell that is no memory: the narrow result as its load gives it, whatever the register holds above)
+                       (if cell (out! [(case w 1 :movz8 2 :movz16 :mov) cell (reg i)])
+                         (out! [(case w 1 :st8 2 :st16 :mov) (mem-of a) (reg i)])))))
+          left! (fn [k] (when res (out! [:mov res [:i k]])))]
+      (doseq [[r v] (map vector given vs)] (out! [:mov r v]))
+      (out! [:asm {:lines template :names syms :to stubs :uses (vec (distinct given)) :defs (if (mutant? "i386-clobber") [] (vec (distinct (concat (map #(phys-of (val %)) regs) (map phys-of clobbers)))))}])
+      (store!) (left! 0)
+      (when (seq stubs)
+        (out! [:jmp end])
+        (doseq [[k l] (map-indexed vector stubs)] (place! l) (store!) (left! (inc (long k))) (out! [:jmp end]))
+        (place! end)))))
+
+(defn- call! [op as args res rcls]
+  (let [ind (= 'core.call-indirect (k/op-name op)) fid (when-not ind (lng (:fn as))) rec (when fid ((unit :asm) fid)) wide (= :w rcls)]
+    (if rec (asm-statement! (assoc rec :refs (:refs rec)) args res)
+      (let [[fp args] (if ind [(first args) (rest args)] [nil args])
+            nm (when fid (str ((unit :fn-name) fid)))]
+        (when-let [a (first (remove #{:fn} (keys as)))] (refuse (k/op-name op) nil "a call's " (name a) ": an aggregate or a variadic call by the convention"))
+        (when-let [a (when fid (some (fn [a] (when (contains? (get (unit :decls) nm) a) a)) ["regparm" "cdecl" "stdcall" "fastcall" "thiscall" "sseregparm" "force_align_arg_pointer"]))] (refuse "core.call" nil "a call of " nm ", whose declaration has the attribute " a))
+        (if (and fid (trap-name? nm)) (do (out! [:trap]) (when res (out! [:mov res [:i 0]])))
+          (let [n (if (and fid ((unit :variadic?) fid) (not (mutant? "i386-variadic"))) 0 (regparm))
+                ;; a value of two words has two registers, or none and nothing after it either
+                [words regs] (loop [as args ws [] left n in 0]
+                               (if-let [a (first as)]
+                                 (if (and (vector? a) (= :w (first a)))
+                                   (if (<= 2 left) (recur (rest as) (into ws (map operand (rest a))) (- left 2) (+ in 2)) (recur (rest as) (into ws (map operand (rest a))) 0 in))
+                                   (recur (rest as) (conj ws (operand a)) (max 0 (dec left)) (if (pos? left) (inc in) in)))
+                                 [ws in]))
+                to (cond ind (reg! fp) :else [:i 0 (or ((unit :copy) fid) (callee-sym fid))])
+                [rs on] (to-args! words regs)]
+            (out! [:call to rs])
+            (when (pos? (long on)) (out! [:pop-args on]))
+            (when res (out! [:mov res 0]) (when wide (out! [:mov (inc (long res)) 2])))))))))
+
+(defn- string! "n bytes at d copied from s, or made 0 (s nil), by a string instruction." [d s ^long n]
+  (let [d (operand d) s (when s (operand s))]
+    (out! [:mov 7 d]) (if s (out! [:mov 6 s]) (out! [:mov 0 [:i 0]]))
+    (let [w (quot n 4) r (rem n 4) k (if s :copy :zero)]
+      (if (zero? r) (do (out! [:mov 1 [:i w]]) (out! [:string k 4])) (do (out! [:mov 1 [:i n]]) (out! [:string k 1]))))))
+
+(defn- bits-of-type ^long [ty] (long (or (get {"i8" 8 "u8" 8 "b" 8 "i16" 16 "u16" 16 "i32" 32 "u32" 32} ty) (refuse "flat.load-bits" nil "a field of the type " ty))))
+
+(defn- lazy-here?
+  "Whether the condition the operation at the head of ops gives is asked by the next one alone that does anything, so that its code may stand there."
+  [res ops]
+  (and (= 1 (.getOrDefault ^HashMap (fget :uses) res 0))
+       (loop [res res ops ops]
+         (when-let [o (first ops)]
+           (let [nm (k/op-name o) a (first (nth o 3)) as (:attrs (k/op-opts o))]
+             (cond (= 'core.const nm) (recur res (rest ops))
+                   (not= a res) false
+                   (or (= 'num.not nm) (and (= 'num.conv nm) (= "b" (some-> (:ty as) n/nm)))) (let [r (first (nth o 1))] (and (= 1 (.getOrDefault ^HashMap (fget :uses) r 0)) (recur r (rest ops))))
+                   (= 'scf.yield nm) (fget :yield-lazy)
+                   :else (contains? '#{scf.if scf.and scf.or} nm)))))))
+
+(defn- op! [o more]
+  (let [nm (k/op-name o) opts (k/op-opts o) as (or (:attrs opts) {}) rs (vec (:regions opts)) [ocls rcls] (n/op-sig opts) ^HashMap env (fget :env)
+        args (mapv (fn [a] (let [v (.get env a)] (when (nil? v) (refuse nm nil "a value of no operation: " a)) v)) (nth o 3)) [a b] args [res] (nth o 1) ty (some-> (:ty as) n/nm)
+        give! (fn [v] (when res (.put env res v))) used? (and res (pos? (long (.getOrDefault ^HashMap (fget :uses) res 0))))
+        wide (some #{:w} (cons rcls ocls)) signed (contains? #{"s64" "i64"} ty) scoped (fn [m f] (binding [*f* (merge *f* m)] (f)))]
+    (when (some #{:f} (cons rcls ocls)) (refuse nm nil "a floating value"))
+    (case (str nm)
+      "scf.scope" (scoped {:yield-lazy false} #(block! (rs 0)))
+      "core.const" (cond (= :w rcls) (let [v (biginteger (let [v (:value as)] (if (string? v) (bigint v) v)))] (give! [:w [:i (long (.intValue v))] [:i (long (.intValue (.shiftRight v 32)))]]))
+                         (contains? as :value) (give! [:i (s32 (:value as))])
+                         :else (refuse nm nil "a constant that is no integer"))
+      "place.get" (let [t (new!)] (out! [:mov t (slot! (:slot as))]) (give! t))
+      "place.set" (do (when (= :w (first ocls)) (refuse nm nil "a place of 64 bits")) (let [s (slot! (:slot as))] (set-reg! s (if (and (vector? a) (contains? #{:lazy :not :cmp} (first a))) (operand a) a)))
+                      (when used? (let [t (new!)] (out! [:mov t (slot! (:slot as))]) (give! t))))
+      "flat.frame" (give! [:a {:at :frame :d (lng (:offset as))}])
+      "flat.global" (do (when-not (= [:static] (keys as)) (refuse nm nil "an address of the attributes " (pr-str (keys as)))) (give! [:i 0 ((unit :static-name) (lng (:static as)))]))
+      "core.fn-ref" (let [fid (lng (:fn as)) s (str ((unit :fn-name) fid))]
+                      (when (str/starts-with? s "__arbace_") (refuse nm nil "the frame's own address"))
+                      (give! [:i 0 (or ((unit :copy) fid) (callee-sym fid))]))
+      "flat.offset" (give! (offset! (if (and (vector? a) (contains? #{:lazy :not :cmp} (first a))) (operand a) a) b (long (lng (:scale as 1)))))
+      "flat.ptr-diff" (let [t (new!) sz (long (lng (:size as 1))) a (operand a) b (operand b)]
+                        (out! [:mov t a]) (out! [:sub t b])
+                        (give! (cond (= 1 sz) t (power sz) (do (out! [:sar t [:i (power sz)]]) t) :else (divide! false true t [:i sz]))))
+      "flat.load" (give! (load! ty a (:volatile as)))
+      "flat.store" (do (store! ty a b (:volatile as)) (when used? (give! (if (= :w rcls) b (conv! b ty)))))
+      "flat.load-bits" (let [w (bits-of-type ty) at (long (lng (:offset as))) n (long (lng (:width as))) sg (not= 0 (lng (:signed as 0)))
+                             v (load! (if (= 32 w) "u32" (str "u" w)) a (:volatile as)) t (new!)]
+                         (out! [:mov t v])
+                         (if sg (do (when (pos? (- 32 at n)) (out! [:shl t [:i (- 32 at n)]])) (when (< n 32) (out! [:sar t [:i (- 32 n)]])))
+                           (do (when (pos? at) (out! [:shr t [:i at]])) (when (< (+ at n) w) (out! [:and t [:i (s32 (dec (bit-shift-left 1 n)))]]))))
+                         (give! t))
+      "flat.store-bits" (let [w (bits-of-type ty) at (long (lng (:offset as))) n (long (lng (:width as))) mask (dec (bit-shift-left 1 n)) uty (if (= 32 w) "u32" (str "u" w))
+                              v (operand b) old (load! uty a (:volatile as)) t (new!) x (new!)]
+                          (out! [:mov t old]) (out! [:and t [:i (s32 (bit-not (bit-shift-left mask at)))]])
+                          (out! [:mov x v]) (out! [:and x [:i (s32 mask)]]) (when (pos? at) (out! [:shl x [:i at]])) (out! [:or t x])
+                          (store! uty a t (:volatile as))
+                          (when used? (let [y (new!)] (out! [:mov y v]) (if (not= 0 (lng (:signed as 0))) (when (< n 32) (out! [:shl y [:i (- 32 n)]]) (out! [:sar y [:i (- 32 n)]])) (when (< n 32) (out! [:and y [:i (s32 mask)]]))) (give! y))))
+      "flat.copy" (let [n (long (lng (:size as)))]
+                    (if (<= n 12)
+                      (let [ps (loop [at 0 ps []] (if (= at n) ps (let [w (long (first (filter #(<= at (- n (long %))) [4 2 1])))] (recur (+ at w) (conj ps [at ({4 "u32" 2 "u16" 1 "u8"} w)])))))
+                            vs (mapv (fn [[at t]] (load! t (add-to b at) false)) ps)]
+                        (doseq [[[at t] v] (map vector ps vs)] (store! t (add-to a at) v false)))
+                      (string! a b n))
+                    (give! a))
+      "flat.zero" (let [n (long (lng (:size as)))]
+                    (if (<= n 12) (loop [at 0] (when (< at n) (let [w (long (first (filter #(<= at (- n (long %))) [4 2 1])))] (store! ({4 "u32" 2 "u16" 1 "u8"} w) (add-to a at) [:i 0] false) (recur (+ at w)))))
+                      (string! a nil n))
+                    (give! a))
+      "flat.fence" (when-not (= "signal" (:order as)) (refuse nm nil "an atomic operation of C's own"))
+      "num.int" (let [k (n/nm (:op as))] (give! (if wide (wide-op! k signed a b) (arith! k ty a b))))
+      "num.cmp" (give! (if wide (wide-compare! (n/nm (:op as)) signed a b) (compare! (n/nm (:op as)) (contains? #{"u32" "p" "u8" "u16" "b"} ty) a b)))
+      "num.not" (give! (negated a))
+      "num.truth" (give! (if wide (wide-compare! "ne" false a [:w [:i 0] [:i 0]]) (conv! a "b")))
+      "num.conv" (let [from (some-> (:from as) n/nm)]
+                   (cond (and (= :w rcls) (= :w (first ocls))) (give! a)
+                         (= :w rcls) (let [l (operand a)]
+                                       (give! [:w l (cond (contains? #{"u32" "p"} from) [:i 0] (imm? l) (if (nth l 2 nil) (refuse nm nil "an address of 64 bits") [:i (if (neg? (long (nth l 1))) -1 0)])
+                                                          (not (contains? #{"i32"} from)) (refuse nm nil "a value of the type " from " made one of 64 bits")
+                                                          :else (let [h (new!)] (out! [:mov h l]) (out! [:sar h [:i 31]]) h))]))
+                         (= :w (first ocls)) (give! (if (= "b" ty) (wide-compare! "ne" false a [:w [:i 0] [:i 0]]) (conv! (operand (first (pair a))) ty)))
+                         :else (give! (conv! a ty))))
+      "scf.if" (let [yes (label!) no (label!) end (label!) two (= 2 (count rs))]
+                 (when (= :w rcls) (refuse nm nil "a choice of 64 bits"))
+                 (if res
+                   (let [t (new!)]
+                     (branch! a yes no yes) (place! yes) (set-reg! t (scoped {:yield-lazy false} #(region-value! (rs 0)))) (out! [:jmp end])
+                     (place! no) (set-reg! t (scoped {:yield-lazy false} #(region-value! (rs 1)))) (place! end) (give! t))
+                   (scoped {:yield-lazy false}
+                           #(do (branch! a yes no yes) (place! yes) (block! (rs 0)) (when two (out! [:jmp end])) (place! no) (when two (block! (rs 1)) (place! end))))))
+      ("scf.and" "scf.or") (let [v [:lazy nm a (rs 0)]] (give! (if (lazy-here? res more) v (truth! v))))
+      "scf.elvis" (let [t (new!) other (label!) end (label!)] (set-reg! t a) (branch! t end other other) (place! other) (set-reg! t (region-value! (rs 0))) (place! end) (give! t))
+      ("scf.seq" "scf.stmt-expr") (let [v (scoped {:yield-lazy false} #(region-value! (rs 0)))] (give! (if (nil? v) [:i 0] v)))
+      "scf.loop" (let [[rc rst rb] rs top (label!) cont (label!) brk (label!) cnd (label!) has-c (seq (n/region-ops rc))]
+                   (when (and has-c (zero? (lng (:post as 0)))) (out! [:jmp cnd]))
+                   (place! top) (scoped {:brk brk :cont cont :yield-lazy false} #(block! rb))
+                   (place! cont) (scoped {:yield-lazy false} #(block! rst))
+                   (place! cnd)
+                   (if has-c (branch! (scoped {:yield-lazy true} #(region-value! rc)) top brk brk) (out! [:jmp top]))
+                   (place! brk))
+      "scf.switch" (let [brk (label!) r (reg! a) un (not= 0 (lng (:unsigned as 0))) dflt (lng (:default as 0)) go (fn [code] [:c code])]
+                     (doseq [q (:cases as)]
+                       (let [[lo hi code] (mapv lng q)]
+                         (if (= lo hi) (do (out! [:cmp 4 r [:i (s32 lo)]]) (out! [:jcc :e (go code)]))
+                           ;; (one comparison: the distance from the least, without a sign)
+                           (let [t (new!)] (out! [:lea t [:m {:b r :d (s32 (- (long lo)))}]]) (out! [:cmp 4 t [:i (s32 (- (long hi) (long lo)))]]) (out! [:jcc :be (go code)])))))
+                     (out! [:jmp (if (zero? dflt) brk (go dflt))])
+                     (scoped {:brk brk :yield-lazy false} #(block! (rs 0)))
+                     (place! brk))
+      "cf.label" (place! [:c (lng (:label as))])
+      "cf.br" (let [c (lng (:label as))] (case c 0 nil 1 (out! [:jmp :ret]) 2 (out! [:jmp (or (fget :brk) :ret)]) 3 (out! [:jmp (or (fget :cont) :ret)]) (if (>= c 16) (out! [:jmp [:c c]]) (refuse nm nil "a jump of code " c))))
+      "core.return" (do (when (seq as) (refuse nm nil "an aggregate's return"))
+                        (cond (nil? a) (out! [:ret []])
+                              (= :w (first ocls)) (let [[l h] (map operand (pair a))] (out! [:mov 0 l]) (out! [:mov 2 h]) (out! [:ret [0 2]]))
+                              :else (do (set-reg! 0 (if (and (vector? a) (not (imm? a)) (not= :a (first a))) (operand a) a)) (out! [:ret [0]]))))
+      ("core.call" "core.call-indirect") (let [t (when res (new!))]
+                                          (when (= :w rcls) (new!))
+                                          (call! o as (mapv (fn [v] (if (and (vector? v) (contains? #{:lazy :not :cmp} (first v))) (operand v) v)) args) t rcls)
+                                          (when res (give! (if (= :w rcls) [:w t (inc (long t))] t))))
+      (refuse nm nil "no code for i386"))))
+
+(defn- block! "The operations of the region r." [r] (loop [ops (seq (n/region-ops r))] (when ops (op! (first ops) (next ops)) (recur (next ops)))))
+(defn- region-value! "The operations of the region r, and the value it yields." [r]
+  (loop [ops (seq (n/region-ops r))]
+    (if (and ops (= 'scf.yield (k/op-name (first ops)))) (some->> (first (nth (first ops) 3)) (.get ^HashMap (fget :env)))
+      (when ops (op! (first ops) (next ops)) (recur (next ops))))))
+
+(defn- cells-of
+  "The places in the frame that are no memory, their offsets: what a statement's results are written to and what whole accesses of one width alone name (one of
+  64 bits is two of its words); never past the start of anything whose address is held, which may hold them."
+  [ops ps]
+  (let [at (HashMap.) seen (HashMap.) bad (HashSet.) width {"i8" 1 "u8" 1 "b" 1 "i16" 2 "u16" 2 "i32" 4 "u32" 4 "p" 4}
+        see! (fn [c ty] (doseq [[c ty] (if (contains? #{"u64" "s64"} ty) [[c "u32"] [(+ (long c) 4) "u32"]] [[c ty]])] (.put seen c (conj (.getOrDefault seen c #{}) (or (width ty) 99)))))]
+    (doseq [o ops :when (= 'flat.frame (k/op-name o))] (.put at (first (nth o 1)) (long (lng (:offset (:attrs (k/op-opts o)))))))
+    (doseq [p ps :when (= :mem (first p))] (see! (long (lng (second p))) (n/nm (nth p 2))))
+    (doseq [o ops :let [nm (k/op-name o) args (nth o 3) as (:attrs (k/op-opts o)) rec (when (= 'core.call nm) ((unit :asm) (lng (:fn as)))) n-in (count (:args rec))]]
+      (doseq [[i v] (map-indexed vector args) :let [c (.get at v)] :when c]
+        (cond (and (contains? '#{flat.load flat.store} nm) (= 0 i) (not (:volatile as))) (see! c (n/nm (:ty as)))
+              (and (:plan rec) (<= n-in (long i))) (let [op (first (nth (:cells rec) (- (long i) n-in))) own (:own (:plan rec))] (see! c (if (contains? (:flags own) op) "u8" ({1 "u8" 2 "u16"} (get (:widths own) op 4) "u32"))))
+              :else (.add bad c))))
+    (let [floor (if (.isEmpty bad) Long/MAX_VALUE (long (reduce min bad))) spans (vec (for [[c ws] seen] [c (reduce max ws) (count ws)]))]
+      (vec (for [[c w one] spans
+                 :when (and (< (long c) floor) (<= (long w) 4) (= 1 one)
+                            (not-any? (fn [[c2 w2]] (and (not= c c2) (< (long c) (+ (long c2) (long w2))) (< (long c2) (+ (long c) (long w))))) spans))]
+             c)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the instructions worked over
+
+(defn- jump-targets [ins] (case (nth ins 0) :jmp [(nth ins 1)] :jcc [(nth ins 2)] :asm (:to (nth ins 1)) nil))
+(defn- ends? [ins] (contains? #{:jmp :ret :trap} (nth ins 0)))
+
+(defn- tidy-jumps "Jumps to jumps led on, what nothing reaches left out, a jump over a jump turned, one to the next place left out." [code]
+  (loop [code code n 0]
+    (let [size (count code) at (HashMap.) _ (doseq [[i ins] (map-indexed vector code) :when (= :label (nth ins 0))] (.put at (nth ins 1) i))
+          real (fn [^long i] (loop [i i] (if (and (< i size) (= :label (nth (nth code i) 0))) (recur (inc i)) i)))
+          lead (fn [l] (loop [l l k 0] (let [i (.get at l) ins (when i (let [j (real i)] (when (< (long j) size) (nth code j))))]
+                                         (if (and ins (= :jmp (nth ins 0)) (< k 20)) (recur (nth ins 1) (inc k)) (if (and ins (= :ret (nth ins 0)) (= [] (nth ins 1))) :ret l)))))
+          led (mapv (fn [ins] (case (nth ins 0) :jmp [:jmp (lead (nth ins 1))] :jcc (assoc ins 2 (lead (nth ins 2))) ins)) code)
+          used (into #{} (mapcat jump-targets) led)
+          out (loop [i 0 live true out []]
+                (if (= i size) out
+                  (let [ins (nth led i) op (nth ins 0)]
+                    (cond (= :label op) (if (used (nth ins 1)) (recur (inc i) true (conj out ins)) (recur (inc i) live out))
+                          (not live) (recur (inc i) false out)
+                          :else (let [here? (fn [l j] (loop [j j] (and (< (long j) size) (= :label (nth (nth led j) 0)) (or (= l (nth (nth led j) 1)) (recur (inc (long j)))))))
+                                      nx (when (< (inc i) size) (nth led (inc i)))]
+                                  (cond (and (= :jmp op) (here? (nth ins 1) (inc i))) (recur (inc i) true out)
+                                        (and (= :jcc op) (here? (nth ins 2) (inc i))) (recur (inc i) true out)
+                                        (and (= :jcc op) nx (= :jmp (nth nx 0)) (here? (nth ins 2) (+ i 2))) (recur (+ i 2) true (conj out [:jcc (inverse (nth ins 1)) (nth nx 1)]))
+                                        :else (recur (inc i) (not (ends? ins)) (conj out ins))))))))]
+      (if (or (= out code) (> n 30)) out (recur out (inc n))))))
+
+(defn- counts "How often each register is written and read: [WRITES READS], HashMaps." [code]
+  (let [w (HashMap.) r (HashMap.)]
+    (doseq [ins code :let [[d u] (effects ins)]] (doseq [x d] (.merge w x 1 +)) (doseq [x u] (.merge r x 1 +)))
+    [w r]))
+
+(defn- flags-asked? "Whether the flags as they stand before the instruction i are read." [code ^long i]
+  (loop [i i] (let [ins (nth code i nil)] (case (first ins) (:jcc :setcc :adc :sbb) true (:mov :movz8 :movz16 :movs8 :movs16 :lea :not :st8 :st16 :push :pop-args) (recur (inc i)) false))))
+
+(defn- one-way
+  "The code without a value nothing reads. One whose flags a later instruction reads stays, read or not: the low word's sum is made for its carry where the high one alone is asked."
+  [code]
+  (loop [code (vec code)]
+    (let [[_ ^HashMap r] (counts code)
+          needed (into #{} (keep-indexed (fn [i ins] (when (and (contains? #{:add :sub :and :or :xor :imul :shl :shr :sar :neg} (nth ins 0)) (not (mutant? "i386-flags")) (flags-asked? code (inc (long i)))) i))) code)
+          self (fn [ins x] (count (filter #(= x %) (second (effects ins)))))
+          alone (vec (map-indexed (fn [i ins] (and (pure? ins) (not (needed i)))) code))
+          own (HashMap.) _ (doseq [[ins pure] (map vector code alone) :when pure :let [x (first (first (effects ins))) n (self ins x)] :when (pos? n)] (.merge own x n +))
+          out (into [] (keep-indexed (fn [i ins] (when-not (and (nth alone i) (let [x (long (first (first (effects ins))))] (and (<= first-virtual x) (= (long (.getOrDefault r x 0)) (long (.getOrDefault own x 0)))))) ins))) code)]
+      (if (= (count out) (count code)) out (recur out)))))
+
+(defn- same-memory? [a b] (= a b))
+
+(defn- fold-memory
+  "A value loaded for the next instructions' single reading of it, read from its memory there."
+  [code]
+  (let [[^HashMap w ^HashMap r] (counts code) once? (fn [x] (and (int? x) (<= first-virtual (long x)) (= 1 (.getOrDefault w x 0)) (= 1 (.getOrDefault r x 0))))
+        n (count code) out (ArrayList. ^java.util.Collection code) gone (BitSet.)]
+    ;; a load read once, a little later, nothing between them written to memory or to the address's registers
+    (doseq [i (range n) :when (not (.get gone (int i)))]
+      (let [[o t m :as a] (.get out (int i))]
+        (when (and (contains? #{:mov :movz8 :movz16 :movs8 :movs16} o) (= 3 (count a)) (once? t) (or (mem? m) (and (not= :mov o) (int? m) (<= first-virtual (long m)))))
+          (loop [j (inc (long i))]
+            (when (and (< j n) (< (- j (long i)) 8))
+              (if (.get gone (int j)) (recur (inc j))
+                (let [u (.get out (int j)) [op d s q] u [wr rd] (effects u)]
+                  (if (some #{t} rd)
+                    (let [fits (fn [w x] (and (imm? x) (nil? (nth x 2 nil)) (case o :mov true :movz8 (<= 0 (long (nth x 1)) 255) :movz16 (<= 0 (long (nth x 1)) 65535) :movs8 (<= -128 (long (nth x 1)) 127) :movs16 (<= -32768 (long (nth x 1)) 32767))))
+                          new (cond
+                                (and (= :mov o) (contains? #{:add :sub :and :or :xor :adc :sbb :imul} op) (= s t) (int? d) (not= d t)) (assoc u 2 m)
+                                (and (= :mov o) (= :mov op) (= s t) (int? d)) (assoc u 2 m)
+                                (and (= :mov o) (= :imul3 op) (= s t)) (assoc u 2 m)
+                                (and (= :mov o) (= :push op) (= d t)) [:push m]
+                                (and (= :mov o) (= :call op) (= d t)) (assoc u 1 m)
+                                (and (= :mov o) (contains? #{:div :idiv :mul} op) (= d t)) (assoc u 1 m)
+                                (and (= :mov o) (contains? #{:cmp :test} op) (= 4 d) (= s t) (not (mem? q)) (not= q t)) (assoc u 2 m)
+                                (and (= :mov o) (= :cmp op) (= 4 d) (= q t) (int? s) (not= s t)) (assoc u 3 m)
+                                ;; a narrow one beside a constant of its width: by the condition's kind, which the next jump or setcc says
+                                (and (contains? #{:movz8 :movz16 :movs8 :movs16} o) (= :cmp op) (= 4 d) (= s t) (fits o q))
+                                (let [nx (when (< (inc j) n) (.get out (int (inc j)))) cc (when (contains? #{:jcc :setcc} (first nx)) (second nx)) bytes (if (contains? #{:movz8 :movs8} o) 1 2)
+                                      sg (contains? #{:movs8 :movs16} o)]
+                                  (cond (contains? #{:e :ne} cc) [:cmp bytes m (if sg q q)]
+                                        ;; (a value without a sign compares by its own width as below and above, whatever the wider comparison was)
+                                        (and (not sg) (contains? {:l :b :le :be :g :a :ge :ae :b :b :be :be :a :a :ae :ae} cc))
+                                        (do (.set out (int (inc j)) (assoc nx 1 ({:l :b :le :be :g :a :ge :ae} cc cc))) [:cmp bytes m q])
+                                        (and sg (contains? #{:l :le :g :ge} cc)) [:cmp bytes m q]
+                                        :else nil))
+                                :else nil)]
+                      (when new (.set out (int j) new) (.set gone (int i))))
+                    (when-not (or (and (mem? m) (writes-memory? u)) (volatile-ins? u) (contains? #{:label :jmp :jcc :ret} op) (some (set (reads m)) wr))
+                      (recur (inc j)))))))))))
+    (vec (keep-indexed (fn [i ins] (when-not (.get gone (int i)) ins)) out))))
+
+(declare liveness)
+(defn- fold-update
+  "A place in memory loaded, changed and stored back, the register dead after it: the operation on the memory."
+  [code]
+  (let [[live] (liveness code) n (count code)]
+    (loop [i 0 out []]
+      (if (>= i n) out
+        (let [[o1 t m :as a] (nth code i) [o2 t2 x :as b] (nth code (inc i) nil) [o3 m3 t3 :as c] (nth code (+ i 2) nil)]
+          (if (and c (= :mov o1 o3) (int? t) (mem? m) (= 3 (count a) (count c)) (= t t2 t3) (= m m3) (not (some #{t} (mem-regs m))) (not (.get ^BitSet (nth live (+ i 2)) (int t)))
+                   (or (contains? #{:neg :not} o2) (and (contains? #{:add :sub :and :or :xor :shl :shr :sar} o2) (not (mem? x)) (not= x t))
+                       (and (= :lea o2) (= {:b t} (dissoc (nth x 1) :d)))))
+            (recur (+ i 3) (conj out (if (= :lea o2) [:add m [:i (:d (nth x 1) 0)]] (assoc b 1 m))))
+            (recur (inc i) (conj out a))))))))
+
+(defn- propagate
+  "A register that is a copy of another, where the other keeps its value for as long as the copy is read: the other in its place."
+  [code]
+  (let [[^HashMap w ^HashMap r] (counts code) n (count code) out (ArrayList. ^java.util.Collection code) once? (fn [x] (= 1 (.getOrDefault w x 0)))
+        ;; what is written once, before any label or jump, never changes after it
+        fixed (loop [i 0 s #{}] (if (or (= i n) (contains? #{:label :jmp :jcc} (nth (nth code i) 0))) s
+                                  (recur (inc i) (into s (filter #(and (<= first-virtual (long %)) (once? %))) (first (effects (nth code i)))))))
+        ways (HashMap.) root (fn [x] (loop [x x] (if-let [y (.get ways x)] (recur y) x)))]
+    (doseq [i (range n)]
+      (let [[op t s :as ins] (.get out (int i))]
+        (when (and (= :mov op) (= 3 (count ins)) (int? t) (int? s) (<= first-virtual (long t)) (<= first-virtual (long s)) (once? t))
+          (if (contains? fixed s)
+            (.put ways t s)
+            (let [all (long (.getOrDefault r t 0))
+                  to (loop [j (inc (long i)) seen 0]
+                       (if (= seen all) j
+                         (when (< j n)
+                           (let [u (.get out (int j)) [wr rd] (effects u) seen (+ seen (count (filter #(= t %) rd)))]
+                             (cond (contains? #{:label :jmp :jcc :ret} (nth u 0)) nil
+                                   (and (some #{s} wr) (< seen all)) nil
+                                   ;; (an instruction that changes the other as it reads the copy)
+                                   (and (some #{s} wr) (some #{t} rd)) nil
+                                   :else (recur (inc j) seen))))))]
+              (when (and to (pos? all))
+                (doseq [j (range (inc (long i)) to)] (.set out (int j) (map-regs (fn [x] (if (= x t) s x)) (.get out (int j)))))))))))
+    (if (.isEmpty ways) (vec out) (mapv (fn [ins] (let [[wr] (effects ins)] (if (and (= 1 (count wr)) (.containsKey ways (first wr))) [:nop] (map-regs root ins)))) out))))
+
+(defn- fold-flags "A condition made a number, which a jump alone asks: the jump by the condition." [code]
+  (let [[^HashMap w ^HashMap r] (counts code) once? (fn [x n] (and (int? x) (<= first-virtual (long x)) (= n (.getOrDefault w x 0)) (= 1 (.getOrDefault r x 0)))) n (count code)]
+    (loop [i 0 out []]
+      (if (>= i n) out
+        (let [[a cc x] (nth code i) b (nth code (inc i) nil) c (nth code (+ i 2) nil) [d ct l] (nth code (+ i 3) nil)]
+          (if (and (= :setcc a) (once? x 1) (= [:movz8 (second b) x] b) (once? (second b) 1) (= [:cmp 4 (second b) [:i 0]] c) (= :jcc d) (contains? #{:e :ne} ct))
+            (recur (+ i 4) (conj out [:jcc (if (= :ne ct) cc (inverse cc)) l]))
+            (recur (inc i) (conj out (nth code i)))))))))
+
+(defn- fold-tests "A register compared with 0 after an `and` whose value nothing else reads: a test." [code]
+  (let [[^HashMap w ^HashMap r] (counts code) n (count code)]
+    (loop [i 0 out []]
+      (if (>= i n) out
+        (let [[o1 t x :as a] (nth code i) [o2 t2 q] (when (< (+ i 2) n) (nth code (inc i))) c (when (< (+ i 2) n) (nth code (+ i 2)))]
+          (if (and (= :mov o1) (= :and o2) (= t t2) (int? t) (<= first-virtual (long t)) (= 3 (count a)) (= [:cmp 4 t [:i 0]] c) (= 2 (.getOrDefault w t 0)) (= 2 (.getOrDefault r t 0)) (not= q t)
+                   (or (int? x) (not (mem? q))) (not (imm? x)))
+            (recur (+ i 3) (conj out (if (and (mem? q) (int? x)) [:test 4 q x] [:test 4 x q])))
+            (recur (inc i) (conj out a))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the registers
+
+(defn- liveness "The registers live after each instruction, a vector of BitSets." [code]
+  (let [n (count code) at (HashMap.) _ (doseq [[i ins] (map-indexed vector code) :when (= :label (nth ins 0))] (.put at (nth ins 1) i))
+        eff (mapv effects code) in (object-array (inc n)) out (object-array (inc n))
+        succ (mapv (fn [i] (let [ins (nth code i) to (map #(.get at %) (remove #{:ret} (jump-targets ins)))] (vec (if (ends? ins) to (cons (inc (long i)) to))))) (range n))]
+    (dotimes [i (inc n)] (aset in i (BitSet.)) (aset out i (BitSet.)))
+    (loop []
+      (let [changed (volatile! false)]
+        (loop [i (dec n)]
+          (when (<= 0 i)
+            (let [o (BitSet.) [d u] (nth eff i)]
+              (doseq [s (nth succ i) :when s] (.or o ^BitSet (aget in s)))
+              (aset out i o)
+              (let [x ^BitSet (.clone o)]
+                (doseq [r d] (.clear x (int r))) (doseq [r u] (.set x (int r)))
+                (when-not (.equals x (aget in i)) (aset in i x) (vreset! changed true))))
+            (recur (dec i))))
+        (when @changed (recur))))
+    [(vec (take n out)) (aget in 0)]))
+
+(defn- bits [^BitSet b] (loop [i (.nextSetBit b 0) out []] (if (neg? i) out (recur (.nextSetBit b (inc i)) (conj out i)))))
+
+(defn- color
+  "The code's registers without number given the machine's: {:map {REGISTER NUMBER}} or {:spill REGISTER}."
+  [code no-spill]
+  (let [[live ^BitSet entry] (liveness code) adj (HashMap.) nb (fn ^HashSet [x] (or (.get adj x) (let [s (HashSet.)] (.put adj x s) s)))
+        edge! (fn [a b] (when-not (= a b) (.add ^HashSet (nb a) b) (.add ^HashSet (nb b) a)))
+        moves (ArrayList.) cost (HashMap.)]
+    (doseq [[ins ^BitSet lv] (map vector code live)]
+      (let [[d u] (effects ins) mv (when (and (= :mov (nth ins 0)) (int? (nth ins 1)) (int? (nth ins 2))) (nth ins 2))]
+        (doseq [x (concat d u)] (nb x) (.merge cost x 1 +))
+        (when mv (.add moves [(nth ins 1) mv]))
+        (doseq [x d] (doseq [y (bits lv) :when (not= y mv)] (edge! x y)) (doseq [y d] (edge! x y)))
+        ;; (the machine's frame is no value's)
+        (doseq [x (bytes-asked ins) p [5 6 7]] (edge! x p))))
+    (doseq [a (range 8) b (range 8)] (edge! a b))
+    (doseq [a (bits entry) b (bits entry)] (edge! a b))
+    (let [alias (HashMap.) find (fn [x] (loop [x x] (if-let [y (.get alias x)] (recur y) x)))
+          K 7 deg (fn ^long [x] (let [s ^HashSet (nb x)] (long (- (.size s) (if (.contains s 4) 1 0))))) phys? (fn [x] (< (long x) first-virtual))
+          join! (fn [a b] ; b into a
+                  (.put alias b a)
+                  (doseq [y (vec (nb b))] (.remove ^HashSet (nb y) b) (edge! a y))
+                  (.merge cost a (.getOrDefault cost b 0) +)
+                  (.remove adj b))]
+      (loop []
+        (let [ch (volatile! false)]
+          (doseq [[d s] moves]
+            (let [a (find d) b (find s) [a b] (if (phys? b) [b a] [a b])]
+              (when-not (or (= a b) (phys? b) (= 4 a) (.contains ^HashSet (nb a) b))
+                (when (if (phys? a)
+                        (every? (fn [t] (or (phys? t) (< (deg t) K) (.contains ^HashSet (nb t) a))) (nb b))
+                        (< (count (filter (fn [t] (or (phys? t) (>= (deg t) K))) (into (set (nb a)) (nb b)))) K))
+                  (join! a b) (vreset! ch true)))))
+          (when @ch (recur))))
+      ;; taken away, those with fewer neighbours than registers first
+      (let [left (HashSet. ^java.util.Collection (filterv (complement phys?) (keys adj))) d (HashMap.) stack (ArrayList.)
+            _ (doseq [x left] (.put d x (deg x)))
+            take! (fn [x] (.remove left x) (.add stack x) (doseq [y (nb x) :when (.contains left y)] (.put d y (dec (long (.get d y))))))]
+        (loop []
+          (when-not (.isEmpty left)
+            (take! (or (some (fn [x] (when (< (long (.get d x)) K) x)) (sort left))
+                       (let [c (remove #(contains? no-spill %) (sort left))]
+                         (if (seq c) (apply min-key (fn [x] (/ (double (.getOrDefault cost x 0)) (double (max 1 (long (.get d x)))))) c) (first (sort left))))))
+            (recur)))
+        (let [col (HashMap.) partners (HashMap.) used (HashSet.)
+              _ (doseq [[a b] moves] (let [a (find a) b (find b)] (when-not (= a b) (.put partners a (conj (.getOrDefault partners a []) b)) (.put partners b (conj (.getOrDefault partners b []) a)))))
+              color-of (fn [x] (if (phys? x) x (.get col x)))
+              bad (loop [i (dec (.size stack))]
+                    (when (<= 0 i)
+                      (let [x (.get stack i) no (into #{4} (keep color-of) (nb x))
+                            like (keep color-of (.getOrDefault partners x [])) c (first (remove no (concat (filter #(or (< (long %) 3) (.contains used %)) like) [0 2 1] (filter #(.contains used %) kept-regs) like kept-regs)))]
+                        (if c (do (.put col x c) (when (some #{c} kept-regs) (.add used c)) (recur (dec i))) x))))]
+          (if bad
+            ;; what is cheapest among what stands in its way and itself
+            {:spill (let [group (cons bad (keys alias)) c (filter #(and (not (phys? %)) (not (contains? no-spill %))) (cons bad (remove phys? (nb bad))))]
+                      (when (empty? c) (refuse "native" nil "more registers asked at once than there are"))
+                      (let [x (apply min-key (fn [x] (/ (double (.getOrDefault cost x 0)) (double (max 1 (deg x))))) c)] (set (cons x (filter #(= x (find %)) (keys alias))))))}
+            {:map (fn [x] (if (phys? x) x (or (.get col (find x)) (find x))))}))))))
+
+(defn- spill
+  "The code with the registers XS, one value's, in the frame at the memory M: an operand where the instruction takes one, else a register of its own around it."
+  [code xs m next! fresh]
+  (let [x? (fn [o] (contains? xs o))]
+    (into []
+          (mapcat (fn [ins]
+                    (let [[op d s q] ins [wr rd] (effects ins)]
+                      (if-not (or (some x? wr) (some x? rd)) [ins]
+                        (let [ds (and (int? d) (x? d)) ss (and (int? s) (x? s)) in-mem? (fn [o] (and (mem? o) (some x? (mem-regs o))))]
+                          (cond
+                            (and (= :mov op) ds ss) []
+                            (and (= :mov op) ds (not (mem? s))) [(assoc ins 1 m)]
+                            (and (= :mov op) ss (int? d)) [(assoc ins 2 m)]
+                            (and (contains? #{:add :sub :and :or :xor :adc :sbb :shl :shr :sar} op) ds (not (mem? s)) (not ss)) [(assoc ins 1 m)]
+                            (and (contains? #{:neg :not} op) ds) [(assoc ins 1 m)]
+                            (and (contains? #{:add :sub :and :or :xor :adc :sbb :imul} op) (int? d) (not ds) ss) [(assoc ins 2 m)]
+                            (and (contains? #{:imul3 :movz8 :movz16 :movs8 :movs16} op) ss (not ds)) [(assoc ins 2 m)]
+                            (and (= :cmp op) ss (not (mem? q)) (not (and (int? q) (x? q)))) [(assoc ins 2 m)]
+                            (and (= :cmp op) (int? s) (not ss) (int? q) (x? q)) [(assoc ins 3 m)]
+                            (and (= :push op) ds) [[:push m]]
+                            (and (contains? #{:div :idiv :mul} op) ds) [(assoc ins 1 m)]
+                            :else (let [t (next!)] (vswap! fresh conj t)
+                                    (concat (when (some x? rd) [[:mov t m]]) [(map-regs (fn [r] (if (x? r) t r)) ins)] (when (some x? wr) [[:mov m t]])))))))))
+          code)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the function's text
+
+(defn- R [r] (list 'reg (names32 r)))
+(defn- text-of
+  "The function's forms: its registers' names, its frame of FRAME bytes off ESP under the registers it keeps."
+  [nm code ^long frame kept]
+  (let [saves (count kept) pushed (volatile! 0) lab (fn [l] (symbol (str ".L" nm "." (if (keyword? l) (name l) (str (name (first l)) (second l))))))
+        P 4
+        mem (fn [o] (let [{:keys [b x s d y at]} (nth o 1)
+                          d (+ (long (or d 0)) (case at :frame (* P (long @pushed)) :params (+ (* P (long @pushed)) frame (* P saves) P) 0))
+                          s (if (and at b) 1 (or s 1))
+                          [b x] (cond at (if (and b x) (refuse "native" nil "an address of three registers") [4 (or b x)]) :else [b x])
+                          ;; (ESP is no index)
+                          disp (cond (nil? y) (when-not (zero? d) d) (zero? d) y (neg? d) (list '- y (- d)) :else (list '+ y d))]
+                      (list 'mem (cond-> {} (or disp (not (or b x))) (assoc :disp (or disp 0)) b (assoc :base (names32 b)) x (assoc :index (names32 x)) (and x (not= 1 s)) (assoc :scale s)))))
+        imm (fn [[_ v y]] (let [v (long v)] (list 'imm (cond (nil? y) v (zero? v) y (neg? v) (list '- y (- v)) :else (list '+ y v)))))
+        o32 (fn [o] (cond (int? o) (R o) (mem? o) (mem o) :else (imm o)))
+        o16 (fn [o] (cond (int? o) (list 'reg (names16 o)) (mem? o) (mem o) :else (list 'imm (bit-and 0xffff (long (nth o 1))))))
+        o8 (fn [o] (cond (int? o) (list 'reg (or (get names8 o) (refuse "native" nil "a byte in a register that has none"))) (mem? o) (mem o) :else (list 'imm (bit-and 0xff (long (nth o 1))))))
+        op2 {:add 'addl :sub 'subl :and 'andl :or 'orl :xor 'xorl :adc 'adcl :sbb 'sbbl :shl 'shll :shr 'shrl :sar 'sarl :imul 'imull}
+        jcc (fn [cc] (symbol (str "j" (name cc)))) leave (concat (when (pos? frame) (if (= 4 frame) ['(popl (reg ecx))] [(list 'addl '(reg esp) (list 'imm frame))])) (map (fn [r] (list 'popl (R r))) (reverse kept)))
+        asked (set (mapcat jump-targets (filter #(= :jcc (nth % 0)) code))) one? (and (empty? leave) (not (asked :ret))) n (count code)
+        ends (or (asked :ret) (some (fn [ins] (or (= :ret (nth ins 0)) (= [:jmp :ret] ins))) code))
+        small? (fn [v] (<= -128 (long v) 127))
+        form
+        (fn [i ins]
+          (let [[op d s q] ins free? (delay (not (flags-asked? code (inc (long i)))))]
+            (case op
+              :label [(list 'asm/label (lab d))]
+              :jmp (if (= :ret d) (if (or one? (= i (dec n))) (if one? ['(retl)] []) [(list 'jmp (list 'mem {:disp (lab :ret)}))]) [(list 'jmp (list 'mem {:disp (lab d)}))])
+              :jcc [(list (jcc d) (list 'mem {:disp (lab s)}))]
+              :ret (if one? ['(retl)] (if (= i (dec n)) [] [(list 'jmp (list 'mem {:disp (lab :ret)}))]))
+              :mov (cond (and (int? d) (= d s)) nil
+                         (and (int? d) (= [:i 0] s) @free?) [(list 'xorl (R d) (R d))]
+                         (and (int? d) (= [:i -1] s) @free?) [(list 'orl (R d) '(imm -1))]
+                         :else [(list 'movl (o32 d) (o32 s))])
+              :st8 [(list 'movb (mem d) (o8 s))]
+              :st16 [(list 'movw (mem d) (o16 s))]
+              :movz8 [(list 'movzbl (R d) (o8 s))] :movs8 [(list 'movsbl (R d) (o8 s))] :movz16 [(list 'movzwl (R d) (o16 s))] :movs16 [(list 'movswl (R d) (o16 s))]
+              :lea (let [{:keys [b x at y] m-s :s m-d :d} (nth s 1) dd (long (or m-d 0)) m-s (or m-s 1)]
+                     (cond (and (nil? at) (nil? x) (nil? y) b @free?) (cond (= b d) (cond (zero? dd) nil (= 1 dd) [(list 'incl (R d))] (= -1 dd) [(list 'decl (R d))] (= 128 dd) [(list 'subl (R d) '(imm -128))] :else [(list 'addl (R d) (list 'imm dd))])
+                                                                           (zero? dd) [(list 'movl (R d) (R b))] :else [(list 'leal (R d) (mem s))])
+                           (and (nil? at) (nil? y) b x (zero? dd) @free? (= b d) (= 1 m-s)) [(list 'addl (R d) (R x))]
+                           (and (nil? at) (nil? y) b x (zero? dd) @free? (= x d) (= 1 m-s)) [(list 'addl (R d) (R b))]
+                           (and (nil? at) (nil? x) b y (= b d) @free?) [(list 'addl (R d) (imm [:i dd y]))]
+                           (and (nil? b) (nil? x) (nil? at)) [(list 'movl (R d) (imm (if y [:i dd y] [:i dd])))]
+                           :else (let [f (mem s)] (if (= f '(mem {:base esp})) [(list 'movl (R d) '(reg esp))] [(list 'leal (R d) f)]))))
+              (:add :sub) (let [v (when (and (imm? s) (nil? (nth s 2 nil))) (long (nth s 1))) v (when v (if (= :sub op) (- v) v))]
+                            (cond (and (= 1 v) @free?) [(list 'incl (o32 d))] (and (= -1 v) @free?) [(list 'decl (o32 d))] :else [(list (op2 op) (o32 d) (o32 s))]))
+              (:or :and :xor) (let [v (when (and (imm? s) (nil? (nth s 2 nil))) (long (nth s 1)))]
+                                (cond (and v (= :and op) (= 255 v) (int? d) (get names8 d)) [(list 'movzbl (R d) (o8 d))]
+                                      (and v (= :and op) (= 65535 v) (int? d)) [(list 'movzwl (R d) (o16 d))]
+                                      ;; (what changes the low byte alone)
+                                      (and v (not (small? v)) (or (mem? d) (get names8 d)) (or (and (not= :and op) (<= 0 v 255)) (and (= :and op) (= -1 (bit-shift-right v 8))))) [(list ({:or 'orb :and 'andb :xor 'xorb} op) (o8 d) (list 'imm (unchecked-byte v)))]
+                                      :else [(list (op2 op) (o32 d) (o32 s))]))
+              (:adc :sbb :imul) [(list (op2 op) (o32 d) (o32 s))]
+              (:shl :shr :sar) (if (and (= :shl op) (= [:i 1] s) (int? d)) [(list 'addl (R d) (R d))] [(list (op2 op) (o32 d) (if (int? s) '(reg cl) (imm s)))])
+              :shld [(list 'shldl (R d) (R s) (imm q))] :shrd [(list 'shrdl (R d) (R s) (imm q))]
+              :imul3 (if (and (contains? #{[:i 3] [:i 5] [:i 9]} q) (int? s)) [(list 'leal (R d) (list 'mem {:base (names32 s) :index (names32 s) :scale (dec (long (nth q 1)))}))] [(list 'imull (R d) (o32 s) (imm q))])
+              :neg [(list 'negl (o32 d))] :not [(list 'notl (o32 d))]
+              :cdq ['(cltd)] :div [(list 'divl (o32 d))] :idiv [(list 'idivl (o32 d))] :mul [(list 'mull (o32 d))]
+              :cmp (let [w (long d)] (cond (and (int? s) (= [:i 0] q)) (case w 1 [(list 'testb (o8 s) (o8 s))] 2 [(list 'testw (o16 s) (o16 s))] [(list 'testl (R s) (R s))])
+                                           :else (case w 1 [(list 'cmpb (o8 s) (o8 q))] 2 [(list 'cmpw (o16 s) (if (imm? q) (list 'imm (long (unchecked-short (long (nth q 1))))) (o16 q)))] [(list 'cmpl (o32 s) (o32 q))])))
+              :test (if (and (imm? q) (nil? (nth q 2 nil)) (<= 0 (long (nth q 1)) 127) (or (mem? s) (get names8 s))) [(list 'testb (o8 s) (o8 q))] [(list 'testl (o32 s) (o32 q))])
+              :setcc [(list (symbol (str "set" (name d))) (o8 s))]
+              :push (let [f [(list 'pushl (o32 d))]] (vswap! pushed inc) f)
+              :pop-args (do (vswap! pushed - (long d)) (if (= 1 d) ['(popl (reg ecx))] [(list 'addl '(reg esp) (list 'imm (* P (long d))))]))
+              :call [(if (imm? d) (list 'calll (list 'mem {:disp (nth d 2)})) (list 'calll (list 'ind (o32 d))))]
+              :string [(list (symbol (str (if (= :copy d) "movs" "stos") (if (= 4 s) "l" "b"))) {:prefix ["rep"]})]
+              :trap ['(ud2)]
+              :asm (map first (asm/read-items (ar/filled {:lines (:lines d) :names (update-vals (:names d) (fn [x] (if (vector? x) (lab x) x)))} lab) asm/amd64)))))]
+    (vec (concat (map (fn [r] (list 'pushl (R r))) kept)
+                 (when (pos? frame) (if (= 4 frame) ['(pushl (reg ecx))] [(list 'subl '(reg esp) (list 'imm frame))]))
+                 (doall (mapcat form (range) code))
+                 (when (and ends (not one?)) (concat [(list 'asm/label (lab :ret))] leave ['(retl)]))))))
+
+(defn- params! "The parameters from the convention's places into the function's." [ps sig ^long n]
+  (let [env ^HashMap (fget :env)]
+    (when-not (= (count ps) (count sig)) (refuse "core.code" nil "a signature of " (count sig) " parameters, " (count ps) " in the frame"))
+    (loop [ps ps ts sig left n at 0 todo []]
+      (if-let [p (first ps)]
+        (let [t (or (some-> (first ts) str) (when (= :mem (ffirst ps)) (n/nm (nth (first ps) 2)))) wide (contains? #{"u64" "s64"} t)
+              kd (first p) w (if wide 2 1)
+              in (<= w left) src (if in (subvec arg-regs (- n left) (+ (- n left) w)) (mapv (fn [i] [:m {:at :params :d (+ at (* 4 (long i)))}]) (range w)))]
+          (recur (rest ps) (rest ts) (if in (- left w) 0) (if in at (+ at (* 4 w))) (conj todo [p t src])))
+        (let [held (mapv (fn [[p t src]] [p t (mapv (fn [s] (let [x (new!)] (out! [:mov x s]) x)) src)]) todo)]
+          (doseq [[p t [x y]] held]
+            (let [put! (fn [v] (case (first p)
+                                 :slot (out! [:mov (slot! (second p)) v])
+                                 :mem (store! (if y "u64" (n/nm (nth p 2))) [:a {:at :frame :d (lng (second p))}] (if y [:w x y] v) false)
+                                 (refuse "core.code" nil "a parameter by the class " (name (first p)))))]
+              (put! (if (and t (narrow t) (not (mutant? "raw-params"))) (operand (conv! x t)) x)))))))))
+
+(defn- emit
+  "The function op (a core.code) as {:forms :frame}."
+  [nm op sig]
+  (let [as (:attrs (k/op-opts op)) body (first (:regions (k/op-opts op))) ops (n/walk-ops (:regions (k/op-opts op))) uses (HashMap.) variadic (not (zero? (lng (:variadic as 0))))
+        ;; (the named words of a variadic function's, all on the stack)
+        named (reduce + 0 (for [[kd _ ty] (:params as)] (if (and (= :mem kd) (contains? #{"u64" "s64"} (n/nm ty))) 8 4)))]
+    (when-not (zero? (lng (:nf as 0))) (refuse "core.code" nil "a floating value"))
+    (when (unit :pic) (refuse "core.code" nil "position-independent code"))
+    (when-let [a (some (fn [a] (when (contains? (get (unit :decls) nm) a) a)) ["regparm" "cdecl" "stdcall" "fastcall" "thiscall" "naked" "interrupt" "force_align_arg_pointer"])] (refuse "core.code" nil "a definition with the attribute " a))
+    (doseq [o ops a (nth o 3)] (.merge uses a 1 +))
+    (binding [*f* {:out (ArrayList.) :next (atom 7) :env (HashMap.) :slots (HashMap.) :uses uses :lo (HashMap.) :kind (HashMap.) :yield-lazy false :params-end named}]
+      (let [cells (into {} (for [c (cells-of ops (:params as))] [c (new!)]))]
+        (binding [*f* (assoc *f* :cells cells)]
+          (params! (:params as) sig (if variadic 0 (regparm)))
+          (block! body)
+          (out! [:ret []])
+          (let [work (fn [code] (->> code tidy-jumps propagate (filterv #(not= [:nop] %)) one-way fold-tests fold-flags fold-memory one-way tidy-jumps))
+                code (work (vec (fget :out)))
+                frame (let [used (some (fn [ins] (some (fn [o] (and (mem? o) (= :frame (:at (nth o 1))))) ins)) code)] (if-not used 0 (* 4 (quot (+ 3 (lng (:frame as 0))) 4))))
+                fresh (volatile! #{})]
+            (loop [code code frame (long frame) n 0]
+              (when (> n 60) (refuse "native" nil "no way to give the function's values registers"))
+              (let [c (color code @fresh)]
+                (if-let [xs (:spill c)]
+                  (recur (spill code xs [:m {:at :frame :d (if (mutant? "i386-frame") (max 0 (- frame 4)) frame)}] #(new!) fresh) (+ frame 4) (inc n))
+                  (let [code (filterv (fn [ins] (not (and (= :mov (nth ins 0)) (= 3 (count ins)) (= (nth ins 1) (nth ins 2))))) (mapv #(map-regs (:map c) %) code))
+                        code (fold-update (tidy-jumps code))
+                        kept (if (mutant? "i386-no-save") [] (filterv (fn [r] (some (fn [ins] (some #{r} (first (effects ins)))) code)) kept-regs))]
+                    {:forms (text-of nm code frame kept) :frame frame}))))))))))
+
+(def side
+  {:name "i386" :dialect asm/amd64 :at 'at :target :i386
+   :emit (fn [nm op sig] (emit nm op sig))
+   :head (fn [opts] (when (contains? opts "-m16") ['(asm/code16gcc)]))
+   :refuses (fn [opts] (when-let [o (first (remove (set opts) (:needs (tgt/target))))] (str "a unit without " o)))
+   :fn-align 1 :string-align 1
+   :callee (fn [f] (when (and (= 'calll (first f)) (seq? (second f)) (= 'mem (first (second f)))) (:disp (second (second f)))))
+   :assemble (fn [forms] (ao/assemble forms {:rel? true :mode 32 :backend {:gas true :used-note false}}))})

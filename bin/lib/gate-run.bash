@@ -310,11 +310,11 @@ mem_of() {  # mem_of NAME FIELD: a number of NAME.mem
 # digest (out_sha); an output whose record has no digest, and a digest whose output is gone, are no pass
 pass_reads() {  # pass_reads FILE [NAME [KEY [LOG [OUT]]]]
   [ -s "$1" ] || return 1
-  head -c 9 "$1" | grep -q '^{:step "' || return 1
-  [ -z "${2:-}" ] || head -1 "$1" | grep -qF "{:step \"$2\" :key \"${3:-}" || return 1
-  [ -z "${3:-}" ] || head -1 "$1" | grep -qF "{:step \"$2\" :key \"$3\"" || return 1
+  [ "$(head -c 9 "$1" | grep -c '^{:step "')" = 1 ] || return 1
+  [ -z "${2:-}" ] || [ "$(head -1 "$1" | grep -cF "{:step \"$2\" :key \"${3:-}")" = 1 ] || return 1
+  [ -z "${3:-}" ] || [ "$(head -1 "$1" | grep -cF "{:step \"$2\" :key \"$3\"")" = 1 ] || return 1
   grep -q ':log-sha256 "[0-9a-f]\{64\}"' "$1" && [ "$(tail -c 2 "$1")" = "}" ] || return 1
-  ! tr '\n' ' ' < "$1" | grep -qE '(^|[ {]):[a-z0-9-]+[[:space:]]*(}|[[:space:]]:[a-z])' || return 1
+  [ "$(tr '\n' ' ' < "$1" | grep -cE '(^|[ {]):[a-z0-9-]+[[:space:]]*(}|[[:space:]]:[a-z])')" = 0 ] || return 1
   local log=${4:-} out=${5:-} od
   [ -n "$out" ] || case $1 in *.edn) out=${1%.edn}.out ;; esac
   od=$(sed -n 's/.*:out-sha256 "\([0-9a-f]\{64\}\)".*/\1/p' "$1" | head -1)

@@ -1,0 +1,42 @@
+(ns arbace.kernel.c2r.table
+  "A table by its common element (doc/core/SPEC.md §15.41; KERNEL-IDIOM-SURVEY.md §4, rule 1): the elements of an array of static
+  storage, Rust forms (doc/rust/SPEC.md), as one array value. Where one form stands more than half the time,
+
+    { let mut c2r_a: [T; N] = [x; N]; c2r_a[3] = y; .. c2r_a }
+
+  its initializer evaluated by rustc to the same bytes: T is Copy (each type c2r prints is), x and the others have no effect (a
+  static's), and two elements are one only when their forms are equal, so no two values are taken for one (-0.0 is `(- 0.0)`, a NaN
+  its bits). An automatic object's array stays written out: there the block would be stores at run time.")
+
+(defn- size "How many atoms and brackets the form x is, what it takes to print." [x]
+  (if (coll? x) (reduce + 1 (map size x)) 1))
+
+(def ^:private frame "The size of the block about its assignments." 12)
+(def ^:private store "The size of an assignment's `c2r_a[j] = ..;` beside its element." 6)
+
+(defn- same-lead
+  "C2R_FAULT table-near: x without its last member's value, so that two elements that differ in it alone are taken for one."
+  [x]
+  (if (and (seq? x) (seq? (last x)) (= :braces (first (last x)))) (list (first x) (butlast (last x))) x))
+
+(defn common
+  "The array value of the elements ES of Rust type TY (its form): by its common element when one stands more than half the time and the
+  block is the shorter to print, else ES. FAULT: C2R_FAULT's name."
+  [es ty fault]
+  (let [n (count es) near? (= fault "table-near")
+        k (if near? same-lead identity)]
+    (if (< n 3)
+      es
+      (let [[c times] (apply max-key val (frequencies (map k es)))
+            times (long times)]
+        (cond
+          (= fault "table") es
+          (= times n) (list :repeat (first es) n)
+          (<= (* 2 times) n) es
+          :else
+          (let [x (first (filter #(= c (k %)) es))
+                others (keep-indexed (fn [j e] (when (not= c (k e)) (list '= (list :index 'c2r_a j) e))) es)
+                others (if (= fault "table-last") (butlast others) others)]
+            (if (> (* (dec times) (long (size x))) (+ (long frame) (* (long store) (- n times))))
+              (apply list 'do (list 'let (list :has '(mut c2r_a) ty) (list :repeat x n)) (concat others ['c2r_a]))
+              es)))))))

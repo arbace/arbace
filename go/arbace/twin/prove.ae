@@ -1,0 +1,248 @@
+(in-ns 'go.arbace.twin) (go/file "prove.go" :imports [
+    [bytes "bytes"]
+    [binary "encoding/binary"]
+    [fmt "fmt"]
+    [slices "slices"]])
+
+;; Which variable of a caller's a pointer into its frame means, nothing in the memory says: each compiler lays its frames out otherwise, another variable can hold the same bytes, two can lie in
+;; one place one after the other, and one can be in a register alone. So every such pointer is told (silent.ae), and what the two calls did with the place says only what sort of row it is
+;; (sortOf): whether they read other bytes there, the same ones, stored there what was read afterwards, or nothing came of it. What is asked is asked of the bytes from the place on, up to the
+;; next that the call was given or as far as the thing reaches, where the signature says so, and as far as `wide`; where a call read or stored in the callers' frames beside all of that, nothing is known of
+;; the places around, for it can have come there by one of them.
+
+
+(go/const ^{:val 256} wide 256)
+
+
+(go/const ^:go/iota
+  [^{:tag byte :val 1 :doc "of a byte there: the call read it before anything was stored there; as a part of an address of the image or of a stack; the call stored it, and nobody since; other code read that afterwards.\n"} wasRead (<< 1 iota)]
+  [^{:val 2} wasWord]
+  [^{:val 4} wasLeft]
+  [^{:val 8} wasUsed])
+
+
+(go/type shown "shown is one such place, by the call that was given it.\n" (struct
+    ^{:tag uint64} at ^uint64 size ; 0: not known
+    ^{:tag (array wide byte)} b ; what stood there when the call began, or when it read it
+    ^{:tag (array wide byte)} did
+    ^{:tag (map uint64 value)} leads ; the addresses read there, by where they stand
+    ^{:tag bool} left ; something is wasLeft
+    ^{:tag bool} far)) ; the call read or stored beside them
+
+
+(go/method stood "stood is what the memory held before the instruction at hand, up to a page's end.\n" ^{:tag (slice byte)} [^{:tag (* keep)} k ^Machine m ^uint64 a ^uint64 n]
+  (let [b (.Page m a (conv int n))]
+    (when (== (len b) 0)
+      (return nil))
+
+    (let [o (- (cap (.Memory m)) (cap b))]
+      (subslice (.-shadow k) o (+ o (len b))))))
+
+
+(go/method behind "behind is the last of the places that the call was given that doesn't lie behind a, on the same stack, nil when there is none.\n" ^{:tag (* shown)} [^{:tag (* made)} d ^uint64 a]
+  (let [^{:tag (* shown)} n nil]
+    (range [_ h (.-shown d)]
+      (when (and (<= (.-at h) a) (== (>> (.-at h) stackBits) (>> a stackBits)) (or (== n nil) (> (.-at h) (.-at n))))
+        (set! n h)))
+
+    n))
+
+
+(go/method size "size is that of what argument i leads to, 0 when it isn't known.\n" ^uint64 [^{:tag (* signature)} s ^int i]
+  (when (< i (len (.-sizes s)))
+    (return (aget (.-sizes s) i)))
+
+  0)
+
+
+(go/method within "within is the place that n bytes from a on belong to, nil when they aren't all of one: then of those around nothing is known.\n" ^{:tag (* shown)} [^{:tag (* made)} d ^uint64 a ^uint64 n]
+  (let [h (.behind d a)]
+    (when (and (!= h nil) (<= (+ (- a (.-at h)) n) wide) (or (== (.-size h) 0) (<= (+ (- a (.-at h)) n) (.-size h))))
+      (return h))
+
+    (when (< a (+ (.-sp d) 8)) ; where the call returns to
+      (return nil))
+
+    (when (!= h nil)
+      (set! (.-far h) true))
+
+    (range [_ g (.-shown d)]
+      (when (and (> (.-at g) a) (< (- (.-at g) a) wide))
+        (set! (.-far g) true)))
+
+    nil))
+
+
+(go/method shows "shows begins with a call's places in its callers' frames; another program's stack isn't looked at, for where its frames begin isn't known.\n" [^{:tag (* keep)} k ^Machine m ^{:tag (* run)} r ^{:tag (* made)} d]
+  (range [i p (.-args d)]
+    (when (and (== (.-kind p) \s) (>= (.-v p) (.-sp d)) (== (>> (.-v p) stackBits) (>> (- (.-sp d) 1) stackBits)))
+      (when (== (.-shown r) nil)
+        (set! (.-shown r) (lit (map uint64 (* shown)))))
+
+      (let [h (addr (lit shown :at (.-v p) :size (.size (.-sig d) i)))]
+        (for [n (conv uint64 0)] (< n wide) _
+          (let [b (.Page m (+ (.-v p) n) (conv int (- wide n)))]
+            (when (== (len b) 0)
+              (break))
+
+            (copy (subslice (.-b h) n) b)
+            (set! n + (conv uint64 (len b)))))
+
+        (aset (.-shown r) (bit-or (<< (conv uint64 (.-n d)) 3) (conv uint64 (bit-and i 7))) h)
+        (set! (.-shown d) (append (.-shown d) h))))))
+
+
+(go/method reads "reads takes an instruction's loads, before its stores.\n" [^{:tag (* keep)} k ^Machine m ^{:tag (* symbols)} y ^{:tag (slice uint64)} l]
+  (for [i 0] (< i (len l)) (set! i + 2)
+    (let [(values a n) (values (aget l i) (aget l (+ i 1)))
+          s (>> a stackBits)]
+      (range [_ h (aget (.-after k) s)]
+        (range [j n]
+          (when [o (- (+ a j) (.-at h))] (and (< o wide) (!= (bit-and (aget (.-did h) o) wasLeft) 0))
+            (set! (aget (.-did h) o) bit-or wasUsed))))
+
+      (for [j (- (len (.-open k)) 1)] (>= j 0) (dec! j)
+        (let [d (aget (.-open k) j)]
+          (when (or (== (len (.-shown d)) 0) (!= (>> (- (.-sp d) 1) stackBits) s) (< a (.-sp d)))
+            (continue))
+
+          (when [h (.within d a n)] (!= h nil)
+            (let [o (- a (.-at h))
+                  b (.stood k m a n)
+                  fresh false]
+              (when (!= (conv uint64 (len b)) n) ; across a page's end
+                (set! (.-far h) true)
+                (continue))
+
+              (range [q n]
+                (when (== (bit-and (aget (.-did h) (+ o q)) (bit-or wasRead wasLeft)) 0)
+                  (set! fresh true)
+                  (set! (aget (.-b h) (+ o q)) (aget b q))
+                  (set! (aget (.-did h) (+ o q)) bit-or wasRead)))
+
+              (when (and fresh (== n 8))
+                (let [v (.Uint64 binary/LittleEndian b)]
+                  (when (or (aget (.-stacks k) (>> v stackBits)) (not (.abroad k m y v)))
+                    (when (== (.-leads h) nil)
+                      (set! (.-leads h) (lit (map uint64 value))))
+
+                    (aset (.-leads h) o (see m y k "p" v (.-sp d)))
+                    (range [q n]
+                      (when (!= (bit-and (aget (.-did h) (+ o q)) wasRead) 0)
+                        (set! (aget (.-did h) (+ o q)) bit-or wasWord)))))))))))))
+
+
+(go/method writes "writes takes a store's bytes.\n" [^{:tag (* keep)} k ^uint64 a ^uint64 n]
+  (let [s (>> a stackBits)]
+    (range [_ h (aget (.-after k) s)]
+      (range [j n]
+        (when [o (- (+ a j) (.-at h))] (< o wide)
+          (set! (aget (.-did h) o) bit-and-not wasLeft))))
+
+    (for [j (- (len (.-open k)) 1)] (>= j 0) (dec! j)
+      (let [d (aget (.-open k) j)]
+        (when (or (== (len (.-shown d)) 0) (!= (>> (- (.-sp d) 1) stackBits) s) (< a (.-sp d)))
+          (continue))
+
+        (when [h (.within d a n)] (!= h nil)
+          (set! (.-left h) true)
+          (range [q n]
+            (set! (aget (.-did h) (+ (- a (.-at h)) q)) bit-or wasLeft)))))))
+
+
+(go/method shut "shut is for a call that ended: what it left can be read now.\n" [^{:tag (* keep)} k ^{:tag (* made)} d]
+  (range [_ h (.-shown d)]
+    (when (.-left h)
+      (when (== (.-after k) nil)
+        (set! (.-after k) (lit (map uint64 (slice (* shown))))))
+
+      (let [s (>> (.-at h) stackBits)]
+        (aset (.-after k) s (append (aget (.-after k) s) h)))))
+
+  (set! (.-shown d) nil))
+
+
+(go/method gone "gone forgets the places below sp, whose frames are given back.\n" [^{:tag (* keep)} k ^uint64 sp]
+  (let [s (>> (- sp 1) stackBits)]
+    (when [l (aget (.-after k) s)] (> (len l) 0)
+      (aset (.-after k) s (^{:inst [(slice (* shown)) (* shown)]} slices/DeleteFunc l (fn ^bool [^{:tag (* shown)} h] (< (.-at h) sp)))))))
+
+
+(go/const
+  [^{:val "into a frame"} rowInto "into a frame"] ; nothing is known: a result, a word in the memory, another program's stack, an address in what was read that leads into a stack itself
+  [^{:val "other bytes in a frame"} rowOther "other bytes in a frame"]
+  [^{:val "same bytes in a frame"} rowSame "same bytes in a frame"]
+  [^{:val "filled in a frame"} rowFilled "filled in a frame"]
+  [^{:val "unread in a frame"} rowUnread "unread in a frame"]
+  [^{:val "another place of a frame"} rowCrossed "another place of a frame"])
+
+
+(go/method sortOf "sortOf is the sort of row that argument k of the two calls is told by. A byte that one of them alone read is held to what stood there when the other began. note is the\nfirst of other bytes.\n" [^{:tag (* verdict)} v ^{:tag (* made)} x ^{:tag (* made)} y ^int k] :results [^string row ^string note]
+  (when (or (< k 0) (== (aget (.-runs v) 0) nil))
+    (return rowInto ""))
+
+  (let [(values g h) (values (aget (.-shown (aget (.-runs v) 0)) (bit-or (<< (conv uint64 (.-n x)) 3) (conv uint64 (bit-and k 7)))) (aget (.-shown (aget (.-runs v) 1)) (bit-or (<< (conv uint64 (.-n y)) 3) (conv uint64 (bit-and k 7)))))]
+    (when (or (== g nil) (== h nil))
+      (return rowInto ""))
+
+    (let [(values vague read used) (values (or (.-far g) (.-far h)) false false)]
+      (range [i (.-did g)]
+        (let [(values p q) (values (aget (.-did g) i) (aget (.-did h) i))]
+          (set! used (or used (!= (bit-and (bit-or p q) wasUsed) 0)))
+          (when (== (bit-and (bit-or p q) wasRead) 0)
+            (continue))
+
+          (set! read true)
+          (cond (!= (bit-and (bit-or p q) wasWord) 0)
+            (when (== (bit-and p q wasRead) 0) ; what the address leads to in the other isn't known
+              (set! vague true))
+            (!= (aget (.-b g) i) (aget (.-b h) i))
+            (return rowOther (fmt/Sprintf "+%#x: %#x and %#x" i (aget (.-b g) i) (aget (.-b h) i))))))
+
+      (range [n (lit (array 2 (map uint64 value)) (.-leads g) (.-leads h))]
+        (range [o p (aget (lit (array 2 (map uint64 value)) (.-leads g) (.-leads h)) n)]
+          (let [(values q both) (aget (aget (lit (array 2 (map uint64 value)) (.-leads g) (.-leads h)) (- 1 n)) o)
+                there (aget (.-did (aget (lit (array 2 (* shown)) h g) n)) o)]
+            (cond both
+              (cond (not (.same p q)) (return rowOther (fmt/Sprintf "+%#x: %s and %s" o (.String p) (.String q)))
+                (or (== (.-kind p) \s) (== (.-kind q) \s) (!= (.-text p) (.-text q))) (set! vague true))
+              (and (<= (+ o 8) wide) (== (bytes/Compare (subslice (.-b g) o (+ o 8)) (subslice (.-b h) o (+ o 8))) 0)) ; one number, an address in one image alone: what it is isn't known
+              (set! vague true)
+              (!= (bit-and there wasRead) 0)
+              (return rowOther (fmt/Sprintf "+%#x: %s in one alone" o (.String p)))))))
+
+      (cond vague (return rowInto "")
+        used (return rowFilled "")
+        read (return rowSame ""))
+
+      (return rowUnread ""))))
+
+
+(go/method given "given tells whether two calls are given the very place that a caller was given itself, by the same argument in both: then it is the same thing's if that is, and of that its\nown call says so. A place behind it isn't enough: another variable can lie there, and a caller can have its address from the memory.\n" ^bool [^{:tag (* verdict)} v ^value p ^value q]
+  (let [(values k l) (values (aget (.-callers v) 0) (aget (.-callers v) 1))
+        (values a b) (values (aget (.-runs v) 0) (aget (.-runs v) 1))]
+    (for [n 0] (and (< n 64) (>= k 0) (>= l 0)) (inc! n)
+      (let [(values e f) (values (addr (aget (.-ev a) k)) (addr (aget (.-ev b) l)))]
+        (when (and (!= (.-call e) 0) (!= (.-call f) 0))
+          (let [(values s t) (values (.given (.-calls a) (.-call e)) (.given (.-calls b) (.-call f)))]
+            (range [i c s]
+              (when (and (< i (len t)) (== (.-v c) (.-v p)) (== (.-v (aget t i)) (.-v q)))
+                (return true)))))
+
+        (set! (values k l) (shared a b (.-in e) (.-in f)))))
+
+    false))
+
+
+(go/func shared "shared is the next function that both are in, from an entry of each outwards: one that a compiler made a part of its caller is an entry in one run alone. -1 when there is none.\n" [^{:tag (* run)} a ^{:tag (* run)} b ^int32 k ^int32 l] :results [int32 int32]
+  (for [n 0] (and (>= k 0) (< n 8)) (inc! n)
+    (let [g l]
+      (for [o 0] (and (>= g 0) (< o 8)) (inc! o)
+        (when (and (== (.-what (aget (.-ev a) k)) (.-what (aget (.-ev b) g))) (>= (.-what (aget (.-ev a) k)) 0))
+          (return k g))
+
+        (set! g (.-in (aget (.-ev b) g)))))
+
+    (set! k (.-in (aget (.-ev a) k))))
+
+  (return -1 -1))

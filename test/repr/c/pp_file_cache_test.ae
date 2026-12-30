@@ -1,26 +1,40 @@
 (ns repr.c.pp-file-cache-test
-  "A file rewritten between two reads of one process is read anew (memo-sweep-1224): `Aa` and `BB` have one Arrays/hashCode and one
+  "A header rewritten between two reads of one process is read anew (memo-sweep-1224): `Aa` and `BB` have one Arrays/hashCode and one
   length, and the second read answered with the first one's groups. The mutant (arbace.repr.c.pp/*fault* \"file-by-hash\") is the old
-  key: both rows must fail under it."
-  (:require [arbace.repr.c :as rc]
-            [arbace.repr.c.host :as host]
-            [arbace.repr.c.pp :as pp])
-  (:import (java.io File)))
+  key: both rows must fail under it. And of the files read the headers alone are kept (file-cache-1227): a process that compiled unit
+  after unit held every unit's own text and groups; the mutant \"keeps-main\" keeps them, and must be told."
+  (:require [arbace.repr.c.host :as host]
+            [arbace.repr.c.lex]
+            [arbace.repr.c.pp :as pp]
+            [arbace.string :as str])
+  (:import (java.io File)
+           (arbace.repr.c.lex Tok)))
 
-(defn- reads "The forms of each of TEXTS, written in turn to the file F and read" [h ^String f texts]
-  (let [fc {:std "c23" :pre "" :inc [] :args []}]
-    (vec (for [t texts] (do (spit f t) (first (:forms (rc/read-c (host/config h fc (.getParent (File. f))) fc f false))))))))
+(defn- reads "Which of the names Aa and BB the unit N.c has, that includes N.h alone, each of TEXTS written in turn to N.h" [h ^String n texts]
+  (let [fc {:std "c23" :pre "" :inc [] :args []} c (str n ".c")]
+    (spit c (str "#include \"" (.getName (File. n)) ".h\"\nint own;\n"))
+    (vec (for [t texts] (do (spit (str n ".h") t)
+                            (let [p (set (map (fn [^Tok k] (.-src k)) (:tokens (pp/preprocess (host/config h fc (.getParent (File. c))) c))))]
+                              (vec (filter p ["Aa" "BB"]))))))))
 
 (def ^:private rows
-  [["int Aa = 1;\n" "int BB = 1;\n" '[(c/var Aa 1) (c/var BB 1)]]
-   ["int BB = 1;\n" "int Aa = 1;\n" '[(c/var BB 1) (c/var Aa 1)]]])
+  [["int Aa = 1;\n" "int BB = 1;\n" [["Aa"] ["BB"]]]
+   ["int BB = 1;\n" "int Aa = 1;\n" [["BB"] ["Aa"]]]])
+
+(defn- kept "How many files are kept whose names begin with P: [headers units]" [^String p]
+  (let [ns (set (filter (fn [^String s] (str/includes? s p)) (map first (keys @#'pp/file-cache))))]
+    [(count (filter #(str/ends-with? % ".h") ns)) (count (filter #(str/ends-with? % ".c") ns))]))
 
 (defn -main [& [^String dir]]
   (.mkdirs (File. dir))
-  (let [h (host/load-host "test/c/host")
-        run (fn [n] (vec (for [[i [a b want]] (map-indexed vector rows)] (= want (reads h (str (.getAbsolutePath (File. dir)) "/" n i ".c") [a b])))))
-        own (run "own") mutant (binding [pp/*fault* "file-by-hash"] (run "mutant"))
-        ok (and (every? true? own) (every? false? mutant))]
-    (println (str "pp-file-cache-test: " (count (filter true? own)) " of " (count rows) " rows; the mutant fails " (count (filter false? mutant))))
+  (let [h (host/load-host "test/c/host") at (.getAbsolutePath (File. dir))
+        got (fn [n] (vec (for [[i [a b _]] (map-indexed vector rows)] (reads h (str at "/" n i) [a b]))))
+        right (fn [g] (mapv = g (map #(% 2) rows)))
+        own (right (got "own")) mutant (right (binding [pp/*fault* "file-by-hash"] (got "mutant")))
+        _ (binding [pp/*fault* "keeps-main"] (got "keeps"))
+        held (kept "/own") held-m (kept "/keeps")
+        ok (and (every? true? own) (every? false? mutant) (= held [2 0]) (= held-m [2 2]))]
+    (println (str "pp-file-cache-test: " (count (filter true? own)) " of " (count rows) " rows; the mutant fails " (count (filter false? mutant))
+                  "; [headers units] kept: " (pr-str held) ", the mutant's " (pr-str held-m)))
     (shutdown-agents)
     (System/exit (if ok 0 1))))

@@ -1,0 +1,38 @@
+(ns asm.rows-check
+  "bin/repr-asm rows-check (khost-1226): a text's tables of data taken whole (arbace.asm.gccas/*least-rows*, arbace.asm.obj/*rows*) give the object, or the refusal, the lines give one by one.
+  test/asm/rows/'s files, each both ways, tables from two lines on; how many tables each has is stated here. The mutants leave out what makes it so, and a file must tell."
+  (:require [arbace.string :as str]
+            [arbace.asm.gccas :as gccas]
+            [arbace.asm.obj :as o]
+            [arbace.repr.c.host :as host]))
+
+(def ^:private files "[FILE TABLES WHOLE?], WHOLE? whether the tables' object is used, not the lines' own in their stead."
+  [["plain" 3 true] ["places" 7 true] ["named" 1 false] ["quoted" 1 false] ["own" 2 false] ["wide" 1 false]])
+
+(def ^:private mutants
+  [["a comment's lines a table's" #'gccas/after-line (fn [_] (constantly false)) "places"]
+   ["the names not shown to the preprocessor" #'gccas/taken-out (fn [f] (fn [t] (when-let [[a b c] (f t)] [(str/replace a ", base" "") b (mapv #(str/replace % ", base" "") c)]))) "named"]
+   ["a line's number not kept" #'gccas/taken-out (fn [f] (fn [t] (when-let [[a b c] (f t)] [(str/replace a #"#line [0-9]+" "") b c]))) "plain"]
+   ["a wide number cut" #'o/row-number (fn [f] (fn [s size] (f s 8))) "wide"]
+   ["the numbers added all the first's" #'gccas/groups-of (fn [f] (fn [g] (mapv (fn [m] (if (:adds m) (update m :adds #(vec (repeat (count %) (first %)))) m)) (f g)))) "plain"]])
+
+(defn -main [root]
+  (let [h (host/load-host (str root "/c/target")) dir (str root "/test/asm/rows") bad (volatile! 0)
+        fail (fn [& s] (vswap! bad inc) (println (apply str "rows-check: " s)))
+        made (fn [nm least] (binding [gccas/*least-rows* least]
+                              (let [r (try (gccas/object h dir [] {:file (str dir "/" nm ".S") :pp [] :as []}) (catch arbace.lang.ExceptionInfo e {:refused (ex-message e)}))]
+                                (if (:bytes r) (vec (:bytes r)) (:refused r)))))
+        lines (into {} (for [[nm] files] [nm (made nm nil)]))]
+    (doseq [[nm tables whole?] files]
+      (let [n (volatile! 0) used (volatile! 0) f @#'gccas/taken-out g @#'gccas/unit-text
+            r (with-redefs-fn {#'gccas/taken-out (fn [t] (let [r (f t)] (when r (vreset! n (count (second r)))) r))
+                               #'gccas/unit-text (fn [h d f o w?] (vreset! used (if w? 0 1)) (let [r (g h d f o w?)] (when-not (:rows r) (vreset! used 0)) r))}
+                #(made nm 2))]
+        (when-not (= r (lines nm)) (fail nm ": the tables' object isn't the lines': " (if (string? r) r (count r)) " against " (if (string? (lines nm)) (lines nm) (count (lines nm)))))
+        (when-not (= [tables whole?] [@n (= 1 @used)]) (fail nm ": " @n " tables, " (if (= 1 @used) "used" "not used") ", not as stated"))))
+    (when-not (and (string? (lines "wide")) (every? vector? (map lines ["plain" "places" "named" "quoted" "own"]))) (fail "the lines alone: " (pr-str (into {} (filter (comp string? val) lines)))))
+    (doseq [[what v f nm] mutants]
+      (when (= (lines nm) (with-redefs-fn {v (f @v)} #(try (made nm 2) (catch Throwable e :threw)))) (fail "with " what " " nm " says the same")))
+    (println (if (zero? @bad) (str "rows-check: ok, " (count files) " files both ways, " (count mutants) " mutants") (str "rows-check: FAILED, " @bad)))
+    (shutdown-agents)
+    (System/exit (if (zero? @bad) 0 1))))

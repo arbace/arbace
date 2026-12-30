@@ -126,7 +126,7 @@ suite_ppx_made() {
   dn=$(dirname "$f")/dune; [ -f "$dn" ] || return 1
   r=$(realpath -m "$f"); r=${r#"$(realpath -m "$OPAM")"/}
   [ -f "$OI_PPX_PP/$r" ] || return 1
-  tr '\n' ' ' < "$dn" | grep -q "(preprocess *(pps" && tr '\n' ' ' < "$dn" | grep -q "(targets *$(basename "$f"))" || return 1
+  grep -q "(preprocess *(pps" <<< "$(tr '\n' ' ' < "$dn")" && grep -q "(targets *$(basename "$f"))" <<< "$(tr '\n' ' ' < "$dn")" || return 1
   SUITE_PPX_MADE=$OI_PPX_PP/$r
 }
 
@@ -136,7 +136,7 @@ suite_needs_build() {
   local id=$1 base=$2 u=$3
   case $id in opam/*) ;; *) return 1 ;; esac
   # (queue 547) or by ppx rewriters, `(preprocess (pps ...))`: the text their driver wrote on oi (bin/oi ppx pp, OI_PPX_PP)
-  if [ -f "$base/$u" ]; then grep -qsF '%{input-file}' "$(dirname "$base/$u")/dune" || { tr '\n' ' ' < "$(dirname "$base/$u")/dune" | grep -q '(preprocess *(pps'; } 2> /dev/null
+  if [ -f "$base/$u" ]; then grep -qsF '%{input-file}' "$(dirname "$base/$u")/dune" || { grep -q '(preprocess *(pps' <<< "$(tr '\n' ' ' < "$(dirname "$base/$u")/dune")"; } 2> /dev/null
   else local s=$base/${u%.*}; [ ! -f "$s.mly" ] && [ ! -f "$s.mll" ] && [ -f "$(dirname "$base/$u")/dune" ]; fi
 }
 

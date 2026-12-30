@@ -1,0 +1,450 @@
+(in-ns 'go.arbace.x86m) (go/file "devices.go" :imports [
+
+    ^{:line 3} [bits "math/bits"]])
+
+
+
+(go/type uart "uart is a 16550A that sends at once and receives nothing. Polled, its line is never raised; with irqs (the reference monitor's -irq) it\nis, on IRQ 4, by the transmitter's empty interrupt, which a program's output waits for.\n" (struct
+    ^{:line 8 :tag uint8} ier ^uint8 lcr ^uint8 mcr ^uint8 scr ^uint8 fcr ^uint8 dll ^uint8 dlm
+    ^{:line 9 :tag bool} irqs
+    ^{:line 10 :tag bool} thri ; the transmitter's empty interrupt, pending
+    ^{:line 11 :tag bool} level)) ; the line
+
+
+
+^{:go/end 19} (go/method rises "rises sets the line from the state and says whether it rose; MCR's OUT2 gates it, as on a PC.\n" ^bool [^{:tag (* uart)} u]
+  (let [was (.-level u)]
+    (set! (.-level u) (and (.-irqs u) (!= (bit-and (.-ier u) 2) 0) (.-thri u) (== (bit-and (.-mcr u) 0x18) 8)))
+    (and (.-level u) (not was))))
+
+
+^{:go/end 56} (go/method read ^uint8 [^{:tag (* uart)} u ^uint16 r]
+  (let [dlab (!= (bit-and (.-lcr u) 0x80) 0)]
+    (switch r
+      (case [0]
+        (when dlab
+          (return (.-dll u)))
+
+        (return 0))
+      (case [1]
+        (when dlab
+          (return (.-dlm u)))
+
+        (return (.-ier u)))
+      (case [2] ; the interrupt pending, taken by being read, 1 none; the FIFO's bits when it is on
+        (let [id (conv uint8 1)]
+          (when (and (.-irqs u) (!= (bit-and (.-ier u) 2) 0) (.-thri u))
+            (set! (values id (.-thri u)) (values 2 false)))
+
+          (when (!= (bit-and (.-fcr u) 1) 0)
+            (set! id bit-or 0xc0))
+
+          (return id)))
+      (case [3]
+        (return (.-lcr u)))
+      (case [4]
+        (return (.-mcr u)))
+      (case [5] ; the holding register and the transmitter empty
+        (return 0x60))
+      (case [6] ; looped back, the modem control's outputs; else CTS, DSR and DCD
+        (when (!= (bit-and (.-mcr u) 0x10) 0)
+          (return (bit-or (<< (bit-and (.-mcr u) 1) 5) (<< (bit-and (.-mcr u) 2) 3) (<< (bit-and (.-mcr u) 4) 4) (<< (bit-and (.-mcr u) 8) 4))))
+
+        (return 0xb0)))
+
+    (.-scr u)))
+
+
+
+^{:go/end 87} (go/method write "write is a register's write; sent, that c went out on the line.\n" [^{:tag (* uart)} u ^uint16 r ^uint8 v] :results [^byte c ^bool sent]
+  (let [dlab (!= (bit-and (.-lcr u) 0x80) 0)]
+    (switch r
+      (case [0]
+        (when (not dlab)
+          (set! (.-thri u) true) ; sent at once: empty again
+          (return v (== (bit-and (.-mcr u) 0x10) 0)))
+
+        (set! (.-dll u) v))
+      (case [1]
+        (if dlab
+          (set! (.-dlm u) v)
+          (do
+            (when (and (!= (bit-and v 2) 0) (== (bit-and (.-ier u) 2) 0))
+              (set! (.-thri u) true))
+
+            (set! (.-ier u) (bit-and v 15)))))
+
+      (case [2]
+        (set! (.-fcr u) v))
+      (case [3]
+        (set! (.-lcr u) v))
+      (case [4]
+        (set! (.-mcr u) v))
+      (case [7]
+        (set! (.-scr u) v)))
+
+    (return 0 false)))
+
+
+
+(go/type pic "pic is an 8259A, its inputs edges (what the PIT gives).\n" (struct
+    ^{:line 91 :tag uint8} irr ^uint8 isr ^uint8 imr ^uint8 base
+    ^{:line 92 :tag int} icw ; the initialisation words still awaited, by the next one's number; 0 none
+    ^{:line 93 :tag bool} icw4 ^bool auto ^bool readISR))
+
+
+^{:go/end 96} (go/method raise [^{:tag (* pic)} p ^uint n] (set! (.-irr p) bit-or ^uint8 (<< 1 n)))
+
+^{:go/end 106} (go/method read ^uint8 [^{:tag (* pic)} p ^uint16 a]
+  (when (== a 1)
+    (return (.-imr p)))
+
+  (when (.-readISR p)
+    (return (.-isr p)))
+
+  (.-irr p))
+
+
+^{:go/end 133} (go/method write [^{:tag (* pic)} p ^uint16 a ^uint8 v]
+  (switch
+    (case [(and (== a 0) (!= (bit-and v 0x10) 0))] ; ICW1
+      (set! @p (lit pic :base (.-base p) :icw 2 :icw4 (!= (bit-and v 1) 0))))
+    (case [(and (== a 0) (!= (bit-and v 8) 0))] ; OCW3
+      (when (!= (bit-and v 2) 0)
+        (set! (.-readISR p) (!= (bit-and v 1) 0))))
+
+    (case [(== a 0)] ; OCW2
+      (cond (== (>> v 5) 3) ; specific end of interrupt
+        (set! (.-isr p) bit-and-not ^uint8 (<< 1 (bit-and v 7)))
+        (and (== (>> v 5) 1) (!= (.-isr p) 0))
+        (set! (.-isr p) bit-and (- (.-isr p) 1))))
+
+    (case [(== (.-icw p) 2)]
+      (set! (values (.-base p) (.-icw p)) (values (bit-and-not v 7) 3)))
+    (case [(== (.-icw p) 3)]
+      (when [(set! (.-icw p) 0)] (.-icw4 p)
+        (set! (.-icw p) 4)))
+
+    (case [(== (.-icw p) 4)]
+      (set! (values (.-auto p) (.-icw p)) (values (!= (bit-and v 2) 0) 0)))
+    (default
+      (set! (.-imr p) v))))
+
+
+
+
+^{:go/end 142} (go/method pending "pending is the highest input that may interrupt, 8 none.\n" ^int [^{:tag (* pic)} p]
+  (let [n (bits/TrailingZeros8 (bit-and-not (.-irr p) (.-imr p)))]
+    (when (or (!= (.-icw p) 0) (>= n (bits/TrailingZeros8 (.-isr p))))
+      (return 8))
+
+    ^{:line 141} n))
+
+
+^{:go/end 150} (go/method ack ^uint8 [^{:tag (* pic)} p ^int n]
+  (set! (.-irr p) bit-and-not ^uint8 (<< 1 n))
+  (when (not (.-auto p))
+    (set! (.-isr p) bit-or ^uint8 (<< 1 n)))
+
+  (+ (.-base p) (conv uint8 n)))
+
+
+
+^{:go/end 169} (go/method picVector "picVector acknowledges the pair's highest interrupt: its vector, -1 without one. The second one hangs on the first one's input 2.\n" ^int [^{:tag (* Machine)} m]
+  (let [(values a b) (values (addr (aget (.-pic m) 0)) (addr (aget (.-pic m) 1)))]
+    (if (< (.pending b) 8)
+      (set! (.-irr a) bit-or 4)
+
+      (set! (.-irr a) bit-and-not 4))
+
+    (let [n (.pending a)]
+      (when (== n 8)
+        (return -1))
+
+      (let [v (.ack a n)]
+        (when (== n 2)
+          (set! v (.ack b (.pending b))))
+
+        (conv int v)))))
+
+
+
+(go/type pit "pit is an 8254. Channel 0 interrupts; a channel's count can be read.\n" (struct ^{:tag (array 3 pitChan)} ch))
+
+(go/type pitChan (struct
+    ^{:line 175 :tag uint32} reload ; 1 to 65536; 0: not programmed
+    ^{:line 176 :tag uint8} mode ^uint8 access
+    ^{:line 177 :tag uint8} lo
+    ^{:line 178 :tag bool} half ^bool rhalf ; the low byte written (read), the high one to come
+    ^{:line 179 :tag bool} latched
+    ^{:line 180 :tag uint16} latch
+    ^{:line 181 :tag uint64} start ; the time the count was loaded
+    ^{:line 182 :tag uint64} n ; the period (mode 2, 3) or the end (mode 0) not yet raised
+    ^{:line 183 :tag bool} on)) ; channel 0: an interrupt is still to come
+
+
+(go/const ^{:val 1193182} pitHz 1193182)
+
+
+^{:go/end 196} (go/method when "when is the time the count has gone round k times.\n" ^uint64 [^{:tag (* pitChan)} c ^uint64 k ^uint64 khz]
+  (let [(values hi lo) (bits/Mul64 (* k (conv uint64 (.-reload c))) (* khz 1000))
+      (values q r) (bits/Div64 hi lo pitHz)]
+    (when (!= r 0)
+      (inc! q))
+
+    (+ (.-start c) q)))
+
+
+^{:go/end 204} (go/method tick [^{:tag (* pit)} p ^uint64 now ^uint64 khz] :results [uint64 bool]
+  (let [c (addr (aget (.-ch p) 0))]
+    (when (not (.-on c))
+      (return 0 false))
+
+    (return (.when c (.-n c) khz) true)))
+
+
+
+^{:go/end 217} (go/method advance "advance is the interrupt raised: the time of the next one after now (missed ones are one).\n" ^uint64 [^{:tag (* pit)} p ^uint64 now ^uint64 khz]
+  (let [c (addr (aget (.-ch p) 0))]
+    (when (and (!= (.-mode c) 2) (!= (.-mode c) 3))
+      (set! (.-on c) false)
+      (return (bit-not (conv uint64 0))))
+
+    (while (<= (.when c (.-n c) khz) now)
+      (inc! (.-n c)))
+
+    (.when c (.-n c) khz)))
+
+
+^{:go/end 255} (go/method write [^{:tag (* pit)} p ^int r ^uint8 v ^uint64 now]
+  (when (== r 3)
+    (when (== (>> v 6) 3)
+      (return)) ; the read-back command: not modelled, nothing latched
+
+    (let [c (addr (aget (.-ch p) (>> v 6)))]
+      (when (== (bit-and (>> v 4) 3) 0)
+        (set! (values (.-latched c) (.-latch c)) (values false 0))
+        (set! (.-rhalf c) false)
+        (return))
+
+      (set! @c (lit pitChan :access (bit-and (>> v 4) 3) :mode (bit-and (>> v 1) 7)))
+      (when (> (.-mode c) 5)
+        (set! (.-mode c) - 4))
+
+      (return)))
+
+  (let [c (addr (aget (.-ch p) r))
+      ^{:line 237 :tag uint32} n (zero uint32)]
+    (switch (.-access c)
+      (case [1]
+        (set! n (conv uint32 v)))
+      (case [2]
+        (set! n (<< (conv uint32 v) 8)))
+      (default
+        (when (not (.-half c))
+          (set! (values (.-lo c) (.-half c)) (values v true))
+          (return))
+
+        (set! (.-half c) false)
+        (set! n (bit-or (<< (conv uint32 v) 8) (conv uint32 (.-lo c))))))
+
+    (when (== n 0)
+      (set! n 65536))
+
+    (set! (values (.-reload c) (.-start c) (.-n c) (.-on c)) (values n now 1 (== r 0)))))
+
+
+^{:go/end 274} (go/method read ^uint8 [^{:tag (* pit)} p ^int r ^uint64 now ^uint64 khz]
+  (let [c (addr (aget (.-ch p) r))]
+    (when (== (.-reload c) 0)
+      (return 0))
+
+    (let [(values hi lo) (bits/Mul64 (- now (.-start c)) pitHz)
+        (values q _) (bits/Div64 hi lo (* khz 1000))
+        ^{:line 264} v (conv uint16 (- (conv uint64 (.-reload c)) (% q (conv uint64 (.-reload c)))))]
+      (switch
+        (case [(== (.-access c) 1)]
+          (return (conv uint8 v)))
+        (case [(or (== (.-access c) 2) (.-rhalf c))]
+          (set! (.-rhalf c) false)
+          (return (conv uint8 (>> v 8)))))
+
+      (set! (.-rhalf c) true)
+      (conv uint8 v))))
+
+
+
+(go/type apic "apic is the local APIC: number 0, its registers by their offset; the timer one-shot, periodic or at a TSC deadline.\n" (struct
+    ^{:line 278 :tag (array 64 uint32)} reg ; by offset >> 4: the plain ones
+    ^{:line 279 :tag (array 4 uint64)} irr ^{:tag (array 4 uint64)} isr
+    ^{:line 280 :tag uint64} deadline ; TSC_DEADLINE, 0 none
+    ^{:line 281 :tag uint64} start ; the time TMICT was written
+    ^{:line 282 :tag uint64} fire)) ; the time the count runs out, 0 none
+
+
+(go/const ^{:val 4276092928} apicBase 0xfee00000)
+
+(go/const
+  ^{:line 288} [^{:val 8} apicTPR (>> 0x80 4)]
+  ^{:line 289} [^{:val 11} apicEOI (>> 0xb0 4)]
+  ^{:line 290} [^{:val 15} apicSPIV (>> 0xf0 4)]
+  ^{:line 291} [^{:val 40} apicESR (>> 0x280 4)]
+  ^{:line 292} [^{:val 48} apicICR (>> 0x300 4)]
+  ^{:line 293} [^{:val 50} apicLVTT (>> 0x320 4)]
+  ^{:line 294} [^{:val 53} apicLVT0 (>> 0x350 4)]
+  ^{:line 295} [^{:val 55} apicLVTE (>> 0x370 4)]
+  ^{:line 296} [^{:val 56} apicTMI (>> 0x380 4)]
+  ^{:line 297} [^{:val 57} apicTMC (>> 0x390 4)]
+  ^{:line 298} [^{:val 62} apicTDCR (>> 0x3e0 4)])
+
+
+^{:go/end 310} (go/method reset [^{:tag (* apic)} a]
+  (set! @a (lit apic))
+  (aset (.-reg a) (>> 0x30 4) 0x50014)
+  (aset (.-reg a) (>> 0xe0 4) 0xffffffff)
+  (aset (.-reg a) apicSPIV 0xff)
+  (for [i apicLVTT] (<= i apicLVTE) (inc! i)
+    (aset (.-reg a) i 0x10000))
+
+  (aset (.-reg a) apicLVT0 0x700)) ; LINT0 passes the 8259A's on, as KVM starts it for the boot processor
+
+
+^{:go/end 312} (go/method timerMode ^uint32 [^{:tag (* apic)} a] (bit-and (>> (aget (.-reg a) apicLVTT) 17) 3))
+
+^{:go/end 314} (go/method enabled ^bool [^{:tag (* apic)} a] (!= (bit-and (aget (.-reg a) apicSPIV) 0x100) 0))
+
+^{:go/end 316} (go/method extInt ^bool [^{:tag (* apic)} a] (or (not (.enabled a)) (== (bit-and (aget (.-reg a) apicLVT0) 0x10700) 0x700)))
+
+
+^{:go/end 322} (go/method divisor "divisor is the timer's, by TDCR; the timer's clock is KVM's: 1 GHz.\n" ^uint64 [^{:tag (* apic)} a]
+  (let [d (aget (.-reg a) apicTDCR)]
+    ^uint64 (<< 1 (bit-and (+ (bit-or (bit-and d 3) (bit-and (>> d 1) 4)) 1) 7))))
+
+
+^{:go/end 328} (go/method apicTicks ^uint64 [^{:tag (* Machine)} m ^uint64 n] ; the TSC's ticks of n of the timer's clock
+  (let [(values hi lo) (bits/Mul64 n ^{:go/via [Config]} (.-TSCkHz m))
+      (values q _) (bits/Div64 hi lo 1000000)]
+    ^{:line 327} q))
+
+
+^{:go/end 348} (go/method apicRead ^uint64 [^{:tag (* Machine)} m ^uint64 off]
+  (let [(values a i) (values (addr (.-apic m)) (conv int (>> off 4)))]
+    (switch
+      (case [(or (!= (bit-and off 15) 0) (>= i 64))]
+        (return 0))
+      (case [(and (>= i 0x10) (< i 0x18))]
+        (return (bit-and (>> (aget (.-isr a) (/ (- i 0x10) 2)) (* 32 (conv uint (bit-and i 1)))) 0xffffffff)))
+      (case [(and (>= i 0x20) (< i 0x28))]
+        (return (bit-and (>> (aget (.-irr a) (/ (- i 0x20) 2)) (* 32 (conv uint (bit-and i 1)))) 0xffffffff)))
+      (case [(== i apicTMC)]
+        (when (or (== (.-fire a) 0) (<= (.-fire a) (.now m)) (== (.timerMode a) 2))
+          (return 0))
+
+        (let [(values hi lo) (bits/Mul64 (- (.-fire a) (.now m)) 1000000)
+            (values q _) (bits/Div64 hi lo ^{:go/via [Config]} (.-TSCkHz m))]
+          (return (/ q (.divisor a))))))
+
+    (conv uint64 (aget (.-reg a) i))))
+
+
+^{:go/end 399} (go/method apicWrite [^{:tag (* Machine)} m ^uint64 off ^uint32 v]
+  (let [(values a i) (values (addr (.-apic m)) (conv int (>> off 4)))]
+    (when (or (!= (bit-and off 15) 0) (>= i 64))
+      (return))
+
+    (set! (.-Attn (.-Sys (.-CPU m))) true)
+    (switch
+      (case [(== i apicEOI)]
+        (for [k 3] (>= k 0) (dec! k)
+          (when (!= (aget (.-isr a) k) 0)
+            (set! (aget (.-isr a) k) bit-and-not ^uint64 (<< 1 (- 63 (bits/LeadingZeros64 (aget (.-isr a) k)))))
+            (break))))
+
+
+      (case [(== i apicESR)]
+        (aset (.-reg a) i 0))
+      (case [(== i apicTPR) (== i apicSPIV) (== i (>> 0xd0 4)) (== i (>> 0xe0 4)) (== i apicTDCR)]
+        (aset (.-reg a) i v)
+        (when (and (== i apicSPIV) (== (bit-and v 0x100) 0))
+          (for [k apicLVTT] (<= k apicLVTE) (inc! k)
+            (set! (aget (.-reg a) k) bit-or 0x10000))))
+
+
+      (case [(== i apicICR)] ; to itself, the only one there is
+        (aset (.-reg a) i (bit-and-not v 0x1000))
+        (let [dest (or (== (>> (aget (.-reg a) (+ apicICR 1)) 24) 0) (== (>> (aget (.-reg a) (+ apicICR 1)) 24) 0xff))]
+          (when [sh (bit-and (>> v 18) 3)] (and (== (bit-and (>> v 8) 7) 0) ^:go/paren (or (== sh 1) (== sh 2) (and (== sh 0) ^:go/paren (or dest (!= (bit-and v 0x800) 0)))))
+            (.set a (conv uint8 v)))))
+
+      (case [(== i (+ apicICR 1))]
+        (aset (.-reg a) i (bit-and v 0xff000000)))
+      (case [(and (>= i apicLVTT) (<= i apicLVTE))]
+        (when (not (.enabled a))
+          (set! v bit-or 0x10000))
+
+        (when (and (== i apicLVTT) (!= (bit-and (>> (bit-xor v (aget (.-reg a) i)) 17) 3) 0))
+          (set! (values (.-deadline a) (.-fire a)) (values 0 0)))
+
+        (aset (.-reg a) i v))
+      (case [(== i apicTMI)]
+        (aset (.-reg a) i v)
+        (when (== (.timerMode a) 2)
+          (return))
+
+        (set! (values (.-start a) (.-fire a)) (values (.now m) 0))
+        (when (!= v 0)
+          (set! (.-fire a) (+ (.-start a) (max (.apicTicks m (* (conv uint64 v) (.divisor a))) 1))))))))
+
+
+
+
+^{:go/end 401} (go/method set [^{:tag (* apic)} a ^uint8 v] (set! (aget (.-irr a) (>> v 6)) bit-or ^uint64 (<< 1 (bit-and v 63))))
+
+^{:go/breaks [[4 409]] :go/end 410} (go/func highest ^int [^{:tag (* (array 4 uint64))} w]
+  (for [k 3] (>= k 0) (dec! k)
+    (when (!= (aget w k) 0)
+      (return (- (+ (* 64 k) 63) (bits/LeadingZeros64 (aget w k))))))
+
+
+  -1)
+
+
+
+^{:go/end 437} (go/method timer "timer looks at the timer at now: its interrupt requested when it has run out, and the time it next will.\n" [^{:tag (* apic)} a ^uint64 now] :results [uint64 bool]
+  (let [p (addr (.-fire a))]
+    (when (== (.timerMode a) 2)
+      (set! p (addr (.-deadline a))))
+
+    (when (== @p 0)
+      (return 0 false))
+
+    (when (> @p now)
+      (return @p true))
+
+    (when (== (bit-and (aget (.-reg a) apicLVTT) 0x10000) 0)
+      (.set a (conv uint8 (aget (.-reg a) apicLVTT))))
+
+    (when (!= (.timerMode a) 1)
+      (set! @p 0)
+      (return 0 false))
+
+    (let [period (- @p (.-start a))]
+      (while (<= @p now)
+        (set! (.-start a) @p)
+        (set! @p + period))
+
+      (return @p true))))
+
+
+
+^{:go/end 451} (go/method take "take is the APIC's highest requested interrupt above what is in service and the task's priority, now in service; -1 none.\n" ^int [^{:tag (* apic)} a]
+  (when (not (.enabled a))
+    (return -1))
+
+  (let [v (highest (addr (.-irr a)))]
+    (when (or (< v 0) (<= (>> v 4) (>> (highest (addr (.-isr a))) 4)) (<= (>> v 4) (conv int (bit-and (>> (aget (.-reg a) apicTPR) 4) 15))))
+      (return -1))
+
+    (set! (aget (.-irr a) (>> v 6)) bit-and-not ^uint64 (<< 1 (bit-and v 63)))
+    (set! (aget (.-isr a) (>> v 6)) bit-or ^uint64 (<< 1 (bit-and v 63)))
+    ^{:line 450} v))

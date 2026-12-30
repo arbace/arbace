@@ -70,7 +70,7 @@ arbace/repr/mlir.ae arbace/repr/mlir/lex.ae arbace/mlir/ods.ae arbace/mlir/lit.a
 bin/lib/repr-mlir/x bin/lib/mliri/x mlir/ods.edn test/mlir/corpora.edn arbace/tablegen.ae
 arbace/repr/js.ae arbace/repr/js/lex.ae arbace/js.ae arbace/js/x.ae go/arbace/js.ae go/arbace/js/x.ae go/arbace/jsi.ae go/arbace/jsi/x.ae
 bin/lib/repr-js/x bin/lib/jsi/x
-arbace/kernel.ae arbace/kernel/mlir.ae arbace/kernel/c.ae arbace/attach.ae arbace/attach/server.ae arbace/attach/haskell.ae"
+arbace/kernel.ae arbace/kernel/mlir.ae arbace/kernel/c.ae arbace/c/btf.ae arbace/attach.ae arbace/attach/server.ae arbace/attach/haskell.ae"
 kept="go/arbace/ci.ae go/arbace/ci/expr.ae go/arbace/cinterp.ae go/arbace/cinterp/natives.ae go/arbace/crt.ae go/arbace/crt/mem.ae
 arbace/c.ae arbace/c/build.ae arbace/c/cinterp.ae arbace/repr/c.ae arbace/repr/c/lex.ae arbace/lang/CInterp.ae
 arbace/repr/cpp.ae arbace/repr/cpp/convert.ae arbace/repr/llvm.ae arbace/repr/llvm/read.ae arbace/cpp/lower.ae arbace/cpp/rt/eh.c.ae

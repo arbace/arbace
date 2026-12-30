@@ -75,7 +75,7 @@ page_build() {
   # JS7.6: each .wgsl file read by WGSL's grammar (jsi dump --wgsl); one it rejects stops the build with the parser's message
   while IFS=$'\t' read -r f d; do
     case $f in *.wgsl) ;; *) continue ;; esac
-    if head -c 12 "$d" | grep -q '^(wgsl/error'; then
+    if grep -q '^(wgsl/error' <<< "$(head -c 12 "$d")"; then
       echo "bin/js page: $f: $(sed -n 's/^(wgsl\/error "\(.*\)" :pos \[\([0-9]*\) \([0-9]*\)\])$/\1 at [\2 \3]/p' "$d")" >&2
       return 1
     fi

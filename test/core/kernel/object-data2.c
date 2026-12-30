@@ -1,4 +1,4 @@
-/* K3-S7's road to the boot (doc/core/SPEC.md §15.20): the constants of the kernel's tables and what stands beside them: the address
+/* K3-S7's road to the boot (doc/core/SPEC.md §15.20): the constants of tables and what stands beside them: the address
    of a member or an element of a static in another's initializer, its own too (a list's head); a compound literal in a
    block-scope static; an integer whose initializer is an address; a designator's index and a case label the checker folds; _Generic; an asm operand that is a register variable.
    Judged by core-kernel c2r-objects-judge against gcc's object of this file, linked with object-data2.main.c.
@@ -69,31 +69,35 @@ static struct wait slots[1 << 3] = {
 };
 int slot_sum(void) { int n = 0; for (int i = 0; i < 8; i++) n = n * 10 + slots[i].lock; return n; }
 
-/* a pool's end as a number (the early heap's), one written and named by another unit, one its own and only read */
+/* the two ends of a pool as numbers: the upper one written, and named by another unit; the lower and an element's place its own and only read.
+   What is taken is taken from above */
 char pool[64];
-unsigned long pool_end = (unsigned long)pool;
+unsigned long pool_top = (unsigned long)&pool[64];
+static const unsigned long pool_low = (unsigned long)pool;
 static const long second = (long)&one.tail[1];
-void *reserve(unsigned long n) { unsigned long at = pool_end; if (n > (unsigned long)pool + sizeof pool - at) return 0; pool_end += n; return (void *)at; }
+void *taken(unsigned long n) { if (pool_top - pool_low < n) return 0; pool_top -= n; return (void *)pool_top; }
 int second_of(void) { return *(int *)second; }
 
-/* a format and its arguments behind a pointer (printk's %pV), the arguments read by a copy, twice */
-struct nested { const char *fmt; __builtin_va_list *va; };
-int vsnprintf(char *, unsigned long, const char *, __builtin_va_list);
-static int put_nested(char *to, unsigned long n, struct nested *f) {
-  __builtin_va_list ap;
-  __builtin_va_copy(ap, *f->va);
-  n = vsnprintf(to, n, f->fmt, ap);
-  __builtin_va_end(ap);
-  return n;
+/* a waiter's order, its dishes behind a pointer to the list: another unit adds them up from a copy, twice, and the list stays where it was */
+struct order { int dishes; __builtin_va_list *list; };
+long add_up(int dishes, __builtin_va_list);
+static long bill(struct order *o, int guests) {
+  __builtin_va_list own;
+  long sum;
+  __builtin_va_copy(own, *o->list);
+  sum = add_up(o->dishes, own) * guests;
+  __builtin_va_end(own);
+  return sum;
 }
-int twice(char *to, const char *fmt, ...) {
-  __builtin_va_list ap;
-  struct nested f = { fmt, &ap };
-  int n;
-  __builtin_va_start(ap, fmt);
-  n = put_nested(to, 32, &f);
-  n += put_nested(to + n, 32, &f);
-  __builtin_va_end(ap);
-  return n;
+long ordered(int dishes, ...) {
+  __builtin_va_list list;
+  struct order o = { dishes, &list };
+  long sum;
+  __builtin_va_start(list, dishes);
+  sum = bill(&o, 1);
+  o.dishes--;
+  sum = sum * 1000 + bill(&o, 2);
+  __builtin_va_end(list);
+  return sum;
 }
 void *return_of(void *at) { return __builtin_extract_return_addr(at) + 1; }

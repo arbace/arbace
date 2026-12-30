@@ -1,0 +1,128 @@
+(ns arbace.asm.account
+  "Whose tool made each byte of a linked image (doc/core/KERNEL-HOST-SURVEY.md §5): from what the linker says each run of its output came from (gld's
+  --places), the build's recorded commands, and a list of the objects our own tools made. Counted are the bytes a link loads: no .bss, no symbols, no names.
+  - An input section's bytes are its object's maker's, the fields the link fills in too; what lies between them (the filler, the script's own data, the
+    build's number) is the link's.
+  - A string several objects share is the first one's that had it.
+  - An image carried inside another (the real-mode code, the vDSO) counts by its own objects, not by the one that carries it, and each of its runs must be
+    found there with the bytes its own link gave it.
+  - Zeros count as any byte does; what is ours of the others is said beside it, for whole pages of zeros would tell more of a table than of a tool.
+  - An object nobody records a maker of is refused, as is one of ours that the list has with a fault planted."
+  (:require [arbace.asm.gccas :as gccas]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- wrong [what] (throw (ex-info (str what) {:account/error true})))
+(defn- slurp-bytes ^bytes [p] (java.nio.file.Files/readAllBytes (.toPath (java.io.File. (str p)))))
+
+(def classes
+  "Each class, whether it is ours, and what it is."
+  [[:cc true "compiled by our back end"] [:as true "assembled by our assembler"] [:ld true "made by our link"]
+   [:gcc false "compiled by gcc"] [:gcc-table false "compiled by gcc from a table the build writes"] [:gas false "assembled by gcc and GNU as"]])
+
+(defn read-places
+  "gld's --places: [{:sec :at :size :label :in :lma}], those that are loaded."
+  [text]
+  (vec (for [l (str/split-lines text) :let [[o at n label in lma] (str/split l #"\t")] :when (not= lma "-")]
+         {:sec o :at (Long/parseLong at) :size (Long/parseLong n) :label (when (not= label "-") label) :in in :lma (Long/parseUnsignedLong (subs lma 2) 16)})))
+
+(defn object-of
+  "The path in the build of the object a link's LABEL names: an archive's member stands under the archive's directory."
+  [label]
+  (if-let [[_ d m] (re-matches #"((?:.*/)?)[^/]*\.a\((.+)\)" label)] (str d m) label))
+
+(defn maker
+  "The class of the object at PATH: by OURS (path -> :cc or :as), else by the source its recorded command names. EXISTS? says of a relative path whether it
+  is the build's own file."
+  [ours command exists? path]
+  (or (ours path)
+      (let [base (str/replace path #"\.pi\.o$" ".o") ; (the same object, its names given a prefix)
+            words (when-not (ours base) (or (command base) (wrong (str path ": no recorded command, and not in the list of ours"))))
+            src (when words (last (filter #(re-find #"\.[cS]$" %) words)))]
+        (cond (ours base) (ours base)
+              (nil? src) (wrong (str path ": its command names no source"))
+              (str/ends-with? src ".S") :gas
+              (and (not (str/starts-with? src "/")) (exists? src)) :gcc-table
+              :else :gcc))))
+
+(defn- find-bytes ^long [^bytes hay ^long from ^long to ^bytes needle]
+  (let [n (alength needle)]
+    (loop [i from]
+      (cond (> (+ i n) to) -1
+            (loop [k 0] (cond (= k n) true (= (aget hay (+ i k)) (aget needle k)) (recur (inc k)) :else false)) i
+            :else (recur (inc i))))))
+
+(defn carried
+  "The runs PLACES of the image B with the image BLOB, which the object LABEL's part holds, taken apart: its own runs INNER in its place. BASE is the load
+  address of the blob's first byte."
+  [places ^bytes b label ^bytes blob base inner]
+  (let [hits (for [p places :when (= label (:label p)) :let [i (find-bytes b (:at p) (+ (long (:at p)) (long (:size p))) blob)] :when (not= -1 i)] [p i])
+        _ (when-not (= 1 (count hits)) (wrong (str label ": carries the image " (count hits) " times")))
+        [p at] (first hits) at (long at) end (+ at (alength blob)) p-end (+ (long (:at p)) (long (:size p)))
+        runs (sort-by :at (for [r inner] (assoc r :at (+ at (- (long (:lma r)) (long base))) :sec (:sec p) :inside label)))
+        _ (when (or (empty? runs) (< (long (:at (first runs))) at)) (wrong (str label ": the image it carries begins elsewhere")))
+        link (fn [a z] (when (< (long a) (long z)) [{:sec (:sec p) :at a :size (- (long z) (long a)) :label nil :in "-" :inside label}]))
+        filled (loop [a at rs runs acc []]
+                 (if-let [r (first rs)]
+                   (do (when (< (long (:at r)) a) (wrong (str label ": two runs of the image it carries overlap")))
+                       (when (> (+ (long (:at r)) (long (:size r))) end) (wrong (str label ": a run past the image's end")))
+                       (recur (+ (long (:at r)) (long (:size r))) (next rs) (conj (into acc (link a (:at r))) r)))
+                   (into acc (link a end))))
+        outer (fn [a z] (when (< (long a) (long z)) [(assoc p :at a :size (- (long z) (long a)))]))]
+    (vec (mapcat (fn [q] (if (identical? q p) (concat (outer (:at p) at) filled (outer end p-end)) [q])) places))))
+
+(defn- set-bytes "How many of the N bytes at AT aren't zero." ^long [^bytes b ^long at ^long n]
+  (loop [i at k 0] (if (= i (+ at n)) k (recur (inc i) (if (zero? (aget b i)) k (inc k))))))
+
+(defn account
+  "{:classes {CLASS [BYTES OBJECTS]} :total :ours :rows [[CLASS PATH OUTPUT-SECTION INPUT-SECTION BYTES NOT-ZERO]]} of the runs PLACES of the image B;
+  MAKER, a path's class. :total and :ours are [BYTES NOT-ZERO]."
+  [places ^bytes b maker]
+  (let [maker (memoize maker)
+        rows (for [p places :let [path (when (:label p) (object-of (:label p)))]] [(if path (maker path) :ld) (or path "-") (:sec p) (:in p)
+                                                                                                              (:size p) (set-bytes b (:at p) (:size p))])
+        by (group-by first rows) sum (fn [rs] (reduce (fn [[n k] r] [(+ (long n) (long (nth r 4))) (+ (long k) (long (nth r 5)))]) [0 0] rs))]
+    {:classes (into {} (for [[c rs] by] [c [(first (sum rs)) (count (disj (set (map second rs)) "-"))]]))
+     :total (sum rows) :ours (sum (mapcat by (for [[c ours?] classes :when ours?] c)))
+     :rows (for [[k rs] (sort-by (comp vec (partial map str) key) (group-by #(subvec % 0 4) rows))] (into k (sum rs)))}))
+
+(defn percent
+  "N of TOTAL in hundredths of a percent, rounded down: 100.00 % is all of them, and never less."
+  [^long n ^long total]
+  (let [h (if (zero? total) 0 (quot (* 10000 n) total))] (str (quot h 100) "." (format "%02d" (rem h 100)) " %")))
+
+(defn- say [{[total full] :total [ours own] :ours by :classes}]
+  (doseq [[c ours? what] classes :let [[n k] (by c)] :when n]
+    (println (format "%10d  %8s  %-5s %s%s" n (percent n total) (if ours? "ours" "") what (if (pos? (long k)) (str ", " k " objects") ""))))
+  (println (str (percent ours total) " of the image's bytes are ours (" ours " of " total "), " (percent own full) " of those that aren't zero (" own " of " full ")")))
+
+(defn read-ours
+  "The list of our objects, PATH TAB cc|as a line."
+  [text]
+  (into {} (for [l (str/split-lines text) :when (seq l) :let [[p c] (str/split l #"\t")]]
+             [p (or ({"cc" :cc "as" :as} c) (wrong (str p ": " c ": no maker known here")))])))
+
+(defn -main
+  "BUILD-DIR OURS IMAGE PLACES [--carries LABEL BLOB LINKED-BLOB PLACES]... [--rows=FILE] [--without=OBJECT]"
+  [dir ours image places & more]
+  (try
+    (let [b (slurp-bytes image)
+          command (fn [p] (let [i (inc (.lastIndexOf ^String p "/")) f (java.io.File. (str dir "/" (subs p 0 i) "." (subs p i) ".cmd"))] (when (.isFile f) (gccas/recorded (slurp f)))))
+          mk (partial maker (read-ours (slurp ours)) command #(.exists (java.io.File. (str dir "/" %))))]
+      (loop [as more ps (read-places (slurp places)) rows nil]
+        (let [[a label blob linked inner] as]
+          (cond
+            (nil? a) (let [r (account ps b mk)]
+                       (when rows (spit rows (apply str (for [r (:rows r)] (str (str/join "\t" (cons (name (first r)) (rest r))) "\n")))))
+                       (say r))
+            (= a "--carries") (let [ns (read-places (slurp inner)) lb (slurp-bytes linked) bb (slurp-bytes blob)
+                                    base (if (= 0x7f (long (aget bb 0))) 0 (reduce min (map :lma ns)))]
+                                (doseq [r ns k (range (:size r)) :let [k (long k)]]
+                                  (when-not (= (aget lb (+ (long (:at r)) k)) (aget bb (+ (- (long (:lma r)) (long base)) k)))
+                                    (wrong (str label ": the image it carries isn't the one linked: " (:sec r) " " (:in r)))))
+                                (recur (drop 5 as) (carried ps b label bb base ns) rows))
+            (str/starts-with? a "--rows=") (recur (rest as) ps (subs a 7))
+            (str/starts-with? a "--without=") (recur (rest as) (vec (remove #(= (subs a 10) (some-> (:label %) object-of)) ps)) rows)
+            :else (wrong (str a ": no argument known here"))))))
+    (catch Exception e (binding [*out* *err*] (println (str "account: " (ex-message e)))) (System/exit 1))))

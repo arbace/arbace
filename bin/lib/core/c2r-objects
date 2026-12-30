@@ -1,41 +1,266 @@
 # K3-S7's object shape (doc/core/SPEC.md §15.19), sourced by bin/core-kernel after $root, $work and the tools are set:
 #
-#   bin/core-kernel c2r-objects LIST OUT        each unit of LIST (ID PATH OPTS, tab-separated: PATH a C file, preprocessed or not,
-#                                               OPTS its options) printed as its own Rust crate, an object build's unit
+#   bin/core-kernel c2r-objects [--entropy FILE] LIST OUT [THREADS]   each unit of LIST (ID PATH OPTS [DIR [GCC]], tab-separated: PATH a C file, preprocessed or not,
+#                                               OPTS its options, a space between; DIR, the directory its compiler ran in: PATH is a
+#                                               source, preprocessed here, the headers shared by the units; GCC, the object gcc made of PATH with
+#                                               OPTS, its sums beside it, bin/lib/kernel-gcc-objects: what it accepted is left out, OUT/ID.accepted.tsv, SPEC §15.55) printed as its own Rust crate, an object build's unit
 #                                               (arbace.kernel.c2r's objects: OUT/ID.rs, ID.shim.c, ID.fns.tsv, objects.tsv); exit 1
-#                                               when a unit is not printed whole. No host toolchain.
-#   bin/core-kernel c2r-objects-judge [ID...]   the oracle tier's judge of the shape, over the fixtures test/core/kernel/object-ID.c
+#                                               when a unit is not printed whole. No host toolchain. THREADS units at once in the
+#                                               one process (1), all their texts cut first, then the dearest unit first. A preprocessed text is read without what its object cannot hold
+#                                               (arbace.kernel.c2r.reach, SPEC §15.40; C2R_WHOLE=1: read whole, the same bytes printed).
+#                                               C2R_ASSERTS_ONCE=1: a layout assertion read back once a process, the row's word then `same-asserts-once`.
+#                                               OUT/objects.mem.tsv: ID MS PEAK a unit, the process's resident peak in MiB, since the
+#                                               unit began with one thread, since the process did with more.
+#                                               --entropy FILE (SPEC §15.89): the objects marked `latent_entropy` begin with bytes of FILE, a regular file of
+#                                               32 bytes or more that the build made; OUT/entropy its SHA-256 and length, OUT/ID.entropy.tsv the
+#                                               unit's marked objects. Without it they are zero, and the unit's row and the last lines say so.
+#   bin/core-kernel c2r-objects-symbols LIST OUT [LISTED]  the oracle tier's check of units c2r-objects printed into OUT: each unit's Rust object, with
+#                                               its shim's, defines global the symbols gcc's object of the C defines, by name and
+#                                               binding, no more and no fewer (the fixtures' judge asks the same of each fixture); and it leaves no name
+#                                               undefined that gcc's object doesn't, but one that LISTED, lines of ID NAME, has for the unit (ID `*`: for each)
+#   bin/core-kernel c2r-objects-list-cases      c2r-objects-symbols' and the makers' own cases of a LIST and of undefined names, no toolchain
+#   bin/core-kernel c2r-objects-judge [--slice K/N | ID...]   the oracle tier's judge of the shape (--slice: the fixtures of the slice alone, bin/lib/slice.bash), over the fixtures test/core/kernel/object-ID.c
 #                                               (each a freestanding unit) and their hosted harnesses object-ID.main.c: the unit
 #                                               compiled by gcc at its pin and the harness run (the reference); the unit's Rust
 #                                               compiled by rustc at its pin into an object, its shim by gcc, the same harness
 #                                               linked with them: the same status and output, and the same symbols defined
 #                                               global. Lines of a fixture: `/* c2r-text: WORDS */`, the Rust text holds WORDS (`c2r-no-text`: does not);
-#                                               `/* c2r-no-undef: NAME */`, its object leaves no NAME undefined; `/* c2r-mutant:
+#                                               `/* c2r-shim-no-text: WORDS */`, there is a C shim and its text does not hold WORDS;
+#                                               `/* c2r-statics: NAMES */`, the statics c2r left in the shim for having no Rust
+#                                               form (SPEC §15.39), these and no others, none without the line;
+#                                               `/* c2r-shim: FUNCTION CLASS */`, ID.fns.tsv says FUNCTION is the C shim's, for a
+#                                               statement of CLASS (SPEC §15.64);
+#                                               `/* c2r-options: NAMES */`, the options objects.tsv says the Rust leaves out, these
+#                                               and no others (SPEC §15.64);
+#                                               `/* c2r-no-undef: NAME */`, its object leaves no NAME undefined (`/* c2r-same-undef */`: the same names as gcc's); `/* c2r-mutant:
 #                                               FAULT */`, raised with C2R_FAULT=FAULT the judge must refuse it; `/* c2r-flags:
-#                                               OPTS */`, options of the unit besides (-fPIC); `/* c2r-switch:
+#                                               OPTS */`, options of the unit besides (-fPIC); `/* c2r-asm: shim */`, its
+#                                               asm statements the C shim's, none printed as asm! (SPEC §15.32);
+#                                               `/* c2r-insns: RE */`, gcc's object and rustc's hold each word RE matches as often;
+#                                               `/* c2r-relocs: NAME */`: as many relocations of the two name the symbol NAME;
+#                                               `/* c2r-frame: FUNCTION N */`: FUNCTION takes at most N bytes of stack in rustc's object at opt-level s (with c2r-opt: s);
+#                                               `/* c2r-opt: s */`: built and run at opt-level s (2, 3) besides; `/* c2r-switch:
 #                                               NAME */`, raised with NAME=1 in the environment, the judge must refuse it without.
+#                                               `/* c2r-mutant-refused: WORDS */`, what its mutants do is a refusal: c2r refuses the unit by a reason holding WORDS;
+#                                               `/* c2r-gcc-refuses: WORDS */`, gcc refuses the unit by an error holding WORDS, so a mutant that is printed
+#                                               is caught by that;
+#                                               `/* c2r-only: OPTS */`, options c2r is given and gcc is not (a plugin that isn't here);
+#                                               `/* c2r-gcc-object */`, printed beside gcc's own object of the fixture, made here (SPEC §15.55);
+#                                               `/* c2r-gcc-folds: A B, C D */`, gcc made one function of A and B in its object (one name is gone, or both stand at one
+#                                               address), `/* c2r-gcc-apart: A B, .. */`, of these it did not (SPEC §15.56);
+#                                               `/* c2r-stack: 16 */`, rustc's own stack alignment, not the kernel's 8;
+#                                               `/* c2r-reached: N */`, the unit is read as N of its file-scope items
+#                                               (arbace.kernel.c2r.reach); `/* c2r-whole: REASON */`, it is read whole, for that reason;
+#                                               `/* c2r-twice: FUNCTION CALLEE ARGUMENT HANDED */`, a line each: the rows of ID.twice.tsv without their lines of the
+#                                               text (SPEC §15.56), these and no others; `none`, there is none;
+#                                               `/* c2r-rounds: N */`, under C2R_LEAVE it is printed in N rounds (SPEC §15.38);
+#                                               `/* c2r-left: NAMES */`, the functions the C shim holds are these and no other;
+#                                               `/* c2r-told: WORDS */`, c2r says these words of the unit: `ok, whole`, or how many functions stay in C, and what else;
+#                                               `/* c2r-in-c: KIND NAME, KIND NAME .. */`, the rows of ID.left.tsv without their reasons (SPEC §15.38), these and no others;
+#                                               of each fixture printed it is asked that the table is there, and empty where there is no C shim and nowhere else (c2r_left_agrees);
+#                                               `/* c2r-also: NAME FAULT */`: raised with NAME=1 the judge must pass it too, and with
+#                                               C2R_FAULT=FAULT besides refuse it;
+#                                               `/* c2r-local: NAME TARGET */`: NAME is a local symbol at TARGET's place in both objects, of one type and,
+#                                               of an object, one size;
+#                                               `/* c2r-kept: NAME */`: the static NAME, which nothing reads, is a local object in both, of one size, in one section
+#                                               of the same flags, with the same relocations (but for rustc's own marks of a `#[used]` static, c2r_kept);
 #                                               `/* c2r-one-access: FUNCTION INSN|INSN */`: in gcc's assembly and in rustc's, at each
 #                                               level, FUNCTION reaches memory through its first argument once, by one of INSN;
-#                                               `/* c2r-many-access: FUNCTION */`: more than once (the check's control).
+#                                               `/* c2r-many-access: FUNCTION */`: more than once (the check's control);
+#                                               `/* c2r-accesses: FUNCTION INSN INSN .. */`: by these, no more, in this order.
+#   bin/core-kernel c2r-objects-mutants [ID...] every mutant (c2r-mutant, c2r-also) of those fixtures raised beside its fixture's plain raise,
+#                                               no host toolchain, 25 minutes for all on four busy cores: one that changes no text, no
+#                                               table and nothing in what is read is no control and fails; so does a refused fixture's
+#                                               that prints nothing, a control's line of another shape, and a fixture its plain raise
+#                                               prints or refuses against its header. That a mutant's values differ the judge alone says.
 
-# c2r_objects LIST OUT
+# What rustc is told of the kernel's C (SPEC §15.43; KERNEL-RUST-RULES.md §1), as the kernel's build tells it (the demo's bin/rust-sysroot): a null check after an
+# access stays, two functions of one body keep two addresses, the stack is aligned to 8 alone. Two are rustc's unstable ones
+# The unit keeps its stack aligned to 8 as the kernel does, and libc wants 16: main.c is compiled to be entered at 8
+# (-mincoming-stack-boundary=3), so what the unit calls in it aligns its own frame.
+c2r_rustc_options=(-Cllvm-args=-force-attribute=null_pointer_is_valid -Zmerge-functions=disabled -Zllvm_module_flag=override-stack-alignment:u32:8:max)
+
+# c2r_objects LIST OUT [THREADS]
 c2r_objects() {
   . "$root/bin/lib/repr-c/sysroot.bash"; c_sysroot || return 1
   export REPR_ASM_TABLE=${REPR_ASM_TABLE:-$root/asm/amd64/table.edn}
   mkdir -p "$2"
-  (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-6GiB} arbace_tool -m arbace.kernel.c2r objects "$root" "$2" "$1") 2>&1 |
+  (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-6GiB} arbace_tool -m arbace.kernel.c2r objects "$root" "$2" "$1" "${3:-1}" ${4:+"$4"}) 2>&1 |
     { grep -v '^Reflection warning\|recur arg\|^Auto-boxing' || true; }
-  [ -f "$2/objects.tsv" ] && ! awk -F'\t' '$2 != "ok" { bad = 1 } END { exit !bad }' "$2/objects.tsv"
+  # (the tool's own status first: one stopped or fallen before its last unit has left rows that are all "ok")
+  [ "${PIPESTATUS[0]}" = 0 ] && [ -f "$2/objects.tsv" ] && ! awk -F'\t' '$2 != "ok" { bad = 1 } END { exit !bad }' "$2/objects.tsv"
+}
+
+# run_c2r_judge LIST OUT [THREADS]: c2r-objects' LIST, each unit read and its assertions judged alone, nothing printed (SPEC §15.55): OUT/judge.tsv, a line for each call c2r leaves out though its text
+# comes there by its own answers (HOW comes), or whose own condition does something by them (acts), ID FUNCTION CALLEE LINE ASKER QUESTIONS HOW; OUT/judge.units.tsv, a row a unit. 0: every unit judged, whatever was found
+run_c2r_judge() {
+  { [ $# = 2 ] || [[ $# = 3 && $3 =~ ^[1-9][0-9]*$ ]]; } && [ -f "$1" ] || { echo "core-kernel c2r-judge: LIST OUT [THREADS]" >&2; return 2; }
+  . "$root/bin/lib/out-path.bash" && arbace_out_ok "core-kernel c2r-judge" "$2" || return 2
+  . "$root/bin/lib/repr-c/sysroot.bash"; c_sysroot || return 1
+  local l; l=$(cd "$(dirname "$1")" && pwd)/$(basename "$1"); mkdir -p "$2"; local o; o=$(cd "$2" && pwd)
+  export REPR_ASM_TABLE=${REPR_ASM_TABLE:-$root/asm/amd64/table.edn}
+  (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-6GiB} arbace_tool -m arbace.kernel.c2r judge "$root" "$o" "$l" "${3:-1}") 2>&1 | { grep -v '^Reflection warning\|recur arg\|^Auto-boxing' || true; }
+  return "${PIPESTATUS[0]}"
 }
 
 run_c2r_objects() {
-  [ $# = 2 ] && [ -f "$1" ] || { echo "core-kernel c2r-objects: LIST OUT" >&2; return 2; }
-  c2r_objects "$(cd "$(dirname "$1")" && pwd)/$(basename "$1")" "$(mkdir -p "$2" && cd "$2" && pwd)"
+  local seed=
+  [ "${1:-}" != --entropy ] || { [ -n "${2:-}" ] || { echo "core-kernel c2r-objects: --entropy FILE" >&2; return 2; }; seed=$(realpath -m -- "$2"); shift 2; }
+  { [ $# = 2 ] || [[ $# = 3 && $3 =~ ^[1-9][0-9]*$ ]]; } && [ -f "$1" ] || { echo "core-kernel c2r-objects: [--entropy FILE] LIST OUT [THREADS]" >&2; return 2; }
+  . "$root/bin/lib/out-path.bash" && arbace_out_ok "core-kernel c2r-objects" "$2" || return 2
+  c2r_objects "$(cd "$(dirname "$1")" && pwd)/$(basename "$1")" "$(mkdir -p "$2" && cd "$2" && pwd)" "${3:-1}" "$seed"
+}
+
+# run_c2r_judge_cases: test/core/kernel/judge-text.c judged (c2r-judge), its findings those of its lines c2r-finds and no others; with each of the two mutants not
+run_c2r_judge_cases() {
+  local f=$root/test/core/kernel/judge-text.c w=$work/judge-cases rc=0 m; rm -rf "$w"; mkdir -p "$w"
+  printf 'judge-text\t%s\t-std=gnu11 -O2\n' "$f" > "$w/list.tsv"; sed -n 's|^/\* c2r-finds: \(.*\) \*/$|\1|p' "$f" | sort > "$w/wanted"
+  for m in "" text-answers text-ways; do
+    C2R_FAULT=$m run_c2r_judge "$w/list.tsv" "$w/o" > "$w/log" 2>&1; awk -F'\t' '{ print $2" "$3" "$5 }' "$w/o/judge.tsv" | sort > "$w/found"
+    if ! grep -q '^1 units judged, ' "$w/log"; then echo "   FAIL judge-text${m:+, mutant $m}: not judged: $(tail -1 "$w/log")"; rc=1
+    elif [ -z "$m" ] && cmp -s "$w/wanted" "$w/found"; then echo "   ok   judge-text: $(wc -l < "$w/found") findings"
+    elif [ -n "$m" ] && ! cmp -s "$w/wanted" "$w/found"; then echo "   ok   judge-text, mutant $m: $(wc -l < "$w/found") findings"
+    else echo "   FAIL judge-text${m:+, mutant $m}: $(paste -sd';' "$w/found")"; rc=1; fi
+  done
+  return $rc
+}
+
+# run_c2r_walks [GRAPHS]: the search for a first value on random graphs, the answers that are kept against none kept (test/core/kernel/walk_graphs.ae); 20,000 of them, 60 s
+run_c2r_walks() {
+  C2R_FAULT= arbace_tool -p "$root/test" -m core.kernel.walk-graphs "${1:-20000}" 2>&1 | grep -v 'Reflection\|recur arg\|Auto-boxing'
+  return "${PIPESTATUS[0]}"
+}
+
+# run_c2r_round_trip_cases: which layout assertions C2R_ASSERTS_ONCE leaves out, and that a new one never is (test/core/kernel/round_trip_cases.ae);
+# then with the mutant, which must fail
+run_c2r_round_trip_cases() {
+  local rc=0; mkdir -p "$work"
+  C2R_FAULT= arbace_tool -p "$root/test" -m core.kernel.round-trip-cases "$root" "$work" 2>&1 | grep -v 'Reflection\|recur arg\|Auto-boxing'
+  [ "${PIPESTATUS[0]}" = 0 ] || rc=1
+  C2R_FAULT=asserts-once-any arbace_tool -p "$root/test" -m core.kernel.round-trip-cases "$root" "$work" > "$work/round-trip-mutant" 2>&1
+  if [ $? = 1 ] && grep -q '^   FAIL a new assertion that does not come back: :same-asserts-once' "$work/round-trip-mutant"; then echo "   ok   mutant asserts-once-any: refused"
+  else echo "   FAIL mutant asserts-once-any: not refused"; rc=1; fi
+  return $rc
+}
+
+# run_c2r_reach_cases: the programs of test/core/kernel/reach cut, each holding what it says it must (test/core/kernel/reach_cases.ae)
+run_c2r_reach_cases() {
+  arbace_tool -p "$root/test" -m core.kernel.reach-cases "$root/test/core/kernel/reach" 2>&1 | grep -v 'Reflection\|recur arg\|Auto-boxing'
+  return "${PIPESTATUS[0]}"
+}
+
+# run_c2r_entropy_check: the objects marked latent_entropy (SPEC §15.89): test/core/kernel/entropy_check.ae over entropy.c, both machines, and its mutants
+run_c2r_entropy_check() {
+  . "$root/bin/lib/repr-c/sysroot.bash"; c_sysroot || return 1
+  export REPR_ASM_TABLE=${REPR_ASM_TABLE:-$root/asm/amd64/table.edn}
+  C2R_FAULT= C2R_LEAVE= C2R_WHOLE= arbace_tool -p "$root/test" -m core.kernel.entropy-check "$root" "$work/c2r-entropy" 2>&1 | grep -v 'Reflection\|recur arg\|Auto-boxing'
+  return "${PIPESTATUS[0]}"
+}
+
+# run_c2r_wayout_check: the way out (SPEC §15.56), arbace.kernel.c2r.wayout over small assembler texts of both machines, and its mutants (test/core/kernel/wayout_check.ae)
+run_c2r_wayout_check() {
+  export REPR_ASM_TABLE=${REPR_ASM_TABLE:-$root/asm/amd64/table.edn}
+  arbace_tool -p "$root/test" -m core.kernel.wayout-check "$root" "$work/c2r-wayout" 2>&1 | grep -v 'Reflection\|recur arg\|Auto-boxing'
+  return "${PIPESTATUS[0]}"
 }
 
 # c2r_object_globals O: the symbols O defines global, by name and nm's letter, .rodata's as .data's (c2r prints a const external
 # object `static mut`, SPEC §15.12's L8)
 c2r_object_globals() { nm "$1" | awk 'NF == 3 && $2 ~ /[A-Z]/ && $3 !~ /^(_R|c2r_)/ { print ($2 == "R" ? "D" : $2), $3 }' | sort; }
+
+# c2r_object_sections O: the section each object of O stands in (NAME SECTION), without what -fdata-sections adds to the name of a common one
+# (.rodata.NAME; .data..ro_after_init is no such name). A Rust static of the unit's own by the last part of its mangled name, gcc's block static
+# (NAME.N) by C's name. Not one defined weak, which c2r keeps in .data.
+c2r_object_sections() {
+  objdump -t "$1" | awk -F'\t' 'substr($1, 24, 1) == "O" && substr($1, 19, 1) != "w" {
+    s = substr($1, 26); n = $2; sub(/^[0-9a-f]+ +(\.hidden +)?/, "", n)
+    if (match(s, /^\.(data\.rel\.ro|rodata|data|bss)/) && substr(s, RLENGTH + 1, 2) != "..") s = substr(s, 1, RLENGTH)
+    if (n ~ /^_R/) { if (!match(n, /[0-9]+_?[A-Za-z_][A-Za-z0-9_]*$/)) next
+      # the last LENGTH[_]NAME whose length is the name'"'"'s
+      for (i = length(n); i > 2; i--) { t = substr(n, i); if (match(t, /^[0-9]+/) && substr(n, i - 1, 1) !~ /[0-9]/) { l = substr(t, 1, RLENGTH) + 0; r = substr(t, RLENGTH + 1)
+        if (length(r) == l) { n = r; break } if (length(r) == l + 1 && r ~ /^_/) { n = substr(r, 2); break } } } }
+    sub(/\.[0-9]+$/, "", n); sub(/^c2r_static_.*__/, "", n); sub(/^c2r_literal_.*/, "__compound_literal", n); if (n != "") print n, s }' | sort -u
+}
+# c2r_sections_judge C RS [SHIM]: the objects both of C (gcc's object) and of RS (rustc's) that stand in other sections there (SPEC §15.46), as text;
+# one that either compiler folds away is no answer, and of several of one name (two blocks') one in a section of gcc's is enough.
+# Not the statics the shim SHIM holds (its c2r-statics line): they are C there too, and gcc, which lays a static nothing writes read only, const or not,
+# sees a second, global name of it.
+c2r_sections_judge() {
+  awk -v held="$([ ! -f "${3:-}" ] || sed -n 's|^/\* c2r-statics: \(.*\) \*/$|\1|p' "$3" | paste -sd' ' -)" 'BEGIN { n = split(held, h, " "); for (i = 1; i <= n; i++) skip[h[i]] = 1 }
+    $1 in skip { next } NR == FNR { c[$1] = c[$1] " " $2; next } $1 in c { r[$1] = r[$1] " " $2; if (index(c[$1] " ", " " $2 " ")) same[$1] = 1 }
+    END { for (n in r) if (!(n in same)) print n " (" substr(c[n], 2) "; " substr(r[n], 2) ")" }' <(c2r_object_sections "$1") <(c2r_object_sections "$2") | sort | paste -sd' ' -
+}
+
+# c2r_apart_judge O: the functions that a function of a named section is printed with (a closure in it, `c2r_restK_F`, `c2r_onK_F`, `c2r_downK_F`, `c2r_ra_F`: SPEC §15.71, §15.36) and that O, rustc's
+# object, has in another section than F, as text: `NAME (its section) of F (F's)`. rustc's names are read by their parts, a number and as many letters. C2R_LISTS_FAULT=apart: none asked
+c2r_apart_judge() {
+  [ "${C2R_LISTS_FAULT:-}" != apart ] || return 0
+  readelf -SsW "$1" | awk '
+    function parts(s,  m, n, d, l) { np = 0; sub(/^_R/, "", s)
+      while (match(s, /[0-9]+/)) {
+        # (the hash of a crate, `Cs.._`, may hold a number: no length)
+        d = RSTART; l = RLENGTH; if (match(s, /Cs[0-9A-Za-z]*_/) && RSTART < d) { s = substr(s, RSTART + RLENGTH); continue }; RSTART = d; RLENGTH = l
+        n = substr(s, RSTART, RLENGTH) + 0; if (n < 1 || RSTART + RLENGTH + n - 1 > length(s)) { s = substr(s, RSTART + RLENGTH); continue }
+        m = substr(s, RSTART + RLENGTH, n); s0 = substr(s, RSTART + RLENGTH + n); if (m ~ /^_/ && s0 != "") { m = substr(s, RSTART + RLENGTH + 1, n); s0 = substr(s, RSTART + RLENGTH + 1 + n) }
+        if (m !~ /^[A-Za-z_][A-Za-z0-9_]*$/) { s = substr(s, RSTART + RLENGTH); continue }
+        part[++np] = m; s = s0 } }
+    match($0, /^ *\[ *[0-9]+\] /) { l = $0; gsub(/^ *\[ */, "", l); i = l + 0; sub(/^[0-9]+\] */, "", l); split(l, f, " "); sect[i] = f[1]; next }
+    $4 == "FUNC" && $7 ~ /^[0-9]+$/ { name = $8; at = sect[$7 + 0]
+      if (name !~ /^_R/) { home[name] = at; if (sub(/^c2r_rs_[0-9a-f]*_/, "", name)) home[name] = at; next }
+      parts(name); if (np && name ~ /^_RNvC/ && part[np] !~ /^c2r_/) home[part[np]] = at
+      hn[++k] = name; ha[k] = at; hp[k] = ""; for (j = 2; j <= np; j++) hp[k] = hp[k] " " part[j]; hc[k] = name ~ /^_RI?NC/ }
+    END { for (i = 1; i <= k; i++) { n = split(hp[i], q, " "); f = ""
+        for (j = 1; j <= n; j++) { t = q[j]; h = t ~ /^c2r_(rest|on|down)[0-9]*_/; r = t ~ /^c2r_ra_/; sub(/^c2r_(rest|on|down)[0-9]*_/, "", t); sub(/^c2r_ra_/, "", t); if ((h || r || hc[i]) && t in home) { f = t; break } }
+        if (f != "" && home[f] !~ /^\.text(\.|$)/ && ha[i] != home[f]) print hn[i] " (" ha[i] ") of " f " (" home[f] ")" } }' | sort | paste -sd' ' -
+}
+
+# c2r_aligns_judge C RS: the sections of data that RS (rustc's object) aligns higher than C (gcc's) does, past a cache line of 64 bytes, as text: an object there has another
+# alignment than C's (SPEC §15.20). The plain ones (.data, .rodata, .bss, -fdata-sections' names for their objects too) are one, for the compilers place an object in either.
+c2r_section_aligns() {
+  readelf -SW "$1" | sed -n 's/^ *\[ *[0-9]*\] *//p' | awk '$2 ~ /^(PROGBITS|NOBITS)$/ && $7 ~ /A/ && $7 !~ /X/ { n = $1; if (n ~ /^\.(data|rodata|bss)(\.[^.].*)?$/) n = ".data"; if ($NF + 0 > a[n]) a[n] = $NF + 0 } END { for (n in a) print n, a[n] }'
+}
+c2r_aligns_judge() {
+  awk 'NR == FNR { c[$1] = $2; next } ($1 in c) && $2 > 64 && $2 > c[$1] { print $1 " (" c[$1] "; " $2 ")" }' <(c2r_section_aligns "$1") <(c2r_section_aligns "$2") | sort | paste -sd' ' -
+}
+
+# c2r_locals_judge FIXTURE CO UO: the fixture's c2r-local lines (NAME TARGET) held to gcc's object CO and to the Rust's UO: in each NAME is a local symbol that
+# stands at TARGET's place in its section, and the two say the same type and, of an object, the same size; the first fault printed, status 1
+c2r_locals_judge() {
+  local n t f a b
+  while read -r n t; do
+    for f in "$2" "$3"; do
+      a=$(readelf -sW "$f" | awk -v n="$n" -v t="$t" '$8 == n { k++; s = $4 " " $5 ($4 == "OBJECT" ? " " $3 : ""); at = $7 " " $2 }
+        NF == 8 { w[$7 " " $2] = w[$7 " " $2] " " $8 }
+        END { if (k != 1) { print "in " k + 0 " symbols"; exit } m = split(w[at], x, " ")
+          for (i = 1; i <= m; i++) if (x[i] == t || (x[i] ~ /^(_R|c2r_)/ && x[i] ~ ("(^|[0-9_])" t "$"))) { print s; exit } print s ", not at " t }')
+      if [ "$f" = "$2" ]; then b=$a; [[ $b == *" LOCAL"* && $b != *", not at"* ]] || { echo "gcc's object has $n $b: nothing compared"; return 1; }; fi
+    done
+    [ "$a" = "$b" ] || { echo "the local symbol $n is $b in gcc's object, $a in the Rust's"; return 1; }
+  done < <(sed -n 's|^ */\* c2r-local: \(.*\) \*/$|\1|p' "$1")
+}
+
+# c2r_kept_judge FIXTURE CO UO: the fixture's c2r-kept lines (NAME) held to gcc's object CO and to the Rust's UO: in each NAME is one local object, and the two say the
+# same section, its type and flags, the same size and the same relocations in it, by type and symbol; the first fault printed, status 1.
+# Two things are rustc's own way with a `#[used]` static, whatever c2r prints, and are let pass in the Rust's alone (MADE): under a name that rustc made (`_R..`) the symbol is
+# GLOBAL (`made`), and its section has the flag R, retained, besides gcc's (`kept`). A name of c2r's own that is GLOBAL, an R that only gcc's has, and any other flag are faults
+c2r_kept() {
+  readelf -SsrW "$1" | awk -v n="$2" -v made="${3:-}" '
+    match($0, /^ *\[ *[0-9]+\] /) { i = $0; sub(/^ *\[ */, "", i); i += 0; split(substr($0, RSTART + RLENGTH), f, " "); sec[i] = f[1] " " f[2] " " flags(f[7] ~ /^[A-Zop]+$/ ? f[7] : "-"); name[i] = f[1]; next }
+    /^Relocation section / { r = $3; gsub(/\047/, "", r); sub(/^\.rela/, "", r); next } /^Symbol table / { r = ""; next }
+    r != "" && $1 ~ /^[0-9a-f]+$/ && NF >= 5 { m++; rs[m] = r; ro[m] = $1; rt[m] = $3 " " $5 $6 $7; next }
+    NF == 8 && ($8 == n || ($8 ~ /^(_R|c2r_)/ && $8 ~ ("[0-9_]" n "$"))) { k++; at = $2; size = $3; s = $4 " " (made != "" && $8 ~ /^_R/ && $5 == "GLOBAL" ? "LOCAL" : $5) " " $3 " in " sec[$7]; of = name[$7] }
+    function flags(x) { if (made == "kept") gsub(/R/, "", x); return x == "" ? "-" : x }
+    function num(h,  i, v) { h = tolower(h); for (i = 1; i <= length(h); i++) v = v * 16 + index("0123456789abcdef", substr(h, i, 1)) - 1; return v }
+    END { if (k != 1) { print "in " k + 0 " symbols"; exit } for (i = 1; i <= m; i++) if (rs[i] == of && num(ro[i]) >= num(at) && num(ro[i]) < num(at) + size) s = s ", +" num(ro[i]) - num(at) " " rt[i]; print s }'
+}
+c2r_kept_judge() {
+  local n a b
+  while read -r n; do
+    b=$(c2r_kept "$2" "$n"); a=$(c2r_kept "$3" "$n" made)
+    [[ $b == "OBJECT LOCAL "*", +"* ]] || { echo "gcc's object has $n $b: nothing compared"; return 1; }
+    [ "$a" = "$b" ] || [ "$(c2r_kept "$3" "$n" kept)" = "$b" ] || { echo "$n is $b in gcc's object, $a in the Rust's"; return 1; }
+  done < <(sed -n 's|^ */\* c2r-kept: \(.*\) \*/$|\1|p' "$1")
+}
 
 # c2r_shim_used O SHIM: the shim's text without the entry functions (`/* c2r-entry NAME */`, shim-text) the Rust object O does not
 # name: a call rustc proved dead, whose operands may be no symbol of the program's
@@ -43,13 +268,45 @@ c2r_shim_used() {
   nm -u "$1" | awk 'FILENAME == "-" { used[$2] = 1; next } /^\/\* c2r-entry / { skip = !($3 in used) } /^\/\* c2r-aliases / { skip = 0 } !skip' - "$2"
 }
 
-# c2r_weak_bodies: a list of globals without the symbol a weak function NAME's body has, NAME.c2r_weak (SPEC §15.3), where NAME is
-# there and weak
-c2r_weak_bodies() { awk '{ l[NR] = $0; if ($1 == "W") w[$2 ".c2r_weak"] = 1 } END { for (i = 1; i <= NR; i++) { split(l[i], f, " "); if (!(f[2] in w)) print l[i] } }'; }
+# c2r_globals_told OBJECT: status 0 when c2r_object_globals names a global of it, or nm's own question finds none defined (SPEC §15.60: a unit
+# with nothing of its own); else nothing could be compared
+c2r_globals_told() {
+  local w; [ -z "$(c2r_object_globals "$1")" ] || return 0
+  w=$(nm -g --defined-only "$1" 2> "$1.nm") || { echo "nm does not read the C's object: $(head -1 "$1.nm" | cut -c1-160)"; return 1; }
+  [ -z "$w" ] || { echo "nm names no global of the C's object: nothing compared"; return 1; }
+}
 
-# c2r_refused ID: the WORDS of a fixture's line `/* c2r-refused: WORDS */`: c2r refuses the unit by a reason holding them; each of its
-# mutants then prints it and is refused for what it does
+# c2r_weak_bodies: a list of globals without the symbol a weak function's body or a weak object's value NAME has, NAME.c2r_weak (SPEC §15.3, §15.79), where NAME is
+# there and weak
+c2r_weak_bodies() { awk '{ l[NR] = $0; if ($1 ~ /^[WV]$/) w[$2 ".c2r_weak"] = 1 } END { for (i = 1; i <= NR; i++) { split(l[i], f, " "); if (!(f[2] in w)) print l[i] } }'; }
+
+# c2r_refused ID: the WORDS of a fixture's lines `/* c2r-refused: WORDS */`, a reason a line: c2r refuses the unit by a reason holding them,
+# each line's; with several, no function of the unit is printed but those of a line `/* c2r-printed: NAMES */`. Each of its mutants then prints it and is refused for what it does
 c2r_refused() { sed -n 's|^ */\* c2r-refused: \(.*\) \*/$|\1|p' "$root/test/core/kernel/object-$1.c"; }
+
+# c2r_harnesses: status 1 and a line for each fixture without a harness: the lists are made of the harnesses, so such a one was judged by none
+c2r_harnesses() {
+  local f i r=0
+  for f in "$root"/test/core/kernel/object-*.c; do i=${f##*/object-}; i=${i%.c}; [[ $i == *.main || -f ${f%.c}.main.c ]] || { echo "   FAIL $i: no harness object-$i.main.c, so no list holds it"; r=1; }; done
+  return $r; }
+
+# c2r_fixture_flags FILE: the options of a fixture's c2r-flags line, the unit's on both sides (c2r's and gcc's)
+c2r_fixture_flags() { sed -n 's|^ */\* c2r-flags: \(.*\) \*/$|\1|p' "$1"; }
+# c2r_only FILE: its c2r-only line's, c2r's alone (a plugin that isn't here)
+c2r_only() { sed -n 's|^/\* c2r-only: \(.*\) \*/$|\1|p' "$1"; }
+
+# c2r_folds_judge FIXTURE OBJECT: the fixture's c2r-gcc-folds and c2r-gcc-apart lines held to gcc's OBJECT, a clone's name (f.isra.0) taken for its function's; the first fault printed, status 1
+c2r_folds_judge() {
+  local w
+  w=$(nm --defined-only "$2" | awk '
+    FNR == NR { n = $3; sub(/\..*/, "", n); at[n] = $1; next }
+    match($0, /c2r-gcc-(folds|apart): .* \*\/$/) {
+      s = substr($0, RSTART + 8); one = s ~ /^folds/; sub(/^[a-z]*: /, "", s); sub(/ \*\/$/, "", s); k = split(s, ps, /, */)
+      for (i = 1; i <= k; i++) { if (split(ps[i], f, " ") != 2) { print "no pair: " ps[i]; continue }
+        folded = !((f[1] in at) && (f[2] in at)) || at[f[1]] == at[f[2]]
+        if (!(f[1] in at) && !(f[2] in at)) print "gcc holds neither " f[1] " nor " f[2]
+        else if (folded != one) print "gcc " (folded ? "folded " : "did not fold ") f[1] " and " f[2] } }' - "$1")
+  [ -z "$w" ] || { head -1 <<< "$w"; return 1; }; }
 
 # c2r_accesses FUNCTION ASM: the instructions of FUNCTION in ASM (x86-64, AT&T's text) that reach memory through its first argument's
 # register, a word each
@@ -66,81 +323,524 @@ c2r_access_judge() {
     a=$(c2r_accesses "$f" "$2")
     [[ $a == *' '* ]] || { echo "$3's $f, the control, does not make several accesses: ${a:-none found}"; return 1; }
   done < <(sed -n 's|^ */\* c2r-many-access: \(.*\) \*/$|\1|p' "$1")
+  while read -r f i; do
+    a=$(c2r_accesses "$f" "$2")
+    [ "$a" = "$i" ] || { echo "$3's $f makes other accesses than $i: ${a:-none found}"; return 1; }
+  done < <(sed -n 's|^ */\* c2r-accesses: \(.*\) \*/$|\1|p' "$1")
 }
 
-# c2r_object_judge D ID: D/ID.rs judged against the C's object: one line, status 0 when it passes
+# c2r_insns RE O: how often each word RE matches stands in the instructions of the object O, as objdump spells them
+c2r_insns() { objdump -d --no-show-raw-insn "$2" | awk -F'\t' 'NF > 1 { sub(/[#<].*/, "", $2); print $2 }' | grep -owE -- "$1" | sort | uniq -c; }
+
+# c2r_relocs NAME O: how many relocations of the object O name the symbol NAME
+c2r_relocs() { objdump -r "$2" | awk -v n="$1" 'NF == 3 { s = $3; sub(/[-+]0x[0-9a-f]+$/, "", s); if (s == n) c++ } END { print c + 0 }'; }
+
+# c2r_frame FUNCTION O: the bytes the widest `sub $N,%rsp` of FUNCTION takes in the object O; nothing where O has no such function, 0 where it has no such `sub`
+c2r_frame() { local n; objdump -d --no-show-raw-insn "$2" | awk -v f="<$1>:" '$2 == f { on = 1; print 0; next } NF == 0 { on = 0 } on && $2 == "sub" && $3 ~ /^\$0x[0-9a-f]+,%rsp$/ { sub(/^\$/, "", $3); sub(/,.*/, "", $3); print $3 }' |
+  while read -r n; do echo $((n)); done | sort -n | tail -1; }
+
+# c2r_judged_run EXE OUT: a judged program, the C's or the Rust's, 20 s and $c2r_run_mb MB of output at most, its status OUT's last line. Status 1 where it wrote more, OUT then the first 4 KiB: a program
+# printed under a fault may go round without end, and what it writes filled the disk (2.9 GB of two mutants, 2026-12-27)
+c2r_run_mb=64
+c2r_judged_run() {
+  local st
+  { (ulimit -c 0 -f $((c2r_run_mb << 10)); exec timeout 20 "$1") > "$2" 2>&1; } 2> /dev/null; st=$?
+  if [ "$(stat -c %s "$2")" -ge $((c2r_run_mb << 20)) ]; then head -c 4096 "$2" > "$2.head"; mv "$2.head" "$2"; return 1; fi
+  echo "status $st" >> "$2"; }
+
+# c2r_fell D ID: why c2r fell over the fixture ID in D, printed, status 0: its row says an exception that is no word of c2r's own (which are ExceptionInfo),
+# an ArityException or a null pointer, or its facts or its round trip ended by one. That is no refusal, neither a fixture's nor a mutant's
+c2r_fell() {
+  local w log=$1/raise.log; [ -f "$log" ] || log=$1/../raise.log
+  w=$(awk -F'\t' -v i="$2" '$1 == i { if ($2 == "error" && $14 !~ /^arbace[.]lang[.]ExceptionInfo: /) print $14; else if ($12 ~ /^error [a-z]+[.][A-Za-z.]+: / && $12 !~ /^error arbace[.]lang[.]ExceptionInfo: /) print $12 }' "$1/objects.tsv" 2> /dev/null | head -1 | cut -c1-240)
+  [ -n "$w" ] || w=$(grep "^c2r: $2: " "$log" 2> /dev/null | grep -o 'the facts failed: [a-z][A-Za-z.]* [^;)]*' | grep -v 'failed: arbace[.]lang[.]ExceptionInfo ' | head -1 | cut -c1-240)
+  [ -n "$w" ] && echo "c2r fell, no refusal of its own: $w"
+}
+
+# c2r_names_once: status 1, and a line each, where a file of c2r's (arbace/kernel) defines a name twice: the second takes the first's place in silence
+c2r_names_once() {
+  local f w rc=0
+  while IFS= read -r f; do
+    while IFS= read -r w; do echo "   FAIL ${f#"$root/"}: $w is defined twice"; rc=1; done < <(sed -nE 's/^\((def|defn|defn-|defmacro|defmulti|defonce) +((\^[^ ]+|\^\{[^}]*\}) +)*([^] "()[]+).*/\4/p' "$f" | sort | uniq -d)
+  done < <(find "$root/arbace/kernel" -name '*.ae' | sort)
+  return $rc
+}
+
+# c2r_program_keys OUT: status 1, and a line each, where the keys of the program's map that more than one function of sites.ae puts aren't those
+# recorded (test/core/kernel/program-keys.txt): one key with two meanings is told by nothing else. A new one is read, then recorded
+c2r_program_keys() {
+  local w rc=0
+  arbace_tool -p "$root/test" -m core.kernel.program-keys "$root" > "$1" 2> "$1.err" < /dev/null || { echo "   FAIL the program's keys aren't read: $(tail -1 "$1.err" | cut -c1-200)"; return 1; }
+  while IFS= read -r w; do echo "   FAIL the program's keys, against test/core/kernel/program-keys.txt: $w"; rc=1; done < <(diff "$root/test/core/kernel/program-keys.txt" "$1" | grep '^[<>]')
+  return $rc
+}
+
+# c2r_left_agrees D ID [LOG]: whether D/ID.left.tsv is there, and is empty where the unit has no C shim, and LOG says `ok, whole` of it, and nowhere else; one line where it doesn't, status 1
+c2r_left_agrees() {
+  local t=$1/$2.left.tsv
+  [ -f "$t" ] || { echo "no table of what the C shim holds"; return 1; }
+  if [ -s "$t" ]; then [ -f "$1/$2.shim.c" ] || { echo "$(wc -l < "$t") rows of what the C shim holds, and there is none"; return 1; }
+  else [ ! -f "$1/$2.shim.c" ] || { echo "a C shim, and no row of what it holds"; return 1; }; fi
+  [ -z "${3:-}" ] || if grep -q "^c2r: $2: ok, whole" "$3"; then [ ! -s "$t" ] || { echo "said to be whole, with $(wc -l < "$t") rows of what the C shim holds"; return 1; }
+  else [ -s "$t" ] || { echo "not said to be whole, and no row of what the C shim holds"; return 1; }; fi
+}
+
+# c2r_object_judge D ID [REFUSED]: D/ID.rs judged against the C's object: one line, status 0 when it passes. A fixture with a c2r-refused line
+# passes in the base by its refusal, elsewhere where REFUSED is given (c2r-also, without the fault)
 c2r_object_judge() {
-  local d=$1 id=$2 c=$root/test/core/kernel/object-$2 o=$1/$2.d w ok= links=() st opt
-  w=$(c2r_refused "$id")
-  if [ "${d##*/}" = base ] && [ -n "$w" ]; then
-    [ ! -f "$d/$id.rs" ] || { echo "printed, not refused by \`$w\`"; return 1; }
-    w=$(awk -F'\t' -v w="$w" '$4 != "-" && index($1 ": " $5, w) { print $1 ": " $5; exit }' "$d/$id.fns.tsv" 2>&1 | cut -c1-200)
-    [ -n "$w" ] || { echo "refused by another reason than its own"; return 1; }
-    echo "refused by name: $w"; return 0
+  local d=$1 id=$2 c=$root/test/core/kernel/object-$2 o=$1/$2.d w r r2 ok= links=() st opt
+  # (SPEC §15.83) `/* c2r-lost: NAMES */`: the functions with a size that gcc may know and c2r doesn't, the unit's rows `lost`, no more and no fewer; of a fixture with a c2r-refused line the base's alone
+  if [ "${d##*/}" = base ] || [ -z "$(c2r_refused "$id")" ]; then
+    while IFS= read -r w; do r=$(awk -F'\t' '$4 == "lost" { print $1 }' "$d/$id.sizes.tsv" 2> /dev/null | sort -u | paste -sd' ' -)
+      [ "$r" = "$(tr ' ' '\n' <<< "$w" | sort -u | paste -sd' ' -)" ] || { echo "sizes said to be lost in: ${r:-none}, not the fixture's"; return 1; }
+    done < <(sed -n 's|^ */\* c2r-lost: \(.*\) \*/$|\1|p' "$c.c")
   fi
+  # (SPEC §15.56) `/* c2r-twice: FUNCTION CALLEE ARGUMENT HANDED */`, a line each: the unit's rows where one number is answered 0 and 1, without their lines of the text, no more and no fewer; `none`
+  w=$(sed -n 's|^ */\* c2r-twice: \(.*\) \*/$|\1|p' "$c.c" | sort)
+  if [ -n "$w" ]; then r=$(awk -F'\t' '{ print $1, $3, $5, $6 }' "$d/$id.twice.tsv" 2> /dev/null | sort); [ "${r:-none}" = "$w" ] || { echo "one number answered 0 and 1 in: $(paste -sd';' <<< "${r:-none}"), not the fixture's"; return 1; }; fi
+  # (SPEC §15.56, §15.83) `/* c2r-rows: KIND NAMES */`: the functions that the unit's record of sizes has a row of KIND of, no more and no fewer; `c2r-zero: NAMES`, those of `zero`; KIND `shim` of the unit raised with its C shim, which must be there
+  while read -r k w; do
+    # (a refused fixture's base has no shim, and says so by its c2r-refused line; elsewhere a mark on a shim that was not made held nothing)
+    case $k in shim) [ "${d##*/}" != base ] || [ -z "$(c2r_refused "$id")" ] || continue; [ -f "$d/$id.shim.c" ] || { echo "no C shim was made, whose rows its c2r-rows line names"; return 1; } ;;
+      *) [ "${d##*/}" = base ] || [ -z "$(c2r_refused "$id")" ] || continue ;; esac
+    r=$(awk -F'\t' -v k="$k" '$4 == k { print $1 }' "$d/$id.sizes.tsv" 2> /dev/null | sort -u | paste -sd' ' -)
+    [ "$r" = "$(tr ' ' '\n' <<< "$w" | sort -u | paste -sd' ' -)" ] || { echo "sizes of the word $k in: ${r:-none}, not the fixture's"; return 1; }
+  done < <(sed -n -e 's|^ */\* c2r-zero: \(.*\) \*/$|zero \1|p' -e 's|^ */\* c2r-rows: \(.*\) \*/$|\1|p' "$c.c")
+  if r=$(c2r_fell "$d" "$id"); then echo "$r"; return 1; fi
+  w=$(c2r_refused "$id")
+  if { [ "${d##*/}" = base ] || [ -n "${3:-}" ]; } && [ -n "$w" ]; then
+    [ ! -f "$d/$id.rs" ] || { echo "printed, not refused by \`$w\`"; return 1; }
+    # (a unit refused whole, no function at hand to take the reason: its row's)
+    if [ ! -f "$d/$id.fns.tsv" ]; then
+      r=$(awk -F'\t' -v i="$id" '$1 == i { print $2 ": " $14 }' "$d/objects.tsv")
+      [[ $r == "refused: "*"$w"* ]] || { echo "not raised: no table of its functions${r:+, its row $r}"; return 1; }
+      echo "refused by name, the unit: ${r#refused: }"; return 0; fi
+    while IFS= read -r r; do
+      ok=$(W=$r awk -F'\t' '$4 != "-" && index($1 ": " $5, ENVIRON["W"]) { print $1 ": " $5; exit }' "$d/$id.fns.tsv" 2>&1 | cut -c1-200)
+      [ -n "$ok" ] || { echo "refused by another reason than its own, \`$r\`"; return 1; }
+    done <<< "$w"
+    # (SPEC §15.63) a fixture of several such lines: each met, and the functions printed those its line `/* c2r-printed: NAMES */` says, none without
+    st=$(c2r_refused "$id" | wc -l)
+    [ "$st" = 1 ] || { w=$(awk -F'\t' '$4 == "-" { print $1 }' "$d/$id.fns.tsv" | paste -sd' ' -)
+      [ "$w" = "$(sed -n 's|^ */\* c2r-printed: \(.*\) \*/$|\1|p' "$c.c")" ] || { echo "not refused: ${w:-none, against its c2r-printed line}"; return 1; }; ok="$st reasons, the last $ok"; }
+    echo "refused by name: $ok"; return 0
+  fi
+  # (kflags-1226) a fixture of a program whose stack is aligned to 16, not the kernel's: rustc without the last option
+  local options=("${c2r_rustc_options[@]}"); ! grep -q '^/\* c2r-stack: 16 \*/$' "$c.c" || unset 'options[-1]'
   mkdir -p "$o"
-  [ -f "$d/$id.rs" ] || { echo "not printed: $(awk -F'\t' '$4 != "-" { print $1 ": " $5 }' "$d/$id.fns.tsv" 2>&1 | head -3 | cut -c1-200 | paste -sd';' -)"; return 1; }
+  # (a unit lost whole, not by a function's reason: its row's error, for a c2r-mutant-refused line to name)
+  [ -f "$d/$id.rs" ] || { echo "not printed: $([ ! -f "$d/$id.fns.tsv" ] || awk -F'\t' '$4 != "-" { print $1 ": " $5 }' "$d/$id.fns.tsv" 2>&1 | head -3 | cut -c1-200 | paste -sd';' -)$(awk -F'\t' -v i="$id" -v f="$([ -f "$d/$id.fns.tsv" ] && echo 1)" '$1 == i && ($2 == "error" || $2 == "refused" || !f) { print "the unit: " substr($14, 1, 200) }' "$d/objects.tsv")"; return 1; }
   if [ "$(awk -F'\t' -v i="$id" '$1 == i { print $12 }' "$d/objects.tsv")" != same ]; then echo "the round trip differs"; return 1; fi
+  # (kspeed-1226) the items the reading keeps, as c2r says them (arbace.kernel.c2r.reach); a text read whole says another word
+  local log=$d/raise.log; [ -f "$log" ] || log=$d/../raise.log
+  while read -r w; do grep -q "^c2r: $id: $w of its [0-9]* items read$" "$log" || { echo "not read as $w items: $(grep -m1 "^c2r: $id: " "$log" | cut -c1-160)"; return 1; }; done < <(sed -n 's|^ */\* c2r-reached: \([0-9]*\) \*/$|\1|p' "$c.c")
+  while IFS= read -r w; do r=$(awk -F'\t' '$2 == "C" { print $1 }' "$d/$id.fns.tsv" | sort | paste -sd' ' -); [ "$r" = "$(tr ' ' '\n' <<< "$w" | sort | paste -sd' ' -)" ] || { echo "left to the C: ${r:-none}, against its c2r-left line"; return 1; }; done < <(sed -n 's|^ */\* c2r-left: \(.*\) \*/$|\1|p' "$c.c")
+  while read -r w; do grep -qx "c2r: $id: printed in $w rounds" "$log" || { echo "not printed in $w rounds: $(grep -m1 "^c2r: $id: printed in " "$log")"; return 1; }; done < <(sed -n 's|^ */\* c2r-rounds: \([0-9]*\) \*/$|\1|p' "$c.c")
+  while IFS= read -r w; do grep -qxF -- "c2r: $id: $w" "$log" || { echo "not told as \`$w\`: $(grep -m1 "^c2r: $id: ok" "$log" | cut -c1-160)"; return 1; }; done < <(sed -n 's|^ */\* c2r-told: \(.*\) \*/$|\1|p' "$c.c")
+  c2r_left_agrees "$d" "$id" "$log" || return 1
+  while IFS= read -r w; do r=$(awk -F'\t' '{ print $1, $2 }' "$d/$id.left.tsv" | sort | paste -sd, - | sed 's/,/, /g'); [ "$r" = "$(sed 's/, */\n/g' <<< "$w" | sort | paste -sd, - | sed 's/,/, /g')" ] || { echo "in C: ${r:-nothing}, against its c2r-in-c line"; return 1; }; done < <(sed -n 's|^ */\* c2r-in-c: \(.*\) \*/$|\1|p' "$c.c")
+  while IFS= read -r w; do grep -qxF -- "c2r: $id: read whole: $w" "$log" || { echo "not read whole ($w): $(grep -m1 "^c2r: $id: " "$log" | cut -c1-160)"; return 1; }; done < <(sed -n 's|^ */\* c2r-whole: \(.*\) \*/$|\1|p' "$c.c")
   while IFS= read -r w; do grep -qF -- "$w" "$d/$id.rs" || { echo "the text holds no \`$w\`"; return 1; }; done < <(sed -n 's|^ */\* c2r-text: \(.*\) \*/$|\1|p' "$c.c")
   while IFS= read -r w; do ! grep -qF -- "$w" "$d/$id.rs" || { echo "the text holds \`$w\`"; return 1; }; done < <(sed -n 's|^ */\* c2r-no-text: \(.*\) \*/$|\1|p' "$c.c")
-  "$ARBACE_GCC" -std=gnu11 -funsigned-char -ffreestanding -O1 -w -c "$c.c" -o "$o/c.o" && "$ARBACE_GCC" -std=gnu11 -w -c "$c.main.c" -o "$o/main.o" || { echo "gcc refuses the fixture"; return 1; }
+  while IFS= read -r w; do grep -qF -- "$w" "$d/$id.shim.c" 2> /dev/null || { echo "the shim holds no \`$w\`"; return 1; }; done < <(sed -n 's|^ */\* c2r-shim-text: \(.*\) \*/$|\1|p' "$c.c")
+  while IFS= read -r w; do [ -f "$d/$id.shim.c" ] && ! grep -qF -- "$w" "$d/$id.shim.c" || { echo "the shim holds \`$w\`"; return 1; }; done < <(sed -n 's|^ */\* c2r-shim-no-text: \(.*\) \*/$|\1|p' "$c.c")
+  while IFS= read -r w; do st=$(awk -F'\t' -v i="$id" '$1 == i { print $15 }' "$d/objects.tsv"); [ "$st" = "$w" ] || { echo "the options said to be left out are (${st:-none}), not the fixture's"; return 1; }; done < <(sed -n 's|^ */\* c2r-options: \(.*\) \*/$|\1|p' "$c.c")
+  while read -r w st; do awk -F'\t' -v f="$w" -v c="shim:$st" '$1 == f && $2 == "C" && $4 == c && $5 != "-" { ok = 1 } END { exit !ok }' "$d/$id.fns.tsv" || { echo "no word that $w is the C shim's, by $st"; return 1; }; done < <(sed -n 's|^ */\* c2r-shim: \(.*\) \*/$|\1|p' "$c.c")
+  w=$(cat "$d/$id.shim.c" 2> /dev/null | sed -n 's|^/\* c2r-statics: \(.*\) \*/$|\1|p')
+  [ "$w" = "$(sed -n 's|^ */\* c2r-statics: \(.*\) \*/$|\1|p' "$c.c")" ] || { echo "the shim holds the statics (${w:-none}), not the fixture's"; return 1; }
+  "$ARBACE_GCC" -std=gnu11 -funsigned-char -ffreestanding -O1 -w -c $(c2r_fixture_flags "$c.c") "$c.c" -o "$o/c.o" 2> "$o/gcc.err" || { cat "$o/gcc.err" >&2; echo "gcc refuses the fixture: $(grep -m1 'error: ' "$o/gcc.err" | cut -c1-240)"; return 1; }
+  "$ARBACE_GCC" -std=gnu11 -w -mincoming-stack-boundary=3 -c "$c.main.c" -o "$o/main.o" || { echo "gcc refuses the fixture's harness"; return 1; }
   # (limits-five-1224: one access where the fixture says so, read from the assembly; beside the object, as another --emit moves nothing in it)
-  "$ARBACE_GCC" -std=gnu11 -funsigned-char -ffreestanding -O1 -w -S "$c.c" -o "$o/c.s" && w=$(c2r_access_judge "$c.c" "$o/c.s" gcc) || { echo "${w:-gcc writes no assembly}"; return 1; }
-  # (c-volatile-1222: a text with volatile accesses is built and run at opt-level 2 too, where rustc splits an access by bytes)
-  for opt in 1 $(grep -q '_volatile(' "$d/$id.rs" && echo 2); do
+  "$ARBACE_GCC" -std=gnu11 -funsigned-char -ffreestanding -O1 -w -S $(c2r_fixture_flags "$c.c") "$c.c" -o "$o/c.s" && w=$(c2r_access_judge "$c.c" "$o/c.s" gcc) || { echo "${w:-gcc writes no assembly}"; return 1; }
+  # (c-volatile-1222: a text with volatile accesses is built and run at opt-level 2 too, where rustc splits an access by bytes; one
+  # with a segment's, seg-gs-1225, as rustc shares and drops the plain ones there)
+  for opt in 1 $(grep -q '_volatile(\|c2r_rt::[gf]s_' "$d/$id.rs" && echo 2) $(sed -n 's|^ */\* c2r-opt: \([s23]\) \*/$|\1|p' "$c.c"); do
   # (in $o: rustc writes the whole name of a long type beside its message, NAME.long-type-N.txt, where it stands)
-  (cd "$o" || exit; ulimit -v $((16 << 20)); timeout 300 "$ARBACE_RUSTC" --edition 2024 --crate-name "${id//-/_}" --crate-type lib --emit "obj=$o/rs.o,asm=$o/rs.s" --target x86_64-alpine-linux-musl -C panic=abort \
+  (cd "$o" || exit; ulimit -v $((16 << 20)); RUSTC_BOOTSTRAP=1 timeout 300 "$ARBACE_RUSTC" "${options[@]}" --edition 2024 --crate-name "${id//-/_}" --crate-type lib --emit "obj=$o/rs.o,asm=$o/rs.s" --target x86_64-alpine-linux-musl -C panic=abort \
     -C codegen-units=1 -C opt-level=$opt -D unsafe_op_in_unsafe_fn "$d/$id.rs") > "$o/rustc.err" 2>&1 || { echo "rustc refuses it: $(grep -m1 '^error' "$o/rustc.err" | cut -c1-160)"; return 1; }
   w=$(c2r_access_judge "$c.c" "$o/rs.s" "rustc at opt-level $opt") || { echo "$w"; return 1; }
+  while IFS= read -r w; do
+    [ -n "$(c2r_insns "$w" "$o/c.o")" ] || { echo "gcc's object holds none of $w: nothing compared"; return 1; }
+    w=$(diff <(c2r_insns "$w" "$o/c.o") <(c2r_insns "$w" "$o/rs.o") | grep '^[<>]' | tr -s ' ' | paste -sd' ' -); [ -z "$w" ] || { echo "the instructions differ (< gcc's, > rustc's): $w"; return 1; }
+  done < <(sed -n 's|^ */\* c2r-insns: \(.*\) \*/$|\1|p' "$c.c")
+  # (SPEC §15.88: at opt-level s, the kernel's own, where rustc makes such an array by a loop)
+  [ "$opt" != s ] || while read -r w st; do
+    r=$(c2r_frame "$w" "$o/rs.o"); [ -n "$r" ] || { echo "rustc's object has no $w"; return 1; }
+    [ "$r" -le "$st" ] || { echo "$w takes $r bytes of stack, more than $st"; return 1; }
+  done < <(sed -n 's|^ */\* c2r-frame: \([^ ]*\) \([0-9]*\) \*/$|\1 \2|p' "$c.c")
+  while IFS= read -r w; do
+    r=$(c2r_relocs "$w" "$o/c.o") r2=$(c2r_relocs "$w" "$o/rs.o")
+    [ "$r" = "$r2" ] || { echo "gcc's object names $w in $r relocations, rustc's in $r2"; return 1; }
+  done < <(sed -n 's|^ */\* c2r-relocs: \(.*\) \*/$|\1|p' "$c.c")
   links=("$o/rs.o")
   if [ -f "$d/$id.shim.c" ]; then
     c2r_shim_used "$o/rs.o" "$d/$id.shim.c" > "$o/shim.c"
-    "$ARBACE_GCC" -std=gnu11 -funsigned-char -ffreestanding -O1 -w -c "$o/shim.c" -o "$o/shim.o" 2> "$o/shim.err" || { echo "gcc refuses the shim: $(grep -m1 error "$o/shim.err" | cut -c1-160)"; return 1; }
+    # (at the fixture's own level: what gcc inlines there may settle an assertion, SPEC §15.55)
+    # shellcheck disable=SC2046 # no word or one
+    "$ARBACE_GCC" -std=gnu11 -funsigned-char -ffreestanding -O1 $(c2r_fixture_flags "$c.c" | grep -oE -- '-O[0-3s]' | tail -1) -w -c "$o/shim.c" -o "$o/shim.o" 2> "$o/shim.err" || { echo "gcc refuses the shim: $(grep -m1 error "$o/shim.err" | cut -c1-160)"; return 1; }
     links+=("$o/shim.o"); fi
   ld -r -o "$o/unit.o" "${links[@]}" 2> "$o/ld.err" || { echo "ld -r: $(head -1 "$o/ld.err" | cut -c1-160)"; return 1; }
-  [ -n "$(c2r_object_globals "$o/c.o")" ] || { echo "nm names no global of the C's object: nothing compared"; return 1; }
+  c2r_globals_told "$o/c.o" || return 1
   w=$(diff <(c2r_object_globals "$o/c.o") <(c2r_object_globals "$o/unit.o" | c2r_weak_bodies) | grep '^[<>]' | paste -sd' ' -)
   [ -z "$w" ] || { echo "the symbols differ (< the C's, > the Rust's): $w"; return 1; }
-  while read -r w; do ! nm -u "$o/unit.o" | grep -qw -- "$w" || { echo "the Rust's object leaves $w undefined"; return 1; }; done < <(sed -n 's|^ */\* c2r-no-undef: \(.*\) \*/$|\1|p' "$c.c")
-  "$ARBACE_GCC" "$o/main.o" "$o/c.o" -o "$o/c.exe" 2> "$o/link.err" || { echo "the C does not link: $(grep -m1 undefined "$o/link.err" | cut -c1-160)"; return 1; }
-  "$ARBACE_GCC" "$o/main.o" "$o/unit.o" "$d/../rt.o" -Wl,--gc-sections "$rlibs"/libcore-*.rlib "$rlibs"/libcompiler_builtins-*.rlib -o "$o/rs.exe" 2> "$o/link.err" || { echo "the Rust does not link: $(grep -m1 'undefined\|multiple' "$o/link.err" | cut -c1-200)"; return 1; }
-  timeout 20 "$o/c.exe" > "$o/c.out" 2>&1; st=$?; echo "status $st" >> "$o/c.out"
+  w=$(c2r_folds_judge "$c.c" "$o/c.o") || { echo "$w: what c2r takes gcc 15.2 to fold (SPEC §15.56) is not so of this gcc"; return 1; }
+  w=$(c2r_sections_judge "$o/c.o" "$o/unit.o" "$d/$id.shim.c"); [ -z "$w" ] || { echo "objects in another section (the C's, the Rust's): $w"; return 1; }
+  w=$(c2r_apart_judge "$o/rs.o"); [ -z "$w" ] || { echo "a function's part outside its section: $w"; return 1; }
+  w=$(c2r_aligns_judge "$o/c.o" "$o/unit.o"); [ -z "$w" ] || { echo "data aligned higher than the C's (the C's, the Rust's): $w"; return 1; }
+  w=$(c2r_locals_judge "$c.c" "$o/c.o" "$o/unit.o") || { echo "$w"; return 1; }
+  w=$(c2r_kept_judge "$c.c" "$o/c.o" "$o/unit.o") || { echo "$w"; return 1; }
+  if grep -q '^ */\* c2r-same-undef \*/$' "$c.c"; then
+    w=$(diff <(nm -u "$o/c.o" | grep -v _GLOBAL_OFFSET_TABLE_) <(nm -u "$o/unit.o" | grep -v _GLOBAL_OFFSET_TABLE_) | grep '^[<>]' | tr -s ' ' | paste -sd' ' -); [ -z "$w" ] || { echo "the undefined symbols differ (< the C's, > the Rust's): $w"; return 1; }
+  fi
+  # (nm's list is taken whole first: under pipefail grep -q's early exit could kill nm, and `!` would call that "not there")
+  r=$(nm -u "$o/unit.o") || { echo "nm doesn't read the Rust's object"; return 1; }
+  while read -r w; do ! grep -qw -- "$w" <<< "$r" || { echo "the Rust's object leaves $w undefined"; return 1; }; done < <(sed -n 's|^ */\* c2r-no-undef: \(.*\) \*/$|\1|p' "$c.c")
+  # (-mrecord-mcount) its __mcount_loc holds addresses and is read-only: a program loaded anywhere would have to write it
+  local pie=(); case " $(c2r_fixture_flags "$c.c") " in *" -mrecord-mcount "*) pie=(-no-pie) ;; esac
+  "$ARBACE_GCC" "${pie[@]}" "$o/main.o" "$o/c.o" -o "$o/c.exe" 2> "$o/link.err" || { echo "the C does not link: $(grep -m1 undefined "$o/link.err" | cut -c1-160)"; return 1; }
+  "$ARBACE_GCC" "${pie[@]}" "$o/main.o" "$o/unit.o" "$d/../rt.o" -Wl,--gc-sections "$rlibs"/libcore-*.rlib "$rlibs"/libcompiler_builtins-*.rlib -o "$o/rs.exe" 2> "$o/link.err" || { echo "the Rust does not link: $(grep -m1 'undefined\|multiple' "$o/link.err" | cut -c1-200)"; return 1; }
+  c2r_judged_run "$o/c.exe" "$o/c.out" || { echo "the C itself wrote more than $c2r_run_mb MB"; return 1; }
   grep -qx 'status 0' "$o/c.out" || { echo "the C itself fails: $(tail -1 "$o/c.out")"; return 1; }
-  timeout 20 "$o/rs.exe" > "$o/rs.out" 2>&1; st=$?; echo "status $st" >> "$o/rs.out"
+  c2r_judged_run "$o/rs.exe" "$o/rs.out" || { echo "the runs differ at opt-level $opt: the Rust wrote more than $c2r_run_mb MB: $(head -3 "$o/rs.out" | cut -c1-80 | paste -sd' ' -)"; return 1; }
   cmp -s "$o/c.out" "$o/rs.out" || { echo "the runs differ at opt-level $opt: $(diff "$o/c.out" "$o/rs.out" | grep '^[<>]' | head -2 | cut -c1-80 | paste -sd' ' -)"; return 1; }
   done
   echo "equal$([ "$opt" = 1 ] || echo " at opt-level 1 and $opt"): $(c2r_object_globals "$o/c.o" | wc -l) global symbols, $(wc -c < "$o/c.out") bytes of output"
 }
 
+# c2r_undefined_alone ID C RUST [LISTED]: the names of the file RUST, those its object leaves undefined, that neither C, every name of gcc's object, nor LISTED has, a space between; status 1 where any is
+c2r_undefined_alone() {
+  local w; w=$(LC_ALL=C comm -13 <({ cat "$2"; [ -z "${4:-}" ] || awk -v id="$1" '!/^#/ && ($1 == id || $1 == "*") { print $2 }' "$4"; } | LC_ALL=C sort -u) <(LC_ALL=C sort -u "$3") | paste -sd' ' -)
+  [ -z "$w" ] || { echo "$w"; [ "${C2R_SYMBOLS_FAULT:-}" = undefined ]; }
+}
+
+# c2r_unit_symbols D ID FILE OPTS [LISTED]: the symbols the unit's Rust object (its shim's with it) defines global against those of gcc's object of
+# the C, by name and binding: one line, status 0 where they are the same and the Rust's leaves no name undefined that gcc's doesn't (c2r_undefined_alone)
+c2r_unit_symbols() {
+  local d=$1 id=$2 o=$1/$2.d w links
+  [ -f "$d/$id.rs" ] || { echo "not printed"; return 1; }
+  mkdir -p "$o"
+  # shellcheck disable=SC2086 # the unit's options, words
+  "$ARBACE_GCC" $4 -O2 -fno-pie -mcmodel=kernel -mno-red-zone -mno-sse -mno-mmx -w -c -x cpp-output "$3" -o "$o/c.o" 2> "$o/gcc.err" || { echo "gcc refuses the C: $(grep -m1 error "$o/gcc.err" | cut -c1-160)"; return 1; }
+  (cd "$o" || exit; ulimit -v $((16 << 20)); timeout 600 "$ARBACE_RUSTC" --edition 2024 --crate-name u --crate-type lib --emit "obj=$o/rs.o" --target x86_64-alpine-linux-musl -C panic=abort -C codegen-units=1 \
+    -C opt-level=2 -C code-model=kernel -C relocation-model=static -C no-redzone=y -A warnings "$d/$id.rs") > "$o/rustc.err" 2>&1 || { echo "rustc refuses it: $(grep -m1 '^error' "$o/rustc.err" | cut -c1-160)"; return 1; }
+  links=("$o/rs.o")
+  if [ -f "$d/$id.shim.c" ]; then
+    c2r_shim_used "$o/rs.o" "$d/$id.shim.c" > "$o/shim.c"
+    # shellcheck disable=SC2086
+    "$ARBACE_GCC" $4 -O2 -fno-pie -mcmodel=kernel -mno-red-zone -mno-sse -mno-mmx -w -c "$o/shim.c" -o "$o/shim.o" 2> "$o/shim.err" || { echo "gcc refuses the shim: $(grep -m1 error "$o/shim.err" | cut -c1-160)"; return 1; }
+    links+=("$o/shim.o"); fi
+  ld -r -o "$o/unit.o" "${links[@]}" 2> "$o/ld.err" || { echo "ld -r: $(head -1 "$o/ld.err" | cut -c1-160)"; return 1; }
+  c2r_globals_told "$o/c.o" || return 1
+  w=$(diff <(c2r_object_globals "$o/c.o") <(c2r_object_globals "$o/unit.o" | c2r_weak_bodies) | grep '^[<>]' | paste -sd' ' -)
+  [ -z "$w" ] || { echo "the symbols differ (< the C's, > the Rust's): $w"; return 1; }
+  w=$(c2r_sections_judge "$o/c.o" "$o/unit.o" "$d/$id.shim.c"); [ -z "$w" ] || { echo "objects in another section (the C's, the Rust's): $w"; return 1; }
+  w=$(c2r_apart_judge "$o/rs.o"); [ -z "$w" ] || { echo "a function's part outside its section: $w"; return 1; }
+  w=$(c2r_aligns_judge "$o/c.o" "$o/unit.o"); [ -z "$w" ] || { echo "data aligned higher than the C's (the C's, the Rust's): $w"; return 1; }
+  nm "$o/c.o" | awk '{ print $NF }' > "$o/c.names"; nm -u "$o/unit.o" | awk '{ print $NF }' > "$o/unit.undefined"
+  w=$(c2r_undefined_alone "$id" "$o/c.names" "$o/unit.undefined" "${5:-}") || { echo "undefined in the Rust's alone: $w"; return 1; }
+  echo "$(c2r_object_globals "$o/c.o" | wc -l) global symbols, the same"
+}
+
+run_c2r_objects_symbols() {
+  { [ $# = 2 ] || [[ $# = 3 && -f $3 ]]; } && [ -f "$1" ] && [ -d "$2" ] || { echo "core-kernel c2r-objects-symbols: LIST OUT [LISTED]" >&2; return 2; }
+  . "$root/bin/lib/out-path.bash" && arbace_out_ok "core-kernel c2r-objects-symbols" "$2" || return 2
+  local d r listed=; d=$(cd "$2" && pwd)
+  [ -z "${3:-}" ] || listed=$(cd "$(dirname "$3")" && pwd)/$(basename "$3")
+  if [ -z "${ARBACE_RUSTC:-}" ]; then . "$root/bin/lib/repr-rust/rustc-pin.bash"; rustc_pin_path; fi
+  if [ -z "${ARBACE_GCC:-}" ]; then . "$root/bin/lib/repr-c/gcc-pin.bash"; gcc_pin_env; fi
+  for r in "$ARBACE_RUSTC" "$ARBACE_GCC"; do command -v "$r" > /dev/null || { echo "core-kernel c2r-objects-symbols: no $r: the oracle tier's host only" >&2; return 2; }; done
+  c2r_each_unit "$1" "$d" "$listed"
+}
+
+# c2r_each_unit LIST D [LISTED]: c2r_unit_symbols of each unit of LIST, a line each, the last one's without a line feed too; status 1 where one fails or there is none. A column may be empty (a tab is no space here), a fifth is the object's
+c2r_each_unit() {
+  local l id f opts dir r rc=0; . "$root/bin/lib/core/unit-list.bash"; unit_list_ok "core-kernel c2r-objects-symbols" "$1" || return 1
+  while IFS= read -r l || [[ -n $l && ${C2R_SYMBOLS_FAULT:-} != last ]]; do
+    [ -n "$l" ] || continue
+    IFS=$'\x1f' read -r id f opts dir _ <<< "${l//$'\t'/$'\x1f'}"
+    if r=$({ [ -z "$dir" ] || cd "$dir"; } && c2r_unit_symbols "$2" "$id" "$f" "$opts" "${3:-}"); then echo "   ok   $id: $r"; else echo "   FAIL $id: $r"; rc=1; fi
+  done < "$1"
+  return $rc
+}
+
+# run_c2r_list_cases: a LIST and undefined names as c2r-objects-symbols and the makers take them, and what the judges do where nothing is compared (c2r_compared_cases), with no toolchain (c2r_unit_symbols a stub that says its arguments), each beside its planted fault
+run_c2r_list_cases() (
+  local w=$work/list-cases rc=0; rm -rf "${w:?}"; mkdir -p "$w/d"
+  c2r_unit_symbols() { echo "in ${PWD##*/}, $3 with $4"; }
+  # case_is NAME WANT STATUS CMD..: CMD's output, its lines joined by `;`, and its status are WANT and STATUS
+  case_is() {
+    local n=$1 want=$2 st=$3 got s; shift 3; got=$("$@" 2>&1); s=$?; got=$(paste -sd';' - <<< "$got")
+    if [ "$got" = "$want" ] && [ $s = "$st" ]; then echo "   ok   $n"; else echo "   FAIL $n: status $s: $got"; rc=1; fi
+  }
+  # printer ARGS: c2r-objects, what it says of a list alone. earlier: a unit printed and then refused for its object, and which of its texts are there
+  printer() { c2r_objects "$@" > "$w/log" 2>&1; local s=$?; grep '^c2r: .* in the list$' "$w/log"; return $s; }
+  earlier() {
+    local f there=; rm -rf "$w/o"; c2r_objects "$w/one" "$w/o" > "$w/log" 2>&1 && [ -f "$w/o/one.rs" ] || { echo "not printed"; return 1; }
+    c2r_objects "$w/one-object" "$w/o" > "$w/log" 2>&1; echo "status $?, $(cut -f2 "$w/o/objects.tsv")"
+    for f in rs fns.tsv; do [ ! -f "$w/o/one.$f" ] || there+=" one.$f"; done; echo "there:$there"
+  }
+  mkdir -p "$w/in"; printf 'left\tl.c\t-O2 -w\t%s\nright\tr.c\t\t\tr.o' "$w/in" > "$w/two"; printf 'one\ta.c\nother\tb.c\none\tc.c\n' > "$w/twice"; : > "$w/none"
+  local left="   ok   left: in in, l.c with -O2 -w" here=${PWD##*/} who="core-kernel c2r-objects-symbols"
+  case_is "the last unit without a line feed, a column left empty" "$left;   ok   right: in $here, r.c with " 0 c2r_each_unit "$w/two" "$w/d"
+  C2R_SYMBOLS_FAULT=last case_is "mutant: the last unit isn't asked" "$left" 0 c2r_each_unit "$w/two" "$w/d"
+  case_is "a list of nothing" "$who: no unit in $w/none" 1 c2r_each_unit "$w/none" "$w/d"
+  UNIT_LIST_FAULT=any case_is "mutant: a list of nothing passes" "" 0 c2r_each_unit "$w/none" "$w/d"
+  case_is "two units of one ID" "$who: two units of the ID one in $w/twice" 1 c2r_each_unit "$w/twice" "$w/d"
+  UNIT_LIST_FAULT=any case_is "mutant: two units of one ID pass" "   ok   one: in $here, a.c with ;   ok   other: in $here, b.c with ;   ok   one: in $here, c.c with " 0 c2r_each_unit "$w/twice" "$w/d"
+  printf 'walk\nstep\n' > "$w/c"; printf 'step\nmemset\nhop\n' > "$w/rust"; printf '# rustc writes it itself\n* memset\nleft hop\n' > "$w/listed"
+  case_is "names undefined in the Rust alone" "hop memset" 1 c2r_undefined_alone left "$w/c" "$w/rust"
+  C2R_SYMBOLS_FAULT=undefined case_is "mutant: names undefined in the Rust alone pass" "hop memset" 0 c2r_undefined_alone left "$w/c" "$w/rust"
+  case_is "listed for the unit and for each" "" 0 c2r_undefined_alone left "$w/c" "$w/rust" "$w/listed"
+  case_is "listed for another unit" "hop" 1 c2r_undefined_alone right "$w/c" "$w/rust" "$w/listed"
+  printf 'int half(int n) { return n / 2; }\n' > "$w/one.c"; printf 'one\t%s\t-O2\n' "$w/one.c" > "$w/one"; printf 'one\t%s\t-O2\t\t%s\n' "$w/one.c" "$w/no.o" > "$w/one-object"
+  case_is "c2r-objects, a list of nothing" "c2r: no unit in the list" 1 printer "$w/none" "$w/o"
+  C2R_FAULT=list-any case_is "mutant list-any: it passes" "" 0 printer "$w/none" "$w/o"
+  case_is "c2r-objects, two units of one ID" "c2r: two units of the ID one in the list" 1 printer "$w/twice" "$w/o"
+  # (what the C shim holds, by hand-made tables: SPEC §15.38)
+  mkdir -p "$w/left"; : > "$w/left/oar.left.tsv"; printf 'statement\tpull\tits text\n' > "$w/left/keel.left.tsv"; touch "$w/left/keel.shim.c" "$w/left/mast.shim.c"; : > "$w/left/mast.left.tsv"; cp "$w/left/keel.left.tsv" "$w/left/sail.left.tsv"
+  printf 'c2r: oar: ok, whole\nc2r: keel: ok, all functions in Rust; in C: the statement in pull: its text\n' > "$w/left/log"; printf 'c2r: oar: ok, all functions in Rust; in C: \nc2r: keel: ok, whole\n' > "$w/left/wrong"
+  case_is "a unit without a C shim, one with one" "" 0 eval 'c2r_left_agrees "$w/left" oar "$w/left/log" && c2r_left_agrees "$w/left" keel "$w/left/log"'
+  case_is "no table of what is in C" "no table of what the C shim holds" 1 c2r_left_agrees "$w/left" helm
+  case_is "a C shim and an empty table" "a C shim, and no row of what it holds" 1 c2r_left_agrees "$w/left" mast
+  case_is "a row and no C shim" "1 rows of what the C shim holds, and there is none" 1 c2r_left_agrees "$w/left" sail
+  case_is "said to be whole with a statement in C" "said to be whole, with 1 rows of what the C shim holds" 1 c2r_left_agrees "$w/left" keel "$w/left/wrong"
+  case_is "not said to be whole with nothing in C" "not said to be whole, and no row of what the C shim holds" 1 c2r_left_agrees "$w/left" oar "$w/left/wrong"
+  case_is "a unit refused leaves no earlier text" "status 1, refused;there:" 0 earlier
+  C2R_FAULT=refused-kept case_is "mutant refused-kept: it stays" "status 1, refused;there: one.rs one.fns.tsv" 0 earlier
+  # a static that nothing reads (c2r_kept_judge), readelf's text of an object written here: FLAGS of its section, its NAME, the symbol its relocation names, its BINDING
+  object() { printf '  [ 4] .bay.data  PROGBITS  0000000000000000 000048 000008 00 %3s  0   0  8\nRelocation section '"'.rela.bay.data'"' at offset 0x110 contains 1 entry:\n0000000000000000  0000000500000001 R_X86_64_64  0000000000000000 %s + 0\nSymbol table '"'.symtab'"' contains 2 entries:\n     4: 0000000000000000     8 OBJECT  %s DEFAULT    4 %s\n' "$1" "$3" "${4:-LOCAL}" "$2"; }
+  readelf() { cat "$2"; }
+  echo '/* c2r-kept: buoy */' > "$w/kept"; object WA buoy ring > "$w/c.o"; object WA _RNvC1m4buoy ring > "$w/same.o"; object WAX _RNvC1m4buoy ring > "$w/flags.o"; object WAR _RNvC1m4buoy ring GLOBAL > "$w/used.o"; object WAR buoy ring > "$w/c-r.o"; object WA c2r_buoy ring GLOBAL > "$w/ours.o"; object WA _RNvC1m4buoy ring WEAK > "$w/weak.o"; object WA _RNvC1m4buoy _RNvC1m4rope > "$w/reloc.o"; object WA _RNvC1m4bell ring > "$w/gone.o"
+  local buoy="buoy is OBJECT LOCAL 8 in .bay.data PROGBITS WA, +0 R_X86_64_64 ring+0 in gcc's object,"
+  case_is "a kept static, the same in both objects" "" 0 c2r_kept_judge "$w/kept" "$w/c.o" "$w/same.o"
+  case_is "one with rustc's two marks of a used static, GLOBAL and the flag R" "" 0 c2r_kept_judge "$w/kept" "$w/c.o" "$w/used.o"
+  case_is "one that is GLOBAL under a name of c2r's own" "$buoy OBJECT GLOBAL 8 in .bay.data PROGBITS WA, +0 R_X86_64_64 ring+0 in the Rust's" 1 c2r_kept_judge "$w/kept" "$w/c.o" "$w/ours.o"
+  case_is "one that is WEAK under rustc's" "$buoy OBJECT WEAK 8 in .bay.data PROGBITS WA, +0 R_X86_64_64 ring+0 in the Rust's" 1 c2r_kept_judge "$w/kept" "$w/c.o" "$w/weak.o"
+  case_is "one whose section has the flag R in gcc's object alone" "${buoy/WA,/WAR,} OBJECT LOCAL 8 in .bay.data PROGBITS WA, +0 R_X86_64_64 ring+0 in the Rust's" 1 c2r_kept_judge "$w/kept" "$w/c-r.o" "$w/same.o"
+  case_is "one whose section has another flag" "$buoy OBJECT LOCAL 8 in .bay.data PROGBITS WAX, +0 R_X86_64_64 ring+0 in the Rust's" 1 c2r_kept_judge "$w/kept" "$w/c.o" "$w/flags.o"
+  case_is "one that names the function behind the alias" "$buoy OBJECT LOCAL 8 in .bay.data PROGBITS WA, +0 R_X86_64_64 _RNvC1m4rope+0 in the Rust's" 1 c2r_kept_judge "$w/kept" "$w/c.o" "$w/reloc.o"
+  case_is "one dropped" "$buoy in 0 symbols in the Rust's" 1 c2r_kept_judge "$w/kept" "$w/c.o" "$w/gone.o"
+  case_is "one that gcc's object has not" "gcc's object has buoy in 0 symbols: nothing compared" 1 c2r_kept_judge "$w/kept" "$w/gone.o" "$w/same.o"
+  unset -f readelf object
+  c2r_compared_cases
+  return $rc
+)
+
+
+# c2r_compared_cases: of run_c2r_list_cases ($w, case_is, $rc): what c2r-abi-probe, c2r-objects-a64, c2r-objects-mutants and c2r-objects-judge do where nothing, or not all, would be compared, on fixtures written here
+c2r_compared_cases() {
+  local d=$w/tree/test/core/kernel own=$root who="core-kernel c2r-abi-probe" i
+  . "$root/bin/lib/core/c2r-abi-probe"; . "$root/bin/lib/core/c2r-objects-a64"
+  unit() { echo "$1: $2 with $3 in $4"; [ "$1" != wrong ]; }
+  printf 'one\ta.i\t-O2\nwrong\tb.i\t\tsub' > "$w/abi"
+  case_is "abi-probe: the last unit without a line feed, a column left empty" "one: a.i with -O2 in ;wrong: b.i with  in sub;core.kernel c2r-abi-probe: 2 units, 1 with a difference or not asked" 1 abi_each "$w/abi" unit "$w/o"
+  C2R_LISTS_FAULT=last case_is "mutant: the last unit isn't asked" "one: a.i with -O2 in ;core.kernel c2r-abi-probe: 1 units, 0 with a difference or not asked" 0 abi_each "$w/abi" unit "$w/o"
+  case_is "abi-probe, a list of nothing" "$who: no unit in $w/none" 2 abi_each "$w/none" unit "$w/o"
+  UNIT_LIST_FAULT=any case_is "mutant: it passes" "core.kernel c2r-abi-probe: 0 units, 0 with a difference or not asked" 0 abi_each "$w/none" unit "$w/o"
+  printf '/* abi-mutant: tilt 2 */\n/* abi-mutant: turn 3 a b */\n' > "$w/abi.c"; printf 'int n;\n' > "$w/bare.c"; { cat "$w/abi.c"; echo '/* abi-mutant: lean */'; } > "$w/odd.c"
+  case_is "abi-probe --judge: the controls" "tilt 2;turn 3 a b" 0 abi_controls "$w/abi.c"
+  case_is "a control that isn't there" "$who --judge: no control lean in abi.c" 1 abi_controls "$w/abi.c" tilt lean
+  C2R_LISTS_FAULT=controls case_is "mutant: it passes" "tilt 2" 0 abi_controls "$w/abi.c" tilt lean
+  case_is "a fixture of no control" "$who --judge: no control in bare.c" 1 abi_controls "$w/bare.c"
+  C2R_LISTS_FAULT=controls case_is "mutant: it passes" "" 0 abi_controls "$w/bare.c"
+  case_is "a control's line of another shape" "$who --judge: a control's line not read in odd.c" 1 abi_controls "$w/odd.c"
+
+  mkdir -p "$d"; a64() { c2r_a64_fixtures "$d"; }
+  for i in walk step; do echo 'int n;' > "$d/a64-$i.c"; done
+  echo '/* c2r-gcc-object: a64-step.o */' >> "$d/a64-step.c"; : > "$d/a64-step.o"; : > "$d/a64-step.o.sums"; : > "$d/a64-walk.main.c"; : > "$d/a64-walk.out"
+  printf '# a list\nstep\tcompiled object\nwalk\trun\n' > "$d/a64-fixtures.tsv"
+  case_is "objects-a64: the fixtures are the list's" "" 0 a64
+  rm "$d/a64-step.o"; case_is "an object that is gone" "   FAIL step: listed: compiled object; here: compiled object no-a64-step.o" 1 a64
+  C2R_LISTS_FAULT=fixtures case_is "mutant: it passes" "" 0 a64
+  : > "$d/a64-step.o"; rm "$d/a64-walk.main.c" "$d/a64-walk.out"; case_is "a harness and its output that are gone" "   FAIL walk: listed: run; here: compiled" 1 a64
+  rm "$d/a64-walk.c"; case_is "a fixture that is gone" "   FAIL walk: listed, no fixture" 1 a64
+  C2R_LISTS_FAULT=fixtures case_is "mutant: it passes" "" 0 a64
+  echo '# a list' > "$d/a64-fixtures.tsv"; case_is "a fixture that no line has" "   FAIL step: not in the list, here: compiled object;   FAIL no fixture in the list" 1 a64
+  case_is "a list of no fixture" "core-kernel c2r-objects-a64: no fixture in the list" 1 c2r_a64_ids "$d"
+  printf 'step\tcompiled object\n' > "$d/a64-fixtures.tsv"
+  case_is "an ID that no fixture has" "step;core-kernel c2r-objects-a64: no fixture hop" 1 c2r_a64_ids "$d" step hop
+  C2R_LISTS_FAULT=ids case_is "mutant: it passes" "step;hop" 0 c2r_a64_ids "$d" step hop
+  case_is "each statement from its plan" "" 0 c2r_a64_planned "core.kernel a64-asm: step: 5 of 5 statements from their plans"
+  case_is "a statement without a plan" "" 1 c2r_a64_planned "core.kernel a64-asm: step: 4 of 5 statements from their plans, none of: nop"
+  C2R_LISTS_FAULT=plans case_is "mutant: it passes" "" 0 c2r_a64_planned "core.kernel a64-asm: step: 4 of 5 statements from their plans, none of: nop"
+
+  # texts [ID...]: a64_texts.ae in the tree $w/tree, its lines that aren't ok
+  texts() { GOMEMLIMIT=${GOMEMLIMIT:-6GiB} arbace_tool -p "$own/test" -m core.kernel.a64-texts "$w/tree" "$w/texts" "$@" > "$w/log" 2>&1; local s=$?; grep '^   FAIL hold\|^   ok   hold, mutant' "$w/log"; return $s; }
+  for i in "$own"/*; do [[ ${i##*/} == test ]] || ln -s "$i" "$w/tree/"; done; for i in "$own"/test/*; do [[ ${i##*/} == core ]] || ln -s "$i" "$w/tree/test/"; done
+  ln -s "$own/test/core/kernel/a64-imms.tsv" "$d/"; { sed -n '/^\/\* c2r-/!p' "$own/test/core/kernel/a64-address.c"; printf '/* c2r-text: no such words */\n/* c2r-mutnt: asm-address */\n/* c2r-mutant: asm-address */\n'; } > "$d/a64-hold.c"
+  local wrong="   FAIL hold: a line not read: /* c2r-mutnt: asm-address */;   FAIL hold: the text holds no such words"
+  export REPR_ASM_TABLE=${REPR_ASM_TABLE:-$own/asm/amd64/table.edn}; . "$own/bin/lib/repr-c/sysroot.bash"; c_sysroot || rc=1
+  case_is "a control of a fixture that is wrong without it" "$wrong;   FAIL hold, mutant asm-address: another text or table: not judged, the fixture is wrong without it" 1 texts hold
+  C2R_LISTS_FAULT=controls case_is "mutant: it counts" "$wrong;   ok   hold, mutant asm-address: another text or table" 1 texts hold
+
+  # the makers of the object fixtures as stubs: a tree of its own, each raise a row, and each judged different
+  c2r_names_once() { :; }; c2r_program_keys() { :; }; c2r_fell() { return 1; }; c2r_object_judge() { echo "another output"; return 1; }
+  c2r_objects() { local i; while IFS= read -r i; do printf '%s\tok\t\n' "${i%%$'\t'*}"; done < "$1" > "$2/objects.tsv"; }
+  mutants() { (root=$w/tree work=$w/m; run_c2r_objects_mutants "$@" | sed 's/; [0-9]* s$//'; exit "${PIPESTATUS[0]}"); }
+  judge() { (root=$w/tree work=$w/m ARBACE_RUSTC=true ARBACE_GCC=true; run_c2r_objects_judge "$@"); }
+  echo 'int n;' > "$d/object-bare.c"; printf '/* c2r-switch: C2R_OWN */\n/* c2r-mutant: tilt */\n' > "$d/object-own.c"; : > "$d/object-bare.main.c"; : > "$d/object-own.main.c"; : > "$d/object-lone.c"
+  case_is "objects-mutants, a fixture of no control" "   FAIL no control in 1 fixtures;core.kernel c2r-objects-mutants: 1 fixtures, 0 controls, 0 failed" 1 mutants bare
+  C2R_LISTS_FAULT=none case_is "mutant: it passes" "core.kernel c2r-objects-mutants: 1 fixtures, 0 controls, 0 failed" 0 mutants bare
+  case_is "objects-mutants, an ID that no fixture has" "core-kernel c2r-objects-mutants: no fixture hop with its harness" 2 mutants bare hop
+  case_is "objects-judge, a fixture without its harness" "core-kernel c2r-objects-judge: no fixture lone with its harness" 2 judge lone
+  C2R_LISTS_FAULT=ids case_is "mutant: it passes" "" 0 eval "root=$w/tree; c2r_fixtures_there judge lone hop"
+  local own_is="   ok   own without C2R_OWN refused: another output;   FAIL own with C2R_OWN=1: another output"
+  case_is "objects-judge, a control of a fixture that is wrong without it" "$own_is;   FAIL mutant tilt: own not judged;core.kernel c2r-objects-judge: 1 fixtures, FAILED" 1 judge own
+  C2R_LISTS_FAULT=counted case_is "mutant: it counts" "$own_is;   ok   mutant tilt: own refused: another output;core.kernel c2r-objects-judge: 1 fixtures, FAILED" 1 judge own
+}
+
+# c2r_controls FILE: the controls a fixture's header names, a line each: `mutant FAULT`, `also SWITCH FAULT`; `unread LINE` for a line of theirs
+# of another shape (two names on one line were read as none, and neither ran)
+c2r_controls() {
+  sed -n -e 's|^ */\* c2r-mutant: \([a-z0-9-][a-z0-9-]*\) \*/$|mutant \1|p' -e 's|^ */\* c2r-also: \([A-Z0-9_][A-Z0-9_]*\) \([a-z0-9-][a-z0-9-]*\) \*/$|also \1 \2|p' "$1"
+  grep -E 'c2r-(mutant|also):' "$1" | grep -vE '^ */\* (c2r-mutant: [a-z0-9-]+|c2r-also: [A-Z0-9_]+ [a-z0-9-]+) \*/$' | sed 's/^/unread /' || true
+}
+
+# c2r_switch ID: the switch a fixture is raised with (c2r-switch); c2r_asm ID: `shim` for one of the C shim's statements (SPEC §15.32,
+# c2r-asm), raised with none printed as asm!
+c2r_switch() { sed -n 's|^ */\* c2r-switch: \([A-Z0-9_]*\) \*/$|\1|p' "$root/test/core/kernel/object-$1.c"; }
+c2r_asm() { ! grep -q '^/\* c2r-asm: shim \*/$' "$root/test/core/kernel/object-$1.c" || echo shim; }
+
+# c2r_fixtures_there WHO ID..: whether each ID has a fixture object-ID.c and its harness; else the first that hasn't by name, status 1. C2R_LISTS_FAULT=ids: whatever is named
+c2r_fixtures_there() {
+  local who=$1 i d=$root/test/core/kernel; shift; [ "${C2R_LISTS_FAULT:-}" != ids ] || return 0
+  [ $# -gt 0 ] || { echo "$who: no fixture" >&2; return 1; }
+  for i in "$@"; do [ -f "$d/object-$i.c" ] && [ -f "$d/object-$i.main.c" ] || { echo "$who: no fixture $i with its harness" >&2; return 1; }; done
+}
+
+# c2r-objects-mutants [ID...]: every control of the fixtures' headers (or of those named) against the plain raise, by text and tables: no gcc, no
+# rustc, no run. test/core/kernel/object_mutants.ae in one process for the fixtures of one environment (their switch, their asm)
+run_c2r_objects_mutants() {
+  local out=$work/c2r-mutants ids=("$@") i f k s m env rc=0 t0 st w n want g x
+  t0=$(date +%s); c2r_names_once || rc=1
+  [ ${#ids[@]} -gt 0 ] || { c2r_harnesses || rc=1; for f in "$root"/test/core/kernel/object-*.main.c; do i=${f##*/object-}; ids+=("${i%.main.c}"); done; }
+  c2r_fixtures_there "core-kernel c2r-objects-mutants" "${ids[@]}" || return 2
+  rm -rf "${out:?}"; mkdir -p "$out"; : > "$out/said.tsv"
+  c2r_program_keys "$out/keys" || rc=1
+  for i in "${ids[@]}"; do
+    f=$root/test/core/kernel/object-$i.c
+    s=$(c2r_switch "$i") want=ok; [ -z "$(c2r_refused "$i")" ] || want=refused
+    env=${s:+$s=1 }$([ -z "$(c2r_asm "$i")" ] || echo C2R_ASM=shim)
+    m=$(c2r_controls "$f" | sed -n 's/^mutant //p' | paste -sd' ' -)
+    # (`/* c2r-gcc-object */`: raised beside gcc's own object of it, as the judge does. `/* c2r-mutant-refused: WORDS */`: its mutants are refused by a reason, or fall by one, that holds WORDS)
+    g=-; x=$(sed -n 's|^/\* c2r-mutant-refused: \(.*\) \*/$|\1|p' "$f" | head -1)
+    if grep -q '^/\* c2r-gcc-object \*/$' "$f"; then
+      mkdir -p "$out/gcc"; printf '%s\t%s\t%s\n' "$i" "$f" "-std=gnu11 -funsigned-char -ffreestanding $({ c2r_fixture_flags "$f"; c2r_only "$f"; } | paste -sd' ' -)" > "$out/gcc/$i.list"
+      "$root/bin/lib/kernel-gcc-objects" "$out/gcc/$i.list" "$out/gcc/$i" > "$out/gcc/$i.log" 2>&1 || printf 'FAIL\t%s\t-\tgcc'"'"'s object of it is not made: %s\n' "$i" "$(grep -m1 refused "$out/gcc/$i.log")" >> "$out/said.tsv"
+      g=$out/gcc/$i/$i.o
+    fi
+    # (as the judge: raised with its switch a fixture is printed; a refused one, or one with a switch, its mutant must print)
+    [ -z "$m" ] || printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$env" "$i" "$({ c2r_fixture_flags "$f"; c2r_only "$f"; } | paste -sd' ' -)" "$([ -n "$s" ] && echo ok || echo "$want")" \
+      "$([ "$want$s" = ok ] && echo any || echo printed)" "$m" "$g" "${x:--}"
+    c2r_controls "$f" | sed -n 's/^also //p' | while read -r s m; do
+      printf '%s\t%s\t%s\t%s\tprinted\t%s\t%s\t-\n' "$s=1" "$i" "$({ c2r_fixture_flags "$f"; c2r_only "$f"; } | paste -sd' ' -)" "$want" "$m" "$g"; done
+    c2r_controls "$f" | sed -n "s|^unread |FAIL	$i	-	a control's line not read: |p" >> "$out/said.tsv"
+  done > "$out/plan.tsv"
+  # c2r_mutants_run DIR ENV [FAULT]: DIR/plan raised
+  c2r_mutants_run() (
+    . "$root/bin/lib/repr-c/sysroot.bash"; c_sysroot || exit 1
+    unset CGO_FAULT CI_FAULT C2R_ASM C2R_ASSERTS_ONCE C2R_LEAVE C2R_OWN_PART C2R_REFS C2R_WHOLE
+    export REPR_ASM_TABLE=${REPR_ASM_TABLE:-$root/asm/amd64/table.edn} C2R_FAULT=${3:-}; for s in $2; do export "$s"; done
+    GOMEMLIMIT=${GOMEMLIMIT:-6GiB} arbace_tool -p "$root/test" -m core.kernel.object-mutants "$root" "$1" "$1/plan${3:+.$3}" > "$1/log${3:+.$3}" 2>&1 < /dev/null
+    st=$?; grep -E "^(ok|FAIL|same)	" "$1/log${3:+.$3}" || true; exit $st
+  )
+  k=0
+  while IFS= read -r env; do
+    k=$((k + 1)); mkdir -p "$out/$k"; awk -F'\t' -v OFS='\t' -v e="$env" '$1 == e { print $2, $3, $4, $5, $6, $7, $8 }' "$out/plan.tsv" > "$out/$k/plan"
+    c2r_mutants_run "$out/$k" "$env" > "$out/$k/said" || { echo "   FAIL the raiser ended${env:+ ($env)}: $(tail -1 "$out/$k/log" | cut -c1-200)"; rc=1; }
+    grep -v '^same	' "$out/$k/said" >> "$out/said.tsv"
+    # (the same: once more with the fault in the environment from the start, for one read there at its use)
+    while IFS=$'\t' read -r _ i m w; do
+      awk -F'\t' -v OFS='\t' -v i="$i" -v m="$m" '$1 == i { print $1, $2, $3, $4, m, $6, $7; exit }' "$out/$k/plan" > "$out/$k/plan.$m"
+      c2r_mutants_run "$out/$k" "$env" "$m" >> "$out/said.tsv" || { echo "   FAIL the raiser ended with C2R_FAULT=$m: $(tail -1 "$out/$k/log.$m" | cut -c1-200)"; rc=1; }
+    done < <(grep '^same	' "$out/$k/said")
+  done < <(cut -f1 "$out/plan.tsv" | sort -u)
+  sort -t'	' -k2,3 "$out/said.tsv" | awk -F'\t' '{ printf "   %-4s %s%s: %s\n", $1, $2, ($3 == "-" ? "" : ", mutant " $3), $4 }'
+  # (every control of the plan has its word)
+  n=$(awk -F'\t' '{ n += split($6, x, " ") } END { print n + 0 }' "$out/plan.tsv"); st=$(awk -F'\t' '$3 != "-"' "$out/said.tsv" | wc -l)
+  [ "$n" = "$st" ] || { echo "   FAIL $((n - st)) of the $n controls without a word"; rc=1; }
+  [ "$n" != 0 ] || [ "${C2R_LISTS_FAULT:-}" = none ] || { echo "   FAIL no control in ${#ids[@]} fixtures"; rc=1; }
+  w=$(grep -c '^FAIL	' "$out/said.tsv"); [ "$w" = 0 ] || rc=1
+  echo "core.kernel c2r-objects-mutants: ${#ids[@]} fixtures, $n controls, $w failed; $(($(date +%s) - t0)) s"
+  return $rc
+}
+
 run_c2r_objects_judge() {
-  local rlibs out=$work/c2r-objects ids=("$@") i f m r bad= rc=0 opts=$'-std=gnu11 -funsigned-char -ffreestanding'
+  local slice=; if [ "${1:-}" = --slice ]; then slice=${2:-}; shift 2 && [ $# = 0 ] && . "$root/bin/lib/slice.bash" && slice_check "core-kernel c2r-objects-judge" "$slice" || return 2; fi
+  local rlibs out=$work/c2r-objects ids=("$@") i f m r sw v w bad= rc=0 opts=$'-std=gnu11 -funsigned-char -ffreestanding'
   if [ -z "${ARBACE_RUSTC:-}" ]; then . "$root/bin/lib/repr-rust/rustc-pin.bash"; rustc_pin_path; fi
   if [ -z "${ARBACE_GCC:-}" ]; then . "$root/bin/lib/repr-c/gcc-pin.bash"; gcc_pin_env; fi
   for i in "$ARBACE_RUSTC" "$ARBACE_GCC"; do command -v "$i" > /dev/null || { echo "core-kernel c2r-objects-judge: no $i: the oracle tier's host only" >&2; return 2; }; done
-  [ ${#ids[@]} -gt 0 ] || for f in "$root"/test/core/kernel/object-*.main.c; do i=${f##*/object-}; ids+=("${i%.main.c}"); done
+  [ ${#ids[@]} -gt 0 ] || { c2r_harnesses || rc=1; for f in "$root"/test/core/kernel/object-*.main.c; do i=${f##*/object-}; ids+=("${i%.main.c}"); done; }
+  c2r_fixtures_there "core-kernel c2r-objects-judge" "${ids[@]}" || return 2
   rm -rf "${out:?}"; mkdir -p "$out/base"
+  if [ -n "$slice" ]; then
+    printf '%s\n' "${ids[@]}" > "$out/all.txt"; : > "$out/always.txt"
+    slice_ids "core-kernel c2r-objects-judge" "$slice" "$out/all.txt" "$out/always.txt" > "$out/ids.txt" || return 2
+    mapfile -t ids < "$out/ids.txt"; echo "   slice $slice: ${#ids[@]} of $(wc -l < "$out/all.txt") fixtures"
+  fi
+  c2r_names_once || rc=1
   rlibs=$("$ARBACE_RUSTC" --print target-libdir)
   # the panic handler a unit's object links with, as an object build's runtime object holds one
   printf '%s\n' '#![no_std]' '#[panic_handler] fn p(_: &core::panic::PanicInfo) -> ! { loop {} }' > "$out/rt.rs"
   "$ARBACE_RUSTC" --edition 2024 --crate-type lib --emit "obj=$out/rt.o" -C panic=abort "$out/rt.rs" || return 2
-  c2r_switch() { sed -n 's|^ */\* c2r-switch: \([A-Z0-9_]*\) \*/$|\1|p' "$root/test/core/kernel/object-$1.c"; }
-  for i in "${ids[@]}"; do printf '%s\t%s\t%s\n' "$i" "$root/test/core/kernel/object-$i.c" "$opts$(sed -n 's|^ */\* c2r-flags: \(.*\) \*/$| \1|p' "$root/test/core/kernel/object-$i.c")"; done > "$out/list.tsv"
-  c2r_objects "$out/list.tsv" "$out/base" > "$out/raise.log" || true
+  for i in "${ids[@]}"; do printf '%s\t%s\t%s\n' "$i" "$root/test/core/kernel/object-$i.c" "$opts $(c2r_fixture_flags "$root/test/core/kernel/object-$i.c") $(c2r_only "$root/test/core/kernel/object-$i.c")"; done > "$out/list.tsv"
+  # (`/* c2r-gcc-object */`: the fixture is printed beside gcc's own object of it, made here, as the kernel's units are: SPEC §15.55)
+  for i in "${ids[@]}"; do
+    grep -q '^/\* c2r-gcc-object \*/$' "$root/test/core/kernel/object-$i.c" || { grep "^$i	" "$out/list.tsv"; continue; }
+    mkdir -p "$out/gcc"; grep "^$i	" "$out/list.tsv" > "$out/gcc/$i.list"
+    "$root/bin/lib/kernel-gcc-objects" "$out/gcc/$i.list" "$out/gcc/$i" > "$out/gcc/$i.log" 2>&1 || { echo "   FAIL $i: gcc's object of it is not made: $(grep -m1 refused "$out/gcc/$i.log")" >&2; rc=1; }
+    cat "$out/gcc/$i/list.tsv"
+  done > "$out/list.new"; mv "$out/list.new" "$out/list.tsv"
+  for i in "${ids[@]}"; do [ -z "$(c2r_asm "$i")" ] || grep "^$i	" "$out/list.tsv"; done > "$out/shim.tsv"
+  grep -vxFf "$out/shim.tsv" "$out/list.tsv" > "$out/asm.tsv" || true
+  if [ -s "$out/shim.tsv" ]; then C2R_ASM=shim c2r_objects "$out/shim.tsv" "$out/base" > "$out/raise.log" || true; mv "$out/base/objects.tsv" "$out/shim.rows"; else : > "$out/shim.rows"; fi
+  if [ -s "$out/asm.tsv" ]; then c2r_objects "$out/asm.tsv" "$out/base" >> "$out/raise.log" || true; fi
+  cat "$out/shim.rows" >> "$out/base/objects.tsv"
   for i in "${ids[@]}"; do
     m=$(c2r_switch "$i"); [ -n "$m" ] || continue
-    if ! grep -q "^$i	ok	" "$out/base/objects.tsv" 2> /dev/null || r=$(c2r_object_judge "$out/base" "$i"); then echo "   FAIL $i: not refused without $m: ${r:-not printed}"; rc=1; else echo "   ok   $i without $m refused: $r"; fi
+    # (a fixture with a c2r-refused line too: without the switch the unit is refused, for that reason)
+    if [ -n "$(c2r_refused "$i")" ]; then if r=$(c2r_object_judge "$out/base" "$i"); then echo "   ok   $i without $m: $r"; else echo "   FAIL $i without $m: $r"; rc=1; fi
+    elif r=$(c2r_fell "$out/base" "$i"); then echo "   FAIL $i without $m: $r"; rc=1
+    elif ! grep -q "^$i	ok	" "$out/base/objects.tsv" 2> /dev/null || r=$(c2r_object_judge "$out/base" "$i"); then echo "   FAIL $i: not refused without $m: ${r:-not printed}"; rc=1; else echo "   ok   $i without $m refused: $r"; fi
     mkdir -p "$out/$m"; grep "^$i	" "$out/list.tsv" > "$out/$m/list.tsv"
-    (export "$m=1"; c2r_objects "$out/$m/list.tsv" "$out/$m" > "$out/$m/raise.log") || true
-    if r=$(c2r_object_judge "$out/$m" "$i"); then echo "   ok   $i with $m=1: $r"; else echo "   FAIL $i with $m=1: $r"; rc=1; fi
+    (export "$m=1" C2R_ASM="$(c2r_asm "$i")"; c2r_objects "$out/$m/list.tsv" "$out/$m" > "$out/$m/raise.log") || true
+    if r=$(c2r_object_judge "$out/$m" "$i"); then echo "   ok   $i with $m=1: $r"; else echo "   FAIL $i with $m=1: $r"; rc=1; [ "${C2R_LISTS_FAULT:-}" = counted ] || bad+=" $i "; fi
   done
   for i in "${ids[@]}"; do [ -z "$(c2r_switch "$i")" ] || continue; if r=$(c2r_object_judge "$out/base" "$i"); then echo "   ok   $i: $r"; else echo "   FAIL $i: $r"; rc=1; bad+=" $i "; fi; done
+  # (a control's line of another shape stood unjudged)
+  for i in "${ids[@]}"; do while IFS= read -r m; do echo "   FAIL $i: a control's line not read: $m"; rc=1; done < <(c2r_controls "$root/test/core/kernel/object-$i.c" | sed -n 's/^unread //p'); done
+  while read -r i s m; do
+    for f in '' "$m"; do
+      mkdir -p "$out/$s$f"; grep "^$i	" "$out/list.tsv" > "$out/$s$f/list.tsv"
+      (export "$s=1" C2R_FAULT=$f; c2r_objects "$out/$s$f/list.tsv" "$out/$s$f" > "$out/$s$f/raise.log") || true
+      if ! grep -q "^$i	" "$out/$s$f/objects.tsv" 2> /dev/null; then echo "   FAIL $i with $s=1${f:+, mutant $f}: not judged"; rc=1
+      elif r=$(c2r_fell "$out/$s$f" "$i"); then echo "   FAIL $i with $s=1${f:+, mutant $f}: $r"; rc=1; [ -n "$f" ] || break
+      elif r=$(c2r_object_judge "$out/$s$f" "$i" $([ -n "$f" ] || echo refused)); then if [ -z "$f" ]; then echo "   ok   $i with $s=1: $r"; else echo "   FAIL $i with $s=1, mutant $f: passes ($r)"; rc=1; fi
+      elif [ -z "$f" ]; then echo "   FAIL $i with $s=1: $r"; rc=1; break
+      elif [[ $r == "not printed: "* ]]; then echo "   FAIL $i with $s=1, mutant $f: $r"; rc=1
+      elif [[ ${r##*$'\n'} == "gcc refuses the fixture"* ]]; then echo "   FAIL $i with $s=1, mutant $f: its own C is refused by gcc"; rc=1
+      else echo "   ok   $i with $s=1, mutant $f refused: $r"; fi
+    done
+  done < <(for i in "${ids[@]}"; do c2r_controls "$root/test/core/kernel/object-$i.c" | sed -n "s/^also /$i /p"; done)
   while read -r i m; do
     mkdir -p "$out/$m"; grep "^$i	" "$out/list.tsv" > "$out/$m/list.tsv"
-    (export C2R_FAULT=$m; c2r_objects "$out/$m/list.tsv" "$out/$m" > "$out/$m/raise.log") || true
+    sw=$(c2r_switch "$i"); (export C2R_FAULT=$m C2R_ASM="$(c2r_asm "$i")"; [ -z "$sw" ] || export "$sw=1"; c2r_objects "$out/$m/list.tsv" "$out/$m" > "$out/$m/raise.log") || true
     # (a mutant is refused for its own fault: its unit passes without it, and its raise gave its row)
     if [[ $bad == *" $i "* ]] || ! grep -q "^$i	" "$out/$m/objects.tsv" 2> /dev/null; then echo "   FAIL mutant $m: $i not judged"; rc=1
+    elif r=$(c2r_fell "$out/$m" "$i"); then echo "   FAIL mutant $m: $i: $r"; rc=1
     elif r=$(c2r_object_judge "$out/$m" "$i"); then echo "   FAIL mutant $m: $i passes ($r)"; rc=1
-    elif [ -n "$(c2r_refused "$i")" ] && [[ $r == "not printed: "* ]]; then echo "   FAIL mutant $m: $i still not printed: $r"; rc=1; else echo "   ok   mutant $m: $i refused: $r"; fi
-  done < <(for i in "${ids[@]}"; do sed -n "s|^ */\\* c2r-mutant: \\([a-z0-9-]*\\) \\*/\$|$i \\1|p" "$root/test/core/kernel/object-$i.c"; done)
+    elif [[ ${r##*$'\n'} == "gcc refuses the fixture"* ]]; then
+      # (a fixture gcc is to refuse: under the mutant c2r prints what gcc does not take; its line names gcc's own message)
+      w=$(sed -n 's|^ */\* c2r-gcc-refuses: \(.*\) \*/$|\1|p' "$root/test/core/kernel/object-$i.c")
+      if [ -n "$w" ] && [[ ${r##*$'\n'} == "gcc refuses the fixture: "*"$w"* ]]; then echo "   ok   mutant $m: $i printed, which gcc refuses, as its line says: ${r##*$'\n'}"
+      else echo "   FAIL mutant $m: $i's own C is refused by gcc: the control says nothing: ${r##*$'\n'}"; rc=1; fi
+    elif w=$(sed -n 's|^ */\* c2r-mutant-refused: \(.*\) \*/$|\1|p' "$root/test/core/kernel/object-$i.c"); [ -n "$w" ]; then
+      # (the judge shows the first three functions' reasons: the words are searched in every one's)
+      v=$(W=$w awk -F'\t' '$4 != "-" && index($5, ENVIRON["W"]) { print $1 ": " $5; exit }' "$out/$m/$i.fns.tsv" 2> /dev/null | cut -c1-200)
+      if [[ $r == "not printed: "* ]] && { [ -n "$v" ] || [[ $r == *"$w"* ]]; }; then echo "   ok   mutant $m: $i refused by c2r, as its line says: ${v:-$r}"; else echo "   FAIL mutant $m: $i not refused by c2r for \"$w\": $r"; rc=1; fi
+    elif [ -n "$(c2r_refused "$i")$sw" ] && [[ $r == "not printed: "* ]]; then echo "   FAIL mutant $m: $i still not printed: $r"; rc=1; else echo "   ok   mutant $m: $i refused: $r"; fi
+  done < <(for i in "${ids[@]}"; do c2r_controls "$root/test/core/kernel/object-$i.c" | sed -n "s/^mutant /$i /p"; done)
+  echo "core.kernel c2r-objects-judge: ${#ids[@]} fixtures$([ -z "$slice" ] || echo ", slice $slice"), $([ $rc = 0 ] && echo passed || echo FAILED)"
   return $rc
 }

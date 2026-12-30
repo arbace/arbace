@@ -1,0 +1,67 @@
+(ns asm.gentext-check
+  "bin/repr-asm gentext-check (khost-1226; doc/core/KERNEL-HOST-SURVEY.md §6): arbace.asm.gentext's texts of inputs of our own (test/asm/gentext/) by the commands of commands.txt (D: their directory, S:
+  the scripts'). The scripts here are sentences of our own in the shape of the kernel's (said/), and want/ is what the kernel's scripts wrote with those sentences in the place of theirs (record.sh, by hand). What must be
+  refused by name (refused.txt); a script of another shape; and rules left out that must be seen. With --tree SRC, by hand: the kernel's own scripts, against the digests of what they wrote (sums.txt)."
+  (:require [arbace.string :as str]
+            [arbace.asm.gccas :as gccas]
+            [arbace.asm.gentext :as g]
+            [arbace.repr.c.host :as host]))
+
+(defn- bytes-of [x] (vec (if (string? x) (.getBytes ^String x "ISO-8859-1") x)))
+(defn- read! [p] (vec (java.nio.file.Files/readAllBytes (.toPath (java.io.File. ^String p)))))
+
+(defn- sums "What sums.txt in DIR says of each file: [DIGEST LINES]." [dir]
+  (into {} (for [l (str/split-lines (slurp (str dir "/sums.txt"))) :when (not (str/starts-with? l "#")) :let [[f d n] (str/split l #" ")]] [f [d n]])))
+(defn- summed [x]
+  (let [^bytes b (if (string? x) (.getBytes ^String x "ISO-8859-1") x)] [(str/join (map #(format "%02x" (bit-and 255 (long %))) (.digest (java.security.MessageDigest/getInstance "SHA-256") b))) (str (count (filter #{10} b)))]))
+
+(def ^:private shapes
+  ;; the stand-in, what of it is said otherwise, what then stands there, a command that reads it
+  [["a sentence more" "scripts/syscallhdr.sh" "echo \"// begin\"" "echo \"// begin\"\necho \"// and more\"" 0] ["a sentence less" "scripts/syscalltbl.sh" "echo \"NOBODY <$nr>\"\n" "" 4]
+   ["another value in a sentence" "scripts/syscalltbl.sh" "GONE <$nr> $native" "GONE <$nr> $compat" 4] ["no name for the guard" "scripts/syscallhdr.sh" "guard=" "other=" 2]
+   ["a table of a header nobody gives" "arch/x86/kernel/cpu/mkcapflags.sh" "\"\" $3" "\"\" $4" 5] ["a word more before the number" "scripts/orc_hash.sh" "BERTHS " "BERTHS are " 10] ["a heading that says a value" "scripts/xen-hypercalls.sh" "our list" "\" n \"" 6]])
+
+(def ^:private mutants
+  ;; the rule, its var, what stands in its place, the text that must tell
+  [["a number without an entry left out" #'g/table (fn [f] (fn [s cs] (str/replace (f s cs) #"(?m)^NOBODY.*\n" ""))) "table.h"]
+   ["another's calls not left out" #'g/calls (fn [f] (fn [t _] (f t nil))) "small.h"]
+   ["a name in quotes behind other words shown" #'g/shown (fn [f] (fn [t k] (f (str/replace t "no name, \"so\"" "\"so\"") k))) "names.c"]
+   ["a name for another's call listed as a call" #'g/hypercalls (fn [f] (fn [s h d o hs] (str/replace (f s h d o hs) "TRAP<other>;" "TRAP<open>;\nTRAP<other>;"))) "traps.h"]
+   ["the digest of the form's header, not of nothing" #'g/unwind-digest (fn [f] (fn [s] (str/replace (f s) "0xda,0x39" "0xb1,0xcb"))) "hash.h"]
+   ["the archive's end not filled up" #'g/archive (fn [f] (fn [t s] (java.util.Arrays/copyOf ^bytes (f t s) 500))) "root.cpio"]])
+
+(def ^:private planted
+  ;; the rule, its words in the source, what stands in their place, the text that must tell
+  [["the errata's names to the features' tab stop" "(if (= postfix \"\") 30 (- 35 (count postfix)))" "30" "names.c"]
+   ["a digit no letter of the guard's" "#\"[^A-Z0-9_]\"" "#\"[^A-Z_]\"" "berth-7b.2nd.h"]
+   ["the file's name in the guard as it is" "(str/upper-case (last (str/split out #\"/\")))" "(last (str/split out #\"/\"))" "berth-7b.2nd.h"]])
+
+(def ^:private how-many "The commands and the refusals: one that is gone would be missed by nobody." [11 14])
+
+(defn -main [root]
+  (let [dir (str root "/test/asm/gentext") tree (System/getenv "GENTEXT_TREE") from (or tree (str dir "/said")) bad (atom 0) fail (fn [& xs] (swap! bad inc) (println (str "FAIL gentext-check " (str/join xs)))) h (delay (host/load-host (str root "/c/target")))
+        made (fn [dir c] (g/text dir (g/words (str/replace (str/replace c " D/" (str " " dir "/")) " S/" (str " " from "/")) gccas/words) (fn [] [@h ["-nostdinc" "-DWITH=1"]]))) cs (str/split-lines (slurp (str dir "/commands.txt")))
+        as-wanted? (if tree (let [sums (sums dir)] (fn [f x] (= (sums f) (summed x)))) (fn [f x] (and (.isFile (java.io.File. (str dir "/want/" f))) (= (bytes-of x) (read! (str dir "/want/" f))))))
+        wrong (fn [] (into {} (for [c cs :let [[f x] (try (made dir c) (catch arbace.lang.ExceptionInfo e [c (.getMessage e)]))] :when (not (as-wanted? f x))] [f x])))
+        rs (str/split-lines (slurp (str dir "/refused.txt"))) work (str root "/.tmp/repr-asm/gentext") source (slurp (str root "/arbace/asm/gentext.ae"))]
+    (when (not= how-many [(count cs) (count rs)]) (fail "not " (pr-str how-many) " commands and refusals but " (pr-str [(count cs) (count rs)])))
+    (doseq [[f x] (wrong)] (fail f " isn't the script's: " (when (string? x) (subs x 0 (min 1500 (count x))))))
+    (.mkdirs (java.io.File. work))
+    (doseq [l rs :let [[cls c in] (str/split l #"\t")]]
+      (spit (str work "/in.txt") (str (str/replace in "%" "\n") "\n"))
+      (let [r (try (made work c) "nothing" (catch arbace.lang.ExceptionInfo e (name (or (:gentext/refused (ex-data e)) (.getMessage e)))))] (when (not= r cls) (fail c " of " in ": refused as " r))))
+    (doseq [[what p a b n] (when-not tree shapes)]
+      (let [s (slurp (str from "/" p)) at (str work "/shape/" p) c (str/replace (str/replace (nth cs n) " S/" (str " " work "/shape/")) " D/" (str " " dir "/"))]
+        (when (not= 1 (dec (count (str/split s (re-pattern (java.util.regex.Pattern/quote a)) -1)))) (fail "the shape: " what ": its words don't stand in the script once"))
+        (.mkdirs (.getParentFile (java.io.File. at))) (spit at (str/replace s a b))
+        (let [r (try (made dir c) "nothing" (catch arbace.lang.ExceptionInfo e (:gentext/refused (ex-data e))))] (when (not= r :script) (fail "the shape: " what ": refused as " r)))))
+    ;; a planted fault is caught only where the rules as they are were right
+    (if (pos? (long @bad)) (fail "the controls weren't asked")
+      (when-not tree
+        (doseq [[what v f n] mutants] (when-not (contains? (with-redefs-fn {v (f @v)} wrong) n) (fail "control: " what ": not caught by " n)))
+        (doseq [[what a b n] planted]
+          (if (not= 1 (dec (count (str/split source (re-pattern (java.util.regex.Pattern/quote a)) -1)))) (fail "control: " what ": its words don't stand in the source once")
+              (do (load-string (str/replace source a b)) (when-not (contains? (wrong) n) (fail "control: " what ": not caught by " n)) (load-string source))))
+        (when (seq (wrong)) (fail "the source loaded again answers otherwise"))))
+    (println (str "gentext-check: " (count cs) " texts as the scripts', " (count rs) " refusals, " (if tree "of the tree given: " (str (count shapes) " scripts of another shape, " (+ (count mutants) (count planted)) " mutants: ")) (if (zero? (long @bad)) "ok" (str @bad " failed"))))
+    (flush) (shutdown-agents) (System/exit (if (zero? (long @bad)) 0 1))))

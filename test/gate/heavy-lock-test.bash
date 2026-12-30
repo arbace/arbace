@@ -57,6 +57,7 @@ fail=0
 ok() { echo "ok   $*"; }
 bad() { echo "FAIL $*"; fail=1; }
 HL=${HEAVY_LOCK_TEST_HL:-$here/bin/heavy-lock}
+. "$here/bin/lib/core/ask.bash" # out_lacks, sift
 export HEAVY_LOCK_POLL=0.1
 unset ARBACE_HEAVY_HELD ARBACE_HEAVY_SLOT ARBACE_HEAVY_CMD HEAVY_LOCK_WAITS HEAVY_MEM_GIB HEAVY_LOCK_SLOTS HEAVY_LOCK_SMALL_GIB HEAVY_LOCK_BACKFILL \
   HEAVY_LOCK_CGROUP HEAVY_LOCK_CAP_PCT HEAVY_LOCK_ALL_PIDS HEAVY_LOCK_MEMTOTAL_KIB ARBACE_MEM_FLOOR_GIB
@@ -106,7 +107,7 @@ has_start() { grep -q "^$1 start " "$LOG"; }
 has_end() { grep -q "^$1 end " "$LOG"; }
 has_look() { grep -qs 'waiting in turn' "$D/stderr.$1"; }        # said after its first look, which gave it no slot
 has_mem() { grep -qs 'waiting for memory' "$D/stderr.$1"; }
-has_ticket() { ls "$D/big.lock.queue" 2>/dev/null | grep -q -- "-$(cat "$D/pid.$1")\$"; }
+has_ticket() { grep -q -- "-$(cat "$D/pid.$1")\$" <<< "$(ls "$D/big.lock.queue" 2>/dev/null)"; }
 has_block() { awk -v p="$(cat "$D/pid.$1")" '$2 == "->" && $3 == "FLOCK" && $6 == p {f = 1} END {exit !f}' /proc/locks; }
 up() { local n; for n in "$@"; do await has_start "$n"; done; }
 ended() { await has_end "$1"; }
@@ -125,7 +126,8 @@ before B start A end && ok "1: B started while A ran" || bad "1: B did not run b
 [ "$(slot A) $(slot B) $(slot C)" = "1 2 1" ] && ok "1: slots A 1, B 2, C 1" || bad "1: slots $(slot A) $(slot B) $(slot C)"
 [ "$(awk '$2 == "start" {print $5}' "$LOG" | sort -u)" = 1 ] && ok "1: ARBACE_HEAVY_HELD=1 inside" || bad "1: ARBACE_HEAVY_HELD"
 grep -q 'slot 1' <<< "$qs" && grep -q 'slot 2' <<< "$qs" && grep -q 'waiting' <<< "$qs" && ok "1: --queue names slot 1, slot 2 and the waiter" || bad "1: --queue: $qs"
-ls -A "$D/big.lock.queue" | grep -v '^\.err$' | grep -q . && bad "1: tickets left: $(ls -A "$D/big.lock.queue")" || ok "1: no ticket or state file left"
+leftover() { ls -A "$D/big.lock.queue" | sift -v '^\.err$'; }
+out_lacks . -- leftover && ok "1: no ticket or state file left" || bad "1: tickets left: $(ls -A "$D/big.lock.queue")"
 
 # 2. the memory rule; a later ticket that fits backfills beside the holder ahead of a head that does not fit
 case_dir mem; export HEAVY_LOCK_MEMAVAIL_KIB=$((10 * G))

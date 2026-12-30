@@ -1,0 +1,49 @@
+;; The checker under the machine aarch64 (arbace.c.target; doc/c/SPEC.md §11.3), run by test/c/target-aarch64.bash: target-aarch64.ae ROOT.
+;; test/c/target-aarch64.c, whose numbers are gcc 15.2.0's, read and checked: no error. The controls: read for x86-64 it fails; and read for
+;; aarch64 with one fact of the machine set to x86-64's, for each fact the checker or the reader asks, it fails too.
+(require '[arbace.c.target :as tgt] '[arbace.c.run :as run] '[arbace.repr.c :as rc] '[arbace.repr.c.host :as host] '[arbace.string :as str])
+
+(defn errors
+  "The errors of FILE of ROOT/test/c read and checked with OPTS for the machine M (HOST its description)."
+  [^String root m host file opts]
+  (binding [tgt/*target* m]
+    (let [fc (host/file-config opts "gnu11") base (str root "/test/c")
+          rd (or (when-let [w (host/config-refusal fc)] {:refused w}) (rc/read-c (host/config host fc base) fc file false))]
+      (cond (:refused rd) [(str "refused: " (:refused rd) " " (:message rd))]
+            (:error rd) (vec (:error rd))
+            :else (vec (:errors (run/check-read host fc rd)))))))
+
+(let [root (first *command-line-args*) f "target-aarch64.c" opts ["-std=gnu11"]
+      x86 (:x86-64 tgt/targets) a64 (:aarch64 tgt/targets)
+      h-of (fn [m] (binding [tgt/*target* m] (host/target-host root)))
+      ha (h-of a64) hx (h-of x86)
+      bad (atom 0)
+      say (fn [ok what] (when-not ok (swap! bad inc)) (println (if ok "ok: " "BAD:") what))]
+  (tgt/strict!)
+  (let [e (errors root a64 ha f opts)] (say (empty? e) (str "aarch64: " (if (seq e) (str/join "; " (take 8 e)) "no error"))))
+  (let [e (errors root x86 hx f opts)] (say (seq e) (str "control: x86-64: " (count e) " errors")))
+  ;; (the others decide no type: the machine's name, its description and options; what c2r asks, test/core/kernel/a64-texts.ae's; :no-types and
+  ;; :no-builtins, asked below)
+  (doseq [k [:bitint-limb :char-unsigned :fn-align :long-double :ms-struct :unnamed-bits :va-list :va-tag :vector-align :wchar]]
+    (let [e (errors root (assoc a64 k (get x86 k)) ha f opts)]
+      (say (seq e) (str "control: " k " x86-64's: " (if (seq e) (first e) "no error")))))
+  ;; the sign of a character constant in #if, by the machine and by the options (gcc 15.2.0 on aarch64: signed under -fsigned-char alone)
+  (let [d (str root "/.tmp/target-aarch64") g (str d "/if.c")]
+    (.mkdirs (java.io.File. d)) (spit g "#if '\\xff' < 0\n#error negative\n#endif\n")
+    (doseq [[m h o neg] [[a64 ha [] false] [a64 ha ["-fsigned-char"] true] [x86 hx [] true] [x86 hx ["-funsigned-char"] false]]]
+      (say (= neg (boolean (seq (errors root m h g (into opts o))))) (str "'\\xff' in #if, " (name (:name m)) " " (str/join " " o) ": " (if neg "negative" "255")))))
+  (doseq [[what text] [["no type __float128" "__float128 x;\n"] ["no builtin of x86's" "void f (void) { __builtin_ia32_pause (); }\n"]]]
+    (let [d (str root "/.tmp/target-aarch64") g (str d "/one.c")]
+      (.mkdirs (java.io.File. d)) (spit g text)
+      (say (seq (errors root a64 ha g opts)) what)
+      (let [e (errors root x86 hx g opts)] (say (empty? e) (str what ": x86-64 has it" (when (seq e) (str ": " (first e))))))))
+  ;; options and standards refused by name, a description of another machine, a fact asked with no machine bound
+  (doseq [[o ok] [["-mgeneral-regs-only" true] ["-mbranch-protection=pac-ret" true] ["-mbranch-protection=bti" true] ["-mbranch-protection=pac-ret+b-key" false] ["-mno-sse" false] ["-mno-red-zone" false] ["-m64" false] ["-std=gnu23" false]]]
+    (let [w (binding [tgt/*target* a64] (host/config-refusal (host/file-config ["-std=gnu11" o] "gnu11")))]
+      (say (= ok (nil? w)) (str o ": " (or w "taken")))))
+  (let [pre (binding [tgt/*target* a64] (:pre (host/file-config ["-mbranch-protection=pac-ret" "-mbranch-protection=none"] "gnu11")))]
+    (say (not (str/includes? pre "PAC")) "-mbranch-protection: the last spelling's macros"))
+  (say (try (binding [tgt/*target* a64] (host/load-host (str root "/c/target"))) false (catch Throwable e (str/includes? (str (.getMessage e)) "describes x86-64"))) "x86-64's description refused for aarch64")
+  (say (try (tgt/target :wchar) false (catch Throwable e (boolean (:c/no-target (ex-data e))))) "strict: a fact asked with no machine bound is an error")
+  (println (if (zero? @bad) "target-aarch64: ok" "target-aarch64: bad"))
+  (System/exit (if (zero? @bad) 0 1)))

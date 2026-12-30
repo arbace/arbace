@@ -1,0 +1,13 @@
+# Not a script to run: the sentences of our own that stand for those of scripts/syscallhdr.sh (arbace.asm.said), in the shape arbace.asm.gentext asks for.
+guard="OURS_NUMBERS_$(basename "$outfile" | tr a-z A-Z | tr -c 'A-Z0-9\n' _)"
+echo "#if !$guard // numbers of ours"
+echo "#define $guard 1"
+echo "// begin"
+nr="[$offset, $nr]"
+echo "#define OUR_CALL_$prefix$name  $nr"
+echo "// how many"
+echo "#if OURS_ALONE"
+echo "#define OUR_CALL_${prefix}count  $(($max + 1))"
+echo "#endif // alone"
+echo "// end"
+echo "#endif // $guard"

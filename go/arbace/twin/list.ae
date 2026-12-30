@@ -1,0 +1,50 @@
+(in-ns 'go.arbace.twin) (go/file "list.go" :imports [
+    [bufio "bufio"]
+    [fmt "fmt"]
+    [os "os"]
+    [strings "strings"]])
+
+;; The calls of a few functions by name, written down while the images run, for the search of a cause: a line a call, one for each store while it lasts but those into its own frames, and one
+;; when it returns. Nothing is compared.
+
+(go/type lister "lister writes a run's calls of the functions named.\n" (struct
+    ^{:tag (map string bool)} names
+    ^{:tag (* bufio/Writer)} w
+    ^{:tag (map int32 listed)} open)) ; the events not yet returned
+
+(go/type listed (struct ^string name ^uint64 sp))
+
+(go/func newLister "newLister reads --list NAME,...:FILE; FILE gets .1 or .2 behind it.\n" [^string s ^int k] :results [(* lister) error]
+  (let [(values names file ok) (strings/Cut s ":")]
+    (when (or (not ok) (== names "") (== file ""))
+      (return nil (fmt/Errorf "--list %s: not NAME,...:FILE" s)))
+
+    (let [(values f err) (os/Create (fmt/Sprintf "%s.%d" file (+ k 1)))]
+      (when (!= err nil)
+        (return nil err))
+
+      (let [l (addr (lit lister :names (lit (map string bool)) :w (bufio/NewWriterSize f (<< 1 16)) :open (lit (map int32 listed))))]
+        (range [_ n (strings/Split names ",")]
+          (aset (.-names l) n true))
+
+        (return l nil)))))
+
+(go/method enter "enter is a call that begins: event e, from at.\n" [^{:tag (* lister)} l ^Machine m ^{:tag (* symbols)} y ^string name ^int32 e ^uint64 at ^string in]
+  (fmt/Fprintf (.-w l) "%d %s(%#x, %#x, %#x, %#x) from %s, in: %s\n" (.Steps m) name (.Arg m 0) (.Arg m 1) (.Arg m 2) (.Arg m 3) (.where y at) in)
+  (aset (.-open l) e (lit listed name (.SP m))))
+
+(go/method over "over is its return.\n" [^{:tag (* lister)} l ^Machine m ^int32 e]
+  (when [(values o ok) (aget (.-open l) e)] ok
+    (fmt/Fprintf (.-w l) "%d %s = %#x\n" (.Steps m) (.-name o) (.Result m))
+    (delete (.-open l) e)))
+
+(go/method stores "stores is what the instruction at at stored.\n" [^{:tag (* lister)} l ^Machine m ^{:tag (* symbols)} y ^uint64 at]
+  (when (== (len (.-open l)) 0)
+    (return))
+
+  (let [s (.Stores m)]
+    (for [i 0] (< i (len s)) (set! i + 2)
+      (range [_ o (.-open l)]
+        (when (or (> (aget s i) (.-sp o)) (!= (>> (aget s i) stackBits) (>> (- (.-sp o) 1) stackBits)))
+          (fmt/Fprintf (.-w l) "%d   stored %#x: % x, at %s\n" (.Steps m) (aget s i) (peek m (aget s i) (conv int (aget s (+ i 1)))) (.where y at))
+          (break))))))

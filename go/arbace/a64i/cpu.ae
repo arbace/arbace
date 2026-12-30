@@ -96,7 +96,8 @@
     ^bool suspended
     ^{:tag bool :doc "nohand is a restart's -ERESTARTNOHAND (rt_sigsuspend's): EINTR after a handler whatever SA_RESTART (a64i-signals-1225)\n"} nohand
 
-    ^{:line 93 :tag (* vforkChild) :doc "child is the vfork child's state while this CPU is one (proc.go; RV9+), else nil\n"} child))
+    ^{:line 93 :tag (* vforkChild) :doc "child is the vfork child's state while this CPU is one (proc.go; RV9+), else nil\n"} child
+    ^{:tag (* Sys) :doc "Sys is a kernel's side (sys.go), nil for a Linux process\n"} Sys))
 (go/type cached (struct ^uint32 w ^Inst in ^string r))
 
 (go/type codePage "codePage is a page's decoded instructions, by the word's index in the page (nil: not decoded yet; queue 303).\n" (struct ^{:tag (array 1024 (* cached))} ents))
@@ -375,8 +376,24 @@
 
 
 
-^{:go/end 357} (go/method aligned "aligned is FEAT_LSE2's rule for the exclusives, the acquires and releases and the atomics (AR18; the M2's uscat, its\nSCTLR_EL1.nAA as Linux sets it): SIGBUS only for an access that crosses a 16-byte boundary.\n" ^bool [^{:tag (* CPU)} c ^uint64 addr ^uint64 n]
-  (when (> (+ (bit-and addr 15) n) 16)
+(go/method sound "sound is a kernel's processor's rule for the accesses of n bytes each, total in all, from addr on: false, an alignment fault, when they aren't aligned and the memory there\nor SCTLR_EL1.A asks it (rough).\n" ^bool [^{:tag (* CPU)} c ^uint64 addr ^uint64 n ^uint64 total ^bool write]
+  (when (or (== (.-Sys c) nil) (== (bit-and addr (- n 1)) 0) (not (.rough (.-Sys c) addr n total)))
+    (return true))
+
+  (.unaligned c addr write)
+  false)
+
+
+(go/method unaligned "unaligned is a kernel's processor's alignment fault at addr.\n" [^{:tag (* CPU)} c ^uint64 addr ^bool write]
+  (set! (values (.-FaultAddr c) (.-faultISS c)) (values addr 0))
+  (when write
+    (set! (.-faultISS c) 64))
+
+  (.raise c SIGBUS (fmt/Sprintf ":alignment %#x" addr)))
+
+
+^{:go/end 357} (go/method aligned "aligned is FEAT_LSE2's rule for the exclusives, the acquires and releases and the atomics (AR18; the M2's uscat, its\nSCTLR_EL1.nAA as Linux sets it): SIGBUS only for an access that crosses a 16-byte boundary; on a kernel's processor without the\nextension, for every one that isn't aligned to its size.\n" ^bool [^{:tag (* CPU)} c ^uint64 addr ^uint64 n]
+  (when (or (> (+ (bit-and addr 15) n) 16) (and (!= (bit-and addr (- n 1)) 0) (!= (.-Sys c) nil) (not (.has (.-Sys c) idMMFR2 32 1))))
     (set! (values (.-FaultAddr c) (.-faultISS c)) (values addr 0))
     (.raise c SIGBUS (fmt/Sprintf ":alignment %#x" addr))
     (return false)) true)

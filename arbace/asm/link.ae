@@ -218,6 +218,41 @@
       (vec (for [at (range 0 n es)] [at es (String. d (int at) (int es) "ISO-8859-1")])))))
 
 ;; ---------------------------------------------------------------------------------------------------------------------
+;; the range of a word in a section that isn't loaded (relocateNonAlloc, whose relocateNoSym checks as the loaded ones')
+
+(defn- non-alloc-range
+  "[LEAST GREATEST] of the relocation type T, or nil where every value fits: checkIntUInt's of 1, 2 and AArch64's 4 bytes, checkInt's of the PC-relative ones."
+  [aarch64? ^long t]
+  (if aarch64?
+    (case t 0x102 [-2147483648 4294967295] 0x105 [-2147483648 2147483647] nil)
+    (case t 10 [0 0xffffffff] (11 2) [-2147483648 2147483647] 12 [-32768 65535] 13 [-32768 32767] 14 [-128 255] 15 [-128 127] nil)))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the order inside an output section (sortSection, sortInitFini, sortCtorsDtors, getPriority, resolveShfLinkOrder)
+
+(defn- init-priority
+  "getPriority: the number behind the name's last point (`.init_array.00200`), `.ctors.N`'s and `.dtors.N`'s counted from the other end, 65536 without one."
+  ^long [^String n]
+  (let [[_ head d] (re-matches #"(.*)\.([0-9]{1,9})" n)]
+    (cond (nil? d) 65536
+          (contains? #{".ctors" ".dtors"} head) (- 65535 (Long/parseLong d))
+          :else (Long/parseLong d))))
+
+(defn- by-priority
+  "The items of the output section N in the order their constructors run in: by priority, stably; .ctors' and .dtors' from the greatest, crtbegin's
+  first and crtend's last (compCtors). FILE-OF names an item's object."
+  [n items file-of]
+  (let [crt (fn [it w] (boolean (re-matches (re-pattern (str "(.*/)?" w "[ST]?\\.o")) (str (file-of it)))))]
+    (cond (contains? #{".init_array" ".fini_array"} n) (vec (sort-by #(init-priority (str (:sname %))) items))
+          (contains? #{".ctors" ".dtors"} n) (vec (sort-by (fn [it] [(if (crt it "crtbegin") 0 1) (if (crt it "crtend") 1 0) (- (init-priority (str (:sname it))))]) items))
+          :else items)))
+
+(defn- by-linked
+  "The items in the order of the sections they are about (SHF_LINK_ORDER; compareByFilePosition), LINKED an item's section's place or nil: those with one first."
+  [items linked]
+  (if (some linked items) (vec (sort-by #(or (linked %) [Long/MAX_VALUE 0]) items)) items))
+
+;; ---------------------------------------------------------------------------------------------------------------------
 ;; .eh_frame (EhInputSection::split, EhFrameSection)
 
 (defn- eh-records
@@ -670,6 +705,20 @@
                          (do (when (and (relro? o) (not (and (= (:type o) elf/SHT_NOBITS) (not (zero? (bit-and (long (:flags o)) elf/SHF_TLS))))))
                                (vreset! seen-relro true))
                              o))))
+          ;; constructors by priority (a script orders its own), then the sections about others in those others' order
+          order (if script order (mapv (fn [o] (assoc o :items (by-priority (:name o) (:items o) #(when (:key %) (:path (nth files (first (:key %)))))))) order))
+          order (let [at (java.util.HashMap.)]
+                  (doseq [[k o] (map-indexed vector order) [j it] (map-indexed vector (:items o)) :when (= :isec (:kind it))] (.put at (:key it) [k j]))
+                  (mapv (fn [o]
+                          (if (zero? (bit-and (long (:flags o)) SHF_LINK_ORDER))
+                            o
+                            (assoc o :items (by-linked (:items o)
+                                                       (fn [it]
+                                                         (when (= :isec (:kind it))
+                                                           (let [[fi i] (:key it) s (sec-of files fi i) l (long (or (:link s) 0))]
+                                                             (when (and (not (zero? (bit-and (long (:flags s)) SHF_LINK_ORDER))) (pos? l))
+                                                               (or (.get at [fi l]) (fail (str (:path (nth files fi)) ":(" (:name s) "): sh_link points to discarded section " (:name (sec-of files fi l)))))))))))))
+                        order))
           ;; each output section's items laid out: the mergeable inputs as one synthetic section at the first one's place
           rela-place (java.util.HashMap.)
           place (java.util.HashMap.)  ;; [fi i] -> [osec-name offset] or [osec-name {in-off out-off}]
@@ -1169,11 +1218,9 @@
                     width (fn [] (cond riscv? (case t 1 4 2 8 57 4) aarch64? (case t (0x101 0x405) 8 0x102 4 0x105 4 0x104 8)
                                        :else (case t (1 33 17 24) 8 (10 11 32 21 2) 4 (12 13) 2 (14 15) 1)))
                     write! (fn [^long v]
-                             (when (and (not riscv?) (not aarch64?))
-                               (case t
-                                 10 (when-not (<= 0 v 0xffffffff) (fail (str where ": relocation " tname " out of range: " v " is not in [0, 4294967295]; references '" (sym-name) "'")))
-                                 (11 2) (when-not (s32? v) (fail (str where ": relocation " tname " out of range: " v " is not in [-2147483648, 2147483647]; references '" (sym-name) "'")))
-                                 nil))
+                             (when-let [[lo hi] (when-not riscv? (non-alloc-range aarch64? t))]
+                               (when-not (<= (long lo) v (long hi))
+                                 (fail (str where ": relocation " tname " out of range: " v " is not in [" lo ", " hi "]; references '" (sym-name) "'"))))
                              (put! b at v (width)))]
                 (cond
                   (= expr :none) nil

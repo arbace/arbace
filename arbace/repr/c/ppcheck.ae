@@ -10,7 +10,7 @@
             [arbace.repr.c.host :as host]
             [arbace.repr.c.results :as results]
             [arbace.string :as str])
-  (:import [arbace.repr.c.lex Tok]
+  (:import [arbace.repr.c.lex CFile Tok]
            [java.util.concurrent Executors Callable]))
 
 (set! *warn-on-reflection* true)
@@ -816,6 +816,48 @@
 ;; ---------------------------------------------------------------------------------------------
 ;; bin/repr-c pp
 
+(def ^:private asm-joins
+  "What the token's text may not begin with right after a token of this text, where an expansion ends or begins: gcc -E puts a space there
+  (measured over every pair of the preprocessor's tokens, gcc 15.2.0)."
+  {">" ">=" "<" "<%:=" "+" "+=" "-" "-=>" "*" "=" "/" "=*/" "%" "=>:" "&" "&=" "|" "|=" "^" "=" "!" "=" "=" "=" "<<" "=" ">>" "=" "<=" ">"
+   "->" "*" "." "0123456789.%" ":" ":>" "::" ":>" "#" "#%" "%:" ":>" "<:" ":>"})
+
+(defn- asm-joins? "Whether gcc -E parts the token `t` from `p`, brought together by an expansion." [^Tok p ^Tok t]
+  (let [k (.-ch t) c (subs (.-src t) 0 1)]
+    (case (.-ch p)
+      ;; (a number that begins with its point ends the name: gcc's `v5.4s` of `copy1.4s`, Linux's vgetrandom-chacha.S for aarch64)
+      :IDENTIFIER (and (contains? #{:IDENTIFIER :PPNUMBER :CHARCONST :STRINGLITERAL} k) (not= c "."))
+      :PPNUMBER (or (contains? #{:IDENTIFIER :PPNUMBER :CHARCONST} k) (str/includes? ".+-" c))
+      (if (= (.-src p) "\\") (= k :IDENTIFIER) (str/includes? (get asm-joins (.-src p) "") c)))))
+
+(defn asm-text
+  "The stream `r` of an assembler source as gcc -E's text, a line of the source a line (the assembler's statements end there): the
+  spaces are the source's, one for several, and one between two tokens an expansion brought together that would be read as another (in
+  the operands of an assembler's macro a space parts arguments, so none is added elsewhere). A call over several lines is on its first. A
+  line that is not the next of its file has a linemarker before it, `# LINE \"FILE\"`."
+  ^String [r]
+  (let [b (StringBuilder.) l (StringBuilder.)]
+    (loop [ts (seq (:tokens r)) prev nil sp? false at nil file nil line 0]
+      (if-let [^Tok t (first ts)]
+        (let [k (.-ch t)]
+          (cond
+            (= k \space) (recur (next ts) prev true at file line)
+            (= k \newline)
+            (let [[f n] (or at (lex/tok-position t)) n (long (or n 0))]
+              (if (zero? (.length l))
+                (recur (next ts) nil false nil file line)
+                (do (cond (and (= f file) (<= line n (+ line 8))) (dotimes [_ (- n line)] (.append b "\n"))
+                          f (doto b (.append "# ") (.append n) (.append " \"") (.append ^String f) (.append "\"\n")))
+                    (doto b (.append l) (.append "\n"))
+                    (.setLength l 0)
+                    (recur (next ts) nil false nil f (inc n)))))
+            :else
+            (do (when (or sp? (and prev (pp/parted? prev t) (asm-joins? prev t))) (.append l " "))
+                (.append l (.-src t))
+                (recur (next ts) t false (or at (lex/tok-position t)) file line))))
+        (doto b (.append l))))
+    (.toString b)))
+
 (defn pp-main
   [^String host-dir args]
   (let [h (host/load-host host-dir)
@@ -823,26 +865,88 @@
                (if as
                  (if (= (first as) "--std") (recur (nnext as) (conj out (str "-std=" (second as)))) (recur (next as) (conj out (first as))))
                  out))
-        [opts files] (split-with #(.startsWith ^String % "-") args)
+        [opts files] (host/split-options args)
         text? (some #{"--text"} opts)
         opts (vec (remove #{"--text"} opts))
-        fc (host/file-config opts "gnu23")
+        asm? (every? #(.endsWith ^String % ".S") files)
+        fc ((if asm? host/asm-file-config host/file-config) opts "gnu23")
         refusal (host/config-refusal fc)]
     ;; an option `read` refuses is refused here too, in its words (-traditional-cpp was preprocessed as ISO C with no word)
     (when refusal
       (binding [*out* *err*] (doseq [f files] (println (str f ": refused: " refusal))) (flush))
       (System/exit 1))
     (doseq [f files]
-      (let [r (pp/preprocess (host/config h fc ".") f)]
-        (print (if text? (pp/text r) (pp/dump r)))
+      (let [r (pp/preprocess (cond-> (host/config h fc ".") asm? host/asm-config) f)]
+        (print (cond (not text?) (pp/dump r) asm? (asm-text r) :else (pp/text r)))
         ;; the text has no place for the errors the dump lists (a failed #include ended the stream with no word)
         (when text? (doseq [e (:errors r)] (binding [*out* *err*] (println "error:" e))))
         (doseq [w (:warnings r)] (binding [*out* *err*] (println "warning:" w)))))
     (flush)))
 
+(defn token-lines
+  "The stream `r` (pp/preprocess's under :pragma-marks :all) as gcc -E's tokens, a line each: a token's text (norm-ident's), and a
+  pragma `#pragma TEXT`. FILES?: before a token of another file than the last one's, an expansion's being its call's, a linemarker `# LINE \"FILE\"`,
+  LINE as if no marker stood in the text, so a reader numbers the tokens with it as without."
+  ^String [r & [files?]]
+  (let [b (StringBuilder.) at (object-array 1) n (long-array 1)]
+    (doseq [^Tok t (:tokens r)]
+      (let [k (.-ch t)]
+        (when-not (or (= k \space) (= k \newline))
+          (when files?
+            (aset n 0 (inc (aget n 0)))
+            (when-let [f (some-> ^CFile (.-pf t) .-name)]
+              (when-not (= f (aget at 0)) (aset at 0 f) (doto b (.append "# ") (.append (aget n 0)) (.append " \"") (.append ^String f) (.append "\"\n")))))
+          (if (= k :PRAGMA-MARK)
+            (doto b (.append "#pragma ") (.append (.-src t)))
+            (.append b (let [s (.-src t)] (if (= k :IDENTIFIER) (tok-text t) s))))
+          (.append b "\n"))))
+    (.toString b)))
+
+(defn asm-unit
+  "The assembler source `file` of a compiler run in `dir` with the preprocessor's options `opts`, preprocessed (asm-text), by the host `h`
+  (host/load-host's): {:text T}, or {:refused WHY} for an option that is not modelled or an error in the text. `as`: the text the file is read as."
+  [h ^String dir ^String file opts & [as]]
+  (let [fc (host/asm-file-config opts "gnu23") refusal (host/config-refusal fc)]
+    (if refusal
+      {:refused refusal}
+      (let [r (binding [pp/*stable* true pp/*read-as* (when as [file as])] (pp/preprocess (host/asm-config (host/config h fc dir)) file))]
+        (if (or (seq (:errors r)) (:panic r)) {:refused (str (or (first (:errors r)) (first (:warnings r))))} {:text (asm-text r)})))))
+
+(defn units-main
+  "bin/repr-c pp-units: each unit of LIST (a line: OUT, the directory the compiler ran in, the source, its options, tab-separated)
+  preprocessed in one process (its files taken as not changing meanwhile), its token-lines (an assembler source's, .S, asm-text) written to OUT; a line a unit: OUT ok|errors|refused SECONDS DETAIL. JOBS at once.
+  Returns 1 when a unit was refused or had an error."
+  [host-dir jobs list]
+  (let [h (host/load-host host-dir)
+        pool (Executors/newFixedThreadPool (int jobs))
+        run (fn [l]
+              (let [[out dir file & opts] (str/split l #"\t")
+                    t0 (System/nanoTime)
+                    asm? (.endsWith ^String file ".S")
+                    fc ((if asm? host/asm-file-config host/file-config) opts "gnu23")
+                    refusal (host/config-refusal fc)
+                    [st detail] (if refusal
+                                  ["refused" refusal]
+                                  (try (let [r (binding [pp/*stable* true]
+                                             (pp/preprocess (if asm? (host/asm-config (host/config h fc dir)) (assoc (host/config h fc dir) :pragma-marks :all)) file))]
+                                         (java.nio.file.Files/write (.toPath (java.io.File. ^String out)) (.getBytes ^String (if asm? (asm-text r) (token-lines r)) "ISO-8859-1")
+                                                                    ^{:tag "[Ljava.nio.file.OpenOption;"} (make-array java.nio.file.OpenOption 0))
+                                         (if (or (seq (:errors r)) (:panic r))
+                                           ["errors" (str (count (:errors r)) ": " (or (first (:errors r)) (first (:warnings r))))]
+                                           ["ok" ""]))
+                                       (catch Throwable e ["errors" (str "threw: " e)])))]
+                (locking pool
+                  (println (str out "\t" st "\t" (format "%.2f" (/ (- (System/nanoTime) t0) 1e9)) "\t" detail)) (flush))
+                (= st "ok")))
+        futs (mapv (fn [l] (let [^Callable f (bound-fn [] (run l))] (.submit pool f))) (remove str/blank? (str/split-lines (slurp list))))
+        oks (mapv #(.get ^java.util.concurrent.Future %) futs)]
+    (.shutdown pool)
+    (if (every? true? oks) 0 1)))
+
 (defn -main [cmd & args]
   (case cmd
     "pp" (pp-main (first args) (rest args))
+    "pp-units" (let [[host-dir jobs list] args] (System/exit (units-main host-dir (Long/parseLong jobs) list)))
     "lists" (let [[work roots & ids] args] (lists work (read-string roots) ids (results/only-ids (System/getenv "REPR_C_ONLY"))))
     "ref-lists" (let [[work & ids] args] (ref-lists work ids))
     "ref-diff" (let [[work id nm] args] (ref-diff work id nm))

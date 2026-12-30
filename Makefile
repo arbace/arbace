@@ -25,7 +25,7 @@ CLOJURE_TESTS_GO ?= target/arbace-go/amd64/arbace-tests
   repr-asm-table-arm64 repr-asm-table-check-arm64 repr-asm-table-oracle-arm64 repr-asm-encode-check-arm64 repr-asm-encode-record-arm64 repr-asm-object-roundtrip-arm64 \
   repr-asm-decode repr-asm-decode-object repr-asm-decode-check repr-asm-decode-record \
   a64i-light a64i-run a64i-trace a64i-check a64i-record a64i-table-check a64i-go-check a64i-go-tools a64i-go-compile a64i-goroot-check a64i-arbace-check \
-  x86i-light x86i-run x86i-decode-text x86i-trace x86i-gen x86i-gen-check x86i-synth x86i-check x86i-record x86i-decode-check x86i-decode-record \
+  a64m-light a64m-run a64m-check x86m-light x86m-run x86m-check x86i-light x86i-run x86i-decode-text x86i-trace x86i-gen x86i-gen-check x86i-synth x86i-check x86i-record x86i-decode-check x86i-decode-record \
   repr-rust-native-check \
   repr-rust-native-errors \
   rust-front-corpus rust-front-mir-check rust-front-codegen-check rust-front-coverage rust-front-collect rust-front-run-native rust-front-oracles rust-front-expand-check rust-front-resolve-check rust-front-hir-check rust-front-collect-check rust-front-typeck-check rust-front-build-check rust-front-pass-check rust-front-run-built rust-front-capture-check rust-front-essential rust-front-rsi-build rust-front-rsi-native rsi-check-front-own rust-front-records-make rust-front-records-verify \
@@ -1058,6 +1058,18 @@ x86i-trace: ## the lockstep: EXE run natively under ptrace and on x86i, compared
 	bin/repr-asm x86i trace --mode $(or $(MODE),sys) $(EXE)
 x86i-gen: ## x86i's decode tables go/arbace/x86i/dectab.ae made from asm/amd64/table.edn (bin/repr-asm x86i gen)
 	bin/repr-asm x86i gen
+a64m-light: ## a64m, a64i with a kernel's side of the processor and a small machine: its light driver into .tmp/a64m/a64m (bin/repr-asm a64m light)
+	bin/repr-asm a64m light
+a64m-run: ## an arm64 kernel booted on a64m, its serial line on stdout, the same at every run (bin/repr-asm a64m run [OPTION...] IMAGE; IMAGE=..., OPTS=...)
+	bin/repr-asm a64m run $(OPTS) $(IMAGE)
+a64m-check: ## test/asm/a64m/'s small kernels on a64m, by their verdicts, with the controls (bin/repr-asm a64m-check)
+	bin/repr-asm a64m-check
+x86m-light: ## x86m, x86i with a kernel's side of the processor and a small machine: its light driver into .tmp/x86m/x86m (bin/repr-asm x86m light)
+	bin/repr-asm x86m light
+x86m-run: ## an ELF kernel booted on x86m, its serial line on stdout, the same at every run (bin/repr-asm x86m run [OPTION...] IMAGE; IMAGE=..., OPTS=...)
+	bin/repr-asm x86m run $(OPTS) $(IMAGE)
+x86m-check: ## test/asm/x86m/'s small kernels on x86m, by their verdicts and beside this host's processor under KVM, with the controls (bin/repr-asm x86m-check)
+	bin/repr-asm x86m-check
 x86i-gen-check: ## x86i's decode tables regenerated and compared with the committed file (bin/repr-asm x86i gen-check)
 	bin/repr-asm x86i gen-check
 x86i-synth: ## x86i's synthetic programs, one a family, written into .tmp/x86i/synth, their digests against test/asm/x86i/synth-digests.edn (bin/repr-asm x86i synth DIR)

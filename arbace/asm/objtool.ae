@@ -1,0 +1,503 @@
+(ns arbace.asm.objtool
+  "What a build asks of a tool that runs over each object after the compiler, as the Linux kernel's asks of its objtool: tables of places in
+  the code written into the object, found by decoding it (kobjtool-1226, doc/asm/KERNEL-OBJTOOL-SURVEY.md; written from what the tool's
+  options, its documentation and its output on objects of our own say). An amd64 ELF relocatable object is read whole (`object-of`),
+  given sections and symbols, and written by arbace.asm.elf/write-object: its other sections, relocations and symbols stay as they were.
+
+  --static-call: `.static_call_sites`, a row of two 32-bit places relative to themselves for each direct call or jump to a symbol
+  `__SCT__NAME`: the instruction, and the symbol `__SCK__NAME`, plus 1 for a jump (a tail call).
+  --orc: the unwinder's tables, whose rows arbace.asm.orc finds.
+  --prefix=N: a symbol `__pfx_NAME` for the N bytes before a function that a row of `__patchable_function_entries` names."
+  (:require [arbace.string :as str]
+            [arbace.asm.elf :as elf]
+            [arbace.asm.amd64.asm :as x]
+            [arbace.asm.amd64.decode :as d]
+            [arbace.asm.orc :as orc]
+            [arbace.asm.regions :as regions]))
+
+(defn- refuse [cls what] (throw (ex-info (str what) {:objtool/refused cls})))
+
+;; ARBACE_OBJTOOL_FAULT, a rule left out by its name (a file of test/asm/objtool-refused/ each): lost, a branch no instruction decoded is; by-place, a
+;; branch to a local thunk no relocation names; key, a static call's key of two symbols; prefix, a static call with a prefix; unread, a function
+;; named in bytes that are no instruction; module, a module's static call without its key; skylake, the calls' table alone; bare, a branch that goes through no thunk
+(def ^:dynamic *fault* (System/getenv "ARBACE_OBJTOOL_FAULT"))
+
+(def ^:private SHN_XINDEX 0xffff)
+(def ^:private SHF_LINK_ORDER 0x80)
+(def ^:private R_X86_64_NONE 0)
+(def ^:private R_X86_64_PC32 2)
+(def ^:private PC-relative "PC32, PLT32, GOTPCREL, GOTPCRELX, REX_GOTPCRELX, PC64" #{2 4 9 41 42 24})
+
+(defn object-of
+  "The relocatable object `b` as arbace.asm.elf/write-object takes one: {:machine :osabi :eflags :sections [{:name :type :flags :align :entsize
+  :data :size :group :comdat :link-section :relocs [{:offset :type :sym KEY :addend}], a debugging section's :rela-bytes instead}] :symbols [{:key :name :bind :type :other :shndx
+  :value :size}]}, a symbol's key its index in the file."
+  [^bytes b]
+  (let [debug? (fn [s] (and (str/starts-with? (:name s) ".debug_") (zero? (bit-and (long (:flags s)) elf/SHF_ALLOC))))
+        o (elf/read-object b nil debug?) h (:header o) secs (:sections o) syms (:symbols o)
+        ;; debugging information's relocations stay bytes: no table is made of them, and Alpine's kernel has fourteen million
+        raw (into {} (for [s secs :when (and (= elf/SHT_RELA (:type s)) (debug? (nth secs (:info s))))] [(:info s) (java.util.Arrays/copyOfRange b (int (:offset s)) (int (+ (long (:offset s)) (long (:size s)))))]))
+        _ (when-not (and (= 1 (long (:type h))) (= 62 (long (:machine h))) (= 2 (long (:class h)))) (refuse :object "not an amd64 relocatable object"))
+        _ (when (some #(= SHN_XINDEX (:shndx %)) syms) (refuse :sections "an object of 65,280 sections or more"))
+        made #{elf/SHT_NULL elf/SHT_SYMTAB elf/SHT_STRTAB elf/SHT_RELA elf/SHT_REL elf/SHT_GROUP elf/SHT_LLVM_ADDRSIG}
+        _ (when-let [s (first (filter #(or (= elf/SHT_LLVM_ADDRSIG (:type %)) (= elf/SHT_REL (:type %))) secs))] (refuse :section (str "a section " (:name s) " of type " (:type s))))
+        kept (vec (remove #(made (:type %)) secs))
+        at (into {} (map-indexed (fn [i s] [(:index s) i]) kept))
+        ;; a string table that is not the symbols' or the names' own
+        _ (when-let [s (first (filter #(and (= elf/SHT_STRTAB (:type %)) (pos? (bit-and (long (:flags %)) elf/SHF_ALLOC))) secs))] (refuse :section (str "a loaded string table " (:name s))))
+        word (fn [^bytes d i] (reduce + (for [k (range 4)] (bit-shift-left (bit-and 255 (long (aget d (+ (* 4 (long i)) (long k))))) (* 8 (long k))))))
+        groups (into {} (for [g secs :when (= elf/SHT_GROUP (:type g)) i (range 1 (quot (long (:size g)) 4))]
+                          [(word (:data g) i) [(:info g) (= 1 (word (:data g) 0))]]))
+        relocs (group-by :target (:relocs o))]
+    {:machine 62 :osabi (:osabi h) :eflags (:flags h)
+     :sections (vec (for [s kept :let [[g comdat] (groups (:index s))]]
+                      (cond-> {:name (:name s) :type (:type s) :flags (:flags s) :align (:align s) :entsize (:entsize s) :data (:data s) :size (:size s)
+                               :relocs (vec (for [r (relocs (:index s))] (select-keys r [:offset :type :sym :addend])))}
+                        (raw (:index s)) (assoc :rela-bytes (raw (:index s)))
+                        g (assoc :group g :comdat comdat)
+                        (pos? (bit-and (long (:flags s)) SHF_LINK_ORDER)) (assoc :link-section (at (:link s))))))
+     :symbols (vec (for [y (rest syms) :let [n (long (:shndx y))]]
+                     {:key (:index y) :name (:name y) :bind (:bind y) :type (:type y) :other (:other y) :value (:value y) :size (:size y)
+                      :section-sym (and (= elf/STT_SECTION (:type y)) (= "" (:name y)))
+                      :shndx (cond (zero? n) :undef (= n elf/SHN_ABS) :abs (= n elf/SHN_COMMON) :common
+                                   :else (or (at n) (refuse :symbol (str "a symbol of section " n))))}))}))
+
+(defn bytes-of ^bytes [obj] (elf/write-object (assoc obj :bare true)))
+
+(defn- add-symbols
+  "The object with the symbols `ys` more, one after another: a local one after the last local one, in the place of the first other, which goes to the end;
+  another at the end."
+  [obj ys]
+  (let [[locals others] (split-with #(= elf/STB_LOCAL (:bind %)) (:symbols obj))]
+    (loop [ys (seq ys) locals (vec locals) others (vec others) gone 0]
+      (if-not ys
+        (assoc obj :symbols (into locals (drop gone) others))
+        (let [y (first ys)]
+          (cond (not= elf/STB_LOCAL (:bind y)) (recur (next ys) locals (conj others y) gone)
+                (< (long gone) (count others)) (recur (next ys) (conj locals y) (conj others (nth others gone)) (inc (long gone)))
+                :else (recur (next ys) (conj locals y) others gone)))))))
+
+(defn- add-symbol [obj y] (add-symbols obj [y]))
+
+(defn- section-symbol
+  "[OBJECT KEY]: the symbol of the section `i`, made when the object has none."
+  [obj i]
+  (if-let [y (first (filter #(and (= elf/STT_SECTION (:type %)) (= i (:shndx %))) (:symbols obj)))]
+    [obj (:key y)]
+    [(add-symbol obj {:key [:section i] :name "" :section-sym true :bind elf/STB_LOCAL :type elf/STT_SECTION :other 0 :shndx i :value 0 :size 0}) [:section i]]))
+
+(defn- code? [s] (pos? (bit-and (long (:flags s)) elf/SHF_EXECINSTR)))
+
+(defn- starts-with? [y ^String p] (str/starts-with? (:name y) p))
+
+(def ^:private bare-kinds
+  "The branches a mitigation wants through a thunk, by the option that asks for it. (The kernel's tool says nothing of a far jump or a far return.)"
+  {"RET64" "--rethunk" "RETI64" "--rethunk" "CALL64r" "--retpoline" "CALL64m" "--retpoline" "JMP64r" "--retpoline" "JMP64m" "--retpoline"
+   "CALL64r_NT" "--retpoline" "CALL64m_NT" "--retpoline" "JMP64r_NT" "--retpoline" "JMP64m_NT" "--retpoline" "FARCALL64m" "--retpoline"})
+
+(defn- sweep
+  "The instructions of `bs` from `from` on until one ends at `end` or after it, one after another: {:out :refs :own :bare :end :bad}, code-of's parts, the
+  place it ended at and the last place where no instruction was read, 16 before `from` when none; `rs` the relocations by their offset."
+  [bs rs ^long from ^long end]
+  (loop [off from out (transient []) refs (transient []) own (transient []) bare (transient []) bad (- from 16)]
+    (if (>= off end)
+      {:out (persistent! out) :refs (persistent! refs) :own (persistent! own) :bare (persistent! bare) :end off :bad bad}
+      (let [i (d/decode bs off 64) n (max 1 (long (:size i))) to (+ off n) inst (if (:fail i) "" (str (:inst i))) bad (if (:fail i) off (long bad))
+            ;; (the displacement is the instruction's last field; a byte's has no relocation)
+            kind (case inst "CALL64pcrel32" :call ("JMP_4" "JCC_4" "JMP_1" "JCC_1") :jump nil)
+            named (when-not (or kind (str/starts-with? inst "CALL") (str/starts-with? inst "JMP"))
+                    (loop [o off a []] (if (< o to) (recur (inc o) (if-let [r (rs o)] (conj a r) a)) a)))
+            [_ base _ _ disp] (when (and (= inst "LEA64r") (empty? named)) (:mi i))]
+        (recur to
+               (if-not kind out
+                 (let [r (rs (- to 4)) d (:imm (first (:mi i)))]
+                   (conj! out {:at off :size n :jump (= kind :jump) :cond (str/starts-with? inst "JCC") :sym (:sym r)
+                               :to (if r [(:sym r) (+ 4 (long (:addend r)))] [nil (+ to (long (if (number? d) d 0)))])})))
+               (reduce (fn [refs r] (conj! (if (and (< (- off bad) 16) (PC-relative (:type r)) (not= *fault* "unread")) (conj! refs [(:sym r) (+ 4 (long (:addend r)))]) refs) [(:sym r) (+ (long (:addend r)) (if (PC-relative (:type r)) (- to (long (:offset r))) 0))])) refs named)
+               (if (#{"RIP" "EIP"} (:reg base)) (conj! own (+ to (long (:imm disp)))) own)
+               (if-let [k (bare-kinds inst)] (conj! bare [off k]) bare)
+               bad)))))
+
+(defn- code-of
+  "What the passes ask of the section of code `s`, decoded from its start to its end: {:branches [{:at OFFSET :size N :jump BOOLEAN
+  :cond BOOLEAN :sym KEY-OR-NIL :to [KEY-OR-NIL PLACE]}] :refs [[KEY PLACE]] :own [PLACE] :lost [RELOCATION]}: the direct branches, :sym their
+  relocation's symbol, :to where they go, from it or in the section; the places other instructions than calls and jumps name, from the symbol (after bytes that
+  are no instruction both places they can mean); the relocations that stand as a call's or a jump's and are in none decoded; and those in the section itself a 64-bit lea names without a relocation (the assembler knew
+  the distance; the tool takes no other such instruction's). :bare [[OFFSET OPTION]]: the branches of bare-kinds. A long section is read in parts at once, cut at places of `starts` (its functions', in order), and from its start to
+  its end again unless each part ends where the next begins, and in instructions."
+  [s starts]
+  (let [rs (into {} (comp (remove #(= R_X86_64_NONE (:type %))) (map (juxt :offset identity))) (:relocs s)) bs (mapv #(bit-and 255 (long %)) (:data s)) end (count bs)
+        cuts (loop [ss (seq starts) out [0]] (if ss (recur (next ss) (if (and (>= (- (long (first ss)) (long (peek out))) 0x4000) (< (long (first ss)) end)) (conj out (first ss)) out)) (conj out end)))
+        parts (when (> (count cuts) 5)
+                (let [a (object-array (dec (count cuts)))]
+                  (orc/each-of 1 (fn [k] (aset a k (sweep bs rs (nth cuts k) (nth cuts (inc (long k)))))) (vec (range (alength a)))) (vec a)))
+        whole? (and parts (every? (fn [[p to]] (and (= (:end p) to) (<= (long (:bad p)) (- (long to) 16)))) (map vector parts (rest cuts))))
+        {:keys [out refs own bare]} (if whole? (into {} (map (fn [k] [k (into [] (mapcat k) parts)])) [:out :refs :own :bare]) (sweep bs rs 0 end))
+        read (into #{} (map #(+ (long (:at %)) (long (:size %)) -4)) out)
+        b (fn [i] (if (neg? (long i)) 0 (long (nth bs i))))
+        branch? (fn [o] (or (#{0xe8 0xe9} (b (- (long o) 1))) (and (= 0x0f (b (- (long o) 2))) (= 0x80 (bit-and 0xf0 (long (b (- (long o) 1))))))))]
+    {:branches out :refs refs :own own :bare bare :lost (vec (for [r (sort-by :offset (vals rs)) :let [o (:offset r)] :when (and (#{2 4} (:type r)) (not (read o)) (branch? o))] r))}))
+
+(def ^:private called "What the tables of single branches and noinstr ask for." #"__SCT__|__x86_indirect_|__x86_return_thunk|__sanitizer_cov_")
+
+(defn- decoded
+  "The object's sections of code as code-of reads them: {:branches [...] :refs [...] :own [[SECTION PLACE]] :bare [[SECTION PLACE OPTION]]}, in order, each branch with
+  its :section and its symbol's :name (\"\" for none). Unless `whole?`, a section no relocation of which names one of `called` is left out. Refused: a branch to one of
+  `called` that is in no instruction decoded, or that names a local one by its place alone; it would be in no table."
+  [obj whole?]
+  (let [names (into {} (map (juxt :key :name)) (:symbols obj)) ys (into {} (map (juxt :key identity)) (:symbols obj))
+        near (into {} (for [y (:symbols obj) :when (and (= elf/STB_LOCAL (:bind y)) (number? (:shndx y)) (re-find called (:name y)))] [[(:shndx y) (:value y)] (:name y)]))
+        where (fn [i [k at]] (if k (let [y (ys k)] [(:shndx y) (+ (long (:value y)) (long at))]) [i at]))
+        named (fn [i o] (str (:name (nth (:sections obj) i)) "+" o))
+        asked? (fn [s] (or whole? (seq near) (some (fn [r] (re-find called (or (names (:sym r)) ""))) (:relocs s))))
+        starts (into {} (map (fn [[i ys]] [i (sort (distinct (map :value ys)))])) (group-by :shndx (filter #(and (= elf/STT_FUNC (:type %)) (number? (:shndx %))) (:symbols obj))))
+        cs (binding [x/*t* (x/table)] (doall (for [[i s] (map-indexed vector (:sections obj)) :when (and (code? s) (asked? s))] [i (code-of s (starts i))])))]
+    (when-not (= *fault* "lost")
+      (doseq [[i c] cs r (:lost c) :let [n (or (names (:sym r)) "")] :when (re-find called n)]
+        (refuse :lost (str "a branch to " n " at " (named i (:offset r)) " in bytes not read as one"))))
+    (when-not (= *fault* "by-place")
+      (doseq [[i c] cs b (:branches c) :when (= "" (or (names (:sym b)) "")) :let [n (near (where i (:to b)))] :when n]
+        (refuse :by-place (str "a branch to the local " n " at " (named i (:at b)) ", which no relocation names"))))
+    {:branches (vec (for [[i c] cs b (:branches c)] (assoc b :section i :name (or (names (:sym b)) ""))))
+     :refs (vec (mapcat (comp :refs second) cs))
+     :own (vec (for [[i c] cs o (:own c)] [i o]))
+     :bare (vec (for [[i c] cs [at k] (:bare c)] [i at k]))}))
+
+(defn- has-section? [obj nm] (some #(= nm (:name %)) (:sections obj)))
+
+(defn- with-table
+  "The object with a last section `nm` of 32-bit places relative to themselves, each of `rows` a function of the object: [OBJECT SYMBOL
+  ADDEND]. Without a row, or when the object has the section, it stays as it is."
+  [obj nm flags align entsize rows]
+  (if (or (empty? rows) (has-section? obj nm))
+    obj
+    (let [[obj relocs] (reduce (fn [[obj rs] row] (let [[obj sym addend] (row obj)] [obj (conj rs {:offset (* 4 (count rs)) :type R_X86_64_PC32 :sym sym :addend addend})]))
+                               [obj []] rows)
+          size (* 4 (count relocs))]
+      (update obj :sections conj {:name nm :type elf/SHT_PROGBITS :flags flags :align align :entsize entsize :data (byte-array size) :size size :relocs relocs}))))
+
+(defn- place-of [{:keys [section at]}] (fn [obj] (let [[obj k] (section-symbol obj section)] [obj k at])))
+
+(defn- jumps-first [sites] (concat (filter :jump sites) (remove :jump sites)))
+
+(defn- sites-table [obj nm sites] (with-table obj nm elf/SHF_ALLOC 1 4 (map place-of (jumps-first sites))))
+
+(def ^:private ^:dynamic *module* "Whether the object is a module's (--module)." false)
+
+(defn static-call
+  "`.static_call_sites`: for each direct branch to `__SCT__NAME` the instruction's place and `__SCK__NAME`'s, plus 1 for a jump; the jumps
+  of every section of code, then the calls, in the sections' order. A module does not see the key of a static call that is exported by its
+  trampoline alone: there the trampoline stands for it, and the kernel finds the key when it loads the module."
+  [obj {brs :branches}]
+  (let [sites (filter #(starts-with? % "__SCT__") brs)
+        keys-of (group-by :name (filter #(starts-with? % "__SCK__") (:symbols obj)))
+        named (fn [nm] (let [ys (keys-of nm)]
+                         (when (and (next ys) (not= *fault* "key")) (refuse :static-call (str "several symbols " nm ": which is a static call's key is not told")))
+                         (:key (last ys))))]
+    ;; the kernel writes an instruction of the bare length over the place the table says: over a prefix it would leave a byte behind
+    (when-let [b (when-not (= *fault* "prefix") (first (remove #(= (:size %) (if (:cond %) 6 5)) sites)))]
+      (refuse :static-call (str "a static call to " (:name b) " of " (:size b) " bytes: with a prefix")))
+    (with-table obj ".static_call_sites" (bit-or elf/SHF_ALLOC elf/SHF_WRITE) 1 8
+      (mapcat (fn [{:keys [name jump] :as b}]
+                (let [nm (str "__SCK__" (subs name 7)) k (or (named nm) (when (and *module* (not= *fault* "module")) (:sym b)) (refuse :static-call (str "the object has no symbol " nm " for a static call")))]
+                  [(place-of b) (fn [obj] [obj k (if jump 1 0)])]))
+              (jumps-first sites)))))
+
+(defn- thunk
+  "The branch's symbol's name without the `__pi_` that position-independent code's symbols are given."
+  ^String [b]
+  (let [^String n (:name b)] (if (str/starts-with? n "__pi_") (subs n 5) n)))
+(defn- to-indirect? [b] (str/starts-with? (thunk b) "__x86_indirect_"))
+
+(defn retpoline [obj {brs :branches}] (sites-table obj ".retpoline_sites" (filter to-indirect? brs)))
+(defn rethunk
+  "`.return_sites`: the jumps to `__x86_return_thunk`."
+  [obj {brs :branches}]
+  (sites-table obj ".return_sites" (filter #(and (:jump %) (= "__x86_return_thunk" (thunk %))) brs)))
+(defn- annotated
+  "The places [SECTION OFFSET] `.discard.annotate_insn` marks with the number `kind`: rows of a 32-bit place and a 32-bit number."
+  [obj ^long kind]
+  (let [ys (into {} (map (juxt :key identity)) (:symbols obj))]
+    (into #{} (for [s (:sections obj) :when (= ".discard.annotate_insn" (:name s)) r (:relocs s)
+                    :let [o (long (:offset r)) ^bytes d (:data s)] :when (and (zero? (rem o 8)) (= kind (bit-and 255 (long (aget d (+ o 4))))))
+                    :let [y (ys (:sym r))]] [(:shndx y) (+ (long (:value y)) (long (:addend r)))]))))
+
+(def ^:private no-calls
+  "The functions a call to which is in no table: of 61,517 function names of a kernel these and the indirect thunks." #{"srso_safe_ret" "srso_alias_safe_ret" "retbleed_return_thunk"})
+
+(defn call-sites
+  "`.call_sites`: every direct call that is in none of the other tables, in no section `.init*` unless of a module, to none of `no-calls`, and not marked as
+  one within its function (7: a call to the next instructions for its return address)."
+  [obj {brs :branches}]
+  (let [within (annotated obj 7)]
+    (sites-table obj ".call_sites"
+      (remove #(or (:jump %) (starts-with? % "__SCT__") (to-indirect? %) (no-calls (:name %))
+                   (and (not *module*) (str/starts-with? (:name (nth (:sections obj) (:section %))) ".init")) (within [(:section %) (:at %)])) brs))))
+
+(defn jump-label
+  "The jumps a row of `__jump_table` (the code's place, its target's, the key's of 64 bits) marks with 2 in its key's place are no-ops of
+  their length, a relocation in one of type NONE; made first: such a jump is in no table (order.s)."
+  [obj]
+  (let [ys (into {} (map (juxt :key identity)) (:symbols obj))
+        nops {[0xeb] [0x66 0x90] [0xe9] [0x0f 0x1f 0x44 0 0]}
+        marked (for [s (:sections obj) :when (= "__jump_table" (:name s))
+                     :let [at (into {} (map (juxt :offset identity)) (:relocs s))
+                           _ (when-not (zero? (rem (long (:size s)) 16)) (refuse :jump-label (str "a __jump_table of " (:size s) " bytes: no rows of 16")))]
+                     o (range 0 (:size s) 16) :let [k (at (+ (long o) 8)) c (at o)]
+                     :when (and k (pos? (bit-and 2 (long (:addend k)))))
+                     :let [y (ys (:sym c))]]
+                 [(:shndx y) (+ (long (:value y)) (long (:addend c)))])]
+    (reduce (fn [obj [i rows]]
+              (let [d (aclone ^bytes (:data (nth (:sections obj) i))) ats (set (map second rows))]
+                (doseq [[_ at] rows :let [nop (or (nops [(bit-and 255 (long (aget d (int at))))]) (refuse :jump-label (str "no jump at " at)))] j (range (count nop))]
+                  (aset-byte d (+ (long at) (long j)) (unchecked-byte (nth nop j))))
+                (-> obj (assoc-in [:sections i :data] d)
+                    (update-in [:sections i :relocs] (fn [rs] (mapv (fn [r] (if (ats (dec (long (:offset r)))) (assoc r :type R_X86_64_NONE) r)) rs))))))
+            obj (group-by first marked))))
+
+(def ^:private not-taken
+  "The sections whose places are not addresses taken of a function."
+  #{".altinstructions" "__jump_table" "__bug_table" "__ex_table" "__patchable_function_entries" "__tracepoints" "_kprobe_blacklist" "__mcount_loc"
+    ".orc_unwind_ip" ".retpoline_sites" ".return_sites" ".call_sites" ".kcfi_traps" ".llvm.call-graph-profile" ".static_call_sites" ".ibt_endbr_seal"})
+
+(defn ibt-seal
+  "`.ibt_endbr_seal`: the places of the functions that begin with endbr64, have a size (the tool leaves the others alone) and whose address nothing in
+  the object takes: the object is a whole program's."
+  [obj {:keys [refs own]}]
+  (let [ys (into {} (map (juxt :key identity)) (:symbols obj))
+        data-refs (for [s (:sections obj) :let [^String n (:name s)]
+                        :when (not (or (code? s) (not-taken n) (str/starts-with? n ".debug") (and (str/starts-with? n ".discard") (not= n ".discard.ibt_endbr_noseal"))))
+                        r (:relocs s)] [(:sym r) (:addend r)])
+        taken (into (set own) (for [[k a] (concat refs data-refs) :let [y (ys k)]] [(:shndx y) (+ (long (:value y)) (long a))]))
+        endbr? (fn [y] (let [i (:shndx y) o (long (:value y))]
+                         (when (number? i)
+                           (let [s (nth (:sections obj) i) ^bytes d (:data s)]
+                             (and (code? s) (<= (+ o 4) (count d)) (= [-13 15 30 -6] (map #(long (aget d (+ o (long %)))) (range 4))))))))
+        at (into (sorted-set) (for [y (:symbols obj) :when (and (= elf/STT_FUNC (:type y)) (pos? (long (:size y))) (endbr? y))] [(:shndx y) (:value y)]))]
+    (sites-table obj ".ibt_endbr_seal" (for [[i o] at :when (not (taken [i o]))] {:section i :at o}))))
+
+(defn- noinstr
+  "Refuses an object with a call a coverage compiler put into it: the tool makes no-ops of those in code that must not be instrumented."
+  [{brs :branches}]
+  (when-let [b (first (filter #(starts-with? % "__sanitizer_cov_") brs))] (refuse :noinstr (str "a call to " (:name b) ": not made a no-op here"))))
+
+(defn- bare
+  "Refuses an object with a branch of bare-kinds, of those `asked` for: a return or an indirect branch a mitigation wants through a thunk and that goes
+  through none. Not one marked as safe (2), and none of a section `.init*` unless of a module: that code is gone before a user's program runs."
+  [obj code asked]
+  (let [safe (annotated obj 2) named (fn [i] (:name (nth (:sections obj) i)))]
+    (when-let [[i at k] (first (remove (fn [[i at k]] (or (not (asked k)) (safe [i at]) (and (not *module*) (str/starts-with? (named i) ".init")))) (:bare code)))]
+      (refuse :bare (str (if (= k "--rethunk") "a bare return" "an indirect branch through no thunk") " at " (named i) "+" at)))))
+
+(def ^:private ^:dynamic *source* "The file `run`'s object is from, for what is said of it." "")
+
+(defn- pads-of
+  "The functions of the object that have `n` bytes before them for a caller's check, in the order of the rows that say so: a row of __patchable_function_entries
+  names the place `n` before one (what the bytes are is not asked, and a function without such a row has none). Of several functions at one place it is the
+  last of those of the first one's size."
+  [obj n]
+  (let [ys (into {} (map (juxt :key identity)) (:symbols obj))
+        at (group-by (juxt :shndx :value) (filter #(and (= elf/STT_FUNC (:type %)) (number? (:shndx %))) (:symbols obj)))
+        rows (for [s (:sections obj) :when (= "__patchable_function_entries" (:name s)) r (:relocs s) :let [y (ys (:sym r))] :when (number? (:shndx y))]
+               [(:shndx y) (+ (long (:value y)) (long (:addend r)))])]
+    (vec (for [[i o] rows :let [fs (at [i (+ (long o) (long n))])] :when fs] (last (filter #(= (:size (first fs)) (:size %)) fs))))))
+
+(defn prefix
+  "The object with a symbol __pfx_NAME for the `n` bytes before each of `pads`, a function as NAME is and bound as it is."
+  [obj pads n]
+  (add-symbols obj (map-indexed (fn [k y] {:key [:pfx k] :name (str "__pfx_" (:name y)) :bind (:bind y) :type elf/STT_FUNC :other 0 :section-sym false :shndx (:shndx y)
+                                           :value (- (long (:value y)) (long n)) :size n}) pads)))
+
+(defn- padded
+  "`rows`, a section's of arbace.asm.orc, in order, with the row of each place of `ats`, in order, for the `n` bytes before it too; a place where nothing is
+  known gives none."
+  [rows ats n]
+  (loop [rows (seq rows) ats (seq ats) out []]
+    (if-not ats
+      (into out rows)
+      (let [at (long (first ats)) from (- at (long n)) [before more] (split-with #(< (long (first %)) from) rows) [within more] (split-with #(<= (long (first %)) at) more)
+            out (into out before) row (second (or (last within) (peek out)))]
+        (if (or (nil? row) (zero? (long (nth row 4))))
+          (recur (concat within more) (next ats) out)
+          (recur more (next ats) (if (= row (second (peek out))) out (conj out [from row]))))))))
+
+(defn- told "Says on stderr what the rows or findings `found` took on trust: the object is written, and nobody would know." [found]
+  (doseq [w (:said (meta found))] (binding [*out* *err*] (println (str "repr-asm objtool: " (when (seq *source*) (str *source* ": ")) w)))))
+
+(defn orc
+  "`.orc_unwind`, 6 bytes a row of arbace.asm.orc (the two distances of 16 bits, the registers of 4 each, the type of 3 and the signal's bit), and
+  `.orc_unwind_ip`, each row's place. The `pad` bytes before each of the functions `pads` have the row its first instruction has, whatever they are."
+  [obj {:keys [pads pad]}]
+  (let [ats (group-by :shndx pads) found (orc/rows obj)
+        rows (with-meta (mapv (fn [[i rs]] [i (padded rs (sort (map :value (ats i))) pad)]) found) (meta found))]
+    (told rows)
+    (if (or (empty? rows) (has-section? obj ".orc_unwind_ip"))
+      obj
+      (let [n (long (reduce + (map (comp count second) rows))) ^bytes data (byte-array (* 6 n))
+            word (fn [^long at ^long v] (aset-byte data at (unchecked-byte v)) (aset-byte data (inc at) (unchecked-byte (bit-shift-right v 8))))
+            [obj relocs] (reduce (fn [[obj relocs] [i rs]]
+                                   (let [[obj k] (section-symbol obj i)]
+                                     [obj (reduce (fn [relocs [off [sp-reg sp-off bp-reg bp-off type signal]]]
+                                                    (let [at (* 6 (count relocs))]
+                                                      (when-not (and (<= -32768 (long sp-off) 32767) (<= -32768 (long bp-off) 32767))
+                                                        (refuse :orc (str "a frame of " sp-off " bytes at " (:name (nth (:sections obj) i)) "+" off ": more than a row holds")))
+                                                      (word at sp-off) (word (+ at 2) bp-off)
+                                                      (word (+ at 4) (bit-or (long sp-reg) (bit-shift-left (long bp-reg) 4) (bit-shift-left (long type) 8) (bit-shift-left (long signal) 11)))
+                                                      (conj relocs {:offset (* 4 (count relocs)) :type R_X86_64_PC32 :sym k :addend off})))
+                                                  relocs rs)]))
+                                 [obj []] rows)]
+        (update obj :sections into
+                [{:name ".orc_unwind" :type elf/SHT_PROGBITS :flags elf/SHF_ALLOC :align 1 :entsize 6 :data data :size (* 6 n) :relocs []}
+                 {:name ".orc_unwind_ip" :type elf/SHT_PROGBITS :flags elf/SHF_ALLOC :align 1 :entsize 4 :data (byte-array (* 4 n)) :size (* 4 n) :relocs relocs}])))))
+
+(def ^:private passes
+  "The tables, by the option that asks for each. None reads what another writes; their order is that of the sections in the object, and of the section
+  symbols they add, and is the kernel's tool's so that whole objects can be compared (test/asm/objtool/order.s asks for it). What changes the code, jump-label, goes before them, since they are to
+  list the code as it will be; what only refuses, noinstr and bare, before any is made; prefix, whose symbols stand after theirs, behind them."
+  [["--static-call" static-call] ["--retpoline" retpoline] ["--rethunk" rethunk] ["--hacks=skylake" call-sites]
+   ["--ibt" ibt-seal] ["--orc" orc]])
+
+(def ^:private checks
+  "The options of the kernel's tool that only check, and write nothing: not made here (KERNEL-OBJTOOL-SURVEY.md §9)." #{"--noabs" "--sls" "--stackval" "--unret"})
+
+(def ^:private warned "The checks that are made, and what arbace.asm.regions calls them (korc-1226, §7a)." {"--uaccess" :uaccess "--noinstr" :noinstr})
+
+(def ^:dynamic *warn* "What is told of an object that a check finds wrong: its file and a sentence. The object is written all the same, as the kernel's tool does."
+  (fn [in what] (binding [*out* *err*] (println (str in ": warning: objtool: " what)))))
+
+(def ^:private no-passes
+  "The options of the kernel's tool that write something and are not passes here, and why."
+  {"--prefix" "with the number of bytes: --prefix=16"
+   "--mcount" "the tracer's table, not written here" "--mnop" "the tracer's no-ops, not written here" "--cfi" "not made here" "--fineibt" "not made here"
+   "--hacks" "which of jump_label, noinstr and skylake has to be said"})
+
+(defn- pad-of "The bytes `--prefix=N` asks for, or nil." [nm] (when-let [[_ n] (re-matches #"--prefix=([1-9][0-9]{0,3})" nm)] (parse-long n)))
+
+(def ^:private known "The options `run` takes." (into #{"--hacks=jump_label" "--hacks=noinstr" "--module" "--link" "--refuse-bare"} (map first) (concat warned passes)))
+
+(defn- unknown
+  "Why `run` does not take the option `p`, or nil."
+  [p]
+  (when-not (or (known p) (pad-of p))
+    (str p ": " (cond (checks p) "a check that writes nothing, not made here" :else (or (no-passes (str/replace p #"=.*" "")) "not a pass known here")))))
+
+(defn- lost
+  "What of the object `a` is not in `b`, read back from its bytes: the first section, relocation or symbol that differs, or nil."
+  [a b]
+  (let [by (fn [o] (into {} (map (juxt :key identity)) (:symbols o))) ya (by a) yb (by b)
+        name-of (fn [ys k] (let [y (get ys k)] [(:name y) (:type y) (:shndx y) (:value y)]))
+        facts (fn [s] (select-keys s [:name :type :flags :align :entsize :size :comdat :link-section]))
+        same-reloc? (fn [p q] (and (= (:offset p) (:offset q)) (= (:type p) (:type q)) (= (:addend p) (:addend q)) (= (name-of ya (:sym p)) (name-of yb (:sym q)))))
+        same-bytes? (fn [p q] (or (= nil p q) (when (and p q) (when-let [to (elf/renumbering p q)] (every? (fn [[k j]] (= (name-of ya (when (pos? (long k)) k)) (name-of yb (when (pos? (long j)) j)))) to)))))
+        same? (fn [x y] (and y (same-bytes? (:rela-bytes x) (:rela-bytes y)) (= (facts x) (facts y)) (java.util.Arrays/equals ^bytes (:data x) ^bytes (:data y))
+                             (= (when (:group x) (name-of ya (:group x))) (when (:group y) (name-of yb (:group y))))
+                             (= (count (:relocs x)) (count (:relocs y))) (every? true? (map same-reloc? (:relocs x) (:relocs y)))))
+        symbols (fn [o] (frequencies (map #(dissoc % :key) (:symbols o)))) sb (symbols b)]
+    (or (first (for [[x y] (map vector (:sections a) (concat (:sections b) (repeat nil))) :when (not (same? x y))] (str "the section " (:name x))))
+        (first (for [[y n] (symbols a) :when (< (long (get sb y 0)) (long n))] (str "the symbol " (:name y)))))))
+
+(defn run
+  "The bytes of the object `b` after the passes the options `names` ask for; `b` itself when they add nothing. \"--module\" among them says it is a module's, \"--link\" that it is all of a
+  program or a module, \"--refuse-bare\" that --retpoline and --rethunk refuse a branch that goes through no thunk. What is written is read again, and refused when anything that was there is not
+  as it was."
+  ^bytes [names ^bytes b]
+  (let [was (object-of b) asked (set names) pad (some pad-of names)
+        _ (when-let [w (some unknown names)] (refuse :options w))
+        _ (when (and (asked "--ibt") (not (asked "--link"))) (refuse :options "--ibt: only with --link: which functions' addresses are taken is a whole program's fact"))
+        _ (when (and (asked "--hacks=skylake") (not (asked "--rethunk")) (not= *fault* "skylake")) (refuse :options "--hacks=skylake without --rethunk: the kernel's tool makes no table of calls then"))
+        _ (when (and (asked "--noinstr") (not (asked "--link")) (not= *fault* "noinstr-link")) (refuse :options "--noinstr: only with --link: in what section a function called is, is a whole program's fact"))
+        _ (when-let [cs (seq (keep warned asked))] (let [ws (regions/findings was (set cs))] (told ws) (doseq [w ws] (*warn* *source* w))))
+        jumped (if (asked "--hacks=jump_label") (jump-label was) was)
+        code (when (some asked (cons "--hacks=noinstr" (remove #{"--orc"} (map first passes)))) (decoded jumped (some asked ["--hacks=skylake" "--ibt" "--refuse-bare"])))
+        _ (when (asked "--hacks=noinstr") (noinstr code))
+        pads (when pad (pads-of jumped pad)) code (assoc code :pads pads :pad pad)
+        now (binding [*module* (boolean (asked "--module"))]
+              (when (and (asked "--refuse-bare") (not= *fault* "bare")) (bare jumped code asked))
+              (reduce (fn [o [n f]] (if (asked n) (f o code) o)) jumped passes))
+        now (if (seq pads) (prefix now pads pad) now)]
+    (if (identical? was now)
+      b
+      (let [out (bytes-of now)]
+        (when-let [l (lost now (object-of out))] (refuse :written (str l " is not as it was after writing")))
+        out))))
+
+(defn- slurp-bytes ^bytes [^String f] (java.nio.file.Files/readAllBytes (.toPath (java.io.File. f))))
+(defn- spit-bytes [^String f ^bytes b] (with-open [o (java.io.FileOutputStream. f)] (.write o b)))
+
+(defn- one-object
+  "The object of the file `in` through the passes `ps`, written to `out`: nil, or why it was refused, `out` as it was then. A file that would be written over itself unchanged is not."
+  [ps in out]
+  (try (let [b (slurp-bytes in) r (binding [*source* in] (run ps b))]
+         (when-not (or (nil? out) (and (= in out) (identical? b r))) (spit-bytes out r))
+         nil)
+       (catch arbace.lang.ExceptionInfo e (if (:objtool/refused (ex-data e)) (.getMessage e) (throw e)))))
+
+(defn command-line
+  "The words `args` of the kernel tool's command line after its name, as {:passes [...] :in FILE :out FILE, nil for --dry-run}: long options, each value with its `=`,
+  and `-o OUT`. Refused by name: what is no pass here, and a check, but for those in the set `without`, which the caller goes without."
+  [args without]
+  (loop [ws (seq args) ps [] in nil out nil dry? false]
+    (if-let [[w & more] ws]
+      (cond
+        (#{"-o" "--output"} w) (if more (recur (next more) ps in (first more) dry?) (refuse :options (str w ": of which file?")))
+        (str/starts-with? w "--output=") (recur more ps in (subs w 9) dry?)
+        (= w "--dry-run") (recur more ps in out true)
+        (str/starts-with? w "--hacks=") (recur more (into ps (map #(str "--hacks=" %)) (str/split (subs w 8) #",")) in out dry?)
+        (and (checks w) (without w)) (recur more ps in out dry?)
+        (= w "--refuse-bare") (refuse :options (str w ": no option of the kernel's tool"))
+        (str/starts-with? w "-") (if-let [no (unknown w)] (refuse :options no) (recur more (conj ps w) in out dry?))
+        in (refuse :options (str "two files, " in " and " w))
+        :else (recur more ps w out dry?))
+      (do (when-not in (refuse :options "no file"))
+          {:passes ps :in in :out (when-not dry? (or out in))}))))
+
+(defn tool
+  "The kernel tool's command line `args`, done in place as a build asks for it: nil, or why it was refused. {:without CHECKS :refuse-bare BOOLEAN :dir DIR}: command-line's, run's, and
+  where its files' names begin (else where this program runs)."
+  [args {:keys [without refuse-bare dir]}]
+  (let [c (try (command-line args (set without)) (catch arbace.lang.ExceptionInfo e (if (:objtool/refused (ex-data e)) (.getMessage e) (throw e))))]
+    (if (string? c)
+      c
+      (let [at (fn [^String f] (when f (if (or (nil? dir) (str/starts-with? f "/")) f (str dir "/" f))))]
+        (when-let [w (one-object (cond-> (:passes c) refuse-bare (conj "--refuse-bare")) (at (:in c)) (at (:out c)))] (str (:in c) ": " w))))))
+
+(defn- say [w] (binding [*out* *err*] (println (str "repr-asm objtool: " w))))
+
+(defn- serve
+  "The command lines a build asks for while it runs (bin/lib/kernel-objtool's client), a line each on the standard input, N at once: DIR, ANSWER and the words, by tabs. Into ANSWER goes one
+  line: 1 and why it was refused, or 0 and how many lines follow, what the checks say. A fault of this program is an answer too: a build waits for each. Ends at the line `end`."
+  [n opts]
+  (let [pool (java.util.concurrent.Executors/newFixedThreadPool (int n))]
+    (loop []
+      (let [l (read-line)]
+        (when-not (or (nil? l) (= l "end"))
+          (let [[dir answer & ws] (str/split l #"\t")
+                ^Runnable one (fn [] (let [said (volatile! [])
+                                           w (try (binding [*warn* (fn [_ what] (vswap! said conj what))] (tool ws (assoc opts :dir dir))) (catch Throwable e (str "a fault of this program: " e)))]
+                                       (spit answer (if w (str "1 " (str/replace w #"\s+" " ") "\n") (str "0 " (count @said) "\n" (str/join (map #(str % "\n") @said)))))))]
+            (.execute pool one)
+            (recur)))))
+    (.shutdown pool)
+    (.awaitTermination pool 1 java.util.concurrent.TimeUnit/HOURS)
+    0))
+
+(defn- as-tool
+  "tool over `args`, or over each line of FILE for --commands FILE, words between blanks; the checks gone without in ARBACE_OBJTOOL_UNCHECKED, ARBACE_OBJTOOL_REFUSE_BARE=1 for :refuse-bare. The
+  number of command lines refused. --serve N: serve."
+  [args]
+  (let [opts {:without (remove empty? (str/split (or (System/getenv "ARBACE_OBJTOOL_UNCHECKED") "") #"\s+")) :refuse-bare (= "1" (System/getenv "ARBACE_OBJTOOL_REFUSE_BARE"))}
+        lines (if (= "--commands" (first args)) (map #(str/split % #"\s+") (remove str/blank? (str/split-lines (slurp (second args))))) [args])]
+    (if (= "--serve" (first args)) (serve (Long/parseLong (second args)) opts) (count (filter #(when-let [w (tool % opts)] (say w) true) lines)))))
+
+(defn -main
+  "PASS... IN OUT, or PASS... --list FILE (lines IN<tab>OUT): each object through the passes; or --as-tool and as-tool's words. Exit 1 when one is refused, by its reason; 2 for an option."
+  [& args]
+  (let [[ps files] (split-with #(and (str/starts-with? % "--") (not= % "--list")) args)
+        pairs (if (= "--list" (first files)) (map #(str/split % #"\t") (str/split-lines (slurp (second files)))) [files])
+        r (cond
+            (= "--as-tool" (first args)) (if (pos? (long (as-tool (rest args)))) 1 0)
+            (some unknown ps) (do (say (some unknown ps)) 2)
+            (some #(not= 2 (count %)) pairs) (do (say "PASS... IN OUT, or PASS... --list FILE") 2)
+            :else (if (pos? (count (filter (fn [[in out]] (when-let [w (one-object ps in out)] (say (str in ": " w)) true)) (vec pairs)))) 1 0))]
+    (shutdown-agents)
+    (System/exit r)))

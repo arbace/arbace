@@ -30,7 +30,7 @@ test_select() {
   oracle --only "$tmp/l1" > "$tmp/o1" 2>&1 || return 1
   grep -q '^== --only: 2 listed cases in 2 corpus files; 1 listed ids are no recorded case' "$tmp/o1" \
     && grep -q 'reader.ae  *1/ *1 ok' "$tmp/o1" && grep -q 'anchors.ae  *1/ *1 ok' "$tmp/o1" \
-    && grep -q '^== 2 of 2 cases match' "$tmp/o1" && ! grep -v '^   control' "$tmp/o1" | grep -q 'collections'
+    && grep -q '^== 2 of 2 cases match' "$tmp/o1" && ! grep -q 'collections' <<< "$(grep -v '^   control' "$tmp/o1")"
 }
 t list-selects-and-ignores-the-unlisted test_select
 

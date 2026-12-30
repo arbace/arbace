@@ -1,0 +1,342 @@
+(ns arbace.kernel.native.peep-arm64
+  "The last look at a function's instructions for AArch64: what arbace.kernel.native.peep's rules need to know of the machine, and the rewriting that is its own.
+  The rules are the same, by the same names:
+
+    copies     as there
+    constants  a constant of 12 bits, or one a mask can say, is the instruction's own operand; a zero stored is xzr; a product by a power of two a shift
+    widths     no widening of a value known to be that wide
+    addresses  an address made for one access is the access' own: a register and a distance, a register and an index
+    pairs      a load and its widening one load, cset and the jump that asks it one b.cond, a comparison with zero and its jump one cbz, a shift the sum's own
+               operand, a product and its sum one madd; two slots side by side stored or loaded one behind the other, one stp or ldp (made by
+               obj-arm64, once the slots have places), the registers a function gives back too
+    jumps, exits, lives  as there
+
+  A register is its number and its width, 31 the stack's, 32 the flags."
+  (:require [arbace.string :as str] [arbace.kernel.c2r.asm64 :as a64] [arbace.kernel.native.peep :as peep :refer [bits has? rule? mutant? any-memory?]]))
+
+(def ^:private F (bits 32))
+(def ^:private everything (dec (bit-shift-left 1 33)))
+(def ^:private own "The stack's, the slots', the base's, the program's context and the frame's registers." (bits 31 29 20 21 19 18))
+(def ^:private call-args "What a call reads that doesn't say it (:args): a routine of the runtime has registers of its own for them." (apply bits 31 (range 18)))
+(def ^:private call-writes (apply bits 30 32 (range 18)))
+(def ^:private names (into {'SP* [31 8] 'sp [31 8] 'FP* [29 8] 'CALLER* [29 8]} (for [n (range 31) [k w] [["x" 8] ["w" 4]]] [(symbol (str k n)) [n w]])))
+(def ^:private name-of (into {} (for [n (range 31) [k w] [["x" 8] ["w" 4]]] [[n w] (symbol (str k n))])))
+(def ^:private zero-names '#{xzr wzr})
+
+(defn- reg [x] (when (and (seq? x) (= 'reg (first x))) (names (second x))))
+(defn- xzr? "The register that reads as zero." [x] (and (seq? x) (= 'reg (first x)) (contains? zero-names (second x))))
+(defn- mem [x] (when (and (seq? x) (= 'mem (first x))) x))
+(defn- immediate [x] (when (and (seq? x) (= 'imm (first x)) (integer? (second x))) (long (second x))))
+(defn- R [n w] (list 'reg (name-of [n w])))
+(defn- imm [v] (list 'imm v))
+
+(defn- true-slot "The slot a memory operand is." [x]
+  (when (and (mem x) (= '(reg x20) (second x)) (<= (count x) 3)) (if (= 3 (count x)) (immediate (nth x 2)) 0)))
+(declare near-mem)
+(defn- slot-key "As peep's: all the memory a rule knows anything of." [x] (or (true-slot x) (when (any-memory?) (near-mem x))))
+(defn- near-mem "[BASE DISTANCE] of a memory operand of a register and a distance alone." [x]
+  (when-let [[b] (and (mem x) (<= (count x) 3) (reg (second x)))] (let [d (if (= 3 (count x)) (immediate (nth x 2)) 0)] (when d [b d]))))
+(defn- index-mem "[BASE INDEX SHIFT] of one of two registers." [x]
+  (when (and (mem x) (<= 3 (count x) 4))
+    (let [[b] (reg (second x)) [i w] (reg (nth x 2)) s (nth x 3 '(shift lsl (imm 0)))]
+      (when (and b i (= 8 w) (seq? s) (= 'shift (first s)) (= 'lsl (second s))) [b i (immediate (nth s 2))]))))
+(defn- known-mem? [x] (or (near-mem x) (index-mem x)))
+
+(defn- named "The registers a form's part names, as bits; nil when it names one that is unknown here." [x]
+  (reduce (fn [a y] (if-not (and (seq? y) (= 'reg (first y))) a (cond (reg y) (bit-or (long a) (long (bits (first (reg y))))) (xzr? y) a :else (reduced nil))))
+          0 (tree-seq coll? seq x)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; what an instruction does
+
+(def ^:private widenings
+  "A register's whole new value from another's low bits: how many bytes, and the least and the most it may then be."
+  {'sxtw [4 -2147483648 2147483647] 'sxth [2 -32768 32767] 'sxtb [1 -128 127] 'uxth [2 0 65535] 'uxtb [1 0 255]})
+(def ^:private loads
+  "A load of one register: its width and what its value lies between."
+  {'ldr nil 'ldrb [1 0 255] 'ldrh [2 0 65535] 'ldrsw [4 -2147483648 2147483647] 'ldrsh [2 -32768 32767] 'ldrsb [1 -128 127] 'ldur nil 'ldurb [1 0 255] 'ldurh [2 0 65535]})
+(def ^:private stores '#{str strb strh stur sturb sturh})
+(def ^:private made
+  "Those that make a register of their other operands and do nothing else."
+  '#{add sub and orr eor bic orn eon lsl lsr asr ror mul mneg udiv sdiv umulh smulh madd msub umull smull ubfx sbfx ubfiz sbfiz extr neg mvn clz cls rbit rev rev16 rev32 adr adrp movz movn})
+(def ^:private flagged '#{adds subs ands negs bics})
+(def ^:private asks "Those that read the flags besides." '#{adc sbc ngc cset csetm csel csinc csinv csneg cneg cinc cinv})
+(def ^:private both '#{adcs sbcs ngcs})
+(def ^:private jumps '#{b.eq b.ne b.lt b.ge b.le b.gt b.lo b.hs b.ls b.hi b.mi b.pl b.vs b.vc})
+
+(defn- effects*
+  [form to?]
+  (let [[op a b] form n (count form) [ra wa] (reg a) rest-of (named (drop 2 form)) all-of (named (rest form))
+        all {:all true :r everything :w 0}
+        args (if-let [k (:args (meta form))] (long (apply bits 8 31 (concat (when (:by (meta form)) [16]) (range (min 8 (long k)))))) (long call-args))
+        one (fn [r w & [m]] (if (and (or ra (xzr? a)) rest-of) (merge {:r r :w (if ra (bit-or (long w) (long (bits ra))) w)} (when ra {:d ra}) m) all))]
+    (cond
+      to? (cond (= 'b op) {:r 0 :w 0} (jumps op) {:r F :w 0} (and ('#{cbz cbnz tbz tbnz} op) ra) {:r (bits ra) :w 0} :else all)
+      (and (= 'mov op) (= n 3)) (one rest-of 0 {:move true})
+      (and (= n 3) (widenings op)) (one rest-of 0 {:move true})
+      (made op) (one rest-of 0)
+      (and (= 'movk op) ra) {:r (bits ra) :w (bits ra) :d ra :both true}
+      (and ('#{bfi bfxil} op) ra rest-of) {:r all-of :w (bits ra) :d ra :both true}
+      (flagged op) (one rest-of F)
+      (asks op) (one (bit-or (long (or rest-of 0)) (long F)) 0)
+      (both op) (one (bit-or (long (or rest-of 0)) (long F)) F)
+      (and ('#{cmp cmn tst} op) all-of) {:r all-of :w F}
+      (and (contains? loads op) (= n 3) ra (known-mem? b)) {:r rest-of :w (bits ra) :d ra :move true}
+      (and (stores op) (= n 3) (or ra (xzr? a)) (known-mem? b)) {:r all-of :w 0 :store true}
+      (and (= 'stp op) (= n 4) all-of (near-mem (nth form 3))) {:r all-of :w 0 :store true}
+      (and (= 'bl op) (= n 2)) {:r args :w call-writes :fixed (bit-or args (long call-writes)) :call true}
+      (and (= 'blr op) (= n 2) ra) {:r (bit-or args (long (bits ra))) :w call-writes :fixed (bit-or args (long call-writes)) :call true}
+      (= '(ret) form) (let [r (bit-or (long (peep/gives 0 1)) (long (bits 31)))] {:r r :w 0 :fixed r})
+      (= 'brk op) {:r 0 :w 0 :store true}
+      (= 'dmb op) {:r 0 :w 0 :store true}
+      :else all)))
+
+(defn- renamed "The form with the registers to (FROM -> TO) names by their new names, all at once and at both their widths." [form to]
+  (letfn [(go [x] (cond (and (seq? x) (= 'reg (first x))) (if-let [[n w] (and (not (contains? '#{SP* sp FP* CALLER*} (second x))) (reg x))] (if-let [t (to n)] (R t w) x) x)
+                        (seq? x) (let [y (map go x)] (if (= y x) x (with-meta (apply list y) (meta x))))
+                        :else x))]
+    (go form)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; forwards, as peep's: a value is a number, @vs says what is known of it: {:c CONSTANT} {:lo :hi} {:at [VALUE DISTANCE]} {:shl [VALUE COUNT]}
+
+(defn- add-imm? [c] (<= 0 (long c) 4095))
+(defn- mask? [c] (a64/imm-fits? "L" c))
+(defn- power "K when C is 2^K, K 1 to 62." [c] (when (and (> (long c) 1) (zero? (bit-and (long c) (dec (long c))))) (Long/numberOfTrailingZeros (long c))))
+(def ^:private sizes "How many bytes an access is, X's own where the register says it." '{ldrb 1 strb 1 ldrsb 1 ldrh 2 strh 2 ldrsh 2 ldrsw 4})
+
+(defn- forward
+  [fs es ^longs out fact reach]
+  (let [{:keys [vs fresh const kept value-of first-of! ways! nothing]} (peep/book fs own 33)
+        n (count fs)
+        BASE (fresh)] ; the frame's memory
+    (loop [i 0 st nothing res []]
+      (if (= i n)
+        res
+        (let [f (nth fs i) e (nth es i) form (:form f)]
+          (if-let [[st] (ways! f e st)]
+            (if (and st (:to f) ('#{cbz cbnz} (first form)) (rule? "copies"))
+              (let [s (volatile! st) [r w] (reg (second form)) h (first-of! s (value-of s r)) g (when (and h (not= h r)) (assoc f :form (list* (first form) (R h w) (drop 2 form))))]
+                (recur (inc i) st (conj res (or g f))))
+              (recur (inc i) st (conj res f)))
+            (let [st (volatile! st)
+                  value (fn [r] (value-of st r))
+                  known (fn [v] (@vs v))
+                  first-of (fn [v] (first-of! st v))
+                  dst (:d e) [op a b c d] form k4 (= 4 (count form))
+                  other (fn [r] (if (or (has? own r) (not (rule? "copies"))) r (or (first-of (value r)) r)))
+                  src (fn src [x] (cond (reg x) (let [[r w] (reg x)] (if (has? own r) x (R (other r) w))) (xzr? x) x (mem x) x
+                                        (seq? x) x :else x))
+                  cof (fn [x] (when (rule? "constants") (cond (xzr? x) 0 (reg x) (let [[r w] (reg x)] (when (= 8 w) (:c (known (value r))))))))
+                  at (fn [v] (or (:at (known v)) (when (= v BASE) [BASE 0])))
+                  ;; where a base's value came from: a register that holds it, or the frame's memory, and the distance
+                  far (fn [r d size] (when (and (rule? "addresses") (not (has? own r)))
+                                       (when-let [[v e] (at (value r))]
+                                         (let [s (unchecked-add (if (mutant? "peep-distance") 0 (long e)) (long d))]
+                                           (when (and (<= 0 s) (zero? (rem s (long size))) (<= s (* 4095 (long size))))
+                                             (cond (= v BASE) (when (< s (long reach)) (list 'mem '(reg x21) (imm s)))
+                                                   (first-of v) (if (zero? s) (list 'mem (R (first-of v) 8)) (list 'mem (R (first-of v) 8) (imm s)))))))))
+                  mem* (fn [x size] (cond (slot-key x) x
+                                          (near-mem x) (let [[r d] (near-mem x)] (or (far r d size) (if (= 3 (count x)) (list 'mem (src (second x)) (nth x 2)) (list 'mem (src (second x))))))
+                                          :else (apply list 'mem (src (second x)) (src (nth x 2)) (drop 3 x))))
+                  size (or (sizes op) (second (reg a)) (when (xzr? a) (if (= 'wzr (second a)) 4 8)))
+                  form1 (cond
+                          (:call e) form
+                          (contains? loads op) (if-let [h (when (and (= 'ldr op) (= 8 size) (slot-key b) (rule? "copies")) (first-of (kept st (slot-key b))))]
+                                                 (list 'mov a (R h 8))
+                                                 (if (str/starts-with? (name op) "ldu") form (list op a (mem* b size))))
+                          (stores op) (let [q (cond (xzr? a) a (= 0 (cof a)) '(reg xzr) :else (src a))]
+                                        (if (str/starts-with? (name op) "stu") form (list op q (mem* b size))))
+                          (= 'stp op) (list op (src a) (src b) (apply list 'mem (src (second c)) (drop 2 c)))
+                          (or (:both e) (:fixed e)) form
+                          (and ('#{add sub} op) k4 (reg b) (= 8 (second (reg a))) (not (has? own (first (reg a)))) (or (reg c) (immediate c)))
+                          (let [cb (when (= 'add op) (cof b)) cc (or (immediate c) (cof c)) [b c k] (if (and cb (not cc)) [c b cb] [b c cc]) k (when k (if (= 'sub op) (unchecked-negate (long k)) (long k)))
+                                [v e0] (when (and k (rule? "addresses") (not (has? own (first (reg b))))) (at (value (first (reg b))))) h (when v (if (= v BASE) 21 (first-of v)))
+                                t (when h (unchecked-add (if (mutant? "peep-distance") 0 (long e0)) (long k)))
+                                sum (fn [r k] (cond (and (zero? (long k)) (not= '(reg sp) r) (not= '(reg SP*) r) (not= '(reg CALLER*) r)) (list 'mov a r) (add-imm? k) (list 'add a r (imm k)) (add-imm? (unchecked-negate (long k))) (list 'sub a r (imm (- (long k))))))]
+                            (or (when (and t (or (not= 21 h) (>= (long t) 0))) (sum (R h 8) t))
+                                (when (and k (not (and (immediate c) (has? own (first (reg b)))))) (sum (src b) k))
+                                (list op a (src b) (src c))))
+                          (and ('#{and orr eor} op) k4 (reg b) (reg c) (= 8 (second (reg a))))
+                          (let [cb (cof b) cc (cof c) [b c k] (if (and cb (not cc)) [c b cb] [b c cc])]
+                            (if (and k (mask? k)) (list op a (src b) (imm k)) (list op a (src b) (src c))))
+                          (and (= 'mul op) k4 (reg b) (reg c) (= 8 (second (reg a))))
+                          (let [cb (cof b) cc (cof c) [b c k] (if (and cb (not cc)) [c b cb] [b c cc])]
+                            (cond (= 1 k) (list 'mov a (src b)) (and k (power k)) (list 'lsl a (src b) (imm (power k))) :else (list op a (src b) (src c))))
+                          (and (= 'udiv op) k4 (= 8 (second (reg a))) (cof c) (power (cof c))) (list 'lsr a (src b) (imm (power (cof c))))
+                          (and ('#{lsl lsr asr} op) k4 (reg c) (cof c) (<= 0 (long (cof c)) 63) (= 8 (second (reg a)))) (list op a (src b) (imm (cof c)))
+                          (and ('#{cmp cmn} op) (= 3 (count form)) (reg b) (cof b) (<= -4095 (long (cof b)) 4095))
+                          (let [k (long (cof b)) k (if (= 'cmn op) (- k) k)] (if (neg? k) (list 'cmn (src a) (imm (- k))) (list 'cmp (src a) (imm k))))
+                          (= 0 (:w e)) (apply list op (map src (rest form)))
+                          (:d e) (apply list op a (map src (drop 2 form)))
+                          (= F (:w e)) (apply list op (map src (rest form)))
+                          :else form)
+                  [op a b c d] form1 wa (second (reg a))
+                  ;; -- the value made
+                  v (cond
+                      (nil? dst) nil
+                      (= 'mov op) (cond (immediate b) (const (if (= 4 wa) (bit-and (long (immediate b)) 0xffffffff) (immediate b)))
+                                        (xzr? b) (const 0)
+                                        (= '(reg x21) b) BASE
+                                        (and (reg b) (= 8 wa)) (value (first (reg b)))
+                                        (reg b) (let [v (value (first (reg b))) {:keys [lo hi]} (known v)] (if (and (rule? "widths") (or (mutant? "peep-width") (and lo (<= 0 (long lo)) (<= (long hi) 4294967295)))) v (fresh {:lo 0 :hi 4294967295})))
+                                        :else (fresh))
+                      (and ('#{movz movn} op) (immediate b) (or (nil? c) (= 'shift (first c))))
+                      (let [k (bit-shift-left (long (immediate b)) (if c (long (immediate (nth c 2))) 0)) k (if (= 'movn op) (bit-not k) k)] (const (if (= 4 wa) (bit-and k 0xffffffff) k)))
+                      (and (= 'movk op) (:c (known (value dst))) (= 8 wa))
+                      (let [s (if c (long (immediate (nth c 2))) 0)] (const (bit-or (bit-and (long (:c (known (value dst)))) (bit-not (bit-shift-left 0xffff s))) (bit-shift-left (long (immediate b)) s))))
+                      (and (widenings op) (reg b)) (let [[_ lo hi] (widenings op) v (value (first (reg b))) k (known v)]
+                                                     (if (and (rule? "widths") (or (mutant? "peep-width") (and (:lo k) (<= (long lo) (long (:lo k))) (<= (long (:hi k)) (long hi))))) v (fresh {:lo lo :hi hi})))
+                      (and (= 'ldr op) (slot-key b) (= 8 wa)) (kept st (slot-key b))
+                      (contains? loads op) (let [[_ lo hi] (or (loads op) (when (= 4 wa) [4 0 4294967295]))] (fresh (when lo {:lo lo :hi hi})))
+                      (and ('#{add sub} op) (= 8 wa) (= 4 (count form1)) (immediate c) (reg b) (not (contains? '#{sp SP* CALLER* FP*} (second b))))
+                      (let [v0 (if (= '(reg x21) b) BASE (value (first (reg b)))) [v e0] (or (:at (known v0)) [v0 0]) t (unchecked-add (long e0) (if (= 'add op) (long (immediate c)) (- (long (immediate c)))))]
+                        (if (zero? t) v (fresh {:at [v t]})))
+                      (and (= 'and op) (= 4 (count form1)) (immediate c) (<= 0 (long (immediate c)))) (fresh {:lo 0 :hi (immediate c)})
+                      (and (= 'lsr op) (= 8 wa) (immediate c) (pos? (long (immediate c)))) (fresh {:lo 0 :hi (unchecked-dec (bit-shift-left 1 (- 64 (long (immediate c)))))})
+                      (= 'cset op) (fresh {:lo 0 :hi 1})
+                      (= 4 wa) (fresh {:lo 0 :hi 4294967295})
+                      :else (fresh))
+                  same? (and dst v (:move e) (= v (nth (:regs @st) dst)))
+                  same? (or same? (and dst v (= 'mov op) (= v (nth (:regs @st) dst))))
+                  ;; a widening of what is that wide is a copy
+                  form1 (if (and dst (reg b) (or (widenings op) (and (= 'mov op) (= 4 wa))) (= v (nth (:regs @st) (first (reg b))))) (list 'mov (R dst 8) (R (first (reg b)) 8)) form1)
+                  form1 (if (and dst (= 'ldr op) (slot-key b) (rule? "constants") (:c (known v)) (<= 0 (long (:c (known v))) 65535)) (list 'mov (R dst 8) (imm (:c (known v)))) form1)
+                  drop? (and same? (rule? "copies") (not= F (bit-and (long F) (long (:w e)))))
+                  k (when (and (:store e) (= 'str (first form1)) (mem b)) (slot-key b))
+                  sv (when k (cond (= '(reg xzr) a) (const 0) (= 8 wa) (value (first (reg a))) :else (fresh)))]
+              (when-not drop?
+                (dotimes [r 33]
+                  (when (and (has? (:w e) r) (not (and (:call e) (mutant? "peep-call-kept") (<= 9 r 11))))
+                    (vswap! st (fn [s] (-> s (assoc-in [:regs r] (when (= r dst) v)) (assoc-in [:since r] i)))))))
+              (when (and k (not (mutant? "peep-slot-old"))) (vswap! st assoc-in [:slots k] sv))
+              (recur (inc i) (when-not (:end f) @st)
+                     (cond drop? res (= form1 form) (conj res f) :else (conj res (fact form1)))))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; backwards: how many of a register's low bits anything after asks for. A widening, or a mask, that leaves those bits as they are is a copy: the count of a shift,
+;; what a narrow store writes, a sum that is cut to 32 bits again
+
+(defn- asked-by
+  "What an item asks of the registers it reads, where W low bits of the register it makes are asked for: [[REGISTER BITS] ...]."
+  [{:keys [form]} e w]
+  (let [[op a b c] form n (count form) wa (* 8 (long (or (second (reg a)) 8))) wd (min (long w) wa)
+        named (fn [r] (reduce max 0 (for [x (tree-seq seq? seq form) :let [[q k] (reg x)] :when (= q r)] (* 8 (long k)))))
+        ;; (one that the form doesn't name: whole)
+        all (fn [] (for [r (range 31) :when (has? (:r e) r) :let [k (long (named r))]] [r (if (zero? k) 64 k)]))
+        of (fn [x k] (when-let [[r q] (reg x)] [[r (min (long k) (* 8 (long q)))]]))
+        count-of (if (= 64 wa) 6 5)]
+    (cond
+      (or (:all e) (:call e) (:fixed e) (:both e)) (all)
+      (and (stores op) (= n 3)) (concat (of a (* 8 (long (or (sizes op) 8)))) (mapcat #(of % 64) (tree-seq seq? seq b)))
+      (or (nil? (:d e)) (some mem form)) (all)
+      (and (= 'mov op) (= n 3) (reg b)) (of b wd)
+      (and (widenings op) (= n 3)) (of b (min wd (* 8 (long (first (widenings op))))))
+      (and (= 'and op) (= n 4) (immediate c) (<= 0 (long (immediate c)))) (of b (min wd (- 64 (Long/numberOfLeadingZeros (long (immediate c))))))
+      (and ('#{lsl lsr asr} op) (= n 4) (reg c)) (concat (of b (if (or (= 'lsl op) (mutant? "peep-asked-shift")) wd wa)) (of c count-of))
+      (and (= 'lsl op) (= n 4) (immediate c)) (of b wd)
+      (and ('#{lsr asr} op) (= n 4) (immediate c)) (of b (min wa (+ wd (long (immediate c)))))
+      (and ('#{add sub mul and orr eor bic orn eon mvn neg madd msub mneg} op)
+           (every? #(or (reg %) (xzr? %) (immediate %) (and (seq? %) (= 'shift (first %)) (= 'lsl (second %)))) (drop 2 form))) (mapcat #(of % wd) (drop 2 form))
+      :else (all))))
+
+(defn- asked
+  "For each item how many low bits of the register it makes are asked for after it."
+  [fs es]
+  (let [n (count fs) at (into {} (keep-indexed (fn [i f] (when-let [l (:label f)] [l i])) fs)) ^ints in (int-array (* 31 (inc n))) res (int-array n)
+        fa (object-array fs) ea (object-array es) now (int-array 31)
+        join! (fn [i] (let [base (* 31 (long i))] (dotimes [r 31] (let [v (aget in (+ base r))] (when (> v (aget now r)) (aset now r v))))))]
+    (loop []
+      (let [changed (volatile! false)]
+        (loop [i (dec n)]
+          (when-not (neg? i)
+            (let [f (aget fa i) e (aget ea i) d (:d e) base (* 31 i)]
+              (dotimes [r 31] (aset now r (int 0)))
+              (when-not (:end f) (join! (inc i)))
+              (when-let [t (:to f)] (join! (at t)))
+              (doseq [t (:tos f)] (join! (at t)))
+              (let [w (if (and d (< (long d) 31)) (aget now (int d)) 64)]
+                (aset res i (int w))
+                (dotimes [r 31] (when (has? (:w e) r) (aset now r (int 0))))
+                (when (:form f) (doseq [[r k] (asked-by f e w)] (when (and (< (long r) 31) (> (long k) (aget now (int r)))) (aset now (int r) (int k))))))
+              (dotimes [r 31] (when-not (= (aget now r) (aget in (+ base r))) (aset in (+ base r) (aget now r)) (vreset! changed true))))
+            (recur (dec i))))
+        (when @changed (recur))))
+    res))
+
+(defn- narrowed "The items with a copy for each widening and mask of bits that nothing asks for." [fs es fact]
+  (let [^ints w (asked fs es)]
+    (vec (map-indexed (fn [i f]
+                        (let [[op a b c :as form] (:form f) k (aget w (int i)) n (count form)]
+                          (if (and form (not (:to f)) (reg a) (reg b) (not (has? own (first (reg a)))) (not (has? own (first (reg b)))) (pos? k)
+                                   (or (and (= n 3) (widenings op) (<= k (* 8 (long (first (widenings op)))))) (and (= n 3) (= 'mov op) (= 4 (second (reg a))) (<= k 32))
+                                       (and (= n 4) (= 'and op) (immediate c) (let [m (if (= 64 k) -1 (unchecked-dec (bit-shift-left 1 k)))] (= m (bit-and m (long (immediate c))))))))
+                            (fact (list 'mov (R (first (reg a)) 8) (R (first (reg b)) 8)))
+                            f)))
+                      fs))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; two instructions that are one
+
+(def ^:private inverse '{b.eq b.ne b.ne b.eq b.lt b.ge b.ge b.lt b.le b.gt b.gt b.le b.lo b.hs b.hs b.lo b.ls b.hi b.hi b.ls b.mi b.pl b.pl b.mi b.vs b.vc b.vc b.vs cbz cbnz cbnz cbz tbz tbnz tbnz tbz})
+
+(defn- paired
+  [fs es ^longs out fact]
+  (let [n (count fs)]
+    (loop [i 0 res []]
+      (if (>= i n)
+        res
+        (let [f (nth fs i) i1 (inc i) g (when (< i1 n) (nth fs i1)) [op a b c d] (:form f) [op1 a1 b1 c1 d1] (:form g) k (count (:form f)) k1 (count (:form g))
+              [r w] (reg a) gone? (fn [r] (or (not (has? (aget out i1) r)) (= r (first (reg a1)))))
+              plain (and g (:form f) (:form g) (not (:to f)) r (not (has? own r)))
+              ins (and plain (not (:to g)))
+              r1 (first (reg a1)) x? (fn [x] (= 8 (second (reg x)))) names-r? (fn [x] (= r (first (reg x))))]
+          (cond
+            ;; what cset says is asked at once
+            (and plain (= 'cset op) ('#{cbz cbnz} op1) (names-r? a1) (not (has? (aget out i1) r)) (symbol? b) (inverse (symbol (str "b." b))))
+            (let [cc (symbol (str "b." b))] (recur (+ i 2) (conj res (assoc g :form (list* (if (= 'cbnz op1) cc (inverse cc)) (drop 2 (:form g)))))))
+            ;; what cset says compared with 0, and that asked again or jumped on: the flags it was made of still stand, and are asked themselves
+            (and plain (= 'cset op) (= 'cmp op1) (= k1 3) (names-r? a1) (= 0 (immediate b1)) (symbol? b) (inverse (symbol (str "b." b))) (< (+ i 2) n)
+                 (let [h (nth fs (+ i 2)) o (aget out (+ i 2)) [op2 a2 b2] (:form h)]
+                   (and (not (has? o 32)) (or (not (has? o r)) (and (= 'cset op2) (names-r? a2))) (if (:to h) ('#{b.eq b.ne} op2) (and (= 'cset op2) (= 3 (count (:form h))) ('#{eq ne} b2))))))
+            (let [h (nth fs (+ i 2)) [op2 a2 b2] (:form h) as? (or (= 'b.ne op2) (= 'ne b2) (mutant? "peep-truth-turned")) cc (symbol (str "b." b)) cc (if as? cc (inverse cc))]
+              (recur (+ i 3) (conj res (if (:to h) (assoc h :form (list* cc (rest (:form h)))) (fact (list 'cset a2 (symbol (subs (name cc) 2))))))))
+            (and g (= 'cmp op) (= k 3) (= 0 (immediate b)) r (:to g) ('#{b.eq b.ne} op1) (not (has? (aget out i1) 32)))
+            (recur (+ i 2) (conj res (assoc g :form (list* (if (= 'b.eq op1) 'cbz 'cbnz) a (rest (:form g))))))
+            ;; a load and its widening
+            (and ins ('#{ldr ldrb ldrh} op) (= k 3) (not (slot-key b)) ('{sxtw 4 sxth 2 sxtb 1} op1) (= ('{sxtw 4 sxth 2 sxtb 1} op1) (or (sizes op) w)) (x? a1) (names-r? b1) (gone? r))
+            (recur (+ i 2) (conj res (fact (list ('{sxtw ldrsw sxth ldrsh sxtb ldrsb} op1) a1 b))))
+            ;; a shift, or a product, and the sum that takes it
+            (and ins (= 'lsl op) (= k 4) (= 8 w) (immediate c) ('#{add orr eor and sub} op1) (= k1 4) (x? a1) (reg b1) (reg c1) (names-r? c1) (not (names-r? b1)) (gone? r) (not (contains? '#{SP* sp CALLER* FP*} (second b1))))
+            (recur (+ i 2) (conj res (fact (list op1 a1 b1 b (list 'shift 'lsl c)))))
+            (and ins (= 'lsl op) (= k 4) (= 8 w) (immediate c) ('#{add orr eor and} op1) (= k1 4) (x? a1) (reg b1) (reg c1) (names-r? b1) (not (names-r? c1)) (gone? r))
+            (recur (+ i 2) (conj res (fact (list op1 a1 c1 b (list 'shift 'lsl c)))))
+            (and ins (= 'mul op) (= 8 w) ('#{add sub} op1) (= k1 4) (x? a1) (reg b1) (reg c1) (names-r? c1) (not (names-r? b1)) (gone? r) (not (contains? '#{SP* sp CALLER* FP*} (second b1))))
+            (recur (+ i 2) (conj res (fact (list (if (= 'add op1) 'madd 'msub) a1 b c b1))))
+            (and ins (= 'mul op) (= 8 w) (= 'add op1) (= k1 4) (x? a1) (reg b1) (reg c1) (names-r? b1) (not (names-r? c1)) (gone? r))
+            (recur (+ i 2) (conj res (fact (list 'madd a1 b c c1))))
+            ;; a sum of two registers that one access takes
+            (and ins (rule? "addresses") (= 'add op) (= 8 w) (<= 4 k 5) (reg b) (reg c) (= 8 (second (reg c))) (not (contains? '#{SP* sp CALLER* FP*} (second b))) (not (has? own (first (reg b))))
+                 (or (contains? loads op1) (stores op1)) (not (str/starts-with? (name op1) "ldu")) (not (str/starts-with? (name op1) "stu")) (= k1 3) (near-mem b1) (= r (first (near-mem b1))) (= 0 (second (near-mem b1)))
+                 (if (stores op1) (and (not= r r1) (not (has? (aget out i1) r))) (gone? r))
+                 (or (= k 4) (and (= 'shift (first d)) (= 'lsl (second d)) (= (immediate (nth d 2)) ({1 0 2 1 4 2 8 3} (or (sizes op1) (second (reg a1)) (if (= '(reg wzr) a1) 4 8)))))))
+            (recur (+ i 2) (conj res (fact (list op1 a1 (apply list 'mem b c (when (and (= k 5) (not= 0 (immediate (nth d 2)))) [d]))))))
+            :else (recur i1 (conj res f))))))))
+
+(defn- width-of "How many bytes of memory an access' instruction reads or writes." [[op a]]
+  (let [o (name op) w (if (or (= 'wzr (second a)) (= 4 (second (reg a)))) 4 8)]
+    (cond (= 'stp op) (* 2 w) (str/ends-with? o "sw") 4 (str/ends-with? o "b") 1 (str/ends-with? o "h") 2 :else w)))
+
+(defn machine "What peep/look takes; reach is how far into the frame's memory an access may name a place." [reach]
+  {:access (fn [form] (when (some #(and (mem %) (not (true-slot %))) (rest form)) (width-of form)))
+   ;; (from or to a slot, or the register that holds it: `forward` makes the one of the other, the statement's register being unknown here)
+   :given (fn [[op a b & more]] (let [reg? (fn [x] (and (seq? x) (= 'reg (first x))))] (and ('#{ldr mov str} op) (reg? a) (nil? more) (or (reg? b) (immediate b) (true-slot b)))))
+   :effects effects* :own own :flags F :kept (apply bits (range 19 29)) :renamed renamed :names names :scratch [9 10 11 12 13 14 15 0 1 2 3 4 5 6 7]
+   :copy (fn [form] (when (and (= 'mov (first form)) (= 3 (count form)) (= 8 (second (reg (second form))))) (when-let [[r w] (reg (nth form 2))] (when (= 8 w) r))))
+   :pure (fn [form] (or (not (some mem (rest form))) (and (= 'ldr (first form)) (slot-key (nth form 2)))))
+   ;; as peep's: `movz x9, #0; cbz x9, L`
+   :decided (fn [fs i] (let [[c j] (when (pos? (long i)) [(:form (nth fs (dec (long i)))) (:form (nth fs i))]) k (when (and ('#{mov movz} (first c)) (= 3 (count c))) (immediate (nth c 2)))]
+                         (when (and k (= (second c) (second j)) (= 8 (second (reg (second c))))) (case (first j) cbz (zero? (long k)) cbnz (not (zero? (long k))) nil))))
+   :all-effects (fn [fs] (mapv peep/effects fs))
+   :forward (fn [fs es out fact] (forward fs es out fact reach)) :narrowed narrowed :paired paired :tidied (fn [fs _ _ _] fs)
+   :jmp 'b :ret 'ret :to '(b T) :inverse inverse :end-worth (constantly 1)})

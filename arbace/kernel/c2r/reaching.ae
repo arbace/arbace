@@ -1,0 +1,62 @@
+(ns arbace.kernel.c2r.reaching
+  "Which writes of a local may be what a read of it finds (doc/core/SPEC.md §15.83): the ways through a raised function's regions, joined, loops and labels gone round until
+  nothing new comes. Of an operation not known here, that it may run or not: a write too many makes an answer unknown, one too few would leave the value beside the pointer,
+  not the answer, to say that nothing is known."
+  (:require [arbace.kernel :as k]
+            [arbace.kernel.cfacts :as facts :refer [attrs regions oname un]]))
+
+(defn- ops-in [r] (filterv k/op? (facts/region-ops r)))
+(defn- join "Two states, sets of writes, nil where nothing comes." [a b] (cond (nil? a) b (nil? b) a :else (into a b)))
+
+(defn reaching
+  "{ID #{WRITE ..}} of each operation of the function OP that something comes to: the writes that may be the last before it. WRITE (fn [OP]) what an operation writes, nil nothing;
+  :entry stands for the function's start. JUMPS (fn [OP]) the labels an operation that is no `goto` may go to, NORET? whether a call never returns,
+  SURE (fn [OP]) true or false of an `if` whose condition is that by itself, nil of another: the other arm has nothing then but by a label;
+  UNRUN? whether nothing in a `sizeof` runs: it does where the size is no constant, `sizeof (int[(p = q, n)])`."
+  [op write jumps noret? unrun? & [sure]]
+  (let [at (java.util.HashMap.) labels (atom {}) any (atom nil) breaks (atom ()) nexts (atom ())
+        to! (fn [frames s] (swap! frames (fn [[f & more]] (cons (join f s) more))))
+        framed (fn [frames f] (swap! frames conj nil) (let [r (f) x (first @frames)] (swap! frames rest) [r x]))]
+    (letfn [(ops! [os s head] (reduce (fn [s o] (op! o s head)) s os))
+            (part! [r s] (if r (ops! (ops-in r) s nil) s))
+            (loop! [o s]
+              (let [[ri rc rs rb] (regions o) once? (= 'do-while (un (:c.head (attrs o)))) asks? (boolean (and rc (seq (ops-in rc))))
+                    ;; (`do .. while (0)` has one turn)
+                    zero? (let [l (last (remove #(= "scf.yield" (oname %)) (if rc (ops-in rc) [])))] (boolean (and once? l (= "core.lit" (oname l)) (= 0 (un (:c.form (attrs l)))))))
+                    s0 (part! ri s)
+                    turn (fn [e] ; [what leaves by the condition, what begins the next turn]
+                           (if once?
+                             (let [[b n] (framed nexts #(part! rb e)) c (part! rc (join b n))] [c (when-not zero? c)])
+                             (let [c (part! rc e) [b n] (framed nexts #(part! rb c))] [(when asks? c) (part! rs (join b n))])))
+                    [out left] (framed breaks (fn [] (loop [e s0] (let [[out back] (turn e) e2 (join e back)] (if (= e e2) out (recur e2))))))]
+                (join out left)))
+            (op! [o s head]
+              ;; (what nothing comes to is gone through all the same, for the labels and cases in it)
+              (when s
+                (.put at (:id (k/op-opts o)) (join (.get at (:id (k/op-opts o))) s))
+                (doseq [l (jumps o)] (swap! labels update l join s)))
+              (let [rs (regions o)
+                    s (case (oname o)
+                        "core.query" (if (unrun? o) s (reduce (fn [s r] (join s (part! r s))) s rs))
+                        "scf.if" (let [[a b] rs t (when sure (sure o))] (join (part! a (when-not (false? t) s)) (if b (part! b (when-not (true? t) s)) (when-not (true? t) s))))
+                        ("scf.and" "scf.or") (loop [rs rs s s out s] (if-let [r (first rs)] (let [s (part! r s)] (recur (rest rs) s (join out s))) out))
+                        "scf.for" (loop! o s)
+                        "scf.switch" (let [marks (fn marks [os] (some #(or (= "scf.default" (oname %)) (and (= "scf.scope" (oname %)) (some marks (map ops-in (regions %))))) os))
+                                           [end left] (framed breaks #(reduce (fn [e r] (ops! (ops-in r) e s)) nil rs))]
+                                       (join (join end left) (when-not (some marks (map ops-in rs)) s)))
+                        ("scf.case" "scf.default") (join s head)
+                        "scf.scope" (reduce (fn [s r] (ops! (ops-in r) s head)) s rs)
+                        ("scf.stmt-expr" "scf.comma" "scf.cleanup") (reduce (fn [s r] (part! r s)) s rs)
+                        "scf.break" (do (when s (to! breaks s)) nil)
+                        "scf.continue" (do (when s (to! nexts s)) nil)
+                        "core.return" nil
+                        "cf.br" (do (when s (swap! labels update (facts/label-of o) join s)) nil)
+                        "cf.indirect-br" (do (when s (swap! any join s)) nil)
+                        "cf.label" (join (join s (get @labels (facts/label-of o))) @any)
+                        (reduce (fn [s r] (join s (part! r s))) s rs))]
+                (cond (nil? s) nil (noret? o) nil :else (if-let [w (write o)] #{w} s))))]
+      (loop [was nil]
+        (reset! breaks ()) (reset! nexts ())
+        (doseq [r (regions op)] (ops! (ops-in r) #{:entry} nil))
+        (let [now [@labels @any]] (when (not= was now) (recur now))))
+      (into {} at))))

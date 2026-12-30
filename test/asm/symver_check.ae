@@ -1,0 +1,99 @@
+(ns asm.symver-check
+  "bin/repr-asm symver-check (korc-1226; doc/core/KERNEL-HOST-SURVEY.md §7): arbace.asm.symver on texts of our own (test/asm/symver/texts.txt) against the numbers a kernel's genksyms gave them (want.txt, by record.sh), what is
+  refused by name, the command kbuild asks with, the way from such a command and an object to the numbers, and mutants of the source, each of which must be seen."
+  (:require [asm.commands :refer [command-of]]
+            [arbace.asm.gccas :as gccas]
+            [arbace.asm.made :as made]
+            [arbace.asm.amd64.obj :as obj]
+            [arbace.asm.symver :as symver]
+            [arbace.string :as str]))
+
+(defn- texts [root] (for [[t l] (partition 2 (str/split-lines (slurp (str root "/test/asm/symver/texts.txt"))))] [(subs t 4) (str/replace (if (str/starts-with? l "# ") (str/replace l "~" "\n") l) #"\bX\((\w+)\)" "__GENKSYMS_EXPORT_SYMBOL($1);")]))
+(defn- said [root] (str/join (for [[t l] (texts root)] (str "--- " t "\n" (try (symver/lines (symver/versions (symver/text-tokens l))) (catch Throwable e (str "threw " (ex-message e) "\n")))))))
+(defn- written [l nm] (some (fn [[n t]] (when (= n nm) t)) (:exports (symver/unit (symver/text-tokens l) (fn [s] (let [b (StringBuilder.)] (symver/written s #(.append b (str % " "))) (str b)))))))
+(defn- refusal [f] (try (f) "nothing" (catch arbace.lang.ExceptionInfo e (name (or (:symver/refused (ex-data e)) "?")))))
+(defn- of [l] #(symver/versions (symver/text-tokens l)))
+
+(def ^:private numbers "How many numbers want.txt has: a text gone there and among the texts would be missed by nobody." 99)
+
+(defn- put! [^String f text & [run?]] (spit f text) (when run? (.setExecutable (java.io.File. f) true)))
+(defn- exporter "An object that exports the names NMS, in their order, as kbuild marks them." ^bytes [work nms]
+  (put! (str work "/x.s") (str "\t.text\n" (str/join (for [n nms] (str "\t.globl __export_symbol_" n "\n__export_symbol_" n ":\n\tnop\n"))) "\t.globl other\nother:\n\tnop\n"))
+  (:bytes (obj/assemble-file (str work "/x.s") {})))
+
+(defn- by-command
+  "Rows [WHAT OURS WANT] of the way from an object and a command to the numbers, in the directory WORK: `mast` there is a compiler that gives back a text of ours, `reef` one that ends badly behind it. H: the host of our preprocessor."
+  [work h]
+  (let [ex (fn [n] (str "__GENKSYMS_EXPORT_SYMBOL(" n ");")) unit (str "int knot; " (ex "knot") " int bend(int a); " (ex "bend") "\n")
+        ask (fn [h cc names & [more]] (try (symver/of-command h work (merge {:cc cc} more) (exporter work names)) (catch arbace.lang.ExceptionInfo e (:symver/refused (ex-data e)))))
+        both (symver/lines (symver/versions (symver/text-tokens unit))) made {:before "int knot; int bend(int a); int hitch;\n" :say "s/^.* __export_symbol_\\(.*\\)$/__GENKSYMS_EXPORT_SYMBOL(\\1);/p"}
+        compiler (fn [end] (str "#!/bin/sh\ncase \" $* \" in *' -Wp,'*) echo asked for a list; exit 3 ;; *' -xc - '*) in=- ;; *) in=unit.c ;; esac\nwhile [ $# -gt 1 ]; do shift; done\ncat $in > \"$1\"\n" end))]
+    (put! (str work "/unit.c") unit) (put! (str work "/bad.c") (str unit "#error no such knot\n")) (put! (str work "/mast") (compiler "") true) (put! (str work "/reef") (compiler "echo adrift; exit 1\n") true)
+    [["nothing exported" (ask nil "./reef -E unit.c" []) ""]
+     ["the exports in nm's order" (symver/exported (exporter work ["reef" "knot" "bend"])) ["bend" "knot" "reef"]]
+     ["the compiler's text" (ask nil "./mast -E -Wp,-MMD,x.d unit.c" ["knot" "bend"]) both] ["our preprocessor's" (ask h "gcc -E unit.c" ["knot" "bend"]) both]
+     ["an export the source doesn't have" (ask nil "./mast -E unit.c" ["knot" "bend" "hitch"]) :undefined] ["and with our preprocessor" (ask h "gcc -E unit.c" ["knot" "bend" "hitch"]) :undefined]
+     ["a compiler that ends badly" (ask nil "./reef -E unit.c" ["knot"]) :text] ["an error in the text" (ask h "gcc -E bad.c" ["knot"]) :text]
+     ["an assembler's unit, in nm's order" (ask nil "./mast -E" ["knot" "bend"] made) (symver/lines (symver/versions (symver/text-tokens (str (:before made) (ex "bend") (ex "knot")))))]
+     ["and with our preprocessor, too" (ask h "gcc -E" ["knot" "bend"] made) (symver/lines (symver/versions (symver/text-tokens (str (:before made) (ex "bend") (ex "knot")))))]]))
+
+(def ^:private refusals
+  [["a name nobody declares" (of "int a; __GENKSYMS_EXPORT_SYMBOL(b);") "undefined"] ["a name whose declaration wasn't understood" (of "_Atomic int a; __GENKSYMS_EXPORT_SYMBOL(a);") "undefined"]
+   ["a member that isn't understood" (of "struct s { __extension__ int a; } b; int c; __GENKSYMS_EXPORT_SYMBOL(c);") "syntax"]
+   ["a name behind a function's in one declaration" (of "int f(int a), b; __GENKSYMS_EXPORT_SYMBOL(b);") "several"] ["a name behind another of a type's typeof" (of "typeof(int) a, b; __GENKSYMS_EXPORT_SYMBOL(b);") "several"]])
+
+(def ^:private mutants
+  [["a tag written out each time" "(if (.containsKey seen w) (short w) (all w))" "(all w)"]
+   ["the unit's own types written out" "(if own? (unknown! s) (s as))" "(s as)"]
+   ["a type nobody declares left as its name" "(.add \"{\") (.add \"UNKNOWN\") (.add \"}\")" "(.add \"\")"]
+   ["the second declaration of a name taken" "(when-not (.get names nm) (.put names nm (Sym. kind nm d)))" "(.put names nm (Sym. kind nm d))"]
+   ["parameters named" "(case where :parameter nil :member" "(case where :nowhere nil :member"]
+   ["restrict kept" "\"auto\" \"restrict\"" "\"auto\""]
+   ["an enumerator in brackets by its name" "\"[\" (do (phrase! (put o))" "\"[\" (do (phrase! #(.add o %))"]
+   ["an enumerator's number from the start" "(recur base (long k))" "(recur nil (long k))"]
+   ["an enumerator in an attribute by its name" "(.add ^ArrayList o (step!)) (phrase! (put o))))" "(.add ^ArrayList o (step!)) (phrase! #(.add ^ArrayList o %))))"]
+   ["a tag that is an enumerator's by its name" "(when nm (.add as (constant nm)))" "(when nm (.add as nm))"]
+   ["a width that is an enumerator's by its name" "(value! (put o))) (attributes! o)" "(value! #(.add o %))) (attributes! o)"]
+   ["typeof's bracket always kept" "(when-not (name? w) (.remove o (int k)))" "nil"]
+   ["a typeof's type by its words" "(cond (nil? w) (bad! \"the text ends\")" "(cond (nil? w) (bad! \"the text ends\") true (phrase! (put o))"]
+   ["C's signs all whole" "[=<>+*/%&^|-]=|." "[=<>+*/%&^|!-]=|\\+\\+|."]
+   ["a suffix of three letters" "(?:[uU][lL]?|[lL][uU]?)?" "[uUlL]*"]
+   ["a declaration not understood the end of the text" "(loop [] (when-not (contains? #{nil \";\" \"}\"} (step!)) (recur)))" "(while (step!))"]
+   ["an initializer's words kept" "(when (= \"=\" (peek!)) (step!) (value! skip))" "(when (= \"=\" (peek!)) (step!) (value! (put d)))"]
+   ["a member's name that is an enumerator's" ":member (.add o (constant w))" ":member (.add o w)"]
+   ["no blank behind the last word" "(str w \" \")" "(str w)"]
+   ["one spelling of typeof less" "#{\"typeof\" \"__typeof\" " "#{\"typeof\" "]
+   ["a number in capitals not read" "0[xX][0-9a-fA-F]+" "0[x][0-9a-f]+"]])
+
+(def ^:private on-the-way
+  ;; as the mutants, of the way from a command to its numbers
+  [["an export the source doesn't have passed over" "(when (seq more) (refuse :undefined (str \"exported by the object" "(when nil (refuse :undefined (str \"exported by the object"]
+   ["the exports in the object's order" "(seq (sort (keep #(second (re-matches #\"__export_symbol_" "(seq (identity (keep #(second (re-matches #\"__export_symbol_"]
+   ["the preprocessor's errors not heard" "(when (or (seq (:errors r)) (:panic r))" "(when (:panic r)"]
+   ["the compiler's bad end not heard" "(when-not (zero? (.waitFor p))" "(when (neg? (.waitFor p))"]
+   ["the compiler's list of what it read written" "(str/replace cc #\" -Wp,-MM?D,\\S+\" \"\")" "cc"]])
+
+(defn -main [root work]
+  (let [h (gccas/host "amd64") way #(by-command work h) wrong (fn [] (try (doall (remove (fn [[_ a b]] (= a b)) (way))) (catch Exception e [["the way" (str "threw " (ex-message e)) nil]])))
+        titles (fn [t] (map second (re-seq #"(?m)^--- (.*)$" t))) want (slurp (str root "/test/asm/symver/want.txt")) bad (atom 0) fail (fn [& xs] (swap! bad inc) (println (str "FAIL symver-check " (str/join xs)))) f (str root "/arbace/asm/symver.ae") s (slurp f) got (said root)]
+    (doseq [[[t l] [a b]] (map vector (texts root) (map vector (rest (str/split want #"(?m)^--- ")) (rest (str/split got #"(?m)^--- "))))
+            [x y] (map vector (concat (str/split-lines a) (repeat nil)) (concat (str/split-lines b) [nil])) :when (not= x y)]
+      (fail t ": " x ", ours " y ": " (when-let [n (second (re-find #"SYMVER (\S+)" (str y)))] (written l n))))
+    (when (not= (map first (texts root)) (titles want)) (fail "want.txt has other texts than texts.txt"))
+    (when (not= numbers (count (re-seq #"#SYMVER" want))) (fail "want.txt has not its " numbers " numbers"))
+    (when (and (not= got want) (zero? (long @bad))) (fail "other answers than want.txt's"))
+    (doseq [[what a b] (wrong)] (fail what ": " (pr-str a) ", not " (pr-str b)))
+    (doseq [[what g cls] refusals :let [r (refusal g)]] (when (not= r cls) (fail what ": refused as " r)))
+    ;; the commands kbuild asks with, as the small project test/asm/commands says them
+    (let [of (command-of root) cc "/x/gcc -E -Iours -DUNIT='\"u\"' src/d/u.c" c (symver/command (of "d/u.o")) s (symver/command (of "d/s.o"))]
+      (when (not= {:object "d/u.o" :to "d/u.said" :cc cc} c) (fail "the command for a C unit: " (pr-str c)))
+      (when (not= {:object "d/s.o" :to "d/s.said" :cc "/x/gcc -E -Iours" :before "// ours\n#include <ours/types.h>\n"} (dissoc s :say)) (fail "the command for an assembler's unit: " (pr-str s)))
+      (when (not= "OURS(one_2);\n" (when (:say s) (made/sed (:say s) "0 r __export_symbol_one_2\n0 T other\n"))) (fail "the line made of an export"))
+      (doseq [[t what] [["d/other.o" "an option of the tool's"] ["d/unasked.o" "another question than for exports"]]] (when (symver/command (of t)) (fail what " taken"))))
+    ;; a planted fault is caught only where the rules as they are were right
+    (if (pos? (long @bad)) (fail "the controls weren't asked")
+    (doseq [[what a b way?] (concat mutants (map #(conj % true) on-the-way))]
+      (if (not= 1 (dec (count (str/split s (re-pattern (java.util.regex.Pattern/quote a)) -1)))) (fail "control: " what ": its words don't stand in the source once")
+          (do (load-string (str/replace s a b)) (when (if way? (empty? (wrong)) (= want (said root))) (fail "control: " what ": not caught")) (load-string s)))))
+    (println (str "symver-check: " (count (re-seq #"#SYMVER" want)) " numbers as genksyms', " (count (way)) " answers to commands, " (count refusals) " refusals, " (+ (count mutants) (count on-the-way)) " mutants: " (if (zero? (long @bad)) "ok" (str @bad " failed"))))
+    (flush) (shutdown-agents) (System/exit (if (zero? (long @bad)) 0 1))))

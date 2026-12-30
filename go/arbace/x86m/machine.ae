@@ -1,0 +1,398 @@
+;; Package x86m is a small PC around x86i's supervisor mode (doc/asm/KERNEL-EMU-SURVEY.md): one processor, memory, a 16550A, a pair of
+;; 8259A, an 8254, a local APIC, when asked for a virtio disk and a CMOS clock, and the part of KVM's paravirtual interface a guest's kernel asks for, as the kernel demo's reference
+;; monitor gives them. Its time is the count of the instructions executed, so that every run of a kernel is the same. No Linux process, no
+;; host device and no host clock is behind it.
+(in-ns 'go.arbace.x86m) (go/file "machine.go" :doc "Package x86m is a small PC around x86i's supervisor mode (doc/asm/KERNEL-EMU-SURVEY.md): one processor, memory, a 16550A, a pair of\n8259A, an 8254, a local APIC, when asked for a virtio disk and a CMOS clock, and the part of KVM's paravirtual interface a guest's kernel asks for, as the kernel demo's reference\nmonitor gives them. Its time is the count of the instructions executed, so that every run of a kernel is the same. No Linux process, no\nhost device and no host clock is behind it.\n" :imports [
+
+
+    ^{:line 8} [binary "encoding/binary"]
+    ^{:line 9} [fmt "fmt"]
+    ^{:line 10} [bits "math/bits"]
+    ^{:line 11} [strconv "strconv"]
+    ^{:line 12} [strings "strings"]
+
+    ^{:line 14} [x86i "arbace/x86i"]])
+
+
+
+(go/type Config "Config is a machine's.\n" (struct
+    ^{:line 19 :tag int} MemMiB
+    ^{:line 20 :tag uint64} TSCkHz ; the time stamp counter's rate: an instruction is one of its ticks
+    ^{:line 21 :tag uint64} Wall ; the wall clock at the start, seconds since 1970
+    ^{:line 22 :tag uint64} Seed ; rdrand's and rdseed's
+    ^{:line 23 :tag (slice CpuidRow)} Cpuid ; the processor's (ReadCpuid)
+    ^{:line 24 :tag (func [^byte b])} Out
+    ^{:line 25 :tag bool} Serial ; the serial line raises its interrupts
+    ^{:line 26 :tag bool} RTC ; a CMOS clock (rtc.go)
+    ^{:line 27 :tag (func [^string s])} Log)) ; each access to a device, when set
+
+
+
+(go/type CpuidRow "CpuidRow is a row of cpuid's answers: Flags bit 0, that the subleaf counts.\n" (struct ^uint32 Leaf ^uint32 Sub ^uint32 Flags ^uint32 A ^uint32 B ^uint32 C ^uint32 D))
+
+
+(go/type Machine "Machine is the board x86i's processor is plugged into (x86i.Board).\n" (struct
+    ^{:line 35} Config
+    ^{:line 36 :tag (* x86i/CPU)} CPU
+    ^{:line 37 :tag (slice byte)} Mem
+    ^{:line 38 :tag uart} uart
+    ^{:line 39 :tag (array 2 pic)} pic
+    ^{:line 40 :tag pit} pit
+    ^{:line 41 :tag apic} apic
+    ^{:line 42 :tag rtc} rtc
+    ^{:line 43 :tag (* disk)} disk ; nil: none (disk.go)
+    ^{:line 44 :tag (map uint32 uint64)} msrs
+    ^{:line 45 :tag (map uint32 uint64)} kvm ; KVM's own model registers, as written
+    ^{:line 46 :tag uint64} Last ; what a device's memory gave last (the comparison with a real processor hands it on)
+    ^{:line 47 :tag uint64} rng
+    ^{:tag (func [^bool port ^uint64 at ^int size ^uint64 v]) :doc "OnOut, when not nil, is told each store to a device's memory and each write to a port, but the bytes that the serial line sends.\n"} OnOut))
+
+
+
+^{:go/end 63} (go/func New "New is a machine with its memory zero, its processor not started (Boot).\n" ^{:tag (* Machine)} [^Config cfg]
+  (let [m (addr (lit Machine :Config cfg :Mem (make (slice byte) (<< (.-MemMiB cfg) 20)) :kvm (lit (map uint32 uint64)) :rng (.-Seed cfg)))]
+    (set! (.-CPU m) (x86i/NewSys m))
+    (set! (.-msrs m) (lit (map uint32 uint64)))
+    (range [n v knownMSRs]
+      (aset (.-msrs m) n v))
+
+    (set! (values (.-base (aget (.-pic m) 0)) (.-base (aget (.-pic m) 1))) (values 8 0x70))
+    (.reset (.-apic m))
+    (.reset (.-rtc m))
+    (set! (.-irqs (.-uart m)) (.-Serial cfg))
+    ^{:line 62} m))
+
+
+^{:go/end 65} (go/method now ^uint64 [^{:tag (* Machine)} m] (.TSC (.-Sys (.-CPU m))))
+
+^{:go/end 71} (go/method log [^{:tag (* Machine)} m ^string f & ^{:tag (slice any)} a]
+  (when (!= ^{:go/via [Config]} (.-Log m) nil)
+    (^{:go/via [Config]} (.-Log m) (+ (fmt/Sprintf "%d %x " (.now m) (.-RIP (.-CPU m))) (fmt/Sprintf f (spread a))))))
+
+
+
+
+^{:go/end 79} (go/method Page "Page is the memory's page at pa (x86i.Board).\n" ^{:tag (slice byte)} [^{:tag (* Machine)} m ^uint64 pa]
+  (when (or (> (+ pa 4096) (conv uint64 (len (.-Mem m)))) (< (+ pa 4096) pa))
+    (return nil))
+
+  (subslice (.-Mem m) pa (+ pa 4096) (+ pa 4096)))
+
+
+
+^{:go/end 93} (go/method Load "Load and Store reach what is not memory: the local APIC's page; elsewhere nothing answers, ones are read.\n" ^uint64 [^{:tag (* Machine)} m ^uint64 pa ^int size]
+  (let [v (>> (bit-not (conv uint64 0)) (- 64 (* 8 size)))]
+    (cond (and (!= (.-disk m) nil) (== (bit-and-not pa 4095) diskAddr))
+      (set! v (conv uint64 (.read (.-disk m) (bit-and pa 4095) size)))
+      (== (bit-and-not pa 4095) apicBase) (do
+        (set! v (.apicRead m (bit-and-not (bit-and pa 4095) 3)))
+        (set! v (bit-and (>> v (* 8 (bit-and pa 3))) (>> (bit-not (conv uint64 0)) (- 64 (* 8 size)))))))
+
+    (.log m "load %#x size %d = %#x" pa size v)
+    (set! (.-Last m) v)
+    ^{:line 92} v))
+
+
+^{:go/end 104} (go/method Store [^{:tag (* Machine)} m ^uint64 pa ^int size ^uint64 v]
+  (.log m "store %#x size %d = %#x" pa size v)
+  (when (!= (.-OnOut m) nil)
+    (.OnOut m false pa size v))
+
+  (cond (and (!= (.-disk m) nil) (== (bit-and-not pa 4095) diskAddr))
+    (when [err (.write (.-disk m) (bit-and pa 4095) (conv uint32 v))] (!= err nil)
+      (.Stop (.-Sys (.-CPU m)) (+ "the disk: " (.Error err))))
+
+    (and (== (bit-and-not pa 4095) apicBase) (== size 4))
+    (.apicWrite m (bit-and pa 4095) (conv uint32 v))))
+
+
+
+^{:go/end 124} (go/method In ^uint64 [^{:tag (* Machine)} m ^uint16 port ^int size]
+  (let [v (>> (bit-not (conv uint64 0)) (- 64 (* 8 size)))]
+    (switch
+      (case [(!= size 1)])
+      (case [(and (>= port 0x3f8) (< port 0x400))]
+        (set! v (conv uint64 (.read (.-uart m) (- port 0x3f8))))
+        (.serial m))
+      (case [(or (== port 0x20) (== port 0x21))]
+        (set! v (conv uint64 (.read (aget (.-pic m) 0) (bit-and port 1)))))
+      (case [(or (== port 0xa0) (== port 0xa1))]
+        (set! v (conv uint64 (.read (aget (.-pic m) 1) (bit-and port 1)))))
+      (case [(and (>= port 0x40) (< port 0x43))]
+        (set! v (conv uint64 (.read (.-pit m) (conv int (- port 0x40)) (.now m) ^{:go/via [Config]} (.-TSCkHz m)))))
+      (case [(and ^{:go/via [Config]} (.-RTC m) ^:go/paren (or (== port 0x70) (== port 0x71)))]
+        (set! v (conv uint64 (.read (.-rtc m) port)))))
+
+    (.log m "in %#x size %d = %#x" port size v)
+    ^{:line 123} v))
+
+
+^{:go/end 131} (go/method serial [^{:tag (* Machine)} m]
+  (when (.rises (.-uart m))
+    (.raise (aget (.-pic m) 0) 4)
+    (set! (.-Attn (.-Sys (.-CPU m))) true)))
+
+
+
+^{:go/end 155} (go/method Out [^{:tag (* Machine)} m ^uint16 port ^int size ^uint64 v]
+  (.log m "out %#x size %d = %#x" port size v)
+  (let [(values b out) (values (conv uint8 v) false)]
+    (switch
+      (case [(!= size 1)])
+      (case [(and (>= port 0x3f8) (< port 0x400))]
+        (let [(values c sent) (.write (.-uart m) (- port 0x3f8) b)]
+          (set! out sent)
+          (when (and sent (!= (.-Out (.-Config m)) nil))
+            ((.-Out (.-Config m)) c)))
+
+        (.serial m))
+      (case [(or (== port 0x20) (== port 0x21))]
+        (.write (aget (.-pic m) 0) (bit-and port 1) b)
+        (set! (.-Attn (.-Sys (.-CPU m))) true))
+      (case [(or (== port 0xa0) (== port 0xa1))]
+        (.write (aget (.-pic m) 1) (bit-and port 1) b)
+        (set! (.-Attn (.-Sys (.-CPU m))) true))
+      (case [(and (>= port 0x40) (< port 0x44))]
+        (.write (.-pit m) (conv int (- port 0x40)) b (.now m))
+        (set! (.-Attn (.-Sys (.-CPU m))) true))
+      (case [(and ^{:go/via [Config]} (.-RTC m) ^:go/paren (or (== port 0x70) (== port 0x71)))]
+        (.write (.-rtc m) port b)))
+
+    (when (and (not out) (!= (.-OnOut m) nil))
+      (.OnOut m true (conv uint64 port) size v))))
+
+
+
+
+^{:go/end 166} (go/method Cpuid "Cpuid is the recorded processor's answer: the row of the leaf (and of the subleaf, where it counts), zeros without one.\n" [^{:tag (* Machine)} m ^uint32 leaf ^uint32 sub] :results [^uint32 a ^uint32 b ^uint32 c ^uint32 d]
+  (range [i (.-Cpuid (.-Config m))]
+    (let [r (addr (aget (.-Cpuid (.-Config m)) i))]
+      (when (and (== (.-Leaf r) leaf) ^:go/paren (or (== (bit-and (.-Flags r) 1) 0) (== (.-Sub r) sub)))
+        (return (.-A r) (.-B r) (.-C r) (.-D r)))))
+
+
+  (return 0 0 0 0))
+
+
+
+^{:go/end 193} (go/func ReadCpuid "ReadCpuid reads a record of cpuid: a row a line, LEAF SUBLEAF FLAGS EAX EBX ECX EDX in hexadecimal, # a comment.\n" [^string text] :results [(slice CpuidRow) error]
+  (let [^{:tag (slice CpuidRow)} out (zero (slice CpuidRow))]
+    (range [i l (strings/Split text "\n")]
+      (when [(set! l (strings/TrimSpace l))] (or (== l "") (== (aget l 0) \#))
+        (continue))
+
+      (let [f (strings/Fields l)]
+        (when (!= (len f) 7)
+          (return nil (fmt/Errorf "line %d: seven numbers, not %q" (+ i 1) l)))
+
+        (let [^{:tag (array 7 uint32)} v (zero (array 7 uint32))]
+          (range [k x f]
+            (let [(values n err) (strconv/ParseUint x 16 32)]
+              (when (!= err nil)
+                (return nil (fmt/Errorf "line %d: %v" (+ i 1) err)))
+
+              (aset v k (conv uint32 n))))
+
+          (set! out (append out (lit CpuidRow (aget v 0) (aget v 1) (aget v 2) (aget v 3) (aget v 4) (aget v 5) (aget v 6)))))))
+
+    (when (== (len out) 0)
+      (return nil (fmt/Errorf "no row")))
+
+    (return out nil)))
+
+
+
+
+(go/var ^{:doc "knownMSRs are the model registers that hold what is written, with KVM's value at the start for the recorded processor (an AMD family\n19h's); another one is unknown, and the machine stops at it by name.\n"} knownMSRs (lit (map uint32 uint64)
+    ^{:line 198} [0x3b 0] ; TSC_ADJUST
+    ^{:line 199} [0x48 0] ; SPEC_CTRL
+    ^{:line 200} [0x8b 0x1000065] ; the microcode's level
+    ^{:line 201} [0x10a 0x400000000c000069] ; ARCH_CAPABILITIES
+    ^{:line 202} [0xc0010114 0] ; VM_CR
+    ^{:line 203} [0xc0010015 0x1000000] ; HWCR: the TSC counts at the base frequency
+    ^{:line 204} [0xc0010200 0] [0xc0010201 0] [0xc0010202 0] [0xc0010203 0] [0xc0010204 0] [0xc0010205 0] ; the performance counters
+    ^{:line 205} [0xc0010206 0] [0xc0010207 0] [0xc0010208 0] [0xc0010209 0] [0xc001020a 0] [0xc001020b 0]
+    ^{:line 206} [0x17a 0] ; MCG_STATUS: no machine check
+    ^{:line 207} [0x200 0] [0x201 0] [0x202 0] [0x203 0] [0x204 0] [0x205 0] ; the memory types by ranges (MTRR), which no access here asks for
+    ^{:line 208} [0x206 0] [0x207 0] [0x208 0] [0x209 0] [0x20a 0] [0x20b 0] [0x20c 0] [0x20d 0] [0x20e 0] [0x20f 0]
+    ^{:line 209} [0x250 0] [0x258 0] [0x259 0] [0x268 0] [0x269 0] [0x26a 0] [0x26b 0] [0x26c 0] [0x26d 0] [0x26e 0] [0x26f 0] [0x2ff 0]))
+
+
+
+(go/var ^{:doc "fixedMSRs can only be read, with KVM's values.\n"} fixedMSRs (lit (map uint32 uint64)
+    ^{:line 214} [0xfe 0x508] ; MTRRcap: eight ranges of any size, the fixed ones, write-combining
+    ^{:line 215} [0x179 mcCount] ; MCG_CAP: the banks
+    ^{:line 216} [0xc0010010 0] ; SYSCFG
+    ^{:line 217} [0xc001001f 0] ; NB_CFG
+    ^{:line 218} [0xc0011029 0])) ; DE_CFG
+
+
+
+
+(go/const "The machine check's banks, four registers each: control, which holds none or all; status, address and the rest, which stay clear, since no error\never comes.\n"
+  ^{:line 224} [^{:val 1024} mcBanks 0x400]
+  ^{:line 225} [^{:val 32} mcCount 32])
+
+
+(go/const
+  ^{:line 229} [^{:val 73} msrPredCmd 0x49]
+  ^{:line 230} [^{:val 3221291039} msrNBCfg 0xc001001f]
+  ^{:line 231} [^{:val 27} msrAPICBase 0x1b]
+  ^{:line 232} [^{:val 1760} msrTSCDeadline 0x6e0]
+  ^{:line 233} [^{:val 1263947008} kvmWallNew 0x4b564d00]
+  ^{:line 234} [^{:val 1263947009} kvmTimeNew 0x4b564d01]
+  ^{:line 235} [^{:val 1263947016} kvmLast 0x4b564d08])
+
+
+^{:go/end 255} (go/method ReadMSR [^{:tag (* Machine)} m ^uint32 n] :results [uint64 int]
+  (when (== n msrAPICBase)
+    (return (bit-or apicBase 0x900) x86i/MSROK)) ; enabled, the boot processor's
+
+  (when (== n msrTSCDeadline)
+    (return (.-deadline (.-apic m)) x86i/MSROK))
+
+  (when (and (>= n kvmWallNew) (<= n kvmLast))
+    (return (aget (.-kvm m) n) x86i/MSROK))
+
+  (when [(values v ok) (aget (.-msrs m) n)] ok ; a bank's control register too, once it is written
+    (return v x86i/MSROK))
+
+  (when [(values v ok) (aget fixedMSRs n)] (or ok (< (- n mcBanks) (* 4 mcCount)))
+    (return v x86i/MSROK))
+
+  (return 0 x86i/MSRUnknown))
+
+
+^{:go/end 289} (go/method WriteMSR ^int [^{:tag (* Machine)} m ^uint32 n ^uint64 v]
+  (switch
+    (case [(== n msrAPICBase)]
+      (when (!= v (bit-or apicBase 0x900))
+        (return x86i/MSRUnknown)) ; x2APIC, or the APIC moved or off
+
+      (return x86i/MSROK))
+    (case [(== n msrTSCDeadline)]
+      (when (== (.timerMode (.-apic m)) 2)
+        (set! (.-deadline (.-apic m)) v)
+        (set! (.-Attn (.-Sys (.-CPU m))) true))
+
+      (return x86i/MSROK))
+    (case [(and (>= n kvmWallNew) (<= n kvmLast))]
+      (aset (.-kvm m) n v)
+      (.pvclock m n v)
+      (return x86i/MSROK))
+    (case [(and (== n msrPredCmd) (== v 1)) (== n msrNBCfg)] ; no branch is predicted; KVM takes the other and drops it
+      (return x86i/MSROK))
+    (case [(and (< (- n mcBanks) (* 4 mcCount)) (!= v 0) ^:go/paren (or (!= (bit-and n 3) 0) (!= v (bit-not (conv uint64 0)))))]
+      (return x86i/MSRUnknown))
+    (case [(< (- n mcBanks) (* 4 mcCount))]
+      (when (== (bit-and n 3) 0)
+        (aset (.-msrs m) n v))
+
+      (return x86i/MSROK)))
+
+  (when [(values _ ok) (aget (.-msrs m) n)] ok
+    (aset (.-msrs m) n v)
+    (return x86i/MSROK))
+
+  ^{:line 288} x86i/MSRUnknown)
+
+
+
+
+
+
+^{:go/end 320} (go/method pvclock "pvclock writes the clock pages KVM documents (msr.rst): the wall clock at the start, and the pair of a TSC reading and the nanoseconds\nthen with the scale between them. The rate never changes, so each is written once. The other registers (steal time, the\nasynchronous page fault, the end of interrupt in memory) ask for what this machine never has to say: their pages stay as the guest\nleft them, which the interface allows.\n" [^{:tag (* Machine)} m ^uint32 n ^uint64 v]
+  (let [le binary/LittleEndian]
+    (switch n
+      (case [kvmWallNew]
+        (when [b (.at m v 12)] (!= b nil)
+          (.PutUint32 le b 2)
+          (.PutUint32 le (subslice b 4) (conv uint32 ^{:go/via [Config]} (.-Wall m)))
+          (.PutUint32 le (subslice b 8) 0)))
+
+      (case [kvmTimeNew]
+        (when (== (bit-and v 1) 0)
+          (return))
+
+        (when [b (.at m (bit-and-not v 1) 32)] (!= b nil)
+          (let [(values mul shift) (timeScale 1000000000 (* ^{:go/via [Config]} (.-TSCkHz m) 1000))
+              ^{:line 310} t (.now m)]
+            (.PutUint32 le b 2)
+            (.PutUint32 le (subslice b 4) 0)
+            (.PutUint64 le (subslice b 8) t)
+            (.PutUint64 le (subslice b 16) (scale t mul shift))
+            (.PutUint32 le (subslice b 24) mul)
+            (aset b 28 (conv uint8 shift))
+            (set! (values (aget b 29) (aget b 30) (aget b 31)) (values 0 0 0)))))))) ; the flags: the clocks of several processors are not promised to agree, as the reference host's KVM says
+
+
+
+
+^{:go/end 327} (go/method at ^{:tag (slice byte)} [^{:tag (* Machine)} m ^uint64 pa ^int n]
+  (when (> (+ pa (conv uint64 n)) (conv uint64 (len (.-Mem m))))
+    (return nil))
+
+  (subslice (.-Mem m) pa (+ pa (conv uint64 n))))
+
+
+
+
+^{:go/end 340} (go/func timeScale "timeScale is the pair (mul, shift) with which n ticks of base Hz are (n << shift) * mul >> 32 ticks of scaled Hz: base is moved between\nscaled and twice that, so mul keeps 32 significant bits.\n" [^uint64 scaled ^uint64 base] :results [^uint32 mul ^int8 shift]
+  (for [] (> base (* 2 scaled)) (set! base >> 1)
+    (dec! shift))
+
+  (for [] (<= base scaled) (set! base << 1)
+    (inc! shift))
+
+  (let [(values q _) (bits/Div64 (>> scaled 32) (<< scaled 32) base)]
+    (return (conv uint32 q) shift)))
+
+
+^{:go/end 350} (go/func scale ^uint64 [^uint64 t ^uint32 mul ^int8 shift]
+  (if (< shift 0)
+    (set! t >> (conv uint (- shift)))
+
+    (set! t << (conv uint shift)))
+
+  (let [(values hi lo) (bits/Mul64 t (conv uint64 mul))]
+    (bit-or (<< hi 32) (>> lo 32))))
+
+
+
+^{:go/end 366} (go/method Tick "Tick looks at the timers up to now and says when the next one runs out.\n" ^uint64 [^{:tag (* Machine)} m ^uint64 now]
+  (let [next x86i/NoEvent]
+    (when [(values t on) (.tick (.-pit m) now ^{:go/via [Config]} (.-TSCkHz m))] on
+      (when (<= t now)
+        (.raise (aget (.-pic m) 0) 0)
+        (set! t (.advance (.-pit m) now ^{:go/via [Config]} (.-TSCkHz m))))
+
+      (set! next (min next t)))
+
+    (when [(values t on) (.timer (.-apic m) now)] on
+      (set! next (min next t)))
+
+    ^{:line 365} next))
+
+
+
+^{:go/end 381} (go/method Vector "Vector is the interrupt the processor takes: the 8259A's by the local APIC's LINT0 while it passes them on, then the APIC's own.\n" ^int [^{:tag (* Machine)} m]
+  (when (.extInt (.-apic m))
+    (when [v (.picVector m)] (>= v 0)
+      (.log m "interrupt %#x (8259A)" v)
+      (return v)))
+
+
+  (let [v (.take (.-apic m))]
+    (when (>= v 0)
+      (.log m "interrupt %#x (APIC)" v))
+
+    ^{:line 380} v))
+
+
+
+^{:go/end 390} (go/method Random "Random is splitmix64 from the seed.\n" ^uint64 [^{:tag (* Machine)} m]
+  (set! (.-rng m) + 0x9e3779b97f4a7c15)
+  (let [z (.-rng m)]
+    (set! z (* (bit-xor z (>> z 30)) 0xbf58476d1ce4e5b9))
+    (set! z (* (bit-xor z (>> z 27)) 0x94d049bb133111eb))
+    (bit-xor z (>> z 31))))

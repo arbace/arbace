@@ -1,0 +1,208 @@
+(ns arbace.asm.gccas
+  "An assembler source as a compiler's driver takes one (klink-1226; doc/core/KERNEL-LINK-SURVEY.md, KL7): the words of `gcc ... -c X.S`, what of
+  them is the preprocessor's (arbace.repr.c's) and what the assembler's (arbace.asm.amd64.obj's or arbace.asm.arm64.obj's, as GNU as). Of a build that recorded its
+  commands (kbuild's .NAME.o.cmd) the words are read from there, so that a unit is made again from its source alone.
+  A linker's script made from a .lds.S is such a source too, preprocessed alone (gcc -E -P).
+  -g is the assembler's too (its --gdwarf-N): the lines of the source, in the directory the command runs in."
+  (:require [arbace.repr.asm :as asm]
+            [arbace.asm.amd64.obj :as amd64]
+            [arbace.asm.arm64.obj :as arm64]
+            [arbace.asm.obj :as o]
+            [arbace.repr.c.host :as host]
+            [arbace.repr.c.ppcheck :as ppcheck]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn words
+  "The words of the shell's command S, its quotes and backslashes taken off; what the shell would do more for (a substitution, a pattern, a
+  second command) is refused."
+  [^String s]
+  (let [n (.length s) refuse (fn [i] (throw (ex-info (str "a command the shell must read: " (subs s i (min n (+ (long i) 20)))) {:gccas/refused :shell})))]
+    (loop [i 0 w nil q nil acc []]
+      (if (>= i n)
+        (cond q (refuse 0) w (conj acc (str w)) :else acc)
+        (let [c (.charAt s i) add (fn [x] (str (or w "") x))]
+          (cond
+            (= q \') (if (= c \') (recur (inc i) w nil acc) (recur (inc i) (add c) q acc))
+            (= c \\) (let [d (if (< (inc i) n) (.charAt s (inc i)) (refuse i))]
+                       (recur (+ i 2) (add (if (and q (not (contains? #{\" \\ \$ \`} d))) (str c d) d)) q acc))
+            (contains? #{\$ \`} c) (refuse i)
+            (= q \") (if (= c \") (recur (inc i) w nil acc) (recur (inc i) (add c) q acc))
+            (contains? #{\" \'} c) (recur (inc i) (add "") c acc)
+            (contains? #{\space \tab} c) (recur (inc i) nil nil (if w (conj acc w) acc))
+            (contains? #{\; \| \& \< \> \( \) \* \? \[ \newline} c) (refuse i)
+            :else (recur (inc i) (add c) nil acc)))))))
+
+(defn recorded
+  "The words of the compiler's command in the text of kbuild's .NAME.o.cmd, make's escapes taken off, the commands after it left out."
+  [^String text]
+  (let [l (first (str/split-lines text)) i (.indexOf ^String l ":= ")]
+    (when (neg? i) (throw (ex-info "no recorded command" {:gccas/refused :command})))
+    (words (-> (subs l (+ i 3)) (str/split #" +; ") first (str/replace "$(pound)" "#") (str/replace "$$" "$")))))
+
+(defn split
+  "The WORDS of a compiler's command after its name: {:file F :pp OPTIONS :as OPTIONS :text preprocessed alone}."
+  [ws]
+  (loop [ws (seq ws) r {:pp [] :as []}]
+    (if-not ws
+      r
+      (let [^String w (first ws)]
+        (cond
+          (= w "-c") (recur (next ws) r)
+          (= w "-E") (recur (next ws) (assoc r :text true)) ; the preprocessor alone: with -P no line says where it came from; -C's comments are not kept
+          (contains? #{"-P" "-C"} w) (recur (next ws) r)
+          (= w "-o") (recur (nnext ws) r)
+          (.startsWith w "-Wp,-M") (recur (next ws) r)
+          (.startsWith w "-Wa,") (recur (next ws) (update r :as into (str/split (subs w 4) #",")))
+          (= w "-g0") (recur (next ws) (update r :as (partial filterv #(not (.startsWith ^String % "--gdwarf-")))))
+          (contains? #{"-g" "-g1" "-g2" "-ggdb" "-gdwarf"} w) (recur (next ws) (update r :as conj "--gdwarf-5"))
+          (re-matches #"-gdwarf-[345]" w) (recur (next ws) (update r :as conj (str "-" w)))
+          (contains? #{"-gz=none" "-gz=zlib" "-gz=zstd" "-gz"} w) (recur (next ws) (cond-> r (not= w "-gz=none") (assoc :gz w)))
+          (contains? #{"-m16" "-m32"} w) (recur (next ws) (-> r (update :as conj "--32") (update :pp conj w)))
+          (contains? #{"-include" "-I" "-D" "-U" "-isystem" "-iquote" "-idirafter"} w) (recur (nnext ws) (update r :pp conj w (second ws)))
+          (.startsWith w "-") (recur (next ws) (update r :pp conj w))
+          (:file r) (throw (ex-info (str "two files: " (:file r) " " w) {:gccas/refused :files}))
+          :else (recur (next ws) (assoc r :file w)))))))
+
+(defn script
+  "The text of an assembler source preprocessed, TEXT, without the lines that say where the next is from, and without empty ones."
+  ^String [text]
+  (str/join (map #(str % "\n") (remove #(re-matches #"\s*|# [0-9]+ \".*" %) (str/split-lines text)))))
+
+(def ^:dynamic *least-rows* "How many lines of data on end are taken out of a text as a table; nil: none." 64)
+
+(def ^:private row
+  "A line of data that says the same wherever it stands: numbers alone, or a name's distance from the line and a number. A comment in it ends in it."
+  (let [n "(?:0[xX][0-9a-fA-F]+|[1-9][0-9]*|0)"]
+    (re-pattern (str "[ \\t]*\\.(byte|short|value|word|long|int|quad)[ \\t]+(?:(" n "(?:[ \\t]*,[ \\t]*" n ")*)|([A-Za-z_][A-Za-z0-9_.]*) - \\. \\+ \\((" n ")\\))[ \\t]*(?:/\\*(?:[^*\\\\]|\\*(?!/))*\\*/)?[ \\t]*"))))
+
+(def ^:private row-sizes {"byte" 1 "short" 2 "value" 2 "word" 2 "long" 4 "int" 4 "quad" 8})
+
+(defn- after-line
+  "Where a line L that is no row of a table leaves the text, IN? within a comment: true, false, or nil when this doesn't know."
+  [in? ^String l]
+  (let [l (if in? (let [i (.indexOf l "*/")] (if (neg? i) nil (subs l (+ i 2)))) l)]
+    (if (nil? l)
+      true
+      (if (and (neg? (.indexOf l "/*")) (neg? (.indexOf l "\"")))
+        false
+        ;; the strings and the whole comments left out, from the left
+        (let [^String r (str/replace l #"\"(?:\\.|[^\"\\])*\"|/\*.*?\*/" " ") c? (not (neg? (.indexOf r "/*")))]
+          (cond (or (not (neg? (.indexOf r "\""))) (not (neg? (.indexOf l "'\"")))) nil (and c? (not (neg? (.indexOf r "//")))) nil :else c?))))))
+
+(defn- taken-out
+  "TEXT with each table of data replaced by a line `.arbace.rows K, NAMES...`, the directives and the symbols it names, and one that keeps the lines' numbers: [TEXT' TABLES LINES-PUT], or nil when there is
+  no table. The names are there for the preprocessor: a macro of such a name changes the line, and then the text is taken as it is."
+  [^String text]
+  (when (and *least-rows* (neg? (.indexOf text "arbace.rows")))
+    (let [m (.matcher ^java.util.regex.Pattern row "") out (StringBuilder.) tables (java.util.ArrayList.) puts (java.util.ArrayList.)
+          run (java.util.ArrayList.) ; the lines of the run
+          groups (java.util.ArrayList.) ; [DIR SYM VALUES FIRST-LINE]
+          end! (fn [^long at]
+                 (if (< (.size run) (long *least-rows*))
+                   (doseq [l run] (doto out (.append ^String l) (.append "\n")))
+                   (let [names (distinct (mapcat (fn [[d s]] (if s [d s] [d])) groups)) l (str ".arbace.rows " (.size tables) ", " (str/join ", " names))]
+                     (.add tables (vec groups)) (.add puts l)
+                     (doto out (.append "\t") (.append l) (.append "\n#line ") (.append at) (.append "\n"))))
+                 (.clear run) (.clear groups))]
+      (loop [ls (seq (.split text "\n" -1)) n 1 in? false joined? false]
+        (if ls
+          (let [^String l (first ls)]
+            (if (and (not in?) (not joined?) (.matches (.reset m l)))
+              (let [d (.group m 1) s (.group m 3) k (.size groups) g (when (pos? k) (.get groups (dec k)))]
+                (.add run l)
+                (if (and g (= d (nth g 0)) (= s (nth g 1)))
+                  (if s (.add ^java.util.ArrayList (nth g 2) (.group m 4)) (doto ^StringBuilder (nth g 2) (.append ",") (.append (.group m 2))))
+                  (.add groups [d s (if s (doto (java.util.ArrayList.) (.add (.group m 4))) (StringBuilder. (.group m 2))) l]))
+                (recur (next ls) (inc n) false false))
+              (let [_ (when (pos? (.size run)) (end! n)) a (after-line in? l)]
+                (.append out l) (when (next ls) (.append out "\n"))
+                (when (some? a) (recur (next ls) (inc n) a (.endsWith l "\\"))))))
+          (do (when (pos? (.size run)) (end! n))
+              (when (pos? (.size tables)) [(str out) (vec tables) (vec puts)])))))))
+
+(defn- groups-of "A table's lines as arbace.asm.obj/*rows* has them." [groups]
+  (vec (for [[d s v l] groups :let [size (row-sizes d)]]
+         (if s
+           (let [[[form] & more] (asm/read-items (str l "\n") amd64/gas-dialect)]
+             (when more (o/rows-fault "a line of several statements"))
+             {:dir d :size size :form form :adds (mapv #(o/row-number % 4) v)})
+           {:dir d :size size :numbers (str/replace (str v) #"[ \t]+" "")}))))
+
+(defn- unit-text
+  "The unit FILE preprocessed (ppcheck/asm-unit's; a .s, what a compiler wrote, as it stands), its tables taken out where that can't change what it says: {:text T :rows TABLES} or {:refused WHY}."
+  [h ^String dir ^String file opts whole?]
+  (let [f (java.io.File. file) f (if (.isAbsolute f) f (java.io.File. dir file))
+        s? (.endsWith file ".s")
+        [text tables puts] (when-not (or s? whole?) (taken-out (asm/latin1 (.getPath f))))
+        r (when tables (ppcheck/asm-unit h dir file opts text))]
+    (cond
+      s? {:text (asm/latin1 (.getPath f))}
+      (and r (:text r) (every? #(some (partial = %) puts) (map str/trim (filter #(str/includes? % "arbace.rows") (str/split-lines (:text r))))))
+      (assoc r :rows tables)
+      :else (ppcheck/asm-unit h dir file opts))))
+
+(defn host
+  "What the compiler for the machine ARCH, amd64 or arm64, brings to a unit: amd64's is arbace.repr.c's own (test/c/host); arm64's names are those
+  its gcc defines before an assembler source (asm/arm64/gcc-predefined.h), and no directory of headers but the command's own is known (an
+  #include of another isn't found) nor an answer of an operator __has_...."
+  [arch]
+  (let [h (host/load-host "test/c/host")]
+    (case (str arch)
+      "amd64" h
+      "arm64" (assoc h :gccas/arm64 true :predefined {"gnu23" (slurp "asm/arm64/gcc-predefined.h")} :search [] :has {} :has-not {})
+      (throw (ex-info (str "no machine " arch) {})))))
+
+(defn- arm64-unit
+  "The unit of a command for AArch64: the options that restate what its gcc does anyway go to the assembler; any other of the machine's changes
+  the names defined, and is refused."
+  [unit]
+  (let [same #{"-mabi=lp64" "-mlittle-endian"}
+        {ours true more false} (group-by #(contains? same %) (:pp unit))]
+    (when-let [m (or (first (filter #(re-find #"^-m" %) more)) (some #{"--32"} (:as unit)))]
+      (throw (ex-info (str "an option of the machine not known for arm64: " (if (= m "--32") "-m32" m)) {:gccas/refused :machine})))
+    (assoc unit :pp (vec more) :as (into ["-EL"] (concat (filter #{"-mabi=lp64"} ours) (:as unit))))))
+
+(defn object
+  "The object of the command's WORDS (split's) run in DIR by the compiler H (host's), `before` the preprocessor's options put before the command's own:
+  {:bytes B} or {:refused WHY}."
+  [h ^String dir before unit]
+  (let [arm? (:gccas/arm64 h) {:keys [file pp whole?] :as unit} (if arm? (arm64-unit unit) unit)
+        [gas-options dialect arch assemble] (if arm? [arm64/gas-options arm64/gas-dialect arm64/gas-arch o/assemble] [amd64/gas-options amd64/gas-dialect amd64/arch amd64/assemble])
+        ;; (the tables' sizes are x86's: .word is four bytes elsewhere)
+        {:keys [text refused rows]} (unit-text h dir file (into (vec before) pp) (or whole? arm? (:text unit)))]
+    (cond
+      refused {:refused refused}
+      (:text unit) {:bytes (.getBytes (script text) "ISO-8859-1")}
+      :else
+      (let [[opts dirs more] (gas-options (into (vec (:as unit)) ["-I" dir]))
+            _ (when (seq more) (throw (ex-info (str "the assembler's words " more) {:gccas/refused :words})))
+            r (try (binding [o/*arch* arch o/*include-dirs* dirs o/*rows* (when rows (mapv groups-of rows))]
+                     (assemble (asm/read-items text dialect) (update opts :lines assoc :dir dir :file file :text text)))
+                   (catch arbace.lang.ExceptionInfo e (if (:obj/rows (ex-data e)) {} (throw e))))]
+        (cond
+          (:bytes r) {:bytes (:bytes r) :gz (:gz unit)}
+          rows (object h dir before (assoc unit :whole? true)) ; (line by line, for what it says of a line)
+          :else {:refused (if (:error r) (str "error: " (:error r)) (str (name (:unsupported r)) ": " (:what r)))})))))
+
+(defn -main
+  "recorded [--arch amd64|arm64] BUILD-DIR OUT-DIR [PP-OPTION...] -- OBJECT...: each OBJECT (or linker's script, .lds) of the build made again from its source by its recorded command, written to
+  OUT-DIR/OBJECT; a line for each. Exit 1 when one is refused."
+  [verb & words]
+  (when (not= verb "recorded") (throw (ex-info (str "no verb " verb) {})))
+  (let [[machine [dir out & args]] (if (= "--arch" (first words)) [(second words) (nnext words)] ["amd64" words])
+        [before [_ & objs]] (split-with #(not= % "--") args)
+        h (host machine)
+        oks (doall (for [^String x objs :let [i (inc (.lastIndexOf x "/"))]]
+              (let [r (try (object h dir before (split (next (recorded (slurp (str dir "/" (subs x 0 i) "." (subs x i) ".cmd"))))))
+                           (catch arbace.lang.ExceptionInfo e (if (:gccas/refused (ex-data e)) {:refused (ex-message e)} (throw e))))
+                    f (java.io.File. (str out "/" x))]
+                (if-let [b (:bytes r)]
+                  (do (.mkdirs (.getParentFile f)) (with-open [s (java.io.FileOutputStream. f)] (.write s (bytes b)))
+                      (println (str x "\tok" (when (:gz r) (str "\tits debug sections not compressed, " (:gz r))))))
+                  (println (str x "\trefused\t" (:refused r))))
+                (flush)
+                (some? (:bytes r)))))]
+    (shutdown-agents)
+    (System/exit (if (every? true? oks) 0 1))))

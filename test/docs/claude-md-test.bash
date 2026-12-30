@@ -10,8 +10,8 @@ fail=0
 at() { case $1 in CLAUDE.md) echo "$claude" ;; doc/LAYOUT.md) echo "$layout" ;; *) echo "$here/$1" ;; esac; }
 # a sentence is matched on the file's text with its lines joined (a sentence may wrap)
 flat_of() { tr '\n' ' ' < "$(at "$1")" | tr -s ' '; }
-has() { flat_of "$1" | grep -qF -- "$2" && echo "ok   $1 has: $2" || { echo "FAIL $1 lacks: $2"; fail=1; }; }
-lacks() { flat_of "$1" | grep -qF -- "$2" && { echo "FAIL $1 still has: $2"; fail=1; } || echo "ok   $1 lacks: $2"; }
+has() { grep -qF -- "$2" <<< "$(flat_of "$1")" && echo "ok   $1 has: $2" || { echo "FAIL $1 lacks: $2"; fail=1; }; }
+lacks() { grep -qF -- "$2" <<< "$(flat_of "$1")" && { echo "FAIL $1 still has: $2"; fail=1; } || echo "ok   $1 lacks: $2"; }
 
 # 1. the contract: CLAUDE.md's rules
 n=$(wc -l < "$claude")
@@ -129,7 +129,7 @@ for n in $(printf '%s' "$flat" | grep -o 'where their keys agree ([^;]*;' | grep
 done
 # every :phase :weekly step named
 for n in $(grep -E '^  \{:name [^ ]+ .*:phase :weekly\b' "$steps" | awk '{print $2}'); do
-  printf '%s' "$flat" | grep -qw -- "$n" && echo "ok   doc/LAYOUT.md names the weekly step $n" || { echo "FAIL doc/LAYOUT.md does not name the weekly step $n (test/gate/steps.edn)"; fail=1; }
+  grep -qw -- "$n" <<< "$flat" && echo "ok   doc/LAYOUT.md names the weekly step $n" || { echo "FAIL doc/LAYOUT.md does not name the weekly step $n (test/gate/steps.edn)"; fail=1; }
 done
 # the REAP matrix's rows and the crops, counted
 has doc/LAYOUT.md "${words[$nl]} rows, $((nl * 4)) cells since"

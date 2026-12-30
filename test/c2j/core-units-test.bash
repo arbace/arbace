@@ -1,11 +1,13 @@
 #!/bin/bash
 # needs: exe
 # c2j's units from the core (doc/core/SPEC.md §33.9; ARBACE_C2J_CORE) and the units' store (doc/go/BUILD.md): c2j over the fixtures of
-# test/c2j/units/ and test/c2j/core/ and arbace.walk alone, all of them compiled from the core but one unit it refuses. On
-# ARBACE_HOST_EXE (stage 0), about ten minutes on a loaded host, one process at a time.
+# test/c2j/units/ and test/c2j/core/ and arbace.walk alone, all of them compiled from the core but one unit it refuses, by a rule
+# (arbace.core-fx/counted, a constant no text reads back as: doc/core/SPEC.md, CR9-67). On ARBACE_HOST_EXE (stage 0), four minutes,
+# ten on a loaded host, one process at a time.
+#   (0) refused     the core refuses that unit and no other: without one (1), (3) and (4) show nothing, so the test ends here, saying so
 #   (1) the store   cold and warm, the tree the storeless one's; cold, the nodes holding the fields the key lists alone
 #                   (ARBACE_C2J_KEYED_FIELDS: a field the lowering reads and the key does not list shows); warm, every unit kept but
-#                   the one refused, which never is
+#                   the one refused, which never is; each of the three runs counts it and names it
 #   (2) whose       the same store without the switch: nothing kept, c2j's own tree
 #   (3) the key     the emitter changed: nothing kept, the tree the changed emitter's; with the emitter's sources left out of the key
 #                   (the mutant) every unit kept stale, and ARBACE_C2J_UNITS_CHECK refuses the run
@@ -36,7 +38,8 @@ srcs=$(for n in $nss; do n=${n//./\/}; printf '%s.ae ' "${n//-/_}"; done)
 core=ARBACE_C2J_CORE=${srcs// /,}
 src=$W/src; mkdir -p "$src/arbace"
 cp "$root"/test/c2j/units/arbace/*.ae "$root"/test/c2j/core/arbace/*.ae "$src/arbace/"
-echo '{:refused {["arbace/core_fx.ae" "arbace.core-fx/no-odd"] "lower fi-adapt"}}' > "$W/known.edn"
+ref=arbace.core-fx/counted # the unit the core refuses, and why
+echo "{:refused {[\"arbace/core_fx.ae\" \"$ref\"] \"lower constant\"}}" > "$W/known.edn"
 
 run() { # NAME PATH [env...]: c2j over nss, found on PATH first, into $W/NAME/aot; what became of each unit in $W/NAME/units
   local n=$1 p=$2 stamp; shift 2
@@ -52,17 +55,30 @@ run() { # NAME PATH [env...]: c2j over nss, found on PATH first, into $W/NAME/ao
 must() { "$@" || { bad "$2: the run failed ($W/$2/log)"; tail -5 "$W/$2/log" | cut -c1-300; exit 1; }; }
 same() { diff -r "$W/$1/aot" "$W/$2/aot" > "$W/$1-$2.diff"; } # the trees byte for byte
 count() { awk -F'\t' -v w="$2" '$4 ~ "^" w {n++} END {print n + 0}' "$W/$1/units"; } # the units of NAME kept, emitted, never kept
+told() { # NAME: the run counts one unit as c2j's, known to be, and names it with the refusal's class
+  grep -qE '^aot: the core: [0-9]+ units of [0-9]+ sources from it, 1 c2j.s: 0 not known to be$' "$W/$1/log" \
+    && grep -qE "^aot: the core: c2j's: arbace/core_fx\.ae $ref \(line [0-9]+\): lower constant: " "$W/$1/log"
+}
 
 st=$W/store
+# (0)
+run plain "$src" "$core"; rc=$?
+got=$(sed -n "s/^aot: the core: c2j's: [^ ]* \([^ ]*\) (line [0-9]*): \([^:]*\):.*/\1 \2/p" "$W/plain/log")
+[ "$got" = "$ref lower constant" ] && ok "(0) the core refuses $ref and no other" \
+  || { bad "(0) the run is to name $ref (lower constant) as refused, and it alone; it names: $([ -z "$got" ] && echo none || tr '\n' ';' <<< "$got"). (1), (3) and (4) need one unit that the core refuses by a rule ($W/plain/log, its end:)"
+         tail -5 "$W/plain/log" | cut -c1-300; exit 1; }
+[ $rc = 0 ] || { bad "plain: the run failed ($W/plain/log)"; tail -5 "$W/plain/log" | cut -c1-300; exit 1; }
 # (1)
-must run plain "$src" "$core"
 must run cold "$src" "$core" ARBACE_C2J_UNITS="$st" ARBACE_C2J_KEYED_FIELDS=1
 must run warm "$src" "$core" ARBACE_C2J_UNITS="$st"
 n=$(wc -l < "$W/cold/units")
 same plain cold && same plain warm && [ "$n" -gt 60 ] && [ "$(count cold emitted)" = $((n - 1)) ] && [ "$(count warm kept)" = $((n - 1)) ] \
-  && [ "$(awk -F'\t' '$4 ~ /^never/ {print $3}' "$W/warm/units")" = arbace.core-fx/no-odd ] \
+  && [ "$(awk -F'\t' '$4 ~ /^never/ {print $3}' "$W/warm/units")" = "$ref" ] \
   && ok "(1) $((n - 1)) units of the core's kept, the refused one never; cold and warm the storeless tree" \
   || bad "(1) of $n units $(count cold emitted) written, $(count warm kept) kept, never kept: $(awk -F'\t' '$4 ~ /^never/ {print $3, $4}' "$W/warm/units" | sort | uniq -c | head -5) ($W/plain-cold.diff, $W/plain-warm.diff)"
+untold=; for i in plain cold warm; do told $i || untold="$untold $i"; done
+[ -z "$untold" ] && ok "(1) the refused unit counted and named by each run, the warm one too" \
+  || bad "(1) the refused unit not counted, or not named, by:$untold ($(grep -h '^aot: the core:' "$W/${untold##* }/log" | head -2 | tr '\n' ';' | cut -c1-300))"
 # (2)
 must run c2j "$src"
 must run off "$src" ARBACE_C2J_UNITS="$st"
@@ -86,7 +102,7 @@ run mcheck "$W/mutant:$W/changed:$src" "$core" ARBACE_C2J_UNITS="$W/mstore" ARBA
 grep -q "is not its emission's" "$W/mcheck/log" && ok "(3) ARBACE_C2J_UNITS_CHECK refuses them" || bad "(3) ARBACE_C2J_UNITS_CHECK said nothing ($W/mcheck/log)"
 # (4)
 run unknown "$src" "$core" ARBACE_C2J_CORE_KNOWN=/dev/null && bad "(4) a unit left to c2j and in no list passed"
-grep -q 'the core refuses 1 units not known.*arbace/core_fx.ae arbace.core-fx/no-odd' "$W/unknown/log" \
+grep -q 'the core refuses 1 units not known.*arbace/core_fx.ae '"$ref (lower constant)" "$W/unknown/log" \
   && ok "(4) a unit left to c2j and in no list fails the run: $(grep -o "c2j's: arbace/core_fx.ae.*" "$W/unknown/log" | head -1 | cut -c8-120)" || bad "(4) not named ($W/unknown/log)"
 
 # (5)
@@ -94,7 +110,7 @@ mkdir -p "$W/twice/arbace"; { cat "$src/arbace/units_fx_twice.ae"; grep '^(defin
 must run tplain "$W/twice:$src" "$core"
 must run twarm "$W/twice:$src" "$core" ARBACE_C2J_UNITS="$st"
 must run tcheck "$W/twice:$src" "$core" ARBACE_C2J_UNITS="$st" ARBACE_C2J_UNITS_CHECK=1
-same tplain twarm && [ "$(count twarm kept)" -gt 60 ] && ! awk -F'\t' '$4 == "kept" {print $3}' "$W/twarm/units" | grep -qx arbace.units-fx-twice/overloaded \
+same tplain twarm && [ "$(count twarm kept)" -gt 60 ] && ! grep -qx arbace.units-fx-twice/overloaded <<< "$(awk -F'\t' '$4 == "kept" {print $3}' "$W/twarm/units")" \
   && ok "(5) an interface defined twice: its user not kept, $(count twarm kept) others are, the storeless tree" \
   || bad "(5) $(count twarm kept) kept, of units-fx-twice: $(awk -F'\t' '$1 ~ /twice/ {print $3, $4}' "$W/twarm/units" | tr '\n' ';') ($W/tplain-twarm.diff)"
 

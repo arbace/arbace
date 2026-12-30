@@ -12,6 +12,8 @@
             [arbace.repr.c :as rc]
             [arbace.repr.c.annot :as annot]
             [arbace.repr.c.parse :as cparse]
+            [arbace.repr.c.convert :as convert]
+            [arbace.repr.c.pp :as cpp]
             [arbace.c.check :as chk]
             [arbace.repr.c.host :as host]
             [arbace.repr.c.ppcheck :as ppcheck]
@@ -421,7 +423,9 @@
   ;; CI_WORDS_MUTANT=sections the first two link (their bounds then refused as undefined), under retaddr the third runs
   (doseq [[f want m] [["section-conflict.c" "refused (checker): w causes a section type conflict (section mixed)" "sections"]
                       ["section-tls.c" "refused (by-design): a thread-local object in section tl (SPEC §14)" "sections"]
-                      ["return-address-1.c" "refused (by-design): main: __builtin_return_address (1): no caller's frame" "retaddr"]]]
+                      ["return-address-1.c" "refused (by-design): main: __builtin_return_address (1): no caller's frame" "retaddr"]
+                      ;; c2r-hosted-noted-1226: under expect-drop the operand's effect is done, as before
+                      ["expect-fold.c" "refused (by-design): main: __builtin_expect of an operand gcc may fold" "expect-drop"]]]
     (let [[st out] (words-run nil (str "test/c/judge/words/" f))]
       (is (= "status 1" st) f)
       (is (str/includes? out want) out))
@@ -1649,7 +1653,7 @@
   ;; ci ran the program in x86-64's psABI layout and its own arithmetic; their defaults are taken
   (let [h (host/load-host "test/c/host")
         refused (fn [o] (run/read-unit h ["-std=gnu23" o] judge-dir "inc-check.c"))]
-    (doseq [o ["-mms-bitfields" "-fpack-struct" "-fpack-struct=2" "-fshort-enums" "-fshort-wchar" "-mlong-double-64"
+    (doseq [o ["-mms-bitfields" "-fpack-struct" "-fpack-struct=2" "-fshort-enums" "-mlong-double-64"
                "-mlong-double-128" "-m96bit-long-double" "-m32" "-mx32" "-m16" "-mabi=ms" "-fpcc-struct-return"
                "-fsso-struct=big-endian"]]
       (let [u (refused o)]
@@ -1697,11 +1701,16 @@
                       "-mno-stv" [:taken :T-C] "-pipe" [:taken :T-L] "-Wno-psabi" [:taken :T-L] "-P" [:taken :T-PP] "-w" [:taken :T-W]
                       "-mpc64" [:refused :arith] "-mms-bitfields" [:refused :layout] "-I-" [:refused :include]
                       "-ffast-math" [:refused :fp] "-Ofast" [:refused :fp] "-frounding-math" [:refused :fp]
-                      "-fsignaling-nans" [:refused :fp] "-mno-sse2" [:refused :layout]
+                      "-fsignaling-nans" [:refused :fp]
+                      ;; kernel-1226: the Linux kernel's own options
+                      "-fshort-wchar" [:modelled :modelled] "-fms-extensions" [:modelled :modelled] "-mno-sse2" [:modelled :macros]
+                      "-fno-canonical-system-headers" [:modelled :modelled] "-fmacro-prefix-map=a/=b" [:modelled :modelled] "-fmacro-prefix-map=a" [:refused :unknown] "-fmacro-prefix-map=a=b=c" [:refused :unknown]
+                      "-ftrivial-auto-var-init=zero" [:modelled :modelled] "-ftrivial-auto-var-init=pattern" [:refused :lang]
+                      "-mcmodel=kernel" [:modelled :macros] "-pg" [:modelled :modelled] "-mrecord-mcount" [:modelled :modelled] "-p" [:refused :instr]
                       "-finstrument-functions" [:refused :instr] "-finstrument-functions-once" [:refused :instr]
                       "-fsanitize=address" [:refused :instr] "-Werror" [:refused :status] "-Werror=format" [:refused :status]
                       "-Wno-int-conversion" [:refused :status] "-Wno-implicit-function-declaration" [:refused :status]
-                      "-traditional-cpp" [:refused :lang] "-include" [:refused :lang] "-imacros" [:refused :lang]
+                      "-traditional-cpp" [:refused :lang] "-include" [:modelled :modelled] "-imacros" [:refused :lang]
                       "-nostdinc" [:modelled :modelled] "-undef" [:refused :lang] "-fgnu89-inline" [:modelled :file-config] "-fno-gnu89-inline" [:modelled :file-config]
                       "-Wl,-u,_printf_float" [:refused :pass] "-march=native" [:refused :host] "-std=c++20" [:refused :std]
                       "-std=gnu2z" [:refused :std] "-mno-eabi" [:refused :no-option] "-fbogus" [:refused :no-option]
@@ -1956,6 +1965,11 @@
     (is (= [] (:unsupported (fc ["-m32" "-m64"]))) "-m64 last")
     (is (= [] (:args (fc ["-fwrapv" "-fno-wrapv"]))))
     (is (= ["-fwrapv"] (:args (fc ["-fno-wrapv" "-fwrapv"]))))
+    ;; -fno-strict-overflow is both, and a later -fno- of one leaves the other (c-order-wraps-1226)
+    (is (= ["-fwrapv-pointer"] (:args (fc ["-fno-strict-overflow" "-fno-wrapv"]))))
+    (is (= ["-fwrapv"] (:args (fc ["-fno-strict-overflow" "-fno-wrapv-pointer"]))))
+    (is (= [] (:args (fc ["-fno-strict-overflow" "-fno-wrapv" "-fno-wrapv-pointer"]))))
+    (is (= ["-fno-strict-overflow"] (:args (fc ["-fno-wrapv" "-fno-strict-overflow"]))))
     (is (= ["-DX" "-DX=2"] (:args (fc ["-DX" "-DX=2"]))) "-D counts each time")
     (is (= ["-Werror=format" "-Werror=address"] (:unsupported (fc ["-Werror=format" "-Werror=address"]))))
     ;; arity: the argument word is the option's, not a file or an option of its own
@@ -1963,7 +1977,8 @@
       (is (= ["-isystemsy" "-iquoteq" "-idiraftera" "-DY=3"] (:args c)))
       (is (= [["sy"] ["q"] ["a"]] [(:isystem c) (:iquote c) (:idirafter c)]))
       (is (= [] (:unsupported c))))
-    (is (= ["-include x.h"] (:unsupported (fc ["-include" "x.h"]))))
+    (is (= ["-imacros x.h"] (:unsupported (fc ["-imacros" "x.h"]))))
+    (is (= [["x.h" "y.h"] []] ((juxt :forced :unsupported) (fc ["-include" "x.h" "-include" "y.h"]))) "-include: read before the main file, in their order")
     (is (= ["-D"] (:unsupported (fc ["-D"]))) "a Separate option without its argument")
     (is (= ["-I -"] (:unsupported (fc ["-I" "-"]))) "-I - is -I-")))
 
@@ -2344,8 +2359,7 @@
     (is (= :unjudged (r ["c"] "c/n.c" "c/b.c")))
     (is (= :left (r ["d"] "c/a.c" "c/b.c")))))
 
-;; queue 158: a redeclaration through a union parameter, as gcc's type_lists_compatible_p allows it (torture-compile's
-;; pr34885.c and pr46866.c, reduced), and the conflicts it still leaves (transparent_union dropped by the union's mode,
+;; queue 158: a redeclaration through a union parameter, as gcc's type_lists_compatible_p allows it, and the conflicts it still leaves (transparent_union dropped by the union's mode,
 ;; compute_record_mode: a first member of floating type among them); under -pedantic-errors composite_type's pedwarn
 
 (deftest transparent-union-redeclaration
@@ -3750,6 +3764,17 @@
              ["int main (void) { int __seg_fs *p = 0; return *p; }" "the address space __seg_fs"]
              ["int main (void) { return *(int __seg_gs *) 40; }" "the address space __seg_gs"]]]
       (is (= (s14 what) (link text)) text))
+    ;; seg-gs-1225: the core's unit carries the space (:c.space), so the unit printed, read and lowered is refused alike, and c2r's hosted
+    ;; program, which ci would judge; cgo builds the same fragment
+    (put-files w {"t.c" "extern __seg_gs int v; int main (void) { return v; }"})
+    (let [core #(deref (requiring-resolve %))
+          tu ((core 'arbace.kernel.cstruct/read-tu) h ["-std=gnu23"] w "t.c")
+          u ((core 'arbace.kernel.cstruct/raise) [tu] "t")
+          said (fn [f] (try (f) :ok (catch arbace.lang.ExceptionInfo x (.getMessage x))))]
+      (is (= "the address space __seg_gs (SPEC §14)"
+             (said #((b 'unit-fragment) (first ((core 'arbace.kernel.cstruct/lower) ((core 'arbace.kernel/read-unit) ((core 'arbace.kernel/print-unit) u))))))
+             (said #((core 'arbace.kernel.cgo/plain-only) tu))))
+      (is (= "c2r-space" (first (get (:why ((core 'arbace.kernel.c2r/translate-program) u "t" false false nil {:path "t.c"})) "main")))))
     (doseq [text ["static int w (void) __attribute__ ((weakref (\"y\"))); int main (void) { return 0; }"
                   "#pragma scalar_storage_order default\n#pragma pack (1)\n#pragma STDC FENV_ACCESS ON\nint main (void) { return 0; }"
                   ;; after-tag 461 (the user, 2026-12-22 09:08 UTC): little-endian, x86-64's own order, built as the attribute's (429)
@@ -4555,6 +4580,42 @@
     (is (= plain (str/join "" (map #(str % "\n") (remove (set added) (str/split-lines named))))))
     (is (= [plain named] [(direct false) (direct true)]))))
 
+(deftest decided-operand-order
+  ;; c2r-const-p-1226: an operand that a constant decides after an effect, `s (1) + (s (2) || 3)`, in gcc's order (doc/c/SPEC.md §13.3)
+  (is (= 0 (sh-status {} "bin/ci" "run" "test/c/judge/decided-operand-run.c")))
+  (is (= 0 (sh-status {} "bin/ci" "run" "-fno-strict-overflow" "test/c/judge/decided-operand-run.c")))
+  (is (= 1 (sh-status {"CI_FAULT" "order-model"} "bin/ci" "run" "test/c/judge/decided-operand-run.c"))))
+
+;; the rewrites of gcc's found by random rows after those: complements beside ^, signs that go into a difference, two _Bool, an arm that repeats an operand (doc/c/SPEC.md §13.3)
+(deftest fold-order
+  (is (= 0 (sh-status {} "bin/ci" "run" "test/c/judge/fold-order-run.c")))
+  (is (= 0 (sh-status {} "bin/ci" "run" "-fno-strict-overflow" "test/c/judge/fold-order-run.c")))
+  (is (= 1 (sh-status {"CI_FAULT" "order-model"} "bin/ci" "run" "test/c/judge/fold-order-run.c"))))
+
+(deftest cast-sum-order
+  ;; c2r-const-param-1226: a pointer made of an integer is added to as one, the index first, `(int *) f () + g ()` (doc/c/SPEC.md §13.3)
+  (is (= 0 (sh-status {} "bin/ci" "run" "test/c/judge/cast-sum-run.c")))
+  (is (= 0 (sh-status {} "bin/ci" "run" "-fno-strict-overflow" "test/c/judge/cast-sum-run.c")))
+  (is (= 1 (sh-status {"CI_FAULT" "order-model"} "bin/ci" "run" "test/c/judge/cast-sum-run.c"))))
+
+(deftest wrapping-order
+  ;; c-order-wraps-1226: gcc regroups a signed sum or difference as an unsigned one where signed types wrap (-fwrapv, -fno-strict-overflow), and orders two
+  ;; sums of one pointer by their indices where a pointer does not: the calls of s in the order the rewritten forms make them. gcc 16.2's, -O0 and -O2.
+  (let [w (str (System/getProperty "user.dir") "/.tmp/ci-judge-test-wrapping")
+        h (host/load-host "test/c/host")
+        calls (fn [opts e]
+                (put-files w {"t.c" (str "extern int s (int); extern char gb[20];\nlong f (void) { return " e "; }\n")})
+                (let [tu ((requiring-resolve 'arbace.kernel.cstruct/read-tu) h (into ["-std=gnu23"] opts) w "t.c")]
+                  (is (= :ok (:status tu)) (:message tu))
+                  (apply str (for [x (tree-seq coll? seq (filter #(and (seq? %) (= 'c/defn (first %))) (:forms (:rd (:unit tu))))) :when (and (seq? x) (= 's (first x)))] (second x)))))]
+    (doseq [[e plain wraps]
+            [["s (1) - (s (2) - s (3))" "123" "132"] ["s (1) - (s (2) + 1 - s (3))" "123" "132"] ["(s (1) - s (2)) * -4" "12" "21"]
+             ["(unsigned) s (1) - ((unsigned) s (2) - s (3))" "132" "132"] ["s (1) - (long) (s (2) - s (3))" "123" "123"] ["s (1) - (unsigned) (s (2) - s (3))" "123" "123"]
+             ["(long) s (1) - ((long) s (2) - s (3))" "123" "132"] ["s (1) == (s (2) || 1)" "21" "21"]]
+            [opts want] [[[] plain] [["-fwrapv"] wraps] [["-fno-strict-overflow"] wraps] [["-fwrapv-pointer"] plain] [["-fno-strict-overflow" "-fno-wrapv"] plain] [["-fwrapv" "-ftrapv"] plain]
+                         [["-fno-wrapv" "-fno-strict-overflow"] wraps] [["-fno-strict-overflow" "-fno-wrapv-pointer"] wraps]]]
+      (is (= want (calls opts e)) (str opts " " e)))))
+
 (deftest chosen-operand-order
   ;; c-cures-1226: what __builtin_choose_expr or _Generic chose is the operand itself to gcc's parser, so its order is the operand's own
   ;; (`_Generic (0, int: i) + f (&i)` reads i after the call), and a place where it is one. ci builds the program that has the operand
@@ -5067,3 +5128,296 @@
         (is (= #{:false} (judge (str "!(" c ")"))) (str "not " c)))
       (is (= #{:named} (judge "__builtin_ceilf(1.5f) == 7.0f")) "a builtin the checker does not fold")
       (finally (.delete f)))))
+
+;; endless-enum (kernel-reader-1225): a parse that took no token at the end of the text went round for ever (`enum` before the end of the
+;; file, what a header not found leaves of `enum e;`: missing-include-enum.c of the kernel's gap search). Every program that is a
+;; construct cut after one of its tokens ends, in the read's mode and the dg check's (*recover*), alone, after an error, and with a header
+;; not found after it; each is read under parse/*max-stuck* lowered, whose panic (:stuck) only cc's own loop may still reach: a
+;; pointer's or an array's qualifiers before the end (type-qualifier-list, the tree check's panic on both sides)
+(def ^:private c-constructs
+  "endless-enum: the constructs of C, a token a word (each cut after each of its tokens by broken-programs-end)."
+  ["enum e { A , B = 1 , C __attribute__ ( ( unused ) ) = 2 , D [ [ x ] ] , } x ;"
+   "enum [ [ deprecated ] ] e : unsigned long { A } ;"
+   "enum __attribute__ ( ( packed ) ) e { A } ;"
+   "enum e : int ; enum e y ; enum { Q } z ; enum : short { W } v ;"
+   "struct s { int a ; const char * b : 3 , c __attribute__ ( ( packed ) ) , d [ 2 ] ; struct { int e ; } ; int : 0 ; _Static_assert ( 1 , \"m\" ) ; enum { K } k ; } __attribute__ ( ( aligned ( 8 ) ) ) t = { 1 } ;"
+   "struct __attribute__ ( ( packed ) ) s ; struct [ [ x ] ] s2 { int a ; } ; union u { int a ; float b ; } w ;"
+   "static inline _Noreturn int f ( int a , char * const b [ static 3 ] , int ( * c ) ( void ) , ... ) { return a ; }"
+   "int f ( a , b ) int a ; char b ; { return a + b ; }"
+   "typedef int T ; T x ; int g ( T y , T [ const ] , T ( * ) [ * ] , T * restrict ) ;"
+   "int a [ const 3 ] , b [ static const 2 ] , * const volatile p , ( * q ) ( int ) , c [ * ] ;"
+   "extern int a [ ] __asm__ ( \"x\" ) __attribute__ ( ( weak ) ) , * b ;"
+   "_Alignas ( 16 ) int a ; _Alignas ( int ) char b ; _Atomic ( int ) c ; _Atomic int d ; _BitInt ( 7 ) e ; _Thread_local int g ;"
+   "__typeof__ ( int ) a ; __typeof__ ( 1 + 2 ) b ; typeof_unqual ( const int ) c ; __auto_type d = 1 ; const __auto_type e = 2 ;"
+   "int a = { 1 , 2 } , b [ ] = { [ 0 ] = 1 , [ 1 ... 3 ] = 2 } ; struct s x = { . a = 1 , . b . c [ 2 ] = 3 , d : 4 , { 5 } , } ;"
+   "_Static_assert ( sizeof ( int ) == 4 , \"m\" ) ; static_assert ( 1 ) ; [ [ deprecated ( \"x\" ) ] ] int z ; ;"
+   "__asm__ ( \"nop\" ) ; __extension__ int a ; [ [ gnu :: packed , a :: b ( c [ 1 ] { 2 } ) , ] ] int b ;"
+   "__attribute__ ( ( aligned ( 4 ) , section ( \"x\" ) , const ) ) int a ; int b __attribute__ ( ( mode ( DI ) ) ) ;"
+   "constexpr int a = 1 ; register int b ; auto c = 3 ; signed long long d ; _Complex double e ; __int128 g ;"
+   "void f ( void ) { if ( a ) b ; else { c ; } while ( d ) e ; do g ; while ( h ) ; for ( i = 0 ; i < 3 ; i ++ ) j ; for ( int k = 0 ; ; ) ; }"
+   "void f ( void ) { switch ( a ) { case 1 : case 2 ... 3 : b ; break ; default : c ; } if ( int x = 1 ; x ) ; L : M : goto L ; goto * p ; continue ; return 1 , 2 ; }"
+   "void f ( void ) { __label__ a , b ; a : __attribute__ ( ( unused ) ) ; int x = ( { int y = 1 ; y ; } ) ; void * p = && a ; enum e { A } z ; struct s { int q ; } r ; }"
+   "void f ( void ) { __asm__ volatile goto ( \"x\" : \"=r\" ( a ) , [ n ] \"m\" ( b ) : \"r\" ( c ) : \"cc\" , \"memory\" : L ) ; [ [ fallthrough ] ] ; __attribute__ ( ( fallthrough ) ) ; L : ; }"
+   "void f ( void ) { x = a ? b : c ; x = a ? : c ; x += - a * ! b / ~ c % + d ; x = a && b || c | d & e ^ g ; x = a << 1 >> 2 ; x = a <= b >= c != d == e ; }"
+   "void f ( void ) { x = ( int ) a ; x = ( int [ ] ) { 1 , 2 } [ 0 ] ; x = ( static const int ) { 1 } ; x = sizeof ( int ) + sizeof a + sizeof ( int ) { 1 } ; x = _Alignof ( int ) ; x = __alignof__ a ; }"
+   "void f ( void ) { x = a . b -> c [ 1 ] ( 2 , 3 ) ++ -- ; ++ x ; -- x ; * x = & y ; x = __real__ a + __imag__ b ; x = \"a\" \"b\" L\"c\" ; x = 'c' ; x = 1.5 ; x = true + false ; x = nullptr ; }"
+   "void f ( void ) { x = _Generic ( a , int : 1 , const char * : 2 , default : 3 ) ; x = _Generic ( int , int : 1 ) ; x = __builtin_offsetof ( struct s , a . b [ 1 ] ) ; x = __builtin_types_compatible_p ( int , long ) ; }"
+   "void f ( int n , ... ) { __builtin_va_list ap ; __builtin_va_start ( ap , n ) ; x = __builtin_va_arg ( ap , int * ) ; __builtin_va_end ( ap ) ; x = __builtin_choose_expr ( 1 , 2 , 3 ) ; }"
+   "void f ( void ) { int g ( int a ) { return a ; } typedef int T ; T * y ; { T T ; T = 1 ; } _Static_assert ( 1 , \"m\" ) ; [ [ x ] ] int q ; extern int h ( ) ; }"
+   "int ( * ( * f ( int ( ) , int ( * ) ( ) , int * * const * ) ) ( void ) ) [ 3 ] ; int ( ( * a ) ) ; int ( __attribute__ ( ( x ) ) * b ) ( ) ;"
+   "int f ( ... ) ; int g ( void ) [ [ x ] ] ; int h ( int [ [ y ] ] a , int b [ [ z ] ] ) ; int ( * p ) [ [ w ] ] ; int k ( register int ) ;"])
+
+(deftest broken-programs-end
+  (let [h (host/load-host "test/c/host")
+        cfg (host/config h (host/file-config ["-std=gnu23"] "gnu23") ".")
+        now (atom nil)
+        parse (fn [text recover]
+                (reset! now text)
+                (binding [cparse/*max-stuck* 500 cparse/*recover* recover]
+                  (cparse/parse-sources cfg [["<predefined>" "int __predefined_declarator;\n"] ["m.c" text]] "m.c")))
+        ;; [the program's first error, whether the parse was stuck]
+        row (fn [text recover] (let [r (parse text recover)] [(first (or (:stuck r) (:errors r))) (boolean (:stuck r))]))
+        limited (fn [f] (let [fu (future (f)) r (deref fu 600000 ::late)]
+                          (is (not= ::late r) (str "a parse that does not end: " (pr-str @now)))
+                          r))
+        rows [["enum" "m.c:1:1: unexpected EOF"]
+              ["enum\n" "m.c:1:1: unexpected EOF"]
+              ["int a;\nconst enum" "m.c:2:7: unexpected EOF"]
+              ["int f(enum" "m.c:1:7: unexpected EOF"]
+              ["int a = sizeof(enum" "m.c:1:16: unexpected EOF"]
+              ["struct s { enum" "m.c:1:12: unexpected EOF"]
+              ["enum __attribute__((packed))" "m.c:1:1: unexpected EOF"]
+              ["enum [[a" "m.c:1:10: unexpected <EOF>, expected ']'"]
+              ["#error e\nenum" "m.c:1:2: e"]
+              ["#include \"none.h\"\nenum e;\n" "m.c:1:10: include file not found: \"none.h\""]
+              ["#include \"none.h\"\nint e;\n" "m.c:1:10: include file not found: \"none.h\""]]]
+    (doseq [[text e] rows]
+      (is (= [e false] (limited #(row text false))) (pr-str text)))
+    (testing "the mutant: the `enum` left there stops at the bound, and not the machine's memory"
+      (binding [cparse/*fault* "enum-eof"]
+        (doseq [[text e] (take 8 rows)] (is (= [e true] (limited #(row text false))) (pr-str text)))))
+    (testing "what the read gives of a stuck parse: its errors, no panic"
+      (let [dir (str (or (System/getenv "TMPDIR") ".tmp") "/broken-programs") f (java.io.File. dir "stuck.c")]
+        (.mkdirs (.getParentFile f))
+        (spit f "int a;\nchar *\n")
+        (is (= {:error ["stuck.c:2:8: unexpected <EOF>, expected type qualifier"]}
+               (let [fc (host/file-config ["-std=gnu23"] "gnu23")]
+                 (binding [cparse/*max-stuck* 500] (rc/read-c (host/config h fc dir) fc "stuck.c" false)))))
+        (.delete f)))
+    (testing "every construct cut after each of its tokens"
+      (let [n (atom 0) stuck (atom [])]
+        (limited
+         (fn []
+           (doseq [c c-constructs :let [ts (vec (re-seq #"\"[^\"]*\"|'[^']*'|\S+" c))] k (range 1 (inc (count ts)))
+                   :let [cut (str/join " " (take k ts))]
+                   [text modes] [[cut [false true]] [(str "int 1 x;\n" cut) [true]] [(str cut "\n#include \"none.h\"\nenum e;\n") [false :pedantic]]
+                                 [(str cut " ;") [:pedantic]]]
+                   m modes
+                   :let [[e st] (row text m)]]
+             (swap! n inc)
+             (when st (swap! stuck conj text))
+             (when (and st (nil? e)) (is false (str "stuck with no error: " (pr-str text)))))
+           true))
+        (is (< 5000 @n) "programs read")
+        (is (seq @stuck) "cc's own loop is among them")
+        (is (= [] (vec (remove #(re-find #"(?:\*|\[)[^\[*]*$" %) @stuck))) "stuck but in a pointer's or an array's qualifiers")))))
+
+;; error-place (kernel-reader-1225): an error in a header that a header includes was given to the main file's #include's header, at the
+;; #include's line in the main file (err-place.c of the kernel's gap search): each of a unit's forms has its own file's name and line
+;; beside it (:form-pos), and its parts theirs (:places). deep/c.h read as the main file gives the same lines, the reference here
+(deftest error-place
+  (let [h (host/load-host "test/c/host")
+        dir (str judge-dir "/error-place")
+        read-at (fn [dir main opts inside]
+                  (let [fc (host/file-config opts "gnu23")]
+                    [fc (binding [convert/*include-inside* inside] (rc/read-c (host/config h fc dir) fc main false))]))
+        errors (fn [dir main opts]
+                 (let [[fc rd] (read-at dir main opts true)]
+                   (:errors (chk/check-unit rd (keyword (:std fc)) (annot/builtin-forms h fc) :results true :base dir
+                                            :pedantic (:pedantic fc) :ext-lines (:ext-lines rd)))))
+        opts ["-std=gnu23"]
+        c-lines (errors (str dir "/deep") "c.h" opts)]
+    (is (= ["7" "6" "12" "16" "19" "21" "24" "30" "34" "41" "46"] (map #(first (str/split % #":")) c-lines)) "c.h's own lines")
+    (is (= (concat (map #(str "deep/c.h:" %) c-lines)
+                   ["deep/b.h:5: static assertion failed" "a.h:4: static assertion failed" "4: static assertion failed"
+                    "deep/b.h:5: static assertion failed"])
+           (errors dir "main.c" opts)))
+    (testing "a macro's text at its invocation, a file read twice at its own lines each time"
+      (is (= ["deep/muse.h:3" "deep/muse.h:4" "deep/muse.h:9" "deep/list.h:2" "deep/list.h:3" "deep/list.h:2" "deep/list.h:3" "deep/twice.h:3" "deep/twice.h:3"]
+             (map #(re-find #"^[^:]*:\d+" %) (errors dir "macros.c" opts)))))
+    (testing "an `__extension__` silences the pedwarns of its own file's line"
+      (is (= ["deep/ext.h:3"] (map #(re-find #"^[^:]*:\d+" %) (errors dir "ext.c" ["-std=c23" "-pedantic-errors"])))))
+    (testing "the forms, their metadata and the units' names are the text levels'"
+      (let [text (fn [rd] (binding [*print-meta* true] (pr-str [(:forms rd) (sort (map (fn [[k u]] [(str k) (:forms u)]) (:units rd)))])))
+            [_ ci] (read-at dir "main.c" opts true) [_ plain] (read-at dir "main.c" opts false)]
+        (is (= (text ci) (text plain)))
+        (is (= (rc/unit-texts ci "main") (rc/unit-texts plain "main")))
+        (is (pos? (count (:places ci))))
+        (is (nil? (:places plain)))))
+    (testing "the mutant: the places not kept"
+      (binding [convert/*fault* "folded"]
+        (is (= ["a.h:3"] (distinct (map #(re-find #"^[^:]*:\d+" %) (take 13 (errors dir "main.c" opts))))))
+        ;; (the main file's line 3 was asked for the `__extension__`)
+        (is (= ["ext-mid.h:3" "ext-mid.h:3"] (map #(re-find #"^[^:]*:\d+" %) (errors dir "ext.c" ["-std=c23" "-pedantic-errors"]))))))))
+
+;; include-absolute (kernel-reader-1225): a header name that is an absolute path was joined to each directory of the search, and so never
+;; found; it is opened as it stands (libcpp's search_path_head). The files are written here, since their names hold the checkout's
+(deftest include-absolute
+  (let [h (host/load-host "test/c/host")
+        d (.getAbsolutePath (java.io.File. (str (or (System/getenv "TMPDIR") ".tmp") "/include-absolute")))
+        put (fn [n s] (let [f (java.io.File. d ^String n)] (.mkdirs (.getParentFile f)) (spit f (str/replace s "@" d))))
+        got (fn [text]
+              (put "m.c" text)
+              (let [r (cparse/parse (host/config h (host/file-config ["-std=gnu23" "-I" "i" "-isystem" "sy"] "gnu23") d) "m.c")]
+                [(vec (map #(str/replace % d "@") (:errors r)))
+                 (vec (for [e (:layer r) :when (= "enter" (:directive e))] (cond-> (str/replace (:path e) d "@") (:system e) (str " sys"))))]))]
+    (put "h/abs.h" "int from_abs;\n#include \"beside.h\"\n")
+    (put "h/beside.h" "int beside;\n")
+    (put "h/once.h" "#pragma once\nint once;\n")
+    (put "h/plain.h" "int plain;\n")
+    (put "h/next.h" "#include_next \"beside.h\"\n#include_next <i.h>\n#if !__has_include_next(\"beside.h\") || !__has_include_next(<i.h>)\n#error no\n#endif\n")
+    (put "h/pragma.h" "#pragma GCC system_header\n#include \"beside.h\"\n")
+    (put "h/e.txt" "7")
+    (put "i/i.h" "int i;\n")
+    (put "own.h" "int own;\n")
+    (put "i/own.h" "int chain;\n")
+    (put "i/viai.h" "#include_next \"@/h/beside.h\"\n#if !__has_include_next(\"@/h/beside.h\") || !__has_include_next(<@/h/beside.h>) || __has_include_next(\"@/h/no.h\")\n#error no\n#endif\n")
+    (put "sy/s.h" "int s;\n")
+    (put "sy/toabs.h" "#include \"@/h/beside.h\"\n")
+    (put "far/in/x.h" "")
+    (put "far/once.h" "#pragma once\nint far;\n")
+    (doseq [[l to] [["h/alias.h" "once.h"] ["h/lnk" "../far/in"]] :let [p (.toPath (java.io.File. d ^String l))]]
+      (java.nio.file.Files/deleteIfExists p)
+      (java.nio.file.Files/createSymbolicLink p (.toPath (java.io.File. ^String to)) (make-array java.nio.file.attribute.FileAttribute 0)))
+    (let [rows [["#include \"@/h/abs.h\"\n" [[] ["@/h/abs.h" "@/h/beside.h"]]]
+                ["#include <@/h/abs.h>\n" [[] ["@/h/abs.h" "@/h/beside.h"]]]
+                ["#define P \"@/h/beside.h\"\n#include P\n" [[] ["@/h/beside.h"]]]
+                ["#if !__has_include(\"@/h/abs.h\") || !__has_include(<@/h/abs.h>)\n#error no\n#endif\nint x;\n" [[] []]]
+                ["#import \"@/h/beside.h\"\n#import \"h/beside.h\"\n#import <@/h/beside.h>\n" [[] ["@/h/beside.h"]]]
+                ["#include \"h/plain.h\"\n#import \"@/h/plain.h\"\n" [[] ["h/plain.h"]]]
+                ["#include \"viai.h\"\n" [[] ["i/viai.h" "@/h/beside.h"]]]
+                ["#include \"@/h/next.h\"\n" [[] ["@/h/next.h" "@/h/beside.h" "i/i.h"]]]
+                ;; the main file's own quoted #include_next is an #include (gcc 15.2's answer), one between angles goes along the chain
+                ["#include_next \"own.h\"\n" [[] ["own.h"]]]
+                ["#include_next <own.h>\n" [[] ["i/own.h"]]]
+                ;; a file known by its once, whichever name enters it
+                ["#include \"h/once.h\"\n#include \"@/h/once.h\"\n" [[] ["h/once.h"]]]
+                ["#include \"@/h/once.h\"\n#include \"h/once.h\"\n" [[] ["@/h/once.h"]]]
+                ;; nor a symbolic link to it, and a name through a link to a directory is not cleaned as a text (libcpp compares the opened files)
+                ["#include \"h/once.h\"\n#include \"h/alias.h\"\n" [[] ["h/once.h"]]]
+                ["#include \"@/h/once.h\"\n#include \"@/h/lnk/../once.h\"\n#include \"@/far/once.h\"\n" [[] ["@/h/once.h" "@/h/lnk/../once.h"]]]
+                ;; the null device, an empty header
+                ["#if !__has_include(\"/dev/null\")\n#error no\n#endif\n#include \"/dev/null\"\nint x;\n" [[] ["/dev/null"]]]
+                ;; no directory found it, so its system status is the includer's
+                ["#include \"@/sy/s.h\"\n#include <toabs.h>\n" [[] ["@/sy/s.h" "sy/toabs.h sys" "@/h/beside.h sys"]]]
+                ["#include \"@/h/pragma.h\"\n" [[] ["@/h/pragma.h" "@/h/beside.h sys"]]]
+                ["int e =\n#embed \"@/h/e.txt\"\n;\n#if !__has_embed(\"@/h/e.txt\")\n#error no\n#endif\n" [[] []]]]
+          miss ["#include \"@/h/no.h\"\n" "m.c:1:10: include file not found: \"@/h/no.h\""]]
+      (doseq [[text want] rows] (is (= want (got (str/replace text "@" d))) text))
+      (is (= (second miss) (first (first (got (str/replace (first miss) "@" d))))))
+      (testing "__has_include of an absolute name that is not there"
+        (is (= [[] []] (got (str "#if __has_include(\"" d "/h/no.h\") || __has_include(<" d "/h>)\n#error no\n#endif\nint x;\n")))))
+      (testing "the mutant: a once file known by its name's text"
+        (binding [cpp/*fault* "once-by-text"]
+          (doseq [[text want] rows]
+            (is ((if (re-find #"alias|lnk" text) not= =) want (got (str/replace text "@" d))) text))))
+      (testing "the mutant: the name joined to each directory"
+        (binding [cpp/*fault* "absolute-joined"]
+          (doseq [[text want] (take 5 rows)] (is (not= want (got (str/replace text "@" d))) text)))))))
+
+;; builtin-forms-forced (kernel-mac-1226): the prelude's declarations were read with the unit's -include files before them: one not found
+;; from the prelude's own directory gave no declarations, so that a unit's __builtin_va_list was unknown, and those kept for later units
+(deftest builtin-forms-forced
+  (let [h (host/load-host "test/c/host")
+        forms (fn [opts] (reset! @#'annot/builtin-cache {}) (annot/builtin-forms h (host/file-config opts "gnu23")))
+        plain (forms ["-std=gnu23"])
+        forced (forms ["-std=gnu23" "-include" "no-such-file-1226.h"])]
+    (reset! @#'annot/builtin-cache {})
+    (is (some #(and (seq? %) (= '__builtin_va_list (second %))) plain))
+    (is (= plain forced))))
+
+(deftest choose-expr-operand
+  ;; choose-void: __builtin_choose_expr is the operand it chooses, a place where that is one: ci builds the program that has the operand
+  ;; alone, node for node, and the core's unit of the call (:c.choose) prints, reads and lowers to the program it was
+  (let [w (str (System/getProperty "user.dir") "/.tmp/ci-judge-test-choose")
+        h (host/load-host "test/c/host")
+        b #(deref (ns-resolve 'arbace.c.build %))
+        tu (fn [text] (put-files w {"t.c" text}) ((requiring-resolve 'arbace.kernel.cstruct/read-tu) h ["-std=gnu23"] w "t.c"))
+        nodes (fn [t] ((b 'link-text) [((b 'unit-fragment) (:unit t))] :libc-start true))]
+    (doseq [[body kept]
+            [["KEPT += 7; return x * 10 + y;" "x"] ["int *p = &KEPT; *p = 9; return x;" "x"] ["KEPT.b++; return s.b;" "s"] ["return KEPT.b;" "s"]
+             ["return KEPT[1] + (int) sizeof KEPT;" "a"] ["KEPT[1] = 5; return a[1];" "a"] ["KEPT = f (&i); return a[0] + a[1];" "a[i]"] ["return KEPT (&i) + i;" "f"]
+             ;; gcc's order of the operands is the chosen one's
+             ["return KEPT + f (&i);" "i"] ["return KEPT + 1 + f (&i);" "i"] ["return f (&i) - KEPT;" "i"] ["return (long) KEPT + f (&i) > 1;" "i"]
+             ["return i - KEPT;" "(f (&i), 0)"] ["return KEPT;" "i + 1 + f (&i)"] ["a[f (&i) - 1] = KEPT; return a[0];" "i"] ["return KEPT;" "({ int v = x; v < 0 ? -v : v; })"] ["return x = KEPT + 1;" "a[1]"] ["KEPT; return i;" "f (&i)"]
+             ;; the review: a string literal chosen is the array's initializer, in braces too, and a structure one element; an address constant;
+             ;; `&` of a function; a volatile's read in its own place, and an order seen under a conversion the operand begins with
+             ["static char t[] = KEPT; return sizeof t + t[1];" "\"hello\""] ["char t[] = { KEPT }; return sizeof t + t[1];" "\"hello\""]
+             ["static struct { char n[4]; int k; } t[] = { { { KEPT }, 2 }, { KEPT, 3 } }; return t[1].n[1] + sizeof t;" "\"abc\""]
+             ["struct s t[] = { KEPT, KEPT }; return sizeof t + t[1].b;" "s"] ["static int t[4]; static int *q = &KEPT; return *q;" "t[2]"]
+             ["int (*q) (int *) = &KEPT; return q (&i);" "f"] ["int *p = &x; return x + *KEPT;" "p"]
+             ["static volatile int v, w; return v + KEPT;" "w"] ["static volatile int v; return v * KEPT;" "x"] ["return KEPT + f (&i) > 1;" "(long) i"]]
+            [k dead] [["1" "(void) 0"] ["1" "gone (&never)"] ["0" "3"]]]
+      (let [text (fn [x] (str "struct s { int a, b; }; extern int gone (int *), never;\nstatic int f (int *p) { return ++*p; }\n"
+                              "int main (void) { int x = 1, y = 2, i = 0, a[2] = { 3, 4 }; struct s s = { 5, 6 }; "
+                              (.replace ^String body "KEPT" ^String x) " }\n"))]
+        ;; (_Generic the same way: the control's type picks the association)
+        (doseq [choose [(str "__builtin_choose_expr (" k ", " (if (= k "1") (str kept ", " dead) (str dead ", " kept)) ")")
+                        (str "_Generic (" k ", int: " kept ", char *: " dead ")")]
+                :let [t (tu (text choose))]]
+          (is (= :ok (:status t)) (str choose " " body " " (:message t)))
+          (is (= (nodes (tu (text kept))) (nodes t)) (str choose " " body))
+          (is (= :pass (first ((requiring-resolve 'arbace.kernel.cstruct/judge) (with-meta [t] {:library true}) "t"))) (str choose " " body)))))))
+
+(deftest assertion-local-qualifiers
+  ;; kernel-statics-read-1226: whether an assertion's local is volatile, asked of its encoded type alone (arbace.kernel.c2r's type-quals), one that
+  ;; carries metadata (d/meta TYPE META) too: META read for TYPE has no qualifier, and a volatile local's value would be folded
+  (let [q (deref (requiring-resolve 'arbace.kernel.c2r/type-quals)) enc (deref (requiring-resolve 'arbace.kernel.cstruct/enc))]
+    (doseq [t [{:k :int :q #{:volatile}} (with-meta {:k :int :q #{:volatile}} {:c/counted true})]]
+      (is (= #{:volatile} (q (enc t))) (pr-str (enc t))))
+    (is (empty? (q (enc (with-meta {:k :int} {:c/counted true})))))))
+
+;; places-1230: what the converter marks for the checker and the :lines print lost (gcc.dg/bitint-34.c, torture-compile/20010714-1.c): the
+;; print holds it in its text, or refuses by its name
+(deftest print-marks
+  (let [h (host/load-host "test/c/host")
+        d (str (System/getProperty "user.dir") "/.tmp/ci-judge-test/print-marks")
+        _ (.mkdirs (java.io.File. d))
+        rd (fn [nm text opts] (spit (str d "/" nm) text)
+             (let [fc (host/file-config opts "gnu23")] (rc/read-c (host/config h fc d) fc nm false)))
+        text (fn [r] (rc/print-c (:file-form r) (:forms r)))
+        again (fn [src & opts]
+                (let [opts (into ["-std=gnu23"] opts) a (rd "a.c" src opts) t (text a) b (rd "b.c" t opts)
+                      fs (fn [r] (binding [*print-meta* true] (pr-str (map rt/strip (:forms r)))))]
+                  [(= (fs a) (fs b)) t]))
+        refused (fn [src] (try (text (rd "a.c" src ["-std=gnu23"])) (catch arbace.lang.ExceptionInfo e (ex-message e))))
+        errors (fn [src & opts]
+                 (let [opts (into ["-std=gnu23"] opts) fc (host/file-config opts "gnu23")]
+                   (:errors (chk/check-unit (rd "c.c" src opts) :gnu23 (annot/builtin-forms h fc) :base d))))]
+    (testing ":c/signed: a bit-field written signed under -funsigned-bitfields"
+      (let [src (str "typedef signed int T;\nstruct S { signed int a : 7; signed b : 7; int c : 7; const signed long d : 7; signed _BitInt(22) e : 7; T f : 7; signed short g : 3, h : 3; signed char i : 3; signed int j; };\n")
+            [same t] (again src "-funsigned-bitfields")]
+        (is same t)
+        (is (= 8 (count (re-seq #"signed (int|const long|_BitInt|short)" t))) t)
+        (is (str/includes? t "typedef signed int T;") t)
+        (is (str/includes? t "    int c : 7;") t)
+        (is (str/includes? t "    T f : 7;") t)))
+    (testing ":c/place: an attribute after another place's, where it decides nothing: read again, the same"
+      (let [[same t] (again "__attribute__((noreturn)) void d0(void), __attribute__((format(printf, 1, 2))) d1(const char *, ...), d2(void);\n")]
+        (is same t)))
+    (testing ":c/place: a typedef's aligned, the first place's: kept by the word typedef between them"
+      (let [src "__attribute__((aligned(8))) typedef int A, __attribute__((aligned(16))) B;\n"
+            al "_Static_assert(_Alignof(A) == 8 && _Alignof(B) == 8, \"places\");\n"
+            [same t] (again src)]
+        (is same t)
+        (is (empty? (errors (str src al))))
+        (is (empty? (errors (str t al))) t)
+        (is (str/includes? t "__attribute__((aligned(8))) typedef __attribute__((aligned(16))) int B;") t)))
+    (testing ":c/place: where the text has no such word, refused by name"
+      (is (re-find #":c/place" (refused "int n = _Alignof(__attribute__((aligned(8))) const __attribute__((aligned(4))) int);\n")))
+      (is (not (re-find #":c/place" (refused "int n = _Alignof(__attribute__((aligned(8))) const int);\n")))))
+    (testing ":c/grouped: a name an earlier declarator hides from the specifiers"
+      (is (re-find #"hides the name tag .*:c/grouped" (refused "typedef int tag;\nvoid f(void) { tag tag, more; }\n")))
+      (is (re-find #"hides the name x .*:c/grouped" (refused "int x;\nvoid f(void) { typeof(x) *x, y; }\n")))
+      (is (str/includes? (refused "typedef int tag;\nvoid f(void) { tag a, b; tag tag; }\n") "tag tag;"))
+      (is (str/includes? (refused "typedef int tag;\nvoid f(void) { tag n, m[sizeof n]; }\n") "sizeof")))))

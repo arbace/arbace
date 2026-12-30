@@ -1,0 +1,159 @@
+(ns asm.btfids-check
+  "The ids of a section .BTF_ids (arbace.asm.btf/fill-ids) against what the kernel's own resolve_btfids (Linux 7.3.11's, built and run, its source not read) wrote.
+  test/asm/btfids/NAME.s are sections in the form the tool reads (words, and names of the words that say a kind and a name), written of that form, not after the kernel's macros; want.txt has a line for each: NAME, then the words the
+  tool left, or `ends` where it ended, and what ours says beside it: the names it misses, or its refusal's words; a NAME+ is the same section in a module with types of its own, a wide one is over a table
+  of 70,000 types more. Each goes the whole way, filled in its place in a file (orc-cures-1228). Then our own refusals, and a rule of ours taken out each time as control.
+  record DIR: writes the objects and the tables for the tool, by hand; how: want.txt's head."
+  (:require [arbace.asm.amd64.obj :as obj]
+            [arbace.asm.btf :as btf]
+            [arbace.asm.objtool :as objtool]
+            [arbace.string :as str]))
+
+(def ^:private types
+  "In the order of their names, in which the tool puts them itself."
+  [{:k :func-proto :type 0 :params []}
+   {:k :func :name "f0" :type 1 :linkage 0}
+   {:k :func :name "f1" :type 1 :linkage 0}
+   {:k :func :name "f2" :type 1 :linkage 1}
+   {:k :func :name "f2" :type 1 :linkage 0}
+   {:k :int :name "int" :size 4 :enc 1 :offset 0 :bits 32}
+   {:k :func :name "late" :type 1 :linkage 0}
+   {:k :func :name "n" :type 1 :linkage 0}
+   {:k :func :name "n__5" :type 1 :linkage 0}
+   {:k :fwd :name "open" :union false}
+   {:k :struct :name "two" :size 4 :flag false :members [{:name "a" :type 6 :at 0 :width 0}]}
+   {:k :struct :name "two" :size 8 :flag false :members []}
+   {:k :typedef :name "ty" :type 6}
+   {:k :struct :name "ty" :size 4 :flag false :members []}
+   {:k :union :name "uni" :size 4 :flag false :members []}])
+
+(def ^:private module-types [{:k :func :name "f1" :type 1 :linkage 1} {:k :func :name "own" :type 1 :linkage 0} {:k :struct :name "two" :size 12 :flag false :members []}])
+
+(def ^:private wide-types
+  "The types behind 70,000 arrays, each of a length of its own (the tool makes one of two that are the same), which have no name and so stand first: numbers that need more than 16 bits."
+  (let [n 70000 on (fn [r] (if (> (long r) 1) (+ n (long r)) r))]
+    (into (into [(first types)] (map (fn [i] {:k :array :type (on 6) :index (on 6) :n (inc (long i))}) (range n)))
+          (map (fn [t] (cond-> t (:type t) (update :type on) (:members t) (update :members (fn [ms] (mapv #(update % :type on) ms))))) (rest types)))))
+
+(def ^:private wanted "Every row want.txt must have: one that is lost says nothing."
+  ["plain" "digits" "missing" "set" "kinds" "set-missing" "flags" "flags-differ" "flags-other" "kind" "module+" "wide" "wide+"])
+
+(def ^:private turned
+  "The types in a turned order, two of one name now the other way round, and two names that differ in case and in a sign."
+  (let [n (count types) at (fn [i] (- (inc n) (long i)))]
+    (into (mapv (fn [t] (if (:type t) (cond-> t (pos? (long (:type t))) (update :type at)) (if (:members t) (update t :members (fn [ms] (mapv #(update % :type at) ms))) t))) (reverse types))
+          [{:k :func :name "Late" :type n :linkage 0} {:k :func :name "_late" :type n :linkage 0} {:k :ptr :type 1}])))
+
+;; krbtf-1226: a kernel's per-CPU variables, `a` twice of two sizes, `d` twice of one type, and where another link has them; its object of `b` has more bytes than the type
+(def ^:private percpu-types
+  [{:k :int :name "int" :size 4 :enc 1 :offset 0 :bits 32} {:k :int :name "long" :size 8 :enc 1 :offset 0 :bits 64}
+   {:k :var :name "a" :type 1 :linkage 0} {:k :var :name "a" :type 2 :linkage 0} {:k :var :name "b" :type 2 :linkage 1} {:k :var :name "d" :type 1 :linkage 0} {:k :var :name "d" :type 1 :linkage 0}
+   {:k :datasec :name ".data..percpu" :size 64 :vars [[3 0 4] [4 8 8] [5 16 8] [6 24 4] [7 28 4]]}])
+(def ^:private percpu-first [["a" 0 4] ["a" 8 8] ["b" 16 8] ["d" 24 4] ["d" 28 4] ["other" 32 4]])
+(def ^:private percpu-other [["a" 40 4] ["a" 0 8] ["b" 16 16] ["d" 36 4] ["d" 32 4]])
+
+(defn- placed? "Whether the variables go where the other link has them, and stay, the section's size too, where it is the same link."
+  [] (let [f (fn [link] (last (btf/placed-as-linked percpu-types link)))]
+       (and (= percpu-types (btf/placed-as-linked percpu-types percpu-first)) (= (assoc (last percpu-types) :size 44 :vars [[4 0 8] [5 16 8] [6 32 4] [7 36 4] [3 40 4]]) (f percpu-other)))))
+
+(defn- le ^java.nio.ByteBuffer [^bytes b] (doto (java.nio.ByteBuffer/wrap b) (.order java.nio.ByteOrder/LITTLE_ENDIAN)))
+(defn- words [^bytes b] (let [bb (le b)] (mapv (fn [i] (.getInt bb (int (* 4 (long i))))) (range (quot (alength b) 4)))))
+(defn- write! [^String p ^bytes b] (with-open [o (java.io.FileOutputStream. p)] (.write o b)))
+
+(defn- module-table
+  "The module's table: its names begin behind the base's strings (one name at the third word of each 12-byte type here)."
+  ^bytes [base]
+  (let [b (btf/write-btf {:types module-types}) bb (le b) at (+ (.getInt bb 4) (.getInt bb 8))]
+    (dotimes [i (count module-types)] (let [p (+ at (* 12 i))] (.putInt bb (int p) (int (+ (long (:strings-size base)) (.getInt bb (int p)))))))
+    b))
+
+(defn- object [root nm]
+  (let [r (obj/assemble-file (str root "/test/asm/btfids/" nm ".s"))] (or (:bytes r) (throw (ex-info (str nm ": " (dissoc r :bytes)) {})))))
+
+(defn- rows [root] (for [l (str/split-lines (slurp (str root "/test/asm/btfids/want.txt"))) :when (and (seq l) (not (str/starts-with? l "#")))] (str/split l #"\t")))
+
+(defn- with-types "The bytes of the object OB with the section .BTF of the bytes B." ^bytes [^bytes ob ^bytes b]
+  (objtool/bytes-of (update (objtool/object-of ob) :sections conj {:name ".BTF" :type 1 :flags 2 :align 1 :data b :size (alength b) :relocs []})))
+
+(defn- answer
+  "What fill makes of the object NM, over tables of its own file, as want.txt has it: [WORDS SAID], or [\"ends\" WHY]."
+  [root tmp nm tables]
+  (let [n (str/replace nm "+" "") {:keys [base ^bytes bytes module]} ((if (str/starts-with? n "wide") :wide :plain) @tables) p (str tmp "/" n "-filled.o")]
+    (write! p (with-types (object root n) (if (str/ends-with? nm "+") module bytes)))
+    (try (let [missing (btf/fill-ids p (when (str/ends-with? nm "+") base) false)]
+           [(str/join " " (words (btf/section p ".BTF_ids"))) (str/join ", " missing)])
+         (catch arbace.lang.ExceptionInfo e (if (:btf/refused (ex-data e)) ["ends" (str/replace (.getMessage e) (str p ": ") "")] (throw e))))))
+
+(def ^:private tables
+  (delay (into {} (for [[k ts] {:plain types :wide wide-types} :let [b (btf/write-btf {:types ts :layout btf/layouts}) base (btf/read-btf b)]] [k {:base base :bytes b :module (module-table base)}]))))
+
+(defn- differing "The names of ROWS we answer otherwise; ONLY, a set: of those alone." ([root tmp] (differing root tmp nil))
+  ([root tmp only] (vec (for [[nm want said] (rows root) :when (or (nil? only) (only nm)) :when (not= [want (or said "")] (answer root tmp nm tables))] nm))))
+
+(def ^:private controls
+  [["the last of several types" #'btf/first-ids (fn [_] (fn [ts] (into {} (map-indexed (fn [i t] [[(:k t) (:name t)] (inc (long i))]) ts)))) "plain"]
+   ["a name's own number taken for the macro's" #'btf/id-name (fn [f] (fn [nm] (update (f nm) 1 str/replace #"__[0-9]+$" ""))) "digits"]
+   ["the ids of a set as they stand" #'btf/in-order (fn [_] vec) "set"]
+   ;; (read-landing-8 of 2026-12-28 ran these four, and the check passed them)
+   ["ids cut to 8 bits" #'btf/first-ids (fn [f] (fn [ts] (update-vals (f ts) #(bit-and 0xff (long %))))) "wide"]
+   ["ids cut to 16 bits" #'btf/first-ids (fn [f] (fn [ts] (update-vals (f ts) #(bit-and 0xffff (long %))))) "wide"]
+   ["a set's flags cut to 8 bits" #'btf/in-order (fn [f] (fn [rows] (f (map (fn [[id fl]] [id (bit-and 0xff (long fl))]) rows)))) "wide"]
+   ["a missing name told by another" #'btf/missing-name (fn [f] (fn [kind _] (f kind "other"))) "missing"]
+   ["a kfunc's flags of two sets not compared" #'btf/same-flags (fn [_] (fn [m [n f]] (assoc m n f))) "flags-differ"]])
+
+(defn -main [root tmp & [verb]]
+  (.mkdirs (java.io.File. ^String tmp))
+  (let [bad (volatile! 0) say (fn [what ok] (when-not ok (vswap! bad inc) (println (str "FAIL btfids-check: " what)))) base-file (str tmp "/base.btf") mod-file (str tmp "/module.btf")]
+    (write! base-file (btf/write-btf {:types types :layout btf/layouts}))
+    (write! (str tmp "/turned.btf") (btf/write-btf {:types turned :layout btf/layouts}))
+    (write! mod-file (module-table (btf/read-any base-file)))
+    (when (= verb "record") (write! (str tmp "/wide.btf") (:bytes (:wide @tables))) (write! (str tmp "/wide.module.btf") (:module (:wide @tables))))
+    (if (= verb "record")
+      (doseq [[nm] (rows root)] (write! (str tmp "/" (str/replace nm "+" ".module") ".o") (object root (str/replace nm "+" ""))))
+      (let [n (count (rows root))]
+        (say (str "want.txt has the rows " (pr-str (map first (rows root)))) (= wanted (map first (rows root))))
+        (say (str "a text without a row: " (vec (.list (java.io.File. (str root "/test/asm/btfids")))))
+             (= (set (map #(str/replace % "+" "") wanted)) (set (keep #(second (re-matches #"(.*)\.s" %)) (.list (java.io.File. (str root "/test/asm/btfids")))))))
+        (say "the types of a module in the order of their names, behind a base's, and their references with them"
+             (= [{:k :ptr :type 5} {:k :func :name "a" :type 4 :linkage 0} {:k :func :name "b" :type 1 :linkage 0}]
+                (btf/by-names [{:k :func :name "b" :type 1 :linkage 0} {:k :ptr :type 6} {:k :func :name "a" :type 5 :linkage 0}] 3)))
+        (say (str "other than the kernel's tool: " (differing root tmp)) (empty? (differing root tmp)))
+        (say "the module's table read over its base" (= module-types (:types (btf/read-any mod-file (btf/read-any base-file)))))
+        ;; the types' order, by which the kernel looks a name up: order.txt is `resolve_btfids --btf turned.btf plain.o`'s plain.o.BTF, as `repr-asm btf print` has it
+        (let [want (str/split-lines (slurp (str root "/test/asm/btfids/order.txt"))) as (fn [ts] (vec (btf/lines {:types ts :first 1})))]
+          (say "the order of the types" (= want (as (btf/by-names turned))))
+          (say "control: the types as they stood" (not= want (as turned)))
+          (say "control: equal names not kept as they stood" (not= want (as (btf/by-names (vec (concat (take 3 turned) [(nth turned 4) (nth turned 3)] (drop 5 turned))))))))
+        (doseq [[what v f nm] controls] (say (str "control: " what ": not caught by " nm) (some #{nm} (with-redefs-fn {v (f @v)} (fn [] (differing root tmp #{nm}))))))
+        ;; in its place in a file, over the file's own table: the rest untouched; a second time refused; a missing name told, or refused and the file left
+        (let [with-table (fn [nm] (let [s (str tmp "/" nm "-whole.s") o (str tmp "/" nm "-whole.o")]
+                                    (spit s (str (slurp (str root "/test/asm/btfids/" nm ".s")) "\n.section .BTF,\"a\"\n.byte " (str/join "," (map #(bit-and 255 (long %)) (java.nio.file.Files/readAllBytes (.toPath (java.io.File. base-file))))) "\n"))
+                                    (write! o (:bytes (obj/assemble-file s))) o))
+              read! (fn [^String p] (vec (java.nio.file.Files/readAllBytes (.toPath (java.io.File. p))))) refused (fn [f] (try (f) nil (catch arbace.lang.ExceptionInfo e (:btf/refused (ex-data e)))))
+              want (fn [nm] (second (first (filter #(= nm (first %)) (rows root))))) p (with-table "set") before (read! p) q (with-table "missing") untouched (read! q)]
+          (say "fill: a section .BTF_ids of which no symbol says anything"
+               (= :no-ids (let [z (str tmp "/bare.o") o (objtool/object-of (with-types (object root "set") (:bytes (:plain @tables))))]
+                            (write! z (objtool/bytes-of (update o :symbols (fn [ys] (vec (remove #(str/starts-with? (:name %) "__BTF_ID__") ys)))))) (refused #(btf/fill-ids z nil false)))))
+          (say "fill: every name found" (= [] (btf/fill-ids p nil true)))
+          (say "fill: the section as the tool left it" (= (want "set") (str/join " " (words (btf/section p ".BTF_ids")))))
+          (say "fill: the rest of the file" (let [n (count (words (btf/section p ".BTF_ids"))) after (read! p) at (first (filter #(not= (nth before %) (nth after %)) (range (count before)))) changed (filter #(not= (nth before %) (nth after %)) (range (count before)))]
+                                              (and (= (count before) (count after)) (< (- (long (last changed)) (long at)) (* 4 n)))))
+          (say "fill: a second time" (= :resolved (refused #(btf/fill-ids p nil false))))
+          (say "fill: a name missing" (and (= :missing (refused #(btf/fill-ids q nil true))) (= untouched (read! q)) (= 3 (count (btf/fill-ids q nil false)))))
+          (say "fill: types out of the order of their names" (= :order (with-redefs-fn {#'btf/read-any (fn [& _] {:types turned})} (fn [] (refused #(btf/fill-ids q nil false))))))
+          (say "fill: no section of ids" (let [o (str tmp "/none.o") s (str tmp "/none.s")] (spit s ".text\nnop\n") (write! o (:bytes (obj/assemble-file s))) (nil? (btf/fill-ids o nil false)))))
+        (let [refused (fn [f] (try (f) nil (catch arbace.lang.ExceptionInfo e (.getMessage e)))) place (fn [link] (refused #(btf/placed-as-linked percpu-types link)))]
+          (say "place: the per-CPU variables of another link" (placed?))
+          (doseq [[link why] [[(vec (remove #(= "b" (first %)) percpu-other)) "place: the per-CPU variable b is not in the linked kernel"]
+                              [(conj percpu-other ["b" 64 8]) "place: the per-CPU variable b stands 2 times in the linked kernel, 1 in the table"]
+                              [(assoc percpu-other 2 ["b" 16 4]) "place: the per-CPU variable b has 4 bytes in the linked kernel, its type 8"]
+                              [(assoc percpu-other 0 ["a" 40 8]) "place: per-CPU variables a of several types: which is where is not told"]]]
+            (say (str "place, refused: " why) (= why (place link))))
+          ;; f0 stands once, f1 at two addresses, f2 as its clone alone (whose cold part is no second), late not at all, n plain beside a clone
+          (let [symbols [["f0" 0 nil] ["f1" 0 nil] ["f1" 0 nil] ["f2" 0 "isra.0"] ["f2" 0 "isra.0.cold"] ["n" 1 nil] ["n" 0 "constprop.0"] ["n" 0 "constprop.1"]]
+                names (fn [] (map :name (filter #(= :func (:k %)) (btf/at-one-address types symbols))))]
+            (say "merge --once: the functions at one address" (= ["f0" "f2" "f2" "n"] (names)))
+            (say "control: a clone's cold part taken for a function" (not= ["f0" "f2" "f2" "n"] (with-redefs-fn {#'btf/piece? (fn [_] false)} names))))
+          (say "control: a table left as another link made it" (not (with-redefs-fn {#'btf/placed-as-linked (fn [ts _] ts)} placed?))))
+        (println (str "btfids-check: " n " sections against resolve_btfids', " (count controls) " controls: " (if (zero? (long @bad)) "ok" (str @bad " failed"))))))
+    (flush) (when (pos? (long @bad)) (System/exit 1)) (shutdown-agents)))

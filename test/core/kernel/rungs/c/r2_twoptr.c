@@ -1,37 +1,34 @@
-/* rungs-by-hand, shape 2: a two-pointer loop to an end pointer. The fixture's own code (Arbace's), written to the shape of
-   gcc 9.1.0's gcc.c-torture/execute/961125-1.c:2 begfield (cited, not copied): a pointer walked toward an end pointer of
-   the same array, never past it, and returned; its caller (:26) compares the result with s + 2. */
+/* rungs-by-hand, shape 2: a two-pointer loop to an end pointer. The task and the code are Arbace's own; the shape (a pointer
+   walked toward an end pointer of the same array, never past it, and returned; its caller compares the result with a place of the
+   array) is one the samples have, in gcc 9.1.0's gcc.c-torture/execute/961125-1.c:2. */
 #include <stdio.h>
 #include <stdlib.h>
 
-/* the start of the field after `fields` separators, then `skip` bytes more when they fit */
-static char *field_start(char *p, char *end, char sep, int fields, int skip)
+/* the end of a fraction's digits that are worth printing: past the digits that begin at p, then back over the zeros at their
+   end, but `least` digits stay where there is room for them */
+static char *worth(char *p, char *end, char zero, int least)
 {
-  while (fields > 0 && p < end) {
-    char *q = p;
-    while (q < end && *q != sep)
-      q++;
-    p = q < end ? q + 1 : q;
-    fields--;
-  }
-  if (end - p >= skip)
-    p += skip;
+  char *keep = end - p >= least ? p + least : end;
+  while (p < end && *p >= zero && *p <= zero + 9)
+    p++;
+  while (p > keep && p[-1] == zero)
+    p--;
   return p;
 }
 
 int main(void)
 {
-  char *s = ":ab";
-  if (field_start(s, s + 3, ':', 1, 1) != s + 2)
+  char sum[] = "7300";
+  if (worth(sum, sum + 4, '0', 1) != sum + 2)
     abort();
-  printf("first: %d\n", (int) (field_start(s, s + 3, ':', 1, 1) - s));
-
-  char line[] = "alpha:beta:gamma:delta";
-  char *end = line + sizeof line - 1;
-  for (int f = 0; f <= 5; f++)
-    for (int k = 0; k <= 3; k += 3)
-      printf("fields %d skip %d -> %d\n", f, k, (int) (field_start(line, end, ':', f, k) - line));
-  /* a window that ends before the line does: end inside the array */
-  printf("window -> %d\n", (int) (field_start(line + 6, line + 12, ':', 2, 9) - line));
+  if (worth(sum, sum + 4, '0', 3) != sum + 3 || worth(sum, sum + 1, '0', 6) != sum + 1)
+    abort();
+  char line[] = "3.1400 m, 20.0000 kg, .5";
+  for (int least = 0; least < 6; least += 2) {
+    char *a = worth(line + 2, line + 8, '0', least), *b = worth(line + 13, line + 24, '0', least);
+    printf("%d: %.*s and %.*s\n", least, (int) (a - line), line, (int) (b - (line + 10)), line + 10);
+  }
+  /* an empty window, and one that ends inside the digits */
+  printf("%d %d\n", (int) (worth(line + 5, line + 5, '0', 0) - line), (int) (worth(line + 13, line + 16, '0', 1) - line));
   return 0;
 }

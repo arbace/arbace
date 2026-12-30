@@ -1,0 +1,149 @@
+(in-ns 'go.arbace.x86m) (go/file "load.go" :imports [
+
+
+    ^{:line 4} [binary "encoding/binary"]
+    ^{:line 5} [fmt "fmt"]
+
+    ^{:line 7} [x86i "arbace/x86i"]])
+
+
+
+(go/const "Where the loader puts what it makes, below the kernel; the zero page and the command line lie where the reference monitor puts them.\n"
+  ^{:line 12} [^{:val 1280} gdtAt 0x500]
+  ^{:line 13} [^{:val 28672} zeroPage 0x7000]
+  ^{:line 14} [^{:val 36864} tablesAt 0x9000] ; the identity map: one PML4, one PDPT, four page directories of 2 MiB pages
+  ^{:line 15} [^{:val 131072} cmdlineAt 0x20000]
+  ^{:line 16} [^{:val 28672} stackTop 0x7000])
+
+
+
+^{:go/end 41} (go/method LoadELF "LoadELF puts an ELF64 image's segments at their physical addresses: its entry.\n" [^{:tag (* Machine)} m ^{:tag (slice byte)} b] :results [uint64 error]
+  (let [le binary/LittleEndian]
+    (when (or (< (len b) 64) (!= (conv string (subslice b _ 4)) "\u007fELF") (!= (aget b 4) 2) (!= (.Uint16 le (subslice b 18)) 62))
+      (return 0 (fmt/Errorf "not an x86-64 ELF image")))
+
+    (let [(values off n) (values (.Uint64 le (subslice b 32)) (conv int (.Uint16 le (subslice b 56))))]
+      (when (or (> off (conv uint64 (len b))) (> (* (conv uint64 n) 56) (- (conv uint64 (len b)) off)))
+        (return 0 (fmt/Errorf "the program headers lie outside the file")))
+
+      (for [i 0] (< i n) (inc! i)
+        (let [h (subslice b (+ off (* (conv uint64 i) 56)))]
+          (when (!= (.Uint32 le h) 1)
+            (continue))
+
+          (let [(values at pa fsz msz) (values (.Uint64 le (subslice h 8)) (.Uint64 le (subslice h 24)) (.Uint64 le (subslice h 32)) (.Uint64 le (subslice h 40)))]
+            (when (or (> fsz msz) (< pa 0x100000) (> pa (conv uint64 (len (.-Mem m)))) (> msz (- (conv uint64 (len (.-Mem m))) pa)) (> at (conv uint64 (len b))) (> fsz (- (conv uint64 (len b)) at)))
+              (return 0 (fmt/Errorf "segment %d (physical %#x, %#x bytes) does not fit the memory above 1 MiB" i pa msz)))
+
+            (copy (subslice (.-Mem m) pa) (subslice b at (+ at fsz))))))
+
+      (return (.Uint64 le (subslice b 24)) nil))))
+
+
+
+(go/type Entry "Entry is where and how an image is entered.\n" (struct
+    ^{:line 45 :tag uint64} At
+    ^{:line 46 :tag bool} Narrow ; in 32-bit protected mode, paging off; else in long mode
+    ^{:line 47 :tag (slice byte)} Header)) ; the bzImage's setup header, which the zero page holds from 0x1f1 on; nil: an ELF image's, made here
+
+
+
+
+^{:go/end 76} (go/method LoadImage "LoadImage puts an image where its loader does: a kernel's ELF image, entered at its own entry, or a bzImage, whose wrapper unpacks the kernel itself\nand is entered as a boot loader does (Documentation/arch/x86/boot.rst): in 32-bit code, or with wide in 64-bit code, 512 bytes on.\n" [^{:tag (* Machine)} m ^{:tag (slice byte)} b ^bool wide] :results [Entry error]
+  (let [le binary/LittleEndian]
+    (when (or (< (len b) 0x260) (!= (conv string (subslice b 0x202 0x206)) "HdrS"))
+      (let [(values at err) (.LoadELF m b)]
+        (return (lit Entry :At at) err)))
+
+    (let [n (conv int (aget b 0x1f1))]
+      (when (== n 0)
+        (set! n 4))
+
+      (set! n (* (+ n 1) 512))
+      (when (or (< (.Uint16 le (subslice b 0x206)) 0x20c) (== (bit-and (aget b 0x211) 1) 0) (and wide (== (bit-and (.Uint16 le (subslice b 0x236)) 1) 0)))
+        (return (lit Entry) (fmt/Errorf "a bzImage of a protocol before 2.12, or not loaded high, or without a 64-bit entry")))
+
+      (let [end (+ 0x202 (conv int (aget b 0x201)))]
+        (when (or (>= n (len b)) (> end 0x290) (> end n) (> (- (len b) n) (- (len (.-Mem m)) 0x100000)) (> (+ (conv uint64 (.Uint32 le (subslice b 0x260))) 0x1000000) (conv uint64 (len (.-Mem m)))))
+          (return (lit Entry) (fmt/Errorf "the bzImage does not fit the memory above 1 MiB, or its header its file")))
+
+        (copy (subslice (.-Mem m) 0x100000) (subslice b n))
+        (let [e (lit Entry :At 0x100000 :Narrow (not wide) :Header (subslice b 0x1f1 end))]
+          (when wide
+            (set! (.-At e) + 0x200))
+
+          (return e nil))))))
+
+
+
+
+
+
+^{:go/end 150} (go/method Boot "Boot prepares the processor for the image's entry as Linux's boot protocol states it (Documentation/arch/x86/boot.rst): the 64-bit one's\nlong mode, the first 4 GiB mapped as they are, or the 32-bit one's protected mode without paging; flat segments 0x10 and 0x18,\ninterrupts off, RSI the zero page.\nThe initial RAM disk, when there is one, lies page-aligned at the end of memory, where the reference monitor puts it.\n" ^error [^{:tag (* Machine)} m ^Entry entry ^string cmdline ^{:tag (slice byte)} disk]
+  (let [(values le mem) (values binary/LittleEndian (.-Mem m))]
+    (when (!= (.-disk m) nil)
+      (set! cmdline (fmt/Sprintf "virtio_mmio.device=4K@%#x:%d %s" (conv uint64 diskAddr) diskIRQ cmdline)))
+
+    (when (> (len cmdline) 2047)
+      (return (fmt/Errorf "a command line of %d bytes: Linux takes 2047" (len cmdline))))
+
+    (let [at (bit-and-not (- (len mem) (len disk)) 4095)]
+      (when (< at (/ (len mem) 2))
+        (return (fmt/Errorf "an initial RAM disk of %d bytes: half the memory at most" (len disk))))
+
+      (let [z (subslice mem zeroPage)]
+        (if (!= (.-Header entry) nil) (do
+            (copy (subslice z 0x1f1) (.-Header entry))
+            (set! (aget z 0x211) bit-or 0x80) ; the heap may be used, up to
+            (.PutUint16 le (subslice z 0x224) 0xfe00)) ; here
+          (do
+            (.PutUint16 le (subslice z 0x1fe) 0xaa55)
+            (copy (subslice z 0x202) "HdrS")
+            (.PutUint16 le (subslice z 0x206) 0x20f) ; the protocol's version
+            (.PutUint32 le (subslice z 0x230) 0x200000))) ; the kernel's alignment
+
+        (.PutUint16 le (subslice z 0x1fa) 0xffff) ; vid_mode: normal
+        (aset z 0x210 0xff) ; the loader: undefined
+        (set! (aget z 0x211) bit-or 1) ; loaded high
+        (.PutUint32 le (subslice z 0x228) cmdlineAt) ; the command line
+        (copy (subslice mem cmdlineAt) (+ cmdline "\u0000"))
+        (when (> (len disk) 0)
+          (copy (subslice mem at) disk)
+          (.PutUint32 le (subslice z 0x218) (conv uint32 at))
+          (.PutUint32 le (subslice z 0x21c) (conv uint32 (len disk))))
+
+        (let [size (conv uint64 (len mem))]
+          (range [i e (lit (slice (array 3 uint64)) (lit _ 0 0x9fc00 1) (lit _ 0x9fc00 0x400 2) (lit _ 0xf0000 0x10000 2) (lit _ 0x100000 (- size 0x100000) 1))]
+            (let [h (subslice z (+ 0x2d0 (* 20 i)))]
+              (.PutUint64 le h (aget e 0))
+              (.PutUint64 le (subslice h 8) (aget e 1))
+              (.PutUint32 le (subslice h 16) (conv uint32 (aget e 2)))
+              (inc! (aget z 0x1e8))))
+
+          (.PutUint64 le (subslice mem (+ gdtAt 0x10)) 0x00af9b000000ffff)
+          (.PutUint64 le (subslice mem (+ gdtAt 0x18)) 0x00cf93000000ffff)
+          (.PutUint64 le (subslice mem tablesAt) (bit-or (+ tablesAt 0x1000) 3))
+          (for [i (conv uint64 0)] (< i 4) (inc! i)
+            (.PutUint64 le (subslice mem (+ tablesAt 0x1000 (* 8 i))) (bit-or (+ tablesAt 0x2000 (<< i 12)) 3)))
+
+          (for [i (conv uint64 0)] (< i 2048) (inc! i)
+            (.PutUint64 le (subslice mem (+ tablesAt 0x2000 (* 8 i))) (bit-or (<< i 21) 0x83)))
+
+          ^{:go/breaks [[9 149]]} (let [c (.-CPU m)
+              ^{:line 133} s (.-Sys c)]
+            (set! (values (.-CR0 s) (.-CR3 s) (.-CR4 s) (.-EFER s)) (values 0x80000011 tablesAt 0x20 0x500))
+            (set! (.-GDT s) (lit x86i/Table :Base gdtAt :Limit 0x1f))
+            (range [i (.-Seg s)]
+              (aset (.-Seg s) i (lit x86i/Segment :Sel 0x18 :Attr 0xc093 :Limit 0xffffffff)))
+
+            (aset (.-Seg s) 1 (lit x86i/Segment :Sel 0x10 :Attr 0xa09b :Limit 0xffffffff))
+            (set! (.-R c) (lit (array 16 uint64) [4 stackTop] [6 zeroPage]))
+            (set! (.-RIP c) (.-At entry))
+            (when (.-Narrow entry)
+              (.PutUint64 le (subslice mem (+ gdtAt 0x10)) 0x00cf9b000000ffff)
+              (set! (values (.-CR0 s) (.-CR3 s) (.-CR4 s) (.-EFER s)) (values 0x60000011 0 0 0))
+              (set! (.-Attr (aget (.-Seg s) 1)) 0xc09b)
+              (aset (.-R c) 4 0)
+              (clear (subslice mem tablesAt (+ tablesAt 0x6000))))
+
+            nil))))))

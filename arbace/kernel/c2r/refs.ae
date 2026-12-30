@@ -17,6 +17,7 @@
   parameters concerned (plan's :failed) and prints the program again without them (c2r/translate-program), so what this
   namespace cannot print stays on today's rung with its cause."
   (:require [arbace.c.build :as build]
+            [arbace.c.target :as tgt]
             [arbace.kernel :as k]
             [arbace.kernel.cfacts :as facts]
             [arbace.kernel.cfacts.alloc :as alloc]
@@ -46,7 +47,7 @@
 
 (defn- va-list-target? [recs t]
   (let [to (un (:to (un t))) e (if (= :array (:k to)) (un (:of to)) to)]
-    (or (= :va-list (:k e)) (= "__va_list_tag" (str (:tag (facts/rec-of recs e)))))))
+    (or (= :va-list (:k e)) (= (tgt/target :va-tag) (str (:tag (facts/rec-of recs e)))))))
 
 (defn- holds-volatile?
   "Whether an object of type t is or holds (an element, a member, not a pointer's target) a volatile or _Atomic one: a reference to it
@@ -54,7 +55,7 @@
   ([recs t] (holds-volatile? recs t #{}))
   ([recs t seen]
    (let [u (un t) rec (facts/rec-of recs u)]
-     (boolean (or (some #{:volatile :atomic} (:q t)) (some #{:volatile :atomic} (:q u))
+     (boolean (or (some #{:volatile :atomic :seg-gs :seg-fs} (:q t)) (some #{:volatile :atomic :seg-gs :seg-fs} (:q u))
                   (and (= :array (:k u)) (holds-volatile? recs (:of u) seen))
                   (and rec (not (contains? seen (:rec u)))
                        (some #(holds-volatile? recs (:t %) (conj seen (:rec u))) (:members rec))))))))
@@ -305,7 +306,7 @@
 (def ^:private plain-heads
   '#{. :index * & &mut &raw :paren :lit :turbofish .. as + - / % << >> | ^ ! && || == != < > <= >= if else do let mut unsafe})
 (def ^:private plain-methods
-  '#{.get .unwrap .as_deref .as_deref_mut .as_slice_of_cells .is_some .is_none .len .read .cast .clone .to_bits .as_ptr .wrapping_add
+  '#{.get .unwrap .is_null .as_deref .as_deref_mut .as_slice_of_cells .is_some .is_none .len .read .cast .clone .to_bits .as_ptr .wrapping_add
      .wrapping_sub .wrapping_mul .wrapping_neg .wrapping_shl .wrapping_shr .wrapping_offset})
 
 (defn- effects? "Whether form x may do more than give a value." [x]
@@ -679,7 +680,7 @@
                              (= :unused (:shape p)) (if (= :bad (:rv v))
                                ;; a place without a form: what it evaluates is not known
                                (assoc (kept #(argument env (assoc p :shape :ref :null false) v false)) :ref true :val v)
-                               (let [e (when-not (:rv v) (or (:e v) (scalar i v)))]
+                               (let [e (when-not (:rv v) (if (some? (:e v)) (:e v) (scalar i v)))]
                                  {:drop true :val v :form (when (fx? v e) (if (:rv v) (:form (argument env (assoc p :shape :ref :null false) v false)) e))}))
                              (:cell p) (assoc (kept #(cell-argument env p v (null? p))) :ref true :val v)
                              :else (let [pr (when-not (:rv v) (get (:alloc (:plan env)) [(op-id op) i]))]
@@ -687,7 +688,7 @@
           [parts lent] (let [r (kept #(cells env parts))]
                          (if (vector? r) r [(mapv #(if (:object %) (assoc % :form (:form r)) %) parts) []]))
           flat (vec (mapcat (fn [i {:keys [val form ref drop]}]
-                              (cond drop (when form [{:i i :form form :sens true :writes true :drop true}])
+                              (cond drop (when (some? form) [{:i i :form form :sens true :writes true :drop true}])
                                     ref (let [xs (atom [])] (map-indexes (fn [x] (swap! xs conj x) x) form)
                                              (for [x @xs] {:i i :form x :sens true :writes (fx? val x)}))
                                     :else [{:i i :form form :sens (not (or (some? (:c val)) (:str val) (:fnval val)))
@@ -709,7 +710,7 @@
           at (atom -1)
           next-form (fn [x] (let [j (swap! at inc)] (get named j x)))
           bound (vec (mapcat (fn [{:keys [form ref drop]}]
-                               (cond drop (do (when form (next-form form)) nil)
+                               (cond drop (do (when (some? form) (next-form form)) nil)
                                      ref [(map-indexes next-form form)]
                                      :else [(next-form form)]))
                              parts))]

@@ -38,6 +38,7 @@ ok() { echo "ok   $*"; }
 bad() { echo "FAIL $*"; fail=1; }
 grep -q '^first_key() {' "$ago" && grep -q '^first_host() {' "$ago" \
   || { bad "$ago has no first_key or first_host (DH4)"; exit 1; }
+. "$here/bin/lib/core/ask.bash" # out_lacks
 
 r=$T/tree
 mkdir -p "$r/bin" "$r/seed" "$r/.tmp" "$r/.git" "$T/goroot/bin" # (.git: queue 638, the libraries load in a checkout)
@@ -155,7 +156,7 @@ export BUILD_LOG=$T/builds
 run
 if [ "$(cat "$T/status")" = 0 ] && [ "$(builds)" = 1 ] && [ "$(cat "$S/key")" = "$F0" ] && [ -x "$S/$arch/arbace" ] \
    && [ "$(sha256sum < "$S/$arch/arbace" | cut -c1-64)" = "$(cat "$S/$arch/arbace.sha256")" ] && grep -qx "first_exe=$S/$arch/arbace" "$T/out" \
-   && ! ls "$ARBACE_GATE_EXES" | grep -q '\.tmp\.'; then ok "a miss built once and kept first-KEY20 (key, executable, its SHA-256)"
+   && out_lacks '\.tmp\.' -- ls "$ARBACE_GATE_EXES"; then ok "a miss built once and kept first-KEY20 (key, executable, its SHA-256)"
 else bad "a miss: status $(cat "$T/status"), builds $(builds), $(ls "$ARBACE_GATE_EXES" | tr '\n' ' '): $(tail -3 "$T/out")"; fi
 exe0=$(cat "$S/$arch/arbace")
 
@@ -196,7 +197,7 @@ cp "$r/arbace/lang/RT.ae" "$T/rt.saved"
 k=$(fkey); cp "$T/rt.saved" "$r/arbace/lang/RT.ae"
 if [ "$(cat "$T/status")" = 0 ] && [ "$(builds)" = 5 ] && grep -q "inputs changed during the build: not kept" "$T/out" \
    && grep -qx "first_exe=$r/target/arbace-go/first-host" "$T/out" && [ ! -e "$ARBACE_GATE_EXES/first-${k:0:20}" ] \
-   && ! ls "$ARBACE_GATE_EXES" | grep -q '\.tmp\.'; then ok "a key that moved during the build: nothing kept, target/arbace-go/first-host used"
+   && out_lacks '\.tmp\.' -- ls "$ARBACE_GATE_EXES"; then ok "a key that moved during the build: nothing kept, target/arbace-go/first-host used"
 else bad "a key that moved during the build: status $(cat "$T/status"), $(ls "$ARBACE_GATE_EXES" | tr '\n' ' '): $(tail -3 "$T/out")"; fi
 
 echo ";; a runtime change" >> "$r/arbace/lang/RT.ae"
@@ -218,7 +219,7 @@ done
 # a build that loads a namespace the key's closure lacks (a run-time require): kept nowhere
 n0=$(builds); ( export EXTRA_LOAD=arbace/j2g/dyn ARBACE_FIRST_BUILD=fresh; run )
 if [ "$(cat "$T/status")" = 0 ] && [ "$(builds)" = $((n0 + 1)) ] && grep -q "loaded what its key's closure lacks (arbace/j2g/dyn.ae)" "$T/out" \
-   && grep -qx "first_exe=$r/target/arbace-go/first-host" "$T/out" && ! ls "$ARBACE_GATE_EXES" | grep -q '\.tmp\.'; then
+   && grep -qx "first_exe=$r/target/arbace-go/first-host" "$T/out" && out_lacks '\.tmp\.' -- ls "$ARBACE_GATE_EXES"; then
   ok "a build that loaded beyond the closure (arbace/j2g/dyn): not kept, target/arbace-go/first-host used"
 else bad "a load beyond the closure: status $(cat "$T/status"): $(tail -3 "$T/out")"; fi
 
@@ -234,7 +235,7 @@ rm -rf "${S:?}"; rm -f "$T/builds"
 ( cd "$r" && BUILD_SLEEP=0.4 "$r/bin/arbace-go" --test-first-host > "$T/c2.out" 2>&1; echo $? > "$T/c2.status" ) &
 wait
 [ "$(cat "$T/c1.status") $(cat "$T/c2.status")" = "0 0" ] && [ "$(builds)" = 1 ] && grep -q cached "$T/c1.out" "$T/c2.out" \
-  && ! ls "$ARBACE_GATE_EXES" | grep -q '\.tmp\.' && ok "two misses at once: both 0, one build, the second a hit" \
+  && out_lacks '\.tmp\.' -- ls "$ARBACE_GATE_EXES" && ok "two misses at once: both 0, one build, the second a hit" \
   || bad "two misses at once: $(cat "$T/c1.status") $(cat "$T/c2.status"), builds $(builds)"
 
 # ---- the path

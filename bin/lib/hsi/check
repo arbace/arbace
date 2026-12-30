@@ -70,6 +70,7 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/core/ask.bash" # out_has
 . "$root/bin/lib/hsi/records.bash"
 . "$root/bin/lib/hsi/boot-stdin.bash" # HES102: a nofib program's input its boot.sh makes
 . "$root/bin/lib/hsi/plan.bash" # queue 732: the plan and the run's inputs, one code with the core's haskell --run
@@ -387,7 +388,7 @@ if [ "$front" = native ]; then
     printf '%s@%s\t\n' "$g/src/$gen" "${ob}_gen" > "$g/plan.tsv"
     (export GOMEMLIMIT=${HSI_FRONT_MEM:-1536MiB}; cd "$root" && exec env ARBACE_PATH=$root "$("$root/bin/hsi" exe)" -m arbace.repr.haskell.front build \
        --ifaces "$ifaces" --libs "${flibs//:/,}" ${front_inst[@]+"${front_inst[@]}"} ${th_args[@]+"${th_args[@]}"} -o "$g/out" --plan "$g/plan.tsv") > "$g/front.log" 2>&1 || true
-    gl=$(grep -E "^${ob}_gen (ok|read|rename|typecheck|typecheck-errors|stg|crash) " "$g/front.log" | head -1)
+    gl=$(grep -E "^${ob}_gen (ok|read|rename|typecheck|typecheck-errors|stg|crash) " "$g/front.log" | sed -n 1p)
     case $gl in "${ob}_gen ok"*) ;; *) gl="$gl (not ok)" ;; esac
     [ "${gl% (not ok)}" = "$gl" ] && [ -d "$g/out/stg/${ob}_gen" ] || { echo "pre-gen $gen: the front end: ${gl:-no line}" | cut -c1-120; return 1; }
     local plibs=$libs pimages=$images
@@ -872,10 +873,12 @@ fbad=0
 if [ "$libs_set" = own ] && [ -f "$own_fallback_list" ]; then
   # a listed program the plan does not have, in a corpus the run took whole (no --only), is a stale line
   if [ -z "$only" ]; then
+    plan_corpora() { cut -d$'\037' -f1 "$plan" | cut -d/ -f1 | sort -u; }
     while read -r fid _; do
       case $fid in ''|\#*) continue ;; esac
       awk -F'\037' -v i="$fid" '$1 == i {f = 1} END {exit !f}' "$plan" && continue
-      cut -d$'\037' -f1 "$plan" | cut -d/ -f1 | sort -u | grep -qx "${fid%%/*}" || continue
+      st=0; out_has -x "${fid%%/*}" -- plan_corpora || st=$?
+      case $st in 1) continue ;; 3) fbad=$((fbad + 1)); continue ;; esac
       echo "hsi check: own-fallback.txt lists $fid, which the plan does not have"; fbad=$((fbad + 1))
     done < "$own_fallback_list"
   fi

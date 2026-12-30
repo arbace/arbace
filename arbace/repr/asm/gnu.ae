@@ -160,7 +160,9 @@
    (let [[lhs j] (parse-primary ts i dir?)]
      (loop [lhs lhs j (long j)]
        (let [t (tok ts j)
-             [op p] (when (and t (= :punct (lex/kind t))) (get (if (p9?) p9-binops binops) (lex/value t)))]
+             [op p] (when (and t (= :punct (lex/kind t))) (get (if (p9?) p9-binops binops) (lex/value t)))
+             ;; (AArch64's `NAME!`, an operand written back)
+             op (when-not (and (= op 'ornot) (let [n (tok ts (inc j))] (or (nil? n) (lex/punct? n ",")))) op)]
          (if (and op (>= (long p) minp))
            (let [[rhs k] (parse-expr ts (inc j) dir? (inc (long p)))]
              (recur (list op lhs rhs) (long k)))
@@ -399,12 +401,20 @@
   `state` an atom of {:syntax :att|:intel :macros #{...}}. `opts`: {:cpp true} for a text of the C preprocessor (a `.S`,
   Plan 9's): a line whose first character but blanks is `#` an item (asm/cpp-line TEXT), a statement that starts with a
   name it #defines or with NAME( (asm/cpp-invoke NAME ARGS); {:raw #{...}} more directives whose arguments are text;
-  {:req true} AArch64's `NAME .req REGISTER` (asm/reg-alias NAME REGISTER)."
+  {:req true} AArch64's `NAME .req REGISTER` (asm/reg-alias NAME REGISTER); {:fold-macros true} a macro's name in any case, GNU as's."
   ([^String src insn] (read-items src insn nil))
   ([^String src insn opts]
   (let [state (atom {:syntax (or (:syntax opts) :att) :macros #{} :defines #{} :equ {}})
         cpp? (:cpp opts)
+        macro-key (if (:fold-macros opts) str/lower-case identity)
         raw (into raw-directives (:raw opts))
+        invoke? (fn [ts i] (let [t (tok ts i)]
+                             (and t (= :ident (lex/kind t)) (not (lex/punct? (tok ts (inc i)) "=")) (not (and (:fold-macros opts) (lex/punct? (tok ts (inc i)) "==")))
+                                  (contains? (:macros @state) (macro-key (lex/value t))))))
+        ;; (GNU as takes every sign in a text it only hands on: a macro's arguments and parameters, .irp's, .irpc's and .ifc's; `'c` needs no second quote)
+        text? (fn [ts] (when (:fold-macros opts)
+                         (let [i (loop [i 0] (if (lex/punct? (tok ts (inc i)) ":") (recur (+ i 2)) i)) t (tok ts i)]
+                           (or (invoke? ts i) (and t (= :ident (lex/kind t)) (contains? #{".macro" ".irp" ".irpc" ".ifc" ".ifnc"} (str/lower-case (lex/value t))))))))
         cur (volatile! 0)]
    (binding [*src* src]
    (try
@@ -425,7 +435,7 @@
                 (let [ts toks
               ;; a string or character literal llvm-mc refuses (the lexer's :error, its words): the statement refused by them
               ;; (repr-asm-escapes-1224; read here, not in the lexer, so a macro's body is refused only where it is used)
-              _ (when-let [x (first (filter #(= :error (lex/kind %)) ts))] (fail (lex/value x) {:class :syntax}))
+              _ (when-let [x (when-not (text? ts) (first (filter #(= :error (lex/kind %)) ts)))] (fail (lex/value x) {:class :syntax}))
               n (count ts)
               ;; labels
               [out i] (loop [out out i 0]
@@ -469,15 +479,15 @@
             (vector (long next) (conj! out [(apply list 'asm/reg-alias (sym-form (lex/value t)) (parse-dir-args ts (+ i 2)))
                                            (lex/start t) (lex/end (peek ts))]))
 
-            ;; a macro's invocation
-            (and (#{:ident} (lex/kind t)) (contains? (:macros @state) (lex/value t)))
+            ;; a macro's invocation (`NAME = 5` assigns, whatever macro is of the name: the kernel's asm/inst.h, `R64_NUM = 100`)
+            (invoke? ts i)
             (let [args (str/trim (raw-of src ts (inc i)))]
               (vector (long next) (conj! out [(if (= "" args)
                                                 (list 'asm/invoke (sym-form (lex/value t)))
                                                 (list 'asm/invoke (sym-form (lex/value t)) args))
                                               (lex/start t) (lex/end (peek ts))])))
 
-            (some #(= :other (lex/kind %)) (subvec ts i))
+            (and (not (text? ts)) (some #(= :other (lex/kind %)) (subvec ts i)))
             (let [o (first (filter #(= :other (lex/kind %)) (subvec ts i)))]
               (fail (str "invalid character " (pr-str (lex/value o))) {:at (lex/start o)}))
 
@@ -503,7 +513,7 @@
                       [et] (block-end src (long next) nest ends)
                       body (subs src (int body-start) (int (lex/start et)))]
                   (when (= d "macro")
-                    (let [m (first (str/split head #"[\s,]+"))] (swap! state update :macros conj m)))
+                    (let [m (first (str/split head #"[\s,]+"))] (swap! state update :macros conj (macro-key m))))
                   (vector (long (lex/end et)) (conj! out [(list (symbol "asm" d) head body (dir-name et)) (lex/start t) (lex/end et)])))
                 :else
                 (let [form (if (raw d)
@@ -521,7 +531,7 @@
                   (case d
                     "intel_syntax" (swap! state assoc :syntax :intel)
                     "att_syntax" (swap! state assoc :syntax :att)
-                    "purgem" (swap! state update :macros disj head)
+                    "purgem" (swap! state update :macros disj (macro-key head))
                     nil)
                   (vector (long next) (conj! out [form (lex/start t) (lex/end (peek ts))])))))
 
@@ -536,6 +546,8 @@
                 (catch arbace.lang.ExceptionInfo e
                   (if (and (:unread opts) (:asm/refused (ex-data e)) (or *recover* (pos? (long (:cond @state 0)))) (seq toks))
                     (let [out (loop [o out] (if (> (count o) n0) (recur (pop! o)) o))]
+                      ;; (one that opens a block opens it, read or not)
+                      (when (and (pos? (long (:cond @state 0))) (re-find #"^\.(?i:if)" (str (lex/value (first toks))))) (swap! state update :cond inc))
                       [(long next) (conj! out [(list 'asm/unread (subs src (int (lex/start (first toks))) (int (lex/end (peek toks))))
                                                      (.getMessage e))
                                                (lex/start (first toks)) (lex/end (peek toks))])])

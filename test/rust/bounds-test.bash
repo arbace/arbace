@@ -22,7 +22,8 @@ if [ "$r" = 0 ] && grep -qx 'max-nest 20' <<< "$out"; then echo "ok   REPR_RUST_
 else echo "FAIL REPR_RUST_MAX_NEST=20 in the environment: rc $r, $(tail -1 <<< "$out" | cut -c1-160)"; fail=$((fail + 1)); fi
 echo "bounds-test: the environment's 3 cases, $fail failing"
 # the dump and trees verbs' memory (queue 861, after-tag 185; test/rust/dump_memory_test.ae): their texts are the forms', and
-# under ulimit -v 3 GiB (stage 0 itself reserves about 2) each verb writes a file whose forms or whose text, held whole, run
+# under ulimit -v (stage 0's executable, which is mapped whole, and 2,262 MiB: 3 GiB for the executable of 810 MiB the room was
+# measured with) each verb writes a file whose forms or whose text, held whole, run
 # out of memory (the controls)
 arbace_tool -p "$src/test" -m rust.dump-memory-test || rc=1
 mem=$(mktemp -d "$TMPDIR/dump-memory.XXXXXX"); trap 'rm -rf "$mem"' EXIT
@@ -31,13 +32,14 @@ awk 'BEGIN { for (i = 0; i < 2777; i++) printf "fn g%d(a: u32) -> u32 { a + %d *
 awk 'BEGIN { printf "m! { "; for (j = 0; j < 75000; j++) printf "a , "; print "}" }' > "$mem/body.rs"
 awk 'BEGIN { printf "fn f() { let _ = "; for (i = 0; i < 3000; i++) printf "m!("; printf "x"; for (i = 0; i < 3000; i++) printf ")"; print "; }" }' > "$mem/nested.rs"
 # (the collector's settings fixed: under a caller's GOMEMLIMIT, the gate's, it works harder and a control could get through)
-capped() { (ulimit -v 3145728; export GOMEMLIMIT=off GOGC=200 GOMAXPROCS=4; arbace_tool "$@") > "$mem/log" 2>&1; }
+hostexe=$(. "$src/bin/lib/host.bash" && arbace_host_exe) && cap=$(( $(stat -L -c %s "$hostexe") / 1024 + 2316416 )) || exit 1
+capped() { (ulimit -v "$cap"; export GOMEMLIMIT=off GOGC=200 GOMAXPROCS=4; arbace_tool "$@") > "$mem/log" 2>&1; }
 verb() { capped -m arbace.repr.rust.native "$1" --pin "$src/tools/rsdump/RUSTC_VERSION" -o "$mem/out" --edition 2024 "$mem/$2"; }
 memfail=0
 while read -r v f ext what; do
   verb "$v" "$f"; r=$?
-  if [ "$r" = 0 ] && [ -s "$mem/out/$mem/$f.$ext" ]; then echo "ok   the $v verb under ulimit -v 3 GiB: $what"
-  else echo "FAIL the $v verb under ulimit -v 3 GiB: $what: rc $r, $(grep -m1 -i 'memory\|exception\|error' "$mem/log" | cut -c1-160)"; memfail=$((memfail + 1)); fi
+  if [ "$r" = 0 ] && [ -s "$mem/out/$mem/$f.$ext" ]; then echo "ok   the $v verb under ulimit -v $cap: $what"
+  else echo "FAIL the $v verb under ulimit -v $cap: $what: rc $r, $(grep -m1 -i 'memory\|exception\|error' "$mem/log" | cut -c1-160)"; memfail=$((memfail + 1)); fi
 done <<'CASES'
 dump small.rs edn one function (the cap leaves stage 0 room)
 dump functions.rs edn 2,777 functions, 50,000 tokens
@@ -46,8 +48,8 @@ tree nested.rs tree `m!(` nested 3,000 deep, indented
 CASES
 while read -r m f what; do
   capped -p "$src/test" -m rust.dump-memory-test "$m" "$mem/$f"; r=$?
-  if [ "$r" != 0 ] && grep -qi 'out of memory' "$mem/log"; then echo "control $what under ulimit -v 3 GiB fails as it must"
-  else echo "FAIL control $what under ulimit -v 3 GiB: rc $r, not out of memory"; memfail=$((memfail + 1)); fi
+  if [ "$r" != 0 ] && grep -qi 'out of memory' "$mem/log"; then echo "control $what under ulimit -v $cap fails as it must"
+  else echo "FAIL control $what under ulimit -v $cap: rc $r, not out of memory"; memfail=$((memfail + 1)); fi
 done <<'CONTROLS'
 forms functions.rs the 2,777 functions' dump made as forms
 forms body.rs the macro call's dump made as forms
@@ -60,7 +62,7 @@ echo "bounds-test: the memory's 4 cases and 3 controls, $memfail failing"
 awk 'BEGIN { printf "fn s() { m!(a"; for (i = 0; i < 59; i++) printf "+a"; print "); }" }' > "$mem/side.rs"
 limfail=0
 limited() { # VERB LIMIT OUT: the verb on side.rs into OUT, each file it writes at most LIMIT KiB
-  (trap '' XFSZ; ulimit -f "$2"; arbace_tool -m arbace.repr.rust.native "$1" --pin "$src/tools/rsdump/RUSTC_VERSION" -o "$3" --edition 2024 "$mem/side.rs") 2>&1 | head -c 4000 > "$mem/log"
+  (trap '' XFSZ; ulimit -f "$2"; arbace_tool -m arbace.repr.rust.native "$1" --pin "$src/tools/rsdump/RUSTC_VERSION" -o "$3" --edition 2024 "$mem/side.rs") 2>&1 | { head -c 4000 > "$mem/log"; cat > /dev/null; }
   return "${PIPESTATUS[0]}"
 }
 while read -r v lim files what; do

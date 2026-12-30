@@ -98,6 +98,71 @@
 ;; ---------------------------------------------------------------------------------------------------------------------
 ;; the instructions
 
+;; GNU as's mapping symbols (kernel-obj-read-1226; measured on GNU as 2.45.1's objects, test/asm/gas-arm64). The state is a
+;; section's, over its subsections. Data where no state is yet and no code is expected says nothing; a room or an alignment does.
+;; The symbols a padding of code gets that is no multiple of 4 come after all others the text made, and of several at one place
+;; only the last stays, none at a section's end (gas-symbols!).
+
+(def ^:dynamic *gas* "GNU as's mode: an atom {:regs ALIASES :read N, the symbols the text made, :ends M, those and the ends' of its subsections}, or nil." nil)
+
+(defn- holds-something? [sec]
+  (some (fn [c] (let [m @c] (case (:kind m) :data (pos? (.size ^java.util.ArrayList (:bytes m))) :org (not= 0 (:target m)) true))) (:chunks @sec)))
+
+(defn- gas-code!
+  "The state is code's from here; where something stands before it that said nothing, that is data."
+  [ctx]
+  (let [sec (o/cur-sec ctx)]
+    (when (and (nil? (:ems @sec)) (holds-something? sec))
+      (mapping! ctx :data)
+      (let [^java.util.ArrayList order (:order ctx)]
+        (swap! (o/symbol! ctx (.get order (dec (.size order)))) assoc :chunk (first (:chunks @sec)) :off 0)))
+    (mapping! ctx :code)))
+
+(defn- gas-place! [ctx what]
+  (let [sec (o/cur-sec ctx) code? (o/code-section? sec)]
+    (case what
+      :org nil
+      :data (when (or code? (:ems @sec)) (mapping! ctx :data))
+      :fill (mapping! ctx :data)
+      :align (if code? (gas-code! ctx) (mapping! ctx :data)))))
+
+(defn- gas-before-insn!
+  "An instruction behind data in a code section is aligned; its section is, by any."
+  [ctx]
+  (let [sec (o/cur-sec ctx)]
+    (o/ensure-align! sec 4)
+    (when (and (= :data (:ems @sec)) (o/code-section? sec)) (o/align! ctx 4 0 1 nil true))
+    (gas-code! ctx)))
+
+(defn- gas-symbols! [ctx]
+  (let [^java.util.ArrayList order (:order ctx)
+        read (long (:read @*gas*))
+        late (atom (set (subvec (vec order) read (long (:ends @*gas*)))))
+        add! (fn [nm c off]
+               (let [k (str nm "\u0000" (vswap! (:tmp ctx) inc)) s (o/symbol! ctx k)]
+                 (o/register! ctx k) (swap! late conj k)
+                 (swap! s assoc :chunk c :off off :out-name nm :bind elf/STB_LOCAL)))]
+    (doseq [sec (vec (:sections ctx)) :when (o/code-section? sec) c (:chunks @sec)
+            :let [m @c r (mod (long (or (:size m) 0)) 4)] :when (and (= :align (:kind m)) (:nops m) (pos? r))]
+      (add! "$d" c 0) (add! "$x" c r))
+    ;; one symbol a place: the last, by its place in the section, then as made
+    (let [at (java.util.HashMap.) ords (java.util.IdentityHashMap.)
+          ends (vec (for [sec (:sections ctx)] (do (dorun (map-indexed (fn [i c] (.put ords c i)) (:chunks @sec))) (reduce + (map o/chunk-size (:chunks @sec))))))]
+      (dotimes [i (.size order)]
+        (let [s (o/symbol! ctx (.get order i))]
+          (when (and (#{"$d" "$x"} (:out-name @s)) (:chunk @s))
+            (let [place (o/sym-offset ctx s 0) by [(long (.get ords (:chunk @s))) (long (:off @s)) i] old (.get at place)]
+              (cond (= (second place) (nth ends (first place))) (swap! s assoc :gone true)
+                    (and old (pos? (compare (first old) by))) (swap! s assoc :gone true)
+                    :else (do (when old (swap! (second old) assoc :gone true)) (.put at place [by s])))))))
+      ;; what the assembler makes itself comes in an order of its own
+      (let [names [".debug_info" ".debug_abbrev" ".debug_line" :frame :late ".debug_line_str" ".debug_rnglists" ".debug_ranges" ".debug_str" ".debug_aranges" ".eh_frame" ".debug_frame"]
+            rank (into {} (map-indexed (fn [i n] [n i]) names)) all (vec order) [a b] (split-at read all)
+            of (fn [k] (let [m @(o/symbol! ctx k)]
+                         (cond (@late k) (rank :late) (#{"$d" "$x"} (:out-name m)) (rank :frame)
+                               (:section-sym m) (get rank (:name @(.get ^java.util.ArrayList (:sections ctx) (int (:section-sym m)))) 99) :else 99)))]
+        (.clear order) (.addAll order (vec a)) (.addAll order (vec (sort-by of b)))))))
+
 (defn- emit-word! [ctx ^long w fixups]
   (mapping! ctx :code)
   (let [ch (o/cur-data! ctx) ^java.util.ArrayList b (:bytes @ch) base (.size b)]
@@ -223,6 +288,143 @@
     (o/switch! ctx (.get ^java.util.ArrayList (:sections ctx) (int sec)))
     (emit-pool! ctx sec)))
 
+;; GNU as's pools (test/asm/gas-arm64): no constant is a MOVZ; a pool for each section, subsection and size (4, 8, 16), the smaller
+;; first; at the end of the file the one made last first, with its place's others.
+
+(defn- gas-literal [ctx f]
+  (let [ops (vec (rest f)) i (first (keep-indexed (fn [i op] (when (= 'lit (head op)) i)) ops)) mn (str/lower-case (name (first f)))]
+    (if-not i
+      f
+      (let [r (first ops) rn (when (and (= 'reg (head r)) (nil? (nth r 2 nil))) (str/lower-case (name (second r))))
+            size (when (and rn (= 1 i) (= 2 (count ops)))
+                   (case mn "ldr" (cond (gpr64? rn) (when-not (= rn "sp") 8) (re-matches #"w(\d+|zr)|s\d+" rn) 4 (re-matches #"d\d+" rn) 8 (re-matches #"q\d+" rn) 16 :else nil)
+                            "ldrsw" (when (gpr64? rn) 4) nil))
+            _ (when-not size (o/fail "invalid addressing mode"))
+            e (second (ops i))
+            c (o/const-value e @(:syms ctx))
+            sym? (fn [x] (or (symbol? x) (= 'sym (head x))))
+            _ (when-not (or c (sym? e) (and (#{'+ '-} (head e)) (= 3 (count e)) (sym? (second e)) (o/const-value (nth e 2) @(:syms ctx))))
+                (o/fail "constant expression expected"))
+            _ (when (and (= 16 size) (nil? c)) (o/fail "cannot do 16-byte relocation"))
+            _ (when (and (integer? e) (not (<= -9223372036854775808 e 18446744073709551615))) (o/unsupported :literal (str "a pool's value of more than 64 bits: " e)))
+            sec (o/cur-sec ctx) at [(:index @sec) (o/cur-sub sec) size] key (if c [:c c] [:e e])
+            label (or (get-in @*pools* [:pools at :cache key])
+                      (let [n (o/tmp! ctx)]
+                        (o/visit-syms! ctx e)
+                        (swap! *pools* (fn [p] (-> p
+                                                   (update :order #(if (some #{at} %) % (conj % at)))
+                                                   (update-in [:pools at :entries] (fnil conj []) [n (or c (o/subst-consts ctx e)) size @(:pos ctx)])
+                                                   (assoc-in [:pools at :cache key] n))))
+                        n))]
+        (apply list (first f) (assoc ops i (symbol label)))))))
+
+(defn- gas-pool! [ctx]
+  (let [sec (o/cur-sec ctx) pos @(:pos ctx)]
+    (doseq [size [4 8 16] :let [at [(:index @sec) (o/cur-sub sec) size] es (get-in @*pools* [:pools at :entries])] :when (seq es)]
+      (swap! *pools* assoc-in [:pools at] {})
+      (o/align! ctx size 0 1 nil false)
+      (mapping! ctx :data)
+      (doseq [[n e size at] es]
+        (o/label! ctx n)
+        (vreset! (:pos ctx) at)
+        (if (= 16 (long size))
+          (o/bytes! ctx (concat (for [i (range 8)] (bit-and 0xff (bit-shift-right (long e) (* 8 (long i))))) (repeat 8 (if (neg? (long e)) 0xff 0))))
+          ;; (what a name stood for at the instruction, not here)
+          (o/emit-value! ctx (if (and (= 4 (long size)) (integer? e)) (bit-and (long e) 0xffffffff) e) size true))
+        (vreset! (:pos ctx) pos)))))
+
+(defn- gas-end!
+  "The pools that are left, then each subsection's end, an alignment to nothing or to whole entries."
+  [ctx]
+  (doseq [[sec sub] (distinct (map (fn [[a b _]] [a b]) (reverse (:order @*pools*))))]
+    (o/switch! ctx (.get ^java.util.ArrayList (:sections ctx) (int sec)) sub)
+    (gas-pool! ctx))
+  (swap! *gas* assoc :read (.size ^java.util.ArrayList (:order ctx)))
+  (doseq [sec (vec (:sections ctx)) :when (and (not (o/fill-entries! ctx sec)) (> (count (:subs @sec)) 1)) sub (vec (keys (:subs @sec)))]
+    (o/switch! ctx sec sub)
+    (gas-place! ctx :align))
+  (swap! *gas* assoc :ends (.size ^java.util.ArrayList (:order ctx))))
+
+;; `.req` (GNU as's manual, AArch64 Directives): NAME is REG in instructions, also all small and all great
+
+(def ^:private own-registers #"(?i)([xwvqdsbhz](\d|[12]\d|3[01])|p(\d|1[0-5])|pn(\d|1[0-5])|w?sp|[xw]zr|fp|lr|ip[01])")
+
+(defn- dotted
+  "The register a name stands for with its shape, `NAME.4s`, by the aliases AL, or nil."
+  [al s]
+  (let [n (str s) i (.indexOf n ".")]
+    (or (al n) (when (pos? i) (when-let [r (al (subs n 0 i))] (when (= 2 (count r)) (list 'reg (second r) (keyword (subs n (inc i))))))))))
+
+(defn- unalias [ctx f]
+  (let [al (:regs @*gas*)]
+    (if (empty? al)
+      f
+      (letfn [(sub [x]
+                (cond (symbol? x) (or (dotted al x) x)
+                      (= 'reg (head x)) (if-let [r (al (str (second x)))] (list* 'reg (second r) (or (seq (drop 2 r)) (drop 2 x))) x)
+                      (= 'sym (head x)) (or (dotted al (second x)) x)
+                      (= 'rlist (head x)) (cons 'rlist (map (fn [y] (if (= '- (head y)) (cons 'range (map sub (rest y))) (sub y))) (rest x)))
+                      (#{'mem 'wb 'elt 'range} (head x)) (with-meta (apply list (first x) (map sub (rest x))) (meta x))
+                      :else x))]
+        (let [mn (str/lower-case (name (first f))) ops (rest f)
+              ;; (a place's name is a label, whatever register has it)
+              place? (or (#{"b" "bl" "adr" "adrp" "cbz" "cbnz" "tbz" "tbnz"} mn) (str/starts-with? mn "b.") (str/starts-with? mn "bc."))]
+          (with-meta (cons (first f) (if (and place? (seq ops)) (concat (map sub (butlast ops)) [(last ops)]) (map sub ops))) (meta f)))))))
+
+(defn- reg-alias! [n r]
+  (let [al (:regs @*gas*) n (str (if (seq? n) (second n) n))
+        r (cond (= 'reg (head r)) (or (al (str (second r))) r) (= 'sym (head r)) (al (str (second r)))
+                (symbol? r) (or (al (str r)) (when (re-matches own-registers (str r)) (list 'reg r)) (when (re-matches #"(?i)v(\d|[12]\d|3[01])\..*" (str r)) (o/fail "a register without a shape is expected by .req"))) :else nil)]
+    ;; (gas warns of the others, and goes on without)
+    (when (and r (not (re-matches own-registers n)))
+      (doseq [k (distinct [n (str/upper-case n) (str/lower-case n)]) :when (not (al k))] (swap! *gas* assoc-in [:regs k] r)))))
+
+(defn- unreq! [n]
+  (let [n (str (if (seq? n) (second n) n))]
+    (when-not (or (get-in @*gas* [:regs n]) (re-matches own-registers n)) (o/fail (str "unknown register alias '" n "'")))
+    (swap! *gas* update :regs #(dissoc % n (str/upper-case n) (str/lower-case n)))))
+
+(defn- gas-folded
+  "The operands' constant expressions their values, of 64 bits."
+  [f]
+  (letfn [(num [e] (if (seq? e) (or (o/const-value e {}) e) e))
+          (op [x]
+            (cond (not (seq? x)) x
+                  (= 'imm (first x)) (list 'imm (num (second x)))
+                  (#{'mem 'wb} (first x)) (with-meta (apply list (first x) (map (fn [y] (let [y (op y) e (when (= 'imm (head y)) (second y))]
+                                                                                          ;; (a distance of labels: fold-imm's)
+                                                                                          (if (and (seq? e) (not (#{'spec 'at} (first e)))) e y)))
+                                                                                (rest x))) (meta x))
+                  (#{'reg 'shift 'rlist 'range 'elt 'spec 'at 'lit 'float 'sym 'local} (first x)) x
+                  :else (let [v (num x)] (if (integer? v) (list 'imm v) x))))]
+    (with-meta (cons (first f) (map op (rest f))) (meta f))))
+
+(defn- gas-negative
+  "`add x0, x1, #-16` is `sub x0, x1, #16`, and so of cmp, cmn, adds and subs."
+  [f]
+  (let [ops (vec (rest f)) other ({"add" 'sub "sub" 'add "adds" 'subs "subs" 'adds "cmp" 'cmn "cmn" 'cmp} (str/lower-case (name (first f))))
+        i (if (#{"cmp" "cmn"} (str/lower-case (name (first f)))) 1 2) op (get ops i)
+        v (when (and other op (not (#{'reg 'shift 'mem 'spec 'at} (head op)))) (o/const-value (if (= 'imm (head op)) (second op) op) {}))]
+    (if (and (integer? v) (neg? (long v)) (= 'reg (head (ops 0))) (re-matches #"(?i)([xw](\d+|zr)|w?sp|fp|lr|ip[01])" (name (second (ops 0)))) (> (long v) Long/MIN_VALUE))
+      (apply list other (assoc ops i (list 'imm (- (long v)))))
+      f)))
+
+(defn- gas-widened
+  "`uxtw x0, w1` is `mov w0, w1` to GNU as, ORR's word; to LLVM UBFM's."
+  [f]
+  (let [[d s] (rest f) w (fn [r] (when (= 'reg (head r)) (second (re-matches #"(?i)[xw](\d+|zr)" (name (second r))))))]
+    (if (and (= "uxtw" (str/lower-case (name (first f)))) (= 3 (count f)) (w d) (w s))
+      (with-meta (list 'mov (list 'reg (symbol (str "w" (str/lower-case (w d))))) s) (meta f))
+      f)))
+
+(defn- gas-predicate
+  "`wrffr p0.b`, `rdffr` and `pfalse`: SVE's instructions with an element's size that the kernel's C units have: the encoder's operand has no size (SVE as a whole is AR11's)."
+  [f]
+  (let [[op r] f]
+    (if (and (= 2 (count f)) (#{"wrffr" "rdffr" "pfalse"} (str/lower-case (name op))) (= 'reg (head r)))
+      (if (= :b (nth r 2 nil)) (with-meta (list op (list 'reg (second r))) (meta f)) (o/unsupported :instruction (str (name op) " of a predicate without .b")))
+      f)))
+
 (def ^:dynamic *feats*
   "asm-refuse-1225: an atom, the features the file's .arch, .cpu and .arch_extension set (arbace.repr.asm.arm64.lenc/
   directive-features), nil until one does: the caller's lenc/*features* then (nil: every feature, -mattr=+all)."
@@ -230,9 +432,11 @@
 
 (defn- emit-insn! [ctx f]
   (let [f (if-let [b (cond-branch (first f))] (cons b (rest f)) f)
+        f (if *gas* (unalias ctx f) f)
         f (const-subst ctx (o/resolve-expr ctx f))
+        f (if *gas* (gas-predicate (gas-widened (gas-negative (gas-folded f)))) f)
         f (if (some #(= 'float (head %)) (rest f)) (optional-hash f) f)
-        f (literal-form ctx f)
+        f (if *gas* (gas-literal ctx f) (literal-form ctx f))
         refused (fn [^Exception e] (o/unsupported :instruction (str (or (:asm/message (ex-data e)) (.getMessage e)) ": " (pr-str f))))
         r (binding [lenc/*features* (if-let [fs (some-> *feats* deref)] fs lenc/*features*)]
            (try (lenc/encode f)
@@ -299,7 +503,7 @@
   [^String spec ^long v]
   (let [[_ g s] (re-matches #"abs_g([0-3])(_s|_nc)?" spec)
         x (bit-shift-right v (* 16 (Long/parseLong g)))]
-    (cond (= s "_nc") [(bit-and x 0xffff) nil]
+    (cond (or (= s "_nc") (and *gas* (= g "3"))) [(bit-and x 0xffff) nil]
           (= s "_s") (do (range! x -65535 65535) [(if (neg? x) (bit-not x) x) (neg? x)])
           :else (do (when-not (zero? (unsigned-bit-shift-right x 16)) (o/fail "fixup value out of range")) [x nil]))))
 
@@ -628,7 +832,9 @@
       ("hword" "short" "value" "2byte") (doseq [e args] (data-value! ctx e 2))
       "byte" (doseq [e args] (data-value! ctx e 1))
       "align" (o/directive! ctx (cons 'asm/p2align args))
-      "inst" (doseq [e args] (emit-word! ctx (cv e) []))
+      "inst" (doseq [e args] (if *gas* (o/emit-insn! ctx (list 'asm/inst (cv e))) (emit-word! ctx (cv e) [])))
+      "reg-alias" (if *gas* (reg-alias! (first args) (second args)) :unhandled)
+      "unreq" (if *gas* (unreq! (first args)) :unhandled)
       "tlsdesccall" (let [e (o/resolve-expr ctx (first args))
                           ch (o/cur-data! ctx)]
                       (o/visit-syms! ctx e)
@@ -639,7 +845,7 @@
         (reset! *feats* (try (lenc/directive-features (or @*feats* lenc/*features*) h (str (first args)))
                              (catch arbace.lang.ExceptionInfo e
                                (if (:asm/refused (ex-data e)) (o/fail (.getMessage e)) (throw e))))))
-      ("ltorg" "pool") (emit-pool! ctx (:index @(o/cur-sec ctx)))
+      ("ltorg" "pool") (if *gas* (gas-pool! ctx) (emit-pool! ctx (:index @(o/cur-sec ctx))))
       ;; .reloc OFFSET, TYPE, EXPR (AArch64AsmBackend::getFixupKind: R_AARCH64_* by name, BFD_RELOC_NONE/16/32/64, a number)
       "reloc" (let [[off t e] args
                     tn (if (integer? t) (long t) (str/upper-case (str t)))
@@ -665,7 +871,8 @@
   {:machine EM_AARCH64
    ;; asm-ordinary-1225: numbered subsections, the shared assembler's (RVS76 (a))
    :subsections true
-   :emit-insn! emit-insn!
+   ;; (`.inst`'s words, GNU as's instructions as any other)
+   :emit-insn! (fn [ctx f] (if (= 'asm/inst (first f)) (emit-word! ctx (second f) []) (emit-insn! ctx f)))
    :needs-relax? (fn [_ _ _] false)
    :relax! identity
    :pcrel-bias (fn [_] 0)
@@ -696,6 +903,28 @@
    :eh-frame-type elf/SHT_PROGBITS
    :cie {:ra 30 :data-align -4 :init [0x0c 31 0] :cfa 0}})
 
+(def gas-dialect "GNU as's text for AArch64: a macro's name in any case." {:arch :arm64 :syntax :gnu :fold-macros true})
+
+(def gas-arch
+  "GNU as's object (kernel-obj-read-1226): `arch` with what is its own; measured on GNU as 2.45.1's, none of it from its sources."
+  (-> arch
+      (dissoc :min-inst-align :on-data)
+      (assoc :gas true :section-symbols true
+             ;; an immediate's field has no relocation: the number a name stands for goes into it, whoever else may see the name
+             :number-field? (fn [kind] (contains? #{:add12 :ldst12 :movw} (first kind)))
+             ;; (what only the table of places is asked for stays section and place)
+             :keep-symbol? (fn [spec] (and (keep-symbol? spec) (not (#{"got" "got_lo12"} (str/lower-case (str spec)))))) :on-place gas-place! :before-insn gas-before-insn! :insn-unit 4
+             :at-end gas-end!
+             :before-symbols (fn [ctx]
+                               (when (some #(:group @%) (:sections ctx)) (o/unsupported :group "a section group's symbols in GNU as's AArch64 object"))
+                               (gas-symbols! ctx))
+             :finish (fn [ctx] (attributes-section! ctx))
+             ;; a merged section's symbol is named by PREL64, PREL32 and PREL16, and by the others where something is added to it
+             :names-merged? (fn [type addend] (or (<= 260 (long type) 262) (not (zero? (long addend)))))
+             :cie (assoc (:cie arch) :code-align 4 :data-align -8)
+             :wrap (let [w (:wrap arch)] (fn [t] (binding [*gas* (atom {:regs {}})] (w t))))
+             :read-text (fn [_ctx src] (asm/read-items src gas-dialect)))))
+
 (defn assemble
   "The ELF64 object of the forms `items` ([FORM START END] as arbace.repr.asm/read-items gives them): {:bytes BYTES}, or
   {:unsupported CLASS :what TEXT}, or {:error MESSAGE}."
@@ -718,10 +947,32 @@
    (binding [*implicit-mapsyms* (boolean implicit)] (assemble-file* path defsym (boolean large-eh))))
   ([^String path implicit defsym] (assemble-file path {:implicit implicit :defsym defsym})))
 
+(defn gas-options
+  "GNU as's own words before `object`'s files, [OPTIONS INCLUDE-DIRS REST]: -EL, -mabi=lp64, -march=, -mcpu= (every instruction is taken
+  whatever they say), -I DIR, -gdwarf-3, -4, -5 and --gdwarf-N and --nocompress-debug-sections (none is compressed here)."
+  [args]
+  (loop [as args o {:dir (System/getProperty "user.dir")} dirs []]
+    (let [a (str (first as))]
+      (cond (or (#{"-EL" "-mabi=lp64" "--nocompress-debug-sections"} a) (re-find #"^-m(arch|cpu)=" a)) (recur (next as) o dirs)
+            (= "-I" a) (recur (nnext as) o (conj dirs (second as)))
+            (re-matches #"--?gdwarf-[345]" a) (recur (next as) (assoc o :version (Long/parseLong (subs a (dec (count a))))) dirs)
+            (.startsWith a "-") (throw (ex-info (str "object --gas: an option not known: " a) {}))
+            :else [{:lines o} dirs as]))))
+
+(defn assemble-gas
+  "GNU as's object of the file at PATH, OPTIONS {:lines ...} as arbace.asm.obj/assemble's."
+  [^String path & [opts]]
+  (let [text (asm/latin1 path)]
+    (binding [o/*arch* gas-arch] (o/assemble (asm/read-items text gas-dialect) (update opts :lines #(merge {:file path :text text} %))))))
+
 (defn check-list [lst work record] (binding [o/*arch* arch] (o/check-list assemble-file lst work record)))
 (defn control [subj-path ref-name record & [opts]] (binding [o/*arch* arch] (o/control assemble-file subj-path ref-name record opts)))
 
 (defn -main
-  "object IN.s OUT.o; dump OBJ; check LIST WORK RECORD; control SUBJECT REFNAME RECORD (arbace.asm.obj/main)."
+  "object [--gas [GAS-OPTION...]] IN.s OUT.o: llvm-mc's object, or with --gas GNU as's; dump OBJ; check LIST WORK RECORD; control SUBJECT REFNAME RECORD
+  (arbace.asm.obj/main)."
   [verb & args]
-  (binding [o/*arch* arch] (apply o/main assemble-file verb args)))
+  (if (and (= verb "object") (= "--gas" (first args)))
+    (let [[opts dirs files] (gas-options (next args))]
+      (binding [o/*arch* gas-arch o/*include-dirs* dirs] (apply o/main #(assemble-gas % opts) verb files)))
+    (binding [o/*arch* arch] (apply o/main assemble-file verb args))))

@@ -135,12 +135,13 @@
 (defn- text-mutants!
   "Each mutant of the text loaded in the namespace's place: an answer of a fixture must change. The first that does ends it. One
   named \"fill: ..\" is of the initializer lists' part, \"walk: ..\" of the C crop's walk they are filled by (arbace.c.check's init-walk), both
-  judged by the fills alone."
+  judged by the fills alone; one named \"type: ..\" is of the text from the layout's types (`bare`) on, judged by the answers."
   [root only]
   (let [src (slurp (str root "/arbace/kernel/cfacts.ae"))
         ;; the analysis alone is loaded again, in its namespace: from its first definition on
         at (.indexOf ^String src "(def ptr-shapes") head "(in-ns 'arbace.kernel.cfacts)\n"
         body (subs src at)
+        type-src (subs src (.indexOf ^String src "(def ^:private wrapped?"))
         fill-src (subs src (.indexOf ^String src "(defn anonymous?") at)
         walk-src (let [^String c (slurp (str root "/arbace/c/check.ae"))] (subs c (.indexOf c "(def ^:dynamic *iw* nil)") (.indexOf c "(defn- init-count")))
         fill? (fn [^String nm] (or (.startsWith nm "fill: ") (.startsWith nm "walk: ")))
@@ -155,15 +156,16 @@
         by-of (fn [m] (let [by (:by (meta m))] (if by (filter #(= by (first %)) units) units)))
         base (into {} (side-by-side (fn [x] [(first x) (now x)]) (vals (into {} (map (juxt first identity)) (mapcat by-of (remove #(fill? (first %)) ms)))))) ; before the first mutant
         times-in (fn [s a] (dec (count (.split ^String s (java.util.regex.Pattern/quote a) -1))))
-        judged (vec (for [[nm & pairs :as m] ms :let [found (atom nil) pairs (partition 2 pairs) walk? (.startsWith ^String nm "walk: ") text (cond walk? walk-src (fill? nm) fill-src :else body)
+        judged (vec (for [[nm & pairs :as m] ms :let [found (atom nil) pairs (partition 2 pairs) walk? (.startsWith ^String nm "walk: ") type? (.startsWith ^String nm "type: ") text (cond walk? walk-src (fill? nm) fill-src type? type-src :else body)
                                             head (if walk? "(in-ns 'arbace.c.check)\n" head)
                                             n (or (first (remove #(= 1 %) (map #(times-in text (first %)) pairs))) 1)
                                             t (System/nanoTime)
                                             why (cond (not= 1 n) (str "its text stands " n " times")
                                                       (fill? nm) (do (load! (reduce (fn [t [a b]] (str/replace t a b)) text pairs) head)
                                                                      (let [same? (every? (fn [[_ r]] (= (peek r) (filled r))) fills)] (load! text head) (when same? "not caught")))
-                                                      (nil? (do (load! (reduce (fn [t [a b]] (str/replace t a b)) body pairs))
-                                                                (reset! found (some (fn [x] (when (not= (base (first x)) (now x)) (first x))) (by-of m)))))
+                                                      (nil? (do (load! (reduce (fn [t [a b]] (str/replace t a b)) text pairs))
+                                                                (reset! found (some (fn [x] (when (not= (base (first x)) (now x)) (first x))) (by-of m)))
+                                                                (when type? (load! text)) @found))
                                                       (str "not caught" (when-let [by (:by (meta m))] (str " by " by))))]]
                       (do (println (str "   " (if why "FAIL " "ok   ") "mutant: " nm (when why (str ": " why)) (when @found (str " by " @found)) " (" (quot (- (System/nanoTime) t) 1000000) " ms)"))
                           (flush)

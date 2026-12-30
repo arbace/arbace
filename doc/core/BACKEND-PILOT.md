@@ -3952,7 +3952,8 @@ differed, so P65 (a) stands; CR12-P48, SSE3 is checked once, for an executable b
 
 `bin/core-kernel native-exe-sample`. The programs of `test/core/exe`, each `.out` gcc 15.2.0's: `start` (the clock, pointers), `qf` (binary128, the environment),
 `calls` (packs, wide arguments), `sig` (arguments and nesting; 3000 timer interrupts of float, wide and aggregate work; faults recovered on another stack; environments; pending signals),
-`thr` (threads, thread-locals, 6000 created and ended, fork, vfork, `posix_spawn`), and §27.7's `ops`.
+`thr` (threads, thread-locals, 6000 created and ended, fork, vfork, `posix_spawn`), and §27.7's `ops`. `ferry` goes through the core's passes first, an object's
+list of them, for this host's machine alone: fold, forward and truth in a program that runs, a control for each (`choice-effect`, `frame-call`, `truth-turned`).
 
 Each rule failed first or has a mutant the run or the file's check catches (the sample's rows): `vdso`, `jump-any`, `arena-once`, `no-sse3` for the
 start; `no-red-zone`, `sig-keep`, `sj-mask`, `stub-skew` for handlers; `tls-shared`; `pack-skew`; `soft-env`; `file-refused`, `short-bss`,
@@ -3978,7 +3979,9 @@ slot obeys are SPEC.md §34.12's.
 ### 30.1 What loads and stores of slots cost
 
 `test/core/kernel/regs-bench.c`: n-body, a radix-2 fft, a 96 x 96 matrix product, a sieve of 65536 and a spectral norm of 128, nothing linked,
-one unit. "Raw" is the unit as raised, "passed" after `passes --passes all`. amd64 (EPYC 7763, a shared host, load about 25), 2026-12-22.
+one unit. (Since 2026-12-28 four of the five are other loops of our own: springs in a ring, the letter n, stands for n-body, waves along a quay, q, for the
+fft, crates in a yard, y, for the sieve, and a field made smooth, p, for the spectral norm; the matrix product alone stays. Every number of n-body, fft,
+sieve and spectral measured on regs-bench in this document is the former loops', not taken again.) "Raw" is the unit as raised, "passed" after `passes --passes all`. amd64 (EPYC 7763, a shared host, load about 25), 2026-12-22.
 
 **User time**, ms, best of 5 interleaved runs. The native columns hold about 65 ms of loading:
 

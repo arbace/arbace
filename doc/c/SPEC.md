@@ -272,6 +272,11 @@ and, once per distinct content, the header unit's file:
 - **Evaluating** `(c/include ... :unit U)` enters U's declarations into the including unit's scopes at
   that point, as the text's inclusion does (once per unit; a second inclusion the guard suppressed has no
   form). The printer prints the directive, never the unit.
+- A header name that is an absolute path is opened as it stands and sought in no directory (include-absolute, 2026-12-25; libcpp's
+  search_path_head): `#include`, `#import`, `#include_next`, `__has_include`, `__has_include_next`, `#embed` and `__has_embed`, quoted or
+  between angles. Such a file is a system header only when its includer is; a quoted `#include_next` in it, or in the main file, is
+  an `#include` (its own directory first). `#pragma once` and `#import` know a file by its own name, whichever name or symbolic
+  link entered it (not a copy, which gcc compares by its text and time). `/dev/null` is an empty header. c.judge-test `include-absolute`.
 - An include whose header is not found is a read error (the reference's message, §9.5); `__has_include`
   is answered from the host data (§9.1). A declaration that begins in one file and ends in another is
   refused with its position (such a file is classed `split-declaration`), unless every other file's token comes from an
@@ -314,6 +319,9 @@ A program is a set of units, named outside the forms: a corpus' action, or a use
 the tentative definitions and composite types of 6.9.2 and 6.2.7 are resolved per unit then across
 units as a linker resolves common symbols (gcc 15's default `-fno-common`: two definitions of one
 external object are a link error).
+An array defined without a length after a declaration in the same scope that gave it one has that length (`extern int a[5];
+int a[] = { 1 };`: five elements), as gcc merges the two before it reads the list; a block's `extern` gives the file scope
+none (test/c/run/array-length-before.c).
 
 **The node program is the same text in every run** (queue 885, after-tag 288). A static of no name of its own (a static local, a
 compound literal outside a frame, a frame temporary of a static initializer) is keyed and named by a count in its item, the
@@ -683,6 +691,10 @@ test/c/judge/aligned-order/, `c.judge-test/aligned-order`). Where a typedef's ar
 name, or in the specifiers and after the name) ci takes the last as attrs-of lists them; gcc's answers for those four (aligned-order.c's
 `?` rows) are not recorded.
 
+GNU's calling attributes (`ms_abi`, `sysv_abi`, `interrupt`, `no_caller_saved_registers`, `no_callee_saved_registers`, `force_align_arg_pointer`) are a function type's in every place, `:cconv`
+in the checker's type (kernel-attrs-1226): after a `*` they are the function's the pointer leads to, if it does, else the declaration's; on a type that is no function's gcc ignores them
+with a warning. Types that differ in `ms_abi` or `no_callee_saved_registers` are not compatible (gcc's `ix86_comp_type_attributes`). ci refuses `ms_abi` as before; the core's printer of C as Rust reads them (doc/core/SPEC.md §15.50).
+
 **Refused by name** (after-tag 277, 879's review 5; queue 870's rule): `mode` on a type name (`sizeof(int __attribute__((mode(DI))))`, gcc 8),
 "the attribute mode in a type name", where a nameless parameter's counts; and `alias`, `weak`, `weakref`, `ifunc`, `constructor`,
 `destructor` or `section` in parentheses that hold a function's parameter list too (`int (__attribute__((alias("g"))) f(void));`,
@@ -711,7 +723,8 @@ aligned past its size, and `mode` on an array outside parentheses.
 
 **Calling conventions** (queue 873). ci has one, the C target's own, x86_64's System V. `ms_abi`, and `preserve_none`, which gcc 15.2 does not know and ignores (ci is the stricter there), are refused by name
 (`by-design`, "the calling convention ms_abi (SPEC §14)") wherever the attribute stands, in the program's forms or its headers', also in a cast or
-a `sizeof`; until then they were read and ignored. `cdecl`, `stdcall`, `fastcall`, `thiscall` and `sseregparm` are i386's: gcc 15.2
+a `sizeof`; until then they were read and ignored. In an object of our
+own back end `ms_abi` is refused at a call and at a definition alone, not at a type nothing uses (khost-1226). `cdecl`, `stdcall`, `fastcall`, `thiscall` and `sseregparm` are i386's: gcc 15.2
 ignores them on x86_64, with a warning, and so does ci; it accepts `regparm(2)` there without one, and `sysv_abi` is the default itself.
 
 **Dropped on purpose,** the meaning unchanged: `__extension__` before a declaration or inside a declarator (it silences pedantic warnings only);
@@ -725,6 +738,50 @@ Which attributes mean something to a consumer: `[[deprecated]]`, `[[nodiscard]]`
 promises (their violation is undefined, §13); GNU's `packed`, `aligned`, `mode`, `vector_size`,
 `transparent_union`, `weak`, `alias`, `section`, `cleanup`, `constructor`, `destructor` change layout,
 linkage or behaviour and are the checker's and the builder's (`vector_size` is out of eval, §14).
+
+### 5.7 Named address spaces: `__seg_gs`, `__seg_fs`
+
+GNU C's two on x86-64 (gcc 15.2's extend.texi, "x86 Named Address Spaces"; its answers below are its own runs, 2026-12-25): the
+object lies at its address from the segment register's base. The checker holds the space as one more qualifier of the object's type
+(`:seg-gs`, `:seg-fs`; `space`), so a member, an element and what a pointer reaches have it as they have `const`, a value has none, and
+sizes and alignments don't change (seg-gs-1225; before it the words were read and dropped).
+
+- `typeof` keeps it and `typeof_unqual` drops it, but for an array declared of elements there (`int __seg_gs a[4]`; `:space-own`); an array
+  type put there whole, `__seg_gs row a` or a member of a structure there, loses it (gcc's c-parser.cc:4687, c-decl.cc:7554). `__builtin_types_compatible_p` ignores it at
+  the top as any qualifier and compares it under a pointer, as `_Generic` does.
+- **Two pointers into two spaces** (neither space encloses the other, and neither the generic one) convert by a cast alone: an
+  initialization, an assignment, a `return`, an argument and a builtin's generic parameter are refused, "from pointer to non-enclosed
+  address space"; so are a comparison, a subtraction and a conditional's two arms. A null pointer constant converts to each; `(void
+  __seg_gs *)0` is none. gcc warns of a cast between two spaces and ci says nothing. Such a
+  cast of an address is no constant (`int *p = (int *) &a;` of static storage: "initializer element is not constant"); one through an
+  integer is.
+- **Where an object may lie in one:** static storage only. An automatic or `register` object, a parameter (not one written as an array,
+  whose pointer points into it), a member by its own type and a compound literal are refused in gcc's words, and so are two spaces on
+  one type and a redeclaration in another. A function's return type and a cast's may name one, with no effect.
+- **What runs it:** ci, the core's executors and cgo have one flat memory and no segment base, so the builder refuses the unit by
+  name, "the address space __seg_gs (SPEC §14)" (`space-key`; the core's unit keeps the words, `:c.space`, so one read back is refused
+  too). c2r's object alone prints the accesses (doc/core/SPEC.md §15.35).
+- **A builtin's pointer** into a space is refused as an argument is, an atomic's under the name of its size (`__atomic_load_4`); one
+  of any type takes it (`__builtin_constant_p`, `__builtin_add_overflow` and its kin).
+- The fixture is `test/c/refused/spaces.c`; its mutant `CI_SPACE_MUTANT=one` (one flat space) misses 20 of its 28 lines.
+
+### 5.8 The counter of a flexible array member: `counted_by` and `__builtin_counted_by_ref`
+
+gcc 15's (kernel-survey-1-1226; from extend.texi, c-attribs.cc, c-decl.cc, c-parser.cc and c-typeck.cc at the pin). `counted_by (nr)` on a flexible array member names the
+member that counts its elements: one of the same structure, an anonymous member's too, of an integer type. The checker keeps it in the member's record (`:counted-by`) and
+refuses in gcc's words what gcc refuses; two definitions of a tag that name other counters are two types. It was read past before.
+
+`__builtin_counted_by_ref (p->v)` had no rule (an unknown builtin's `int`). It is
+
+- `&p->nr`, a pointer to the counter's own type with p's qualifiers, where the array has a counter. p is evaluated once, the array and the counter are not read;
+- else, for any array, a null pointer constant of type `void *`, and the argument is not evaluated.
+
+The checker marks the call's result with the counter's (`:by-ref`); the builder and the raise to the core build the address from it (`by-ref-form`), and the core's operation holds the call as
+written, so the C is given back. The array counts only as a member access itself (`p->v`, `s.v`, in parentheses too): `*&p->v` has no counter here, nor in gcc's rule as read (its
+`&` drops the mark). Refused by name: a counter that is a bit-field (gcc builds an address C has no word for). Tests: test/c/run/counted-by-ref.c, test/c/refused/counted-by.c,
+test/core/kernel/object-counted.c with the mutant `counted-null`.
+
+`__builtin_dynamic_object_size (p->v, 1)`, which gcc computes from the counter, is as before in ci; c2r answers it by the counter (doc/core/SPEC.md §15.83).
 
 ## 6. Declarations
 
@@ -895,6 +952,10 @@ the shared type:
 Storage classes shared by the declarators are on each declarator's name; metadata on the group's type
 form is the specifiers'. Other multi-declarator declarations (`int a, *b;`) are one form per declarator,
 the later ones `^:c/grouped` (N3: the `:lines` print splits them, `:full` joins them again).
+The checker reads a grouped declarator's type with the names as they were before the group: `tag tag, more;` declares two
+objects of the typedef `tag`, `typeof (x) *x, y;` gives y the outer x's type (C23 6.2.1p7; `*group-hid*`,
+test/c/run/typedef-group.c). An initializer, an array's bound and the
+parameters read the new names.
 
 ### 6.8 Static assertions, attribute declarations, `asm`, empty declarations
 
@@ -1975,7 +2036,7 @@ cleanup-exit.c; judge_test's `cleanup-diagnostics`.
 **What §14 leaves out is refused, not ignored** (queue 870). Each row of the table was run: inline assembly with a template,
 `__bf16`, `_Float128x` and the `__sync_*` functions of an `__int128` were refused by name; an address space, the three pragmas
 above, `weakref` and `ifunc` were ignored without a word and are refused now, class `by-design`. The checker notes a pragma or
-an address space for its unit (`unsupported-key`) and the attribute in the name's entry (`:sym-attr`, kept over
+an address space for its unit (`unsupported-key`, `space-key`) and the attribute in the name's entry (`:sym-attr`, kept over
 redeclarations); the builder refuses the unit, or the reference. An unused weakref or ifunc name is built. A declaration's asm
 name, silent then, is read since c-left-3-1223 (§7.9, "The label is the symbol"). The `scalar_storage_order` attribute was another:
 **ruled 2026-12-22: refused by name; building it after the tag** (the user, after-tag 419, below and §14). An
@@ -2249,11 +2310,82 @@ The reader preprocesses as the reference does for the file's `:std` and `:args`:
   constant that is no pp-number's value (`08`, `1''0`). A definition with an error defines nothing; a `#line` or linemarker with
   a bad file name leaves the lines as they were; the error of a `_Pragma`'s text stands at the operator. What gcc only warns of is
   taken with gcc's value: `4 >> -1` in an `#if` is a shift the other way, `#line 99999999999` its low 32 bits. An argument is
-  macro-expanded once a call, however many `__VA_OPT__` ask for it, in the order of their places (`__COUNTER__` tells).
+  macro-expanded once a call, however many `__VA_OPT__` ask for it, in the order of their places, one within a `__VA_OPT__` that is left out too, and the
+  variable ones last where only the `__VA_OPT__` asks for them (`__COUNTER__` tells, and an error in one is said; pp-cures-1228).
+  In a string `#` makes, a blank at either end of the variable arguments is none (`F( ,a)`: `,a`), and one that a macro of nothing leaves within, at the end of a
+  `__VA_OPT__`'s tokens too, is one; but no blank begins a `__VA_OPT__`'s tokens, and none ends them before a `##`; several `##` in a row are one, behind an empty argument as well.
   test/c/run/pp-answers.c, variadic-blanks.c; test/c/refused/pp-macros.c, pp-directives.c, pp-numbers.c.
 - **The options** a file is read with: the allow-list (arbace.repr.c.host's `option-rules`, §12.3's "Every option is judged by an
   allow-list"), each family's last spelling, and one reading of them for every road, ci's, c2r's and cgo's alike (§12.3's "One
   reading of the options for every road", c-options-1224; the table of what each option does there too).
+
+- **`-include FILE`** (kpp-1226; built as recommended, not ruled): read before the main file as a quoted `#include`, each in its order,
+  looked for from the working directory. In the forms it is the unit's first, `(c/include "\"FILE\"" :unit U :forced true)`, its
+  declarations its header unit's (§4.3) as any header's; the print leaves it out, since `c/file`'s `:args` name the option, which reads
+  it again. test/c/options/forced-include.c, by ci, c2r and cgo (rows.tsv, roads.tsv) and its forms and reprint (test/c/float-huge-read.bash). `-imacros` stays refused.
+- **`__FILE__` in a header** (kpp-1226) is the name libcpp makes: the directory as the option or the including file's own name writes it, a slash when
+  it ends in none, and the header's name as the `#include` writes it, nothing shortened (`-I./inc` with `<a//b.h>`: `./inc/a//b.h`; the Linux kernel's
+  trace headers are included so). A file is still known by its shortest name (the forms' paths, `#pragma once`, the messages). Before, `__FILE__` had that one. An `-include`
+  file's directory is `./` where the working directory has it (`-include pre.h`: `./pre.h`, and `./q.h` for the `"q.h"` it includes; pp-cures-1228).
+  A header found in a system directory (`-isystem`, `-idirafter`, the compiler's own, and beside a header that is a system header itself) has its file's
+  own absolute name, the `..` and the links gone, where that is shorter (libcpp's `maybe_shorter_path`; pp-file-1228): g++'s <bit> is
+  `/usr/include/c++/15.2.0/bit`. Not so one of an `-I` directory, whoever includes it, nor one an absolute name entered, nor any under
+  `-fno-canonical-system-headers` (C's table of options has it; C++'s refuses it). gcc has the same name in its line markers, `-M`'s and `-H`'s lists and its
+  messages. Texts test/repr/c/pp-answers/stamps and stamps-as-written, mutant `system-as-written`.
+  Fixture test/repr/c/pp-units/src/c.c, mutant `file-cleaned`. A `#line` that gives a header its own shortest name again is not told apart.
+- **A header's name between `<` and `>`** (pp-cures-1228; confirmed as built with the rest, the user, 2026-12-28 20:31 UTC) is one token, taken as it is written, after
+  `#include`, `#include_next`, `#import` and `#embed`, and after the `(` of `__has_include`, `__has_include_next` and `__has_embed` in an `#if` or
+  `#elif`: no macro is expanded in it and `//` begins no comment (`__has_include(<linux/x.h>)`, where `linux` is a macro of the GNU standards). So too
+  where a macro's name gave the operator. In a macro's argument, or in a replacement list, the `<`, the words and the `>` are tokens as any other.
+  Held to gcc's answers, as the rules after it, by test/repr/c/pp_answers_test.ae with a fault for each.
+- **An `#include` among a call's arguments** is an error, as gcc's (pp-cures-1228): the header's end ends the arguments, "unterminated argument list
+  invoking macro", whatever it holds, a `#define` alone or nothing; the macro's name stays, and the text goes on after the header. Before, the
+  arguments were read on. Every other directive may stand there.
+- **A header's name that macros make** has the blanks its tokens have in the text or in a replacement list, the one behind the `<` too, as gcc's
+  (pp-cures-1228): `#define A <` and `#include A stdio.h>` name ` stdio.h`, which no directory has. A blank before a macro's name, before a parameter or
+  before the `>` is none of the name. Behind a macro of nothing the name is read all the same (`#include EMPTY "a.h"`).
+- **Smaller rules** (pp-cures-1228): a `#line`'s file name is a string whose escapes are read, up to a null character, and `__FILE__` writes a new-line in
+  it `\n`; `pop_macro` gives back that a builtin macro was undefined, or was not; `_Pragma` is a defined name; `#` writes a raw string's new-line `\n`; a
+  digit separator joins a line spliced behind it; C89, C94 and gnu89 read `\u00e9b` as a stray backslash and the name `u00e9b`. gcc macro-expands
+  `#pragma message` and `#pragma redefine_extname`, which this reader doesn't: the converter takes the main file's pragmas as they are written. What else differs from gcc is in doc/core/LIMITS.md §2.
+- **A `..` in a header's name or a directory's** is answered by the file system, as gcc's (pp-cures-1228): `no/../a.h` is no file where there is no
+  directory `no`, and `l/../a.h`, where `l` is a link, lies beside what `l` leads to. `join` takes a `..` off with the word before it only where that is
+  a directory and no link; the name `__FILE__` gives is the one written, as before. A name in the sysroot's tree is
+  taken as text, for g++'s recorded directories pass through its own (`/usr/lib/gcc/TARGET/15.2.0/../../../../include/c++/15.2.0`), which the tree hasn't. Two `-I` names of one directory are one, a link's too.
+- **`#include_next` and `__has_include_next`** go on behind the place where their file was found, in one chain: the `-iquote` directories, the `-I`
+  ones, the system's (pp-cures-1228). A header found beside its includer was found before the chain, so they begin at its head, though the header's
+  directory is in it too. In the main file and in one an absolute name entered they are `#include` and `__has_include`.
+- **`__LINE__` in a call's arguments** that stand on the lines after the macro's name (pp-line-1227) is its own line, `F(` NEWLINE `__LINE__)`,
+  unless an object-like macro in the text began the call, `#define ALIAS F` and `ALIAS(` NEWLINE `__LINE__)`: then it is the line of the name
+  `ALIAS`, for every `__LINE__` of the arguments, in a macro or a call of theirs too, and in those of a further call its expansion begins. An
+  alias inside another call's arguments changes nothing, nor one that a function-like macro's expansion gives. A name in the text that began the call
+  and is no macro any more when the arguments have been read, an `#undef` among them, gives its line as an alias does; one defined again there does not
+  (pp-cures-1228, the text sign of test/repr/c/pp-answers). A directive's own lines, joined by
+  splices, are read by the same rule. The standard leaves it open; gcc 15.2.0 does so, in C, C++ and assembler sources. Before, each had
+  its own line. Held to gcc's answers by test/repr/c/pp_line_test.ae with a mutant, `line-alias`; 3,232 calls, most of them generated, were compared
+  by hand, without a difference.
+- **A build's units in one process** (kpp-1226; `bin/repr-c pp-units [--jobs N] LIST`): each unit preprocessed as its compiler was given
+  it, in the compiler's directory and with its options, and written one token a line, a pragma `#pragma TEXT` where it was met: what
+  `gcc -E` has, its line markers apart, and without the pragmas libcpp executes itself (`once`, `push_macro`, `pop_macro`, `GCC poison`,
+  `system_header`, `dependency`, `warning`, `error`).
+  - What the units share, on the caller's word that no file changes while they are read (`arbace.repr.c.pp/*stable*`; not ruled): a header's
+    parsed lines; a `#define`'s macro, one object for every unit read with the same options; and a text line's expansion, taken again
+    when every name it could meet, through the replacement lists and the pasted names, is the same macro object or none as before. A line
+    whose expansion read on into the next, asked for its place or the count, met a pragma or gave a message is expanded each time. The
+    tokens are the same as without sharing: test/repr/c/pp_units_test.ae, with a mutant for each of the two memos.
+- **A build's units read and printed back in one process** (kread3-1227; `bin/repr-c reprint --units [OPTION...] -o DIR`): a line of the standard
+  input is NAME, the compiler's directory, the file and its options, tab-separated; `reprint`'s row for it is written before the next line is read,
+  so that a caller can make a text of megabytes just before and remove it just after. The files are taken as not changing meanwhile
+  (`*stable*`). A line that names no unit is a row `error` and fails the run; so does a run of no line. Held by test/repr/c/pp_units_test.ae.
+- **An assembler source** (klink-1226): a file named `.S`, which gcc reads as `assembler-with-cpp`. `__ASSEMBLER__` is defined and
+  `__STDC_VERSION__` isn't, whatever the `-std`; `$` is in no identifier; a `#` line that is no directive is text; a `#` before no parameter
+  and a `##` that makes no token are no errors. `bin/repr-c pp --text` and `pp-units` write its text, a line a line, for the assembler's
+  statements end there; a line that isn't the next of its file has a linemarker before it. The spaces are `gcc -E`'s: one that the source
+  has, and one between two tokens an expansion or a `##` brings together that would read as another; anywhere else a space more would part an argument
+  of an assembler's macro. `-m16` and `-m32`, refused for C, are taken where gcc's macros for all the machine options together are recorded.
+  `bin/lib/kernel-link` assembles such units again from a build's recorded commands (`arbace.asm.gccas`). Held to gcc's lines by
+  test/repr/c/pp_asm_test.ae, every pair of 48 tokens and every operand of a `##` in it, and by two mutants. A linker's script made from a
+  `.lds.S` is read the same way.
 
 ### 9.2 Directives as forms
 
@@ -2387,6 +2519,12 @@ messages (gcc's `dg-error` tests, C7), as GP6 made gc's errors the Go read's. Th
 cc's (the oracle's) where cc gives one, and the error tests are judged by line and kind (error or not),
 not by text, as goi's errorcheck (the survey's §5.5).
 
+A broken program's read ends (endless-enum, 2026-12-25): an `enum` just before the end of the text (what is left of `enum e;` after a
+header not found) is taken by the error it gives, where cc leaves it and reads it for ever; and a parse that gives 100,000 errors with
+no token taken between them stops (`parse/*max-stuck*`), the errors before it the read's errors and no `panic:` (cc's one other loop: the
+qualifiers of a pointer or an array at the end of the text; the tree check still compares its panic with cc's). c.judge-test
+`broken-programs-end` cuts every construct of C after each of its tokens.
+
 ### 9.6 Assembler sources (c-tails, 2026-11-22)
 
 A main file named `.S` is an assembler source that gcc preprocesses as `assembler-with-cpp` (libcpp's `CLK_ASM`) and
@@ -2481,7 +2619,7 @@ it are presumed too), and numbers the rest when it executes them; a file with su
 own positions), not shared (pp.ae's file-cache). A file entered twice in a unit keeps one numbering (one CFile, the last execution's
 at a directive). `arbace.c.check`'s errors of the main file and its lexical pedwarns (`arbace.repr.c.pedantic`'s notes, in the
 read's errors too) apply it; the forms' `:line`, the `__extension__` lines and the annotations' lines stay raw; the builder's
-`__builtin_LINE` applies it to a main-file call (§7.9, item 415). Not read: a header's own `#line` (a unit's errors are `FILE:LINE`, raw). C++'s read (repr/cpp) shares the
+`__builtin_LINE` applies it to a main-file call (§7.9, item 415). Not read: a header's own `#line` (a header's errors are `FILE:LINE`, raw). C++'s read (repr/cpp) shares the
 preprocessor and its numbering. In the checker's `-pedantic-errors` mode each linemarker the main file executes is also
 libcpp's pedwarn at its own line, "style of line directive is a GCC extension" (item 416, gcc's and clang's answers data/c406;
 `arbace.repr.c`'s linemarker-notes, among the lexical notes; clang says "this style of line directive is a GNU extension",
@@ -2491,6 +2629,15 @@ agrees), as dg-wording.edn's rule keeps the checker's wording. c.judge-test `lin
 (test/c/judge/line-directive/'s rows).
 **Ruled as built** by the user, 2026-12-22: a main-file diagnostic stays `LINE: message` when a `#line` names another file (gcc writes
 `FILE:LINE:`), the form every judge of ci's reads as the main file's.
+
+An error in a header is `FILE:LINE: message`, the file where the text stands (error-place, 2026-12-25, built as recommended, not ruled by
+the user), though a header that a header includes is folded into the unit of the main file's `#include` (§4.3: the main file's form holds one
+unit; the print, the unit's name and the round trip rest on it). ci's read (`*include-inside*`) gives a unit `:form-pos`, each form's
+`[FILE LINE]` beside `:form-sys`, and the read `:places`, an identity map from a form's parts to their lines where they stand on another line
+than the form: beside the forms and never in them, so the forms, their metadata and the units' names are the text levels' to the byte. The
+lines are raw, those of the first token, a macro's at its invocation; the checker asks them for `__extension__` too. Not so placed: the text
+of another file inside a declaration (a table's `#include` between its elements), which keeps the declaration's file and line. The text
+levels' reads and a unit read back from `.ae` keep neither, and their errors name the unit's header as before. c.judge-test `error-place`.
 
 A raw string literal (gnu99's and later GNU modes') is read as the file's characters, but a CRLF line end in it is one new-line,
 as libcpp and clang read the file (after-tag 267; arbace.repr.c.lex's `raw-string`, C++'s too): its value, its length and the
@@ -2704,6 +2851,58 @@ assignment (`h * g + h`), rounds each operation's parts to _Float16 here (comple
 folds within a longer chain, `1.1i * 2.2i * z`, or behind a comma's effect, `(i++, 1.1i) * 2.2i`, is computed at run time
 (complex-2). c2r's own complex arithmetic (doc/core/SPEC.md §15.16's 818-D2) prints the formulas ci had (complex-3); cgo's
 follows the rule above (doc/core/SPEC.md §14.15).
+
+### 11.3 The machine a unit is read and checked for (kernel-arm64-c2r-1226)
+
+What gcc decides by its target is one value, `arbace.c.target/targets`, a map of facts a machine; the reader, the checker and c2r ask it
+by a fact's name, and none of them asks the machine's name to decide a type. x86-64 is the default and the one machine ci builds and runs
+for: a unit read for another is refused by name (`arbace.c.build`). aarch64's column is gcc 15.2.0's for aarch64-linux, asked;
+the numbers stand in `test/c/target-aarch64.c` as `_Static_assert`s, which that gcc accepts too, and `test/c/target-aarch64.bash` holds
+the checker to them without gcc. A fact set back to x86-64's fails there, one at a time.
+
+| fact | x86-64 | aarch64 |
+|---|---|---|
+| plain `char` | signed | unsigned; `-fsigned-char` and `-funsigned-char` win over either |
+| `wchar_t`, `L'x'` | `int` | `unsigned int` |
+| `__builtin_va_list` | an array of one structure of 24 bytes | a structure of 32 bytes aligned to 8, `__va_list` |
+| an unnamed bit-field | does not align its record | aligns it as a named one of its type, under `packed` and `pack(N)` too; one of width 0 by its type whatever packs the record |
+| `ms_struct` | Microsoft's layout | ignored, with gcc's warning |
+| `_BitInt(N)`, N over 64 | limbs of 64 bits, aligned to 8 | of 128 bits, aligned to 16 |
+| a vector's alignment | its size | its size, 16 at most |
+| `__alignof__` of a function | 1 | 4 |
+| `long double`, `_Float64x` | x87's 80 bits in 16 bytes | binary128 in 16 bytes |
+| `__float128`, `__float80` | types | no such names |
+| `__builtin_ia32_*` | builtins | functions not declared, an error |
+
+The machine is bound (`*target*`) round the whole work on a unit. `strict!` makes a fact asked where none is bound an error: a process that
+works for two machines sets it, so no answer is x86-64's because nobody said which was meant. The description a unit is read with
+(`c/target-aarch64/`: gcc's predefined macros of gnu11 and its `__has_` answers, Arbace's own headers) names its machine in `host.edn`,
+and one of another machine than the bound one is an error. A checked unit carries its machine where it is not x86-64, and
+`arbace.kernel.cstruct` raises it under that one only.
+
+Options: an `-m` option of a machine other than x86-64 is read by that machine's rows (`:options`), and one they do not name is refused by
+name, `-mno-sse` and `-m64` as gcc does. Of the standards gnu11 alone is described; a unit of another is refused by name.
+
+The sign of a plain character constant in `#if` follows the same fact and options since kernel-arm64-c2r-1226: `#if '\xff' < 0` held under
+`-funsigned-char`, on x86-64 too, where gcc 15.2 has 255 (C17 6.10.1p4 leaves it to the implementation).
+
+i386's column (`:i386`, k16-1227) is x86-64's but for these, each asked of gcc 15.2.0 with `-m16 -march=i386`; `test/c/target-i386.c` has them as assertions and
+`test/c/target-i386.bash` holds the checker to them:
+
+| fact | i386 |
+|---|---|
+| `long`, pointers, `size_t`, `ptrdiff_t` | 4 bytes, `size_t` `unsigned int` and `ptrdiff_t` `int`; `int64_t` is `long long`; an integer literal past `long` goes on to `long long` |
+| `wchar_t`, `L'x'` | `long` |
+| `__builtin_va_list` | a `char *` |
+| `long long`, `double` | aligned to 8 by themselves, to 4 as a member |
+| `long double` | x87's 80 bits in 12 bytes, aligned to 4 |
+| `_BitInt(N)` | limbs of 32 bits |
+| an 8-byte vector as a member | aligned to 8 |
+| `__int128` | no such type |
+| an object | 2^31 - 1 bytes at most |
+
+Only `arbace.kernel.native.obj` builds for it (doc/core/KERNEL-HOST-SURVEY.md §13); there a static array or structure stands at 32 when it has 32 bytes or more, at 8 when a
+`double` is first in it, else at 4 when it has 4 bytes or more.
 
 ## 12. The memory model
 
@@ -3187,7 +3386,7 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
 - **gcc's options the read does not model are refused by name** (K1, crops-silent-2-1223, and its review's F2; the one table built as
   recommended, not ruled by the user): one table,
   arbace.repr.c.host's `unmodelled-options`, a row an option with the crops that refuse it and why. `-mms-bitfields`,
-  `-fpack-struct` (and `=N`), `-fshort-enums`, `-fshort-wchar`, `-mlong-double-64`, `-mlong-double-128`, `-m96bit-long-double`,
+  `-fpack-struct` (and `=N`), `-fshort-enums`, `-mlong-double-64`, `-mlong-double-128`, `-m96bit-long-double`,
   `-m32`, `-mx32`, `-m16`, `-mabi=ms`, `-fpcc-struct-return` (every aggregate returned in memory) and `-fsso-struct=big-endian`
   (C only, as gcc's; its attribute's form the checker refuses) change a type's size, its layout or the calling convention, which
   the forms do not carry; `-mpc32`, `-mpc64` and `-mfpmath=387` (or `both`, `sse+387`) x87's arithmetic, where ci computes in
@@ -3229,7 +3428,7 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
   - *refused by name*, the file a refusal of class `option` with the option and its kind: gcc's arithmetic past IEEE's
     (`-ffast-math` and its parts, `-Ofast`, `-fexcess-precision=`); `-frounding-math` and `-fsignaling-nans`, since ci folds
     what gcc then leaves to run time (an inexact `long double` operation's `FE_INEXACT`, a signaling NaN constant folded
-    quiet: op-fcv-1223's rules); instrumentation (`-finstrument-functions*`, `-fsanitize=`, `-pg`, coverage); which diagnostics
+    quiet: op-fcv-1223's rules); instrumentation (`-finstrument-functions*`, `-fsanitize=`, coverage; `-pg` and its kin are read, and refused by every road but c2r's object, doc/core/SPEC.md §15.64); which diagnostics
     are errors (`-Werror*`, `-Wno-error=`, the `-Wno-` of gcc 15's permerrors but implicit int's); a language, dialect, search or
     character set the read does not read (`-traditional-cpp`, of which only the C23 directives' absence was modelled;
     `-include`, `-imacros`, `-undef`, `-x`, an input character set other than UTF-8); options handed
@@ -3306,7 +3505,9 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
   unless gcc's `-dM` measured that pair (a key of gcc-macros.edn's :checked): the deltas measured alone do not add up
   (`-mavx2 -mno-avx` keeps neither `__AVX2__` nor `__AVX__` in gcc). `-ftrapv` and `-fwrapv`: judged on the order given
   before the families' last spellings (opts.cc 3357-3372: a later `-fwrapv` or `-fno-strict-overflow` clears `-ftrapv`,
-  whatever follows in their families, and a later `-ftrapv` clears `-fwrapv`). `-ffp-contract=` is taken: the judge is
+  whatever follows in their families, and a later `-ftrapv` clears `-fwrapv`). `-fno-strict-overflow` is both of its options, so a later
+  `-fno-wrapv` leaves `-fwrapv-pointer` of it, a later `-fno-wrapv-pointer` `-fwrapv`, and a later `-fstrict-overflow` none (gcc 15.2 and 16.2 run).
+  `-ffp-contract=` is taken: the judge is
   `-O0`'s, which fuses nothing. The run route's read ends with the judge's own tail after ARGS, `-O0 -fno-stack-protector`
   (arbace.repr.c.host's `judge-tail`, which bin/lib/ci/record-ref gives gcc too; arbace.c.run's `run-options`, nodes-list
   and cf2g's compile-list), so a file whose options say `-O2` or `-fstack-protector-all` is read without `__OPTIMIZE__` or
@@ -3351,7 +3552,7 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
   `x + 1 > x` to 1 without it, even at -O0, an undefined overflow), the char signedness spellings, `-fno-builtin`, `-ffreestanding`,
   `-fgnu89-inline`, `-f(no-)common` (c2r: a pair's object of both units refused by name), `-std=`, `-ftrapv` (§13.2); taken,
   rightly: `-fno-strict-aliasing` (ci's answer is the option's), `-finput-charset=UTF-8`, `-fexec-charset=UTF-8` (`UTF8`, either
-  case; gcc 15.2: it changes nothing); refused by name on every C road: `-fshort-enums`, `-fms-extensions`, `-finput-charset=` and
+  case; gcc 15.2: it changes nothing); refused by name on every C road: `-fshort-enums`, `-finput-charset=` and
   `-fexec-charset=` other than UTF-8, `-fpack-struct(=N)`, `-mlong-double-64`, `-m32`, `-ffast-math` and every part of it
   (`-ffinite-math-only`, `-fno-signed-zeros`, `-fassociative-math`, `-freciprocal-math`, `-fno-math-errno`, `-fno-trapping-math`,
   `-funsafe-math-optimizations`),
@@ -3360,6 +3561,26 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
   `__STDC_HOSTED__` 0, kept 0 by a later `-fhosted`) and `-fno-builtin`, which its lists dropped in silence; `-fno-builtin-abs` it
   takes (g++ calls a program's own `abs` with or without it), and an `-fno-builtin` a later `-fbuiltin` undoes it drops (g++ has no
   `-fhosted`).
+- **The Linux kernel's options** (kernel-1226; built as recommended, not ruled by the user; the meanings gcc 15.2's, measured, the rows
+  of test/c/options/rows.tsv). C's reads and checker model them; C++'s refuse each by name.
+  - `-fms-extensions`: a member that is a structure or union type alone, tagged or a typedef's name, is an unnamed member, its type
+    complete (`check.ae`'s `ms-member`); of any other type it declares nothing. Without the option such a member is dropped, as gcc
+    drops it, with gcc's pedwarn: the layout differs, and that is C's meaning without it (ms-members.c).
+  - `-fshort-wchar`: `wchar_t` is `unsigned short`: gcc's macros, and an `L` constant or string is a `u` one (wchar16.c), signed no more in
+    `#if`. Refused with it in C90, C94 and C99, whose reads have no `u` literal.
+  - `-fmacro-prefix-map=OLD=NEW`: `__FILE__` and `__BASE_FILE__`, the last map given that fits; two `=` or none are refused.
+  - `-mno-sse`, `-mno-sse2`, `-mno-80387`, `-mno-fp-ret-in-387`: their macros, and a unit with a floating or vector value is refused by
+    the checker (`no-fp!`), for how one is passed and computed changes. Under `-mno-80387` an object of a floating type that only memory holds
+    stands (kernel-survey-1-1226, `fp-stands?`; no-fp-place.c): a static one with a constant for its value, its address, its `sizeof`, and an asm's
+    operand whose constraint is memory alone. gcc's rule (i386.cc's `construct_container`) is an error where a value would be in an SSE or
+    x87 register, passed or returned; arithmetic becomes soft-float calls, whose arguments are such. Refused here and not by gcc: a copy of one,
+    a local one, a member or an element, arithmetic folded outside a static's initializer. Without `-mno-80387` none stands: x87 without SSE
+    gives ISO C's constants long double's precision (`ix86_get_excess_precision`). Beside other instruction set options the whole
+    combination's macros must be recorded (gcc-macros.edn), as before.
+  - `-mcmodel=`: its macro was gcc's default whatever the model; recorded now (code-model.c).
+  - `-ftrivial-auto-var-init=zero` and `-fzero-init-padding-bits=all`: c2r's objects alone (doc/core/SPEC.md §15.33); ci, the AOT route,
+    cgo and c2r's hosted programs refuse them by name (zero-init-road.c).
+  - Taken, with the reason in their row: `-fstrict-flex-arrays=N` (flex-size.c), `-fno-builtin-wcslen`.
 - **`-funsigned-bitfields` is modelled** (F1, crops-silent-2-1223, modelled rather than refused as built as recommended, not ruled by
   the user; `-fno-signed-bitfields` its other spelling, the last of it and
   `-fsigned-bitfields`/`-fno-unsigned-bitfields` winning): a bit-field of an integer type is unsigned unless its declaration
@@ -3747,6 +3968,10 @@ arbace/repr/c/host.ae's row of `-ftrapv` says this since c-options-1224 (it had 
   assignment** takes a value of an effect first, and one of none after the place's effects (`a[P ()] += g + 1` adds P's g).
   Rows: assign-order.c, assign-order-types.c (gcc's lines). The node program differs only where the place and the value can
   see each other, an effect on one side and an effect or a read of an object other than an unaddressed local on the other.
+  **A local that the value itself assigns** and the place reads is seen too, though no other function sees it (chn-1227, `written-too`):
+  `a[i] = ({ i = 2; 9; })`, `*p = ({ p = q; 9; })`, `a[i] = (i = 2, 9)`, `s->a[i] = c ? ({ i = 2; 9; }) : 3`, `a[i] = f (({ i = 2; 9; }))`, `a[i] = i = 2` and
+  `a[i] = i++` store to the new place, by the same table; with an update (`a[i] += ({ i = 2; 9; })`) the same. 40 forms, gcc 15.2.0 for aarch64, alike at -O0, -O1 and
+  -O2; C leaves them undefined. Fixture test/core/kernel/object-assign-local.c, mutant `store-mark`. The other way round, `a[i++] = i + 5`, is a limit (doc/core/LIMITS.md).
   **Named limits**: a local that a nested function changes and whose address nothing takes is a register to gcc, read when it
   is needed, so `a[x] = nest ()` stores to the element nest chose (ci takes the place first); a structure of variable size is
   assigned the place first. Those the random assignments found (order-random-1224; test/core/diff/order.py leaves them out): **a
@@ -3793,7 +4018,7 @@ arbace/repr/c/host.ae's row of `-ftrapv` says this since c-options-1224 (it had 
   | gcc's rewrite | seen in |
   |---|---|
   | constants and variables brought together, where the type wraps or one variable is left | `gu + 1 + fu ()` |
-  | a difference taken apart, a negation or a complement moved; but no term taken out of a difference whose sign is changed around it, nor a complement out of a xor through such a change | `gu - (fu () - hu ())`, `-gu + fu ()`, `~g ^ f ()`, `~(g - f ())`; `-(x + f () * 12)` is `f () * -12 - x`; `(unsigned) (f () - g) + g` stays |
+  | a difference taken apart, a negation or a complement moved; but no term taken out of a difference whose sign is changed around it | `gu - (fu () - hu ())`, `-gu + fu ()`, `~g ^ f ()`, `~(g - f ())`; `-(x + f () * 12)` is `f () * -12 - x`; `(unsigned) (f () - g) + g` stays |
   | a common factor, term or operand taken out, both reads made one | `a * f () + a * g ()`, `(a & x) ^ (a & y)`, `(a - x) - (a - y)` |
   | the address of a static object a constant beside the variables | `((unsigned long) a - fl ()) + gul` is `(gul - fl ()) + a` |
   | a constant factor taken out, a power of two of two products or a product's of a constant beside it too | `(gu * 2) * fu ()`; `(f () * 12 + g * 4)`; `(f () * 2 - 6) * g` |
@@ -3805,18 +4030,35 @@ arbace/repr/c/host.ae's row of `-ftrapv` says this since c-options-1224 (it had 
   | a signed comparison with a sum whose constant can be made one smaller: that sum first | `f () < g () + 1` is `g () >= f ()`; `x <= f () - 5` is `f () - 4 > x` |
   | a comparison of two negations: the operands without them, in their places | `-f () < -g ()` is `f () > g ()`; `~f () < ~g ()` is `g () < f ()` |
   | a shift by 0: its operand; a complement of `^`: of its left operand where that is a difference or a negation, else of its right one | `(g + f ()) >> 0` is `g + f ()`; `~(-f () ^ (g () - h))` is `(f () - 1) ^ (g () - h)` |
+  | a complement beside `^` goes to the whole and from there into an operand that takes it, an unsigned one of an int's too where that has no effect; `(unsigned) ~f ()` stays, and so does a sign before it (test/c/judge/fold-order-run.c, as the five below) | `(g - f ()) ^ ~i` is `((f () - g) - 1) ^ i`; `(g - f ()) ^ ~h ()`, h an int's, reads g first |
+  | `~(x + 3)` is `-4 - x`, signed too, so a xor takes nothing from it | `(g + f ()) ^ ~(i + 1)` |
+  | a product with a sign outside: the sign goes into a difference of no effect that wraps | `(g - i) * -f ()` is `f () * (i - g)`, f first; `(g - f ()) * -i` stays |
+  | the sign of a sum of two differences goes into the first where that has no effect and the second has one, else into the second | `-((g - i) + (f () - h ()))` is `(i - g) + (h () - f ())`, `-((f () - i) + (g - i))` is `(i - g) + (i - f ())` |
+  | `^` and `\|` of two _Bool objects or calls made in _Bool, the variable last, and `&` of two in an unsigned type; `b & f ()` in int stays | `b \| f ()` calls f, then reads b; `b & (unsigned) f ()` too |
   | what the bits a value can have decide | `(f () == h ()) \| 3` is `f () == h (), 3` |
-  | `x & -b` made `b * x`, b a value of one bit, not of two effects | `f () & -(g == 1)` |
+  | `x & -b` made `b * x`, b a value of one bit and of no effect, unsigned or cast to the operation's type too; not where an unsigned `-b` was widened | `f () & -(g == 1)`, `f () & -(g & 1)`; `f () & (unsigned char) -(g & 1)` stays |
+  | an operand a constant decides made `f (), K`: `f () \|\| 3`, `f () && 0` (`0 \|\| (f () \|\| 3)` too), `f () % 1`, `0 << f ()`, an unsigned value beside a bound it can not pass; not `f () \|\| 3 \|\| h ()`, nor one asked as a condition | `g + (f () \|\| 3)` calls f, then reads g; `h () + (f () \|\| 3)` calls f first |
+  | `({ e; })` of one expression, and `0 ?: e`, are e | `h () + ({ f () \|\| 3; })` calls f first, `h () + ({ f (); 3; })` h |
+  | but a cast's narrower type, and that of an operator, do not reach into `({ e; })`: gcc's parser wraps it till the whole is folded; an assignment's, an argument's or a return's does | of `g + fl ()`, g an int: `(int) ({ g + fl (); })` reads g first, `int i = ({ g + fl (); })` last; `(int) (0, g + fl ())` last |
   | `f () ? x : x`, x of no effect, made `f (), x` | `g () * (f () ? 2 : 2)` calls f first |
-  | a conditional one arm of which repeats the other operand | `x - (c () ? x : f ())` is `c () ? 0 : x - f ()`: c, x, f |
+  | a conditional one arm of which repeats the other operand, the other arm no constant, no address of an object either | `x - (c () ? x : f ())` is `c () ? 0 : x - f ()`: c, x, f; `x - (c () ? x + y : x)` is `c () ? -y : 0`; `p - (c () ? p : arr)` reads p first; `i < (c () ? l : i)` is `c () && i < l` |
   | a floating negation moved, constants not brought together | `-d + fd ()` is `fd () - d`; `d + 1 + fd ()` stays as written |
   | an index's constant added to the pointer first; two sums' common pointer or index dropped | `p + (i - 3)` is `(p - 3) + i`; `(p + i) - (p + f ())` is `i - f ()` |
-  | a cast to another pointer type hides the sum in a difference, not in a comparison; nor does a cast to an integer of its width; `p + i < p + 2` keeps both | `(char *) (p + f ()) - (char *) p` reads p first; `(long) (p + f ()) - (long) p` is `f () * 4` |
+  | a cast to another pointer type hides the sum in a difference, not in a comparison; nor does a cast to an integer of its width; `p + i < p + 2` keeps both; the indices left are compared as signed | `(char *) (p + f ()) - (char *) p` reads p first; `(long) (p + f ()) - (long) p` is `f () * 4` |
   | a cast of a sum goes to the sum's pointer where that is itself a cast | `(int *) ((char *) p + f ()) - p` is `f () / 4` |
   | an element of what a pointer points to is `*(p + i)`, its sum ordered as any; an array's takes the array first | `(p + g)[f ()]` reads g last |
+  | a pointer made of an integer is added to as that integer, the index first; one that a call, a `void *` or a `?:` gives is not (15.2 and 16.2, both machines alike; test/c/judge/cast-sum-run.c) | `(int *) f () + g ()` and `((int *) f ())[g ()]` call g first, `h () + g ()` h; not taken over: the index written first, `g ()[(int *) f ()]` |
   | a comma out of an index, the pointer read after it, also before a comma of the arm a constant chooses | `p + (f (), 1) - a`; `(1 ? (f (), p) : q) + (h (), i)` calls h first |
   | a complex and a real operand's result made of parts, the complex one evaluated once | `double d = gd () + z` reads z first |
   | a real part taken of an operation, of its operands alone | `__real__ (z + g1 ())` reads z last |
+
+  Known and not taken over, each with its smallest expression: a _Bool's negation cast to a narrower signed type, `f () & (short) -b`; two _Bool beside each other that are such only after a rewrite or by
+  way of a cast to a narrower unsigned type, `b & 1u & f ()`, `(unsigned char) b & (unsigned char) f ()`; an arm that repeats x and has an effect after it, `x - (c () ? x - f () : x)`, where gcc reads x nowhere; the negation of a
+  signed _BitInt narrower than the type a sum is cut to, `(signed char) ~(-v () + f ())`; the
+  difference of pointers cast to integers, `(long) p - (long) (c () ? q () : p)`; a pointer that goes out of a difference beside an integer, `((void *) (p - f ()) - (void *) p) + h`, gcc h, f; a product by a power of two under a cast of its own
+  as the right operand of a product cut again, `(unsigned char) ((f () | c) * (signed char) (g () * 8))`, gcc f, g; and where signed types wrap two products by constants, `h * -4 + f () * 12` and `(f () * -4 * 6) * (g () * 4 * -12)`.
+  *Measured* after the rows of this table, before the comparison's was in it, beside gcc 15.2 for arm64 at -O0 (-O2 has two rows otherwise), 18,000 fresh rows of twelve seeds: 4,500 of all kinds together 4 in another order, 4,500 of integers 4, 4,500 with _BitInts 1, 4,500 with pointers and complex numbers 3;
+  under `-fno-strict-overflow` 3,000 of the integer rows 7.
 
   Only an operation (`+ - * / & | ^ ~`, a sign, a comparison, `<<`, a pointer's sum or difference, `__real__`, `__imag__`) of integers,
   floating, complex or pointer operands whose new order can be SEEN is rewritten: another sequence of effects, or a read of what an effect
@@ -3833,6 +4075,13 @@ arbace/repr/c/host.ae's row of `-ftrapv` says this since c-options-1224 (it had 
   After them a reader's 3,500 fresh rows of seven kinds had one, cured, and 1,200 of an earlier set four, one cured. So a rewrite of gcc's that the model lacks is still to be expected about once in a thousand such rows; ours is then the source's order or the model's, one C leaves open
   (doc/core/LIMITS.md §2), and the same on every road.
   gcc 15.2's fold-const.cc and match.pd were read to understand the rewrites; the rules are in our own words and code, nothing copied.
+  **Where signed types wrap** (`-fwrapv`, and `-fno-strict-overflow`, which is it and `-fwrapv-pointer`; the last given wins, and `-ftrapv` takes the first away: `run/wrapping`), gcc regroups a signed operation as an unsigned
+  one, so its order is that one's: `s (1) - (s (2) - s (3))` calls 1, 3, 2, without the option 1, 2, 3; `(s (1) - s (2)) * -4` calls 2 first either way. Where a pointer wraps, `<` of two sums of one pointer no longer compares their indices alone. The
+  kernel is built so. *Measured* beside gcc 16.2, -O0 and -O2, on random rows of order_rest.py under `-fno-strict-overflow`: 21 of 2,300 in another order before, about 3 in 1,000 since, most of them products of sums; without the option the rows are as
+  they were. test/c/judge_test.ae's wrapping-order, test/core/kernel/object-order-wraps.c.
+  **A complement beside a constant**, `~(z + c)`, unsigned or where signed types wrap: gcc puts the complement into z where z takes it (`x ^ 9`, a `-` by its left operand) and the constant after, else it is `~c - z`, z whole; `~((f () ^ (9 + h ())) - g ())` calls f, h, g.
+  Measured by gcc 15.2's own dump of the folded tree and by 1,270 random rows of `~ - + ^ & | *` in int, unsigned and long, each with and without the option: about 4 in 1,000 still in another order, each so before too.
+  **A pointer made of an integer** is added to index first; one made of an integer that holds a pointer whole, `(int *) (unsigned long) p ()`, is that pointer and keeps its place (object-order-cast.c).
   The fault order-model (CI_FAULT, CGO_FAULT, C2R_FAULT; test/c/run/order-rest.c) rewrites nothing.
 - **A nested function and the sizes around it** (c-cures-3-1226, test/c/run/nested-sized.c): the slots that hold the sizes of a variably modified type are
   written to the frame's memory too in a function that has nested ones (`elab`, `:mirrors`), and a nested function reads them there through its static
@@ -3878,7 +4127,7 @@ CS3 (a): what the reader reads and the printer prints, but ci and cf2g refuse by
 | `__int128` beyond `+ - * / % << >> & \| ^ ~`, comparisons and conversions | the survey's CS3 (a): `__int128` arithmetic is in, its library (`printf` has none) and atomics out |
 | ~~`_Decimal32/64/128` arithmetic and conversions~~ | in since queue 522 (CR3 (a), the user's decision of 2026-11-22): BID in software (crt's WType Dec), musl's `printf` still prints none |
 | ~~`_Float16`, `_Float128`~~ `__bf16`, `_Float128x` arithmetic | `_Float16` and `_Float128` in since queue 522 (CR3 (a)): binary16 kept in a double, rounded once at loads, stores and conversions; binary128 in software (crt's WType Float), each operation rounded once; `_Float32x` is `double`, `_Float64x` `long double` (x87's extended, below) |
-| `__declspec`, address spaces (`__seg_fs`), `_Nonnull` | other targets' and other compilers'; a unit of an address space is refused by name since queue 870 (it read plain memory) |
+| `__declspec`, address spaces (`__seg_fs`), `_Nonnull` | other targets' and other compilers'; a unit of an address space is checked (§5.7) and refused by name since queue 870 (it read plain memory) |
 | ~~the `constructor`, `destructor` attributes~~ | in since queue 870 ("Constructors and destructors", above): ci ignored them without a word |
 | ~~the `cleanup` attribute~~ | in since queue 870 ("The cleanup attribute", above): ci ignored it without a word |
 | `#pragma` other than §9.2's | the layer's only; a unit of `#pragma weak`, `redefine_extname` or `scalar_storage_order` (but `default` and, since after-tag 461, `little-endian`), whose effects gcc's program depends on, is refused by name since queue 870 |
@@ -4041,6 +4290,18 @@ bit for bit. What stays apart:
 - The checker refuses, in gcc's words, a mode on a pointer (other than its own), on a function or on an array; an asm operand's or goto
   label's name used twice; an input's matching constraint that is not an output's; an array in a block whose size is a comma's (no
   constant expression: a VLA, so an extern one has linkage); and aligned on a parameter.
+- `__builtin_expect` and `__builtin_expect_with_probability` of a first operand gcc folds to a constant are that constant: the others are dropped,
+  and what they do with them (c2r-hosted-noted-1226; gcc 15.2 at -O0 to -O2). gcc folds more than C's constants: `x * 0`, `0 && x`, `x - x`, `(unsigned) x >= 0`. An
+  effect in the first is kept, and the others' then too (`f () && 0`, `v * 0` of a volatile v, `(x, 0)`). ci tells the folded and the not folded of usual shapes apart
+  (arbace.c.build's fold-shape: a constant; the objects read, none twice, under operators no constant makes trivial); one it cannot tell, another `__builtin_expect` among them (gcc keeps the inner one alone), is refused by name, but only where
+  the other operands have an effect. A const object is read, as at -O0; from -O1 gcc folds it, so cgo and c2r refuse it, and so does an object of ours (native-obj's `refused-expect-const`; confirmed as built with the rest, the user, 2026-12-28 20:31 UTC). cstruct leaves dropped operands out of the operation, so cgo and c2r follow.
+  An address is a constant only in static storage (`&ox`, its constant offset too); an automatic or a thread-local object's, one at a running index or from a pointer that is
+  read, and a weak name's itself are not, and the effect is kept (expect-1228; gcc 15.2 on arm64, 485 first operands at -O0 and -O2). Where fold-shape cannot tell,
+  `two-answers?` evaluates the first operand exactly for values made of its constants: two that give two answers, neither with undefined behaviour, and no fold makes a
+  constant of it (`x * 2 == 4`, `p != 0`, `(x & 3) == 2`); one answer says nothing, and it stays refused. In an object for a machine whose arguments go left to right (§15.69) the first
+  operand is read before the others' effects. **The two gccs differ here, and so do we on purpose:** with `g` 4 and a call in the second operand that sets it to 7, arm64's gcc 15.2 gives
+  `__builtin_expect(g, f())` 4, x86-64's (15.2 and 16.2, -O0 and -O2) 7; x86-64's objects and ci do the effects first, arm64's objects alone read first.
+  Rows in ci-run/builtin-operands.c; judge/words/expect-fold.c refused; mutants `expect-drop`, `expect-fold`; native-obj's `wagers` and `a64/turns`.
 - The rows: ci-run/fn-aligned.c, sections.c, enum-mode.c, return-address.c, object-size.c, object-size-back.c (each checking itself), ci-refused/words.c, and
   c.judge-test's words-link-run, words-refused-run, words-section-weak-run and words-fragment-unit (the fragment unit's key lists,
   arbace.kernel.llvm's). Each fails under its mutant `CI_WORDS_MUTANT` (`align`, `sections`, `sectorder`, `sectdecl`, `sectweak`, `mode`,
@@ -4064,6 +4325,12 @@ bit for bit. What stays apart:
     0 for types 2 and 3.
   - An object nothing defines: c2r's link of the C was unbound, so `nowhere` sat at 0 on both sides, a hollow both-fault. The C
     is now linked under the program's id, and the link's refusal is a `c2r-symbol` row (c2r-link-nowhere.c; -main's sample).
+  - What the checker notes of a unit (its unsupported-key: `scalar_storage_order` of the other order, `hardbool`, `#pragma weak`,
+    `#pragma redefine_extname`, a mode in a type name, an address space, an object in `.init_array`, a block's register variable of
+    rsp): ci's builder refuses it, and c2r printed it without a word. Refused `c2r-symbol` by the same name, `(unit)` its key
+    (c2r-hosted-noted-1226; c2r-noted-order.c, -hardbool.c, -weak.c, -extname.c and the pair c2r-tu-noted.c; unit-note, C2R_FAULT
+    noted). An object alone is not asked here. No program recorded as passing moves: of the run corpora two hold such a word,
+    torture-execute/pr87623.c and torture-execute-mirror/pr86659-1.c, both refused by ci's own record.
   - `__start_SEC` and `__stop_SEC`: the judge's route lowers the crate's IR to C without its globals' sections
     (arbace.cpp.lower), so the bounds bound nothing (a copy of sections.c without weak bounds printed 55). Refused
     `c2r-symbol` (c2r-section-bounds.c; weak-ref!).

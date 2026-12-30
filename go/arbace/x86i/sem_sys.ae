@@ -1,0 +1,1123 @@
+(in-ns 'go.arbace.x86i) (go/file "sem_sys.go" :imports [
+
+
+    ^{:line 4} [binary "encoding/binary"]
+    ^{:line 5} [strings "strings"]
+
+    ^{:line 7} [emu "arbace/emu"]])
+
+
+;; The privileged instructions and those whose meaning differs under a kernel (sys.go), bound over the user program's families by bindSys.
+
+(go/var sysFamilies (lit (map string execFn)))
+
+^{:go/end 30} (go/func init []
+  (range [m f (lit (map string execFn)
+        ^{:line 16} ["cli" sysIF] ["sti" sysIF] ["clac" sysAC] ["stac" sysAC] ["popfq" sysPopf] ["clts" sysCR]
+        ^{:line 17} ["rdmsr" sysRdmsr] ["wrmsr" sysWrmsr] ["in" sysIn] ["out" sysOut] ["hlt" sysHlt]
+        ^{:line 18} ["lgdt" sysTable] ["lidt" sysTable] ["sgdt" sysTable] ["sidt" sysTable] ["ltr" sysLtr] ["lldt" sysLtr] ["str" sysLtr] ["sldt" sysLtr]
+        ^{:line 19} ["swapgs" sysSwapgs] ["rdfsbase" sysBase] ["wrfsbase" sysBase] ["rdgsbase" sysBase] ["wrgsbase" sysBase]
+        ^{:line 20} ["iretq" sysIret] ["retfq" sysRetf] ["int" sysInt] ["syscall" sysSyscall] ["sysretq" sysSysret]
+        ^{:line 21} ["invlpg" sysInv] ["invpcid" sysInv] ["wbinvd" sysNop0] ["wbnoinvd" sysNop0] ["clflushopt" nop] ["clwb" nop] ["verw" sysVerw]
+        ^{:line 22} ["cpuid" sysCpuid] ["rdtsc" sysTsc] ["rdtscp" sysTsc] ["rdpid" sysPid] ["rdrand" sysRandom] ["rdseed" sysRandom]
+        ^{:line 23} ["wait" sysWait] ["fwait" sysWait] ["xgetbv" sysXcr] ["xsetbv" sysXcr] ["fxsave" sysFx] ["fxsave64" sysFx] ["fxrstor" sysFx] ["fxrstor64" sysFx]
+        ^{:line 24} ["xsave" sysXsave] ["xsave64" sysXsave] ["xsavec" sysXsave] ["xsavec64" sysXsave] ["xsaveopt" sysXsave] ["xsaveopt64" sysXsave]
+        ^{:line 25} ["xsaves" sysXsave] ["xsaves64" sysXsave] ["xrstor" sysXrstor] ["xrstor64" sysXrstor] ["xrstors" sysXrstor] ["xrstors64" sysXrstor]
+        ^{:line 26} ["pshufb" sysPshufb] ["palignr" sysPalignr])]
+
+    (aset sysFamilies m f)))
+
+
+
+
+^{:go/end 49} (go/func bindSys "bindSys gives an instruction of a kernel's its routine where the user program's does not serve.\n" [^{:tag (* Inst)} in]
+  (let [(values f ok) (aget sysFamilies (.-Mnem in))]
+    (switch
+      (case [(and (== (.-Mnem in) "mov") (> (len (.-Name in)) 6) ^:go/paren (or (strings/HasPrefix (.-Name in) "MOV64") (strings/HasPrefix (.-Name in) "MOV32") (strings/HasPrefix (.-Name in) "MOV16")))]
+        (switch (subslice (.-Name in) 5)
+          (case ["rc" "cr" "rd" "dr"]
+            (set! (values f ok) (values sysCR true)))
+          (case ["rs" "sr" "ms" "sm"]
+            (set! (values f ok) (values sysMovSeg true)))))
+
+      (case [(and ^:go/paren (or (== (.-Mnem in) "pop") (== (.-Mnem in) "push")) (== (len (.-Ops in)) 0))]
+        (set! (values f ok) (values sysPushSeg true))))
+
+    (when (and ok (> (len (.-Name in)) 0) (!= (aget (.-Name in) 0) \V))
+      (set! (values (.-exec in) (.-fam in)) (values f famMisc)))))
+
+
+
+
+
+^{:go/end 72} (go/method sysInst "sysInst is a kernel's instruction as the processor has it: LLVM's decoder gives a lock prefix (and a stray one of the others) as an\ninstruction of its own, which a program cannot tell; a fault's saved RIP and an interrupt between the two can.\n" [^{:tag (* CPU)} c ^{:tag (* Inst)} in ^{:tag (slice byte)} buf ^int n ^uint64 rip] :results [(* Inst) int]
+  (for [k (conv int (.-Len in))] (== (.-Mnem in) "lock") (set! k (conv int (.-Len in)))
+    (let [(values nx r) (Decode (subslice buf k) false)]
+      (when (or (!= r DecOK) (> (+ k (conv int (.-Len nx))) n))
+        (when (< n 15)
+          (return nil (.pageFault c (+ rip (conv uint64 n)) emu/FaultFetch "fetch")))
+
+        (return nil (.raise c SIGILL rip "invalid instruction after a lock prefix")))
+
+      (set! (.-Len nx) + (.-Len in))
+      (bind nx)
+      (set! in nx)))
+
+  (bindSys in)
+  (bindX87 in buf)
+  (when (.narrow (.-Sys c))
+    (bind32 in buf))
+
+  (return in stepOK))
+
+
+
+^{:go/breaks [[5 80]] :go/end 81} (go/method priv "priv is whether the supervisor runs, else #GP(0) raised.\n" ^bool [^{:tag (* CPU)} c]
+  (when (!= (.-CPL (.-Sys c)) 0)
+    (.gp (.-Sys c) 0)
+    (return false))
+
+  true)
+
+
+^{:go/end 88} (go/func sysNop0 ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+  (when (not (.priv c))
+    (return stopSignal))
+
+  (.done c))
+
+
+^{:go/end 102} (go/func sysIF ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+  (let [s (.-Sys c)]
+    (when (> (conv uint64 (.-CPL s)) (bit-and (>> (.-raw (.-F c)) 12) 3))
+      (return (.gp s 0)))
+
+    (cond (== (.-Mnem in) "cli")
+      (set! (.-raw (.-F c)) bit-and-not IF)
+      (== (bit-and (.-raw (.-F c)) IF) 0) (do
+        (set! (.-raw (.-F c)) bit-or IF)
+        (set! (values (.-shadow s) (.-Attn s)) (values true true))))
+
+    (.done c)))
+
+
+^{:go/end 119} (go/func sysAC ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+  (when (!= (.-CPL (.-Sys c)) 0)
+    (return (.fault (.-Sys c) 6 0 false)))
+
+  (let [^uint64 v (zero uint64)]
+    (when (== (.-Mnem in) "stac")
+      (set! v AC))
+
+    (when (!= (bit-and (.-raw (.-F c)) AC) v)
+      (set! (.-raw (.-F c)) bit-xor AC)
+      (when (.-users (.-Sys c))
+        (.flush (.-Sys c))))
+
+
+    (.done c)))
+
+
+^{:go/end 127} (go/func sysPopf ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+  (let [(values v ok) (.pop c 8)]
+    (when (not ok)
+      (return stopSignal))
+
+    (.popped c v)))
+
+
+
+^{:go/end 144} (go/method popped "popped makes v, a word from the stack, the flags.\n" ^int [^{:tag (* CPU)} c ^uint64 v]
+  (let [s (.-Sys c)]
+    (when (!= (bit-and v TF) 0)
+      (return (.stop s ":unimplemented single-stepping (TF set by popfq at %#x)" (.-RIP c))))
+
+    (let [wr (conv uint64 (bit-or arith DF AC ID (<< 1 14)))]
+      (when (== (.-CPL s) 0)
+        (set! wr bit-or (<< 3 12)))
+
+      (when (<= (conv uint64 (.-CPL s)) (bit-and (>> (.-raw (.-F c)) 12) 3))
+        (set! wr bit-or IF))
+
+      (.setFlags s v wr)
+      (.done c))))
+
+
+^{:go/end 152} (go/func sysHlt ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+  (when (not (.priv c))
+    (return stopSignal))
+
+  (set! (values (.-Halted (.-Sys c)) (.-Attn (.-Sys c))) (values true true))
+  (.done c))
+
+
+
+^{:go/end 245} (go/func sysCR "sysCR: moves to and from control and debug registers, clts.\n" ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+  (let [s (.-Sys c)]
+    (when (not (.priv c))
+      (return stopSignal))
+
+    (when (== (.-Mnem in) "clts")
+      (set! (.-CR0 s) bit-and-not cr0TS)
+      (return (.done c)))
+
+    (if [form (subslice (.-Name in) 5)] (or (== form "rd") (== form "dr")) (do
+        (when (== form "rd")
+          (aset (.-R c) (.-Reg (aget (.-Ops in) 0)) (aget (.-DR s) (bit-and (.-Reg (aget (.-Ops in) 1)) 7)))
+          (return (.done c)))
+
+        (let [(values n v) (values (bit-and (.-Reg (aget (.-Ops in) 0)) 7) (aget (.-R c) (.-Reg (aget (.-Ops in) 1))))]
+          (when (and (== n 7) (!= (bit-and v 0xff) 0))
+            (return (.stop s ":unimplemented hardware breakpoints (dr7 %#x at %#x)" v (.-RIP c))))
+
+          (aset (.-DR s) n v)
+          (return (.done c))))
+      (when (== form "rc")
+        (let [^uint64 v (zero uint64)]
+          (switch (.-Reg (aget (.-Ops in) 1))
+            (case [0]
+              (set! v (.-CR0 s)))
+            (case [2]
+              (set! v (.-CR2 s)))
+            (case [3]
+              (set! v (.-CR3 s)))
+            (case [4]
+              (set! v (.-CR4 s)))
+            (case [8]
+              (set! v (.-CR8 s)))
+            (default
+              (return (.fault s 6 0 false))))
+
+          (aset (.-R c) (.-Reg (aget (.-Ops in) 0)) v)
+          (return (.done c)))))
+
+    (let [v (aget (.-R c) (.-Reg (aget (.-Ops in) 1)))]
+      (switch (.-Reg (aget (.-Ops in) 0))
+        (case [0]
+          (when (or (and (!= (bit-and v cr0PG) 0) (== (bit-and v cr0PE) 0)) (!= (>> v 32) 0) (== (bit-and v (bit-or (<< 1 30) (<< 1 29))) (<< 1 29)) (and (== (bit-and v cr0PG) 0) (not (.narrow s))))
+            (return (.gp s 0))) ; 64-bit code cannot turn paging off; the cache's NW without CD
+
+          (when (== (bit-and v cr0PE) 0)
+            (return (.stop s ":unimplemented real mode, at %#x" (.-RIP c))))
+
+          (cond (!= (bit-and (bit-and-not v (.-CR0 s)) cr0PG) 0) (do
+              (when (== (bit-and (.-EFER s) eferLME) 0)
+                (return (.stop s ":unimplemented 32-bit paging, at %#x" (.-RIP c))))
+
+              (when (or (== (bit-and (.-CR4 s) cr4PAE) 0) (!= (bit-and (.-Attr (aget (.-Seg s) segCS)) 0x2000) 0))
+                (return (.gp s 0)))
+
+              (set! (.-EFER s) bit-or eferLMA))
+            (== (bit-and v cr0PG) 0)
+            (set! (.-EFER s) bit-and-not eferLMA))
+
+          (set! (.-CR0 s) v)
+          (.flush s))
+        (case [2]
+          (set! (.-CR2 s) v))
+        (case [3]
+          (when (!= (bit-and (.-CR4 s) cr4PCIDE) 0)
+            (set! v bit-and-not (<< 1 63)))
+
+          (set! (.-CR3 s) v)
+          (.flush s))
+        (case [4]
+          (when (or (and (== (bit-and v cr4PAE) 0) (!= (bit-and (.-EFER s) eferLMA) 0)) (!= (bit-and-not v cr4Known) 0) (and (!= (bit-and (bit-and-not v (.-CR4 s)) cr4PCIDE) 0) (!= (bit-and (.-CR3 s) 0xfff) 0)))
+            (return (.gp s 0)))
+
+          (let [(values _ _ f _) (.Cpuid (.-Board s) 7 0)]
+            (range [_ b (lit (slice (array 2 uint64)) (lit _ cr4LA57 (<< 1 16)) (lit _ cr4PKE (<< 1 3)) (lit _ (<< 1 23) (<< 1 7)))] ; CET the last
+              (when (!= (bit-and v (aget b 0)) 0)
+                (when (== (bit-and (conv uint64 f) (aget b 1)) 0)
+                  (return (.gp s 0)))
+
+                (return (.stop s ":unimplemented cr4 %#x at %#x" v (.-RIP c)))))
+
+
+            (set! (.-CR4 s) v)
+            (.flush s)))
+        (case [8]
+          (return (.stop s ":unimplemented cr8 written %#x at %#x" v (.-RIP c))))
+        (default
+          (return (.fault s 6 0 false))))
+
+      (.done c))))
+
+
+^{:go/breaks [[4 274]] :go/end 275} (go/method msr ^{:tag (* uint64)} [^{:tag (* Sys)} s ^uint32 n]
+  (switch n
+    (case [0xc0000081]
+      (return (addr (.-STAR s))))
+    (case [0xc0000082]
+      (return (addr (.-LSTAR s))))
+    (case [0xc0000083]
+      (return (addr (.-CSTAR s))))
+    (case [0xc0000084]
+      (return (addr (.-FMASK s))))
+    (case [0xc0000100]
+      (return (addr (.-FS (.-c s)))))
+    (case [0xc0000101]
+      (return (addr (.-GS (.-c s)))))
+    (case [0xc0000102]
+      (return (addr (.-KernelGS s))))
+    (case [0xc0000103]
+      (return (addr (.-TSCAux s))))
+    (case [0x174 0x175 0x176]
+      (return (addr (aget (.-Sysenter s) (- n 0x174)))))
+    (case [0x277]
+      (return (addr (.-PAT s))))
+    (case [0xda0]
+      (return (addr (.-XSS s))))
+    (case [0xc0000080]
+      (return (addr (.-EFER s)))))
+
+  nil)
+
+
+^{:go/end 306} (go/func sysRdmsr ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+  (let [s (.-Sys c)]
+    (when (not (.priv c))
+      (return stopSignal))
+
+    (let [n (conv uint32 (aget (.-R c) 1))
+        ^{:line 283 :tag uint64} v (zero uint64)
+        ^{:line 284} st MSROK]
+      (if [p (.msr s n)] (!= p nil)
+        (set! v @p)
+        (if (== n 0x10) (do
+            (.beat s AskTime)
+            (set! v (.TSC s)))
+          (do
+            (.beat s (bit-or AskRead (conv uint64 n)))
+            (set! (values v st) (.ReadMSR (.-Board s) n)))))
+
+      (when (!= (.-OnMSR s) nil)
+        ((.-OnMSR s) n v false st))
+
+      (when (== st MSRUnknown)
+        (return (.stop s ":unimplemented model register %#x read at %#x" n (.-RIP c))))
+
+      (when (== st MSRFault)
+        (return (.gp s 0)))
+
+      (.setReg c 0 4 (bit-and v 0xffffffff))
+      (.setReg c 2 4 (>> v 32))
+      (.done c))))
+
+
+^{:go/end 366} (go/func sysWrmsr ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+  (let [s (.-Sys c)]
+    (when (not (.priv c))
+      (return stopSignal))
+
+    (let [(values n v) (values (conv uint32 (aget (.-R c) 1)) (bit-or (bit-and (aget (.-R c) 0) 0xffffffff) (<< (aget (.-R c) 2) 32)))
+        ^{:line 314} st MSROK]
+      (if [p (.msr s n)] (!= p nil) (do
+          (switch n
+            (case [0xc0000080]
+              (when (and (!= (bit-and (bit-xor v (.-EFER s)) eferLME) 0) (!= (bit-and (.-CR0 s) cr0PG) 0))
+                (set! st MSRFault) ; paging is on
+                (break))
+
+              (if [x (bit-and-not v (bit-or 1 eferLME eferLMA eferNXE))] (!= (bit-and-not x 0xf000) 0) (do
+                  (set! st MSRFault)
+                  (break))
+                (when (!= x 0)
+                  (return (.stop s ":unimplemented efer %#x at %#x" v (.-RIP c)))))
+
+              (set! v (bit-or (bit-and-not v eferLMA) (bit-and (.-EFER s) eferLMA)))
+              (set! (.-EFER s) v)
+              (.flush s))
+            (case [0xc0000100 0xc0000101 0xc0000102 0xc0000082 0xc0000083]
+              (when (not (canonical v))
+                (set! st MSRFault)))
+
+            (case [0x277]
+              (for [i 0] (< i 64) (set! i + 8)
+                (when [t (bit-and (>> v i) 0xff)] (or (> t 7) (== t 2) (== t 3))
+                  (set! st MSRFault))))
+
+
+            (case [0xda0]
+              (when (!= v 0)
+                (set! st MSRFault))))
+
+
+          (when (== st MSROK)
+            (set! @p v)))
+
+        (if (== n 0x10) (do
+            (set! (.-Skew s) + (- v (.TSC s)))
+            (set! (.-Attn s) true))
+          (do
+            (.beat s (bit-or AskWrite (conv uint64 n)))
+            (set! st (.WriteMSR (.-Board s) n v)))))
+
+      (when (!= (.-OnMSR s) nil)
+        ((.-OnMSR s) n v true st))
+
+      (when (== st MSRUnknown)
+        (return (.stop s ":unimplemented model register %#x written %#x at %#x" n v (.-RIP c))))
+
+      (when (== st MSRFault)
+        (return (.gp s 0)))
+
+      (.done c))))
+
+
+^{:go/breaks [[4 375]] :go/end 376} (go/func portSize ^uint8 [^string name]
+  (switch
+    (case [(strings/Contains name "8")]
+      (return 1))
+    (case [(strings/Contains name "16")]
+      (return 2)))
+
+  4)
+
+
+^{:go/end 384} (go/method port [^{:tag (* CPU)} c ^{:tag (* Inst)} in] :results [uint16 bool]
+  (let [p (conv uint16 (aget (.-R c) 2))]
+    (when (== (len (.-Ops in)) 1)
+      (set! p (conv uint16 (conv uint8 (.-Imm (aget (.-Ops in) 0))))))
+
+    (return p (.port (.-Sys c) p (portSize (.-Name in))))))
+
+
+
+^{:go/end 387} (go/method umip "umip is whether a program may read where the kernel's tables are: not with CR4.UMIP.\n" ^bool [^{:tag (* CPU)} c] (or (== (bit-and (.-CR4 (.-Sys c)) cr4UMIP) 0) (.priv c)))
+
+^{:go/end 398} (go/func sysIn ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+  (let [(values p ok) (.port c in)]
+    (when (not ok)
+      (return stopSignal))
+
+    (let [w (portSize (.-Name in))]
+      (.beat (.-Sys c) (bit-or AskIn (conv uint64 p)))
+      (.setReg c 0 w (bit-and (.In (.-Board (.-Sys c)) p (conv int w)) (mask w)))
+      (.done c))))
+
+
+^{:go/end 409} (go/func sysOut ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+  (let [(values p ok) (.port c in)]
+    (when (not ok)
+      (return stopSignal))
+
+    (let [w (portSize (.-Name in))]
+      (.beat (.-Sys c) (bit-or AskOut (conv uint64 p)))
+      (.Out (.-Board (.-Sys c)) p (conv int w) (.reg c 0 w))
+      (.done c))))
+
+
+
+^{:go/end 444} (go/func sysTable "sysTable: lgdt, lidt, sgdt, sidt.\n" ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+  (let [s (.-Sys c)
+      ^{:line 414} t (addr (.-GDT s))]
+    (when (strings/HasSuffix (.-Mnem in) "idt")
+      (set! t (addr (.-IDT s))))
+
+    (let [a (.ea c in (addr (aget (.-Ops in) 0)))]
+      (when (== (aget (.-Mnem in) 0) \s)
+        (when (not (.umip c))
+          (return stopSignal))
+
+        (when (or (not (.Write (.-AS c) a 2 (conv uint64 (.-Limit t)))) (not (.Write (.-AS c) (+ a 2) 8 (.-Base t))))
+          (return (.fault c (.-FaultAddr (.-AS c)))))
+
+        (return (.done c)))
+
+      (when (not (.priv c))
+        (return stopSignal))
+
+      (let [(values l ok) (.Read (.-AS c) a 2)]
+        (when (not ok)
+          (return (.fault c (.-FaultAddr (.-AS c)))))
+
+        (let [(values b ^:assign ok) (.Read (.-AS c) (+ a 2) 8)]
+          (when (not ok)
+            (return (.fault c (.-FaultAddr (.-AS c)))))
+
+          (when (not (canonical b))
+            (return (.gp s 0)))
+
+          (set! @t (lit Table b (conv uint16 l)))
+          (.done c))))))
+
+
+
+^{:go/end 502} (go/func sysLtr "sysLtr: ltr, lldt, str, sldt.\n" ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+  (let [s (.-Sys c)
+      ^{:line 449} r (addr (.-TR s))]
+    (when (strings/HasSuffix (.-Mnem in) "ldt")
+      (set! r (addr (.-LDT s))))
+
+    (when (== (aget (.-Mnem in) 0) \s)
+      (when (not (.umip c))
+        (return stopSignal))
+
+      (let [w (.-Size (aget (.-Ops in) 0))]
+        (when (== (.-K (aget (.-Ops in) 0)) OMem)
+          (set! w 2))
+
+        (when (not (.store c in (addr (aget (.-Ops in) 0)) w (conv uint64 (.-Sel r))))
+          (return stopSignal))
+
+        (return (.done c))))
+
+    (when (not (.priv c))
+      (return stopSignal))
+
+    (let [(values v ok) (.load c in (addr (aget (.-Ops in) 0)) 2)]
+      (when (not ok)
+        (return stopSignal))
+
+      (let [sel (conv uint16 v)]
+        (when (== (bit-and-not sel 3) 0)
+          (when (== (.-Mnem in) "ltr")
+            (return (.gp s 0)))
+
+          (set! @r (lit Segment :Sel sel))
+          (return (.done c)))
+
+        (let [(values lo hi ^:assign ok) (.descriptor s sel)]
+          (when (>= (.-vec s) 0)
+            (return stopSignal))
+
+          (when (== (bit-and (.-EFER s) eferLMA) 0) ; a descriptor of eight bytes
+            (set! hi 0))
+
+          (let [want (conv uint64 9)] ; an available TSS
+            (when (== (.-Mnem in) "lldt")
+              (set! want 2))
+
+            (when (or (not ok) (!= (bit-and (>> lo 40) 0x1f) want) (== (bit-and (>> lo 47) 1) 0))
+              (return (.gp s (conv uint64 (bit-and-not sel 3)))))
+
+            (set! @r (segmentOf sel lo hi))
+            (when (== (.-Mnem in) "ltr") ; busy now
+              (when (not (.write s (+ (.-Base (.-GDT s)) (conv uint64 (bit-and-not sel 7)) 5) 1 (bit-or (bit-and (>> lo 40) 0xff) 2)))
+                (return stopSignal)))
+
+
+            (.done c)))))))
+
+
+^{:go/end 527} (go/func sysMovSeg ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+  (let [s (.-Sys c)]
+    (when (== (.-K (aget (.-Ops in) 0)) OSeg)
+      (let [(values v ok) (.load c in (addr (aget (.-Ops in) 1)) 2)]
+        (when (not ok)
+          (return stopSignal))
+
+        (when (== (.-Reg (aget (.-Ops in) 0)) segCS)
+          (return (.fault s 6 0 false)))
+
+        (when (not (.loadSeg s (conv int (.-Reg (aget (.-Ops in) 0))) (conv uint16 v)))
+          (return stopSignal))
+
+        (return (.done c))))
+
+    (let [w (.-Size (aget (.-Ops in) 0))]
+      (when (== (.-K (aget (.-Ops in) 0)) OMem)
+        (set! w 2))
+
+      (when (not (.store c in (addr (aget (.-Ops in) 0)) w (conv uint64 (.-Sel (aget (.-Seg s) (.-Reg (aget (.-Ops in) 1)))))))
+        (return stopSignal))
+
+      (.done c))))
+
+
+
+^{:go/end 554} (go/func sysPushSeg "sysPushSeg: push and pop of fs and gs.\n" ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+  (let [(values i w) (values segFS (conv uint8 8))]
+    (when (strings/Contains (.-Name in) "GS")
+      (set! i segGS))
+
+    (when (strings/HasSuffix (.-Name in) "16")
+      (set! w 2))
+
+    (when (== (.-Mnem in) "push")
+      (when (not (.push c (conv uint64 (.-Sel (aget (.-Seg (.-Sys c)) i))) w))
+        (return stopSignal))
+
+      (return (.done c)))
+
+    (let [sp (aget (.-R c) 4)
+        (values v ok) (.pop c w)]
+      (when (not ok)
+        (return stopSignal))
+
+      (when (not (.loadSeg (.-Sys c) i (conv uint16 v)))
+        (aset (.-R c) 4 sp)
+        (return stopSignal))
+
+      (.done c))))
+
+
+^{:go/end 562} (go/func sysSwapgs ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+  (when (not (.priv c))
+    (return stopSignal))
+
+  (set! (values (.-GS c) (.-KernelGS (.-Sys c))) (values (.-KernelGS (.-Sys c)) (.-GS c)))
+  (.done c))
+
+
+^{:go/end 583} (go/func sysBase ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+  (when (== (bit-and (.-CR4 (.-Sys c)) (<< 1 16)) 0)
+    (return (.fault (.-Sys c) 6 0 false)))
+
+  (let [p (addr (.-FS c))]
+    (when (== (aget (.-Mnem in) 2) \g)
+      (set! p (addr (.-GS c))))
+
+    (let [o (addr (aget (.-Ops in) 0))]
+      (when (== (aget (.-Mnem in) 0) \r)
+        (.setReg c (.-Reg o) (.-Size o) (bit-and @p (mask (.-Size o))))
+        (return (.done c)))
+
+      (let [v (.reg c (.-Reg o) (.-Size o))]
+        (when (not (canonical v))
+          (return (.gp (.-Sys c) 0)))
+
+        (set! @p v)
+        (.done c)))))
+
+
+^{:go/end 585} (go/func sysIret ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in] (.iret (.-Sys c)))
+
+
+^{:go/end 610} (go/func sysRetf "sysRetf: a far return to the same privilege.\n" ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+  (let [s (.-Sys c)
+      (values ip ok) (.Read (.-AS c) (aget (.-R c) 4) 8)]
+    (when (not ok)
+      (return (.fault c (.-FaultAddr (.-AS c)))))
+
+    (let [(values cs ^:assign ok) (.Read (.-AS c) (+ (aget (.-R c) 4) 8) 8)]
+      (when (not ok)
+        (return (.fault c (.-FaultAddr (.-AS c)))))
+
+      (when (!= (conv uint8 (bit-and cs 3)) (.-CPL s))
+        (return (.stop s ":unimplemented a far return to another privilege at %#x" (.-RIP c))))
+
+      (when (not (.loadCS s (conv uint16 cs) (.-CPL s)))
+        (return stopSignal))
+
+      (set! (aget (.-R c) 4) + 16)
+      (when (== (len (.-Ops in)) 1)
+        (set! (aget (.-R c) 4) + (bit-and (conv uint64 (.-Imm (aget (.-Ops in) 0))) 0xffff)))
+
+      (set! (.-RIP c) ip)
+      ^{:line 609} stepOK)))
+
+
+^{:go/end 620} (go/func sysInt ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+  (set! (.-RIP c) (.-next c))
+  (when (== (.-CPL (.-Sys c)) 3)
+    (set! (.-used (.-Sys c)) + aCall))
+
+  (.fault (.-Sys c) (conv int (conv uint8 (.-Imm (aget (.-Ops in) 0)))) 0 false)
+  (set! (.-trap (.-Sys c)) true)
+  ^{:line 619} stopSignal)
+
+
+^{:go/end 638} (go/func sysSyscall ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+  (let [s (.-Sys c)]
+    (when (== (bit-and (.-EFER s) eferSCE) 0)
+      (return (.fault s 6 0 false)))
+
+    (when (== (.-CPL s) 3)
+      (set! (.-used s) + aCall))
+
+    (set! (values (aget (.-R c) 1) (aget (.-R c) 11)) (values (.-next c) (bit-and-not (.Get (.-F c)) (<< 1 16))))
+    (let [sel (bit-and-not (conv uint16 (>> (.-STAR s) 32)) 3)]
+      (aset (.-Seg s) segCS (lit Segment :Sel sel :Attr 0xa09b :Limit 0xffffffff))
+      (aset (.-Seg s) segSS (lit Segment :Sel (+ sel 8) :Attr 0xc093 :Limit 0xffffffff))
+      (.setCPL s 0)
+      (.setFlags s (bit-and-not (aget (.-R c) 11) (.-FMASK s)) (bit-not (conv uint64 (<< 1 16))))
+      (set! (.-RIP c) (.-LSTAR s))
+      ^{:line 637} stepOK)))
+
+
+^{:go/end 667} (go/func sysSysret ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+  (let [s (.-Sys c)]
+    (when (not (.priv c))
+      (return stopSignal))
+
+    (when (!= (.-Name in) "SYSRET64")
+      (return (.stop s ":unimplemented %s at %#x" (.-Name in) (.-RIP c))))
+
+    (let [(values _ b _ _) (.Cpuid (.-Board s) 0 0)
+        ^{:line 649} amd (== b 0x68747541)] ; "Auth"
+      (when (not (canonical (aget (.-R c) 1)))
+        (when amd ; which faults in the program, not here
+          (return (.stop s ":unimplemented sysretq to %#x at %#x" (aget (.-R c) 1) (.-RIP c))))
+
+        (return (.gp s 0)))
+
+      (let [sel (conv uint16 (>> (.-STAR s) 48))
+          ^{:line 657} ss (+ sel 8)]
+        (when (not amd) ; AMD's leaves SS's privilege bits as STAR has them
+          (set! ss bit-or 3))
+
+        (aset (.-Seg s) segCS (lit Segment :Sel (bit-or (+ sel 16) 3) :Attr 0xa0fb :Limit 0xffffffff))
+        (aset (.-Seg s) segSS (lit Segment :Sel ss :Attr 0xc0f3 :Limit 0xffffffff))
+        (.setCPL s 3)
+        (.setFlags s (bit-and (aget (.-R c) 11) 0x3c7fd7) (bit-not (conv uint64 (<< 1 16))))
+        (set! (.-RIP c) (aget (.-R c) 1))
+        ^{:line 666} stepOK))))
+
+
+
+
+^{:go/end 687} (go/func sysInv "sysInv: invlpg and invpcid, a whole flush each: emu's TLB holds pages of 4 KiB and knows neither the size of the page an entry\ncame from (invlpg drops a large page whole) nor its context.\n" ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+  (when (not (.priv c))
+    (return stopSignal))
+
+  (when (== (.-Mnem in) "invlpg")
+    (.flush (.-Sys c))
+    (return (.done c)))
+
+  (when [t (aget (.-R c) (.-Reg (aget (.-Ops in) 0)))] (> t 3)
+    (return (.gp (.-Sys c) 0)))
+
+  (when [(values _ ok) (.Read (.-AS c) (.ea c in (addr (aget (.-Ops in) 1))) 8)] (not ok)
+    (return (.fault c (.-FaultAddr (.-AS c)))))
+
+  (.flush (.-Sys c))
+  (.done c))
+
+
+^{:go/end 704} (go/func sysVerw ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+  (let [(values v ok) (.load c in (addr (aget (.-Ops in) 0)) 2)]
+    (when (not ok)
+      (return stopSignal))
+
+    (let [^uint64 z (zero uint64)]
+      (when (!= (bit-and-not v 3) 0)
+        (let [(values lo _ ok) (.descriptor (.-Sys c) (conv uint16 v))]
+          (set! (.-vec (.-Sys c)) -1)
+          (when (and ok (== (bit-and (>> lo 40) 0x1a) 0x12) (>= (conv uint8 (bit-and (>> lo 45) 3)) (max (.-CPL (.-Sys c)) (conv uint8 (bit-and v 3)))))
+            (set! z ZF))))
+
+
+      (.Put (.-F c) z ZF)
+      (.done c))))
+
+
+
+^{:go/breaks [[5 711]] :go/end 712} (go/func xsize "xsize is the XSAVE area's size for the components.\n" ^uint32 [^uint64 comps]
+  (when (!= (bit-and comps 4) 0)
+    (return 832))
+
+  576)
+
+
+^{:go/end 734} (go/func sysCpuid ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+  (let [s (.-Sys c)
+      (values leaf sub) (values (conv uint32 (aget (.-R c) 0)) (conv uint32 (aget (.-R c) 1)))
+      (values a b cc d) (.Cpuid (.-Board s) leaf sub)]
+    (switch
+      (case [(== leaf 1)]
+        (set! cc bit-and-not (<< 1 27))
+        (when (!= (bit-and (.-CR4 s) cr4OSXSAVE) 0)
+          (set! cc bit-or (<< 1 27))))
+
+      (case [(and (== leaf 13) (== sub 0))]
+        (set! b (xsize (.-XCR0 s))))
+      (case [(and (== leaf 13) (== sub 1))]
+        (set! b (xsize (bit-or (.-XCR0 s) (.-XSS s))))))
+
+    (.setReg c 0 4 (conv uint64 a))
+    (.setReg c 3 4 (conv uint64 b))
+    (.setReg c 1 4 (conv uint64 cc))
+    (.setReg c 2 4 (conv uint64 d))
+    (.done c)))
+
+
+^{:go/end 745} (go/func sysTsc ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+  (when [s (.-Sys c)] (and (!= (bit-and (.-CR4 s) cr4TSD) 0) (!= (.-CPL s) 0))
+    (return (.gp s 0)))
+
+  (.beat (.-Sys c) AskTime)
+  (let [t (.TSC (.-Sys c))]
+    (.setReg c 0 4 (bit-and t 0xffffffff))
+    (.setReg c 2 4 (>> t 32))
+    (when (== (.-Mnem in) "rdtscp")
+      (.setReg c 1 4 (bit-and (.-TSCAux (.-Sys c)) 0xffffffff)))
+
+    (.done c)))
+
+
+^{:go/end 750} (go/func sysPid ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+  (.setReg c (.-Reg (aget (.-Ops in) 0)) 8 (bit-and (.-TSCAux (.-Sys c)) 0xffffffff))
+  (.done c))
+
+
+^{:go/end 757} (go/func sysRandom ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+  (let [o (addr (aget (.-Ops in) 0))]
+    (.setReg c (.-Reg o) (.-Size o) (bit-and (.Random (.-Board (.-Sys c))) (mask (.-Size o))))
+    (.Put (.-F c) CF arith)
+    (.done c)))
+
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the extended state
+
+
+(go/func guard "guard has an instruction on a vector register, or on the state beside them, ask first whether the kernel switched them on: SSE's by CR0.EM and\nCR4.OSFXSR, AVX's by CR4.OSXSAVE and what XCR0 holds, and either by CR0.TS, which says that they are another task's.\n" [^{:tag (* Inst)} in]
+  (let [need (conv uint64 0)
+      vex (strings/HasPrefix (.-Mnem in) "v")]
+    (range [_ o (.-Ops in)]
+      (switch (.-K o)
+        (case [OXMM OVec]
+          (set! need bit-or 6))
+        (case [OKReg]
+          (set! need bit-or 0xe6)
+          (set! vex true))))
+
+    (switch (.-Mnem in)
+      (case ["ldmxcsr" "stmxcsr" "vldmxcsr" "vstmxcsr" "vzeroupper" "vzeroall"]
+        (set! need bit-or 6)))
+
+    (when (== need 0)
+      (return))
+
+    (let [run (.-exec in)]
+      (set! (.-exec in) (fn ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+          (let [s (.-Sys c)]
+            (if vex
+              (when (or (== (bit-and (.-CR4 s) cr4OSXSAVE) 0) (!= (bit-and (.-XCR0 s) need) need))
+                (return (.fault s 6 0 false)))
+
+              (when (or (!= (bit-and (.-CR0 s) cr0EM) 0) (== (bit-and (.-CR4 s) cr4OSFXSR) 0))
+                (return (.fault s 6 0 false))))
+
+            (when (!= (bit-and (.-CR0 s) cr0TS) 0)
+              (return (.fault s 7 0 false)))
+
+            (run c in)))))))
+
+
+^{:go/end 772} (go/func sysWait "sysWait takes an x87 exception that is pending, which only a restored state can hold here (x87.go).\n" ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+  (let [s (.-Sys c)]
+    (when (== (bit-and (.-CR0 s) (bit-or cr0MP cr0TS)) (bit-or cr0MP cr0TS))
+      (return (.fault s 7 0 false)))
+
+    (when (!= (bit-and ^{:go/via [fpu]} (.-FSW s) 0x80) 0)
+      (return (.fault s 16 0 false)))
+
+    (.done c)))
+
+
+^{:go/end 800} (go/func sysXcr ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+  (let [s (.-Sys c)]
+    (when (== (bit-and (.-CR4 s) cr4OSXSAVE) 0)
+      (return (.fault s 6 0 false)))
+
+    (let [n (conv uint32 (aget (.-R c) 1))]
+      (when (== (.-Mnem in) "xgetbv")
+        (let [v (.-XCR0 s)]
+          (cond (== n 1)
+            (set! v bit-and (.inUse s))
+            (!= n 0)
+            (return (.gp s 0)))
+
+          (.setReg c 0 4 (bit-and v 0xffffffff))
+          (.setReg c 2 4 (>> v 32))
+          (return (.done c))))
+
+      (when (not (.priv c))
+        (return stopSignal))
+
+      (let [v (bit-or (bit-and (aget (.-R c) 0) 0xffffffff) (<< (aget (.-R c) 2) 32))]
+        (when (or (!= n 0) (== (bit-and v 1) 0) (!= (bit-and-not v 7) 0) (== (bit-and v 6) 4))
+          (return (.gp s 0)))
+
+        (set! (.-XCR0 s) v)
+        (.done c)))))
+
+
+
+^{:go/end 817} (go/method inUse "inUse are the components not in their initial configuration.\n" ^uint64 [^{:tag (* Sys)} s]
+  (let [^uint64 r (zero uint64)]
+    (when (!= (.-fpu s) (lit fpu :FCW 0x37f))
+      (set! r 1))
+
+    (range [i (.-X (.-c s))]
+      (when (!= (aget (.-X (.-c s)) i) (lit (array 2 uint64)))
+        (set! r bit-or 2))
+
+      (when (!= (bit-or (aget (aget (.-XU (.-c s)) i) 0) (aget (aget (.-XU (.-c s)) i) 1)) 0)
+        (set! r bit-or 4)))
+
+
+    ^{:line 816} r))
+
+
+(go/const ^{:val 196607} mxcsrMask 0x2ffff) ; AMD's, the misaligned exception mask among them
+
+
+^{:go/end 842} (go/method legacy "legacy is the FXSAVE image: the x87 part, the SSE part.\n" [^{:tag (* Sys)} s] :results [^{:tag (array 512 byte)} b]
+  (let [le binary/LittleEndian]
+    (.PutUint16 le (subslice b 0) ^{:go/via [fpu]} (.-FCW s))
+    (.PutUint16 le (subslice b 2) ^{:go/via [fpu]} (.-FSW s))
+    (.PutUint16 le (subslice b 4) ^{:go/via [fpu]} (.-FTW s))
+    (.PutUint16 le (subslice b 6) ^{:go/via [fpu]} (.-FOP s))
+    (.PutUint64 le (subslice b 8) ^{:go/via [fpu]} (.-FIP s))
+    (.PutUint64 le (subslice b 16) ^{:go/via [fpu]} (.-FDP s))
+    (.PutUint32 le (subslice b 24) (.-MXCSR (.-c s)))
+    (.PutUint32 le (subslice b 28) mxcsrMask)
+    (range [i ^{:go/via [fpu]} (.-R s)]
+      (let [x ^{:go/via [fpu]} (.get s i)]
+        (.PutUint64 le (subslice b (+ 32 (* 16 i))) (.-m x))
+        (.PutUint16 le (subslice b (+ 40 (* 16 i))) (.-se x))))
+
+    (range [i v (.-X (.-c s))]
+      (.PutUint64 le (subslice b (+ 160 (* 16 i))) (aget v 0))
+      (.PutUint64 le (subslice b (+ 168 (* 16 i))) (aget v 1)))
+
+    ^{:line 841} b))
+
+
+
+^{:go/end 845} (go/method FX "FX is the FXSAVE image as it stands.\n" ^{:tag (array 512 byte)} [^{:tag (* Sys)} s] (.legacy s))
+
+^{:go/end 854} (go/method setX87 [^{:tag (* Sys)} s ^{:tag (slice byte)} b]
+  (let [le binary/LittleEndian]
+    (set! (values ^{:go/via [fpu]} (.-FCW s) ^{:go/via [fpu]} (.-FSW s) ^{:go/via [fpu]} (.-FTW s) ^{:go/via [fpu]} (.-FOP s)) (values (.Uint16 le b) (.Uint16 le (subslice b 2)) (.Uint16 le (subslice b 4)) (.Uint16 le (subslice b 6))))
+    (set! (values ^{:go/via [fpu]} (.-FIP s) ^{:go/via [fpu]} (.-FDP s)) (values (.Uint64 le (subslice b 8)) (.Uint64 le (subslice b 16))))
+    (range [i ^{:go/via [fpu]} (.-R s)]
+      (aset ^{:go/via [fpu]} (.-R s) ^{:go/via [fpu]} (.at s i) (lit ext (.Uint16 le (subslice b (+ 40 (* 16 i)))) (.Uint64 le (subslice b (+ 32 (* 16 i)))))))))
+
+
+
+^{:go/end 860} (go/method setSSE [^{:tag (* Sys)} s ^{:tag (slice byte)} b]
+  (range [i (.-X (.-c s))]
+    (aset (.-X (.-c s)) i (lit (array 2 uint64) (.Uint64 binary/LittleEndian (subslice b (+ 160 (* 16 i)))) (.Uint64 binary/LittleEndian (subslice b (+ 168 (* 16 i))))))))
+
+
+
+^{:go/breaks [[4 869]] :go/end 870} (go/method putBytes ^bool [^{:tag (* CPU)} c ^uint64 a ^{:tag (slice byte)} b]
+  (for [i 0] (< i (len b)) (set! i + 8)
+    (when (not (.Write (.-AS c) (+ a (conv uint64 i)) 8 (.Uint64 binary/LittleEndian (subslice b i))))
+      (.fault c (.-FaultAddr (.-AS c)))
+      (return false)))
+
+
+  true)
+
+
+^{:go/breaks [[4 881]] :go/end 882} (go/method getBytes ^bool [^{:tag (* CPU)} c ^uint64 a ^{:tag (slice byte)} b]
+  (for [i 0] (< i (len b)) (set! i + 8)
+    (let [(values v ok) (.Read (.-AS c) (+ a (conv uint64 i)) 8)]
+      (when (not ok)
+        (.fault c (.-FaultAddr (.-AS c)))
+        (return false))
+
+      (.PutUint64 binary/LittleEndian (subslice b i) v)))
+
+  true)
+
+
+^{:go/end 909} (go/func sysFx ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+  (let [s (.-Sys c)
+      ^{:line 886} a (.ea c in (addr (aget (.-Ops in) 0)))]
+    (when (!= (bit-and a 15) 0)
+      (return (.gp s 0)))
+
+    (when (strings/HasPrefix (.-Mnem in) "fxsave")
+      (let [b (.legacy s)]
+        (when (not (.putBytes c a (subslice b _ 416)))
+          (return stopSignal))
+
+        (return (.done c))))
+
+    (let [^{:tag (array 416 byte)} b (zero (array 416 byte))]
+      (when (not (.getBytes c a (subslice b)))
+        (return stopSignal))
+
+      (let [mx (.Uint32 binary/LittleEndian (subslice b 24))]
+        (when (!= (bit-and-not mx mxcsrMask) 0)
+          (return (.gp s 0)))
+
+        (.setX87 s (subslice b))
+        (.setSSE s (subslice b))
+        (set! (.-MXCSR c) mx)
+        (.done c)))))
+
+
+
+^{:go/end 971} (go/func sysXsave "sysXsave: xsave (every requested component), xsaveopt (those in use), xsavec and xsaves (the compacted form, those in use).\n" ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+  (let [s (.-Sys c)]
+    (when (== (bit-and (.-CR4 s) cr4OSXSAVE) 0)
+      (return (.fault s 6 0 false)))
+
+    (let [m (strings/TrimSuffix (.-Mnem in) "64")]
+      (when (and (== m "xsaves") (not (.priv c)))
+        (return stopSignal))
+
+      (let [a (.ea c in (addr (aget (.-Ops in) 0)))]
+        (when (!= (bit-and a 63) 0)
+          (return (.gp s 0)))
+
+        (let [rfbm (bit-and (bit-or (bit-and (aget (.-R c) 0) 0xffffffff) (<< (aget (.-R c) 2) 32)) (.-XCR0 s))
+            ^{:line 926} use (bit-and (.inUse s) rfbm)
+            ^{:line 927} put rfbm]
+          (when (!= m "xsave")
+            (set! put use))
+
+          (when (and ^:go/paren (or (== m "xsavec") (== m "xsaves")) (!= (bit-and rfbm 2) 0) (!= (.-MXCSR c) 0x1f80))
+            (set! (values put use) (values (bit-or put 2) (bit-or use 2))))
+
+          (let [l (.legacy s)]
+            (when (and (!= (bit-and put 1) 0) ^:go/paren (or (not (.putBytes c a (subslice l _ 24))) (not (.putBytes c (+ a 32) (subslice l 32 160)))))
+              (return stopSignal))
+
+            (when (and ^:go/paren (or (!= (bit-and put 2) 0) (and (!= (aget m (- (len m) 1)) \c) (!= m "xsaves") (!= (bit-and rfbm 6) 0))) (not (.putBytes c (+ a 24) (subslice l 24 32))))
+              (return stopSignal))
+
+            (when (and (!= (bit-and put 2) 0) (not (.putBytes c (+ a 160) (subslice l 160 416))))
+              (return stopSignal))
+
+            (when (!= (bit-and put 4) 0)
+              (let [^{:tag (array 256 byte)} y (zero (array 256 byte))]
+                (range [i (.-XU c)]
+                  (.PutUint64 binary/LittleEndian (subslice y (* 16 i)) (aget (aget (.-XU c) i) 0))
+                  (.PutUint64 binary/LittleEndian (subslice y (+ (* 16 i) 8)) (aget (aget (.-XU c) i) 1)))
+
+                (when (not (.putBytes c (+ a 576) (subslice y)))
+                  (return stopSignal))))
+
+
+            (let [^{:tag (array 64 byte)} h (zero (array 64 byte))]
+              (when (or (== m "xsave") (== m "xsaveopt"))
+                (let [(values old ok) (.Read (.-AS c) (+ a 512) 8)]
+                  (when (not ok)
+                    (return (.fault c (.-FaultAddr (.-AS c)))))
+
+                  (when (not (.Write (.-AS c) (+ a 512) 8 (bit-or (bit-and-not old rfbm) use)))
+                    (return (.fault c (.-FaultAddr (.-AS c)))))
+
+                  (return (.done c))))
+
+              (.PutUint64 binary/LittleEndian (subslice h 0) use)
+              (.PutUint64 binary/LittleEndian (subslice h 8) (bit-or rfbm (<< 1 63)))
+              (when (not (.putBytes c (+ a 512) (subslice h _ 16)))
+                (return stopSignal))
+
+              (.done c))))))))
+
+
+^{:go/end 1041} (go/func sysXrstor ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+  (let [s (.-Sys c)]
+    (when (== (bit-and (.-CR4 s) cr4OSXSAVE) 0)
+      (return (.fault s 6 0 false)))
+
+    (let [m (strings/TrimSuffix (.-Mnem in) "64")]
+      (when (and (== m "xrstors") (not (.priv c)))
+        (return stopSignal))
+
+      (let [a (.ea c in (addr (aget (.-Ops in) 0)))]
+        (when (!= (bit-and a 63) 0)
+          (return (.gp s 0)))
+
+        (let [rfbm (bit-and (bit-or (bit-and (aget (.-R c) 0) 0xffffffff) (<< (aget (.-R c) 2) 32)) (.-XCR0 s))
+            ^{:line 987 :tag (array 832 byte)} b (zero (array 832 byte))]
+          (when (not (.getBytes c a (subslice b _ 576)))
+            (return stopSignal))
+
+          (let [le binary/LittleEndian
+              (values bv comp) (values (.Uint64 le (subslice b 512)) (.Uint64 le (subslice b 520)))
+              ^{:line 993} compact (!= (>> comp 63) 0)]
+            (when (or (and (== m "xrstors") (not compact)) (!= (bit-and-not bv (.-XCR0 s)) 0) (and compact ^:go/paren (or (!= (bit-and-not comp (<< 1 63) (.-XCR0 s)) 0) (!= (bit-and-not bv comp) 0))) (and (not compact) (!= comp 0)))
+              (return (.gp s 0)))
+
+            (range [_ x (subslice b 528 576)]
+              (when (!= x 0)
+                (return (.gp s 0))))
+
+
+            (when (and (!= (bit-and rfbm bv 4) 0) (not (.getBytes c (+ a 576) (subslice b 576 832))))
+              (return stopSignal))
+
+            (let [mx (.Uint32 le (subslice b 24))]
+              (when (and compact (!= (bit-and rfbm 2) 0) (== (bit-and bv 2) 0))
+                (set! mx 0x1f80))
+
+              (when (and compact (== (bit-and rfbm 2) 0))
+                (set! mx (.-MXCSR c)))
+
+              (when (!= (bit-and rfbm 6) 0)
+                (when (!= (bit-and-not mx mxcsrMask) 0)
+                  (return (.gp s 0)))
+
+                (set! (.-MXCSR c) mx))
+
+              (when (!= (bit-and rfbm 1) 0)
+                (if (!= (bit-and bv 1) 0)
+                  (.setX87 s (subslice b))
+
+                  (set! (.-fpu s) (lit fpu :FCW 0x37f))))
+
+
+              (when (!= (bit-and rfbm 2) 0)
+                (if (!= (bit-and bv 2) 0)
+                  (.setSSE s (subslice b))
+
+                  (set! (.-X c) (lit (array 16 (array 2 uint64))))))
+
+
+              (when (!= (bit-and rfbm 4) 0)
+                (range [i (.-XU c)]
+                  (set! (values (aget (aget (.-XU c) i) 0) (aget (aget (.-XU c) i) 1)) (values 0 0))
+                  (when (!= (bit-and bv 4) 0)
+                    (set! (values (aget (aget (.-XU c) i) 0) (aget (aget (.-XU c) i) 1)) (values (.Uint64 le (subslice b (+ 576 (* 16 i)))) (.Uint64 le (subslice b (+ 584 (* 16 i)))))))))
+
+
+
+              (.done c))))))))
+
+
+
+^{:go/end 1065} (go/func sysPalignr "sysPalignr is SSSE3's: 16 bytes of the two registers' 32, from the byte that the immediate names.\n" ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+  (let [d (addr (aget (.-Ops in) 0))]
+    (when (!= (.-K d) OXMM)
+      (return (unimplemented c in)))
+
+    (let [(values sv ok) (.xload c in (addr (aget (.-Ops in) (- (len (.-Ops in)) 2))))]
+      (when (not ok)
+        (return stopSignal))
+
+      (let [(values lo hi) (values (toLanes sv) (toLanes (conv vec (aget (.-X c) (.-Reg d)))))
+          ^{:line 1054 :tag lanes} r (zero lanes)]
+        (range [i r]
+          (switch [k (+ (conv int (bit-and (.-Imm (aget (.-Ops in) (- (len (.-Ops in)) 1))) 255)) i)]
+            (case [(< k 16)]
+              (aset r i (aget lo k)))
+            (case [(< k 32)]
+              (aset r i (aget hi (- k 16))))))
+
+
+        (aset (.-X c) (.-Reg d) (.vec r))
+        (.done c)))))
+
+
+
+^{:go/end 1087} (go/func sysPshufb "sysPshufb is SSSE3's byte shuffle over XMM registers.\n" ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+  (let [d (addr (aget (.-Ops in) 0))
+      (values sv ok) (.xload c in (addr (aget (.-Ops in) (- (len (.-Ops in)) 1))))]
+    (when (or (!= (.-K d) OXMM) (not ok))
+      (when (!= (.-K d) OXMM)
+        (return (unimplemented c in)))
+
+      (return stopSignal))
+
+    (let [dv (conv vec (aget (.-X c) (.-Reg d)))
+        (values a k) (values (toLanes dv) (toLanes sv))
+        ^{:line 1079 :tag lanes} r (zero lanes)]
+      (range [i r]
+        (when (== (bit-and (aget k i) 0x80) 0)
+          (aset r i (aget a (bit-and (aget k i) 15)))))
+
+
+      (aset (.-X c) (.-Reg d) (.vec r))
+      (.done c))))

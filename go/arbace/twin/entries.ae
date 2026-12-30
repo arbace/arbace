@@ -1,0 +1,89 @@
+(in-ns 'go.arbace.twin) (go/file "entries.go" :imports [
+    [binary "encoding/binary"]
+    [fmt "fmt"]
+    [fnv "hash/fnv"]
+    [strings "strings"]])
+
+;; What a table holds, by the names of what its entries lead to: two images have it at other addresses, so its bytes differ where nothing else does. A walk of two such tables that hold
+;; the same is held together as any other call; only one whose tables hold other things is passed over, and told.
+
+(go/const ^{:doc "manyEntries is the largest table whose entries are named, in bytes.\n"} manyEntries (<< 1 20))
+
+
+(go/func numbered "numbered tells whether a name is none that a person gave to one thing: a compiler numbered it, or c2r made it for a string.\n" ^bool [^string name]
+  (or (strings/HasPrefix name "c2r_str") (strings/Contains name ".") (strings/HasPrefix name "__UNIQUE_ID_")))
+
+
+(go/func printed "printed is the string that stands at an address, quoted, as far as 4,096 bytes; \"\" where none stands, or an empty one.\n" ^string [^Machine m ^uint64 a]
+  (for [n 64] (<= n 4096) (set! n * 4)
+    (let [b (peek m a n)]
+      (range [i c b]
+        (when (== c 0)
+          (when (== i 0)
+            (return ""))
+
+          (return (fmt/Sprintf "%q" (subslice b _ i))))
+
+        (when (or (and (< c 32) (!= c \newline) (!= c \return) (!= c \tab) (!= c \u001b) (!= c 1)) (> c 126))
+          (return "")))
+
+      (when (< (len b) n)
+        (return ""))))
+
+  "")
+
+
+(go/method thing "thing names what stands at an address of the image: by the symbol that holds it, else by the string there, else by the linker's mark, else by its first 16 bytes.\n" ^string [^{:tag (* symbols)} y ^Machine m ^uint64 a]
+  (let [s (.lies y a)]
+    (when (and (!= s "") (not (numbered s)))
+      (return s))
+
+    (when [t (printed m a)] (!= t "")
+      (return t))
+
+    (when (== s "")
+      (set! s (.named y a)))
+
+    (when (and (!= s "") (not (numbered s)))
+      (return s))
+
+    (fmt/Sprintf "%x" (peek m a 16))))
+
+
+(go/method entries "entries is a sum of what a table's words lead to, by their names: a word of eight bytes that is an address of the image, or one of four that is the distance to one from\nwhere it stands; of any other word the number. 0 for a table that is too large.\n" ^uint64 [^{:tag (* symbols)} y ^Machine m ^uint64 at ^uint64 size]
+  (when (> size manyEntries)
+    (return 0))
+
+  (let [(values h b) (values (fnv/New64a) (peek m at (conv int size)))
+      i 0]
+    (while (< i (len b))
+      (let [p (+ at (conv uint64 i))]
+        (when (and (== (bit-and p 7) 0) (<= (+ i 8) (len b)))
+          (when [w (.Uint64 binary/LittleEndian (subslice b i))] (and (>= w (.-from y)) (< w (.-to y)))
+            (fmt/Fprintln h (.thing y m w))
+            (set! i + 8)
+            (continue)))
+
+        (when (or (!= (bit-and p 3) 0) (> (+ i 4) (len b)))
+          (fmt/Fprintln h (aget b i))
+          (inc! i)
+          (continue))
+
+        (let [far (conv int64 (conv int32 (.Uint32 binary/LittleEndian (subslice b i))))
+            to (+ p (conv uint64 far))]
+          (if (and (or (>= far 4096) (<= far -4096)) (>= to (.-from y)) (< to (.-to y)))
+            (fmt/Fprintln h (.thing y m to))
+            (fmt/Fprintln h far))
+
+          (set! i + 4))))
+
+    (.Sum64 h)))
+
+
+(go/method lead "lead is entries for a table that of has just summed: the names are read again only when its bytes are others, for a kernel searches a table of half a megabyte for\nevery frame of a stack.\n" ^uint64 [^sums l ^{:tag (* symbols)} y ^Machine m ^uint64 at ^uint64 size]
+  (let [c (aget l at)]
+    (when (not (.-read c))
+      (set! (values (.-read c) (.-holds c)) (values true (.entries y m at size)))
+      (aset l at c))
+
+    (.-holds c)))

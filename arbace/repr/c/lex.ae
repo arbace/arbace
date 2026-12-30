@@ -71,6 +71,11 @@
         (if (<= (long (.get a h)) x) (recur (inc h) j) (recur i h)))
       (dec i))))
 
+(defn raw-line
+  "The line of `f` its offset `off` stands on, no `#line` applied."
+  ^long [^CFile f ^long off]
+  (inc (search-ints (.-lines f) off)))
+
 (defn position
   "The position of offset `off` of `f` as cc's token.Position gives it: [filename line column],
   `#line`'s infos applied."
@@ -239,12 +244,16 @@
 
 (def ^:const F-ASCIIID 65536)  ; c-names-1224: C89, C94 and gnu89: no character past ASCII and no universal character name in an identifier
 (def ^:const F-NODIGRAPH 131072) ; c-names-1224: strict C89: no digraphs
+(def ^:const F-ASM 262144) ; klink-1226: an assembler source (gcc's assembler-with-cpp): `$` in no identifier
+(def ^:const F-HEADERS 524288) ; pp-cures-1228: the preprocessor's reading: a <...> after #import, __has_include( and its like is a header name
 
 (def ^:const EOF -1)
 ;; cppScan's states
 (def ^:const AT-LINE-START 0) (def ^:const HASH 1) (def ^:const OTHER 2) (def ^:const HEADER-NAME 3)
 (def ^:const HEADER-EMBED 4) ; Arbace (CS143): after #embed, where an unterminated header name is an error of the directive, not the file's
 (def ^:const EXPORT 5) ; Arbace (CX2): after `export` at a line's start
+;; pp-cures-1228 (F-HEADERS): on an #if's or #elif's line; after a name of has-verbs on it; after that name's ( where a < follows
+(def ^:const IF-LINE 6) (def ^:const HAS 7) (def ^:const HAS-NAME 8)
 
 (deftype Scanner [^CFile f ^bytes buf ^long len ^longs st eh])
 
@@ -395,9 +404,8 @@
     (loop [j (inc (long (st s OFF)))]
       (cond (>= j e) true (hspace? (long (aget buf j))) (recur (inc j)) :else false))))
 
-(defn rune
-  "scanner.rune: the rune at the offset, the line splices before it skipped (and their lines added), -1
-  at the end or when closed."
+(defn- rune-slow
+  "rune for every byte that is not the plain one it answers itself."
   ^long [^Scanner s]
   (cond
     (not (zero? (st s CLOSED))) EOF
@@ -434,6 +442,35 @@
           (let [[r n] (decode-rune buf off (.-len s))]
             (st! s CH r) (st! s CHSIZE n) (long r))))))))
 
+(defn rune
+  "scanner.rune: the rune at the offset, the line splices before it skipped (and their lines added), -1
+  at the end or when closed."
+  ^long [^Scanner s]
+  (let [off (st s OFF)
+        b (if (and (< off (.-len s)) (zero? (st s CLOSED))) (long (aget ^bytes (.-buf s) off)) -1)]
+    ;; (kpp-1226: a byte of ASCII that begins no splice and no trigraph is itself)
+    (if (or (< b 0) (= b 92) (= b 63))
+      (rune-slow s)
+      (do (st! s CH b) (st! s CHSIZE 1) b))))
+
+;; kpp-1226: a run of plain bytes read at once, where rune and shift read each: the loops after these go on from where the run ends (a
+;; splice, a trigraph, a universal character name, a byte beyond ASCII, a sign of an exponent, the end)
+(defn- byte-table ^bytes [^String chars]
+  (let [t (byte-array 128)] (doseq [c chars] (aset t (int c) (byte 1))) t))
+(def ^{:private true :tag 'bytes} ident-bytes (byte-table "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_$"))
+(def ^{:private true :tag 'bytes} number-bytes (byte-table "ABCDFGHIJKLMNOQRSTUVWXYZabcdfghijklmnoqrstuvwxyz0123456789_.")) ; no exponent's letter
+(def ^{:private true :tag 'bytes} blank-bytes (byte-table " \t\f\u000b\r"))
+(def ^{:private true :tag 'bytes} quoted-bytes (byte-table (apply str (remove #{\" \' \\ \?} (map char (range 32 127))))))
+(def ^{:private true :tag 'bytes} comment-bytes (byte-table (apply str \tab (remove #{\* \\ \?} (map char (range 32 127))))))
+
+(defn- run!!
+  "The offset moved past the bytes the table `t` has, from the offset on, and the rune there."
+  ^long [^Scanner s ^bytes t]
+  (let [^bytes buf (.-buf s) len (.-len s) off (st s OFF)
+        e (long (loop [i off] (if (< i len) (let [b (long (aget buf i))] (if (and (>= b 0) (= 1 (aget t b))) (recur (inc i)) i)) i)))]
+    (when (and (> e off) (zero? (st s CLOSED))) (st! s OFF e) (st! s CH EOF))
+    (rune s)))
+
 (defn shift
   "scanner.shift: past the rune, the next rune (-1 at the end)."
   ^long [^Scanner s]
@@ -460,7 +497,7 @@
   ^Tok [^Scanner s ch]
   (let [buf ^bytes (.-buf s)
         sep (st s SEP) src (st s SRC) off (st s OFF)
-        stext (latin1 buf sep src)
+        stext (cond (= sep src) "" (and (= (inc sep) src) (= 32 (aget buf sep))) " " :else (latin1 buf sep src))
         text (latin1 buf src off)]
     (cond
       (not (zero? (st s TRI))) ; Arbace (CS50 (a)): phase 1's trigraphs, then the splices
@@ -528,14 +565,14 @@
       (cond
         (= c EOF) (err s (str (pos-str s start) ": comment not terminated"))
         (= c 42) (if (= (shift s) 47) (do (shift s) nil) (recur))
-        :else (do (shift s) (recur))))))
+        :else (do (shift s) (run!! s comment-bytes) (recur))))))
 
 (defn- line-comment
   [^Scanner s]
   (shift s)
   (loop []
     (let [c (rune s)]
-      (when-not (or (= c EOF) (= c 10)) (shift s) (recur)))))
+      (when-not (or (= c EOF) (= c 10)) (shift s) (run!! s comment-bytes) (recur)))))
 
 (defn- on-directive?
   "Whether the line of the offset `o` (a splice before it no line's end) begins with a directive's #."
@@ -566,7 +603,7 @@
   (loop []
     (let [c (rune s)]
       (case (int c)
-        (32 9 12 11 13) (do (shift s) (recur))
+        (32 9 12 11 13) (do (shift s) (run!! s blank-bytes) (recur))
         47 (let [o (st s OFF)]
              (case (int (shift s))
                42 (do (block-comment s o) (recur))
@@ -760,6 +797,7 @@
   unterminated literal is a token since CS324 (a))."
   ^Tok [^Scanner s kind ^long q ^String what]
   (shift s)
+  (run!! s quoted-bytes)
   (loop []
     (let [c (rune s)]
       ;; Arbace: the end of the text ends the loop (cc's loops forever there)
@@ -767,6 +805,7 @@
         (if (= c 92)
           (do (shift s) (escape-sequence s))
           (shift s))
+        (run!! s quoted-bytes)
         (recur))))
   (cond
     (= (rune s) q) (do (shift s) (new-token s (udl-suffix s kind q)))
@@ -818,9 +857,9 @@
     (if start (xid-start? c) (xid-continue? c))))
 
 (defn- ident-char?
-  "c-ident-char? by the standard: ASCII alone in C89, C94 and gnu89 (libcpp's extended_identifiers)."
+  "c-ident-char? by the standard: ASCII alone in C89, C94 and gnu89 (libcpp's extended_identifiers); no `$` in an assembler source."
   [^Scanner s ^long c start]
-  (and (or (< c 0x80) (not (cfeat? s F-ASCIIID))) (c-ident-char? c start)))
+  (and (not (and (= c 36) (cfeat? s F-ASM))) (or (< c 0x80) (not (cfeat? s F-ASCIIID))) (c-ident-char? c start)))
 
 (defn- ident-ucn
   "Arbace (CS50 (a); queue 496): the length of a universal character name at the offset that an identifier (or a pp-number)
@@ -837,11 +876,19 @@
   (when (and (not (cxx? s)) (> n 2) (< (ucn-value s n) 0x80) (not= (ucn-value s n) 36))
     (err s (str (pos-str s (st s OFF)) ": universal character " (apply str (map #(char (peek-byte s %)) (range n))) " is not valid in an identifier"))))
 
+(defn- behind-splices
+  "The offset, `k` bytes on, of the first byte there that begins no line splice."
+  ^long [^Scanner s ^long k]
+  (if (= (peek-byte s k) 92)
+    (let [n (splice-rest-bytes (.-f s) (.-buf s) (.-len s) (+ (st s OFF) k 1))] (if (pos? n) (recur s (+ k 1 n)) k))
+    k))
+
 (defn- ppnumber
   "scanner.ppnumber (A.1.9), with digit separators as libcpp's lex_number takes them (CS326 (a); go-whim's rule was
   a `'` only before an identifier character)."
   ^Tok [^Scanner s]
   (shift s)
+  (run!! s number-bytes)
   (loop [q false]
     (let [c (rune s)]
       (cond
@@ -854,8 +901,8 @@
         ;; number when an identifier character follows it (ASCII; a UCN or other byte would be read by forms_identifier_p
         ;; only after the run was given back; libcpp takes no `.` right after a `'` either)
         (and (= c 39) (feat? s F-DIGSEP))
-        (let [k (loop [k 1] (if (= (peek-byte s k) 39) (recur (inc k)) k))
-              c2 (peek-byte s k)]
+        (let [[k at] (loop [k 1 at (behind-splices s 1)] (if (= (peek-byte s at) 39) (recur (inc k) (behind-splices s (inc at))) [k at]))
+              c2 (peek-byte s at)]
           (if (or (and (>= c2 48) (<= c2 57)) (and (>= c2 97) (<= c2 122)) (and (>= c2 65) (<= c2 90)) (= c2 95))
             (do (dotimes [_ k] (shift s)) (recur true))
             (new-token s :PPNUMBER)))
@@ -877,6 +924,7 @@
     (cond (pos? n) (do (ident-ucn! s n) (skip-ucn s n))
           (and (cxx? s) (>= (rune s) 0x80)) (cpp-ext! s true)
           :else (shift s)))
+  (when-not (cfeat? s F-ASM) (run!! s ident-bytes))
   (loop []
     (let [c (rune s)]
       (cond
@@ -958,9 +1006,49 @@
           (do (err s (str (pos-str s start) ": invalid character in raw string delimiter")) (fail s))
           :else (recur (inc i)))))))
 
+(defn- plain-end?
+  "Whether the byte at `e` lets a token end before it with nothing to look at: one of ASCII that begins no splice and no trigraph."
+  [^bytes buf ^long len ^long e]
+  (and (< e len) (let [b (long (aget buf e))] (and (>= b 0) (not (= b 92)) (not (= b 63))))))
+
+(defn- run-end
+  "The end of the run of bytes the table `t` has from `i` on."
+  ^long [^bytes buf ^long len ^bytes t ^long i]
+  (loop [i i] (if (< i len) (let [b (long (aget buf i))] (if (and (>= b 0) (= 1 (aget t b))) (recur (inc i)) i)) i)))
+
+(defn- quick
+  "The next token when it is of the most common ones, read from the bytes alone (kpp-1226: nine of ten): after blanks a name, a number
+  with no exponent's letter, a new-line or a punctuator of one character; nil, and nothing moved, for every other."
+  ^Tok [^Scanner s]
+  (let [^bytes buf (.-buf s) len (.-len s) off (st s OFF)]
+    (when (and (zero? (st s CLOSED)) (zero? (st s JOINED)) (zero? (st s TRI)) (not (cfeat? s F-ASM)))
+      (let [i (run-end buf len blank-bytes off)
+            b (if (< i len) (long (aget buf i)) -1)
+            take (fn [ch ^long e]
+                   (when (plain-end? buf len e)
+                     (st! s SEP off) (st! s SRC i) (st! s OFF e) (st! s CH EOF)
+                     (when (= b 10) (add-line (.-f s) e))
+                     (tok ch (latin1 buf i e) (cond (= i off) "" (and (= (inc off) i) (= 32 (aget buf off))) " " :else (latin1 buf off i))
+                          (.-f s) i)))]
+        (cond
+          (< b 0) nil
+          (= 1 (aget ident-bytes b))
+          (if (and (>= b 48) (<= b 57))
+            (let [e (run-end buf len number-bytes i) x (if (< e len) (long (aget buf e)) -1)]
+              (when (and (>= x 0) (not (= x 39)) (zero? (aget ident-bytes x))) (take :PPNUMBER e)))
+            (let [e (run-end buf len ident-bytes i) x (if (< e len) (long (aget buf e)) -1)]
+              ;; (before a quote it may be a literal's prefix)
+              (when-not (or (= x 34) (= x 39)) (take :IDENTIFIER e))))
+          :else
+          (case (int b)
+            (10 40 41 44 59 91 93 123 125 126) (take (char b) (inc i))
+            (42 61) (when-not (and (< (inc i) len) (= 61 (aget buf (inc i)))) (take (char b) (inc i)))
+            nil))))))
+
 (defn scan0
   "scanner.cppScan0: the next preprocessing token (6.4); an :eof token at the end."
   ^Tok [^Scanner s]
+ (or (quick s) (do
   (scan-sep s)
   (st! s SRC (st s OFF))
   (let [c (rune s)]
@@ -1060,11 +1148,12 @@
           (if (cxx? s) (or (and (< c 0x80) (or (letter? c) (= c 95) (= c 36))) (and (>= c 0x80) (cpp-utf8 s))) (ident-char? s c true)) (identifier s)
           (pos? (ident-ucn s true)) (identifier s) ; Arbace: a UCN begins one too
           ;; Arbace (queue 496): in C a universal character name of a character no identifier begins with is one token
-          (and (= c 92) (pos? (ucn-length s))) (stray-ucn s)
+          ;; (C89, C94 and gnu89 have none: a stray backslash and the identifier behind it, `\\` and `u00e9b`, as in gcc)
+          (and (= c 92) (pos? (ucn-length s)) (or (cxx? s) (not (cfeat? s F-ASCIIID)))) (stray-ucn s)
           (and (>= c 48) (<= c 57)) (ppnumber s)
           ;; Arbace (after-tag 247): a backslash the file ends with (new-file's `cut`; the lone one before white space only)
           (and (= c 92) (.-cut ^CFile (.-f s)) (file-end? s)) (do (shift s) (new-token s :OTHER))
-          :else (do (shift s) (new-token s (ch-of c))))))))
+          :else (do (shift s) (new-token s (ch-of c))))))))))
 
 (defn- header-name
   "scanner.headerName (A.1.8): a <...> or \"...\" after #include, else the next token (whose
@@ -1095,6 +1184,23 @@
   ;; Arbace: C23's #embed takes a header name as #include does (6.10.4)
   #{"include" "include_next" "embed"})
 
+(def ^:private has-verbs "The operators of an #if whose operand is a header name." #{"__has_include" "__has_include_next" "__has_embed"})
+
+(defn- angle-next?
+  "Whether the next byte but blanks is a `<` (a comment or a splice before it: arbace.repr.c.pp/header-tokens! joins the name)."
+  [^Scanner s]
+  (let [^bytes b (.-buf s) len (.-len s)]
+    (loop [i (st s OFF)] (if (>= i len) false (let [c (long (aget b i))] (if (or (= c 32) (= c 9)) (recur (inc i)) (= c 60)))))))
+
+(defn- line-state
+  "The state after the token `t` read in the state `state` of an #if's line."
+  ^long [^Scanner s ^Tok t ^long state]
+  (let [k (.-ch t)]
+    (cond (= k \newline) AT-LINE-START
+          (and (= state HAS) (= k \() (angle-next? s)) HAS-NAME
+          (and (= k :IDENTIFIER) (contains? has-verbs (.-src t))) HAS
+          :else IF-LINE)))
+
 (defn scan
   "scanner.cppScan: the next preprocessing token, a header name where #include expects one."
   ^Tok [^Scanner s]
@@ -1117,10 +1223,14 @@
                            :else OTHER))
         t)
       (= state HASH)
-      (let [t (scan0 s)]
-        (st! s STATE (if (and (= (.-ch t) :IDENTIFIER) (contains? header-verbs (.-src t)))
-                       (if (= (.-src t) "embed") HEADER-EMBED HEADER-NAME)
-                       OTHER))
+      (let [t (scan0 s)
+            v (when (= (.-ch t) :IDENTIFIER) (.-src t))]
+        (st! s STATE (cond (nil? v) OTHER
+                           (contains? header-verbs v) (if (= v "embed") HEADER-EMBED HEADER-NAME)
+                           (not (cfeat? s F-HEADERS)) OTHER
+                           (= v "import") HEADER-EMBED
+                           (or (= v "if") (= v "elif")) IF-LINE
+                           :else OTHER))
         t)
       (= state HEADER-NAME)
       (let [t (do (st! s STATE OTHER) (header-name s))]
@@ -1129,6 +1239,10 @@
       (= state HEADER-EMBED)
       (let [t (do (st! s STATE OTHER) (header-name s true))]
         (when (= (.-ch t) \newline) (st! s STATE AT-LINE-START))
+        t)
+      (or (= state IF-LINE) (= state HAS) (= state HAS-NAME))
+      (let [t (if (= state HAS-NAME) (header-name s true) (scan0 s))]
+        (st! s STATE (line-state s t state))
         t)
       :else
       (let [t (scan0 s)]

@@ -1,0 +1,1099 @@
+(in-ns 'go.arbace.x86i) (go/file "x87.go" :imports [
+
+
+    ^{:line 4} [binary "encoding/binary"]
+    ^{:line 5} [big "math/big"]
+    ^{:line 6} [bits "math/bits"]])
+
+
+;; The x87, bit for bit: numbers of 80 bits, the precisions and roundings of the control word, the exceptions' flags, the condition codes and the
+;; stack. Its rules are those of the assembler's meaning table (test/core/mach/amd64.edn; doc/core/SPEC.md §46.4), which the processor
+;; judged, with what AMD's does where the manual leaves it open. It serves a supervisor's machine, whose programs use it for a long double.
+;; An exception that is not masked, the transcendental instructions and the decimal ones are refused by name, as there.
+
+
+(go/type ext "ext is a number of 80 bits: the sign and the exponent, the significand with its integer bit.\n" (struct
+    ^{:line 16 :tag uint16} se
+    ^{:line 17 :tag uint64} m))
+
+
+
+(go/type fpu "fpu is the x87's state: the registers by their own numbers, the tag word as FXSAVE has it, a bit for each one that holds something.\n" (struct
+    ^{:line 22 :tag uint16} FCW ^uint16 FSW ^uint16 FTW ^uint16 FOP
+    ^{:line 23 :tag uint64} FIP ^uint64 FDP
+    ^{:line 24 :tag (array 8 ext)} R))
+
+
+(go/const
+  ^{:line 28} [(values ^{:val 1} fpIE ^{:val 2} fpDE ^{:val 4} fpZE ^{:val 8} fpOE ^{:val 16} fpUE ^{:val 32} fpPE ^{:val 64} fpSF ^{:val 128} fpES) (values 1 2 4 8 16 32 64 128)]
+  ^{:line 29} [(values ^{:val 256} fpC0 ^{:val 512} fpC1 ^{:val 1024} fpC2 ^{:val 16384} fpC3 ^{:val 32768} fpB) (values 0x100 0x200 0x400 0x4000 0x8000)]
+  ^{:line 30} [^{:val 17664} fpNone (bit-or fpC0 fpC2 fpC3)]) ; a comparison's answer where there is no order
+
+
+(go/var fpNaN (lit ext 0xffff (<< 3 62))) ; the indefinite number
+
+^{:go/end 35} (go/method neg ^bool [^ext x] (!= (>> (.-se x) 15) 0))
+^{:go/end 36} (go/method exp ^int [^ext x] (conv int (bit-and (.-se x) 0x7fff)))
+^{:go/end 37} (go/method zero ^bool [^ext x] (and (== (.exp x) 0) (== (.-m x) 0)))
+^{:go/end 38} (go/method inf ^bool [^ext x] (and (== (.exp x) 0x7fff) (== (.-m x) (<< 1 63))))
+^{:go/end 39} (go/method nan ^bool [^ext x] (and (== (.exp x) 0x7fff) (!= (>> (.-m x) 63) 0) (!= (<< (.-m x) 1) 0)))
+^{:go/end 40} (go/method snan ^bool [^ext x] (and (.nan x) (== (bit-and (>> (.-m x) 62) 1) 0)))
+^{:go/end 41} (go/method odd ^bool [^ext x] (and (!= (.exp x) 0) (== (>> (.-m x) 63) 0))) ; a pattern that is no number since the 80387
+^{:go/end 42} (go/method tiny ^bool [^ext x] (and (== (.exp x) 0) (!= (.-m x) 0)))
+^{:go/end 43} (go/method quiet ^ext [^ext x] (lit ext (.-se x) (bit-or (.-m x) (<< 1 62))))
+
+
+^{:go/end 49} (go/method norm "norm is a finite number other than 0 with its integer bit set, the exponent as low as that takes.\n" [^ext x] :results [int uint64]
+  (let [n (bits/LeadingZeros64 (.-m x))]
+    (return (- (max (.exp x) 1) n) (<< (.-m x) n))))
+
+
+^{:go/end 57} (go/func pack ^ext [^bool neg ^int e ^uint64 m]
+  (let [x (lit ext (conv uint16 e) m)]
+    (when neg
+      (set! (.-se x) bit-or 0x8000))
+
+    ^{:line 56} x))
+
+
+^{:go/end 59} (go/func infinity ^ext [^bool neg] (pack neg 0x7fff (<< 1 63)))
+
+
+^{:go/end 74} (go/func shiftOut "shiftOut is hi:lo moved n places to the right, what falls out kept as the last bit.\n" [^uint64 hi ^uint64 lo ^int n] :results [uint64 uint64]
+  (when (>= n 128)
+    (return 0 (conv uint64 (b2i (!= (bit-or hi lo) 0)))))
+
+  (when (>= n 64)
+    (set! (values hi lo n) (values 0 (bit-or hi (conv uint64 (b2i (!= lo 0)))) (- n 64))))
+
+  (when (> n 0)
+    (let [rest (<< lo (- 64 n))]
+      (set! (values hi lo) (values (>> hi n) (bit-or (>> lo n) (<< hi (- 64 n)) (conv uint64 (b2i (!= rest 0))))))))
+
+  (return hi lo))
+
+
+
+^{:go/end 79} (go/method flag "flag raises x and sets C1 to c1.\n" [^{:tag (* fpu)} f ^uint16 x ^bool c1]
+  (set! (.-FSW f) (bit-or (bit-and-not (.-FSW f) fpC1) x (* (conv uint16 (b2i c1)) fpC1))))
+
+
+^{:go/end 84} (go/method invalid ^ext [^{:tag (* fpu)} f]
+  (.flag f fpIE false)
+  ^{:line 83} fpNaN)
+
+
+^{:go/end 90} (go/method denormal [^{:tag (* fpu)} f ^ext a ^ext b]
+  (when (or (.tiny a) (.tiny b))
+    (set! (.-FSW f) bit-or fpDE)))
+
+
+
+
+^{:go/breaks [[5 102]] :go/end 103} (go/method up "up is whether a significand is rounded away from 0: odd, that its last bit kept is set; rest, what is dropped, as a part of 1<<64.\n" ^bool [^{:tag (* fpu)} f ^bool neg ^bool odd ^uint64 rest]
+  (switch (bit-and (>> (.-FCW f) 10) 3)
+    (case [0]
+      (return (or (> rest (<< 1 63)) (and (== rest (<< 1 63)) odd))))
+    (case [1]
+      (return (and neg (!= rest 0))))
+    (case [2]
+      (return (and (not neg) (!= rest 0)))))
+
+  false)
+
+
+
+
+
+^{:go/end 141} (go/method round "round is hi:lo * 2**(e-16383-127), hi's first bit set, as a number of width bits whose exponents run from 1 to most, their bias less by bias than\nthe 80-bit format's; with the flags it raises and whether it was rounded up. The significand stands at the top of its word; the exponent\nis 0 for a denormal number.\n" [^{:tag (* fpu)} f ^bool neg ^int e ^uint64 hi ^uint64 lo ^int width ^int bias ^int most] :results [int uint64 uint16 bool]
+  (set! e - bias)
+  (let [ulp (<< (conv uint64 1) (- 64 width))
+      (values m rest) (cut hi lo width)
+      ^{:line 112} up (.up f neg (!= (bit-and m ulp) 0) rest)]
+    (when (<= e 0)
+      (let [small (or (< e 0) (not up) (!= (+ m ulp) 0))] ; still below the least normal number, were there no end of exponents
+        (set! (values hi lo) (shiftOut hi lo (- 1 e)))
+        (set! (values m rest) (cut hi lo width))
+        (when [(set! up (.up f neg (!= (bit-and m ulp) 0) rest))] up
+          (set! m + ulp))
+
+        (let [fl (conv uint16 0)]
+          (when (!= rest 0)
+            (set! fl fpPE)
+            (when small
+              (set! fl bit-or fpUE)))
+
+
+          (return (conv int (>> m 63)) m fl up))))
+
+    (when up
+      (when [(set! m + ulp)] (== m 0)
+        (set! (values m e) (values (<< 1 63) (+ e 1)))))
+
+
+    (when (> e most)
+      (when [r (bit-and (>> (.-FCW f) 10) 3)] (or (== r 0) (and (== r 1) neg) (and (== r 2) (not neg)))
+        (return (+ most 1) (<< 1 63) (bit-or fpOE fpPE) true))
+
+      (return most (- ulp) (bit-or fpOE fpPE) false))
+
+    (return e m (* (conv uint16 (b2i (!= rest 0))) fpPE) up)))
+
+
+
+^{:go/end 149} (go/func cut "cut is hi:lo's first width bits and the rest as a part of 1<<64.\n" [^uint64 hi ^uint64 lo ^int width] :results [uint64 uint64]
+  (when (== width 64)
+    (return hi lo))
+
+  (return (<< (>> hi (- 64 width)) (- 64 width)) (bit-or (<< hi width) (conv uint64 (b2i (!= lo 0))))))
+
+
+
+^{:go/end 154} (go/method result "result rounds to the control word's precision.\n" ^ext [^{:tag (* fpu)} f ^bool neg ^int e ^uint64 hi ^uint64 lo]
+  (.rounded f neg e hi lo (aget (lit (array 4 int) 24 64 53 64) (bit-and (>> (.-FCW f) 8) 3))))
+
+
+^{:go/end 160} (go/method rounded ^ext [^{:tag (* fpu)} f ^bool neg ^int e ^uint64 hi ^uint64 lo ^int width]
+  (let [(values ^:assign e m fl up) (.round f neg e hi lo width 0 0x7ffe)]
+    (.flag f fl up)
+    (pack neg e m)))
+
+
+
+^{:go/end 177} (go/method special "special is the answer when an operand is no number: of two NaNs the one with the larger significand, of two with the same the positive one.\n" [^{:tag (* fpu)} f ^ext a ^ext b] :results [ext bool]
+  (when (or (.odd a) (.odd b))
+    (return (.invalid f) true))
+
+  (when (and (not (.nan a)) (not (.nan b)))
+    (return (lit ext) false))
+
+  (when (or (.snan a) (.snan b))
+    (.flag f fpIE false))
+
+  (when (or (not (.nan a)) (and (.nan b) ^:go/paren (or (> (.-m b) (.-m a)) (and (== (.-m b) (.-m a)) (not (.neg b))))))
+    (set! a b))
+
+  (return (.quiet a) true))
+
+
+^{:go/end 226} (go/method add ^ext [^{:tag (* fpu)} f ^ext a ^ext b]
+  (when [(values x ok) (.special f a b)] ok
+    (return x))
+
+  (when (and (.inf a) (.inf b) (!= (.neg a) (.neg b)))
+    (return (.invalid f)))
+
+  (.denormal f a b)
+  (let [down (== (bit-and (>> (.-FCW f) 10) 3) 1)]
+    (switch
+      (case [(.inf a)]
+        (return a))
+      (case [(.inf b)]
+        (return b))
+      (case [(and (.zero a) (.zero b))]
+        (return (pack (or (and (.neg a) (.neg b)) (and down (!= (.neg a) (.neg b)))) 0 0)))
+      (case [(.zero b)]
+        (let [(values e m) (.norm a)]
+          (return (.result f (.neg a) e m 0))))
+      (case [(.zero a)]
+        (let [(values e m) (.norm b)]
+          (return (.result f (.neg b) e m 0)))))
+
+    (let [(values ea ma) (.norm a)
+        (values eb mb) (.norm b)]
+      (when (or (< ea eb) (and (== ea eb) (< ma mb)))
+        (set! (values a b ea eb ma mb) (values b a eb ea mb ma)))
+
+      (let [(values h l) (shiftOut mb 0 (- ea eb))]
+        (when (== (.neg a) (.neg b))
+          (let [(values hi over) (bits/Add64 ma h 0)]
+            (when (!= over 0)
+              (set! (values hi l) (shiftOut hi l 1))
+              (set! (values hi ea) (values (bit-or hi (<< 1 63)) (+ ea 1))))
+
+            (return (.result f (.neg a) ea hi l))))
+
+        (let [(values lo borrow) (bits/Sub64 0 l 0)
+            (values hi _) (bits/Sub64 ma h borrow)]
+          (when (== (bit-or hi lo) 0)
+            (return (pack down 0 0)))
+
+          (when (== hi 0)
+            (set! (values hi lo ea) (values lo 0 (- ea 64))))
+
+          (let [n (bits/LeadingZeros64 hi)]
+            (.result f (.neg a) (- ea n) (bit-or (<< hi n) (>> lo (- 64 n))) (<< lo n))))))))
+
+
+^{:go/end 251} (go/method mul ^ext [^{:tag (* fpu)} f ^ext a ^ext b]
+  (when [(values x ok) (.special f a b)] ok
+    (return x))
+
+  (let [neg (!= (.neg a) (.neg b))]
+    (when (or (and (.inf a) (.zero b)) (and (.zero a) (.inf b)))
+      (return (.invalid f)))
+
+    (.denormal f a b)
+    (when (or (.inf a) (.inf b))
+      (return (infinity neg)))
+
+    (when (or (.zero a) (.zero b))
+      (return (pack neg 0 0)))
+
+    (let [(values ea ma) (.norm a)
+        (values eb mb) (.norm b)
+        (values hi lo) (bits/Mul64 ma mb)
+        ^{:line 246} e (- (+ ea eb) 16382)]
+      (when (== (>> hi 63) 0)
+        (set! (values hi lo e) (values (bit-or (<< hi 1) (>> lo 63)) (<< lo 1) (- e 1))))
+
+      (.result f neg e hi lo))))
+
+
+^{:go/end 284} (go/method div ^ext [^{:tag (* fpu)} f ^ext a ^ext b]
+  (when [(values x ok) (.special f a b)] ok
+    (return x))
+
+  (let [neg (!= (.neg a) (.neg b))]
+    (switch
+      (case [(and (.inf a) (.inf b)) (and (.zero a) (.zero b))]
+        (return (.invalid f)))
+      (case [(and (.zero b) (not (.inf a)))]
+        (.flag f fpZE false)
+        (return (infinity neg))))
+
+    (.denormal f a b)
+    (when (.inf a)
+      (return (infinity neg)))
+
+    (when (or (.zero a) (.inf b))
+      (return (pack neg 0 0)))
+
+    (let [(values ea ma) (.norm a)
+        (values eb mb) (.norm b)
+        ^{:line 274} e (+ (- ea eb) 16383)
+        (values ^uint64 hi ^uint64 lo ^uint64 r) (zero uint64)]
+      (if (< ma mb) (do
+          (set! (values hi r) (bits/Div64 ma 0 mb))
+          (dec! e))
+
+        (set! (values hi r) (bits/Div64 (>> ma 1) (<< ma 63) mb)))
+
+      (set! (values lo r) (bits/Div64 r 0 mb))
+      (.result f neg e hi (bit-or lo (conv uint64 (b2i (!= r 0))))))))
+
+
+^{:go/end 309} (go/method sqrt ^ext [^{:tag (* fpu)} f ^ext a]
+  (when [(values x ok) (.special f a a)] ok
+    (return x))
+
+  (when (.zero a)
+    (return a))
+
+  (when (.neg a)
+    (return (.invalid f)))
+
+  (when (.inf a)
+    (return a))
+
+  (.denormal f a a)
+  (let [(values e m) (.norm a)]
+    (set! e - 16383)
+    (let [n (.SetUint64 (new big/Int) m)]
+      (.Lsh n n (+ 191 (conv uint (bit-and e 1))))
+      (let [r (.Sqrt (new big/Int) n)
+          ^{:line 305 :tag (array 16 byte)} b (zero (array 16 byte))]
+        (.FillBytes r (subslice b))
+        (let [(values hi lo) (values (.Uint64 binary/BigEndian (subslice b)) (.Uint64 binary/BigEndian (subslice b 8)))]
+          (.result f false (+ (>> e 1) 16383) hi (bit-or lo (conv uint64 (b2i (!= (.Cmp (.Mul r r r) n) 0))))))))))
+
+
+
+^{:go/end 337} (go/method compare "compare gives C3, C2 and C0; quietly, a NaN that is quiet raises nothing.\n" ^uint16 [^{:tag (* fpu)} f ^ext a ^ext b ^bool quietly]
+  (when (or (.odd a) (.odd b) (.nan a) (.nan b))
+    (when (or (not quietly) (.odd a) (.odd b) (.snan a) (.snan b))
+      (set! (.-FSW f) bit-or fpIE))
+
+    (return fpNone))
+
+  (.denormal f a b)
+  (when (and (.zero a) (.zero b))
+    (return fpC3))
+
+  (when (!= (.neg a) (.neg b))
+    (return (* (conv uint16 (b2i (.neg a))) fpC0)))
+
+  (when (.neg a)
+    (set! (values a b) (values b a)))
+
+  ^{:go/breaks [[3 336]]} (let [(values ea eb) (values (max (.exp a) 1) (max (.exp b) 1))]
+    (switch
+      (case [(< ea eb) (and (== ea eb) (< (.-m a) (.-m b)))]
+        (return fpC0))
+      (case [(and (== ea eb) (== (.-m a) (.-m b)))]
+        (return fpC3)))
+
+    0))
+
+
+
+^{:go/end 349} (go/method whole "whole is the magnitude of a, which is below 2**64, rounded to an integer; chop, towards 0. over: it has become 2**64.\n" [^{:tag (* fpu)} f ^ext a ^bool chop] :results [^uint64 v ^bool inexact ^bool up ^bool over]
+  (let [(values hi lo) (values (.-m a) (conv uint64 0))]
+    (when [n (- (+ 16383 63) (max (.exp a) 1))] (> n 0)
+      (set! (values hi lo) (shiftOut hi lo n)))
+
+    (when [(set! up (and (not chop) (.up f (.neg a) (!= (bit-and hi 1) 0) lo)))] up
+      (inc! hi))
+
+    (return hi (!= lo 0) up (and up (== hi 0)))))
+
+
+^{:go/end 365} (go/method integral ^ext [^{:tag (* fpu)} f ^ext a]
+  (when [(values x ok) (.special f a a)] ok
+    (return x))
+
+  (when (or (.zero a) (>= (.exp a) (+ 16383 63)))
+    (return a))
+
+  (.denormal f a a)
+  (let [(values v inexact up _) (.whole f a false)]
+    (when inexact
+      (.flag f fpPE up))
+
+    (let [x (fromInt (conv int64 v))] ; at most 2**63, whose sign is a's
+      (pack (.neg a) (.exp x) (.-m x)))))
+
+
+
+^{:go/end 386} (go/method integer "integer is a as a signed integer of size bytes, the indefinite one when it has no place there.\n" ^uint64 [^{:tag (* fpu)} f ^ext a ^int size ^bool chop]
+  (let [least (<< (conv uint64 1) (- (* 8 size) 1))]
+    (when (or (.odd a) (>= (.exp a) (+ 16383 64)))
+      (.flag f fpIE false)
+      (return least))
+
+    (let [(values v inexact up over) (.whole f a chop)]
+      (when (or over (> v least) (and (== v least) (not (.neg a))))
+        (.flag f fpIE false)
+        (return least))
+
+      (when inexact
+        (.flag f fpPE up))
+
+      (when (.neg a)
+        (set! v (- v)))
+
+      (bit-and v (- (<< least 1) 1)))))
+
+
+^{:go/end 398} (go/func fromInt ^ext [^int64 v]
+  (when (== v 0)
+    (return (lit ext)))
+
+  (let [m (conv uint64 v)]
+    (when (< v 0)
+      (set! m (- m)))
+
+    (let [n (bits/LeadingZeros64 m)]
+      (pack (< v 0) (- (+ 16383 63) n) (<< m n)))))
+
+
+
+^{:go/end 406} (go/func format "format is a narrower format's fraction bits and its exponent of all ones: of 4 bytes, of 8.\n" [^int size] :results [int int]
+  (when (== size 4)
+    (return 23 0xff))
+
+  (return 52 0x7ff))
+
+
+
+^{:go/end 423} (go/func widen "widen is the number of size bytes in 80 bits, a NaN as it is; and whether it is denormal.\n" [^uint64 v ^int size] :results [ext bool]
+  (let [(values fb most) (format size)
+      ^{:line 411} neg (!= (bit-and (>> v (- (* 8 size) 1)) 1) 0)
+      (values e m) (values (bit-and (conv int (>> v fb)) most) (bit-and (<< v (- 63 fb)) (- (<< 1 63) 1)))]
+    (switch
+      (case [(== e most)]
+        (return (pack neg 0x7fff (bit-or (<< 1 63) m)) false))
+      (case [(!= e 0)]
+        (return (pack neg (+ (- e (>> most 1)) 16383) (bit-or (<< 1 63) m)) false))
+      (case [(== m 0)]
+        (return (pack neg 0 0) false)))
+
+    (let [n (bits/LeadingZeros64 m)]
+      (return (pack neg (+ (- 1 n (>> most 1)) 16383) (<< m n)) true))))
+
+
+
+^{:go/end 448} (go/method narrow "narrow is a rounded to size bytes.\n" ^uint64 [^{:tag (* fpu)} f ^ext a ^int size]
+  (let [(values fb most) (format size)
+      (values e m) (values most (<< (conv uint64 1) 63))]
+    (switch
+      (case [(.odd a)]
+        (set! a (.invalid f))
+        (set! m (.-m a)))
+      (case [(.nan a)]
+        (when (.snan a)
+          (.flag f fpIE false))
+
+        (set! m (.-m (.quiet a))))
+      (case [(.zero a)]
+        (set! (values e m) (values 0 0)))
+      (case [(not (.inf a))]
+        (let [^uint16 fl (zero uint16)
+            ^{:line 442 :tag bool} up (zero bool)]
+          (set! (values e m) (.norm a))
+          (set! (values e m fl up) (.round f (.neg a) e m 0 (+ fb 1) (- 16383 (>> most 1)) (- most 1)))
+          (.flag f fl up))))
+
+    (bit-or (<< (conv uint64 (b2i (.neg a))) (- (* 8 size) 1)) (<< (conv uint64 e) fb) (>> (<< m 1) (- 64 fb)))))
+
+
+
+
+^{:go/end 501} (go/method remainder "remainder is a less b times a quotient that is chopped, or with near rounded to the nearest; its last three bits go to the condition codes.\nA quotient of 64 bits or more is taken in rounds of 32 to 63, with C2 set until the last.\n" ^ext [^{:tag (* fpu)} f ^ext a ^ext b ^bool near]
+  (set! (.-FSW f) bit-and-not (bit-or fpC1 fpC2))
+  (when [(values x ok) (.special f a b)] ok
+    (return x))
+
+  (when (or (.inf a) (.zero b))
+    (return (.invalid f)))
+
+  (.denormal f a b)
+  (set! (.-FSW f) bit-and-not (bit-or fpC0 fpC3))
+  (when (and (== (.exp a) 0) (!= (>> (.-m a) 63) 0)) ; a normal number written as a denormal one comes back as itself
+    (inc! (.-se a)))
+
+  (when (or (.zero a) (.inf b))
+    (return a))
+
+  (let [(values ea ma) (.norm a)
+      (values eb mb) (.norm b)
+      ^{:line 470} d (- ea eb)
+      ^{:line 471} part (>= d 64)]
+    (when part
+      (set! d (bit-or (bit-and d 31) 32))
+      (set! eb (- ea d)))
+
+    (let [(values e q r turned) (values eb (conv uint64 0) (conv uint64 0) false)]
+      (switch
+        (case [(< d -1) (and (== d -1) ^:go/paren (or (not near) (<= ma mb)))]
+          (return a))
+        (case [(== d -1)] ; more than half of b
+          (set! (values e q r turned) (values ea 1 (- (<< mb 1) ma) true)))
+        (default
+          (set! (values q r) (bits/Div64 (>> ma (- 64 d)) (<< ma d) mb))
+          (when (and near (not part) ^:go/paren (or (> r (- mb r)) (and (== r (- mb r)) (!= (bit-and q 1) 0))))
+            (set! (values q r turned) (values (+ q 1) (- mb r) true)))))
+
+
+      (if part
+        (set! (.-FSW f) bit-or fpC2)
+
+        (set! (.-FSW f) bit-or (bit-or (* (conv uint16 (bit-and (>> q 2) 1)) fpC0) (* (conv uint16 (bit-and (>> q 1) 1)) fpC3) (* (conv uint16 (bit-and q 1)) fpC1))))
+
+      (when (== r 0)
+        (return (pack (.neg a) 0 0)))
+
+      (let [n (bits/LeadingZeros64 r)]
+        (when [(set! (values e r) (values (- e n) (<< r n)))] (<= e 0)
+          (set! (values e r) (values 0 (>> r (- 1 e)))))
+
+        (pack (!= (.neg a) turned) e r)))))
+
+
+
+^{:go/end 532} (go/method scale "scale is a times two to the power of b, chopped to an integer.\n" ^ext [^{:tag (* fpu)} f ^ext a ^ext b]
+  (when [(values x ok) (.special f a b)] ok
+    (return x))
+
+  (when (and (.inf b) ^:go/paren (or (and (.neg b) (.inf a)) (and (not (.neg b)) (.zero a))))
+    (return (.invalid f)))
+
+  (.denormal f a b)
+  (when (or (.zero a) (.inf a))
+    (return a))
+
+  (when (.inf b)
+    (when (.neg b)
+      (return (pack (.neg a) 0 0)))
+
+    (return (infinity (.neg a))))
+
+  (let [n 0]
+    (if [x (- (.exp b) 16383)] (> x 16)
+      (set! n (<< 1 17))
+      (when (>= x 0)
+        (set! n (conv int (>> (.-m b) (- 63 x))))))
+
+    (when (.neg b)
+      (set! n (- n)))
+
+    (let [(values e m) (.norm a)]
+      (.rounded f (.neg a) (+ e n) m 0 64))))
+
+
+
+^{:go/end 553} (go/method split "split is fxtract's: the exponent as a number, the significand.\n" [^{:tag (* fpu)} f ^ext a] :results [ext ext]
+  (switch
+    (case [(.odd a)]
+      (return (.invalid f) fpNaN))
+    (case [(.nan a)]
+      (when (.snan a)
+        (set! (.-FSW f) bit-or fpIE))
+
+      (return (.quiet a) (.quiet a)))
+    (case [(.inf a)]
+      (return (infinity false) a))
+    (case [(.zero a)]
+      (set! (.-FSW f) bit-or fpZE)
+      (return (infinity true) a)))
+
+  (.denormal f a a)
+  (let [(values e m) (.norm a)]
+    (return (fromInt (conv int64 (- e 16383))) (pack (.neg a) 16383 m))))
+
+
+
+^{:go/end 572} (go/method arith "arith is one of the operations that the opcodes' middle field names: add, mul, sub, subr, div, divr (0, 1, 4 to 7).\n" ^ext [^{:tag (* fpu)} f ^int op ^ext a ^ext b]
+  (when (or (== op 5) (== op 7))
+    (set! (values a b) (values b a)))
+
+  (switch
+    (case [(== op 0)]
+      (return (.add f a b)))
+    (case [(== op 1)]
+      (return (.mul f a b)))
+    (case [(>= op 6)]
+      (return (.div f a b))))
+
+  (when (not (.nan b))
+    (set! (.-se b) bit-xor 0x8000))
+
+  (.add f a b))
+
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the stack
+
+^{:go/end 577} (go/method at ^int [^{:tag (* fpu)} f ^int i] (bit-and (+ (conv int (>> (.-FSW f) 11)) i) 7))
+^{:go/end 578} (go/method held ^bool [^{:tag (* fpu)} f ^int i] (!= (bit-and (>> (.-FTW f) (.at f i)) 1) 0))
+^{:go/end 579} (go/method get ^ext [^{:tag (* fpu)} f ^int i] (aget (.-R f) (.at f i)))
+^{:go/end 580} (go/method turn [^{:tag (* fpu)} f ^int n] (set! (.-FSW f) (bit-or (bit-and-not (.-FSW f) (<< 7 11)) (<< (conv uint16 (.at f n)) 11))))
+^{:go/end 581} (go/method codes [^{:tag (* fpu)} f ^uint16 v] (set! (.-FSW f) (bit-or (bit-and-not (.-FSW f) (bit-or fpNone fpC1)) v)))
+^{:go/end 582} (go/method set [^{:tag (* fpu)} f ^int i ^ext x] (aset (.-R f) (.at f i) x) (set! (.-FTW f) bit-or ^uint16 (<< 1 (.at f i))))
+
+^{:go/end 587} (go/method drop [^{:tag (* fpu)} f]
+  (set! (.-FTW f) bit-and-not ^uint16 (<< 1 (.at f 0)))
+  (.turn f 1))
+
+
+
+^{:go/end 593} (go/method empty "empty is what a register that holds nothing gives.\n" ^ext [^{:tag (* fpu)} f]
+  (.flag f (bit-or fpIE fpSF) false)
+  ^{:line 592} fpNaN)
+
+
+^{:go/end 604} (go/method push [^{:tag (* fpu)} f ^ext x]
+  (let [full (.held f 7)]
+    (.turn f -1)
+    (set! (.-FSW f) bit-and-not fpC1)
+    (when full
+      (.flag f (bit-or fpIE fpSF) true)
+      (set! x fpNaN))
+
+    (.set f 0 x)))
+
+
+
+^{:go/end 615} (go/method against "against sets the condition codes by st0 against b, ok that both hold something.\n" [^{:tag (* fpu)} f ^ext b ^bool ok ^bool quietly]
+  (let [v (conv uint16 fpNone)]
+    (if ok
+      (set! v (.compare f (.get f 0) b quietly))
+
+      (.empty f))
+
+    (.codes f v)))
+
+
+
+(go/var ^{:doc "fpConstants are the constants of d9 e8 and on, cut off, and what rounding to the nearest adds.\n"} fpConstants (lit (array 7 (struct
+        ^{:line 619 :tag ext} x
+        ^{:line 620 :tag uint64} near))
+    (lit _ (lit ext 0x3fff (<< 1 63)) 0) (lit _ (lit ext 0x4000 0xd49a784bcd1b8afe) 0) (lit _ (lit ext 0x3fff 0xb8aa3b295c17f0bb) 1) (lit _ (lit ext 0x4000 0xc90fdaa22168c234) 1)
+    (lit _ (lit ext 0x3ffd 0x9a209a84fbcff798) 1) (lit _ (lit ext 0x3ffe 0xb17217f7d1cf79ab) 1) (lit _ (lit ext 0 0) 0)))
+
+
+(go/const "How an x87 instruction went: done, a fault raised, none that is modelled here.\n"
+  ^{:line 626} [^{:val 0} fpDone iota]
+  ^{:line 627} [^{:val 1} fpFault]
+  ^{:line 628} [^{:val 2} fpRefused])
+
+
+
+^{:go/end 675} (go/func bindX87 "bindX87 gives an instruction of the opcodes d8 to df its routine.\n" [^{:tag (* Inst)} in ^{:tag (slice byte)} buf]
+  (let [i 0]
+    (while (and (< i (- (len buf) 2)) ^:go/paren (or (== (aget buf i) 0x66) (== (aget buf i) 0x67) (== (aget buf i) 0xf2) (== (aget buf i) 0xf3) (== (bit-and (aget buf i) 0xe7) 0x26) (== (bit-and (aget buf i) 0xfe) 0x64) (== (bit-and (aget buf i) 0xf0) 0x40)))
+      (inc! i))
+
+    (let [(values op rm) (values (aget buf i) (aget buf (+ i 1)))]
+      (when (or (!= (bit-and op 0xf8) 0xd8) (< (conv int (.-Len in)) (+ i 2)))
+        (return))
+
+      (let [mem (< rm 0xc0)
+          (values o r) (values (conv int (bit-and op 7)) (conv int (bit-and (>> rm 3) 7)))
+          ;; the ones that do not wait: the environment and the control and status words stored, fnclex, fninit
+          ^{:line 644} quiet (or (and mem ^:go/paren (or (== o 1) (== o 5)) (>= r 6)) (and (== op 0xdb) ^:go/paren (or (== rm 0xe2) (== rm 0xe3))) (and (== op 0xdf) (== rm 0xe0)))]
+        (set! (values (.-exec in) (.-fam in)) (values ^{:go/end 674} (fn ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+              (let [s (.-Sys c)]
+                (when (!= (bit-and (.-CR0 s) (bit-or cr0EM cr0TS)) 0)
+                  (return (.fault s 7 0 false)))
+
+                (when (and (not quiet) (!= (bit-and ^{:go/via [fpu]} (.-FSW s) fpES) 0))
+                  (return (.fault s 16 0 false)))
+
+                (let [(values f st) (values (.-fpu s) fpDone)]
+                  (if mem
+                    (set! st (.memory f c in o r))
+
+                    (set! st (.registers f c o r (conv int (bit-and rm 7)))))
+
+                  (switch st
+                    (case [fpFault]
+                      (return stopSignal))
+                    (case [fpRefused]
+                      (return (unimplemented c in))))
+
+                  (set! (.-FSW f) bit-and-not (bit-or fpES fpB))
+                  (when (!= (bit-and-not (bit-and (.-FSW f) 63) (.-FCW f)) 0)
+                    (when (== (bit-and ^{:go/via [fpu]} (.-FSW s) fpES) 0)
+                      (return (.stop s ":x87-unmasked an x87 exception that is not masked: %s at %#x" (.-Name in) (.-RIP c))))
+
+                    (set! (.-FSW f) bit-or (bit-or fpES fpB)))
+
+                  (set! (.-fpu s) f)
+                  (.done c))))
+            ^{:line 674} famMisc))))))
+
+
+^{:go/end 683} (go/method fpLoad [^{:tag (* CPU)} c ^uint64 a ^int size] :results [uint64 bool]
+  (let [(values v ok) (.Read (.-AS c) a size)]
+    (when (not ok)
+      (.fault c (.-FaultAddr (.-AS c))))
+
+    (return v ok)))
+
+
+
+^{:go/end 704} (go/method fpStore "fpStore writes b at a, whole or not at all.\n" ^int [^{:tag (* CPU)} c ^uint64 a ^{:tag (slice byte)} b]
+  (when (not (.Probe (.-AS c) a (len b)))
+    (.fault c (.-FaultAddr (.-AS c)))
+    (return fpFault))
+
+  (for [n 8] (> (len b) 0) _
+    (while (> n (len b))
+      (set! n >> 1))
+
+    (let [^{:tag (array 8 byte)} w (zero (array 8 byte))]
+      (copy (subslice w) (subslice b _ n))
+      (when (not (.Write (.-AS c) a n (.Uint64 binary/LittleEndian (subslice w))))
+        (.fault c (.-FaultAddr (.-AS c)))
+        (return fpFault))
+
+      (set! (values a b) (values (+ a (conv uint64 n)) (subslice b n)))))
+
+  ^{:line 703} fpDone)
+
+
+
+^{:go/end 869} (go/method memory "memory is an instruction with an operand in memory.\n" ^int [^{:tag (* fpu)} f ^{:tag (* CPU)} c ^{:tag (* Inst)} in ^int o ^int r]
+  (let [^uint64 a (zero uint64)]
+    (range [i (.-Ops in)]
+      (when (== (.-K (aget (.-Ops in) i)) OMem)
+        (set! a (.ea c in (addr (aget (.-Ops in) i))))))
+
+
+    (let [^{:tag (array 28 byte)} w (zero (array 28 byte))
+        ^{:line 715} le binary/LittleEndian]
+      (when (== (bit-and o 1) 0) ; an operation of st0 and a number of 4 or 8 bytes, or an integer of 4 or 2
+        (let [size (aget (lit (array 4 int) 4 4 8 2) (>> o 1))
+            (values v ok) (.fpLoad c a size)]
+          (when (not ok)
+            (return fpFault))
+
+          (let [^ext b (zero ext)
+              ^{:line 723} small false]
+            (switch o
+              (case [2]
+                (set! b (fromInt (conv int64 (conv int32 v)))))
+              (case [6]
+                (set! b (fromInt (conv int64 (conv int16 v)))))
+              (default
+                (set! (values b small) (widen v size))))
+
+            (set! (.-FSW f) bit-and-not fpC1)
+            (let [x (.get f 0)
+                ;; a denormal number of memory counts as one, though 80 bits hold it as any other: where a denormal st0 would
+                ^{:line 735} count (and small (.held f 0) (not (.odd x)) (not (.nan x)) (not (and (== r 7) (.zero x))))]
+              (switch
+                (case [(or (== r 2) (== r 3))]
+                  (.against f b (.held f 0) false))
+                (case [(.held f 0)]
+                  (.set f 0 (.arith f r x b)))
+                (default
+                  (.set f 0 (.empty f))))
+
+              (when count
+                (set! (.-FSW f) bit-or fpDE))
+
+              (when (== r 3)
+                (.drop f))
+
+              (return fpDone)))))
+
+      (switch (bit-or (<< o 3) r)
+        (case [(bit-or (<< 1 3) 0) (bit-or (<< 5 3) 0)] ; fld
+          (let [(values v ok) (.fpLoad c a (+ 4 (bit-and o 4)))]
+            (when (not ok)
+              (return fpFault))
+
+            (let [(values x small) (widen v (+ 4 (bit-and o 4)))]
+              (when (not (.held f 7))
+                (set! (.-FSW f) bit-or (bit-or (* (conv uint16 (b2i (.snan x))) fpIE) (* (conv uint16 (b2i small)) fpDE))))
+
+              (when (.nan x)
+                (set! x (.quiet x)))
+
+              (.push f x))))
+        (case [(bit-or (<< 1 3) 2) (bit-or (<< 1 3) 3) (bit-or (<< 5 3) 2) (bit-or (<< 5 3) 3)] ; fst, fstp
+          (let [x (.get f 0)]
+            (set! (.-FSW f) bit-and-not fpC1)
+            (when (not (.held f 0))
+              (set! x (.empty f)))
+
+            (.PutUint64 le (subslice w) (.narrow f x (+ 4 (bit-and o 4))))
+            (when [st (.fpStore c a (subslice w _ (+ 4 (bit-and o 4))))] (!= st fpDone)
+              (return st))
+
+            (when (== r 3)
+              (.drop f))))
+
+        (case [(bit-or (<< 3 3) 0) (bit-or (<< 7 3) 0) (bit-or (<< 7 3) 5)] ; fild
+          (let [size 4]
+            (when (== o 7)
+              (set! size (+ 2 (* (/ r 5) 6))))
+
+            (let [(values v ok) (.fpLoad c a size)]
+              (when (not ok)
+                (return fpFault))
+
+              (let [n (- 64 (* 8 size))]
+                (.push f (fromInt (>> (conv int64 (<< v n)) n)))))))
+        (case [(bit-or (<< 3 3) 1) (bit-or (<< 3 3) 2) (bit-or (<< 3 3) 3) (bit-or (<< 5 3) 1) (bit-or (<< 7 3) 1) (bit-or (<< 7 3) 2) (bit-or (<< 7 3) 3) (bit-or (<< 7 3) 7)] ; fisttp, fist, fistp
+          (let [size 4]
+            (cond (or (== o 5) (== r 7))
+              (set! size 8)
+              (== o 7)
+              (set! size 2))
+
+            (set! (.-FSW f) bit-and-not fpC1)
+            (let [v (<< (conv uint64 1) (- (* 8 size) 1))]
+              (if (.held f 0)
+                (set! v (.integer f (.get f 0) size (== r 1)))
+
+                (.empty f))
+
+              (.PutUint64 le (subslice w) v)
+              (when [st (.fpStore c a (subslice w _ size))] (!= st fpDone)
+                (return st))
+
+              (when (!= r 2)
+                (.drop f)))))
+
+        (case [(bit-or (<< 3 3) 5)] ; fld of 80 bits
+          (let [(values m ok) (.fpLoad c a 8)]
+            (when (not ok)
+              (return fpFault))
+
+            (let [(values se ^:assign ok) (.fpLoad c (+ a 8) 2)]
+              (when (not ok)
+                (return fpFault))
+
+              (.push f (lit ext (conv uint16 se) m)))))
+        (case [(bit-or (<< 3 3) 7)] ; fstp of 80 bits
+          (let [x (.get f 0)]
+            (set! (.-FSW f) bit-and-not fpC1)
+            (when (not (.held f 0))
+              (set! x (.empty f)))
+
+            (.PutUint64 le (subslice w) (.-m x))
+            (.PutUint16 le (subslice w 8) (.-se x))
+            (when [st (.fpStore c a (subslice w _ 10))] (!= st fpDone)
+              (return st))
+
+            (.drop f)))
+        (case [(bit-or (<< 1 3) 5)] ; fldcw
+          (let [(values v ok) (.fpLoad c a 2)]
+            (when (not ok)
+              (return fpFault))
+
+            (set! (.-FCW f) (bit-or (bit-and (conv uint16 v) 0x1f3f) 0x40))))
+        (case [(bit-or (<< 1 3) 7)] ; fnstcw
+          (.PutUint16 le (subslice w) (.-FCW f))
+          (return (.fpStore c a (subslice w _ 2))))
+        (case [(bit-or (<< 5 3) 7)] ; fnstsw
+          (.PutUint16 le (subslice w) (.-FSW f))
+          (return (.fpStore c a (subslice w _ 2))))
+        (case [(bit-or (<< 1 3) 6)] ; fnstenv
+          (.environment f (subslice w))
+          (when [st (.fpStore c a (subslice w))] (!= st fpDone)
+            (return st))
+
+          (set! (.-FCW f) bit-or 63))
+        (case [(bit-or (<< 1 3) 4)] ; fldenv
+          (let [^{:tag (array 3 uint64)} v (zero (array 3 uint64))]
+            (range [i v]
+              (let [^bool ok (zero bool)]
+                (when [(set! (values (aget v i) ok) (.fpLoad c (+ a (conv uint64 (* 4 i))) 2))] (not ok)
+                  (return fpFault))))
+
+
+            (set! (values (.-FCW f) (.-FSW f) (.-FTW f)) (values (bit-or (bit-and (conv uint16 (aget v 0)) 0x1f3f) 0x40) (bit-and (conv uint16 (aget v 1)) 0x7f7f) 0))
+            (range [i (.-R f)]
+              (when (!= (bit-and (>> (aget v 2) (* 2 i)) 3) 3)
+                (set! (.-FTW f) bit-or ^uint16 (<< 1 i))))))
+
+
+        (default ; fnsave, frstor, decimal numbers
+          (return fpRefused)))
+
+      ^{:line 868} fpDone)))
+
+
+
+
+^{:go/end 889} (go/method environment "environment is fnstenv's 28 bytes: the tags are of two bits, a number, a zero, another, empty. The last instruction's address and its operand's are\nzeros, as AMD's gives them without an exception that is pending.\n" [^{:tag (* fpu)} f ^{:tag (slice byte)} b]
+  (let [t (conv uint32 0)]
+    (range [i x (.-R f)]
+      (switch
+        (case [(== (bit-and (>> (.-FTW f) i) 1) 0)]
+          (set! t bit-or ^uint32 (<< 3 (* 2 i))))
+        (case [(.zero x)]
+          (set! t bit-or ^uint32 (<< 1 (* 2 i))))
+        (case [(or (== (.exp x) 0) (== (.exp x) 0x7fff) (.odd x))]
+          (set! t bit-or ^uint32 (<< 2 (* 2 i))))))
+
+
+    (range [i v (lit (array 3 uint32) (conv uint32 (.-FCW f)) (conv uint32 (.-FSW f)) t)]
+      (.PutUint32 binary/LittleEndian (subslice b (* 4 i)) (bit-or 0xffff0000 v)))
+
+    (.PutUint32 binary/LittleEndian (subslice b 24) 0xffff0000))) ; the operand's segment, 0
+
+
+
+^{:go/end 1053} (go/method registers "registers is an instruction whose operands are the stack's.\n" ^int [^{:tag (* fpu)} f ^{:tag (* CPU)} c ^int o ^int r ^int i]
+  (let [(values x y) (values (.get f 0) (.get f i))
+      ^{:line 894} both (and (.held f 0) (.held f i))]
+    (switch (bit-or (<< o 3) r)
+      (case [(bit-or (<< 0 3) 2) (bit-or (<< 0 3) 3) (bit-or (<< 5 3) 4) (bit-or (<< 5 3) 5)] ; fcom, fcomp, fucom, fucomp
+        (.against f y both (== o 5))
+        (when (!= (bit-and r 1) 0)
+          (.drop f)))
+
+      (case [(bit-or (<< 2 3) 5) (bit-or (<< 6 3) 3)] ; fucompp, fcompp
+        (when (!= i 1)
+          (return fpRefused))
+
+        (.against f y both (== o 2))
+        (.drop f)
+        (.drop f))
+      (case [(bit-or (<< 3 3) 5) (bit-or (<< 7 3) 5) (bit-or (<< 3 3) 6) (bit-or (<< 7 3) 6)] ; fucomi, fucomip, fcomi, fcomip
+        (let [v (conv uint16 fpNone)]
+          (if both
+            (set! v (.compare f x y (== r 5)))
+
+            (.empty f))
+
+          (.Put (.-F c) (bit-or (* (conv uint64 (bit-and (>> v 8) 1)) CF) (* (conv uint64 (bit-and (>> v 10) 1)) PF) (* (conv uint64 (bit-and (>> v 14) 1)) ZF)) (bit-or CF PF AF ZF SF OF))
+          (when (== o 7)
+            (.drop f))))
+
+      (case [(bit-or (<< 2 3) 0) (bit-or (<< 2 3) 1) (bit-or (<< 2 3) 2) (bit-or (<< 2 3) 3) (bit-or (<< 3 3) 0) (bit-or (<< 3 3) 1) (bit-or (<< 3 3) 2) (bit-or (<< 3 3) 3)] ; fcmov
+        (let [v (bit-and (.Get (.-F c)) (aget (lit (array 4 uint64) CF ZF (bit-or CF ZF) PF) r))]
+          (cond (not both)
+            (set! y (.empty f))
+            (!= (!= v 0) (== o 2))
+            (set! y x))
+
+          (.set f 0 y)))
+      (case [(bit-or (<< 1 3) 0)] ; fld
+        (let [ok (.held f i)]
+          (when (not ok)
+            (set! y fpNaN))
+
+          (.push f y)
+          (when (not ok)
+            (.empty f))))
+
+      (case [(bit-or (<< 1 3) 1)] ; fxch
+        (when (not (.held f 0))
+          (set! x fpNaN))
+
+        (when (not (.held f i))
+          (set! y fpNaN))
+
+        (set! (.-FSW f) bit-and-not fpC1)
+        (when (not both)
+          (.empty f))
+
+        (.set f 0 y)
+        (.set f i x))
+      (case [(bit-or (<< 1 3) 2)] ; fnop
+        (when (!= i 0)
+          (return fpRefused)))
+
+      (case [(bit-or (<< 1 3) 4)]
+        (switch i
+          (case [0 1] ; fchs, fabs
+            (set! (.-FSW f) bit-and-not fpC1)
+            (cond (not (.held f 0))
+              (set! x (.empty f))
+              (== i 0)
+              (set! (.-se x) bit-xor 0x8000) :else
+
+              (set! (.-se x) bit-and 0x7fff))
+
+            (.set f 0 x))
+          (case [4] ; ftst
+            (.against f (lit ext) (.held f 0) false))
+          (case [5] ; fxam
+            (let [v (conv uint16 fpC2)]
+              (switch
+                (case [(not (.held f 0))]
+                  (set! v (bit-or fpC3 fpC0)))
+                (case [(.odd x)]
+                  (set! v 0))
+                (case [(.nan x)]
+                  (set! v fpC0))
+                (case [(.inf x)]
+                  (set! v (bit-or fpC2 fpC0)))
+                (case [(.zero x)]
+                  (set! v fpC3))
+                (case [(.tiny x)]
+                  (set! v (bit-or fpC3 fpC2))))
+
+              (.codes f (bit-or v (* (conv uint16 (b2i (.neg x))) fpC1)))))
+          (default
+            (return fpRefused))))
+
+      (case [(bit-or (<< 1 3) 5)] ; the constants
+        (when (== i 7)
+          (return fpRefused))
+
+        (let [k (aget fpConstants i)]
+          (switch (bit-and (>> (.-FCW f) 10) 3)
+            (case [0]
+              (set! (.-m (.-x k)) + (.-near k)))
+            (case [2]
+              (set! (.-m (.-x k)) + (conv uint64 (b2i (and (> i 0) (< i 6)))))))
+
+          (.push f (.-x k))))
+      (case [(bit-or (<< 1 3) 6) (bit-or (<< 1 3) 7)]
+        (return (.stack f (bit-or (<< r 3) i))))
+      (case [(bit-or (<< 3 3) 4)]
+        (switch i
+          (case [2] ; fnclex
+            (set! (.-FSW f) bit-and 0x7f00))
+          (case [3] ; fninit, which leaves the registers' bits
+            (set! @f (lit fpu :FCW 0x37f :R (.-R f))))
+          (default
+            (return fpRefused))))
+
+      (case [(bit-or (<< 5 3) 0) (bit-or (<< 7 3) 0)] ; ffree, ffreep
+        (set! (.-FSW f) bit-and-not fpC1)
+        (set! (.-FTW f) bit-and-not ^uint16 (<< 1 (.at f i)))
+        (when (== o 7)
+          (.drop f)))
+
+      (case [(bit-or (<< 5 3) 2) (bit-or (<< 5 3) 3)] ; fst, fstp
+        (set! (.-FSW f) bit-and-not fpC1)
+        (when (not (.held f 0))
+          (set! x (.empty f)))
+
+        (.set f i x)
+        (when (== r 3)
+          (.drop f)))
+
+      (case [(bit-or (<< 7 3) 4)] ; fnstsw ax
+        (when (!= i 0)
+          (return fpRefused))
+
+        (.setReg c 0 2 (conv uint64 (.-FSW f))))
+      (default ; into st0, or into st(i), where fsub and fsubr, fdiv and fdivr have each other's numbers
+        (let [k 0]
+          (switch
+            (case [(== o 0)])
+            (case [(and ^:go/paren (or (== o 4) (== o 6)) (!= r 2) (!= r 3))]
+              (set! k i)
+              (when [(set! (values x y) (values y x))] (>= r 4)
+                (set! r bit-xor 1)))
+
+            (default
+              (return fpRefused)))
+
+          (set! (.-FSW f) bit-and-not fpC1)
+          (if both
+            (.set f k (.arith f r x y))
+
+            (.set f k (.empty f)))
+
+          (when (== o 6)
+            (.drop f)))))
+
+
+    ^{:line 1052} fpDone))
+
+
+
+^{:go/end 1100} (go/method stack "stack are the instructions of st0 and st1 at d9 f0 to d9 ff.\n" ^int [^{:tag (* fpu)} f ^int n]
+  (let [(values a b) (values (.get f 0) (.get f 1))
+      ^{:line 1058} ok (.held f 0)]
+    (when (and (!= n 0x3a) (!= n 0x3c))
+      (set! ok (and ok (.held f 1))))
+
+    (let [op ^{:go/end 1062} (fn ^ext [] (lit ext))]
+      (switch n
+        (case [0x34] ; fxtract
+          (let [(values x y) (values fpNaN fpNaN)
+              ^{:line 1066} full (and (.held f 0) (.held f 7))]
+            (set! (.-FSW f) bit-and-not fpC1)
+            (if (and (.held f 0) (not full))
+              (set! (values x y) (.split f a))
+
+              (.flag f (bit-or fpIE fpSF) full))
+
+            (.set f 0 x)
+            (.turn f -1)
+            (.set f 0 y)
+            (return fpDone)))
+        (case [0x36 0x37] ; fdecstp, fincstp
+          (set! (.-FSW f) bit-and-not fpC1)
+          (.turn f (- (* 2 (bit-and n 1)) 1))
+          (return fpDone))
+        (case [0x35 0x38] ; fprem1, fprem
+          (set! op ^{:go/end 1082} (fn ^ext [] (.remainder f a b (== n 0x35))))
+          (set! (.-FSW f) bit-and-not fpC2))
+        (case [0x3a]
+          (set! op ^{:go/end 1085} (fn ^ext [] (.sqrt f a))))
+        (case [0x3c]
+          (set! op ^{:go/end 1087} (fn ^ext [] (.integral f a))))
+        (case [0x3d]
+          (set! op ^{:go/end 1089} (fn ^ext [] (.scale f a b))))
+        (default
+          (return fpRefused)))
+
+      (set! (.-FSW f) bit-and-not fpC1)
+      (if ok
+        (.set f 0 (op))
+
+        (.set f 0 (.empty f)))
+
+      ^{:line 1099} fpDone)))

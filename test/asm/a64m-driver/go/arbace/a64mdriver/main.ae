@@ -1,0 +1,324 @@
+;; Command a64mdriver is the light driver of Arbace's arm64 machine for a kernel (arbace/a64m; doc/asm/KERNEL-EMU-SURVEY.md §8), built
+;; alone by TamaGo's go as a64i's is (bin/repr-asm a64m light).
+;;
+;;	a64m run [OPTION...] IMAGE   the kernel (an arm64 Image, or an ELF file) booted at its entry; the serial line on stdout, one line on
+;;	                             stderr: why the machine stopped, the instructions and the time; status 0 when it stopped of its own will, 1
+;;	                             when it met what a64m does not model, which is named
+;;	  --idregs FILE     the processor's ID registers (a register a line: sN_N_cN_cN_N VALUE); required
+;;	  --cmdline S       the kernel's command line (console=ttyAMA0)
+;;	  --initrd FILE     its initial RAM disk
+;;	  --dtb FILE        a device tree instead of the machine's own (then no --cmdline: it is in the tree); --tree FILE writes the one used
+;;	  --lead N          the time at the entry, in instructions (0): what a loader has run, so that the timers' interrupts come where a reference's do
+;;	  --mem MIB         128
+;;	  --smp N           processors (1), one at a time: a turn ends at wfi, wfe, yield and the timer's tick, and after 2^26 instructions without one (counted)
+;;	  --turn N          a turn ends after N instructions, too: for the machine's own check, not for two kernels, which need other numbers of instructions
+;;	  --clock N         the clock's seconds since 1970 at the start (1797984000)
+;;	  --inject NAME     a fault of the machine's (fault.go), for the check's controls
+;;	  --until TEXT      stop at the instruction that completes a line that holds TEXT (status 0)
+;;	  --limit N         stop after N instructions (20000000000; status 124); an interrupt (SIGINT) ends a run in the same way
+;;	  --log FILE        every exception, access to a device and system register moved, but for three that a kernel moves all the time
+;;	  --coverage FILE   the instructions executed by name
+;;	  --profile FILE    the PC at every 4,096th instruction, counted
+;;	  --sample N        --profile's step (4096); 1: every place that runs
+;;
+;;	a64m follow [OPTION...] --qemu FILE IMAGE   the same beside QEMU's log of the same program (`-d cpu` with one instruction a block, made by
+;;	                             hand: KEA3): the general registers, SP, PC and PSTATE before each instruction; status 0 when they agree to the
+;;	                             shorter one's end, 1 at the first difference, named
+;;	  --skip REG,...    the values these system registers give are taken from the log (the counter's, which is a clock there)
+;;	  --range LOW-HIGH,…|@FILE  the log holds these addresses' instructions alone, LOW to below HIGH (QEMU's -dfilter), by which a whole boot can be followed
+;;
+;;	a64m compare [OPTION...] IMAGE IMAGE   two builds of one kernel, each its vmlinux with the symbols: the functions each enters, by name, and the
+;;	                             bytes it sends, in order (arbace/twin's compare.go says what is left out); status 0 when they are the same, 1 with the first differences, 3 (with --known FILE) when something is told alone that FILE hasn't
+;;	  --beat N          the time, in instructions, that passes at each thing asked of the machine (500); 0: an instruction's at each, as run has it
+;;	  --still N         with --beat: the instructions a kernel may go on without asking for anything before its time passes all the same (67108864); more for
+;;	                    a build that needs more instructions, until none is forced where the other isn't (both runs' lines say how often)
+;;	  --processor N     with --smp 2: the one whose functions and bytes are compared (0); the other goes on beside it, its stores nobody's. The order of
+;;	                    the turns is compared in any case, and why each ended
+;;	  --judge, --ignore, --hold, --fault, --spill, --events, --together, --first: arbace/twin's Options
+(in-ns 'go.arbace.a64mdriver) (go/file "main.go" :doc "Command a64mdriver is the light driver of Arbace's arm64 machine for a kernel (arbace/a64m; doc/asm/KERNEL-EMU-SURVEY.md §8), built\nalone by TamaGo's go as a64i's is (bin/repr-asm a64m light).\n\n\ta64m run [OPTION...] IMAGE   the kernel (an arm64 Image, or an ELF file) booted at its entry; the serial line on stdout, one line on\n\t                             stderr: why the machine stopped, the instructions and the time; status 0 when it stopped of its own will, 1\n\t                             when it met what a64m does not model, which is named\n\t  --idregs FILE     the processor's ID registers (a register a line: sN_N_cN_cN_N VALUE); required\n\t  --cmdline S       the kernel's command line (console=ttyAMA0)\n\t  --initrd FILE     its initial RAM disk\n\t  --dtb FILE        a device tree instead of the machine's own (then no --cmdline: it is in the tree); --tree FILE writes the one used\n\t  --lead N          the time at the entry, in instructions (0): what a loader has run, so that the timers' interrupts come where a reference's do\n\t  --mem MIB         128\n\t  --smp N           processors (1), one at a time: a turn ends at wfi, wfe, yield and the timer's tick, and after 2^26 instructions without one (counted)\n\t  --turn N          a turn ends after N instructions, too: for the machine's own check, not for two kernels, which need other numbers of instructions\n\t  --clock N         the clock's seconds since 1970 at the start (1797984000)\n\t  --inject NAME     a fault of the machine's (fault.go), for the check's controls\n\t  --until TEXT      stop at the instruction that completes a line that holds TEXT (status 0)\n\t  --limit N         stop after N instructions (20000000000; status 124); an interrupt (SIGINT) ends a run in the same way\n\t  --log FILE        every exception, access to a device and system register moved, but for three that a kernel moves all the time\n\t  --coverage FILE   the instructions executed by name\n\t  --profile FILE    the PC at every 4,096th instruction, counted\n\t  --sample N        --profile's step (4096); 1: every place that runs\n\n\ta64m follow [OPTION...] --qemu FILE IMAGE   the same beside QEMU's log of the same program (`-d cpu` with one instruction a block, made by\n\t                             hand: KEA3): the general registers, SP, PC and PSTATE before each instruction; status 0 when they agree to the\n\t                             shorter one's end, 1 at the first difference, named\n\t  --skip REG,...    the values these system registers give are taken from the log (the counter's, which is a clock there)\n\t  --range LOW-HIGH,…|@FILE  the log holds these addresses' instructions alone, LOW to below HIGH (QEMU's -dfilter), by which a whole boot can be followed\n\n\ta64m compare [OPTION...] IMAGE IMAGE   two builds of one kernel, each its vmlinux with the symbols: the functions each enters, by name, and the\n\t                             bytes it sends, in order (arbace/twin's compare.go says what is left out); status 0 when they are the same, 1 with the first differences, 3 (with --known FILE) when something is told alone that FILE hasn't\n\t  --beat N          the time, in instructions, that passes at each thing asked of the machine (500); 0: an instruction's at each, as run has it\n\t  --still N         with --beat: the instructions a kernel may go on without asking for anything before its time passes all the same (67108864); more for\n\t                    a build that needs more instructions, until none is forced where the other isn't (both runs' lines say how often)\n\t  --processor N     with --smp 2: the one whose functions and bytes are compared (0); the other goes on beside it, its stores nobody's. The order of\n\t                    the turns is compared in any case, and why each ended\n\t  --judge, --ignore, --hold, --fault, --spill, --events, --together, --first: arbace/twin's Options\n" :imports [
+
+
+    ^{:line 34} [bufio "bufio"]
+    ^{:line 35} [bytes "bytes"]
+    ^{:line 36} [flag "flag"]
+    ^{:line 37} [fmt "fmt"]
+    ^{:line 38} [os "os"]
+    ^{:line 39} [signal "os/signal"]
+    ^{:line 40} [debug "runtime/debug"]
+    ^{:line 41} [sort "sort"]
+    ^{:line 42} [strings "strings"]
+    ^{:line 43} [time "time"]
+
+    ^{:line 45} [a64i "arbace/a64i"]
+    ^{:line 46} [a64m "arbace/a64m"]
+    ^{:line 47} [twin "arbace/twin"]])
+
+
+^{:go/end 53} (go/func fail [^error err]
+  (fmt/Fprintln os/Stderr "a64m:" err)
+  (os/Exit 2))
+
+
+^{:go/end 278} (go/func main []
+  (when (or (< (len os/Args) 3) (and (!= (aget os/Args 1) "run") (!= (aget os/Args 1) "follow") (!= (aget os/Args 1) "compare")))
+    (fmt/Fprintln os/Stderr "usage: a64m run|follow|compare --idregs FILE [OPTION...] IMAGE [IMAGE] (the options: the head of the driver's main)")
+    (os/Exit 2))
+
+  (let [fs (flag/NewFlagSet "a64m" flag/ExitOnError)
+      ^{:line 61} idregs (.String fs "idregs" "" "")
+      ^{:line 62} cmdline (.String fs "cmdline" "console=ttyAMA0" "")
+      ^{:line 63} initrd (.String fs "initrd" "" "")
+      ^{:line 64} dtb (.String fs "dtb" "" "")
+      ^{:line 65} tree (.String fs "tree" "" "")
+      ^{:line 66} part (.String fs "range" "" "")
+      ^{:line 67} lead (.Uint64 fs "lead" 0 "")
+      ^{:line 68} mem (.Int fs "mem" 128 "")
+      ^{:line 69} clock (.Uint64 fs "clock" 1797984000 "")
+      ^{:line 70} wrong (.String fs "inject" "" "")
+      ^{:line 71} until (.String fs "until" "" "")
+      ^{:line 72} limit (.Uint64 fs "limit" 20000000000 "")
+      ^{:line 73} logf (.String fs "log" "" "")
+      ^{:line 74} cover (.String fs "coverage" "" "")
+      ^{:line 75} prof (.String fs "profile" "" "")
+      ^{:line 76} qemu (.String fs "qemu" "" "")
+      ^{:line 77} skip (.String fs "skip" "" "")
+      ^{:line 78} beat (.Uint64 fs "beat" 500 "")
+      smp (.Int fs "smp" 1 "")
+      still (.Uint64 fs "still" (<< 1 26) "")
+      which (.Int fs "processor" 0 "")
+      sample (.Uint64 fs "sample" 4096 "")
+      every (.Uint64 fs "turn" 0 "")
+      ^{:line 79 :tag twin/Options} opt (zero twin/Options)]
+    (.Flags opt fs)
+    (.Parse fs (subslice os/Args 2))
+    (let [two (== (aget os/Args 1) "compare")]
+      (when (or (!= two (== (.NArg fs) 2)) (and (not two) (!= (.NArg fs) 1)) (== @idregs "") (!= (== @qemu "") (!= (aget os/Args 1) "follow")))
+        (fmt/Fprintln os/Stderr "a64m: --idregs FILE and one IMAGE, two to compare, and --qemu FILE to follow")
+        (os/Exit 2))
+
+      (when (or (< @smp 1) (> @smp 2) (and (== @smp 2) (== (aget os/Args 1) "follow")) (< @which 0) (>= @which @smp))
+        (fmt/Fprintln os/Stderr "a64m: --smp is 1, or 2 with run and compare; --processor one of them")
+        (os/Exit 2))
+
+      (let [(values text err) (os/ReadFile @idregs)]
+        (when (!= err nil)
+          (fail err))
+
+        (let [(values id ^:assign err) (a64m/ReadID (conv string text))]
+          (when (!= err nil)
+            (fail (fmt/Errorf "%s: %v" @idregs err)))
+
+          (let [^{:tag (slice byte)} disk (zero (slice byte))]
+            (when (!= @initrd "")
+              (when [(set! (values disk err) (os/ReadFile @initrd))] (!= err nil)
+                (fail err)))
+
+
+            (when two
+              (when (== (os/Getenv "GOGC") "")
+                (debug/SetGCPercent 10)) ; the machine's memory, most of it never touched, would let as much garbage stand
+
+              (set! twin/Fail fail)
+              (let [^{:tag (array 2 (slice turn))} order (zero (array 2 (slice turn)))
+                  same (.Compare opt os/Stdout (lit processor) (lit (array 2 string) (.Arg fs 0) (.Arg fs 1)) @limit @until ^{:go/end 114} (fn [^int k ^{:tag (slice byte)} img ^{:tag (func [^byte b])} out] :results [twin/Machine error]
+                      (let [m (a64m/New (lit a64m/Config :MemMiB @mem :ID id :Clock @clock :CPUs @smp :Every @every))
+                          c (aget (.-All m) @which)]
+                        (set! (.-Long m) @still)
+                        (set! (.-Out m) (fn [^byte b] ; what this one sends
+                            (when (== (.-CPU m) c)
+                              (out b))))
+
+                        (range [_ c (.-All m)]
+                          (set! (values (.-Beat (.-Sys c)) (.-Still (.-Sys c))) (values @beat @still)))
+                        (let [(values k0 err) (.LoadKernel m img)]
+                          (when (== err nil)
+                            (set! err (.Boot m k0 @cmdline disk)))
+
+                          (when (> @smp 1)
+                            (let [(values im err) (twin/ReadImage (lit processor) img)]
+                              (when (!= err nil)
+                                (fail err))
+
+                              (set! (.-OnTurn m) (fn [^int from ^uint8 why]
+                                  (aset order k (append (aget order k) (lit turn from why (.-Steps (aget (.-All m) from)) (.Where im (.-PC (aget (.-All m) from))))))))))
+
+                          (let [r (addr (lit running :m m :c c :apart (> @smp 1)))]
+                            (.watch r c)
+                            (return r err))))))]
+                (when (> @smp 1)
+                  (set! same (and (orders os/Stdout order) same)))
+
+                (when (not same)
+                  (os/Exit 1))
+
+                (os/Exit (.-Status opt)))
+
+              (return))
+
+            (let [(values img ^:assign err) (os/ReadFile (.Arg fs 0))]
+              (when (!= err nil)
+                (fail err))
+
+              (let [out (bufio/NewWriter os/Stdout)
+                  ^{:line 124 :tag (slice byte)} line (zero (slice byte))
+                  ^{:line 125} done false
+                  ^{:line 126} cfg (lit a64m/Config :MemMiB @mem :ID id :Clock @clock :CPUs @smp :Every @every)
+                  ^{:line 127 :tag (* a64m/Machine)} m (zero (* a64m/Machine))]
+                (set! (.-Out cfg) ^{:go/end 140} (fn [^byte b]
+                    (.WriteByte out b)
+                    (set! line (append line b))
+                    (when (== b \newline)
+                      (.Flush out)
+                      (when (and (!= @until "") (bytes/Contains line (conv (slice byte) @until)))
+                        (set! done true)
+                        (set! (.-Enough (.-Sys (.-CPU m))) true)
+                        (.Attend (.-Sys (.-CPU m))))
+
+                      (set! line (subslice line _ 0)))))
+
+
+                (let [^{:tag (* bufio/Writer)} lw (zero (* bufio/Writer))]
+                  (when (!= @logf "")
+                    (let [(values f err) (os/Create @logf)]
+                      (when (!= err nil)
+                        (fail err))
+
+                      (set! lw (bufio/NewWriter f))
+                      (set! (.-Log cfg) ^{:go/end 148} (fn [^string s] (.WriteString lw (+ s "\n"))))))
+
+                  (set! m (a64m/New cfg))
+                  (let [c (.-CPU m)]
+                    (when (!= @dtb "")
+                      (when [(set! (values ^{:go/via [Config]} (.-Tree m) err) (os/ReadFile @dtb))] (!= err nil)
+                        (fail err)))
+
+
+                    (let [(values k ^:assign err) (.LoadKernel m img)]
+                      (when (== err nil)
+                        (set! err (.Boot m k @cmdline disk)))
+
+                      (when (!= err nil)
+                        (fail (fmt/Errorf "%s: %v" (.Arg fs 0) err)))
+
+                      (when (!= @tree "")
+                        (when [err (os/WriteFile @tree ^{:go/via [Config]} (.-Tree m) 420)] (!= err nil)
+                          (fail err)))
+
+
+                      (when (!= lw nil)
+                        (range [k c (.-All m)]
+                          (let [who (aget (lit (slice string) "" "1: ") (min k 1))]
+                        (set! (.-OnException (.-Sys c)) ^{:go/end 172} (fn [^uint64 off ^uint64 esr ^uint64 far ^uint64 elr]
+                            (fmt/Fprintf lw "%s%d %x exception %#x esr %#x far %#x\n" who (.-Steps c) elr off esr far)))
+
+                        (set! (.-OnReg (.-Sys c)) ^{:go/end 179} (fn [^uint32 r ^uint64 v ^bool w]
+                            (switch [n (a64i/RegName r)] n
+                              (case ["sp_el0" "tpidr_el1" "daif"] ; some at every few instructions
+                                (return)))
+
+                            (fmt/Fprintf lw "%s%d %x %s write %v = %#x\n" who (.-Steps c) (.-PC c) (a64i/RegName r) w v))))))
+
+
+                      (set! (.-Skip (.-Sys c)) @lead)
+                      (let [(values only ^:assign err) (readRanges @part)]
+                        (when (!= err nil)
+                          (fail err))
+
+                        (when (!= @wrong "")
+                          (when [err (inject m @wrong)] (!= err nil)
+                            (fail err)))
+
+
+                        (when (!= @cover "")
+                          (set! (.-Cover c) (lit (map string uint64))))
+
+                        (let [flush ^{:go/end 199} (fn []
+                              (.Flush out)
+                              (when (!= lw nil)
+                                (.Flush lw)))
+
+
+                            ^{:line 200} t0 (time/Now)]
+                          (when (!= @qemu "")
+                            (let [(values n diff err) (follow m @qemu @skip only @limit)]
+                              (flush)
+                              (when (!= err nil)
+                                (fail err))
+
+                              (when (!= diff "")
+                                (fmt/Fprintln os/Stderr "a64m follow: differ:" diff)
+                                (os/Exit 1))
+
+                              (fmt/Fprintf os/Stderr "a64m follow: equal, %d instructions, %v\n" n (.Round (time/Since t0) time/Millisecond))
+                              (return)))
+
+                          (let [told (make (chan os/Signal) 1)]
+                            (signal/Notify told os/Interrupt)
+                            (go (^{:go/end 219} (fn []
+                                  (<! told)
+                                  (set! @limit 0))))
+
+                            (let [hot (lit (map uint64 int))
+                                ^{:line 221} step (conv uint64 65536)]
+                              (when (!= @prof "")
+                                (set! step (max @sample 1)))
+
+                              (let [st a64i/StepOK]
+                                (while (and (< (.Steps m) @limit) (== st a64i/StepOK))
+                                  (set! st (.Run m (min step (- @limit (.Steps m)))))
+                                  (when (!= @prof "")
+                                    (inc! (aget hot (.-PC (.-CPU m))))))
+
+                                (set! c (.-CPU m)) ; whose turn it was
+                                (when (> @smp 1)
+                                  (range [k p (.-All m)]
+                                    (fmt/Fprintf os/Stderr "a64m: processor %d: %d instructions, %d exceptions, %d interrupts\n" k (.-Steps p) (.Taken (.-Sys p)) (.-Interrupts (.-Sys p))))
+
+                                  (fmt/Fprintf os/Stderr "a64m: %d turns, %d of them not given away\n" (.-Turns m) (.-Forced m)))
+
+                                (let [el (time/Since t0)]
+                                  (flush)
+                                  (when (!= @cover "")
+                                    (let [^bytes/Buffer b (zero bytes/Buffer)
+                                        ^{:line 236} ks (make (slice string) 0 (len (.-Cover c)))]
+                                      (range [k (.-Cover c)]
+                                        (set! ks (append ks k)))
+
+                                      (sort/Strings ks)
+                                      (range [_ k ks]
+                                        (fmt/Fprintf (addr b) "%s %d\n" k (aget (.-Cover c) k)))
+
+                                      (os/WriteFile @cover (.Bytes b) 420)))
+
+                                  (when (!= @prof "")
+                                    (let [ks (make (slice uint64) 0 (len hot))]
+                                      (range [k hot]
+                                        (set! ks (append ks k)))
+
+                                      (sort/Slice ks ^{:go/end 251} (fn ^bool [^int i ^int j] (< (aget ks i) (aget ks j))))
+                                      (let [^bytes/Buffer b (zero bytes/Buffer)]
+                                        (range [_ k ks]
+                                          (fmt/Fprintf (addr b) "%x %d\n" k (aget hot k)))
+
+                                        (os/WriteFile @prof (.Bytes b) 420))))
+
+                                  (let [(values why code) (values (.-Why (.-Sys c)) 1)]
+                                    (when (> (len (.-Unknown (.-Sys c))) 0)
+                                      (let [ws (make (slice string) 0 (len (.-Unknown (.-Sys c))))]
+                                        (range [w n (.-Unknown (.-Sys c))]
+                                          (set! ws (append ws (fmt/Sprintf "%08x (%d)" w n))))
+
+                                        (sort/Strings ws)
+                                        (fmt/Fprintf os/Stderr "a64m: words of programs taken as undefined, unknown to a64i: %s\n" (strings/Join ws ", "))))
+
+                                    (switch
+                                      (case [done]
+                                        (set! (values why code) (values (+ "the line " @until) 0)))
+                                      (case [(== st a64i/StepOK)]
+                                        (set! (values why code) (values "the limit" 124)))
+                                      (case [(.-Halted (.-Sys c))]
+                                        (set! code 0)))
+
+                                    (fmt/Fprintf os/Stderr "a64m: %s; pc %#x, %d instructions, %d ticks, %d exceptions, %d interrupts, %v (%.1f M/s)\n"
+                                      ^{:line 276} why (.-PC c) (.Steps m) (.Count (.-Sys c)) (.Taken (.-Sys c)) (.-Interrupts (.-Sys c)) (.Round el time/Millisecond) ^{:go/atext {3 "1e6"}} (/ (conv float64 (.Steps m)) (.Seconds el) 1000000.0))
+                                    (os/Exit code)))))))))))))))))))

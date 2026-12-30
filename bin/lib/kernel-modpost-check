@@ -1,0 +1,42 @@
+#!/bin/bash
+# modpost, a program a kernel's build compiles for its host, run by ci on units of our own (test/core/kernel-host/: two that export names,
+# and a module that uses them) and beside the build's own: every file it writes and every word it says must be the same (khost-1226;
+# doc/core/KERNEL-HOST-SURVEY.md §1). By hand: it reads a finished build of the kernel and compiles the units with the pinned gcc by a
+# recorded command, both only read.
+# Usage: bin/lib/kernel-modpost-check BUILD-DIR WORK-DIR [MODPOST.nodes]    (made by bin/lib/kernel-hostprog when not given)
+set -euo pipefail
+root=$(cd "$(dirname "$0")/../.." && pwd)
+[ $# -ge 2 ] || { sed -n 's|^# Usage: ||p' "$0" >&2; exit 2; }
+ko=$(cd "$1" && pwd); mkdir -p "$2"; w=$(cd "$2" && pwd) u=$root/test/core/kernel-host
+nodes=$w/modpost.nodes
+if [ $# = 3 ]; then nodes=$(cd "$(dirname "$3")" && pwd)/$(basename "$3"); else "$root/bin/lib/kernel-hostprog" "$ko" scripts/mod/modpost "$nodes"; fi
+mkdir -p "$w/units"
+# the compiler's command without what names the unit
+f=$(sed -n '1s/^savedcmd_[^:]* := //p' "$ko/kernel/.panic.o.cmd" | sed 's/;.*//;s/-Wp,-MMD,[^ ]*//;s/ -c -o .*//;s/-DKBUILD_[^ ]*//g;s/-D__KBUILD_[^ ]*//g')
+for n in one two user; do
+  m=; [ $n != user ] || m=-DMODULE
+  (cd "$ko" && eval "$f $m -DKBUILD_MODFILE='\"$n\"' -DKBUILD_BASENAME='\"$n\"' -DKBUILD_MODNAME='\"$n\"' -D__KBUILD_MODNAME=$n -c -o '$w/units/$n.o' '$u/$n.c'")
+done
+ld -r -o "$w/units/vmlinux.o" "$w/units/one.o" "$w/units/two.o"
+# run WHO NAME OPTION...: in a directory of its own, as a build leaves it
+run() {
+  local d=$w/$1/$2 x; rm -rf "${d:?}"; mkdir -p "$d"; cd "$d"
+  if [ "$1" = gcc ]; then x=("$ko/scripts/mod/modpost"); else x=("$root/.tmp/ci/cirun" "$nodes"); fi
+  cp "$w"/units/{vmlinux,user}.o "$u"/*.c .; echo user.o > user.mod; printf 'one.o\ntwo.o\n' > .vmlinux.objs; printf 'vmlinux.o\nuser.o\n' > list
+  printf 'savedcmd_one.o := cc\n#SYMVER own_count 0x12345678\n#SYMVER own_add 0xfedcba98\n' > .one.o.cmd; printf 'savedcmd_two.o := cc\n#SYMVER own_reset 0x00000001\n' > .two.o.cmd
+  printf 'savedcmd_user.o := cc -c user.c\n\nsource_user.o := user.c\n\ndeps_user.o := \\\n  one.c \\\n  two.c \\\n\nuser.o: $(deps_user.o)\n\n$(deps_user.o):\n#SYMVER own_from_module 0x0badcafe\n' > .user.o.cmd
+  shift 2; st=0; "${x[@]}" "$@" > out 2> err || st=$?; echo "$st" > status; cd "$root"
+}
+bad=0
+row() {
+  local n=$1; run gcc "$@"; run ci "$@"
+  if diff -r "$w/gcc/$n" "$w/ci/$n" > "$w/$n.diff"; then echo "ok   $n: status $(cat "$w/gcc/$n/status"), $(wc -l < "$w/gcc/$n/err") lines said, $(cat "$w/gcc/$n/"{S,user.mod.c} 2>/dev/null | wc -l) written"
+  else echo "BAD  $n: $w/$n.diff"; bad=1; fi
+}
+row plain -a -M -w -o S vmlinux.o user.o
+row versions -m -b -x -a -M -w -o S -T list
+row strict -M -o S vmlinux.o user.o
+row spaces -m -M -N -E -w -d nsdeps -o S vmlinux.o user.o
+row unread -M -o S vmlinux.o nothing.o
+row again -M -w -i "$w/gcc/plain/S" -o S2 user.o
+exit $bad

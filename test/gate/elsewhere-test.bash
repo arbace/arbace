@@ -12,6 +12,7 @@
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/core/ask.bash" # out_lacks, sift
 w=$(mktemp -d "$TMPDIR/elsewhere-test.XXXXXX"); trap 'rm -rf "$w"' EXIT
 fail=0
 ok() { echo "ok   $*"; }
@@ -61,7 +62,7 @@ two() { "$1" "$t" test/fx/two-test.bash "$w/l1" "$w/t1" & local p=$! b; "$1" "$t
 [ "$(two run_row)" = "0 0" ] && ok "two copies at once of a row with a fixed directory: one after the other" || bad "two copies at once: $(cat "$w/l1" "$w/l2")"
 eval "$(declare -f run_row | sed 's/^run_row/unlocked/; s/flock 9/true/')"
 [ "$(two unlocked)" != "0 0" ] && ok "control: without the lock they meet" || bad "control: without the lock two copies passed, so the case shows nothing"
-got=$(while read -r f how _; do case $how in here|untraced) grep -vE '^ *#' "$root/$f" | grep -qE 'elsewhere-test|gate-tests' && echo "$f" ;; esac; done < <(grep -vE '^(;|$)' "$root/test/gate/elsewhere.txt"))
+got=$(while read -r f how _; do case $how in here|untraced) out_lacks -E 'elsewhere-test|gate-tests' -- sift -vE '^ *#' "$root/$f" || echo "$f" ;; esac; done < <(grep -vE '^(;|$)' "$root/test/gate/elsewhere.txt"))
 [ -z "$got" ] && ok "no row runs this test or bin/gate-tests: a lock's holder waits for no other" || bad "a row that could wait for a lock held above it: $got"
 if [ "${1:-}" != list ]; then
   # traced (the audit's strace, or gate-reads-test's), an `untraced` one is not run, and said; under a tracer that is neither that is a fault

@@ -38,7 +38,8 @@ byte) and written back the same way.
 GNU as's tokens as LLVM's AsmLexer makes them for an x86 ELF target (llvm-project 23.1.5, `llvm/lib/MC/MCParser/AsmLexer.cpp`):
 
 - a statement ends at a newline, a carriage return (with its newline) or `;`; `#` starts a line comment anywhere outside a
-  string (a cpp line marker `# 1 "f.c"` included), and `//` and `/* */` are comments too (`/* */` may span lines);
+  string (a cpp line marker `# 1 "f.c"` included), and `//` and `/* */` are comments too (`/* */` may span lines); GNU as's
+  own text (`{:slash :start}`): one `/` or two begin a comment at a statement's start, behind its labels, and nowhere else;
 - identifiers `[A-Za-z_.][A-Za-z0-9_.$?]*`; `.` alone is the location counter; a `.` and digits a float when no identifier
   character follows (`.5`, but `.2byte` an identifier);
 - integers: decimal, `0x` hex, `0b` binary, a leading `0` octal, a character `'a'` (`'\n'`; an escape it knows no meaning of

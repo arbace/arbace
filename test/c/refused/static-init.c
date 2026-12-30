@@ -220,3 +220,21 @@ void b210 (void) { static struct { int k; _Bool b; } r210 = {1, &ar[0]}; } /* { 
 static _Bool r211 = &gs.a; /* { dg-error "computable at load time" } */
 void b212 (void) { static struct { int k; _Bool b; } r212 = {1, "a"}; } /* { dg-error "computable at load time" } */
 static _Bool r213 = (char *)&gi + 1; /* { dg-error "computable at load time" } */
+/* one number, or one half of the numbers, makes the other answer */
+static int r214 = gi == 5; /* { dg-error "constant" } */
+void b215 (void) { static int r215 = gi % 1000 == 77; } /* { dg-error "constant" } */
+static int r216 = gi * 3 == 15; /* { dg-error "constant" } */
+void b217 (void) { static int r217 = (gi ^ 9) == 0; } /* { dg-error "constant" } */
+static int r218 = (gi << 2) == 20; /* { dg-error "constant" } */
+void b219 (void) { static int r219 = gi == 300 || gi == 301; } /* { dg-error "constant" } */
+static _Bool gb0, gb1, gb2, gb3, gb4, gb5, gb6, gb7, gb8, gb9;
+static int r220 = gb0 + 1; /* { dg-error "constant" } */
+static int r221 = gb1 + 1; /* { dg-error "constant" } */
+static int r222 = gb2 + 1; /* { dg-error "constant" } */
+static int r223 = gb3 + 1; /* { dg-error "constant" } */
+static int r224 = gb4 + 1; /* { dg-error "constant" } */
+static int r225 = gb5 + 1; /* { dg-error "constant" } */
+static int r226 = gb6 + 1; /* { dg-error "constant" } */
+static int r227 = gb7 + 1; /* { dg-error "constant" } */
+static int r228 = gb8 + 1; /* { dg-error "constant" } */
+static int r229 = gb9 + 1; /* { dg-error "constant" } */

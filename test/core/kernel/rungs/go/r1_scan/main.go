@@ -1,48 +1,38 @@
-// rungs-by-hand, shape 1: a scan over an array with a length (../../c/r1_scan.c, the fixture's own code in the shape of
-// CompCert's bisect.c:44 sturm and :319 test_matrix). The length is the slices': every caller passes arrays of n elements
-// or more and n, so the call passes a[:n] and the callee ranges over c.
+// rungs-by-hand, shape 1: a scan over an array with a length (../../c/r1_scan.c, the fixture's own code and task). The three
+// arrays read and the two written are slices, the length theirs; a prefix is cut at the call.
 // Expected output: ../../expected/r1_scan.out.
 package main
 
 import "fmt"
 
-// below counts the running quotients that fall below zero.
-func below(c, b, w []float64, x float64) int {
-	k := 0
-	q := 1.0
-	for i, ci := range c {
-		if q != 0.0 {
-			q = (ci - x) - w[i]/q
-		} else {
-			q = (ci - x) - float64(b[i]*4.0)
-		}
-		if q < 0 {
-			k++
+func shortDays(shelf, sold, broken []float64, mark float64) int {
+	days := 0
+	for i, morning := range shelf {
+		if morning-sold[i]-broken[i] < mark {
+			days++
 		}
 	}
-	return k
+	return days
 }
 
-func diag(c, b []float64) {
-	for i := range c {
-		b[i] = float64(i) * 0.5
-		c[i] = float64(i+1) * float64(i+2)
+func fill(shelf, sold []float64) {
+	for i := range shelf {
+		shelf[i] = float64(40 - i*7%23)
+		sold[i] = float64(i%4)*2.5 + 3
 	}
 }
 
 func main() {
-	const n = 12
-	var c, b, w [n]float64
+	const days = 12
+	var shelf, sold, broken [days]float64
 
-	diag(c[:], b[:])
-	for i := range n {
-		w[i] = b[i] * b[i]
+	fill(shelf[:], sold[:])
+	for i := range broken {
+		broken[i] = sold[i] * 0.125
 	}
-	for j := 0; j <= 8; j++ {
-		x := float64(float64(j)*20.0) - 1.0
-		fmt.Printf("below(%d) = %d\n", j, below(c[:], b[:], w[:], x))
+	for mark := 5; mark <= 35; mark += 5 {
+		fmt.Printf("under %d: %d days\n", mark, shortDays(shelf[:], sold[:], broken[:], float64(mark)))
 	}
-	// a prefix: the length is the caller's, smaller than the arrays
-	fmt.Printf("below prefix 5 = %d\n", below(c[:5], b[:5], w[:5], 30.0))
-	fmt.Printf("c[%d] %.1f b[%d] %.1f\n", n-1, c[n-1], n-1, b[n-1])
+	fmt.Printf("the first 5 days: %d\n", shortDays(shelf[:5], sold[:5], broken[:5], 22.5))
+	fmt.Printf("the last: %.1f less %.1f\n", shelf[days-1], sold[days-1])
 }

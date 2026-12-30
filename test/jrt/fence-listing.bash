@@ -13,6 +13,7 @@
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/core/ask.bash" # out_has
 cd "$root" || exit 1
 goroot=${ARBACE_GOROOT:-}
 [ -n "$goroot" ] && [ -x "$goroot/bin/go" ] || { echo "fence-listing: ARBACE_GOROOT names no Go toolchain (TamaGo's)" >&2; exit 2; }
@@ -26,7 +27,7 @@ else row ok "no atomic Add of fence in unsafe.ae and varhandle.ae"; fi
 for m in StoreFence__V LoadFence__V StoreStoreFence__V FullFence__V; do
   if grep -q "^(go/method $m .*(fullFence))\$" "$u"; then row ok "Unsafe's $m is fullFence"; else row bad "Unsafe's $m is not (fullFence)"; fi
 done
-if sed -n '/^(go\/func VhFence$/,/^$/p' "$v" | grep -q '^  (fullFence))$'; then row ok "VhFence is fullFence"; else row bad "VhFence is not (fullFence)"; fi
+if out_has '^  (fullFence))$' -- sed -n '/^(go\/func VhFence$/,/^$/p' "$v"; then row ok "VhFence is fullFence"; else row bad "VhFence is not (fullFence)"; fi
 
 # fullFence's form: from its head to the blank line after it
 form=$(sed -n '/^(go\/func fullFence$/,/^$/p' "$u")

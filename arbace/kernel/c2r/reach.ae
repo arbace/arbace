@@ -1,0 +1,825 @@
+(ns arbace.kernel.c2r.reach
+  "An object's translation unit cut to what the object can hold (kspeed-1226; doc/core/SPEC.md §15.40): from a preprocessed C text,
+  before it is parsed, the file-scope items (function definitions and declarations) nothing the object keeps can name are left
+  out. A unit of an operating system's kernel is 0.4 to 5 MB of headers, some 9,000 inline functions and 10,000 declarations of which
+  one in ten matters; c2r prints the reached ones alone, so reading, checking and raising the others costs its time and memory and
+  changes no byte.
+
+  The rule, on tokens alone: an item can be left out only when its whole spelling is on a short list of forms (`forms`), each of which
+  this reading surely understands: what it declares stands at a known place, and it defines nothing of its own that an object shows.
+  Everything else is kept, with all it spells: two declarators, a name in parentheses, an attribute that is not on a list of the
+  harmless ones, an asm label, a pragma inside, a word unknown. A listed item is kept when a kept one spells a name it declares (an
+  identifier, a tag after struct, union or enum, a word of a string literal: an asm template's, an alias's). A static assertion is kept
+  when every name it spells is kept or nothing of the text's: the layouts the program uses stay asserted. The names are the text's own,
+  more than C's scopes would give, never fewer; what is kept beyond need is dropped again after the checker by c2r itself (own-part,
+  reachable). A name an asm string pastes from an operand (`call f_%V0`) is not seen; nor is it by gcc, which drops such a static
+  function when it optimizes. A name an assembler's macro pastes (`f_\\n`) leaves the text whole, one no C has, `.L_\\n`, does not.
+
+  A kept item keeps its bytes, behind a linemarker that gives it its presumed line and file. A tag first declared by an item
+  left out and next spelled inside a parameter list or a body is declared at that item's place (`struct T;`), or its scope would
+  change. A text this reading does not take (a directive but a linemarker or a pragma, the preprocessor's own words, raw strings, digraphs, an
+  old-style definition, unbalanced brackets) is left whole, by name: `reduce` gives {:whole REASON}."
+  (:require [arbace.string :as str])
+  (:import [java.util ArrayList ArrayDeque BitSet HashMap HashSet]))
+
+(set! *warn-on-reflection* true)
+
+;; C2R_FAULT, each a rule dropped: (object-reach-forms.c) a form of the short list loosened, reach-tag, reach-typedef, reach-prototype, reach-function, reach-extern,
+;; reach-static, and what an item on it may hold beside, reach-attributes, reach-label; (object-reach.c) reach-tags, the forward declarations; reach-assert, every assertion
+;; kept; (object-reach-held.c) reach-strings, a string's escapes and its neighbours; reach-pragma, a pragma inside an item; (object-reach-count.c) reach-whole, the
+;; preprocessor's words; (object-reach-merge.c) reach-dollar, `$f` in an asm; reach-block-function, a block's function without `extern`; reach-typeof, a member by
+;; typeof; reach-scope, any parenthesis a parameter list; (object-reach-paste.c) reach-paste, a name an assembler's macro builds;
+;; (object-reach-dotted.c) reach-dotted and reach-moved, the built names no C has; (object-reach-both.c) reach-any; (object-own-part-label.c) reach-block, tells?
+(def ^:private fault (System/getenv "C2R_FAULT"))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; The tokens: parallel arrays, a kind, a start, an end and for an identifier its number (its text's)
+
+(def ^:const ^:private ID 1)
+(def ^:const ^:private NUM 2)
+(def ^:const ^:private STR 3)
+(def ^:const ^:private CHR 4)
+(def ^:const ^:private DIR 5) ; a line that begins with #
+;; a punctuator's kind is its character (33 to 126)
+
+(def ^:private classes
+  "The class of each byte: 1 an identifier's first, 2 a digit, 3 white space, 4 a new-line, 0 a punctuator."
+  (let [a (int-array 256)]
+    (dotimes [i 256]
+      (aset a i (int (cond (or (<= 97 i 122) (<= 65 i 90) (= i 95) (= i 36) (>= i 128)) 1
+                           (<= 48 i 57) 2
+                           (= i 10) 4
+                           (or (= i 32) (<= 9 i 13)) 3
+                           :else 0))))
+    a))
+
+(defn- whole! "Ends the reading: the text is left whole, by REASON." [reason] (throw (ex-info reason {::whole reason})))
+
+(deftype Toks [^ints kind ^ints from ^ints to ^ints id ^long n ^ArrayList names ^HashMap ids])
+
+(defn- intern! ^long [^HashMap ids ^ArrayList names ^String s]
+  (let [x (.get ids s)]
+    (if (nil? x)
+      (let [i (.size names)] (.add names s) (.put ids s (Integer/valueOf (int i))) i)
+      (.longValue ^Integer x))))
+
+(defn- string-end "The offset after the literal of the quote Q that begins at I." ^long [^bytes b ^long i ^long q]
+  (let [n (alength b)]
+    (loop [j (inc i)]
+      (if (>= j n) (whole! "a literal without its end")
+          (let [c (long (aget b j))]
+            (cond (= c q) (inc j)
+                  (= c 92) (recur (+ j 2))
+                  (= c 10) (whole! "a literal over a line's end")
+                  :else (recur (inc j))))))))
+
+(defn- line-end ^long [^bytes b ^long i]
+  (let [n (alength b)] (loop [j i] (if (or (>= j n) (= 10 (long (aget b j)))) j (recur (inc j))))))
+
+(def ^:private pp-words #{"_Pragma" "__pragma" "__COUNTER__" "__VA_OPT__" "__has_include"})
+(def ^:private raw-words #{"R" "LR" "uR" "UR" "u8R"})
+
+(defn- lex "The tokens of the text T, its bytes B (ISO-8859-1)." ^Toks [^String t ^bytes b]
+  (let [n (alength b) ^ints cls classes
+        cap (+ 16 (quot n 2))
+        kind (int-array cap) from (int-array cap) to (int-array cap) id (int-array cap)
+        names (ArrayList.) ids (HashMap.)]
+    (loop [i 0 k 0 bol true]
+      (if (>= i n)
+        (Toks. kind from to id k names ids)
+        (let [c (bit-and 255 (long (aget b i))) cl (long (aget cls c))]
+          (cond
+            (= cl 3) (recur (inc i) k bol)
+            (= cl 4) (recur (inc i) k true)
+            :else
+            (do
+              (when (>= k cap) (whole! "more tokens than half its bytes"))
+              (aset from k (int i))
+              (cond
+                (= cl 1)
+                (let [e (long (loop [j (inc i)] (if (and (< j n) (let [x (long (aget cls (bit-and 255 (long (aget b j)))))] (or (= x 1) (= x 2)))) (recur (inc j)) j)))
+                      nm (.substring t i e)]
+                  ;; what only the preprocessor takes: its count and its pragmas pass from an item left out to a kept one
+                  (when (and (contains? pp-words nm) (not= fault "reach-whole")) (whole! (str "not a preprocessed text's: " nm)))
+                  (when (and (< e n) (= 34 (long (aget b e))) (contains? raw-words nm)) (whole! "a raw string"))
+                  (aset kind k (int ID)) (aset to k (int e)) (aset id k (int (intern! ids names nm)))
+                  (recur e (inc k) false))
+                (or (= cl 2) (and (= c 46) (< (inc i) n) (= 2 (long (aget cls (bit-and 255 (long (aget b (inc i)))))))))
+                (let [e (long (loop [j (inc i)]
+                                (if (>= j n) j
+                                    (let [d (bit-and 255 (long (aget b j))) x (long (aget cls d))]
+                                      (cond (or (= x 1) (= x 2) (= d 46)) (recur (inc j))
+                                            ;; C23's digit separator
+                                            (and (= d 39) (< (inc j) n) (<= 1 (long (aget cls (bit-and 255 (long (aget b (inc j)))))) 2)) (recur (+ j 2))
+                                            (and (or (= d 43) (= d 45)) (let [p (bit-or 32 (long (aget b (dec j))))] (or (= p 101) (= p 112)))) (recur (inc j))
+                                            :else j)))))]
+                  (aset kind k (int NUM)) (aset to k (int e))
+                  (recur e (inc k) false))
+                (or (= c 34) (= c 39))
+                (let [e (string-end b i c)]
+                  (aset kind k (int (if (= c 34) STR CHR))) (aset to k (int e))
+                  (recur e (inc k) false))
+                ;; a comment is white space
+                (and (= c 47) (< (inc i) n) (= 47 (long (aget b (inc i))))) (recur (line-end b i) k false)
+                (and (= c 47) (< (inc i) n) (= 42 (long (aget b (inc i)))))
+                (let [e (.indexOf t "*/" (int (+ i 2)))] (when (neg? e) (whole! "a comment without its end")) (recur (+ e 2) k bol))
+                (and (= c 35) bol)
+                (let [e (line-end b i)]
+                  (when (= 92 (long (aget b (dec e)))) (whole! "a directive over a line's end"))
+                  (aset kind k (int DIR)) (aset to k (int e))
+                  (recur e (inc k) false))
+                :else
+                (let [d (if (< (inc i) n) (long (aget b (inc i))) 0)]
+                  (when (or (and (= c 60) (or (= d 37) (= d 58))) (and (= c 37) (or (= d 62) (= d 58))) (and (= c 58) (= d 62)) (= c 92) (= c 35) (= c 64) (= c 96) (< c 33))
+                    (whole! (str "not a preprocessed text's: `" (.substring t i (min n (+ i 2))) "`")))
+                  (aset kind k (int c)) (aset to k (int (inc i)))
+                  (recur (inc i) (inc k) false))))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; The words the reading knows, each a small set over the text's identifiers' numbers
+
+(def ^:private tag-words ["struct" "union" "enum"])
+(def ^:private attr-words ["__attribute__" "__attribute"])
+(def ^:private paren-words
+  "What takes a parenthesis and declares nothing in it."
+  ["__attribute__" "__attribute" "__typeof__" "typeof" "__typeof" "typeof_unqual" "__typeof_unqual__" "__typeof_unqual" "_Alignas" "alignas" "asm" "__asm__" "__asm"
+   "__declspec" "_Atomic" "_BitInt"])
+(def ^:private key-words
+  "Words that name nothing of the text's."
+  (concat tag-words paren-words
+          ["auto" "break" "case" "char" "const" "continue" "default" "do" "double" "else" "extern" "float" "for" "goto" "if" "inline" "int" "long" "register" "restrict"
+           "return" "short" "signed" "sizeof" "static" "switch" "typedef" "unsigned" "void" "volatile" "while" "_Alignof" "_Bool" "_Complex" "_Generic" "_Noreturn"
+           "_Static_assert" "static_assert" "_Thread_local" "__inline" "__inline__" "__const" "__const__" "__volatile__" "__volatile" "__signed__" "__signed" "__restrict"
+           "__restrict__" "__extension__" "__alignof__" "__alignof" "__auto_type" "__int128" "__thread" "__builtin_va_list"]))
+(def ^:private control-words ["if" "else" "while" "for" "do" "switch" "return" "goto"])
+(def ^:private type-words
+  ["void" "char" "short" "int" "long" "float" "double" "signed" "unsigned" "__signed__" "__signed" "_Bool" "_Complex" "__int128" "__builtin_va_list"])
+(def ^:private typeof-words ["typeof" "__typeof__" "__typeof" "typeof_unqual" "__typeof_unqual__" "__typeof_unqual"])
+(def ^:private qualifier-words
+  ["const" "__const" "__const__" "volatile" "__volatile__" "__volatile" "restrict" "__restrict" "__restrict__" "__extension__"])
+(def ^:private inline-words ["inline" "__inline" "__inline__" "_Noreturn"])
+(def ^:private harmless-attrs
+  "The attributes an item on the short list may have: each says something of the item's own code, type or diagnostics, nothing of another
+  name, of the name's binding or of what the object holds without a use. weak, alias, used, constructor, visibility and every other word are not here."
+  (mapcat (fn [a] [a (str "__" a "__")])
+          ["access" "address_space" "aligned" "alloc_align" "alloc_size" "always_inline" "artificial" "assume_aligned" "btf_type_tag" "cold" "const" "counted_by" "deprecated"
+           "designated_init" "error" "fallthrough" "flatten" "format" "format_arg" "gnu_inline" "hot" "leaf" "malloc" "may_alias" "maybe_unused" "mode" "no_caller_saved_registers"
+           "no_instrument_function" "no_profile_instrument_function" "no_sanitize" "no_sanitize_address" "no_sanitize_undefined" "no_split_stack" "no_stack_protector" "noclone"
+           "noinline" "noipa" "nonnull" "nonstring" "noreturn" "nothrow" "optimize" "packed" "patchable_function_entry" "pure" "returns_nonnull" "section" "sentinel" "target"
+           "transparent_union" "unused" "vector_size" "warn_unused_result" "warning" "zero_call_used_regs"]))
+
+(defn- word-set ^BitSet [^Toks x words]
+  (let [s (BitSet.)] (doseq [w words] (when-let [i (.get ^HashMap (.-ids x) w)] (.set s (.intValue ^Integer i)))) s))
+
+(deftype Words [^BitSet tag ^BitSet attr ^BitSet paren ^BitSet key ^BitSet static ^BitSet extern ^BitSet typedef ^BitSet asm ^BitSet assert ^BitSet enum ^BitSet type ^BitSet typeof ^BitSet qualifier ^BitSet inline ^BitSet harmless ^BitSet weak ^BitSet control])
+
+(defn- in? [^BitSet s ^Toks x ^long i] (and (= ID (long (aget ^ints (.-kind x) i))) (.get s (aget ^ints (.-id x) i))))
+(defn- kind-at ^long [^Toks x ^long i] (long (aget ^ints (.-kind x) i)))
+(defmacro ^:private ch [c] (long (int c)))
+(defn- open? [^long k] (or (= k (ch \()) (= k (ch \[)) (= k (ch \{))))
+(defn- close? [^long k] (or (= k (ch \))) (= k (ch \])) (= k (ch \}))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; The items: [FROM TO) in tokens, a function's `{`
+
+(deftype Item [^long from ^long to ^long body]) ; body: the token of a function's `{`, or -1
+
+(defn- group-start "The token that opens the group the token I closes, not before LO; or -1." ^long [^Toks x ^long i ^long lo]
+  (loop [j i d 0]
+    (if (< j lo) -1
+        (let [k (kind-at x j) d (long (cond (close? k) (inc d) (open? k) (dec d) :else d))]
+          (if (zero? d) j (recur (dec j) d))))))
+
+(defn- back "The last token at or before J, not before LO, that is no directive and no part of an attribute." ^long [^Toks x ^Words w ^long j ^long lo]
+  (loop [j j]
+    (cond
+      (< j lo) -1
+      (= DIR (kind-at x j)) (recur (dec j))
+      (= (ch \)) (kind-at x j)) (let [g (group-start x j lo)] (if (and (> g lo) (in? (.-attr w) x (dec g))) (recur (- g 2)) j))
+      (and (= (ch \]) (kind-at x j)) (> j lo) (= (ch \]) (kind-at x (dec j)))) (let [g (group-start x j lo)] (if (< g 0) j (recur (dec g))))
+      :else j)))
+
+(defn- tag-body? "Whether the `{` at the token I (not in brackets) opens a struct's, union's or enum's members." [^Toks x ^Words w ^long i ^long lo]
+  (let [j (back x w (dec i) lo)]
+    (cond
+      (< j 0) false
+      (in? (.-tag w) x j) true
+      (= ID (kind-at x j))
+      (let [b (back x w (dec j) lo)]
+        (or (and (>= b 0) (in? (.-tag w) x b))
+            ;; an enum's fixed type, `enum e : unsigned char {`
+            (let [q (long (loop [q j] (if (and (>= q lo) (= ID (kind-at x q))) (recur (dec q)) q)))]
+              (and (>= q lo) (= (ch \:) (kind-at x q))))))
+      :else false)))
+
+(defn- split "The text's items in order; a directive between two is an item of its own." ^ArrayList [^Toks x ^Words w]
+  (let [out (ArrayList.) n (.-n x)]
+    (loop [i 0 lo 0 p 0 b 0 body -1 init false]
+      (if (>= i n)
+        (do (when (< lo n) (whole! "an item without its end")) out)
+        (let [k (kind-at x i)]
+          (cond
+            (= k DIR) (if (= i lo) (do (.add out (Item. i (inc i) -1)) (recur (inc i) (inc i) 0 0 -1 false)) (recur (inc i) lo p b body init))
+            (or (= k (ch \()) (= k (ch \[))) (recur (inc i) lo (inc p) b body init)
+            (or (= k (ch \))) (= k (ch \]))) (do (when (zero? p) (whole! "brackets that do not match")) (recur (inc i) lo (dec p) b body init))
+            (= k (ch \{)) (do (when (= i lo) (whole! "a body after a `;`: an old-style definition"))
+                              (recur (inc i) lo p (inc b) (if (and (zero? b) (zero? p) (not init) (neg? body) (not (tag-body? x w i lo))) i body) init))
+            (= k (ch \})) (cond (zero? b) (whole! "braces that do not match")
+                                (and (= b 1) (zero? p) (>= body 0)) (do (.add out (Item. lo (inc i) body)) (recur (inc i) (inc i) 0 0 -1 false))
+                                :else (recur (inc i) lo p (dec b) body init))
+            (and (= k (ch \;)) (zero? b) (zero? p)) (do (.add out (Item. lo (inc i) -1)) (recur (inc i) (inc i) 0 0 -1 false))
+            (and (= k (ch \=)) (zero? b) (zero? p)) (recur (inc i) lo p b body true)
+            :else (recur (inc i) lo p b body init)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; What an item declares. A name's number is 2 id, a tag's 2 id + 1
+
+(defn- skip-group "The token after the group that opens at I." ^long [^Toks x ^long i ^long hi]
+  (loop [j i d 0]
+    (if (>= j hi) hi
+        (let [k (kind-at x j) d (long (cond (open? k) (inc d) (close? k) (dec d) :else d))]
+          (if (zero? d) (inc j) (recur (inc j) d))))))
+
+(defn- next-tok "The first token at or after I that is no directive." ^long [^Toks x ^long i ^long hi]
+  (loop [i i] (if (and (< i hi) (= DIR (kind-at x i))) (recur (inc i)) i)))
+
+(defn- skip-attrs "The token after the attributes that stand at I." ^long [^Toks x ^Words w ^long i ^long hi]
+  (loop [i (next-tok x i hi)]
+    (cond (>= i hi) hi
+          (in? (.-attr w) x i) (recur (next-tok x (skip-group x (next-tok x (inc i) hi) hi) hi))
+          (and (= (ch \[) (kind-at x i)) (< (inc i) hi) (= (ch \[) (kind-at x (inc i)))) (recur (next-tok x (skip-group x i hi) hi))
+          :else i)))
+
+(defn- tags!
+  "Adds the tags the tokens [LO HI) declare by their members or by `struct T;`, and their enumerators, to DEFS."
+  [^Toks x ^Words w ^long lo ^long hi ^HashSet defs]
+  (let [^ints id (.-id x)]
+    (loop [i lo]
+      (when (< i hi)
+        (if-not (in? (.-tag w) x i) (recur (inc i))
+          (let [en (in? (.-enum w) x i)
+                j (skip-attrs x w (inc i) hi)
+                nm (if (and (< j hi) (= ID (kind-at x j))) (long (aget id j)) -1)
+                j (if (neg? nm) j (skip-attrs x w (inc j) hi))
+                k (if (< j hi) (kind-at x j) 0)
+                ;; an enum's fixed type
+                j (if (and en (= k (ch \:))) (long (loop [j j] (if (or (>= j hi) (= (ch \{) (kind-at x j)) (= (ch \;) (kind-at x j))) j (recur (inc j))))) j)
+                k (if (< j hi) (kind-at x j) 0)]
+            (when (and (>= nm 0) (or (= k (ch \{)) (= k (ch \;)))) (.add defs (Long/valueOf (inc (* 2 nm)))))
+            (when (and en (= k (ch \{)))
+              (loop [q (inc j) d 1 at true]
+                (when (and (< q hi) (pos? d))
+                  (let [k (kind-at x q)]
+                    (cond (open? k) (recur (inc q) (inc d) false)
+                          (close? k) (recur (inc q) (dec d) false)
+                          (and (= d 1) (= k (ch \,))) (recur (inc q) d true)
+                          (and at (= k ID)) (do (.add defs (Long/valueOf (* 2 (long (aget id q))))) (recur (inc q) d false))
+                          :else (recur (inc q) d at))))))
+            (recur (inc i))))))))
+
+(defn- first-word "The item's first token but __extension__." ^long [^Toks x ^Item it]
+  (loop [i (.-from it)]
+    (if (and (< (inc i) (.-to it)) (= ID (kind-at x i)) (= "__extension__" (.get ^ArrayList (.-names x) (aget ^ints (.-id x) i)))) (recur (inc i)) i)))
+
+(defn- harmless? "Whether every attribute of the group [I E), `((NAME, NAME(ARGUMENTS), ...))`, is on the list." [^Toks x ^Words w ^long i ^long e]
+  (loop [i i d 0 at false] ; at: a name is due
+    (if (>= i e) true
+        (let [k (kind-at x i)]
+          (cond (open? k) (recur (inc i) (inc d) (= d 1))
+                (close? k) (recur (inc i) (dec d) false)
+                (not= d 2) (recur (inc i) d false)
+                (= k (ch \,)) (recur (inc i) d true)
+                (not at) (recur (inc i) d false)
+                (in? (.-harmless w) x i) (recur (inc i) d false)
+                :else false)))))
+
+(defn- pointer-name "The token of NAME when the group [I E) is `(* NAME)`, stars and qualifiers before it; or -1." ^long [^Toks x ^Words w ^long i ^long e]
+  (loop [j (inc i) star false]
+    (if (>= j e) -1
+        (cond (= (ch \*) (kind-at x j)) (recur (inc j) true)
+              (in? (.-qualifier w) x j) (recur (inc j) star)
+              (and star (= ID (kind-at x j)) (not (in? (.-key w) x j)) (= (inc j) (dec e))) j
+              :else -1))))
+
+(defn- shape
+  "The item's spelling, a character for each part outside every bracket, and in NAME the token of the last name: s static, e extern, d typedef,
+  n inline, k a type's word, y typeof, T a struct, union or enum by its tag, t one without, i another name, * itself, P a group in
+  parentheses, F one that is `(* NAME)`, A in square brackets, B in braces, = itself and v each part after it, and ; the end. Qualifiers and
+  harmless attributes leave no character. nil when it holds anything else, a second declarator's comma among them."
+  ^String [^Toks x ^Words w ^Item it ^longs name]
+  (let [hi (.-to it) sb (StringBuilder.)
+        attrs (fn ^long [^long i] ; the token after the attribute at I, or -1
+                (let [n (next-tok x (inc i) hi)]
+                  (if (and (< n hi) (= (ch \() (kind-at x n)))
+                    (let [e (skip-group x n hi)] (if (or (harmless? x w n e) (= fault "reach-attributes")) e -1))
+                    -1)))
+        put (fn [c] (.append sb (char c)))]
+    (loop [i (.-from it) init false]
+      (cond
+        (neg? i) nil
+        (>= i hi) (str sb)
+        :else
+        (let [k (kind-at x i)]
+          (cond
+            (= k DIR) (recur (inc i) init)
+            (and init (not= k (ch \,)) (not= k (ch \;))) (do (put \v) (recur (if (open? k) (skip-group x i hi) (inc i)) true))
+            (= k ID)
+            (cond
+              (in? (.-qualifier w) x i) (recur (inc i) init)
+              (in? (.-attr w) x i) (recur (long (attrs i)) init)
+              (in? (.-type w) x i) (do (put \k) (recur (inc i) init))
+              (in? (.-static w) x i) (do (put \s) (recur (inc i) init))
+              (in? (.-extern w) x i) (do (put \e) (recur (inc i) init))
+              (in? (.-typedef w) x i) (do (put \d) (recur (inc i) init))
+              (in? (.-inline w) x i) (do (put \n) (recur (inc i) init))
+              (in? (.-typeof w) x i) (let [n (next-tok x (inc i) hi)] (if (= (ch \() (kind-at x n)) (do (put \y) (recur (skip-group x n hi) init)) nil))
+              (in? (.-tag w) x i)
+              (let [j (long (loop [j (next-tok x (inc i) hi)] (if (and (>= j 0) (in? (.-attr w) x j)) (let [a (long (attrs j))] (recur (if (neg? a) a (next-tok x a hi)))) j)))]
+                (cond (neg? j) nil
+                      (and (= ID (kind-at x j)) (not (in? (.-key w) x j))) (do (put \T) (recur (inc j) init))
+                      :else (do (put \t) (recur j init))))
+              (and (in? (.-asm w) x i) (= fault "reach-label")) (recur (skip-group x (next-tok x (inc i) hi) hi) init)
+              (in? (.-key w) x i) nil
+              :else (do (put \i) (aset name 0 (long i)) (recur (inc i) init)))
+            (= k (ch \())
+            (let [e (skip-group x i hi) n (pointer-name x w i e)]
+              (if (neg? n) (put \P) (do (put \F) (aset name 0 (long n))))
+              (recur e init))
+            (= k (ch \[)) (if (= k (kind-at x (inc i))) nil (do (put \A) (recur (skip-group x i hi) init))) ; not C23's [[attribute]]
+            (= k (ch \{)) (do (put \B) (recur (skip-group x i hi) init))
+            (= k (ch \=)) (do (put \=) (recur (inc i) true))
+            (or (= k (ch \*)) (= k (ch \;))) (do (put (char k)) (recur (inc i) init))
+            (and (= k (ch \,)) fault) (do (put \,) (recur (inc i) false)) ; the loosened forms' own
+            :else nil))))))
+
+(def ^:private forms
+  "The short list: the shapes of an item that may be left out. TYPE is `unsigned long`, `name`, `struct T`, `struct T { ... }` or `struct { ... }`."
+  (let [named "(?:k+|i|TB?|tB)" type "(?:k+|i|y|TB?|tB)"
+        form (fn [n s loose] (re-pattern (if (= fault n) loose s)))]
+    [;; struct T { ... };  struct T;  enum { ... };
+     (form "reach-tag" "TB|T|tB" "(?:TB|T|tB)[*iA]*")
+     ;; typedef TYPE * NAME [N];  typedef TYPE (* NAME)(...);  typedef TYPE NAME(...);  no TYPE by typeof: NAME may be the operand's record's one name
+     (form "reach-typedef" (str "d" named "\\**(?:iA*|FP|iP)") "d.*")
+     ;; TYPE * NAME(...);
+     (form "reach-prototype" (str "[esn]*" type "n*\\**n*iP") "[^d=B]*iP")
+     ;; static TYPE * NAME(...) { ... }
+     (form "reach-function" (str "n*s[sn]*" type "[sn]*\\**n*iPB") "[^d=,]*iPB")
+     ;; extern TYPE * NAME [N];  extern TYPE (* NAME)(...);
+     (form "reach-extern" (str "e" type "\\**(?:iA*|FP)") "[^dB=,]*iA*")
+     ;; static TYPE * NAME [N] = ...;  static TYPE (* NAME)(...) = ...;
+     (form "reach-static" (str "s" type "\\**(?:iA*|FP)(?:=v+)?") "s[^B]*")]))
+
+(defn- names-by-typeof?
+  "Whether the item has a struct or union with a `typeof` among its members: the member may give the operand's anonymous record the name
+  it is printed by (`struct w { __typeof__(g) m; };`), as a typedef by typeof may. In a function's body one with a tag alone: READ_ONCE's
+  and swap's unions have none and are everywhere."
+  [^Toks x ^Words w ^Item it]
+  (let [hi (.-to it) body (.-body it)]
+    (loop [i (.-from it)]
+      (cond (>= i hi) false
+            (not (in? (.-tag w) x i)) (recur (inc i))
+            :else (let [j (skip-attrs x w (inc i) hi) tag (and (< j hi) (= ID (kind-at x j))) o (if tag (skip-attrs x w (inc j) hi) j)]
+                    (if (and (< o hi) (= (ch \{) (kind-at x o)) (or tag (neg? body) (< i body))
+                             (let [e (skip-group x o hi)] (loop [q o] (cond (>= q e) false (in? (.-typeof w) x q) true :else (recur (inc q))))))
+                      true
+                      (recur (inc i))))))))
+
+(defn- declared
+  "What the item declares, when it can be left out: the numbers of its name, its tags and their enumerators. :assert, a static assertion; :root, an
+  item that is on no list. PRAGMAS the tokens that are one."
+  [^Toks x ^Words w ^Item it ^BitSet pragmas]
+  (let [lo (.-from it) hi (.-to it) a (first-word x it) name (long-array [-1])]
+    (if (in? (.-assert w) x a) (let [d (HashSet.)] (tags! x w lo hi d) (if (.isEmpty d) :assert :root)) ; (sizeof(struct T { ... }) declares T)
+        (let [p (.nextSetBit pragmas (int lo))
+              ^String s (when (or (neg? p) (>= p hi) (= fault "reach-pragma")) (shape x w it name))
+              s (cond (nil? s) nil (.endsWith s ";") (subs s 0 (dec (count s))) (.endsWith s "B") s)]
+          (if-not (and s (some #(re-matches % s) forms) (or (= fault "reach-typeof") (not (names-by-typeof? x w it)))) :root
+            (let [defs (HashSet.) n (aget name 0)]
+              (tags! x w lo (if (neg? (.-body it)) hi (.-body it)) defs)
+              (when (re-find #"[iF][APB=v]*$" s) (.add defs (Long/valueOf (* 2 (long (aget ^ints (.-id x) n))))))
+              defs))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; What an item spells
+
+(defn- unescape "What the string literal S, its quotes with it, holds: a control character as a space." ^String [^String s]
+  (let [n (dec (.length s)) sb (StringBuilder.)
+        digits (fn [^long i ^long most ^long radix] (loop [j i] (if (and (< j n) (< (- j i) most) (>= (Character/digit (.charAt s j) (int radix)) 0)) (recur (inc j)) j)))
+        put (fn [^long i ^long j ^long radix] (let [v (if (< i j) (bit-and 255 (Long/parseLong (.substring s (max i (- j 8)) j) (int radix))) 32)] (.append sb (if (< v 32) \space (char v)))))]
+    (loop [i 1]
+      (when (< i n)
+        (let [c (.charAt s i)]
+          (if (or (not= c \\) (>= (inc i) n)) (do (.append sb c) (recur (inc i)))
+              (let [d (.charAt s (inc i))]
+                (cond (>= (Character/digit d (int 8)) 0) (let [j (long (digits (inc i) 3 8))] (put (inc i) j 8) (recur j))
+                      (or (= d \u) (= d \U) (= d \N)) (whole! (str "a string's escape \\" d))
+                      (= d \x) (let [j (long (digits (+ i 2) n 16))] (put (+ i 2) j 16) (recur j))
+                      :else (do (.append sb (if (Character/isLetter d) \space d)) (recur (+ i 2)))))))))
+    (str sb)))
+
+(defn- refs!
+  "F called with the number of each name and tag the item spells: its identifiers, the words of its strings and of the directives inside it
+  that are the text's (read as C reads them: `\"\\ts4\"` spells s4, and so does `\"call s\" \"4\"`), and X beside __builtin_X. STRS false: not the strings'."
+  [^String t ^Toks x ^Words w ^Item it strs f]
+  (let [^ints id (.-id x) ^HashMap ids (.-ids x) ^ArrayList names (.-names x)
+        words (fn [^String s]
+                (let [m (re-matcher #"[A-Za-z_$][A-Za-z0-9_$]*" s)]
+                  (loop []
+                    (when (.find m)
+                      (let [g (.group m)]
+                        (when-let [n (.get ids g)] (f (* 2 (.longValue ^Integer n))))
+                        ;; `$` is an identifier's in C and an immediate's mark in an asm: `movq $f, %rax`
+                        (when (and (>= (.indexOf g "$") 0) (not= fault "reach-dollar"))
+                          (doseq [y (re-seq #"[A-Za-z_][A-Za-z0-9_]*" g)] (when-let [n (.get ids y)] (f (* 2 (.longValue ^Integer n)))))))
+                      (recur)))))
+        tok (fn [^long i] (.substring t (aget ^ints (.-from x) i) (aget ^ints (.-to x) i)))
+        str-at? (fn [^long i] (and (>= i (.-from it)) (< i (.-to it)) (= STR (kind-at x i))))]
+    (loop [i (.-from it)]
+      (when (< i (.-to it))
+        (let [k (kind-at x i)]
+          (cond
+            (= k ID) (when-not (in? (.-key w) x i)
+                       (let [n (long (aget id i)) pv (back x w (dec i) (.-from it)) ^String s (.get names (int n))]
+                         (f (* 2 n))
+                         (when (and (>= pv 0) (in? (.-tag w) x pv)) (f (inc (* 2 n))))
+                         (when (.startsWith s "__builtin_") (when-let [b (.get ids (.substring s 10))] (f (* 2 (.longValue ^Integer b)))))))
+            (= k DIR) (words (tok i))
+            (and strs (= k STR))
+            (do (words (if (= fault "reach-strings") (tok i) (unescape (tok i))))
+                (when (and (not= fault "reach-strings") (str-at? (next-tok x (inc i) (.-to it))) (not (str-at? (loop [j (dec i)] (if (and (>= j (.-from it)) (= DIR (kind-at x j))) (recur (dec j)) j)))))
+                  (let [sb (StringBuilder.)]
+                    (loop [j i] (when (str-at? j) (.append sb (unescape (tok j))) (recur (long (next-tok x (inc j) (.-to it))))))
+                    (words (str sb)))))))
+        (recur (inc i))))))
+
+(def ^:private paste
+  "A name an assembler's macro builds: a parameter or its count at a letter, `f_\\n`, `\\n\\()_f`, or .altmacro's `&`."
+  #"[A-Za-z0-9_$.@]\\[A-Za-z_@(]|\\\(\)[A-Za-z0-9_$.@\\]|\\@[A-Za-z0-9_$.]|\.altmacro\b")
+
+(def ^:private built "A name of an asm's text with what a macro puts into it, `\\n`, `\\()` and `\\@`."
+  "(?:[A-Za-z0-9_$.@]|\\\\\\(\\)|\\\\@|\\\\[A-Za-z_][A-Za-z0-9_]*)+")
+(def ^:private built-re (re-pattern built))
+(def ^:private moved "The register an ldr or a str of aarch64 moves, whatever its name (no x86-64 instruction of these names has an address after it)."
+  (re-pattern (str "\\b(?:ldr|str)[ \\t]+" built "[ \\t]*,[ \\t]*\\[")))
+(defn- c-names
+  "The asm text S without the built names that can be none of C's: one of a `.` outside a parameter, `.Lrow_\\n`, a local label, or a vector
+  register's `v\\n\\().16b`; a C name with one has it from an asm label, whose item is kept. And the register an ldr or str moves. C2R_FAULT reach-dotted, reach-moved: these
+  not; reach-any: one such name passes for all of the text's."
+  [^String s]
+  (let [dotted? (fn [t] (boolean (re-find #"\.[A-Za-z0-9_$\\]" t)))
+        s (if (= fault "reach-moved") s (str/replace s moved " ["))]
+    (cond (= fault "reach-dotted") s
+          (and (= fault "reach-any") (some #(and (dotted? %) (re-find paste %)) (re-seq built-re s))) ""
+          :else (str/replace s built-re (fn [t] (if (dotted? t) " " t))))))
+
+(defn- pastes! "Leaves the text whole when an asm the item holds builds a name of C's." [^String t ^Toks x ^Words w ^Item it]
+  (let [hi (.-to it)]
+    (loop [i (.-from it)]
+      (when (< i hi)
+        (if-not (in? (.-asm w) x i) (recur (inc i))
+          (let [o (long (loop [j (next-tok x (inc i) hi)] (if (and (< j hi) (= ID (kind-at x j))) (recur (next-tok x (inc j) hi)) j)))
+                e (if (and (< o hi) (= (ch \() (kind-at x o))) (skip-group x o hi) (inc i))
+                sb (StringBuilder.)]
+            (loop [j o]
+              (when (< j e)
+                (let [k (kind-at x j)] (cond (= k STR) (.append sb (unescape (.substring t (aget ^ints (.-from x) j) (aget ^ints (.-to x) j)))) (= k DIR) nil :else (.append sb " ")))
+                (recur (inc j))))
+            (when (and (or (>= (.indexOf sb "\\") 0) (>= (.indexOf sb ".altmacro") 0)) (re-find paste (c-names (str sb)))) (whole! "a name an assembler's macro builds"))
+            (recur e)))))))
+
+(defn- tells?
+  "Whether a body left out declares one of the names SEEN with an attribute or an asm label: gcc merges a block's declaration into the
+  name's one symbol, so `extern int f(int) asm(\"g\");` in a function nothing names renames the f that is kept (own-part's rule, §15.20)."
+  [^Toks x ^Words w ^Item it ^BitSet seen]
+  (let [hi (.-to it)
+        group (fn ^long [^long i] (let [n (next-tok x (inc i) hi)] (if (and (< n hi) (= (ch \() (kind-at x n))) (skip-group x n hi) (inc i))))
+        ;; an asm label stands after a declarator and holds strings alone
+        label? (fn [^long i ^long s] (let [n (next-tok x (inc i) hi)]
+                                       (and (> i s) (< n hi) (= (ch \() (kind-at x n))
+                                            (loop [j (inc n)] (let [k (if (< j hi) (kind-at x j) 0)] (cond (or (= k STR) (= k DIR)) (recur (inc j)) :else (= k (ch \)))))))))
+        ;; a block's function needs no `extern` to be the file's own: `void f(int) __attribute__((noreturn, section("a")));`. The statement
+        ;; [S E) has an attribute and, before any `=`, a name of SEEN with a parenthesis after it (a variable's initializer calls)
+        function-says (fn [^long s ^long e]
+                        (and (not= fault "reach-block-function")
+                             (loop [i s] (cond (>= i e) false (in? (.-attr w) x i) true :else (recur (inc i))))
+                             (loop [i s] (cond (or (>= i e) (= (ch \=) (kind-at x i))) false
+                                               (in? (.-attr w) x i) (recur (long (group i)))
+                                               (and (= ID (kind-at x i)) (not (in? (.-key w) x i)) (.get seen (* 2 (aget ^ints (.-id x) i)))
+                                                    (let [n (next-tok x (inc i) hi)] (and (< n e) (= (ch \() (kind-at x n))))) true
+                                               :else (recur (inc i))))))
+        ;; the statement [S E): whether it is such a declaration
+        says (fn [^long s ^long e]
+               (and (< s e) (not (in? (.-control w) x s))
+                    (let [ext (loop [i s] (cond (>= i e) false (in? (.-extern w) x i) true :else (recur (inc i))))]
+                      (loop [i s] (cond (>= i e) (and (not ext) (function-says s e))
+                                        (in? (.-attr w) x i) (or ext (loop [j i] (cond (>= j (long (group i))) false (in? (.-weak w) x j) true :else (recur (inc j)))) (recur (long (group i))))
+                                        (and (in? (.-asm w) x i) (label? i s)) true
+                                        (and ext (= (ch \[) (kind-at x i)) (< (inc i) e) (= (ch \[) (kind-at x (inc i)))) true
+                                        :else (recur (inc i)))))
+                    (loop [i s] (cond (>= i e) false
+                                      (or (in? (.-attr w) x i) (in? (.-asm w) x i)) (recur (long (group i)))
+                                      (and (= ID (kind-at x i)) (not (in? (.-key w) x i)) (.get seen (* 2 (aget ^ints (.-id x) i)))
+                                           (let [n (next-tok x (inc i) hi) k (if (< n hi) (kind-at x n) 0)]
+                                             (or (= k (ch \()) (= k (ch \))) (= k (ch \[)) (= k (ch \,)) (= k (ch \;)) (= k (ch \=)) (and (= k ID) (in? (.-paren w) x n))))) true
+                                      :else (recur (inc i))))))]
+    (loop [i (inc (.-body it)) s (inc (.-body it))]
+      (if (>= i hi) false
+          (let [k (kind-at x i)]
+            (cond (or (= k (ch \;)) (= k (ch \{)) (= k (ch \}))) (if (says s i) true (recur (inc i) (inc i)))
+                  (and (= k DIR) (= i s)) (recur (inc i) (inc i))
+                  :else (recur (inc i) s)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; What a unit's types ask beside (arbace.c.btf; doc/core/BTF.md), under *types* alone
+
+(def ^:dynamic *types*
+  "Bound to true by a reader of the unit's types (arbace.c.btf): every object the unit defines is kept, a `static` one nothing names too, as its debug
+  information keeps it; and reduce-text tells what the items it leaves out give that (:taken, :bases)."
+  false)
+
+(defn- outer? "Whether a token of the item outside every bracket is of the set S." [^Toks x ^BitSet s ^Item it]
+  (let [hi (if (neg? (.-body it)) (.-to it) (.-body it))]
+    (loop [i (.-from it)]
+      (cond (>= i hi) false (open? (kind-at x i)) (recur (skip-group x i hi)) (in? s x i) true :else (recur (inc i))))))
+
+(defn- has-init? "Whether a `=` stands in the item outside every bracket." [^Toks x ^Item it]
+  (loop [i (.-from it)] (cond (>= i (.-to it)) false (open? (kind-at x i)) (recur (skip-group x i (.-to it))) (= (ch \=) (kind-at x i)) true :else (recur (inc i)))))
+
+(defn- tag-alone? "Whether the item is `struct S { ... };` or `struct S;` and no more, attributes aside: `struct S x = { ... };` is an object." [^Toks x ^Words w ^Item it]
+  (let [a (.-from it) e (back x w (- (.-to it) 2) a)]
+    (and (>= e 0) (or (= fault "reach-braced") (not (has-init? x it)))
+         (or (= (ch \}) (kind-at x e))
+             (and (= ID (kind-at x e)) (let [t (back x w (dec e) a)] (and (>= t 0) (in? (.-tag w) x t))))))))
+
+(defn- prototype? "Whether the item is one declarator, NAME ( ... ), a function's: `int f(int), x;` defines x, `T (*p)(int);` p." [^Toks x ^Words w ^Item it]
+  (let [e (dec (.-to it))
+        comma? (fn [^long i] (loop [j i] (cond (>= j e) false (= (ch \,) (kind-at x j)) true (open? (kind-at x j)) (recur (skip-group x j e)) :else (recur (inc j)))))]
+    (loop [i (.-from it)]
+      (cond (>= i e) false
+            (and (= (ch \() (kind-at x i)) (> i (.-from it)) (= ID (kind-at x (dec i))) (not (in? (.-key w) x (dec i))) (not= (ch \*) (kind-at x (next-tok x (inc i) e)))) (not (comma? (skip-group x i e)))
+            (open? (kind-at x i)) (recur (skip-group x i e))
+            :else (recur (inc i))))))
+
+(defn- declared-name "The number of the first name the item's declarators declare, `int a`, `int *a[2]`, `int (*a)(void)`; or -1." ^long [^Toks x ^Words w ^Item it]
+  (loop [i (.-from it) pv -1 inner -1]
+    (if (>= i (.-to it)) inner
+        (let [k (kind-at x i)]
+          (cond (open? k) (let [e (skip-group x i (.-to it)) p (if (and (= k (ch \()) (neg? inner)) (pointer-name x w i e) -1)]
+                            (recur e i (if (neg? p) inner (long (aget ^ints (.-id x) p)))))
+                (and (= k ID) (not (in? (.-key w) x i)) (not (in? (.-attr w) x i)) (not (and (>= pv 0) (in? (.-tag w) x pv)))
+                     (let [n (next-tok x (inc i) (.-to it)) nk (if (< n (.-to it)) (kind-at x n) (ch \;))]
+                       (or (= nk (ch \;)) (= nk (ch \=)) (= nk (ch \,)) (= nk (ch \[)) (= nk (ch \()) (and (= nk ID) (or (in? (.-attr w) x n) (in? (.-asm w) x n))))))
+                (if (neg? inner) (long (aget ^ints (.-id x) i)) inner)
+                :else (recur (inc i) i inner))))))
+
+(defn- object-name
+  "The number of the object the item defines, or -1: a file-scope declaration but a typedef, a function's, a tag's, an assertion, a register's and an
+  `extern` without a value."
+  ^long [^Toks x ^Words w ^BitSet register ^Item it]
+  (if (or (>= (.-body it) 0) (in? (.-assert w) x (first-word x it)) (in? (.-asm w) x (first-word x it)) (outer? x (.-typedef w) it)
+          (and (outer? x (.-extern w) it) (not (has-init? x it))) (outer? x register it) (tag-alone? x w it) (and (not (has-init? x it)) (prototype? x w it)))
+    -1
+    (declared-name x w it)))
+
+;; gcc's debug information keeps the type of an enumerator, or of a cast, spelled outside every function for the next object defined at file scope,
+;; whatever the item that spells it is
+(defn- cast-at
+  "The type a cast that opens at the token I names, a number as the items' names are (a tag's odd), or -1; TYPEDEFS the numbers of the typedefs' names."
+  ^long [^Toks x ^Words w ^long i ^long lo ^long hi ^HashSet typedefs]
+  (let [pv (if (> i lo) (kind-at x (dec i)) 0) e (skip-group x i hi) ^ints id (.-id x)]
+    ;; (after a `)` it is a cast of a cast, or a declarator's parameters: those no operand follows)
+    (if (or (= pv ID) (= pv (ch \])) (and (= pv (ch \))) (< e hi) (or (= (ch \{) (kind-at x e)) (in? (.-attr w) x e) (in? (.-asm w) x e))) (>= e hi) (not (or (#{ID NUM STR CHR (ch \() (ch \{) (ch \&) (ch \-) (ch \~)} (kind-at x e))))) -1
+      (loop [j (inc i) at -1]
+        (if (= j (dec e)) at
+          (let [k (kind-at x j)]
+            (cond (= k (ch \*)) (if (neg? at) -1 (recur (inc j) at))
+                  ;; a compound literal's array, `(struct s []){ ... }`
+                  (and (= k (ch \[)) (>= at 0) (= (ch \{) (kind-at x e)) (not= fault "reach-literal")) (recur (skip-group x j hi) at)
+                  (not= k ID) -1
+                  (in? (.-tag w) x j) (if (and (< (inc j) (dec e)) (= ID (kind-at x (inc j)))) (recur (+ j 2) (inc (* 2 (long (aget id (inc j)))))) -1)
+                  (in? (.-key w) x j) (recur (inc j) at)
+                  (and (neg? at) (.contains typedefs (Long/valueOf (* 2 (long (aget id j)))))) (recur (inc j) (* 2 (long (aget id j))))
+                  :else -1)))))))
+
+(defn- taken "Of each item that defines an object, its name's number and the numbers it takes, [NAME HashSet]: what was spelled since the object before it."
+  ^objects [^Toks x ^Words w ^ArrayList items ^objects decls]
+  (let [n (.size items) out (object-array n) register (word-set x ["register"]) enumerators (HashSet.) typedefs (HashSet.) ^ints id (.-id x)]
+    (loop [i 0 pending (HashSet.)]
+      (when (< i n)
+        (if (aget decls i)
+          (let [^Item it (.get items i) lo (.-from it) hi (if (neg? (.-body it)) (.-to it) (.-body it)) own (HashSet.)]
+            (loop [j lo]
+              (when (< j hi)
+                (let [k (kind-at x j)]
+                  (cond (= k ID) (let [v (Long/valueOf (* 2 (long (aget id j))))] (when (.contains enumerators v) (.add pending v)))
+                        (= k (ch \()) (let [v (cast-at x w j lo hi typedefs)] (when (>= v 0) (.add pending (Long/valueOf v))))))
+                (recur (inc j))))
+            (tags! x w lo hi own)
+            (doseq [v own] (when (even? (long v)) (.add enumerators v)))
+            (when (outer? x (.-typedef w) it) (let [v (declared-name x w it)] (when (>= v 0) (.add typedefs (Long/valueOf (* 2 v))))))
+            (let [nm (object-name x w register it)]
+              (if (neg? nm) (recur (inc i) pending) (do (aset out i [nm pending]) (recur (inc i) (HashSet.))))))
+          (recur (inc i) pending))))
+    out))
+
+;; the words of a base type, and those that may stand between them
+(def ^:private base-words {"char" :char "short" :short "int" :int "long" :long "signed" :signed "__signed__" :signed "__signed" :signed "unsigned" :unsigned "float" :float "double" :double
+                           "_Bool" :bool "bool" :bool "__int128" :int128})
+(def ^:private between-words #{"const" "volatile" "__const" "__const__" "__volatile__" "__volatile" "static" "extern" "typedef" "register" "__extension__"})
+
+(defn- base-type "The base type a run of words (base-words' values) spells, by the C checker's name." [ws]
+  (let [has (set ws) u (has :unsigned) longs (count (filter #{:long} ws))]
+    (cond (has :double) (if (pos? longs) :ldouble :double) (has :float) :float (has :bool) :bool
+          (has :int128) (if u :uint128 :int128)
+          (has :char) (cond u :uchar (has :signed) :schar :else :char)
+          (has :short) (if u :ushort :short)
+          (> longs 1) (if u :ullong :llong)
+          (= longs 1) (if u :ulong :long)
+          :else (if u :uint :int))))
+
+(defn- spelled-bases
+  "The base types the items spell outside a function's body and a function's prototype: gcc writes them down with the type they stand in, and keeps them when
+  it drops that. An array with a size has its index's, `unsigned long`,
+  an enumeration its own, `unsigned int` (what is below zero has `int`, as every text)."
+  [^Toks x ^Words w ^ArrayList items ^objects decls]
+  (let [out (HashSet.) n (alength (.-from x)) ^ArrayList names (.-names x)
+        words (object-array (map #(or (base-words %) (when (between-words %) :between)) names))]
+    (dotimes [i (.size items)]
+      (let [^Item it (.get items i)]
+        (when (and (aget decls i) (neg? (.-body it)) (or (outer? x (.-typedef w) it) (tag-alone? x w it) (not (prototype? x w it))))
+          (loop [j (.-from it) run nil]
+            (let [end (>= j (.-to it)) k (if end 0 (kind-at x j)) v (when (= k ID) (aget words (aget ^ints (.-id x) j)))]
+              (when (and run (not v)) (.add out (base-type run)))
+              (when (and (= k (ch \[)) (< (inc j) (.-to it)) (not= (ch \]) (kind-at x (inc j)))) (.add out :ulong))
+              (when (and (= k (ch \{)) (in? (.-enum w) x (let [t (back x w (dec j) (.-from it))] (if (or (neg? t) (in? (.-enum w) x t)) (max 0 t) (max 0 (back x w (dec t) (.-from it))))))) (.add out :uint))
+              (when-not end (recur (inc j) (cond (= v :between) run v (conj (or run []) v) :else nil))))))))
+    (set out)))
+
+(defn- kept
+  "The items reached: a BitSet over ITEMS. DECLS each item's declared numbers, :assert, :root, or nil, a directive's; PRAGMAS the tokens that
+  are a pragma; TAKES nil, or for each item that defines an object its name and what is kept with it (taken)."
+  ^BitSet [^String t ^Toks x ^Words w ^ArrayList items ^objects decls ^BitSet pragmas ^objects takes]
+  (let [n (.size items) keep (BitSet. n) todo (ArrayDeque.)
+        by (HashMap.) ; a number -> the items that declare it
+        seen (BitSet.)
+        add! (fn [^long i] (when-not (.get keep i) (.set keep i) (.push todo (Long/valueOf i))))
+        see! (fn [^long v] (when-not (.get seen v) (.set seen v) (when-let [a (.get by (Long/valueOf v))] (doseq [j a] (add! (long j))))))
+        asserts (ArrayList.)]
+    (dotimes [i n]
+      (let [d (aget decls i)]
+        (cond
+          (nil? d) nil
+          (= :assert d) (.add asserts (Long/valueOf i))
+          (= :root d) (add! i)
+          :else (doseq [v ^HashSet d] (let [^ArrayList a (or (.get by v) (let [a (ArrayList. 2)] (.put by v a) a))] (.add a (Long/valueOf i)))))))
+    ;; what a pragma at file scope names (`#pragma weak f`)
+    (dotimes [i n] (when (and (nil? (aget decls i)) (.get pragmas (int (.-from ^Item (.get items i))))) (refs! t x w (.get items i) true see!)))
+    (when takes (dotimes [i n] (when (aget takes i) (add! i) (doseq [v (second (aget takes i))] (see! (long v))))))
+    (loop []
+      (if-let [i (.poll todo)]
+        (do
+        (refs! t x w (.get items (int i)) true see!)
+        (when-not (= fault "reach-paste") (pastes! t x w (.get items (int i))))
+        (recur))
+        ;; the bodies left out that say something of a name kept
+        (when-not (= fault "reach-block")
+          (dotimes [i n] (when (and (aget decls i) (not (.get keep i))) (let [^Item it (.get items i)] (when (and (>= (.-body it) 0) (tells? x w it seen)) (add! i)))))
+          (when-not (.isEmpty todo) (recur)))))
+    ;; the assertions over what is kept: they reach nothing new
+    (doseq [i asserts]
+      (let [ok (volatile! true)]
+        (refs! t x w (.get items (int i)) false (fn [^long v] (when (and (not (.get seen v)) (.containsKey by (Long/valueOf v)) (not= fault "reach-assert")) (vreset! ok false))))
+        (when @ok (.set keep (int i)))))
+    keep))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; The tags whose first declaration is left out
+
+(defn- first-tags!
+  "Each tag's first spelling in the kept item or the one left out: F called with (NUMBER AT-FILE-SCOPE ENUM), in order; a function's body and a
+  parameter list are no file scope. Any other parenthesis is: sizeof's, typeof's, a cast's, an assertion's."
+  [^Toks x ^Words w ^Item it f]
+  (let [^ints id (.-id x)
+        ;; a parameter list stands after a declarator: a name or a closing bracket
+        params? (fn [^long i] (let [j (long (loop [j (dec i)] (if (and (>= j (.-from it)) (= DIR (kind-at x j))) (recur (dec j)) j)))]
+                                (and (>= j (.-from it))
+                                     (or (close? (kind-at x j)) (= fault "reach-scope")
+                                         (and (= ID (kind-at x j)) (not (in? (.-key w) x j))
+                                              (not (.startsWith ^String (.get ^ArrayList (.-names x) (aget id j)) "__builtin_")))))))]
+    (loop [i (.-from it) p 0] ; p: the parentheses open since a parameter list's, with it
+      (when (< i (.-to it))
+        (let [k (kind-at x i)]
+          (cond
+            (= k (ch \()) (recur (inc i) (if (or (pos? p) (params? i)) (inc p) 0))
+            (= k (ch \))) (recur (inc i) (max 0 (dec p)))
+            (in? (.-tag w) x i)
+            (let [j (skip-attrs x w (inc i) (.-to it))]
+              (when (and (< j (.-to it)) (= ID (kind-at x j)))
+                (f (long (aget id j)) (and (zero? p) (or (neg? (.-body it)) (< i (.-body it)))) (in? (.-enum w) x i) (= "union" (.get ^ArrayList (.-names x) (aget id i)))))
+              (recur (inc i) p))
+            :else (recur (inc i) p)))))))
+
+(defn- forward-tags
+  "{ITEM [TEXT ...]}: the declarations `struct T;` to write in place of an item left out."
+  ^HashMap [^Toks x ^Words w ^ArrayList items ^objects decls ^BitSet keep]
+  (let [out (HashMap.) need (HashSet.) seen (HashSet.)]
+    ;; the tags the kept text spells first inside parentheses or a body
+    (dotimes [i (.size items)]
+      (when (and (aget decls i) (.get keep i))
+        (first-tags! x w (.get items i) (fn [n top _ _] (when (.add seen n) (when-not top (.add need n)))))))
+    (.clear seen)
+    (when-not (.isEmpty need)
+      (dotimes [i (.size items)]
+        (when (aget decls i)
+          (first-tags! x w (.get items i)
+                       (fn [n top en un]
+                         (when (and (.contains need n) (not (.contains seen n)))
+                           (cond (.get keep i) (when (or top (= fault "reach-scope")) (.add seen n)) ; its scope is the text's own
+                                 top (do (.add seen n)
+                                         (when en (whole! "an enum first declared by an item left out"))
+                                         (let [^ArrayList a (or (.get out (Long/valueOf i)) (let [a (ArrayList.)] (.put out (Long/valueOf i) a) a))]
+                                           (.add a (str (if un "union " "struct ") (.get ^ArrayList (.-names x) (int n)) ";\n")))))))))))
+    out))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; The text written
+
+(def ^:private marker #"#[ \t]*(?:line[ \t]+)?([0-9]+)(?:[ \t]+(\"(?:[^\"\\]|\\.)*\")(.*))?")
+
+(defn- write-kept ^String [^String t ^bytes b ^Toks x ^ArrayList items ^objects decls ^BitSet keep ^HashMap fwd]
+  (let [sb (StringBuilder.) ^ints from (.-from x) ^ints to (.-to x)
+        ;; the presumed line of the text's offset AT, its file and that file's system flags
+        line (long-array 1) at (long-array 1) file (object-array ["" ""])
+        go! (fn [^long upto] (loop [j (aget at 0) l (aget line 0)] (if (< j upto) (recur (inc j) (if (= 10 (long (aget b j))) (inc l) l)) (do (aset line 0 l) (aset at 0 upto)))))
+        mark! (fn [^long k] ; the token K, a directive: a linemarker moves the line
+                (let [m (re-matcher marker (.substring t (aget from k) (aget to k)))]
+                  (go! (aget from k))
+                  (when (.matches m)
+                    (aset line 0 (dec (Long/parseLong (.group m 1)))) ; its own line's end counts
+                    (when-let [f (.group m 2)]
+                      (aset file 0 f)
+                      (aset file 1 (apply str (map #(str " " %) (re-seq #"[34]" (or (.group m 3) ""))))))
+                    true)))
+        ;; the line and file the written text has reached: a marker only where new-lines (8 at most, as cpp's) do not reach the item's line
+        oline (long-array 1) ofile (object-array [nil nil])
+        out! (fn [^long f ^long z]
+               (.append sb t (int f) (int z)) (.append sb "\n")
+               (loop [j f l (inc (aget oline 0))] (if (< j z) (recur (inc j) (if (= 10 (long (aget b j))) (inc l) l)) (aset oline 0 l))))
+        head! (fn []
+                (let [l (aget line 0) d (- l (aget oline 0))]
+                  (if (and (<= 0 d 8) (= (aget file 0) (aget ofile 0)) (= (aget file 1) (aget ofile 1)))
+                    (dotimes [_ d] (.append sb "\n"))
+                    (do (.append sb "# ") (.append sb l)
+                        (when-not (= "" (aget file 0)) (.append sb " ") (.append sb ^String (aget file 0)) (.append sb ^String (aget file 1)))
+                        (.append sb "\n")
+                        (aset ofile 0 (aget file 0)) (aset ofile 1 (aget file 1))))
+                  (aset oline 0 l)))]
+    (aset line 0 1)
+    (dotimes [i (.size items)]
+      (let [^Item it (.get items i) a (.-from it) z (.-to it) f (aget from a)]
+        (if (nil? (aget decls i))
+          (when-not (mark! a) (go! f) (head!) (out! f (aget to a))) ; a pragma
+          (do
+            (cond
+              (.get keep i) (do (go! f) (head!)
+                                (out! f (aget to (dec z)))
+                                ;; a marker inside the item moved the written text's line
+                                (when (loop [k a] (cond (>= k z) false (= DIR (kind-at x k)) true :else (recur (inc k)))) (aset ofile 0 nil)))
+              (.containsKey fwd (Long/valueOf i)) (do (go! f) (head!) (doseq [s (.get fwd (Long/valueOf i))] (.append sb ^String s) (aset oline 0 (inc (aget oline 0))))))
+            (loop [k a] (when (< k z) (when (= DIR (kind-at x k)) (mark! k)) (recur (inc k))))))))
+    (str sb)))
+
+(defn reduce-text
+  "The preprocessed C text T (its bytes as ISO-8859-1's characters) without the items its object cannot hold: {:text S :items N :kept N},
+  under *types* with :bases, the base types its items spell, and :taken {OBJECT #{NAME or [TAG]}}, the enumerators, typedefs and tags whose types its
+  definition keeps,
+  or {:whole REASON}, the text to be read as it is."
+  [^String t]
+  (try
+    (let [b (.getBytes t "ISO-8859-1")
+          x (lex t b)
+          ws #(word-set x %)
+          w (Words. (ws tag-words) (ws attr-words) (ws paren-words) (ws key-words) (ws ["static"]) (ws ["extern"]) (ws ["typedef"])
+                    (ws ["asm" "__asm__" "__asm"]) (ws ["_Static_assert" "static_assert"]) (ws ["enum"]) (ws type-words) (ws typeof-words) (ws qualifier-words) (ws inline-words) (ws harmless-attrs) (ws ["weak" "__weak__" "weakref" "__weakref__"]) (ws control-words))
+          items (split x w)
+          n (.size items)
+          decls (object-array n)
+          pragmas (BitSet.)]
+      (dotimes [i (.-n x)]
+        (when (= DIR (kind-at x i))
+          (let [s (.substring t (aget ^ints (.-from x) i) (aget ^ints (.-to x) i))]
+            (cond (re-find #"^#[ \t]*pragma\b" s) (.set pragmas i)
+                  (not (re-find #"^#[ \t]*(?:line[ \t]+)?[0-9]" s)) (whole! "not a preprocessed text: a directive")))))
+      (dotimes [i n]
+        (let [^Item it (.get items i)] (when-not (= DIR (kind-at x (.-from it))) (aset decls i (declared x w it pragmas)))))
+      (let [takes (when *types* (taken x w items decls))
+            keep (kept t x w items decls pragmas takes)
+            fwd (if (= fault "reach-tags") (HashMap.) (forward-tags x w items decls keep))]
+        {:text (write-kept t b x items decls keep fwd)
+         :bases (when takes (spelled-bases x w items decls))
+         :taken (when takes
+                  (let [nm (fn [^long v] (let [s (.get ^ArrayList (.-names x) (quot v 2))] (if (even? v) s [s])))]
+                    (reduce (fn [m [o vs]] (update m o (fnil into #{}) vs)) {} (for [i (range n) :let [[o vs] (when (.get keep i) (aget takes i))] :when (seq vs)] [(nm (* 2 (long o))) (map #(nm (long %)) vs)]))))
+         :items (count (filter some? decls)) :kept (.cardinality keep) :forward (reduce + 0 (map #(count %) (vals fwd)))}))
+    (catch arbace.lang.ExceptionInfo e
+      (if-let [r (::whole (ex-data e))] {:whole r} (throw e)))))

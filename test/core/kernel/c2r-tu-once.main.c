@@ -1,10 +1,10 @@
-/* The harness of c2r-tu-once.c (queue 831's fix round): each call site's flag set once, apart from the other's. Arbace's own,
+/* The harness of c2r-tu-once.c (queue 831's fix round): each call site's counter turned apart from the other's. Arbace's own,
    EPL-1.0. */
 #include <stdio.h>
-int tu_check_a(int x);
-int tu_check_b(int x);
+int tu_north(int people);
+int tu_south(int people);
 int main(void) {
-  int a1 = tu_check_a(1), a2 = tu_check_a(1), b1 = tu_check_b(1), b2 = tu_check_b(2), b3 = tu_check_b(2), a3 = tu_check_a(0);
-  printf("%d %d %d %d %d %d\n", a1, a2, b1, b2, b3, a3);
+  int n1 = tu_north(1), n2 = tu_north(2), s1 = tu_south(1), s2 = tu_south(1), s3 = tu_south(1), n3 = tu_north(0), n4 = tu_north(2);
+  printf("%d %d %d %d %d %d %d\n", n1, n2, s1, s2, s3, n3, n4);
   return 0;
 }

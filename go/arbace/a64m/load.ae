@@ -1,0 +1,257 @@
+(in-ns 'go.arbace.a64m) (go/file "load.go" :imports [
+
+
+    ^{:line 4} [bytes "bytes"]
+    ^{:line 5} [elf "debug/elf"]
+    ^{:line 6} [binary "encoding/binary"]
+    ^{:line 7} [fmt "fmt"]
+    ^{:line 8} [io "io"]])
+
+
+(go/const ^{:val 2097152} twoMiB (<< 2 20))
+
+
+(go/type Kernel "Kernel is a loaded kernel: its entry and the first address behind it.\n" (struct ^uint64 Entry ^uint64 End))
+
+
+^{:go/end 38} (go/func image "image is the Image of a kernel's ELF file (vmlinux), as objcopy -O binary makes it: its sections from the first address on; nil when it is none.\n" [^{:tag (* elf/File)} f] :results [(slice byte) error]
+  (let [(values low high) (values (bit-not (conv uint64 0)) (conv uint64 0))
+      ^{:line 19 :tag (slice (* elf/Section))} l (zero (slice (* elf/Section)))]
+    (range [_ s (.-Sections f)]
+      (when (and (!= (bit-and ^{:go/via [SectionHeader]} (.-Flags s) elf/SHF_ALLOC) 0) (!= ^{:go/via [SectionHeader]} (.-Type s) elf/SHT_NOBITS) (> ^{:go/via [SectionHeader]} (.-Size s) 0))
+        (set! (values l low high) (values (append l s) (min low ^{:go/via [SectionHeader]} (.-Addr s)) (max high (+ ^{:go/via [SectionHeader]} (.-Addr s) ^{:go/via [SectionHeader]} (.-Size s)))))))
+
+
+    (when (or (== (len l) 0) (> (- high low) (<< 1 30)))
+      (return nil nil))
+
+    (let [b (make (slice byte) (- high low))]
+      (range [_ s l]
+        (when [(values _ err) (io/ReadFull (.Open s) (subslice (subslice b (- ^{:go/via [SectionHeader]} (.-Addr s) low)) _ ^{:go/via [SectionHeader]} (.-Size s)))] (!= err nil)
+          (return nil err)))
+
+
+      (when (not (isImage b))
+        (return nil nil))
+
+      (return b nil))))
+
+
+^{:go/end 40} (go/func isImage ^bool [^{:tag (slice byte)} b] (and (>= (len b) 64) (== (conv string (subslice b 56 60)) "ARMd")))
+
+
+
+^{:go/end 86} (go/method LoadKernel "LoadKernel puts a kernel into memory: an ELF file's segments at their physical places, or an Image, or the ELF file it was made of, as Linux's boot protocol for arm64 describes\nit (Documentation/arch/arm64/booting.rst): the header's text offset from a boundary of 2 MiB, here the second of memory.\n" [^{:tag (* Machine)} m ^{:tag (slice byte)} b] :results [Kernel error]
+  (when (isImage b)
+    (let [(values off size) (values (.Uint64 binary/LittleEndian (subslice b 8)) (.Uint64 binary/LittleEndian (subslice b 16)))
+        ^{:line 47} at (conv uint64 (+ ramBase twoMiB off))
+        ^{:line 48} end (+ at (max size (conv uint64 (len b))))]
+      (when (> end (+ ramBase (conv uint64 (len (.-Mem m)))))
+        (return (lit Kernel) (fmt/Errorf "the Image ends at %#x, behind the memory (--mem)" end)))
+
+      (copy (subslice (.-Mem m) (- at ramBase)) b)
+      (return (lit Kernel at end) nil)))
+
+  (let [(values f err) (elf/NewFile (bytes/NewReader b))]
+    (when (!= err nil)
+      (return (lit Kernel) (fmt/Errorf "neither an arm64 Image nor an ELF file: %v" err)))
+
+    (when (or (!= ^{:go/via [FileHeader]} (.-Machine f) elf/EM_AARCH64) (!= ^{:go/via [FileHeader]} (.-Class f) elf/ELFCLASS64))
+      (return (lit Kernel) (fmt/Errorf "an ELF file for %v, not for arm64" ^{:go/via [FileHeader]} (.-Machine f))))
+
+    (when [(values i err) (image f)] (or (!= i nil) (!= err nil))
+      (when (!= err nil)
+        (return (lit Kernel) err))
+
+      (return (.LoadKernel m i)))
+
+    (let [k (lit Kernel :Entry ^{:go/via [FileHeader]} (.-Entry f))]
+      (range [_ p (.-Progs f)]
+        (when (or (!= ^{:go/via [ProgHeader]} (.-Type p) elf/PT_LOAD) (== ^{:go/via [ProgHeader]} (.-Memsz p) 0))
+          (continue))
+
+        (let [o (- ^{:go/via [ProgHeader]} (.-Paddr p) ramBase)]
+          (when (and (== ^{:go/via [ProgHeader]} (.-Off p) 0) (== (bit-and ^{:go/via [ProgHeader]} (.-Flags p) elf/PF_X) 0) (>= o (conv uint64 (len (.-Mem m)))))
+            (continue)) ; the file's own headers, which a linker loads below the first section
+
+          (when (or (> o (conv uint64 (len (.-Mem m)))) (> ^{:go/via [ProgHeader]} (.-Memsz p) (- (conv uint64 (len (.-Mem m))) o)))
+            (return (lit Kernel) (fmt/Errorf "a segment at %#x, %d bytes, not in memory" ^{:go/via [ProgHeader]} (.-Paddr p) ^{:go/via [ProgHeader]} (.-Memsz p))))
+
+          (when [(values _ err) (io/ReadFull (.Open p) (subslice (.-Mem m) o (+ o ^{:go/via [ProgHeader]} (.-Filesz p))))] (!= err nil)
+            (return (lit Kernel) err))
+
+          (set! (.-End k) (max (.-End k) (+ ^{:go/via [ProgHeader]} (.-Paddr p) ^{:go/via [ProgHeader]} (.-Memsz p))))))
+
+      (return k nil))))
+
+
+
+^{:go/end 105} (go/method Boot "Boot makes the processor ready at the kernel's entry: the initial disk and the device tree behind it in memory, x0 the tree.\n" ^error [^{:tag (* Machine)} m ^Kernel k ^string cmdline ^{:tag (slice byte)} initrd]
+  ^{:go/breaks [7]} (let [up ^{:go/end 90} (fn ^uint64 [^uint64 a] (bit-and-not (- (+ a twoMiB) 1) (- twoMiB 1)))
+      ^{:line 91} disk (max (up (.-End k)) (+ ramBase (min (/ (conv uint64 (len (.-Mem m))) 2) (<< 128 20))))
+      ^{:line 92} tree (up (+ disk (conv uint64 (len initrd))))
+      ^{:line 93} dtb ^{:go/via [Config]} (.-Tree m)]
+    (when (== dtb nil)
+      (set! dtb (.tree m cmdline disk (conv uint64 (len initrd))))
+      (set! ^{:go/via [Config]} (.-Tree m) dtb))
+
+    (when (> (+ tree (conv uint64 (len dtb))) (+ ramBase (conv uint64 (len (.-Mem m)))))
+      (return (fmt/Errorf "no room for the initial disk and the device tree (--mem)")))
+
+    (copy (subslice (.-Mem m) (- disk ramBase)) initrd)
+    (copy (subslice (.-Mem m) (- tree ramBase)) dtb)
+    (set! (values (.-PC (.-CPU m)) (aget (.-X (.-CPU m)) 0)) (values (.-Entry k) tree))
+    nil))
+
+
+
+(go/type fdt "fdt writes a flattened device tree (the devicetree specification, chapter 5).\n" (struct
+    ^{:line 109 :tag bytes/Buffer} st ^bytes/Buffer names
+    ^{:line 110 :tag (map string uint32)} at))
+
+
+^{:go/end 117} (go/method word [^{:tag (* fdt)} t & ^{:tag (slice uint32)} v]
+  (range [_ x v]
+    (binary/Write (addr (.-st t)) binary/BigEndian x)))
+
+
+
+^{:go/end 123} (go/method pad [^{:tag (* fdt)} t]
+  (while (!= (bit-and (.Len (.-st t)) 3) 0)
+    (.WriteByte (.-st t) 0)))
+
+
+
+^{:go/end 131} (go/method node [^{:tag (* fdt)} t ^string name ^{:tag (func [])} body]
+  (.word t 1)
+  (.WriteString (.-st t) (+ name "\u0000"))
+  (.pad t)
+  (body)
+  (.word t 2))
+
+
+^{:go/end 143} (go/method raw [^{:tag (* fdt)} t ^string name ^{:tag (slice byte)} b]
+  (let [(values o ok) (aget (.-at t) name)]
+    (when (not ok)
+      (set! o (conv uint32 (.Len (.-names t))))
+      (aset (.-at t) name o)
+      (.WriteString (.-names t) (+ name "\u0000")))
+
+    (.word t 3 (conv uint32 (len b)) o)
+    (.Write (.-st t) b)
+    (.pad t)))
+
+
+^{:go/end 151} (go/method str [^{:tag (* fdt)} t ^string name & ^{:tag (slice string)} v]
+  (let [^{:tag (slice byte)} b (zero (slice byte))]
+    (range [_ s v]
+      (set! b (append (append b (spread s)) 0)))
+
+    (.raw t name b)))
+
+
+^{:go/end 159} (go/method cells [^{:tag (* fdt)} t ^string name & ^{:tag (slice uint32)} v]
+  (let [^{:tag (slice byte)} b (zero (slice byte))]
+    (range [_ x v]
+      (set! b (.AppendUint32 binary/BigEndian b x)))
+
+    (.raw t name b)))
+
+
+
+^{:go/end 168} (go/method reg "reg is a list of pairs of an address and a size, of two cells each.\n" [^{:tag (* fdt)} t & ^{:tag (slice uint64)} v]
+  (let [^{:tag (slice byte)} b (zero (slice byte))]
+    (range [_ x v]
+      (set! b (.AppendUint64 binary/BigEndian b x)))
+
+    (.raw t "reg" b)))
+
+
+^{:go/end 180} (go/method bytes ^{:tag (slice byte)} [^{:tag (* fdt)} t]
+  (.word t 9)
+  (let [(values ^:const ^{:val 40} head ^:const ^{:val 16} room) (values 40 16) ; the header, the end of the memory reservations
+      (values st names) (values (conv uint32 (.Len (.-st t))) (conv uint32 (.Len (.-names t))))
+      ^{:line 174} b (make (slice byte) 0 (+ head room (conv int (+ st names))))]
+    (range [_ x (lit (slice uint32) 3490578157 (+ head room st names) (+ head room) (+ head room st) head 17 16 0 names st)]
+      (set! b (.AppendUint32 binary/BigEndian b x)))
+
+    (set! b (append b (spread (make (slice byte) room))))
+    (append (append b (spread (.Bytes (.-st t)))) (spread (.Bytes (.-names t))))))
+
+
+
+^{:go/end 255} (go/method tree "tree is the machine's description for the kernel: what is there, at its addresses, and nothing else.\n" ^{:tag (slice byte)} [^{:tag (* Machine)} m ^string cmdline ^uint64 initrd ^uint64 size]
+  (let [(values ^:const ^{:val 1} gicRef ^:const ^{:val 2} clockRef) (values 1 2)
+      (values ^:const ^{:val 4} level ^:const ^{:val 1} private) (values 4 1) ; an interrupt's kind; a processor's own, whose flags name the processors in bits 8 to 15
+      ^{:line 186} t (addr (lit fdt :at (lit (map string uint32))))]
+    (.node t "" ^{:go/end 253} (fn []
+        (.cells t "interrupt-parent" gicRef)
+        (.str t "model" "linux,dummy-virt")
+        (.str t "compatible" "linux,dummy-virt")
+        (.cells t "#size-cells" 2)
+        (.cells t "#address-cells" 2)
+        (.node t "psci" ^{:go/end 196} (fn []
+            (.str t "method" "hvc")
+            (.str t "compatible" "arm,psci-1.0" "arm,psci-0.2")))
+
+        (.node t (fmt/Sprintf "memory@%x" ramBase) ^{:go/end 200} (fn []
+            (.reg t ramBase (conv uint64 (len (.-Mem m))))
+            (.str t "device_type" "memory")))
+
+        (.node t (fmt/Sprintf "intc@%x" gicdBase) ^{:go/end 208} (fn []
+            (.cells t "phandle" gicRef)
+            (.reg t gicdBase 65536 giccBase 65536)
+            (.str t "compatible" "arm,cortex-a15-gic")
+            (.raw t "interrupt-controller" nil)
+            (.cells t "#interrupt-cells" 3)
+            (.cells t "#address-cells" 0)))
+
+        (.node t "apb-pclk" ^{:go/end 215} (fn []
+            (.cells t "phandle" clockRef)
+            (.str t "clock-output-names" "clk24mhz")
+            (.cells t "clock-frequency" uartHz)
+            (.cells t "#clock-cells" 0)
+            (.str t "compatible" "fixed-clock")))
+
+        (.node t (fmt/Sprintf "pl011@%x" uartBase) ^{:go/end 222} (fn []
+            (.str t "clock-names" "uartclk" "apb_pclk")
+            (.cells t "clocks" clockRef clockRef)
+            (.cells t "interrupts" 0 (- uartIRQ 32) level)
+            (.reg t uartBase 4096)
+            (.str t "compatible" "arm,pl011" "arm,primecell")))
+
+        (.node t (fmt/Sprintf "pl031@%x" rtcBase) ^{:go/end 229} (fn []
+            (.str t "clock-names" "apb_pclk")
+            (.cells t "clocks" clockRef)
+            (.cells t "interrupts" 0 (- rtcIRQ 32) level)
+            (.reg t rtcBase 4096)
+            (.str t "compatible" "arm,pl031" "arm,primecell")))
+
+        (.node t "cpus" ^{:go/end 238} (fn []
+            (.cells t "#size-cells" 0)
+            (.cells t "#address-cells" 1)
+            (range [k (.-All m)]
+              (.node t (fmt/Sprintf "cpu@%d" k) ^{:go/end 237} (fn []
+                  (.cells t "reg" (conv uint32 k))
+                  (.str t "compatible" "arm,cortex-a53")
+                  (when (> (len (.-All m)) 1)
+                    (.str t "enable-method" "psci"))
+                  (.str t "device_type" "cpu"))))))
+
+
+        (.node t "timer" ^{:go/end 243} (fn [] ; for the processors named by a mask; the secure one and the hypervisor's, as the binding wants them in their places; neither is here
+            (.cells t "interrupts" private 13 (bit-or (<< (conv uint32 (- (<< 1 (len (.-All m))) 1)) 8) level) private 14 (bit-or (<< (conv uint32 (- (<< 1 (len (.-All m))) 1)) 8) level) private 11 (bit-or (<< (conv uint32 (- (<< 1 (len (.-All m))) 1)) 8) level) private 10 (bit-or (<< (conv uint32 (- (<< 1 (len (.-All m))) 1)) 8) level))
+            (.raw t "always-on" nil)
+            (.str t "compatible" "arm,armv8-timer" "arm,armv7-timer")))
+
+        (.node t "aliases" ^{:go/end 244} (fn [] (.str t "serial0" (fmt/Sprintf "/pl011@%x" uartBase))))
+        (.node t "chosen" ^{:go/end 252} (fn []
+            (.str t "stdout-path" (fmt/Sprintf "/pl011@%x" uartBase))
+            (.str t "bootargs" cmdline)
+            (when (> size 0)
+              (.cells t "linux,initrd-start" (conv uint32 (>> initrd 32)) (conv uint32 initrd))
+              (.cells t "linux,initrd-end" (conv uint32 (>> (+ initrd size) 32)) (conv uint32 (+ initrd size))))))))
+
+
+
+    (.bytes t)))

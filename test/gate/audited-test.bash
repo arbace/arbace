@@ -44,11 +44,11 @@ decl() { sed -n "/^step $1\$/{n;p;q}" "$t/plan/$1.inputs" 2>/dev/null; }
 if [ $planned = 1 ]; then ok "the table validates and plans"; else no "the table validates and plans: $(head -5 "$t/plan.out")"; fi
 
 # finding 1: java-judge keeps its output (held.txt) and java-held runs the held tests again, keyed by it
-if decl java-judge | grep -q ':outputs true' && decl java-judge | grep -q 'held.txt'; then ok "java-judge writes held.txt as an output"; else no "java-judge writes held.txt as an output"; fi
-if decl java-held | grep -q ':uses \["java-judge/held.txt"\]'; then ok "java-held uses java-judge's held.txt"; else no "java-held uses java-judge's held.txt"; fi
-if decl java-held | grep -q -- '--levels interp' && ! decl java-held | grep -q -- '--save'; then ok "java-held runs the interp level, unsaved (its own judgment)"; else no "java-held runs interp, unsaved"; fi
+if grep -q ':outputs true' <<< "$(decl java-judge)" && grep -q 'held.txt' <<< "$(decl java-judge)"; then ok "java-judge writes held.txt as an output"; else no "java-judge writes held.txt as an output"; fi
+if grep -q ':uses \["java-judge/held.txt"\]' <<< "$(decl java-held)"; then ok "java-held uses java-judge's held.txt"; else no "java-held uses java-judge's held.txt"; fi
+if grep -q -- '--levels interp' <<< "$(decl java-held)" && ! grep -q -- '--save' <<< "$(decl java-held)"; then ok "java-held runs the interp level, unsaved (its own judgment)"; else no "java-held runs interp, unsaved"; fi
 # review 077: the clean run (GATE_CLEAN_INNER) keys java-held apart, so its traced pass is not the keyed gate's
-if decl java-held | grep -q ':env \["GATE_CLEAN_INNER"\]'; then ok "java-held's key holds GATE_CLEAN_INNER"; else no "java-held's key holds GATE_CLEAN_INNER"; fi
+if grep -q ':env \["GATE_CLEAN_INNER"\]' <<< "$(decl java-held)"; then ok "java-held's key holds GATE_CLEAN_INNER"; else no "java-held's key holds GATE_CLEAN_INNER"; fi
 # its command, as the planner lists it (plan.tsv's last column), run in a scratch tree with a stub bin/java-check
 hcmd=$(awk -F'\t' '$1 == "java-held" { print $NF }' "$t/plan.tsv")
 mkdir -p "$t/h/bin" "$t/h/outs/java-judge"
@@ -76,7 +76,7 @@ for p in java-read java-interp java-classes java-diagnostics java-compiled-full 
   np=$(cut -f1 "$t/plan.tsv" | grep -c "^$p\\.")
   if [ "$np" -gt 0 ] && [ "$(decl java-judge | grep -oE "\"$p\\.[a-z-]+/audited\"" | sort -u | wc -l)" = "$np" ]; then ok "java-judge's key has $p's parts' audited ($np)"; else no "java-judge's key has $p's parts' audited ($np parts)"; fi
 done
-if decl java-check-judge | grep -q ':uses \["java-check"\]'; then ok "java-check-judge uses java-check's whole output (its marker too)"; else no "java-check-judge uses java-check's whole output"; fi
+if grep -q ':uses \["java-check"\]' <<< "$(decl java-check-judge)"; then ok "java-check-judge uses java-check's whole output (its marker too)"; else no "java-check-judge uses java-check's whole output"; fi
 
 # finding 5: the runner says a step is audited (GATE_AUDITED=1 in the step's environment, in the traced
 # run only; an inherited value is removed in an unaudited step)
@@ -91,7 +91,7 @@ if grep -qx 'GATE_AUDITED=1' "$logs/traced.log" && grep -q '^tracer [1-9]' "$log
 
 # review 077, finding 4: bin/gate --audit (gate_audit's strace line) says GATE_AUDITED=1 too, as step() does for the clean run
 lib=${GATE_RUN_LIB:-$root/bin/lib/gate-run.bash}
-if grep 'ARBACE_LOADED_LOG="$d/$n.loaded"' "$lib" | grep -q 'GATE_AUDITED=1'; then ok "gate_audit's traced run has GATE_AUDITED=1"; else no "gate_audit's traced run lacks GATE_AUDITED=1"; fi
+if grep -q 'GATE_AUDITED=1' <<< "$(grep 'ARBACE_LOADED_LOG="$d/$n.loaded"' "$lib")"; then ok "gate_audit's traced run has GATE_AUDITED=1"; else no "gate_audit's traced run lacks GATE_AUDITED=1"; fi
 
 echo "gate audited-test: $((n - bad)) of $n passed"
 [ $bad = 0 ]

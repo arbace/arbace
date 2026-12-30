@@ -67,6 +67,10 @@
   (when (bindAVX in)
     (return))
 
+  ; what the decoder's table gives the mnemonic of another instruction: a jump and a call to another code segment, and cmpccxadd
+  (when (or (== (.-Name in) "FARJMP32m") (== (.-Name in) "FARCALL32m") (strings/HasPrefix (.-Name in) "CMPCCXADD"))
+    (return))
+
   ; pop of fs or gs: no selector is held, and what a null one leaves of the base differs between vendors
   (when (and (== (.-Mnem in) "pop") (== (len (.-Ops in)) 0))
     (return))
@@ -165,7 +169,8 @@
   (def famConv conv "cbw" "cwde" "cdqe" "cwd" "cdq" "cqo")
   (def famAtomic cmpxchg "cmpxchg")
   (def famAtomic xadd "xadd")
-  (def famMisc nop "nop" "pause" "lfence" "mfence" "sfence" "lock" "rep" "repne" "xacquire" "xrelease" "data16" "endbr64")
+  (def famMisc lockPrefix "lock")
+  (def famMisc nop "nop" "pause" "lfence" "mfence" "sfence" "rep" "repne" "xacquire" "xrelease" "data16" "endbr64")
   (def famMisc flagOp "clc" "stc" "cmc" "cld" "std" "lahf" "sahf")
   (def famMisc syscall "syscall")
   (def famMisc trap "ud2" "int3" "hlt" "ud1" "ud0")
@@ -190,7 +195,13 @@
       (set! (values d s) (values (aget (.-Ops in) 0) (aget (.-Ops in) (- (len (.-Ops in)) 1)))))
 
     (let [w (.-Size d)
-        (values a ok) (.load c in (addr d) w)]
+        ^uint64 a (zero uint64)
+        ^bool ok (zero bool)]
+      (if (or (== (.-Mnem in) "cmp") (== (.-Mnem in) "test"))
+        (set! (values a ok) (.load c in (addr d) w))
+
+        (set! (values a ok) (.alter c in (addr d) w)))
+
       (when (not ok)
         (return stopSignal))
 
@@ -242,7 +253,7 @@
 ^{:go/end 268} (go/func unary ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
   (let [d (aget (.-Ops in) 0)
       ^{:line 236} w (.-Size d)
-      (values a ok) (.load c in (addr d) w)]
+      (values a ok) (.alter c in (addr d) w)]
     (when (not ok)
       (return stopSignal))
 
@@ -342,11 +353,11 @@
       (set! (values x y) (values (aget (.-Ops in) 0) (aget (.-Ops in) 1))))
 
     (let [w (.-Size x)
-        (values a ok) (.load c in (addr x) w)]
+        (values a ok) (.alter c in (addr x) w)]
       (when (not ok)
         (return stopSignal))
 
-      (let [(values b ^:assign ok) (.load c in (addr y) w)]
+      (let [(values b ^:assign ok) (.alter c in (addr y) w)]
         (when (not ok)
           (return stopSignal))
 
@@ -492,6 +503,8 @@
       (target c in (addr (aget (.-Ops in) 0)))] (when
       (not ok)
       (return stopSignal))
+    (when (not (canonical t)) ; #GP at the jump itself, which has done nothing: call and ret below too
+      (return (.gp c false (fmt/Sprintf "a jump to an address not canonical, %#x" t))))
 
     (set! (.-RIP c) t) stepOK))
 
@@ -511,6 +524,8 @@
     (when (not ok)
       (return stopSignal))
 
+    (when (not (canonical t))
+      (return (.gp c false (fmt/Sprintf "a call to an address not canonical, %#x" t))))
     (when (not (.push c (.-next c) 8))
       (return stopSignal))
 
@@ -522,6 +537,9 @@
   (let [(values t ok) (.pop c 8)]
     (when (not ok)
       (return stopSignal))
+    (when (not (canonical t))
+      (set! (aget (.-R c) 4) - 8)
+      (return (.gp c false (fmt/Sprintf "a return to an address not canonical, %#x" t))))
 
     (when (== (len (.-Ops in)) 1) ; ret imm16
       (set! (aget (.-R c) 4) + (bit-and (conv uint64 (.-Imm (aget (.-Ops in) 0))) 0xffff)))
@@ -763,7 +781,7 @@
 
       (set! n bit-and 31))
 
-    (let [(values a ok) (.load c in (addr d) w)]
+    (let [(values a ok) (.alter c in (addr d) w)]
       (when (not ok)
         (return stopSignal))
 
@@ -963,7 +981,7 @@
 ^{:go/end 961} (go/func cmpxchg ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
   (let [(values d s) (values (aget (.-Ops in) 0) (aget (.-Ops in) 1))
       ^{:line 945} w (.-Size d)
-      (values v ok) (.load c in (addr d) w)]
+      (values v ok) (.alter c in (addr d) w)]
     (when (not ok)
       (return stopSignal))
 
@@ -989,7 +1007,7 @@
       (set! (values d s) (values s d)))
 
     (let [w (.-Size d)
-        (values a ok) (.load c in (addr d) w)]
+        (values a ok) (.alter c in (addr d) w)]
       (when (not ok)
         (return stopSignal))
 
@@ -1013,6 +1031,12 @@
 ;; misc
 
 ^{:go/end 986} (go/func nop ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in] (.done c))
+
+(go/func lockPrefix "lockPrefix is a lock prefix, which LLVM's decoder gives as an instruction of its own: nothing done but its place kept (the first's of a\nrun), where a fault of the instruction it locks says it was (step).\n" ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+  (when (!= (.-lockEnd c) (.-RIP c))
+    (set! (.-lockAt c) (.-RIP c)))
+  (set! (.-lockEnd c) (.-next c))
+  (.done c))
 
 ^{:go/end 1006} (go/func flagOp ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
   (let [fl (.Get (.-F c))]

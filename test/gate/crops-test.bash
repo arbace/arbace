@@ -19,6 +19,7 @@ ok() { echo "ok   $1"; }
 bad() { echo "FAIL $1"; fail=1; }
 root=$src
 . "$src/bin/lib/tools.bash"
+. "$src/bin/lib/core/ask.bash" # out_lacks
 crops() { ARBACE_PATH=$src/test "$exe" -m gate.crops "$@"; }
 # bin/gate's GT9 functions (between its markers) and the runner's gate_gcc_id
 eval "$(sed -n '/^# --- gt9-hosts begin/,/^# --- gt9-hosts end/p' "$src/bin/gate")"
@@ -194,7 +195,8 @@ for p in 'ocaml e1: an essential check of 4 GiB' 'ocaml e2: an essential check :
          'ocaml e3: :controls: test/ocaml/gone.edn is no file'; do
   grep -qF -- "$p" "$w/rules.out" && ok "rule: $p" || { bad "rule not found: $p"; }
 done
-grep -v ':essential-mem-gib 1.5' "$w/rules.out" | grep -q 'ocaml e4:' && bad "the crops tier's merged step e4 (a vector of controls, in the tier) refused" || ok "a merged step's vector of controls, each one good, and its :essential-when-changed its crop: no problem"
+others() { sift -v ':essential-mem-gib 1.5' "$w/rules.out"; }
+out_lacks 'ocaml e4:' -- others && ok "a merged step's vector of controls, each one good, and its :essential-when-changed its crop: no problem" || bad "the crops tier's merged step e4 (a vector of controls, in the tier) refused"
 # queue 648 (647's Low): a host no one declares (neither the gate's own nor :host-ids) is a problem, for a step's and a part's hosts;
 # a built-in host and a :host-ids host are not
 grep -qF 'f2: its host :nohost is declared nowhere' "$w/rules.out" && grep -qF 'f2: its host :partless is declared nowhere' "$w/rules.out" \

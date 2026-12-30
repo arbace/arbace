@@ -1,6 +1,5 @@
-// rungs-by-hand, shape 2: a two-pointer loop to an end pointer (../../c/r2_twoptr.c, the fixture's own code in the shape
-// of gcc's torture 961125-1.c:2 begfield). The pair (p, end) is one string, never written: a Go string; the moving
-// pointers are indices into it, the pointer returned that index.
+// rungs-by-hand, shape 2: a two-pointer loop to an end pointer (../../c/r2_twoptr.c, the fixture's own code and task). The
+// bytes are never written: the pair (p, end) is a Go string, the moving pointer an index into it and the result that index.
 // Expected output: ../../expected/r2_twoptr.out.
 package main
 
@@ -9,41 +8,30 @@ import (
 	"os"
 )
 
-// fieldStart returns the offset in s of the field after fields separators, then skip bytes more when they fit.
-func fieldStart(s string, sep byte, fields, skip int) int {
-	end := len(s)
+func worth(s string, zero byte, least int) int {
+	keep := min(least, len(s))
 	p := 0
-	for fields > 0 && p < end {
-		q := p
-		for q < end && s[q] != sep {
-			q++
-		}
-		if q < end {
-			p = q + 1
-		} else {
-			p = q
-		}
-		fields--
+	for p < len(s) && s[p] >= zero && s[p] <= zero+9 {
+		p++
 	}
-	if end-p >= skip {
-		p += skip
+	for p > keep && s[p-1] == zero {
+		p--
 	}
 	return p
 }
 
 func main() {
-	s := ":ab"
-	if fieldStart(s[:3], ':', 1, 1) != 2 {
-		os.Exit(134) // C: abort()
+	const sum = "7300"
+	if worth(sum, '0', 1) != 2 {
+		os.Exit(134)
 	}
-	fmt.Printf("first: %d\n", fieldStart(s[:3], ':', 1, 1))
-
-	line := "alpha:beta:gamma:delta"
-	for f := 0; f <= 5; f++ {
-		for k := 0; k <= 3; k += 3 {
-			fmt.Printf("fields %d skip %d -> %d\n", f, k, fieldStart(line, ':', f, k))
-		}
+	if worth(sum, '0', 3) != 3 || worth(sum[:1], '0', 6) != 1 {
+		os.Exit(134)
 	}
-	// a window that ends before the line does: end inside the array
-	fmt.Printf("window -> %d\n", 6+fieldStart(line[6:12], ':', 2, 9))
+	const line = "3.1400 m, 20.0000 kg, .5"
+	for least := 0; least < 6; least += 2 {
+		a, b := 2+worth(line[2:8], '0', least), 13+worth(line[13:24], '0', least)
+		fmt.Printf("%d: %s and %s\n", least, line[:a], line[10:b])
+	}
+	fmt.Printf("%d %d\n", 5+worth(line[5:5], '0', 0), 13+worth(line[13:16], '0', 1))
 }

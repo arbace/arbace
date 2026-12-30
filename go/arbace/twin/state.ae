@@ -1,0 +1,88 @@
+(in-ns 'go.arbace.twin) (go/file "state.go" :imports [
+    [fmt "fmt"]
+    [os "os"]
+    [signal "os/signal"]
+    [strconv "strconv"]
+    [strings "strings"]
+    [sync "sync"]
+    [atomic "sync/atomic"]
+    [syscall "syscall"]
+    [time "time"]])
+
+;; A long run says how far it is, and ends by itself before the system ends it. With --state FILE a line is added to the file every two minutes: what each machine has run and the judge
+;; keeps of it, and then how many calls are compared, with the differences so far. With --most MIB the comparison gives up when the program's own memory has passed it: the machines at two
+;; thirds of it, as if the limit had come, and the comparison of what they left at the whole. With either, SIGTERM ends the machines so, and the comparison when it comes in its time. What was
+;; compared until then is told as ever, and Status is 4.
+
+(go/type pulse "pulse is one of these: a machine's, or the comparison's.\n" (struct
+    ^{:tag string} who
+    ^{:tag (* os/File)} f
+    ^{:tag int} most ; MiB, 0 for any
+    ^{:tag int32} heard ; the signals that came before it began
+    ^{:tag time/Time} last
+    ^{:tag int} mib)) ; at the last look
+
+(go/const every (* 2 time/Minute))
+(go/const outgrown "given up") ; why a run ended
+
+(go/var ^{:tag sync/Mutex} pulsing)
+(go/var ^{:tag atomic/Int32} signals) ; so many came
+
+
+(go/func heed "heed counts SIGTERM instead of ending at it.\n" []
+  (let [c (make (chan os/Signal) 4)]
+    (signal/Notify c syscall/SIGTERM)
+    (go ((fn []
+           (while true
+             (<- c)
+             (.Add signals 1)))))))
+
+
+(go/func reasoned "reasoned is why the comparison gave up.\n" ^string [^int most]
+  (if (> (.Load signals) 0)
+    (return "SIGTERM came")
+    (return (fmt/Sprintf "the program's own memory passed what --most allows (%d MiB)" most))))
+
+
+(go/func resident "resident is the program's own memory in MiB, without what the system can write back to a file; 0 where the system doesn't say.\n" ^int []
+  (let [(values b _) (os/ReadFile "/proc/self/status")]
+    (range [_ s (strings/Split (conv string b) "\n")]
+      (when [(values v ok) (strings/CutPrefix s "RssAnon:")] ok
+        (let [(values n _) (strconv/Atoi (strings/TrimSpace (strings/TrimSuffix v "kB")))]
+          (return (/ n 1024)))))
+
+    0))
+
+
+(go/func pulses "pulses is a pulse that writes to the file at path, if there is one.\n" [^string who ^string path ^int most] :results [(* pulse) error]
+  (let [p (addr (lit pulse :who who :most most :heard (.Load signals) :last (time/Now)))
+      ^{:tag error} err (zero error)]
+    (when (!= path "")
+      (set! (values (.-f p) err) (os/OpenFile path (bit-or os/O_WRONLY os/O_CREATE os/O_APPEND) 0644)))
+
+    (return p err)))
+
+
+(go/method over "over is whether the memory has passed its bound; say is what there is to tell, asked for when a line is due.\n" ^bool [^{:tag (* pulse)} p ^{:tag (func [] [string])} say]
+  (set! (.-mib p) (resident))
+  (let [over (or (> (.Load signals) (.-heard p)) (and (> (.-most p) 0) (> (.-mib p) (.-most p))))]
+    (when (and (!= (.-f p) nil) (or over (>= (time/Since (.-last p)) every)))
+      (.Lock pulsing)
+      (fmt/Fprintf (.-f p) "%s %s: %s; %d MiB\n" (.Format (.UTC (time/Now)) "15:04:05") (.-who p) (say) (.-mib p))
+      (.Unlock pulsing)
+      (set! (.-last p) (time/Now)))
+
+    over))
+
+
+(go/method outgrew "outgrew is whether the comparison has to give up, asked at each turn of its loop; at is how far it is in the two runs' events.
+" ^bool [^{:tag (* verdict)} v ^{:tag (array 2 int)} at ^int found]
+  (when (== (.-pulse v) nil)
+    (return false))
+
+  (inc! (.-turns v))
+  (when (or (!= (bit-and (.-turns v) (- (<< 1 16) 1)) 0) (not (.over (.-pulse v) (fn ^string [] (fmt/Sprintf "at the events %d and %d, %d calls of %d functions judged, %d differences by the path and %d of the judge's" (aget at 0) (aget at 1) (.-calls v) (len (.-of v)) found (len (.-bad v)))))))
+    (return false))
+
+  (set! (.-gave v) true)
+  true)

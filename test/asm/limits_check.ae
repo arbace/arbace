@@ -14,6 +14,8 @@
             [arbace.asm.coff :as coff]
             [arbace.asm.amd64.obj :as xobj]
             [arbace.asm.arm64.obj :as aobj]
+            [arbace.asm.link :as ld]
+            [arbace.asm.obj :as o]
             [arbace.asm.riscv64.obj :as robj]))
 
 (defn- hex [bs] (str/join (map #(format "%02x" (bit-and (long %) 255)) bs)))
@@ -38,7 +40,8 @@
 
 (defn- data
   "The first section with bytes of the file of the line's statements: SIZE:HEX of its first 24 bytes; a common symbol's size and
-  alignment when no section has any. Its relocations after it, OFFSET=SECTION+PLACE each (a symbol without a section by its name)."
+  alignment when no section has any. Its relocations after it, OFFSET=SECTION+PLACE each (a symbol without a section, or a weak one, by
+  its name)."
   [arch line ^String path]
   (spit path (str (str/replace line "; " "\n") "\n"))
   (let [r ((objects arch) path)]
@@ -48,7 +51,7 @@
           c (first (filter #(= elf/SHN_COMMON (:shndx %)) (:symbols o)))]
       (cond s (str/join " " (cons (str (:size s) ":" (hex (take 24 (:data s))))
                                   (for [r (sort-by :offset (filter #(= (:name s) (:section %)) (:relocs o)))
-                                        :let [y (nth (:symbols o) (:sym r)) in (when (< 0 (long (:shndx y)) (count (:sections o))) (:name (nth (:sections o) (:shndx y))))]]
+                                        :let [y (nth (:symbols o) (:sym r)) in (when (and (< 0 (long (:shndx y)) (count (:sections o))) (not= elf/STB_WEAK (:bind y))) (:name (nth (:sections o) (:shndx y))))]]
                                     (str (:offset r) "=" (or in (:name y)) "+" (+ (long (:addend r)) (if in (long (:value y)) 0))))))
             c (str "common " (:size c) " " (:value c))
             :else "0:"))))
@@ -100,6 +103,327 @@
    ["Mach-O, 253 sections" "253" #(text-sections :macho 252 path)] ["Mach-O, 254 sections" "254" #(text-sections :macho 253 path)]
    ["Mach-O, 255 sections" "-" #(text-sections :macho 254 path)]]))
 
+(def ^:private own-lines
+  "Files whose object was wrong without a word (kernel-obj-read-1226): [the statements, what the object has or `-`]. From GNU as's manual and the ELF gABI, not from a tool's answer. The object
+  is GNU as's, by own-line: each section with contents of the file's own as NAME:HEX, or NAME/SIZE without contents, with >NAME behind the section it is about."
+  [
+   [".fill 1, 8, -1" ".text:ffffffff00000000"]
+   [".fill 1, 6, 0x1122334455667788" ".text:887766550000"]
+   [".fill 2, 3, 0x11223344" ".text:443322443322"]
+   [".bss; .byte 0; .quad 0; .balign 16; .zero 3" ".bss/19"]
+   [".bss; .byte 1" "-"]
+   ;; not built in the gas mode, and said so: LLVM's mode has it (LLVM's test LFI/abi-note, bin/repr-asm encode-check)
+   [".section .a, \"aG\", @progbits, .a, comdat; .byte 1" "-"]
+   [".bss; .quad x" "-"]
+   [".bss; .fill 2, 1, 7" "-"]
+   [".bss; nop" "-"]
+   [".section .s, \"aw\", @nobits; .byte 0; .balign 8, 1" "-"]
+   [".section .a, \"a\"; .byte 1; .section .a, \"aw\"; .byte 2" "-"]
+   [".section .a, \"a\"; .byte 1; .section .a; .byte 2; .section .a, \"a\", @progbits; .byte 3" ".a:010203"]
+   [".section .a, \"aw\", @nobits; .zero 1; .section .a, \"aw\", @progbits; .byte 0" "-"]
+   [".section .text.a, \"a\"; .byte 1" ".text.a:01"]
+   [".section .p, \"ax\"; nop; .section .q, \"ax\"; ret; .section .o, \"ao\", @progbits, .p; .byte 1; .section .o, \"ao\", @progbits, .q; .byte 2; .section .o, \"ao\", @progbits, .p; .byte 3" ".p:90 .q:c3 .o:0103>.p .o:02>.q"]
+   [".comm c, 8, 8; c: ret" "-"]
+   [".comm c, 8, 8; .comm c, 16, 8; ret" "-"]
+   [".comm c, 8, 8; .comm c, 8, 8; ret" ".text:c3"]
+   ["ds jne f; cs jmp f" ".text:3e0f85000000002ee900000000"]
+   [".code16gcc; leave; enter $4, $0; .code16; leave; leavel" ".text:66c966c8040000c966c9"]
+   ["movb $0x1ff, %al" "-"]
+   ["push $0x80000000" "-"]
+   ["andl $~0x80000000, %eax; cmp $0xffffffff, %eax; movw $-1, %ax" ".text:25ffffff7f83f8ff66b8ffff"]
+   [".quad 1<<64" "-"]
+   [".file 0 \"/b\" \"x.c\"; .loc 0 5 0 view .LA; .pushsection .u, \"ax\"; .loc 0 9 0 view .LU; nop; .popsection; .loc 0 6 0 view .LB; nop; .section .debug_info, \"\", @progbits; .byte .LA, .LB, .LU" ".text:90 .u:90 .debug_info:000100 .debug_line:540000000500080025000000010101fb0e0d00010101010000000100000101011f010000000002011f020f0100000000000400000902000000000000000016130201000101040000090200000000000000001a0201000101 .debug_line_str:2f6200782e6300"]
+   [".file 0 \"/b\" \"x.c\"; .loc 0 5 0 view .LA; nop; .loc 0 6 0 view .LB; .p2align 4; .loc 0 7 0 view .LC; .p2align 4; .loc 0 8 0 view .LD; nop; .section .debug_info, \"\", @progbits; .byte .LA, .LB, .LC, .LD, .LD+1" ".text:900f1f400066662e0f1f84000000000090 .debug_info:0000000102 .debug_line:430000000500080025000000010101fb0e0d00010101010000000100000101011f010000000002011f020f010000000000040000090200000000000000001621e5130201000101 .debug_line_str:2f6200782e6300"]
+   [".file 0 \"/b\" \"x.c\"; .loc 0 5 1 view -0; .loc 0 6 2 view .LA; .loc 0 6 2 is_stmt 0 view .LB; nop; .loc 0 7 5 discriminator 2 view .LC; .loc 0 8 1 view -0; .loc 0 9 1 view .LD; nop; .section .debug_info, \"\", @progbits; .byte .LA, .LB, .LC, .LD; .uleb128 .LB" ".text:9090 .debug_info:0102000102 .debug_line:5d0000000500080025000000010101fb0e0d00010101010000000100000101011f010000000002011f020f010000000000040005010009020000000000000000160502130601050500020402210501000902000000000000000013130201000101 .debug_line_str:2f6200782e6300"]
+   [".file 1 \"x.c\"; nop" ".text:90"]
+   [".file 0 \"/b\" \"x.c\"; .loc 0 5; nop; .loc 0 6; .skip 17; nop; .section .debug_info; .byte 0" ".text:90000000000000000000000000000000000090 .debug_info:00 .debug_line:420000000500080025000000010101fb0e0d00010101010000000100000101011f010000000002011f020f010000000000040000090200000000000000001608210201000101 .debug_line_str:2f6200782e6300"]
+   [".set R, %zmm1; vmovdqu8 (%rax), R{%k1}{z}; vmovdqu8 (%rax), %zmm1{%k1}{z}" ".text:62f17fc96f0862f17fc96f08"]
+   ["{load} mov %eax, %ebx; {store} mov %eax, %ebx; {load} add %rax, %rbx; {load} mov (%rax), %ebx" ".text:8bd889c34803d88b18"]
+   ["{store} movaps %xmm1, %xmm2; {store} vmovups %zmm1, %zmm2{%k1}; {load} vmovaps %xmm8, %xmm0; {store} movq %xmm1, %xmm2" ".text:0f29ca62f17c4911cac4c17828c0660fd6ca"]
+   ["bnd jmp f; f:" "-"]
+   ["bnd; ret" "-"]
+   ["bnd add %eax, %ebx" "-"]
+   ["rex.w nop; rex.W; rex nop; rex.w call *(%rax); rex.wb movss %xmm0, (%rax); rex.r add %eax, %ebx" ".text:489048409048ff10f3490f11004401c3"]
+   ["movsxd %eax, %rbx; movsxd (%rax), %rbx" ".text:4863d8486318"]
+   ["1: loopl 1b; loopq 1b; loopel 1b" ".text:67e2fde2fb67e1f8"]
+   [".macro ADD a:vararg; .byte 7; .endm; add %eax, %ebx" ".text:07"]
+   [".cfi_sections .debug_frame; .cfi_startproc; .skip 4; .cfi_def_cfa_offset 16; .cfi_offset 3, -16; .skip 4; .cfi_endproc; .cfi_startproc; .skip 4; .cfi_endproc" ".text:000000000000000000000000 .debug_frame:14000000ffffffff01000178100c070890010000000000001c0000000000000000000000000000000800000000000000440e108302000000140000000000000000000000000000000400000000000000"]
+   [".cfi_startproc; nop; .cfi_offset eflags, -8; .cfi_endproc" ".text:90 .eh_frame:1400000000000000017a5200017c08011b0c040488010000100000001c000000000000000100000000418902 .rel.eh_frame:2000000002010000" :i386]
+;; obj-read-4 (main's GNU as for x86-64, kernel-obj-read-1226): the accumulator second; .lbss made though empty; an object's own name in the table's order
+   ["{load} xchg %ax, %bx; {store} xchg %rbx, %rax; {load} xchg %al, %bl" ".text:6687d84887d886d8"]
+   [".largecomm x, 70000, 32; .globl y; .largecomm y, 8; .quad x" ".text .rela.text .data .bss .lbss" :section-names]
+   [".section .m, \"aM\",@progbits,16; .La: .quad 1,2; .Lb: .quad 3,4; .text; leaq .Lb(%rip), %rax; leaq .La(%rip), %rax; f: leaq .Lb(%rip), %rax" "f .Lb .La" :order]
+   [".section .m, \"aM\",@progbits,16; .La: .quad 1,2; .Lb: .quad 3,4; .text; leaq .Lb(%rip), %rax; .type .La, @object; f: leaq .La(%rip), %rax" ".La f .Lb" :order]
+   [".section .m, \"aM\",@progbits,16; .La: .quad 1,2; .Lb: .quad 3,4; .text; leaq .Lb(%rip), %rax; .set z, .La; f: leaq .La(%rip), %rax" "z .La f .Lb" :order]
+   [".section .m, \"aM\",@progbits,16; .La: .quad 1,2; .Lb: .quad 3,4; .text; leaq .Lb(%rip), %rax; .set z, .Lb-.La; f: leaq .La(%rip), %rax" "z f .Lb .La" :order]
+   [".set r, %rdi; .set k, .-.; .globl f; f: movq r, %rax" "k f" :order]
+   [".cfi_sections .eh_frame, .debug_frame; f: .cfi_startproc; leaq 8(%rax), %rax; .cfi_endproc" ".text .data .bss .debug_line .rela.debug_line .debug_line_str .debug_info .rela.debug_info .debug_abbrev .debug_aranges .rela.debug_aranges .debug_str .eh_frame .rela.eh_frame .debug_frame .rela.debug_frame" :g5-section-names]
+   ["{load} pextrw $1, %xmm1, %eax; {store} pextrw $1, %xmm1, %eax; {load} xchg %eax, %ebx; {store} xchg %eax, %ebx; {load} test %eax, %ebx; {store} test %eax, %ebx; {store} vmovq %xmm1, %xmm2; {load} movd %xmm1, %eax" ".text:660fc5c101660f3a15c80187d887c385d885c3c5f9d6ca660f7ec8"]
+   [".largecomm x, 70000, 32" "x:1,1@large+32/70000" :symbols]
+   [".if 0; .if (); .endif; nop; .endif; ret" ".text:c3"] [".if 1; ret; .elseif (); nop; .endif" ".text:c3"] [".if 1; .if 0; .if (; .else; nop; .endif; .else; ret; .endif; .else; nop; .endif" ".text:c3"]
+   [".if 0; .ifc a; .endif; .endif" "-"] [".if 0; .elseif (); .endif" "-"] [".if 0; .ifdef (; .endif; .endif" "-"]
+   ;; (where a `/` begins a comment for x86-64: at a statement's start, behind its labels, one or two of them; a macro's argument has them, any other place refuses two. GNU as 2.45.1's answers)
+   [".byte 1; / .byte 2; k: // .byte 5; // .byte 6; 1: j:/ .byte 7; .byte 8 / 2" ".text:0104"]
+   [".macro m a, b; .ascii \"[\\a|\\b]\"; .endm; m // 2; m 1, 2 // 3; m \"x\" // y; m / 2" ".text:5b2f2f327c5d5b317c322f2f335d5b787c2f2f795d5b2f327c5d"]
+   ["nop // x" "-"] ["nop / x" "-"] [".byte 8 // 2" "-"] [".if 1 // x; .byte 3; .endif" "-"] [".macro n / y; .endm" "-"]
+   ;; (own rows end)
+   ])
+
+(def ^:private measured-lines
+  "As own-lines, with a third word :sections (NAME:TYPE,FLAGS,ENTSIZE of each) or :symbols (NAME:BIND,TYPE@SECTION+VALUE/SIZE of each) for what is shown. The answers are GNU as 2.45.1's
+  for aarch64, asked for what every ELF target of it shares: macros, conditionals, sections, symbols, frames (obj-read-2 asks x86's)."
+  [
+   [".macro m a:vararg; .ascii \"[\\a]\"; .endm; m 1,2, 3 ,4; m a  b , x + 1" ".text:5b312c322c332c345d5b6120622c782b315d"]
+   [".ifc a  b,a b; .byte 1; .endif; .ifc a+b,a + b; .byte 2; .endif; .ifnc a b,ab; .byte 3; .endif" ".text:010203"]
+   [".macro m a b; .ascii \"[\\a|\\b]\"; .endm; m a=1, b=2; m b=1, a=2; m \"q=1\", (q=2)" ".text:5b317c325d5b327c315d5b713d317c28713d32295d"]
+   [".macro m a b; .ascii \"[\\a|\\b]\"; .endm; m q=1" "-"]
+   [".macro m a b; .ascii \"[\\a|\\b]\"; .endm; m a=1, 2" "-"]
+   [".macro m a a; .byte \\a; .endm; m 1" "-"]
+   [".macro m w; .byte 1; .endm; m 5+w=1" "-"]
+   [".macro m w; .byte 1; .endm; m <w=1" "-"]
+   [".macro m w; .byte 1; .endm; m 5 =1" "-"]
+   [".macro m w x; .byte 1; .endm; m 5, =1" "-"]
+   [".macro m w x; .byte 1; .endm; m w=1,," "-"]
+   [".macro m w:vararg; .byte 1; .endm; m -w=1" "-"]
+   [".macro m w=5 6; .byte 1; .endm" "-"]
+   [".macro m w=5,; .byte 1; .endm" "-"]
+   [".macro m w,,x; .byte 1; .endm" "-"]
+   [".macro m w:vararg, x; .byte 1; .endm" "-"]
+   [".macro m (w); .byte 1; .endm" "-"]
+   [".macro m w \"x\"; .byte 1; .endm" "-"]
+   [".macro m w:want; .byte 1; .endm" "-"]
+   [".macro m w=(5, 6); .byte 1; .endm" "-"]
+   [".macro m , , w; .byte 1; .endm" "-"]
+   [".macro m w:req; .byte 1; .endm; m w=" "-"]
+   [".macro m w:req; .byte 1; .endm; m \"\"" "-"]
+   [".irp 5, 6; .byte 1; .endr" "-"]
+   [".macro m a b; .byte \\a; .endm; m 3, 4," ".text:03"]
+   [".irp a,1,2,; .byte 7; .endr" ".text:0707"]
+   [".irpc a; .byte 7; .endr" ".text:07"]
+   [".macro m; .if 1; .byte 1; .endm; m; .endif" "-"]
+   [".fill 3,,2; .byte 1" ".text:01"]
+   [".byte 1; .balignw 4, 0x1234" "-"]
+   ["a: .byte 1; .data; b: .byte 2; .text; .org b" "-"]
+   [".p2align 2, 0, 3, 4" "-"]
+   [".skip 1, 2, 3" "-"]
+   [".fill 1, 1, 1, 1" "-"]
+   [".comm c, 8, 8, 8" "-"]
+   ["a: .byte 1; .size a, 1, 2" "-"]
+   ["a: .byte 1; .type a, @object, 2" "-"]
+   ["a: .byte 1; .previous x" "-"]
+   ["y == 3; .byte y; y = 4" "-"]
+   [".ident \"a\", \"b\"" ".comment:0061006200"]
+   [".section .r, \"aM\", @progbits, 4; .long 1; .section .r, \"aM\", @progbits, 8; .quad 1" "-"]
+   [".section .r, \"a\", @progbits, 4; .long 1" "-"]
+   [".cfi_startproc; .skip 4; .cfi_offset 3, -12; .skip 4; .cfi_endproc" "-"]
+   [".cfi_startproc; .skip 4; .cfi_restore_state; .cfi_endproc" "-"]
+   [".cfi_startproc; .skip 4" "-"]
+   [".cfi_startproc; .skip 4; .data; .cfi_endproc" "-"]
+   [".section .text.a, \"a\"; .byte 1; .section .data..a, \"a\"; .byte 1; .section .init_array.5, \"aw\", @progbits; .quad 1; .section .bss..a, \"a\"; .zero 1" ".text.a:1,6,0 .data..a:1,3,0 .init_array.5:14,3,8 .bss..a:8,3,0" :sections]
+   [".section .foo, \"aS\", @progbits, 2; .hword 0; .section .fin, \"aS\", @progbits; .byte 0; .section .init_array, \"aw\", @init_array; .quad 0" ".foo:1,22,2 .fin:1,22,1 .init_array:14,3,8" :sections]
+   [".section .plt; .byte 0; .section .got; .byte 0; .section .noinit; .zero 1; .section .persistent; .byte 0; .section .gnu.linkonce.b.x; .zero 1; .section .note.GNU-stack; .byte 0" ".plt:1,6,0 .got:1,3,0 .noinit:8,3,0 .persistent:1,3,0 .gnu.linkonce.b.x:8,3,0 .note.GNU-stack:1,0,0" :sections]
+   [".set a, b; .set b, c; .set c, 7; .byte a; .set c, 8; .byte a" "a:0,0@abs+7/0 b:0,0@abs+7/0 c:0,0@abs+8/0" :symbols]
+   ["l: .byte 0; .set a, l; .type l, @object; .size l, 1" "l:0,1@.text+0/1 a:0,0@.text+0/0" :symbols]
+   [".set a, l; l: .byte 0; .type l, @object; .size l, 1" "a:0,1@.text+0/1 l:0,1@.text+0/1" :symbols]
+   ["l: .byte 0; .type l, @function; .type l, @object" "l:0,1@.text+0/0" :symbols]
+   [".local a; .quad a; .size c, 4; ..x: .byte 1" "a:1,0@und+0/0 c:1,0@und+0/4" :symbols]
+   [".section .t, \"axG\", @progbits, g, comdat; .byte 1; m: .byte 2" "m:0,0@.t+1/0 g:0,0@.group+0/0" :symbols]
+   [".macro Foo a; .byte \\a; .endm; foo 1; FOO 2; Foo 3" ".text:010203"]
+   [".macro Foo; .byte 1; .endm; .macro foo; .byte 2; .endm" "-"]
+   [".macro Foo; .byte 1; .endm; .purgem foo; foo" "-"]
+   [".macro nop; .byte 7; .endm; NOP; nop" ".text:0707"]
+   [".macro m a b; .byte 1; .endm; m = 5; .byte m; m 3" ".text:0501"]
+   [".macro m a b; .byte 1; .endm; m==5; .byte m" ".text:05"]
+   [".extern foo; .extern a, b; .byte 1" ".text:01"]
+   [".base64 \"QUJD\"; .base64 \"AAEC/+8=\"; .base64 \"QQ==\", \"QUI=\"" ".text:414243000102ffef414142"]
+   [".base64 \"QQ==QUJD\"" "-"]
+   [".base64 \"QU JD\"" "-"]
+   [".version \"a\"; .version \"bcde\"" ".note:020000000000000001000000610000000500000000000000010000006263646500000000"]
+   [".section .a, \"a\", @progbits, unique, 1; .byte 1; .section .a, \"a\", @progbits, unique, 2; .byte 2; .section .a, \"a\", @progbits, unique, 1; .byte 3" ".a:0103 .a:02"]
+   [".section .foo, \"a\", @0x7ffffff0; .byte 1; .section .bar, \"0x2\", @progbits; .byte 2" ".foo:2147483632,2,0 .bar:1,2,0" :sections]
+   [".type b, @gnu_unique_object; .globl b; b: .byte 1; .size b, 1" "b:10,1@.text+0/1" :symbols]
+   [".file 0 \"/b\" \"x.c\"; .loc 0 6 0 view .LA; .loc 0 7 0 view 0; nop" "-"]
+   [".file 1 \"x.c\"; .loc 1 5 0 view 3; nop" "-"]
+   [".file 1 \"x.c\"; .file 3 \"y.c\"; .loc 3 1; nop" "-"]
+   [".file 1 \"x.c\"; .file 1 \"y.c\"" "-"]
+   [".file 0 \"/b\" \"x.c\"; .loc 0 5; nop; .section .debug_line; .byte 1" "-"]
+   ["# 1 \"a/b.S\"; nop; # 7 \"./inc/c.h\" 1; nop; nop; # 2 \"a/b.S\" 2; nop; .section .t, \"ax\"; nop; .text; nop; # 3 \"/abs/d.S\"; nop; # 4 \"e.S\"; nop" ".debug_line:7f0000000500080045000000010101fb0e0d00010101010000000100000101011f040000000000000000000000000000000002011f020f0500000000010000000001000000000200000000030000000000000902000000000000000001040226210401037a202404031d04042102010001010009020000000000000000150201000101" :g5-line]
+   ["# 1 \"a/b.S\"; leaq 8(%rax), %rax; # 7 \"./inc/c.h\" 1; leaq 8(%rax), %rax; leaq 8(%rax), %rax; # 2 \"a/b.S\" 2; leaq 8(%rax), %rax; .section .t, \"ax\"; leaq 8(%rax), %rax; .text; leaq 8(%rax), %rax; # 3 \"/abs/d.S\"; leaq 8(%rax), %rax; # 4 \"e.S\"; leaq 8(%rax), %rax" ".debug_line_str:2f640061002e2f696e63002f61627300622e5300632e6800642e5300652e5300 .debug_info:1f00000005000108000000000100000000000000000000000000000000000000000180 .debug_abbrev:01110010175517030e1b0e250e1305000000 .debug_aranges/16:3c00000002000000000008000000000000000000000000001c000000000000000000000000000000040000000000000000000000000000000000000000000000 .debug_str:612f622e53002f6400474e5520415320322e34352e3100 .debug_rnglists:1d00000005000800000000000700000000000000001c0700000000000000000400" :g5]
+   [".rept 2; nop; nop; .endr; .irp x,1,2; nop; .endr; nop" ".debug_line:48000000050008002a000000010101fb0e0d00010101010000000100000101011f010000000002011f020f0200000000000000000000000902000000000000000013211f2123300201000101" :g5-line]
+   [".macro A; nop; nop; .endm; .macro B; A; nop; .endm; B; A; A; .rept 2; A; .endr; nop" ".debug_line:47000000050008002a000000010101fb0e0d00010101010000000100000101011f010000000002011f020f020000000000000000000000090200000000000000001a3d2f304c0201000101" :g5-line]
+   [".macro A; .rept 2; nop; nop; .endr; nop; .endm; A; nop; .rept 2; .irp x,1,2; nop; .byte \\x; nop; .endr; A; nop; .endr" ".debug_line:50000000050008002a000000010101fb0e0d00010101010000000100000101011f010000000002011f020f02000000000000000000000009020000000000000000195923301e3022591b301e3022590201000101" :g5-line]
+   ["# 5 \"a.S\"; .rept 2; nop; # 50 \"b.h\" 1; nop; # 7 \"a.S\" 2; nop; .endr; nop" ".debug_line:5e000000050008002f000000010101fb0e0d00010101010000000100000101011f010000000002011f020f030000000000000000000000000000000009020000000000000000170402032c2004010355201f0402032c200401035520250201000101" :g5-line]
+   ["# 5 \"a.S\"; .macro A; nop; # 50 \"a.S\"; nop; .endm; nop; A; # 9 \"a.S\"; nop" ".debug_line:49000000050008002a000000010101fb0e0d00010101010000000100000101011f010000000002011f020f020000000000000000000000090200000000000000000333012103542e0201000101" :g5-line]
+   ["nop; /* a; b */ nop; nop /* c; d */; nop" ".debug_line:46000000050008002a000000010101fb0e0d00010101010000000100000101011f010000000002011f020f02000000000000000000000009020000000000000000012122220201000101" :g5-line]
+   ["# 0 \"z.S\"; nop;.section .t,\"ax\";nop;.text;nop; nop; # 20; nop; # 30 \"a.S\" 1 3 4; nop; .data; .ascii \"#/*\\\"\"; .text; nop" ".debug_line:50000000050008002f000000010101fb0e0d00010101010000000100000101011f010000000002011f020f030000000000000000000000000000000009020000000000000000132f220402031920240201000101" :g5-line]
+   ["# 1 \"a.S\"; nop; .section .t, \"ax\"; # 1 \"x/b.S\"; nop; .text; # 1 \"y/c.S\"; nop" ".debug_line:6b000000050008003c000000010101fb0e0d00010101010000000100000101011f0300000000000000000000000002011f020f040000000000000000000000000000010000000002000902000000000000000001040220020100010104030009020000000000000000010201000101" :g5-line]
+   ["# 1 \"a.S\"; nop; .section .t, \"ax\"; # 1 \"x/b.S\"; nop; .text; # 1 \"y/c.S\"; nop" ".debug_line:5a00000004002d000000010101fb0e0d0001010101000000010000017900780000612e5300000000632e5300010000622e530002000000000902000000000000000001040220020100010104030009020000000000000000010201000101" :g4-line]
+   ["# 1 \"a.S\"; nop; .section .t, \"ax\"; # 1 \"x/b.S\"; nop; .text; # 1 \"y/c.S\"; nop" ".debug_line:5900000003002c0000000101fb0e0d0001010101000000010000017900780000612e5300000000632e5300010000622e530002000000000902000000000000000001040220020100010104030009020000000000000000010201000101" :g3-line]
+   [".type a, @function; a: leaq 8(%rax), %rax; .globl z; .type c, @function; .set c, a; .size c, 4; .weak w; .type w, @function; w: leaq 8(%rax), %rax; .size w, 4; .type .Ll, @function; .Ll: leaq 8(%rax), %rax; .size .Ll, 4; .data; .type z, @function; z: .long 1; .size z, 4; .text; .set r, %rdi; .type o, @object; o: leaq 8(%rax), %rax; .size o, 4" ".debug_line_str:2f6400662e7300 .debug_info:66000000050001080000000001000000000000000000000000100000000000000000000000000180020000000001680000000000000000040200000000006800000000000000000402000000000068000000000000000004020000000000680000000000000000040300 .debug_abbrev:01110110171101120f030e1b0e250e13050000022e00030e3f0c49151101120f0000033b00000000 .debug_aranges/16:2c0000000200000000000800000000000000000000000000100000000000000000000000000000000000000000000000 .debug_str:662e73002f6400474e5520415320322e34352e31007a00630077002e4c6c00" :g5]
+   [".type a, @function; a: leaq 8(%rax), %rax; .globl z; .type c, @function; .set c, a; .size c, 4; .weak w; .type w, @function; w: leaq 8(%rax), %rax; .size w, 4; .type .Ll, @function; .Ll: leaq 8(%rax), %rax; .size .Ll, 4; .data; .type z, @function; z: .long 1; .size z, 4; .text; .set r, %rdi; .type o, @object; o: leaq 8(%rax), %rax; .size o, 4" ".debug_line+34:.debug_line_str+0 .debug_line+44:.debug_line_str+3 .debug_line+49:.debug_line_str+3 .debug_line+57:.text+0 .debug_info+8:.debug_abbrev+0 .debug_info+13:.debug_line+0 .debug_info+17:.text+0 .debug_info+26:.debug_str+0 .debug_info+30:.debug_str+4 .debug_info+34:.debug_str+7 .debug_info+41:.debug_str+21 .debug_info+47:z+0 .debug_info+57:.debug_str+23 .debug_info+63:.text+0 .debug_info+73:.debug_str+25 .debug_info+79:w+0 .debug_info+89:.debug_str+27 .debug_info+95:.text+8 .debug_aranges+6:.debug_info+0 .debug_aranges+16:.text+0" :g5-relocs]
+   [".globl f; .type f, @function; f: leaq 8(%rax), %rax; .size f, 4; .section .t, \"ax\"; leaq 8(%rax), %rax" ".debug_line_str:2f6400662e7300 .debug_info:30000000050001080000000001000000000000000000000000000000000000000001800200000000320000000000000000040300 .debug_abbrev:01110110175517030e1b0e250e13050000022e00030e3f1949151101120f0000033b00000000 .debug_aranges/16:3c000000020000000000080000000000000000000000000004000000000000000000000000000000040000000000000000000000000000000000000000000000 .debug_str:662e73002f6400474e5520415320322e34352e31006600 .debug_rnglists:1d0000000500080000000000070000000000000000040700000000000000000400" :g5]
+   [".globl f; .type f, @function; f: leaq 8(%rax), %rax; .size f, 4; .section .t, \"ax\"; leaq 8(%rax), %rax" ".debug_info:2f0000000400000000000801000000000000000000000000000000000000000001800200000000310000000000000000040300 .debug_abbrev:01110110175517030e1b0e250e13050000022e00030e3f1949151101120f0000033b00000000 .debug_aranges/16:3c000000020000000000080000000000000000000000000004000000000000000000000000000000040000000000000000000000000000000000000000000000 .debug_str:662e73002f6400474e5520415320322e34352e31006600 .debug_ranges/16:ffffffffffffffff0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000" :g4]
+   [".globl f; .type f, @function; f: leaq 8(%rax), %rax; .size f, 4; .section .t, \"ax\"; leaq 8(%rax), %rax" ".debug_info:3700000003000000000008010000000000000000000000000000000000000000018002000000000139000000000000000000000000000000000300 .debug_abbrev:01110110065506030e1b0e250e13050000022e00030e3f0c4915110112010000033b00000000 .debug_aranges/16:3c000000020000000000080000000000000000000000000004000000000000000000000000000000040000000000000000000000000000000000000000000000 .debug_str:662e73002f6400474e5520415320322e34352e31006600 .debug_ranges/16:ffffffffffffffff0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000" :g3]
+   [".globl f; .type f, @function; f: leaq 8(%rax), %rax; .size f, 4; .section .t, \"ax\"; leaq 8(%rax), %rax" ".debug_line+34:.debug_line_str+0 .debug_line+44:.debug_line_str+3 .debug_line+49:.debug_line_str+3 .debug_line+57:.text+0 .debug_line+74:.t+0 .debug_info+8:.debug_abbrev+0 .debug_info+13:.debug_line+0 .debug_info+17:.debug_rnglists+12 .debug_info+21:.debug_str+0 .debug_info+25:.debug_str+4 .debug_info+29:.debug_str+7 .debug_info+36:.debug_str+21 .debug_info+41:f+0 .debug_aranges+6:.debug_info+0 .debug_aranges+16:.text+0 .debug_aranges+32:.t+0 .debug_rnglists+13:.text+0 .debug_rnglists+23:.t+0" :g5-relocs]
+   [".globl f; .type f, @function; f: leaq 8(%rax), %rax; .size f, 4; .section .t, \"ax\"; leaq 8(%rax), %rax" ".debug_line+40:.text+0 .debug_line+57:.t+0 .debug_info+6:.debug_abbrev+0 .debug_info+12:.debug_line+0 .debug_info+16:.debug_ranges+0 .debug_info+20:.debug_str+0 .debug_info+24:.debug_str+4 .debug_info+28:.debug_str+7 .debug_info+35:.debug_str+21 .debug_info+40:f+0 .debug_aranges+6:.debug_info+0 .debug_aranges+16:.text+0 .debug_aranges+32:.t+0 .debug_ranges+16:.text+0 .debug_ranges+24:.text+4 .debug_ranges+32:.t+0 .debug_ranges+40:.t+4" :g4-relocs]
+   [".globl f; .type f, @function; f: leaq 8(%rax), %rax; .size f, 4; .section .t, \"ax\"; leaq 8(%rax), %rax" ".debug_line+39:.text+0 .debug_line+56:.t+0 .debug_info+6:.debug_abbrev+0 .debug_info+12:.debug_line+0 .debug_info+16:.debug_ranges+0 .debug_info+20:.debug_str+0 .debug_info+24:.debug_str+4 .debug_info+28:.debug_str+7 .debug_info+35:.debug_str+21 .debug_info+41:f+0 .debug_info+49:f+4 .debug_aranges+6:.debug_info+0 .debug_aranges+16:.text+0 .debug_aranges+32:.t+0 .debug_ranges+16:.text+0 .debug_ranges+24:.text+4 .debug_ranges+32:.t+0 .debug_ranges+40:.t+4" :g3-relocs]
+   [".type f0, @function; f0: leaq 8(%rax), %rax; .size f0, 4; .type f1, @function; f1: leaq 8(%rax), %rax; .size f1, 4; .type f2, @function; f2: leaq 8(%rax), %rax; .size f2, 4; .type f3, @function; f3: leaq 8(%rax), %rax; .size f3, 4; .type f4, @function; f4: leaq 8(%rax), %rax; .size f4, 4; .type f5, @function; f5: leaq 8(%rax), %rax; .size f5, 4; .type f6, @function; f6: leaq 8(%rax), %rax; .size f6, 4; .type f7, @function; f7: leaq 8(%rax), %rax; .size f7, 4; .type f8, @function; f8: leaq 8(%rax), %rax; .size f8, 4; .skip 400" ".debug_line_str:2f6400662e7300 .debug_info:b7000000050001080000000001000000000000000000000000b40300000000000000000000000001800200000000b9010000000000000000040200000000b9010000000000000000040200000000b9010000000000000000040200000000b9010000000000000000040200000000b9010000000000000000040200000000b9010000000000000000040200000000b9010000000000000000040200000000b9010000000000000000040200000000b9010000000000000000040300 .debug_abbrev:01110110171101120f030e1b0e250e13050000022e00030e49151101120f0000033b00000000 .debug_aranges/16:2c0000000200000000000800000000000000000000000000b40100000000000000000000000000000000000000000000 .debug_str:662e73002f6400474e5520415320322e34352e3100663000663100663200663300663400663500663600663700663800" :g5]
+   ["leaq 8(%rax), %rax; .file 1 \"d/x.c\"; leaq 8(%rax), %rax; .loc 1 5; leaq 8(%rax), %rax" ".debug_line_str:2f64006400782e6300 .debug_info:240000000500010800000000010000000000000000000000000c0000000000000000000000000180 .debug_abbrev:01110010171101120f030e1b0e250e1305000000 .debug_aranges/16:2c00000002000000000008000000000000000000000000000c0000000000000000000000000000000000000000000000 .debug_str:642f782e63002f6400474e5520415320322e34352e3100" :g5]
+   [".data; .long 1" "" :g5]
+   [".data; .long 1" "" :g5-line]
+   ["leaq 8(%rax), %rax; .section .debug_info; .long 1" ".debug_info:01000000 .debug_line_str:2f6400662e7300" :g5]
+   [".globl f; f: .long 7; .symver f,f@@V1,remove; .quad f" "f@@V1:1,0@.text+0/0" :symbols]
+   [".globl f,g; f: .long 7; .symver f,f@V1; g: .long 7; .symver g,g@V1; .symver f,f@V2; .symver g,g@V2; h: .long 7; .quad z" "h:0,0@.text+8/0 f:1,0@.text+0/0 g:1,0@.text+4/0 z:1,0@und+0/0 f@V2:1,0@.text+0/0 f@V1:1,0@.text+0/0 g@V2:1,0@.text+4/0 g@V1:1,0@.text+4/0" :symbols]
+   [".symver g,g@V1; .symver g,g@V2; .quad g" "-" :symbols]
+   [".symver f, \"f@V1\"; .quad f" "f@V1:1,0@und+0/0" :symbols]
+   [".globl f; f: .long 7; .symver f,f@V1,foo" "-" :symbols]
+   [".weak g; .symver g,g@V1; .quad g" "g@V1:2,0@und+0/0" :symbols]
+   [".comm f,8,8; .symver f,f2@V1" "-" :symbols]
+   [".globl f; .symver f,f@V1,local; f: .long 7" "f:0,0@.text+0/0 f@V1:1,0@.text+0/0" :symbols]
+   [".globl f; .hidden f; .symver f,f2@V1; f: .long 7" "f:1,0@.text+0/0 f2@V1:1,0@.text+0/0" :symbols]
+   [".globl f; f: .long 7; .symver f,f@@V1; .symver f,h@V0; .quad f" "f:1,0@.text+0/0 h@V0:1,0@.text+0/0 f@@V1:1,0@.text+0/0" :symbols]
+   [".globl f; f: .long 7; .symver f,f@@@V1; .symver g,g@@@V1; .quad g; .quad f" "f@@V1:1,0@.text+0/0 g@V1:1,0@und+0/0" :symbols]
+   ["f: .long 7; .symver f,f2@V1; .quad f" "f:0,0@.text+0/0 f2@V1:0,0@.text+0/0" :symbols]
+   [".globl f; .type f,@function; f: .long 7; .size f,4; .symver f,f@@V1; .symver f,f2@V1,local; .quad f" "f:0,2@.text+0/4 f2@V1:1,2@.text+0/4 f@@V1:1,2@.text+0/4" :symbols]
+   [".globl f; f: .long 7; .symver f,f2@V1,hidden" "f:1,0@.text+0/0 f2@V1:1,0@.text+0/0" :symbols]
+   [".globl f; f: .long 7; .symver f,f2" "-" :symbols]
+   [".symver g,g@V2" "" :symbols]
+   [".symver g,g@@V2; .quad g" "-" :symbols]
+   [".weak f; f: .long 7; .symver f,f2@@V1" "f:2,0@.text+0/0 f2@@V1:2,0@.text+0/0" :symbols]
+   [".weakref a,b; .long a-." "b:2,0@und+0/0" :symbols]
+   [".weakref a,b; .quad a; .quad b" "b:1,0@und+0/0" :symbols]
+   [".weakref a,b" "" :symbols]
+   [".weakref a,b; b: .long 7; .quad a; .quad a+4" "b:0,0@.text+0/0" :symbols]
+   [".weakref a,b; .weakref c,a; .quad c" "b:2,0@und+0/0" :symbols]
+   [".quad a; .weakref a,b" "b:2,0@und+0/0" :symbols]
+   ["a: .long 7; .weakref a,b" "-" :symbols]
+   [".weakref a,b; .weakref a,c; .quad a" "-" :symbols]
+   [".weakref a,a; .quad a" "-" :symbols]
+   [".weakref a,b; .type b,@function; .quad a" "b:1,2@und+0/0" :symbols]
+   [".quad z; .weakref a,b; .quad y; .quad a" "z:1,0@und+0/0 b:2,0@und+0/0 y:1,0@und+0/0" :symbols]
+   ;; (measured rows end)
+   ])
+
+(def ^:private own-controls
+  "[WHAT, the rule, its change, the statements of the row that must tell]."
+  [
+   ["a .fill's value in all eight bytes" #'o/fill-value (fn [_] (fn [v _] v)) ".fill 1, 8, -1"]
+   ["bytes lost in .bss" #'o/told-in-bss? (fn [_] (constantly false)) ".bss; .byte 1"]
+   ["a section's flags changed without a word" #'o/changed-section (fn [_] (constantly nil)) ".section .a, \"a\"; .byte 1; .section .a, \"aw\"; .byte 2"]
+   ["sections about two others made one" #'o/section! (fn [f] (fn [ctx nm t fl es g c & _] (f ctx nm t fl es g c))) ".section .p, \"ax\"; nop; .section .q, \"ax\"; ret; .section .o, \"ao\", @progbits, .p; .byte 1; .section .o, \"ao\", @progbits, .q; .byte 2; .section .o, \"ao\", @progbits, .p; .byte 3"]
+   ["a macro's text with its blanks" #'o/scrubbed (fn [_] (fn [t & _] t)) ".macro m a:vararg; .ascii \"[\\a]\"; .endm; m 1,2, 3 ,4; m a  b , x + 1"]
+   ["an .ifc by its text" #'o/scrubbed (fn [_] (fn [t & _] t)) ".ifc a  b,a b; .byte 1; .endif; .ifc a+b,a + b; .byte 2; .endif; .ifnc a b,ab; .byte 3; .endif"]
+   ["a keyword of no parameter passed as text" #'o/keyword-of (fn [_] (constantly nil)) ".macro m a b; .ascii \"[\\a|\\b]\"; .endm; m q=1"]
+   ["an argument too many dropped" #'o/most-args (fn [_] {}) ".skip 1, 2, 3"]
+   ["a padding word cut" #'o/check-aligns! (fn [_] (fn [_] nil)) ".byte 1; .balignw 4, 0x1234"]
+   ["a name's defaults llvm-mc's" #'o/default-of (fn [_] (fn [nm] [(@#'o/default-type nm) (@#'o/default-flags nm)])) ".section .plt; .byte 0; .section .got; .byte 0; .section .noinit; .zero 1; .section .persistent; .byte 0; .section .gnu.linkonce.b.x; .zero 1; .section .note.GNU-stack; .byte 0"]
+   ["a name's own flags left out" #'o/default-flags (fn [_] (constantly 0)) ".section .text.a, \"a\"; .byte 1; .section .data..a, \"a\"; .byte 1; .section .init_array.5, \"aw\", @progbits; .quad 1; .section .bss..a, \"a\"; .zero 1"]
+   ["an assigned name that follows its value's changes" #'o/settle! (fn [_] (fn [_ _] nil)) ".set a, b; .set b, c; .set c, 7; .byte a; .set c, 8; .byte a"]
+   ["entries of another size in one section" #'o/changed-section (fn [_] (fn [old t f & _] nil)) ".section .r, \"aM\", @progbits, 4; .long 1; .section .r, \"aM\", @progbits, 8; .quad 1"]
+   ["a common symbol that gets a place" #'o/common-clash? (fn [_] (constantly false)) ".comm c, 8, 8; c: ret"]
+   ["a common symbol of two sizes" #'o/common-clash? (fn [_] (constantly false)) ".comm c, 8, 8; .comm c, 16, 8; ret"]
+   ["a jump made long without the prefix before it" #'xobj/led-by (fn [f] (fn [ps r] (dissoc (f ps r) :lead))) "ds jne f; cs jmp f"]
+   ["leave in 16-bit code without its operand size" #'xobj/wide-frame (fn [_] (fn [_ _ r] r)) ".code16gcc; leave; enter $4, $0; .code16; leave; leavel"]
+   ["an immediate cut" #'x/lossy? (fn [_] (constantly false)) "movb $0x1ff, %al"]
+   ["a name equated to a register with a mask beside it" #'x/name-alone? (fn [_] (fn [m] (= [:disp] (keys m)))) ".set R, %zmm1; vmovdqu8 (%rax), R{%k1}{z}; vmovdqu8 (%rax), %zmm1{%k1}{z}"]
+   ["a register's two encodings not told apart" #'x/directed (fn [_] (fn [i mi & _] [i mi])) "{store} movaps %xmm1, %xmm2; {store} vmovups %zmm1, %zmm2{%k1}; {load} vmovaps %xmm8, %xmm0; {store} movq %xmm1, %xmm2"]
+   ["GNU as's own spellings" #'x/gas-spelling (fn [_] (fn [f _] f)) "movsxd %eax, %rbx; movsxd (%rax), %rbx"]
+   ["a loop's counter" #'x/gas-spelling (fn [_] (fn [f _] f)) "1: loopl 1b; loopq 1b; loopel 1b"]
+   ["a written REX lost" #'x/with-rex (fn [_] (fn [es _] es)) "rex.w nop; rex.W; rex nop; rex.w call *(%rax); rex.wb movss %xmm0, (%rax); rex.r add %eax, %ebx"]
+   ["every sign before `=` not looked at" #'o/keyword-of (fn [f] (fn [t] (let [k (f t)] (when (and k (re-matches #"[\w.$]+" k)) k)))) ".macro m w; .byte 1; .endm; m 5+w=1"]
+   ["a list of parameters read as clang's" #'o/gas-macro-params (fn [_] (fn [h _] (let [[n & ps] (str/split h #"[\s,]+")] [n (mapv (fn [p] {:name p}) ps)]))) ".macro m w=5,; .byte 1; .endm"]
+   ["two slashes a comment anywhere" #'asm/lex-dialect (fn [_] (constantly nil)) "nop // x"]
+   ["a macro's name in its own case" #'o/macro-key (fn [_] identity) ".macro Foo a; .byte \\a; .endm; foo 1; FOO 2; Foo 3"]
+   ["sections of one name and two numbers made one" #'o/section-id (fn [f] (fn [n g l _] (f n g l nil))) ".section .a, \"a\", @progbits, unique, 1; .byte 1; .section .a, \"a\", @progbits, unique, 2; .byte 2; .section .a, \"a\", @progbits, unique, 1; .byte 3"]
+   ["a .debug_frame as an .eh_frame" #'o/emit-frames-in! (fn [f] (fn [ctx fs _] (f ctx fs true))) ".cfi_sections .debug_frame; .cfi_startproc; .skip 4; .cfi_def_cfa_offset 16; .cfi_offset 3, -16; .skip 4; .cfi_endproc; .cfi_startproc; .skip 4; .cfi_endproc"]
+   ["every view 0" #'o/view-number (fn [_] (constantly 0)) ".file 0 \"/b\" \"x.c\"; .loc 0 5 0 view .LA; nop; .loc 0 6 0 view .LB; .p2align 4; .loc 0 7 0 view .LC; .p2align 4; .loc 0 8 0 view .LD; nop; .section .debug_info, \"\", @progbits; .byte .LA, .LB, .LC, .LD, .LD+1"]
+   ["a view asserted, not checked" #'o/view-number (fn [_] (constantly 0)) ".file 0 \"/b\" \"x.c\"; .loc 0 6 0 view .LA; .loc 0 7 0 view 0; nop"]
+   ["a line table left out" #'o/emit-gas-line! (fn [_] (constantly nil)) ".file 0 \"/b\" \"x.c\"; .loc 0 5; nop; .loc 0 6; .skip 17; nop; .section .debug_info; .byte 0"]
+   ["a file's directory left in its name" #'o/dwarf-file-gas! (fn [f] (fn [ctx n ss] (f ctx n (cons "" (take-last 1 ss))))) ".file 0 \"/b\" \"x.c\"; .loc 0 5 0 view .LA; .pushsection .u, \"ax\"; .loc 0 9 0 view .LU; nop; .popsection; .loc 0 6 0 view .LB; nop; .section .debug_info, \"\", @progbits; .byte .LA, .LB, .LU"]
+   ["gas's own .debug_info left out" #'o/emit-gas-info! (fn [_] (constantly nil)) ".globl f; .type f, @function; f: leaq 8(%rax), %rax; .size f, 4; .section .t, \"ax\"; leaq 8(%rax), %rax"]
+   ["a .loc beside lines of its own" #'o/own-lines-off! (fn [_] (constantly nil)) "leaq 8(%rax), %rax; .file 1 \"d/x.c\"; leaq 8(%rax), %rax; .loc 1 5; leaq 8(%rax), %rax"]
+   ["a repetition's copies counted on" #'o/newlines (fn [_] (constantly 0)) ".rept 2; nop; nop; .endr; .irp x,1,2; nop; .endr; nop"]
+   ["a comment's lines" #'o/line-places (fn [f] (fn [t & r] (apply f (str/replace t "/*" "//") r))) "nop; /* a; b */ nop; nop /* c; d */; nop"]
+   ["a macro's lines its own" #'o/line-now (fn [f] (fn [ctx] (if (:at @(:lines ctx)) ["f.s" 1] (f ctx)))) ".macro A; nop; nop; .endm; .macro B; A; nop; .endm; B; A; A; .rept 2; A; .endr; nop"]
+   ["the files numbered in the text's order" #'o/own-files! (fn [f] (fn [ctx] (let [^java.util.LinkedHashMap m (:line-secs ctx) es (vec (map (fn [e] [(key e) (val e)]) m))] (.clear m) (doseq [[k v] (reverse es)] (.put m k v)) (f ctx)))) "# 1 \"a.S\"; nop; .section .t, \"ax\"; # 1 \"x/b.S\"; nop; .text; # 1 \"y/c.S\"; nop"]
+   ["a version's symbol left out" #'o/symvers! (fn [_] (constantly nil)) ".globl f,g; f: .long 7; .symver f,f@V1; g: .long 7; .symver g,g@V1; .symver f,f@V2; .symver g,g@V2; h: .long 7; .quad z"]
+   ["a .weakref's target as any other" #'o/weakrefs! (fn [_] (constantly nil)) ".quad z; .weakref a,b; .quad y; .quad a"]
+   ["xchg's and test's registers not told apart" #'x/directed (fn [f] (fn [i mi d p] (if (re-find #"XCHG|TEST" i) [i mi] (f i mi d p)))) "{load} pextrw $1, %xmm1, %eax; {store} pextrw $1, %xmm1, %eax; {load} xchg %eax, %ebx; {store} xchg %eax, %ebx; {load} test %eax, %ebx; {store} test %eax, %ebx; {store} vmovq %xmm1, %xmm2; {load} movd %xmm1, %eax"]
+   ["the accumulator second taken for the first" #'x/directed (fn [f] (fn [i mi d p] (f i mi d (map #(str/replace % "_A" "") p)))) "{load} xchg %ax, %bx; {store} xchg %rbx, %rax; {load} xchg %al, %bl"]
+   ["a reference giving an own name its place" #'o/late-name? (fn [_] (constantly false)) ".section .m, \"aM\",@progbits,16; .La: .quad 1,2; .Lb: .quad 3,4; .text; leaq .Lb(%rip), %rax; leaq .La(%rip), %rax; f: leaq .Lb(%rip), %rax"]
+   ["a skipped block that isn't read not counted" #'o/skipped-conditional! (fn [_] (constantly nil)) ".if 0; .if (); .endif; nop; .endif; ret"]
+   ;; (own controls end)
+   ])
+
+(defn- on-another? [s] (not (zero? (bit-and (long (:flags s)) 0x80))))
+
+(def ^:private debug-shown
+  "What GNU as writes of its own for -gdwarf-N: which options, and which sections of the answer are shown (:relocs: their relocations)."
+  (into {} (for [v [3 4 5] k ["" "-line" "-relocs" "-section-names"]] [(keyword (str "g" v k)) {:version v :kind k}])))
+
+(defn- debug-line [^String path {:keys [version kind]}]
+  (let [text (slurp path)
+        r (xobj/assemble (asm/read-items text xobj/gas-dialect) {:backend {:gas true :used-note false} :lines {:version version :dir "/d" :file "f.s" :text text}})]
+    (when-not (:bytes r) (throw (ex-info (str (or (:error r) (:what r))) {:asm/refused (or (:unsupported r) :error)})))
+    (let [o (elf/read-object (:bytes r)) secs (:sections o)
+          of (filter #(and (.startsWith ^String (:name %) ".debug_") (= (= kind "-line") (= ".debug_line" (:name %)))) secs)]
+      (str/join " " (cond
+                      (= kind "-section-names") (for [s secs :when (not (contains? #{"" ".symtab" ".strtab" ".shstrtab"} (:name s)))] (:name s))
+                      (= kind "-relocs")
+                      (for [x (:relocs o) :let [s (nth secs (:target x)) y (nth (:symbols o) (:sym x))] :when (.startsWith ^String (:name s) ".debug_")]
+                        (str (:name s) "+" (:offset x) ":" (if (= "" (:name y)) (:name (nth secs (:shndx y))) (:name y)) "+" (:addend x)))
+                      :else (for [s of] (str (:name s) (when (> (long (:align s)) 1) (str "/" (:align s))) ":" (hex (:data s)))))))))
+
+(defn- own-line [line ^String path & [shown]]
+  (spit path (str (str/replace line "; " "\n") "\n"))
+  (if-let [d (debug-shown shown)] (debug-line path d)
+  (let [r (xobj/assemble-file path (cond-> {:backend {:gas true :used-note false}} (= shown :i386) (assoc :rel? true :mode 32)))]
+    (when-not (:bytes r) (throw (ex-info (str (or (:error r) (:what r))) {:asm/refused (or (:unsupported r) :error)})))
+    (let [o (elf/read-object (:bytes r)) secs (:sections o)]
+      (str/join " " (case shown
+                     :sections (for [s secs :when (and (pos? (long (:size s))) (not (contains? #{elf/SHT_SYMTAB elf/SHT_STRTAB elf/SHT_RELA} (:type s))))]
+                                 (str (:name s) ":" (:type s) "," (Long/toHexString (long (:flags s))) "," (:entsize s)))
+                     :section-names (for [s secs :when (not (contains? #{"" ".symtab" ".strtab" ".shstrtab"} (:name s)))] (:name s))
+                     :order (for [y (rest (:symbols o))] (if (= elf/STT_SECTION (:type y)) (:name (nth secs (:shndx y))) (:name y)))
+                     :symbols (for [y (:symbols o) :when (and (not= elf/STT_SECTION (:type y)) (not= "" (:name y)))]
+                                (str (:name y) ":" (:bind y) "," (:type y) "@" (case (long (:shndx y)) 0 "und" 0xfff1 "abs" 0xfff2 "com" 0xff02 "large" (:name (nth secs (:shndx y)))) "+" (:value y) "/" (:size y)))
+                     (for [s secs :when (and (pos? (long (:size s))) (not (contains? #{elf/SHT_SYMTAB elf/SHT_STRTAB elf/SHT_RELA} (:type s))))]
+                      (str (:name s) (if (= elf/SHT_NOBITS (:type s)) (str "/" (:size s)) (str ":" (hex (:data s)))) (when (on-another? s) (str ">" (:name (nth secs (:link s)))))))))))))
+
+(def ^:private link-lines
+  "Executables arbace.asm.link made wrong without a word (kernel-obj-read-1226): [an object's statements each..., the section asked, its bytes or `-`]; the rules are lld 23.1.5's
+  (Writer.cpp's sortSection and resolveShfLinkOrder, X86_64.cpp's relocate)."
+  [
+   [".section .init_array, \"aw\",@init_array; .quad 5; .section .init_array.200, \"aw\",@init_array; .quad 3; .section .init_array.00100, \"aw\",@init_array; .quad 1" ".section .init_array.150, \"aw\",@init_array; .quad 2; .section .init_array, \"aw\",@init_array; .quad 6" ".init_array" "01000000000000000200000000000000030000000000000005000000000000000600000000000000"]
+   [".section .ctors, \"aw\",@progbits; .quad 9; .section .ctors.200, \"aw\",@progbits; .quad 3; .section .ctors.65000, \"aw\",@progbits; .quad 1" ".ctors" "090000000000000003000000000000000100000000000000"]
+   [".section .text.a, \"ax\"; nop; .section .text.b, \"ax\"; nop; .section .o, \"ao\", @progbits, .text.b; .byte 2" ".section .text.c, \"ax\"; nop; .section .o, \"ao\", @progbits, .text.c; .byte 3" ".o" "0203"]
+   [".section .text.a, \"ax\"; nop; .section .text.b, \"ax\"; nop; .section .o.b, \"ao\", @progbits, .text.b; .byte 2; .section .rodata.b, \"ao\", @progbits, .text.b; .byte 2; .section .rodata.a, \"ao\", @progbits, .text.a; .byte 1" ".rodata" "0102"]
+   [".section .d, \"\"; .word _start" ".d" "-"]
+   [".section .d, \"\"; .byte _start" ".d" "-"]
+   [".section .d, \"\"; .word x; .byte x; .globl x; x = 0x12" ".d" "120012"]
+   ;; (link rows end)
+   ])
+
+(def ^:private link-controls
+  "[WHAT, the rule, its change, the number of the row that must tell]."
+  [
+   ["constructors in the objects' order" #'ld/by-priority (fn [_] (fn [_ items _] items)) 0]
+   ["sections about others in their own order" #'ld/by-linked (fn [_] (fn [items _] items)) 3]
+   ["a word cut in a section that isn't loaded" #'ld/non-alloc-range (fn [_] (fn [_ _] nil)) 4]
+   ;; (link controls end)
+   ])
+
+(defn- link-line [row ^String work]
+  (let [objs (vec (map-indexed (fn [i l]
+                                 (let [p (str work "/link" i ".s")]
+                                   (spit p (str (if (zero? (long i)) ".globl _start\n_start: ret\n" "") (str/replace l "; " "\n") "\n"))
+                                   [(str "l" i ".o") (:bytes (xobj/assemble-file p))]))
+                               (drop-last 2 row)))
+        r (ld/link objs)]
+    (if (:bytes r)
+      (hex (:data (first (filter #(= (last (butlast row)) (:name %)) (:sections (elf/read-object (:bytes r)))))))
+      "-")))
+
 (defn- refused? [^Throwable e] (let [d (ex-data e)] (or (:asm/refused d) (:asm/error d) (:obj/error d))))
 
 (defn- got [f] (try (f) (catch arbace.lang.ExceptionInfo e (if (refused? e) "-" (str "?" (.getMessage e)))) (catch Throwable e (str "!" e))))
@@ -131,5 +455,18 @@
       (doseq [w ws] (println "FAIL: limits formats:" w))
       (when (seq ws) (swap! bad inc))
       (println (str "repr-asm limits: the formats' own: " (- (count rs) (count ws)) " of " (count rs))))
+    (let [path (str work "/limit.s") own-lines (into own-lines measured-lines)
+          ws (doall (for [[l want shown] own-lines :let [g (got #(own-line l path shown))] :when (not= want g)] [l want g]))
+          missed (doall (for [[what v f line] own-controls :let [[_ want shown] (first (filter #(= line (first %)) own-lines))] :when (= want (with-redefs-fn {v (f @v)} (fn [] (got #(own-line line path shown)))))] what))]
+      (doseq [[l want g] ws] (println (str "FAIL: limits own: " l ": " g ", not " want)))
+      (doseq [m missed] (println (str "FAIL: control limits own: " m ": not caught")))
+      (when (or (seq ws) (seq missed)) (swap! bad inc))
+      (println (str "repr-asm limits: GNU as's sections: " (- (count own-lines) (count ws)) " of " (count own-lines) "; control: " (- (count own-controls) (count missed)) " of " (count own-controls) " rules taken out caught")))
+    (let [ws (doall (for [row link-lines :let [g (link-line row work)] :when (not= g (last row))] [row g]))
+          missed (doall (for [[what v f n] link-controls :let [row (nth link-lines n)] :when (= (last row) (with-redefs-fn {v (f @v)} (fn [] (link-line row work))))] what))]
+      (doseq [[row g] ws] (println (str "FAIL: limits link: " (pr-str row) ": " g)))
+      (doseq [m missed] (println (str "FAIL: control limits link: " m ": not caught")))
+      (when (or (seq ws) (seq missed)) (swap! bad inc))
+      (println (str "repr-asm limits: links: " (- (count link-lines) (count ws)) " of " (count link-lines) "; control: " (- (count link-controls) (count missed)) " of " (count link-controls) " rules taken out caught")))
     (shutdown-agents)
     (System/exit (if (zero? (long @bad)) 0 1))))

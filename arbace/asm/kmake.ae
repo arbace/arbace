@@ -1,0 +1,339 @@
+(ns arbace.asm.kmake
+  "What `make` would do for a goal of the Linux kernel, read from its makefiles without make (korc-1226; doc/core/KERNEL-HOST-SURVEY.md §6): each file it would make, in order, its command as kbuild would
+  record it (savedcmd_FILE), what the rule needs and what is made before its makefile is begun. The makefiles are read by arbace.asm.makefile; here a goal is followed through the rules, and a recipe's
+  `$(MAKE) ...` begins another makefile with the variables exported to it. Nothing is run and nothing is written: what a file of the build says is known where a makefile asks for it, or refused.
+  - Of Kbuild itself only what its documentation says is known here: `if_changed`, `if_changed_dep`, `if_changed_rule NAME` do cmd_NAME (rule_NAME) and record it, `cmd NAME` does it, `filechk NAME`
+    writes what filechk_NAME says (Documentation/kbuild/makefiles.rst); and the functions that try an option on a program, `cc-option`, `ld-option` and their like.
+  - A program's answers are given as :answers (`probes`), one it hasn't is refused by name; so is a shell's command none of `shells` knows. A refused value is refused where a command takes it.
+  - A recipe's line that leaves no file (`quiet?`) isn't said; every other stands in its file's record, in its place, or, of a target that is no file, among the :undone.
+  - A size a command takes of a file made before (`size_append`) can't be known here: `@size(FILE ...)@` stands for it."
+  (:require [arbace.asm.genmake :as genmake]
+            [arbace.asm.makefile :as makefile]
+            [arbace.asm.shell :as shell]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(def refuse makefile/refuse)
+(defn- words [s] (remove str/blank? (str/split (str s) #"\s+")))
+
+(defn plain "The path P without its . and .. parts." [^String p]
+  (str (when (str/starts-with? p "/") "/")
+       (str/join "/" (reduce (fn [acc x] (cond (contains? #{"" "."} x) acc (and (= x "..") (seq acc) (not= ".." (peek acc))) (pop acc) :else (conj acc x))) [] (str/split p #"/")))))
+
+(defn- matcher
+  "The shell's pattern P (`*`, `?`, `[...]`, `\\` before a sign) as a regular expression; ALL?: `*` and its like take a name's first dot too, as find's -name does and the shell doesn't."
+  [p & [all?]]
+  (loop [[t & ts] (re-seq #"(?s)\[[!^]?\]?(?:\[:[a-z]+:\]|[^\]])*\]|\\.|." p) first? true sb ""]
+    (if (nil? t) (re-pattern sb)
+        (let [no-dot (if (and first? (not all?)) "(?!\\.)" "")]
+          (recur ts (= t "/")
+                 (str sb (cond (= t "*") (str no-dot "[^/]*") (= t "?") (str no-dot "[^/]")
+                               (and (str/starts-with? t "[") (> (count t) 1))
+                               (let [[_ out body] (re-matches #"(?s)\[([!^]?)(.*)\]" t)]
+                                 (str no-dot (if (= out "") "" "(?!/)") "[" (if (= out "") "" "^")
+                                      (str/join (for [[x k] (re-seq #"(?s)\[:([a-z]+):\]|." body)]
+                                                  (if k (str "\\p{" (or ({"alpha" "Alpha" "digit" "Digit" "alnum" "Alnum" "upper" "Upper" "lower" "Lower"} k) (refuse :pattern (str "the class " k " in " p))) "}") (if (contains? #{"\\" "[" "]" "&" "^"} x) (str "\\" x) x)))) "]"))
+                               :else (java.util.regex.Pattern/quote (if (str/starts-with? t "\\") (subs t 1) t)))))))))
+
+(defn- pattern? [p] (re-find #"[*?\[]" p))
+(defn- glob "The files of the pattern P, from the root." [^String p]
+  (if-not (pattern? p) (when (.exists (java.io.File. p)) [p])
+          (reduce (fn [ds x] (if (pattern? x)
+                               (let [re (matcher x)] (for [d ds n (sort (.list (java.io.File. (str d "/")))) :when (and (re-matches re n) (or (str/starts-with? x ".") (not (str/starts-with? n "."))))] (str d "/" n)))
+                               (filter #(let [f (java.io.File. ^String %)] (if (= x "") (.isDirectory f) (.exists f))) (map #(str % "/" x) ds)))) [""] (rest (str/split p #"/" -1)))))
+
+(defn- made-there "The files of the build that fit the pattern P, named as P names their directory." [files p]
+  (let [[_ d x] (re-matches #"((?:[^*?\[/]*/)*)(.*)" p) in (plain d) in (if (= in "") "" (str in "/")) re (matcher x)] (sort (for [f files :when (and (str/starts-with? f in) (re-matches re (subs f (count in))))] (str d (subs f (count in)))))))
+
+;; the build as it stands while we walk: :files what is made or given, :records {FILE {...}}, :texts {FILE TEXT} of those a makefile reads
+(defn- there? [{:keys [build seen]} ^String p]
+  (if (str/starts-with? p "/") (or (contains? (:given @build) p) (let [k @seen] (if-some [v (get k p)] v (let [v (.exists (java.io.File. p))] (swap! seen assoc p v) v)))) (contains? (:files @build) (plain p))))
+
+(defn- found "The files of the build under the directory D whose names fit P, named as find names them; WITHOUT: those that fit it left out." [{:keys [build]} d p without]
+  (let [re (matcher p true) not-re (when without (matcher without true)) in (plain d) in (if (= in "") "" (str in "/")) at (if (str/ends-with? d "/") d (str d "/"))]
+    (sort (for [f (:files @build) :let [n (subs f (inc (.lastIndexOf ^String f "/")))] :when (and (str/starts-with? f in) (not (str/starts-with? f "/")) (not (str/starts-with? f "../")) (re-matches re n) (not (and not-re (re-matches not-re n))))] (str at (subs f (count in)))))))
+
+(defn- searched
+  "The lines `grep \"W\" -C0 --include='*.[ch]' -nrw D... | grep -v -e X...` finds in the sources under DS, less those with one of the words WITHOUT, as grep prints them, in groups: a new one begins behind a line
+  without the word."
+  [w ds without]
+  (let [re (re-pattern (str "(?<!\\w)" (java.util.regex.Pattern/quote w) "(?!\\w)"))
+        under (fn under [^java.io.File f] (if (.isDirectory f) (mapcat under (sort (.listFiles f))) (when (re-find #"\.[ch]$" (.getName f)) [f])))]
+    (for [d ds f (under (java.io.File. ^String d)) :let [t (slurp f)] :when (str/includes? t w) ls (partition-by #(some? (re-find re (second %))) (map-indexed vector (str/split-lines t)))
+          :when (re-find re (second (first ls))) :let [xs (for [[i l] ls :let [x (str f ":" (inc (long i)) ":" l)] :when (not-any? #(str/includes? x %) without)] x)] :when (seq xs)] xs)))
+
+(defn shells
+  "What the shell says to the command C a makefile asks: of the build, or of the machine and its programs by :answers."
+  [{:keys [answers config] :as k} c]
+  (let [c (str/trim (str/replace c #"\s+" " ")) told (fn [q] (if-some [a (get answers q)] a (refuse :probe (str "no answer to " (pr-str q)))))]
+    (or (when (re-matches #"mkdir -p [^;|&]*" c) "")
+        ;; the machine that builds is one of x86-64 unless :answers says another
+        (when-let [[_ es] (re-matches #"uname -m(?: \| sed((?: -e (?:'[^']*'|[^\s']+))+))?" c)]
+          (reduce (fn [u e] (let [[_ at no re to] (or (re-matches #"'?(?:/([\w.*^$\[\]-]+)/(!)?)?s/([\w.*^$\[\]-]+)/([\w-]*)/'?" e) (refuse :shell (str "$(shell " c ") asks for a program's output")))] (if (or (nil? at) (not= (some? no) (some? (re-find (re-pattern at) u)))) (str/replace-first u (re-pattern re) to) u)))
+                  (get answers [:uname "-m"] "x86_64") (map second (re-seq #" -e (\S+)" (str es)))))
+        ;; which compiler it is the configuration says already
+        (when (re-matches #"(?:LC_ALL=C )?\S+ --version 2>/dev/null \| head -n 1" c) (or (some-> (re-find #"(?m)^CONFIG_CC_VERSION_TEXT=\"?(.*?)\"?$" config) second) (refuse :probe "the configuration doesn't say which compiler it is of")))
+        (when-let [[_ n] (re-matches #"getconf (\w+)(?: 2>/dev/null)?" c)] (told [:getconf n]))
+        (when-let [[_ w l e] (re-matches #"\S*pkg-config --(cflags|libs) (\S+)(?: 2> ?/dev/null)?(?: \|\| echo (\S+))?" c)] (let [a (told [:pkg-config w l])] (if (and (= a :none) e) e (if (= a :none) "" a))))
+        ;; what find names stands in no order of its own: ours by name
+        (when-let [[_ d d2 q e w] (re-matches #"(?:test -d (\S+) && )?find (\S+) -name (?:'([^'\s]*)'|(\\\*[^\s'\"\\]*))(?: ! -name '([^'\s]*)')?(?: 2> ?/dev/null)?" c)]
+          (when (and (not (str/starts-with? d2 "/")) (or (nil? d) (= (plain d) (plain d2)))) (str/join " " (found k d2 (or q (subs e 1)) w))))
+        ;; the sum of files' sizes, whatever its variables are called
+        (when-let [[_ _ _ fs] (re-matches #"(\w+)=0; for (\w+) in ([^;]*?) ?; do (\w+)=[^;]*\$\{?\2\b.*;\s*\1=\$\(expr \$\1 \+ \$\4\);.*" c)] (str "@size(" (str/trim fs) ")@"))
+        (when-let [[_ w c0 ds without end sep] (re-matches #"grep \"(\w+)\"( -C0)? --include='\*\.\[ch\]' -nrw ((?:/\S+ )+)\| grep -v((?: -e \w+)+) \| (wc -l|grep \"\1\" -C0 --group-separator=\"([^\"\\]+)\")" c)]
+          (let [ls (searched w (words ds) (map second (re-seq #"-e (\w+)" without)))] (if (= end "wc -l") (str (count (apply concat ls))) (str/join (if c0 (str " " sep " ") " ") (map #(str/join " " %) ls)))))
+        (refuse :shell (str "$(shell " c ") asks for a program's output")))))
+
+(defn- digits [auto as] (into (into {} (remove #(and (string? (key %)) (re-matches #"\d+" (key %))) auto)) (map-indexed (fn [i a] [(str (inc (long i))) a]) as)))
+
+(defn- quiet?
+  "Whether the shell's commands S leave no file: they say or ask something, make a directory, or take one file away. What `shell` doesn't read may leave one."
+  [s]
+  (letfn [(none? [x]
+            (cond (map? x) (and (every? #(re-matches #"|&[12]|/dev/(?:null|stdout|stderr)" (str (get x %))) [:out :more :err]) (or (not (:ws x)) (asks? (:ws x))) (every? none? (vals (dissoc x :src))))
+                  (sequential? x) (every? none? x) :else true))
+          (asks? [[w & as]] (or (contains? #{":" "echo" "printf" "test" {:like "["} "exit" "true" "false" "mkdir"} w) (and (= w "rm") (= "-f" (first as)) (= 2 (count as)) (string? (second as)))))]
+    ;; what stands behind `&&` or `||` is done or isn't: for this it is one more command
+    (if-let [x (shell/parsed (str/replace s #"(?s)\\.|'[^']*'|\"(?:\\.|[^\"\\])*\"|&&|\|\|" #(if (contains? #{"&&" "||"} %) ";" %)))] (none? x) false)))
+
+(defn- calls
+  "Kbuild's functions we do ourselves: {NAME F}, F of the state, the variables of the rule and the arguments. What a recipe does is noted in DID, and its number there stands in the recipe's text (`steps`)."
+  [{:keys [answers config]} did]
+  (let [note (fn [x] (str "\u0001" (dec (count (swap! did conj x))) "\u0001"))
+        yes? (fn [kind opt program flags] (let [q [kind (str/trim opt)] a (get answers q (get answers :else))] (cond (nil? a) (refuse :probe (str "no answer to " (pr-str q))) (fn? a) (a kind (str/trim opt) program flags) :else a)))
+        text (fn [m auto as] (str/trim (makefile/expand m (digits auto as) (str "$(cmd_" (str/trim (first as)) ")"))))
+        saved (fn [m auto as] (let [as (cons (str/trim (first as)) (rest as)) t (text m auto as)] (if (= t "") "" (note {:command t :name (first as)}))))
+        done (fn [m auto as] (let [n (str/trim (first as)) t (when-not (#{"gen_objtooldep"} n) (text m auto (cons n (rest as))))] (if (or (nil? t) (contains? #{"" ":"} t)) "" (note {:then t :name n}))))
+        option (fn [kind] (fn [m auto [program flags opt other]] (if (yes? kind opt (str/trim (str program)) flags) opt (str other))))]
+    {"if_changed" saved "if_changed_dep" saved "cmd_and_savecmd" saved "cmd_and_fixdep" saved "cmd" done
+     "if_changed_rule" (fn [m auto as] (makefile/expand m (digits auto as) (str "$(rule_" (str/trim (first as)) ")")))
+     "filechk" (fn [m auto as] (note {:text (let [m (atom @m)] (delay (makefile/expand m (digits auto as) (str "$(filechk_" (str/trim (first as)) ")"))))}))
+     "__cc-option" (option :cc) 
+     ;; a configuration that knows no compiler of Rust has said the answer
+     "__rustc-option" (fn [m auto as] (if (re-find #"(?m)^CONFIG_RUSTC_VERSION=0*[1-9]" (str config)) ((option :rustc) m auto as) (str (nth as 3 ""))))
+     "ld-option" (fn [m auto [opt other]] (if (yes? :ld opt (makefile/expand m "$(LD)") (makefile/expand m "$(KBUILD_LDFLAGS)")) opt (str other)))
+     "as-option" (fn [m auto [opt other]] (if (yes? :as opt (makefile/expand m "$(CC)") (makefile/expand m "$(KBUILD_CPPFLAGS) $(KBUILD_AFLAGS)")) opt (str other)))
+     "try-run" (fn [_ _ [c]] (refuse :probe (str "a program tried: " c)))}))
+
+(defn- steps
+  "What the recipe's line X does, one after the other: of DS what its calls of Kbuild's functions noted, and what it says beside them, {:line TEXT}."
+  [x ds]
+  (let [alone? (not (str/includes? x "\u0001"))]
+    (for [[t n] (re-seq #"\u0001(\d+)\u0001|[^\u0001]+" x) d (if n [(nth ds (parse-long n))] (for [l (str/split-lines t)] {:line (str/trim (str/replace (if alone? l (str/replace l #"^[\s;&|]+|[\s;&|]+$" "")) #"^[@+\s-]+" ""))}))
+          :when (not (and (:line d) (quiet? (:line d))))] d)))
+
+(def ^:private own-files "What kconfig leaves before a makefile is read." ["include/config/auto.conf" "include/config/auto.conf.cmd" "include/generated/autoconf.h" "include/generated/rustc_cfg"])
+
+(defn- listing "What the shell writes for the text C made of nothing but `cat F;` and `echo W;`, by TEXTS, or nil." [texts c]
+  (when-let [[_ body f] (re-matches #"\{\s*((?:(?:cat|echo) \S+;\s*)*)(?::;\s*)?\}\s*> (\S+)" c)]
+    [(plain f) (str/join (for [[_ w x] (re-seq #"(cat|echo) (\S+);" body)] (if (= w "cat") (or (texts (plain x)) (refuse :text (str "what " x " says"))) (str x "\n"))))]))
+
+(defn- beside
+  "What a program writes that no rule says: modpost, beside the list of symbols it is asked for, the C file of the kernel's exports, and one for each module it is told of." [texts c]
+  (when (re-find #"(^|; *)(\./)?scripts/mod/modpost " c)
+    (concat (when (re-find #" vmlinux\.o( |$)" c) [".vmlinux.export.c"])
+            (when-let [[_ f] (re-find #" -T (\S+)" c)] (map #(str (subs % 0 (- (count %) 2)) ".mod.c") (words (or (texts (plain f)) (refuse :text (str "what " f " says")))))))))
+
+(declare begin)
+
+(defn- env-of "The variables the state M gives a make its recipe begins; one exported that nobody set goes as an empty one. They are `=`'s there." [m names]
+  (into {} (for [n names :let [v (try {:value (makefile/expand m (str "$(" n ")"))} (catch arbace.lang.ExceptionInfo e (if (:makefile/refused (ex-data e)) {:refused e} (throw e))))]] [n (assoc v :from "environment" :lazy true)])))
+
+(defn- sub-make "The words of a recipe's line that begins a make: {:dir :file :vars :goals :flags}, or nil." [line]
+  (when-let [[_ more] (re-matches #"(?s)[@+\s-]*make(?:\s+(.*))?" line)]
+    (loop [[w & ws] (words more) acc {:vars {} :goals [] :flags []}]
+      (cond (nil? w) acc (= w "-C") (recur (rest ws) (assoc acc :dir (first ws))) (= w "-f") (recur (rest ws) (assoc acc :file (first ws)))
+            (re-find #"[;|&<>`\"']" w) (refuse :make (str "a make among other commands: " line))
+            (str/starts-with? w "-") (recur ws (update acc :flags conj w))
+            :else (if-let [[_ n v] (re-matches #"([\w.-]+):?=(.*)" w)] (recur ws (assoc-in acc [:vars n] v)) (recur ws (update acc :goals conj w)))))))
+
+(defn- visit
+  "T made in the makefile RUN ({:m :did :seen :before :command ...}), for a target whose variables stand as OUTER: the files of the build it stands for."
+  [{:keys [build src out] :as k} {:keys [m did seen before why] :as run} t outer]
+  (or (get @seen t)
+      (let [say (fn [v] (swap! seen assoc t v) v) p (plain t)]
+        (if (there? k t) (say (if (str/starts-with? t "/") #{} #{p}))
+            (let [{:keys [lines needs after stem also] :as r} (makefile/rule m t)]
+              (cond
+                (and (nil? r) (makefile/located m t)) (say #{})
+                (and (nil? r) (some #(str/starts-with? p (str % "/")) (:elsewhere @build))) (do (swap! build update :files conj p) (swap! build update :foreign (fnil conj #{}) p) (say #{p}))
+                (nil? r) (refuse :missing (str "no rule makes " t (when why (str ", which " why " needs"))))
+                :else
+                (let [_ (swap! seen assoc t #{}) ; (a circle is dropped, as make does)
+                      [own others] (makefile/specific m t outer) run* (assoc run :why t)
+                      phony? (some #(some #{t} (:needs %)) (get (makefile/named m) ".PHONY"))
+                      made (reduce (fn [acc n] (into acc (visit k run* n others))) #{} (concat needs after))
+                      here #(or (when (there? k %) %) (when-not (makefile/rule m %) (makefile/located m %)) %) auto (makefile/autos t stem (map here needs) (map here after))
+                      was (select-keys @m [:vars :exports]) _ (swap! m merge own)
+                      ;; the recipe, line for line: what a make begins makes stands before what the next line does
+                      subs (reduce (fn [got line]
+                                     (reset! did [])
+                                     (let [text (str/trim (str/replace (makefile/expand m auto line) #"\\\n\t?" "")) ds @did x (str/replace text #"\u0001\d+\u0001" ";")]
+                                       (reset! did [])
+                                       (if-let [{:keys [dir] :as sub} (sub-make x)]
+                                         (cond (and dir (str/starts-with? dir (str src "/tools"))) (do (swap! build update :elsewhere (fnil into #{}) (map #(str (plain (subs dir (inc (count src)))) "/" %) (:goals sub))) got)
+                                               :else (into got (begin k (assoc sub :by run :before (-> before (into made) (into got)) :m m))))
+                                         (let [_ (when (re-find #"(?m)(^[@+\s-]*|[;&|(]\s*|\b(?:then|do|else)\s+)make\s" x) (refuse :make (str "a make among other commands: " x)))
+                                               begun? #(let [r (get-in @build [:records p])] (or (:command r) (:text r)))
+                                               note (fn [d] (swap! build update-in [:records p] (fn [o] (merge-with #(or %1 %2) o d {:needs made :before before :in (:in run)} (when (not= t p) {:as t})))))]
+                                           (doseq [{:keys [command then text line] nm :name :as d} (steps text ds) :let [c (or command then line)]]
+                                             (cond phony? (swap! build update :undone (fnil conj []) [t (or c "a text")])
+                                                   (not (begun?)) (note (if (or command text) d {:command c :unrecorded true}))
+                                                   c (swap! build update-in [:records p :then] (fnil conj []) [(or nm c) c])
+                                                   :else (refuse :text (str "a text written into " t " behind what makes it"))))
+                                           (when-let [c (some #(when (re-find #"^\S*/scripts/link-vmlinux\.sh " (str (:command %))) %) ds)] ; the last link's script begins a make itself, for the unit that says when
+                                             (let [f (begin k {:file (str src "/scripts/Makefile.build") :vars {"obj" "init"} :goals ["init/version-timestamp.o"] :by run :before (into before made) :m m})]
+                                               (swap! build update-in [:records p :needs] into f)))
+                                           (when-let [[f tx] (listing (:texts @build) (or (some :command ds) (some :then ds) (str/replace x #"^[@+\s-]+" "")))] (swap! build assoc-in [:texts f] tx) (swap! build update :files conj f))
+                                           got)))) #{} lines)
+                      _ (swap! m merge was)]
+                  (when (and (get-in @build [:records p]) (not (contains? (:done @build) p))) (swap! build update :done (fnil conj #{}) p) (swap! build update :files conj p) (swap! build update :order conj p)
+                        (doseq [a (concat also (when-let [c (get-in @build [:records p :command])] (beside (:texts @build) c))) :let [a (plain a)]] (swap! build update :files conj a) (swap! build assoc-in [:records a] {:with p})))
+                  (say (if (there? k t) #{p} (into made subs))))))))))
+
+(defn- begin
+  "A make begun by the recipe of BY's makefile, or the first: the files its goals stand for."
+  [{:keys [build world parsed out] :as k} {:keys [file dir goals flags by m before] given :vars}]
+  (let [did (atom []) goals (map #(str/replace % #"^(?:\./+)+(?=.)" "") goals) all (into (or (:command by) {}) given) flags (into (or (:flags by) []) flags)
+        env (when by (let [[vars env] @(:env by)] (if (identical? vars (:vars @m)) env (let [e (env-of m (set (:exports @m)))] (reset! (:env by) [(:vars @m) e]) e))))
+        ;; what the first makefile gives the makes it begins, it gives the programs it runs: the last word of it, for the first make may begin itself anew
+        _ (when (and env (= (:in by) (str (:src k) "/Makefile"))) (swap! build assoc :env (into {} (for [[n {:keys [value]}] env :when value] [n value]))))
+        st (makefile/state (dissoc all) (merge world {:calls (calls k did) :parsed parsed}))
+        dir (plain (cond (nil? dir) (or (:dir by) out) (str/starts-with? dir "/") dir :else (str (or (:dir by) out) "/" dir)))
+        base {"MAKE" "make" "MAKE_VERSION" "4.4.1" ".FEATURES" "target-specific order-only second-expansion else-if shortest-stem undefine oneshell output-sync notintermediate load" "SHELL" "/bin/sh"
+              "CURDIR" dir "MAKEFLAGS" (str (when by "rR ") (str/join " " (distinct (remove #(re-matches #"-[a-zA-Z]+" %) flags)))
+                               (when (seq all) (str " -- " (str/join " " (for [[n v] (sort all)] (str n "=" v)))))) "MAKECMDGOALS" (str/join " " goals)}]
+    (swap! st update :vars #(merge (into {} (for [[n v] base] [n {:value v :from "default"}])) env (into {} (for [n (keys base) :when (not (#{"MAKEFLAGS"} n))] [n {:value (base n) :from "default"}])) %))
+    ;; what the environment gave is exported until a makefile says otherwise
+    (swap! st update :exports (fnil into #{}) (keys env))
+    (makefile/taken st file (or ((:read world) file) (refuse :include (str "the makefile " file " isn't there"))))
+    (let [goals (if (seq goals) goals (take 1 (for [r (:rules @st) t (:targets r) :when (not (re-find #"^\.[^/]*$|%" t))] t)))
+          run {:m st :did did :seen (atom {}) :before (or before #{}) :command all :flags flags :from env :env (atom nil) :dir dir :in (or (all "obj") file)}]
+      (reduce (fn [acc g] (into acc (visit k run g nil))) #{} goals))))
+
+(defn try-program
+  "Whether the program takes the option, asked as Kbuild asks: KIND :cc, :as or :ld; the output goes to a file under DIR."
+  [dir kind opt program flags]
+  (let [f (java.io.File/createTempFile "probe" ".o" (java.io.File. ^String dir)) src (java.io.File/createTempFile "probe" (if (= kind :as) ".S" ".c") (java.io.File. ^String dir))
+        ;; gcc says nothing of a warning it doesn't know when it is told to leave it out: it is asked for the warning itself
+        opts (map #(if (and (= kind :cc) (str/starts-with? % "-Wno-")) (str "-W" (subs % 5)) %) (words opt))
+        argv (case kind :ld (concat [program] (words flags) opts ["-v"])
+                   :cc (concat (words program) ["-Werror"] (words flags) opts ["-c" "-x" "c" (str src) "-o" (str f)])
+                   :as (concat (words program) ["-Werror"] (words flags) opts ["-c" "-x" "assembler-with-cpp" (str src) "-o" (str f)]))
+        p (.start (doto (ProcessBuilder. ^java.util.List (vec argv)) (.redirectErrorStream true) (.directory (java.io.File. ^String dir))))]
+    (.close (.getOutputStream p)) (slurp (.getInputStream p))
+    (let [st (.waitFor p)] (.delete f) (.delete src) (zero? st))))
+
+(defn walk
+  "GOALS of the kernel in SRC as make would make them in OUT, a directory that needn't be there, with the command line's variables VARS and the environment ENV, under the configuration whose auto.conf is
+  the text CONFIG: {:records {FILE {:command C :needs #{...} :before #{...} ...}} :order [FILE...] :elsewhere #{...} :foreign #{...} :undone [...]}.
+  :read are the makefiles; :elsewhere are the directories under tools/, whose makefiles are another build's: they aren't read, and what a rule takes from them is :foreign. A record without :command has :text, a delay (filechk), or
+  :with, the file it is made with; :unrecorded: a command kbuild keeps no record of. :env: what the first makefile exports, {NAME VALUE}. ANSWERS: `probes`. GIVEN: files outside the source that are there; TEXTS: {FILE TEXT} that stand for the source's own; FROM: a walk to go on from."
+  [{:keys [src out goals vars env config answers given from] own :texts}]
+  (let [kept (atom {}) build (atom (merge {:files (into #{".config"} own-files) :records {} :order [] :texts {} :given (into #{out} given)} from)) seen (atom {}) texts (atom (or own {}))
+        k {:src src :out out :build build :seen seen :answers answers :config config :parsed (fn [t] (or (get @kept t) (let [p (makefile/parsed t)] (swap! kept assoc t p) p)))}
+        conf {"include/config/auto.conf" config "include/config/auto.conf.cmd" ""}
+        world {:read (fn [^String p] (if (str/starts-with? p "/") (if-let [e (find @texts p)] (val e) (let [f (java.io.File. p) t (when (.isFile f) (slurp f))] (swap! texts assoc p t) t))
+                                         (let [p (plain p)] (or (conf p) (get-in @build [:texts p]) (when (contains? (:files @build) p) (refuse :text (str "what " p " says, a file of the build")))))))
+               :there? (fn [p] (there? k p)) :files (fn [^String p] (if (str/starts-with? p "/") (if (there? k p) [p] (glob p)) (if (pattern? p) (made-there (filter #(not (str/starts-with? % "/")) (:files @build)) p) (when (there? k p) [p]))))
+               :shell (fn [c] (shells k c))}]
+    (begin (assoc k :world world) {:file (str src "/Makefile") :dir src :goals goals :vars vars :by {:command {} :flags [] :env (atom [nil nil]) :from env :dir src :first true}
+                                   :m (makefile/state env {:exports (set (keys env))})})
+    (assoc @build :read (into #{} (comp (filter val) (map key)) @texts))))
+
+(def ^:private host-made "A program for the machine that builds, or an object of one, by its command." #(let [c (str (:command %))] (and (re-find #"^(\S*/)?(gcc|g\+\+|cc) " c) (not (str/includes? c "-D__KERNEL__")))))
+
+(defn records
+  "What arbace.asm.recorded reads from a build, said of a WALK: {FILE {:command C :listed [FILE...]}}, a list what the rule needs and what stands before it; {:with FILE} of what comes with another. Programs of
+  the build are left out of the lists: a command that takes one names it; so are the marks (`.NAME`) of checks
+  that stand before all, which nothing reads: what they are made of stands there itself. MAKES (arbace.asm.kbuild) makes the files whose text a makefile says: one it doesn't is refused by name, for there is no command; so is a second step of a rule, but for a unit's
+  symbols' versions, :versions, and a module's types, :types: only a file without a record has all its lines in one command."
+  [walk makes]
+  (let [rs (:records walk) host? (into #{} (keep (fn [[t r]] (when (host-made r) t))) rs) without (memoize (fn [s] (into #{} (remove host?) s))) mark? (memoize (fn [t] (str/starts-with? (last (str/split t #"/")) ".")))
+        behind (memoize (fn [s] (loop [todo (seq (without s)) seen #{}] (if-let [[t & ts] todo] (if (seen t) (recur ts seen) (recur (if (mark? t) (into ts (without (:needs (rs t)))) ts) (conj seen t))) (into #{} (remove mark?) seen)))))]
+    (when-let [ts (seq (sort (for [[t {:keys [command text]}] rs :when (and text (not command) (not (makes t)))] t)))] (refuse :text (str "nobody makes " (str/join ", " ts))))
+    (when-let [[t ns] (some (fn [[t {:keys [unrecorded then]}]] (when-let [ns (seq (remove (into #{"check_function_names" "gen_symversions_c" "gen_symversions_S" "btf_ko"}) (map first (when-not unrecorded then))))] [t ns])) rs)]
+      (refuse :then (str "what the rules do to " t " and others behind their command nobody does here: " (str/join ", " ns))))
+    ;; a list of names that a goal which is no file writes on its way (modules.order, of the modules asked for by name) is a file with that command
+    (into (into {} (for [[_ x] (:undone walk) :let [[_ f] (re-matches #"\{\s+(?:echo [\w./-]+;\s*)+\}\s*>\s*(\S+)" x)] :when (and f (not (rs f)) (not (makes f)))] [f {:command x :listed (delay #{})}]))
+          (for [[t {:keys [command with needs before then unrecorded]}] rs :when (and (or command with) (not (makes t)))]
+               [t (if with {:with with} (let [named (fn [re] (some (fn [[n c]] (when (re-find re (str n)) c)) then)) v (named #"^gen_symversions_") b (named #"^btf_ko$")]
+                                          (cond-> {:command (if unrecorded (str/join "; " (cons command (map second then))) command) :listed (delay (into (without needs) (behind before)))} v (assoc :versions v) b (assoc :types b))))]))))
+
+(defn answers
+  "The answers of the programs the configuration AUTO (auto.conf's text) was made with, from the TABLE `bin/repr-asm kernel-answers` makes."
+  [table auto]
+  (let [cc (second (re-find #"(?m)^CONFIG_CC_VERSION_TEXT=\"?(.*?)\"?$" auto)) ld (second (re-find #"(?m)^CONFIG_LD_VERSION=(\d+)$" auto))]
+    (or (get table [cc ld]) (refuse :probe (str "no answers of " cc " and the linker " ld ": bin/repr-asm kernel-answers asks them")))))
+
+(defn kernel
+  "`walk` for the kernel in SRC configured by the text CONFIG, a .config: make's auto.conf is made of it, the architecture is the one its heading names. TABLE: `answers`."
+  [{:keys [src config vars table] :as given}]
+  (let [arch (or (second (re-find #"\A#\n#[^\n]*\n# Linux/(\w+) " config)) (refuse :config "the configuration's heading names no architecture"))
+        auto (:make (genmake/configuration (slurp (str src "/scripts/kconfig/confdata.c")) config (genmake/options #(slurp (str src "/" %)) "x86")))]
+    (walk (merge given {:config auto :vars (merge {"ARCH" arch "O" (:out given)} vars) :answers (or (:answers given) (answers table auto))}))))
+
+(defn- asked
+  "Answers got by asking the programs, kept in the atom KEPT; two that differ for one question are refused: the flags beside the option mattered."
+  [kept dir]
+  (let [keep! (fn [q a] (when (and (contains? @kept q) (not= a (get @kept q))) (refuse :probe (str "two answers to " (pr-str q)))) (swap! kept assoc q a) a)
+        run (fn [argv] (let [p (try (.start (.redirectError (ProcessBuilder. ^java.util.List argv) java.lang.ProcessBuilder$Redirect/DISCARD)) (catch java.io.IOException _ nil))]
+                         (if (nil? p) :none (do (.close (.getOutputStream ^Process p)) (let [t (str/trim (slurp (.getInputStream ^Process p)))] (if (zero? (.waitFor ^Process p)) t :none))))))]
+    (reify arbace.lang.ILookup
+      (valAt [this q] (.valAt this q nil))
+      (valAt [_ q other] (cond (= q :else) (fn [kind opt program flags] (keep! [kind opt] (try-program dir kind opt program flags)))
+                               (= :getconf (first q)) (keep! q (let [a (run ["getconf" (second q)])] (if (= a :none) "" a)))
+                               (= :pkg-config (first q)) (keep! q (run ["pkg-config" (str "--" (second q)) (nth q 2)])) :else other)))))
+
+(defn- judged-versions
+  "What `versions` says of make's versions WANT, {[UNIT SYMBOL] VERSION}, ours SAID and the units REFUSED, {UNIT WHY}: [LINES STATUS]. A build that recorded none proves nothing."
+  [want said refused]
+  (let [differ (sort (remove #(= (want %) (said %)) (set (concat (keys want) (keys said)))))]
+    [(concat (for [[t why] (sort refused)] (str "refused: " t ": " why)) (for [k differ] (str "differs: " (str/join " " k) " " (want k) ", ours " (said k)))
+             (when (empty? want) ["the build has no record of a symbol's version"])
+             [(str "kernel-versions: " (- (count want) (count (filter want differ))) " of " (count want) " symbols' versions as make's tool reckoned them, of " (count (set (map first (keys want)))) " units")])
+     (if (and (seq want) (empty? differ) (empty? refused)) 0 1)]))
+
+(defn -main
+  "commands SRC CONFIG WORD...: the commands of make's goals and variables among the WORDS (bzImage when there is no goal), a line each, FILE COMMAND, in make's order;
+  against BUILD SRC WORD...: those of the configuration BUILD was built with against its record, every difference named;
+  versions JOBS BUILD SRC WORD...: the versions of the symbols BUILD's objects export (arbace.asm.symver) against those make's tool put into its record;
+  answers TABLE SRC CONFIG WORD...: the programs asked what a walk asks of them, their answers put into TABLE."
+  [what & args]
+  (let [[jobs & args] (if (= what "versions") args (cons nil args)) [build & args] (if (= what "commands") (cons nil args) args) [src config & ws] (if (contains? #{"against" "versions"} what) (list* (first args) (str build "/.config") (rest args)) args)
+        vars (into {} (keep #(when-let [[_ n v] (re-matches #"(\w+)=(.*)" %)] [n v])) ws) goals (or (seq (remove #(re-matches #"\w+=.*" %) ws)) ["bzImage"])
+        env (into {"LC_ALL" "C"} (for [n ["VERSION" "TIMESTAMP" "USER" "HOST"] :let [k (str "KBUILD_BUILD_" n) v (System/getenv k)] :when v] [k v]))
+        file (java.io.File. (if (= what "answers") build (str (first (str/split (or (System/getenv "ARBACE_PATH") ".") #":")) "/asm/kbuild/answers.edn"))) table (if (.isFile file) (read-string (slurp file)) {}) kept (atom {})
+        out (if (contains? #{"against" "versions"} what) (str (.getCanonicalPath (java.io.File. ^String build))) "/nowhere/build")
+        st (try
+             (let [given {:src src :out out :config (slurp config) :vars vars :env env :table table}
+                   given (if (= what "answers") (assoc given :answers (asked kept (or (System/getenv "TMPDIR") "."))) given)
+                   ;; each goal a make of its own, as when they are asked one after the other
+                   b (reduce (fn [b g] (kernel (assoc given :goals (str/split g #",") :from b))) nil goals)]
+               (case what
+                 "commands" (do (doseq [t (:order b) :let [{:keys [command text]} (get-in b [:records t])]] (println (str t "\t" (or command "(a text its makefile says)")))) 0)
+                 "answers" (let [auto (slurp config) of (fn [k] (second (re-find (re-pattern (str "(?m)^CONFIG_" k "=\"?(.*?)\"?$")) auto))) table (update table [(of "CC_VERSION_TEXT") (of "LD_VERSION")] merge @kept)]
+                             (spit file (str ";; bin/repr-asm kernel-answers (arbace.asm.kmake): which options the programs of a configuration take, by [compiler, linker's CONFIG_LD_VERSION]\n{"
+                                             (str/join "\n " (for [[k as] (sort-by (comp str key) table)] (str (pr-str k) "\n {" (str/join "\n  " (for [[q a] (sort-by (comp str key) as)] (str (pr-str q) " " (pr-str a)))) "}"))) "}\n"))
+                             (println (str "kernel-answers: " (count @kept) " answers of " (of "CC_VERSION_TEXT"))) 0)
+                 "versions" (let [h (when (System/getenv "KERNEL_VERSIONS_OWN") ((requiring-resolve 'arbace.asm.gccas/host) "amd64")) of (requiring-resolve 'arbace.asm.symver/of-command) command (requiring-resolve 'arbace.asm.symver/command)
+                                  in (fn [t] (str out "/" t)) pool (java.util.concurrent.Executors/newFixedThreadPool (parse-long jobs)) said (atom {}) want (atom {}) refused (atom {})
+                                  one (fn [t c] (try (let [t0 (System/nanoTime) {:keys [object to] :as c} (command c) r (slurp (in to)) f (java.io.File. ^String (in object))]
+                                                  (swap! want into (for [[_ n v] (re-seq #"(?m)^#SYMVER (\S+) (\S+)$" r)] [[t n] v]))
+                                                  (swap! said into (for [[_ n v] (re-seq #"#SYMVER (\S+) (\S+)\n" (of h out c (java.nio.file.Files/readAllBytes (.toPath f))))] [[t n] v]))
+                                                  (when (System/getenv "KV_TIMES") (locking said (println (str "time " t " " (quot (- (System/nanoTime) t0) 1000000))) (flush))))
+                                                (catch Throwable e (swap! refused assoc t (or (ex-message e) (str e))))))
+                                  _ (doseq [[t {:keys [then]}] (:records b) [n c] then :when (str/starts-with? (str n) "gen_symversions_")] (.execute pool ^Runnable (fn [] (one t c))))
+                                  _ (do (.shutdown pool) (.awaitTermination pool 1 java.util.concurrent.TimeUnit/DAYS)) [ls st] (judged-versions @want @said @refused)]
+                              (doseq [l ls] (println l))
+                              st)
+                 "against" (let [refs (into {} (for [[t {c :command}] ((requiring-resolve 'arbace.asm.recorded/read-build) build) :when (not (re-find #"^(tools|scripts/kconfig)/" t))] [t (str/trim c)]))
+                                 ours (into {} (for [[t {:keys [command unrecorded]}] (:records b) :when (and command (not unrecorded))] [t command]))
+                                 sizes #(str/replace % #"printf [\\\d]+;" "printf @size;") known #(str/replace % #"printf @size\([^)]*\)@;" "printf @size;")
+                                 differ (for [t (sort (keys ours)) :let [r (refs t)] :when (and r (not= r (ours t)))] [t (= (sizes r) (known (ours t)))]) more (sort (remove refs (keys ours))) less (sort (remove ours (keys refs)))]
+                             (doseq [[t size?] differ] (println (if size? "a size known when it is made: " "differs: ") t)) (doseq [t less] (println "make alone: " t)) (doseq [t more] (println "ours alone: " t))
+                             (println (str "kernel-commands: " (- (count (filter refs (keys ours))) (count differ)) " of " (count refs) " commands as make recorded them; " (count (:elsewhere b)) " directories of tools/ not read"))
+                             (if (and (every? second differ) (empty? less) (empty? more)) 0 1))))
+             (catch arbace.lang.ExceptionInfo e (println (str "kernel-commands: " (ex-message e))) 1))]
+    (flush) (shutdown-agents) (when (pos? (long st)) (System/exit 1))))

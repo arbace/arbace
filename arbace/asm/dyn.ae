@@ -1,0 +1,102 @@
+(ns arbace.asm.dyn
+  "What a shared object carries for its loader, and the frames of its unwinder, as GNU ld makes them (klink-1226; doc/core/KERNEL-LINK-SURVEY.md, KL5):
+  the dynamic symbols' order, the two hash tables, the definitions of versions, the .eh_frame sections joined and their table. The forms are
+  the ELF gABI's, the LSB's (.eh_frame, .eh_frame_hdr, the versions) and the GNU hash table's; the sizes of the hash tables, and which padding a frame loses,
+  by experiment with the pinned ld 2.45.1: shared objects of 1 to 4100 symbols, frames of all paddings (KL-D3)."
+  (:require [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- refuse [cls what] (throw (ex-info (str what) {:gld/refused cls})))
+(defn- u32 ^long [^bytes b ^long at] (loop [i 3 v 0] (if (neg? i) v (recur (dec i) (bit-or (bit-shift-left v 8) (bit-and (long (aget b (+ at i))) 0xff))))))
+
+(defn elf-hash "The gABI's hash of a name." ^long [^String nm]
+  (reduce (fn [h c] (let [h (+ (bit-shift-left (long h) 4) (long (int c))) g (bit-and h 0xf0000000)] (bit-and (bit-xor h (unsigned-bit-shift-right g 24)) (bit-not g) 0xffffffff))) 0 nm))
+(defn gnu-hash "The GNU hash of a name." ^long [^String nm] (reduce (fn [h c] (bit-and (+ (* 33 (long h)) (long (int c))) 0xffffffff)) 5381 nm))
+
+(def ^:private bucket-sizes [1 3 17 37 67 97 131 197 263 521 1031 2053 4099])
+(def ^:private most 4100)
+
+(defn buckets "How many buckets a hash table of N symbols has." ^long [^long n]
+  (when (> n (long most)) (refuse :symbols-many (str n " dynamic symbols")))
+  (long (or (last (take-while #(<= (long %) n) bucket-sizes)) 1)))
+(defn- gnu-buckets ^long [^long n] (max 2 (buckets n)))
+(defn- bloom-shift "The second shift of the GNU table's filter for N symbols; the two to the power of it its bits, in words of BITS." ^long [^long n ^long bits]
+  (max (if (= bits 32) 5 6) (+ 5 (- 63 (Long/numberOfLeadingZeros (max 1 (quot n 3)))))))
+
+(defn order "The dynamic symbols NAMES, given in the order of ld's table, in the order of their indices from 1 on: by the GNU table's buckets." [names]
+  (let [n (gnu-buckets (count names))] (vec (sort-by #(rem (gnu-hash %) n) names))))
+
+(defn hash-size ^long [^long n] (* 4 (+ 3 n (buckets n))))
+(defn gnu-hash-size ^long [^long n ^long bits] (+ 16 (quot (bit-shift-left 1 (bloom-shift n bits)) 8) (* 4 (+ n (gnu-buckets n)))))
+
+(defn hash-words "The gABI's table of NAMES, in their order, put in one after another in the order of ld's TABLE, as words of 32 bits." [names table]
+  (let [n (count names) nb (buckets n) bs (long-array nb) chain (long-array (inc n)) index (zipmap names (range 1 (inc n)))]
+    (doseq [nm table :let [i (long (index nm)) k (rem (elf-hash nm) nb)]] (aset-long chain i (aget bs k)) (aset-long bs k i))
+    (concat [nb (inc n)] bs chain)))
+
+(defn gnu-hash-words "The GNU table of NAMES, in their order (order's), as words of 32 bits; its filter's words are of BITS, 64 or an ELF32 file's 32." [names bits]
+  (let [n (count names) nb (gnu-buckets n) bits (long bits) s2 (bloom-shift n bits) nw (quot (bit-shift-left 1 s2) bits) filter-words (long-array nw) hs (mapv gnu-hash names) bs (long-array nb)]
+    (doseq [[i h] (map-indexed vector hs) :let [h (long h) w (rem (quot h bits) nw) k (rem h nb)]]
+      (aset-long filter-words w (bit-or (aget filter-words w) (bit-shift-left 1 (rem h bits)) (bit-shift-left 1 (rem (unsigned-bit-shift-right h s2) bits))))
+      (when (zero? (aget bs k)) (aset-long bs k (inc (long i)))))
+    (concat [nb 1 nw s2] (if (= bits 32) filter-words (mapcat (fn [w] [(bit-and (long w) 0xffffffff) (unsigned-bit-shift-right (long w) 32)]) filter-words)) bs
+            ;; a bucket's last symbol has the lowest bit set
+            (map-indexed (fn [i h] (let [h (long h) nx (nth hs (inc (long i)) nil)] (if (or (nil? nx) (not= (rem h nb) (rem (long nx) nb))) (bit-or h 1) (bit-and h -2)))) hs))))
+
+(defn version-words "The definitions of versions: the file's own name, SONAME, and NAMES, each of its own; STR gives a name's place among the names. As [VALUE BYTES]." [soname names str-at]
+  (let [n (inc (count names))]
+    (mapcat (fn [i nm] (let [i (long i)] [[1 2] [(if (zero? i) 1 0) 2] [(inc i) 2] [1 2] [(elf-hash nm) 4] [20 4] [(if (= (inc i) n) 0 28) 4] [(str-at nm) 4] [0 4]]))
+            (range n) (cons soname names))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; .eh_frame
+
+(defn- entries "The entries of a .eh_frame section's bytes: [{:at :size :cie}], :cie the place of a frame's own, nil for such a one itself." [^bytes d what]
+  (loop [at 0 acc []]
+    (if (= at (alength d))
+      acc
+      (let [n (long (u32 d at)) end (+ at 4 n)]
+        (cond (zero? n) (refuse :eh-frame (str what ": an end mark in .eh_frame"))
+              (or (= n 0xffffffff) (> end (alength d))) (refuse :eh-frame (str what ": an entry of .eh_frame past its end"))
+              :else (let [p (u32 d (+ at 4))] (recur end (conj acc {:at at :size (+ 4 n) :cie (when (pos? p) (- (+ at 4) p))}))))))))
+
+(defn- kept-entries "The entries of the .eh_frame section S without the frames of what is GONE?." [{:keys [data name relocs] :as s} gone?]
+  (let [out (set (for [r relocs :when (gone? s r)] (:offset r)))] (vec (remove #(and (:cie %) (out (+ 8 (long (:at %))))) (entries data name)))))
+
+(defn frames "The frames of the .eh_frame section S, but those of what is GONE?." [s gone?] (filterv :cie (kept-entries s gone?)))
+
+(defn- plain-cie? "Whether a common entry gives its frames' addresses as distances of 32 bits, and nothing else (the augmentation zR), or that and that they are of a signal (zRS)." [^bytes b]
+  (let [at (fn [k] (when (< (long k) (alength b)) (aget b (int k)))) z (cond (= [1 0x7a 0x52 0] (mapv at [8 9 10 11])) 12 (= [1 0x7a 0x52 0x53 0] (mapv at [8 9 10 11 12])) 13)]
+    ;; the two factors and the register of one byte each, the augmentation's length 1
+    (and z (= [1 0x1b] (mapv #(at (+ (long z) (long %))) [3 4])))))
+
+(defn- last-word? "Whether the frame B, the last there is, loses its last word: four zeros, the no-operations an assembler pads by." [^bytes b]
+  (and (> (alength b) 20) (zero? (u32 b (- (alength b) 4)))))
+
+(defn join-frames
+  "The .eh_frame sections SECS of one output section, in their order, joined as ld joins them: a common entry equal to an earlier one is left out, and the last frame
+  loses a word of padding. Each {:data :relocs ...} with its new :data, :size, :relocs, and :frames [[AT LEADER-ID LEADER-AT]...], the frames whose way back
+  to their common entry is to be written. A frame of what isn't there (GONE?, of a section and a relocation) is left out."
+  [secs gone?]
+  (let [seen (java.util.HashMap.) end (last (filter #(pos? (alength ^bytes (:data %))) secs))]
+    (vec
+     (for [{:keys [^bytes data relocs id name] :as s} secs]
+       (let [es (kept-entries s gone?) o (java.io.ByteArrayOutputStream.) sub (fn [{:keys [at size]}] (java.util.Arrays/copyOfRange data (int at) (int (+ (long at) (long size)))))
+             lead (java.util.HashMap.) ; a common entry's place here -> [LEADER-ID LEADER-AT]
+             res (reduce (fn [[frames moved] {:keys [at size cie] :as e}]
+                           (let [^bytes b (sub e) now (.size o) mine (filter #(<= (long at) (long (:offset %)) (dec (+ (long at) (long size)))) relocs)
+                                 write (fn [^bytes b] (.write o b 0 (alength b)))]
+                             (if (nil? cie)
+                               (let [k (String. b "ISO-8859-1")]
+                                 (when (or (seq mine) (not (plain-cie? b))) (refuse :eh-frame (str name ": a common entry of .eh_frame other than zR's of distances")))
+                                 (if-let [l (.get seen k)] (do (.put lead at l) [frames moved])
+                                     (do (.put seen k [id now]) (.put lead at [id now]) (write b) [frames moved])))
+                               (let [b (if (and (identical? s end) (= e (peek es)) (last-word? b))
+                                         (let [c (java.util.Arrays/copyOf b (- (alength b) 4)) n (- (alength c) 4)] (dotimes [i 4] (aset-byte c i (unchecked-byte (bit-shift-right n (* 8 i))))) c)
+                                         b)
+                                     [li la] (or (.get lead cie) (refuse :eh-frame (str name ": a frame without its common entry")))]
+                                 (write b)
+                                 [(conj frames [now li la]) (into moved (map #(assoc % :offset (+ now (- (long (:offset %)) (long at)))) mine))]))))
+                         [[] []] es)]
+         (assoc s :data (.toByteArray o) :size (.size o) :relocs (second res) :frames (first res)))))))

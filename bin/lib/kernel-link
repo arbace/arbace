@@ -1,0 +1,139 @@
+#!/bin/bash
+# A Linux x86-64 image linked and put together by Arbace alone (klink-1226; doc/core/KERNEL-LINK-SURVEY.md, KL1 to KL4), by hand: from the
+# objects, scripts and recorded command lines (.NAME.cmd) of a finished build of the minimal configuration, which is only read.
+#   the archives made again and compared, the kernel's objects joined into vmlinux.o (which modpost reads);
+#   the vDSO linked, stripped, its C file written (the build's own object of it is linked: it must be the build's);
+#   the kernel linked, its exception table sorted, stripped as the build does it for vmlinux and for the image; compressed; the payload's piece assembled; the wrapper linked, its loaded
+#   bytes; the real-mode blob linked, its bytes, symbols and table (the build's own objects carry them: they must be the build's); the setup
+#   part linked, its bytes; bzImage. No linker, objcopy, compressor or assembler of the host.
+#   The kernel's own programs in it (vdso2c, mkpiggy) are run by ci from their sources (bin/lib/kernel-hostprog).
+#   With --asm the assembler sources (.S) and the linker scripts made from .lds.S are made again too, by their recorded commands and our own preprocessor and assembler, and linked in the
+#   place of the build's objects. header.S always is when the wrapper has other addresses than the build's: it holds them (zoffset.h).
+#   With --objects=DIR the objects in DIR (by the build's paths, as a compiler or an assembler leaves them) are linked in the place of the build's. One our back end made has
+#   a record beside it, OBJECT.by (bin/lib/kernel-objects): its SHA-256 must be the object's. One without a record, or with a fault planted, is linked and not counted as ours.
+#   Both kinds first go through our objtool's passes where the build's recorded command has them (arbace.asm.objtool; its checks, --uaccess and --noabs, change nothing and aren't made here).
+#   OUT-DIR/account.txt says of every byte vmlinux loads whose tool made it (arbace.asm.account), by class, and last how much of the image is ours; account.tsv by section.
+# Usage: bin/lib/kernel-link BUILD-DIR OUT-DIR --xz EXE [--asm] [--objects=DIR] [--build-id=ID|--build-id=sha1] [--until-vmlinux]
+#   --until-vmlinux ends with vmlinux and its account; the build's own vdso64-image.c is taken then, and no program of the kernel's is run (no ci).
+#   EXE   bin/lib/kernel-xz's. ID default sha1, our own digest; the build's own (0x...) makes the files the build's, byte for byte (KL-D5).
+# Prints each file as equal to the build's or not. Exit 1 when a step fails.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"; . "$root/bin/lib/tools.bash"
+usage() { sed -n 's|^# Usage: ||p' "$0" >&2; exit 2; }
+[ $# -ge 2 ] || usage
+ko=$(cd "$1" && pwd); mkdir -p "$2"; out=$(cd "$2" && pwd); shift 2; xz= id=--build-id=sha1 asm= objects= short=
+while [ $# -gt 0 ]; do case $1 in --xz) xz=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); shift 2 ;; --asm) asm=1; shift ;; --objects=*) objects=$(cd "${1#*=}" && pwd); shift ;; --build-id=*) id=$1; shift ;; --until-vmlinux) short=1; shift ;; *) usage ;; esac; done
+[ -n "$short" ] || [ -x "$xz" ] || usage
+export ARBACE_PATH=$root REPR_ASM_TABLE=$root/asm/amd64/table.edn
+b=arch/x86/boot r=arch/x86/realmode/rm v=arch/x86/entry/vdso/vdso64; cd "$ko"
+t() { arbace_tool -m "arbace.asm.$1" "${@:2}"; }
+same() { if cmp -s "$out/$1" "$ko/$2"; then echo "equal    $2"; else echo "differs  $2"; fi; }
+# relink CMD-FILE OUT WORD...: the recorded ld command by our linker; a WORD FROM=TO puts another input in FROM's place, any other is an argument more
+relink() {
+  local f=$1 o=$2 a w i; shift 2
+  read -ra a < <(sed -n '1{s/;.*//;s/^[^=]*:= ld //p}' "$f"); [ ${#a[@]} -gt 0 ] || { echo "kernel-link: $f holds no command of ld" >&2; exit 1; }
+  for ((i = 0; i < ${#a[@]}; i++)); do
+    [ "${a[i]}" != -o ] || a[i + 1]=$o
+    for w in "$@"; do case $w in -*) ;; *=*) [ "${a[i]}" != "${w%%=*}" ] || a[i]=${w#*=} ;; esac; done
+  done
+  for w in "$@"; do case $w in -*) a+=("$w") ;; esac; done
+  case " ${a[*]} " in *" -r "*) t gldr --over="$out/obj" "${a[@]}" ;; *) t gld link --over="$out/obj" "${a[@]}" ;; esac
+}
+# recopy CMD-FILE IN OUT [NAME=FILE]: the recorded objcopy command with another input, output and place for a section's contents
+recopy() {
+  local a i; mapfile -t a < <(sed -n '1s/^[^=]*:= objcopy //p' "$1" | xargs -n1 printf '%s\n'); [ ${#a[@]} -gt 2 ] || { echo "kernel-link: $1 holds no command of objcopy" >&2; exit 1; }
+  for ((i = 0; i < ${#a[@]}; i++)); do [ "${a[i]}" != --dump-section ] || a[i + 1]=$4; done
+  t objcopy "${a[@]:0:${#a[@]}-2}" "$2" "$3"
+}
+# program PATH ARG...: a program the build compiled for itself, from its sources, run by ci
+program() {
+  local n; n=$out/programs/$(basename "$1").nodes
+  [ -f "$n" ] || (cd "$root" && bin/lib/kernel-hostprog "$ko" "$1" "$n") >&2
+  "$root/.tmp/ci/cirun" "$n" "${@:2}"
+}
+# own [PP-OPTION...] -- OBJECT...: the objects made again from their .S, into OUT-DIR/obj
+own() { (cd "$root" && t gccas recorded "$ko" "$out/obj" "$@"); }
+# what the steps below leave out: such a build's image would lack a part and nothing would say so
+while read -r c what; do
+  case $c in KERNEL_XZ) grep -q "^CONFIG_$c=y" .config && continue ;; *) grep -q "^CONFIG_$c=y" .config || continue ;; esac
+  echo "kernel-link: not built (CONFIG_$c): $what" >&2; exit 1
+done <<'END'
+KALLSYMS the table of the kernel's own symbols
+X86_NEED_RELOCS the table of the places a moved kernel corrects
+X86_KERNEL_IBT vmlinux.o as the last link's input, after objtool
+DEBUG_INFO_BTF the types' table
+LTO_CLANG objects of LLVM's own
+KERNEL_XZ a payload compressed otherwise than by xz
+END
+rm -rf "${out:?}/obj" "${out:?}/programs"; mkdir "$out/obj" "$out/programs"
+[ -n "$short" ] || "$root/bin/ci" musl have || { echo "kernel-link: nothing is linked: the kernel's own programs (vdso2c, mkpiggy) are run by ci, whose libc must be there first" >&2; exit 1; }
+[ -n "$short" ] || "$root/bin/ci" cirun-build --ensure >&2
+: > "$out/ours.tsv"
+if [ -n "$objects" ]; then
+  cp -R "$objects/." "$out/obj/"
+  while read -r o; do by=$out/obj/$o.by
+    if [ ! -f "$by" ]; then echo "unknown  $o: no record of who made it"
+    elif grep -q '^refused' "$by"; then echo "kernel-link: $o is an older run's: $(sed -n 's/^refused\t/refused since: /p' "$by")" >&2; exit 1
+    elif [ "$(awk -F '\t' '$1 == "object" { print $2 }' "$by")" != "$(sha256sum < "$out/obj/$o" | cut -c1-64)" ]; then echo "kernel-link: $o isn't the object its record is of" >&2; exit 1
+    elif grep -q '^planted' "$by"; then echo "planted  $o: $(sed -n 's/^planted\t//p' "$by")"
+    elif grep -q '^native' "$by"; then printf '%s\tcc\n' "$o" >> "$out/ours.tsv"
+    else echo "unknown  $o: its record names no maker"; fi
+  done < <(cd "$out/obj" && find . -name '*.o' | sed 's|^\./||' | sort)
+fi
+if [ -n "$asm" ]; then
+  # every object the links take whose recorded command compiles a .S; piggy.S is made below
+  mapfile -t objs < <({ t ar names vmlinux.a; t ar names $b/startup/lib.a | sed "s|^|$b/startup/|"; for f in $b/compressed/.vmlinux.cmd $r/.realmode.elf.cmd $b/.setup.elf.cmd $v/.vdso64.so.dbg.cmd; do sed -n '1{s/;.*//;s/^[^=]*:= ld //p}' $f | tr ' ' '\n'; done; } | grep '\.o$' | sort -u |
+    while read -r o; do f=${o%/*}/.${o##*/}.cmd; [ ! -f "$f" ] || ! sed -n 1p "$f" | grep -qE ' [^ ]+\.S( |$)' || echo "$o"; done | grep -vx $b/compressed/piggy.o)
+  printf '%s\tas\n' "${objs[@]}" >> "$out/ours.tsv"
+  own -- "${objs[@]}" arch/x86/kernel/vmlinux.lds $b/compressed/vmlinux.lds $r/realmode.lds $v/vdso64.lds
+fi
+# the passes over them, by the words of each recorded command
+: > "$out/passes"
+while read -r o; do f=./$o; f=${f%/*}/.${f##*/}.cmd
+  [ ! -f "$f" ] || sed -n '1s/^.*[ /]objtool \(--.*\) [^ ]*$/\1/p' "$f" | sed 's/ --uaccess//;s/ --noabs//;s/  *$//' | sed "s|\$|\t$out/obj/$o\t$out/obj/$o|" >> "$out/passes"
+done < <(cd "$out/obj" && find . -name '*.o' | sed 's|^\./||' | sort)
+while read -r p; do
+  awk -F '\t' -v p="$p" '$1 == p { print $2 "\t" $3 }' "$out/passes" > "$out/passes.now"
+  # shellcheck disable=SC2086
+  t objtool $p --list "$out/passes.now"; echo "objtool  $(wc -l < "$out/passes.now") objects ($p)"
+done < <(cut -f1 "$out/passes" | sort -u); rm -f "$out/passes.now"
+# an object whose names got a prefix, where the object it is made of was made again
+while read -r o; do f=${o%/*}/.${o##*/}; f=${f%.o}.pi.o.cmd
+  [ ! -f "$f" ] || { recopy "$f" "$out/obj/$o" "$out/obj/${o%.o}.pi.o"; same "obj/${o%.o}.pi.o" "${o%.o}.pi.o"; }
+done < <(cd "$out/obj" && find . -name '*.o' ! -name '*.pi.o' | sed 's|^\./||' | sort)
+t ar build "$ko"
+relink .vmlinux.o.cmd "$out/vmlinux.o"; same vmlinux.o vmlinux.o
+relink $v/.vdso64.so.dbg.cmd "$out/vdso64.so.dbg" "--places=$out/vdso64.places"; same vdso64.so.dbg $v/vdso64.so.dbg
+t objcopy -S --remove-section __ex_table "$out/vdso64.so.dbg" "$out/vdso64.so"; same vdso64.so $v/vdso64.so
+[ -n "$short" ] || program arch/x86/tools/vdso2c "$out/vdso64.so.dbg" "$out/vdso64.so" "$out/vdso64-image.c"
+[ -z "$short" ] || { ! cmp -s "$out/vdso64.so" $v/vdso64.so || cp $v/vdso64-image.c "$out/vdso64-image.c"; }
+same vdso64-image.c $v/vdso64-image.c; cmp -s "$out/vdso64-image.c" $v/vdso64-image.c || { echo "kernel-link: the build's object carries another vDSO" >&2; exit 1; }
+t gld link --places="$out/vmlinux.places" --over="$out/obj" -m elf_x86_64 -z noexecstack --no-warn-rwx-segments -z max-page-size=0x200000 "$id" --orphan-handling=warn --script=./arch/x86/kernel/vmlinux.lds \
+  -o "$out/vmlinux" --whole-archive vmlinux.a .vmlinux.export.o init/version-timestamp.o --no-whole-archive --start-group --end-group
+realmode() {
+  relink $r/.realmode.elf.cmd "$out/realmode.elf" "--places=$out/realmode.places"
+  t objcopy -O binary "$out/realmode.elf" "$out/realmode.bin"; t linux realmode-relocs "$out/realmode.elf" "$out/realmode.relocs"
+  # shellcheck disable=SC2046
+  t linux symbols-by $r/.pasyms.h.cmd "$out/pasyms.h" $(sed -n '1s/^.*:= ld //p' $r/.realmode.elf.cmd | tr ' ' '\n' | grep '\.o$')
+  for f in realmode.bin realmode.relocs pasyms.h; do same $f $r/$f; cmp -s "$out/$f" $r/$f || { echo "kernel-link: the build's objects carry another $f" >&2; exit 1; }; done
+}
+realmode
+t account "$ko" "$out/ours.tsv" "$out/vmlinux" "$out/vmlinux.places" --carries "vmlinux.a(${r%/rm}/rmpiggy.o)" "$out/realmode.bin" "$out/realmode.elf" "$out/realmode.places" \
+  --carries "vmlinux.a($v/vdso64-image.o)" "$out/vdso64.so" "$out/vdso64.so.dbg" "$out/vdso64.places" --rows="$out/account.tsv" > "$out/account.txt"; cat "$out/account.txt"
+t linux sort-exceptions "$out/vmlinux"
+t btf fill "$out/vmlinux"
+recopy .vmlinux.cmd "$out/vmlinux" "$out/vmlinux.stripped"; same vmlinux.stripped vmlinux
+recopy .modules.builtin.modinfo.cmd "$out/vmlinux" /dev/null ".modinfo=$out/modules.builtin.modinfo"; same modules.builtin.modinfo modules.builtin.modinfo
+t objcopy -S -R .modinfo -R .comment "$out/vmlinux" "$out/vmlinux.bin"; same vmlinux.bin $b/compressed/vmlinux.bin
+[ -z "$short" ] || exit 0
+"$xz" < "$out/vmlinux.bin" > "$out/vmlinux.bin.xz.tmp"
+t linux payload "$out/vmlinux.bin.xz.tmp" "$out/vmlinux.bin" "$out/vmlinux.bin.xz"; rm "$out/vmlinux.bin.xz.tmp"; same vmlinux.bin.xz $b/compressed/vmlinux.bin.xz
+program $b/compressed/mkpiggy "$out/vmlinux.bin.xz" > "$out/piggy.S"; t amd64.obj object --gas "$out/piggy.S" "$out/piggy.o"
+relink $b/compressed/.vmlinux.cmd "$out/wrapper" "$b/compressed/piggy.o=$out/piggy.o"
+t objcopy -O binary -R .note -R .comment -S "$out/wrapper" "$out/wrapper.bin"; same wrapper.bin $b/vmlinux.bin
+t linux symbols-by $b/.zoffset.h.cmd "$out/zoffset.h" "$out/wrapper"; same zoffset.h $b/zoffset.h
+cmp -s "$out/zoffset.h" $b/zoffset.h || own -I "$out" -- $b/header.o
+relink $b/.setup.elf.cmd "$out/setup.elf" -S
+t objcopy -O binary "$out/setup.elf" "$out/setup.bin"; same setup.bin $b/setup.bin
+t linux image "$out/setup.bin" "$out/wrapper.bin" "$out/bzImage"; same bzImage $b/bzImage

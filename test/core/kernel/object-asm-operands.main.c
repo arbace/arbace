@@ -1,0 +1,71 @@
+/* object-asm-operands.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+#include <stdio.h>
+struct node { struct node *to; long n; };
+struct wide { long a[4]; };
+typedef long (*fn)(long);
+int *next(int **, int);
+long two(struct node *, struct node *);
+void set_flag(_Bool *, int, int);
+_Bool turn(_Bool);
+void bump(volatile int *);
+fn same(fn);
+long widened(int);
+int narrowed(long);
+unsigned bytes(unsigned char, unsigned);
+int dialects(int);
+long constants(long);
+int symbols(void);
+long third(long, long);
+void leaf(unsigned, unsigned *, unsigned *);
+long through(long, long *, long);
+long spoiled(long, long);
+long carry(int, int);
+long bare(long);
+int kept(int);
+long percent(long);
+long twice_read(long);
+int hidden(int *);
+int basic(int);
+long arrays(struct wide *);
+long early(long, long);
+double mixed(double, int *);
+static long minus(long x) { return -x; }
+int main(void)
+{
+	int row[3] = { 0, 0, 0 }, *at = row, n = 1;
+	struct node a = { 0, 1 }, b = { 0, 2 };
+	struct wide w = { { 7, 8, 9, 10 } };
+	volatile int v = 4;
+	_Bool f = 0;
+	long l = 30;
+	unsigned vendor = 0, most = 0;
+	next(&at, 6);
+	printf("next: %d %d %d %d\n", (int)(next(&at, 8) - row), row[0], row[1], row[2]);
+	printf("two: %ld %ld\n", two(&a, &b), a.n);
+	set_flag(&f, 1, 2);
+	printf("flag: %d", f);
+	set_flag(&f, 2, 1);
+	printf(" %d %d %d\n", f, turn(0), turn(1));
+	bump(&v);
+	printf("bump: %d %ld\n", v, same(minus)(9));
+	printf("widths: %ld %d\n", widened(-5), narrowed(0x1200000034L));
+	printf("bytes: %x\n", bytes(0xf1, 0x123456));
+	printf("dialects: %d\n", dialects(1));
+	printf("constants: %ld\n", constants(1000));
+	printf("symbols: %d\n", symbols());
+	printf("third: %ld\n", third(3, 5));
+	leaf(0, &vendor, &most);
+	printf("leaf: %d %d\n", vendor != 0, most != 0);
+	printf("through: %ld %ld\n", through(1, &l, 100), spoiled(6, 7));
+	printf("carry: %ld %ld\n", carry(1, 2), carry(2, 1));
+	printf("bare: %ld %d\n", bare(12), kept(13));
+	row[1] = 21;
+	printf("hidden: %d %d\n", hidden(row), basic(1));
+	printf("percent: %ld\n", percent(7));
+	printf("twice read: %ld\n", twice_read(11));
+	printf("arrays: %ld\n", arrays(&w));
+	printf("early: %ld\n", early(1, 10));
+	printf("mixed: %g", mixed(32, &n));
+	printf(" %d\n", n);
+	return 0;
+}

@@ -5,7 +5,8 @@
    literal only read is its value; one whose address is taken has room of its own in the function's frame. Left to cf2g
    before 863 (the raiser's "a designated initializer", "an initializer's braces elided", "place.compound-lit" and others). The
    raiser's faults init-designator (an element designated goes one place on) and literal-room (a compound literal's object laid
-   over the next one's) break it (cgo-controls). */
+   over the next one's) break it (cgo-controls); c2r refuses it with the first planted (c2r-controls).
+   c2r-run: equal */
 #include <stdio.h>
 
 struct P { int x, y; };

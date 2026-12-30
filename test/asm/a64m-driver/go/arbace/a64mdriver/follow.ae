@@ -1,0 +1,278 @@
+(in-ns 'go.arbace.a64mdriver) (go/file "follow.go" :imports [
+
+
+    ^{:line 4} [bufio "bufio"]
+    ^{:line 5} [fmt "fmt"]
+    ^{:line 6} [os "os"]
+    ^{:line 7} [sort "sort"]
+    ^{:line 8} [strconv "strconv"]
+    ^{:line 9} [strings "strings"]
+
+    ^{:line 11} [a64i "arbace/a64i"]
+    ^{:line 12} [a64m "arbace/a64m"]])
+
+
+
+(go/type state "state is the registers before an instruction: X0 to X30 and SP, PC, PSTATE.\n" (struct
+    ^{:line 17 :tag (array 32 uint64)} x
+    ^{:line 18 :tag uint64} pc ^uint64 pstate))
+
+
+
+(go/type logReader "logReader reads QEMU's log of the registers: ` PC=… X00=… … SP=…` over several lines, then `PSTATE=… …`; other lines are passed over.\n" (struct
+    ^{:line 23 :tag (* bufio/Scanner)} sc
+    ^{:line 24 :tag int} n)) ; records read
+
+
+^{:go/end 66} (go/method next [^{:tag (* logReader)} l] :results [^state st ^bool ok ^error err]
+  (let [open false]
+    (while (.Scan (.-sc l))
+      (let [t (.Text (.-sc l))]
+        (when (strings/HasPrefix t " PC=")
+          (set! (values open st) (values true (lit state))))
+
+        (when (not open)
+          (continue))
+
+        (for [(set! t (strings/TrimLeft t " "))] (!= t "") (set! t (strings/TrimLeft t " "))
+          (let [(values name rest eq) (strings/Cut t "=")]
+            (when (or (not eq) (< (len rest) 16))
+              (break))
+
+            (let [(values v err) (strconv/ParseUint (subslice rest _ 16) 16 64)]
+              (when (!= err nil)
+                (return st false (fmt/Errorf "the log's line %q: %v" (.Text (.-sc l)) err)))
+
+              (switch
+                (case [(== name "PC")]
+                  (set! (.-pc st) v))
+                (case [(== name "SP")]
+                  (aset (.-x st) 31 v))
+                (case [(== name "PSTATE")]
+                  (set! (.-pstate st) v)
+                  (inc! (.-n l))
+                  (return st true nil))
+                (default
+                  (let [(values k err) (strconv/Atoi (strings/TrimPrefix name "X"))]
+                    (when (or (!= err nil) (< k 0) (> k 30))
+                      (return st false (fmt/Errorf "the log's line %q: a register %q" (.Text (.-sc l)) name)))
+
+                    (aset (.-x st) k v))))
+
+              (set! t (subslice rest 16)))))))
+
+
+    (return st false (.Err (.-sc l)))))
+
+
+
+^{:go/end 211} (go/func follow "follow runs the machine beside the log: the first difference, named, or none and how many instructions were the same.\n" [^{:tag (* a64m/Machine)} m ^string path ^string skip ^{:tag (* ranges)} only ^uint64 limit] :results [uint64 string error]
+  (let [(values f err) (os/Open path)]
+    (when (!= err nil)
+      (return 0 "" err))
+
+    (defer (.Close f))
+    (let [l (addr (lit logReader :sc (bufio/NewScanner f)))
+        ^{:line 76} c (.-CPU m)
+        ^{:line 77} taken (lit (map string bool))]
+      (range [_ r (strings/Split skip ",")]
+        (aset taken r (!= r "")))
+
+      (let [told (lit (map string int))
+          ^{:line 82} read (conv uint32 0)
+          ^{:line 83} moved (conv uint32 0)] ; the register the last instruction read, whose value is the log's
+        (set! (.-OnReg (.-Sys c)) ^{:go/end 91} (fn [^uint32 r ^uint64 v ^bool w]
+            (when (not w)
+              (set! read r))
+
+            (when (and (not w) (aget taken (a64i/RegName r)))
+              (set! moved r))))
+
+
+        (let [^state last (zero state)
+            ^:const ^{:line 93 :val 4026531840} nzcv (<< 15 28)
+            (values same handled irqs) (values (conv uint64 0) (conv uint64 0) (conv uint64 0))]
+          (while (and (< (.-Steps c) limit) (.Settle (.-Sys c)))
+            (when (and (!= only nil) (not (.holds only (.-PC c)))) ; not of the log's part
+              (when (!= (.SysStep c) a64i/StepOK)
+                (break))
+
+              (set! (values read (.-Loaded m)) (values 0 0))
+              (continue))
+
+            (let [(values want ok err) (.next l)]
+              (when (!= err nil)
+                (return same "" err))
+
+              (when (not ok)
+                (break))
+
+              (cond (!= only nil) ; the flags are not the log's behind an exception, and its first instructions are not in it
+                (set! (.-pstate want) (bit-or (bit-and-not (.-pstate want) nzcv) (.NZCV c)))
+                (== same 0) (do ; a few instructions of QEMU's own start an Image; what they leave in the registers no kernel may count on
+                  (when (!= (.-pc want) (.-PC c))
+                    (when (> (.-n l) 100)
+                      (return 0 "" (fmt/Errorf "%s: the kernel's entry %#x is not in its first 100 records" path (.-PC c))))
+
+                    (continue))
+
+                  (copy (subslice (.-X c) _ 31) (subslice (.-x want) _ 31))
+                  (set! (.-Skip (.-Sys c)) (conv uint64 (- (.-n l) 1))))) ; the time they took
+
+              (when (!= moved 0)
+                (let [d (.-Rd (.-Last c))]
+                  (set! (values (aget (.-X c) d) moved) (values (aget (.-x want) d) 0))))
+
+              (when (!= (.-Interrupts (.-Sys c)) irqs) ; the instruction an interrupt came before may stand in the log, begun and not run
+                (set! irqs (.-Interrupts (.-Sys c)))
+                (when (and (== (.-pc want) (.-ELR (.-Sys c))) (!= (.-PC c) (.-pc want)) (== (.-x want) (.-X c)))
+                  (when [(set! (values want ok err) (.next l))] (or (!= err nil) (not ok))
+                    (return same "" err))
+
+                  (when (!= only nil)
+                    (set! (.-pstate want) (bit-or (bit-and-not (.-pstate want) nzcv) (.NZCV c))))))
+
+
+
+              (when [n (+ (.Taken (.-Sys c)) (.-Interrupts (.-Sys c)))] (!= n handled) ; QEMU clears the flags at an exception, which the manual leaves as they were
+                (.SetNZCV c (.-pstate want))
+                (set! handled n))
+
+              (let [^state got (zero state)]
+                (set! (values (.-x got) (.-pc got) (.-pstate got)) (.State (.-Sys c)))
+                (while (and (!= got want) (> same 0) (again want last (!= only nil))) ; a block begun and not run is logged again, more than once at times
+                  (when [(set! (values want ok err) (.next l))] (or (!= err nil) (not ok))
+                    (return same "" err))
+
+                  (when (!= only nil)
+                    (set! (.-pstate want) (bit-or (bit-and-not (.-pstate want) nzcv) (.NZCV c)))))
+
+
+                (when (and (!= got want) (!= (.-pc got) (.-pc want))) ; an instruction that cannot be fetched has no state of its own in the log
+                  (when [at (.Taken (.-Sys c))] (and (== (.SysStep c) a64i/StepOK) (!= (.Taken (.-Sys c)) at))
+                    (.SetNZCV c (.-pstate want))
+                    (inc! handled)
+                    (let [^state on (zero state)]
+                      (when [(set! (values (.-x on) (.-pc on) (.-pstate on)) (.State (.-Sys c)))] (== on want)
+                        (set! got on)))))
+
+
+
+                (when (!= got want) ; a value a device or a system register gave: told, and taken from the log
+                  (let [(values on d) (values got (.-Rd (.-Last c)))]
+                    (when (== (.SysName (.-Last c)) "hvc")
+                      (set! d 0))
+
+                    (when [(aset (.-x on) d (aget (.-x want) d))] (and (== on want) (< d 31) ^:go/paren (or (!= (.-Loaded m) 0) (!= read 0) (== (.SysName (.-Last c)) "hvc")))
+                      (let [place "hvc"]
+                        (cond (!= read 0)
+                          (set! place (a64i/RegName read))
+                          (!= (.-Loaded m) 0)
+                          (set! place (fmt/Sprintf "%#x" (.-Loaded m))))
+
+                        (when [(inc! (aget told place))] (<= (aget told place) 3)
+                          (fmt/Fprintf os/Stderr "a64m follow: after %d instructions, at %#x: %s gave %#x, QEMU's %#x\n" (.-Steps c) (.-pc last) place (aget (.-x got) d) (aget (.-x want) d)))
+
+                        (set! (values (aget (.-X c) d) got) (values (aget (.-x want) d) want))))))
+
+
+                (set! (values read (.-Loaded m)) (values 0 0))
+                (when (!= got want)
+                  (let [^strings/Builder b (zero strings/Builder)]
+                    (fmt/Fprintf (addr b) "after %d instructions, the last %v at %#x:" (.-Steps c) (name c) (.-pc last))
+                    (let [tell ^{:go/end 187} (fn [^string n ^uint64 a ^uint64 w]
+                          (when (!= a w)
+                            (fmt/Fprintf (addr b) " %s %#x, QEMU's %#x;" n a w)))]
+
+
+                      (tell "pc" (.-pc got) (.-pc want))
+                      (tell "pstate" (.-pstate got) (.-pstate want))
+                      (range [k (.-x got)]
+                        (tell (fmt/Sprintf "x%d" k) (aget (.-x got) k) (aget (.-x want) k)))
+
+                      (return same (.String b) nil))))
+
+                (set! last want)
+                (inc! same)
+                (when (!= (.SysStep c) a64i/StepOK)
+                  (break)))))
+
+
+          (when (and (> (len told) 0) (.-Halted (.-Sys c)))
+            (return same (fmt/Sprintf "in what %d devices' and system registers gave alone" (len told)) nil))
+
+          (when (== same 0)
+            (return 0 "" (fmt/Errorf "%s: no instruction compared" path)))
+
+          (when (and (!= (.-Why (.-Sys c)) "") (not (.-Halted (.-Sys c))))
+            (return same (+ "the machine stopped: " (.-Why (.-Sys c))) nil))
+
+          (return same "" nil))))))
+
+
+
+^{:go/end 219} (go/func again "again tells whether a record is the last one once more; in a log of parts the flags were taken from the machine, which has gone on.\n" ^bool [^state want ^state last ^bool part]
+  (when part
+    (set! (.-pstate last) (bit-or (bit-and-not (.-pstate last) (<< 15 28)) (bit-and (.-pstate want) (<< 15 28)))))
+
+  (== want last))
+
+
+
+(go/type ranges "ranges are the parts of the addresses a log holds, in their order; the last answer's stretch is kept, since most instructions follow one another.\n" (struct
+    ^{:line 223 :tag (slice (array 2 uint64))} parts
+    ^{:line 224 :tag uint64} low ^uint64 end ; the stretch last asked about, all inside a part or all outside
+    ^{:line 225 :tag bool} in))
+
+
+
+^{:go/end 252} (go/func readRanges "readRanges reads LOW-HIGH,LOW-HIGH,… in hexadecimal, from a file behind an @.\n" [^string s] :results [(* ranges) error]
+  (when (== s "")
+    (return nil nil))
+
+  (when [(values file ok) (strings/CutPrefix s "@")] ok
+    (let [(values b err) (os/ReadFile file)]
+      (when (!= err nil)
+        (return nil err))
+
+      (set! s (strings/TrimSpace (conv string b)))))
+
+  (let [r (addr (lit ranges))
+      ^{:line 241} last (conv uint64 0)]
+    (range [_ p (strings/Split s ",")]
+      (let [(values low high _) (strings/Cut p "-")
+          (values a err) (strconv/ParseUint low 16 64)
+          (values b err2) (strconv/ParseUint high 16 64)]
+        (when (or (!= err nil) (!= err2 nil) (<= b a) (< a last))
+          (return nil (fmt/Errorf "--range %q: LOW-HIGH in hexadecimal, the parts in their order" p)))
+
+        (set! (values (.-parts r) last) (values (append (.-parts r) (lit (array 2 uint64) a b)) b))))
+
+    (return r nil)))
+
+
+^{:go/end 272} (go/method holds ^bool [^{:tag (* ranges)} r ^uint64 pc]
+  (when (< (- pc (.-low r)) (- (.-end r) (.-low r)))
+    (return (.-in r)))
+
+  (let [k (sort/Search (len (.-parts r)) ^{:go/end 258} (fn ^bool [^int k] (> (aget (aget (.-parts r) k) 1) pc)))]
+    (switch
+      (case [(and (< k (len (.-parts r))) (<= (aget (aget (.-parts r) k) 0) pc))]
+        (set! (values (.-low r) (.-end r) (.-in r)) (values (aget (aget (.-parts r) k) 0) (aget (aget (.-parts r) k) 1) true)))
+      (default
+        (set! (values (.-low r) (.-end r) (.-in r)) (values 0 (bit-not (conv uint64 0)) false))
+        (when (> k 0)
+          (set! (.-low r) (aget (aget (.-parts r) (- k 1)) 1)))
+
+        (when (< k (len (.-parts r)))
+          (set! (.-end r) (aget (aget (.-parts r) k) 0)))))
+
+
+    (.-in r)))
+
+
+^{:go/end 279} (go/func name ^string [^{:tag (* a64i/CPU)} c]
+  (when (== (.-Last c) nil)
+    (return "(none)"))
+
+  (.SysName (.-Last c)))

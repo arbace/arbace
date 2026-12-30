@@ -1,0 +1,110 @@
+(ns arbace.asm.shell
+  "A command of the shell's read as what it does (nkt-1228; doc/core/KERNEL-HOST-SURVEY.md §6): which programs run, with which options, on which files, behind which question. So a command is known by that,
+  and by no line it is written like. A simple command is {:ws [WORD...] :out FILE :more FILE :in FILE :err FILE :src TEXT}, a word a string, one with a pattern's sign {:like STRING}, one the shell makes of others
+  [PART...], a part a string, {:var NAME} or {:of COMMANDS}. Around them: {:pipe [...]}, {:list [...]}, with :out where braces or brackets have one, {:if QUESTION :then LIST :else LIST}, {:for NAME :of WORDS :do LIST},
+  {:case WORD :of [[[WORD...] LIST]...]}. What else the shell knows has no answer: nil."
+  (:require [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- none [] (throw (ex-info "another construct of the shell's" {::none true})))
+
+(declare listed)
+
+(defn- word
+  "The word at I of S: [WORD PLACE BARE?]; BARE?: no quote and nothing made in it, so that it may be one of the shell's own."
+  [^String s ^long i]
+  (let [n (count s) at (fn [^long j] (when (< j n) (.charAt s j)))
+        put (fn [ps x] (if (and (string? x) (string? (peek ps))) (conj (pop ps) (str (peek ps) x)) (conj ps x)))
+        made (fn [^long i] ; at the `$`
+               (cond (= (at (inc i)) \() (let [[l j] (listed s (+ i 2) #{")"})] [{:of l} (inc (long j))])
+                     (= (at (inc i)) \{) (if-let [[t v] (re-find #"^\$\{([A-Za-z_]\w*)\}" (subs s i))] [{:var v} (+ i (count t))] (none))
+                     :else (if-let [[t v] (re-find #"^\$([A-Za-z_]\w*)" (subs s i))] [{:var v} (+ i (count t))] (if (re-find #"^\$[\w@*#?$!`-]" (subs s i)) (none) ["$" (inc i)]))))]
+    (loop [i i q nil ps [""] bare true like false]
+      (let [c (at i) d (at (inc i))]
+        (cond
+          (= q \') (cond (nil? c) (none) (= c \') (recur (inc i) nil ps false like) :else (recur (inc i) q (put ps (str c)) false like))
+          (= q \") (cond (nil? c) (none) (= c \") (recur (inc i) nil ps false like) (= c \\) (recur (+ i 2) q (put ps (if (#{\" \\ \$ \`} d) (str d) (str c d))) false like)
+                         (= c \$) (let [[x j] (made i)] (recur (long j) q (put ps x) false like)) (= c \`) (none) :else (recur (inc i) q (put ps (str c)) false like))
+          (or (nil? c) (#{\space \tab \newline \; \| \& \< \> \( \)} c)) (let [ps (vec (remove #{""} ps)) w (case (count ps) 0 "" 1 (first ps) ps) w (if (map? w) [w] w)] [(if like (if (string? w) {:like w} (none)) w) i bare])
+          (= c \\) (if (nil? d) (none) (recur (+ i 2) nil (if (= d \newline) ps (put ps (str d))) false like))
+          (= c \$) (let [[x j] (made i)] (recur (long j) nil (put ps x) false like))
+          (#{\" \'} c) (recur (inc i) c ps false like)
+          (= c \`) (none)
+          (#{\* \? \[} c) (recur (inc i) nil (put ps (str c)) bare true)
+          :else (recur (inc i) nil (put ps (str c)) bare like))))))
+
+(defn- blanks ^long [^String s ^long i] (loop [i i] (cond (and (< i (count s)) (#{\space \tab} (.charAt s i))) (recur (inc i)) (.startsWith s "\\\n" (int i)) (recur (+ i 2)) :else i)))
+(defn- blank-lines ^long [^String s ^long i] (loop [i i] (let [j (blanks s i)] (if (and (< j (count s)) (= \newline (.charAt s j))) (recur (inc j)) j))))
+
+(defn- redirected "What the redirections at I of S say, put into the command M: [M PLACE]." [^String s i m]
+  (loop [i (blanks s i) m m]
+    (if-let [[t fd op] (re-find #"^([012]?)(>>|>|<)(?!<)" (subs s i))]
+      (let [j (blanks s (+ i (count t)))]
+        (if-let [[t to] (re-find #"^&([12])" (subs s j))]
+          (recur (blanks s (+ j (count t))) (assoc m (if (= fd "2") :err :said) (str "&" to)))
+          (let [[w j] (word s j)] (when-not (string? w) (none)) (recur (blanks s j) (assoc m (case [op fd] [">" "2"] :err ([">" ""] [">" "1"]) :out ([">>" ""] [">>" "1"]) :more ["<" ""] :in (none)) w)))))
+      [m i])))
+
+(defn- expected "Behind the word W, which must stand at I of S." ^long [^String s ^long i w] (let [i (blank-lines s i) [x j bare] (word s i)] (if (and bare (= x w)) j (none))))
+
+(defn- command [^String s i]
+  (let [i (blank-lines s i) c (when (< i (count s)) (.charAt s i)) [w j bare] (when-not (= c \() (word s i)) j (long (or j i))]
+    (cond
+      (= c \() (let [[l j] (listed s (inc i) #{")"})] (redirected s (inc (long j)) l))
+      (and bare (= w "{")) (let [[l j] (listed s j #{"}"})] (redirected s j l))
+      (and bare (= w "if")) (let [[q j] (listed s j #{"then"}) [t j end] (listed s j #{"else" "fi"}) [e j] (if (= end "else") (listed s j #{"fi"}) [nil j])] (redirected s j (cond-> {:if q :then t} e (assoc :else e))))
+      (and bare (= w "for")) (let [[v j] (word s (blanks s j)) j (expected s j "in") [ws j] (loop [j (blanks s j) ws []] (if (and (< j (count s)) (#{\; \newline} (.charAt s j))) [ws (inc j)] (let [[w k] (word s j)] (when (= (long k) j) (none)) (recur (blanks s k) (conj ws w)))))
+                                   [l j] (listed s (expected s j "do") #{"done"})] (redirected s j {:for v :of ws :do l}))
+      (and bare (= w "case")) (let [[x j] (word s (blanks s j)) j (expected s j "in")]
+                                (loop [j (blank-lines s j) arms []]
+                                  (let [[p k bare] (word s j)]
+                                    (if (and bare (= p "esac")) (redirected s k {:case x :of arms})
+                                        (let [[ps j] (loop [j (if (.startsWith s "(" (int j)) (inc j) j) ps []] (let [[p k] (word s (blanks s j)) k (blanks s k)] (case (when (< k (count s)) (.charAt s k)) \| (recur (inc k) (conj ps p)) \) [(conj ps p) (inc k)] (none))))
+                                              [l j end] (listed s j #{";;" "esac"})]
+                                          (if (= end "esac") (redirected s j {:case x :of (conj arms [ps l])}) (recur (blank-lines s j) (conj arms [ps l]))))))))
+      (and bare (contains? #{"while" "until" "function" "do" "done" "then" "else" "elif" "fi" "esac" "in" "}" "!" "[["} w)) (none)
+      :else (loop [j i m {:ws []} e i]
+              (let [j (blanks s j) c (when (< j (count s)) (.charAt s j))]
+                (cond (or (nil? c) (#{\; \| \& \newline \)} c)) (if (= [] (:ws m)) (none) [(assoc m :src (subs s i e)) j])
+                      (re-find #"^[012]?(>>|>|<)(?!<)" (subs s j (min (count s) (+ j 4)))) (let [[m j] (redirected s j m)] (recur (long j) m e))
+                      (= c \() (none)
+                      :else (let [[w k] (word s j)] (when (or (= (long k) j) (and (= [] (:ws m)) (string? w) (re-find #"^[A-Za-z_]\w*=" w))) (none)) (recur (long k) (update m :ws conj w) (long k)))))))))
+
+(defn- listed
+  "The commands from I of S to one of the words ENDS, or to its end when ENDS is nil: [{:list [...]} PLACE WORD]; the place behind the word, but at a closing bracket."
+  [^String s i ends]
+  (loop [i (long i) acc []]
+    (let [i (blank-lines s i) c (when (< i (count s)) (.charAt s i))]
+      (cond
+        (nil? c) (if ends (none) [{:list acc} i nil])
+        (.startsWith s ";;" (int i)) (if (contains? ends ";;") [{:list acc} (+ i 2) ";;"] (none))
+        (= c \;) (if (= [] acc) (none) (recur (inc i) acc))
+        (= c \)) (if (contains? ends ")") [{:list acc} i ")"] (none))
+        :else (let [[w j bare] (if (= c \() ["" i false] (word s i))]
+                (if (and bare (contains? ends w)) [{:list acc} j w]
+                    (let [[x j] (loop [i i ps []] (let [[x j] (command s i) j (blanks s j)] (if (and (.startsWith s "|" (int j)) (not (.startsWith s "||" (int j)))) (recur (inc j) (conj ps x)) [(if (= [] ps) x {:pipe (conj ps x)}) j])))
+                          j (long j) c (when (< j (count s)) (.charAt s j))]
+                      (when-not (or (nil? c) (#{\; \newline \)} c) (not (or (:ws x) (:pipe x)))) (none)) ; (behind a bracket of the shell's own another of its words may follow at once)
+                      (recur j (conj acc x)))))))))
+
+(defn parsed "The shell's text S as {:list [COMMAND ...]}, or nil when it holds what isn't read here." [^String s]
+  (try (first (listed s 0 nil)) (catch arbace.lang.ExceptionInfo e (when-not (::none (ex-data e)) (throw e)))))
+
+(defn flat "The commands of X one after the other, lists in it opened that write to no place of their own." [x]
+  (if (and (:list x) (= [:list] (keys x))) (mapcat flat (:list x)) [x]))
+
+(defn like
+  "What the commands X are by the pattern P, or nil: P has their form, a symbol `?name` for anything, the same at each of its places, `_` for what doesn't matter, a regular expression for a string, and behind `&` a symbol for all
+  the rest. Of a map only the keys P has are asked, but a place it writes to that P doesn't name is refused."
+  ([p x] (like {} p x))
+  ([m p x]
+   (cond (nil? m) nil
+         (= p '_) m
+         (symbol? p) (if (contains? m p) (when (= (m p) x) m) (assoc m p x))
+         (instance? java.util.regex.Pattern p) (when (and (string? x) (re-matches p x)) m)
+         (map? p) (when (and (map? x) (every? #(or (contains? p %) (not (contains? x %))) [:out :more :in :err])) (reduce (fn [m [k v]] (if (contains? x k) (like m v (get x k)) (reduced nil))) m p))
+         (sequential? p) (when (sequential? x)
+                           (loop [m m [q & qs :as all] (seq p) xs (seq x)]
+                             (cond (nil? m) nil (nil? all) (when (nil? xs) m) (= q '&) (like m (first qs) (vec xs)) (nil? xs) nil :else (recur (like m q (first xs)) qs (next xs)))))
+         :else (when (= p x) m))))

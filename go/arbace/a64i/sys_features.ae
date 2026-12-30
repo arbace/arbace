@@ -1,0 +1,79 @@
+(in-ns 'go.arbace.a64i) (go/file "sys_features.go" :imports [
+
+    ^{:line 3} [strings "strings"]])
+
+
+
+(go/const "The extensions of the architecture a64i executes for every program, by the ID registers' field that says a processor has them (DDI 0487, D24.2): a\nprocessor whose table has not the field has not the instruction either.\n"
+  ^{:line 8} [^{:val 49184} idPFR0 (bit-or (<< 3 14) (<< 4 3))]
+  ^{:line 9} [^{:val 49185} idPFR1 (bit-or (<< 3 14) (<< 4 3) 1)]
+  ^{:line 10} [^{:val 49200} idISAR0 (bit-or (<< 3 14) (<< 6 3))]
+  ^{:line 11} [^{:val 49201} idISAR1 (bit-or (<< 3 14) (<< 6 3) 1)]
+  ^{:line 12} [^{:val 49210} idMMFR2 (bit-or (<< 3 14) (<< 7 3) 2)])
+
+
+
+^{:go/end 19} (go/method has "has is whether the field at shift of the ID register is at least least.\n" ^bool [^{:tag (* Sys)} s ^uint32 reg ^uint shift ^uint64 least]
+  (let [f (bit-and (>> (aget (.-ID s) reg) shift) 15)]
+    (and (>= f least) (not (and (== reg idPFR0) (== f 15))))))
+
+
+
+^{:go/end 70} (go/method beyond "beyond is whether the instruction, which a64i knows, is of an extension this processor has not.\n" ^bool [^{:tag (* Sys)} s ^uint32 w ^{:tag (* Inst)} in]
+  (switch (.-Op in)
+    (case [OpLDOP OpSWP OpCAS OpCASP]
+      (return (not (.has s idISAR0 20 2))))
+    (case [OpLDAR] ; ldapr, ldlar
+      (when (== (bit-and w 0x3fe08000) 0x08c00000)
+        (return (not (.has s SysMMFR1 16 1))))
+
+      (return (and (== (bit-and w 1073740800) 952090624) (not (.has s idISAR1 20 1)))))
+    (case [OpSTLR] ; stllr
+      (return (and (== (bit-and w 0x3fe08000) 0x08800000) (not (.has s SysMMFR1 16 1)))))
+    (case [OpMSR OpMRS]
+      (cond (== (.-Sys in) SysDIT)
+        (return (not (.-hasDIT s)))
+        (== (.-Sys in) SysSSBS)
+        (return (not (.-hasSSBS s)))))
+    (case [OpLDAPUR OpSTLUR]
+      (return (not (.has s idISAR1 20 2))))
+    (case [OpCRC32]
+      (return (not (.has s idISAR0 16 1))))
+    (case [OpFLAGM]
+      (when (or (== (.-Sys in) 1) (== (.-Sys in) 2)) ; xaflag, axflag
+        (return (not (.has s idISAR0 52 2))))
+
+      (return (not (.has s idISAR0 52 1))))
+    (case [OpBARRIER] ; sb
+      (return (and (== w 3573756159) (not (.has s idISAR1 36 1)))))
+    (case [OpVX]
+      (switch (.-Sys in)
+        (case [0 1]
+          (return (not (.has s idISAR0 44 1))))
+        (case [2 3]
+          (return (not (.has s idISAR0 28 1))))
+        (case [4 5 6 7]
+          (return (not (.has s idISAR0 48 1)))))
+
+      (return (not (.has s idISAR1 16 1)))))
+
+  (when (not (isFPOp (.-Op in)))
+    (return false))
+
+  (when (== (>> w 24) 206) ; SHA512's, else SHA3's
+    (when (or (and (== (bit-and w 4292931584) 3462430720) (!= (bit-and (>> w 10) 3) 3)) (== (bit-and w 4294966272) 3468722176))
+      (return (not (.has s idISAR0 12 2))))
+
+    (return (not (.has s idISAR0 32 1))))
+
+  ^{:go/breaks [[4 69]]} (let [n (.Name in)]
+    (switch
+      (case [(strings/HasPrefix n "fjcvtzs")]
+        (return (not (.has s idISAR1 12 1))))
+      (case [(strings/HasPrefix n "frint32") (strings/HasPrefix n "frint64")]
+        (return (not (.has s idISAR1 32 1)))))
+
+    (when [(values _ _ half) (decodeHalf w)] half
+      (return (not (.has s idPFR0 16 1))))
+
+    false))

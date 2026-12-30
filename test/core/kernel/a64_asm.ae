@@ -1,0 +1,117 @@
+(ns core.kernel.a64-asm
+  "bin/core-kernel c2r-objects-a64 --gcc: what aarch64's operand layer (arbace.kernel.c2r.asm64, doc/core/SPEC.md §15.70) makes of each asm statement of a
+  fixture, written as GNU C again, so that a gcc runs it where no rustc is: `ROOT OUT ID` writes OUT/ID.plan.c, the fixture's text with each statement in
+  place of which the Rust has an asm! replaced by a block of the plan's parts. The template is the plan's, `{o0:w}` as `%w[o0]`; `in(reg)` is \"r\", `out(reg)`
+  \"=&r\", `lateout(reg)` \"=r\", `inout(reg)` \"+&r\", `sym` and `const` \"S\" and \"i\", a register by
+  its name a register variable, one that only changes a clobber; the operands are evaluated before it and its results stored after, in the plan's
+  order, by the operands' own text; an asm goto's label is reached past the same stores. C2R_FAULT is heard: a broken rule's text is this one's too."
+  (:require [arbace.kernel.c2r :as c2r] [arbace.kernel.c2r.asm :as gasm] [arbace.kernel.c2r.asm64 :as gasm64] [arbace.c.target :as tgt]
+            [arbace.string :as str] [arbace.repr.c.host :as host]))
+
+(defn- close "The place after the parenthesis that ends the one at I in the C text S; strings and comments passed over." [^String s i]
+  (loop [i (long i) d 0]
+    (let [c (.charAt s (int i))]
+      (cond (= c \") (recur (long (+ i (count (re-find #"^\"(?:\\.|[^\"\\])*\"" (subs s i))))) d)
+            (#{\( \[ \{} c) (recur (inc i) (inc d))
+            (#{\) \] \}} c) (if (= d 1) (inc i) (recur (inc i) (dec d)))
+            :else (recur (inc i) d)))))
+
+(defn- split "The C text S at each SEP outside parentheses and strings." [^String s sep]
+  (loop [i 0 from 0 out []]
+    (if (>= i (count s)) (conj out (str/trim (subs s from)))
+      (let [c (.charAt s (int i))]
+        (cond (= c \") (recur (long (+ i (count (re-find #"^\"(?:\\.|[^\"\\])*\"" (subs s i))))) from out)
+              (#{\( \[ \{} c) (recur (long (close s i)) from out)
+              (= c sep) (recur (inc i) (inc i) (conj out (str/trim (subs s from i))))
+              :else (recur (inc i) from out))))))
+
+(defn- statement? "Whether the word asm at I in the C text S begins a statement: not a register's name after a variable's, nor an asm of the file's own at a line's start." [^String s i]
+  (let [b (str/trimr (subs s 0 i))]
+    (not (or (= i 0) (= \newline (.charAt s (int (dec i)))) (and (re-find #"[A-Za-z0-9_]$" b) (not (re-find #"\b(?:else|do)$" b)))))))
+
+(defn- statements "The asm statements of the C text S in order: {:from :to :ops [TEXT ...] :labels [NAME ...]}, from the word asm to its semicolon." [s]
+  (let [m (re-matcher #"\basm(?: volatile| goto)*\s*\(" s)]
+    (loop [out []]
+      (cond (not (.find m)) out (not (statement? s (.start m))) (recur out) :else
+        (let [open (dec (.end m)) end (close s open) parts (split (subs s (inc open) (dec end)) \:)
+              ops (fn [k] (remove str/blank? (split (get parts k "") \,)))]
+          (recur (conj out {:from (.start m) :to (inc end) :labels (vec (ops 4))
+                            :ops (mapv (fn [o] (let [i (str/index-of o "(")] (subs o i (close o i)))) (concat (ops 1) (ops 2)))})))))))
+
+(def ^:private ctype
+  {:char "char" :schar "signed char" :uchar "unsigned char" :short "short" :ushort "unsigned short" :int "int" :uint "unsigned int" :long "long" :ulong "unsigned long"
+   :llong "long long" :ullong "unsigned long long"})
+
+(defn- block "The statement ST as C from its plan." [{:keys [ops labels]} {:keys [raise results template args] :as plan}]
+  (let [;; a structure in a register: an integer over its bytes
+        over (fn [{:keys [op kind]}] (str "*(" (ctype kind) " __attribute__((aligned(1), may_alias)) *)&(" (nth ops op) ")"))
+        ty (fn [{:keys [op kind]}] (or (ctype kind) (str "__typeof__(" (nth ops op) ")")))
+        text (-> (str/join "\n" template) (str/replace "%" "%%")
+                 (str/replace #"\{\{|\}\}|\{([a-z0-9_]+)(:[wx])?\}"
+                              (fn [[all n md]] (cond (nil? n) (subs all 1)
+                                                     (re-matches #"l[0-9]+_" n) (str "%l[c2r_j" (subs n 1 (dec (count n))) "]")
+                                                     md (str "%" (subs md 1) "[" n "]")
+                                                     (#{"sym" "const"} (:spec (first (filter #(= n (:n %)) args)))) (str "%c[" n "]")
+                                                     :else (str "%[" n "]")))))
+        out? (fn [a] (re-find #"out\(reg\)" (:spec a)))
+        in-of (fn [a] (str "c2r_i" (:in a)))
+        arg (fn [{:keys [n spec in out slot] :as a}]
+              (let [r (when in (nth raise in))]
+                (str "[" n "] "
+                     (case spec
+                       "sym" (str "\"S\" (" (if (= :sym (:how r)) (str "&" (:x r)) (nth ops (:op r))) ")")
+                       "const" (str "\"i\" (" (nth ops (:op r)) ")")
+                       "in(reg)" (str "\"r\" (" (if slot (str "&c2r_o" slot) (in-of a)) ")")
+                       "inout(reg)" (str "\"+&r\" (" (in-of a) ")")
+                       ("out(reg)" "lateout(reg)") (str (if (= spec "out(reg)") "\"=&r\"" "\"=r\"") " (" (if out (str "c2r_o" out) (str "c2r_t_" n)) ")")))))
+        ;; the registers by name: a variable of its own each, set last before the statement
+        own-reg (fn [a] (second (re-find #"\(\"(\w+)\"\)" (:spec a))))
+        by-name (filter #(and (own-reg %) (or (:in %) (:out %))) args)
+        changed (filter #(and (own-reg %) (not (or (:in %) (:out %)))) args)
+        fixed (fn [outs?] (for [a by-name :let [w (re-find #"^[a-z]+" (:spec a))] :when (= outs? (not= w "in"))]
+                            (str "\"" ({"in" "" "out" "=&" "lateout" "=" "inout" "+&"} w) "r\" (c2r_" (own-reg a) ")")))
+        named (remove #(or (= "label" (:spec %)) (own-reg %)) args)]
+    (str "{ " (when (seq labels) (str "__label__ " (str/join ", " (map #(str "c2r_j" %) (range (count labels)))) "; "))
+         (apply str (map-indexed (fn [k r] (case (:how r)
+                                             :addr (str "__typeof__(&" (nth ops (:op r)) ") c2r_i" k " = &" (nth ops (:op r)) "; ")
+                                             (:value :before :whole) (str (ty r) " c2r_i" k " = " (if (:whole r) (over r) (nth ops (:op r))) "; ")
+                                             "")) raise))
+         (apply str (map-indexed (fn [k r] (str (ty r) " c2r_o" k "; ")) results))
+         (apply str (for [a named :when (and (out? a) (nil? (:out a)) (nil? (:in a)))] (str "long c2r_t_" (:n a) "; ")))
+         (apply str (for [{:keys [in out] :as a} by-name]
+                      (str "register " (ty (if in (nth raise in) (nth results out))) " c2r_" (own-reg a) " asm(\"" (own-reg a) "\")" (when in (str " = " (in-of a))) "; ")))
+         "asm volatile " (when (seq labels) "goto ") "(" (gasm/literal text)
+         " : " (str/join ", " (concat (map arg (filter out? named)) (fixed true))) " : " (str/join ", " (concat (map arg (remove out? named)) (fixed false)))
+         " : \"memory\", \"cc\"" (apply str (map #(str ", \"" (own-reg %) "\"") changed))
+         (when (seq labels) (str " : " (str/join ", " (map #(str "c2r_j" %) (range (count labels)))))) "); "
+         ;; (an inout's value is where it went in)
+         (apply str (for [a named :when (and (:out a) (= "inout(reg)" (:spec a)))] (str "c2r_o" (:out a) " = " (in-of a) "; ")))
+         (apply str (for [a by-name :when (:out a)] (str "c2r_o" (:out a) " = c2r_" (own-reg a) "; ")))
+         ;; (as the Rust: stored on every way out, then the jump)
+         (let [store (apply str (map-indexed (fn [k r] (if (:whole r) (str (over r) " = c2r_o" k "; ") (str (nth ops (:op r)) " = (__typeof__(" (nth ops (:op r)) ")) c2r_o" k "; "))) results))]
+           (str store (apply str (map-indexed (fn [k l] (str "if (0) { c2r_j" k ": " store "goto " l "; } ")) labels))))
+         "}")))
+
+(defn -main [root out id]
+  (tgt/strict!)
+  (let [path (str root "/test/core/kernel/a64-" id ".c") src (slurp path) plans (atom []) own gasm64/plan
+        [m opts] (c2r/unit-machine ["--target=aarch64-linux-gnu" "-std=gnu11" "-ffreestanding" "-mgeneral-regs-only"])]
+    (.mkdirs (java.io.File. (str out)))
+    (alter-var-root #'gasm64/plan (constantly (fn [f facts] (let [p (own f facts)] (swap! plans conj [f p]) p))))
+    (binding [*out* (java.io.StringWriter.) tgt/*target* m] (c2r/object-unit (host/target-host root) root (str out) id path opts nil))
+    (let [text (fn [f] (gasm/literal (second f)))
+          whole (fn [st] (gasm/literal (apply str (map #(read-string %) (re-seq #"\"(?:\\.|[^\"\\])*\"" (first (split (subs src (inc (str/index-of src "(" (:from st))) (dec (dec (:to st)))) \:)))))))
+          none (atom [])
+          left (atom (reduce (fn [a [f p]] (update a (text f) (fnil conj []) p)) {} (distinct @plans)))
+          [t n] (reduce (fn [[t n] st]
+                          (let [w (whole st) ps (get @left w)]
+                            (if (empty? ps) (do (swap! none conj (str/replace w "\n" " ")) [t n])
+                              (do (when (:why (peek ps)) (throw (ex-info (str "a64-asm " id ": refused: " (peek ps)) {})))
+                                  ;; (from the last statement back; two alike have one plan)
+                                  (when (next ps) (swap! left assoc w (pop ps)))
+                                  [(str (subs t 0 (:from st)) (block st (peek ps)) (subs t (:to st))) (inc n)]))))
+                        [src 0] (reverse (statements src)))]
+      (spit (str out "/" id ".plan.c") t)
+      (println (str "core.kernel a64-asm: " id ": " n " of " (count (statements src)) " statements from their plans"
+                    (when-let [no (seq (reverse @none))] (str ", none of: " (str/join "; " (map #(subs % 0 (min 60 (count %))) no)))))))
+    (shutdown-agents) (System/exit 0)))

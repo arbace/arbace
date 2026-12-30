@@ -23,8 +23,8 @@ output byte for byte. The three negatives are refused with exactly the errors th
 
 | # | shape | the sample's function (cited) | the fixture's | Rust | Go | census's shape, measured |
 |---|---|---|---|---|---|---|
-| 1 | scan with a length | CompCert bisect.c:44 `sturm`, :319 `test_matrix` | `below`, `diag` | `&[f64]` ×3; `&mut [f64]` ×2, n folded | `[]float64` | `:slice` ×3; ×2 |
-| 2 | two pointers to an end | torture 961125-1.c:2 `begfield` | `field_start(p, end, ..)` | `&[u8]`, result an index | `string`, an index | `:other` ×2 (p moves) |
+| 1 | scan with a length | CompCert bisect.c:44 `sturm`, :319 `test_matrix` | `short_days`, `fill` | `&[f64]` ×3; `&mut [f64]` ×2, n folded | `[]float64` | `:slice` ×3; ×2 |
+| 2 | two pointers to an end | torture 961125-1.c:2 `begfield` | `worth(p, end, ..)` | `&[u8]`, result an index | `string`, an index | `:other` ×2 (p moves) |
 | 3 | out-parameters | bisect.c:34 `dallocvector`, :181 `dbisect`; musl frexp.c:4 | `alloc_vec`, `scan`, `halvings` | `Vec<f64>`; `(f64, i32)`; `&mut i32` | results; `*int32` | `:out`; `:out` ×2 `:slice` ×2; `:out` |
 | 4 | struct walked by pointer | binary-trees.c:34 `ItemCheck`, :22, :42, :52 | `weigh`, `count`, `make`, `release` | `&Node`, `Option<&Node>`, fields `Option<Box<_>>` | `*node` | `:struct-ref`; `:other` (NULL test); `:other` (freed) |
 | 5 | swap, maybe equal | pass2-sample.c:22 `swap`; CompCert qsort.c:16 | `pairs` | `&mut i32` ×2, or `&Cell<i32>` ×2 | `*int32` ×2 | `:out` ×2; pairs' base `:slice` |
@@ -43,21 +43,21 @@ The last column is census's `ptr-param-shape` (arbace.kernel.cgo.census) measure
 - **`:slice` does not see an element's address leave**: `pairs`' `base` is `:slice`, yet `&base[i]` and `&base[j]` go to
   `swap`, which is what needs F5 (§5). Nor does `:out` tell write-first from in-out: `halvings`' `e` is `:out` (§3).
 
-## 1. A scan over an array with a length: `below`, `diag` (bisect.c:44 `sturm`, :319 `test_matrix`)
+## 1. A scan over an array with a length: `short_days`, `fill` (the shape of bisect.c:44 and :319)
 
-The sample (cited): `sturm(int n, double c[], double b[], double beta[], double x)` reads three arrays for `i < n`;
-`test_matrix(int n, double *C, double *B)` writes two; called by `dbisect` (bisect.c:297, its own parameters) and `main`
-(bisect.c:357, allocations of n). The fixture's `below(n, c[], b[], w[], x)` and `diag(n, c, b)` have those shapes; its
+The samples have three arrays read for `i < n` with one more number beside them (bisect.c:44), and two arrays written (:319), called with
+the caller's own parameters and with allocations of n. The fixture's `short_days(n, shelf[], sold[], broken[], mark)` and
+`fill(n, shelf, sold)` have those shapes with a task of their own (since 2026-12-28; how many days a shelf ends under a mark); its
 `main` passes three arrays of 12, and a prefix of 5.
 
 ```rust
-pub fn below(c: &[f64], b: &[f64], w: &[f64], x: f64) -> i32       // n is c.len()
-pub fn diag(c: &mut [f64], b: &mut [f64])
-diag(&mut c, &mut b);  below(&c, &b, &w, x);  below(&c[..5], &b[..5], &w[..5], 30.0);
+pub fn short_days(shelf: &[f64], sold: &[f64], broken: &[f64], mark: f64) -> i32       // n is shelf.len()
+pub fn fill(shelf: &mut [f64], sold: &mut [f64])
+fill(&mut shelf, &mut sold);  short_days(&shelf, &sold, &broken, mark);  short_days(&shelf[..5], &sold[..5], &broken[..5], 22.5);
 ```
 ```go
-func below(c, b, w []float64, x float64) int        // for i, ci := range c
-diag(c[:], b[:]);  below(c[:5], b[:5], w[:5], 30.0)
+func shortDays(shelf, sold, broken []float64, mark float64) int        // for i, morning := range shelf
+fill(shelf[:], sold[:]);  shortDays(shelf[:5], sold[:5], broken[:5], 22.5)
 ```
 **Every caller:** passes for each array parameter the decay of an own array, a slice parameter of its own, or an
 allocation whose length it knows (F2), at least n elements from the pointer (F1: the length known and true); the length
@@ -67,29 +67,29 @@ the call (F6). **What breaks it:** a length that lies (C reads past the array; R
 refusal where C was undefined); `n` used as a value besides the bound (kept as `n: usize` then, the slices whole); an
 array passed with an offset before its start (`&s[-1]`, §3).
 
-## 2. A two-pointer loop to an end pointer: `field_start` (torture 961125-1.c:2 `begfield`)
+## 2. A two-pointer loop to an end pointer: `worth` (the shape of torture 961125-1.c:2)
 
-The sample (cited): `begfield(int tab, char *ptr, char *lim, int sword, int schar)` advances `ptr` toward `lim`, never past
-it, reads `*ptr`, and returns `ptr`; its caller (:26) compares the result with `s + 2`. The fixture's
-`field_start(char *p, char *end, char sep, int fields, int skip)` walks `p` and a second cursor `q` toward `end`, adds
-`skip` when `end - p >= skip`, and returns `p`; `main` compares it with `s + 2` too, and passes a window `line + 6 ..
-line + 12`.
+The sample walks a pointer toward an end pointer of the same array, never past it, reads through it and returns it; its caller
+compares the result with a place of the array. The fixture's `worth(char *p, char *end, char zero, int least)` has a task of its own
+(since 2026-12-28): `p` goes past a fraction's digits toward `end`, then back over the zeros at their end, not before a second
+pointer `keep`, which is `p + least` when `end - p >= least`; `main` compares the result with `sum + 2`, and passes the windows
+`line + 2 .. line + 8` and `line + 13 .. line + 24`.
 
 ```rust
-pub fn field_start(s: &[u8], sep: u8, mut fields: usize, skip: usize) -> usize   // p, q indices; end s.len()
-if field_start(&s[..3], b':', 1, 1) != 2 { abort() }      6 + field_start(&line[6..12], b':', 2, 9)
+pub fn worth(s: &[u8], zero: u8, least: usize) -> usize   // p, keep indices; end s.len()
+if worth(sum, b'0', 1) != 2 { abort() }      13 + worth(&line[13..24], b'0', least)
 ```
 ```go
-func fieldStart(s string, sep byte, fields, skip int) int      // never written: a Go string
-fieldStart(s[:3], ':', 1, 1) != 2;   6 + fieldStart(line[6:12], ':', 2, 9)
+func worth(s string, zero byte, least int) int      // never written: a Go string
+worth(sum, '0', 1) != 2;   13 + worth(line[13:24], '0', least)
 ```
 **Every caller:** `p` and `end` point into one object, `p <= end` (F7, the pair); `end` is never dereferenced (F4: an
 end, not a cursor); the result is compared only with pointers into the same object (an index then; the caller adds its own
-offset, `6 + ..`); `fields` and `skip` never negative (F11, a range fact the per-parameter shape does not give: else
+offset, `13 + ..`); `least` never negative (F11, a range fact the per-parameter shape does not give: else
 `isize` and signed compares). **What breaks it:** a result compared with a pointer into another object or turned into an
 integer (test/core/kernel/cgo-frame.c:18 `depth_of`, `p - &here`, two objects' distance: refused, stays V/U); `end`
-dereferenced or written (then a second cursor); `p + skip` computed past `end + 1` (C's pointer out of its object: the
-fixture tests `end - p >= skip` first, and the index form needs the same order).
+dereferenced or written (then a second cursor); `p + least` computed past `end + 1` (C's pointer out of its object: the
+fixture tests `end - p >= least` first, and the index form needs the same order).
 
 ## 3. Out-parameters: `alloc_vec`, `scan`, `halvings` (bisect.c:34 `dallocvector`, :181 `dbisect`; musl frexp.c:4)
 

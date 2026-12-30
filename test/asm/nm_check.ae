@@ -1,0 +1,51 @@
+(ns asm.nm-check
+  "bin/repr-asm nm-check, limits runs it too (doc/core/KERNEL-HOST-SURVEY.md §2): the symbols of an object as nm's lines, and a recorded command that makes a text of them (arbace.asm.linux). test/asm/nm/
+  has two texts of our own (quay.s, a name of every kind nm has a letter for, and pier.s), their objects by llvm-mc 23.1.5 for x86-64 (quay.txt, pier.txt), what GNU nm 2.45.1 says of the first by names and
+  by values (names.txt, values.txt), and what a shell makes of the lines of commands.txt (want.txt), all by record.sh; and commands that must be refused by name (refused.txt). Each control is a rule changed."
+  (:require [arbace.string :as str]
+            [arbace.asm.linux :as linux]))
+
+(defn- unhexed ^bytes [s] (let [s (str/replace s #"\s+" "")] (byte-array (for [i (range 0 (count s) 2)] (unchecked-byte (Integer/parseInt (subs s i (+ (long i) 2)) 16))))))
+
+(def ^:private how-many "The commands with an answer and those refused: one that is gone would be missed by nobody." [9 14])
+
+(def ^:private planted
+  [["a name of debugging information small as any" "\"N\" (on? elf/SHF_WRITE)" "(all \"N\") (on? elf/SHF_WRITE)"]
+   ["an indirect function a function" "(= STT_GNU_IFUNC (:type y)) \"i\" (= STB" "false \"i\" (= STB"]
+   ["a weak indirect function weak" "(= STT_GNU_IFUNC (:type y)) \"i\" (= elf/STT_OBJECT" "false \"i\" (= elf/STT_OBJECT"]
+   ["a unique name as any" "(= STB_GNU_UNIQUE bind) \"u\"" "false \"u\""]
+   ["a section without contents known only when it is loaded" "(= elf/SHT_NOBITS (:type s)) (all \"B\")" "(and (on? elf/SHF_ALLOC) (= elf/SHT_NOBITS (:type s))) (all \"B\")"]
+   ["no letter by the section's name" "by-name (all (" "false (all ("]
+   ["a name that begins like one of those" "(?:$|[.$0-9])" ""]
+   ["what can be written and isn't loaded as any" "(on? elf/SHF_WRITE) \"?\"" "false \"?\""]
+   ["undefined names among those of value 0" "(not= (gone? x) (gone? y)) (if (gone? x) -1 1) (or (gone? x) (= (value x) (value y)))" "(= (value x) (value y))"]
+   ["a value above the half negative" "(Long/compareUnsigned (long (value x)) (long (value y)))" "(compare (value x) (value y))"]
+   ["a common name's value its place" "(if (= (long (:shndx %)) SHN_COMMON) (:size %) (:value %))" "(:value %)"]
+   ["nm -n by names" ":by-value? (boolean (some #{\"-n\"} nm))" ":by-value? false"]
+   ["lines not sorted" "ls (if sorted? (sort ls) ls)" "ls ls"]
+   ["uniq of all lines" "(dedupe ls)" "(distinct ls)"]
+   ["the files not said" "(list* \"\" (str n \":\") (symbol-lines b by-value?))" "(symbol-lines b by-value?)"]
+   ["sort -u not read" "[[\"sort\" \"-u\"]] [true true]" "[[\"sort\" \"-u\"]] [true false]"]
+   ["another part of the pipe not looked at" "(no (str/join \" | \" (map #(str/join \" \" %) behind)))" "[false false]"]])
+
+(defn- differences "What is other than recorded: [WHAT ...]." [dir]
+  (let [read #(slurp (str dir "/" %)) lines #(str/split-lines (read %)) files {"quay.o" (unhexed (read "quay.txt")) "pier.o" (unhexed (read "pier.txt"))}
+        apart (fn [what a b] (when (not= a b) [(str what ": " (first (for [[x y] (map vector (concat a (repeat nil)) (concat b [nil])) :when (not= x y)] (str (pr-str x) ", not " (pr-str y)))))]))
+        listed (fn [& more] (vec (apply @#'linux/symbol-lines (files "quay.o") more))) made (fn [c] (linux/symbols-by (str "cmd := " c) (map files (:files (linux/symbol-command c)))))
+        refused (fn [f] (try (f) "nothing" (catch arbace.lang.ExceptionInfo e (:linux/refused (ex-data e)))))]
+    (concat (apart "nm" (listed) (lines "names.txt")) (apart "nm -n" (listed true) (lines "values.txt"))
+            (apart "the commands" (str/split-lines (str/join (for [c (lines "commands.txt")] (str "== " c "\n" (made c))))) (lines "want.txt"))
+            (for [c (lines "refused.txt") :let [r (refused #(made c))] :when (not (contains? #{:command :sed} r))] (str c ": refused as " r))
+            (apart "how many commands" [(count (lines "commands.txt")) (count (lines "refused.txt"))] how-many))))
+
+(defn -main [root]
+  (let [dir (str root "/test/asm/nm") source (slurp (str root "/arbace/asm/linux.ae")) ds (vec (differences dir)) n (atom (count ds))]
+    (doseq [d ds] (println (str "FAIL: nm-check: " d)))
+    ;; a planted fault is caught only where the rules as they are were right
+    (when (empty? ds)
+      (doseq [[what a b] planted :let [bad (fn [w] (swap! n inc) (println (str "FAIL: control nm-check: " what ": " w)))]]
+        (if (not= 2 (count (str/split source (re-pattern (java.util.regex.Pattern/quote a)) -1))) (bad "its words don't stand in the source once")
+            (do (load-string (str/replace source a b)) (when (empty? (try (doall (differences dir)) (catch Exception _ [true]))) (bad "not caught")) (load-string source))))
+      (when (seq (differences dir)) (swap! n inc) (println "FAIL: nm-check: the source loaded again answers otherwise")))
+    (println (str "nm-check: 68 symbols by name and by value as GNU nm's, " (first how-many) " commands, " (second how-many) " refused, " (count planted) " controls: " (if (zero? (long @n)) "ok" (str @n " failed"))))
+    (flush) (shutdown-agents) (System/exit (if (zero? (long @n)) 0 1))))

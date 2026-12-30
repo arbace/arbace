@@ -1,0 +1,159 @@
+(ns arbace.asm.gentext
+  "The texts a Linux build has scripts for, made without a shell (khost-1226; doc/core/KERNEL-HOST-SURVEY.md §6): the numbers of the system calls and the table of them, from the kernel's list of
+  calls; the names of the processor's features, from its two headers; Xen's hypercalls, from its headers; the archive of the first root. Written from what each text is for, from the texts a
+  build has, and from what the scripts answer to tables of our own (test/asm/gentext). The fixed words of a text are in none of our sources: they are read, when a text is made, from the script that says them
+  (arbace.asm.said). An input that no such answer covers, and a script that writes other sentences than those known of it, is refused by name."
+  (:require [arbace.asm.said :as said]
+            [arbace.repr.c.host :as host]
+            [arbace.repr.c.pp :as pp]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn refuse [cls what] (throw (ex-info (str what) {:gentext/refused cls})))
+
+;; ---- the system calls: a line of the list is NUMBER ABI NAME [ENTRY [ENTRY-OF-32-BIT-CALLERS|- [noreturn]]]
+
+(defn calls
+  "The lines of the list TEXT for the ABIS (nil: all), each {:nr :name :entry :compat :noreturn}, their numbers rising."
+  [^String text abis]
+  (let [ls (for [^String l (str/split-lines text) :when (not (re-matches #"\s*(#.*)?" l))
+                 :let [[nr abi nm entry compat how & more] (str/split (str/trim l) #"[ \t]+")]]
+             (do (when-not (and nm (not (re-find #"^\s" l)) (re-matches #"0|[1-9][0-9]*" nr) (not= entry "-") (contains? #{nil "noreturn"} how) (nil? more)) (refuse :line (str "a line of the list of calls: " l)))
+                 (when (and abis (not (abis abi)) (some #(str/starts-with? abi %) abis)) (refuse :abi (str "the ABI " abi ", whose name begins with another's that is asked for")))
+                 {:nr (Long/parseLong nr) :abi abi :name nm :entry entry :compat (when (not= compat "-") compat) :noreturn (some? how)}))
+        ls (vec (filter #(or (nil? abis) (abis (:abi %))) ls))]
+    (when (empty? ls) (refuse :line "no call of the ABI in the list"))
+    (doseq [[a b] (partition 2 1 ls)] (when-not (< (long (:nr a)) (long (:nr b))) (refuse :order (str "the numbers of the calls don't rise at " (:nr b)))))
+    ls))
+
+(defn- one "The one sentence STS, which the script WHAT must have." [what sts] (if (= 1 (count sts)) (first sts) (refuse :script (str what " says it in " (count sts) " ways"))))
+
+(defn numbers
+  "The header OUT with the CALLS' numbers, each name with PREFIX before it, behind OFFSET, words of C, if there is one; COUNT?: how many there are, for the kernel alone. In the words of SCRIPT."
+  [^String script cs ^String out prefix offset count?]
+  (let [prefix (or prefix "") what "syscallhdr.sh" [open define gap number gap2 only-kernel most only-end gap3 end] (said/known what (said/sentences :sh script) [["guard"] ["guard"] [] ["prefix" "name" "nr"] [] [] ["prefix" #"max"] [] [] ["guard"]])
+        guard (said/say (one what (said/assigned :sh script "guard")) [(str/replace (str/upper-case (last (str/split out #"/"))) #"[^A-Z0-9_]" "_")])
+        behind (one what (said/known what (said/assigned :sh script "nr") [["offset" "nr"]])) say (fn [st & vs] (said/say st vs))]
+    (str (say open guard) (say define guard) (say gap)
+         (str/join (for [c cs] (say number prefix (:name c) (if offset (say behind offset (:nr c)) (:nr c)))))
+         (when count? (str (say gap2) (say only-kernel) (say most prefix (inc (long (:nr (peek cs))))) (say only-end)))
+         (say gap3) (say end guard))))
+
+(defn table
+  "The CALLS as calls of a macro, a number a line from 0 on; a number without an entry gets the one of calls that aren't there. In the words of SCRIPT."
+  [^String script cs]
+  (let [by (into {} (map (juxt :nr identity)) cs)
+        [none _ both-ways gone with-compat plain no-entry] (said/known "syscalltbl.sh" (said/sentences :sh script) [["nxt"] :any ["nr" "native" "compat"] ["nr" "native"] ["nr" "native" "compat"] ["nr" "native"] ["nr"]])]
+    (str/join (for [n (range (inc (long (:nr (peek cs))))) :let [{:keys [entry compat noreturn] :as c} (by n)]]
+                (cond (nil? c) (said/say none [n]) (and compat noreturn) (said/say both-ways [n entry compat]) noreturn (said/say gone [n entry])
+                      compat (said/say with-compat [n entry compat]) entry (said/say plain [n entry]) :else (said/say no-entry [n]))))))
+
+;; ---- the processor's features: a macro whose comment begins with a name in quotes shows it in /proc/cpuinfo
+
+(defn- shown
+  "[MACRO NAME] of the lines of TEXT that define a macro of the prefix KIND and give a name."
+  [^String text kind]
+  (for [^String l (str/split-lines text) :let [[_ m more] (re-matches (re-pattern (str "#\\s*define\\s+(" kind "[A-Za-z0-9_]+)(\\s.*)?")) l)] :when m
+        :let [names (map second (re-seq #"/\*\s*\"([^\"]*)\"" (or more "")))] :when (seq names)]
+    (do (when (or (next names) (not (re-find #"/\* \"" more))) (refuse :line (str "a feature's line: " l)))
+        [m (str/lower-case (first names))])))
+
+(defn features
+  "The C source of the features' names, of the two headers' texts: a table for the features, one for the errata, one for what a guest's control has. Which tables, of which names, and every word are SCRIPT's."
+  [^String script ^String cpu ^String vmx]
+  (let [[open less plain close & more] (said/known "mkcapflags.sh" (said/sentences :sh script "dump_array")
+                                                   [["ARRAY" "SIZE"] ["PFXNAME" "POSTFIX" #"TAB" "VALUE"] ["PFXNAME" #"TAB" "VALUE"] [] [] [] [] [] "dump_array" [] "dump_array" [] [] [] [] [] "dump_array" []])
+        ;; a table: its name, how long it is, what its macros begin with, what is taken from each, and the script's argument that is the header
+        table (fn [{:keys [args]}]
+                (let [[nm size kind postfix [{in :hole}]] args [nm size kind postfix] (map #(cond (empty? %) "" (every? string? %) (first %) :else (refuse :script "mkcapflags.sh: a table that isn't said")) [nm size kind postfix])
+                      text (case in "2" cpu "3" vmx (refuse :script (str "mkcapflags.sh: a table of the header " in))) to (long (if (= postfix "") 30 (- 35 (count postfix))))]
+                  (str (said/say open [nm size])
+                       (str/join (for [[^String m v] (shown text kind) :let [tabs (str/join (repeat (quot (+ (max 0 (- to (count m))) 7) 8) "\t")) v (str "\"" v "\"")]] (if (= postfix "") (said/say plain [m tabs v]) (said/say less [m postfix tabs v]))))
+                       (said/say close []))))]
+    (str/join (map #(if (:call %) (table %) (said/say % [])) more))))
+
+;; ---- Xen's hypercalls: each macro __HYPERVISOR_NAME, NAME beginning small, that the headers define; one that another is defined as is the other's
+
+(def ^:private hyper #"(?m)^[ \t]*#[ \t]*define[ \t]+__HYPERVISOR_([a-z][A-Za-z0-9_]*)(\(?)[ \t]*(.*?)[ \t]*(?:/\*.*)?$")
+
+(defn hypercalls
+  "The list of the hypercalls the HEADERS (paths) define, read by the C preprocessor of the host H in DIR with the options OPTS; in SCRIPT's words."
+  [^String script h ^String dir opts headers]
+  (let [fc (host/file-config opts "gnu23") latin1 #(slurp % :encoding "ISO-8859-1") abs #(if (str/starts-with? % "/") % (str dir "/" %))
+        found (fn [paths] (mapcat #(re-seq hyper (latin1 %)) paths))
+        [head call] (said/known "xen-hypercalls.sh" (said/sentences :awk script) [[] [#"substr"]])
+        defined (fn [header names]
+                  (let [text (str "#include \"" (abs header) "\"\n" (str/join (map-indexed (fn [i n] (str "#ifdef __HYPERVISOR_" n "\narbace_has_" i "\n#endif\n")) names)))
+                        p ^String (abs header) i (.lastIndexOf p "/") unit (str (subs p 0 i) "/." (subs p i)) ; there, but by another name than it is entered by
+                        r (binding [pp/*read-as* [unit text]] (pp/preprocess (host/config h fc dir) unit))]
+                    (when (or (seq (:errors r)) (:panic r)) (refuse :headers (str header ": " (or (first (:errors r)) (first (:warnings r))))))
+                    (set (map #(nth names (Long/parseLong (second %))) (re-seq #"arbace_has_([0-9]+)" (pp/text r))))))]
+    (when-let [r (host/config-refusal fc)] (refuse :headers r))
+    (doseq [x headers] (when (re-find #"(?m)^[ \t]*#[ \t]*undef[ \t]+__HYPERVISOR_" (latin1 (abs x))) (refuse :headers (str x ": a hypercall's name taken back"))))
+    (let [first-names (vec (distinct (map second (found (map abs headers))))) _ (doseq [x headers] (defined x first-names))
+          ;; the headers read may have entered others that define some
+          all (found (filter #(.isFile (java.io.File. ^String %)) (map abs (distinct (concat headers pp/opened))))) by (group-by second all) names (vec (keys by))
+          there (into #{} (mapcat #(defined % names)) headers) rows (mapcat by there)
+          alias (fn [n] (set (map #(second (re-matches #"__HYPERVISOR_([A-Za-z0-9_]+)" (nth % 3))) (by n))))]
+      (doseq [[_ n paren] rows] (when (= paren "(") (refuse :headers (str "__HYPERVISOR_" n " with parameters"))) (when (next (alias n)) (refuse :headers (str "__HYPERVISOR_" n " is defined in two ways"))))
+      (str (said/say head []) (str/join (map #(said/say call [%]) (sort (remove (into #{} (mapcat alias) there) there))))))))
+
+;; ---- the first root's archive: cpio's format of 1990 (\"newc\"), of a list whose lines are `dir PATH MODE UID GID` and `nod PATH MODE UID GID c|b MAJOR MINOR`
+
+(defn archive
+  "The archive of the list TEXT, every file of the second SECS."
+  ^bytes [^String text ^long secs]
+  (let [b (java.io.ByteArrayOutputStream.) pad (fn [^long n] (while (not (zero? (rem (.size b) n))) (.write b 0)))
+        put (fn [ino mode uid gid links time dev [major minor] ^String nm]
+              (.write b (.getBytes (str "070701" (str/join (map #(format "%08X" %) (concat [ino mode uid gid links time 0] dev [major minor (inc (count nm)) 0]))) nm) "ISO-8859-1")) (.write b 0) (pad 4))
+        ls (remove #(re-matches #"\s*(#.*)?" %) (str/split-lines text))]
+    (doseq [[i ^String l] (map-indexed vector ls)
+            :let [[_ kind ^String path mode uid gid dev] (or (re-matches #"(dir|nod) /([A-Za-z0-9_./-]+) (0[0-7]{1,4}|[0-7]{3}) ([0-9]+) ([0-9]+)( [cb] [0-9]+ [0-9]+)?" l) (refuse :line (str "a line of the archive's list: " l)))
+                  [_ k major minor] (when dev (re-matches #" ([cb]) ([0-9]+) ([0-9]+)" dev)) n #(Long/parseLong %)]]
+      (when (= (= kind "dir") (some? dev)) (refuse :line (str "a line of the archive's list: " l)))
+      (put (+ 721 (long i)) (bit-or (Long/parseLong mode 8) (long (case (or k "d") "d" 0x4000 "c" 0x2000 "b" 0x6000))) (n uid) (n gid) (if k 1 2) secs [3 1] (if k [(n major) (n minor)] [0 0]) path))
+    (put 0 0 0 0 1 0 [0 0] [0 0] "TRAILER!!!") (pad 512)
+    (.toByteArray b)))
+
+(defn- seconds "The date S, yyyy-mm-dd hh:mm:ss, as UTC has it; the day alone, its midnight, as date(1) reads it." ^long [^String s]
+  (if (re-matches #"\d{4}-\d\d-\d\d( \d\d:\d\d:\d\d)?" s) (.toEpochSecond (java.time.LocalDateTime/parse (if (= 10 (count s)) (str s "T00:00:00") (str/replace s " " "T"))) java.time.ZoneOffset/UTC) (refuse :option (str "the date " s))))
+
+;; ---- the number by which a module's unwind tables are told from another kernel's
+
+(defn unwind-digest
+  "The header that says of which form the kernel's unwind tables (ORC) are, in the words of SCRIPT. It is meant to be the SHA-1 of the lines that say the form. In every build we know it is that of no text at all: busybox's awk
+  refuses the script's question for those lines, and the script goes on. A module is loaded by a kernel of the same number only, so ours is that of those builds, whatever the header holds."
+  [^String script]
+  (let [[st] (said/known "orc_hash.sh" (said/sentences :sh script) [[#"^#define \w+ $"]])]
+    (str (first (said/holes st)) (str/join (map #(format "0x%02x," (bit-and 255 (long %))) (.digest (java.security.MessageDigest/getInstance "SHA-1") (byte-array 0)))) "\n")))
+
+;; ---- by the scripts' names
+
+(defn words
+  "The words of the command C, a `<` and a `>` among them, when nothing in it is quoted or the shell's to read; else QUOTED's of C."
+  [c quoted]
+  (if (re-matches #"[A-Za-z0-9_./ <>-]+" c) (str/split (str/trim c) #"\s+") (quoted c)))
+
+(defn text
+  "What the shell's command `sh SCRIPT ARGS`, its words WS, writes in DIR: [FILE CONTENTS], a string or bytes, or nil for a script none of ours stands in for; the words are read from SCRIPT. PP: [H OPTS], the C preprocessor's host and
+  the options of any C unit."
+  [^String dir ws pp]
+  (let [[sh script & args] ws own #(slurp (let [s ^String script] (if (str/starts-with? s "/") s (str dir "/" s))) :encoding "ISO-8859-1") at #(if (str/starts-with? % "/") % (str dir "/" %)) read #(slurp (at %) :encoding "ISO-8859-1")
+        abis (fn [s] (when s (set (str/split s #","))))
+        words (fn [names flags] (loop [as args m {} ps []]
+                                  (cond (empty? as) [m ps] (names (first as)) (recur (nnext as) (assoc m (first as) (second as)) ps) (flags (first as)) (recur (next as) (assoc m (first as) true) ps)
+                                        (str/starts-with? (first as) "-") (refuse :option (str script " " (first as))) :else (recur (next as) m (conj ps (first as))))))
+        exactly (fn [ps n] (when-not (= n (count ps)) (refuse :option (str script " with " (count ps) " files"))))]
+    (when (and (= sh "sh") script)
+      (case (last (str/split script #"/"))
+        "syscallhdr.sh" (let [[m ps] (words #{"--abis" "--prefix" "--offset"} #{"--emit-nr"})] (exactly ps 2) [(second ps) (numbers (own) (calls (read (first ps)) (abis (m "--abis"))) (second ps) (m "--prefix") (m "--offset") (m "--emit-nr"))])
+        "syscalltbl.sh" (let [[m ps] (words #{"--abis"} #{})] (exactly ps 2) [(second ps) (table (own) (calls (read (first ps)) (abis (m "--abis"))))])
+        "mkcapflags.sh" (let [ps (remove #{"FORCE" script} args)] (exactly ps 3) [(first ps) (features (own) (read (second ps)) (read (nth ps 2)))])
+        "xen-hypercalls.sh" (let [[h opts] (pp) opts (loop [os opts acc []] (if-let [[^String o v] (seq os)] (cond (#{"-I" "-D" "-U" "-include" "-isystem"} o) (recur (nnext os) (conj acc o v)) ; (what is asked is which macros there are: no warning counts)
+                                                                                                                       (re-find #"^-([IDU]|std=|nostdinc$)" o) (recur (next os) (conj acc o)) :else (recur (next os) acc)) acc))]
+                              [(first args) (hypercalls (own) h dir opts (rest args))])
+        "orc_hash.sh" (let [[from in to out & more] args] (when-not (and (= [from to] ["<" ">"]) out (nil? more)) (refuse :option (str script " otherwise than from one file to another"))) (read in) [out (unwind-digest (own))])
+        "gen_initramfs.sh" (let [[m ps] (words #{"-o" "-l" "-d"} #{})] ; (-l: a list for make alone, not written)
+                             (exactly ps 1) (when-not (and (m "-o") (m "-d")) (refuse :option (str script " without -o or -d"))) [(m "-o") (archive (read (first ps)) (seconds (m "-d")))])
+        nil))))

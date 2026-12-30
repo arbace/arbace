@@ -46,10 +46,10 @@ static int stepped(int n) {
   return k * 100 + calls;
 }
 
-/* a function of a value ending in a loop left by its condition's statements (950906-1) */
+/* a function of a value whose last statement is a loop, its condition two statements and a value (950906-1's form): a number halved to nothing */
 static int ends(int n) {
-  while (({ n--; }))
-    calls++;
+  while (({ n /= 2; calls += 10; n; }))
+    calls += n;
 }
 
 /* C's own statements nothing reaches: after an endless loop, after a return (left out: vet's unreachable code); those after a
@@ -130,7 +130,7 @@ int main(void) {
   printf("%d %d %d %d\n", cross(a, 6), chained(4), stepped(3), beside(6));
   printf("%d %d %d\n", odd(7), twice_in(8), strided(7));
   printf("%d %d %d %d\n", endless(3), dead_break(3), left(4), left(5));
-  ends(4);
+  ends(13);
   printf("%d\n", calls);
   return 0;
 }

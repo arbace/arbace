@@ -20,7 +20,7 @@ t=$(mktemp -d "$TMPDIR/fail-open-cppi-test.XXXXXX"); trap 'rm -rf "$t"' EXIT
 n=0 fail=0
 ok() { n=$((n + 1)); echo "ok   $1"; }
 no() { n=$((n + 1)); fail=1; echo "FAIL $1"; }
-root=$here; . "$here/bin/lib/tools.bash"; . "$here/bin/lib/cppi/lists.bash"
+root=$here; . "$here/bin/lib/tools.bash"; . "$here/bin/lib/cppi/lists.bash"; . "$here/bin/lib/core/ask.bash"
 
 # ---- cppi_only_whole on a planted plan
 mkdir -p "$t/w/samples" "$t/w/runtime"
@@ -117,7 +117,7 @@ cppi_update_whole "$t/units.tsv" "$t/ir" 2> "$t/e" && no "cppi_update_whole: a s
   || { grep -q 'for 1 unit(s).*: u/b.cc $' "$t/e" && ok "cppi_update_whole: a short record is refused, the unit named" || no "cppi_update_whole: $(cat "$t/e")"; }
 : > "$t/units.tsv"
 cppi_update_whole "$t/units.tsv" "$t/ir" 2> "$t/e" && no "cppi_update_whole: no units passed" || ok "cppi_update_whole: no units is refused"
-grep -B1 'cp "$rt/ir.sha256" "$root/test/cpp/runtime/ir.sha256"' "$here/bin/cppi" | grep -q 'cppi_update_whole "$rt/units.tsv" "$rt/ir.sha256" || exit 1' \
+out_has 'cppi_update_whole "$rt/units.tsv" "$rt/ir.sha256" || exit 1' -- grep -B1 'cp "$rt/ir.sha256" "$root/test/cpp/runtime/ir.sha256"' "$here/bin/cppi" \
   && ok "bin/cppi holds --update to every unit, before the copy" || no "bin/cppi: no cppi_update_whole before the copy"
 
 echo "fail-open-cppi-test: $n checks, $([ $fail = 0 ] && echo "all ok" || echo "FAILED")"

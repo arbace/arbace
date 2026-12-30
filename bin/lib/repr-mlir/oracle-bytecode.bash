@@ -67,7 +67,7 @@ oracle_selftest_bytecode() {
   # :stock-reason control's, a test op's custom form and a parser's rejection)
   lim=200; [ -n "$full" ] && lim=0
   if [ "$lim" != 0 ]; then
-    { tail -n +2 "$oracle_stage/manifest.tsv" | head -n "$lim" | cut -f1; tail -n +2 "$oracle_stage/manifest.tsv" | cut -f1 | grep '^samples/'
+    { tail -n +2 "$oracle_stage/manifest.tsv" | sed -n "1,${lim}p" | cut -f1; tail -n +2 "$oracle_stage/manifest.tsv" | cut -f1 | grep '^samples/'
       grep -o ':\(subject\|reference\) "[^"]*"' "$root/test/mlir/controls-oracle-bytecode.edn" | sed 's/^[^"]*"\(.*\)"$/\1/'; } | awk '!seen[$0]++' > "$st/cases.txt"
     args=(--cases "$st/cases.txt")
   fi
@@ -133,7 +133,7 @@ STUB
   echo "  results: $(du -sk "$rr" | cut -f1) KiB in $(ls "$rr" | wc -l) files, packed $(stat -c %s "$st/run/mlir-oracle-results.tar.xz") bytes; bytecode $(find "$rr" -name '*.b[d50].out' -print0 | xargs -0 cat | wc -c) bytes in $(find "$rr" -name '*.b[d50].out' -size +0 | wc -l) files"
   # d. the resume: three cases' version-0 runs removed, run.sh again: those run again, the rest kept, the same sums
   grep -v ' env\.txt$' "$rr/SHA256SUMS" > "$st/sums-first"
-  first=$(ls "$rr" | grep '\.b0\.rc$' | LC_ALL=C sort | head -3 | sed 's/\.b0\.rc$//')
+  first=$(ls "$rr" | grep '\.b0\.rc$' | LC_ALL=C sort | sed -n 1,3p | sed 's/\.b0\.rc$//')
   for k in $first; do rm -f "$rr/$k.b0.rc" "$rr/$k.r0.rc" "$rr/$k.b0.out" "$rr/$k.r0.out"; done
   ( cd "$st/run" && MLIR_OPT=$st/stub/mlir-opt MLIR_ORACLE_STUB_DATA=$st/data MLIR_ORACLE_KIND=selftest MLIR_ORACLE_TIMEOUT=2 \
       busybox sh ./run.sh -j 4 "${args[@]}" > "$st/resume.txt" 2>&1 )

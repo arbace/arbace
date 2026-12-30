@@ -540,7 +540,7 @@ forms, one operation per node, and lowered back to the node program byte for byt
   raised operation's result is simply not used, and the lowering wraps an unused result back by its type. A statement `x` is
   implicit the same way.
 - **Evaluation order is the operations' order**: operands are emitted left to right, except a call's, whose callee comes first
-  and its arguments right to left (ci's order, CS31 (a)); the order in a block is the order ci evaluates.
+  and its arguments right to left (ci's order, CS31 (a); for aarch64 left to right, §15.69); the order in a block is the order ci evaluates.
 
 Rejected, with the reasons:
 
@@ -777,15 +777,16 @@ frame, label codes, the conversions' nodes, ci's order) are the lowering's. The 
     `scf.for`'s clauses and `place.local`'s VLA bound carry none. `scf.if` carries the mark only because it shares the
     operation with `?:`; its statement form is held by its definition's order as the others are.
   - **The one place where a call is not an operation** (review F1). An array type's size inside a type name is evaluated
-    (C17 6.5.3.4p2, 6.7.6.2p5: `alignof` and `offsetof` over a VLA type, a cast to a VLA type), yet the
-    raise keeps the type name whole in a leaf's data (`core.query`'s `:c.form`, `num.conv`'s `:c.data`), so a call, an
+    (C17 6.5.3.4p2, 6.7.6.2p5: `alignof` and `offsetof` over a VLA type), yet the
+    raise keeps the type name whole in a leaf's data (`core.query`'s `:c.form`), so a call, an
     assignment or an increment there makes no operation and carries no mark. `arbace.kernel.cstruct/evaluated-leaves` lists a
     unit's leaves whose data hold one, with their paths; the judge counts them per unit (the census's `:evaluated-leaves`,
     `cstruct-musl`'s and `cstruct`'s reports a line `evaluated leaves ID: N` each), and a reader of a unit's calls (cfacts)
     asks it. The sizes of a `sizeof`'s own variable length array, `sizeof(int[f(1)])`, are regions of its `core.query` since
     c2r-vla-params-1225 (`vla-sizes`, §15.30), so a call there is an operation; a size below a pointer in the same type,
-    `sizeof(int (*[b])[f(8)])`'s second, is data still and listed. `cstruct-sample`'s row `cstruct-seq.c` requires its two
-    (lines 31 and 32) and none in `c-sample.c`.
+    `sizeof(int (*[b])[f(8)])`'s second, is data still and listed. Those of a cast's type, `(int (*)[f(7)])0`, are regions of its
+    `num.conv` since c2r-hosted-noted-1226 (`type-sizes`, §15.72). `cstruct-sample`'s row `cstruct-seq.c` requires its one
+    (line 32), the call of line 31 in the cast's region, and none in `c-sample.c`.
 - **Places (Q4, taken).** A declared object's place is the value its declaration defines (`place.local`, `place.param`). It
   is the one exception to single use: every reference in its scope uses it, through `place.ref`, which makes a single-use
   place of it. A file-scope object or function is named by its symbol, `(sym TU NAME)`, `TU` its translation unit's
@@ -813,7 +814,8 @@ frame, label codes, the conversions' nodes, ci's order) are the lowering's. The 
   identifier and no C form uses:
   - `(d/double "1.5")` for a double, `(d/bigdec "1.50")` for a BigDecimal (with its scale), `(d/ratio N D)` for a ratio, and
     `(d/char N)` for a character;
-  - `(d/meta X M)` for a form X with metadata M;
+  - `(d/meta X M)` for a form X with metadata M. The name of the typedef a type came by, which the checker keeps on the type for the BTF
+    (`:c/typedef`), is no part of the unit: a type stands there alone (`cstruct/enc-meta`, §15.60 item 6);
   - `(d/obj N)` for the checker's identity objects (a declarator's `:id`), numbered in the unit;
   - `(d/rec N)` for a tag's record, `type.tag`'s.
   Decoding a datum gives back the same form, metadata, identity and sharing.
@@ -832,7 +834,7 @@ operation has a name of its own: C's operators at C's types, places, declaration
 | family | operations |
 |---|---|
 | definitions (place, `:effects :unknown`, `:definition`) | `unit.tu`, `unit.directive` (c/include, c/define, c/undef, c/pragma, c/directive), `unit.defn` (c/defn), `unit.declare` (c/declare), `unit.var` (c/var at file scope), `type.tag` (c/struct, c/union, c/enum), `type.typedef`, `unit.group` (c/group), `unit.static-assert` |
-| value, no effect | `core.lit` (numbers, characters, `true`, `false`, `nil`, `lit`), `core.enum-ref` (an enumerator), `num.conv` (conv, and the implicit conversions), `num.arith` (`+ - * / % << >> bit-and bit-or bit-xor` at a C type), `num.unary` (`- + bit-not`), `num.not`, `num.cmp`, `flat.offset` (a pointer plus or minus an integer, its scale the pointee's size), `flat.ptr-diff`, `flat.addr` (addr), `flat.decay`, `core.query` (sizeof, alignof, sizeof-type, alignof-type, offsetof, types-compatible?), `core.generic`, `core.init-list` (init), `core.label-addr`, `num.bit-cast`, `num.part` (real, imag) |
+| value, no effect | `core.lit` (numbers, characters, `true`, `false`, `nil`, `lit`), `core.enum-ref` (an enumerator), `num.conv` (conv, and the implicit conversions), `num.arith` (`+ - * / % << >> bit-and bit-or bit-xor` at a C type), `num.unary` (`- + bit-not`), `num.not`, `num.cmp`, `flat.offset` (a pointer plus or minus an integer, its scale the pointee's size), `flat.ptr-diff`, `flat.addr` (addr), `flat.decay`, `core.query` (sizeof, alignof, sizeof-type, alignof-type, offsetof, types-compatible?), `core.init-list` (init), `core.label-addr`, `num.bit-cast`, `num.part` (real, imag) |
 | value, no effect: a place computed | `place.ref` (an identifier: an object or a function), `flat.deref` (deref), `place.index` (aget), `place.member` (`.-f`), `place.arrow` (->), `flat.string` (string literals: an array of static storage) |
 | place, declared | `flat.load` (lvalue conversion, `va-arg`'s value: a read of its operand), `flat.store` (set!, aset: a write), `flat.update` (`set!` with an operator, `inc!`, `dec!`, `pre-inc!`, `pre-dec!`: a read and a write), `place.local` (c/var in a block, and a `let` binding: an allocation), `place.param` (a parameter's object: an allocation and the argument written), `place.init` (an initializer stored), `place.compound-lit`, `core.va-arg` (the next argument's place; the va_list advanced) |
 | place, unknown | `core.call` (a call of a function by its name; c/call, a function named as a head, `at (&x)`, its attributes (at x)'s and :c.call; row 51 of the 12-22 leftovers), `core.call-indirect` (a call through a pointer, the callee an operand, never a function's own name: judge 5; c/call), `core.builtin` (a call of a builtin), `mach.asm` (c/asm), `core.form` (a form kept as data) |
@@ -983,7 +985,7 @@ options stay below as they were put.
   order: its operands' forms, then its regions' items. Implicit operations print as their operand. Two kinds of operation have
   no form of their own and print as their operands spliced into their parent's form: a fold's inner steps (`:c.fold`: `(+ a b
   c)` is `num.arith` of a `num.arith`) and `aset`'s `place.index` (`:c.part`). An expression statement's `c/expr` is
-  `:c.wrap` on its expression's operation. A void expression returned (Q9) is raised as a statement, and its `core.return`
+  `:c.wrap` on its expression's operation. A `__builtin_choose_expr` or a `_Generic` is `:c.choose` on the operation of the operand it chooses (§15.61). A void expression returned (Q9) is raised as a statement, and its `core.return`
   has no operand and `:c.return-void-expr`: the lowering takes the statement before it back as the return's operand. A `cond` is an `scf.if` per clause, each later clause (`:c.clause`) in the earlier
   one's else region. A `let` is an `scf.scope` whose first `:c.bind` vector elements are its bindings: `place.local`, with
   `:c.pair` for a declarator and initializer pair, or `:c.var` for a `c/var` form.
@@ -1596,7 +1598,7 @@ wbld st fst wst bst wbst copy zero`; in the core the same flat operation (`flat.
 (`arbace.kernel.c/sig-keys`): the bodies, the evaluator's table, the compiler's and both machines' templates are the plain
 access's, and an evaluator with one thread runs it as one. Node text of a unit with no volatile object is unchanged, byte for byte.
 The structured dialect needs none: its C types keep the qualifier (`(volatile T)`, §11). An `_Atomic volatile` access is, in the
-node text, its atomic operation, already held more tightly (BACKEND-PILOT.md §31); c2r refuses it, as every `_Atomic` one (below).
+node text, its atomic operation, already held more tightly (BACKEND-PILOT.md §31); c2r prints it as any `_Atomic` one (§15.77).
 
 **What a pass may do**: not drop a volatile access, not share it with another, not repeat it, not take a value stored by one for a
 later read, not move it across another volatile access, nor across what §10.3 already forbids (a call, an atomic access, a fence).
@@ -1627,8 +1629,8 @@ An asm statement with outputs stays refused.
 READ_ONCE's and WRITE_ONCE's casts among them: the lvalue's C type says so, no macro is known by name (CS-volatile-6). A bit-field is read and written by its
 unit, one integer (CS-volatile-7), through accessors of its own, `S_vget_f(w: U)` and `S_vset_f(v, w: U)`: the run's bytes, an array,
 rustc splits at opt-level 2 (643 of 3000 samples torn in object-volatile.c's `set_reg`; none by the unit). Each pointer read on the way of
-`p->a->b` is an access of its own; an old value `x++` yields is read once. An access of an `_Atomic` object is refused by name
-(CS-volatile-8), its address and the atomic builtins on it not. The store that initializes a volatile local is its `let`.
+`p->a->b` is an access of its own; an old value `x++` yields is read once. An access of an `_Atomic` object was refused by name
+(CS-volatile-8) and is `core::sync::atomic`'s since §15.77, its address and the atomic builtins on it not. The store that initializes a volatile local is its `let`.
 A pointer read by read_volatile has its type named (`read_volatile::<*mut i32>(..)`): inside another access rustc inferred `*const` (E0308;
 c2r-rustc's control `volatile-infer`: rust-front accepts it, a gap of its types judge).
 A bit-field stored through a volatile pointer (`p->b = 5`) has its place bound first, so p is read once.
@@ -1684,7 +1686,7 @@ rust-c2r-core, the pack exported again, then c2r's programs print volatile acces
   access (it reads 8 bytes for a one-bit field beside a 64-bit unit, and writes 1 for a field of a whole byte): a table of gcc's, no rule of C's.
   Recommended: (a).
 - **CS-volatile-8, c2r's `_Atomic` objects.** (a) An access refused by name, as built (it was printed plain); (b) printed through
-  `core::sync::atomic`, a slice of its own. Recommended: (a) until (b).
+  `core::sync::atomic`, a slice of its own. Recommended: (a) until (b). *Built since: (b)*, §15.77.
 
 **The checks.** `core-kernel passes check` on volatile-sample (45 accesses in 15 functions, the same and in order after the passes; a plain
 load beside one still shared) and the mutants `volatile-drop`, `volatile-merge`, `volatile-move`, `volatile-slot`;
@@ -1694,6 +1696,10 @@ against counts made by hand); `llvm-sample`'s llvm-volatile.ll; `c2r-sample`'s c
 plain printing refused by them, and a packed member's printed as an aligned one's (`volatile-aligned`); the oracle tier's `c2r-objects-judge volatile` (a wait for a handler's store: printed plain, rustc at
 opt-level 1 reads it once and the wait never ends; by its bytes, a bit-field is torn at opt-level 2) and `atomic-object` (refused by name).
 A text with volatile accesses is judged there at both levels.
+
+**An element assigned by its index** (kernel-musl-objects-1226): in `p[i] = v` the `place.index` carries no type (`:c.part`, §11), and c2r printed the store through a pointer to volatile as a plain one, silently, and the one
+to an `_Atomic` element where §15.63 refuses it. `p[i]` read, `*p = v`, `p[i] += v`, `p->m = v` and an array's own `a[i] = v` were right. The type is now the pointer's (`index-type`). Fixture `object-volatile-index.c`,
+mutant `index-type`.
 
 ### 12.12 cf2g's expression cases retired (2026-12-22, branch c-flat-aot-retire-1222; lands after §12.10's corpus record)
 
@@ -3940,8 +3946,8 @@ of an unsigned name or of a call (the unit holds no operation for it); a pointer
 `int a[n][m]` among them (its size is not carried); a VLA of an inner block a goto enters or leaves; a bit-field after a VLA member
 (ci refuses it too); a structure of variable size defined in a function around the nested one that uses it, or by a `typedef`; one
 given by value to a variadic function (its caller printed `int64(nil)` until cgo-vla-arg-1225: test/c/run/vla-struct.c, in the sample); a
-`goto *` in a nested function to its parent's label; a nested constructor (above); `_Generic` (`core.generic`) and
-a `_Float16` value, not taken up here.
+`goto *` in a nested function to its parent's label; a nested constructor (above); and
+a `_Float16` value, not taken up here (`_Generic` is since choose-void, §15.61).
 
 **Found in gcc 15.2** (ci and cgo part from it, and the fixture leaves it out): `__real__ a[i++] -= 9` adds 2 to `i` at -O0 and at
 -O2; `__real__ a[i++] = 9` adds 1. C evaluates a compound assignment's left operand once, and so do ci and cgo.
@@ -4010,8 +4016,8 @@ check time.
   objects are `#[unsafe(no_mangle)] pub static mut` (another unit may write one); the names it declares and does not define
   are its `unsafe extern "C"` block (an object `static mut`, an array of no size `[T; 0]`, indexed through its address as a
   flexible member is). Its `c2r_rt` is the **kernel profile**: no libc, so what C as ci runs it signals (SIGFPE, SIGSEGV) and
-  `__builtin_trap`/`__builtin_abort` are `panic!()`, the crate's handler (the demo's, which calls the kernel's `panic()`); an
-  `alloca` or a variable length array needs a heap the profile has not (refused `c2r-vla` in the function using one, its
+  `__builtin_trap`/`__builtin_abort` are `panic!()`, the crate's handler (the demo's, which prints the place and then does what the kernel's BUG() does); an
+  `alloca` or a variable length array has no heap in the profile and stands on the stack itself in an object, §15.71 (elsewhere refused `c2r-vla` in the function using one, its
   reason naming the construct, 817's review M3; the kernel builds with `-Wvla`; a one-dimensional VLA parameter needs none).
   A TU is printed as a module (`mod tu`) of its crate's root, which holds the crate's attributes and panic handler.
 
@@ -4118,8 +4124,8 @@ counts use, is read off the forms by §15.6.1's rule, and the two may differ (§
   `as` saturates (to a 128-bit integer saturated, a NaN its sign's end, crt's `WFromFloat64`; `__int128`'s least value by -1 is
   itself: op-corners-1223); integer to float and float to float are `as` (round to nearest, as C). rustc never contracts `x*y + z` into a
   fused multiply-add, so the explicit conversion CR4b needs (§14.3) is not needed.
-- **Pointers and provenance.** A C pointer is a raw pointer of its pointee's Rust type, `*mut T` (`*const T` for a pointer to
-  const). Arithmetic is `wrapping_add`, `wrapping_sub` or `wrapping_offset`, never `add` or `offset` (Rust's in-bounds
+- **Pointers and provenance.** A C pointer is a raw pointer of its pointee's Rust type, `*mut T`, a pointer to const too (C's
+  `const` on a pointee is not printed: KERNEL-IDIOM-SURVEY.md's rule 16 is to print it, not built). Arithmetic is `wrapping_add`, `wrapping_sub` or `wrapping_offset`, never `add` or `offset` (Rust's in-bounds
   requirement; C's one-past and the out-of-bounds arithmetic ci tolerates); a difference is integer arithmetic on the addresses
   divided by the size (`offset_from` requires one object). A pointer to integer is `p as usize` (Rust's exposed provenance),
   back `a as *mut T`; comparisons compare addresses; a cast between pointer types is `as`. Rust's raw pointers carry no
@@ -4127,13 +4133,23 @@ counts use, is read off the forms by §15.6.1's rule, and the two may differ (§
   below the rungs to come. `volatile` accesses are `read_volatile` and `write_volatile` (§12.11).
 - **Unions** are `#[repr(C)] union`s with every member `Copy`; writing a member and reading another is Rust's defined
   reinterpretation of the bytes (probe q06: runs). Unlike CR4b, a union object is a Rust value, not crt memory.
+  A union's value made from one member leaves the bytes past it uninitialized in Rust, where C has them zero (empty braces, C23 6.7.11;
+  a member an initializer leaves out) or unspecified (`{ .c = 1 }`), so that reading another member was undefined, and at opt-level 2 a trap
+  (gcc's pr19687, `union U t = {};`; c2r-union-empty-1226, built as recommended, not ruled by the user). A union's zero is now its first member
+  that is all of it with no padding, else its bytes, a field `c2r_all_0: [u8; N]` that such a union is printed with (an object's: `core::mem::zeroed()`); one made from a member that is not all of it is that zero, then the member
+  stored (`{ let mut c2r_u = ..; c2r_u.c = 1; c2r_u }`). A static of a hosted program keeps the member alone where the initializer names one: the
+  route's reader of statics lays out no block, and the image has zero there (union-rest?, in-image?; c2r-union-rest.c, C2R_FAULT union-rest).
 - **Structs and layout.** `#[repr(C)]` structs, `#[repr(C, packed(N))]` and `#[repr(align(N))]` from the checker's layout (packed(N)
   where the checker aligns the struct under its fields, gcc's packed and aligned members: each field aligned at most N; a
-  union so aligned is not yet); a trailing array of no size (C's flexible member) or of size 0 (gcc's) is a `[T; 0]` field,
+  union so aligned too, its members read and written as such a struct's, a volatile one through `c2r_rt::Unaligned`: object-packed-union.c,
+  C2R_FAULT packed-union: `repr(C)` alone, refused by the check of the structure that holds one, its offset another); a trailing array of no size (C's flexible member) or of size 0 (gcc's) is a `[T; 0]` field,
   its value `[]`, indexed and decayed through its address (`(&raw mut s.r as *mut T).wrapping_add(i)`: a Rust index would be
   out of bounds); each type is followed by `const _: () = assert!(size_of::<S>() == N && align_of::<S>() == A && offset_of!(S, f) == O ...)` with
   the checker's numbers (KDS §4.1). At check time the judge compares rust-front's own layout of each type (mono's layouts are
   native, §15.5) with the unit's `type.layout`; rustc checks the assertions in the oracle tier.
+  A layout refused leaves nothing in the unit's memo of members. (Before, a function's second form, D after V was refused, took them as
+  judged, and the unit was lost whole, `an expression form: nil` in the assertion, instead of the function alone: random programs,
+  kernel-random-2-1226. Fixture `object-layout-memo.c`, mutant `layout-memo`.)
 - **Bit-fields**: one private integer field per storage unit at the checker's offset, read and written by `#[inline(always)]`
   accessors `get_NAME` and `set_NAME` that mask and sign-extend; unnamed padding explicit `c2r_pad_N` fields (KDS §4.1).
 - **Anonymous members** (C11 6.7.2.1 p13; K3-S3, queue 816): a struct or union member of no name is a field `__anon_N` (N in
@@ -4153,14 +4169,19 @@ counts use, is read off the forms by §15.6.1's rule, and the two may differ (§
   static array's first element, and the statics so named are printed too); one whose value is an address
   as an integer (`(long)&x + 4`) is not const-evaluable: the static is set by an initializer function in `.init_array` (musl
   runs it before `main`), or classed (KDS's R7) until then. String literals are private statics `[u8; N]` with their NUL, a
-  pointer to one `&raw const c2r_str_N as *const c_char`; a wide one (`L"..."`, `u"..."`, `U"..."`) a static of its element type,
+  pointer to one `&raw const c2r_str_N as *mut u8`; a wide one (`L"..."`, `u"..."`, `U"..."`) a static of its element type,
   `[i32; N]` for wchar_t; a string literal indexed (`"abc"[i]`) through that pointer. A block-scope static's initializer is
-  constant as a file-scope one's (numbers, string literals, a whole static's or a function's address, lists of them).
-- **`__func__`** (C11 6.4.2.2; K3-S2, queue 816; gcc's `__FUNCTION__` and, in C, `__PRETTY_FUNCTION__` the same name, repr/c's
-  macros for it): the function's C name as a string
+  constant as a file-scope one's (numbers, string literals, a whole static's or a function's address, lists of them). The number of
+  another `static const` integer of the function, not volatile and itself of a number known, is one too, as gcc takes it: `static const int
+  a = 3; static int b = a + 1;`, through arithmetic and conversions (`known-number`; `object-static-known.c`, mutant `static-known`). The bytes of such a number swapped, `static const u32 order = __builtin_bswap32 (0x1234);`, are a number too (`object-static-swapped.c`, mutant `static-swapped`); so is each part of a list, and what §15.39's rule 8 says of a file's static.
+- **`__builtin_convertvector`**: each lane converted as C converts a value of it, by a helper (`vec-convert`); its type operand is no value (cstruct
+  raised it as a name's place, refused by a reason that named nothing). Fixture `object-vec-convert.c`, mutant `vec-convert`.
+- **`__func__`** (C11 6.4.2.2; K3-S2, queue 816; gcc's `__FUNCTION__` and, in C, `__PRETTY_FUNCTION__` the same text, repr/c's
+  macros for it, each a static of its own, as in gcc): the function's C name as a string
   literal's static, `c2r_str_N`, so `&raw const c2r_str_N as *mut c_char` where it decays, indexed, compared as an address, `sizeof` the
-  checker's constant. It shares the static of a string literal of the same bytes: C makes `__func__` an object of its own,
-  so `__func__ == "main"` in `main` is 1 here, where gcc gives 1 or 0 as its linker merges string constants or not.
+  checker's constant. Its static is its own, shared with no string literal of the same bytes, as C makes it an object of its own: `__func__ == "main"` in
+  `main` is 0, as gcc's (it was 1). Two literals compared as they stand (`"a" == __func__`) are compared by address (they had no form). Fixture
+  `object-func-compare.c`, mutants `func-shared`, `str-compare`, `func-macro`.
   `&__func__` (the array's address) is not yet ("an address of no place").
 - **Initializers** as ci's builder fills them (C23 6.7.11; `arbace.c.check`'s `init-walk`, by cfacts' `init-node`, §15.7): a
   list's elements, its designators among them (a member, an index, a GNU range, a path of them), put into a tree of the
@@ -4176,8 +4197,8 @@ counts use, is read off the forms by §15.6.1's rule, and the two may differ (§
   each iteration). An expression's regions (a condition, `?:`'s arms, a comma's parts) are no block: their compound literals
   belong to the C block around the expression; a statement expression's body is one. At file scope (a static's initializer)
   not yet.
-- **Uninitialized locals**: Rust requires a value; c2r prints the type's zero (`0`, `[0; N]`, a struct of zeros, a union by its
-  first member). A program reading an indeterminate value differs only in undefined behaviour, classed.
+- **Uninitialized locals**: Rust requires a value; c2r prints the type's zero (`0`, `[0; N]`, a struct of zeros, a union by a
+  member that is all of it). A program reading an indeterminate value differs only in undefined behaviour, classed.
 - **Calls.** Direct calls by name; a function pointer is `Option<unsafe extern "C" fn(..) -> R>` (the null niche: C's size),
   called by `match f { Some(g) => g(..), None => c2r_rt::null_call() }` (no core method; probe q11 runs), `null_call` raising
   SIGSEGV as ci's fault does. A function pointer converted to another prototype, to a pointer or to an integer and back, and
@@ -4188,8 +4209,8 @@ counts use, is read off the forms by §15.6.1's rule, and the two may differ (§
   effects (`*--p += 1`, `a[i++] *= 2`) binds the place's address once, `let q = &raw mut PLACE;`, and reads and writes `*q`,
   as ci evaluates the place once.
 - **Varargs.** A call of a variadic function (printf) passes the unit's promoted arguments to musl's declaration
-  `fn printf(fmt: *const c_char, ...) -> c_int` (probe q03: runs, printf's output ci's). A variadic definition is `unsafe extern
-  "C" fn f(n: c_int, mut args: ...)` reading `args.next_arg::<T>()` (`c_variadic` is stable since 1.99.0, KDS §1.6); `va_list`
+  `fn printf(_: *mut u8, ...) -> i32` (probe q03: runs, printf's output ci's). A variadic definition is `unsafe extern
+  "C" fn f(n: i32, mut args: ...)` reading `args.next_arg::<T>()` (`c_variadic` is stable since 1.99.0, KDS §1.6); `va_list`
   passed on is `VaList`; `va_copy` is `.clone()`.
 - **Wide types.** `__int128` and `unsigned __int128` are `i128`/`u128`, their arithmetic C's as any integer's (`wrapping_*`,
   `c2r_rt`'s division), passed through `...` as words (the variadics below); gcc's `__builtin_add_overflow`, `_sub_` and `_mul_`
@@ -4243,7 +4264,31 @@ counts use, is read off the forms by §15.6.1's rule, and the two may differ (§
   }` called with 3; a local whose value is known, a `static const` object, `x + 1` of a known x), where ci and c2r answer 0;
   the kernel's two arms agree by contract, so only code size differs, and a program whose output shows it is classed so
   against gcc's run, never against ci's. For c2r-constant-p.c gcc at `-O2`/`-Os` is expected (worked out by the review,
-  not run) to print `not 1 1 1`, `ilog2 12 3 12 calls 0`, `pick 103 105` and the objsize line of FORTIFY's class. `__builtin_object_size` as ci's builder answers with FORTIFY off (KDS §4.7): `(size_t)-1` for types 0 and 1,
+  not run) to print `not 1 1 1`, `ilog2 12 3 12 calls 0`, `pick 103 105` and the objsize line of FORTIFY's class. **In an object
+  (c2r-const-p-1226, built as recommended, not ruled by the user), of a const scalar**, the answer is gcc's front end's in code it
+  optimizes (`-O1` and up alike), ci's and the hosted programs' stays `-O0`'s: `static const int k = 4; char a[__builtin_constant_p (k) ? 9 : 10];`
+  in a function has 9 elements there and had 10 here, and so a case label, an enumerator, `__builtin_choose_expr`'s choice, without a word. One
+  switch, arbace.c.check's `*optimized*`, bound by `object-unit` unless the unit's options end in `-O0`; `known-const?` asks the reading that
+  judges static initializers (`const-class`), more strictly. *Measured* (gcc 16.2 for arm64, some 300 operands in 7 places at -O0, -O1, -O2): in a function,
+  yes of the name of a `const` integer, `_Bool`, enumeration, floating or complex number whose initializer is a constant, of any linkage and of a block too, of a pointer whose
+  value is a number or a string, and of what is computed of them; no of a volatile one, of one with no initializer (yet), of another object's address, and of a member, an element or `*p`
+  by the front end (its optimizer still may, below). At file scope, at every level, a comparison, `!`, `&&`, `||`, `?:`'s condition and a conversion to
+  `_Bool` read the constant (`k > 3` yes), the name alone does not (`k`, `k + 1` no). Of an object nobody knows only ten forms are constants, by the form alone (`identity-class`: `n * 0`, `n & 0`,
+  `n % 1`, `n - n`, `n ^ n`, `n == n` and the other five comparisons, `n && 0`, `n || 1`, what stands beside doing nothing): no number is tried, as for an initializer, since one never tried may turn the answer
+  (a mask made with a shift by a variable, equal from 39 on, in x86's head64.c, was called constant while this was built). gcc's front end folds some hundred forms more by ranges and known bits (`uc < 256`, `(n & 7) < 8`, `(n | 1) != 0`,
+  `n + 1 - n`, `n / n`, `n << 64`): 0 here, as before. *Measured the other way* (192 written and 8,000 random operands over 14 unknown and 8 const objects, in a function and at file scope): one yes where gcc
+  says no, of a shift by more than the width compared with itself; and 0 where gcc says yes in one of eleven. Of the 912 answers of the first list none is a yes where gcc says no; the no's left
+  where gcc says yes: a function's or a weak object's own address compared with 0, a const pointer to an object compared (`p == p`), `(&k)[0]`, `ps + k - k`, a
+  shift by more than the width, a member compared in a block's static initializer. *Two addresses' difference* (x86-rest-cure-1229,
+  built as recommended, not ruled by the user): no of two pointers one of which is a part's address moved further, `&buf[2] + 2 - buf`, by its own type or another's (`stepped`; gcc 15.2's front end, 98 forms at file scope: no 1 where it has 0, six 0s where it has 1);
+  yes of a part's address alone, of the whole object's moved, and of two addresses held as integers. It was yes of all (object-const-p-stepped.c, mutant `const-p-stepped`). *A comma* is no constant, `(3, 4) + 1` (`comma-left?`; ci's answer too), nor, at file scope outside an initializer,
+  in an array's length, a member's or an enumerator, what compares a const object, `k == 5`, `!k`, `k ? 3 : 4` (gcc 15.2, 105 forms; object-const-p-front.c, mutants `const-p-comma`, `const-p-length`; built as recommended, not ruled by the user). What only the optimizer knows of a value (a parameter inlined, `"abc"[1]`, a local never
+  written) stays 0. So the arms of a callee printed as Rust were taken by 0 where gcc, inlining it, takes the constant's; since c2r-const-param-1226 an always_inline one is told by its call (§15.56). *Counted* by text in K0's 57 units and 14 of Alpine's: 116 printed functions ask it of a parameter or what hangs on one. Of the 35
+  likeliest, which alone were read, most give the same value both ways (a bit tested, counted or found, an order, a time converted, a cache chosen, a bitmap of one word). These differ in more than speed: *a check more*, `check_object_size`, which gcc leaves out for a
+  constant size; *another answer at the edge*, `__access_ok`, whose constant size up to a page is not added to the pointer, so that a range which ends past the limit passes in gcc's object and not here; *another draw*,
+  `get_random_u32_below` (as many random bytes as the number needs, none below 2); *a stronger store*, `rcu_assign_pointer` of a constant null; *another width*, `arch_set_bit` and `arch_clear_bit`
+  (a locked byte or a locked `bts`); *another function called*, `seq_puts`, `udelay`, and *a compile-time refusal that becomes a run-time one*, `check_copy_size`. Which of them a unit calls with a constant was not counted. An arm that answer now takes may hold `"i" (k)`, which is no constant here: the function is gcc's shim's. Fixture `object-const-p-scalar.c`; mutants `const-p-scalar` (as at
+  `-O0`), `const-p-member` (a member's value too) and `const-p-sampled` (numbers tried). `__builtin_object_size` as ci's builder answers with FORTIFY off (KDS §4.7): `(size_t)-1` for types 0 and 1,
   0 for 2 and 3, `__builtin_dynamic_object_size` -1 (gcc at `-O2` computes the size of a known object: that difference is
   ci's, the same class's). Fixture test/core/kernel/c2r-constant-p.c; the control constant-p-zero (always 0, D4 (b): the
   run).
@@ -4253,9 +4298,18 @@ counts use, is read off the forms by §15.6.1's rule, and the two may differ (§
   since 1.75). A `__builtin_X` that is the library's X (ci's builder's `builtin-aliases`: `__builtin_memcpy`, `__builtin_strncpy`,
   `__builtin_strlen`, ...) is a call of musl's X, as ci's builder calls it by name. `__builtin_add_overflow`, `_sub_` and
   `_mul_` as ci's builder (`overflow-call`, gcc's rule for mixed types): the exact result in `i128` (in `u128` for a product of
-  two unsigned 64-bit operands), its wrap `e as R` stored through the third argument, the flag `r as i128 != e`. The
+  two unsigned 64-bit operands), its wrap `e as R` stored through the third argument, the flag `r as i128 != e`. Their `_p` forms
+  store nothing: the third operand's effects kept, first of the three, then whether a bit of the exact result above its type's
+  (a bit-field's own width) is set, a negative's all; the names that say a type (`__builtin_sadd_overflow` and kin) convert
+  their two operands to it first (object-overflow-asked.c). An operand of 128 bits is refused by name in both. The
   classifications (`isnan`, `isinf`, `isfinite`, `isnormal`, `signbit`) and the quiet comparisons (`isunordered`, `isgreater`
-  and kin) as ci's natives: each operand as `f64`, infinity by its bits; `__builtin_prefetch` its arguments' effects alone.
+  and kin) as ci's natives: a classified `f32` as `f64`, infinity by its bits; two operands at the wider's type, an integer beside
+  a float at the float's, a long double's by `f80_rel` (as doubles before: two one bit apart were equal); a name that says a type
+  (`isinff`, `finite`) converts its operand first. `isnormal`, `isinf_sign` and `fpclassify` ask their operand's own type
+  (`float-sort`; a subnormal `f32` is a normal `f64`). `ffs`, `parity`, `clrsb` and the type-generic `clzg` and kin are Rust's bit
+  methods, a bit-field's by its own width; `__builtin_complex` the structure of its parts; `__atomic_is_lock_free` what the checker
+  folded, else refused by name (gcc's object asks libatomic); `__builtin_FILE` the name `__FILE__` has on its line, a header's
+  refused by name. `__builtin_prefetch` its arguments' effects alone.
 - **The dispatch tier** (§15.2's D, round 9; c2r's `d-plan`, `d-flat`, `d-body`). A D function is printed as its hoisted
   declarations, `let mut st: u32 = 0;` and `'d: loop { match st { 0 => { .. } 1 => { .. } .. _ => { .. } } }`.
   - *What is flattened.* The statements holding a state's entry: every statement enclosing a C label that a goto or `&&`
@@ -4265,7 +4319,8 @@ counts use, is read off the forms by §15.6.1's rule, and the two may differ (§
     `if` is a test jumping to its else state; a loop is three states (its test, its continue point after the body, its end),
     C's `break` and `continue` jumps to them; a switch is a `match` on the selector whose arms jump to its cases' states (no
     default: to the end), each case starting its state wherever it stands; a block is its statements.
-  - *The states.* State 0 is the entry. The C labels jumped to are 1 to K in the text's order, so a label's address is never
+  - *The states.* State 0 is the entry. The C labels jumped to are 1 to K in the text's order (in a function that takes a label's address, after the numbers of the
+    functions before it that do: no two labels of a unit have one address, whole-c-1228, fixture `object-labels-apart.c`, control `label-alike`), so a label's address is never
     null; the flattened statements' states follow, in the stream's order. The arms stand in the stream's order, the last one
     `_` (the match exhaustive without a panic). A function with a computed goto names every state's arm and adds `_ =>
     c2r_rt::null_call()`: a state number its labels never gave (another function's label address, undefined in GNU C) faults
@@ -4323,7 +4378,9 @@ counts use, is read off the forms by §15.6.1's rule, and the two may differ (§
   `__gnuc_va_list`, `__isoc_va_list`, `__builtin_va_list` and the program's typedefs of them: the checker's type is `void *`).
   - A variadic definition is `unsafe extern "C" fn f(n: i32, c2r_va: ...)` (Rust's rule for a C-variadic function; `c2r_va` a
     reserved name, a C name `c2r_va` suffixed `_`), V by the call graph, its calls in unsafe blocks.
-  - A va_list local is `let mut ap: core::ffi::VaList;`, declared with no value (it has no zero), a va_list parameter `ap:
+  - A va_list local is `let mut ap: core::ffi::VaList;`, declared with no value (it has no zero; in a function of states, D, where
+    rustc sees `va_copy` in one state and the read in another, a clone of `c2r_va` or of the first va_list parameter, which the copy
+    replaces and nobody reads: C2R_FAULT va-state, none, E0381), a va_list parameter `ap:
     core::ffi::VaList` (of the program's functions and of libc's: musl's `vprintf`, `vsnprintf` and kin in the extern block).
   - `va_start(ap, n)` is `ap = c2r_va.clone();` (a second `va_start` after `va_end` another such assignment); `va_copy(aq, ap)`
     is `aq = ap.clone();`; `va_end` prints nothing (the old value's drop at the next assignment or the scope's end is `va_end`).
@@ -4350,8 +4407,8 @@ counts use, is read off the forms by §15.6.1's rule, and the two may differ (§
     `f64` and raw pointers, which are C's promoted types. A narrower type (`char`, `short`, `float`, `_Bool`: undefined in C
     after the promotions) is read as ci reads it since queue 864 (864-D1: the promoted slot narrowed); a function pointer, a
     va_list in a struct or in a static (behind a pointer: 818-D5, and 864-D2's va_start and va_copy through one), a va_list
-    converted, compared, passed to a `...` or to a parameter of another type, and the address of a function with a va_list
-    parameter are refused, classed `c2r-va`.
+    converted, compared, passed to a `...` or to a parameter of another type, and, in a hosted program,
+    the address of a function with a va_list parameter (an object's: §15.65) are refused, classed `c2r-va`.
   - *Words* (queue 799). A value `next_arg` cannot read (a struct, a union, a GNU vector, `__int128`, `unsigned __int128`)
     passed to the program's own variadic function goes as its bytes in u64 words, ceil(size / 8) of them, each
     `c2r_rt::va_word(p, n)` over the value bound once (its argument bound as `bound-args` binds an order-sensitive one, ci's
@@ -4499,6 +4556,14 @@ counts use, is read off the forms by §15.6.1's rule, and the two may differ (§
   883's found no such definition (§15.17). Fixtures: c2r-reserved-raise.c, c2r-reserved-malloc.c and c2r-reserved-free.c (each
   with its .main.c), each refused with its reason pinned; control `lib-reserved` (the rule off: c2r-reserved-raise.c refused by
   the run judge).
+  **Not in an object** (kernel-musl-objects-1226): its c2r_rt holds a trap where the hosted one calls `raise` and `abort`, and no heap (`rt-module`), so it meets none of the four, and a
+  C library's own units define them (musl's raise.c, abort.c, free.c and lite_malloc.c). Fixture `object-reserved.c`, mutant `reserved-object`.
+  From 2026-12-26 to 30 the rule asked for the TU shape instead of the object, so a pair's TU that defines one of the four was translated without a word, though
+  the harness's c2r_rt calls them: c2r-reserved-raise.c ended with 134 where ci's run ends with 139 (sample-cures-1230; the four fixtures' pins refuse it).
+- **A string literal as an integer or a truth** (kernel-musl-objects-1226): `(long) ""` as a system call's argument is the literal's static's address, converted as any pointer's; as a condition it is `true`. Both were refused ("a
+  string converted to no pointer", a form of nil). In a file scope's initializer it stays refused: rustc evaluates no pointer as an integer. Fixture `object-string-word.c`, mutant `str-int`.
+- **A case inside a statement of its switch, the switch inside a statement** (kernel-musl-objects-1226): the statements around the switch are the dispatch's stream too, as those around a label are (`d-plan`). They were
+  printed as blocks of their own, whose states no dispatch had ("a goto to the label :own1 of no state"; musl's glob.c and vfwscanf.c). Fixture `object-case-nested.c`, mutant `case-within`.
 
 ### 15.4 The runtime and the memory
 
@@ -5572,6 +5637,11 @@ equal, the other c2r-threads.c's same-cast (clippy 2, the census 0). The gate's 
 After idiom-ops-1223 (§15.6.10, main at 001d8beb40) the record was taken again: 5319 changes (join 2794, break 974, indent 108), `unused_unsafe` 4, the other
 lints as before; four programs rise by one or two in break or indent, the printer's lines of the shorter texts (`--rises`).
 
+On 2026-12-28 again (c2r-held-1228, `--rises`): 202 programs, 53 of them for the first time, 11504 changes (join 7042, break 2040, indent 199). 89 counts of 49 programs rose,
+no lint among them: the plain rules' shorter texts (§15.48) and the casts of a bit-field's value. The record's header says it in a line `# rose`, written by hand, which `--record`
+keeps. The first rows' lints: `unused_unsafe` 57 (ci-run/order-rest-kinds.c 45), `deref_addrof` 143 (c-first-member.c 118, `(*&raw mut (*o).l).p`), `unused_mut` 9, `let_and_return` 3
+and `unnecessary_cast` 8 (`1 as i32`); the census does not see those casts (three programs), and counts three `unused_unsafe` in ci-run/assign-order.c that clippy does not.
+
 **What the idiom's record says of it** (§15.6.3's, made again the same day): needless-return 9 to 0, same-cast 32 to 9, unused-unsafe 87 to 20, operations inside unsafe
 25955 to 25313. Twelve programs rise in some unsafe count, each one that names `volatile`: an access is now `read_volatile` or `write_volatile` of a raw address.
 
@@ -5602,7 +5672,9 @@ lints has its plant in plant.rs, so that a lint misspelt or withdrawn fails ther
   keeps its block;
 - `*&raw mut S`, a static mut's place, is `S` (`deref_addrof`): the same place, a use of it as unsafe as before. Not under a `&` or `&mut`
   (the reference rungs' `&(*&raw mut S).b`): rustc refuses a reference to the static itself (static_mut_refs). The control tidy-lent
-  (C2R_FAULT, on c2r-refs-args.c in `c2r-refs`) writes S there too and must be refused.
+  (C2R_FAULT, on c2r-refs-args.c in `c2r-refs`) writes S there too and must be refused;
+- a function pointer of a static mut is asked of its copy, `{ S.f }.is_some()`: the method borrows what it is called on, which rustc refuses for
+  a static mut (static_mut_refs), and a statement that is one unsafe block has no inner one that would copy (object-hook-asked.c, control tidy-ask).
 
 The pass runs after refs/settle and refs/check, which read the statements as raised: before them, a `return` already closed by its `;` hid from
 settle that the statement leaves, and 14 null-able references of c2r-refs-nullable.c were declined (its pins found it).
@@ -5932,8 +6004,11 @@ shared object among them unknown code. An operation not in the table is unknown 
 | `core.call` | the callee by the checker's entry; each argument a pass; what the callee may reach |
 | `core.builtin` | by its name: a closed list is quiet, every other unknown code; an argument is `:pass-builtin`; under some no read is certain |
 | `core.call-indirect`, `mach.asm`, `core.form` | unknown code; asm's operands and text, and a form kept as C's, by every name in them: a use of each |
+| `mach.asm-bind` | an asm statement raised by its plan (§15.32) alone: an output's address computed once, each result that address again. Nothing is read or written at it; the address is followed no further: its use is `:other`, a place reached through a result an unknown source |
+| `mach.asm-run` | the planned statement on its operands' values: unknown code, as the `mach.asm` it stands in; a pointer among the operands `:other`, a result an unknown source. What it writes through an address is unknown; its outputs are stored by the `flat.store`s after it |
+| `mach.asm-jump` | an asm goto's jumps to labels of the function: no pointer in it; the straight line has ended at the `mach.asm` around it |
 | `core.va-arg`, `core.hint` | an unknown source; va-arg's operand is a use (`:other`), as an attribute's or an assumption's names are |
-| `core.query`, `core.generic` | an operand of constant value is not evaluated; every branch of a generic is taken as evaluated, though C takes one |
+| `core.query` | an operand of constant value is not evaluated |
 | `core.return` | `:returned`; a void expression returned stands before it as operations |
 | `scf.if`, `scf.elvis`, `scf.comma`, `scf.stmt-expr`, `scf.and`, `scf.or`, `scf.yield` | a pointer yielded is `:joined`, a condition's a null test; nothing in a region is certain to run |
 | `scf.for`, `scf.scope` | init, condition, step and body apart (the guards); a statement's own value is thrown away |
@@ -6145,7 +6220,7 @@ use is a Cell where `&mut` would do, the printer's.
 **A cursor as an index: not built, by measure** (2026-12-22). `while (p < e) *p++` could be printed as a slice and an index. Counted over
 the 65 programs of cgo-sample with the facts at f30c66f18, the cause `:reassigned` lifted and the facts asked again: it would win at
 most 4 of 169 pointer parameters, all four in Arbace's own fixtures (cgo-case-block.c's `duff`, two; cgo-goto-computed.c's `run_table`
-and `counted`), and none of the 64 in the 23 corpus programs. An upper bound, and of parameters alone: a cursor kept in a local (`q = p`)
+and `counted`, since written anew), and none of the 64 in the 23 corpus programs. An upper bound, and of parameters alone: a cursor kept in a local (`q = p`)
 is held by `:stored` or `:copied`. What holds the 64 back, each followed to the parameter it starts at: an `__atomic` builtin 17, a
 pointer read from memory 10, `void *` 9, main's `argv` 6, a libc function 5, stored 4, misaligned at a call 3, retyped 2, unprototyped 1;
 7 are references. One program, ci-run/atomic-gcc.c, has 25 of the 64.
@@ -6400,6 +6475,10 @@ status are ci's. The fault `ref-null` (cgo_faults) gives a zero object where nul
 Ruled by the user, 2026-12-16: K2-Q1 (a), rust-front judges, rustc 1.99.1 in the oracle tier only, a program the route cannot
 run classed `c2r-judge-gap` with its gap and never passed; K2-Q2 to Q12 each as recommended, as taken at 30739e161. The options
 stay below as they were put.
+
+*Later sections' "not ruled".* An item of §15 that says so was built as recommended and never put to the user by itself. Five times the user confirmed all choices of the kernel's tools built until then: on 2026-12-27 about 22:18 UTC
+("Confirm all as built"), on 2026-12-28 at 06:44 UTC (those since 22:18), at 10:45 UTC (those from 06:45 to 10:43 UTC) and at 20:31 UTC (those from 10:43 on), and before them the batches of 2026-12-22 and 23 that LIMITS.md names. The words "not ruled" stay where they
+stand: the user confirmed the whole, not the item. What a section calls an open question of the user's is one still, and what was built after 2026-12-28 20:31 UTC is covered by none.
 
 Queue 753's and 767's decisions, 670-D46 to D54, each taken on its recommended option, confirmed by the user, 2026-12-18: D46 a
 nested function's address counted taken anywhere in the unit, a capturing one whose address leaves by return or atexit refused
@@ -6721,7 +6800,7 @@ test/core/c2r-divergences.edn).
    `c2r-wide` with their reasons (torture-execute's only one left besides 990413-2's shimmed `sqrtl` is pr80692's `_Decimal64`).
    c2r-vla's rest and c2r-va's rest but 818-D5's are round 15's, each refusal naming its construct (fixtures
    test/core/kernel/c2r-vla-refusals.c and c2r-va-refusals.c, refused by their reasons):
-   - *c2r-vla* (the hosted profile; the kernel profile refuses every VLA and alloca, 817's rule, unchanged): a VLA member of a
+   - *c2r-vla* (the hosted profile; the kernel profile refuses every VLA and alloca, 817's rule, unchanged until §15.71): a VLA member of a
      structure (GNU's: 20020412-1, 20040308-1, 20070919-1, align-nest, pr82210; its members' offsets computed where the
      definition stands, ci's dynamic members, which a `#[repr(C)]` struct cannot hold: the options are a byte buffer with
      offsets computed at run time, or no Rust struct at all), a pointer to a VLA and a VLA parameter (pr22061-1, -3, -4: its
@@ -6928,7 +7007,9 @@ attribute, and `export_name` kept the mangled symbol (828's review, L4).
    through one `global_asm!` item of the unit (item 2). External definitions keep `#[unsafe(no_mangle)]` (K3-S1).
    `export_name` is never printed: c2r prints an external item under its C name, and an asm label (`int x asm("y")`) is not
    in the checker's entries c2r reads (left for filing). A function's `used` (rust has `#[used]` for statics only) is not
-   printed.
+   printed, but in an object (kread-1226, `fn-used`, object-used-fn.c): a static function `used` that nothing of its unit names is a
+   root there, and an empty item of the assembler with the function its `sym` operand keeps it in the object, its bytes none. Its
+   symbol is Rust's mangled one, as every internal function's: what looks it up by name (a debugger, kallsyms) finds another name.
 2. **831-D1, weak and alias through `global_asm!`.** A weak definition is `.weak NAME`, an alias's declaration `.globl A` and
    `.set A, T`, all in one `core::arch::global_asm!(...)` at the unit's end, each NAME and T a symbol the unit defines under
    its C name (no_mangle); one of internal linkage (a mangled symbol) is not yet, the program's `(attributes)` cause. A hosted
@@ -6992,6 +7073,10 @@ attribute, and `export_name` kept the mangled symbol (828's review, L4).
    behavior made Rust's). *Recommended and taken: (a).* The same holds for a noreturn function that is not void
    (`__attribute__((noreturn)) int f(void)`; gcc warns): no `-> !` and no fact, a Rust function returning its type (the
    review's L4).
+   One whose end is a call of the unit's own noreturn function, on every way to it, is `-> !` when that one is printed so, wherever
+   it stands (never-ends, a fixpoint over the unit; kernel-bodies-read-2-1226: the kernel's `make_task_dead` and `do_group_exit`, which
+   end in `do_exit`, had none; the value was right, the promise to a caller missing). Two that end in each other have none. Fixture
+   `object-noreturn-own.c`, mutant `noreturn-own`.
 8. **831-D7, a shim naming an external object** (K3-S6, main's note on 828's (e)). A function held in C (an asm statement
    that runs an instruction) was refused when it named any file-scope object ("it names the file-scope object X"). Since
    828 a TU-shaped unit's external object is the Rust's `#[unsafe(no_mangle)] pub static mut`, so the shim declares it
@@ -7035,7 +7120,7 @@ attribute, and `export_name` kept the mangled symbol (828's review, L4).
    ```
 
    And the review's: `rustc --edition 2024 --crate-type lib -Copt-level=0 -Ccodegen-units=1 --emit obj,llvm-ir pN.tu.rs`,
-   then `readelf -sSW pN.tu.o`, for each TU fixture (c2r-tu-once.c's two flags in .data.once, local, each its own).
+   then `readelf -sSW pN.tu.o`, for each TU fixture (c2r-tu-once.c's two counters in .data.turnstile, local, each its own).
 11. **831's fix round.** The review (ready with fixes, one High) moved no recorded row; each finding has a control that
    fails at 01176e23f and a mutant that is caught (c2r_faults; c2r_attrs_controls and c2r_handler_controls' planted runs).
    - **H1, the weak route.** LLVM's AsmPrinter (llvm-project 23.1.5, llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp) emits the
@@ -7050,7 +7135,7 @@ attribute, and `export_name` kept the mangled symbol (828's review, L4).
      NAME is `.weak NAME` with `.set NAME, NAME.c2r_weak`; an alias of a weak function `.set`s to its definition, as gcc's
      alias of a weak function binds to that definition. A call inside the unit names the Rust function, so it binds to the
      unit's own definition even when another unit's strong one overrides NAME (gcc calls through the symbol); routing those
-     calls through NAME is proposed. A weak object is not yet (ci's lowering takes an alias of a function alone). Control
+     calls through NAME is proposed. A weak object is not yet (ci's lowering takes an alias of a function alone; an object alone has one since §15.79). Control
      attr-weak-nomangle (01176e23f's printing: the skeleton not assembled). ci's lowering (module-asm-symbols) follows ELF's
      rules (L3): `.globl` after `.weak` refused, `.globl` or `.weak` of an internal definition not yet, `.set` of a symbol
      neither `.globl` nor `.weak` (a local symbol) not yet, `.weak A` with `.set A, T` a weak alias.
@@ -7064,8 +7149,8 @@ attribute, and `export_name` kept the mangled symbol (828's review, L4).
      its own, and the detail names every finding. The handler judge as item 6 says. Planted: a handler exiting 1 (caught,
      though the run differs), a run failing the link and the handler judges (both named), a harness's own abort (passes).
    - **M2: a block-scope static's attributes** are printed on its module static as a file-scope object's (section, `used`),
-     with facts. Fixture c2r-tu-once.c (a do-once flag in .data.once at two call sites; the shape's source linux-7.3.8,
-     include/linux/once_lite.h, written fresh); control attr-section-bs.
+     with facts. Fixture c2r-tu-once.c (a turnstile's counter in .data.turnstile, its own at each of
+     two call sites); control attr-section-bs.
    - **M3: facts for every item of an attributed unit**, compared as equality: each printed function's section (`-` a
      default) and inline hints (`fnattrs`, a set), each printed object's section and `used` (yes or no: @llvm.used), each
      external definition's binding (`bind global`, or `weak`). A unit with no judged attribute writes no facts (its
@@ -7367,7 +7452,7 @@ K3-BRIEF §3, each calling many of the unit's functions), and ci ran no `asm got
 5. **Fixtures and controls.** c2r-asm-outline.c (a local written and read, two parameters read by fpatan, a block-scope
    static and a file-scope object, main's own statement, a function whose address main takes; `c2r-run: equal`; refused at
    3ffb56fff, `asm, no C shim: it names the file-scope object gain`, `its address taken`, `main holds it`),
-   c2r-asm-goto.c (a `jmp %l[l_yes]`, an empty template's fall-through, a list of two labels by `%l3`, main's in a loop;
+   c2r-asm-goto.c (a `jmp %l[across]`, an empty template's fall-through, a list of two labels by `%l3`, main's in a loop;
    `c2r-run: equal`; at 3ffb56fff ci refused an asm goto, "inline assembly", and c2r refused the functions, `it calls count,
    the unit's, not shimmed`, `main holds it`), c2r-asm-goto-escape.c (refused, its reason pinned). c2r-asm-refusals.c's functions
    that only call or are called now outline (calls_plain, taken, names_fn, vararg, main). Controls: asm-outline-args (the
@@ -7670,7 +7755,15 @@ K3-BRIEF §3, each calling many of the unit's functions), and ci ran no `asm got
    file-scope typedef of it; file_struct's file-scope tag outlined), failing at 9d3a52efb (all seven outlined). Not
    covered (findings): a tag or an enumerator a file-scope object's definition declares (`static struct G { int x; }
    gs;`, unit.var's :c.data: the shim prints no object's definition it does not own), and a file-scope declaration whose
-   type names such a tag (`struct S { struct R r; };`, printed by the shim with R incomplete, item 354's family).
+18. **An outlined statement and its function's frame** (kernel-asm-read-1226). A text that names the stack or the frame pointer (`%rsp`, `%ebp`), or returns
+    (`ret`, `leave`), read or left the frame of the shim's function instead of its own function's, in silence: it is refused by name. So is an `always_inline`
+    function with such a text that the shim would hold whole: gcc puts it into its caller, and the wrapper is a call. A text that pushes and pops as much and names
+    neither stays outlined. In an object with asm! printed (§15.32) neither arises but where a rule there covers no operand. Fixture `object-asm-frame.c`, mutant
+    `asm-outline-frame`.
+19. **An outlined statement's place** (kernel-asm-read-1226). Its function in the shim has its own function's section and the attributes that say what gcc adds to it
+    (`no_instrument_function`, `patchable_function_entry`, `no_stack_protector`, the sanitizers', `target`): in `.text`, with the unit's `-pg`, a statement of the kernel's
+    `noinstr` code called the tracer. Fixture `object-asm-place.c`, mutant `asm-outline-section`.
+
 ### 15.19 K3-S7: a kernel object's unit, the first ten (k3-first10-1222)
 
 K3-S7 (K3-BRIEF §5) takes the ten files of K3-D8 through c2r, the pinned rustc, objtool and the kernel's own link to the boot.
@@ -7683,14 +7776,17 @@ handler and, for a unit built `-ffreestanding` or `-fno-builtin`, `#![no_builtin
 
 1. *Attributes after a pointer's `*`* (`static void * __used p = &x;`): the declaration's, as gcc's grokdeclarator gives them
    (`ptr-attrs`).
-2. *An array named before the declaration that gives its size*: its definition's type (`array-late`).
+2. *An array named before the declaration that gives its size*: its definition's type (`array-late`). Whether the object is aligned less than its type (§15.20's `under-of`) is asked of its elements' type there, for the type in sight has no
+   Rust type (`of-elements`, mutant `under-unsized`; object-unsized-own.c, a64-unsized-own.c; unsized-own-1229: from x86-rest on until then a function that named such an array stayed in C, "an array of no size"). Its own address, `&a`, has the type in sight,
+   a pointer to an array of no size: the text casts it, `&raw mut a as *mut [i32; 0]` (`late-address`, mutant of the same name; without it rustc's E0308, and so it had been since `array-late`).
 3. *A constant address through an integer of its size* (`(void *)(unsigned long)&x` in a static's initializer): the address's
    own cast, since rustc's constant evaluation makes no integer of a pointer (`static-iptr`); of a variadic function, or of one
    of a va_list parameter, the bare address (`static-variadic`).
-4. *A compound literal and a constant conditional in a static's initializer* (`static-literal`, `static-cond`).
+4. *A compound literal and a constant conditional in a static's initializer* (`static-literal`; the conditional by §15.39's rule 3, `static-arm`).
 5. *A member GNU's `aligned` places past its type's alignment*: a pad before it (`member-aligned`). *A member of no size where a
    bit-field's run begins* (a uniprocessor kernel's lock): before the run (`bit-empty-member`). *A pointer to an array of no
-   size* (`ptr-unsized`). *A structure only a member's function pointer names*: defined too (`fnp-struct`). A static `aligned`
+   size* (`ptr-unsized`). *A structure only a member's function pointer names*: defined too (`fnp-struct`). So is one that only a
+   declared function's type names, a function pointer's parameter in it (`extern-struct`; `object-extern-struct.c`, asm2-1226: rustc refused the unit). A static `aligned`
    over its type is refused by name (no Rust static carries it): none of the ten has one.
 6. *`__builtin_isdigit`* folded as gcc folds it always (`isdigit-call`): a kernel defines no isdigit.
 7. *A va_list* handed to a function by its written type (`va-proto`), decayed from the checker's array (`va-decay`), and held by
@@ -7702,7 +7798,7 @@ handler and, for a unit built `-ffreestanding` or `-fno-builtin`, `#![no_builtin
    included); the mutant `va-proto` now plants no va_list parameter in va-proto itself.
 8. *A statement expression whose value is another's* (`({ ..; ({ ..; v; }); })`): the inner value was dropped (rustc's E0605;
    `nested-stmt-expr`).
-9. *A unit of data alone* (`data-unit`); *an enumerator the reader takes for no symbol* (`false` before C23, cstruct's).
+9. *A unit of data alone* (`object-data.c`); *an enumerator the reader takes for no symbol* (`false` before C23, cstruct's).
 10. *Inline assembly.* A file-scope `asm` (EXPORT_SYMBOL's, an initcall's entry): K3-D9. A global register variable
     (`current_stack_pointer`): K3-D10 (`shim-no-regvar`). An operand that is an expression of names (`"+m" (p->count)`,
     `"0" ((void *)(v))`): the shim evaluates it as written, each name `*c2r_pI`; a call, an assignment or a sizeof in it is
@@ -7741,6 +7837,13 @@ xchg's (`kernel/panic.c`), cmpxchg's and the percpu reads', of integer or pointe
 gcc, and its Rust by rustc with its shim by gcc, each linked with the same hosted harness: equal status and output, equal
 global symbols; then its mutants, each refused.
 
+**The mutants by their text.** `bin/core-kernel c2r-objects-mutants [ID...]` (no rustc, and gcc only for the object of a fixture that has a `c2r-gcc-object` line; in no gate tier): each mutant a fixture's
+header names raised beside the fixture's plain raise. One whose Rust, shim, tables (the sizes' rows and the proofs of gcc's object among them) and reading are the plain one's is no control any more
+and fails, before the judge's host finds it passing. Seven were so on 2026-12-26: a later rule had taken what each left out.
+
+**A fall is no refusal** (2026-12-28). A fixture or a mutant is refused by c2r's own word alone, an ExceptionInfo; any other exception, in the unit, its facts or its round trip, fails it, in both runs (`c2r_fell`, `object_mutants.ae`'s `fell`). Until then an ArityException stood for a
+mutant's refusal: `sites.ae` had a function defined twice, the second in the first's place, and a mutant's way alone called the first. So both runs refuse a name that a file under `arbace/kernel` defines twice (`c2r_names_once`). The mutants' run also refuses a key of the program's map that two functions of `sites.ae` put and that isn't recorded with them in program-keys.txt (`c2r_program_keys`): one key with two meanings (`:shown`, that day) is told by nothing else. `numbers-around`'s mutant, a null pointer until then, has a word now.
+
 **Decisions** (each built on its recommended option; not ruled):
 
 - **K3-D9, a file-scope asm statement.** Options: (a) `global_asm!` with C's AT&T text whole, a name of the unit's internal
@@ -7761,9 +7864,15 @@ global symbols; then its mutants, each refused.
   checker resolved (the entry's :id, which cstruct keeps for an asm's operands); every other type refused as ruled; a hosted
   program's rows unmoved; (b) the same everywhere, 865's fixtures' pins changed; (c) as ruled, the kernel's xchg refused.
   *Recommended: (b) once ruled; taken: (a)*, which moves nothing ruled.
+  *Since packed-typed-1228* (a) holds of a structure or a union too, or a pointer to one, where the shim's file scope has a name for it (`shim-recs`): its tag,
+  defined by a file scope's declaration of a type alone or in a typedef, a member's type within among them; for one without a tag the first typedef that names it as it
+  is, with no qualifier and no alignment of its own. The checker's volatile and address space stand on it as on an integer. Refused by name as before: a type a function declares; one of
+  a tag that any function defines too (the shim would take file scope's for it); one with neither tag nor typedef; one that only an object's declaration
+  defines (`struct s { .. } x;`), for which `shim-recs` does not ask (written by its own name, `struct s r`, the shim has it: §15.38). Fixtures `object-asm-typeof-record.c`, mutant `asm-typeof-record`; the refusals
+  `object-asm-typeof-local.c` and `object-asm-typeof-hidden.c`, mutant `asm-typeof-scope` (a function's own tag not asked for).
 - **K3-D12, a const external object's section.** (a) `static mut` in .data, §15.12's L8, whatever C's const: `_ctype` and
   `hex_asc` leave .rodata, writable after the boot marks it read-only; (b) a const object of no pointer a plain `static`, in
-  .rodata as C's. *Recommended: (b)*, a next slice's; *taken: (a)*, as it stands: no reader's result changes.
+  .rodata as C's. *Recommended: (b)*, a next slice's; *taken: (a)*, as it stands: no reader's result changes. (Since: (b), §15.46.)
 - **K3-D13, core in the kernel.** (a) One runtime object a rung, joined to its first unit's: the panic handler calling the
   kernel's `panic()`, and of core the functions the units name (`core::panicking::panic`, `Location::file`), core built from the
   pinned rust-src with the kernel's flags; (b) a member of its own in vmlinux.a, by a change to the kernel's Makefile; (c) no
@@ -7846,13 +7955,13 @@ back as ci's own mark. c2r prints a drop guard; cgo has no rule for the operatio
 4. *An asm operand that is a constant under a register's constraint* (`"r" (3 * 8)`, an enumerator): written by the shim, of its own
    type (`asm-const`).
 5. *An inline function whose asm takes a parameter as an immediate* (`rip_rel_ptr`, `__static_cpu_has`) (`imm-wrapper`): K3-D23.
-6. *A unit compiled `-fPIC`* (o) (`pic-panic`): K3-D24. *A shim function only dead code calls* (`shim-entries`): K3-D25.
+6. *A unit compiled `-fPIC`* (o) (`pic-panic`): K3-D24. A call through a pointer that may be null (2026-12-28) is a `match` whose `None` is that trap too, no `unwrap`, whose panic is core's (`pic-call`). *A shim function only dead code calls* (`shim-entries`): K3-D25.
 7. *An alias of an external object* (o) (`alias-object`): `.globl` and `.set` in `global_asm!`, as an alias of a function.
 8. *A constant address of a part of a static* (`&dev.attr`, `&list.head[1]`, a list head's own) in a static's initializer
    (`static-part`); *a compound literal of constants in a block-scope static* (a rate limit's lock) (`static-literal`); *an
    integer whose initializer is an address* (`_brk_end`) (o) (`static-word`): Rust's constants hold no pointer as an integer, so the
    object is `c2r_rt::AddrWord`, a union initialized by its pointer and read and written by its integer.
-9. *A constant expression the checker folds and c2r does not*: a case label (`_IOC`'s conditional on sizeof) (`case-value`), a
+9. *A constant expression the checker folds and c2r does not*: a case label (`_IOC`'s conditional on sizeof, which c2r has since folded itself; a builtin's value still) (`case-value`), a
    designator's index (`[0 ... (1UL << 12) - 1]`, an enumerator) (`desig-fold`); *_Generic*, the association the checker chose
    (`generic-choice`).
 10. *An outlined asm statement's operand that is a register variable* (`put_user`'s `%rax`) (`asm-register`): its value by address, a
@@ -7864,16 +7973,32 @@ back as ci's own mark. c2r prints a drop guard; cgo has no rule for the operatio
     constant given its type (`cond-lit`: rustc's E0689).
 13. *The internal functions nothing names left out before the passes* (o) (`own-part`): a kernel unit holds some thousands of inline
     functions, of which c2r reached a hundred after reading them all.
+    It did nothing when the headers were read as units of their own (any `.c` with an `#include`); since kspeed-1226 it takes the forms
+    of all the read's units. `C2R_OWN_PART=old` prints such a unit the old way, until the comparison is whole. Compared, Rust, table and
+    shim, the same: 10 of the 23 (ctype, cmdline, hexdump, string, sort, kstrtox, gdt_idt, bitmap, printk_ringbuffer, and map_kernel, refused in part both ways: its table).
+    *Owed:* the 13 others (nbcon, head64, panic, 8250_port, 8250_core, e820, serial_core, params, printk, setup, init/main, do_mounts,
+    vsprintf) and ten larger ones (fork, signal, workqueue, slub, page_alloc, memory, namei, dcache, iov_iter, vt).
+    A constructor, a destructor or a `used` function is one by any of its declarations (`object-own-part.c`: a prototype's attribute alone,
+    the unit was refused). A function dropped may hold a block's declaration of a name that is kept, with an asm label or an attribute
+    (`weak`): gcc merges it into the name's one symbol, so such a function stays for the passes, unprinted (`object-own-part-label.c`: the
+    call went to the C name's symbol, silently), and with `extern __typeof__(f) f asm("g");`, which is a block's variable of function type to the
+    checker (`object-own-part-typeof.c`, mutant `block-typeof`; silent too, in a kept function's label table as well). What differs by design from the old way: a static object only a dropped function
+    writes is a Rust `static`, no `static mut`; a causes' list is shorter, a clash of names or an address taken in a dropped function no
+    longer refusing a kept one; `__builtin_strlen` and its kin call the symbol where nothing kept names the unit's own static or inline
+    function of the name, as gcc's builtin does. An error the checker finds in a dropped function is still an error: the check is before.
 14. *A weak function used in its own unit* (o) (`weak-own`): every call and address of it names an extern function NAME, which the
     linker binds to another unit's strong definition where there is one; its body is a Rust item of its own name under
     `NAME.c2r_weak` (§15.3's symbols). It was called directly, so init/main.c ran its own empty `trap_init`: found by
     k3-boot-1222's boot, by no check of this slice.
-15. *A compile-time assertion on a local's constant* (o): K3-D27, ruled by the user 2026-12-22 (`sure-asserts`; `assert-fold-all`).
+15. *A compile-time assertion on a local's constant* (o): K3-D27, ruled by the user 2026-12-22 (`sure-asserts`; `cp-locals`).
 16. *A pointer to a type whose alignment a typedef lowers* (`aligned(1)`; `una-plain`, c2r-lowered.c; cfacts-4-1223): what it points at,
     its members and its elements are read and written as the field of a packed `c2r_rt::Unaligned<T>` at the address, a volatile one as a packed member is
     (`ptr::read_unaligned` would say it too, but rust-front's pack of core has no body of it).
     It was the plain `*p`, which rustc's debug build aborts at. Not seen: such an address kept in a pointer of the type's own alignment
     (`int *q = &p->x`), undefined in C too. An atomic one is as it was.
+    A packed structure's member whose address c2r itself binds, a store's before a value with effects and a held argument's, is such a
+    place too (`una-bind`, object-packed-bound.c; kread-1226): it was a `*mut T` of T's alignment, and in a loop over packed records
+    rustc stored 32 bytes with movaps one byte past a multiple of 16, a segmentation fault at opt-level 1 and 2.
 
 The census's `volatile-in?` walked every path through a unit's records, exponential over the kernel's: each record is read once now,
 with the same answers (compared on the 5,664 member types of gdt_idt.c).
@@ -7890,10 +8015,45 @@ of them (`.export_symbol`, harmless):
   them. Three units of this image have two such initcalls: arch/x86/kernel/cpu/amd.c, kernel/sched/build_utility.c, mm/mmap.c.
 - *A constructor or a destructor* (`constructor`, object-ctor.c) was dropped without a word; now not yet, by name, in every shape,
   whether anything reaches it or not. Item 226 builds them since (§15.22): object-ctor.c's entry in `.init_array`.
-- *A weak reference to a name the unit does not define* (o) (`weak-ref`, object-weakref.c), a `weakref` too: refused, c2r-symbol, with the
-  function that uses it. C's address is 0 where no unit defines it; rustc takes an extern's for never null, so `.weak` in module asm
-  would link and still call it. A name another unit does define is refused as well: the unit alone cannot tell.
-- *An over-aligned object in a section that may be walked* (`over-length`, object-length.c): K3-D21.
+- *A weak reference to a name the unit does not define* (o) (`weak-ref`, `weak-null`, object-weakref.c, a64-weakref.c). C's address is 0 where no unit defines it, and only the linker knows; rustc takes an
+  extern's for never null, so `.weak` in module asm would link and still call it, and an extern item alone is a strong reference, which doesn't link. It was refused by name; in an object it is printed since
+  retaddr-weak-1227, by its address: each use calls `c2r_addr_NAME()`, an `#[inline(always)]` function that is one `asm!`: it binds the name weak and reads a word the linker fills (`weak-address`, `weak-forms`).
+  No other item of the Rust names it, so no strong reference stands beside the weak one, in any codegen unit, and nothing tells rustc that the value isn't null. The word is, on aarch64, the GOT's (`adrp` with
+  `:got:`, `ldr` with `:got_lo12:`), which is what gcc 15.2.0 writes there, with and without -fPIE: `adrp` and `add` reach 4 GiB to either side, and the kernel is farther from 0. On x86-64 it is a word of the statement's own in
+  `.data.rel.ro.c2r_weak`: gcc's choice there goes by the code model (an immediate of 32 bits, or the GOT, which x86's kernel and its modules have not), and the word is right in each. An object (an array of no size and one of
+  an unknown type too) is a place behind that pointer, and a function a pointer's value: tested, compared, given on, and called through it, so that a call where nobody defines it panics, as any call of a null pointer in an object. A static whose initializer has such an address, which is no code's: the next item. *Seen here:* the statements
+  for aarch64 in C functions compiled by gcc, at -O0 and -O2, linked at a fixed address and at any: the fixture's lines; *unseen by rustc*, and x86-64's by any assembler. **Refused still, c2r-symbol**, with the function that
+  uses it (object-weakref-refused.c): a `weakref`; a weak name under an asm label; a call of a weak function of variable arguments, of no
+  prototype, or that never returns; and any in a hosted program, whose judge links no such thing. Decision (built as recommended, not ruled): (a) this; (b) a constant of the C shim's that holds the address, read by the Rust: a C object beside
+  each such unit; (c) `#[linkage = "extern_weak"]`: a feature of rustc's own that isn't stable. *Taken: (a).*
+- *Such an address in a static's initializer* (o) (x86-rest-1229; `weak-bound?`, `weak-binds`, object-weak-table.c; a kernel's table of the kind isn't const). `static struct dial *hut[] = { &wind, &warmth, &rain };`, wind and
+  rain weak: an extern static each, whose address stands in the initializer, and `global_asm!(".weak rain")` beside, so the symbol is weak and the relocation the linker's to leave 0. rustc 1.99.1 (main, 2026-12-29): `rain` is WEAK UND, the relocations plain, 0 and
+  the address in the linked programs. *The trap:* to rustc an extern's address is never null, so where it knows the table's value it answers "is it there" with 1 and loads nothing, for a thing that may not exist: of a `static` without `mut`
+  always, `#[used]` or not, and of a `static mut` that nothing hands out. A `static mut` with `#[used]` is loaded, at opt-level 3 and s. So an object that is not const is printed so (an address in it held as a number, §15.80, and a function's, `Some(tap)`, too),
+  and a const one, whose writing rustc must not be told of either, is the C shim's by name, as is a compound literal's (§15.39). `#[used]` makes a private static's symbol global under rustc's own name and gives its section the flag R, which the judges let pass.
+  Untried: a const object as such a `static mut` in the read-only section. The mutants: `weak-table` (every such object the C's, as before), `weak-const` (the const one printed), `weak-used` (without the attribute), `weak-strong` (without `.weak`: it does not link).
+- *An over-aligned object in a section that may be walked* (`over-length`, object-length.c): K3-D21. (Since §15.39 the C shim holds such an object, in an object alone.)
+- *An object aligned less than its type* (`under-align`, object-align-less.c; asm1-1226 found it, 2026-12-27: a per-CPU stack, 4,096 of the type's 16,384). GNU's `aligned` on the object is
+  what gcc takes, of several the largest; a Rust static is never aligned less than its type, and the section would be aligned, and the image laid out, as C's isn't. Refused by name, so the C
+  shim holds it. `_Alignas` can't say less; another declaration of the object without the attribute counts as its type's, in gcc and here.
+  *But one of bytes* (x86-rest-1229, `bytes-align`): a structure or a union without an initializer is `static mut NAME: c2r_rt::Align4096<[u8; 16384]>`, zero, and its address
+  `&raw mut NAME as *mut T`. So size, alignment, section and bytes are C's, and rustc is told 4,096: it keeps `address & 16383` (rustc 1.99.1, main, 2026-12-29). A const, a weak or an aliased object, and one with an initializer: the shim's
+  as before. Mutant `under-bytes`. The judge holds each section of data to gcc's alignment, past a cache line (`c2r_aligns_judge`).
+- *An access to such an object* (x86-rest-cure-1229, built as recommended, not ruled by the user; object-under-aligned.c, object-align-less.c). Where the object is, and how it is declared, is not what matters: `(*p).f = 3` through a
+  `*mut T`, a byte's too, is an access aligned as T to rustc, and LLVM then takes the low bits of that address for 0 wherever it sees both. `(&yard)->a[0] = 3; return (unsigned long) &yard & -4096ul;` gave the object's own address for the
+  start of its page, with the object the Rust's, the shim's or another unit's (rustc 1.99.1 at opt-level 2 and s, main's table: an access as a T or as a word folds the mask; a declaration, a pointer made and compared, a byte
+  written through `*mut u8` and `read_unaligned` do not). gcc reckons from the declaration. So, of an object whose declarations say less than its type (`under-of`; another unit's by the one in sight):
+  (a) each access of the object, or of a member, an element or a bit-field of it, by its name or through its address where that is taken, is one of a `c2r_rt::Unaligned<M>` at the member's address (`una?`, mutant `under-plain`); a volatile one goes
+  by the member's own pointer, as every volatile access, one of a member that may stand under its own alignment through `Unaligned` as a packed member's; an atomic one by the pointer of an atomic of the member's type, refused by name where
+  the object's alignment is less than that; a bit-field is its run's bytes; a structure's assignment one of the `Unaligned<S>`; an asm statement has an operand in memory by its symbol or address, and what it leaves in a register is stored as any access (mutant `under-bound`);
+  (b) the address of a part of it is `&raw mut kit.cnt as *mut u8 as *mut i32`, cast where it is taken (`under-address`, mutant `under-member`): a type of its own is not enough, for rustc's MIR puts the place `kit.cnt` back for a later `*p`, in an inline
+  function it is handed to too, and stores with the 128 of `kit` (rustc 1.99.1 at opt-level 1, 2 and s; with the cast, or as a number, it does not);
+  (c) an object of the shim's or another unit's that is aligned less than its members are is declared as bytes, `static mut word: [u8; 8]`, and named through a cast, since LLVM takes a global declared with no alignment for one aligned as its members
+  (`under-declared`, the mutant's name too): below 16 and the type's own;
+  (d) a function that keeps its address as a pointer to the type, hands it on or returns it stays in C, by name, and so does a table that holds it (`address-only?`, mutant `under-handed`): who gets such a pointer can't know. Its address as a number, as a pointer
+  to something aligned no more than the object (`char *`, `void *`, a member's), compared, or as an asm statement's operand is free;
+  (e) the whole object read or written at once, where its type is written with `align(N)`: in C, by name, since Rust lets no packed structure hold such a type;
+  (f) a pointer that comes from anywhere claims its type's alignment, as before: LIMITS.
 
 What each file gives, before and after, and what the boot runs of it: K3-BRIEF §9.
 
@@ -7903,8 +8063,7 @@ What each file gives, before and after, and what the boot runs of it: K3-BRIEF �
   that Rust's own scope rule runs it on every way out and in C's order; in the dispatch tier, whose states cut scopes, each guard is
   hoisted as an `Option` and set to `None` where its scope is left, the innermost first; (b) the handler's call written at every way
   out, as gcc's lowering does: each `return`'s value then needs a temporary, and a jump missed is a lock kept; (c) refused by name.
-  *Recommended and taken: (a).* Still refused by name: a goto's region that cuts such a scope outside the dispatch tier, a computed
-  goto in one, a jump into one, and a jump out of two when the inner is no state's.
+  *Recommended and taken: (a).* Still refused by name: a computed goto in one and a jump into one (§15.58: the ways back and out).
 - **K3-D21, an object aligned over its type.** (a) Its type a wrapper, `c2r_rt::AlignN<T>` (`#[repr(C, align(N))]`), the object its one
   field; Rust's size is then a multiple of N where C's may be shorter; (b) the shim defines it; (c) refused. *Recommended and taken:
   (a).* The larger size matters to an array the linker script makes of a section's objects (three of 24 bytes aligned to 32 span 88
@@ -7916,6 +8075,7 @@ What each file gives, before and after, and what the boot runs of it: K3-BRIEF �
 - **K3-D23, an asm immediate that is a parameter.** gcc compiles such a function only where it is inlined with a constant, so a wrapper
   of it is refused ("impossible constraint"). (a) A shim function for each call's constants, `c2r_imm_U_NAME_K`, an integer or the
   address of an object or function the shim names; any other argument refused by name; (b) the calling function whole in the shim.
+  An array given by its name is written so: its `&` is a pointer to the whole array, which gcc 14 and later refuse (fixture `object-imm-array.c`, mutant `imm-array`).
   *Recommended and taken: (a)*: (b) gives C the callers of `static_cpu_has`.
 - **K3-D24, a trap in a unit compiled `-fPIC`.** Its code runs before the kernel's own mapping, where a panic's location is an absolute
   address not yet mapped, and Kbuild prefixes every name of the object, core's too. (a) `ud2`, gcc's own trap; (b) a panic, with core's
@@ -7924,16 +8084,16 @@ What each file gives, before and after, and what the boot runs of it: K3-BRIEF �
   operand may be a symbol no object defines. (a) The shim marks each entry (`/* c2r-entry NAME */`) and the build leaves out those
   not named; (b) sections and the linker's `--gc-sections`, which the kernel's tables of code addresses defeat. *Recommended and
   taken: (a).*
-- **K3-D26, macros made plain.** In an object alone, before the facts are read: `scoped_guard`'s
-  `for (..; ..; ({ goto L; })) if (0) { L: break; } else S` is a loop whose body is S and then a break; a `__label__` declaration goes, its label staying (the checker takes
-  one label of a name a function); `__builtin_return_address(0)` given only to a parameter its function never reads is 0. (a) As said;
+- **K3-D26, macros made plain.** In an object alone, before the facts are read: the loop that
+  `scoped_guard` makes, which runs its body S once and leaves by a jump from its own step to a break, is a loop whose body is S and then a break; a `__label__` declaration goes, its label staying (the checker takes
+  one label of a name a function); a label in an `if`'s arm inside a statement expression: §15.75; `__builtin_return_address(0)` given only to a parameter its function never reads is 0. (a) As said;
   (b) the general rules alone: every `scoped_guard` in the dispatch tier, the others refused. *Recommended and taken: (a).* Any other
-  use of a frame's address stays refused (`c2r-frame`).
+  use of a frame's address stays refused (`c2r-frame`); a return address that is read is printed since §15.36.
 - **K3-D27, `__builtin_constant_p` in a compile-time assertion**: **ruled by the user 2026-12-22: "Inside a compile-time
   assertion's condition only, __builtin_constant_p of a never-written local is 1; K3-D4 (a) elsewhere."** (a), the default since
   (c2r-ctor-1222): the switch `C2R_ASSERT_FOLD` is gone. A function whose assertion the fold changed holds `K3-D27` in its row of
   ID.fns.tsv. Fixture object-assert.c (its harness's line as gcc -O1's), with `note`, a never-written local's answer outside an
-  assertion, pinned as K3-D4 (a)'s 0 by its text; the mutant `assert-fold-all` folds it there too and the judge refuses it.
+  assertion, pinned as K3-D4 (a)'s 0 by its text; the mutant `cp-locals` answers 1 there too and the judge refuses it.
   Its limits, ruled with item 226's fix round (§15.22, F6, F7 and F10): "never written" as gcc -O1 reads it (no volatile local,
   no division by zero, no write but the initializer); an if calling a plain function is no assertion; a function that still
   calls an undefined error function is refused by name, "an assertion c2r cannot decide".
@@ -8096,10 +8256,10 @@ that the judges refuse.
   attr-unprefixed.c, attr-gnu-prefixed.c and attr-ignored.c.
 - *F5*: 226-D3 (c) above.
 - *F6, F7, F10: K3-D27's limits* (§15.20). "Never written" follows gcc -O1, as main ruled:
-  - A volatile local is no constant, because its read is an access (`assert-fold-volatile`; object-assert-vol.c).
+  - A volatile local is no constant, because its read is an access (object-assert-vol.c; `assert-fold-volatile` in object-assert-pointer.c).
   - An expression that divides by zero is no constant. A division or a remainder counts as one only by a nonzero literal
     (`assert-fold-divz`; object-assert-divz.c).
-  - A local written anywhere besides its initializer is no constant (`assert-fold-written`; object-assert-written.c).
+  - A local written anywhere besides its initializer is no constant (object-assert-written.c, refused by two rules, so no fault of one lets it through).
   - An if that calls a function without GNU's error attribute is no assertion. Its call stays (`assert-fold-any-call`;
     object-assert-plain.c).
   - An assertion whose __builtin_constant_p one of those rules left at 0, and whose answer depends on it (the landing's cure,
@@ -8113,7 +8273,8 @@ that the judges refuse.
 - *The landing's cure* (main's finding on its landing tree: a function of arch/x86/kernel/e820.c went partial, "a local
   written besides its initializer", in the kernel's min() on a written unsigned local, where the assertion does not
   depend on that answer). A strict assertion whose condition asks `__builtin_constant_p` is evaluated over small sets
-  (sure-asserts' `sv`). An undecided `__builtin_constant_p` is the set {0, 1}, because gcc folds one of the two. A value no
+  (first in sure-asserts, `sv`; since kernel-refusals-2-1226 by §15.55's judge alone, which reads the same rules, `value`, and more: over the 39 fixtures of an
+  `error` function the older sets decided nothing that it doesn't, and refused object-assert-dead.c, which gcc takes. The faults' names stayed). An undecided `__builtin_constant_p` is the set {0, 1}, because gcc folds one of the two. A value no
   rule knows is "any", but a load of a local nothing writes besides its initializer (not volatile, no asm's) is its
   initializer's set, K3-D27's own reading (object-assert.c's `ratio`: driven = 48). `&&` and `||` short-circuit and stay within {0, 1}; conversions, arithmetic, `!`, comparisons and `?:`
   apply pointwise; more than 16 members, or an operation not modelled, is "any". Then:
@@ -8123,7 +8284,7 @@ that the judges refuse.
     __builtin_constant_p" (object-assert-fails.c).
   - both, or "any": refused by name, "an assertion c2r cannot decide", with the reasons above or "its condition depends on
     __builtin_constant_p's answer" (object-assert-either.c, two 4-byte numbers, one of them a written local's copy).
-  - C2R_FAULT `assert-set-one` takes {0, 1} as {1}; object-assert-written.c then prints, against its pinned refusal.
+  - Under C2R_FAULT `assert-undecided` object-assert-written.c prints, against its pinned refusal.
   - A conversion takes its width and signedness from the C type itself (the review of c8b6d83ef, its HIGH). To `_Bool` it
     tests != 0. Plain char follows the unit's `-funsigned-char`, which object-unit* passes to loosen. An enum or any other
     type gives "any". rtype is not used here: it reads `*p*`, which is unbound where loosen runs, and it maps _Bool to u8.
@@ -8132,7 +8293,7 @@ that the judges refuse.
     object-assert-char-fails.c (c200), each failing first at c8b6d83ef.
   - On loosen's path no other dynamic var is read: machine!'s `*cur*` only names an operation in a message.
   - The review's MEDIUM: rows for the rules no row reached. object-assert-wrote.c (y++ makes y no known value; fault
-    `assert-set-written` folds it). object-assert-cmpu.c ({-2, -1} converted to unsigned is never below 9600u, a fold that needs
+    `assert-set-written` folds it). object-assert-cmpu.c ({-2, -1} converted to unsigned is never below 70u, a fold that needs
     two members; faults `assert-set-nowrap` and `assert-set-cap`, the cap set to 1, both refuse it). object-assert-many.c (32
     members, past the cap, refused by name). That row also showed that a fold's inner step, the first + of a + b + c, has
     no operator of its own (cstruct's :c.fold). The sets now take its operator from fold-heads, as the translation does.
@@ -8140,7 +8301,8 @@ that the judges refuse.
   - The review's LOWs. A set past the cap is refused as "its sets grow past the cap of 16 members", not as depending on
     the answer (object-assert-many.c). An assertion true for every member is refused as "kept, which nothing defines (gcc
     refuses the unit unless its optimizer removes the block around it)": inside `if (0)`, gcc removes it and compiles the
-    unit, but c2r does not (object-assert-dead.c).
+    unit, but c2r did not (object-assert-dead.c). Since §15.55's judge decides alone, a set past the cap reads "its condition depends on
+    __builtin_constant_p's answer", "unless its optimizer removes the block around it" is gone from the words, and object-assert-dead.c is printed.
   - Known refusals, no cure (gcc 15.2 compiles them, the same at -O1 and -O2): the review's `shw`,
     `(1u << (31 + __builtin_constant_p(k))) == 0`. Member 1 shifts by 32, outside the width, so the set is "any" and c2r
     refuses by name. gcc's fold takes 0. This is safe and conservative.
@@ -8259,7 +8421,9 @@ with ci; 818-D1, 818-D2, 818-D3 and 864-D3 (§15.13, §15.16) are amended so:
    floating arithmetic would change for a sign C leaves unspecified, and LLVM could still fold an operand's NaN. Likewise a
    zero's sign in a complex division by an infinite divisor (main's re-check, R2, LOW): Annex G's scaling makes a NaN
    on the way, and the zero's sign follows that NaN's, which Rust leaves open; C leaves it open too (Annex G gives the
-   zero, not its sign there), so no cure, and no fixture prints it.
+   zero, not its sign there), so no cure, and no fixture prints it. (2026-12-28: a fixture does print it, c2r-complex-annexg.c's
+   `a/b nn`, and rustc -O gave -0 there. The boxed zero's sign is now the divisor part's as it was before the scaling, which a positive
+   scale keeps, so the answer is C's own value's; a NaN that the program's arithmetic made before has still no promised sign.)
    (d) *The order rule's rows*: c2r-complex-order.c gains `!=`, `-` and `/`, a member, a complex of another part type on
    the right, a real of another type and an integer real; its controls `cx-late-..` went with the rule ((c) above). The re-check's mutant "for integer parts" is equivalent in c2r: an integer real
    operand is converted to the complex type before cplx-bin (num.conv keeps `:real-op` for floating parts alone), so the
@@ -8271,7 +8435,8 @@ with ci; 818-D1, 818-D2, 818-D3 and 864-D3 (§15.13, §15.16) are amended so:
    the value, `a[ix()] += f()` calls f, then ix. A real operand made complex keeps its real value, bound. A store (`=`)
    whose value has effects binds a place that is not fixed (fixed-place-form?: a variable, a static, their members, a
    constant index of them; `*&raw mut x`) before the value, as gcc takes `a[n] = f()`'s n before f, and a bit-field's value
-   before its unit is read, so `bf.a = f()` keeps f's write to `bf.b`. A place with no such form and a value with no
+   before its unit is read, so `bf.a = f()` keeps f's write to `bf.b`; a bit-field's place with effects of its own (`p->q->b = 3`,
+   q volatile) is bound whatever the value (`bit-fx`, object-volatile.c). A place with no such form and a value with no
    effects print as before. Fixture c2r-compound-order.c (r7-compound.c's 25 lines, gcc's, and `bf=fb`, `bf+=fb`);
    controls `update-late`, `store-late`. `g += g + f()` stays at ci's 110 (gcc 203): ci reads a scalar operand left to
    right (doc/c/SPEC.md §11.2), which c2r follows. A local whose address no call can reach is bound too: c2r keeps no set
@@ -8287,7 +8452,8 @@ with ci; 818-D1, 818-D2, 818-D3 and 864-D3 (§15.13, §15.16) are amended so:
    with the innermost form holding it, not a thrown program. Control `nil-form` (a nil planted in every body).
    (d) *A float's sign* (main's re-check, R1, MEDIUM, older): `__builtin_signbit` and `__builtin_signbitf` of a float read
    the float's own bits, not the double it widens to (a negative NaN constant widened at rustc -O came out positive).
-   c2r-builtins.c's `sgnf` line; control `signbitf-wide`, seen by c2r-rustc at -O alone.
+   c2r-builtins.c's `sgnf` line; control `signbitf-wide`, object-signbit.c's, by the text it pins (in a value
+   only rustc -O showed it).
    (e) *The accessors' names* (finding 5, LOW, older): a bit-field's accessors bind c2r_b, c2r_v, c2r_c and c2r_w, names no
    C program's can be (rust-name gives a C name starting `c2r_` the prefix `c2r_c_`), so a file-scope `b` beside a
    bit-field no longer prints rustc's E0530; and a program whose accessor binds a static's name is refused by name
@@ -8309,7 +8475,7 @@ hold for the whole text:
    text needs (self, Self, super, crate, main, core, std, alloc, `_`, c2r_rt and its like, and the prelude's Some, None, Ok, Err),
    or one with underscores after it, gets one `_` more (self self_, self_ self__); a name with a character other than Rust's
    ASCII ones is `c2r_u_` and its spelling (`_` as `__`, any other as `_HEX_`: Rust has no `$` and reads two spellings of a letter
-   as one); any other keyword is a raw identifier. A local over a static of its name is `c2r_l_NAME`, a dispatch function's second
+   as one); any other keyword is a raw identifier, but `raw` and `safe`, words in one place of the grammar alone, stand as they are (read back they have no `r#`; fixture `object-word-safe.c`, mutant `names-safe`). A local over a static of its name is `c2r_l_NAME`, a dispatch function's second
    local of one name `c2r_l_NAME_N`. `part-name`, a C name inside a made one, is one-to-one by itself (the labels `x$` and
    `c2r_u_x_24_` were both `'go_c2r_u_x_24_`, of which rustc only warns).
 2. *A name c2r makes is in the prefix `c2r_`*, which no C name is printed with but as above. A declared one is made by one function,
@@ -8372,6 +8538,10 @@ Faults found beside other slices; each printed right or refused by name:
   without an effect stays dropped, the parameter a pointer. So is a *type of variable size defined in a block* (`typedef int T[n++]`, a
   tag's), which c2r lost too; cgo already refused it. Fixtures c-param-size.c (both samples) and c2r-vla-refusals.c; controls
   `param-size` (both raisers), `vla-typedef`.
+  A size that does something *further inside* the type of a block's object or of a sizeof, `char (**t)[f ()]`, `char (*const t)[n++]`,
+  `typeof (char (*)[f ()]) t`, `char (*t[2])[f ()]`, `char (*(*t)(void))[f ()]`, `sizeof (char (*[n])[f ()])`, has no operation either
+  (cstruct raises the sizes of the array the declarator writes, or of the one its pointer leads to), and was left out without a word until
+  2026-12-28: refused c2r-vla now (cfacts' `local-size-effect?`). Fixture object-vla-under.c, mutant `vla-under`.
 - **A parameter with no name** (C23, `int f(int, int b)`) was dropped from the signature and not from the calls. Both print
   it `_`, from cfacts' `param-slots`, a nested function's and a captured one's too. Fixture c-unnamed-params.c (both
   samples); control `unnamed-param` (c2r's).
@@ -8402,6 +8572,13 @@ Faults found beside other slices; each printed right or refused by name:
 - **A weak function printed with its unit alone** (rk): a call goes to the unit's own body, not through the symbol. Control `weak-own`.
 - **A store to a union's member** through members alone, its value reading none, needs no `unsafe` (the Reference, "Unions"), nor does its address, and a
   function that only writes one is safe. Fixture c2r-union-store.c (its words pinned, `c2r-text:`); control `union-block`.
+- **The address of what lies inside a union's member** (`&u.pair.left`, a nameless structure's member too) stands within `unsafe`: Rust exempts the
+  union's own member alone, not a step through it. It was printed without in a local's initializer and at an asm statement's operand, and rustc
+  refused the unit (E0133, mm/slub's 16-byte exchange). Fixture `object-union-inner.c`, mutant `union-inner`.
+- **The address of a union's member** by a pointer, where its number is asked (compared with null, subtracted), is printed as the pointer
+  moved by the member's offset in bytes: no member is named, no block is needed, and a function that does no more is safe. The check of a
+  safe function's union members (§15.3, Rust's E0133) counted such a member as read and refused the unit. Every other address under a
+  union's member is counted as before: `&raw mut u.s.f` is E0133 (§15.6). Fixture object-union-address.c; mutant `union-address`.
 - **An effect in an outer index.** `m[i++][0]--` stepped i twice in silence, and an unused `m[nx()][1];` dropped its call: a decayed
   array consumed by an index alone did not carry the place's effect (`:fx`), on which an update's one evaluation (bind-place) rests.
   Every place c2r builds from another now does (an index, a lane, a member, a part, an arrow, a dereference, a returned value's
@@ -8577,6 +8754,2781 @@ now (`f as *mut u8`, read as the pointer's type), which any function item has. A
 `nullptr` or `(void *) 0` was refused as no constant: it is `None`. Fixture c2r-fn-never.c; controls `fn-never`, `null-fn`.
 Arbace's Rust front refused that in a static's initializer ("no value for static"), the cast and the read of a value that holds an address: it does both now
 (arbace.rust.front.build-run). Still loud, not cured: an extern function whose noreturn attribute stands on a later declaration alone.
+
+### 15.31 An empty asm template in an object is a barrier (kernel-1226)
+
+`asm volatile("" : : : "memory")` runs no instruction and keeps the compiler from moving, joining or dropping an access of memory across it.
+c2r printed nothing for it (§15.2, queue 767): right for a hosted program, which ci runs with no optimizer, and wrong for an object
+whose memory an interrupt, a device or another CPU sees, since rustc optimizes. With the statement taken out, rustc at opt-level 1 makes one store of
+`*p = 1; barrier(); *p = 2;`, one load of two, and a loop `while (!go) barrier();` that never reads `go` again. No boot had shown it.
+
+In an object alone (`objects`, §15.19) the statement is now `unsafe { core::arch::asm!("", options(nostack, preserves_flags)) }` (`barrier-stmt`): without
+`nomem` or `readonly` Rust's asm! may read and write any memory, which is the `memory` clobber. Every barrier of no operand prints it, one without that clobber
+too (`asm("")`), where it orders more than C asks. Fixture `object-barrier.c`: the accesses of each function counted in gcc's assembly and in rustc's, the same
+functions without the statement beside them, and a wait that a signal's handler ends; the mutant `asm-barrier` takes the statement out and is refused by the count.
+
+- **K3-D35, where a barrier is printed** (not ruled). (a) In an object alone; (b) in every program: a hosted one then holds an unsafe operation a barrier, and
+  its counts in `c2r-idiom.edn` and `c2r-tools.tsv` rise with nothing its judges could see. *Recommended and taken: (a).* So c2r's committed records stand:
+  the sample's, the idiom's and the corpora's programs are hosted.
+- **With operands** the statement is §15.32's (10): since 2026-12-26 a pointer given to an empty template (the kernel's `barrier_data(p)`) is passed, so stores to a local are kept before it (memzero_explicit's
+  use), and a value hidden from the optimizer (`"+r" (v)`) is hidden from rustc too.
+
+### 15.32 An asm statement in an object is Rust's asm! (asm1-1226)
+
+Until now each statement that runs an instruction was the C shim's (§15.18): its function whole, or the statement alone outlined. In an object alone (`objects`,
+§15.19) c2r prints it as `core::arch::asm!` where a rule covers it; what no rule covers stays the shim's, counted by its class. A hosted program is unmoved.
+
+**The parts.** `arbace.kernel.c2r.asm` (`plan`) is the operand layer: the statement's form and what the checker knows of each operand in, a plan as plain data out (the
+operands to evaluate, the results, the template, the macro's arguments), or `{:why [CLASS TEXT]}`; `text` writes the macro's token tree. It holds no operation and no
+Rust form. `cs/*asm-plan*` (cstruct, nil for every other reader of a unit) gives a statement's `mach.asm` a region beside its form: the operands evaluated in C's order as any
+expression is, `mach.asm-bind` an address bound once, `mach.asm-run` the statement on those values, its results stored by plain stores. So the passes that read a function
+(what is written, what escapes, what is reachable, the static muts) read the operands as they read any code, and an expression operand may be any expression.
+c2r prints the region as a block: a `let` for each operand, the macro on the names, the stores.
+
+**The rules** (x86-64; the template AT&T's, `options(att_syntax)`):
+
+1. *Memory* (`m`, or a type no register takes): the address in a register, `({x})` (`4%0`, `4+%0`: 4 bytes on), a file-scope object's by its symbol (§15.34, 4); `%H` is 8 on. No `nomem`, no `readonly`, no `pure`, no `preserves_flags` ever.
+2. *A flag output* (`=@ccCC`): `setCC` into a byte after the template.
+3. *A register output*: a value stored after the statement; `out` where gcc's `&` says so, where the statement has an output in memory, or where it has an input in memory and may read an input after it has
+   written an output; else `lateout` (it may share an input's register, as in gcc). Without `&`, gcc 15.2 gives an output an input's register, the one that holds a memory operand's address too, when no other is free;
+   that it takes another first is only its preference, shown by its output. But a local's operand, the function's own or a caller's it is inlined in, is `8(%rsp)`, with no register to share, so a statement that writes its
+   output and then reads it works under gcc, and ours died of it (the address stood in the output's register). So the template is asked: an input in a register or in memory named in a later statement (a line, or after a `;`) than the first that
+   names a register output. Where the text doesn't tell it counts as read after: an output it doesn't name is written by the first statement; a jump back (`1b`), or an input named from the first `.macro`, `.rept`, `.irp`
+   or `.if` on. Fixture `object-asm-read-after.c`, and `a64-asm-read-after.c` for aarch64, mutant `asm-read-after`. An output that is no name: its address computed once, before the statement. The value a `+` output has before is read last, after every input, as gcc reads it: an input's
+   effect may be on it (`"+r" (g) : "r" (f ())`; fixture `object-asm-plus-last.c`, mutant `asm-plus-first`). Two inputs of which one changes the other: C orders neither, and ours are read left to right.
+4. *A tied input* (a number, `[name]`, or the same named register): `inout(..) IN => OUT`, both the C type where they agree, else the unsigned type of the wider one. One register variable that is an `"+r"`
+   output and a named input as well (`"+r" (v) : [w] "r" (v)`) is one operand under both names; two variables in one register, and an input tied by a
+   digit to a `+` output, are `tied`.
+5. *A register's name*: `a b c d S D`, a register variable's (`asm("%eax")` and `asm("#eax")` as `asm("eax")`), `inout("eax")`; its name written in the template. `rsp` as an output is dropped, and the statement
+   has no `nostack`: rustc keeps the frame it asks for.
+   A structure or a union of 4 or 8 bytes of integers, under `r` alone, is one register's value: §15.70.
+6. *rbx*, which rustc keeps for itself: exchanged by hand before and after the template with a register of its own; every other operand then stands in a register named here, so none stands in rbx.
+7. *A width* (`%b %w %k %q %h`): Rust's modifier, always written; a byte named wider, or by its high half, is a 32-bit value, a `_Bool` of it its low byte.
+   A comparison's or a logical operator's value, Rust's `bool`, which no register takes, goes in as C's int (fixture `object-asm-bool.c`, mutant `asm-bool`).
+8. *An immediate* the checker evaluated and the constraint takes: written in the template, bare under `%c` and `%P`; a function's or an object's address, bytes on too: a `sym` operand. An input of `ri` with no constant is a register's.
+9. *Clobbers*: a general register is `out("..") _`; `cc` and `memory` are Rust's default. `nostack` where the template names no stack instruction, call or `rsp`, `rsp` is no output
+   and no clobber is `redzone` (a macro's push: fixture `object-asm-redzone.c`, mutant `asm-redzone`).
+10. *An operand the template does not name* is evaluated all the same, before the statement, and handed over in a comment (`# {o0}`): its effects are the program's, and a local whose address it is may be read
+   there, so a store before it stays (the kernel's `barrier_data` after a buffer is wiped). An empty template's operands too (a value hidden, `"r" (p) : "memory"`); without an operand it is §15.31's barrier.
+   A static object's place alone, a symbol or a constant says nothing more and is left out.
+11. *A statement whose end is never reached*: `__builtin_unreachable()` the next statement of its block, the statement itself or the last one of a block or a `do { } while (0)` (the shape of the kernel's BUG).
+   `options(.., noreturn)`: the unreachable's `panic!()` was a call after the trap, code that no way leads to, which objtool warns of; rustc (1.99.1, `trap_unreachable`) puts a `ud2` there instead, which objtool
+   passes over behind a dead end, as gcc's own (check.c's ignore_unreachable_insn). The `panic!()` stays in the text, for another way to it.
+   Between the two there may be empty asm statements (a compiler's barrier), and the unreachable may stand at the head of a block or a `do { } while (..)` that follows: arm64's BUG (kernel-arm64-c2r-1226;
+   `unreachable-first?`, mutant `asm-noreturn-barrier`), whose `panic!()` was a call out of noinstr code in `irqentry_nmi_exit`.
+   As before with an output or a clobbered register (Rust's noreturn allows neither), with labels, where the block runs a cleanup at its end, and where the loop may go round again.
+   Fixtures `object-asm-noreturn.c` (mutant `asm-noreturn`: the call is back) and `object-asm-noreturn-not.c` (mutant `asm-noreturn-any`: a cleanup lost).
+
+**A carriage return** (x86-rest-1229) beside a line's end, `"incq typed(%rip)\n\r"`, is nothing: gas takes it for a blank and LLVM's assembler for one more line's end, and rustc 1.99.1 makes the same bytes of the text with it and without (main, 2026-12-29). So it is left out of the text (`template-of`;
+aarch64's too). Asked of gas (aarch64's) and LLVM 23.1.5 (aarch64's and x86-64's) in ten places of a text: one *within a line* ends the statement for LLVM and not for gas, and of the control characters else, but for the tab, each is an error of at least one of the two wherever it is not in a comment or a string. All of
+these are refused as `text`, the character by its number, in a comment and in a string too, and one beside a line's end that may lie within a string. Fixtures `object-asm-return.c`, mutant `asm-return-any` (one within a line left out too), and `a64-return.c`.
+
+A constraint of two letters (`We`, `Ws`, `Yz`, `Ts`, `jr`: a `W`, `Y`, `T`, `B` or `j` and what follows) or of a letter not known is refused as `constraint`, never read letter by
+letter (`Yd` was rdx); none stands in 558 preprocessed units of the two configurations. Fixture `object-asm-pair.c`, mutant `asm-pair`.
+
+**A function that never returns as an operand** (`"i" (stop)`, `call %c[fn]`; kernel-bodies-read-1226): the function's own name after `sym`. Its address is had through a local in Rust (`fn(..) -> !` is
+no `fn(..)`), and the statement named that local, `sym c2r_x1`, which rustc refuses. Alpine's arch/x86/mm/fault.c has one (the call on the double fault's stack). Fixture `object-asm-never.c`, mutant `asm-never`.
+
+**Refused by class** (`:asm.why`, OUT/ID.asm.tsv a line a statement: FUNCTION WHERE CLASS WHY, WHERE `asm!`, `shim` or `outlined`): `goto` (§15.34), `imm-param` (a pointer parameter constant only
+after inlining), `immediate`, `fpu`, `type`, `clobber`, `register` (rbp, two operands in one register), `stack-pointer`, `modifier`, `tied`, `constraint`, `place`, `text`; for aarch64 (§15.70) also `frame`, a text that names the frame, the stack or the way back.
+A function whose every statement is covered is Rust's, unless a function the shim must hold whole calls it.
+
+Fixtures `object-asm-{atomic,bits,percpu,call,operands,system}.c` and `object-asm-read.c` (mutants `asm-digit asm-unnamed asm-empty asm-place-names asm-text-static asm-text-const asm-bool-wide`), judged against gcc's objects, with the mutants `asm-cc asm-rbx asm-mem asm-width asm-imm asm-clobber asm-late
+asm-drop asm-basic`; what no user's program may run (ports, control and model specific registers) by the instructions the two objects hold (`c2r-insns`). A fixture of the shim's own rules is
+marked `/* c2r-asm: shim */` (`C2R_ASM=shim`: no statement printed as asm!).
+
+**Coverage.** The distinct asm statements in functions of seven preprocessed kernel units (template and constraints, 7.3.8), planned with neutral operand types: 216 shapes covered, each accepted by the pinned rustc's
+assembler at some operand width; 151 name a section and one is an asm goto (asm2-1226's); none is refused by another class. With the checker's types: `kernel/panic.c`, 111 functions, 30 of its 31
+statements are asm! and no function is the shim's whole; the 31st, an empty template that hides a value (`"=r"` tied to a cast), has its rule since.
+A basic statement (no operand section) is its text as it stands: `%` and `{` are no escapes there.
+
+**The stack pointer's variable** (`register unsigned long sp asm("rsp")` at file scope): its value read is an `asm!` of its own at the place C reads it, `movq %rsp, {}`, not `pure`, so two
+reads around a call are two. A write, its address, or a variable of another register is refused by name. Fixtures `object-asm-stack.c` (mutants `asm-sp`, `asm-frame`) and
+`object-asm-stack-write.c`, refused.
+
+- **K3-D36, memory operands and flag outputs by rule** (not ruled). (a) Rewritten: an address in a register, `setCC`; an instruction more at times; (b) left in the shim. *Recommended and taken: (a)*, the commonest shapes.
+- **K3-D37, where asm! is printed** (not ruled). (a) In an object alone; (b) in every program: ci has no assembler, so a hosted program's judge could not run one. *Recommended and taken: (a).*
+- **Known differences.** A tied input narrower than its output is converted, where gcc leaves the upper bits as they were. A statement whose outputs nothing reads, which gcc may drop unless it is volatile, is
+  kept.
+
+**A statement the shim holds alone is printed from its expansion** (§15.18): its copy has names of its own and stands at the file's end, where the macro that wrote it
+may be gone or another one (`XX(*p)`: gcc knew no `p`; a macro redefined later would have changed the text, or a parameter's type, in silence). Fixture `object-asm-macro.c`, mutant `macro-text`.
+
+### 15.33 Automatic objects and padding that begin as zero, in an object (kernel-1226)
+
+The Linux kernel is built with `-ftrivial-auto-var-init=zero` (an automatic object without an initializer is zero each time its declaration is reached,
+padding too) and `-fzero-init-padding-bits=all` (an initializer writes zero into the padding, and into the rest of a union). Both dropped, c2r printed
+an object whose padding held the stack's old bytes, which a copy to another program would give away; no boot can show it. In an object (`c2r-objects`) c2r prints them:
+
+- a declaration without an initializer has the zero value as one, also where a jump back or a loop reaches it again; one jumped over keeps none (C's);
+- a union set by a member that is not the whole of it starts as `core::mem::zeroed()`;
+- the padding of an object whose address is taken is written as bytes after its initializer (`(&raw mut v as *mut u8).add(1).write_bytes(0, 7)`, `decl-pads`):
+  a Rust value has no padding to set. An object without an address shows its padding to nobody.
+
+Fixture `object-zero-init.c`, built by gcc with the same two options, 17 functions; the mutants `zero-init` (neither is printed) and `zero-pad` (the padding is not)
+are refused by the run.
+
+- **A member or an element initialized from a whole value** (`{ .p = *q, .z = 1 }`, `{ *q, made(i) }`; kflags-1226): Rust writes the value's scalars, so the member's padding kept the frame's old
+  bytes, parts of addresses among them, which `copy_to_user` of the object gives away. Its padding is zero (`value-gaps`); where the value is read from memory and rustc copies its type whole
+  (§15.45) it is the source's, as gcc's. gcc 15.2.0 leaves the source's bytes or zero there, never the frame's. Fixture `object-member-pad.c`, mutant `member-pad`.
+- **`__attribute__((uninitialized))`** asks for no zero; c2r prints one. An object declared in a switch's head, before its first case, has zero or its last value, where gcc leaves what the frame held.
+- The padding of a structure returned or passed by value: §15.45 (gcc promises nothing there).
+- gcc itself, from `-O1` on, still takes a plain read of such a scalar for undefined where it meets a known value (`int x; r += x;` joined with another path's
+  `r`: the known one is taken, its ccp pass); at `-O0` it reads zero, as c2r does everywhere. The fixture looks at the objects through memory.
+
+### 15.34 The shapes beyond operands: names in a text, section entries, asm goto, immediates that are parameters (asm2-1226)
+
+On §15.32's layer, in an object alone.
+
+1. *A text's names* (`arbace.kernel.c2r.asmtext`). An internal function or object has a mangled Rust symbol, so its name in a text, at file scope or in a function's statement, becomes a
+   `sym` operand; the C shim's alias stands for one the shim holds, and an external name stays as written. The text is lexed as AT&T's for x86: no name is a mnemonic (after a prefix too, `rep movsb`), a register, a
+   directive, a section, what follows `@` or `\`, a macro's argument, an argument's name (`type=`), a comment's word or a string but the quoted symbol of `.quad` and its like. Such a function
+   or object is reached by the function whose text names it, is `extern "C"`, and an object is a `static mut`, one a file-scope text names too: the text may write it, unless it is const (mutant `asm-text-const`). An operand's own name
+   (`%[old]`) is none of the text's, though the unit has a function `old`. An internal object that only the text of a statement the shim holds names is the shim's (fixture `object-asm-held.c`, mutant `asm-text-held`);
+   an outlined statement whose text names an internal function, or an object the shim cannot own, is refused by name.
+2. *A statement that writes a section's entry* is a statement as any other: its text whole, its labels by number, its macros defined and purged in it. LLVM's assembler takes them.
+3. *An address under `i`* (`&obj.member[2]`, `(char *)obj + 8`, an array): the object a `sym` operand, the offset a number in the template (`{k}+24`, `${k}+24`, `{k}+24(%rip)` under `%a`). A string literal: the static c2r
+   prints for it anywhere, by `sym`.
+4. *A memory operand that is a part of a file-scope object*: `{obj}+24(%rip)`, as gcc prints it, no register taken. The instruction's form matters where a table's reader looks at it
+   (`call *obj(%rip)`, replaced by a direct call).
+5. *asm goto without outputs in registers.* Each label is a `label` block that sets a local to the label's number, from 1; after the statement the local's value jumps by the tiers of goto (§15.2),
+   the dispatch tier's too: an asm goto's label is a target as a `goto`'s is. `%lN` counts an operand written `+` twice, as gcc does. One that leaves the scope of an object with a cleanup is refused by name: gcc 15.2.0
+   runs no handler on that way, where a `goto` runs it (clang refuses the program), and a Rust guard's drop would. (K3-D72.) 7.3.11's x86 code was searched and no such place was found: its
+   `unsafe_get_user` and the like jump to a label of the same scope and leave by a `goto`, which is printed (fixture `object-asm-goto-cleanup.c`, refused, mutant `asm-goto-exit`; `object-asm-read.c`'s `scoped`).
+6. *An immediate that is a parameter* (`"i" (n)`, `"i" (n * 3 + 1)`, `&obj.row[n - 2]`): the parameter is a const generic of the function, `fn marks<const C2R_N: u16>`, each such expression a `const { .. }`
+   operand, sign-extended from its width as gcc holds it; a caller gives the constant, or its own parameter as it is, which is then a const generic too. No constant at a call, a parameter written or addressed, a
+   function external or taken by address: refused by name. A pointer parameter keeps the shim's function for each call (§15.20, K3-D23).
+   A parameter given on in another type (`int n` to an `unsigned long`): Rust takes no expression of a const generic as another's argument, so the function that gives it on is copied for each number, `c2r_key_FN__N`, as item 8's
+   are (kernel-arm64-c2r-1226; mutant `imm-generic-cast`; an enumerated type is not read so and stays refused).
+7. *An immediate that is a local* (`__auto_type flags = CONSTANT; asm(.. : : "i" (flags))`, a warning's): its initializer's value through its type, where the function assigns, steps or takes the address of no
+   object of that name, whatever its scope, and gives none to an asm statement as an output; not a volatile, a `static` or a cleanup's. gcc finds the same by constant propagation.
+
+8. *An immediate that is a pointer parameter* (a static key's branch, `static_branch(struct key *key)` with `"i" (key)`): Rust has no const generic of an address, so the function is copied for each key,
+   `c2r_key_FN__KEY`, or `c2r_key_FN__KEY_OFFSET` for a part of an object or an array's element; the parameter is gone from the copy, a `let` of the address where its body reads it as a value.
+   One copy for all calls with the same address. The number and the flag beside it stay const generics.
+   - *A key through two levels of inline functions, or more*: each level is copied, for its own parameter is the address the level below needs; copies are asked for until no new one is,
+     through 64 levels: a function that calls itself with the next address (`f(&p[1])`) is refused by name.
+   - *A key reached by a pointer* (`branch(u->key)`), a key a local holds, a choice of two: no constant address, refused by name at the call, as gcc refuses the statement ("impossible constraint").
+     A key that is the calling function's own static, or this function's, is an address like any other; a static of a copied function stands once for all its copies.
+   - *An address a local holds* (`int *place = shelf->cups + at;`, then `"i" (place)`, the key and a number beside it in one operand; kernel-arm64-c2r-1226): the local's initializer, where nothing else writes the
+     local, nor the parameters it is made of: the key's copy, the number a const generic, `{key}+OFFSET+{at}*4`. Else refused by name (mutant `asm-local-addr`).
+   - *A key at an enumerator, a sum of constants or a step from a pointer* (`&keys[SHELF]`, `&keys[A + 1]`, `keys + 3 - 1`; kernel-arm64-c2r-1226): the address it is. Before, only a literal index was read: a table of keys by an
+     enumeration was refused at each use (fixture `object-asm-key-sum.c`, mutant `num-sum`).
+   - *An object declared `extern` in the block that asks* (`{ extern struct key gate[3]; .. branch(&gate[1]) .. }`; c2r-hosted-noted-1226): it is the file's of its name, whole, a member or an element of it, as one
+     declared outside; before, taken for a local, it was refused at the call, with or without an index (fixtures `object-asm-key-block.c`, `a64-key-block.c`, mutant `key-block`).
+   - *A key inside what the parameter leads to* (`branch(&w->key)`, `branch(&w->keys[2].key)`): a part of the same constant address, `c2r_key_FN__KEY_OFFSET`.
+   - *An element at an index a parameter holds* (`branch(&keys[n].key)` in an inline function of `n`): the function is copied for each number too, `c2r_key_FN__N` (`m` for a minus), through conversions
+     (a `const unsigned char n`; to `_Bool` 0 or 1, never the number's low byte: `at(5)` patched `keys[5]` where C's address is `keys[1]`, silent) and through calls that pass it on. A number only where an address depends on it, never for an `"i"` operand of its own, which is a const generic; one its function writes is none.
+   - *A call without a number, where the function asks* (hook-index-1229; built as recommended, not ruled by the user): `__builtin_constant_p (n) ? cold (&ovens[n]) : ovens[n].heat == 0` in an inline function of `n`, given a number by one call
+     and by another what stands in memory. The other call was refused, since `cold`'s address has no number there, though nothing would come to it. It has a copy of its own now, `c2r_key_FN__any`, in which `n` is a parameter like
+     any other, every `__builtin_constant_p` of it is 0 and what stands behind that 0 is left out as behind any constant condition (§15.55's `settle`). Only where the question's answer at the call is 0 (§15.56), and only where no statement that needs the
+     number is left in that text, nor in a function it gives the number on to (`any-way?`, read before the copy is asked for); else the call is refused by name as before, and never does a trap stand in the statement's place. The copies for
+     numbers are what they were. A function with a symbol of its own, which gives its parameter on so, has no copies: it is printed for any number (`free-params`). The 0 is c2r's (K3-D4 (a)), and gcc may know the number all the
+     same: of a local written again, an element of a constant table, a loop's step. The copy would then lack a statement, and its row in a table, that gcc's code has. So gcc's object is asked (§15.55), and a call as above is not left without a word (LIMITS has what still is, §15.56 a case of it; key-any-1229; built as recommended, not ruled by the user):
+     - *With the object* the copy is made only where that has no row of the statement for the caller F (`number-known`); else F stays in C by name, with what the object says. A row is a relocation to the object an element of which is chosen, in the section that the statement's text
+       names, with a word at the distance the text gives, before it or after, that holds the place of a label of its code (`asmtext/row`, `accepted/rows`). The assembler may write a symbol of the unit's own as its section and a distance: then every such word counts, whichever object of
+       that section it is of. The row's function is the one whose symbol the place lies in, a clone (`F.part.0`, `F.cold`, `F.constprop.0`) that which it is named for. It counts for F in F itself; in a function between F and the statement; in one from which F is reached by calls, addresses or
+       initializers, which may hold F; in one of the same code, which gcc folded with F: two symbols at one place, or F (or one between) goes to it by a jump or a call that its text doesn't have, or is too short to do more. A row whose place lies in no function that can be told counts too; one in any other function doesn't. A row that F has for another call, with a number, counts as well.
+     - *The object can't tell*, and F stays in C with that reason, where it has a row of the array and no function F (gcc took F into another), where the statement writes no such row in plain words, or where the section isn't data that the program holds.
+     - *An operand that names a local* (`"i" (place)`) is asked for the object that the local's address is made of, where the statement has it for that (*An address a local holds*, above): the row is of a parameter's object, or of the unit's (hook-local-1229; fixture `a64-key-held.c`, mutant `key-held`: the local's name, which no row has, so the object can't tell).
+     - *Without the object* the copy is made, with a line for each call, `F calls FN without a number for its argument I: ..`, and their number in the unit's last line. What such a copy gives on is asked at the call it was made for.
+     - *A function that no call gives a number c2r knows* has no copies: its question is 0 (§15.56), unless a row in gcc's object proves it (*A row as proof* there: then the call hands 1 and the statement is printed), and it is printed once, without the statement. Its calls are asked about all the same (`unasked!`), by its text with that question open, where the statement behind it writes into another section:
+       refused with the object, told without it, as above. A call that gives on its function's own parameter is asked about at that function's calls, unless the function has a symbol of its own. So is a question that a function asks itself, of a local, of what the program
+       holds or of a parameter that any unit may give, where the arm that its 0 leaves out writes a row that names an object of the unit (`unasked-own!`). Before, neither was refused or told.
+       Not every such statement is found: LIMITS has those that are still missing without a word.
+     - *What stands between goes along*: the C shim has copies of the inline functions that F comes to the statement by. Any other on the way, a `static` one that isn't inline, would be called in the Rust, which knows the number no better, so each is refused with F and stays in C beside it (`stays-in-c!`).
+     - Asked of gcc's object of the unit that brought this up, for x86-64: it has no such row for the caller. Fixtures `object-asm-key-any.c`, mutants `key-any`, `key-any-asked`, `key-any-outside` and `key-any-silent`; `object-asm-key-any-reached.c`, mutant `key-any-reached`; and beside
+       gcc's object `a64-key-any-object.c` and `a64-key-any-own.c`, an array of the unit's own and two folded functions, mutants `key-any-unasked`, `key-any-folded`, `key-zero-unasked`, `key-own-unasked` and `key-any-alone`.
+   - *No printed function calls it* (a64-last-1228): where all that call it are refused, no address reaches it, so it stays in C with them; its reason names them (`called by F, not printed`), since nothing of its
+     own is in the way: it is printed as soon as they are. Fixture `a64-key-left.c`, mutant `left-callers`.
+   - A function external, taken by address, or that needs a return address (§15.36) besides: refused by name. A statement whose parameter its function writes keeps the shim's function
+     (`imm-param`), and so does a number's; but for the next.
+   - *A key that the statement itself gives back* (it takes the parameter as an immediate and gives it back in a register, as the address where the object is while the program runs elsewhere than it was linked for; the kernel's `rip_rel_ptr`): the statement alone writes the parameter, as a
+     plain output, and stands once, in the body itself of a function without a label, so what it reads is the call's address. The copy holds the parameter as a local of that address, written after. Given on to another
+     function's key after that, or at a call whose argument is no constant address: refused by name (fixtures `object-asm-key-written.c`, mutant `asm-key-written`, and `object-asm-key-unsure.c`, refused).
+9. *asm goto that gives values in registers or a flag, or takes rbx.* Rust's asm! has no output beside a `label` (E0658). So each way out stores the values itself: at the statement's end, and in a stub for each
+   label, a numeric label of the text's own to which `%lN` and a section's entry point; there rbx is put back, each output is stored through a pointer in an input register of its own, and the
+   stub jumps to the `label` block. The C's stores into the operands' places stand after the statement, before the jump, so a label's code reads them, as gcc 11 and later give them.
+
+Still the shim's: an asm goto with more operands and pointers to its outputs than registers (`register`).
+
+Fixtures `object-fasm.c`, `object-asm-section.c` (its harness survives traps and faults by the tables, replaces instructions and patches a constant), `object-asm-goto.c`, `object-asm-goto-out.c` (a fault's entry
+names a stub), `object-asm-imm.c`, `object-asm-key.c`, `object-asm-key-ptr.c`, `object-asm-key-sum.c`, `object-asm-key-ext.c` and `object-asm-key-deep.c` (refused), `object-asm-key-bool.c` (mutant `key-bool`); mutants `fasm-words asm-text-names
+asm-sym-offset asm-static-mem asm-steady asm-goto-swap asm-goto-fall asm-goto-out asm-key asm-key-one asm-key-num imm-generic imm-generic-value asm-local-addr imm-generic-cast num-sum`.
+
+- **K3-D38, an asm goto's label** (not ruled). (a) The `label` block sets a number, a jump after the statement; (b) the block jumps itself (`break 'l`): one step fewer in the text, but the macro's arguments are a
+  token tree, and a state of the dispatch tier is no block to break out of. *Recommended and taken: (a)*: rustc joins the two jumps when it optimizes.
+- **K3-D39, a number that is a parameter** (not ruled). (a) A const generic; (b) a copy of the function for each call's constants; (c) the shim's function for each. *Recommended and taken: (a)*, (c) for a symbol.
+- **K3-D54, an address that is a parameter** (not ruled). (a) A copy of the function for each address; (b) the shim's function for each (§15.20, K3-D23), as before; (c) a const generic numbering the unit's keys, a `match` in the
+  body: every arm's entry would be emitted. *Recommended and taken: (a)*: it is what gcc's inlining makes, and the names stay readable.
+- **K3-D55, an asm goto's outputs** (not ruled). (a) Stored in the statement on each way out; (b) `asm_goto_with_outputs`, unstable in rustc 1.99.1; (c) the shim's. *Recommended and taken: (a)*; (b) when it is stable:
+  a store and a load fewer.
+- **K3-D40, a static memory operand** (not ruled). (a) By its symbol; (b) by its address in a register as any other. *Recommended and taken: (a)*: it is gcc's own form, and tables of calls to replace need it.
+- **K3-D72, an asm goto out of a cleanup's scope** (not ruled). (a) Refused by name; (b) gcc's own way, the handler not run: a lock left held in silence; (c) the handler run, as a `goto` runs it: another answer than
+  gcc's. *Recommended and taken: (a)*.
+
+### 15.35 An access through a segment: `__seg_gs` and `__seg_fs` in an object (seg-gs-1225)
+
+gcc's named address spaces (doc/c/SPEC.md §5.7) are how a kernel built for several processors keeps each one's copy of a variable: the
+variable is declared in `__seg_gs`, and every read and write of it is one instruction with a `%gs:` operand. The checker dropped the
+word, so c2r's object printed those accesses as plain memory, without a refusal: the section's first contents, no processor's copy.
+
+**The core.** The space is in the C type of each place and pointer (`:c.type`'s qualifiers), as `volatile` is, so `flat.load`,
+`flat.store` and `flat.update` say it without a new operation; `unit.tu` holds `:c.space` when a type of the unit names one, and an executor
+of flat memory refuses by it. No meaning is given to a segment under ci's run or the native back end.
+
+**c2r.** A place in a segment is marked `:seg` (`place-of`). Rust has no pointer into a segment; a printed one keeps its type, `*mut T`,
+and is a number. No such place is dereferenced: a part of an object reached through a pointer is that number plus the checker's offset by
+wrapping steps, for a Rust place projection asserts an object at the address, and address 0 is as good as any here. Each access is one
+call of `c2r_rt` (`gs_load32(p as usize)`), inlined, one instruction:
+
+| C | Rust's `asm!` | what rustc may do |
+|---|---|---|
+| a read | `options(pure, readonly, nostack, preserves_flags)` | join two with no write or barrier between, drop one unused, as gcc a plain read |
+| a volatile read | `options(readonly, nostack, preserves_flags)` | nothing: each is done once |
+| a write, volatile or not | `options(nostack, preserves_flags)` | nothing (more than C asks of a plain one) |
+| `+=`, `++` and their kin | the read, then the write | two instructions, where gcc may use one: C promises no more, and code that needs one instruction writes asm |
+
+An asm statement's memory operand in a segment is printed with its register, `%gs:({x})`, and `%gs:{obj}+8(%rip)` for a file-scope object's (§15.34), as gcc writes it (the plan's `:seg`; with a
+number of bytes on, `%H0` or `8+%0`, the statement is refused: `modifier`); an output in a register is stored there as any value is. In the C shim, declarations
+and outlined parameters keep the word (`resolved-tag`), so gcc writes the prefix. No reference of Rust's and no `Cell` is made of a pointer into a segment (`shared-type?`, `holds-volatile?`).
+
+**Refused by name** (`c2r-space`): a whole structure, a bit-field, an object of 16 bytes and an overflow builtin's result there, which gcc
+moves in pieces of its own choice; and any access in a hosted program, which ci cannot judge.
+
+Fixtures: `object-seg-gs.c`, whose harness points gs at one copy of the unit's section and then at another; its mutants are `seg-plain` (the space lost),
+`seg-offset` (a member's offset lost), `seg-asm` (an asm operand's segment lost) and `seg-volatile` (a volatile read made `pure`: a wait that never ends). `object-seg-null.c` is address 0, and
+`object-seg-refused.c` the refusals. As first written, one fixture of the first two, the Rust gave gcc 15.2.0's own text at opt-level 0, 1 and 2, with as many accesses in its
+assembly (rustc 1.99.1, 2026-12-25; the asm statements were still the C shim's). The judge, `bin/core-kernel c2r-objects-judge seg-gs seg-null seg-refused`, is the oracle tier's.
+
+- **K3-D41, a structure moved whole through a segment** (not ruled). (a) Refused by name; (b) in 8-byte pieces and a tail, as gcc 15.2 does
+  at `-O2`. *Recommended and taken: (a)*, until a unit needs it: C fixes no size of piece, and a copy's padding would need its own care.
+
+### 15.36 The return address and the frame's in an object (kernel-retaddr-1225, asm2-1226)
+
+`__builtin_return_address(0)` was refused c2r-frame unless its value went only to a parameter nobody reads (K3-D26). Rust has no
+word for it. In an object alone (`objects`, §15.19) it is now a parameter, `c2r_ra`, which the function's own symbol fills (`ra-plan`, `ra-items`):
+
+```
+#[unsafe(naked)] #[unsafe(no_mangle)]
+pub extern "C" fn f(_: i32) -> *mut u8 { core::arch::naked_asm!("mov rsi, qword ptr [rsp]", "jmp {body}", body = sym c2r_ra_f) }
+extern "C" fn c2r_ra_f(a: i32, c2r_ra: *mut u8) -> *mut u8 { .. }
+```
+
+- **Why it is right.** At a function's first instruction `[rsp]` is the address its caller's `call` pushed. A naked function has no code of
+  rustc's before that. The value goes into the first integer register the arguments leave (the psABI's classes, `arg-place`) and the
+  body takes it as one more argument. The jump leaves the stack as it was, so the body returns to that caller. Stable since Rust 1.88. Run with rustc
+  1.99.1 at opt-level 0, 1, 2, 3 and s, 1 and 16 codegen units, static and pic: every address the right one.
+- **Where the arguments take all six registers** the address is the body's last word on the stack. The wrapper pushes it, then a copy of the
+  arguments' words that stand there, calls the body, takes them off and returns (`ra-asm`).
+- **A packed structure or union by value** (packed-typed-1228), or one with a packed part. On x86-64 one of up to 16 bytes whose fields all stand at their own alignment, counted from the
+  argument's start, is classed as any other: one register or two. One with a field that does not is on the stack, whatever its size, and takes no register; as a result it comes back through the hidden pointer.
+  The psABI settles that too (3.2.3, the first rule of aggregates): "If the size of an object is larger than eight eightbytes, or it contains unaligned fields, it has class MEMORY"; one of over 16 bytes with no vector
+  goes there by its last rule. c2r asks `eightbytes` (§15.60, 5) for gcc's classes and for rustc's and says the place where they are one. On aarch64 nothing is added: the AAPCS64 has no rule of
+  unaligned fields. A composite of up to 16 bytes goes in one general register or two by its size, from an even one where its natural alignment, the greatest of its members' as they are placed, is 16; `ra-place-aapcs64` said so already.
+  Fixture `object-retaddr-packed.c`: `ra-packed` (always on the stack), `ra-unaligned` (never), `ra-reg`; refused still, a floating member and one aligned over its members, `object-retaddr-packed-refused.c`: `ra-any-member`.
+- **An inline function's** is the address the function it is inlined *into* returns to. So one declared `inline` or always_inline has no address of its own: each
+  caller in the unit passes the one it was given, and a caller that asked for none needs one now. gcc 15.2 does so for always_inline at every
+  level, and for `inline` from -O1 on. Called through its address, or by its symbol from another unit, such a function has its own.
+- **A static function that one call names** is given its caller's too, though nobody declares it inline: gcc inlines it there from -O1 on. The kernel's tracepoints ask so: 526 handlers
+  for perf in 96 of Alpine's units, `perf_trace_X`, each the one caller of a `do_perf_trace_X` that takes the address; none of those stands in gcc's objects (asm2-1226). Given
+  its own, perf would show an address inside the handler for the place the event was raised. *Measured* (gcc 15.2.0, -O1, -O2, -Os and the kernel's options): in a loop, on a cold path, from or into another section, cold,
+  noclone, by or into one of other tracing, sanitizer or stack protector attributes, one in another, by a function whose address alone is taken: inlined. Not: noinline, noipa, `used`, a constructor, another
+  `optimize`, alloca, a label's address in a static, a caller that is itself inlined in two places; where the objects in memory along the way take over 100 bytes with -fconserve-stack, the kernel's, or 256 without, and
+  over 1.4 (11) times those of the function they come to; a caller or a callee of some thousands of instructions. c2r (`called-once`) takes the ones well inside: 100 bytes along the way or none in the one
+  called, 3,000 of its operations for both.
+- **A function that only passes a call on**, one call and nothing else (`forwards?`), external or static, is given its caller's by each call its own unit makes, and its own through its symbol: from -O2 on gcc inlines
+  it wherever its unit calls it. *Measured* (gcc 15.2.0): with up to 8 arguments, the address among them (one of 9, seven loaded from memory, it calls), parameters, constants, addresses and objects' values, called from one, two or six places, at -O2 and with the kernel's options; not at -O1,
+  nor at -Os, where c2r keeps the function's own. The callee is one gcc does not first inline into it: of another unit, noinline, or large (400 operations) and called more than once.
+- **Any other function's** is its own, as gcc gives a noinline one. gcc may still inline a small one that does more, called more than once or external, inside its unit, and gives the outer address there:
+  its choice, by size, and no rule of C's. c2r's value is then an address in the caller, one call further in; `ID.fns.tsv` says so beside the function, with the reason (K3-D77). rustc may also turn the
+  last call of a function into a jump, as gcc does: the callee's address is then its caller's.
+  *How much that is* (asm2-1226, by the debug information of gcc's objects, which names each inlining, the 41 of Alpine's units whose external functions ask): 96 external functions ask, gcc inlines 11 in their
+  own unit, 5 of these only a part of the function itself, which changes nothing. Of the other six two pass a call on (above), of two nothing takes the address (lock debugging, off there), and two give it to the text
+  of a panic. One static function called twice is left (`kmalloc_pfmemalloc`): its address goes to an allocation's trace event, and to its record where slab debugging is switched on. Nothing decides by it. A limit, not a rule.
+  The count is of the units whose own C file asks; one that asks only through a header's inline function is not in it, but for the handlers for perf, counted in all.
+- **`_THIS_IP_`** of x86 is an `lea` of the place it stands in, an asm statement as any (§15.32): right without a rule, in the function rustc puts it in.
+- **The frame's address**, `__builtin_frame_address(0)`, is had the same way, by the same rules of whose it is. The wrapper makes the frame as gcc's function does and hands the body its place, `c2r_fa`:
+  `push rbp`, `mov rsi, rsp`, `call {body}`, `pop rbp`, `ret`. So the two words there are gcc's: the caller's rbp, and the return address after it, where a function that asks for both reads it. The body is called,
+  not jumped to: the words stand until it returns. What it does not say: where rustc puts the body's own objects, which are below that frame as gcc's are, but not in it. Mutant `fa-place` (one word on).
+- **The caller's frame**, `__builtin_frame_address(1)`, is the word its own frame begins with, on both machines (gcc 15.2's code for aarch64 and psABI's chain), where the unit keeps a frame pointer
+  in every function (`-fno-omit-frame-pointer`, arm64's kernel): `(c2r_fa as *mut *mut u8).read()`. Without that option the word is any value, and the function is refused as before; so is a further level.
+  What it does not say: a caller of the Rust's that asks for its own frame too has two, its wrapper's and its body's, and its callee's caller is the body: the two addresses, one with gcc, differ.
+  A walk along the chain meets both. rustc keeps frame pointers by `-C force-frame-pointers=yes`. Fixture `object-retaddr-chain.c`, mutant `frame-chain` (c2r-hosted-noted-1226).
+- **A variadic function's** (retaddr-weak-1227). Every register an argument may come in is its `...`'s, so the address has none to go in as long as the body reads them itself. The entry does it instead
+  (`ra-va-asm`), as the first lines of gcc's function do: the registers that no named argument took go to their save area, a `va_list` of the ABI is made over them and the stack, and the body is called with its named
+  arguments, `c2r_ra`, and `c2r_va: core::ffi::VaList` in the place of `c2r_va: ...`, so that its text is any variadic function's. The entry has the C's signature, `unsafe extern "C" fn f(_: i32, _: ...)`.
+  x86-64: 176 bytes of save area, the floating registers saved where `al` says that there are some, and never under `-mno-sse`; aarch64: x0 to x7 beside the frame record, no floating register (its units are
+  `-mgeneral-regs-only`), the address signed in the record (`pac-ret`) and bare for the body, which is what gcc's builtin gives. A function that starts its list is never inlined by gcc, not even an `inline` one (15.2.0, both ways
+  seen: with `va_start` it stays, without it goes), so its address is always its own. Seen here: the printed entries for aarch64, assembled by gcc and linked with bodies in C that take the two parameters, give the
+  fixture's lines. *Unseen by rustc*, both machines; x86-64's entry unseen by any assembler.
+- **The attributes.** The section stands on both, so no reference crosses from .text to .init.text. A naked function takes no inline hint and no `cold`: those stand on the body.
+- **Refused c2r-frame, by name:** a level other than the constant 0, of either (but the caller's frame, above); the rest of the frame's builtins; in a
+  variadic function the frame's address, the return address where the named arguments leave no two registers or stand on the stack, and in one that never starts its list, `inline` or `static` (gcc may inline
+  it); an argument whose place c2r does not say (a structure of up to 16 bytes with a floating member, one empty or
+  over-aligned, a long double, two words with one register left); an inline function that calls itself; a nested function.
+- **With assembly.** A statement printed as `asm!` in its function (§15.32) is code as any other: a frame's builtin in its operand is an operation, so the address is `c2r_ra` there and the rest
+  refused `c2r-frame`. A function that a statement's text names (§15.34), an inline one too, is called by its symbol, so it has a wrapper, and its address is the one after that call.
+  A statement no rule covers is the C shim's still. An internal function (inline or not) with such a one that asks for its address keeps its Rust, that statement outlined (§15.18): the shim calls
+  what it holds from a wrapper of its own, whose address it would be. One whose shim statement names one of these builtins in an operand, which no
+  operation of the C's holds, is refused (`c2r-frame`, `c2r-asm`): it was printed so, a wrong value. An external function the shim holds whole is gcc's, its address its own.
+- **With an immediate that is a parameter** (§15.34, 6): an inline function takes the address beside its const generics. One that needs a wrapper is refused `c2r-frame`: a const generic is in no register.
+
+**What the kernel uses it for** (7.3.11, the demo's configuration, 538 units followed by a script through their headers and macros): 79 functions of 19 units
+ask for it by themselves. No use compares it or jumps through it. It is printed (`%pS`) or kept to be printed in memblock, mempool, slab_common, vmalloc and ioremap; handed to
+the allocator as its caller, which SLUB_TINY never reads; given to lockdep, tracing and profiling, all compiled out; and mixed into the entropy pool in
+random.c when an interrupt has no registers. So the kernel would run with a value that is not exact; c2r gives the exact one.
+
+Fixtures, each address compared with a label after the call or with the ends of the caller's section:
+
+- `object-retaddr.c`, mutants `ra-own` (an inline function's its own) and `ra-reg` (the register or the word before it);
+- `-forward.c`, functions that only pass a call on, at -O2, and one that does more: `ra-forward` (each its own);
+- `-once.c`, the static functions called once, a tracepoint's handler among them, and five kinds gcc keeps apart: `ra-once` (each its own);
+- `-stack.c`, the stack's alignment at the body's call and the results it returns: `ra-pad`, `ra-reg`;
+- `object-frame-address.c`, the frame's: with a register left, with none, with words on the stack, both addresses in one function: `fa-place`, `ra-own`, `ra-pad`;
+- `-inplace.c`, assembly printed in place, a builtin in its operand, a function its text names: `ra-own`; `-imm.c`, the const generics: `imm-generic-value`;
+- `-asm.c` and `-operand.c`, assembly that is the shim's (`c2r-asm: shim`): `ra-shim` (held all the same, the wrapper's address);
+- `-refs.c`, a wrapper under `C2R_REFS=1` (§15.7.2), whose function keeps the C's parameters, for a slice takes two registers where the C's pointer takes one: `ra-refs`;
+- `-variadic.c` and, for aarch64, `a64-retaddr-variadic.c`, the address and every argument of the `...`: `ra-va-own` (the entry's own address), `ra-va-late` (the list one register late);
+- the refusals: `-level.c`, `-frame.c`, `-variadic-refused.c`, `-held.c`, `-operand.c`, `-imm-own.c`.
+
+- **K3-D42, how the address is had** (not ruled). (a) The naked wrapper; (b) a wrapper in the C shim, `return c2r_ra_f(.., __builtin_return_address(0))`: right for
+  every argument, and gcc's code in each such function; (c) inline assembly that reads the frame pointer: the kernel keeps none (-fomit-frame-pointer). *Recommended and taken: (a).* (b) stays the way for a function (a) refuses by its registers.
+- **A variadic function's address** (built as recommended, not ruled). (a) The entry makes the list and calls the body; (b) the address in a register that no argument uses (r11, x16), read by the body's first statement: nothing keeps
+  rustc's own first lines from using it; (c) on x86-64 the word before the list's stack arguments, which is the return address: aarch64 has no such word. *Recommended and taken: (a).*
+- **K3-D77, whose address where gcc chooses** (not ruled). (a) The caller's where gcc 15.2 surely inlines, by the measured limits (called once; from -O2 on, one that only passes a call on), else the function's own, and said; (b) refused where it is not sure: a
+  function would stay C for an address that is only shown; (c) always its own, as until now. *Recommended and built: (a).*
+- **K3-D53, a frame's address** (not ruled). (a) The wrapper makes gcc's frame and calls the body; (b) the wrapper hands over the stack pointer less a word and jumps: an instruction or two fewer, but the word there is
+  not the caller's rbp; (c) the address of a local of the body's: some address on the stack, none that says where the return address is. *Recommended and taken: (a)*: every word a reader may look at is gcc's.
+- **K3-D43, a `static` function without `inline`** (not ruled). (a) Its own address; (b) its caller's, as gcc -Os often gives. *Recommended and taken: (a)*: it holds whatever the size. Two kinds have their caller's since, where
+  gcc surely inlines: one that one call names, and one that only passes a call on (above; K3-D77).
+
+- **The unit's options in a wrapper** (kernel-bodies-read-1226). rustc makes nothing of its own there, so `-Z cf-protection` and `-Z function-return` do not reach it. Under `-fcf-protection=branch` (or `full`) its first
+  line is `endbr64`, and under `-mfunction-return=thunk-extern` its `ret` is `jmp __x86_return_thunk`, as in gcc's code. A static function no address of which is taken has the `endbr64` too, where gcc leaves it out: four bytes.
+  Fixture `object-retaddr-options.c`, mutant `ra-options`.
+- **Room before the entry** (naked-1229). Under `-fpatchable-function-entry=N,M` gcc writes M one-byte `nop`s before each function's label; Linux writes its call thunks there, and leaves a call without one where it finds anything else. `-Z patchable-function-entry` reaches no naked
+  function, and none can say it itself: rustc writes the label before its lines. Nor does an item of bytes before it hold: LLVM prints the unit's module assembly in an order of its own (rustc 1.99.1). So on x86-64, where M is more than 0, a wrapper is one `global_asm!` item (`entry-items`):
+  the section, a multiple of 16 (or of what `-falign-functions` asks, if that is more), the M bytes (those of the function's own `patchable_function_entry (N, M)` where it has one; C2R_FAULT `ra-room-own`), the label, `.type`, the same lines, `.size`, then the row that gcc and rustc write for each function too: where the M bytes begin, 8 bytes in `__patchable_function_entries`, a section linked to the function's own (`"awo"`), of which the kernel's objtool makes the symbol `__pfx_NAME` and the bytes' unwind data (C2R_FAULT `ra-row`); the label in quotes, for a function called `st` or `cl` is a register there and rustc then names no line (krev's finding; C2R_FAULT `ra-bare`). Beside it stands an extern declaration, `safe fn` for a function that is no unsafe one, for the unit's own calls; so rustc makes no symbol of it. The label is the C's name: global as the C's
+  is, or local for a static function, as in gcc's object, where a naked one had a mangled name. A weak one's is `NAME.c2r_weak` as before (`#[link_name]`). In a crate for several units (`arbace.kernel.c2r.crate`) such a declaration stays in the unit whose assembly makes the
+  function (C2R_FAULT `share-made`). Without that option every text is as it was, byte for byte. Mutant `ra-room`.
+- **What a wrapper wrote, cleared** (naked-1229). Under `-fzero-call-used-regs=used-gpr`, the last of its kind, a wrapper that returns itself clears before that the registers it wrote (`cleared`): the one the frame's address went in, r11, a variadic one's two and r11, and rdi in the
+  entry that moves the stack (§15.71). Not a result's: rdx where the result has two words. One that ends in a jump clears nothing: what it wrote is an argument on its way, the body's to clear. No pass of LLVM's reaches these lines, so without it a function gave
+  its caller an address of the stack. aarch64: the same, written `mov xN, 0`. What the body itself leaves in a register is rustc's code, as in every
+  function (LIMITS, `-fzero-call-used-regs=`): one that takes the frame's address from its stack word may leave it in rcx. Fixture `object-retaddr-room.c` for both, mutants `ra-clear`, `ra-clear-result`.
+
+**K3-D91, what a wrapper leaves in registers** (the kernel demo's H-D7; to clear them is the ruling of 2026-12-29, 07:42 UTC, as the coordinator passed it on). (a) Cleared as above where the options ask it; (b) left, and named. *Built: (a)*; `C2R_KEEP_REGS=1` gives (b).
+
+**Limits.** Both machines (aarch64's lines: §15.69). A wrapper is its few instructions alone: no call to `__fentry__` for ftrace, and a plain `ret` under the other spellings of `-mfunction-return`. Of `-fpatchable-function-entry=N,M` it has the M bytes before the entry on x86-64 alone,
+with their row, not the N-M after it; aarch64's has none of these. The entry that moves the stack has no room before it in a function of no named section, where it is generic over a closure (§15.71). A driver that takes the object by
+`--emit obj=FILE` keeps codegen-units=1, as the demo's does: a static wrapper's label is local to the object.
+
+### 15.37 Which definitions make a symbol: inline's kinds in an object (asm1-1226)
+
+A function of external linkage that its unit defines only inline has no symbol in gcc's object, and had `#[no_mangle]` in c2r's: two units of a header with such a
+function did not link. c2r now asks ci's own rule (`arbace.c.build`'s `inline-only-rows`, from gcc 15.2's merge_decls) over all file-scope declarations of the name, those of the unit's headers too:
+
+- under C99, a definition whose every declaration is `inline` and none `extern`; under GNU's rule (the attribute `gnu_inline` on any declaration, `-fgnu89-inline`, a
+  standard before C99) an `extern inline` definition, unless another declaration is `inline` without `extern` or the definition is not inline. The word `inline` alone decides nothing;
+- such a function is private in Rust, `c2r_inline_NAME`, `#[inline(always)]`: no second copy of it is to stand in the object. A call takes it;
+- its address, in a table too, is the external definition's, an `extern` declaration under its C name; so is a call gcc does not inline: its own, or one of a
+  `noinline` function (but under `gnu_inline`, which gcc 15.2 inlines all the same, measured);
+- in the C shim it has an entry of its own name (`c2r_asm_U_NAME`), as an internal one has: its own symbol does not exist;
+- an `extern inline` the unit then defines again is dropped for the second, under gnu89 without the attribute too.
+
+Fixtures `object-inline.c` and `object-inline89.c`: the harness is the second unit, whose definitions answer otherwise, so the run tells whose was reached; `c2r-same-undef` compares the
+undefined symbols too. Mutants `inline-export` (exported as before), `inline-address` (the private one's address), `inline-unit` (each header asked alone).
+`bin/core-kernel c2r-objects-symbols LIST OUT [LISTED]` asks of printed units what the judge asks of a fixture: the Rust object with its shim's defines global what gcc's does, by name and binding.
+A name that the Rust's object alone leaves undefined fails the unit (accepted-1228: it was named beside an `ok`), but for those of LISTED, lines `ID NAME`, ID `*` for each unit. A LIST of no unit, or with two of one ID, ends with a word and a status, here and in `c2r-objects` and `kernel-gcc-objects`; the last unit's line needs no line feed; and a unit
+refused before anything of it is read leaves no text of an earlier run. Their cases, each beside its planted fault: `bin/core-kernel c2r-objects-list-cases`.
+Nothing compared is a fault by its name in the judges too (c2r-lists-1228): `c2r-abi-probe`'s LIST and controls; `c2r-objects-a64`, whose fixtures, harnesses and objects are those of `test/core/kernel/a64-fixtures.tsv`, both ways,
+and whose `--gcc` wants a plan for each statement; an ID that has no fixture; `c2r-objects-mutants` over fixtures of no control. A control counts only where its fixture was right without it.
+
+- **Known difference.** Where C leaves the choice open (C17 6.7.4p7), a call gcc's heuristics send to the external definition takes the inline body here.
+
+### 15.38 A refused function left to the C, in an object (kpartial-1226)
+
+Off by default; `C2R_LEAVE=1` turns it on, for an object alone (`c2r-objects`): one function c2r refuses then costs the unit that function, not the whole. Without it every
+unit is refused as before. A function refused, by a class or as not yet printed, is left to the C and the unit translated again, until no further one is refused. Its row in
+`ID.fns.tsv` says rung `C` with the refusal's class and reason, where a function the shim holds for its asm statements says `C` and `shim:CLASS` (§15.64); such a unit is in part, N of M functions in C. c2r says so of
+every unit. `c2r: ID: ok, whole`: nothing of the unit stands in the C shim. `ok, all functions in Rust; in C: ..`: the shim holds statics or asm statements. `ok, in part: N of M functions stay in C`, and `; in C: ..` where it holds such besides. After `in C:` each is
+named with its reason, `the static NAME: REASON`, `the statement in FUNCTION: REASON`, those of one reason together, a count and up to four names: `6 statements in a, b, c, d and 1 more: REASON`. The row's second column is `ok` for all of them (fixtures `object-left-rounds.c`, mutant `part-silent`, and
+`object-statements-told.c`, mutant `left-statements`: a unit with statements in C passes for whole). Until x86-rest-1229 a unit with a static or a statement in C was called whole too, and nothing was said of the statements.
+*The table* `OUT/ID.left.tsv` holds the same, a row each: KIND (`function`, `static`, `statement`), NAME (a statement's: its function's), REASON, a function's with its class (`left-rows`). It is written for every unit that is printed, empty where the shim holds nothing: a missing table says nothing of the unit.
+A shim that no row explains gets a row that says so. The judges ask of each fixture printed that the table is there, is empty where there is no C shim and nowhere else, and that the line says `whole` then alone (`c2r_left_agrees`, its cases among `c2r-objects-list-cases`); a fixture's line `c2r-in-c` names its rows.
+
+- **The function.** Its text goes into the shim as written, under its own name and linkage. An external one is reached by its symbol. An internal one has a hidden alias
+  `c2r_asm_U_NAME`, which the Rust calls and whose address it takes: one function and one address, whoever compares, and variable arguments pass.
+  A function declared by a type's name alone (`extern __typeof__(f) g;`) is declared in the shim as written, where a function of the shim's
+  names it, and the function its type names with it (fixture `object-typeof-fn.c`, mutant `shim-typeof-fn`). A function a type at file scope names, of no prototype in the unit (an array's size by a macro whose
+  other branch calls it), is declared at its definition's place, as the definition is: such a type calls nothing. In a program that is no object it keeps the shim empty, by name, as before (§15.18, 15; mutant `shim-type-fn`).
+- **What it calls.** A function the shim holds is there already. An external one the Rust defines is declared at its definition's place. An internal one is copied when it is
+  inline, holds no static and nothing takes its address, as gcc's inlining copies it; any other is the Rust's, `extern "C"` under a symbol of c2r's (`c2r_rs_U_NAME`), by which the
+  shim declares it.
+  One of a `long double` or another value gcc and rustc pass in different places is left to the C too, as an external one is (fixture `object-left-callee.c`, mutant `left-callee`;
+  musl's erfl gave nan).
+  A function or an object that the text names in a branch alone which a constant leaves out (`sizeof x == 4 ? f(x) : g(x)`) is declared external: no operation names it, but gcc
+  reads it. Where the condition is one gcc decides later (`__builtin_constant_p`), it needs its body: §15.81. So is a function whose type a kept declaration takes (`extern __typeof__(dummy) _fini;`), and a type defined in the declaration of an object the shim leaves out stands in
+  an `extern` of no object (fixture `object-shim-names.c`, mutants `shim-dead-names`, `shim-dead-decl` (what a
+  declaration in such a branch names in its type or an attribute, `cleanup(f)`), `shim-typeof-def`, `shim-tag-lost`; 29 of musl's 140 shims did not compile).
+  So does such a type that only an outlined statement's function names (§15.18), one defined within another's definition, and one that a type so kept holds: the shim named a type it did not hold (fixture `object-asm-tag.c`, mutant `shim-tag-stmt`).
+  A parameter that is a pointer to a `va_list` is `*mut VaList` in the Rust's declaration, as the calls give it (fixture `object-shim-va-ptr.c`, mutant `shim-va-ptr`).
+- **What it shares.** Never a second object. An external object is the Rust's, by its symbol. An internal one is the shim's, by its alias (§15.18, item 13), but one whose
+  initializer names a function or an object stays the Rust's, `static mut` under a symbol of c2r's.
+- **What stays the unit's refusal, by name** (`not left to the C: ...`): `main`, a constructor or a destructor, a nested function or one holding one, one naming a thread-local
+  object or an external one with an attribute the Rust static does not carry, one whose asm text names an internal function or object the Rust defines, one whose return address is its caller's (inline, §15.36) or that calls such a one not copied, one whose address is taken and a parameter of which is an asm immediate. And every refusal that is no function's: of a type or a
+  static the Rust uses.
+- **A compile-time assertion** (a call of a function declared with the attribute `error`) in a function left is gcc's to decide in that function's own body. One it cannot decide without a caller's
+  constants makes gcc refuse the shim, an error and never a silent difference.
+
+Fixture `object-leave.c`: refused functions, external, internal, of variable arguments and with a struct by value, that call printed ones, are called by them, share statics with
+them and have their addresses compared on both sides; gcc's object is the judge. Mutants `shim-static-dup` (the Rust's own copy of a shared static), `left-wrapper` (an entry
+that calls the function in place of its alias: another address) and `left-inline` (an alias of an `extern inline` one, which gcc refuses). The judge now raises a mutant of a fixture with a `c2r-switch` under that switch, and one not printed there fails.
+
+- **What the two texts say of one thing** (a reading, 2026-12-26; fixture `object-leave-shared.c`, a mutant each; each fault had cost the link or the shim's compilation, none was silent).
+  - The names `c2r_obj_`, `c2r_asm_`, `c2r_rs_`, `c2r_stmt_` and `c2r_imm_` are global in the image, so their digest is of the unit's ID and its file's name; it was of the
+    file's name alone, which hundreds of the kernel's files share (`unit-digest`).
+  - An array the shim only declares has the length the unit gives it: its initializer is the Rust's, and `sizeof` asks (`shim-lengths`).
+  - An object whose declaration defines its type has an alias of its `typeof`, no second definition of the type (`alias-record`). A declaration of several names that
+    defines a type is taken name by name, the type in an `extern` of no object (`shim-group`): as one text it defined in the shim every name of it, the Rust's too, and gave none an alias.
+  - An inline definition without a symbol (§15.37) is called through a wrapper, no alias, which gcc refuses, and its address is the external definition's (`left-inline`); one of
+    variable arguments is refused by name.
+  - A function declared by a typedef's name (`static fn_t f;`) and defined by the Rust is declared without `static` (`left-typedef`,
+    object-leave-shared.c, by the shim's text): gcc takes the `static` one with a warning, "used but never defined", which stops a kernel built with -Werror.
+- **The order in a section** is §15.62's.
+
+- **Decisions, not ruled.** The option's name and that it is off by default in `c2r-objects`; an alias where §15.12's shim has a wrapper; inline callees copied, others exported;
+  functions "not yet" printed left as well as those of a named class.
+
+**How often a unit is printed** (kernel-random-2-1226). A round is the whole unit's printing, so its cost is the unit's times the rounds. Functions refused for reasons of their own are all refused in the first round, and the second prints the rest.
+A layout refused left the structure's members in the round's memo (§15.3), so that one function a round was refused, and the unit was printed once more for each function that used the structure: a random unit of 42 such functions had not
+ended after 900 s; it is printed in 2 rounds now. c2r says `c2r: ID: printed in N rounds` where N is over 1, and a fixture's line `/* c2r-rounds: N */` holds it to that number. Fixture `object-left-rounds.c`: 2 rounds, 5 under the mutant
+`layout-memo`.
+
+**A structure whose layout Rust cannot give** (kernel-random-2-1226; built as recommended, not ruled by the user). Its refusal was the unit's wherever a function only named a pointer to it. Under C2R_LEAVE the Rust
+now has it as an opaque type, `#[repr(C, align(A))] struct S { c2r_opaque: [u8; N] }`, N and A the checker's, both asserted. The Rust may hold, pass, compare and convert a pointer to it, take a member's address in
+an outer structure, and name it in a function's type; an offset or a size it needs is C's constant.
+
+- **What needs more is the C shim's**, each function by name (`opaque-use!` and `struct-members`): a member; a value or an object of the type, or of one that holds it (an argument, a result, a copy, a local); an
+  element of an array of it; a step of a pointer over it, or the difference of two. A static of it that the unit defines is the shim's too, its C initializer with it.
+- **A structure that holds one** keeps its layout where the opaque member has the right place in it, and its other members are the Rust's to read; else it is opaque itself. It is never the Rust's by value: rustc
+  would class bytes where gcc classes the members.
+- **No copy.** The type is not `Copy` unless a printed structure holds it, so rustc refuses a copy c2r would miss.
+- A static's initializer in the Rust may still name the address of an element, `&many[1]`, which Rust counts by its own size, the asserted one.
+- **A union with an unnamed bit-field** (kernel-arm64-c2r-1226): C writes one for room, so that a pointer takes eight bytes on a 32-bit machine too. No name reaches the field, so the Rust union leaves it out (`without-room`) where the named
+  members, pointers and integers alone, have the union's size and alignment without it; so the layout is C's by the assertions, as any union's. Where the field gives either, where a member is of another type (its registers by value could
+  be others) and for a union's named bit-field the refusal stands, "a union's bit-field". Built as recommended, not ruled by the user. Fixture `object-union-room.c`, mutant `union-room`; for aarch64, where the field aligns the union as
+  a named one would, `a64-layout.c` and `a64-refused.c` (`tall_read`, which x86-64 prints).
+- The BTF is made from the C (doc/core/BTF.md), so it describes the C type.
+
+Without C2R_LEAVE nothing changes. Fixtures `object-opaque.c` (container_of, outer structures, one of alignment 1; mutants `opaque-size`, a byte short, which the assertion refuses, and `opaque-use`, no use refused) and
+`object-opaque-null.c` (mutant `opaque-none`, the unit lost as before). A fixture's line `/* c2r-left: NAMES */` says which functions the shim holds.
+
+### 15.39 The statics a unit's others don't pay for: arrays of none, constant pointers, conditionals, a section's ends, transparent unions (kstatics-1226)
+
+Five shapes a survey of the Linux kernel's units found, of C in general, and the rule behind the first three.
+
+1. **An array of 0 elements** (GNU's `T a[0]`, `T a[] = { }`) is `[T; 0]`: size 0, T's alignment, an address. An element is reached through the address, as
+   a flexible member's is. An array of no size (`extern T a[]`, incomplete) stays what it was. Fixture `object-array-of-none.c`, mutant `array-of-none`.
+2. **A constant integer cast to a pointer** (`(void *) 0x300`, moved by a constant, cast on, back to an integer or a `_Bool` in a file scope's initializer) is a constant
+   (`:cptr`, its 64 bits): `0x300 as usize as *mut T`, which rustc takes in a static. To a function pointer it is none (rustc wants a function there): an image's since x86-rest-1229 (§15.80), and rule 6 where a static can be none,
+   by an explicit cast or by the member's type (`.f = (void *)0xdead..`, bpf-core-1227: rustc's E0080, "expected a function pointer"); the number 0 is `None`. A block's static of one refuses its function by
+   name. Not a name of the assembly's at that address, `.set NAME, NUMBER`, declared as a function (asked, 2026-12-27): GNU ld 2.45.1 leaves its word alone, by `-r` and by arm64's `-shared -Bsymbolic --no-apply-dynamic-relocs`, with no
+   R_AARCH64_RELATIVE; but LLVM 23.1.5's data layout for aarch64 says of every function that its address is a multiple of 4 (`Fn32`), which such a number need not be: its `opt -O2` folds `(u64)f == 123` to false for a function `f` it only has declared; and the tool
+   that lists a relocatable x86-64 kernel's relocations stops at one against an absolute symbol it has no name of. In the shim the word is gcc's own `.quad NUMBER`. A program that makes such a pointer while it runs is
+   as before. No static of c2r's has a Rust reference in its type, so none is made of a number. Fixtures `object-number-fn.c`, `object-number-fn-block.c`, mutant `fn-number`.
+   Two such compared, a null pointer among them, and `!` of one are a constant, by their 64 bits unsigned, as gcc folds them (`((void *) -1) < (void *) 1`, by which a table's row says whether its type is signed). Fixture `object-pointer-constant.c`,
+   mutants `static-cptr` and `cptr-cmp`.
+   The address of an element at a constant index of an array whose length the unit does not know (`extern const int limits[]; .. &limits[3]`), or of a member of one, had a way of its own here;
+   rule 8's second kind gives the same address, and is the one way now: `(&raw mut limits).wrapping_byte_add(12) as *mut i32`. Fixture `object-unsized-element.c`, mutant `static-parts`.
+   An address held as a number and moved by a constant (`(unsigned long)&x + 8`) is that address moved by the bytes (`iptr-move`): the object is an `AddrWord` (§15.20), as without the
+   constant; back in a pointer it is the pointer. As a member or an element it is §15.80's. Fixture `object-word-offset.c`,
+   mutants `word-move`, `word-still`.
+3. **A conditional of a constant condition** in a file scope's initializer (`0 ? &x : (void *) 0`) is the arm the condition chooses; the other is not read, and what it names is no symbol
+   of the object's, as in gcc's. A block's static keeps the refusal by name, but for a number (rule 8). Fixture `object-static-conditional.c`, mutant `static-arm`.
+4. **`__start_SEC` and `__stop_SEC`** are external symbols in an object, where the section and the reference are what gcc's are and the system's linker names
+   the ends. A hosted program keeps the refusal (§15.20: ci's lowering lays out no section of the crate's). Fixture `object-section-ends.c`, mutant `section-bound-object`.
+5. **An argument of a transparent union's parameter**, and GNU's cast to a union (`to-union`): the union's literal with the member of the value's type; else, for a pointer or
+   the constant 0, the first member that is a pointer, as ci's builder takes it. A union of no such member is refused by name. Fixture `object-transparent-union.c`, mutants
+   `transparent-union` and `union-null`.
+6. **A static c2r can't write costs the unit that static** (not ruled; an object's alone). `static-form`'s refusal is noted by the static's name and the unit printed once more
+   (`translate-program`, `*c-statics*`) with that object's C in the shim, as written: an internal one through its alias `c2r_obj_U_NAME` (§15.18, 865-D5), an
+   external one by its symbol, `extern` in the Rust. The objects its initializer or its type names go with it, an internal one held too, an external one declared; a function of the
+   unit's stays the Rust's, an internal one under §15.38's symbol `c2r_rs_U_NAME`, by which the shim declares it. What the shim may not hold
+   keeps the unit refused, `(static NAME)` and both reasons: a thread's object, an initializer naming a function
+   of no prototype and no definition in the unit. Fixture `object-static-alone.c`, mutant `static-alone` (one static's refusal is all of the unit's).
+   The shim names them in a line, `/* c2r-statics: NAMES */`, and the judge holds a fixture to its own such line, so that no fault passes by the shim's taking
+   the static; an over-aligned object of a walked section (`over-length`, §15.20) is one of them now. The unit's line names each of them, `; in C: the static NAME: REASON, 2 statics THIS, THAT: REASON` (`left-rows`, `left-told`; §15.38), whatever the reason, a table's (rule 7) being that a function in C names it;
+   the status stays `ok` where no function is in C, and `objects.tsv` counts them in its 23rd column, STATICS, after INLINED, the 22nd. An object that the shim holds only because a function left there uses it is not among them: the Rust has a form of it. Fixture a64-statics-told.c, mutant `static-silent` (the first isn't told).
+   gcc reads such an initializer whole, as it does a function's text (§15.38): what it names in an arm that a constant leaves out (`__builtin_constant_p (40) ? 5 : log_in (40)`), and what the object's own type names, is declared at its definition's
+   place too, a function by its prototype, an object `extern`; gcc makes no reference of it, and one that stands under no such condition is refused by name (shim-init-1227: an arm64 unit's shim was no C, and nothing said so). Fixture `object-shim-init.c`,
+   mutant `shim-dead-init`. Last, each function's and object's text in a shim is asked for the unit's names: one that nothing declares before it there refuses the unit, `the C shim's F names N, which nothing declares there`. A header of the
+   system's stays an `#include` in the shim, and what it declares counts as declared from there on (`abs` of stdlib.h in a held function's `typeof`: refused from 12-27 to 12-28; mutant `shim-header`,
+   fixtures c2r-asm-held-types.c and c2r-shim-header.c). That is a check of names, no
+   compiler: types, labels and a macro's own names are not asked.
+7. **A constant table that the C reads is the C's** (chn-1227; as asked by a finding of main's, not ruled by the user). Under §15.38 a function left to the C named an internal object
+   whose initializer names a function or an object by the Rust's symbol, and gcc could not see what stands in it: a call through a table's row was not made in its place, and a
+   `__builtin_constant_p` behind it was answered no where the whole C says yes; silent. So such an object of const type, named by a function the shim holds or copies or by another such table, has
+   its C in the shim, listed in the `c2r-statics` line, and the Rust reads it by its symbol. What it points to stays where it is, declared by a symbol: a function, an object the program writes. One whose
+   initializer names nothing was the shim's before (§15.18). Still the Rust's: one of a walked section, whose place counts; a thread's; one whose initializer names a function of no prototype,
+   or an inline definition that the shim copies. Of 50 kernel units for arm64, 17 of them with functions in C, one static moves, of kernel/events/core: `perf_fops`. Fixture `object-table-left.c`, mutant `table-rust`; `object-sites-wary.c`'s
+   by_table. Asked of gcc 15.2.0 for aarch64 at -O2: function by function, the shim calls the warned function where the whole C does.
+8. **What gcc folds in a static's initializer is a constant** (static-swapped-1228; built as recommended, not ruled by the user). C asks for a constant expression there and gcc's object holds its bytes, so
+   c2r's static holds the same, or its C stays in the shim by name (rule 6). Two kinds had stood in the C for no other reason than that c2r computed them as a function's text does:
+   - *A number the checker folded* (`folded`): an operation of an integer's type whose value `arbace.c.check` knows is that value, whatever is under it: a builtin of constants (`__builtin_bswap16 (0x5a17)`,
+     `__builtin_ctz`, `clz`, `ffs`, `popcount`, `parity`, `clrsb`, `abs`, `OP_overflow_p`), what is computed of one (`3 * __builtin_ctz (40)`), a `?:` whose other arm has no value, an offset
+     (`(unsigned long) &((struct s *) 0)->m`, which is no `AddrWord` then). The checker's value is what an array's length and a static assertion go by already; c2r works out no builtin a second time. Where its own arithmetic, its comparisons, its conversions or a member's offset
+     give the number too, the two are held side by side (`agreed`) and two that differ are a refusal by name. Fixture `object-static-folded.c`, mutants `static-folded` and `static-agreed`.
+   - *A place of an object, reached through a constant pointer* (`static-op`): c2r keeps with each address the object and the bytes from its start (`where-of`). `(&a)->m`, `&(*&a).m[2]`, `((struct t *) &a.m)->n`,
+     an element of an array of no known length and a member of one are `(&raw mut a).wrapping_byte_add(N)`, which rustc relocates as gcc does (`a+N`); from a null pointer or a number, `&((struct s *) 0)->m[2]`, the pointer is that
+     number, N. The distance of two places of one object, as pointers or cast to integers of 64 bits, and their order, are numbers; a constant pointer under `?:`, `&&` and `||` is true or false. Fixture `object-static-parts.c`, mutants `static-parts` and `static-where`.
+   - *A `?:` of two arms that are one constant* (`same-constant?`: the same number, the same object at the same byte, the same function) is that constant, whatever its condition says, as long as the condition does nothing:
+     `f == (fn *) 0 ? f : f`. Whether an address may be null is not asked: `-fno-delete-null-pointer-checks` and a weak function would each have an answer of their own. Two arms that differ under such a
+     condition are refused by name. Fixture `object-static-arms.c`, mutant `static-arms`.
+   A block's static is computed so again where it is no constant yet, the elements of a list one by one, beside the `static const` numbers of its block (§15.3; `known-init`). Fixture `object-static-again.c`, mutant `static-again`.
+   A function's own text is printed as before. What gcc folds beyond this is refused by name (LIMITS): an object's address against null, a character of a string, an index below 0, a part of a compound literal through its address.
+
+### 15.40 An object's text read without what the object cannot hold (kspeed-1226)
+
+A kernel unit's preprocessed text is 0.4 to 5 MB: 1,300 to 20,000 file-scope items, of which c2r prints what the unit's own functions reach. The others were read,
+checked and raised, then dropped (`own-part`, `reachable`). They were nine tenths of the cost and changed no byte.
+
+**The rule** (`arbace.kernel.c2r.reach`, on tokens, before the parse). An item, a function's definition or a declaration, can be left out only when its whole spelling is one of a
+short list of forms; everything else is kept, with all it spells. TYPE is type words, one name, or `struct`, `union` or `enum` with a tag, a body or both; qualifiers aside.
+
+| form | not on the list, so kept |
+|---|---|
+| `struct T { ... };` `struct T;` `enum { ... };` | `struct T { ... } x;` |
+| `typedef TYPE *NAME[N];` `typedef TYPE (*NAME)(...);` `typedef TYPE NAME(...);` | two names; a TYPE by `typeof` (it may give the operand's record its only name) |
+| `TYPE *NAME(...);` | `T (x);` `int x, f(int);` `T (f)(int);` |
+| `static TYPE *NAME(...) { ... }` | without `static`; a name in parentheses |
+| `extern TYPE *NAME[N];` `extern TYPE (*NAME)(...);` | without `extern`; `extern char a[], b[];` |
+| `static TYPE *NAME[N] = ...;` `static TYPE (*NAME)(...) = ...;` | `static T a, (b[2]) = ...;` |
+
+A listed item has one declarator, no asm label, no pragma inside, and no attribute but those of a list (`harmless-attrs`) that say nothing of another name, of the binding or of what the
+object holds without a use: `weak`, `alias`, `used`, `constructor`, `visibility` and every word unknown keep it. It is kept when a kept item, or a pragma between items, spells its name,
+one of its tags or their enumerators: an identifier, a tag after `struct`, `union` or `enum`, a word of a string literal, `X` beside `__builtin_X`. A static assertion is kept when every name of the text's it
+spells is kept: the layouts the object uses stay asserted. The list replaced a rule the other way round (what is no root is left out), which had been incomplete five times in a day.
+Beside the list (kernel-ownpart-read-1226):
+
+- A body left out that declares a kept name with an asm label or an attribute (`extern int f(int) asm("g")`, `weak`) is kept: gcc merges the declaration into the name's one symbol
+  (own-part's rule, §15.20 item 13). Mutant `reach-block`, fixture `object-own-part-label.c`. A block's function needs no `extern`: `int f(int) __attribute__((section("a")));` there gives the
+  kept f its section, `used` or `noreturn` (mutant `reach-block-function`; the four of this reading: `object-reach-merge.c`, kernel-statics-read-1226).
+- An item with a struct or union that has a member by `typeof` is kept (in a function's body, one with a tag): the member may give the operand's anonymous record its name. Mutant `reach-typeof`.
+- A `$` before a name in an asm is an immediate's mark (`movq $f, %rax`), though C takes it in an identifier. Mutant `reach-dollar`.
+- A string is read as C reads it, escapes decoded and adjacent literals one: `"\ts4"` and `"call s" "4"` spell s4; `\u` and `\N` leave the text whole. Mutant `reach-strings`. An
+  assertion's message spells nothing.
+- A name an assembler's macro builds of its parameter (`f_\n`, `\n\()_f`, `.altmacro`) is spelled nowhere: a kept asm that has one leaves the text whole. Mutant `reach-paste`,
+  fixtures `object-reach-paste.c` and, a macro whose parameters stand alone, `object-reach-param.c`. 505 of the kernel unit's 539 texts hold an assembler's macro, one and the same, and none builds a name.
+  A built name that no C has leaves nothing whole: one with a `.` outside its parameter, `.Lrow_\n`, a local label, or `v\n\().16b`, a register of aarch64 (a C name gets a `.` from an asm label alone, whose item is kept), and the
+  register an `ldr` or `str` moves (`str z\n, [x0]`). Every arm64 text holds such ones. One name of another kind beside them leaves the text whole still. Fixtures `object-reach-dotted.c`, mutants `reach-dotted` and `reach-moved`;
+  `object-reach-both.c`, mutant `reach-any`.
+  A name pasted from an operand (`call f_%V0`) is not looked for: gcc drops a static function named so alone when it optimizes, and one with `used` is kept.
+
+**What is left out is not checked.** An error in an item nothing keeps, a false `_Static_assert` in a dropped body or of a dropped type's layout with it, passes c2r unseen, where the whole
+reading refused the unit; gcc judges those, on the kernel's own build of the same text, and `C2R_WHOLE=1` here. `BUILD_BUG_ON`'s other form,
+a call of a function declared `error` that must fold away, is judged in the functions printed, as before; in a static function nothing calls gcc does not judge it either, as it emits none.
+
+- A kept item keeps its bytes and its presumed line and file (a linemarker, or new-lines where eight reach the line).
+- A tag whose first file-scope declaration stood in an item left out, and whose next place is a parameter list or a body, is declared at that item's place (`struct T;`), or its scope would change.
+  Only a parameter list is a scope: a tag first in `sizeof(struct T *)`, a cast or an assertion is the file's; one first in a kept item's parameter list is that list's, and the file's
+  is still to be declared. Mutant `reach-scope`.
+- Left whole, by name: a text with a directive but a linemarker or a pragma (one not preprocessed), a word only the preprocessor takes (`_Pragma`, `__COUNTER__`: mutant `reach-whole`, fixture `object-reach-count.c`), raw strings, digraphs, an old-style definition, brackets that do not match; and one whose reduced text does not
+  read and check, so that the whole one gives the answer. Each unit's log line says which: `c2r: ID: 250 of its 5817 items read`, or `read whole: ...`.
+- `C2R_WHOLE=1` reads every text whole. That is the check of the rule: the same Rust byte for byte, the same functions' table; the shim's text is shorter (it held every declaration of the headers), its object the same.
+
+**From the source.** A line of LIST may name a fourth column, the directory the unit's compiler ran in: PATH is then a source, its options its own (`-I`, `-D`, `-include`, ...).
+Our preprocessor gives its tokens and pragmas (`arbace.repr.c.pp`, the headers, macros and expansions shared by the units of the process, `pp/*stable*`), reach cuts them, and the
+reduced text is read without the options it has had already (`text-opts`). A unit the reduced road does not read is read whole from its source, with its own lines in the messages.
+With `C2R_WHOLE=1` every unit is. An `#include` or `__has_include` of an absolute name is that file, as libcpp's (it was looked for under each directory).
+
+**The records' numbers.** cstruct numbered a unit's records as its operations first name them, and c2r prints its structs in that order, so what a dropped inline function mentioned first moved
+a struct. With `chk/*rec-order*` bound (c2r's objects alone) the records are numbered by their definitions' order in the text, which leaving items out does not change. The
+struct items of an object moved once with it, whole items only.
+
+**Units at once.** `bin/core-kernel c2r-objects LIST OUT THREADS`: THREADS units in one process, the loaded program held once: all their texts cut first, then the units by what they
+cost, the dearest first (`text-cost`: the cut text's characters and eight times its longest line's), so that none runs alone at the end. `OUT/objects.mem.tsv` has a
+line a unit as it is done: its time and the process's resident peak in MiB, since the unit began with one thread, since the process did with more (its threads share a heap).
+Twenty units from their sources, without the round trip: 390 s and 5.3 GiB with 4 threads, 277 s and 6.2 GiB with 8, 322 s and 7.6 GiB with 12, on a shared host, the same Rust in all three.
+
+**One walk.** A dozen of c2r's passes ask for every operation of the unit. While a unit is printed each operation's keys (`k/*op-opts*`) and each file-scope operation's walk
+(`facts/*walks*`) are made once: lib/base64, whose tables' 768 elements are each a nest of conditionals, took 203 s and takes 67, the same bytes.
+
+**The round trip.** It reads the printed Rust back and prints it again with repr/rust's reader, evaluated here, at 18 KB of Rust a second for each of its two halves (linear): of a unit
+of 610 KB of Rust it is over half the time. `C2R_ROUND_TRIP=none` writes the crate and does not read it back; the row says `unchecked`, never `same`, and the fixtures' judge refuses it.
+The default checks (not ruled). The layout assertions (`const _: () = assert!(size_of ..)`, §15.3) are up to half of a unit's text and over half of its round trip, and the units of one
+tree share nearly all of them. `C2R_ASSERTS_ONCE=1` (kernel-cost-1226) reads each distinct one back once a process: the first unit whole, a later one without the assertions whose very text already
+came back the same. Where any was left out the row says `same-asserts-once`, never `same`, and the fixtures' judge refuses it too; where the rest does not come back the same, the whole text is read and gives the answer. An assertion is
+a top-level item of its own, whose reading asks nothing of the items around it; what is given up is that the file is read back as one. Off by default, built as recommended, not ruled by
+the user. Its cases and the mutant `asserts-once-any`: `bin/core-kernel c2r-round-trip-cases`.
+
+**Two texts, one unit.** gcc's `-E` writes linemarkers before a branch's only statement, inside its braces or without; the reader placed a form for each, which made the branch a block. ci's read, which nothing
+prints, now places no line directive (`#line N`, `# N "FILE"`): it says where the lines after it stand, which `:line-map` holds. The text levels keep each, for they print it. Both roads give
+process_64 the same Rust, table and shim's object. The case and its mutant (`line-place`): `test/repr/c/line_place_test.ae`, in `test/c/float-huge-read.bash`.
+
+**Compiled.** No executable embeds `arbace.kernel.*`, so c2r runs evaluated. `bin/core-kernel c2r-exe` makes it a user's program (`bin/lib/core/c2r-exe`, as the Rust front's): written, not run.
+
+**Compared**, by the short list: whole with the old own-part (`C2R_WHOLE=1 C2R_OWN_PART=old`) against everything new, no round trip, Rust, table and row the same byte for byte,
+20 of 20 units, the smallest of its subsystem each: init/calibrate; arch/x86/entry/vdso/vdso64/vdso64-image, events/probe, kernel/cpu/capflags, lib/misc, platform/pvh/enlighten, virt/svm/cmdline (the six
+under arch/x86); kernel/irq/kexec, kernel/locking/percpu-rwsem, kernel/rcu/sync, kernel/sys_ni, kernel/time/timecounter; fs/fs_dirent; lib/bcd, lib/crypto/chacha-block-generic, lib/math/int_pow;
+drivers/base/firmware_loader/builtin/main, drivers/char/misc, drivers/input/vivaldi-fmap, drivers/tty/vt/consolemap_deftbl. By the rule before it, which left out more: ctype, cmdline, hexdump, string, find_bit, base64, list_sort, errseq, x86/lib/cmdline, kernel/range,
+nbcon (6.2 GiB and 313 s whole, 3.6 and 48 reduced), and x86/lib/insn, refused in part both ways (its table). The source road against gcc -E's text: string, sort, bitmap, list_sort, errseq, process_64.
+*Owed*, by the short list, left to the whole check on the merged head: no unit was compared of arch/x86/mm (maccess), arch/x86/realmode (init), kernel/dma (remap), kernel/entry (common), kernel/events
+(callchain), kernel/power (qos), kernel/printk (printk_ringbuffer), kernel/sched (fair), kernel/unwind (user), mm (mmzone), fs/devpts (inode), fs/ramfs (file-mmu), security (min_addr), lib/vdso
+(datastore), drivers/clocksource (i8253), drivers/hid (hid-generic), drivers/rtc (lib), drivers/video (dummycon); their reduced side alone was printed: hid-generic and fair in part (`c2r-symbol`, 1
+and 3 functions), whether whole refuses the same ones is not known; and of the kernel demo's 23 sort, kstrtox, gdt_idt, bitmap, map_kernel, printk_ringbuffer, head64, panic,
+8250_port, 8250_core, e820, serial_core, params, printk, setup, init/main, do_mounts, vsprintf. kernel/params whole does not fit in 8 GiB.
+Over 49 texts of 117 MB the list keeps 7.3 % of the bytes and 8.0 % of the items, and leaves none whole.
+
+*A difference cured by the list*: an anonymous struct whose only name is a typedef by `typeof` of its object (`struct { int a; } g; typedef __typeof__(g) T;`) was `c2r_anon_HASH` when
+nothing kept named T.
+
+Fixtures: `object-reach-forms.c`, an item of each form left out and one a step off it, with a mutant that loosens each form (`reach-tag`, `reach-typedef`, `reach-prototype`, `reach-function`,
+`reach-extern`, `reach-static`) and each rule beside (`reach-attributes`, `reach-label`, `reach-pragma`); `object-reach.c`, `reach-tags` and `reach-assert`; `object-reach-held.c`;
+`object-reach-count.c`. `bin/core-kernel c2r-reach-cases`: 89 programs of `test/core/kernel/reach` (kernel-ownpart-read-1226's), a form each, cut and held to
+the words they must still have, a second of work and no compiler. `c2r-reached: N` and `c2r-whole: REASON` are what c2r must say of the reading.
+
+- **K3-D50, where the reduction stands** (not ruled). (a) On the preprocessed text, before the parse, for an object alone; (b) in the parser, bodies skipped until named: the names must still be known, and the
+  reader's forms would differ by caller; (c) header units shared by the units of one process (KDS21): 539 units include them in different macro states, and the shared tables are the memory. *Recommended and taken: (a).*
+
+### 15.41 A table by its common element (kidiom-1226)
+
+Rule 1 of doc/core/KERNEL-IDIOM-SURVEY.md §4 (KID-D1 to D8 taken as recommended, not ruled). An array of static storage in which one element
+stands more than half the time is printed as that element repeated and the others stored over it (`arbace.kernel.c2r.table`):
+
+```rust
+static mut seen: [i16; 64] = {
+    let mut c2r_a: [i16; 64] = [3; 64];
+    c2r_a[10] = 30;
+    c2r_a[63] = -3;
+    c2r_a
+};
+```
+
+- **What is proved.** The initializer of a static is constant (`const-init?`), rustc evaluates the block when it compiles, and the object's bytes
+  are those of the array written out. Two elements are one only when their Rust forms are equal: `-0.0` is not `0.0`, a NaN is its bits, a structure is all
+  its members. `[x; N]` needs `T: Copy`, which every type c2r prints is. The block names its type, so that `None` and `Some(f)` meet.
+- **Where it does not apply.** No element more than half the time; the block no shorter to print (a short row, a string that fills a third of its
+  array: counted in atoms of the form); an automatic array, whose stores would run each time.
+- An array of static storage whose bytes are all one (`static char b[64] = ""`) is `[0; 64]`.
+- The rule holds at every depth: a row of a table, a member that is an array.
+
+Fixture `object-table.c`; the mutants `table-near` (elements that differ in their last member alone taken for one) and `table-last` (the last store left
+out) are refused by the run. `C2R_FAULT=table` prints the arrays written out, for a comparison.
+
+### 15.42 A copy or a memset of a small constant length in an object is loads and stores (kstatics-1226)
+
+A scalar read or written at any address is `__builtin_memcpy(&x, p, sizeof x)` in much C (the Linux kernel's `get_unaligned`), which gcc expands to one load. c2r printed a call of
+`memcpy`, and the call stayed in the object at every opt-level: in a `#![no_builtins]` crate `memcpy` is to LLVM a function as any other, its constant length worth nothing. In a unit
+that defines `memcpy` with such a copy inside it, the call was the function's own, without an end.
+
+In an object (`copy-const`) `memcpy` of a constant 1 to 32 bytes is now `*(d as *mut [u8; 8]) = *(s as *mut [u8; 8])`, `memmove` of 1, 2, 4, 8 or 16 (the lengths gcc expands) the
+same through a local read whole first, and `memset` of 1 to 64 `= [c as u8; 64]`. An array of bytes asks for no alignment and its copy reads no type (padding, a pointer's bits and bytes
+never written stay what they are, which a `u64` would not promise); rustc gives LLVM a constant length, one `mov` each way for a scalar, from opt-level 1 and `s` on. The arguments are
+bound right to left when one has an effect or the call's value is used. The builtin's name is always taken so, the plain name unless the unit's options make it no builtin
+(`-ffreestanding`, `-fno-builtin`). A program ci runs keeps the call. A member of a packed structure was one access already (alignment 1), and stays so.
+
+A function never becomes a call of itself:
+
+- **A loop.** A unit whose options leave the builtins on but which defines `memset`, `memcpy`, `strlen` or another of `idioms` is `#![no_builtins]` too: LLVM may make a loop there a call of
+  the function it stands in (a helper inlined into it as well).
+- **A call.** In F itself a call of the builtin F with a constant among its arguments, which gcc may expand, and which is not one of the above, is refused by name (`builtin`): printed, it
+  would be F's own call. Without a constant gcc makes the call too, and it stays one. A function that is no builtin of gcc's is a recursion with a constant among its arguments: it was refused
+  too, in a unit whose options leave the builtins on (QuickJS's lre_exec_backtrack; kernel-real-objects-1226, fixture `object-own-recursion.c`, mutant `own-recursion`).
+
+Fixtures `object-copy.c`, `object-copy-own.c` (a unit's own `memcpy`), `object-idiom-own.c` (five of `string.h`'s functions with builtins on, at opt-level 1, 2, 3 and `s`) and
+`object-idiom-call.c` (refused). The judge counts the relocations that name a function in gcc's object and in rustc's (`c2r-relocs`), builds at a further opt-level (`c2r-opt`) and counts a
+function's accesses (`c2r-one-access`). Mutants `copy-call` (the call), `copy-short` (half the bytes), `own-idiom` (no_builtins by the options alone) and `copy-own` (the refused call printed).
+
+- **Not yet:** longer constant lengths, `memcmp` and `strlen` of constants, which gcc expands too, are calls here.
+
+### 15.43 Where rustc would assume what the kernel's C does not promise (kflags-1226)
+
+The survey, rule by rule, with what was measured: doc/core/KERNEL-RUST-RULES.md. The kernel's options give C a kinder meaning than the standard's, and Rust's rules let rustc assume more.
+
+- **Three options** go to rustc with a printed object (`c2r_rustc_options` of the judge; the kernel's build has its own list): `null_pointer_is_valid` (a null check after an
+  access stays), `merge-functions=disabled` (two functions have two addresses), `override-stack-alignment` 8 (an object of 16 aligns its frame).
+- **The return address's wrapper on a stack of 8** (§15.36). It moves the stack by whole words, so the body is called at 8 from a caller at 8; its word of padding serves a body compiled for 16
+  alone. gcc's object at the kernel's `-mpreferred-stack-boundary=3` keeps no 16 either, so `object-retaddr-stack.c`, which asks for it, is judged on rustc's own stack (`c2r-stack: 16`),
+  and `object-retaddr-stack8.c` asks what the kernel has: a body at 8, an object of 16 in it at 16 (mutant `ra-skew`, 4 bytes off).
+- **A member's address asked for its number.** `&raw mut (*p).m` is, for LLVM, inside an object and never null, whatever the options, so a loop that goes by it, `while (&p->link)`
+  down to the item whose link would stand at null, had no end. An address that reaches a comparison with null or by order, a truth or a conversion to an integer is `p.wrapping_byte_add(offset_of!(T, m)) as *mut M`;
+  arbace.kernel.c2r.asked finds them, through locals, conditionals, commas, conversions, and the parameters and results of the unit's own functions. The plain place stays elsewhere.
+  An assignment used as a value (`while ((l = &p->link))`, `l = k = &p->link`) and what a statement expression with a declaration ends in (`({ .. l; }) != 0`) were not followed, and their test was gone (krev-1226).
+  Not followed: an argument of a call through a pointer (`f (&p->link)`, f a function of the unit that rustc inlines), and `==` with a pointer that is null only by its value.
+- **An address behind an index that may be past its array**, `&T[n].a`, `T[n].row`, `&T[n].row[m]`: C as gcc compiles it adds and reads nothing, and an end pointer's n is the length. It was
+  printed `&raw mut T[n as usize].a`, whose index Rust checks: a panic at the length, or rustc's refusal of a constant one. In objects each such index and what stands behind it moves
+  a pointer, `(&raw mut T as *mut el).wrapping_add(n as usize).wrapping_byte_add(offset_of!(el, a)) as *mut A`, asked for its number or not, a negative n the same way; so nothing is said to stay
+  inside the object, as a member's place `(*p).a` would say. A place read or written keeps its check, a named limit; an asm statement's operand in memory is an address, and has none, as
+  `T[n]` alone had none there. A constant negative index is still refused by name.
+  The array's own address stands in a block where it needs one: a whole `static mut`'s does not, an over-aligned one's does, being the field `S.0` of its wrapper (rustc's E0133; kalign-1226,
+  arch/x86/kernel/kvmclock.c, refused whole). Which names are whole is one question of c2r's, `tidy/whole-name?`. Fixture `object-align-address.c`, mutant `align-bare`.
+- **A static others write.** One not `const` that is `used` or placed in a section is a `static mut` and `#[used]`, though the unit writes it nowhere: as a Rust static it was folded to
+  its first value and lay in read-only memory.
+- **A compound literal stored** writes zero into its type's padding after the store, as `-fzero-init-padding-bits=all` has gcc do (under c2r's zero-init alone).
+
+Fixtures `object-addr-past.c`, `object-addr-end.c` (mutant `addr-check`), `object-member-null.c` (mutant `member-asked`), `object-member-assigned.c` (`asked-store`, `asked-place`), `object-static-seen.c` (`static-seen`), `object-literal-pad.c` (`literal-pad`).
+
+- **K3-D51, which addresses wrap** (not ruled). (a) Those whose number is asked, by an analysis of the unit; (b) every member's address: no analysis, and the idiom lost at each
+  `&raw mut (*p).m`. *Recommended and taken: (a).* Through memory too since §15.45.
+- **K3-D52, the three options in the judge** (not ruled). (a) Always, `RUSTC_BOOTSTRAP=1` with them; (b) for fixtures that say so. *Recommended and taken: (a)*: the objects judged are then
+  those the kernel gets.
+- What stood here as not yet, two objects' addresses compared and the padding of a structure copied, is §15.45.
+
+### 15.44 A bit-field struct inside a packed one; `offsetof` with an index that is no constant (asm1-1226)
+
+Both were met by the sweep over the kernel's units with the most asm statements; neither is of asm.
+
+- **An alignment without the attribute.** A struct aligned over its Rust fields (its bit-fields are bytes, §15.3) is `#[repr(C, align(A))]`. Rust refuses such a type anywhere inside a `repr(packed)` one (E0588), while C
+  lays it there at the packed struct's offsets. A record that stands in a packed struct, however deep (an anonymous union, an array, a struct between), takes its alignment from a first field of no size,
+  `c2r_al_0: [u32; 0]` (a union: a last one); size, offsets and alignment are asserted as every struct's. 2, 4 and 8 bytes; more is refused by name (`layout`). Any other struct keeps the attribute.
+  Fixture object-packed-align.c, mutant packed-align (refused by its text; rustc's E0588 was met on a kernel unit).
+- **`offsetof (T, m[i])`**, GNU C's, with i known at run time: `core.query` with an operand an index (each converted to `long`) and `:c.base`, `:c.scales`: the constant offset plus each index times its element's size,
+  wrapping, as gcc's `sizetype`. An index's effects happen once. A member or element of variable size stays refused. Every other reader finds a query without a `:value` and refuses it as before. Fixture
+  object-offsetof-index.c, mutant offset-base.
+
+### 15.45 Two names of one address, a copy's padding, and an address asked after memory (kflags-1226)
+
+The three open points of §15.43, in objects alone; measured programs and counts in doc/core/KERNEL-RUST-RULES.md (T5, T6, §3).
+
+- **Two objects defined elsewhere, compared.** rustc answers `&a == &b` without a comparison: two objects have two addresses. A linker's script may give one address two names
+  (`jiffies = jiffies_64`), or a table no element between its ends. Where both sides of `==` or `!=` may be such an address, each of an object of known size another unit defines
+  (`twins` of arbace.kernel.c2r.asked, by the same ways as a question's), one is hidden in a register: `{ let mut a = F; asm!("/* {} */", inout(reg) a, options(pure, nomem, ..)); a }`.
+  gcc's instructions, five for `return &a == &b`. An array of no length is compared by rustc already and stays plain.
+- **A structure of two scalars with padding, assigned** (`struct { u8 c; int i; }`): rustc copies the two scalars. Read from memory it is `core::ptr::copy(s, d, 1)`, which copies bytes, one
+  `mov` where there were two; a local whose address is taken, initialized by one, too. A value that comes from no memory (a call's, a conditional's, a local no address of which is taken)
+  has zero written in its padding after the store. Any other structure rustc copies whole from memory. But a value that comes from none it builds of the members alone, whatever the shape
+  (`*p = c ? (struct key){ .. } : (struct key){ .. }`, a literal returned, of three scalars): zero after each of those too (kernel-survey-2-1226; it was the pair's alone, silent).
+  A pair read through a pointer to volatile (`*a = *(const volatile struct pair *)b`) is such a value too: the access is made at its size, but what is stored are its two scalars, and the target's or the frame's old bytes stayed in the padding, silently
+  (`object-volatile-pair.c`, mutant `volatile-pair`). It has zero there, where gcc 15.2 has the source's.
+  A member of no size (an empty lock, an array without a length) does not count: `struct { struct {} lock; int n; void *root; }` is such a pair to rustc.
+- **A union in it** (kabi-1226). Padding of one member may be another's data, so after a value only the bytes that no member holds are zeroed (`union-gaps`); it was the first member's
+  padding, which wiped the upper half of a `long` that lay under an `int`, silently. And a union made from a member with such padding (its zero is its first member's) begins as
+  `core::mem::zeroed()`, else those bytes held what the stack had. Unions in unions, in arrays, of no name alike. Whether a value needs the zeros is asked by the same bytes: a structure whose only
+  padding lies in a member that is not its union's first had none, silently (the probe over arm64's units, 2026-12-27).
+- **Data in it** (kflex-1226). `struct { long a; int n; char data[]; }` is 16 bytes and its array begins at 12: to Rust those four bytes are padding, and the zeros above wiped them, silently, where the
+  value came from a conditional, an assignment or a statement expression; gcc copies them at every level. Of such a type (`tail-data?`: its own array, `[]` or `[0]`, in a union too, or a member's) the
+  value stands in a local first, each place it may come from copied by its bytes, and the local's bytes are stored; a literal's padding is zero there. A local of the type is copied whole whether its
+  address is taken or not, with the zero options and without (`struct two t = *d;`: at first with them alone, silent; `object-tail-init.c`, mutant `tail-data-options`). Where a Rust value would have to carry the bytes it is refused by name: a call's result, one of two scalars returned or passed, a declaration's or a member's initializer that is
+  no object. A value's ordinary padding stays zero, where gcc has the source's bytes: nothing old is handed on.
+- **A value given away.** A function that returns such a value, or passes it to another, may give it to C, which copies its bytes: it stands first in a local of its own whose padding is zero (`given`).
+  A pair's does not: rustc takes it out as two scalars again, so the padding of `struct { u8 c; int i; }` returned to a C caller, or passed to a C function, is whatever its register held.
+  A known limit: gcc has the same freedom under the psABI (padding in registers is unspecified), and only a callee that copies the whole eightbyte to memory and then compares it or copies it to user space
+  could show it.
+  Over 16 bytes such a pair (an `__int128` beside a narrower member) goes through memory, on x86-64 and on arm64, and its caller's copy left the stack's old bytes in the padding: refused by name
+  (`pair-in-memory`; the probe of §15.47 found it, 2026-12-26; not ruled). Two scalars in a structure aligned otherwise than they are (`struct { long a; char b; } __attribute__((aligned(64)))`) are no
+  pair to rustc, which copies it whole: printed, its padding zero where the value comes from no memory (it was the stack's before, silent). Fixtures `object-refused-pair.c` (mutant `pair-wide`), `object-pair-line.c` (`pair-line`).
+- **A member's address asked after memory.** `h->first = &p->link; if (h->first)`: rustc gives the load the stored value, `null_pointer_is_valid` or not (the offset is `nuw`), and the test goes. The
+  analysis follows memory by the type pointed to: where the unit asks a loaded pointer to T, each address of a T it stores wraps.
+
+Fixtures `object-twin-names.c` (mutant `twins`), `object-copy-pad.c` (`copy-pad`, `pair-empty`), `object-value-pad.c` (`value-pad`, `pad-union`, `union-hole`, `give-pad`, `give-line`, `value-union`), `object-tail-data.c` (`tail-data`), `object-refused-tail.c`, `object-refused-pair.c` (`pair-wide`), `object-pair-line.c` (`pair-line`), `object-member-null.c` (`asked-memory`).
+
+- **K3-D56, how two names are compared** (not ruled). (a) One side hidden where both may be another unit's object; (b) every comparison of addresses hidden. *Recommended and taken: (a).*
+- **K3-D57, a value's padding** (not ruled). (a) Zero; (b) as it was, gcc leaving what a register held. *Recommended and taken: (a)*: nothing old is ever handed on, for two short stores.
+- **Not yet:** an object's address, or a function's, against null, which rustc answers: no symbol of the kernel's x86-64 link stands at 0. An address stored as one type and read as another.
+
+### 15.46 C's const objects stand in read-only memory (kread-1226)
+
+An object's unit, no hosted program's. K3-D12 (b), taken: an object whose C type is const (an array by its elements; any of its declarations) and that the unit defines is a Rust `static`, no
+`static mut`: rustc lays it in `.rodata` (with `-fPIC` and an address in it, in `.data.rel.ro`), where gcc has it. Before, every external one and every one that holds a pointer was in `.data`, writable once
+the kernel has marked the rest read-only: its tables of functions first of all. A file's, a block's `static const` and a compound literal of static storage alike; `const volatile` too, as gcc's.
+
+- **Its address.** Rust refuses `&raw mut` of a `static`: `(&raw const S).cast_mut()` (const-addresses, over the finished forms), so a program that casts const away and writes faults, as its C does.
+- **Sync.** Rust asks it of a static's type. A structure that holds a pointer is declared Sync (`unsafe impl Sync for ops {}`), a pointer or an array of them stands in `c2r_rt::Const<T>`, one aligned over
+  its type in `c2r_rt::AlignSyncN<T>`, each read by its field 0. The object is only read, so threads share it as C's do.
+- **A section attribute** stays; the section's flags are now a read-only one's, as gcc's. `__ro_after_init` names a section of an object that is not const: a `static mut` still.
+- **The ones defined weak** were a `static mut` in `.data` at first: Rust's symbol is made weak through `global_asm!`, which LLVM does not see, so it would fold a `static`'s value into its readers though another unit may
+  replace it. Since §15.79 each use goes through an extern static of the name, which nothing folds, so the definition is a `static` without `mut` and stands in `.rodata`, as gcc's (`object-weak-default.c`, mutant `weak-section`).
+- **The judge** (`c2r-objects-judge`) compares, for each fixture, the section of every object of one name in gcc's object and in rustc's. One that either folds away is no
+  answer, nor one the shim holds (§15.39): under its global name it has the shim's section, not the Rust's to answer for (gcc lays a static nothing writes read only,
+  const or not, but not one of two names). The control is const-block: a static the shim does not hold, refused by its section alone. `c2r-objects-symbols` compares a unit's.
+
+Fixture object-const-section.c, mutants const-section (a file's), const-block (a block's, a literal's).
+
+### 15.47 A unit's own types, asked of gcc and of its Rust (kabi-1226)
+
+Layout, passing, padding: eight silent faults in one night, each in a shape no fixture had. `bin/core-kernel c2r-abi-probe LIST OUT` (the oracle tier's; tools/abiprobe/README.md) asks the shapes a unit
+has. gcc's BTF names the types a unit uses. The unit's text is cut to them, and C functions over each are added: its members' places, read, written, copied, built, given and taken by value. gcc compiles
+that text and c2r prints it, by the unit's own ways, and one program runs the two against each other, at opt-level 1 and 2.
+
+- **What is equal.** Each member's bit, always. A byte of padding is right when it is gcc's, zero, or the source's; old bytes of the target are right only where gcc leaves them too.
+- **What c2r refuses** is told by its reason and counts as neither.
+- **A shape once.** The digest of a type's shape (kinds, sizes, places and widths of all it holds, without the names) goes to OUT/proved.txt when nothing differed and nothing was refused; a type of that shape is not asked again, in its unit or a later one.
+- **The control** is its own fixture, `test/core/kernel/abi-probe.c`: types alone. A planted fault must show in its own part (`c2r-abi-probe --judge`): bit-pos (1), by-value (2), copy-pad, value-pad,
+  pad-union (3), enum-consts (4).
+- **What it found first**: the union of §15.45, on its first unit.
+- **A packed union** (`union { .. } __attribute__((packed))`, or one aligned to less than its widest member) is a `#[repr(C, packed(N))] union`, its members read and bound as a packed structure's are
+  (§15.20 rule 16). Before, c2r refused every unit that reached one, by its name; the probe met it among a scheduler's types. Fixtures `object-packed-union-wide.c` and `object-packed-union.c`, mutant `packed-union`.
+- **arm64** (`c2r-abi-probe --a64 LIST PACK`). What it makes is a directory an arm64 host runs by itself: `run.sh`, the C texts, the Rust objects (aarch64-unknown-none-softfloat, opt-level 1 and 2), and
+  the answers made here by the pinned gcc under an emulator. The harness is the same; AAPCS64 is asked besides: a value behind seven words (one register left: a pair goes whole to the stack) and behind
+  nine; one its callee writes over, the caller's own the same after; a value, a result and a narrow argument whose registers hold more than the type; and, of no unit, `__int128` from an even register on,
+  the empty structure (gcc: no register), narrow arguments on the stack, `...` with integers and pointers, typedefs aligned otherwise. A structure given to `...` (§15.65), and `va_arg` of one or of an
+  `__int128` (§15.69), are c2r's refusals, so no Rust is there to ask. Its fixture is `abi-probe-a64.c`; its control c2r's own refusal of §15.69 switched off: a pair begun at an odd register.
+  Shapes under `#pragma pack` stand in it too: c2r failed a whole unit that passed one by value on arm64 (loudly; the units' run found it).
+  A shape's digest holds, for both machines, the alignments that are not the types' own (`aligned`, `packed`): BTF says nothing of them.
+- **K3-D58, what a byte of padding may be** (not ruled). (a) gcc's, zero or the source's; (b) gcc's exactly. *Recommended and taken: (a)*: C leaves it open, and nothing old is handed on.
+
+### 15.48 The plain rules (kidiom-1226)
+
+Rules 3 to 9 and 11 of doc/core/KERNEL-IDIOM-SURVEY.md §4 (not ruled). They work on the Rust forms, never on text: most in `arbace.kernel.c2r.plain`, a
+pass over a function's statements before `tidy`; those that need a value's type where c2r makes the form. They hold for an object and for a hosted
+program, but for the called function pointer (rule 6), which differs.
+
+| rule | what is printed | where it does not apply | mutants |
+|---|---|---|---|
+| 3, dead shapes | `do { .. } while (0)` its statements; an `if` on a constant the branch taken; `true && x` as `x`; an `if` alone in an `else` as `else if` | a loop that `continue` or a goto reaches again; `x && false` where x has an effect; a branch that gives the type to a value | `plain-do0`, `plain-and` |
+| 4, truth and null | `(a == b) as i32 != 0` as `a == b`, `!(a == b)` as `a != b`; `p == NULL` as `p.is_null()`; `null_mut()` without its type where the place names it | `!(x < y)`, which is true for a NaN; a pointer compared with another address; an argument (`...` has no type) | `plain-order`, `null-any` |
+| 5, first value | a scalar local declared where it gets its first value, without `mut` when that is the only one; one never named left out | a first mention in an inner block or a loop (a structure's member of the same name is none), a read before, its address, its own value in the first one, an `asm!` that names it (in its text) | `plain-late`, `plain-asm` |
+| 6, function pointers | `f.is_some()`; in an object `f.unwrap()(..)` | a comparison with an address that is not null; hosted, where a null call must raise SIGSEGV | `fnp-null-any` |
+| 7, statics | `S` and `S = x` for `(&raw const S).read()` and `.write(x)` | a volatile access, a part of an aligned object | `static-write`, `tidy-static` |
+| 8, strings | `c"..".as_ptr()` where the literal stands | a literal at two places (one object in the static, `a == b` of `__func__`), a NUL inside, a byte that is no ASCII character, a wide one, one an asm names, one whose bytes another array of the unit holds (`__func__`, `char a[] = ".."`: LLVM would give the literal its place, and `p == a` were true); in a static of a hosted program, where rust-front does not evaluate `as_ptr` | `plain-str-nul`, `plain-str-twin`, `plain-str-static` (c2r-controls) |
+| 9, labels | none where the innermost loop is meant | a jump out of an inner loop, or across a labelled block (Rust's E0695) | `plain-label` |
+| 11, characters | a byte compared as a byte: `c == b'a'`, `b'0' ..= b'9' =>` where C wrote a character, `c == 165` where it wrote a number | a number outside 0 to 255; an int's or a signed char's comparison | `char-any` |
+
+- An uninitialized local is still an object that begins as zero (§15.33): rule 5 drops the zero only where no read can come before the first value.
+- A static mut read by its name looks like a local. `tidy` (§15.6.7), which takes the `unsafe` off an expression of names alone and off a store of one into a
+  local union's member (§15.25), is given the names that are static muts: `w.i = S` keeps its block, else rustc's E0133, or in a function with no other
+  block a unit refused by c2r's union check. The value of such a store is read as `tidy` leaves it, so that `w.p = &S` alone makes no function unsafe
+  (`union-lent`: with the block that `tidy` then takes away counted, the same check refuses the unit; so it was before these rules).
+- A literal in place (rule 8) is one object in one codegen unit, as the objects are built. In several, rustc may give each unit that inlines the function
+  a copy of its own, where C has one object: by reading, no program seen.
+- `C2R_FAULT=plain` prints without the pass, for a comparison.
+
+Fixtures `object-plain-{shapes,truth,late,names,strings,labels,chars}.c`, each with the cases where its rule must not apply.
+
+### 15.50 How a function is called and which registers it keeps, in an object (kernel-attrs-1226)
+
+(§15.35 and §15.36 are the segments' and the return address's.) A function's attributes were read past here: one of `ms_abi`, the convention UEFI's services have, was
+printed `extern "C"`, its arguments then taken from other registers. Now the checker keeps GNU's calling attributes in a function's type (`:cconv`, check.ae's `call-attrs`),
+wherever they stand: on a declaration, in a pointer's parentheses, after a `*`, on a typedef, a member, a parameter, a cast's type. Two declarations of which one alone has
+`ms_abi` conflict, as in gcc; `ms_abi` with `sysv_abi` is an error, as in gcc.
+
+| attribute | an object's Rust |
+| --- | --- |
+| `ms_abi` on a function, a pointer to one, a typedef | `extern "win64"`: definitions, declarations, pointers, calls through them, a declared variadic function's too |
+| `ms_abi` on a variadic function's definition | refused `c2r-va`: its list is `__builtin_ms_va_list` |
+| `ms_abi` with a long double, `_Float128`, complex, vector or `__int128` passed or given back | refused `c2r-symbol`: gcc and Rust place them differently, or no source says they agree |
+| `ms_abi` with a structure of no bytes | printed: gcc 15.2 and rustc 1.99.1 both give a parameter's address in its register, and nothing for a result (`object-msabi-empty.c`) |
+| `ms_abi` on a function that asks its return address and needs the wrapper of §15.36 | refused `c2r-frame`: the wrapper knows the psABI's places alone |
+| `sysv_abi` | nothing: the unit's own convention |
+| `interrupt`, `no_caller_saved_registers`, `force_align_arg_pointer`, `naked`, `ms_hook_prologue` on a definition | refused `c2r-symbol`: no function of Rust's is entered, left or saves registers so |
+| the same on a declaration alone | nothing: a caller that expects less kept is right |
+| `no_callee_saved_registers` on a function called, named or pointed to | refused `c2r-symbol`: Rust would keep values in registers the function changes |
+| the same on a definition alone | nothing: it keeps more than its callers expect |
+| `returns_twice` on a function called or named | refused `c2r-setjmp`, as `setjmp` by its name; on a definition `c2r-symbol` |
+| `zero_call_used_regs(..)` on a definition | refused `c2r-symbol`; `"skip"` asks for nothing. Of this one and `target`, written more than once, on one declaration or several, each counts |
+| `target("..")` that allows more instructions, `arch=`, `tune=` | nothing: the same results by other instructions |
+| `target("..")` of another kind (`general-regs-only`, `no-sse`, ..), `target_clones` | refused `c2r-symbol` |
+| `regparm`, `cdecl`, `stdcall`, `fastcall`, `thiscall`, `sseregparm`, `callee_pop_aggregate_return` | nothing: gcc ignores them on x86-64 |
+
+`indirect_branch`, `function_return`, `cf_check`, `indirect_return` and `fentry_name` change no register a caller sees (mitigations and tracing); they are not printed. Nor is `nocf_check`: on a function it asks for
+no `endbr64` at its entry, on a pointer's type for a call without the check, and the Rust object has neither in a build without IBT (one with it: LIMITS.md); nor `no_stack_protector`, as the Rust has no guards. A call of a function that the C
+shim holds and whose type has one of these attributes is refused `c2r-asm`. Integers, pointers, float, double, structures and unions go alike in both compilers' ms_abi (gcc 15.2,
+gcc/config/i386/i386.cc: `function_arg_ms_64`, `function_value_ms_64`, `ix86_pass_by_reference`; rustc 1.99.1, compiler/rustc_target/src/callconv/x86_win64.rs).
+
+Fixtures `object-msabi-empty.c` (structures of no bytes, with a member and without, passed and given back; mutant `abi-c`), `object-msabi.c` (its harness enters and is entered by the registers' names, in assembly; mutants `abi-c` and `abi-loose`, a function of no prototype declared `extern "C"`), `object-msabi-wide.c` (refused, the same mutant) and `object-conv.c` (eight refusals; the mutant `conv-attrs` prints them,
+and the harness sees them) and `object-msabi-retaddr.c` (mutant `ra-msabi`). A hosted program's `ms_abi` is ci's refusal as before.
+
+gcc 15.2.0 at `-O1` itself kept a value in a register over a call of a function of `no_callee_saved_registers` (`k + a` after it gave 7005 for 9, 2026-12-26), though its manual and its
+own tests (gcc.target/i386/no-callee-saved-7.c) say that such a function keeps none. So `object-conv.c` asks only whether the caller gives its own caller's registers back.
+
+- **K3-D60, the name of the ABI** (not ruled). (a) `"win64"`; (b) `"efiapi"`, which is the same convention on x86-64 and the target's C one elsewhere. *Recommended and taken: (a)*: it is what `ms_abi` says.
+- **K3-D61, what Rust cannot say** (not ruled). (a) Refused by name; (b) the definition in the C shim, compiled by gcc. *Recommended and taken: (a)*: few units have one, and a shim's body is C, not Rust.
+
+### 15.51 A weak alias (kernel-attrs-1226)
+
+A declaration both `alias ("T")` and `weak` was printed `.globl A`, so that another unit's strong definition of A was a second one, or lost. In an object it is now `.weak A`, `.set A, T` for a function
+and for an object, `weak` on an earlier or later declaration as well. The attributes' judge expects such an alias weak (`weakalias A T`), and of two units printed together an alias counts as
+a definition: the weak one beside a strong one is refused by name, as a weak function is. Fixture `object-weak-alias.c`, whose harness defines two of its names; mutant `alias-weak`.
+
+`weak` on a declaration that is `inline` is nothing (gcc 15.2 warns and leaves the function strong: gcc/c-family/c-attribs.cc:2959, `handle_weak_attribute`); on another declaration of the
+name it counts. c2r read it wherever it stood (mutant `weak-inline`, `object-alias.c`; one without a symbol, which c2r refused: `object-weak-alias.c`).
+
+### 15.52 Aliases of functions and of objects by one rule, in an object (kernel-attrs-1226)
+
+A driver's table of devices is a static array with a second, external name (`alias`), read by the build's own tool; its unit was refused for that. In an object, an alias of a
+function and one of an object are now one rule. The target is found through other aliases, down to the definition.
+
+1. *An external target* is named as it is (§15.20): `.globl A`, `.set A, T`.
+2. *An internal target's* Rust symbol is mangled, so the aliases' one `global_asm!` names it by a `sym` operand: `.globl A`, `.set A, {0}`. rustc keeps the target (it adds a `sym` static to llvm.compiler.used:
+   rustc 1.99.1, compiler/rustc_codegen_llvm/src/asm.rs, `codegen_global_asm`); a function is `extern "C"`, or of its own ABI (§15.50).
+3. *Binding, type, size, section*: the binding is the alias's (§15.51), the rest the target's; `.set` gives a symbol without a type or a size those of the symbol it is set to, in LLVM's assembler as in gas, and gcc writes no others.
+4. *An aliased object that is not const* is `static mut`: another unit may write it by its other name. A const one stays a `static` as far as it was one, in .rodata as
+   gcc has it (`c2r-text` of `object-alias.c`; for a time every alias's target was taken for a name of an assembly text's, and was mutable).
+5. *A use of the alias in the unit*: an object's is the object itself. Rust's compiler takes two symbols for two objects, so a write by one name was not seen by the other, and their addresses
+   differed. A weak alias stays a symbol, perhaps another unit's. A function's is a call of the symbol.
+
+6. *A function declared by a type's name alone* (`extern __typeof(f) g __attribute__((alias ("f")));`, musl's `weak_alias`, in 197 of its files) is in form an object's declaration. Its type says what it is: a
+   function's alias by the rules above. One of an external function was refused as an object's (kernel-musl-objects-1226; fixture `object-alias-typeof.c`, mutant `alias-typeof`).
+7. *A weak alias of an object used in the unit itself* is refused where the object may be written under one of two names the unit uses (rule 5's second half). One of a const object, which no program writes, is
+   not, nor one that is the only name the unit uses (musl's fork.c and pthread_create.c: a default another unit replaces; kernel-musl-objects-1226; fixture `object-weak-object.c`, mutant `alias-alone`).
+
+8. *An alias of internal linkage* (kalias-1226), which is what MODULE_DEVICE_TABLE writes for every driver: a static alias of the driver's table, marked `used`. It is made as the others are, by `.set` with the
+   target's own name or a `sym` operand, but with no `.globl`: a symbol set in the text and never bound is local, in LLVM's assembler as in gas. Its type and size are the target's (3), which matters here: the
+   build's own tool, modpost, finds the table by the alias's name and counts its entries by the symbol's size, so a size of 0 would be a driver without devices and no error. It is made whether or not it is
+   `used`: gcc leaves out one that nothing uses, and then the Rust's object has a local symbol more. Fixture `object-alias-local.c`, whose lines `c2r-local: NAME TARGET` hold both objects' symbol tables
+   to each other (no program can ask for a local symbol); mutants `alias-static` (refused as before), `alias-static-bind` (made global), `alias-static-size` (its size 0).
+   Seen in five of K0's 539 units (psmouse-base, atkbd, hid-generic, 8250_platform, keyboard), each lost whole.
+
+Refused by name, `c2r-symbol`: a weak alias of an object used in a unit that writes it or takes its address by either name; an alias used at another type than its object's; a target
+the unit does not define, or c2r does not print; one it defines only inline (§15.37), which has no symbol, strong alias or weak: gcc refuses that unit ("aliased to external symbol", gcc/cgraphunit.cc:1575, `object-alias-inline.c`); an alias declared in a block alone; one with an asm label (`__asm__ ("S")`: the symbol is S). A hosted program's alias of an object is refused as before.
+
+**Beside a C shim an alias is made once, where its target stands.** Of a target the Rust holds, the shim declares the alias without the attribute, a name of another unit's (gcc refused the
+shim, "aliased to undefined symbol"; fixture `object-alias-shim.c`, mutant `shim-alias`). Of one the shim holds, a function for its asm statement, a function left to the C (§15.38), a static c2r
+writes no Rust for (§15.39), or an object such a function shares, the shim has the alias as written and the Rust makes none (`object-alias-left.c`, `object-alias-static.c`, mutant
+`alias-nowhere`). The Rust's uses of an object's alias are then the shim's object, by its one symbol.
+
+An object the Rust holds that the shim's text names in two ways is refused by name: gcc takes the two external symbols for two objects, so a store by one was not seen by the other
+(`object-alias-twice.c`, mutant `alias-shim-two`). Internal, it is the shim's own (§15.18, item 13), alias and all; only an external one, or one §15.38 keeps in the Rust, meets this.
+
+Fixture `object-alias.c`; mutants `alias-object` (refused), `alias-const` (4. left out: the harness's write faults), `alias-two` (5. left out).
+
+### 15.53 The attributes an object's text does not say, by gcc 15.2's own lists (kernel-attrs-1226)
+
+c2r prints `section`, `used` (an object's), `weak`, `alias`, `noinline`, `always_inline`, `gnu_inline`, `cold`, `noreturn`, `constructor`, `destructor`, `cleanup`, `aligned`, and the
+checker reads those of a layout (`packed`, `mode`, `vector_size`, ..). The rest of gcc's two tables (gcc/c-family/c-attribs.cc, gcc/config/i386/i386-options.cc) were read past.
+Those that change what a program computes, or a symbol, are refused by name, `c2r-symbol` (mutant `attrs-past`: read past, as before):
+
+| attribute | refused | why |
+| --- | --- | --- |
+| `weakref ("T")` of an object | where it is used | it was an object of its own, zero, where C's is another unit's |
+| `ifunc` | on any declaration | the symbol was missing |
+| `symver`, `simd`, `target_version` | on a definition | symbols or versions were missing |
+| `strub`, but for `"disabled"` and `"callable"` | on a definition; a function used | it may add a parameter |
+| `patchable_function_entry`, but for zeros | on a definition | its `nop`s were missing |
+| `optimize ("..")` of an option c2r does not know harmless (`trapv`, `fast-math`, `Ofast`) | on a definition | other results; levels, single passes, `no-strict-aliasing`, `omit-frame-pointer` and `stack-protector` change none |
+| `#pragma GCC optimize`, `#pragma GCC target` with such words | the unit | the same |
+| `copy` | on a definition; a function used, but for the alias below; on a type, a typedef, a member or an object by the checker, in ci too (doc/c/SPEC.md §7.9) | it brings another declaration's section, convention or alignment; on an alias not used in the unit it says nothing here (§15.52, the target's own) |
+| `common`, `noinit`, `persistent` | on an object's definition | another kind of symbol, another section |
+
+**An alias that takes its own function's attributes** (module-pointers-1228). The two ends of a kernel module are static functions; the names its loader knows are aliases of them with `copy` of
+the same function, and a static pointer to each name, `used`, in `.init.data` or `.exit.data`, is read by nothing. The alias was the Rust's; the pointers' addresses were each a use of a name with
+`copy`, so refused, and their C, two pointers, was all that the C shim of such a unit held. A use of such a name, an address or a call, is printed as any alias's where the `copy` says nothing to
+one that calls it (`copies-body?`; C2R_FAULT `copy-body`: refused, as before):
+
+- the name is an alias of a function the unit defines, and every `copy` on it, on all its declarations, names that function (`copy-stranger`: another's; `copy-first`: the first `copy` alone read);
+- the function's attributes, all its declarations' together, are of these: `section`, `cold`, `noinline`, `used`, `unused`, `latent_entropy`, `no_instrument_function`, and its type has no convention
+  (`copy-any`: whatever it has). One of `const`, `pure`, `noreturn`, `returns_twice`, `ms_abi` or any other is refused as before, by the name's use.
+
+The pointer is then a static of the Rust's in C's section under `#[used]`, which rustc on ELF puts into llvm.compiler.used, not llvm.used: `#[used(linker)]` would add SHF_GNU_RETAIN to the section, which gcc's
+`used` does not. It's `static mut`, so its section is written, as gcc's is (`WA`). What gcc 15.2's object has of one pointer: a local object of 8 bytes, and at its place one absolute relocation that names the alias, not the
+function behind it. A table or a structure that holds several has its own size and one such relocation for each. The fixture's lines `c2r-kept: NAME` ask both objects for the same binding, size and relocations, and the same name, type and flags of the section. A number that C's preprocessor puts into the name (`__COUNTER__`) stays in the Rust's, whose symbol
+is mangled and local. Of a function that stays in the C shim the alias stands there with it, and the pointer is the Rust's all the same. Fixtures `object-module-pointers.c`, `a64-module-pointers.c`; a call by such a name, `object-copy-called.c`.
+
+- **K3-D90, which `copy` is read** (built as recommended, not ruled by the user). (a) An alias's of its own function, by the list above; (b) any function's, its attributes joined to the
+  name's own wherever c2r asks for them; (c) none. *Recommended and taken: (a)*: it is what modules write, and a list that names what is harmless fails loudly for the rest.
+
+**What the checker notes** (its `unsupported-key`: what gcc gives an effect and no node of a function shows) was refused by ci's builder and never asked by an object, which was printed without a
+word: `scalar_storage_order ("big-endian")` and its pragma (the bytes swapped), `hardbool`, `#pragma weak`, `#pragma redefine_extname`, a block's register variable bound to `rsp`, and now `copy` on a
+type. An object is refused by the same name (mutant `noted`; fixtures `object-byte-order.c`, `object-copy-type.c`). Not for a section `.init_array`, which an object holds as gcc's does.
+
+A function refused here is left to the C as any (§15.38): gcc then compiles it with its attribute, and a caller Rust cannot say is refused, so left, in turn. What refuses the unit stays its refusal.
+
+Still not printed and not refused, as no result changes: LIMITS.md's line. Fixtures `object-attrs-past.c`, whose harness sees each fault, and `object-attrs-gone.c`, read only.
+
+- **K3-D59, the attributes that change a symbol's looks alone** (`visibility`, `retain`, `used` of a static function; not ruled). (a) Read past, a line in LIMITS.md; (b) refused; (c) printed, `.hidden` in
+  `global_asm!`. *Recommended and taken: (a)*: headers have them in many units, and what a linker makes of a static image is the same.
+
+### 15.54 A declaration under an asm label that is another function's symbol (kernel-fortify-1226)
+
+`extern size_t real_len (const char *) __asm__ ("len")` beside an inline `len` that makes no symbol (§15.37): the kernel's fortified string functions
+call what they wrap so. §15.25 refused each use of such a name. In an object alone (`label-links`) the name has its own item of the extern block under
+`#[link_name = "len"]`: a call, an address and a table's entry of it are the symbol's, never the private `c2r_inline_len`'s. An address of `len` itself is the symbol's too (§15.37).
+
+- A label's strings are joined (`asm ("" "len")`): the first alone was read, so `asm ("f" "oo")` on `f` counted as no label and called `f`.
+- One symbol declared twice with two types is two items; rustc's lint `clashing_extern_declarations` warns of them and builds.
+- A unit that defines the symbol with external linkage, after the inline definition or without one, is reached by it, as in gcc's object.
+- An object's label is taken alike (`extern int y __asm__ ("x")`).
+- **Refused still, by name:** a name the unit defines under a label; one labelled in a block alone or in two ways; a label that is the symbol of a
+  function or object internal to the unit, whose Rust symbol is another; that of a weak one the unit does not define; and a name whose builtin the unit
+  calls, or `memcpy` and its kind, which the compiler calls: gcc 15's `set_builtin_user_assembler_name` sends the builtin's calls to the label too.
+
+Fixtures `object-label.c` and `object-label-refused.c`; the mutant `asm-label` prints the C name; `object-own-part-label.c`'s `label-block` takes a block's label as the unit's.
+
+### 15.55 Constant conditions: assertions judged where gcc inlines them, arms that cannot run (kernel-fortify-1226)
+
+An assertion here is a call of a function of GNU's attribute `error` under a condition that asks `__builtin_constant_p`: `if (__builtin_constant_p (n) && n > 8) too_large ();`,
+`BUILD_BUG_ON`'s kind. gcc answers `__builtin_constant_p` when it has optimized: 1 where the operand has become a constant, a parameter's after inlining too, else 0. A call of an
+`error` function still there when code is made is an error of the build; one it has found dead is dropped without a word (GCC's manual, "Common Function Attributes"). In an inline
+function the answer is thus one for each place it is inlined, and c2r, which asked the function's own body alone, refused each function whose parameter such a condition asks.
+
+**The rule** (`arbace.kernel.c2r.sites`, an object alone, before `sure-asserts`). Every such call is judged at each place its code stands: in the function itself, its parameters then
+values of the running program (not for an always_inline function with no symbol and no address taken, which has no body of its own), and at each call gcc may inline, with that call's
+arguments, through as many inline functions as there are. A value there is one gcc knows (a literal, a local with one write, what an inline function returns of them, §15.56's sizes), the running
+program's (a parameter of the outermost function, a load, what another function gives), or one c2r cannot say. `__builtin_constant_p` is 1, 0 and either.
+
+- **Never made at any place:** dropped, its `if` emptied; the function's row holds K3-D27. Where `sure-asserts` (§15.22) reads the same `if`, it speaks first, and this answer only where it cannot decide.
+- **Made at one, surely:** refused by name, the function that holds the outermost call named: "an assertion that fails where gcc inlines F". So is a call of a function of the attribute
+  `warning`, which gcc keeps as a call: c2r's program would leave it out.
+- **Never made, but at a place the text comes to** by another condition that asks: `if (__builtin_constant_p (n)) r = f (n); else { r = 0; bad (); }`, each call with a constant. The text's answer
+  is 0, so without the call it would give 0 where gcc gives `f (n)`: refused by name, as what c2r cannot decide. (`if (!__builtin_constant_p (n)) bad ();` alone is dropped: nothing else hangs on it.)
+  The other condition may ask through a local (`bool known = __builtin_constant_p (n); if (known) ..`).
+- **Past a label or a case** nothing the text before it says is held true: a jump comes there without it (`if (n > 8) goto out; .. out: fits (n);`, `case 1: if (n > 8) break; case 2: fits (n);`).
+- **A call through a pointer that is surely one function** (`(*fits) (9)`, `(&fits) (9)`, a local's of one write) is a call of it, which gcc inlines too.
+- **A call through another pointer gcc may know** (`known-pointer?`) is a call of each function of the unit that gcc may inline, whose address is taken and that has as many parameters. An assertion false with that call's
+  arguments is none's; one that is true is refused by name, "an assertion that may fail where gcc inlines F through a pointer". gcc may know the pointer unless it is the running program's: reached through a pointer
+  the outermost function was given, given by a function of another unit, a number (`p ? p : NULL`'s last arm, which names no function), or held in an object that is not constant, named there with its member or element, and no store of a known one stands in the function. A function that stores a pointer it has itself loaded (`by = r->by`) stores no pointer of its own by that: what such a store holds is not asked again on the way to its own answer (mutant `sites-storing`: it is one gcc may know; before, c2r ran out of stack and the unit had no text). Nor does a pointer that only comes back round a loop, `s = now->on` where `now` is made of `s` (`object-sites-null.c`, mutant `sites-round`): what it was before the loop decides.
+- **A function gcc does not inline** (`noinline`, a variadic one), and an external one that is not `inline`, is read at each call of the unit as an inlined one is: at -O2 gcc carries a constant argument into it, and what it gives
+  out of it, and may inline the external one. A call that makes the assertion true is refused, "an assertion that may fail where gcc carries what a call gives into F"; of what such a one gives, gcc may know the value. Only a function whose
+  body may be another unit's (`weak`, undefined here) or that is `noipa` knows nothing of its calls.
+- **A name in an asm statement** (kernel-arm64-c2r-1226): each was a write, so a parameter both asked and given to a statement (`if (!__builtin_constant_p (n)) bad (); asm ("" : : "i" (n));`) was not decided. An input that hands over a value
+  (a register, a constant, an output's register by a tie; each machine's operand layer says which letters: `Q` is a register on x86-64 and memory on aarch64), made of names, numbers, conversions and arithmetic, only reads the scalars it
+  names: GCC's manual forbids the statement to modify an input. Still a write: a name in an output (`+` too, or in an input beside it), under a constraint that takes memory, whose address is taken, here or before; and an array's or a
+  structure's. *Measured* (gcc 15.2 for arm64, -O1 and -O2, 23 statements): `__builtin_constant_p (n)` stays 1 after every one read so, is 0 after each output, and after `&n` with a "memory" clobber. gcc keeps 1 for `m`, `Q` and `g` as
+  well: refused here all the same. Fixtures `object-sites-asm.c`, `a64-const.c`, `a64-const-refused.c`; mutants `asm-written`, `asm-out-read`.
+- **A place no path comes to** is none: after a jump, a call of a function that never returns, an `if` both arms of which end so, up to the next label or case (fortify-questions-3, `after_return`, `after_noreturn`: gcc drops the call).
+- **A number with more than one value** given to a function (`count = min (count, 7)`, a local written twice, a `?:`): each value it may have is a reading of its own where the condition hangs on that argument (`alts`, `envs`; kernel-sites-values-1226): the
+  running program's, `__builtin_constant_p` 0, and each constant, that 1 and 0, since gcc may make a path of its own for it or not. No value makes the call: dropped. One does: refused, neither dropped nor kept
+  (*measured*, gcc 16.2 at -O1 and -O2: `split` and `picked` are kept, `least9` dropped). The values of a local are all its writes', a parameter's first one each caller's; one written from itself is asked until no
+  write brings a new number. A local that anything else may write (its address taken, an asm statement), one that counts (`n += 2`), more than 16 numbers: no list, so refused as before.
+- **What the running program writes too may be anything.** Of `x = 8; if (c) x = n;` gcc knows 8 if it knows a number, but `x < 4` may hold: such a value answers a condition both ways, and c2r, which took it for 8 alone, dropped calls
+  without a word that gcc makes (*measured* there: `one`, `two`, `twice`, `held`). So may a member a function stores a known number in (`kept`), and a local whose address goes into a pointer or a function of the unit (`set (&n)`, `put`, `aimed`); one given to functions of other units alone is the running program's.
+  Only the assertions are read so: the arms `settle` cuts take no load for a constant, before and now.
+- **A number that a condition over the call fixes** (`fixed-places`, `under`; kernel-refusals-2-1226): past `n == 4`, `n != 4` that returned, `n` that is 0, `case 4:` alone, through `!`, `&&`, `||` and
+  `__builtin_expect`, for a local, an object, a member and what a pointer held in one points to, gcc may take the number for the program's own on that path. The call is read there once more with that number, whose `__builtin_constant_p` is 1 and 0;
+  if it makes the assertion's call, that is refused by name. *Measured* (gcc 15.2, -O1 and -O2): `after`, `past_it`, `in_case`, `zero`, `next` (`n + 1`), `both`, `member` and `within` are kept, which c2r dropped without a word; two cases that
+  share a place, one that runs on into the next, and a question asked before the comparison are dropped, by c2r too. A write of the place between the condition and the call ends it (`written-since?`; `since`, `since_some`),
+  one on another path doesn't (`apart`). Refused though gcc 15.2 takes it: a member's number past a call or a store through another pointer, and one written later in a loop's turn.
+- **One number twice** (`same?`, `itself`; kernel-refusals-2-1226): `y - z`, `y ^ z`, `y == z` and the other comparisons of `h (n, n)` are 0 or 1 whatever n is, and gcc knows it (`object-sites-itself.c`). Known by the arguments, not by the
+  names: through the parameters of one call, a local written once, conversions that keep the number, and two loads of one local with neither a write, a label nor a loop's turn between (`between`, `turns` and `turned` in object-sites-values.c are two numbers).
+- **What a number can be at all** (`span`, `spanned`; kernel-refusals-2-1226): the least and the greatest number of an expression, by its type, its operations and the locals and parameters written once that it is made of. An
+  operation with one answer whatever its operands are, `n & 0`, `n * 0`, `n % 1`, `0 << n`, and a comparison that no number between them changes, `(n & 7) < 8`, `(unsigned char) n < 256`, are known to gcc without n: the
+  assertion is refused by name, and was dropped without a word (*measured*, gcc 15.2 at -O1 and -O2, 33 shapes, 25 of them known: c2r says the same of each). A bit-field's width and the bits that `&`, `|`, `^` and shifts
+  set or clear count too (`settled-span`: `p->three_bits < 8`, `(n | 1) != 0`, `(n << 4) & 15`). A number so known is one gcc may know, never one it must: nothing is dropped for it. Fixtures `object-sites-span.c`,
+  `object-sites-bits.c` (mutant `sites-span`) and `object-sites-narrow.c` (`few (n + 1)`, then `few ((n + 1) & 7)`: `told` tells the two apart).
+- **A volatile place** gives the running program's number each time (gcc 15.2 has none for a member, a local, a const object with an initializer or a place read through such a pointer): `object-sites-gauge.c`, mutant `sites-volatile`.
+- **The last write of a local** (`last-write`, `holds?`; kernel-refusals-2-1226): where the write before the read is a statement of its own and its very block holds the read too, no label, case or loop's turn between (`do .. while (0)`
+  is none), and nothing else may write the local, the read has that write's value alone (`object-sites-last.c`, mutant `sites-last`: `draught = 10; draught = ask (draught); fits (draught)`). Where two ways meet, every write counts as before,
+  though gcc may see more (`object-sites-last-refused.c`). By the blocks (`paths-of`), as two parts whose conditions c2r doesn't read look the same: `object-sites-parts.c`, mutant `sites-parts` (`n ?: (x = 5)`, a loop left by a
+  break, a for's third part, an operand never run, a block that a label enters, the next turn of a loop).
+- **A local whose address goes to a function of the unit** (`lent?`, `quiet?`; kernel-refusals-2-1226) may hold what that one stores, unless it does nothing with the pointer but read through it, nor any it hands it to: a
+  checker's hook, empty in most configurations, writes nothing (`object-sites-quiet.c`, mutant `sites-quiet`; `object-sites-quiet-refused.c` for those that do write).
+- **What a member of a local structure holds** (`all-stores`, `member-at`; kernel-refusals-2-1226) is one of the numbers stored there by any store that can come to it, or the running program's: `all-stores` follows the
+  structure's address through the unit's functions, copies of the pointer, `void *` and back, the initializer, memset's zeros, and a structure given by value to its caller's. What such a member gives itself, `j->fill = max (j->fill, n)`, is
+  gathered until no new number comes (`object-sites-members.c`, mutant `sites-members`; `object-sites-members-refused.c`). A store it cannot follow, from the structure around another member's address, by a structure assigned whole, through a
+  pointer kept in memory, may be any: c2r says nothing of the member then (`object-sites-part-lent.c`, mutant `sites-part-lent`: the running program's). Two calls that hand in structures whose members differ are two readings (`handed-members`).
+- **An address goes on by every use that is not named as harmless** (`lent?`, `stashed`; kernel-refusals-2-1226): read through, compared, asked for its size, given to another unit's function or an asm statement. Any other use lends it: a builtin that
+  writes there or gives it back, an array or a structure that holds it, a number made of it, its distance from another object, what `__builtin_expect` gives back. (`object-sites-lender.c`, mutant `sites-lender`: the uses once listed as lending alone, nine assertions lost without a word.)
+- **One place under two names** (`touched?`, `pointer-of`, `marks-of`; kernel-refusals-2-1226): a load is the running program's only where no store may have put a number there under another name: a union's other member, a pointer cast or set
+  to the address, a structure assigned whole, memset, memcpy or another builtin, an array of no elements in front. Both are followed back to the pointer or object they are made from, in the function's text and out through the calls read; two
+  names behind different pointers, or two members of a structure without a cast, are apart. Each local is followed once, as the answer is a set (`object-sites-strung.c`: two pointers made from each other a dozen times). What a function called writes there is not followed yet (doc/core/LIMITS.md). (`object-sites-names.c`, mutant `sites-names`: by the member's name alone,
+  13 assertions lost without a word.)
+- **What gcc may know of a member decides only the question that asks it** (`:or`, `knowing`; kernel-refusals-2-1226): a member set to 0 and then, on some path, by the running program may be known to gcc as 0, and still hold anything. A
+  condition over it is open where something else is asked for (`__builtin_constant_p (8) && s.fill > 30`) or nothing is; under `__builtin_constant_p (s.fill)` itself, in `&&` and `?:`, it is read once for each number gcc may have, where nothing
+  between the two can write it. (`object-sites-blurred.c`, mutant `sites-blurred`: the known numbers for all it holds, an assertion lost without a word; mutant `sites-knowing`, of `object-sites-members.c`: open there too.)
+- **A size that nobody is asked for is no difference between two readings** (`size-told`; kernel-refusals-2-1226): behind a parameter of the function compiled alone there is no call to say how much is there. Which parameter it is and how far on
+  stay out of the key by which readings are one; a part's own bytes stay in it, and so does each size a call of the unit gives. (Nothing but time hangs on it: the kernel's serial_core didn't come to an end.)
+- **More readings than are told apart** (`coarse`; kernel-refusals-2-1226): past 2,048 of one function, or the bounds on all of them, the question is asked once more, the readings told apart by the arguments alone. A place in memory that
+  some condition of the unit fixes, and a member behind a pointer handed in, then may be anything, never the running program's (`object-sites-coarse.c`, 4,096 readings; mutant `sites-coarse`: it gives up at once).
+- **A question that takes too much work is given up by name** (`max-steps`; c2r-assert-callers-1226): one reading may cost six times another unit's, so not their number is bounded but the values and sizes worked out for them, the same count on
+  every machine: 2,000,000 for one question, over four times what the hardest settled one took of six slow units (449,002 for 11,864 readings in drivers/pmdomain/core, arm64). Past it nothing is taken as known: the assertion is *not decided*, never one
+  that holds, its function refused ("..., past the bound on steps") unless gcc's object settles it, and the unit's line names the function whose question it was: "; past the bound on steps, so taken as not known: NAMES". It isn't asked once more by the
+  arguments alone, which are about as many. The count is the unit's own, whatever other threads read beside it
+  (`a64-sites-beside.c`: eight copies raised at once under a bound a little above what one needs). (`a64-sites-tired.c`, mutant `sites-tired`: 200 steps.)
+- **An operand that does more than give a value** (`sided`; kernel-refusals-2-1226): gcc answers its __builtin_constant_p 0 before it looks at the value: `({ int y = 5; y; })`, `(f (), 5)`, a call of a function neither const
+  nor pure, a volatile read; and that of a pointer no constant itself. No object's size either. An assertion that wants a constant fails there, and was dropped without a word: `object-sites-sided.c`, mutant `sites-sided`.
+- **An assertion's call whose value is used**, `known ? odd () : n / 2` or `return odd ();`, is one like the others, its operation left where it stands (`object-sites-valued.c`, mutant `sites-valued`). It was none, and dropped.
+- **A loop's own condition** (`with-conds`; kernel-refusals-2-1226) holds where each turn begins, until the turn writes the place, and its contrary past a loop that nothing leaves: `object-sites-turns.c`, mutant `sites-turns`.
+- **A file's own scalar** that the unit writes, or lends the address of, but neither in the function read, nor in one it calls or is called by here, is the running program's (`written-apart?`; `object-sites-static.c`, mutant
+  `sites-static`). One that nothing writes, or that may just have been written, may be known: refused (`object-sites-static-refused.c`). A block's own `extern` names the file's object, no local (`object-sites-steady.c`).
+- **What two calls share** (`told`, `carried`; kernel-refusals-2-1226): two readings of a function are one, and an answer kept is given again, only where all is the same that the value hangs on: each argument asked for, which two of them
+  are one number (`object-sites-pairs.c`, `far (n, m)` and then `far (n, n)`), and which places a condition fixed that the function, or one it calls, reads (`object-sites-through.c`; `object-sites-inside.c`: `if (level == 4) check ();`,
+  `if (p->n == 4) held (p);`, a parameter's place named by what the call gave). Each was dropped without a word before. Every kept answer in sites.ae says at its place what it is kept by.
+- **How far a number fixed goes along** (`met`, `handed`; kernel-refusals-2-1226): to a function that reads a place of that name, or calls one that does, and only where an argument leads to the place or the place is a named
+  object's: a function names no other of its caller's (`object-sites-steps.c`: twelve steps, each fixing a number on a local of its own, 4096 readings of the last one when every number went along). Which names a function
+  may meet is gathered to its end before a reading is made, one set for each function and what is asked of its parameters; added on the way, there was a set for each path, and fs/namei.c of the kernel stood still.
+- **A number in an object no program may write** (`steady`; kernel-refusals-2-1226): a file's `static const` integer, not volatile, whose initializer is a number, is that number wherever it is read, for an assertion and for
+  the arms `settle` cuts alike (`object-sites-steady.c`, mutant `sites-steady`): a call that ends the build under `if (!sure)` is gone from the text, where rustc's optimizer had to find it. One of external linkage too,
+  unless a declaration calls it weak, and by a block's own `extern`. An element of a const array and a member are read as before.
+- **A write that stands after the read** (`before?`, `writes-at`; kflags-1226) is none of what the read finds: a parameter written again below an assertion on it had two values, and the function was refused by name (the first
+  cause in the census of Alpine's units). A write comes to the read if it stands before it in the text, if a loop holds both that the local doesn't begin in, or if a jump goes to a label the read can be come to from: one before it,
+  or in such a loop with it, though after it in the text (*measured*, gcc 15.2 at -O1 and -O2: `entered` is kept). Fixtures `object-sites-later.c`, fault `sites-later`; `object-sites-again.c`, `-again-label.c`, `-again-into.c`, fault `sites-again`.
+- **A loop's first part runs once, before any turn** (`order`; kernel-refusals-2-1226): a counter declared there, `for (int j = 0; j < 3; j++)`, is no local of the loop's inside, and `j++` comes round to the condition. Counted as the inside, j was
+  0 at each turn, the loop never ended, and an assertion behind it was dropped without a word (*measured*, gcc 15.2 at -O1 and -O2: each call is kept). Fixture `object-sites-begun.c`, fault `sites-begun`.
+- **A function whose every call is dead** (kflags-1226): `if (known && n <= 64) .. else fits (n)` with a known 8 makes no call of `fits` in gcc's object, and in the text, whose `__builtin_constant_p` is 0, `fits` runs and asks
+  the same: its assertion is made nowhere, as long as the text comes to it by no answer of 0 (`in-text?`). Before, no reading at all was taken for not knowing (`fortify_memset_chk` below a cleared bitmap). Fixture `object-sites-dead.c`, fault `sites-dead`.
+- **An asm statement's output** is the running program's, and a store to a local lends its address to nobody (`since_asm`).
+- **A statement expression whose last statement is a local's name** (`({ size t = 1; if (k) t = m; t; })`) gives what the local holds.
+- **False whatever a call gives** (`known && sizeof *p != 8`, each way of a function that has two): dropped, however many calls there are, in a ring of calls too, whose arguments c2r doesn't follow.
+- **Anything else** (a local of more than one value at the read, asked in its own function; a condition after a loop or in a `switch`; more than four `__builtin_constant_p`; more than 2048 readings of one function that differ, 100000 of all together, or 5000 functions outward, each with what it is asked: no unit stands still without a word): refused by name, "an assertion c2r cannot decide", as F10's cases are (§15.22; built so, no ruling of the user's).
+- **Left open by some of its callers** (kflags-1226; built as recommended, not ruled by the user): an always_inline function with no symbol and no address taken has no body but its callers' copies, so an
+  assertion in it that c2r cannot decide at some calls is refused by the names of the functions whose bodies those calls stand in, through as many inline functions as there are (`roots-of`): "an assertion c2r cannot
+  decide: the call of G under a condition that asks __builtin_constant_p, where gcc inlines F". Those functions stay in C; F is printed without the call, and the callers for which it is never made keep it. F is named,
+  and all its callers are left to C with it, where it is itself such a body, where the readings are too many to tell (`:many`), or where the text would come to the call from a reading that is decided. Before, one caller's
+  open question took every caller of `check_copy_size` with it. Fixture object-sites-roots.c, mutant `sites-roots`.
+- **Asked once** (kernel-cost-1226): what a local is given and what a function stores are read once for each function, and what a function called gives once for each thing a reading has for the parameters its results
+  and their conditions hang on (`given-once`), a number of several values each value by itself; a reading that knows nothing of any call (`:any`) keeps its own.
+  Of a `warning` function that holds where the unit defines it (or an alias): gcc calls it as any other, and the text, whose `__builtin_constant_p` is 0, would not. One the unit only declares is left out:
+  nobody defines the kernel's (`__write_overflow_field`), so a linked kernel holds no call of one, and refusing it costs functions (`fortify_memset_chk`).
+  And one that the unit defines with nothing in it (`for-nothing?`, 2026-12-28; no inline function, none that is weak or an alias), handed what tells nothing and its answer unread, is no assertion's: made or not, no run differs, so it is printed as any call.
+  Before, Alpine's lib/string_helpers left three functions in C for it; it is whole. Fixture `object-sites-warned-idle.c`, mutant `warned-idle`: one that counts is judged as before.
+- An assertion that asks no `__builtin_constant_p` stays a call, which rustc proves dead or the link refuses, as before.
+- **Dropped where gcc keeps the call** (c2r-const-p-1226's review): where gcc knows the number, or that the operand is a constant, by what c2r does not follow (algebra over two unknown numbers, a range, the bytes a `memset` left, a structure copied whole), c2r
+  may answer 0 and leave the assertion out without a word. gcc refuses to build such a program, so no unit it has built holds one; only a new program is no longer told.
+
+**How far out it reads** (kernel-sites-many-1226). A place is read once for each value its condition can have there, not once for each way to it. For an assertion c2r first finds the parameters its conditions hang on (`asked-of`:
+through operands, statements, a local's writes, the arguments of calls, and for what is read from memory the stores the reading looks at), then at each call of the function the parameters of the function the call stands in that those
+arguments, and the conditions the call stands under, hang on, and so on outward. Where nothing hangs on a parameter any more, the function's own body is the last one read (of one that has no body of its own, some call of it).
+Two readings with the same answers for what is asked are one: the value, the bytes behind a pointer, whether the object behind it holds a number gcc may know, and, where a call through a pointer hangs on it, whether gcc may know
+what the pointer names. A function that calls itself, or a ring of them, is read until no call brings a new answer: with the same argument at once, with `n - 1` under `if (n)` at 0. One that brings another each time ends at the 2048th
+and is refused by name. A parameter asked in vain costs a reading; one left out would make two readings one, and an assertion dropped that gcc keeps, so everything a value may be made of counts.
+Before, each function above was read with all its arguments, and a ring anywhere above gave the whole up. *Measured* (mm/slub.c 7.3.11 of Alpine's configuration): the assertions of `fortify_memset_chk`, `fortify_memcpy_chk`, `memchr_inv` and
+`get_random_u32_below`, were not decided and the four functions refused, three of slub's own not decided here either, each for a ring (the allocator calls itself through its slabs' code), 13 to 20 calls up, none for the number; now each is decided, at most 29 readings of one function, and the unit prints whole, 659 functions. (Its three `warning` assertions are still not decided, and left out as before: nothing defines what they call.)
+
+- **A comparison with its type's least or greatest number** (`(size_t) -1 < n`, what a check against an object of unknown size is) has one answer whatever n is, one c2r cannot say too.
+- **A pointer's name told apart.** `apply (slot, 13)` and `apply (fits, 13)` gave `apply` the same answers but for the function gcc may know: c2r took them for one reading, the first, and dropped the assertion of `fits` without a word.
+- **A number in a caller's local** with an initializer, read by an inline function through its pointer (`struct part p = { 9 }; fits (&p)`), is one gcc may know, as in the function's own body: undecided. Before, it was looked up in the wrong
+  function, taken for the running program's, and the assertion dropped without a word. *Chosen after `local`, not measured.*
+- **A store of a pointer read from memory** (`o->check = p->check; o->check (9);`) asked the stores again without end, and the whole unit was an error.
+- **A function of the attribute `warning` that the unit itself defines** (one-number-1226; built as recommended, not ruled by the user). With `error` gcc stops the build, so a unit gcc has built keeps no such call; with `warning` it builds, says so and
+  calls the function, and a call c2r leaves out is missed by nobody. c2r's own no is not good enough there: gcc knows a number after `if (a + b == 4)`, of `n & 7`, an element, `(p + 4) - p`, `strlen` of a literal, past a label, after a function's store
+  (82 programs of a reader's, gcc 15.2 -O2: 81 calls kept, 59 of them dropped without a word). So of such a call every no of c2r's to `__builtin_constant_p` counts as undecided, a size it doesn't know too (`wary`, sites.ae), and the call counts as asked about
+  wherever an answer may say whether it is made: through a local, or whether one is written, a parameter, a function called, a switch, a jump that is not read (`questioned?`). The function it stands in is refused by name, and whoever calls that one, by an
+  alias, a pointer or a table made with it too, since compiled alone in the shim it would say 0. What stays Rust: a condition false whatever the answers are, a number the text itself gives (`past (4)`), a call that no question stands before. Of the
+  fourteen kernel units it was counted over, none defines such a function. Fixture `object-sites-wary.c`, mutant `sites-wary` (judged as `error`'s).
+
+- **Any declaration of a function gives it the attribute** (one-number-1226). gcc merges what the declarations of a name say; a call names one of them, the last, so an assertion's function declared again with `noreturn` alone
+  was taken for any other and its call, under a question c2r answers 0, left out without a word. Now `sites` tells the names that a declaration at file scope gives `error`. Mutant `sites-redeclared` of `object-sites-redeclared.c`.
+- **A call that no run comes to is no assertion's** (`never-run?`, `pass`; one-number-1226). A function's body is read forward once, with a span for each integer local that the function alone writes: a condition leaves the numbers it
+  lets by, a write gives new ones, ways that meet hold both, a loop is read until its head holds all that comes round, a label may be come to with anything; a question is 0 or 1, an object's size c2r's own, one that nobody knows any.
+  Where no run comes to the assertion's call, by the function's text whatever it is given, or, of a function whose every call stands in the unit, by each call's numbers in turn, at most six out, it is left out: `n > 128 ? 128 : n` against
+  128, a parameter cut to 8 where it is more, a counter in the field that holds it, a default whose case is there. Nothing is asked here of what gcc knows, so a mistake about gcc costs a refusal of gcc's alone. At most 200000 operations a
+  body, a loop's each time it is read; past them nothing is said. gcc 15.2's own answers to 187 shapes (arm64, -O2, -Os) stand beside; what of them was left out against gcc is said in the next point. Fixtures `object-numbers-range.c`, `-nearest.c`, `-refused.c`,
+  `-last.c`; mutants `sites-range` (nothing is found), `-edge` (a bound one less), `-write` (a counted local keeps its number), `-end` (what stood before a loop stands after it), `-sign` (a number below zero stays one in an
+  unsigned type), `-size` (a size not known is the number that says so). *What stands in a value thrown away*, `(void) ({ .. });`, is read as it runs (2026-12-28). Before, the reading passed over it, both ways: of a call in it nothing was said, so a function was refused for
+  a `default` that the type's size alone rules out, under a loop that asks `__builtin_constant_p` (Alpine's io_uring/io-wq, one function; whole since); and a number written in it was not seen, `n = 1; (void) ({ n = m; }); if (n > 5) tell (n);`, so the call was left out without a word where `tell` is of the attribute `warning`, which
+  gcc's object settles nothing of. Fixtures `object-numbers-thrown.c`, `object-numbers-thrown-size.c`, mutant `sites-range-void` of both.
+  *What any other operation holds* may run or not to that reading (`own-ways` names those with a rule of their own; before, one that it knew and that held something was passed over): the size of an array of variable length, `int a[(n = m) + 1];`, mutant `sites-range-held`. *The size of a type of variable size that a block defines*,
+  and that of a parameter's array, are no operation at all, only the type's text (`sizes-unread?`): every local and parameter of such a function has some more write that nobody names, mutant `sites-typedef-size`. Such functions stay in C, but what they give is asked where they are called. Fixture `object-numbers-held.c`.
+  *A call in a `sizeof` whose size is no constant*, `sizeof (char[f (n)])`, is one of f's callers (`with-conds`); before, f was judged by the others alone. Fixture `object-numbers-query.c`, mutant `sites-query-call`.
+  *Who asks that reading*: `never-run?` and `known-run` alone, and these the judging of an assertion alone (`judge`, `judge*`, `by-reading?`). So what it gets wrong is an assertion's call, left out or left open, and no answer of `__builtin_constant_p`, no size, no arm: these go by `value`, `held?` and `reaching`, which take a local's writes from the whole of its function, whatever holds them.
+- **A call that gcc may come to is never left out** (`known-run`; one-number-1226). The readings above ask what each number is; where they said no, a call that gcc keeps for another reason went without a word: the condition above says the
+  question's answer (an `if` of a comparison, and under it the question whether that comparison is a constant). So before a call is left out for an answer of `__builtin_constant_p`, the function is read forward a second time by what gcc may know: each number has, beside
+  its span, the constants that some way gives it, and the term it is (what it is loaded from and since which write, what it is reckoned from); each condition passed leaves the signs that the difference of its two terms may have, a third number
+  between two ties them too, a flag holds its condition, a label has what the jumps to it bring (the text is read again until no jump brings more, at most eight times, then anything). What a member holds is what the stores of that member in the functions read, and in those they
+  call, put there: also through a pointer, where the unit takes that member's address, and for a local, in the functions its address is handed to; what another unit's function or an earlier run stored is the running program's, as is a volatile load. A question is yes where some way
+  makes what it asks a constant, or where the conditions above decide it. Read so alone and as each chain of calls hands its numbers over, six out and 2048 in all; where a way comes to the call, it is refused by name. This only refuses: nothing
+  is left out by it. Where gcc 15.2 answered (the same 187 shapes, arm64, -O2, -Os; 27 were left out before) one is still left out that gcc keeps, `(long) n + 1 > (long) n`, since then with a line `read` (below). Fixtures `object-numbers-above-refused.c`, `-tied.c`, `-flagged.c`, `-put.c`, `-label.c`, `-back.c`,
+  `-taken.c`, `-member.c`, `-under.c`, `-beside.c`; mutants `sites-runs-above` (no condition above says anything), `-flag` (one that a flag holds), `-stored` (a store in a function called is none), `-label` (a label is come to from above it alone), `-once` (by the
+  jumps before it alone), `-taken` (no pointer leads to a static scalar), `-member` (none to a member), `-under` (a place through its own address cast is another), `-beside` (a store by one member's name says nothing of one of another structure in the same place), `-lent` (none to a local; no fixture yet).
+- **One reading for each chain of calls** (`way-pass`; slow-walk-1229, built as recommended, not ruled by the user). `known-run` reads the functions from a root down to the assertion, each for the call it came by, and began anew for each chain and each assertion. Two chains that begin with the same calls find the same up to where they part, so
+  a reading is kept by the calls that lead to it and the function that each goes to, for a call through a pointer goes to several (1,024 at most, then all are dropped). Given again, the memos of all readings on the way are as they were left, and its work is counted once more, all of it: the count is that of no reading kept, or more, where the first
+  reading found something for good, so `max-steps` stops there or before, never later. `bin/core-kernel c2r-walks` holds it on random chains of calls against none kept (`C2R_FAULT=ways-none`), with the faults `ways-memo`, `-work`, `-program`, `-call`, `-each`. Where a reading that comes there is asked again with each constant of an argument alone (`sites-runs-each`), nothing kept behind it is taken: it was found for them all (`set-apart`, `ways-each`).
+  A fixture of a pointer that leads to two functions, `object-shown-porters.c` (slow-walk-1229, mutant `ways-call`), waits for silent-open-1228: only its rules see that such a call is kept, and without them it is left out without a word, here as by kernel-next's own `sites.ae`, which keeps nothing; no kept reading is given again in it here.
+  `C2R_FAULT` takes one name here: `walk-none+ways-none` is no name and does nothing, without a word. What is to be held against no walk at all is run with that older `sites.ae`.
+- **What the forward reading takes for known, and what not** (`known-run`; one-number-1226). Many calls hand over the same: before a function is read for one call it is read once for the call's outline, its numbers, the constants near them and the conditions
+  that tie them, whoever hands them over, with every place and size open; where no run comes there, none of the call's does. A number compared there with a size not yet known may be left a single value (`left-one`). A call hands on
+  what the caller has just stored and what a condition said of a member. No constant is known: of a number that only one case or one arm of several ways fixes, once the ways have met; through a pointer that a function nobody called was
+  given, for another place's address (gcc 15.2 takes none for the other, not even after `p == &x->m`, asked); of what several constants give, asked for all at once: the way is read with each of them alone and with none (`each`). An object's size
+  is one of the numbers gcc may answer and always known, a number reckoned of numbers alone is known, and bytes that `memset` or `memcpy` put are any constant, unless zero. Fixtures `object-numbers-along.c`, `-since.c`, `-narrow.c`, `-copied.c`,
+  `-apart.c`; mutants `sites-runs-handed` (an outline has no conditions), `-since` (a member is another after the call that hands its structure over), `-one` (no size leaves a single value), `-copied` (copied bytes are the running program's), `-given`
+  (a given pointer may be any place's), `-each` (several constants at once), `-blank` (a caller's stores are not seen; no fixture yet). A bound handed over of a term in memory stands without
+  its kind until the function loads the term: it is kept while it is the same and dropped where it isn't, which says anything (fixture `-around.c`, mutant `sites-range-kind`).
+- **What a condition says of a number behind arithmetic** (`turned-back`, `evened`, `tied`; one-number-1226). gcc reckons back: behind `(n & 15) == 9` and `n < 16` n is 9, behind `n - 3 == 6` too, and behind `n == m && m == 9`, in either
+  order (gcc 15.2 and 16.2, -O1, -O2, -Os, 24 conditions asked). The bits of an `&` with a constant are carried back to the number; of any other arithmetic that a condition leaves a smaller range, the numbers it is made of may be constants from
+  there on, which can cost a function and never a call. Fixture `object-sites-turned.c`, mutant `sites-runs-turned`.
+- **An open caller is no answer for the others** (`judge`; one-number-1226). Where the assertion of a function without a body of its own is left open by some callers alone, each of those is left to C by its name; the forward reading is asked all the same,
+  and the functions of a body of their own by which it comes to the call are named beside them. Where a chain can't be named, not every call being seen, the function itself goes to C, and all its callers with it. Fixtures `object-sites-left.c`,
+  `object-sites-unnamed.c`, mutant `sites-runs-left` (nobody is asked, and nobody named).
+- **gcc's own acceptance** (`arbace.kernel.c2r.accepted`, `on-its-ground`; one-number-1226, accepted-1228). gcc refuses a unit for which it writes a call of a function of the attribute `error`. So a unit that it has compiled holds no live call of such a function, *where it can neither expand nor drop the call* (below). That is given, not assumed: c2r is handed the
+  object gcc made of the unit (the fifth column of `c2r-objects`' list; with a DIR in the fourth, a source c2r preprocesses itself, refused).
+  - *Of whose calls gcc tells* (accepted-1228, `gcc-tells?`). gcc says a word of `error` or `warning` where it writes the call instruction, and nowhere else. It says none, and the object lacks the name, though the arm is live and runs: of a function with a body in the unit, which it puts in the call's place (always_inline, plain static, a `gnu_inline` one,
+    one behind `alias` or `weakref`); of one it knows by its name, `memcpy` or `__builtin_...`, whose call it writes as loads and stores (the list: each word that the pinned gcc's `__has_builtin` takes; -ffreestanding is not asked, which only makes c2r more careful); of a `const` or `pure` one, also by the type's own `const` or by `copy`, whose call it drops
+    where nobody reads the number while the arguments' effects stay. The attribute and the body may stand on any declaration, in a block or after the call too. Asked of gcc 15.2, arm64, -O2: `malloc`, `leaf`, `noreturn`, `weak`, C23's `[[unsequenced]]` and `[[reproducible]]`, and an asm label that is a body's symbol keep the word.
+    An `error` function of the first three kinds is judged as a `warning`'s that the unit defines is: every question of the condition open, neither the unit's acceptance nor the object's silence asked. A call that no answer brings about is left out; else the function is refused by name, and is C's in the shim. So a const function's argument `n++` is never lost with the call.
+    It holds without an object too, and for the questions an assertion hangs on (`assertion-questions`) and what another assertion's call says of a value beside it (`nobodys?`). A function declared alone, no builtin, neither const nor pure, as the kernel's are, is settled as before. Fixture `a64-untold.c`, mutants `accepted-body`, `accepted-builtin`, `accepted-const`.
+  - *The object is of exactly this text and this command line.* Its maker (`bin/lib/kernel-gcc-objects LIST OUT`: gcc compiles the very text c2r reads, `-x cpp-output -c`) writes OBJECT.sums beside it, three lines of KEY, a tab and a SHA-256: `text`, the
+    bytes of the text; `words`, the unit's options in their order, each followed by a line feed, without c2r's own `--target=...` (gcc's name, `-x` and its language, `-c`, `-o` and the object's name, and the text's name are not among them); `object`,
+    the object's bytes. A file that the words name (`-include`, `-imacros`) or that the text takes in is in no sum: an object made before such a file changed would be taken for this one's. The kernel's units come preprocessed, so theirs have none; a text with a line `#include` is refused, one with `#import`, `#embed` or an `-include` is not (a limit). Another sum, no relocatable ELF64 of the unit's machine, an undefined name that is an assertion's function, or an external function of the unit that it doesn't define: the unit is refused by name.
+  - *With it* the call of an `error` function is left out where c2r cannot decide (`open`) or where some callers are left (`left`), and the function stays in Rust. The forward reading isn't asked: it could only say that gcc may come there, which the object denies. An
+    assertion that c2r's own reading leaves out, a `__builtin_constant_p` answered 0, is counted alone, without a line: AGREED, "; N assertions by c2r's own reading, gcc's object agrees". Each such assertion is a line of
+    OUT/ID.accepted.tsv: FUNCTION, CALLEE, LINE (of the text), WHICH of the two, CALLERS (those it is open for, by spaces, or `-`), ABSENT, PLACE: what stands there, `trap`, or `empty`, where the text itself comes at run time by its own answer (ID.traps.tsv's word), or `-`. The row of objects.tsv has their count and the object's SHA-256 (ACCEPTED, GCC, then READ and AGREED), the unit's last line says "; 4
+    assertions by gcc's own acceptance".
+  - *The objects* (`size-held!`): each object of the static storage that c2r prints is held to the symbol of its name in gcc's object, by its asm label where it has one: of another size, it has no Rust form, "the static NAME: gcc's
+    object has N bytes, the text M": the C shim holds it, and the unit's line says those words; a block's refuses its function, whose reason they are. M is the size the type has in C and, of a type that ends in an array of no size, of the elements after it (§15.82), not what Rust rounds an aligned one up to. A block's static is NAME.123 there: refused where
+    none of that name has its size and the object has as many as the unit; where gcc left one out, it may be this one, and nothing is said. An object that isn't there, gcc left out: no word either. (`a64-sizes-held.c`: an object printed an element short by §15.82's mutant `flex-empty` stands in the shim. C2R_FAULT size-held: not asked.)
+  - *ABSENT:* of those callers, or else of the functions that hold the text, the ones gcc's object says nothing of: neither the function nor any that gcc may inline it into is defined there; `f.constprop.0`, `f.isra.0` and `f.part.0` count as f. gcc
+    dropped it, so its acceptance proves nothing for the Rust's function; the line says so and they are counted apart ("N of a function not in gcc's object"). `-` doesn't say the other thing, that gcc compiled the function: one whose only call stands where gcc never comes has a caller in the object, and gcc could have inlined it there; the object
+    doesn't tell the two apart (accepted-1228).
+  - *The object is asked by symbols* (one-number-1227, `accepted/named`): an asm label, in the file or a block, or `weakref` gives a function another name there than C's, `void odd (void) __asm__ ("there");`. The object's names are turned into the unit's own once, before anyone asks, those of clones with them
+    (`there.constprop.0` is a clone of odd), so each question here and §15.56's proof ask by the symbol; a name past ASCII is UTF-8 there. Two functions of one symbol are both there, and the undefined name of an `error` function that another one shares refuses no unit; a function of two symbols, or of one not to be read, does. Fixture `a64-accepted-labels.c`,
+    mutant `accepted-labels`: `odd`'s call, which gcc makes, went without a word.
+  - *A `warning`'s call that c2r can't say anything of*, of a function the unit doesn't define, isn't refused, for a call left in the text stops the link; but the text's own answer, 0, may leave it out: it is a line `read` like the others (mutant `read-unsure`: `if (3 * n == 12) { if (__builtin_constant_p (n) && n < 9) odd (); }` said nothing, with an object
+    and without one). That line stays where the object names the function in any way: undefined, a function of its own, or a label without a type, `odd: ret` in the unit's own asm, of which a live `bl odd` is as live as any (accepted-1228, `accepted/there?`; fixture `a64-untyped.c`, mutant `accepted-untyped`: the call went without a word).
+  - *An assertion c2r finds gcc to keep* contradicts the object: a fault of ours, refused by name as before. So is every `warning`'s call, which gcc keeps and takes the unit, and a name asked at the link; the run-time half of FORTIFY's checks is as it was.
+  - *The Rust's text must not run to the call by itself.* Its `__builtin_constant_p` is 0 where gcc's was 1 (K3-D4), so in `if (__builtin_constant_p (n)) return n * 2; too_big (); return 0;` gcc never comes to the call and the Rust does: without the call it
+    would give 0 without a word. Asked of the function itself and of each caller it is inlined into, up to those that stand in gcc's object as functions of their own (`comes-in-text?`): there the assertion stays refused by name, whichever it is, the agreed ones too.
+    What brings the text to a call of F says nothing of the assertion in F (one-number-1227, `away-by-hand?`): `if (known (x) ? x & 1 : read (x)) return; checked (n, bytes);` may take the text to the call where gcc's program returned, and there the
+    assertion hangs on what the text hands F at that call. Where the conditions over it are false with that at every call of F, up to four functions out, the text comes there by none. One call that leaves it open, a longer way, an address taken, a function with a body of its own: then it is undecided as before. Only gcc's object, and so its
+    acceptance, brings the question up. A size is not worked out for it: `handed-in-text` says what `run*`'s `mark` prints (§15.83), and *both ask the same two functions for it*, `size-in-text` and `run-asked`: a function that could take a size as a parameter more takes none where no call can say a number, and hands the unknown on. While each had its own words for that, fifteen functions of mm/slub would have gone back to C, the text being right (`astern` in `a64-handed-lost.c`, mutant `text-takes`: such a parameter left open. To ask its calls instead gives the unknown as well, for a function takes none only where no call can say a number). What a unit's line and ID.sizes.tsv say of sizes nobody knows stays as it is: the run-time half of such a check is not judged here.
+    A static function that gcc keeps a body of is handed the callers' sizes by the Rust, though gcc knows none there: the object says nothing of such an assertion, and it stays refused (`a64-handed-static.c`).
+    Fixture `a64-handed.c` (its control `hang_low`, whose size does not hold), mutant `text-handed`; `object-sites-handed-two.c`, the same without the object.
+    *Which number is compared* (lost-copy-1228). The number the text hands, not what c2r reads that gcc has: of a pointer that memory gives gcc may know the size and c2r doesn't (`lost`, §15.83), but the text hands the unknown there, the constant 2^64-1, which is less than no length. So such a call is decided by the text, and gcc's object, which names the
+    function of the assertion nowhere, says the rest. Before it stayed open and held every function that shares the assertion: four of kernel/workqueue and one of kernel/sched/core (`dup_user_cpus_ptr`). The other way round, where what the text hands hangs on an object's size and nobody can say the number, gcc's isn't taken for it, as it was: a function
+    with a body of its own may take the size as a parameter more, of which gcc knows nothing there and the text has 8. Such a function is asked at each of its calls, up to four functions out again from it, and where one stays open the assertion stays refused by name. Fixture `a64-handed-lost.c` (its control `trim`), mutants `text-number` and `text-own`, the
+    first of which holds `board` and `reload`, the second prints `trim`.
+    The same is asked of an assertion that c2r reads as never made, for that reading knows only the calls gcc's program makes: behind a question that gcc answers 1 and the text 0 there may be one more, `if (known (k)) return k; return moor (ring, n);`, with 8 bytes where more are wanted. With gcc's number it was counted as c2r's own reading, without a row in
+    ID.accepted.tsv, and the printed text would have come to its trap, or, where nothing stands (`empty`), gone on past it without a word. Fixture `a64-handed-dark.c`, mutant `text-own`, which prints `weighs`.
+    A size asked some bytes behind the pointer handed over is what the text works out of the number handed (asm2-1226): that number less those bytes, at least 0, at most the part's own bytes where it has an end of its own, and the unknown stays the unknown, `os-arg`'s sum. While `handed-in-text` said nothing of
+    it, a function that takes the size as a parameter more left the assertion open at each of its calls, and one shared by a unit's calls of `memset` took five functions of kernel/trace/trace back to C. Fixture `object-sites-further.c`, mutant `text-less`.
+    Only a question that the two answer otherwise brings the text where gcc doesn't come (one-number-1227, `otherwise?`): where the text is handed 1, or both say 0 for certain, gcc comes to the same place, and its acceptance speaks of it. Mutant `accepted-alike`.
+  - *A contradiction in a body that gcc never compiled* (one-number-1227). By c2r's reading of the function's own body the call would be made; but the object holds no such function, and no clone's name of it, so what stands there is the calls' alone, each read for itself. Such an assertion is left out with WHICH `inlined` in ID.accepted.tsv and is **never counted as accepted**:
+    a column of its own, INLINED, the 22nd of objects.tsv, and words of its own in the unit's line. Mutant `accepted-away`. Where the object holds a body, of the function or of a caller c2r named, the contradiction stays a refusal.
+  - *A contradiction that rests on a guess* (2026-12-28). A call through a pointer may be any function's whose address is taken and that has as many parameters, and c2r may read the assertion there as kept. Where every reading that keeps it is such a guess and
+    the object names the assertion's function nowhere, the guess is wrong, for an `error` and for a `warning` alike: left out with WHICH `guessed`, and counted as accepted. Fixture `object-sites-guessed.c`, mutant `accepted-guessed`.
+  - *What another assertion asks* in the same expression changes no value beside it: its `if` holds nothing but a call that nobody makes, so its question isn't the value's (`nobodys?`, `idle?`; mutant `text-beside`). And `__builtin_clz`, `_ctz`, `_ffs`, `_popcount` and `_parity` of a number known are numbers (`counted-bits`, for the values and for the forward reading; mutant `sites-bit-count`), of 0 the first two are not.
+    `object-sites-acts-beside.c` has two asserted numbers of one sum in a loop, and a question of a statement expression whose last statement calls what acts: gcc's front end answers it 0 at once whatever stands before it (15 shapes, gcc 15.2 and 16.2, -O0, -O1, -O2, -Os), mutant `sites-sided-last`. Fixture `a64-accepted-alike.c`.
+  - *Why a check like `check_copy_size` is right so:* its arm that is left says the overflow at run time and returns false where `__builtin_constant_p` is 0; the call of the `error` function stands in the arm of the 1 alone. gcc's acceptance says that arm is
+    never live, K3-D4's 0 never takes it: the two agree, only the call goes, and the run-time check stays.
+  - *Without the object* what is open, comes or is left is refused by name as before it. And what c2r leaves out because it reads that gcc doesn't know a number, a `__builtin_constant_p` answered 0, is a line of the same table, WHICH `read`, counted
+    in the row (READ) and in the last line ("; N assertions that c2r reads gcc doesn't know the number of: no object says so"): no reading lists what an optimizer may know, so it is said, not claimed (`by-reading?`: the assertion judged once more with every
+    such answer yes or no). None of a condition that is false whatever is known, nor of a call that no run comes to. With the object there is no such line, but for a `warning`'s call whose name the object leaves undefined: gcc may have made it. So each
+    assertion is refused by name, named as `read`, or settled by gcc's object; none is silent. Fixture `a64-read.c`, mutant `read-silent`, and `a64-read-warned.c`, mutant `read-warned`. Fixtures `a64-accepted.c` (open and agreed ones, one absent, two refused by the Rust's own text, their neighbours printed; mutants `accepted-text`, `accepted-way`),
+    `a64-accepted-other.c` (the object of a sibling text that differs in one bound; `accepted-sums`), `a64-accepted-names.c` (`accepted-names`), `a64-accepted-size.c` (a size that gcc may know stays a row `lost` whatever the object says, `accepted-lost`), the objects recorded by `c2r-objects-a64 --gcc` with ARBACE_C2R_RECORD=1 and made again and compared without it.
+- **The judge alone** (`bin/core-kernel c2r-judge LIST OUT [THREADS]`, `sites/text-comes`; one-number-1226). Two answer a question here: the judge, by K3-D27 1 of a local that is a constant, and the text, by K3-D4 0 of the same. K3-D27's 1 is the
+  assertion's own condition's alone; in `long k = 3; if (__builtin_constant_p (k)) return a; bad (); return b;` it made the call one that nobody makes, and the text, whose answer is 0, came to its place and gave b, without a word. The command
+  takes `c2r-objects`' list, reads and checks each unit and prints none: a line for each call left out (never made, or left to some callers) though the text comes to its place by its own answers, in the function or at a call around it that gcc
+  inlines (`text-question`): ID FUNCTION CALLEE LINE ASKER QUESTIONS HOW in OUT/judge.tsv, lines of the text, ASKER the function whose questions the two answer differently, HOW `comes`, or `acts` where the call's own condition does something by the text's answer (below); a row a unit in OUT/judge.units.tsv; last a line that counts, "541 units judged, 1171 assertions, 0
+  findings" (K0's list on the main host, 2026-12-27), so that an empty table is told from a run that did not work: status 1 where a unit was not judged. ASSERTIONS are the calls of functions of GNU's attribute `error` or `warning` under a condition, their own `if`'s or one around it, that asks __builtin_constant_p
+  (a `warning`'s also where it hangs on an answer through a local), in the functions c2r keeps of the unit (`own-part`, §15.20); one whose condition asks nothing is not counted. An assertion's own `if` is no such place, as nothing hangs on it but the call; one that the forward reading refuses may be listed too.
+  An empty list says this much and no more: the rules of the head that ran it find nothing. It says nothing of a fault that no rule knows yet, nor of a call that an older head dropped and this one refuses.
+  Fixture `judge-text.c`, mutants `text-answers`, `text-ways` (`bin/core-kernel c2r-judge-cases`).
+- **What the text comes to by its own answers is never left out** (one-number-1226). Whatever says that a call is made nowhere, a condition of one value, the readings, or gcc's object, the text is asked last, each question before the call or around it
+  answered as it is printed: 0, or the bool handed on; K3-D27's 1 is for the condition of the call's own `if`. Comes the text to the place by them, the function is refused by name, "the call of F, which the Rust comes to by its own answer of
+  __builtin_constant_p (line N of the text), and gcc never", in the function or at a call around it that gcc inlines. Fixtures `object-sites-text.c`, `object-sites-text-ways.c`, mutants `text-answers`, `text-ways`.
+  *At a call around it* isn't yet the place (2026-12-28): `if (!known (pull) || pull > 20) one_drum (beyond, drum);` brings the text to the call of `one_drum`, and there the assertion, which asks `known (much)` first, hangs on what is handed. So where the text gets there by such a call, `away-by-hand?` (above) is asked as well,
+  with gcc's object or without it, and the assertion is left out where its conditions are false at every call of the function, twice: with the answers as the text prints them, and with 0 to each question of the function that gcc's front end doesn't answer 1. The second is for a text that would say 0 on
+  the way and 1 at the assertion of the same number: it would miss the call and still go a way gcc never goes (`object-sites-text-ways.c`: 12 for gcc's 11). Fixtures `object-sites-text-away.c`, `object-sites-text-came.c`, mutants `text-handed`, `text-away-printed`, `text-away-zero`. Where no assertion
+  stands on that way the text goes it, and the place is named (`object-const-p-twice.c`, §15.56, doc/core/LIMITS.md).
+- **A condition that does something by an answer** (one-number-1226). The call of `if (!__builtin_constant_p (n) && (v = 7) > 9) bad ();` is made neither by gcc nor by the Rust, but the store is made by the Rust alone, whose answer is 0. So the condition
+  of the call's own `if` is walked (`acts-by-answer`): where something that a run could tell stands behind an answer (the right side of `&&` and `||`, of three the last behind both before it, an arm of `?:` or of an `if`, a loop's turn) or takes one for a number (`v += known ? 1 : 100`,
+  `ask (known ? 1 : 2)`), the function is refused by name, "the condition of the call of F does something by an answer of __builtin_constant_p or an object's size". A size is taken so whatever c2r reads of it, for the shim may hand the Rust
+  another (below); an answer of __builtin_constant_p is spared where it is 1 in the text as in gcc, or 0 in both because gcc's front end
+  says so at once: of a pointer, and of what does something itself (`known (ask (v)) ? ask (v) > 9 : 0`; `at-once?`). Told by a run are a store, an asm statement, a call (but of a function whose body does none of this, or of
+  GNU's `const`), a volatile read, and what may fault: a read through a pointer, a division by what may be 0. These last two could do nothing
+  but fault, so they count only where the text may come to them by an answer of 0 that gcc doesn't give: `known (p->n) && p->n < 8` is printed, `!known (n) && p->n < 8` is not, and of several questions each is asked by itself, the others either way. What the text never comes to is no act of its either: `known (known (p->n) ? 1 : ask (p->n)) && ..`, whose first question the text answers 0, keeps the text from the arm behind,
+  and with it from a read, a division or a call of a function that only reads or reckons there (`never?`; object-sites-acts-never.c, mutant `text-never`); a store, an asm statement or a call of another function there is an act still, of gcc's program and not of the text's (object-sites-acts-stored.c). Behind a question that both
+  answer 0 at once nobody comes to anything (mutant `text-none`). What runs before the question whatever it says (`v = ask (v), !known`) is the same on both sides and is printed, as is a condition that only
+  reckons, one whose answer is 1 in the text as in gcc, and one with another assertion's call behind the answer, which nobody makes and which is judged where it stands. Fixtures `object-sites-acts.c`, mutant `text-effect`; `object-sites-acts-size.c`, mutant `text-size`; `object-sites-acts-arms.c`, mutant `text-arms`; `object-sites-acts-read.c`, mutant `text-dead`; `object-sites-acts-once.c`, mutant `text-once`; `object-sites-acts-inner.c`, mutant `text-nested`. The walk goes over
+  an operation once for the questions before it, and past `max-acts` of a condition the function is refused by name, "is asked by more ways than c2r follows" (`object-sites-acts-steps.c`, mutant `text-steps`).
+- **What the C shim hands is less than what the Rust hands** (one-number-1226). Under C2R_LEAVE a caller may be left to C, and there a function whose body is in the Rust is only declared: gcc has 0 for `__builtin_constant_p (four ())` and no size for
+  what a function returns, where c2r reads the body and hands 1 and 8. Which callers are left is known only after the assertions are judged, so with C2R_LEAVE each caller is taken both ways (`faces`): as c2r reads it, and with what a function of the unit
+  returns, what the memory it may have written holds, and the numbers of its static objects unknown (`behind-shim`). Whether the text comes to a place, and so whether a trap may stand there, is asked of both. A place that only the shim's answer comes to
+  is `empty`; where the call is not all that hangs on that answer (`if (known) return a; bad (); return b;`) the function is refused by name as above. Before, a run that is right came to a trap there. Fixture `object-sites-behind.c`, mutant
+  `text-shim`. A reading is carried from the one to the other once for all the arguments of a call; one for each grows as a power of the calls' depth, and mm/mapping_dirty_helpers did not end by it (`object-sites-behind-deep.c`).
+- **What the condition of an assertion does in the C shim** (one-number-1227; found by rustc's run of `object-sites-acts-size.c`: 899 849 for gcc's 299 5149). A function left to C for what its assertion's condition does by an answer (above) does it in the shim by what gcc knows there, which is less: `if (__builtin_object_size (p, 0) != 8 && (v = 7) > 9) past ();`
+  with p from a function that is in the Rust stores 7, where gcc's whole program never does, and gcc takes the shim without a word, for the call is made by neither. So `shim-asks` asks each assertion there this too (`acts-by-answer`, of a question whose answer isn't one and the same number in the whole unit and there): what gives the question its answer is left to C beside it, and where nothing does
+  and the two answers differ the unit is refused by name. Fixtures `object-sites-acts-size.c`, `object-sites-shim-acts.c`, mutant `shim-acts`. *Ordinary code* in the shim, under no assertion's condition, is not held to it: there a question whose answer comes from a function of the Rust's may be answered 0, or unknown, where gcc's whole program has the number, so a size's check is one fewer. Each stands in a
+  line of ID.sizes.tsv, `FUNCTION QUESTION LINE shim GIVERS`, and the unit's log counts them. GIVERS are also the functions of the Rust that call one left to C with a number the question hangs on, which gcc may take into them in the whole unit (key-any-1229; `object-asm-key-any-reached.c`, mutant `shim-given`). So does each call there that hands such a size, or an object's address that a function of the Rust's gives, to a function that asks it (2026-12-28), QUESTION the function called; and the rows that the whole unit's
+  reading had for the same function and question, `number` or `run`, go, for they aren't true of the shim. Fixture `object-shim-handed.c`, mutant `shim-handed`.
+- **What the C shim holds has to be decided there** (one-number-1226). An assertion of a function that C2R_LEAVE leaves to C, or of an inline one copied there with it, is gcc's again, and gcc sees less than in the whole unit: `if (__builtin_constant_p (n)) return ask (n);
+  bad ();` with n from `four ()` keeps the call, and the shim is refused. When no function more is refused, `shim-asks` judges the assertions of the shim's functions as gcc sees them there: the bodies in the shim known, the Rust's not, and what the Rust hands one of them unknown. Where that leaves one open, the
+  functions that give what its conditions hang on, and the Rust's functions that call it, are left to C beside it, "an assertion in the C shim: gcc has to see G there to decide the call of F in H", and the unit is translated again. Where no function helps (the number of an external const object, which is the Rust's, or memory that a function there fills) and the whole unit's text decides it, the
+  unit is refused by name: "gcc leaves the call of F out in the whole unit, and not there". The judge compiles a fixture's shim at the fixture's own level (`c2r-flags`): at -O1 gcc 15.2 doesn't inline a static function that has an alias, at -O2 and -Os it does. Fixtures `object-sites-shim.c`,
+  `object-sites-shim-bare.c`, `object-sites-behind.c`, mutant `shim-asks`.
+- **A trap in each place.** Where a call is left out and its place is still in the text, one instruction stands in it, `ud2` or aarch64's `brk #0x800`, those of the kernel's BUG (), and no call as `panic!()` is, for an always_inline function's text may end in one of `.noinstr.text`, which calls nothing outside it (mutant `trap-call`): gcc found the place dead, and were c2r wrong about that the kernel stops there and doesn't
+  go on without a word. A place that the text's own condition may come to is left empty: `if (!__builtin_constant_p (n)) bad ();` with a number that gcc's optimizer alone finds is true in the text; nothing hangs on it but the call, and a trap
+  would stop a run that is right. Two things make an empty place safe, and both are needed: gcc never comes there, by its acceptance of the unit or by c2r's own proof, and nothing else stands in the arm, so whether the text comes or
+  not is the same run. Without gcc's object and without a proof the function is refused, or the line is `read` in OUT/ID.accepted.tsv; `empty` alone is never the only word of it. OUT/ID.traps.tsv says each, FUNCTION CALLEE LINE `trap`|`empty`, and the unit's row counts the traps (TRAPS). A unit with traps in its text is never called the same as gcc's
+  without that word and their number: gcc's object has nothing there. Which of them survive rustc is read from the object, not from the text; one that is still in rustc's
+  object is one to be looked at: gcc has proved the place dead and rustc has not. Fixtures `object-sites-trap.c`, `a64-traps.c`, mutant `trap-none`.
+- **What stands in the operand of a `sizeof` that has a number is never run** (C17 6.5.3.4p2; one-number-1226): `(void) sizeof (n >> MIN (5, 22))`, a check configured off, holds MIN's own assertion, which gcc makes no code of. It is none of the unit's:
+  `sure-asserts` doesn't look there, as the judge never did. An assertion that the judge didn't read (in the size of a variable array's type, which does run) is refused in those words. Fixture `object-assert-unrun.c`, mutant `assert-unrun`.
+- **What no caller can change is asked of no caller** (`false-anyway?`; one-number-1226). Before an assertion is read outward, its conditions are read once with everything open: each place, call, asm output and object's size may be anything, each
+  question yes or no; known are only the text's numbers, types' sizes, and what a local's one write gives it. A condition false even so (`sizeof *p` is none of 1, 2, 4, 8; a minimum of two unsigned numbers) is made nowhere. Of a function that has no
+  body of its own, it is asked the same at each call with what the call hands over (`!known (n)` where each call gives a number), and only a call that leaves it open is followed to the calls of the function it stands in, at most six
+  out and 2048 in all. Whatever stays open is read as before, so this drops only what the readings drop; where a question stands between the text and the call, the text's own answer still counts (`in-text?`). *Measured* (net/core/dev.c 7.3.11, arm64):
+  45 assertions, before some minutes and up to 100000 readings for one, `sizeof` of a pointer among them, now 0.9 s for all. Mutant `sites-anyway` of `object-sites-fails.c`: a question counts as no.
+- **Behind a pointer stands only what the unit's code names** (`pointable`; one-number-1226). A call through a pointer gcc may know may name any function of as many parameters whose address the unit's code comes to: a body
+  says it, or the initializer of an object that a body says, or what such a name is an alias of (gcc 15.2 reads a const table under its other name, -O1 and -O2, asked). A function whose address stands in a record alone that no code
+  here says, as an exported one's does, is none of them: gcc has no way to it. *Measured* (fs/namei.c 7.3.11, arm64): the functions whose sizes may be asked 170 before, 5 now; the judgment 451 s before, 0.5 s now, the same answers.
+  Mutants `sites-named-by`, `sites-alias` of `object-sites-spoken.c`.
+- **What gcc may know of a size, asked once** (`lost?`; one-number-1226). Whether gcc may know the size behind a pointer is a yes where every value a local is written, a function returns or an arm of `?:` gives may have one, and where one
+  store of a member may. Loops come round (`t = next (t)`, `p->a = p->b; p->b = p->a;`): a value asked already in the same question counts as a yes, the careful side, which says nothing against the others, and a no is final. Where a yes so
+  taken turns out a no, the question is asked once more with the no's kept, so the answer hangs on no order, and is kept with its reading. Before, each value was asked again on every way to it: kernel/exit.c and kernel/events/core.c
+  did not end, and a member's ring ran c2r's stack over. What a function gives is kept by what is known of the arguments, their sizes only where the function, or one it calls, may ask for one (`sizes-asked`), and an answer that
+  is to be kept by a size which just that answer is asked for (`p = f (p)` in a loop, a size asked in f) is reckoned anew, not kept (`losing?`). Fixtures `object-sites-ring.c`, mutant `os-lost`, and `object-sites-round.c`.
+
+Elsewhere `__builtin_constant_p` stays the checker's answer (K3-D4 (a)): 0 of any operand but a constant expression and a const scalar (§15.3), so both arms must agree, as the kernel's do. `_Static_assert` and
+`BUILD_BUG_ON_ZERO` need a constant expression and are the checker's.
+
+**What the Rust then checks.** At run time: every check the C makes at run time, each with its call that never returns. At compile time: that no assertion c2r reads fails. **No longer checked:** an assertion that only
+gcc's optimizer finds false, by a range (`if (n > 64) fits (n, 8)`), a value it carries through memory (`p->n = 16; fits (p->n, 8)`), or the size of an object behind a pointer c2r does not know. c2r drops
+the call where gcc would stop the build, and the run-time check beside it, if there is one, is what is left. A unit gcc has built holds no such call; with gcc's object given, that is c2r's ground too, and said in a table.
+
+**What it rests on.** GCC's manual (`error`, `warning`, `__builtin_constant_p`) and gcc 15.2's own answers; nobody read its source. *Measured* (fortify-questions-1, 2026-12-26, -O1 and -O2, `keeps.c`):
+the calls dropped are gone (`d_run` a running number, `d_small`, `d_loaded`, `d_given`, `d_taken`, `d_zero`), those refused are kept (`k_const`, `k_step`, a warning's `w_const`), and gcc does keep what c2r drops without a word
+(`m_range`, `m_stored`, `m_min`). And (fortify-questions-3, `calls.txt`): kept past a label or a case (`goto_large`, `case_large`, `back_large`), through a pointer that is one function (`star` to `held_plain`), under a question held in a local (`near_run`), and through a
+constant table (`table`), which c2r dropped without a word; dropped through a static pointer that is not const, though never written (`fixed`).
+*Measured* (fortify-questions-5, 2026-12-26, 21 cases): kept at both levels, a constant structure's member (`member`, by a pointer and a parameter too, external too), an inlined parameter's function (`param`), an inlined function's result (`result`), a local
+structure's member (`local`), a pointer stored just before (`stored`), a number a constant table's function gives (`value`); kept at -O2 alone, a table's element whose index a condition fixes (`table_masked`), a static function's parameter
+(`param_plain`), and **a `noinline` function's (`param_apart`), which c2r dropped without a word**. Dropped at both: a member or an element of a static that is not const (`member_plain`, `table_plain`), taken over here; an index that varies, one of two
+functions, by a call too, a local written twice (`table_varying`, `either`, `result_either`, `twice`), which c2r still refuses: each is `table_masked` where something fixes the condition. *Chosen, not measured:* a number in a parameter
+of a `noinline` or an external function, the same through two, the value one gives. Those are refused, so a wrong guess costs a function, not an answer.
+
+Fixtures `object-sites.c` (each kind dropped, the run-time checks seen to stop the program), `object-sites-fails.c`, `object-sites-unsure.c`, `object-sites-chosen.c`, `object-sites-near.c` (asked through a local), `object-sites-jumps.c`, `object-sites-named.c`, `object-sites-pointer.c`, `object-sites-storing.c`, `object-sites-tabled.c`, `object-sites-warned.c`, `object-sites-wary.c`, `object-sites-apart.c`, `object-sites-values.c`, `object-sites-most.c`, `object-sites-lost.c`, `object-sites-kept.c`, `object-sites-kept-any.c`, `object-sites-branch.c`, `object-sites-itself.c`, `object-sites-pairs.c`, `object-sites-through.c`, `object-sites-inside.c`, `object-sites-null.c`, and of how far out it reads `object-sites-steps.c` (a number fixed goes no further than it is seen, and the bound), `object-sites-far.c` (many callers, rings), `object-sites-third.c` (what the third caller up gives), `object-sites-rises.c`, `object-sites-endless.c`, `object-sites-pointers.c`, `object-sites-lent.c`; of numbers and what gcc makes of them, `object-numbers-range.c` (no number they can have fails), `object-numbers-runs.c` (the running program's), `object-numbers-nearest.c` (the assertion's own condition is false for every answer), `object-numbers-proved.c` (it stands unless a number is known to be no less than 0), and their neighbours that gcc keeps, `object-numbers-refused.c`, `object-numbers-above-refused.c` (`-runs` and `-proved` leave functions in C until their rules are written); mutants `sites` (none of it),
+`sites-own` (no call read), `sites-drop` (each assertion dropped), `sites-near`, `sites-jump`, `sites-named`, `sites-pointer`, `sites-storing`, `sites-after`, `sites-warned`, `sites-apart`, `sites-values` (one value that c2r cannot say), `sites-value` (the running program's alone), `sites-any`, `sites-lost`, `sites-kept` (what a function gives kept whatever its arguments are), `sites-kept-any` (kept from a reading that knows of a call for one that does not), `sites-branch` (no condition fixes a number), `sites-since` (a write ends none), `sites-itself` (a number with itself is unknown), `sites-told` (two arguments that are one number, two calls the same), `sites-path` (no place's number goes along into a function), `sites-handed` (every fixed number goes along with a call), `sites-total` (8 readings of all functions together),
+  `sites-kept-place` (the place left out of the kept answer's key alone), `sites-null` (a number may be a function's address), `sites-depend` (nothing hangs on a caller), `sites-all` (everything does), `sites-known` (what a pointer names not told apart), `sites-bound`, and `sites-arm-type` (a `?:`'s arm not converted to its type). C2R_FAULT alone turns them on.
+
+- **K3-D62, a condition c2r cannot decide that is false with every `__builtin_constant_p` 0** (not ruled). (a) Refused, F10's way; (b) dropped, since an assertion of that form only speaks where gcc knows more.
+  *Recommended and built: (a)*, until the survey shows how many functions of the kernel it costs.
+
+**An arm that cannot run.** A function was refused for what stands in an arm its constants never take: where a question chooses between two functions, the one that needs the immediate, or
+an element of a table at a constant index below 0, in the arm that a test of the index rules out. In an object alone a branch on a constant is now decided before its arms are printed (`sites/settle`, `loosen`'s last step): the
+dead arm of an `if` or `?:`, the operands of `&&` and `||` past the one that decides, the body and step of a loop never entered, and what no case of a switch on a constant reaches are left out, and with them what
+they alone name.
+
+- **A condition left as `false`.** A `do` loop whose condition is a constant 0 and, after an `&&`, something more, what a macro of a check that is configured off becomes, keeps of its condition the 0 alone, whose form
+  in c2r is `false`; the loop's printer asked for a condition by truth, took `false` for none and printed `loop { }`, which never ends (asm2-1226: found by a
+  symbol gcc's object needs and ours did not). A form is asked for by `some?`, here and in a held call's part and a reference rung's unused argument. Fixture
+  `object-loop-never.c`, mutant `loop-false-form`.
+- **One answer a place.** The condition is computed by the evaluator that judges the assertions, but with each `__builtin_constant_p` and `__builtin_object_size` as the
+  text prints it: 1 where the checker or K3-D27's fold says so, else 0, never what one call site would make it. So the arm printed is the one the printed answer chooses. In a function gcc inlines with a constant, gcc
+  may take the other arm; C lets either be taken, and each call of `__builtin_constant_p` has one answer here. The judge of the assertions asks something else, whether gcc keeps a call
+  that stops the build at some place, and its answer leaves out nothing but that call.
+- **`__builtin_expect`'s other operand** (and `_with_probability`'s): gcc drops it, effects and all, where it folds the first one: `__builtin_expect (0, f ())` calls nothing. *Measured* (main, gcc 15.2, -O0 to -O2;
+  56 first operands with gcc 16.2 on arm64, 2026-12-26): it folds more than C's constant expressions (`n * 0`, `n - n`, `(unsigned) n >= 0`), a const object from -O1 on; `(n, 0)`, `f () && 0` and a volatile's `v * 0`
+  it doesn't. One rule for ci, cgo and c2r, ci's builder's (`arbace.c.build/expect-fate`, doc/c/SPEC.md §14): the effects are dropped where the operand is the checker's constant or one of the usual
+  shapes gcc folds, done where it is surely the running program's, and the rest is refused by name; a const object is refused here and read by ci, as at -O0. cstruct leaves
+  dropped operands out of the operation. An effect there is rare: the kernel's macros give 0 or 1. Mutant `expect-drop`: done always. Fixture `object-refused-expect.c`.
+- **Not decided:** a condition that does something (a call, a statement expression, a comma) or reads memory, though its value be known; `f () && 0 && g ()` loses `g ()` alone.
+- **An arm with a label that something outside it jumps to** (a goto, `&&label`, an asm goto) or with a case of a switch around it stays, whole.
+- **An arm or a case that holds a static of GNU's `used`** stays, for what reads a section's rows: GCC's manual says `used` keeps an object that nothing names,
+  not that a dead arm's is kept. *Measured* (fortify-questions-2, `used.c`, -O1 and -O2): `in_if`, `in_case` and `in_known` stay. `retain` alone keeps none (fortify-questions-3, `kept.c`: `in_retain` and `live_retain` gone), and no arm here.
+- **A switch** with a case below its top (Duff's), a label of its own or a case c2r cannot compute stays whole.
+  The cases are compared in the switch's promoted type: `switch ((unsigned char) 200)` is in `case 150 ... 300` and not in `case 456` (C17 6.8.4.2p5).
+
+- **A condition of one answer that does something first**, `f() && 0`, is no constant, nor is what is made of it: of `if ((f() && 0) ? 1 : 2) S` and `(f() && 0) && g()` the call of f stays, and the text
+  asks the condition as C has it. (Before, a `?:` or a further `&&` over it was taken as a constant and the call was dropped without a word: found by random programs, kernel-random-2-1226. The assertions' own
+  readings are as they were: there it is what gcc may know.) The rule holds under `__builtin_expect` too: in `__builtin_expect(f() && 0, g())` both calls stay, in `__builtin_expect(n * 0, g())` none is made.
+  Fixture `object-settle-cond.c`, mutant `settle-cond`.
+- **A builtin that stores is no constant here**, though its answer be one: `__builtin_add_overflow`, `_sub_` and `_mul_` of two known numbers (§15.83 has their answer) write their third operand, so
+  `if (__builtin_mul_overflow (6, 7, &n)) return -1;` keeps its condition as C has it; the same under `!`, `&&`, `||`, `?:`, `__builtin_expect`, in a switch, a loop and a sum. Of all builtins only those that
+  give a value and do nothing else count as constants for an arm that is left out. (Before, from 27 December on, the condition was folded and the store went with it, without a word: found by random programs,
+  krev-native-1226.) What the assertions are judged by is as it was: an arm that never runs is dead to them, and the store there stays in the text.
+  Fixture `object-settle-does.c`, mutant `settle-does`.
+
+Fixture `object-arms.c`; the mutant `settle` leaves every arm, and the function of the immediate is refused; `settle-kept` drops the `used` statics, `settle-retain` keeps an arm for `retain`, `settle-narrow` compares in the narrow type, and `switch-dead` (§15.19's) leaves a switch on a constant whole here too.
+
+**Measured** (2026-12-26, 7.3.11 with CONFIG_FORTIFY_SOURCE and CONFIG_HARDENED_USERCOPY at -O2 on the reference configuration; functions refused before this rule, then with it): lib/usercopy.c 1, 0; lib/seq_buf.c 3, 1;
+lib/string_helpers.c 5, 2; kernel/panic.c 2, 1; kernel/params.c 3, 1; lib/argv_split.c and lib/string.c 0, 0; without FORTIFY kernel/sched/core.c 2, 1 and kernel/sched/build_utility.c 3, 1. None left is of §15.54 to §15.56.
+
+### 15.56 The bytes behind a pointer, in an object (kernel-fortify-1226)
+
+`__builtin_object_size` and `__builtin_dynamic_object_size` were refused where the operand names an object ("not yet", §15.25's neighbours; a hosted program's still are) and unknown elsewhere,
+so a check that compares a length with the size, where there is one, was refused or never held. In an object alone they are now answered (`sites/run`, `:c2r.os`):
+
+- **A type a typedef names** was written `(d/meta T {:c/typedef ..})` in the raised unit: the judge and the sizes read T, its qualifiers too (`sites/plain`); since §15.60
+  item 6 it is T.
+- **An object the operand names:** the numbers ci's builder folds after gcc -O0 (doc/c/SPEC.md §7's `os-pointer`), and those of a pointer local with one write.
+- **A compound literal** (`char *w = (char[3]){ 0 };`) is an object like a local, seen through a pointer that is given it: `w` 3 bytes, a member and an element of it as of any object. One that
+  stands in the question itself is a store, an effect: unknown. *Measured*: 37 shapes, each of
+  types 0 to 3, gcc 15.2 and 16.2, -O1 and -O2: 128 of the 148 answers gcc's, 19 unknown where gcc has a number (two arms, a static pointer, type 3 of a member), one wrong, type 3 through a local
+  structure's pointer (the limits' lost pointer). Fixture `object-bytes-literal.c`, mutant `os-literal` (no size).
+- **An object of an enum's type** has the bytes of the integer type under it: four, one with `packed` and few values, eight where a value wants them, a C23 enum's own type's; an array of enums, a member and
+  what `typeof` names of one alike. *Measured*: 41 shapes, 33 of them enums', each of types 0 to 3, gcc 15.2 and 16.2: the enums' all gcc's. Fixture `object-bytes-enum.c`, mutant `os-enum` (no size). c2r does not read `-fshort-enums`.
+- **An address that a function gives back** (`f (p->name)`, where each `return` of f is its parameter, moved by a number or not, a part of what it names, or an object of the unit) has the bytes
+  behind the address given; of two returns or two arms of `?:`, one of which may be a string's, the more of the two (types 2 and 3: unknown), and `p ? p : q` for an object's own address is p. gcc knows it
+  where it inlined f: always_inline, `inline`, plain `static` and, at -O2, an exported function alike, never through noinline. Which it inlines nobody can say before it does, so *here c2r may check where gcc
+  happens not to*: the number is that of what the pointer really points to, so that check stops only a copy that passes the end. A copy that passes a member on purpose through such a function would be stopped
+  by a check of type 1, as gcc's own would as soon as it inlines. So each new kernel unit's calls whose type 1 is known only so, with type 0 larger or unknown and a length that
+  varies, are listed and read before it is joined (nine Alpine units: eleven calls, all `strlen` of a task's name in sched/core, gcc's own check there). An assertion (§15.55) asks both ways, inlined and not: where
+  the two answers differ in what they decide it is refused by name (§15.83). *Measured*: 222 shapes, each of types
+  0 to 3, gcc 15.2 and 16.2, -O1 and -O2: 811 of the 888 answers gcc's, 77 unknown where gcc has a number (53 of them types 2 and 3; else a parameter written again, a statement expression,
+  an offset that varies, recursion), none another number. Fixtures `object-bytes-given.c` and `object-bytes-across.c` (a copy across two members on purpose, not stopped), mutant `os-given` (no size).
+  `object-sites-given.c` (assertions over such a member) and `object-sites-rest.c` (over the rest of the object), mutant `os-sure`.
+- **A member behind an unknown pointer** (`p->name`), types 1 and 3: its own bytes; an array at its record's end, as below. An assertion that
+  compares them (§15.55) reads them too in the function that has the pointer as its parameter.
+  Fixtures `object-sites-piece.c`, mutant `os-piece`
+  (unknown), and `object-sites-pieces.c`: nine places a size comes from, each once with a byte too many, refused by name, and once with as many as there are.
+- **An object whose structure ends in an array with no bound** (`struct open { int h; char f[]; } v;`, kernel-refusals-2-1226): the structure's bytes, or as far as the elements go that its
+  initializer gives the array, if that is further (`{ 1, "hello" }`, a static or global one); a structure that holds such a one, an array of them, a pointer of one write too. An extern one defined nowhere in the unit: nothing is said, of its
+  parts' ends either. Before, each was unknown, so the run-time check beside a write (`if (size < n) stop ();`) was left out of the Rust, without a word, where gcc's object makes it.
+  *Measured* (gcc 15.2 and 16.2 alike, -O1 and -O2, with and without `-fstrict-flex-arrays=3`; 1,416 questions: 34 objects and pointers, up to 7 places each, types 0 to 3, both builtins): 1,180 answers are gcc's, 96 more are unknown to both, 132 c2r leaves unsaid
+  (an extern one's least, a part past an offset), and 8 are smaller than gcc's, all of type 3, the least, of a part behind a pointer (unsaid since kernel-sites-random-1226; those questions held no cast of an object's address and no
+  array of structures on the way, where type 1 was wrong too, both ways: below). An initializer c2r can't count (inner braces left out, a range `[1 ... 4]`) leaves the size unsaid.
+- **A part ends no further than its object:** read through a cast to a larger structure, a member's bytes are those the object still has (`char b[4]`, `((struct wide *) b)->left`: 4), 0 for one outside it.
+- **`p->a->b`** is one operation: where a is a pointer, b stands in another object than p points at, of which its own size alone is said; where a is an array, in the same one. (Before, b's offset
+  was taken off the size of what p points at: a check stopped a program that was right, or let one run on, without a word. A condition's number, `p->a->n == 4`, was also taken for `p->n`'s.) Fixture `object-arrow-size.c`, mutant `arrow-once`.
+- **A parameter of an always_inline function that has no symbol:** the answer is its call's. The Rust function takes one parameter more for each parameter and type asked, `c2r_osN_T`, where some
+  call can say it, and hands it on to the next (clang's `pass_object_size` is the same device). A function the C shim holds takes none: compiled alone, it knows none, so whoever calls it with a size known, or with its own parameter for one, is refused by name (under
+  C2R_LEAVE left to the C too, and so on up to where the object stands); by a function pointer gcc knows none either. Fixture `object-bytes-left.c`, mutant `os-left` (called all the same: no check in it ever held).
+- **A pointer moved on by a number nobody knows** (`whole-behind`; 2026-12-28), `text + skip`: `__builtin_object_size`, types 0 and 1, has the whole object's bytes, an allocated block's, a named object's, a string's, whatever constant steps stand in the same
+  expression (`t + 8 + i`: 64 of 64); of an array that is a member, as type 1 the array's own, as type 0 none; none of an array's row, a compound literal, `&a[i]`, an array without a bound, a pointer moved on by a constant, kept and moved on again. Through locals of one
+  write and arguments. *Measured*: 67 shapes, gcc 15.2, -O1, -O2 and -Os alike. Before, each was unknown, in the function itself without a row `lost`, so a copy longer than its whole block went unchecked where gcc's object checks it. `__builtin_dynamic_object_size` has the
+  bytes that are left when the program runs (§15.83): it takes none of these, and where a parameter's size is asked by both builtins the number isn't handed and the row stays `lost`. Where c2r says none though gcc may know one the row says `lost` too (`size-kept?`).
+  Fixture `object-bytes-anywhere.c`, mutant `os-anywhere`.
+- **The least that any call hands** (`least-handed`, `:c2r.os-least`; 2026-12-28, not ruled). A static function with a body of its own that takes such a size from several calls, 24 bytes from one and nothing known from another, says
+  first `let c2r_os0_1 = c2r_os0_1.max(24);`. gcc carries the range of what the calls hand into the body and drops an assertion that holds for each; LLVM doesn't, so the trap that stands for the assertion stayed in the object and the unit didn't
+  link. The `max` changes no number handed. It is said only where the text has such a trap, for the types 0 and 1, where every call is the unit's own and printed here and none hands a size of the running program's, and not where all hand one
+  number, which LLVM carries itself. Fixture `object-sites-least.c`, mutant `os-least`.
+- **`__builtin_constant_p` through functions that are `inline` alone, with proof** (K3-D4 (a) refined; the user, 2026-12-27 and again 2026-12-28 06:42 UTC: "Yes, only with proof (Recommended)"; what counts as proof, 2026-12-28 10:45 UTC: "Yes, both count", below). Where a function is declared `inline` and nothing more, the answer for its parameter is 0, for nobody knows
+  what gcc inlines (K3-D4 (a)). With gcc's object of the same text (§15.55, `c2r.accepted`: the text, the words and the object by their sums) it can be proved: where the object holds neither the name nor a clone of it (`f.constprop.0`), gcc inlined each call that can run, and its answer is that of the call.
+  Such a function takes one bool more for each parameter that a question hangs on, `c2r_ckI`, and hands it on, through as many as there are, as an always_inline one between them does; a call from the C fills it as it fills `c2r_cpI`. *One thing more has to be asked*: gcc 15.2 folds one function into another of the same body
+  and calls the other's clone for it, so the first's name is nowhere and nothing was inlined. *Measured*: in 46 of 1,000 texts of two such functions (five calls, five attributes each, eight sets of options) the name was gone and a clone of the other called, a function of the other's plain name in none. *This condition must not go*:
+  with `first` and `other` of one body, which calls `checked` with `n` unless the compiler says that `n` is a constant, and the callers `first (v, 1) + first (v + 1, 1)` and `other (5, 1) + other (v, 1)`, gcc's object holds `first.constprop.0` alone and the second caller calls it twice, so gcc runs `checked` for 5 as for v, and an answer of 1 would leave a check out that gcc's program makes.
+  With `-fno-ipa-icf` `other.constprop.0` stands there under its own name, and the first condition is enough (a64-inlined-folded.c is this text at -Os). So no clone of another function of the unit with as many parameters and a result of the same kind (a pointer, a value, none) may stand there either, nor one of a function the unit doesn't know (with one parameter more, which nothing read, gcc folded none, six runs; of 14 return types and results, each with each at three sets of options, 588 texts, only the same type's and one pointer into another). Not taken: a function that isn't declared
+  `inline`, a noinline one, one whose address is taken, of the attribute `used` or of an asm label. *An assertion's questions* (`assertion-questions`: those its call hangs on, there or on the way from a caller) take the call's answer only where gcc's object settles each such assertion: a function of GNU's `error` that the object holds nowhere, defined or not. Then every copy that can run and answers 1 has passed it, and a trap stands where
+  the text still comes to it. So is one of `warning` that the object names nowhere: gcc's program calls it nowhere then. One that it names, by a call or an address, keeps the answer 0. That is for these answers alone: whether an assertion's call is left out the object settles for `error` only (a64-inlined-held.c, both kinds of `warning`, mutants `ck-bound`: every assertion's keep it; `ck-loose`: none's, the named one's neither; there too a function that the object holds a copy of, 0). *Measured*, with this for `warning` and without: `_kzalloc_noprof`'s calls in kernel/seccomp (4) and fs/xattr (2) hand on 1 and handed 0, beside objects that call __kmalloc_cache_noprof alone. *Measured*: get_random_u32_below with a constant in rsa-pkcs1pad, net/ipv4/icmp and net/core/stream, whose objects call get_random_u8 alone: the calls hand on 1. *What stays 0*: every call of a function that the object holds, but for a parameter that a row proves (*A row as proof*, below),
+  though gcc inlined some of them: a run-time check more, never one fewer. Fixtures a64-inlined.c, mutant `ck-param` (never); a64-inlined-folded.c, mutants `ck-clone` (the others' clones not asked) and `ck-copy` (its own name not asked); a64-inlined-alone.c, with no object: 0.
+  *Two kinds of proof, and both count* (the user, 2026-12-28 10:45 UTC): **the object's own evidence**, a name that gcc's object holds, or holds nowhere, by which this one answer is settled; and **gcc's rule**, where the object shows only that the function
+  was inlined and the answer follows from what gcc 15.2 does with a constant argument of a function it inlines. A kernel built with either is no trial for that reason. The stricter text, 1 by the object's own evidence alone, stays producible
+  (`C2R_ANSWERS=names`, below). Which kind each place has:
+
+  | place | kind |
+  |---|---|
+  | a call's `c2r_ckI`, rows `names` and `lacks` | the object's own evidence |
+  | a call's `c2r_ckI`, rows `copy` and `alike` | gcc's rule: the object shows the inlining, no name shows this answer |
+  | a call's `c2r_ckI`, rows `row`, of a function that the object holds | a row of the object: written only where the number was known, at the place that number gives, for every call |
+  | an assertion's question under one, `error` or `warning` | the object's own evidence: it holds the function's name nowhere |
+  | a byte of a literal, and with it the literal's length (`letters-asked`) | the object's own evidence, `names` alone |
+  | a question whose 0 would call what the object names nowhere (`silent-asks`) | the object's own evidence |
+  | whether an object's size is a constant (`size-asks`) | gcc's rule for which sizes are constants, and the object's evidence that the arm's call was made |
+  | a parameter of an always_inline function (`c2r_cpN`) | neither is asked: C says that it is inlined, the answer is the call's |
+
+  *The names as a second proof, and a check on the first* (`names-asked`; 2026-12-28, confirmed by that ruling): a caller T that the object holds names in its code, clones and cold part with it, the functions of other units that it calls, each by a relocation. c2r reckons which of them T's text comes to with its answers, through all that gcc inlines and
+  with the numbers handed on, and which with 0 for the callee asked. Each parameter is asked by itself, the callee's others answered as they are, for what is known of one word says nothing of another (a64-lengths.c, mutant `ck-apart`: all at once). *c2r's 0 isn't gcc's*: where c2r answers another question 0, of the callee, of another one or of a local, gcc may know the number all the same, by a condition before the call, and come to the same name that way. So a name counts, and a call is sure, only if that holds whichever way those questions go, with no exception for a number that looks as if it came from outside: a comparison in a helper on the way, or a pointer never null asked as a truth value, tells gcc what it is (a64-lacks.c's `flood` and `winter`); else the word falls back to `alike` or `copy` (a64-lacks.c's `april`, mutant `ck-others`). What only the answer 1 comes to is N1, what only 0 comes to is N0; no N0 is a name that T may come to another way, by a function that stands or one whose address is taken. Each call that hands a constant as `c2r_ckI` has a row in OUT/ID.proofs.tsv, FUNCTION, LINE, CALLEE, ARGUMENT
+  (from 0), PROOF, NAMES. `names`: T holds one of N1 and none of N0, and two things more, for a name alone may mislead. *Nothing else explains it*: the unit takes its address nowhere, in a function or an object's initializer, no asm's text holds it, T comes to it no other way, and it is none that gcc calls unasked (memcpy). *No copy answered 0*: each copy that does would
+  surely call a function, one that stands behind no condition but those the answer 0 decides, nor behind a loop, a jump, `__builtin_unreachable ()` or a call that may not return, for gcc drops what an endless loop never comes to, and T doesn't hold that one. How many copies there are, and what each hands, isn't asked: that gcc can't know a number is nothing that c2r can say for certain.
+  `alike`: T holds one of N1, but one of the two isn't so. `copy`: the two ways differ in no name. In these two the first proof stands alone. `lacks`, asked where the word were `alike` or `copy`: each copy that answered 0 would surely call a function, as above, and T doesn't hold it. `denied`: T holds one of N0. `absent`:
+  T holds none of N1, though there are such. These two contradict the first proof: the call hands 0, and the unit's last line says how many. A call of the unit's own functions may leave no relocation, so none is asked. No answer of a number becomes 1 by the names. Fixture a64-names.c (a ferry), mutants `ck-names` (nobody asks them), `ck-explained` (what else explains a name isn't asked), `ck-endless` (a call behind an endless loop is taken for sure), `ck-lacks` (what the general way calls is taken for lacking without a look at what T holds) and `ck-unsure` (any
+  number handed as a constant: `queue`'s call is `absent`, and 0 again).
+  *What each word proves*, of the call in its row, in every caller T that holds a copy of it (the word is the first of these, but for `open`, that any T gives):
+  - `denied`: gcc's program goes the general way in T, for T holds a name to which only that way leads; the call hands 0.
+  - `absent`: gcc's program goes the short way nowhere in T, for T holds none of its names, though there are such; the call hands 0.
+  - `alike`: T holds a name of the short way, but the names don't prove that it is this call's, by another explanation or another copy; the 1 rests on the first proof alone.
+  - `copy`: nothing by the names, for the short way has none of its own, and the general one surely calls nothing that T lacks; the 1 rests on the first proof alone.
+  - `lacks`: no copy of the callee in T took the general way, for that would have left a name that T hasn't; the 1 has two proofs. A letter stays `open`, for its 1 asks for a name of the short way.
+  - `names`: the short way was taken in T, and no copy of the callee there took the general one; the 1 has two proofs, and a letter's 1 this one.
+  - `row`: the callee stands in the object, so there is no first proof; a row there proves the 1 by itself (*A row as proof*). NAMES has the object that it names.
+  - `open`: nothing, and there is no first proof, for it is a letter's; the call hands 0, though gcc may have gone the short way.
+
+  *What a sure call is*, for `names` and `lacks` alike: one whose name stays in the object wherever gcc's program goes the general way. So none is a call that gcc may drop, as gcc 15.2 and 16.2 do, asked at -O2 and -Os: of a function that any declaration in the unit, one in another function's block too, makes pure or const, by an attribute or by a type `const fn_t`; what an own function
+  so declared calls in its turn; and what stands in an operand that gcc answers without running it, `__builtin_constant_p`'s, the object sizes', `__builtin_classify_type`'s. Nor is one that the object knows by another name (an asm label, an alias), or whose declaration isn't plainly read. Nor one whose name has no underscore: gcc knows many such by itself (`free`, `strlen`) and may leave their calls out, and c2r has no list of them, so an own `weigh` isn't sure either, though gcc keeps its call (object-sites-lettered.c). Fixture a64-lacks.c (a beekeeper), mutants `ck-pure` (the own function's word isn't asked), `ck-idle` (the operands aren't) and `ck-plain`
+  (attributes on the file's own declarations alone). *A limit*: of a text whose behaviour is undefined before the call for certain, a division by 0 or a store by a null pointer that gcc sees, gcc drops what follows, and the words don't look for that. A call of a function that the unit's own asm defines and doesn't make `.globl` is no sure one either: the assembler knows the place, and the call leaves no relocation, so no object shows it (accepted's `:hidden`, accepted-1228). A `.globl` label's call leaves its name, typed or not. Fixture `a64-untyped.c`, mutant `accepted-hidden`.
+
+  *A row as proof* (`row-proofs`, hook-local-1229; the user, 2026-12-29, relayed by main). A function that is `inline` alone and stands in gcc's object, itself or as a clone, had 0 for every call. But an asm statement may write a row into a table of its own section, behind the very question: "a table entry that gcc only writes when it knew the number. It also sits at
+  exactly the place that number gives", and "it only counts if the entry fits every call in the file". That is what the user accepted: a row in gcc's own object as a third kind of proof, where the statement that writes it stands only behind the question, the row names exactly the place that the call's numbers give, and it fits the numbers of every call in the unit. What is asked beyond these three is built as recommended, not ruled by the user. All of this must hold:
+  (a) *Only the question leads to it.* The statement stands, in the function or in what it calls, where nothing comes to it with this parameter's question answered 0; a condition that is only settled by the number a call hands (`if (n != 3)`, all calls 3) leads to nothing, for gcc may not have settled it.
+  *What the question may be, and where.* The row shows that this one question was answered 1, not yet that the parameter was known. So it asks of the parameter itself or of a sum of it and a number written there (`n`, `n + 1`; not `n & 0`, `n - n`, `(unsigned char) n >> 8`, which gcc knows without knowing `n`), and *there is no branch at all before the question but such questions*: from the function's start to it, and to
+  the call that hands the number inward, stands no condition, loop, label, call, asm statement or division by what isn't written there, whatever it is of. That says more than "no condition on the parameter": in `int k = 1; if (n == 4) k = 2; if (k == 2 && __builtin_constant_p (n)) ROW` nothing over the question names `n`, and gcc 15.2 goes the two ways apart, leaves the row in its one copy, and says 0 of `n` two lines on. Then what gcc
+  knew there it knew at the function's start, so the call's 1 holds for every other question of the parameter too. *0 although gcc says 1*, the row being right: a question that has a branch before it, and one made of two parameters (`terrace * 3 + place`).
+  *No other statement may have written the row*, and what says so is coarse on purpose: few units have a row for proof, so a rule that says no too often costs little.
+  *Of the unit.* Every asm text in it, a function's or the file's, is read by itself (asmtext/sections): it ends in the section it began in and leaves none that it didn't enter, so that its own words say where it writes. A `.pushsection` in one statement and the `.popsection` in the next, a `.previous` to a section entered elsewhere, a section's name that isn't plain, such a word in a comment, a macro's body or a loop that ends elsewhere than it began: the unit has no proof by a row.
+  Nor has it one where a file-scope asm defines a macro or a symbol (`.macro`, `.set`, `.equ`, `=`), or takes a file in, or a function's statement defines a macro that the same text doesn't take back (`.purgem`): any text may then mean another thing than it says. And where anything in the unit has a second name (`alias`, `weakref`, `ifunc`, an asm label), no function's calls are all in sight and no object is another one for certain.
+  *Of the section.* It is none that gcc writes to by itself (`.rodata`, `.data`, `.bss`, `.text`, and those named after them: gcc puts the image of a local array there, `{ &t[2], &&here }`, a row of the same look without a symbol), and the object has no object or function of the C in it.
+  *Of the other statements.* Each that writes into that section by its text, in whatever function, may have written the row, but for these four: one that stands behind such a question itself; one that is read whole and names another object, within its bounds (past them the assembler names the next one; the proving address must lie within its own too); one in a function that is only entered by calls that stand in the unit, for what those calls hand it, each read on its way; and one in a function that never runs.
+  The last is the only finer argument left: a `static` function whose name stands nowhere, in no call, no address, no asm text, without an attribute that opens another way in (`constructor`, `used`), in a unit without second names, and that gcc's object doesn't have, isn't in the program. It stays because a header's unused inline function would hand any address to the very statement. Every other function counts as run by itself, and one of the third kind too where the object has it.
+  Read whole: each operand is a number written there or an address told, by the constraint `i` or `n`, stands in the text once, alone or as its distance from the word, and the text names no symbol by itself (`"S" (&t[2])`, `%c0 + 72`: not read). Another statement that names the same object is a writer whatever its place.
+  (b) *The place is the number's.* The operand is an address in an object of the unit, or of another by its name, and with the numbers that the call hands it gives a distance from the object's start; the row in gcc's object names that object and that distance. What the operand itself reckons is part of it (`&beds[n + 1]`). What the asm's text adds (`%c0 + 48`) isn't read: no proof.
+  (c) *It is so for every call.* Each call in the unit hands a number that needs no other function's, and each gives the same row; and each version of the function that the object holds, itself and its clones, has that row in its own code, a cold part aside. Every call is in sight only where the unit takes the function's address nowhere, no asm's text names it and it isn't
+  `used`; and each function with such a call goes to one of those versions in the object's code, or all that it can have been inlined into do, so gcc took no other function's clone for it.
+  *A function between* (built as recommended, not ruled by the user). The question may stand in a function that the proved one hands its number to. Where that one is always_inline, or is `inline` alone, stands nowhere in the object, itself or as a clone, and has exactly one call in the unit, the row in the outer one's code shows
+  that this call was taken in there, and its parameter has the same proof; `c2r_ckI` is handed on. The proof goes this one step and no further: behind two functions, or behind one that has a copy in the object, there is none. The function between is entered by calls that stand in the unit alone, as said under (a).
+  Then the call hands 1 as `c2r_ckI`, its row in OUT/ID.proofs.tsv says `row` and names the object, and the statement is in the Rust. Each parameter is proved by itself. Without one of the three the answer is 0 as before, and a caller for which gcc's object has a row stays in C by name (§15.34, item 8). *Narrower than the user's word, not ruled*: all that (a) asks of the question, of the unit's asm texts, of the section and of the other statements, and that each version must hold the row. Fixtures a64-row-proof.c (a kitchen garden: two families proved, one of them by `n + 1`; a question made of two parameters, a second statement that writes the same row, a call with another number, an address taken: none) and a64-row-clones.c (a bakery: two clones with a row each, a distance that the text adds: none); mutants `ck-row` (never), `ck-row-alone` (no
+  other statement is asked for), `ck-row-place` (any row of the object's will do), `ck-row-every` (one call and one version are enough), `ck-row-sight` (who has the address, and whose code the row stands in, isn't asked), `ck-by-names`; a64-row-between.c, lights along a coast: a function between with one call (proved), with a second one whose number nobody knows, and with a second one of another number (none, by (a) and by the count of calls); a64-row-handed-on.c, a hut of mountain guides: the second call hands another table, so the count alone says no, though gcc says 1: mutant `ck-row-between` (the calls aren't counted).
+  Each condition on the question and on the other statements has a family that gcc 15.2 answers 0 beside a row of the very look, and a mutant that brings the wrong 1 back:
+  - a64-row-elsewhere.c, a railway: `ck-row-sum` (whatever hangs on the parameter may be asked), `ck-row-way` (what stands before the question or over it isn't looked at), `ck-row-named` (only conditions that name the parameter count: the one family where none does falls); a64-row-decided.c, a fire brigade: `ck-row-asked` (the calls' numbers settle a condition; `-fno-ipa-cp`, for gcc would settle it too);
+  - a64-row-writers.c, a library: `ck-row-operand` (an operand or a name in the text that isn't read is passed over), and `ck-row-alone` again; a64-row-second-word.c, a wine cellar: `ck-row-word` (an operand's second word is passed over); a64-row-beyond.c, a laundry, and a64-row-past.c, a violin maker's: `ck-row-inside` (an address counts for its object however far off it is);
+  - a64-row-pieces.c, a dairy: `ck-row-open` (a text may leave a section open); a64-row-alias.c and a64-row-unpurged.c, a circus and a tailor: `ck-row-macro` (macros and symbols defined by the asm texts aren't looked at), and a64-row-macro.c, a pharmacy, which both conditions hold;
+  - a64-row-other-name.c, a printing house, and a64-row-two-names.c, a school: `ck-row-name` (second names aren't looked at); a64-row-by-table.c, a lithographer's: `ck-row-run` (only what the object has runs, not a function whose address is taken);
+  - a64-row-table.c, a post office, and a64-row-constant.c, a windmill: `ck-row-table` (whatever else lies in the section).
+  What stays proved beside them: a tunnel, and in a64-row-purged.c a smithy, whose asm text takes its macro back.
+
+  *`C2R_ANSWERS=names`* (off by default, and kept by the user's word of 2026-12-28): a `c2r_ckI` is 1 for the words `names` and `lacks` alone, and `copy`, `alike` and `row` hand 0; the rows keep their words. Mutant `ck-by-names` turns it on.
+  *A byte behind a pointer* (`letters-asked`; 2026-12-28, not asked of the user by itself): an always_inline function may ask of a byte behind its parameter, `__builtin_constant_p (name[1])`, and gcc has that byte where the call hands a string literal. The answer goes the way of the others, a `c2r_ckI` at the call. **Here, and here alone, a name in gcc's object makes
+  a 0 a 1**: such a function leaves no trace of its own that would prove anything, so *the names are the proof itself*. The call hands 1 only where every caller T of the object that comes to it says `names`, with all that the word asks for above: so where T holds the names of both ways it is 0.
+  Else 0, with a row `open` in OUT/ID.proofs.tsv, no contradiction and not counted as one. A literal is one handed directly, or at a constant distance, that has every byte asked for (its NUL with them; past ASCII none). A question is taken only where it is the whole condition of an `if` that gives nothing, so
+  it chooses a way and goes into no number, and where no assertion hangs on it, one that gcc's object settles neither. *What gcc does beyond it stays at 0 on purpose*: gcc 15.2 and 16.2 have the byte of a const array, of a fixed row of a const table and of a local that holds a literal's address too, and of `i ? "ab" : "cd"` they have none. *Measured*
+  (gcc 15.2's objects of 38 units whose texts ask so of a pointer): in all 44 functions whose object holds the short way's name alone the calls hand literals; 12 hold the general name alone, 2 both. *Not taken*: the questions of the fortified strnlen and sized_strscpy, whose answers go into sizes, on which assertions and `__fortify_panic` hang.
+  *The literal's length goes with the answer*: `__builtin_strlen (s)` of the same parameter, where only the answer 1 *of that parameter* comes to it, is a number to gcc, while rustc keeps the call (asked of mm/vmstat's object). So the function takes a `c2r_lnI` more, a u64, and a call that hands 1 hands the bytes before the NUL, every other 0, which nothing reads. A `strlen` elsewhere stays a call, behind another parameter's answer too: that says nothing of this length, and the call may hand it as 0 (a64-lengths.c, a signwriter's; mutant `ck-length-any`, any parameter's answer will do).
+  *What that costs*: a caller that hands a literal at one place and something else at another holds both names, mm/vmstat's vmstat_show for one; gcc goes the short way for the literal, the word is `open`, and the literal is written by the general way, as before.
+  Fixture a64-letters.c (an embroiderer's shop), mutants `ck-length` (the call stays), `ck-text` (never), `ck-lacks` (the general way's name isn't looked for in T), `ck-text-open` (1 without the names) and `ck-text-bound` (an assertion's question too). The proven calls and the program that a size behind the shim is read in are kept under two names (`:letters-shown`, `:shown`): under one the unit fell where it had both, kernel/trace/trace among them; object-sites-lettered.c.
+  *Which clone can be the other's* (2026-12-28): one of a function a parameter of which is of another kind (a pointer, a structure or union, an integer's width and sign) can not, for gcc folds two functions only where the types of each parameter are compatible, of one that nothing reads too (its own word in
+  ipa-icf's dump, "parameter types are not compatible"). *Measured*, gcc 15.2, -O2 and -Os, `inline` and noinline, the parameter read and not: 2,432 pairs of functions of one body with a parameter of two kinds, none folded; 240 of the 376 pairs of one kind were. A type of no kind named here counts as every kind.
+  What a pointer
+  names makes no other kind, nor which structure it is. This leans on gcc 15.2, the reference's: `object-folded-kinds.c` holds a pair of each difference and two pairs that are folded to the object of the gcc that judges it, so a gcc that folds more fails there. Not ruled by the user.
+  Fixture `object-inlined-kinds.c`, mutant `ck-kinds`.
+- **A union's member as large as the union, behind a parameter** (2026-12-28): of `v->text`, type 1, gcc 15.2 says nothing in the function itself; where it inlines the function it says all the bytes of the object there, `union value`'s own 32 of a local, 40 where the union is a structure's member with 8 behind it, 64 of a block of 64. A static
+  function that every call names takes them. Of a member smaller than the union gcc says the member's bytes at some calls and the object's at others: known only of an array where each call hands a whole object's address (the paragraph after this), else the row says `lost`, as for every argument whose size a call of the function may tell gcc. A union's first member moved on (`v->text + 4`) is not said either. And a local that keeps
+  a statement expression of several statements, one that declares a number and gives a call's result, cast, has what its last expression gives; in the question itself such an expression still says nothing. Fixture `object-bytes-rest.c`, mutants `os-rest` and `os-laid`.
+  *An array that is a union's member, `v->text`*, behind a parameter: gcc 15.2 has its own bytes where it inlined the function, no always_inline one, and each call hands a whole object's address, `f (&o)`, for that is `o.text` then (`named-at-calls?`, gcc's object the proof; mutant `os-union`). Of a member's address, `f (&o.v)`, it has all that is left of o,
+  behind a local pointer, `v = &o`, the whole object's: nothing said there, row `lost`.
+- **A question whose 0 would call what gcc's object names nowhere** (`silent-asks`; 2026-12-28, not ruled by the user): a call of a function `__check`, alone in the arm of an `if` that the answer 0 opens, by itself or with a further condition X after an `&&`. Where gcc's object of the same text names `__check` neither as a function of its own nor as one it calls, gcc's program makes the call at no place, whatever it answered
+  there; with the answer 1 the Rust makes none either, so the answer is 1, whatever the caller hands, also where gcc knows the number by the ranges of the conditions before (`if (n < 24 || 24 < n) return -1;`), which c2r does not reckon. The proof is the object's alone and holds for exactly this shape: the arm holds that one call and what makes
+  its arguments; X has no effect: it reads what is not volatile, writes only locals of its own, and calls only what the object names nowhere either and a static key's function, whose asm goto has no output and no clobber and only chooses a way; the callee is no function of the unit, of none of the attributes by which gcc may drop a call
+  (`pure`, `const`) or name it otherwise, and has a name that C reserves (`__..`) and gcc has no builtin of, for a call of `strlen` or `__memcpy_chk` may leave no name. *Limits:* a callee of another name, or an X that does more, keeps its answer. Fixture `object-inlined-silent.c`, mutants `ck-silent` and `ck-silent-acts`.
+- **Whether an object's size is a constant** (`size-asks`, `size-zeros`; 2026-12-28, not ruled by the user): to gcc 15.2 a size that it can't tell is the constant -1; of `__builtin_dynamic_object_size` only a size that the running program reckons is none (asked, 34 of 34 at -O1, -O2 and -Os alike). So where a function takes a way of
+  its own for a size nobody knows, and asks for it twice over, whether the size is a constant and whether it is the unknown one, 1 to the first question is gcc's answer whatever a call hands (the size itself, or a local of one write that holds it): the second question alone decides then, but for two sizes, below. The 0 sent every
+  call the other way, on which the bytes may be moved in another order, and that shows where source and target overlap. c2r answers 1 where gcc's object names the function that the unknown size's way calls and the unit calls it nowhere else, so that a call went this way. Without that proof, and for every
+  other question of a size's constancy that no assertion hangs on, the answer stays 0 and the unit's record of sizes has a row `zero` with the function's name. Fixture `object-size-asked.c`, mutant `cp-size`.
+  *A size that the running program reckons as 2^64 - 1* (a product with no room, for which a function gives that number, handed to an allocator) is no constant to gcc, which takes the other arm, also where the size was handed on as a parameter and is asked there. c2r's text has the number alone, so in a unit with a question answered 1 this way such a block's size is kept as one byte less
+  (`:caps-told`): it is not taken for the unknown one then, as in gcc's program. The size itself is 2^64 - 2 where gcc has 2^64 - 1, which only a text that prints it, or a length of 2^64 - 1, tells. *A size that c2r lost* takes the arm of the unknown one, where gcc, if it knows the size, takes the other: not cured, and beside the row `lost`, which speaks of a check not made, a row `arm` names the function that hands it.
+  The row stands also where the size is asked in a function between, of its own parameter, and handed on from there as a number, and the row `zero` in a function that asks the constancy of such a number and is answered 0 (object-size-told.c, mutant `cp-size-handed`).
+  Fixture `object-size-reckoned.c`, mutants `cp-size-reckoned` and `cp-size-lost`. Not ruled by the user. A size asked anew in the comparison (`K (size (p)) && size (p) == NONE`) isn't seen as the same one: the answer stays 0, with its row `zero`.
+- **A function that a header gave an inline body first** (2026-12-28): where the file defines a function after a header's `gnu_inline` body of it, gcc 15.2 inlines neither body at any call, and of a call it has what the declarations say: `alloc_size`'s bytes, or no size, no constant. c2r read the file's body as one that is inlined, and had a larger block there, or none. Fixture `object-twin-apart.c`, mutant `inline-apart`.
+- **A Rust function that takes such parameters, called by the C** (a function left to C, or one the shim copies; oscall-1227, not ruled by the user): the shim has, in the place of its definition, an always_inline
+  function of its name and the source's own parameters, which calls the Rust's symbol and hands on what gcc answers there: `__builtin_object_size (d, 0)`, `__builtin_constant_p (n)`, for the running program's sizes (§15.83) `__builtin_dynamic_object_size`,
+  a known one with 2^62 more and as many bytes said to stand before the address, as sites/run hands on a number. gcc inlines it, so the answers are the call's, also through functions inlined further up; it asks of its parameter, so an argument with an
+  effect has it once; and no frame stands between, so a return address stays the caller's. Before, the C called the Rust function with the source's arguments alone, with nothing said: the size was whatever lay in the register. Found by a boot of 121 units of Alpine's kernel:
+  the return of a 32-bit signal was stopped as a copy over the end of an object of 0 bytes (of 1,948 printed units' texts one had such a function). *It may check where gcc happens not to:* gcc need not inline a plain static function, and then knows no size in it; the number handed on is right all the same.
+  A function whose address is taken takes no parameter more, so none is called through a pointer. Refused by name: one that has an asm immediate's parameter besides.
+  Fixture `object-bytes-entry.c`, mutant `entry-lies` (called as before).
+- **Such a parameter beside a return address** (§15.36): in a function whose return address is its own, which every call enters by its wrapper, it stands before that address, the wrapper's last word; in an inline one, whose callers hand their own on, after it. Before, it stood after it in both, and
+  rustc refused the call, a number where an address was to stand. The same fixture, mutant `ra-before`.
+- **An always_inline function left to C that asks `__builtin_constant_p`** (c2r-const-p-1226; built as recommended, not ruled by the user): gcc inlines it and says 1 of a constant the caller hands it, or of what is computed of one; compiled alone in the
+  shim it says 0, and an `if` or a value went the other way without a word (`which (5)`, 1 in gcc's object, 2 here). Such a caller is refused by name, under C2R_LEAVE left to the C too, and so is whoever hands that caller, inlined itself, a constant. The
+  callee is read twice (`asks-lost`, sites.ae), with what the call gives it and as compiled alone; the functions it calls that gcc inlines are read with it. A caller goes where an answer may be 1 and is not so alone, at a place the callee's conditions come to:
+  what may be a constant counts as one (`m ? 3 : 4`), the running program's does not (a parameter of a function with a symbol, a load of an object that is written). It is asked only where a call of a function left to C is printed. A parameter
+  written into the shim as a number (§15.20) is a constant there too and loses nothing. **Limits:** a callee gcc may inline and need not (`inline` alone) is not asked; a constant *function pointer* handed to a callee left to C: gcc makes its call a direct one
+  and sees the assertions and sizes of the function called, the shim's makes it through the pointer and checks nothing more, with nothing said. A callee printed as Rust is told by its call (below).
+  Fixture `object-const-p-left.c`, mutant `cp-left` (called all the same). What a condition around a call says is read too (one-number-1226): `if (n == 4) { long m = n; which (m); }`, `case 7: which (n);`, further out as well, by what fixes a number
+  for the assertions (`fixed-places`, §15.55); of 4,865 calls of always_inline functions in fourteen kernel units none is newly refused. Fixture `object-const-p-under.c`, mutant `sites-left-under`.
+- **`__builtin_constant_p` of an always_inline function's parameter is the call's answer** (c2r-const-param-1226; built as recommended, not ruled by the user). K3-D4 (a) took 0, "the two arms agree by contract". They need not: a checker of copies that
+  leaves a constant size out, by asking the compiler whether the size is one, checked every size, and an arm64 kernel with our units stopped at a copy of 8 bytes that its C never checks. Now such a function takes one `bool` more for each parameter
+  a question that may be yes hangs on, `c2r_cpN`, where some call hands it a constant (not `m`'s for `n * m` where no call's `n` is one: fixture `object-const-p-two.c`, mutant `cp-idle`, a surplus argument rustc refuses), and hands it on to the next, as `c2r_osN_T`; the question is `c2r_cp1 as i32`, of two parameters `(c2r_cp0 & c2r_cp1) as i32`. One reading (`needs`, sites.ae) answers for the
+  question and for each call's argument: the number `value` has for certain, which is what decides the assertions; else a parameter, a local's one value or the last written before, through conversions, sums, comparisons, `?:`, `&&`, statement
+  expressions and an always_inline function of one `return`, each part a constant. **What hangs on the function's own locals and constants alone is 0 in ordinary code** (`int k = 5; if (known (k)) ..`), by the user's ruling of 2026-12-22 (K3-D27: 1
+  "inside a compile-time assertion's condition only", "K3-D4 (a) elsewhere"); gcc -O1 and up says 1 there. *Ruled since* (the user, 2026-12-28 20:30 UTC: "Yes, only with proof"): 1 there too, but only where gcc's own object shows that it took the short way (*The way out*, §15.56's end, reads that proof); c2r doesn't ask it yet, so the answer is still 0. For some hours of 26 December it said 1, against the ruling. Such a local handed to an
+  always_inline function is a constant of that call, and told. Fixture `object-const-p-local.c`, mutant `cp-locals`. So one text may answer 0 and 1 of one number, and go a way through the two functions that neither answer alone gives (2026-12-28; whether it may is a question for the user): each such place is named, a line of
+  OUT/ID.twice.tsv, FUNCTION, the LINE of its question, CALLEE, the LINE of the call, ARGUMENT (from 0), HANDED (`1`, or `c2r_cpI`, `c2r_ckI`: where the function's own parameter is a constant), and the last line says "; N places where one number is answered 0 and 1 by __builtin_constant_p". No answer changes by it.
+  *Named* (`answered-twice`, sites.ae) is a call, printed as Rust, that hands an argument on as a constant for a question of the function called, or of one it hands it on to, where the same number is answered 0 in a question of the calling function's own text, before the call or after it, though c2r has the number there. The same number: the two are made
+  of one value by data flow in that function, through conversions of integers and locals' one value, or the last written before (`root-of`). *Not named, and so not seen:* (1) a number computed of the other, `known (k)`, then `slow (k + 1)`, and a question of a condition over it, `known (k > 2)`, as the sign checks of a minimum ask; (2) two equal numbers, each made by itself; (3) a local that
+  an asm statement writes, or that is written on more ways than one: c2r has no number for it, and the 0 is its own. The copies that FORTIFY checks are of this kind, 1,100 places in 1,204 texts of Alpine's kernel: nothing but an empty asm statement hangs on the 0, and it
+  leaves the number as it is; (4) a question of an assertion's own condition, which no text asks; (5) two calls of which one is handed 0 and one 1, and one parameter's `c2r_cpI` beside its `c2r_ckI` (44 of the 3,957 functions that take such a parameter in 1,519 of Alpine's texts take both for one); (6) a function left to C; (7) the size of an object that is said to be unknown, a number too (2^64-1, or 0 for types 2 and 3): what a question of it is answered is the sizes' to say (`unsaid-size?`; in ten larger units no place was of this kind, and none was named). *Named though nothing hangs on it:* a question that stands in an arm the text doesn't come to, a call on another way than the question's, and two arms that do the same. Fixtures `object-const-p-twice.c`, mutant `twice-silent`, `object-const-p-once.c`, mutants `twice-any`, `twice-unsaid`. What the text may come to beside an assertion (`in-text?`) is read with the answers its calls hand on,
+  so an error call in an arm that is now taken is dropped, or its function refused by name, by the same reading.
+  **It errs to 0** (a check more, never one less) *where gcc says 1*: a parameter of a function gcc may inline and need not (`inline` alone); an always_inline function whose address is taken, called directly all the same; a pointer that is an object's address (`!p` of NULL is told; a pointer itself, or one made a `long`, is 0 to gcc too, whatever it is); a floating number made an integer, or floating arithmetic (gcc folds neither where it does not fit); a division or a
+  shift by what is no number in the function; `n - n` and the front end's other forms as an argument; what only the optimizer finds. *Measured* (gcc 16.2 at -O1, -O2 and -Os): 26,334 answers of random always_inline functions one to three deep, with arms
+  that differ by the answer: 16,144 yes and 7,985 no by both, 2,205 no here where gcc says yes, no yes where gcc says no. Counted in the printed text by function, against gcc 15.2's objects: a checker of copies is called as often as in the C in seven
+  kernel units (arm64's arch signal 4, 17 before). In a unit gcc accepts, an error call whose value is used stands in an arm no call comes to; it is printed as a trap, so nothing undefined is left for the optimizer to remove.
+  *Where the parameter is an asm statement's immediate too*, in the function or in one it hands the parameter to, as where the question chooses between two functions and one of them needs the immediate, the question is 0 as before: no bool makes a parameter an immediate, and the arm of a register does the
+  same by contract. Another parameter's question there keeps its bool. Fixture `object-arms.c`, mutant `cp-imm` (a bool: the function is refused, `c2r-asm`).
+  The contract does not hold where that arm's statement writes into another section (`.pushsection`): with the question and such a statement in one function, its immediate made of the asked parameter itself, the 0 is given for every caller, one with a literal
+  too, and the statement and its row are missing without a word. Not cured (LIMITS). Searched on 2026-12-29 in the texts of 2,098 arm64 units and 828 of the x86-64 ones of Linux 7.3.11, 9,756 functions that hold both a question and an asm statement: the only ones whose own statement
+  takes the asked parameter as an immediate are x86-64's `arch_set_bit`, `arch_clear_bit` and `arch_change_bit`, which write no section, so there the contract holds. Not seen by that search: a parameter copied into a local first, a question and an operand through a macro's own variable,
+  and what stands only in the other x86-64 units. A statement in a function of its own, which takes the address, is §15.34's, item 8.
+  *Why a function that is `inline` or `static` alone does not take this road.* Whether gcc inlines it is gcc's decision, call by call, by the body's size, the callers' and the flags, and c2r's answer may not rest on a decision it does not make: a yes
+  where gcc says no loses a check. *Measured* (gcc 16.2, a static function handed 5 or 7): with two callers a body of 4 statements says yes at -O2 and no at -Os, one of 40 no at both. The part that may be safe is a static function whose address is not
+  taken and that has one call: yes at -O2 and -Os in all six rows tried (a body of 2 to 2,000 statements, a frame of 40,000 bytes), with -fno-inline too, so by handing the constant on and not by inlining; at -O1 it is no for four of the six. Not
+  built; it would have to ask the unit's options, and gcc's limits beyond these rows are not known here.
+  *A question of what hangs on another one*, `known (known (n) ? 3 : 4)`, is asked as if the inner one said nothing, unless it is surely 1 (`unsaid`): gcc answers the inner one late at -O2, so both arms being
+  numbers doesn't help; it is then as constant as what the inner one asks. At -O1 gcc says 1 to it, and c2r 0. Fixture `object-const-p-nested.c`, mutant `cp-nested` (the inner 0 a number: a call lost).
+  Fixture `object-const-p-param.c`, mutants `cp-param` (0 as before) and `cp-float` (a floating number folded whatever it is).
+- **An immediate whose number hangs on whether a parameter or a local is known** (`"i" (__builtin_constant_p (n) ? n : 77)`): gcc writes 5 where the function is inlined with 5, the text's 0 made it 77, silently. The statement is refused by name, class
+  `imm-param`, and the function is the shim's; a parameter so asked is one of §15.20's, its call a shim function with the constant written in it, so gcc answers there. Fixture `object-const-p-imm.c`, mutant `imm-asks` (the checker's 0).
+- **A pointer moved on from its place by a constant** (`v.head + 2`, `(char *) &v + 6`, `"text" + 2`; kernel-sites-random-1226): the whole object's bytes and the closest part's, each less the bytes passed and
+  never below 0; the least of a part (type 3) is then the whole object's, gcc's answer and not its manual's. So too where one always_inline function hands its parameter to the next moved on, or by a
+  local copy (`h ((char *) p + 8, n)`): the Rust gives `c2r_osN_T` less 8, the unknown staying what it is. Backwards (`p - 1`) or by a local written twice: unknown; by a number that varies, the whole object's bytes for types 0 and 1 (`whole-behind`, above), unknown for 2 and 3. *Measured*: gcc 15.2 and
+  16.2 alike at -O2, 84 operands, each also through one function, and through a second one that moves it on, types 0 to 3.
+- **A cast at an object of a fixed address** (a global, a static one, a string: `((struct seal *) board.text)->sum`, `(boards + 1)->text`): gcc takes the place for the part named, moved on by the member's offset, so
+  the closest part is what is left of `board.text`, not `sum`'s bytes; on the stack, or through a pointer local, the member's. c2r said the member's everywhere, too much where the part is shorter. *Measured*: 43 operands, both
+  gccs, with and without `-fstrict-flex-arrays=3`. A cast to another type and back is none; `(&x)->a` is `x.a`.
+- **An array of structures that stands for its first element** (`shop.shelf->label`, `(shop.shelf + 1)->label`, `(*shop.shelf).label`, `p->shelf->label`; no cast in it): the member of the element, `shop.shelf[0].label`, whose last
+  array has no open end; at a fixed address the array moved on instead, so what is left of `shop.shelf`. c2r gave what is left of the whole object, a check too late.
+- **The row of a table** (`(*t->cells)->text`, `(**t->cells).text`, `(*(t->cells + 1))->text`, cells of two dimensions): a place behind a pointer to gcc, whose last array may go on, so behind an unknown t no size without `-fstrict-flex-arrays=3`;
+  `(*t->cells)[1].text`, `t->cells[0]->text` and `(*&t->head)->text` are elements still. *Measured* with the const pointers below, and over a second reader's 437 operands of types 0 to 3: 1,568 as gcc 15.2, 180 unsaid, none another number.
+  Fixture `object-bytes-none.c`, mutants `os-statement` and `os-indexed`.
+- **The least of a part (type 3)** behind a pointer that was kept in a local, or cast on the stack, where more of the object follows: gcc says now the one, now the other; unsaid.
+  *Measured* for the three: 218 operands, types 0 to 3, each question a function of its own, gcc 15.2 (-O1 and -O2) and 16.2 alike: 844 of 872 answers are gcc's, 28 unsaid; with `-fstrict-flex-arrays=3` 839 and 33; none another number.
+  Before, 311 were too large or too small, 22 more a number where gcc has none.
+- **An operand with an effect** has no size, gcc's front end's rule: a store, an update, a call, a read of a volatile object, and a statement expression of more than the one expression it gives, a declaration or
+  `(void) i;` before it, or an `a ?: b` whose a is kept in a temporary (all but a constant, a const variable, or an object's own address, where it is a), so every macro that finds a structure by its member (`({ char *at = (char *) l; (struct item *) (at - 8); })->text`); `({ p; })->text` is `p->text`. c2r saw stores and calls alone. *Measured*: 35 operands of types 1 and 3, gcc 15.2 and 16.2, -O1 and
+  -O2 alike: 34 say what gcc says, a type or a label declared there among them; `({ _Static_assert (1, ""); p; })->b` is left unknown, gcc having the size. Fixture `object-bytes-statement.c`, mutant `os-statement`.
+- **An array in a union, or in a member with no name**: gcc's path to it has each member on the way, the nameless too. From the array it goes up through unions, through one structure whose end the array is (its
+  `-fstrict-flex-arrays` allowing), and through unions again; where that is the whole way to what the pointer names, the array goes on as far as the object does, unknown behind an unknown one; else its own bytes are all:
+  `struct { int h; union { char a[4]; int l; }; } *p`, `p->a` none; with a structure between the union and the array, 4. c2r looked for the name among the outer structure's own members. *Measured*: 972 answers
+  (18 shapes, 27 operands each, types 1 and 3), gcc 15.2 and 16.2 alike: under `=0` 854 the same, 118 unsaid, under `=3` 900 and 72, no other number. Fixture `object-bytes-anonymous.c`, mutant `os-anonymous`.
+- **A member of what an always_inline function's parameter names** (`w->left`, `f (w->left)`, `*row` too) is asked of the call, as `w` itself is. Type 0, the whole object: what `c2r_osN_0` leaves behind the member's offset, where c2r said
+  nothing, so that a check beside a write of a length known only when the program runs was left out of the Rust without a word (a mask filled through three inline functions, in the kernel). Type 1: the less of that and the
+  member's own bytes, its own where the call says nothing; c2r said its own however short the caller's object, a check too late. An array with an open end there is unknown to type 1, and type 3 says the member's own, as before. *Measured*: 339
+  questions, types 0, 1 and 3, gcc 15.2 and 16.2, -O1 and -O2: 161 the same known one, 88 unknown to both, 46 left unsaid, 44 another number, 42 of them behind a pointer that c2r has lost (named below), 2 one past the end of an array. Fixture `object-bytes-member.c`, mutant `os-caller`.
+- **A const pointer to an object at a fixed address** (`struct stamp *const s = sheet;`, `s->mark`): gcc's front end puts the address in the pointer's place, so the rules for a fixed address hold, `s->mark` is what is left of
+  `sheet`, 32, where c2r said the element's member, 5: a check that stops a program that is right. So for a pointer variable that is const and not volatile, a local (static, register, or its address taken too), a static one or a global one of this
+  unit, that is initialized with such an address: `sheet + 1`, a cast, another const pointer, `1 ? a : b`, `({ a; })`. No parameter, no member of a structure or an array, nor `(0, sheet)`, `k ? a : b` or a pointer that was given another's
+  value: those are kept, gcc's own rule. Of another type than the object's (`void *const`, a cast) it is a cast there. `({ p; })->a` is `p->a`, `1 ? p : q` is p. *Measured*: 151 operands, types 1 and 3, both gccs, -O1 and -O2, under `=0` and
+  `=3`: none of type 1 another number (10 of type 3 are, a pointer kept in an object, below). Fixture `object-bytes-constant.c`, mutant `os-constant`.
+- **A parameter's own object** (`&n`, `&r.tag[1]` of a structure given by value): its type's bytes, as a local's. A structure that ends in an array with no bound: unknown where it is a parameter, its parts
+  too, gcc's answer (c2r took a member of one for its own bytes).
+- **Else the unknown,** -1 or 0, which GNU C allows for any pointer: a check is then not made, never made wrongly. That is less than gcc -O2 knows of: an object behind a pointer written twice, a
+  variable length array's, an inline function's that is not always_inline. What the running program alone knows, a block of `alloc_size`'s or `counted_by`'s, `__builtin_dynamic_object_size` answers: §15.83.
+
+*Random operands* (kernel-sites-random-1226): 900 sizes, each in a function of its own, direct or through one to three inline functions, 400 with `-fstrict-flex-arrays=3`, against the numbers gcc 15.2's and 16.2's
+programs print at -O2: 617 the same known one, 119 unknown to both, 164 c2r leaves unsaid, none another number. Those programs held few casts of
+named objects and no array of structures on the way; 900 more, four in five of such operands: 625 the same known one, 131 unknown to both, 143 unsaid, 1 gcc's program does not reach, none another number
+(before the last cures ten of the first 400 were).
+
+**What it rests on.** GCC's manual ("Object Size Checking"; `-fstrict-flex-arrays`) and gcc 15.2's own answers; nobody read its source. *Measured* (fortify-questions-1, `sizes.c`, -O1 and -O2 with `-fstrict-flex-arrays=3`: of 32
+answers c2r says 23, each gcc's): `far`, a member behind an unknown pointer, a place in it, a member's member, the last array, a scalar; `through`, an inline function's parameter from a local's member, a row (`row[1]` of `char row[3][5]`,
+type 1: 10, the bytes to the whole array's end), a string, a pointer of one write, a local; `named`, the same of an object the unit names. And (fortify-questions-2, `sizes.c`, 13 of 15 said, each gcc's): `left`,
+`left1`, `right`, `deref`, `min`, a part read through a cast to a larger structure; `m` to `m112`, dimensions one deeper; `next last`, `p[1].last`; `row`, unknown to gcc too. *Chosen cautiously, asked in fortify-questions-3:* arrays at the end
+without the option, a union's member, a part past an offset: all unknown. `union` and `union1` of set 2 show gcc knows the second under the option.
+
+Fixtures `object-bytes-open.c` (each check on both sides of its limit; mutant `os-flexible`) and `object-bytes.c`: the answers, and each check stopping the program; mutants `os-unknown` (no size known), `os-params` (no parameter more) and
+`os-closest` (a part's own size alone). `object-bytes-past.c`, a pointer moved on, each check on both sides of its limit: `os-past` (past an offset the closest part unknown, and all
+of a parameter's), `os-less` (what a parameter was moved by not taken off), `os-params`. `object-bytes-arg.c`, a parameter's own object: `os-arg` (none said).
+`object-bytes-fixed.c`, a cast at a fixed address: `os-fixed` (the member's own bytes). `object-bytes-row.c`, an array on the way: `os-row` (any pointer's).
+
+**Named limits, silent, their cures to come** (a second reader's, gcc 16.2, -O1 and -O2; none stands in the 57 units of the demo's kernel nor in the ten of Alpine's that were asked, 66 of 67 measured):
+- *An object of a GNU vector's or a complex type*: no size; gcc has one.
+- *A pointer that c2r loses and gcc still knows* (two arms of `?:`, a pointer kept in a local structure, a static one's initializer; a second write and alloc_size but as §15.83 has them): a member behind it has its own bytes, gcc's the
+  object's rest where that is less. Too much: a check too late; behind a longer object too little for type 3.
+- *An always_inline function left to C whose caller's size c2r doesn't know but gcc does* (`k ? a : b` handed over, a pointer written twice): the check in it never holds; only a size c2r knows makes the caller refused.
+- *A pointer kept in a static object or a comma, type 3* (`static struct leaf *p = row;`, `p->tag`; `(0, row)->tag`): the member's own bytes, gcc's what is left of the object.
+Also open: the attribute `strict_flex_array (N)` is not read.
+
+**The way out** (way-out-1228; `arbace/kernel/c2r/wayout.ae`; built as recommended, not ruled by the user). gcc answers `__builtin_constant_p` of a local set once to a constant with 1 where c2r
+writes 0, and c2r may write 1 only where gcc's own object proves it (the user, 2026-12-28). The proof has two halves. The reading's: had the answer been 0, every run of F would call A. The machine code's, which this is:
+gcc's code of F has a way from its entry to a return that passes no call of A. `(way-out OBJECT F A)` says `:way`, with the addresses, `:none` or `:unsure`, for x86-64 and aarch64. The first may never be wrong, so what isn't understood ends the way:
+
+- *A call or jump through a register or memory*, a table's too, a thunk, a static call, a jump into another section that is no cold part of F (`F.cold` is walked) or to no instruction's start; a jump to a function of another object, which may reach A.
+- *A call* is passed where the code behind it is shown to be where it comes back to. gcc writes nothing behind a call that doesn't come back, so there stands then the function's end, padding, or a place
+  that a branch, a table or a name leads to; code that nothing leads to is reached only by the call's coming back. No list of names is asked: with one, a name missing from it (`stop` behind which another arm's `ret` stands) would make a false way. Where F has a jump by a table, no call in it is taken to come back: a table may hold bare numbers, which name no place. What it costs: a call right before a place that a branch
+  leads to, though it does come back, ends the way. `setjmp` and its like end it. On AArch64 what the assembler marked as data (`$d`) is no code. x86-64's objects have no such marks: that no asm statement writes data into the code
+  behind a call that doesn't come back is trusted there; gcc writes none.
+- *A place that something else leads to, with no jump before it* (way-out-falls-1228). gcc also ends a way that the text doesn't end: a loop that would run past an array's end, a `noreturn` function with a body that does come back. It writes no trap there and no
+  jump; behind the block's last instruction stands whatever came next, often the shared end of an arm that called A. So the rule for calls holds for every instruction: behind one that is no jump stands code that nothing else leads to, else the way ends. The
+  `if` without an `else` falls into its join too; most often there is another way. One such fall is taken: the instruction before it does nothing but make a value in a register out of registers and numbers (no memory, no stack or frame register), and some way on through F
+  from the place behind reads that register before anything else is put there. gcc leaves no instruction whose value nothing reads, so the block goes on. An asm statement may end in one: *what the reading owes* below.
+- *A function of the unit* (`.part`, `.isra`, `.constprop` or whole) is walked in the same manner, eight deep; recursion ends the way. What gcc made of a part of A (`A.part.0`) is A. A weak function of the unit isn't walked, for the linker may take another's, and ends the way.
+- *An undefined function other than A* is passed, though it may itself call A: the proof counts the calls that F's text makes, and what it calls in another object is no part of F's text.
+- *A trap* (`ud2`, `brk`) ends the way, a warning's too, behind which the kernel goes on.
+- *What the kernel patches*: the bytes are taken as gcc and its asm statements wrote them. A jump label's row (`__jump_table`) is an `asm goto` whose two ways gcc knows: both count, the same key asked twice the same both times. A branch or call in a row of
+  `.altinstructions` ends the way (AArch64: a jump there is taken as written), and so does any instruction whose row puts one that may go elsewhere in its place, or one that isn't read, or, on AArch64, names a function that writes it
+  (but `alt_cb_patch_nops`, which writes nops). The other column of `__ex_table` is never gone to; places it names count as led to.
+- *A way that no run takes.* The walk keeps what each register and each place of memory holds, as a term over what F was given, has loaded and was given back, and takes a branch only where it has found values for which all conditions
+  met so far hold. A condition on something it doesn't follow is never taken. A function whose code isn't followed is taken to change no memory, which it may do; at the end the places reached through different pointers must be able to be different places.
+  gcc does keep ways on paper only: a loop of 16 rounds that calls A in its sixth alone (`if (i == 5)`), at -O1 to -O3 one way that never meets the sixth; at -Os any condition asked twice (`if (n > 3) A (n); g (); if (n <= 3) A (0);`).
+- *What gcc knows of a value and the object doesn't say.* gcc also leaves a test in the code whose answer it could have known: of a `_Bool` plus 4 whether it is over 5, at -Os. So the values looked for are 0 and 1 and no others, whatever the thing is:
+  a truth, an enumeration and a field of any width have both (but a signed one of one bit, whose bit the code takes out of its word itself). A thing that the way reads or writes memory through, alone in the address, is an address, a round number other than 0, and nothing else. All conditions of the way have to hold together so;
+  one that needs a 2 is `:unsure`. That costs the functions asked about here nothing (*Measured* below): what they ask before A is whether a list is empty, a count 0, a pointer null.
+
+`:way` rests on this, which the object doesn't say and the reading has to (*what the reading owes*): with the answer 0 every path of F's text from its entry to a return passes a call of A, counted by paths and never by values; F's text, with all that is taken in,
+has no `__builtin_unreachable`. A call that never returns is allowed in it, but only of a function that has no body in the text: such a call is an instruction in the object, and the rules above end the way there. One with a body may be taken in whole and leave a dead end that writes nothing. No loop of
+the text, taken-in functions included (`do { } while (0)` is none), has an asm statement: where the loop runs past an array's end the dead end may be that statement alone, and it may write nothing (a compiler's barrier) or end in an instruction that only makes a value. A dead end that writes nothing leaves its label on the block that
+happens to stand next, and a branch to it looks like one to there: the object can't tell. A is no function gcc knows by its name (such a name is refused), it has no body in the text, an `extern inline` one neither (it leaves
+the same undefined symbol), and no attribute by which gcc may leave a call of it out or put
+one in another's place (`pure`, `const`, `malloc`). A has to be an undefined symbol of the object, else `:unsure`: one with a body there gcc has looked into, and a call without an effect is left out; one that isn't there it may have taken in whole.
+Also trusted: a function gives back every register the ABI says it keeps.
+Checks: `bin/core-kernel c2r-wayout-check`, a small text for each of these, both machines, with a mutant for each rule that keeps a false way out.
+*Measured* (each `:way` held against a second walk written another way, over a disassembler's text): of the 439 functions in 54 of Alpine's x86-64 objects that call `perf_trace_buf_alloc`
+435 have a way, two none (one of them `:unsure`: a call that isn't shown to come back is met), one calls through a pointer first and one calls a function that jumps through memory, by a table for all the object says; of the 1,570 in 184 objects of an arm64 kernel 1,559, two and one, and eight
+whose only way stores a number in the frame before a place that something else leads to (436 and 1,567 without the rule for falls; without the one such fall that is taken 435 and, as first counted, 1,508: `s ? strlen (s) + 1 : 7`, the other arm needing a pointer 288 bytes before none). 2,000 random
+pairs of a function and one it calls, half of them x86-64: 761 `:way`, 629 `:none`, 610 `:unsure`; no difference from the second walk. 8,960 random functions that call A on every run, by gcc for AArch64 and
+clang for x86-64, at -Os to -O2, many by a range that gcc may know: no `:way`; with any value looked for (mutant `narrow`) 104, with no condition looked at 820.
+About 19,000 questions on random functions with dead ends of these kinds, by gcc for AArch64 at five and six sets of options, A on every path of the text to a return: without the rule for falls 59 false ways in the first 5,400; with it none but where the text breaks what the
+reading owes: 77 of a `noreturn` function with a body that may write nothing, or of a loop with an empty asm statement, 1 of an asm statement that ends in an instruction making a value; all but the four at `-fno-reorder-blocks` in functions said to be `cold`.
+
+### 15.57 An extern object whose structure no declaration completes (kernel-survey-1-1226)
+
+C may declare an object of a structure it never completes and take its address, and nothing else: it has no size and no value there. c2r refused the function
+(`an incomplete struct`). In an object the declaration is now `static mut NAME: [u8; 0];` and its address `&raw mut NAME as *mut u8`, which is what a pointer to such a structure
+already is in c2r's text. It is an operand of an asm statement by its address or in memory too. Its size, its value and its alignment are never asked: the checker refuses them as gcc does.
+
+Fixture `object-extern-opaque.c` (its first name, object-opaque.c, §15.38's fixture had taken, and this one was gone with its control), mutant `opaque` (refused as before); `c2r-same-undef`: the name is an undefined symbol of the object as gcc's.
+An object declared of type `void` itself, a place the linker names (`extern const void weir;`), is the same (kflags-1226): fixture `object-extern-void.c`, mutant `opaque-void`. So is one with a qualifier more, one read or written through a cast, and one whose address is a number of a static (c2r-hosted-noted-1226): fixture `object-extern-void-word.c`, the same mutant.
+
+An array another unit defines may be declared here with its length in one place and without it in another (`extern struct lamp row[3];` in one block, `row[]` in the next): one object, and
+Rust's one static has one type. Each use was printed by its own declaration and the static by the last one's: `[lamp; 0]` indexed by 2, refused by rustc where the index is a
+constant and a panic of the running program where it isn't. When its declarations differ in length the array is one of no length wherever it is named, indexed through its
+address; declarations that agree keep it. Fixture `object-extern-sizes.c`, mutant `extern-sizes`.
+
+- **K3-D65** (not ruled). (a) `[u8; 0]`: what §15's extern array of no size is, and the pointer needs no second type; (b) a `#[repr(C)]` structure of c2r's own for each such tag, whose
+  name would say more, but every `*mut u8` in signatures, members and casts would have to change with it; (c) Rust's extern types: not stable. *Recommended and taken: (a).*
+
+### 15.58 A goto out of the scope of an object with a cleanup (kernel-survey-1-1226)
+
+GNU's `cleanup` (§15.20, K3-D20) runs its handler once on each leaving of the object's scope, the last declared first; a jump back to before the declaration is one. c2r refused
+that function (`a goto's region cuts the scope of an object with a cleanup`). Rust's `continue` of a labelled loop leaves the scope in the same way, so:
+
+- the loop such a label starts holds the rest of its block, which is the object's scope, and not only the statements up to the last goto; the labels in it are resolved first. The
+  objects declared there are hoisted before the loop as before, the guards are not: each pass makes its own and drops it;
+- a goto forward out of the scope, out of a loop in it, `break`, `continue` and `return` were Rust's own already; `return`'s value is computed before the drop, as in C;
+- a goto past the declaration into its scope runs the handler on an object with no value (clang refuses it, gcc's C takes it, from memory: not asked); c2r still refuses it by name; so is a computed
+  goto in the scope.
+
+**A fault found, not a refusal** (`cleanup-own`). In the dispatch tier (labels jumped to from before and after) a jump out of two such scopes, the outer one cut by a state and the inner
+one a Rust block's, gave the outer lock back first. K3-D20 says c2r refuses it, but the test looked for a form that no longer occurred there. It now drops the inner guards by name,
+innermost first, then sets the outer ones to `None`.
+
+Fixture `object-guards.c`, whose harness prints each taking and giving in order; mutants `cleanup-back` (refused as before), `cleanup-own`, `cleanup-exit`, `cleanup-scope`. Its output from ci,
+which has its own implementation of `cleanup`, is the C's by a second road.
+
+**A fault older than the branch** (`ends-label`; found by the reading, with random programs of guards and gotos run by ci and by a reading of the printed text). `terminates?` took a labelled
+block for one that control never leaves when its last statement is a `break`, also a break out of that same block: a switch whose arms fall into each other and whose last arm does nothing
+ends so. As the last statement of a way back the loop then had no `break` after it, and as a state's the state no next one: the text ran the loop, or the state, again for ever. No guard is needed
+for it. Such a block is now left at its end. Fixture `object-ends.c`, mutant `ends-label`.
+
+- **K3-D20, on** (not ruled). (a) The loop over the rest of the block; (b) every such function to the dispatch tier, which has the rule too, but its text is a state machine where a loop says
+  the same. *Recommended and taken: (a).*
+
+### 15.59 A floating object that only memory holds, in a unit without SSE and x87 (kernel-survey-1-1226)
+
+The checker refused a unit under the kernel's register options at any floating value, so that two static doubles an asm statement loads by itself cost the whole file. They stand now
+(doc/c/SPEC.md §12.3: which, and what is still refused). c2r prints them as any static, `static mut NAME: f64 = VALUE;`, and an asm's memory operand is its symbol; no Rust code reads
+one as a float, so none needs a register of either file. Fixture `object-fpmem.c`, mutant `fp-place` (the checker's, refused as before); test/c/options' rows `no-fp-place` and `no-fp-value`.
+
+- **K3-D66** (not ruled). (a) Only what no register is needed for, the rest refused by name; (b) gcc's whole rule, with copies through the general registers and soft-float calls: Rust
+  copies an `f64` as its target's float unit has it, so a copy would have to be printed as one of bits; (c) refused as before. *Recommended and taken: (a).*
+
+### 15.60 A name a statement expression hides, an association of type void, a unit with nothing of its own (kernel-survey-2-1226)
+
+1. **A name hidden past its scope: a fault, not a refusal.** A statement expression of no value that stood before other statements had its declarations spliced into the block around it.
+   In Rust a `let` hides an earlier one to the end of the block, so an object that shared a name with one outside took its place after the expression too:
+   `int k = 1; ({ int k = 2; put (k); }); put (k);` put 2 twice. Rust said nothing where the types met. Such statements now stand in a block of their own when one of them
+   declares a name another object of the function has (`enclose`), a `for`'s own declaration with them: of two loops that both declare `i` one has a block around it, as C's scope is, with the same meaning. No other text changes. A value's expression had its block already. Hosted programs had the fault too.
+   A local that has the name of a function the same C function calls or takes the address of is `c2r_l_NAME`, as one with a file-scope object's name is: spliced, or hoisted to the head
+   of a jump's loop or of the dispatch, its `let` stood over the calls too: rustc refused the call (E0618), but an address taken by a cast read the object. (`hides?` asks for the functions' names as well, and compares an over-aligned object by its
+   wrapper's name: c2r-stmt-scope-1226's words, the same here and on main.) An initializer that reads the outer object through a
+   pointer or a copy, one that names its own object (`{ &h, &h }`), a block's `extern` and a block's static were right already.
+   Fixture `object-hidden-name.c`, mutants `stmt-scope` and `shadow-fn`.
+2. **A `_Generic` whose chosen association is of type void** (`_Generic (a, int: put (a), default: 3);`) is its effects, as a comma's of type void is; it was refused by name
+   (`a value region with no yield`). The associations not chosen leave nothing: since §15.61 the chosen one is raised alone.
+   Fixture `object-generic-void.c`, mutant `generic-choice`.
+3. **An object's unit with nothing of its own**: a file under an option that is off holds its headers' types, declarations and inline functions alone, and gcc makes an object without a
+   symbol. c2r's row said `partial`, with no cause, and no crate was written; a unit whose only items are file-scope asm statements or internal objects marked `used` had the same end after
+   they were printed. All are whole now, the crate as empty as the object, and no shim is written where nothing stands in it. What a unit has and c2r cannot print keeps its cause, and
+   the unit stays in part. Fixtures `object-empty.c` and `object-asm-alone.c`, mutant `empty-unit`.
+4. **An assertion that reads a pointer to a structure** stopped c2r at the whole unit, in a NullPointerException (kernel/events/core.c): to ask whether a local is volatile, the reading of a condition that
+   asks `__builtin_constant_p` (K3-D27) decoded the local's whole type, and a structure's record is decoded only while a unit is built. The qualifiers alone are decoded now (`type-quals`; of a type that carries
+   metadata too, judge_test's `assertion-local-qualifiers`: its metadata was read for the type, and a volatile one would have been none).
+   Fixture `object-assert-pointer.c`, which fell before; its mutant `assert-fold-volatile` is of its volatile local.
+5. **A structure by value that gcc and rustc pass in different places: silent.** Both put a value at a place its alignment does not divide on the stack (the psABI). gcc 15.2
+   (i386.cc, `classify_argument`) asks that of scalars alone, of no bit-field, and of an array's first element; rustc 1.99.1 (`callconv/x86_64.rs`) of each type that has a size, a
+   structure too, and of every element. So `struct packed { u8 tag; struct { u32 low : 5, high : 7; } in; }`, which Rust can hold since `c2r_al_0` (§15.3), goes in a register for gcc and
+   on the stack for rustc, and `struct { struct packed { u16 a; u8 b; } t[2]; }` did before it. A word of padding alone (`aligned(16)` on a structure with a bit-field, its padding a
+   field of c2r's) is a register more for rustc; a `long double` inside a structure is no x87 value. c2r now finds both compilers' classes of each structure of 16 bytes at most
+   (`eightbytes`; a larger one is on the stack for both) and refuses by name where they differ (`passed-apart`, `c2r-wide`; of every value since §15.67), in an object: an external function's definition, a call of a function
+   that is not the unit's Rust, a call through a pointer, and a function's address. A static function called by its name is Rust on both sides and stays, but one with another way in:
+   a function the shim holds calls it (§15.38), or it has an external alias, a weak one too, which another unit's C calls (`object-by-alias.c`, mutant `alias-callee`; found by reading,
+   the vector was taken from registers nobody wrote). Not asked: a function whose symbol an asm statement's text in a function calls (`call own`), its registers the text's own matter.
+   Read in the two compilers' sources, not yet measured. Fixtures `object-by-value-apart.c` (refused), mutant `by-value`; `object-by-value.c`, seven shapes that agree and a result.
+6. **A typedef's name around a type** (kernel-type-meta-1226). For the BTF the checker leaves a typedef's name on the type as metadata, and the raised unit wrote each such type
+   as `(d/meta T {:c/typedef ..})`. A reader that asked that for `:k` or `:q` got nil and went on. Lost in silence: a volatile object of a typedef'd type read in the size of a
+   parameter's array (`int row[*p]`, p a `port_t *`), whose function c2r printed without the read instead of refusing it; and the alignment a typedef lowers (`aligned(1)`, §15.20):
+   an access through a pointer to such a type was printed as a plain one, undefined in Rust at an address that is not aligned. Lost aloud or at a cost: cgo left functions with values of
+   typedef'd types to the machine tier (`a value of type nil`), and a const table of a typedef'd type was read as one that may be written. The unit holds the type alone now, at one place
+   (`cstruct/enc-meta`), as it did before; the BTF reads the checker's types, not the unit's. The readers that asked the wrapped type take one too (`cfacts/bare`, `lowered`, `const-object?`,
+   an asm immediate's type), since the checker has other marks (`:c/counted`). `core-kernel cstruct-sample`'s row "typedefs' names" counts such types, none, and finds them when they
+   are kept (`cstruct/*type-names*`). Fixtures `object-refused-typedef-size.c` and `object-typedef-marks.c`, mutant `type-names` (the names kept, the readers as they were).
+7. **`false` as a value's form** (kernel-type-meta-1226). `settle` leaves out the operand an `&&` or `||` never reaches, and the condition's Rust form is `false` or `true` then: a value, which
+   a test by Clojure's truth takes for none. The loops' test did (§15.55, `object-loop-never.c`). The other tests of a value's, a form's or a constant's presence in `cstruct`, `cfacts`, c2r
+   and cgo were listed by a script and read. Seven more ask `some?` now (`part-value`, `hold-args`, an argument c2r leaves out at a call, cgo's `settled` and a statement expression's value
+   before a variable length array's); none of them was found to get a `false`, and no text changed. `:c` is a number, never `false`; a `_Bool` object's form is a `u8`. Fixture `object-false-values.c`: such
+   conditions in `if`, `?:`, `?:` without its middle, `switch`, `&&` and `||`, a return, an initializer, an argument (one the function never reads, too), a store, an index and a
+   statement expression, a call after each (mutant `loop-false-form`, by its loops).
+8. **An array on the way of an arrow** (kernel-real-objects-1226): `p->a->b` with `struct t a[1]`, as a program names an object it has as it names a pointer. The one operation read each member before the last as a
+   pointer, and an array was refused by name (`an array value`): it stands for its first element now, in p's object, nothing read. Fixture `object-arrow-array.c`, mutant `arrow-array`.
+
+### 15.61 `__builtin_choose_expr` and `_Generic` are the operand they choose (choose-void)
+
+The call was a `core.builtin` of all its operands' values. A void operand gave none, so c2r refused the function ("a value not pending"), and with
+operands of values it had no such builtin: only a call the checker had folded to a constant was printed. gcc's parser takes the operand its constant condition chooses
+in the call's place, a place where it is one (c-parser.cc); the other is parsed and checked, no more. So `cstruct` (`choose!`) raises the operand alone, and the call is a
+wrapper on its operation, `:c.choose`, the condition and the operand not chosen its data. The unit still lowers to the source as written. No operation of the other operand is in
+the unit, so no reader needs a rule: c2r, cgo and the lowered core take the operand as if it stood alone, and nothing of the other is left, no symbol, string or static. ci's builder
+took the operand as a value already; it now takes it as a place too (`PICK (1, x, y) = 7`, an array's element, an address), as it does `_Generic`'s.
+gcc's order of an operation's operands is the chosen one's (`build/chosen-form`, `reorder/chosen-at`): `PICK (1, i, 0) + f (&i)` reads `i` after the call, as `i + f (&i)` does.
+It read it before, without a word.
+
+`_Generic` is the same: gcc's parser gives the association it chose, an lvalue when that is one. It was an operation of its own, `core.generic`, with a region for each association;
+c2r refused it as a place (`pointer: an address of no place`), read `_Generic (0, int: i) + f (&i)` in the wrong order, as ci and cgo did, and printed a static function only another
+association names. The chosen association is raised alone now, its type name and results in the wrapper's `:c.assoc`; `core.generic` is gone.
+A local written through either (`PICK (1, m, 0) = 6`) is written: `written-names` (§15.34) counts it, so its initializer is no immediate.
+
+The C shim's text (§15.18) has the call as written; the names in the operand not chosen are held for it (`held-refs`).
+
+A condition the checker has no value of is its error.
+
+What the review found beside it, each now as with the operand alone:
+
+- **A string literal chosen is an array's initializer** (`char a[] = PICK (1, "abc", 0)`, in braces or a member too). The array of no length was printed as `[i8; 0]`, one in braces as a
+  single element, and ci stored the literal's address in the first byte. The count (`init-count`) and the walker (`init-walk`'s `:chosen`) look through both forms, the count of structures chosen with them.
+- **An address of a place chosen is a constant** (`static int *p = &PICK (1, t[2], 0)` was an error of the checker's), and `&` of a function chosen is its address (ci refused it).
+- **The rules of the order ask the operand chosen whether it has an effect and how wide it is** (`effects?`, `effect-marked`, `order-facts`): `v + PICK (1, w, 0)` of two volatiles read w first.
+- **An asm statement's operand** is planned as the one chosen (`bare-asm`): an `i` operand was refused, an `m` operand's object went through a register. Mutant `asm-chosen`.
+
+An operand not chosen still counts where gcc's own reading does: a local whose address it takes is one in memory, and an asm statement ci does not run refuses the function in ci and cgo.
+
+- **K3-D67, an operand that is not chosen** (not ruled). (a) Data on the chosen operand's operation, no operation of its own; (b) an operation of the unit with a region for each
+  operand, as `_Generic`'s was, which every reader must pass over. *Built: (a)*, as gcc's parser has it.
+
+Fixtures: `object-choose.c` (values, places, statements, what the other operand names) and `c2r-choose.c`, the same as a hosted program for cgo and c2r; control `choose-arm`
+(the other operand, where the two are of one type), and `generic-choice` for `_Generic`. `object-generic-void.c` holds chosen associations of type void. `object-asm-section.c`'s `noted_by_choice` holds the written locals and `chosen_operands` an asm's; ci's test is
+`choose-expr-operand` (test/c/judge_test.ae).
+
+### 15.62 An entry's place in a walked section (kernel-statics-read-1226)
+
+A section some code walks from its start to its end (`__start_S` to `__stop_S`, or a linker script's names) is an array its entries' order numbers. An object is made of
+the Rust's part and the shim's, `ld -r` putting one after the other, so an entry whose C the shim holds (a static without a Rust form, §15.39; an object or a block's
+static of a function left to the C, §15.38, or held for its asm, §15.18) would stand after all of the Rust's.
+
+- **The rule** (the main session's word, 2026-12-26, not ruled by the user). Such a static is refused by its name, `(static NAME)`, "its C would stand in the shim, its place in the section S after O, the Rust's",
+  and the unit with it, never moved. A block's static is `(static FUNCTION.NAME)`.
+- **Walked** is any named section but the plain data ones and their `..` kin (`walked-section?`, as `over-length`'s, §15.20): `.data..ro_after_init` holds objects, no array.
+  Nor is `.discard.addressable` (asm1-1226): its entries only keep a symbol referenced, and the kernel's linker script drops them. In the fixture they are a block's static table of the functions that a call may go to, in a body and in a statement expression.
+  By this one name: other `.discard.*` sections are read entry by entry (objtool), and whether their order counts is not measured. Fixture `object-section-discard.c`, mutant `discard-walked`; `object-section-place.c`
+  holds the other name refused.
+- **No refusal** where no place changes: an entry alone of its unit in the section, and all of a section's going along (`object-length.c`), whose order the C's compiler then gives.
+- **Not in the rule.** The Rust's own entries are written by name, where gcc 15.2 writes a unit's variables from its last to its first (varpool.cc:755, output_variables) and Clang from its
+  first: a C that both build gives the order within a unit no meaning. (Asked on aarch64, gcc 15.2: with section anchors, its default there, in the order of the objects' first use; at -O0 as written.) An asm statement's entry that goes with a function left to the C is no static and moves with it.
+
+An entry that holds an address as a number has a Rust form since §15.80, an `Image` of its type's size and alignment (`object-section-image.c`); in a vector it has none and is
+refused by name, as no constant of Rust's makes an integer of an address (mutant `image-vector`: written so, which rustc refuses).
+
+Fixture `object-section-place.c`, mutant `section-place` (moved without a word: its harness finds the entry last, where gcc's object has it between its neighbours).
+
+- **K3-D68, the section's other entries** (not ruled). (a) Refuse the static; (b) hold all of the section's entries of the unit in the shim, which keeps their order as gcc's.
+  *Built: (a)*, as that word has it; (b) would print the units (a) refuses, at the cost of statics that have a Rust form.
+
+### 15.63 Every refusal read: is there a test that never matches (kernel-refusals-1226)
+
+A refusal whose test never matches is a silent print. Each place where c2r can refuse by name was listed (c2r.ae with cstruct.ae, cfacts.ae and
+c2r/reach.ae: 311 places that throw, 118 more words of a reason), with the fixture, record or survey row that meets it, and for each that none met the
+smallest C that should was written and run: refused by those words, refused earlier by others, or printed, and then the print was read against the C.
+About 90 places name an invariant of c2r's or cstruct's own operations, which no C spells: those were judged by reading, no program run for each.
+
+**Printed wrong without a word, now refused:**
+- *A computed goto out of the scope of an object with a cleanup.* gcc runs no handler on that way; the Rust guard's drop ran it. The test asked for a
+  state of the dispatch, which a scope printed as a Rust block has none of (`guarded-jumps`, one walk for this and for the asm goto of §15.34).
+- *An `_Atomic` object an expression statement names* (`*p;`, `(void)g;`): its load was left out. It is an access (C23 6.2.6.1), refused as any other one then, a load since §15.77.
+- *A section's name with flags of its own* (`own,"aw",@progbits #`): gcc writes the name into its `.section` line as it stands, so the section is `own`;
+  rustc made one of the whole text. An object goes to the C shim, a function is refused.
+
+A type or a shape refused by name where no function is at hand to take the reason (as the unit is raised, `__bf16`; as a type of the unit's is made)
+refuses the unit: its row in `objects.tsv` says `refused` and the reason, where it said `error`, the word for a fault of c2r's own. Fixture
+`object-refused-unit.c`.
+
+What gcc and rustc do in these three was read from their sources and rules on this machine, not run: their run is the main host's (`c2r-objects-judge`).
+
+**Printed, and stopped by rustc or by c2r's own crash, now named or printed right:** the `_n` and `__sync` builtins on 16 bytes (Rust has no such
+atomic); a packed type with a member whose type has an alignment of its own (E0588); a function pointer moved by a number of bytes (it stopped the whole
+unit; printed since §15.78). `!` of a complex value and a bit-field's value in braces behind a designator (`.b = { 3 }`) are printed.
+
+**A test nothing meets** is taken out where its case is now printed (a bit-field initialized by a list), and stays elsewhere: most name a program the
+checker refuses first, as gcc does, or a shape ci's builder never makes. There the name costs nothing, and a later change that makes the shape meets a
+refusal and no wrong text.
+
+**Kept met.** `object-refused-{asm,atomic,call,cleanup,float,frame,layout,symbol,va,vla}.c`: a line a reason. The judge asks each `c2r-refused:` line's
+words of the unit's refusals, and that the functions printed are those of `c2r-printed: NAMES`. Fixtures of the cures: `object-cleanup-computed.c`,
+`object-atomic-dropped.c`, `object-section-flags.c`, `object-packed-aligned.c`, `object-complex-not.c`, `object-bits-braced.c`, each with its mutant
+(`computed-exit atomic-dropped section-flags packed-aligned cplx-not bits-braced`).
+
+**K3-D69, C that c2r printed otherwise than gcc** (built as recommended, not ruled by the user). (a) Refused by name, a section's object left to the C
+shim; (b) gcc's behaviour imitated: the handler not run on a computed goto, the section's name cut where the assembler cuts it. *Recommended and taken:
+(a)*: the first leaves a lock held in silence, as K3-D72 says of the asm goto, and the second reads the assembler's syntax out of a string.
+
+### 15.64 What an object says it leaves out (kernel-alpine-read-1226)
+
+A unit whose every function has a place is `ok`, though a function may stand in the C shim and an option may have no effect on the Rust. Both are said.
+
+1. **A function that the C shim holds for an asm statement.** Its row in `ID.fns.tsv` says rung `C`, `shim:CLASS` and why: the class and reason of its first statement no rule of
+   §15.32 covers, as `ID.asm.tsv` has them, or `shim:held` where a function of the shim's calls or names it. `objects.tsv`'s DETAIL counts the classes, of an `ok` unit too. Fixture
+   `object-shim-said.c` (its line `/* c2r-shim: FUNCTION CLASS */`), mutant `shim-silent`.
+2. **An option that asks gcc for something in the code** (`-fcf-protection=branch`, `-mindirect-branch=`, `-mfunction-return=`, `-fpatchable-function-entry=`, `-fstack-protector*`,
+   `-fzero-call-used-regs=`, `-mharden-sls=`, `-fno-jump-tables`, `-mno-red-zone`, `-mcmodel=`, ...) is read, and no Rust text says it. `unkept-options` is the one table: the option's
+   spellings, those of them that ask for nothing, what the Rust's code lacks, and how rustc 1.99.1 is told, by its own sources, or that nothing was found. `objects.tsv`'s column UNKEPT names those that
+   stand in a unit (a family's last spelling), `-` for none, and the run ends with a line an option: how many units, what is missing. No refusal: whether rustc is given the
+   `-Z` ones or the configuration leaves them out isn't c2r's to decide. Fixture `object-options.c` (its line `/* c2r-options: NAMES */`), mutants `options-first` and `options-code`.
+3. **Of those, some are wrong code when rustc isn't told**, not a protection less: `-fno-delete-null-pointer-checks` (`v = p->x; if (!p)` and `&p->n != 0`: LLVM may drop both tests), `-mpreferred-stack-boundary=3` (rustc's
+   code takes the stack as aligned to 16 at an entry, C's callers align it to 8; both have a switch, §15.43), `-mno-sse` and `-mno-sse2` (rustc copies through the user's
+   registers), `-mno-red-zone`, and `-ffixed-REG` (nothing found). What c2r does keep, in the text: `-fwrapv`, `-fwrapv-pointer` and `-fno-strict-overflow` (wrapping operations, but a member's address
+   is an in-bounds one), `-ftrivial-auto-var-init=zero`, `-fzero-init-padding-bits=all`, `-fshort-wchar`, `-funsigned-char`, `-fno-common`.
+
+4. **The tracer's options** (`-pg -mfentry -mrecord-mcount`, `-mnop-mcount`; kernel-ownpart-read-1226), which the reading refused, are read by c2r's object road alone (`run/*tracer*`)
+   and named: the Rust has no `call __fentry__` at a function's entry and no address of one in `__mcount_loc`. A function with `no_instrument_function` (notrace) lacks nothing, nor does one gcc
+   always inlines or one the shim holds: a unit of such alone has none of them in its row. rustc has `-Z instrument-mcount=fentry`, `fentry-record` and `fentry-nop-record`; a build that gives
+   it would trace the notrace functions too, whose Rust says nothing of it yet. The other roads (ci, AOT, cgo, native) refuse them by name: a hosted program with them calls what it
+   does not define. Not asked of gcc yet: whether they define a macro. Fixtures `object-tracer.c`, `object-tracer-none.c`, mutants `tracer-silent` and `tracer-all`.
+
+5. **`-Z stack-protector=strong` isn't `-fstack-protector-strong` of a kernel** (measured, kflags-1226): for `x86_64-unknown-none` rustc 1.99.1's code reads `__stack_chk_guard(%rip)`, where the
+   kernel's options name a word of the processor's own, through gs. The kernel has a per-CPU object of that name, so (read in its sources, not tried) it would link
+   and read the image's template of it, not the running processor's word: at best it guards nothing.
+   Said besides: `-fno-stack-clash-protection` (rustc's code touches each page of a large frame), `-fconserve-stack`.
+6. **The kernel's plugin** (`-fplugin=.../latent_entropy_plugin.so`, kflags-1226): the reading refused every `-fplugin=`, so no unit of Alpine's was read with its own options. This one mixes random
+   numbers in the functions marked `latent_entropy` and changes no meaning: c2r's object road takes it and names it as left out. (It fills the objects marked so besides: §15.89.) Every other plugin, and this one on every other road, is refused by name.
+   gcc's plugin declares the variable `latent_entropy` as well, which no header does: a unit whose kept functions name it needs that declaration in its text, or it ends in the check's error. A unit whose only use stands in an
+   inline function that nothing calls needs none, the function being cut before the check.
+   The plugin works by the attribute `latent_entropy`: an object marked so gets random numbers as its first value, and a function marked so (every `__init` one), unless it does not return, mixes a word in before it ends. The Rust has the
+   object as the C writes it, zeros, unless the build gives bytes (§15.89), and the function without the mixing. So that a unit says it, `objects` prints a line for each that has any: `c2r: ID: not in the Rust: latent_entropy: N functions, M objects (NAMES)`, the marked functions and
+   objects that are the Rust's, by any declaration's attribute, a block's static among them; what the C shim holds is gcc's, with whatever plugin it is given. Bytes from outside for the objects: §15.89.
+   Fixture `object-entropy.c`, mutant `entropy-silent`.
+   Fixture `object-options.c` (`c2r-only`: an option gcc isn't given there). doc/core/KERNEL-RUST-RULES.md §8 has the kernel's whole list.
+
+- **K3-D76, the plugin** (not ruled). (a) Taken by name and said; (b) refused, the build to drop it from the list line. *Recommended and taken: (a)*: what is dropped silently by a build is said by nobody.
+- **K3-D70, an option no Rust text says** (not ruled). (a) Named, the unit printed; (b) the unit refused; (c) nothing, as before. *Recommended and taken: (a)*: what is lost is mostly a protection, and the
+  build decides whether rustc gets it. (A missing `endbr64` is a fault on a processor that asks for it, so a kernel with IBT on needs the build's answer first.)
+
+### 15.65 Pointers to variadic functions, and a callee named after statements, in an object (kernel-alpine-read-1226)
+
+**A pointer to a variadic function.** `int (*say)(const char *, ...)` is Rust's `Option<unsafe extern "C" fn(*mut u8, ...) -> i32>`: such a pointer is held, compared, passed and called, the arguments of `...` promoted as a named
+variadic function's are; a struct through `...` keeps its refusal. A static's initializer holds a function's bare address as before (§15.19). A callee that is a function's name after
+other statements, in a statement expression that ends in the function's address, is the statements, then the arguments, then a call by the name: Linux's static calls, a warning's with a format among them, whose tables
+objtool makes from calls of the symbol. Hosted programs keep the refusal and their text.
+Fixture `object-variadic-pointer.c`, mutants `fnp-fixed` (the type without `...`) and `callee-stmts` (the statements dropped).
+
+**A pointer to a function that takes a va_list** (whole-c-1228). `int (*how)(void *, const char *, va_list)` is `Option<unsafe extern "C" fn(*mut u8, *mut u8, core::ffi::VaList) -> i32>`, a parameter `va_list *` a
+`*mut core::ffi::VaList`: Rust's own type stands in the pointer's type as it stands in the function's, so that both machines pass it by their own rule (x86-64 the address of the list's one element, aarch64 the place's of the structure), and no entry in assembly is
+needed. Before it, the type had C's pointer there, and the address of such a function, a list handed to a call through a pointer and that call were refused, c2r-va. A list goes to such a call as to one by name. A static's initializer keeps the bare address; hosted programs keep the refusals.
+Fixtures `object-variadic-hook.c` and `a64-variadic-hook.c` (the texts), mutant `fnp-va`.
+
+**What `...` holds in an object is C's.** A hosted program's own variadic function is given a structure, a vector or a 128-bit integer as words that it reads back (queue 799). In an object C calls such a
+function too, and a pointer reaches it: there no value goes as words, a call by name passes `...` as one through a pointer does (a structure or a vector refused, a 128-bit integer Rust's own), and `va_arg` of such a
+type is refused, `c2r-va`. A call through a pointer that takes or gives a long double or a complex value is refused, `c2r-wide`, as the function itself is. Fixtures `object-variadic-words.c`,
+mutant `object-words`, and `object-wide-pointer.c`, mutant `wide-pointer`.
+
+- **K3-D71, a named callee after statements** (not ruled). (a) Called by its name; (b) through the pointer, which rustc folds when it optimizes. *Recommended and taken: (a)*: a table made from calls of a symbol
+  should not hang on an optimization.
+
+### 15.66 What random programs found (kernel-random-1226)
+
+Small C functions drawn at random, nothing in them left undefined by C, printed as an object by c2r; the printed Rust read by a strict reader of its own (types, places, lifetimes, overflow,
+volatile accesses counted) and held to `bin/ci`'s run of the same C. The generator is not in the repository. It drew from six areas: the order of effects, names and scopes, integers, memory, control, and
+macros of the kernel's kinds. What it found, each cured with a fixture and a mutant; the first four gave no wrong value, they were refused, by rustc's rules or by c2r:
+
+1. **`x ?: y` with a constant x**, a method called on its value: the variable that holds x has C's type (`let c2r_t1 = 128i32;`; a bare number's is no type for a receiver, E0689). Fixture
+   `object-elvis-lit.c`, mutant `elvis-lit`.
+2. **A name declared again inside an `__auto_type` object's initializer** (a macro in its own argument) is that inner object, not the one whose initializer it is: the C checker refused the unit.
+   Fixture `object-auto-hidden.c`, mutant `auto-hidden`.
+3. **A switch whose cases stand inside a loop of it** (Duff's device), itself in an arm, a branch or a loop: the dispatch tier flattens every statement around it, as it does around a label. In a statement
+   expression it is refused. Fixture `object-case-within.c`, mutant `case-within`.
+4. **A goto past a declaration inside a statement expression** that ends in a value: a region's labels are resolved over the whole of it, not over each declaration's scope alone. Fixture
+   `object-value-label.c`, mutant `label-value`.
+5. **A constant of type `char` under `-funsigned-char`** in ci, the reference itself, had a signed char's value (doc/c/SPEC.md §12.3; `test/c/options/uchar-const.c`): a wrong value, silent.
+6. **The outer object of the name an `__auto_type` object takes** is what its initializer means (`__auto_type b = b;`): gcc declares the name after the initializer (gcc 15.2's run, five shapes, gnu11
+   and gnu23), where C23's `auto` declares it before and refuses the use, an enclosing `auto`'s name too. The checker refused both; now `auto` alone. Rust's `let b = b` has gcc's rule, so the
+   binding takes its value where it stands and no declared zero is assigned to (that is for `struct s x = { &x }`, C's own scope). A const object's constant is asked before the object is declared.
+   Rows `auto-outer` of `test/c/options/rows.tsv`; fixtures `object-auto-outer.c`, mutants `auto-outer`, `auto-own`, and `cgo-auto-outer.c`.
+7. **A structure defined in an `__auto_type` object's initializer** (not by the random programs: a kernel unit of arm64, c-auto-tag-1227), as a macro has it that
+   asserts within the size of a structure. gcc 15.2 refuses a tag that is defined or first named in the initializer of C23's `auto` or of a constexpr object ("in underspecified object initializer"), there also where an `__auto_type` or
+   a plain object stands inside; in an `__auto_type`'s own it takes them, under gnu11 and gnu23 alike. The checker refused both; now C23's alone. Rows `auto-tag` of `test/c/options/rows.tsv`, fixture
+   `object-auto-tag.c`, mutant `auto-tag`.
+
+### 15.67 gcc's torture programs by the object road (kernel-refusals-1226)
+
+A kernel unit printed as an object has no result anyone can check by running it; gcc's `gcc.c-torture/execute` programs check themselves. Each of the 1544 that gcc 15 builds (128
+of the 1672 it does not: `test/c/ref-gcc15.edn`) is printed by `bin/core-kernel c2r-objects`, as the fixtures are: `-std=gnu11 -funsigned-char -ffreestanding` with the program's own
+`dg-options`, no option of the kernel's code generation (the programs use floating point and call libc). `main` keeps its name: C gives a `main` that falls off its end the status 0, and
+no other function. Printing: 1435 whole, 106 in part, 3 not read, none crashed, every round trip the same. The compiled half (gcc, rustc, a run to exit 0) is an oracle's.
+
+**Refused here, printed hosted: 31 programs, each by a rule.** A structure through `...` or by `va_arg` 16 (§15.65), no heap for a variable length array or `alloca` 9, a long double through
+`...` 2 or by a function pointer 1, a caller's return address 1, a function aligned to 256 bytes 1, `scalar_storage_order` 1. Of the other 58, 55 the hosted road refuses too and 3 have an
+option neither reads. Besides them the class refusal below meets 20 programs that were printed before it.
+
+**Printed wrong, now cured or refused:**
+- *A value C passes in other registers than Rust's type of it.* A long double is a `u128` or a structure of integers in c2r's Rust, a vector a structure of an array: C passes the first
+  as x87's (on the stack, a result in st0) and the second in an SSE register, Rust both in general ones, and a vector of two doubles in two SSE registers. A function that C may call was printed
+  with such a parameter or result without a word. §15.60's rule for structures now asks it of every value: `eightbytes` gives the classes gcc has of the C type and rustc of the printed one,
+  `passed-apart` the first value where they differ, `apart-check!` the refusal, `c2r-wide`, at the four roads to another unit: an external definition, a function's address, a call of a
+  function that is not the unit's Rust, a call through a pointer. Over 16 bytes both have the stack, but a complex long double comes back in x87's registers, and a function given AVX
+  (`target ("avx")`; the option is not read) passes a vector of 32 bytes in one. Fixtures `object-by-class.c` and `object-by-class-avx.c` (refused), mutant `by-class`; `object-by-class-same.c`,
+  what agrees, and a result.
+- *GNU's nested functions* were exported under their own names; gcc gives them no external linkage, so two units with a nested `add` did not link. Fixture `object-nested-local.c`, mutant
+  `nested-global`.
+- *A union of no member* was a Rust union of no field, which Rust has not: a structure of no field. *An array of no element, never written*, was named by `&raw mut`, which rustc refuses of a
+  static that is not `mut` (kept without a rule of its own: the address of a static without `mut` is printed `(&raw const S).cast_mut()` everywhere). Fixture
+  `object-of-none.c`, mutant `union-none`.
+- *A union's member that a builtin only asks about*, `__builtin_constant_p (u.a)` or `__builtin_object_size (u.b, 1)`, in a function safe otherwise, stopped the whole unit: §15.3's check took the C
+  side's reading of the member for a read. The text holds the answer alone, so the check asks a member the text names (c-c++-common's fam-in-union-alone-in-struct-bos). Fixture
+  `object-union-asked.c`, mutant `union-asked`.
+- *A function declared again by its own typeof, without `extern`* (`__typeof__ (f) f __attribute__ ((noinline));`) was taken for an object of the unit without a Rust form, and its declaration given
+  to the C shim, which then named a type it did not hold: gcc refused the shim (c-c++-common's rotate-1a and five more). It is a declaration, as with `extern`. Fixture `object-typeof-again.c`,
+  mutant `typeof-fn-var`.
+
+**The compiled half** (gcc 15.2 and the pinned rustc, 2026-12-26): of the printed programs 17 fail as C under these options; the rest pass at opt-level 1 and 2 but for these.
+- `union U t = {}` read by another member, a trap at opt-level 2 (pr19687): a union's zero is all of it (§15.3's unions, from main), and a value made from a member that is not all
+  of it is stored into a zero, in an object's static too: rustc's constant has the other bytes undefined, which a load of a static nothing writes may fold to anything.
+- `a[i] = f()` with i one past the end where f does not come back (pr55875), a panic: C computes the address alone. Where the array's own place is fixed the index is bound before the
+  value and used after it, so the access checks it, where C has the fault too (`object-index-past.c`, mutant `place-early`). An element reached through a pointer or a varying row keeps
+  its address bound before the value, checked there: a panic, never a wrong store.
+- `p - 1 - q` (20020107-1): kernel-next's cure of the chain.
+- The symbols of seven programs differed because the C was compiled with `-O1` and the Rust printed without: `__OPTIMIZE__`, which the programs ask, is defined by the level. A list
+  names `-O2`, as a kernel unit's command does.
+- Known, each refused by rustc, never silent: 921007-1 (a dead `static strcmp` beside `__builtin_strcmp`, whose library function the text then does not declare), 930719-1 (a store through a null
+  constant, rustc's `deref_nullptr`; gcc makes it a trap), 991014-1 (a structure over 2^61 bytes, of which rustc has no type).
+
+Read, and cured on the hosted road by c2r-hosted-noted-1226: that road read past what the checker notes (§15.53's `scalar_storage_order` of the other order, `hardbool`, ..): torture's pr87623 passes there only because its swapped
+member is never read as a number.
+
+- **K3-D75, a value of other classes** (not ruled). (a) Refused by name; (b) a C entry of the shim that takes it by address; (c) Rust's own vector types, nightly for `extern "C"` calls with
+  some. *Recommended and taken: (a)*: the kernel is built without x87 and SSE, so it has little use for one.
+
+### 15.68 How wide a store is, and how many accesses (kernel-bodies-read-1226)
+
+The kernel builds with `-fno-allow-store-data-races`: a store writes no byte of another memory location, which another CPU, or an interrupt between a load and its store, may write meanwhile.
+
+- **A zero-width bit-field ends a run.** c2r stores a bit-field by writing its whole run back. A run was made of all bit-fields whose bytes touch, so `struct { unsigned a : 32; unsigned : 0; unsigned b : 32; }` was one
+  run of 8 bytes and a store to `a` wrote `b`'s old value again. C23 3.17 makes them two memory locations (the kernel's Documentation/memory-barriers.txt cites the rule). Now they are two runs. Fields that a gap of a byte parts
+  were two runs before; two fields of one location stay one, where C lets a store write the neighbour.
+
+- **A volatile structure is accessed by scalars.** A structure stored whole through a pointer to volatile, `*(volatile struct leaf *) at = made;`, was `write_volatile` of the structure's type. LLVM's reference (LangRef, "Volatile Memory Accesses") promises that an access of a scalar of the
+  machine's width is not split, "not necessarily" of an aggregate. Measured (promises-questions-1, 2026-12-26, 37 types, gcc 15.2 at -O2 and rustc 1.99.1 at 2 and s): gcc moves 1, 2, 4 and 8 bytes at once, whatever
+  the alignment, packed or not, a union or not; rustc stored `struct { u32 a, b; }` and `{ u32 a; u16 b; }` in halves, and wrote other sizes from the end. In an object c2r now makes gcc's accesses, upwards:
+
+  | bytes | accesses | bytes | accesses |
+  |---|---|---|---|
+  | 1, 2, 4, 8 | one | 7 | 4, and 4 at 3 |
+  | 3 | 2, 1 | 12 | 8, 4 |
+  | 5 | 4, 1 | 16 | 8, 8 |
+  | 6 | 4, 2 | 24 | 8, 8, 8 |
+
+  Integers, or byte pointers where a pointer is in the structure, through `c2r_rt::Unaligned` where the place may stand under the scalar's alignment. A stored value's padding is zero (gcc's holds what its copy did).
+- **A piece is stored as a scalar** (kflags-1226, 2026-12-26). rustc 1.99.1 makes one store of a scalar, two of a pair, and a copy of what lies in memory (its `store_with_flags`), and LLVM may split the copy where
+  the value was made in parts. `c2r_rt::Unaligned<u64>` lies in memory. Printed as the argument's own block (1, 2, 4 and 8 bytes) such a store was one at every level; the pieces of the other sizes, read from a local
+  before, came apart at opt-level 2 and 3: a made `{ u32, u32, u32 }` in 4, 4, 4 where gcc has 8, 4. Now the integer is taken out of the wrapper and wrapped again: gcc's pieces at 1, 2, 3, s and z, measured, not
+  promised, as the wrapper is a copy still: the judge reads the machine code. A read is one by rustc's construction, an integer's load of the whole width (its `volatile_load`), and stays one where the value is taken
+  apart at once.
+- **Without the zero options** a union's other bytes may be undefined: a store's pieces go as `MaybeUninit` of their integers. Before, such a unit stored by the type, two halves (kread2-1226: torn reads by a second thread).
+- **gcc's own two stores:** a nested compound literal, `*at = (struct o) { { x, y } }`, gcc stores member by member at every level, c2r at once: no reader sees a state gcc's code does not show.
+- **By its type still:** any other size.
+
+- **A pointee of lowered alignment in an object.** `typedef long sum_even __attribute__((aligned(2))); .. *at`: `lowered` (§12.11) did not see the typedef where an operation carries its type as `(d/meta X M)`, so an object's access
+  was the plain `*p`, whose pointer rustc may take for a multiple of 8. Now `c2r_rt::Unaligned`, as §12.11 says; its fixture, c2r-lowered.c, is a hosted program.
+
+Fixtures `object-bit-zero-width.c` (a handler counts in the later field while the unit stores the earlier), mutant `bit-zero-width`; `object-volatile-whole.c` (its judge counts the accesses in both assemblies,
+and a handler looks for halves), mutants `volatile-whole` and `volatile-pad`; `object-volatile-made.c` (made, loaded and register values of 2, 4 and 8 bytes at levels 1, 2, 3 and s), mutant `volatile-wrapped`; `object-volatile-options.c` (the same without the
+zero options), mutant `volatile-options`; `object-lowered.c`, mutant `una-plain`.
+
+### 15.69 A unit printed for aarch64 (kernel-arm64-c2r-1226)
+
+`c2r-objects` takes `--target=aarch64-linux-gnu` among a unit's options, a word of c2r's own (gcc has no such option); without it a unit is x86-64's, as before. Built as recommended, not ruled by the
+user. What the machine decides of the C (char's sign, layouts, va_list) is the checker's: doc/c/SPEC.md §11.3.
+
+- **How the machine reaches every answer.** A size, an offset or an alignment stands in the text as a number, so one asked of the wrong machine would show nowhere. `arbace.c.target` is one value, bound around
+  all the work on a unit (its reading, check, raise and print), and `objects` sets `strict!`: a question with no machine bound is an error, for an x86-64 unit too. The checked unit names its machine and cstruct
+  raises it under no other. The Rust asserts each structure's size, alignment and offsets, so rustc for aarch64 asks them again.
+
+- **Refused by name**, each a rule written for x86-64 whose counterpart is not written (`:lacks`, asked by `lacks!`): an asm statement §15.70 has no rule for (the function is the C shim's whole, or refused; none
+  is outlined, since what in its text names the frame is read as x86-64's), a named address space, `ms_abi`, `target("...")`, the trap of
+  a unit compiled `-fPIC`; and a unit without `-mgeneral-regs-only`, since no floating or vector value has been asked of either compiler.
+
+- **By value** (`passed-apart-aapcs64`). Both compilers were run (2026-12-26): rustc 1.99.1 for `aarch64-unknown-none-softfloat` at opt-level 1 and 2, gcc 15.2.0's callers and callees around it. Alike: scalars; a structure of over 16 bytes, by the address
+  of a copy, a result's in x8; one of up to 16, in one or two x registers; an empty one, no register. One aligned to 16 begins at an even register, on the stack at a multiple of 16, where an `__int128` in it or an empty array of them aligns it (`even-by-rust?`,
+  `even-by-gcc?`), and at any where its own `aligned` does or `packed` lowers it. **Not alike**, and refused: aligned to 16 by a member's `aligned` (its type's or a typedef's too) or by a bit-field of `__int128`: gcc x2, rustc x1. Not asked, and refused: a packed
+  `__int128` under an `aligned(16)`. c2r prints no bit-field of `__int128` for any machine, so that row is a second guard.
+
+- **A call's arguments, left to right** (`:args`, c2r's `left-first?`). *Measured*, 21 rows run: gcc 15.2.0 evaluates them right to left for x86-64, at -O0 and -O2, and left to right for aarch64, as gcc 16.2 does, at -O0 to -Os; the callee
+  first on both, and a structure passed by value read at the call, after every argument's effect. So for aarch64 the arguments stand in the Rust as in the C, which evaluates them so itself; only what is held (a structure read late) or
+  passed as words is bound before, in that order. Without it the calls that two arguments make came in x86-64's order. Of the 21 rows c2r's text gives 20 on either machine. The one left, `f (n, n = 4, n)` of a local whose address nobody takes, is undefined in C: gcc
+  reads such a local at the call. References (`C2R_REFS=1`) print no unit for aarch64, and keep right to left. Fixture `a64-args.c`, mutants `args-turn` (x86-64's order) and `struct-turn`.
+  A memcpy, memmove or memset of a constant size, written in place, binds its target and its source in the same order (a64-args.c, rows 17 and 18).
+  The value of a `__builtin_expect` likewise stands before the effects of what is expected of it, which x86-64's order has first (rows 19 and 20, mutant `args-turn`).
+
+- **A volatile structure read or written whole.** gcc 15.2 for aarch64, asked for 1 to 64 bytes under each alignment, moves it in the pieces of §15.68's table without `-mstrict-align`. rustc's target has `+strict-align`: a piece
+  under its alignment would become single bytes, so such a structure is refused (`:volatile-under`); one whose pieces stand aligned is printed as on x86-64.
+
+- **The return address and the frame** (§15.36, its rules of whose it is as they stand). gcc 15.2.0, asked with the kernel's options and without, gives for `__builtin_return_address(0)` x30 with its signature stripped (`xpaclri`), whether or not
+  `-mbranch-protection=pac-ret` has it signed. At a function's first instruction nothing has signed it yet, so the wrapper takes it there: `mov xN, x30`, `b {body}`, N the first register that the arguments leave by AAPCS64 (`ra-place-aapcs64`).
+  Where they leave none, a call, the arguments' words copied under it and the address after them. `__builtin_frame_address(0)`: the wrapper makes the frame record, x29 and x30, and hands its place. `__builtin_extract_return_addr`
+  and `__builtin_frob_return_addr` are gcc's identity there. `__builtin_frame_address(1)` is printed as on x86-64, and so is a variadic function's address (§15.36; `a64-retaddr-variadic.c`).
+  Refused as there: every other level (gcc's is 0 here). Fixture `a64-retaddr.c`, whose harness calls by assembly that knows the address exactly;
+  mutants `ra-reg`, `fa-place`, `ra-own`, `ra-once`, `return-addr`.
+  **The unit's `-mbranch-protection` in a wrapper**, as §15.36 has x86-64's options. Of gcc 15.2.0's functions that keep x30 in a frame: under `pac-ret` (with `+leaf` too) `paciasp` first, `autiasp` between the frame's
+  `ldp` and the `ret` or the jump; under `bti` alone `bti c` first; under `standard` (`pac-ret+bti+gcs`) `paciasp` alone, a landing place itself. The way back is stripped after the record is stored, under each option and none; the
+  record holds it signed. A wrapper that makes the record has all of that, by the hints gcc writes (`hint 25`, `hint 29`, `hint 7`, `hint 34`), and the body gets the address with no signature, as an argument or by a `hint 7` on the word it reads
+  from the record (`ra-value`). One that jumps stores no address: `hint 34` where the options say bti, and nothing signed, also under `+leaf`, where gcc signs in every function. The bodies are rustc's, signed or not by its own `-Z branch-protection`. Taken here:
+  `none`, `pac-ret`, `bti`, `pac-ret+leaf+bti`, `standard`; another spelling is refused with its option. Fixture `a64-retaddr-options.c`, a64-retaddr.c's functions and harness under `standard`; mutant `ra-options`.
+
+- **A va_list** is the structure `__va_list` of AAPCS64, 32 bytes, where x86-64's is an array of one: a parameter of it is the structure's type itself, passed by the address of a copy as any of over 16 bytes, and a pointer to that structure
+  is a `va_list *` (`va-proto`; on x86-64 the pointer is the va_list). Both print as there, `core::ffi::VaList` and `*mut VaList`: rustc 1.99.1's libcore gives the type AAPCS64's five members on this target. One a structure holds is read as
+  `__va_list` and its bytes as a `VaList` (`va-held-read`). Refused as on x86-64: `va_arg` of a structure in an object, and a va_list stored where no `VaList` is declared (a member, a static). No floating argument reaches one here
+  (`-mgeneral-regs-only`). Fixture `a64-va.c`, mutants `va-ptr-copy`, `va-member`, `va-proto`.
+
+- **Division** (`:div-trap`; c2r-hosted-noted-1226; the rule was x86-64's on every machine, a silent fault). `sdiv` and `udiv` never trap: gcc 15.2.0's code, run, gives x / 0 = 0, x % 0 = x, the least value / -1 itself and % -1 = 0, and goes on, where
+  x86-64's `idiv` ends the program; a narrower type's is int's. Of 128 bits libgcc's `__divti3` and its kin give 0 by zero, and as remainder the low 64 bits of the value's magnitude by its sign (3,000,000 values). So the helpers of `c2r_rt` are
+  `wrapping_div` and `wrapping_rem` behind a test for zero. **A zero that stands in the C**, `x / 0`, is a trap of gcc's own at -O2, -O3 and -Os (`brk #1000`, -fisolate-erroneous-paths-dereference), and a panic here (`div0_T`); at -O0 and -O1, or without that option, it
+  is the machine's division, here too. gcc does the same for a zero it finds by inlining or on one way of a branch; c2r does not, and goes on with 0. C leaves all of it undefined. Fixture `a64-divide.c`, mutants `div-trap`, `div-zero`.
+
+- **`__sync_` operations** (`:sync-barrier`; the same) are full barriers in GNU's words. gcc 15.2.0 writes them `ldxr`, `stlxr` and a `dmb ish` after, on a failed compare-and-swap too; an exchange of Rust's under SeqCst is `ldaxr`, `stlxr`, past which a later plain load
+  may still go. So `fence(SeqCst)` follows each (with `+lse`, where gcc has one instruction, `ldaddal`, and no barrier, it is one more than gcc's). A `_Bool`'s compare-and-swap goes the same way; `__sync_fetch_and_add` and its kin of a `_Bool` are no C: gcc refuses them, "incompatible with argument 1", and so does the checker. `__sync_lock_test_and_set` and `__sync_lock_release` are documented as an acquire and a release, and `__atomic_` operations say their order: as before. On
+  x86-64 the `lock` prefix is the barrier. Fixture `a64-barrier.c`, by its text; mutant `sync-barrier`.
+
+- **The rest of what `c2r_rt` and its neighbours take from the machine**, asked the same day: a shift by a count that is a variable and past the width (the count modulo the width, of 128 bits too) and `clz` and `ctz` of 0 (the width) are what the Rust's are; a constant count past the width is 0 in gcc's code at -O1 and -O2 and the count modulo the width here, on either machine (LIMITS);
+  a floating value to an integer (`f2i`, `cvttsd2si`'s rule, where `fcvtzs` saturates) is never printed: gcc refuses a unit's floating value under `-mgeneral-regs-only`, and so does the checker.
+
+- **No `att_syntax`.** rustc takes it for x86 alone; module assembly (an export's entry, an alias, `/* used: {} */`) has no option there.
+
+- **What the Rust leaves out** has a table of its own (`unkept-options`): `-mbranch-protection`, `-mgeneral-regs-only` (rustc's target `aarch64-unknown-none-softfloat`), `-ffixed-xN`, `-mstack-protector-guard`,
+  `-mstrict-align`, `-mcmodel`, and x86-64's rows that name nothing of that machine. What rustc 1.99.1 would need for four of them, read in its sources and in the names LLVM 23.1.5's library holds, not run but for the second:
+  - `-mbranch-protection=pac-ret`: `-Z branch-protection=pac-ret` (`bti,pac-ret`, `leaf` with it), one word for every crate of the program, core among them (a target modifier). It reaches no naked function, so §15.36's wrappers say it
+    themselves: signed and authenticated where they make a frame record, a `bti c` first where they only jump (fixture `a64-retaddr-options.c`, mutant `ra-options`).
+  - `-mgeneral-regs-only`: the target `aarch64-unknown-none-softfloat` (`-neon`, the soft-float ABI, `+strict-align`), its core with it. Another target lets rustc hold and copy values in v0 to v31, which are then the user program's. Run (the fixtures'
+    objects, above).
+  - `-mstack-protector-guard=sysreg` with its register and offset: nothing. `-Z stack-protector=strong` reads LLVM's default place, a global object. LLVM takes another by flags of the module (`stack-protector-guard`, `-reg`,
+    `-offset`; the first two strings, which was not looked up in its sources), and `-Z llvm_module_flag` hands on a `u32` alone. A frame has no guard word, then.
+  - `-fzero-call-used-regs`: nothing. LLVM has an attribute of that name for a function, rustc never writes it, and has no option for it.
+
+- **Vectors: a proposal, nothing built, not ruled by the user** (a64-last-1228). A unit compiled without `-mgeneral-regs-only` is refused whole, for it may hold vectors and floating values.
+  - *rustc's intrinsics* (`core::arch::aarch64`) are functions with `#[target_feature(enable = "neon")]`. For `aarch64-unknown-none-softfloat` rustc 1.99.1 takes that with a warning alone, `aarch64_softfloat_neon`, whose text calls it
+    unsound and says it will be an error (its sources, rustc_lint_defs/src/builtin.rs, issue 134375): code with the feature calls LLVM's helpers by another convention. An operand in a `vreg` asks for the same feature. So neither is to be built on.
+  - *A whole function as one `asm!`, its text from gcc's object*, would assemble, but it is gcc's code under Rust's name: nothing of the C is in the Rust. Not recommended.
+  - *Recommended: the vector as its lanes in memory or general registers* (§15.3's GNU vectors, `[u64; 2]` and its kin), each lane operation plain Rust, and only what Rust has no word for, as the product of two polynomials (PMULL), a helper of `c2r_rt` with one
+    `asm!`: two words in, two out, v0 and v1 within it alone, `.arch_extension aes` before it. LLVM 23.1.5's assembler takes that text for this target's features. No vector crosses a statement or a call, so there is no convention to miss.
+  - *Its price.* The checker reads none of the vector and polynomial types that gcc for aarch64 has built in (`__Uint64x2_t`, `__Poly64_t`), none of its `__builtin_aarch64_` functions; c2r refuses a function under `target("...")`, which arm_neon.h's are by a pragma.
+    Each builtin is a rule of its own, held to gcc's answers. Such a unit must be known to run only where v0 to v31 are the kernel's (between the calls that lend them), which its text doesn't say: a unit named by hand, or a word of its options. And it is slower: a loop of two
+    products for 16 bytes, written both ways in C and run on this arm64 host, took 2.9 GB/s in vectors and 1.6 through general registers (the medians of three; 2026-12-28).
+
+- **Not yet:** `__builtin_constant_p` in inline functions whose condition only a static key's constant settles. The unit store's keys know x86-64 alone, so an aarch64 unit goes round it.
+
+Fixtures `test/core/kernel/a64-ID.c`, `bin/core-kernel c2r-objects-a64` (in no gate tier, as the other objects' judges): the texts and the refusals held to their heads' lines, with a control for each fact of the machine and the mutants
+`machine-lacks`, `by-value`, `asm-empty`. `--gcc`, on an arm64 host: the C and its harness by the pinned gcc, against `a64-ID.out`. The texts of `a64-layout`, `-value` and `-entry` and those of the calling rules (`a64-align16`'s among them, in one
+file with the refused shapes) were compiled by rustc 1.99.1 and run on arm64 against gcc's C once, by hand (2026-12-26): the same output. No check does that again.
+
+### 15.70 An asm statement for aarch64 (kernel-arm64-c2r-1226)
+
+`arbace.kernel.c2r.asm64` stands beside §15.32's layer and gives a plan of the same form, so that everything after it is one code. Built as recommended, not ruled by the user. Each rule is what gcc 15.2.0 for arm64 wrote when asked.
+
+| the C | gcc writes | the Rust |
+|---|---|---|
+| `r`, any modifier but `%w` | `x3`, for a narrower value too | `{o:x}`; no word on the upper bits, in either |
+| `r` under `%w` | `w3` | `{o:w}` |
+| `p`, an address (c2r-hosted-noted-1226) | `x3`, whatever sum the address is: it is made before the statement | as `r` |
+| `r` and `p` under `%a` | `[x3]` | `[{o:x}]` |
+| `Q`, `m`, `o`, under `%w` and `%x` too | `[x3]`; for `m` and `o` also a sum | `[{o}]`, the address in a register |
+| a constant its letters take (`I J K L M N Z n i`, also beside `r`) | its number, signed from its width; zero under `%w` or `%x` is `wzr`, `xzr` | the same text |
+| a symbol under `i` or `S`, plain or `%c` | `name+8` | `{o}+8`, a `sym` operand |
+| `{a\|b}` | as it stands: one dialect, and `%{` is an error | the same, the braces doubled |
+
+- **The letters' sets.** I and J, 12 bits, at 0 or 12 up, or the negative's; K and L, logical immediates of 32 and 64 bits; M and N, what one `mov` makes of a w or an x register; each written as arithmetic from the manual's words and held to
+  gcc's answers for 645 constants (`a64-imms.tsv`; `--gcc` asks again). A constant no letter takes goes to the register `r` offers, or is refused.
+- **The stack pointer's global register variable** (`register const char *top asm("sp")`). Its value is `mov {}, sp`, a statement of its own at each read (K3-D10's rule on x86-64). An input in memory at it, `"Q" (*(const long *)top)`, is
+  `[sp]` where the text names it, and nothing goes to the statement: C writes one so that the compiler keeps the statement where memory may have changed. gcc 15.2.0 makes one of two like statements side by side, or with a plain store
+  between, never across a call, a barrier or an atomic access; rustc, told neither `pure` nor `nomem`, makes one of none. An output there, an assignment to the variable and one of another register are refused by name. `a64-stack.c`: its statement reads a
+  number the compiler is told nothing of. Its mutant `asm-top-pure` says `pure, nomem`, by which rustc may keep a reading across a call. Built as recommended, not ruled by the user.
+- **A register by its name** (kernel-arm64-c2r-1226, the arm64 kernel's own drivers). A register variable (`register long a asm("x4")`, `w4` and `r4` the same) is its register: the text's `%0` is `x4`, `%w0` `w4`, the operand `inout("x4")`, after every
+  operand that has a name. An input and an output of one register are one `inout`; two inputs of one are refused (gcc takes them where their values are the same). A clobber is `out("x9") _`. rustc gives out x0 to x17, x20 to x28 and x30; x19
+  and x29 are LLVM's own and x18 some systems', so those are refused. Mutants `asm-fixed`, `asm-clobber`.
+- **The stack pointer in a text**, read by `add`, `sub` or `mov` into another register, as a program does that wants an address that depends on what came before: it says where the stack stands, in C and in Rust, and never the same number. Any other word
+  of it (written, stored through, loaded from) is refused as before.
+- **x29 and x30 in a record of all registers** (crash-dump-1227, the kernel's crash path): taken as the data of a `str`, `stp` or `stur`, by `fp` and `lr` too, where the statement's stores hold each of x0 to x28 as well. Such a statement wants the
+  registers as they stand: gcc promises nothing of any of them, and rustc hands the text on as it is. x29 is the frame's where rustc keeps frame pointers (`-C force-frame-pointers=y`, told beside the options); x30 is whatever the last call left, under
+  `-mbranch-protection=pac-ret` in C perhaps signed, in the Rust never. One register fewer, a load, a copy (`mov %0, x29`) or a store at `sp` is refused as before: a text that takes one alone wants what it means. Fixture `a64-dump.c`, refusals in `a64-refused.c`,
+  mutant `asm-dump`. Built as recommended, not ruled by the user.
+- **x30 kept by the statement itself** (a64-last-1228): `mov %0, x30`, then only `bl` to the next instruction (`bl . + 4`), `.rept N`, `.endr` and `nop`, then `mov x30, %0`, a line or a `;` each and nothing before or after. By the
+  text alone x30 is at the end what it was, which is all that rustc asks of a register no operand names, and gcc too. So neither is told of x30, also in a function that calls nothing and has not saved it: the statement did. The compiler
+  is told of the register it is kept in: a plain output of 8 bytes (`=r`, `=&r`) or, by its name, a clobber. *No other operand*: rustc gives x30 out under `reg` (its sources, compiler/rustc_target/src/asm/aarch64.rs), and one
+  that stood there would be lost on the way. The output itself may be there: then rustc has saved x30 before, as for any statement that changes it. *No one reads that output*: it is a local that the function names nowhere
+  else but where it is declared (`alone?` in arbace/kernel/cstruct.ae), since what stands in x30 isn't the same number in C and in Rust, and may be signed. Whatever misses one of these is refused as before, the reason naming what is missing.
+  Fixtures `a64-lr-kept.c` (gcc runs its statements from their plans; asm-drop and asm-clobber are caught by the run) and `a64-lr-kept-refused.c`, mutants `asm-lr-any` (whatever stands between, whoever reads) and `asm-lr-lost` (x30 not put back). Unseen by rustc. Built as recommended, not ruled by the user.
+- **A structure or a union in a general register** (a64-operand-1228; on x86-64 too, x86-operand-1229). gcc 15.2.0, asked for 44 types under `r`, `=r` and `+r` on arm64 and on x86-64, takes and refuses the same on both. It has one of 1, 2, 4 or 8 bytes in one register where each of its members, theirs too, has such a size
+  (bit-fields, padding and a type under its alignment make no difference); one of 16 has a pair; 3, 6 or 12 bytes and one with a `char c[3]` are errors. It reads all of the object's bytes before the statement, those of no member too, and stores all of them
+  after it. Taken here: 4 or 8 bytes, every member an integer, an enumeration or made of those, under `r`, `=r`, `=&r` and `+r` alone. *An input* is read from its address as `MaybeUninit<u32>` or `<u64>`, which asm! takes and which may hold bytes that
+  are no value's; never by a copy of the type, which may drop its padding. *An output* is a `u32` or `u64` stored over the object at its address, so every member of a union has it. Both through `c2r_rt::Unaligned`. *With `+r`* the read is whole
+  before the statement and the store whole after it. *Two operands in one object*: refused where the text of another operand names the object, or for one behind a pointer a name in its address (an integer under 8 bytes holds none), and where two outputs in registers
+  may be stored in one place. An operand in memory behind another pointer is taken, though it may be the very object that is in the register: gcc reads that object into the register before the statement and stores the register over it after, so what the statement wrote there through the other operand is lost, and the text here does the same (`rinse`; `swap_sides` and, of two pointers that are one, `meet` in object-asm-whole.c; gcc for arm64 run on such a function from -O0 to -O3). An `=r` that some way through the statement leaves
+  unwritten can't be seen from outside: the object then holds whatever the register held, in C as in the Rust.
+  *Refused by name* (`shim:type`, in brackets why): 1, 2 and 16 bytes; a volatile or `_Atomic` object or member; a pointer in it (an integer has no provenance); a `_Bool` in it (a byte that is neither 0 nor 1 would be no value of Rust's); any other member that is no plain integer (`_BitInt`, `_Complex`; a floating one the checker refuses before, under `-mgeneral-regs-only`); a member of another size than 1, 2, 4 or 8 bytes; `r` beside another letter; a register variable; what is no object
+  (a call's result, `n ? a : b`); one tied to another operand; and all of them in the native back end's plans. An array is no value here: as an input it hands its address, under `=r` and `+r` gcc takes it as one of its size, and that is refused. Fixtures `a64-whole.c` (gcc runs its statements from their plans), `a64-whole-refused.c` and `a64-whole-odd.c` (gcc refuses it too), mutants `asm-whole-out`, `asm-whole-in` and `asm-whole-before` (half
+  the bytes stored, half read by an input, half read under `+r`), `asm-whole-any` (any type of 4 or 8 bytes), `asm-whole-twice` (two operands in one object).
+  *On x86-64* the rule is one code with arm64's (`whole` and `whole-alone!`, arbace/kernel/c2r/asm.ae). `r` alone here too: `q`, `a` and every other letter that names registers is refused by name, and so is all of it on 32-bit x86, whose gcc nobody has asked. A flag output
+  beside one that is stored counts as a stored one. The way an rbx is exchanged and the ways out of an asm goto are §15.32's and §15.34's. What is refused is the C shim's, the function or the statement alone. Two units of Alpine's x86-64 kernel ask for it, a structure of one long under `+r` beside
+  memory behind a pointer. Fixtures `object-asm-whole.c` and `object-asm-whole-not.c` (the same five mutants), raised, and not yet judged against gcc's objects. Unseen by rustc. Built as recommended, not ruled by the user.
+- **asm goto.** As §15.34's: with values, each way out stores them through a pointer, by numeric labels (`str`, `b`). `%lN` counts a `+` operand twice, as gcc does.
+- **The names in a text.** On x86-64 a register has a `%`; here `x0`, `eq` and `ish` are words like any. A word is a symbol where a directive, a branch or `adr`/`adrp` takes one, or after `:lo12:` or `=`. `#` begins a number, not a comment, but
+  at a line's start; `//` is one (`arbace.kernel.c2r.asmtext`, module assembly too).
+- **Refused by name:** every other constraint (`w`, `Ump`, `=@cc`), modifier (`%H`; `%a` of what is no register); a register rustc keeps; a value of 16 bytes; a text that names `sp`, `x29` or `x30` but as above, a call but the `bl` above, a return or a pointer's signature. (A feature's name after `.arch_extension` is
+  none of them: `.arch_extension fp`. Mutant `asm-extension`.)
+- **No stack:** every statement says `nostack`, since the texts that would touch it are refused.
+
+**The judge, without a rustc.** `test/core/kernel/a64_asm.ae` writes the plans of `a64-asm.c`'s 52 statements back as GNU C, `out(reg)` as `"=&r"` and so on. gcc compiles both files: the output is the same, and so are the instructions, but in three functions whose
+text differs by rule (`m`'s address, an asm goto's stubs). Eleven broken rules (`C2R_FAULT` asm-mem, -width, -imm, -imm-any, -late, -sym-offset, -goto-out, -drop, -zero, -fixed, -clobber) are each refused by gcc or give another output. rustc 1.99.1 and LLVM 23.1.3 took each kind of
+statement in the fixture's first form, and the objects ran on arm64 with the same output, at opt-level 1 and 2 (2026-12-26, by hand); the fixture was written anew after that, and its functions with a register by name were never given to rustc.
+
+**A constant only where the function is inlined** is §15.34's items 6 to 8 here too: a number is a const generic, an address (or a number given on in another type) has the function copied for each. No statement is printed into its caller. A call whose
+value is no constant (a load, a parameter of the running program) is refused by name, at the call; an external function whose own parameter it is, at the function. `a64-const.c` has both in one operand and a number that is asked by
+`__builtin_constant_p` first; gcc's output of it says which places and numbers stand in the sections, not how often. `a64-const-refused.c` is the other side, and gcc refuses it, for the seven calls it must.
+
+### 15.71 Memory of a length known only at run time, in an object (asm1-1226; built by whole-c-1228)
+
+C's `alloca` of an amount known only at run time moves the stack pointer in the middle of a body, and everything the function calls afterwards stands
+that much deeper. Some C wants just that: a kernel's entry function draws a random number, takes that many bytes and never uses them, so that its callees'
+frames lie at another depth at each entry. An array of variable length does the same. Rust has no word for it: the frame's size is fixed when the function is compiled, and `asm!` must leave the
+stack pointer as it found it. **An array of the largest size with a place in it drawn at random is no translation**: the callees' frames would stand still and the protection
+be gone with nothing said; nor is the hosted road's heap (c2r_rt's `alloca`), which the kernel profile hasn't. Both were refused in an object, c2r-vla. Since whole-c-1228 the function is cut in two where the length is known (`down-body`):
+
+```
+pub unsafe extern "C" fn f(n: i32) -> i32 {
+    ..                                                        // what comes before
+    let mut c2r_rest4 = |c2r_p2: *mut u8| -> i32 { .. };      // the rest, c2r_p2 the memory
+    let mut c2r_r4 = core::mem::MaybeUninit::<_>::uninit();
+    unsafe { c2r_down_f(n as usize, &raw mut c2r_rest4, c2r_r4.as_mut_ptr()) };
+    unsafe { c2r_r4.assume_init() }
+}
+#[unsafe(naked)]
+unsafe extern "C" fn c2r_down_f<F: FnMut(*mut u8) -> R, R>(_: usize, _: *mut F, _: *mut R) { core::arch::naked_asm!("push rbp", "mov rbp, rsp",
+    "sub rsp, rdi", "and rsp, -16", "mov rdi, rsp", "call {on}", "leave", "ret", on = sym c2r_on_f::<F, R>) }
+unsafe extern "C" fn c2r_on_f<F: FnMut(*mut u8) -> R, R>(p: *mut u8, f: *mut F, r: *mut R) { unsafe { r.write((*f)(p)) } }
+```
+
+- **Why it is right.** No code of rustc's runs in the entry: it is a function of a few instructions that keeps the ABI, its frame rbp's, x29's on aarch64. The rest is an ordinary function called on a lower stack. A closure takes
+  the locals and parameters by reference, so each stays where it is, also one whose address was given away before, and a `return` in the rest is the function's.
+- **How deep.** The length, rounded up to 16. gcc 15.2 takes up to 16 bytes more, for alignment: the steps are the same, 64 in 1024 bytes. The memory is aligned to 16, as gcc's.
+- **Until when.** The memory stands until the function returns, an array's too, which C ends with its block: nothing can tell but the stack's depth. A second length in the rest cuts the rest again (a closure in the closure).
+- **A block around the place** (`down-cut`): an arm of an `if`, a `do .. while (0)`, a labelled block. Both halves have it. What the first half declares and the second reads goes through a `MaybeUninit` of the function's head, and
+  where a way leads past the place the second half asks a flag, which the end of the first sets; the entry is called then with 0. C2R_FAULT `down-flag`: not asked.
+- **A block within an expression** (`down-lift`: the condition of an `if`, an initializer, a returned value, `({ .. alloca (n) .. }) > 2`) is worked out first, into a local that the rest alone names, then the expression with it. Only where C works it out always and once, before all else in
+  the expression but names and numbers: the first operand of `&&`, of `||` and of `?:`, not the others, no loop's condition, no switch's. Anything else is refused by name. Fixtures `object-stack-down-asked.c`, `object-stack-down-near.c` (mutant `down-lift`: the other operands too).
+  A length `x & 1008` is no address of `x`, though the form of the bitwise and begins as a borrow's does: it was refused at first (`down-and`).
+- **An array's size** (`sizeof`, evaluated where it is declared) stands in 16 bytes before its elements, as the hosted road has it (`c2r_rt::vla_at`). Under `-ftrivial-auto-var-init=zero` the array is zero (`vla_zero`), and alloca's memory is not: so gcc 15.2 has both.
+- **The unwinder.** In the entry the caller's frame is found by rbp (x29), whatever the length: objtool of Linux 7.3.11 writes `sp:bp+16` for all of the moved part and warns of nothing in it. Under `-mfunction-return=thunk-extern` its return is the thunk, under
+  `-mbranch-protection` the address in the record is signed, as §15.36's wrappers have it; so are the room before it (in a function of a named section) and the cleared rdi (naked-1229).
+- **A function of a named section** has all of it there. Stable Rust gives a closure no section, and rustc 1.99.1 inlines it into its one caller only while it is small and returns: the rest of 384 lines, and one that never returns, stood in .text and were called from
+  the section with nothing said. There the rest is a function of its own instead (`down-apart`), `#[inline(always)]` and of the section's attribute: `c2r_restK_f (p, e)`, e the places of the locals it names, each reached through a reference of its own type; `c2r_onK_f` calls it and `c2r_downK_f`
+  moves the stack. A local of a type c2r has no name for (`...` itself) is refused by name. The judges of an object (`c2r_apart_judge`) read rustc's symbols and refuse one of such a function's parts, closures too, outside its section.
+  C2R_FAULT `down-far`: the closure there too; `down-section`: the parts without the attribute; the judge names both.
+- **Refused by name, c2r-vla:** the place in a loop (the next pass would find the stack lower), in an arm of a switch, in both arms of an `if`, in a condition, behind an operand that is more than a name or a number, a length that asks for more such memory, in a block of which
+  a local is addressed before it or in the length, or an object has a cleanup (cut in two, the block's scope ends for Rust at the cut: what only a pointer leads to would be dead, and the handler run too early; C2R_FAULT `down-held`: asked of the locals the rest names alone), in a function printed as states (§15.2). Such a function stays in the C.
+
+Fixtures `object-stack-down.c` (mutants `down-still`: the stack stays; `down-align`; `down-flag`; `down-section`; `down-far`), `-options.c` (`zero-init`, `ra-options`), `-refused.c`, `-held.c` (`down-held`), and `a64-stack-down.c` for aarch64's lines. *Run:* x86-64's, against gcc 15.2's object. aarch64's entry was run in user emulation
+between two functions in C (1025 lengths: depth, alignment, kept registers, the frame chain); the whole printed function was never given to a rustc for aarch64.
+
+**K3-D80, whether it is printed** (not ruled). (a) As above; (b) such a function stays gcc's. (b) was recommended while one unit was known; *built: (a)*, since the coordinator asked for every function in Rust.
+
+**What an attacker sees** (by reading gcc's code and the C, not by a measurement). The amount has 6 bits on amd64: 64 depths, 16 bytes apart, and neither road adds one.
+Under (b) all is gcc's: the callees' frames move; the function's own frame (its saved registers, its spills, addressed by rbp) and its return address stay at one depth.
+Under (a) the callees move by the same amount, and the body's own spills and saved registers move with them, a little more than gcc hides. What stays is the
+function's own frame with what comes before the place, the entry's saved rbp and its return address. The locals the rest uses are in that frame, as in gcc's, so the closure's references to them are too. The amount goes to the entry in a register and is in no memory by c2r's
+doing; rustc may spill it where it is computed in a block of its own, as gcc may. The address of a return into the entry stands on the stack, at the moved depth. The judge is the depth of a callee over many lengths, not the bytes of an answer.
+
+### 15.72 What a type's name evaluates, and a narrow float through `...` (c2r-hosted-noted-1226)
+
+Two faults were silent on both roads until gcc's own programs asked (vla-12 to vla-14, float32-basic).
+
+**A type's sizes.** C evaluates the sizes of a variably modified type each time the cast, the compound literal or the `va_arg` that names it is evaluated
+(6.7.7.3p5): `(int (*)[++i])p` steps i. The raise kept the type as data and no operation stood for its size, so the step was lost. cstruct now
+gives `num.conv`, `place.compound-lit` and `core.va-arg` a region for each such size that may have an effect (type-sizes), in ci's
+builder's order, an element's sizes before its array's; a `typeof` of an expression in the type gives the expression. The form itself is as it was, and the lowering makes nothing of the
+regions. c2r writes them as statements before the value, in one block. A size without an effect stays data. The pointer's row size is another matter: a step over a pointer
+whose sizes are not at hand is still refused by name. cgo leaves a function that has one to the machine, whose code is ci's
+builder's and evaluates them.
+
+**A `_Float32` through `...`.** The default argument promotions name `float` alone (6.5.3.3p6), so a `_Float32` goes as its own four bytes, at the start of a double's
+register or slot. `va_arg` read it there already; the caller passed the double's bytes. It passes `f64::from_bits(x.to_bits() as u64)` now, to a function of the unit,
+to C's and through a pointer. A `_Float16` is no Rust type c2r writes and is refused by name.
+
+Fixture object-type-sizes.c; controls `type-sizes` (no region) and `va-float32` (the double).
+
+**What has an effect** (cast-runs-1228). type-sizes asked it by a list of what has one: an assignment, a step, a call. What the list lacked was lost in silence: a `return`, `goto`, `break` or `continue` in a
+statement expression (`(char (*)[({ if (n != 3) return 0; 4; })])p` was `p`), a volatile object's reading, an asm statement, an element's assignment that is a statement (`({ a[1] = n; 4; })`), a `va_arg`. It is asked the other way now (effect-head?): every head has one
+but those known to do nothing, the list that a parameter's and a local's sizes are asked by (pure-size-heads). The type a pointer to a function gives is walked too, `(char (*(*)(void))[f()])p`. gcc 15.2, asked of ten effects in 40 places of a
+type: each place evaluates all of them or none. A cast, a compound literal, a `va_arg`, a declaration, a parameter, `sizeof` of an array whose own size is the run time's, `offsetof`'s index, and the chosen operand of `_Generic` and `__builtin_choose_expr`
+do; `_Alignof`, `_Generic`'s controlling operand, `__builtin_types_compatible_p`, `sizeof` of a pointer, a `typeof` of no variable size and a prototype's parameters do not. The order is an element's size, the array's, then the operand.
+
+A structure or union that is *defined* in a type (`(struct { char a[f()]; } *)p`, `struct { char (*a)[f()]; } *q`, a parameter's, a block's tag or typedef) has its members' sizes evaluated there as well, and no operation says so: with an effect it is
+refused by name (body-size-effect?; it was printed without).
+
+cgo evaluates the sizes that an object's own room needs and no other: every one below a pointer, `int (*q)[f()] = p` too, was lost. With an effect the function is the machine's now (pointed-size-effect?).
+
+ci's builder evaluates all these by their own operations, structures too; it lost two, cured with this: what a pointer to a function gives, and the type of a block's `static`
+object, whose sizes run each time the declaration is reached though the object is made once (test/c/run/type-jumps.c).
+
+Fixtures object-type-jumps.c (control `type-jumps`, the old list), object-refused-vla.c and object-refused-size-inside.c, where that refusal is the only one (control `type-body`, the body unread).
+
+### 15.73 The padding the standard has zero (c2r-hosted-noted-1226)
+
+Under -ftrivial-auto-var-init=zero or -fzero-init-padding-bits=all the whole object is zero (§15.33, §15.43). Without them gcc keeps to
+-fzero-init-padding-bits=standard, what the language itself promises, and Rust's `out { a: 1, c: in { a: 0, b: 0 } }` promises none of it. So c2r writes, after the initializer list of
+an automatic object whose address is taken and of a compound literal that is a place:
+
+- from C11 on, zero into the padding of every member and element the list leaves out, which is initialized as a static object is (6.7.9p10, p19, p21);
+- in C23, zero into all the padding of an object, a member or an element whose list is `{}` (6.7.11p11), one that a designator writes into afterwards too
+  (`{ {}, .a.b = 3 }`, gcc's c23-empty-init-5; control `std-pad-over`);
+- before C11 nothing, and never for the padding beside a member the list names, nor for a union's bytes past the member named: those have any value in C too.
+
+An object whose address no one takes has no padding to see. An assignment's right side promises nothing (6.2.6.1p6). Fixture object-std-pads.c, asked on a stack of ones;
+control `std-pad` (nothing written).
+
+### 15.74 C that rustc refuses word for word (c2r-hosted-noted-1226)
+
+C compiles what is undefined only where it is reached; rustc refuses what it can foresee, in a branch never taken too. In an object's function:
+
+- **an access of the null pointer** (`*(int *)0 = 1`; rustc's `deref_nullptr`) goes through `core::ptr::without_provenance_mut::<T>(0)`, the same address, not
+  written as null;
+- **the address of a null pointer's member**, `&((struct item *)0)->in.at`, is the offset as an address, `core::ptr::without_provenance_mut::<link>(offset_of!(item, in.at))`: no place of the null pointer is
+  computed, whose offset Rust would want inside an object;
+- **an index past the end** that is a constant (`unconditional_panic`) is hidden, `table[core::hint::black_box(40)]`: where it is reached the function panics, as for any
+  index that is no constant. gcc reads on there. Whether we should is not decided here (pr50067);
+- **a label of an asm goto that the text does not jump to** is named in a comment line, as an operand without a use is (§15.32, item 10), for rustc wants every named argument used;
+- **the address of a part of a union's member** (`&u.a.one`, `&u.words[2]`) stands in an unsafe block: rustc takes the address of the member itself outside one, and no part of it.
+
+Fixture object-refused-rust.c; controls `null-place`, `index-past`, `asm-label-idle`, `union-inner`.
+
+### 15.75 A label inside a block of a statement expression (c2r-hosted-noted-1226)
+
+A statement expression with a `__label__` of its own is printed structured, a forward goto a `break` out of a labelled block, for no dispatch loop (§15.2) reaches a label
+within an expression. A label inside a block of it, which an item beside the block or the `if`'s other arm jumps to, was therefore refused: the usual shape is what tells a failure,
+behind a label inside an `if` that is never entered but by a jump. Such a block is brought out to its neighbours (`into-block`):
+
+    if (c) { A; L: B } else E;     becomes     if (!c) { E; goto end; } A; L: B; end: ;
+
+both labels then ending labelled blocks as any other's do; so with an `else` holding the label, a bare block, and one within another. A condition that is constant leaves its
+one way. Outside statement expressions nothing changes: there the dispatch tier takes the function.
+
+Still refused: a jump back into such a block from after it, or from both sides (no nest of blocks and loops); a label in a loop's or a switch's body; a block with an object with a
+cleanup; one that declares a name which stands for another object of the function too.
+
+A jump out of a declaration's initializer (`int *q = ({ .. goto bad; .. });`) was no jump of any label's; `in-init` has it seen (kernel-arm64-c2r-1226).
+
+Fixtures object-goto-into.c and object-arm-label.c; controls `label-into`, `init-jump`.
+
+### 15.76 An `_Atomic` object's alignment (c2r-hosted-noted-1226)
+
+gcc aligns a type with `_Atomic` whose size is 1, 2, 4, 8 or 16 bytes to that size, over its members' alignment: `_Atomic struct { int a, b; }` 8, a complex float 8,
+a structure of three bytes 1. The checker's `_Alignof` and the members of a structure had it; an object of its own was printed with the plain type's, 4, so that one
+instruction could not be trusted to move it, without a word. It is one of §15.20's objects aligned over their type now (`atomic-align` in
+`over-align`): a file's, an array by its elements, a block's static, a local. Rust passes a parameter by its type; one of such a type is taken over by an aligned local of its
+name at the function's head. gcc 16.2 for the values, its answers at -O0 to -O3.
+
+Fixture object-atomic-aligned.c; control `atomic-align`.
+
+### 15.77 The accesses of an `_Atomic` object (c2r-hosted-noted-1226)
+
+What C writes as a plain access of an `_Atomic` object is one sequentially consistent operation (C23 6.2.6.1, 6.5.17.3), refused by name until now (§12.11, CS-volatile-8). It is
+printed through `core::sync::atomic`, each order `SeqCst`, as gcc 16.2's gimple has it (asked with programs of our own):
+
+| C | gcc and the Rust |
+|---|---|
+| a read, one whose value is thrown away too (`x;`) | `load` |
+| `x = v` | `store`; its value is what was assigned, nothing is read again |
+| `+= -= &= \|= ^= ++ --` of an integer | one `fetch_OP` of the object's width, the operand converted first; the new value computed again from the old one |
+| `+= -= ++ --` of a pointer | `fetch_byte_add`, `fetch_byte_sub` |
+| any other update; any of a `_Bool`, of a floating or a complex object; an integer's with a floating operand | a `load` and a loop of `compare_exchange`, the new value computed anew from what is there |
+
+The operand is evaluated once, before the place, as gcc does for these alone (a plain `a[f ()] = g ()` takes the place first): `cstruct`'s marks for ci say so already. An initializer
+is a plain store. A `_Bool` goes as `AtomicBool`, a pointer as `AtomicPtr`, a floating, a complex and a structure's or a union's value as the unsigned integer of its size.
+
+Refused by name: an object of 16 bytes (`__int128`, `long double`, `_Complex double`) and of a size no instruction moves, for which gcc calls libatomic, whose lock a Rust program would
+have to share; a structure with padding, whose bytes Rust does not keep, so that no two programs agree on what is exchanged; a function pointer; a member that a packed structure leaves
+misaligned; one in a named address space.
+
+One difference, taken: with a floating operand gcc's loop drops the floating-point exception flags of the tries that failed and raises the last one's
+(`feholdexcept`, `__atomic_feraiseexcept`); the Rust leaves the flags of every try.
+
+Fixtures object-atomic-access.c (controls `atomic-plain`, and the updates' `post-pre` and `bool-update`), object-atomic-object.c, object-atomic-dropped.c, object-refused-atomic.c. Of the 29 programs
+of gcc's testsuite that stopped at such an access 25 are printed; four stay, three for an object of 16 bytes, one for a parameter's array size.
+
+### 15.78 A function pointer moved by an integer (c2r-hosted-noted-1226)
+
+GNU C takes a function's size for 1 (Extensions, "Arithmetic on void- and Function-Pointers"): `p + n`, `n + p`, `p - n`, `++`, `--`, `+=` and `-=` move a function
+pointer by bytes, as they do a `void *`. Rust's `Option<fn>` has no such step: the pointer's bits are read as a `*mut u8`, moved with `wrapping_add` or `wrapping_sub`, and read back,
+a null one too. The difference and the order of two were addresses' already. A static whose initializer is such an address keeps its C in the shim: Rust holds no `fn` value
+that points into a function.
+
+Fixture object-fn-step.c, control `fn-step`.
+
+### 15.79 A weak object in an object alone (c2r-hosted-noted-1226)
+
+A file-scope object the unit defines `weak` (a default another unit may replace) was refused, `c2r-symbol`. In an object alone it is a weak function's twin (§15.20): the
+definition is exported as `NAME.c2r_weak`, `NAME` is `.weak NAME` with `.set NAME, NAME.c2r_weak` (type and size the target's), and each use in the unit goes through an extern static
+of that name, so a strong definition elsewhere is the one used here too and no value is folded. gcc 16.2's object has the same symbol, WEAK, OBJECT and of the object's size; a
+const one stands in `.rodata`, of no initializer or all zeros too (a Rust `static` without `mut`), one not const in `.data` or `.bss`. Another name of a weak object (`alias`) is this unit's definition, whatever replaces the weak name.
+
+One difference, taken: from -O1 on gcc folds the value of a weak `const` object that has a constant initializer (`weak const int depth = 3;`), so where another unit defines `depth` as 9 the
+unit that gave the default goes on with 3; one of no initializer it loads. The Rust loads both: the value every other unit sees.
+
+A hosted program's stays refused (ci's lowering of module asm takes an alias of a function alone).
+
+Fixtures object-weak-default.c, controls `weak-obj` and `weak-section`; object-weak-own.c (kflags-1226: of each shape one replaced and one left), control `weak-strong`, its symbol bound strong.
+
+### 15.80 An address held as an integer in a part of a static object (c2r-hosted-noted-1226)
+
+A table whose rows carry an address in a member that is a number (`{ .driver_data = (unsigned long)&x }`) was a static with no Rust form (§15.39, rule 6): its C stood in the shim, and the
+objects it names with it. A Rust constant casts no pointer to an integer, and a pointer read as an integer in a constant is refused by rustc; so the object is begun as pointers and named as
+numbers, as a whole object that is an address is since §15.20 (`AddrWord`):
+
+- the static is a `c2r_rt::Image<A, B>`, a `repr(C)` union of two arms. `B` is the object's own type; every reader and writer in the unit names it, `x.u`, and sees the integer. `A` is that
+  type's twin (`c2r_ptrs_T`), a `*mut u8` in each place where some row holds an address, by which the static is begun;
+- a twin is laid out as its structure is, which is asserted once a type (size, alignment, each member's offset), not once a row. A structure inside another, a union's arm and an
+  array's elements have theirs; two statics with addresses in the same members share one;
+- in such a place a number is a pointer of no object (`9 as usize as *mut u8`), one left out is null; an address moved by a constant (`(unsigned long)&x + 8`) is moved by its bytes, so the
+  relocation is the address's own (R_X86_64_64, R_AARCH64_ABS64) with that addend, as gcc's is. A function's address is one too.
+
+Size, alignment, section, linkage and const (a `static` without `mut`, §15.46) are the object's own, and the objects its rows name stay the Rust's.
+
+The address of a string literal, `&"treble"` (x86-rest-1229: a table of a kernel's has the literal's address cast to a long), is the literal's own array's, a constant one, in such a place and in a
+function's text. Until then it was no place's, and its table or function the C's. One under a condition that is a number of C's own
+is the chosen arm's, in a table and in an integer object of its own (§15.20's `AddrWord`). Fixture `object-literal-address.c`, controls `literal-address`,
+`word-arm`.
+
+**A number as a function's pointer** (x86-rest-1229; bpf-core-1227 found it, `.func = (void *) 0xdead..`). rustc looks at the final value of a static, and an `Option<fn>` that is a number is an error (E0080).
+Such an object is an image too, the twin a `*mut u8` in each place where some row holds such a number: the number a pointer of no object there, a function `f as *mut u8`, none a null pointer. So no
+constant of the function's type is ever a number; the bits read through `x.u` are, when the program runs, as C's are. rustc 1.99.1 (main, 2026-12-29, of a text of its own): no error, the bytes C's, and
+a call through it `jmp *%rax`. Which objects are such is asked of the initializer as cfacts fills it (`fn-number?`), so a number beside a function, or in a `void *`, makes none. An object of
+one such pointer alone is one too. Fixture object-number-fn.c, controls `fn-number`, `fn-image`; an over-aligned one is the shim's still, and a block's static leaves its function to the C
+(object-number-fn-block.c).
+
+What it leaves unsaid: a read of `x.u` gives the bits of a pointer as an integer, which a program may cast back and follow; Rust calls that a transmute, which exposes no provenance.
+c2r's reads of such numbers go through `as *mut T` as every integer's do. LLVM may fold the read of a const row to the symbol's address, which gcc 16.2 does not (it loads it): the same number
+in the linked object, and never zero for an object the unit names without `weak`.
+
+Not addresses: gcc refuses `(unsigned long)&x | 1`, `&`, `*`, `-` before it, a narrower or a wider integer, each as no constant or as one "not computable at load time" (asked at -O2).
+Still the shim's: an object aligned over its type, an address under a condition c2r has no number for or in a compound literal within the table, a text's address as a number, a union's arm that is not all of
+the union. A block's own static of the kind leaves its function to the C, by name.
+
+An array of rows mostly alike, written by its common element (§15.41), is of the twin's type while it is made.
+
+Fixture object-image.c, controls `static-image`, `image-zero`, `word-still`, `image-run`.
+
+### 15.81 The C shim's text is closed as gcc reads it (c2r-hosted-noted-1226)
+
+A text the shim holds as written is gcc's to read: a name in an arm that c2r leaves out by its own answer may be called all the same. c2r says 0 of `__builtin_constant_p (n)`; gcc
+says 1 once it has inlined a constant, and keeps the arm. Such a name was declared alone (§15.38), an `extern` of a static function, and the last link had an open symbol
+(lib/generic-radix-tree's `__kmalloc_index` and `kmalloc_type`).
+
+What a held text asks a body for (`*asked*`) is each function and file-scope object that its operations name as they are raised, before an assertion is decided or an arm settled, and
+each that stands under an operator's condition with `__builtin_constant_p` or an object's size in it, which the checker folds without an operation. Each is followed as a callee is
+(§15.38): an inline one is copied, its own names in turn; one that holds a static, is no inline or has its address taken is the Rust's by a symbol, `c2r_rs_U_NAME`; an object is shared
+by its alias or its symbol. So nothing that keeps a state stands twice. A copy that no Rust function calls is not printed as Rust, nor is it a row of `ID.fns.tsv`.
+
+Declared alone stays what a constant of C's own leaves out: `if (sizeof x == 4)`, an enumerator, `0 && ..`, a case no such constant reaches. gcc makes no call of it at -O0 either.
+
+Last, the shim is read once more, by its text and not by an operation: a function or a static object of the unit that is declared alone, though no condition of constants stands over
+its name, refuses the unit (`the C shim's F names G, declared there alone, under no condition of constants`). An open symbol is never left to the link.
+
+More than gcc needs is copied where an arm hangs on a local's value or a loop's condition: an unused static inline function, of which gcc makes nothing.
+
+Fixture object-shim-arms.c, control `shim-arm` (no name asked: the last reading refuses the unit).
+
+### 15.82 A static object longer than its type: an array of no size given elements (c2r-hosted-noted-1226)
+
+`static struct board b = { .n = 2, .rows = { { .. }, { .. } } };`, `rows` the last member and of no size (GNU's): the object is as long as its elements say, its type is not. It had no
+Rust form, so its C stood in the shim, or, in a section that may be walked beside the Rust's other objects, refused the unit (§15.62).
+
+It is §15.80's `c2r_rt::Image`: begun by the type's twin, whose last member is an array of the length the initializer gives (a string's with its zero), an address held as a number in it
+a pointer; named `x.u`, by the type itself, whose last member stays `[T; 0]` and is indexed through its address as everywhere. A twin a length; it is asserted to be aligned as the type
+is, no shorter, each member at its place. The padding a type has after such an array is the array's.
+
+gcc makes the object as long as the type and the elements after it, though the elements begin where the member stands (17 bytes for a type of 16 whose array stands at 10 and is
+given one byte); the Rust's ends at its last element, rounded to its alignment. No program sees that but one that walks a section: there an object whose two lengths differ is refused by name.
+Held to gcc's object (§15.55, *The objects*), it is the type and the elements after it that must be gcc's bytes.
+
+Fixture object-flex-static.c, controls `static-flex`, `image-zero`.
+The elements count as gcc counts them, the ones given no value too: the empty braces that end a table (`{ { "a", 1 }, { } }`, `{ [2] = { } }`) are its last
+element, zero, and lie in the object; the list's walk tells the length (cfacts' init-node, :flex), since no leaf does. Until 2026-12-27 they were left out in
+silence, the table one short of its end mark. Fixture object-flex-empty.c, control `flex-empty`.
+
+### 15.83 The bytes behind a pointer that the running program alone knows (kalloc-1226)
+
+`__builtin_dynamic_object_size` of a block that a function of GNU's `alloc_size` gave has an answer that no constant is: the call's argument, or the product of two, less what the pointer was moved by.
+c2r said "unknown", which any check lets through: of the 15 run-time checks (`__fortify_panic`) that gcc's object has in 93 units of Alpine's configuration, our text lacked 12, 11 of them for
+such a pointer (krev-1226's count).
+
+**What is kept.** Beside a local pointer that is asked about stand two values: its block's bytes `c2r_swN` and where the block begins `c2r_sbN`, written after each store into it; a store from another such
+pointer hands the two on. The answer is the block's bytes less the distance from its start to the address asked about (`c2r_rt::left`, 0 past the end or before the start by more than there is), so steps,
+loops and offsets of the running program need nothing of their own. The call's argument is kept while the call is made (`c2r_snJ`), converted as C passes it and widened to 64 bits, as gcc has it: the
+program may change it after. Only a pointer whose answer is read gets them: a function that asks nothing prints as before, byte for byte.
+
+**When it is known,** by gcc 15.2's rules, measured at -O1, -O2 and with the kernel's options, and never where gcc says unknown:
+- a local (or parameter) that nothing but its own loads, stores and steps, and a `cleanup` handler that gcc reads, touches; each write that may be the last before the question (`arbace.kernel.c2r.reaching`:
+  the ways through the function, its loops and labels) must tell a block. gcc's two ways joined give each its own number, a third unknown makes all unknown;
+- a null pointer among them only where the question right after says that the pointer is not null (`if (!p) return`): gcc forgets that way; with a call between, it doesn't, and says unknown;
+- of a call: the attribute of a function gcc does not read here; the body's own of an always_inline one, whose attribute gcc loses as it inlines it; of another with a body, where both say the same;
+- of a member (types 1 and 3): its own bytes or the block's rest, the less; an array at the structure's end, the rest. Not the part once a step of the running program's follows one by a number (which came first: below), or any
+  step of the running program's where a pointer to the object led to the part (`p->tag + n` of `p = &s`): gcc then may forget the part and answer the whole, so a check of the part would stop a copy that its
+  kernel lets through (mutant `run-part`): the whole's is taken (below);
+- before a part's start (`before-start`; until 2026-12-28 the unknown, wherever that was): 0 where a step of the running program's led there, by an int or a long, bounded or not, of an array's element where it stands or of a pointer kept and moved, through any pointer, of a named object or a block, or of an array that a member counts
+  (gcc 15.2 asked in 44 functions at -O2, 36 of them at -Os too), so a check stops what would write in front of the part. Where the step is a number gcc has the whole part's bytes, and c2r a row `lost`; where the pointer goes round in a loop gcc reckons each round's bytes of the round's before (88, 0, 1, 2 ..), which no address
+  tells: the unknown, and a row `wide` where a step goes back or is the running program's. Fixture object-bytes-under.c, mutants `run-under` and `run-one-of` (a parameter moved on whose block no call hands, nor its part: a row `lost`, until then `run`); not ruled by the user. *After a second step* gcc reckons the bytes of what the first left, which were none in front of the part: `q = &t[i]; q[-3]` has 3, wherever `i` led; only the sum of one expression, or of steps with no other use of the pointer between them, is one step to it. c2r knows the place alone, so where
+  a step may go back among several (`steps-made`; an unsigned number of 32 bits or fewer added, a number that isn't negative or one masked by such goes forward) it says the unknown in front of the part, with a row `wide`: the kernel's own check there may stop what c2r's lets through. Fixture object-bytes-returned.c, mutant `run-second-step`; not ruled by the user. *Limit:* past the part's END it is
+  the other way about: after a step of the running program's that led out behind it and a second one back by n, gcc has n bytes at the least and c2r the true rest, which is less, so a check of c2r's can stop there what gcc's lets through; the row `wide` stands there too. *A whole block, type 0* (`in-front`; 2026-12-28, not ruled by the user): 0 in front of it, as gcc has it after one step, after numbers alone (which gcc adds up, also in a pointer kept) and after a second step forward; where a step after the first may go back and one of them is the running program's, the unknown in front of it and the row `wide`, for `p = crate (40); p -= k; p -= 3` has 3 for gcc
+  (a function called counts the steps of the pointer handed to it: mutant `run-came`), and stepped forward again gcc keeps the first step's 0 where c2r has the true number, with the row `wide` (object-step-forth.c, mutant `run-forth`). A step under a condition or in a loop is one of the running program's here, though by a number (`run-joined`), and the calls' steps go on in the function called (`came-steps`). A counted array too. Fixture object-bytes-stowed.c, mutant `run-front`. `p = p - 4` is a step as `p -= 4` is: one kept in the pointer (mutant `run-kept-back`);
+- **which part it is** (2026-12-28; gcc 15.2 asked at -O2 with some 700 calls; not ruled by the user). *The last array of an object reached through a pointer* is no part to gcc, but all that is left of the block from the block's start on, so 0 stands in front of the block alone and type 1 is type 0: `[]`, one of any bound without
+  -fstrict-flex-arrays=3, one in a union that is the last (`open-part?`; fixture object-open-part.c, mutant `run-open`: 0 in front of the array, which stops what gcc's check lets through). *A row at a number*, `o->t[2]`, is in all of `o->t`, from its first row on, of three dimensions `o->t[1][2]` in `o->t[1]` (`row-at`; object-row-at.c, mutant
+  `run-row-at`). *A block that ends inside the part*: where its bytes are a number gcc has no part there, but the block; where the running program has them the rest, and in front of it as many bytes more as the part lacks (`room`; object-short-block.c, mutant `run-room`). That a member ends where its object does makes it no whole object (`run-part-end`);
+- **the part that gcc has forgotten** (2026-12-28; not ruled by the user): *no size of c2r's is less than gcc's*, so where gcc has the object's and c2r can tell the part's, the object's stands, with the row `wide`. gcc reads a part's size before it inlines any function but an always_inline one, and hands the address of a named object's member,
+  or a member's moved on by a number, as the object's and so many bytes: what a static function, inline or not, is handed there (`forgot-part?`; object-late-part.c, mutant `os-late`; the member of a block or of an object nobody knows keeps its bytes, unmoved or moved on by the running program's number).
+  However the pointer `o` came, from memory, a call or a parameter, and however it was moved, `o->tag` is its member and keeps its bytes (`member-since?`; object-bytes-since.c, mutant `os-late-led`): only a pointer kept in the part and moved there, `q = o->tag; q++`, has lost it. From 2026-12-28 to 12-29 each `o` of no known block counted as moved, and such a call handed the unknown. A call in the question itself, `f (o)` whose
+  body gives `o->tag`, has none (`os-asked-call`). One of two parts of a named object that a pointer led to has the most of the two (`run-part-joined`; `s.a` and `s.b` where they stand each their own), and an index that the text doesn't write as a number and gcc folds in, `o->t[k]` with k 1, forgets the row (`os-folded`; both in
+  object-part-joined.c). A parameter's number that a call hands as a literal is a step by a number (`run-told`). The static question of an element at the running program's index has no answer, asked where it stands or in a function it is handed to (`os-static-row`; the three in object-part-asked.c);
+- of a part whose block nobody can tell, its own bytes, where gcc may know that the block ends before it (0 there): the check is then looser than gcc's, never stricter;
+- the distance is measured from the object's true start, not from the first address taken of it: `p = b + 8` stepped back by 4 has 4 bytes before it, not less than none;
+- **`counted_by`** (`p->items`): the count, read when the address is reckoned, times an element's bytes, 0 for a negative one. *It wins over the allocation, also where the block is shorter:* gcc's rule, so a
+  count set larger than its block is not found by a check. The static `__builtin_object_size` has no answer there, in a block or an
+  object of a known size neither. The array's own address, `&p->items`, a cast of it and an element's say the same (gcc 15.2, asked; mutant `os-counted-at`).
+  So it is where a pointer in memory leads to the structure, `h->t->items`, at any depth, the pointers and the count read where the size is asked (mutant `os-counted-far`), and for a pointer kept once it was moved on, `q = t->items + i`, also read as another structure,
+  `((struct s *) q)->data` (mutant `run-counted-on`). *Nothing is said* of these two where a step after the first may have gone back, nor handed to a function once such a pointer was moved: gcc 15.2 reckons separate steps one by one, none of them left behind the array's end, and has more there than what is left from
+  where the pointer stands (`strict-steps`, mutant `run-counted-back`; row `lost`). Kept further on by way of memory, `q = h->t->items + i`, the address would have to be read a second time: `lost`. A part of what such a pointer is read as, `((struct s *) q)->name + k`, keeps its own bytes (mutant `run-counted-led`), row `wide`: the count may end within it. Fixture object-counted-tackle.c;
+- **a block whose size a guarded product gives**, one of a function that reckons it by `__builtin_mul_overflow` and gives another number where there was no room for it: what the builtin leaves in a local that nothing else writes is a number where both operands are, for the static question too, and for `__builtin_constant_p`. The static question of an allocation whose bytes c2r does not know, and gcc may,
+  has the row `lost`. Behind the C shim, where gcc doesn't see what a function of the unit gives, a size that c2r has is that number or none (`os-hidden`). Fixture `object-bytes-product.c`, mutants `sites-product`, `os-lost-made` and, under C2R_LEAVE, `os-hidden`;
+- a parameter's, in an always_inline function or a static one that every call names: the block's bytes (`c2r_osI_4`; the closest part's `c2r_osI_5`) and how many of them stand before
+  the pointer handed (`c2r_osI_8`, `_9`), which each call gives, so that a step back there, `container_of`, comes to what it should (mutant `run-back`). Where the caller's pointer may stand in front of its part by the running program's step, for which `before-start` has 0, the call gives 0 bytes and 0 before the pointer when it does (`c2r_rt::ahead`, `behind`; not ruled by the user): the function called has 0 too, not the unknown (fixture object-bytes-ahead.c, mutant `run-ahead`). Where a call has a number but not the start (an address given back
+  by a function) both are 2^62 larger: right from the pointer on, never less than gcc's before it. gcc inlines most
+  of those; where it does not the check is one more than gcc's, of a right number.
+
+**An assertion** (§15.55) that compares a size has three answers to go by, not two: gcc's number; the unknown, where gcc knows nothing either; and *a size c2r does not know though gcc may* (a pointer written
+twice with sizes, two arms of `?:`, one stepped in a loop, a function gcc may inline): this decides nothing, and the function is refused by name. *Of a pointer read from a member* (`&p->m->n`, or
+`&t->n` after `t = p->m`) gcc knows nothing, unless the function itself has put something of a known size into an `m`: the plain unknown (mutant `os-arrow`). Nor of one
+put back where it was read, two members exchanged (`s = p->m; p->m = p->n; p->n = s`: `os-back`), or of a local structure's member once a call that gcc doesn't read has had the structure's address (`os-called`). *But a pointer that is one of
+several,* null or an address, by an `if`, a `?:`, an argument, or a statement expression's local that two ways store into (an allocation counted or not), has the sizes of these (`several-sizes`): gcc 15.2 has the largest (the least, types 2 and 3), with a null pointer among them the unknown, or, where a pass has followed
+one way alone, that one's. *The size itself:* where every one of the numbers is known (a block of a constant size asked for in two ways, two objects) the text has
+the most of them, gcc's (`of-ways`; object-bytes-ways.c, mutant `os-ways`: a length past the block is reported by both); with null among them, a pointer nothing is known of or the
+local's own step (`p++`) the unknown, gcc's too but for the step, whose check is not made. An assertion that every one of these numbers and the unknown answer alike is decided, any other refused (object-sites-either.c, mutant `os-either`). Before, the failing call was dropped without a word. *A pointer read from a member into
+which the function itself has put blocks of known sizes* (`t = p->m; p->m = w; w = t`, then a copy into `p->m`) has the sizes of these in the same way: gcc 15.2 has the last store's where it sees that the read finds it, and the unknown behind
+a condition, two arms, a call, an asm statement or another structure's store into an `m`. So the assertion is decided where each size put there and the unknown answer it alike (object-sites-stored.c, mutant `os-stored`; also of
+`__builtin_dynamic_object_size`, unless a size is the running program's) and refused by name elsewhere: a block shorter than what is asked of it (object-sites-stored-less.c), two sizes (`os-stored-last`), what hangs on the unknown (`os-stored-sure`). gcc also follows a store through the member's address,
+one of a function it inlines, a copy of the whole structure, its first value, a union's other member: c2r doesn't, and where the function has one of these it says no size and refuses (`otherwise-put?`, mutant `os-stored-other`; object-sites-stored-*.c). Where gcc's inlining
+decides (§15.56, an address given back) both numbers are tried.
+*What a store puts there may hang on the member itself:* `p->m = grow (p->m)`, where `grow` returns one block or another by the size behind its argument. That size is one of the member's, so it is asked for in the midst of itself, each
+time in a new reading of `grow`, and only a bound on the depth ended it: net/xfrm/xfrm_state of an x86-64 configuration did not end in 3300 s. So a size builtin asked for behind the same calls while its own answer is under way (`*sizing*`),
+or as a fifth within others, is not known, and the assertion that hangs on it is refused by name (object-sites-stored-round.c, whose call gcc makes: it follows the first store). That gcc had the unknown there would be a lost check
+(object-sites-sizes-within.c, mutant `os-round`).
+
+**One of two by the running program's condition** (kflags-1226), `k ? p : q` or a local that two ways store into: `__builtin_object_size` has the most of both, also where only the closest part is known, a member
+of an object nobody knows beside an array (`k ? s->name : little`, type 1: 16 of 16 and 7; type 0 the unknown), and `__builtin_dynamic_object_size` the bytes of the one it is, `if k { 16 } else { 7 }`, the condition asked once more
+where it may be (`again-if?`: comparisons, `!`, `&&`, `||` of locals that nothing else writes; elsewhere the most of both, a check looser than gcc's). A null arm makes it unknown, a part moved on by a number the most of both, as
+in gcc. Fixture object-bytes-arms.c, mutants `os-arms` (the static answer) and `run-arms`.
+
+**A part of an object nobody knows** has its own bytes and says nothing of the whole (type 0): a question for type 0 is not lost for them (`lost?`'s PART?, mutant `os-part`: every copy to such a part of a structure left its function
+to C). `&p[2]` of a pointer kept is `p + 2`, the part's bytes less what lies before (`os-index`), and `&p[i]` of a part that a parameter leads to those less the running program's steps, by the way whether the program runs with an
+object that is known there: gcc may then have forgotten the part, and the text has all of the object's bytes that are left, no less than either of gcc's answers (`run-whole`), elsewhere the part's. Such a pointer has a size that the
+running program alone knows also where every call hands an object of a constant one (`run-stepped`; before, no check was made of it): an assertion that compares it is decided as one of any run-time number. Fixture object-bytes-parts.c.
+
+**A block whose size an inline function reckons** as a product of its parameters, `n * each` of 64 bits or what `__builtin_mul_overflow (n, each, &bytes)` alone writes, as the kernel's allocators of arrays do: the call's arguments
+multiplied, a constant where they are (`factors`), through as many such functions as there are; the null pointer that the function gives on overflow is one more way (above), and none where both numbers are known: `__builtin_add_overflow`, `_sub_` and `_mul_` of two known numbers answer 0 or 1 (`overflows`,
+mutant `sites-overflow`), so `__builtin_object_size` has the constant too. **A row of what a pointer goes over**, `in[i]` or `in[i][2]` of `struct track (*in)[11]`, no member on the way, is no closest part to gcc 15.2: types 0 and 1 have
+the same, all that is left of the block (`rows-only?`, mutant `os-rowpart`). Fixture object-bytes-rows.c, mutant `run-product`.
+*A sum* of the same kind, `sizeof *t + n * each` of 64 bits, is reckoned so too, the numbers of the calls kept beside the pointer (`factors`, `by-args`; mutant `run-sum`). *A size kept first*, `size_t bytes = sizeof *t + n * each;`, in a local of 64 bits that nothing else writes, is that sum (mutant `run-size-kept`).
+  *A static function that isn't always_inline* gives its body's own block, null pointer included, where gcc's object of the unit shows that each call of it was inlined
+(`inlined-static`, the same proof as `inlined-whole`'s, asked of functions not declared inline as well; mutant `run-gone-block`; not ruled by the user); without an object, or where one call stands, only what its attribute and its body say alike. *One that other units may call too* the same, though its symbol stays: a call that is left of it would leave a relocation, so gcc's object proves it where no function there names it or a clone of it, and no other function
+of its shape and length stands there that gcc could have folded it into (`inlined-global`, mutant `run-gone-global`; not ruled by the user). Fixture object-bytes-stowed.c. Any other sum or difference of an inline function's parameters stays unknown.
+
+**What an object holds from the start** (asm2-1226): gcc 15.2 has the size behind a pointer read from an object of a fixed address by the object's first value, asked over some 70 shapes at -O2: of a `const` one always (weak, external, in a section
+too), of a static one where the unit only reads it, whole or in parts, also in a block; none where another unit may write it, nor of a volatile one, a static one with `section`, `used` or an alias, or under -fno-toplevel-reorder. So does c2r (`stands`,
+`first-value`), through members, unnamed ones, elements at a fixed index and other such pointers, by argument too; the value's size is a kept pointer's. A static object that is written, lent or named by an asm statement anywhere is not proven
+either way (gcc has the value where that is dead code): a row `lost`; so is a first value that is not read here (braces left out, a step or a cast on the way) and one that an inline function's caller names, which no parameter carries.
+A `const` pointer to a place written there, `*const p = &s.part`, is that place, whose parts end where they end. Fixtures object-sites-first.c (mutants `os-first`, `os-first-open` another unit writes none, `os-constant-part`), object-sites-first-dead.c
+(`os-first-said` silent), object-sites-first-written.c (`os-first-written` only read), object-sites-first-handed.c (`os-first-handed`: neither `args-given` nor `lost-at-calls?`, below, which says the same rows of these shapes).
+*A first value that is asked for in finding itself* (`first-held`; 2026-12-28) is one that gcc may know and c2r doesn't, so a size behind it is a row `lost`. In a loop over a tree, `at = side (n->key, in); .. n = in->slot[at]; in = n->up;`, what `n->up` holds hangs on the node, the node on the number `at`,
+and the call that gives `at` is told from others by the size behind `in`, `n->up` again. Each search kept its own steps (`walked`), and the number on the way began a new one: the same question of the same reading, without end, and net/ipv4/fib_trie alone of Alpine's 2,229 units had no Rust, java.lang.StackOverflowError.
+The same is said past 24 such questions one inside the other (measured: three in fib_trie). Fixture object-sites-first-round.c, mutant `first-none` (the inner one said to have no first value: no row, so a size that nobody knows would pass for one that gcc doesn't know).
+*An answer that leans on a question still open is kept too* (`walked`, `same-again?`; slow-walk-1229, built as recommended, not ruled by the user). Asked inside itself a question is nil, and past 23 or 24 steps as well; an answer found over such a nil isn't the question's own, so the reading's memo doesn't take it. It was thrown away and found anew each time:
+3.7 million searches of 164 values in net/ipv6/mcast in a quarter of an hour, and no end. Now it is kept beside the memos, with what it hung on, and given again, in this walk or in another, only where all of it stands: as many steps from the start, or fewer where nothing in it was cut off; what it asked inside itself still being asked, and nothing else
+that it asked; none of these with an answer of its own by now; the same places held (`*holding*`), and never one past the 24; and each answer that it found, or took from a memo, while the same question was being asked further out is that one still, for the outer one writes its own over it in the end. And the reading that asks is the same in every field, for one made of another shares its memo but may mark a value as being worked out (`:busy`), which then says nothing of itself; and the same is being asked around it. What is given again hands all this on to its asker. So every
+answer is the one that would have been found, and the bounds are where they were. `bin/core-kernel c2r-walks [GRAPHS]` holds it: random graphs of questions through the real functions, against nothing kept (`C2R_FAULT=walk-none`), every answer and every memo the same, and a graph for each word of the rule and each thing handed on without which it differs
+(16 faults, `walk-*`; what is kept stands in an atom, for a question may hold its reading, so the program, so what is kept); two graphs stand by themselves, for what random ones show once in about fifty thousand and once in about a hundred thousand.
+A kept answer lives only as long as the memos do nothing but grow: `way-start` and `way-pass` (§15.55) put a reading's memos back, and what is kept beside them goes with that (`put-back!`, mutant `ways-kept`). A search given again after that wouldn't write again what the memos have lost, a place held on its way, which is then asked with others
+held around it: in 175 of 1,500 random graphs some answer had another one in it, most of them more than is found with nothing kept. `c2r-walks` goes over both together, through the real `way-start` and `way-pass`, against neither, and once more with bounds so small (3 answers, 4 readings) that they are reached. What an answer hangs on beside the walk are sites'
+dynamic vars: each stands in `under-way`, by which a kept answer is asked, or in the check's `not-hung-on` with its reason; one that is in neither fails there.
+*What a `sizeof` holds* runs where the size is no constant, `sizeof (char[(at = wide, n)])` (2026-12-28; `reaching`'s UNRUN?): before, that write of `at` was passed over, so the size behind it was that of what `at` held before. Fixture object-sites-reach-sizeof.c, mutant `reach-sizeof`.
+
+**What memory may hold** (`kept-size?`): a pointer read from memory is a row `lost` where a function that gcc may have before it with the asking one, inlined (`near`), puts one with a size there: by the member's name or the object's, through a pointer where
+the place's address is taken, in a list of first values, a literal, a union's other member. Neither the order nor the structure nor a condition is asked, so some rows are of sizes gcc doesn't know; the size itself is not looked for. An assertion that hangs on it is
+refused. Fixtures object-sites-kept-ways.c (`os-kept`), object-sites-kept-near.c (`os-kept-near`), object-sites-kept-behind.c (`os-kept-behind`).
+
+**A member given just before** (`given-here`): the store `p->m = fetch (n)` stands for a local, its sizes kept beside it, for a read of `p->m`, `*p`, `p->a.m` that it alone reaches, nothing between that may have written the member: no call, no asm statement, no
+store but into other bytes behind the same p or a local whose address nobody has. gcc knows the same (asked). The number in the address asked for may be read from memory once more, `&w[p->n]`, where nothing in that call writes (`again-now?`), and a local's `w = 0` is no
+null pointer under a question that says so (`told-apart?`). *A pointer of the file's own* that is given a block, `tab = fetch (n)`, stands for a local the same way until something else may write it (`named-here`; 2026-12-28, not ruled by the user), also where the block is the last value of a statement expression, and is `lost` after a call.
+Fixture object-bytes-moored.c (mutants `run-given-named`, `os-kept-last`). *A pointer in a member of a structure of the function's own* (`member-here`; 2026-12-28, gcc 15.2 asked in 10 shapes, not ruled by the user): while the structure's address is taken nowhere in the function a call or an asm between changes nothing;
+where it is taken anywhere, also later, one that may write memory does, and the size is `lost`. Fixture object-bytes-lent.c (mutants `run-given-own`, `run-given-own-lent`). Fixture object-bytes-stored.c (mutants `run-given`, `run-given-since`, `run-memory`, `run-null-told`).
+
+**A part from an index** (`:alone`): of `&p->buf[i]`, i of the running program, type 1 is the array's own bytes less the way to the element, also where nobody knows the block's; type 0 is nothing there. A call hands it on as well: the function called takes the size also where the pointer's own block is a parameter's that no call tells. (Until 2026-12-28 it wasn't handed where the caller isn't static, and the row said `lost`.) Fixtures object-bytes-index.c and object-bytes-ahead.c (mutant `run-part-alone`).
+
+**What is left where the running program's steps moved on** (gcc 15.2 at -O2, asked in 80 shapes, 2026-12-28; fixture object-bytes-moved.c, against gcc's object):
+- *a row at an index of the running program's*, `t->name[i]` of `char name[6][16]`: type 1 has all that is left of `name`, not the row's 16, and type 0 what is left of an object the unit names (`row-of`, mutant `run-row`). An
+  element of the row, `&t->name[i][2]` or `&t->name[2][i]`, has the row for its part (`row-part`, mutant `run-row-part`), without `-fstrict-flex-arrays=3` too but where the table is declared with no rows (gcc 15.2 asked for tables of 0, 1, 2 and 4 rows; object-bytes-eggs.c, mutant `run-row-loose`), and a member of an element, `t->card[i].text`, its own bytes;
+- *a block that a call gives, moved on by a number and then by the running program's*, `p = pier (n); p += 4; p += k`: no part of anything, so type 1 has what is left of the block as type 0 has (`own-whole?`; object-bytes-lent.c, mutant `run-part-block`);
+- *which step came first* (`moves`, `:ran`): a pointer kept after a step by a number alone, `q = s.tag + 2`, is to gcc the address of `s` and ten bytes, no part: a step of the running program's after it finds the whole, or
+  nothing, and so does `if (n) q++`. Where the first step was the running program's the part stays, whatever follows: `p = &t->row[i]; q = p + 1`, `p += i` in a loop (mutants `run-part-order`, and `run-part-kept` for a part
+  kept from the middle of it). A pointer stepped where it stands by a number, `q++`, keeps it only in a loop that gives it nothing else and
+  that nothing leaves after the step (`round?`, mutants `run-round`, `run-round-left`: with `{ q++; break; }` gcc says 16 of `s.tag`, not 15); elsewhere it is told as if its part were lost;
+- *an element's address* (`rowed?`, mutant `run-rowed`): `&t->row[i]`, `t->label[i]`, `&t->q[j].row[2]`, an array where it stands and in it a number of the running program's, stays to gcc as it is written: the part is known
+  whatever follows, a step by a number, one of the running program's, a round, also where gcc sees the object the pointer is of (`t = &hall`), or its block (the less of both then). Not of `t->row + i`, which is a step.
+  Asked in 34 shapes, 2026-12-28; fixture object-bytes-rowed.c;
+- *which steps count* (`updates`, mutant `run-later-step`): those that the pointer read there may have taken. `q++` that comes only after the question, or before the pointer was given another address, says nothing of it;
+- *what an inline function hands back* (`gone-through`, mutant `run-gone`): its own argument moved on, or an address in one object of the unit's; so a static one not declared inline with one call, or a
+  short one (gcc's own choice c2r can't see: where it does not inline it, the check is one more than gcc's, its number right). The call may be the argument of another function; its size is asked with the call
+  written a second time, so only of one that writes nothing and reads nothing volatile (`pure-call?`, mutant `run-gone-twice`). One that gives the start of an array with counted_by, `return (void *) c->bed;`, gives the counter's bytes, read when the pointer is stored (mutant `run-gone-counted`, object-bytes-stowed.c). In the builtin itself a call gives the unknown, as above.
+  *One of several arrays*, each a member of what the function's one argument points to, chosen by a `switch` or an `if`, or a null pointer, has the bytes of the one it is (`members-given`, mutants `run-members`, `run-members-first`): the pointer stored is told by how far it is from the argument. Of an object of the unit's own gcc has nothing, or more, in some shapes (doc/core/LIMITS.md).
+  Two arrays at one place, for two kinds, have the longer one's, row `wide`; so has a parameter's, whose block may end sooner. A null pointer nobody tested for: nothing said, in gcc too;
+- *a pointer cast by way of a number*, `(char *) (unsigned long) p`: p's own bytes, as in gcc 15.2, while nothing is reckoned with the number and it has a pointer's width (`peel`, mutant `run-through-number`); nothing said of one kept in a local as a number, `a = (unsigned long) p`, though gcc has it (the row says `unknown`);
+- *a part behind a pointer that memory holds*, `u->par->row + i`: the part's own bytes, the pointer read once more, where nothing in that call writes (mutant `run-part-loaded`); nothing said where the unit stores into such a
+  member a pointer whose object gcc may see, for it then has the object's rest;
+- *a null pointer that cannot be there* (`null-there?`, mutant `run-null-room`): an inline allocator that gives null where `__builtin_mul_overflow` finds no room gives none for a u32 times a u32. Two arrays allocated one after the
+  other and tested together, `if (!k || !v)`, keep their sizes then; of two `unsigned long` gcc says unknown, and so does c2r.
+- *a write under a condition that is a constant by itself*, `T *t; if (sizeof (long) == 8 || k) t = get (n);`: the way past it is no way, so the pointer was written (`sure-of`, mutant `run-sure`). By itself: literals and `sizeof` under casts, `!`, `==`, `!=`, `&&` and `||`. Not an answer of __builtin_constant_p, which gcc settles later, nor
+  a const variable, an enumeration's name or a condition within __builtin_expect, though gcc 15.2 has the size there too: a row `lost`. A label in the arm that is left out is still come to by its `goto`.
+- *a null pointer joined to the block* in a function that isn't always_inline (`late-null?`, mutant `run-null-late`; 2026-12-29): `if (n > 40) return 0; return get (8 + n * 4);` leaves gcc 15.2 with nothing, whatever the caller asks first, where it inlined the function late: it reckons sizes before it drops the way that a question leaves
+  out. Inlined early, always_inline too, it has them (asked: one body in five guises). When it inlines one nobody can tell from the object, so c2r says nothing, row `lost`. The late inlining alone takes nothing away. A null pointer doesn't count on a way that the arguments, being numbers, leave out; on one that has no
+  room, as above; and in `if (!p) return 0;` of the block p itself, which gcc takes for `return p;`, but not where the question stands in `__builtin_expect`. The shapes where gcc has no number and c2r says the block's true size all the same are in doc/core/LIMITS.md. A size of the arguments' numbers alone is no matter of this: it stands (§15.56).
+
+- *a row of an object of the unit's, chosen by the running program*, `rows[mode]`: the object's bytes less the way from its start, also handed to an inline function. Fixture object-table-row.c.
+
+**An argument that does something**, `put (to, fetch (n))`, is worked out once and gcc has the size of what it gave; c2r tells a number of it and the rest of an object it is in (above), and of an allocated block a row `lost`. In the builtin itself such an operand gives the unknown, in gcc too. The arm of a `?:`
+that its constant condition leaves out is not asked, as a macro writes one to check a type (until 2026-12-27 it made the size a silent unknown). Fixture object-bytes-does.c
+(mutants `os-does`, `os-lost-arms`).
+
+**What the text hands for a size** is `ask*`'s answer in `run*`'s `mark`; `handed-in-text` says the same to the assertions (§15.55) and has to be changed with it. Fixture object-sites-handed-own.c (mutant `text-handed`), beside gcc's object that
+the judge makes of it (`c2r-gcc-object`).
+
+**A number more than one call up** (2026-12-27): `tune_on (&line, tune)`, which hands its parameter on to `bars_on`, which moves on in it by the running program's steps: the constant bytes are handed down as a run-time size through both
+(`running-params`' `told?`, mutant `run-through`), and the rest from the step on is reckoned there. **A parameter's size that isn't handed**, to a function of external linkage or one whose address is taken, both of which gcc may inline,
+is asked at the function's calls, five deep (`lost-at-calls?`): a row `lost` in the function asked, also for a row `run` that would hang on a block nobody hands. Until then neither was said. Fixtures object-bytes-through.c,
+object-bytes-unsaid.c (mutant `os-lost-calls`).
+
+**A condition over a place that is a constant already fixes nothing** (2026-12-28): `int n = sizeof (c->key); if (n == sizeof (t->key)) cut_in (.., n);` took n for a number on that path alone, one gcc *may* know,
+where without the `if` it was the constant it is; so an assertion in `cut_in` was open, and its callers followed it into C (`fixed-as`). Fixture object-sites-fixed-known.c, mutant `sites-fixed-known`.
+
+**How many are lost** is said: a row `lost` in OUT/ID.sizes.tsv for each question that c2r cannot answer though gcc may, also of an argument whose size only the function called asks (`os-unsaid`), their number for the unit's functions in Rust in
+`objects.tsv`'s 16th column, LOST, and in words, `ok, whole but for 2 sizes that gcc may know and c2r doesn't, in f, g: a check that goes by one isn't made there` (four functions by name; mutant `lost-nameless`): such a unit is not whole.
+That is the one way in which the kernel's 21 units of 2026-12-27 lost a check that runs: where the size is the unknown, the check beside the copy never holds and the call behind it goes, no assertion of §15.55's.
+An argument handed to a function that has a symbol, isn't declared `inline` and is not inlined by gcc, by its attribute or, as an estimate, for its length (100 operations with those of the inline functions it calls; gcc's bound is 15 insns; a static one's only where more than one call names it, for gcc inlines one of a single call), is asked for in that function's own copy,
+where neither knows the size: a row `own`, not counted (`own-copy?`, mutant `os-own`; not ruled by the user). object-bytes-rows.c shows that mutant in ID.sizes.tsv alone, the text is the same with it; no fixture shows it in the text.
+
+**A number that may be more than gcc's** (2026-12-28) has a row `wide`, not `run` or `number`: a check that goes by it stops nothing that gcc's lets through (but past a part's end, above), and may let through what gcc's stops. Beside a pointer that several steps or a loop moved on, three kinds: of type 1 the whole object's rest, where gcc may have the part's; the most of several objects or parts,
+where gcc's program has the one it came by; and a block whose function has `alloc_size` of one number and a body that takes another, for gcc has the attribute's where it doesn't inline the function, for its length say (`by-body?`). A step by a number loses no part that is its whole object, `p = big + 3` (`part-lost?`), so
+`p = s.b; if (k) p = big + 3;` has 24 or 61 bytes by the way taken, as gcc has. Fixture object-bytes-wide.c, mutants `run-wide`, `run-part-all`, `run-by-body`. *Limit:* in one of 585 functions of sizes made at random (krev, 2026-12-28) a pointer past the end of an empty block had the unknown size in gcc 15.2 and 0 in c2r's text; in five plain shapes of it gcc says 0 too, so which shape it takes isn't known here.
+
+**What stays unknown,** said by a row where gcc may know it, a check not made: a `?:` whose condition reads memory or calls (the most of both), a pointer kept in memory or a structure's member but as above, one whose address is taken, an error number tested by
+comparison, a function whose returns give blocks of different sizes, one that reckons the block's size within itself but as a product, what `memset`,
+`memcpy` and `strcpy` give back, a call written as another's
+argument (`fill (fetch (n))`), a string literal moved by a number of the running program, type 3 of a part.
+
+*A number that comes first in a product*, `rows_of (7, n)`, says its type in the text, `7u64.wrapping_mul(..)`: rustc takes no method of a bare one (E0689) and refused the
+whole unit (2026-12-28; found by random programs). Fixture object-bytes-first.c, mutant `run-bare`; it also holds the other methods of a number that comes first
+(add, sub, shl, shr, neg), which were right.
+
+Fixtures object-bytes-run.c (mutants `run-alloc` no function has the attribute, `run-late` the argument read at the question, `run-offset` the way from the start forgotten, `run-null`, `run-reach` one way
+is enough), object-bytes-handed.c (`run-params`, `run-static`, `run-late`, `run-back`), object-bytes-counted.c (`run-counted` an element more, `run-offset`), object-sites-sizeless.c (`os-lost` what is lost is unknown).
+**Measured,** the places that call `__fortify_panic` in gcc's object of Alpine's configuration beside those in rustc's of our text: crypto/rsassa-pkcs1 2 and 2, kernel/bpf/liveness 3 and 3,
+drivers/base/devres 3 and 2 (`devm_krealloc`'s copy: an inline function reckons the block's size and hands back the block), security/landlock/domain 2 and 1 (the other is of a call that can never
+be too long). Not measured: kernel/kprobes and net/ipv4/arp, stopped after 590 s, and net/dns_resolver/dns_key, whose function stays gcc's. Against gcc 15.2 at -O2, 13,028 answers in 1,120
+functions made at random (krev-1226): none less than the bytes that are there, no copy stopped that fits.
+
+### 15.84 Three loud faults of random C (krev-loud-1226)
+
+Random C through c2r (krev-1226) gave no wrong answer in 288 functions, and three programs that ended loudly.
+
+- **A case of 2^63 or more.** `switch (1UL) { .. case -1: }`: the arms that cannot run are left out by comparing the constant with each case (§15.55), and the case was put in a long, which 2^64 - 1 is not: the
+  unit was lost for an exception. The numbers are compared as they are. Fixture object-case-high.c, mutant `settle-long` (2^64 - 1 taken as -1).
+- **A member under its type's alignment in a structure of a higher one:** `packed` beside `aligned(N)`, or one packed member among others. Rust has no `repr(packed)` with `repr(align)`. The structure is
+  `#[repr(C, align(N))]`, and *only a member that gcc places where its type's alignment does not divide its offset* is a `c2r_rt::Low<T>`, a `#[repr(C, packed)]` structure of the one value, of alignment 1:
+  its place is `p.x.0`, its literal `Low(v)`, and a volatile one or a bound one is taken as a packed structure's member is. The layout stays asserted, each offset, the size and the alignment, so a layout this does not
+  give is refused as before; every text printed before is the same, as those structures were refused. Refused by name still: such a member of a type with an alignment of its own (E0588), as in a packed structure.
+  By value it goes through memory in gcc and in rustc alike, both for the misaligned member. *Not ruled:* the wrapper at the member, not a packed structure in an aligned one, whose every access would have the
+  step more. Fixture object-low-member.c, mutant `low-member`. *Measured*: 48
+  random structures (`packed` and `aligned` at members and wholes, nested, arrays, bit-fields; read, written, volatile, copied, by value, static and automatic initializers) printed whole, 460 rows equal to gcc's.
+- **A constant expression that did not end,** in the C checker (`arbace.c.check`), so in ci too: whether an initializer is constant whatever its unknown parts are is told by trying some 60 values for each
+  (`sampled`), and at each value the class of a part without a number was asked anew, which tried 60 values itself: 60^depth, for `__builtin_expect (!!(p->a[i] != 3), 0) ? 1 : 2` as a `const` local's initializer hours. A
+  part's class is now asked once in the outermost trial. The bound beside it: past 20,000 parts asked (`most-classes`; *not ruled*) the expression is refused by name, `a constant expression of more parts than the checker tries values of`.
+  Fixture object-classes-once.c, mutant `classes-again`.
+
+A run of `c2r objects` that is stopped or falls before its last unit now ends with the tool's own status: the rows it left are all "ok", and `core-kernel c2r-objects` told 0 by them.
+
+### 15.85 A comparison of string literals (kstrcmp-1227)
+
+`__builtin_strcmp`, `__builtin_strncmp`, `__builtin_memcmp` and `__builtin_strlen` of string literals (a length a constant) are numbers in c2r's text, as gcc's front end folds them at every
+level, -O0 too (measured with gcc 15.2.0 at -O0, -Os and -O2: -1, 0 or 1 for an order, bytes unsigned, a string's end at its first NUL, memcmp's not). c2r printed the call, and with it the
+branch the comparison closes: kernel/sched/fair.c takes an operator as a string and calls, for one it does not know, a function that is defined nowhere, so its object did not link. A
+memcmp whose length passes either literal stays a call. gcc folds more, and c2r keeps those calls: the same functions by their plain names, a literal reached by an offset or a condition
+(`"ab" + 1`), `__builtin_strchr`. Fixture `object-literal-compare.c`, mutant `literal-fold`: the object asks for the function that exists nowhere.
+
+### 15.86 A bit-field's accessors, only where they are called (cshort-1226)
+
+A bit-field has a function that reads it from its bytes and one that writes it there (§15.3). An object's text had both for every bit-field of every structure it names, though a
+kernel unit names hundreds of structures to point to them and reads few of their bits: in the 382 units of the demo's kernel 200,743 of 1,894,885 lines. It now has those
+that its functions call, searched for in the printed forms when all of them are there, a machine statement's operands too. A static's initializer never calls one: its bit-fields
+are bytes that c2r computes, and Rust's `static` could not call a function that is no `const fn`. The C shim calls none either: it is C. Nothing else of the text changes, so the
+object does not. A program's crate and its modules (§15.15) keep all, because a module reads the other's structures.
+
+KID-D14 (a), built and confirmed (the user, 2026-12-27). Fixture `object-bits-called`; `C2R_FAULT=acc-all` prints every accessor again, `acc-calls` doesn't see the calls of
+those that write.
+
+### 15.87 A function whose `unsafe` blocks hold their own answer is a plain `fn` (kshare-1226)
+
+An object's function was an `unsafe fn` as soon as its body held an `unsafe` block, or called such a function (§15.2). A block that no caller can make wrong does not count any more:
+
+- a machine statement of no instruction (`barrier()`, a value shown to the compiler alone), with no output that nobody set;
+- a machine statement that the C says is its outputs as its operands' values make them and no more: outputs, no `volatile`, no `"memory"`, no label, registers and constants alone, no
+  pointer among them. What the instructions really do is not read: a statement whose C says less than it does is as wrong in gcc's hands;
+- the address of a static or of a part of it, nothing read: an index in it is checked, and it is made of the function's own names, no static's value.
+
+A pointer followed, a static read or written (another processor may write it), a function of C's, a function pointer, every other instruction: `unsafe fn` as before, and so is what calls
+one. A function whose address is taken is judged as the others, Rust gives a safe one to an `unsafe` pointer's type; a variadic one stays `unsafe`, by Rust's rule. The blocks inside
+stay, the callers' blocks go. No instruction changes. Objects alone; a hosted program's text is as before.
+
+KID-D15 (a), built and confirmed (the user, 2026-12-27). Fixture `object-plain-fn`; `C2R_FAULT=plain-any` takes every block as harmless (a body that follows a pointer becomes `fn`),
+`plain-volatile` a statement C calls `volatile`, `plain-index` an index that reads a static, `plain-none` none.
+
+### 15.88 An array of constants is made once (kstack-1227)
+
+In the kernel's configuration for size (opt-level s, `#![no_builtins]`) rustc makes `[core::ptr::null_mut::<T>(); 31]` by a loop in memory of its own and copies it to the variable: the frame holds the array twice, three times
+where the variable is zeroed at its function's head and assigned whole later (a function printed as states). `do_sys_poll` took 2,224 bytes of stack, gcc's 1,000; the kernel warns from 2,048 (`CONFIG_FRAME_WARN`).
+
+**The rule** (`arbace.kernel.c2r.plain/constants`, an object's unit alone, over a function's finished body): *a structure's literal or `[e; N]` whose parts are all constants, with an array in it of four or more of one
+element that is no zero of an integer, stands in `const { }`*, the widest such one; where a member beside the array is no constant, the array alone. Constants are numbers, null pointers, `None`, `zeroed()` and structures
+and arrays of these: no name, so no address of a static and no call. Left as they were, since rustc makes them in place: `[0; N]` of an integer, and an array written element by element. The value is the same; the
+bytes of its padding are, as before, those that §15.33 writes after it. *Not ruled:* the bound of four elements (a smaller one costs nothing worth a word, and more literals so written moved what rustc inlines).
+
+**The first zeroing** of a variable that a function printed as states assigns whole in its first state is not read there; Rust wants the variable set before the loop. It stays: as a constant it is a memset, and
+without it the frame is the same.
+
+Fixture object-frame-literal.c, mutant `frame-const`; the judge's line `c2r-frame: FUNCTION N` holds a function's `sub` of the stack pointer, in rustc's object at opt-level s, to N bytes.
+*Measured* (K0's flags, rustc 1.99.1, 20 units printed with the rule, none linked or booted): 26 literals in 11 of them; the texts of four
+units, printed with and without the rule, differ in `const { }` alone. The frames of the 20 units go from 49,368 bytes to 44,088, 19 functions take less, none more: do_sys_poll 2,224 to 1,072 (gcc's 1,000), do_select 1,416 to 840,
+filemap_writeback 624 to 344, writeback_sb_inodes 664 to 400, shrink_folio_list 632 to 400, mas_wr_store_entry 952 to 808.
+
+### 15.89 The objects marked `latent_entropy` begin with bytes of the build's file (kentropy-1227)
+
+The kernel's gcc plugin does two things (§15.64, item 6). It fills the objects marked `latent_entropy` with random bytes, and it mixes a random number into one of them in each function marked so. The user ruled
+on 2026-12-27 that the objects are filled, each build drawing the bytes from a file, its digest in the record. The second was not asked of the user: it isn't built, a named limit (LIMITS.md). In a kernel of Alpine's options the first is two objects: drivers/char/random's `compiletime_seed`, 64 bytes, and mm/page_alloc's
+`latent_entropy`, 8.
+
+`bin/core-kernel c2r-objects --entropy FILE LIST OUT`; `arbace.kernel.c2r.entropy` is the whole of it, for x86-64 and aarch64 alike.
+
+- **The file** is the build's: a regular file of 32 bytes or more (at most 1 MiB), else the run is refused by name before any unit. c2r draws nothing and reads no device. `OUT/entropy` is the file's SHA-256 and
+  its length, for the build's record: a build with the same file is the same build.
+- **An object** is found by the attribute on its declaration, in any spelling gcc has, never by its name: one of static storage, a block's too, defined here without an initializer. `OUT/ID.entropy.tsv`
+  has a line for each: its name (`FUNCTION.NAME` of a block's), its size, `drawn` and the file's SHA-256. An `extern` declaration defines nothing and stays as it is. With a file, a marked object with an
+  initializer, a marked automatic variable and one that holds other than integers (a pointer, a floating number, a union, a `_Bool`, an enumeration, an `__int128`) are refused by name, the unit with them.
+- **Which bytes**: block I of an object, 32 bytes, is
+  `SHA-256("arbace latent entropy 1" 0 | the file's length | the file | the unit's ID 0 | the function's name 0 | the object's name 0 | N | I)`, N the marked declarations of that name before this one in that function
+  (at file scope the function's name is empty); the length, N and I are 8 bytes, the highest first. Each integer takes its size from the blocks in turn, its lowest byte first; a bit-field takes its type's size and
+  keeps its width's low bits. So the order of the units, the number of threads and the text's road (a source, a preprocessed text, one cut or whole) move no byte.
+  The unit's path is its ID in LIST, the path in the kernel's tree as the build writes it: the path of the file c2r reads is this machine's, and changes with the road.
+- **The record gives nothing away.** The file stands in each digest itself, behind a word and its length. HMAC with the file as the key would not do: it puts a key longer than 64 bytes in as its SHA-256, which the
+  record shows. Whoever has the kernel's image has the bytes, as with gcc's plugin; the file is the build's to keep, or to lose with the chance of building the same kernel again.
+- **How**: the bytes are written into the C's forms as an initializer, without the attribute, and the unit is checked again (as §13's reordering is). So the Rust, what the checker folds of a `const` object and the
+  C shim under `C2R_LEAVE` hold the same bytes, and gcc's plugin, were the shim compiled with it, meets no marked object.
+- **Without a file** the objects are zero, as before: the same text as of the C with nothing marked. The unit's row has `latent_entropy=zero` among what the Rust lacks (UNKEPT), `ID.entropy.tsv` says `zero`, and the
+  run's last lines name the objects. The functions' part stays named by the row of `-fplugin=`, with a file or without.
+
+`bin/core-kernel c2r-entropy-check` (test/core/kernel/entropy.c, entropy_check.ae): nine objects on both machines, their bytes computed apart from c2r by Python's hashlib; the refusals; and 13 mutants
+(`entropy-extern`, `-name`, `-digest`, `-order`, `-road`, `-unit`, `-scope`, `-given`, `-local`, `-kind`, `-short`, `-device`, `-silent`). In no gate tier, as the other objects' checks. Not covered: Arbace's own code
+generator's objects (`native-obj`), which take the C without c2r.
+
+### 15.90 An initializer that reads its own object (selfinit-1227)
+
+`struct r p = { .lo = n, .hi = p.lo + 8 };`: C's scope of `p` begins before its initializer, and C orders none of the values. gcc 15.2 does, and code counts on it. c2r printed the zeroes and then `p = r { lo: n, hi: p.lo + 8 }`,
+whose literal is whole before it is stored: `hi` read the zeroes. Nothing was refused; a boot found it.
+
+**What gcc does**, measured at -O0, -O1, -O2 and -Os, with -ftrivial-auto-var-init=zero and without, 55 shapes on x86-64 (15 on arm64 agree):
+- A declaration's list is stored in place, scalar by scalar, in the *members'* order whatever the list's, each value computed when its turn comes, calls included. A call that is handed the address sees what is stored so
+  far; what it writes stays where no later member is stored over it.
+- A compound literal that is the declaration's initializer, or a member's in such a list, is stored the same way; so is one in a conditional's arm or after a comma. One that is a statement expression's value is made whole first,
+  and so is one that is assigned (`p = (struct r){ .hi = p.lo }` reads the old `p`).
+- A range's value (`[1 ... 3] = v`) is computed once, before its first element is stored; a vector's lanes all before the vector is.
+- An object with a member left out is zero first, each time the declaration is reached. One with every member named is not, and the option does not make it so: a member read before its turn is then what the memory held, and
+  the levels disagree. c2r gives zero there, as for any object read uninitialized (§15.3).
+
+**The rule** (`own-stores`): *where the initializer of a structure, a union or an array names its own object for more than its bare address, the object is zero, then its padding, and then each scalar is stored in the members'
+order.* A bare address, of the object or a part of it, that is itself the value stored (a list head that names itself) is the same whenever it is computed: the literal stays. An initializer that doesn't name its object stays as
+it was: its values are computed in the members' order already. The padding goes first because a call may fill a union through a member other than the one its padding is counted by. A compound literal that names the object in a
+conditional's arm or after a comma is refused by name.
+
+Fixtures `object-own-init.c`, mutants `own-init` (the literal whole again), `own-range` (a range's value computed again), `own-pads` (the padding last), `own-zero-once` (zero at the first pass of a jump back alone);
+`object-own-init-arm.c`, the refusal; `a64-own-init.c`, for aarch64, its texts held, its recorded output gcc's on x86-64 (`--gcc` on an arm64 host asks again).
+
+### 15.91 The low bits of a pointer's address (mask-asked-1228)
+
+C reads or writes through a pointer and asks afterwards whether its address is a multiple of something: `c->n = n; if ((unsigned long) c & 1) odd ();`. gcc 15.2 makes the test. In Rust an access through
+a raw pointer is undefined where the address isn't a multiple of the type's alignment, and LLVM takes it for the promise that it is: the test after it is false, and the arm goes, with no word from rustc. A mask that clears the
+low bits goes the same way.
+
+c2r leaves the access as it is and hides the address, where it is asked, from rustc: the operand of `&` and `%` with a constant, a pointer's address as a number, passes an empty `asm!` in a register (`unproved`), as the kernel's
+OPTIMIZER_HIDE_VAR does. A pointer's address (`of-pointer?`): cast where it stands, with a number added, or kept (`kept-addresses`): in a local that is given one, in a parameter that a call of the unit hands
+one to, as the value of a function of the unit that returns one. Not a named object's, `(unsigned long) &x & 7`,
+whose alignment both compilers know. Hidden where it needn't be, the answer is the same and costs an instruction or two. Only in an object alone, and in no static's initializer.
+
+*Limits:* an address kept in a member or a static object, one that another unit's function gives, and a mask that isn't a constant: rustc may still take the test for false there.
+Not ruled by the user. Fixture object-mask-asked.c, mutants `mask-proved` (nothing hidden) and `mask-kept` (only where it is cast).
 
 ## 16. CR6: the binary encoding and keys per unit
 
@@ -10410,6 +13362,15 @@ header units) is the unit `[:unit NAME]`, whose forms are `U` without its `:form
 `:attach/units` names them in order (an empty vector for an empty `:units`, absent when V has none: §17.8). The receiver puts V
 back from the head and those units. Every value keeps its metadata at every depth and its positions (CR6's tags 12 and 18), so
 the forms are the in-process reader's, `=` and printed, metadata included. A value that is not a map is the head's `:value`.
+
+**A C read's `:places`** (doc/c/SPEC.md §10.3; since places-1230). ci's read (`:include-inside`) gives beside the forms an identity map
+from the parts of its header units' forms to their lines, by which the checker names the file and line of an error in a header that a
+header includes. An identity says nothing in another process, and CR6 gives equal subtrees back as one object, so the lines cross in
+the forms: `arbace.attach/places-out` gives each part the metadata `{:attach/line LINE}`, its own metadata whole under `:attach/meta`,
+and the head `:places :in-forms`; `places-in`, on the receiver's side, takes both off again into an identity map of its own forms.
+`encode-message` and `decode-message` do it, so a client gets the reader's value. A line whose part no header unit holds is refused by
+name. The judge compares both sides as they cross. `attach check`'s `c places` holds it: the checker's messages over
+`test/c/judge/error-place/main.c` read through the server are the in-process ones, and differ without the places or with one moved.
 
 The verbs of the pilots:
 
@@ -28312,6 +31273,18 @@ Stage 0, the seed, has 68 classes fewer (the calendars above, `java.lang.module`
 One representation is worth having when one transformation serves every crop. §7 gave the operations declared effects "so that a
 pass may move, merge or remove a value"; this section is the first use: `arbace.kernel.passes` (`arbace/kernel/passes.ae`), five
 passes over the flat dialect (§10), off everywhere by default. C is the crop it is measured on; any crop lowered to flat has it.
+The native back end's last look at an object's instructions (`arbace.kernel.native.peep`, `bin/core-kernel native-obj --peep LIST`, `all` for every rule) and the
+rule `rounds` beside it are of the same kind: with `--peep none` an object is byte for byte what it was before them.
+One tool has passes of this section on by default: `native-obj`, for a kernel's objects (fold, truth, forward, dead and promote; `--passes none` takes them away). That is the user's ruling of 27 December 2026, for
+kernel objects alone; everywhere else they stay off. The look is on by default there too, every rule of it (`--peep none` takes it away): the user's ruling of
+28 December 2026, 06:42 UTC, for kernel objects alone (fixture `looked`). i386's part has no such look.
+Two more may stay on for kernel objects alone, by the user's ruling of 28 December 2026, 10:43 UTC: the register allocator (`--regs body`), and functions that C declares always_inline written into their callers. The wide form, `--place`, which
+puts other static functions in place too, stays off. In this tree the caller says `--regs body` (without it the allocator is off), and always_inline functions alone have no switch yet; `--place` takes both kinds. K0's `native-7` (KERNEL-HOST-SURVEY.md) and the
+first native set of Alpine's configuration were made with the wide form before that hour; by the same ruling the latter stays a trial and is made again without it.
+A third is for kernel objects alone as well, by the user's ruling of 28 December 2026, 20:30 UTC: `--known-calls` (KERNEL-HOST-SURVEY.md, §15). The caller says it; four files of Alpine's configuration keep one trap each, by name.
+Of memory they know the frame's slots alone, which no address reaches; every other load, a volatile's or not, is a value of its own to them. That none is left out, merged or moved over another
+access, a barrier, an asm statement or a call is asked of every function: the sequence of these before the look and after it is one (`kept-order`), or the unit is refused. Only `exits` changes how often
+one is written: two ways that end in the same instructions share them, and each still runs them once. `NATIVE_OBJ_TOUCHES=1` prints the numbers.
 
 ### 34.1 What a pass is
 
@@ -28352,8 +31325,8 @@ A block is worked on as its expression trees: each value's operation under the o
 
 | pass | what it does |
 |---|---|
-| `fold` | an operation of constants is evaluated by its own body, read by a small interpreter with Go's typed arithmetic; a trap, a NaN (its flag) and a head the interpreter does not know give no value, and the operation stays. A conversion to a type its operand is within goes. A branch, `scf.and`/`or`/`elvis` on a constant is its taken arm, a loop whose condition is false at entry goes, unless a label in the dropped part can be jumped to |
-| `forward` | a slot's known value (a constant, or a copy of another slot) at its reads, followed through the structured regions in the order they run: both arms meet, a loop starts from what it does not write, a label from nothing; a loop or a switch with a label a jump outside it may reach starts from nothing too, and in a function with a `goto *` every label may be reached |
+| `fold` | an operation of constants is evaluated by its own body, read by a small interpreter with Go's typed arithmetic; a trap, a NaN (its flag) and a head the interpreter does not know give no value, and the operation stays. A conversion to a type its operand is within goes. A branch, `scf.and`/`or`/`elvis` on a constant is its taken arm, a loop whose condition is false at entry goes, unless a label in the dropped part can be jumped to. A statement's condition reckoned from a choice between constants (`c ? 52 : 46`) is taken as known where each choice gives it one truth; what it does stays before the branch |
+| `forward` | a slot's known value (a constant, or a copy of another slot) at its reads, followed through the structured regions in the order they run: both arms meet, a loop starts from what it does not write, a label from nothing; a loop or a switch with a label a jump outside it may reach starts from nothing too, and in a function with a `goto *` every label may be reached. A `do ... while (0)`'s body starts from what is known before it, and of a branch on a constant only the taken arm says what holds after it. An operation whose operands became constants on the way is folded there, so a sum built up in a variable a term at a time is known in one walk, however long. A choice whose condition is known then is its arm's value there, and an address of the frame is not null (`fold` too). The frame's own bytes are followed too: a constant a plain store wrote, the bytes a fill made 0, until a write covers them, or a call, an asm or a write to an address not known to be the frame's; never a volatile access |
 | `sink` | a slot written once and read once: the value at its read, when nothing evaluated between conflicts with it and the read is not in a branch or a loop |
 | `dead` | a value nothing uses, an operand kept for its effect alone, a store to a slot nothing reads, a store written over before it is read, empty branches, scopes in scopes |
 | `inline` | a call by index of a *leaf*: a function with no frame, memory, trap, unknown call, label, wide value or setjmp, at most 64 operations, its returns a value of nested `scf.if`s, none inside a returned value or a condition (a statement expression's: it would be the caller's, sx-inline.core; c-left-3-1223). Its slots are new ones of the caller, the parameters stored right to left as the call evaluates them, an `f32` rounded, a slot read before it is written zeroed, as a frame is. Every call that stays is counted by its reason |
@@ -40415,10 +43388,11 @@ goes on with a default; each suspicion made a small C program and run on ci, cgo
 | a for's declaration (`int i = 9; for (int i = 0; ..) ..; put (i);`), or a statement expression of no value, whose object hides another object's name, or a function's | c2r: its `let` stood in the block around it and hid the outer one to that block's end (`int k = 1; ({ int k = 2; put (k); }); put (k);` put 2 twice), since the first slice; now a block of its own where a name is hidden (`enclose`, `hides?`), no other text changed | c2r-stmt-scope.c, object-hidden-name.c, `stmt-scope` |
 | a labelled block whose last statement is a `break` out of itself (a switch whose arms fall into each other and whose last one does nothing) | c2r took it for one that control never leaves: as the last statement of a goto's way back the loop had no `break` after it, as a state's in the dispatch tier no next state, and it ran again for ever; now left at its end (`terminates?`) | c2r-ends.c, object-ends.c, `ends-label` |
 | a pointer less a number less another value, without parentheses: `p - 1 - q`, `p - n - q`, `p - 1 - (q - p)`, `*(p - 1 - 2)` (one chain of the reader, `(- p 1 q)`; gcc's 20020107-1) | c2r: the inner step, which has no operator of its own, was a plus: p + 1 - q; the facts and the reference rungs counted an index so too; cgo refused `p - 1 - q` by name. Now its outer operation's (`fold-heads`, `facts/step-head`), and a step without one is refused | c-ptr-chain.c, object-ptr-chain.c, `ptr-chain` |
+| a file-scope `_Bool`, a member's or an element's too, whose initializer is a null pointer cast on to a pointer to a structure: `_Bool b = (struct s *)(void *)0;` | c2r printed 1: the clause knew a null by its own form alone, `(struct s *)0`, and took any other for an object's address; now its constant is asked (`cptr-of`), a null function pointer's too, cast on or not | object-null-bool.c, `null-bool` |
 | `__builtin_expect`'s result | c2r kept the argument's type; it is a long. An integer only tested stays as it is | c2r-operand-types.c, `expect-type` |
 | a u8 string's elements | c2r: char, not unsigned char. One of a single byte string is a string in the unit too | c2r-operand-types.c, `u8-char` |
 | `arr[f ()] = g` | c2r read g before f; gcc at the store. A converted or computed value is read before, in gcc too | c2r-operand-types.c, `store-read` |
-| a value entering an enumeration whose type is bool (C23's `enum E : bool`; enum-bool-1224) | cgo and c2r cut it to its byte at every place: 2 stayed 2, 256 was 0; ci folded a constant's cast to its low bit; the checker refused a pointer's value | test/c/run/enum-bool.c, cgo-enum-bool.c, `enum-byte` (both) |
+| a value entering an enumeration whose type is bool (C23's `enum E : bool`; enum-bool-1224) | cgo and c2r cut it to its byte at every place: 2 stayed 2, 256 was 0; ci folded a constant's cast to its low bit; the checker refused a pointer's value | test/c/run/enum-bool.c, cgo-enum-bool.c, c2r-enum-bool.c, `enum-byte` (both) |
 
 **What nothing uses** (cgo-unused-1224). Go refuses a variable declared and not used, and a value as a statement. cgo asked the C which objects are read, but what is read may
 leave no trace in the Go: a comma's left side (`char h = d; int t = (h, 5);`), a dropped value, dead code. Now the finished Go is asked: each local that nothing in the

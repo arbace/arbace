@@ -4,5 +4,6 @@
 /* c2r-refused: an assertion that fails for every answer */
 /* c2r-no-undef: bad */
 /* c2r-mutant: assert-undecided */
-#define ASSERT_NOT(c) do { extern void bad(void) __attribute__((__error__("bad"))); if (c) bad(); } while (0)
-int b256(int a) { int k = 5; k = a; ASSERT_NOT((_Bool)(256 | __builtin_constant_p(k))); return k; }
+/* c2r-gcc-refuses: call to 'bad' declared with attribute error: bad */
+void bad(void) __attribute__((__error__("bad")));
+int b256(int a) { int k = 5; k = a; if ((_Bool)(256 | __builtin_constant_p(k))) bad(); return k; }

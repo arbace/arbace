@@ -4,6 +4,7 @@
 /* c2r-refused: an assertion c2r cannot decide */
 /* c2r-no-undef: bad */
 /* c2r-mutant: assert-fold-divz */
+/* c2r-gcc-refuses: call to 'bad' declared with attribute error: bad */
 void bad(void) __attribute__((__error__("bad")));
 #define ASSERT(c) if (!(c)) bad()
 int divz(void) { int z = 0; ASSERT(__builtin_constant_p(5 / z)); return 1; }

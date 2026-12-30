@@ -1,0 +1,155 @@
+(ns asm.kmake-check
+  "bin/repr-asm kmake-check (korc-1226; doc/core/KERNEL-HOST-SURVEY.md §6): what arbace.asm.kmake says a goal takes in a small tree of our own (test/asm/kmake/: makes begun by makes, variables of one
+  target, patterns, chains, VPATH), against what GNU make 4.4.1 did there (want.txt, by --record): each file's command, in the order they are done; which lines of recipes write a file and which don't (test/asm/kmake-lines/); what must be refused by name; and
+  changes to our reader that must be seen."
+  (:require [arbace.string :as str]
+            [arbace.asm.kmake :as kmake]
+            [arbace.asm.makefile :as makefile]))
+
+(def ^:private known {[:cc "-good"] true [:cc "-bad"] false [:cc "-good -bad"] true})
+
+(defn- walked [dir & {:as more}]
+  (kmake/walk (merge {:src dir :out "/nowhere/build" :goals [] :vars {"O" "/nowhere/build" "depth" "0"} :env {} :config (slurp (str dir "/auto.conf")) :answers known} more)))
+
+(defn- said
+  "A walk as the record has it: a line for each file, `text` before what makes one filechk writes, `also` before a command Kbuild keeps no record of."
+  [dir b]
+  (str/join (map #(str (str/replace % dir "S") "\n")
+                 (concat (for [t (:order b) :let [{:keys [command text unrecorded then as]} (get-in b [:records t])] l (cons (str (cond text "text " unrecorded "also ") (or as t) "\t" (or command @text)) (map #(str "also " (or as t) "\t" (second %)) then))] l)
+                         (for [[t c] (:undone b)] (str "also " t "\t" c))))))
+
+(defn- wrote
+  "What a walk of test/asm/kmake-lines says is done to a file, [FILE COMMAND], FILE nil for a line of a goal that is no file; and of its record, where WANT is given: the lines that changed a file, [FILES COMMAND]."
+  ([dir] (let [b (kmake/walk {:src dir :out "/nowhere/build" :goals ["day"] :vars {} :env {} :config "" :answers {}}) own #(str/replace % dir "S")]
+           (concat (for [t (:order b) :let [{:keys [command then]} (get-in b [:records t])] c (cons command (map second then))] [t (own c)]) (for [[_ c] (:undone b)] [nil (own c)]))))
+  ([_ want] (for [l (str/split-lines want) :let [[fs c] (str/split l #"\t" 2)] :when (not= fs "-")] [(set (str/split fs #" ")) c])))
+(defn- as-written? [got want] (and (= (map second got) (map second want)) (every? (fn [[[t] [fs]]] (or (nil? t) (fs t))) (map vector got want))))
+
+(def ^:private beside
+  ;; one line that calls Kbuild's functions and does more beside them: what is done to the file, in its order
+  ["all: a.txt\na.txt: ; date > $@ ; $(call if_changed,sum) && $(call cmd,seal); echo end >> $@\ncmd_sum = sum b > $@\ncmd_seal = seal $@\n" ["date > a.txt" "sum b > a.txt" "seal a.txt" "echo end >> a.txt"]])
+
+(defn- shelled "What `$(shell C)` is in a build of the FILES, by ANSWERS." [answers files c] (str/trim (str/replace (kmake/shells {:answers answers :config "" :build (atom {:files (set files)})} c) "\n" " ")))
+(defn- linked "The command of x where the makefile's lines LS are, the programs answering by OK?: a map of answers, or a function of the kind, the option, the program and its flags." [dir ok? & ls]
+  (get-in (walked dir :config "CONFIG_X=y\n" :answers (if (map? ok?) ok? {:else (fn [& as] (boolean (ok? (vec as))))}) :texts {(str dir "/Makefile") (str/join (map #(str % "\n") (concat ["x: ; $(call if_changed,x)"] ls)))}) [:records "x" :command]))
+
+(defn- answered
+  "Rows [WHAT OURS WANT]: what the shell says of a build (asks.txt; answers.txt is what GNU make's `$(shell ...)` said, with GNU grep 3.12 and find), what programs' answers become, the files modpost writes, and what `versions` ends with."
+  [dir dir2]
+  (let [lines #(remove (fn [l] (str/starts-with? l "#")) (str/split-lines (slurp (str dir2 "/" %)))) made (:files (kmake/walk {:src dir2 :out "/nowhere/build" :goals ["day"] :vars {} :env {} :config "" :answers {}}))
+        exact (fn [q] #(= % q)) versions (fn [& as] (apply @#'kmake/judged-versions as))]
+    (concat
+     (for [[q a] (map vector (lines "asks.txt") (lines "answers.txt"))] [q (str "=" (str/replace (shelled {} made (str/replace q "S/" (str dir2 "/"))) (str dir2 "/") "S/")) a])
+     [["the shell's questions and their answers, none gone" [(count (lines "asks.txt")) (count (lines "answers.txt"))] [10 10]]
+      ["getconf asked twice in one command, one name the beginning of the other" (linked dir {[:getconf "ARG_MAX"] "9" [:getconf "OPEN"] "3" [:getconf "OPEN_MAX"] "64"} "cmd_x = pump -n$(shell getconf OPEN_MAX) -o$(shell getconf OPEN 2>/dev/null)") "pump -n64 -o3"]
+      ["pkg-config has the first, not the second, and a word for the third" (linked dir {[:pkg-config "cflags" "sail"] "-Isail -DWIND" [:pkg-config "libs" "twine"] :none [:pkg-config "libs" "sailcloth"] :none}
+                                                                               "need = $(shell pkg-config --$(1) $(2) 2>/dev/null$(if $(3), || echo $(3)))" "cmd_x = hoist $(call need,cflags,sail,-DCALM) [$(call need,libs,twine)] $(call need,libs,sailcloth,-lcloth)")
+       "hoist -Isail -DWIND [] -lcloth"]
+      ["the machine" (shelled {} [] "uname -m") "x86_64"] ["another machine" (shelled {[:uname "-m"] "aarch64"} [] "uname -m") "aarch64"]
+      ["the machine's name changed" (shelled {} [] "uname -m | sed -e s/i.86/pc/ -e /^x86/!s/_64/x/ -e 's/x86.*/pc/' -e /pc$/s/c/q/") "pq"]
+      ["the linker asked with its flags, for what it is told when it knows the first word not" (linked dir (exact [:ld "--fair" "yard-ld" "-m barge"]) "LD := yard-ld" "KBUILD_LDFLAGS = -m $(hull)" "hull := barge" "cmd_x = $(LD) $(call ld-option,--calm,$(call ld-option,--fair,--foul)) $(call ld-option,--fairest)")
+       "yard-ld --fair"]
+      ["the assembler asked of each word of a list" (linked dir (exact [:as "-Wa,-wet" "yardcc" "-Iloft -Dloft"]) "comma := ," "CC := yardcc" "KBUILD_CPPFLAGS := -Iloft" "KBUILD_AFLAGS := -Dloft" "cmd_x = caulk $(foreach o,-Wa$(comma)-dry -Wa$(comma)-wet,$(call as-option,$(o),-dull))")
+       "caulk -dull -Wa,-wet"]
+      ["no Rust in the configuration, one question the other's second word" (linked dir (constantly true) "cmd_x = scrape $(call __rustc-option,rustc,-Zhull,-Aold,$(call __rustc-option,rustc,,-Anew,-Bnew))") "scrape -Bnew"]
+      ["what modpost writes: the kernel's exports, and a file for each module, whatever is in its name" (@#'kmake/beside {"hold/order" "winch.old.o\nhold/crane.o\n"} "echo hold; ./scripts/mod/modpost -T hold/order -o hold/said vmlinux.o") [".vmlinux.export.c" "winch.old.mod.c" "hold/crane.mod.c"]]
+      ["versions all the same" (last (versions {["a.o" "f"] "0x1"} {["a.o" "f"] "0x1"} {})) 0] ["a version that differs" (last (versions {["a.o" "f"] "0x1"} {["a.o" "f"] "0x2"} {})) 1]
+      ["versions of a build that has none" (last (versions {} {} {})) 1] ["a unit refused" (last (versions {["a.o" "f"] "0x1"} {["a.o" "f"] "0x1"} {"b.o" "no object"})) 1]])))
+
+(defn- refusal [f] (try (f) "nothing" (catch arbace.lang.ExceptionInfo e (arbace.core/name (or (:makefile/refused (ex-data e)) "?")))))
+
+(def ^:private mutants
+  ;; the rule, the source's file, its words, what stands in their place
+  [["a variable of one target kept for those that need it alone" "makefile" "(swap! m merge was) [own others]" "(swap! m merge was) [own own]"]
+   ["a private variable everybody's" "makefile" "(contains? (:before (first %)) \"private\")" "(contains? (:before (first %)) \"nothing\")"]
+   ["the target's `:=` expanded where it is asked" "makefile" "op) v (valued m nil op v))" "op) v v)"]
+   ["the pattern of these targets alone taken for a file" "makefile" "k (assoc :static (first (files (subs needs 0 k))))" "nil identity"]
+   ["what stands behind | among a rule's needs" "makefile" "needs (all :needs)]" "needs (into (all :needs) (all :after))]"]
+   ["the longest stem's pattern first" "makefile" "(sort-by #(count (second %)) (for [r (:patterns ix)" "(sort-by #(- (count (second %))) (for [r (:patterns ix)"]
+   ["no pattern behind a pattern" "makefile" "(or (known? %) (implied m % (conj used r)))" "(known? %)"]
+   ["`./` before a name another file" "makefile" "(str/replace % #\"^(?:\\./+)+(?=.)\" \"\") (words s))" "(identity %) (words s))"]
+   ["VPATH not looked at" "makefile" "(str/split (value m {} \"VPATH\") #\"[:\\s]+\")" "[]"]
+   ["a blank before what is added to nothing" "makefile" "(= \"\" old) v " "false v "]
+   ["an override as any other" "makefile" "(and (kept? old) (not over?))" "(kept? old)"]
+   ["the list of makefiles forgotten" "makefile" "{:value (str (:value v) \" \" f)}" "{:value (str (:value v))}"]
+   ["a stem's needs behind the others" "makefile" "(vec (concat (when-not it" "(vec (#(concat %2 %1) (when-not it"]
+   ["an unexported name sent on" "makefile" "(before \"unexport\") (swap! m update :exports #(reduce disj (or % #{}) ns))" "(before \"unexport\") nil"]
+   ["the exported value as it is written" "kmake" "{:value (makefile/expand m (str \"$(\" n \")\"))}" "{:value (str (get-in @m [:vars n :value]))}"]
+   ["the environment a makefile's own" "kmake" "(assoc v :from \"environment\" :lazy true)" "(assoc v :lazy true)"]
+   ["what the environment says as `:=`'s" "kmake" "(assoc v :from \"environment\" :lazy true)" "(assoc v :from \"environment\")"]
+   ["the command line's variables not sent on" "kmake" "all (into (or (:command by) {}) given)" "all (into {} given)"]
+   ["what a make was told not in MAKEFLAGS" "kmake" "(when (seq all) (str \" -- \"" "(when nil (str \" -- \""]
+   ["an option the program refuses taken" "kmake" "(str/trim (str program)) flags) opt (str other))" "(str/trim (str program)) flags) opt opt)"]
+   ["a name with a dot before it the first goal" "kmake" "#\"^\\.[^/]*$|%\"" "#\"%\""]
+   ["a check's mark waited for" "kmake" "(into ts (without (:needs (rs t)))) ts)" "ts ts)"]
+   ["the second file of one recipe made again" "kmake" "(concat also (when-let" "(concat nil (when-let"]
+   ["what begins with a word that only says or asks writes nothing" "kmake" "(quiet? (:line d))" "(re-matches #\"(?s):?|(?:echo|mkdir -p|test|\\[|if \\[) .*|ln -.*|rm -f [\\w./-]+\" (:line d))"]
+   ["what stands behind `&&` not looked at" "kmake" "&&|\\|\\|\" #(if" "&&.*|\\|\\|.*\" #(if (= % %) \"\" %) #_(if"]
+   ["a line behind the first dropped" "kmake" "(fnil conj []) [(or nm c) c]" "(fnil into []) []"]
+   ["what stands beside a call of Kbuild's dropped" "kmake" "(for [l (str/split-lines t)] {:line" "(for [l (when alone? (str/split-lines t))] {:line"]
+   ["getconf's answer not asked by its name" "kmake" "(told [:getconf n])" "(told [:getconf \"ARG_MAX\"])"]
+   ["what is said when pkg-config has none not looked at" "kmake" "(if (and (= a :none) e) e (if" "(if (and (= a :none) false) e (if"]
+   ["the word within a word found" "kmake" "(str \"(?<!\\\\w)\" (java.util.regex.Pattern/quote w) \"(?!\\\\w)\")" "(java.util.regex.Pattern/quote w)"]
+   ["lines counted from 0" "kmake" "(str f \":\" (inc (long i)) \":\" l)" "(str f \":\" i \":\" l)"]
+   ["lines that touch taken for groups of their own" "kmake" "(partition-by #(some? (re-find re (second %)))" "(map list"]
+   ["the first file found lost" "kmake" "(str/join \" \" (found k d2" "(#(str/join \" \" (rest %)) (found k d2"]
+   ["nothing in the build's own directory" "kmake" "in (plain d) in (if (= in \"\") \"\" (str in \"/\")) at" "in (str (plain d) \"/\") at"]
+   ["what find leaves out not looked at" "kmake" "(not (and not-re (re-matches not-re n)))" "true"]
+   ["a pattern's `[...]` as it stands" "kmake" "(and (str/starts-with? t \"[\") (> (count t) 1))" "false"]
+   ["a name's first dot fits the shell's `*`" "kmake" "(if (and first? (not all?)) \"(?!\\\\.)\" \"\")" "\"\""]
+   ["the machine's name as it is, whatever sed makes of it" "kmake" "(str es)" "(str nil)"]
+   ["the linker asked without its flags" "kmake" "(makefile/expand m \"$(KBUILD_LDFLAGS)\")" "\"\""]
+   ["the assembler's other word lost" "kmake" "$(KBUILD_AFLAGS)\")) opt (str other))" "$(KBUILD_AFLAGS)\")) opt \"\")"]
+   ["without a Rust compiler the word asked for" "kmake" "(str (nth as 3 \"\"))" "(str (nth as 2 \"\"))"]
+   ["a module's file with its .o" "kmake" "(subs % 0 (- (count %) 2)) \".mod.c\"" "% \".mod.c\""]
+   ["no version is as good as all" "kmake" "(if (and (seq want) (empty? differ)" "(if (and (empty? differ)"]
+   ["a file's path from the build's directory" "kmake" "(when-not (makefile/rule m %) (makefile/located m %))" "nil"]])
+
+(defn- one "The text a makefile of these lines gives $(x), with the state's world WORLD." [world & ls]
+  (let [m (makefile/state {} world)] (makefile/run-lines m ls) (makefile/expand m "$(x)")))
+
+(def ^:private small
+  ;; a walk written down: a unit, a program for the host and its object, a header a makefile writes, a check's mark
+  {"u.o" {:command "cc -D__KERNEL__ -c -o u.o S/u.c" :needs #{"S/u.c" "t.h"} :before #{".mark" "h.h" "tool"}} ".mark" {:command "sh S/look.sh" :needs #{"m.h" ".deeper"} :before #{}} ".deeper" {:command "sh S/more.sh" :needs #{"n.h"}}
+   "tool" {:command "/x/gcc -o tool tool.o" :needs #{"tool.o"}} "tool.o" {:command "gcc -c -o tool.o S/tool.c" :needs #{"S/tool.c"}} "h.h" {:text (delay "echo x") :needs #{"t.s"} :before #{"q.h"}}
+   "gen.c" {:command "gen > gen.c" :unrecorded true :needs #{} :then [["lock" "gen --lock"]]} "gen.h" {:with "gen.c"}})
+(defn- listed [walk makes] (update-vals (kmake/records {:records walk} makes) #(if (:listed %) (assoc % :listed (set @(:listed %))) %)))
+(def ^:private small-lists
+  {"u.o" {:command "cc -D__KERNEL__ -c -o u.o S/u.c" :listed #{"S/u.c" "t.h" "h.h" "m.h" "n.h"}} ".mark" {:command "sh S/look.sh" :listed #{"m.h" ".deeper"}} ".deeper" {:command "sh S/more.sh" :listed #{"n.h"}}
+   "tool" {:command "/x/gcc -o tool tool.o" :listed #{}} "tool.o" {:command "gcc -c -o tool.o S/tool.c" :listed #{"S/tool.c"}} "gen.c" {:command "gen > gen.c; gen --lock" :listed #{}} "gen.h" {:with "gen.c"}})
+
+(defn -main [root]
+  (let [dir (str root "/test/asm/kmake") want (slurp (str dir "/want.txt")) bad (atom 0) fail (fn [& xs] (swap! bad inc) (println (str "FAIL kmake-check " (str/join xs))))
+        tried (fn [f] (try (f) (catch Throwable e (str "threw " (or (ex-message e) e))))) got (fn [] (tried #(said dir (walked dir))))
+        dir2 (str root "/test/asm/kmake-lines") wrote-want (wrote dir2 (slurp (str dir2 "/want.txt")))
+        by-call (fn [] (let [{:keys [command then]} (get-in (walked dir :texts {(str dir "/Makefile") (first beside)}) [:records "a.txt"])] (cons command (map second then))))
+        rows (fn [] (tried #(doall (answered dir dir2))))
+        lines (fn [] (tried #(and (as-written? (wrote dir2) wrote-want) (= (by-call) (second beside)) (every? (fn [[_ a b]] (= a b)) (rows)))))
+        top (fn [text] #(walked dir :texts {(str dir "/Makefile") text})) answer (fn [q] #(walked dir :answers (dissoc known q)))
+        refusals [["a probe without an answer" (answer [:cc "-bad"]) :probe] ["a goal no rule makes" #(walked dir :goals ["nothing"]) :missing]
+                  ["the shell's word asked for" #(one {:shell (fn [c] (kmake/shells {:answers {}} c))} "x := $(shell ls)") :shell] ["what a program of the host says" #(one {:shell (fn [c] (kmake/shells {:answers {}} c))} "x := $(shell getconf WHAT)") :probe]
+                  ["the text of a file nobody knows" (top "x := $(file < include/config/auto.conf.cmd)$(file < .config)\nall: ; echo $(x)\n") :text] ["a make among other commands" (top "all: ; if true; then $(MAKE) x; fi\n") :make]
+                  ["a program tried" (top "all: ; $(call if_changed,x)\ncmd_x = $(call try-run,cc x,a,b)\n") :probe] ["rules of `::`, each for itself" (top "all: x\nx:: a ; echo one\nx:: b ; echo two\na b: ;\n") :rules]
+                  ["a makefile that isn't there" (top "all: ; $(MAKE) -f none.mk\n") :include]
+                  ["vpath" #(one {} "vpath %.c there") :line] ["a text nobody makes" #(listed small (constantly nil)) :text]
+                  ["a second step of a unit" #(listed (assoc-in small ["u.o" :then] [["versions" "x"]]) #{"h.h"}) :then] ["a value refused, called" #(one {} "y := $(guile 1)" "x = $(call y,1)") :function]]
+        source (into {} (for [f ["makefile" "kmake"]] [f (slurp (str root "/arbace/asm/" f ".ae"))])) all (got)]
+    (when (not= all want) (doseq [[a b] (take 6 (remove (fn [[a b]] (= a b)) (map vector (concat (str/split-lines want) (repeat nil)) (concat (str/split-lines all) [nil]))))] (fail "make: " a "\n                    ours: " b)))
+    (let [got (wrote dir2)] (when-not (as-written? got wrote-want) (doseq [[a b] (take 6 (remove (fn [[[t c :as a] [fs d :as b]]] (and a b (= c d) (or (nil? t) (fs t)))) (map vector (concat got (repeat nil)) (concat wrote-want [nil]))))] (fail "lines that write, make: " (pr-str b) "\n                    ours: " (pr-str a)))))
+    (when (not= (by-call) (second beside)) (fail "beside a call: " (pr-str (by-call))))
+    (let [rs (rows)] (if (string? rs) (fail "what programs answer: " rs) (doseq [[what a b] rs :when (not= a b)] (fail what ": " (pr-str a) ", not " (pr-str b)))))
+    (let [got (listed small #{"h.h"})] (doseq [k (into (set (keys got)) (keys small-lists)) :when (not= (got k) (small-lists k))] (fail "the list of " k ": " (pr-str (got k)))))
+    (let [env (select-keys (:env (walked dir :env {"SAID" "outside"})) ["second" "unset" "what" "kind" "SAID"])] (when (not= env {"second" "yes" "unset" "" "SAID" "outside"}) (fail "what the first makefile exports: " (pr-str env))))
+    (when (not= "x" (:versions ((listed (assoc-in small ["u.o" :then] [["gen_symversions_c" "x"]]) #{"h.h"}) "u.o"))) (fail "a unit's symbols' versions"))
+    (when-not (= "x" (:types (get (kmake/records {:records (assoc-in small ["u.o" :then] [["btf_ko" "x"]])} #{"h.h"}) "u.o"))) (fail "a module's types behind its link"))
+    (let [x "{  echo a.o;  echo b.o; } > order" r (kmake/records {:records small :undone [["all" x] ["all" "sh S/look.sh > other"]]} #{"h.h"})]
+      (when-not (and (= x (:command (r "order"))) (nil? (r "other"))) (fail "a list a goal writes that is no file")))
+    (doseq [[what f cls] refusals :let [r (refusal f)]] (when (not= r (arbace.core/name cls)) (fail what ": refused as " r)))
+    ;; a planted fault is caught only where the rules as they are were right
+    (if (pos? (long @bad)) (fail "the controls weren't asked")
+    (doseq [[what f a b] mutants :let [s (source f)]]
+      (if (not= 1 (dec (count (str/split s (re-pattern (java.util.regex.Pattern/quote a)) -1)))) (fail "control: " what ": its words don't stand in the source once")
+          (do (load-string (str/replace s a b)) (when (and (= want (got)) (true? (lines)) (= small-lists (listed small #{"h.h"}))) (fail "control: " what ": not caught")) (load-string s)))))
+    (when (not= all (got)) (fail "the sources loaded again answer otherwise"))
+    (println (str "kmake-check: " (count (str/split-lines want)) " commands as GNU make's, " (count wrote-want) " lines that write a file, " (count (rows)) " answers, " (count refusals) " refusals, " (count mutants) " mutants: " (if (zero? (long @bad)) "ok" (str @bad " failed"))))
+    (flush) (shutdown-agents) (System/exit (if (zero? (long @bad)) 0 1))))

@@ -1,0 +1,114 @@
+(ns asm.ldr-script-check
+  "`ld -r` with a script, the build ID and the groups dissolved, for x86-64 and AArch64 (kernel-obj-read-1226; test/asm/ldr-script/README.md has the questions): arbace.asm.gldr's
+  object of each text must be all the bytes GNU ld 2.45.1 wrote, recorded as arbace.asm.gld/dump shows them. A machine whose record a text doesn't have is said to be missing.
+    check ROOT                          (bin/repr-asm limits: no host tool)
+    objects ROOT MACHINE WORK           the objects of every text, WORK/NAME/*.o; a line each: NAME and their names
+    record ROOT MACHINE NAME OBJECT     NAME's record from the file ld wrote"
+  (:require [arbace.string :as str]
+            [arbace.asm.amd64.obj :as x86]
+            [arbace.asm.arm64.obj :as a]
+            [arbace.asm.elf :as elf]
+            [arbace.asm.gld :as gld]
+            [arbace.asm.gldr :as gldr]))
+
+(def ^:private machines
+  {"x86-64" {:words ["-m" "elf_x86_64"] :object #(x86/assemble-file % {:backend (cond-> {:gas true} (re-find #"/quiet_[^/]*$" %) (assoc :used-note false))})} ; (no note of its own)
+   "arm64" {:words ["-m" "aarch64elf"] :object a/assemble-gas}})
+
+(defn- names [^String dir] (sort (for [^java.io.File f (.listFiles (java.io.File. dir)) :when (.isDirectory f)] (.getName f))))
+(defn- asked? "Whether the text in DIR is for MACHINE: the file `only` names the one it is for." [machine dir]
+  (let [f (java.io.File. (str dir "/only"))] (or (not (.exists f)) (= machine (str/trim (slurp f))))))
+(defn- read! ^bytes [^String p] (java.nio.file.Files/readAllBytes (.toPath (java.io.File. p))))
+(defn- write! [^String p ^bytes b] (.mkdirs (.getParentFile (java.io.File. p))) (with-open [o (java.io.FileOutputStream. p)] (.write o b)))
+
+(defn- objects
+  "The objects of the text in DIR for MACHINE, written into WORK; their paths."
+  [machine dir work]
+  (vec (for [f (sort (.list (java.io.File. ^String dir))) :when (str/ends-with? f ".s")
+             :let [r ((:object (machines machine)) (str dir "/" f)) p (str work "/" (str/replace f #"\.s$" ".o"))]]
+         (do (write! p (or (:bytes r) (throw (ex-info (str dir "/" f ": " (or (:error r) (:what r))) {})))) p))))
+
+(defn- joined
+  "gldr's object of OBJS by the text in DIR, by the command `ldr-record` gives ld."
+  ^bytes [machine dir work objs]
+  (let [out (str work "/ours.o") script (str dir "/link.lds")]
+    (gldr/run (concat ["-r"] (:words (machines machine)) (str/split (str/trim (slurp (str dir "/args"))) #"\s+") (when (.exists (java.io.File. script)) ["-T" script]) ["-o" out] objs))
+    (read! out)))
+
+(def ^:private controls
+  ;; the rule, its var, what stands in its place, the text that must tell
+  [["a section behind the first of its kind" #'gldr/behind (fn [_] (fn [l _ _ key] (inc (.indexOf ^java.util.List l key)))) "memo"]
+   ["a note behind every other" #'gldr/note-place (fn [_] (fn [l notes _] (inc (long (last (keep-indexed (fn [i k] (when (notes k) i)) l)))))) "memo"]
+   ["the relocations of what is left out kept as nothing" #'gldr/relocs-of (fn [f] (fn [file s void? shown] (f file s (constantly false) (when shown (fn [r] (if (void? file r) [(:offset r) 0 0 0] (shown r))))))) "void"]
+   ["0 in .debug_ranges too" #'gld/left-out-value (fn [_] (constantly 0)) "void"]
+   ["debugging information as what else isn't loaded" #'gld/debug-section? (fn [_] (constantly false)) "kinds"]
+   ["bytes of a script always code" #'gldr/by-name (fn [_] [[#".*" 6]]) "bytes"]
+   ["gaps of zeros" #'gldr/gap-of (fn [_] (constantly nil)) "gaps"]
+   ["properties all of one kind" #'gldr/property-kind (fn [_] (constantly :and)) "agreed"]
+   ["what one file needs dropped with the rest" #'gldr/property-kind (fn [f] (fn [t] (if (= :or (f t)) :both (f t)))) "silent"]
+   ["one note a section" #'gldr/properties (fn [f] (fn [^bytes d] (when (= (alength d) (+ 16 (gld/u d 4 4))) (f d)))) "two-notes"]
+   ["one feature a file for AArch64" #'arbace.asm.gld-arm64/features (fn [f] (fn [ns] (f (mapv (fn [^bytes d] (java.util.Arrays/copyOfRange d (- (alength d) 32) (alength d))) ns)))) "paired"]
+   ["records as they come, not as what they speak of" #'gldr/followed (fn [_] (fn [o _ _] o)) "follow"]
+   ["a digest of the whole file" #'gld/own-id (fn [_] (fn [^bytes b _] (.digest (java.security.MessageDigest/getInstance "SHA-1") b))) "seal"]
+   ["sections to be kept with the others of their name" #'gldr/retained? (fn [_] (constantly false)) "kept"]
+   ["a header that never says GNU's" #'gldr/gnu-marked? (fn [_] (constantly false)) "kept-placed"]
+   ["a counter that one the script doesn't name leaves alone" #'gldr/counter-behind (fn [f] (fn [o at size dot] (if (:items o) (f o at size dot) dot))) "places"]
+   ["a counter that a section without an input moves" #'gldr/counter-behind (fn [_] (fn [_ at size _] (+ (long at) (long size)))) "places"]
+   ["a counter that begins anew behind each" #'gldr/counter-behind (fn [_] (constantly 0)) "places"]
+   ["a counter that stands still before a section left out" #'gldr/moves (fn [f] (fn [ss] (some-> (f ss) (dissoc "empty")))) "places"]
+   ["a counter aligned as a place in its section, not as an address" #'arbace.asm.ldscript/align-up (fn [f] (fn [v a] (if (= a 48) (+ 0x100 (long (f (- (long v) 0x100) a))) (f v a)))) "places"]])
+
+(defn- other-places
+  "How a join ends by scripts with places that ours doesn't build: [ENDS WANTED]."
+  [base work]
+  (let [os (objects "x86-64" (str base "places") work) t (str work "/other.lds")
+        end (fn [text] (spit t text) (try (gldr/run (concat ["-r" "-m" "elf_x86_64" "-T" t "-o" (str work "/other.o")] os)) :built (catch arbace.lang.ExceptionInfo e (:gld/refused (ex-data e)))))
+        all "code : { *(warm.*) } fixed : { *(still) } rows : { *(row.*) %s } room : { *(room.*) } "
+        in (fn [x more] (end (str "SECTIONS { . = ALIGN(4); " (str/replace all "%s" x) more " }")))]
+    [[(in "" "") (in "seven = 7;" "") (in ". = 1;" "") (in "PROVIDE(p = .);" "") (in "BYTE(1)" "") (in "" "more : { . = . + 8; }") (in "" "outside = .;") (in "" "high 0x1000 : { *(late) }")
+      (in "" ".rodata : { *(late) }") (in "enter = .;" "") (in "" "twice : { a = .; a = .; }") (end "SECTIONS { . = ALIGN(4); rows : { *(row.*) } }")]
+     [:built :script :script :script :script :script :script :script :script :script :script :orphan]]))
+
+(defn- kept-orphans
+  "How a join ends whose script doesn't name sections of one name, one to be kept (SHF_GNU_RETAIN), one not: ld keeps them apart, ours refuses."
+  [base work]
+  (let [os (objects "arm64" (str base "kept") work) t (str work "/orphans.lds")]
+    (spit t "SECTIONS { .text 0 : { *(.text) } .rodata 0 : { *(.rodata) } .data 0 : { *(.data) } .bss 0 : { *(.bss) } }")
+    (try (gldr/run (concat ["-r" "-m" "aarch64elf" "-z" "noexecstack" "-T" t "-o" (str work "/orphans.o")] os)) :built (catch arbace.lang.ExceptionInfo e (:gld/refused (ex-data e))))))
+
+(defn- shed
+  "What `ld -r -S` makes of the text DIR's objects, their debugging sections marked as compressed (SHF_COMPRESSED), which they aren't: left out unread, they make no difference. [AS THEY ARE, MARKED]."
+  [machine dir work]
+  (let [os (objects machine dir work)
+        made (fn [] (let [out (str work "/shed.o")] (gldr/run (concat ["-r" "-S"] (:words (machines machine)) ["-o" out] os)) (vec (read! out))))
+        plain (made)]
+    (doseq [p os :let [b (read! p) o (elf/read-object b)] s (:sections o) :when (and (gld/debug-section? (:name s)) (= elf/SHT_PROGBITS (:type s)))]
+      (gld/put! b (+ (long (:shoff (:header o))) (* 64 (long (:index s))) 8) (bit-or (long (:flags s)) 0x800) 8) (write! p b))
+    [plain (try (made) (catch Exception e (str e)))]))
+
+(def ^:private objects-wanted "How many objects check has to compare: a folder that is gone is a fault." 41)
+
+(defn check [root]
+  (let [base (str root "/test/asm/ldr-script/") bad (atom 0) fail (fn [& xs] (swap! bad inc) (println (str "FAIL ldr-script " (str/join xs))))
+        cases (vec (for [m (sort (keys machines)) n (names base) :when (asked? m (str base n)) :let [f (java.io.File. (str base n "/ld-" m ".txt")) work (str root "/.tmp/repr-asm/ldr-script/" m "/" n)]]
+                     (if (.exists f) {:machine m :name n :want (str/split-lines (slurp f)) :work work :objs (objects m (str base n) work)} (do (fail m " " n ": no record of ld's") nil))))
+        cases (filterv some? cases)
+        differ (fn [{:keys [machine name want work objs]}] (try (gld/differences (gld/dump (joined machine (str base name) work objs)) want) (catch arbace.lang.ExceptionInfo e [(str "ends: " (ex-message e))])))]
+    (when (not= objects-wanted (count cases)) (fail (count cases) " objects to compare, not " objects-wanted))
+    (doseq [c cases :let [ds (differ c)] :when (seq ds)] (fail (:machine c) " " (:name c) ": " (count ds) " lines differ (< ours, > ld's)\n  " (str/join "\n  " (take 12 ds))))
+    (doseq [[what v f n] controls c cases :when (= n (:name c))]
+      (when-not (with-redefs-fn {v (f @v)} #(try (seq (differ c)) (catch Exception _ true))) (fail "control: " what ": not caught by " n " for " (:machine c))))
+    (doseq [m (sort (keys machines)) :let [[a b] (shed m (str base "void") (str root "/.tmp/repr-asm/ldr-script/" m "/shed"))]]
+      (when-not (= a b) (fail m " -S: a compressed debugging section isn't left out unread" (when (string? b) (str ": " b)))))
+    (let [end (kept-orphans base (str root "/.tmp/repr-asm/ldr-script/arm64/orphans"))] (when (not= :section-flags end) (fail "sections of one name to be kept and not, which the script doesn't name: " end)))
+    (let [[ends want] (other-places base (str root "/.tmp/repr-asm/ldr-script/x86-64/other-places"))] (when (not= want ends) (fail "scripts with places, not built: " ends)))
+    (println (str "repr-asm limits: ld -r with a script: " (count cases) " objects of GNU ld's, " (count controls) " rules altered: " (if (zero? (long @bad)) "ok" (str @bad " failed"))))
+    (zero? (long @bad))))
+
+(defn -main [verb root & [machine a b]]
+  (let [base (str root "/test/asm/ldr-script/")
+        ok (case verb
+             "check" (check root)
+             "objects" (do (doseq [n (names base) :when (asked? machine (str base n))] (println (str/join " " (cons n (map #(last (str/split % #"/")) (objects machine (str base n) (str a "/" n))))))) true)
+             "record" (do (spit (str base a "/ld-" machine ".txt") (str (str/join "\n" (gld/dump (read! b))) "\n")) true))]
+    (flush) (shutdown-agents) (when-not ok (System/exit 1))))

@@ -62,6 +62,7 @@
     ^{:line 60 :tag (map uint64 (* codePage)) :doc "pages are the decoded instructions by page (queue 315, a64i's of queue 303: an array a page by the instruction's\noffset, each entry's bytes compared with the page's at every fetch), cross those that cross a page's end by address (their\nbytes on both pages compared at every fetch: no page's array holds them), fpage the page of the last fetch plus 1 (0: none),\nfgen the address space's Gen then, fbytes its bytes and fents its array: a fetch in the same page while Gen is unchanged\nneeds no lookup\n"} pages ^{:tag (map uint64 (* cached))} cross ^uint64 fpage ^uint64 fgen ^{:tag (slice byte)} fbytes ^{:tag (* codePage)} fents
     ^{:line 61 :tag (array 15 byte)} fetch
     ^{:line 62 :tag uint64} next ; the address after the instruction executing
+    ^{:tag uint64 :doc "lockAt and lockEnd are where the lock prefix just executed began and ended (lockPrefix); lockEnd 0: none was\n"} lockAt ^uint64 lockEnd
 
     ^{:line 64 :tag (func [^uint64 n ^{:tag (array 6 uint64)} args] [int64 bool]) :doc "SysHook, when set, answers a system call before the kernel (the lockstep's world list): handled, with its result\n"} SysHook
 
@@ -85,6 +86,8 @@
     ^{:tag (slice sigInfo) :doc "notes are the signals crt delivered whose frames are still to be made, the first the lowest frame (Framed)\n"} notes
     ^{:tag (* emu/Exited) :doc "sigEnd is the end of the program that crt met (ended); nil: none\n"} sigEnd
 
+
+    ^{:tag (* Sys) :doc "Sys is the supervisor's state of a machine that runs a kernel (sys.go); nil: a Linux process\n"} Sys
 
     ^{:line 84 :tag (slice uint64) :doc "Cover counts each instruction ID executed (nil: not counted; the driver's run --coverage)\n"} Cover))
 
@@ -139,6 +142,9 @@
 
 
 ^{:go/end 140} (go/method raise "raise raises signal sig (a fault: delivered to its handler, else the run's end), with its siginfo by the signal's kind:\nSIGFPE a divide error (#DE, FPE_INTDIV, the instruction's address), SIGILL an invalid opcode (#UD, ILL_ILLOPN), SIGTRAP a\nbreakpoint (#BP, SI_KERNEL), SIGSEGV a general protection fault (#GP, SI_KERNEL) unless the caller says a page fault.\n" ^int [^{:tag (* CPU)} c ^int sig ^uint64 addr ^string reason]
+  (when (!= (.-Sys c) nil)
+    (return (.raise (.-Sys c) sig reason)))
+
   (set! (values (.-Signal c) (.-SigAddr c) (.-Reason c)) (values sig addr reason))
   (switch sig
     (case [SIGFPE]
@@ -156,11 +162,15 @@
 
 
 ^{:go/end 159} (go/method pageFault "pageFault raises SIGSEGV for an access at addr of the kind (emu's FaultRead, FaultWrite, FaultFetch): #PF, si_code\nSEGV_MAPERR for an unmapped page, SEGV_ACCERR for a protected one; the error code's present, write, user and fetch bits.\n" ^int [^{:tag (* CPU)} c ^uint64 addr ^uint8 kind ^string reason]
+  (when (!= (.-Sys c) nil)
+    (return (.pageFault (.-Sys c) addr kind)))
+
   (set! (values (.-Signal c) (.-SigAddr c) (.-Reason c)) (values SIGSEGV addr reason))
   (let [(values code e) (values (conv int32 1) (conv uint64 4))]
     (when (.Mapped (.-AS c) addr 1) ; SEGV_ACCERR by the mapping, PROT_NONE's too; #PF's P bit by the page
       (set! code 2))
-    (when (!= (bit-and (.Perm (.-AS c) addr) 7) 0)
+    ;; past the user's addresses the kernel says P whatever is there: a program is not to learn what is mapped (its TASK_SIZE_MAX)
+    (when (or (!= (bit-and (.Perm (.-AS c) addr) 7) 0) (>= addr 0x7ffffffff000))
       (set! e bit-or 1))
 
     (switch kind
@@ -213,7 +223,7 @@
           (when [e (aget (.-cross c) rip)] (and (!= e nil) (<= (conv int (.-Len (.-in e))) n) ^:go/paren (or injWord (bytes/Equal (subslice buf _ (.-Len (.-in e))) (subslice (.-b e) _ (.-Len (.-in e))))))
             (return (.-in e) stepOK))))
 
-      (let [(values in r) (Decode buf false)]
+      (let [(values in r) (.decode c buf)]
         (switch r
           (case [DecOK]
             (when (> (conv int (.-Len in)) n)
@@ -239,6 +249,13 @@
             (return nil (.raise c SIGILL rip (fmt/Sprintf "invalid instruction % x at %#x" (subslice buf _ (min n 4)) rip)))))
 
         (bind in)
+        (when (!= (.-Sys c) nil)
+          (let [(values whole st) (.sysInst c in buf n rip)]
+            (when (== whole nil)
+              (return nil st))
+            (set! in whole)
+            (guard in)))
+
         (do (let [ne (addr (lit cached :in in))]
             (copy (subslice (.-b ne)) (subslice buf _ (.-Len in)))
             (if (or (<= (+ o (conv uint64 (.-Len in))) 4096) injCross)
@@ -337,7 +354,14 @@
       (return r))
 
     (set! (.-next c) (+ (.-RIP c) (conv uint64 (.-Len in))))
-    (set! r ((.-exec in) c in))
+    (if (== (.-lockEnd c) 0)
+      (set! r ((.-exec in) c in))
+      (let [end (.-lockEnd c)]
+        (set! r ((.-exec in) c in))
+        (when (and (== r stopSignal) (== (.-RIP c) end)) ; the instruction begins at its lock prefix
+          (set! (.-RIP c) (.-lockAt c)))
+        (when (== (.-lockEnd c) end)
+          (set! (.-lockEnd c) 0))))
     (when (== r stepOK)
       (inc! (.-Steps c))
       (when (!= (.-Cover c) nil)
@@ -484,7 +508,39 @@
 
 
 
-^{:go/end 404} (go/method fault "fault is a memory access's fault: SIGSEGV at the address.\n" ^int [^{:tag (* CPU)} c ^uint64 addr]
+(go/func canonical "canonical reports whether bits 63 to 47 of the address are all the same (four-level paging, x86i's model).\n" ^bool [^uint64 a]
+  (== (conv uint64 (>> (<< (conv int64 a) 16) 16)) a))
+
+(go/method gp "gp raises what an access outside the canonical addresses does: no page table is walked, so no page fault but #GP, or #SS through the
+stack segment, of the error code 0; Linux gives SIGSEGV or SIGBUS with SI_KERNEL and the address 0, and CR2 stays.\n" ^int [^{:tag (* CPU)} c ^bool stack ^string reason]
+  (when stack
+    (when (!= (.-Sys c) nil)
+      (return (.fault (.-Sys c) 12 0 true)))
+    (set! (values (.-Signal c) (.-SigAddr c) (.-Reason c)) (values SIGBUS 0 reason))
+    (.setInfo c 0x80 0 12 0 0)
+    (return stopSignal))
+  (.raise c SIGSEGV 0 reason))
+
+(go/method hole "hole says of the access of the instruction at RIP that failed at addr whether any byte of it is outside the canonical addresses, and
+whether it went through the stack segment: a memory operand whose base is RSP or RBP and whose segment is not FS or GS (64-bit mode ignores
+the others), or no operand's, at RSP (push, pop, call, ret) or leave's at RBP. Asked at a fault alone. The operand's size is the whole access's; an
+access at RSP that lies across the end of the lower half is judged by the byte that failed.\n" [^{:tag (* CPU)} c ^uint64 addr] :results [^bool out ^bool stack]
+  (let [(values in _) (.decodeAt c (.-RIP c))]
+    (when (!= in nil)
+      (range [i _ (.-Ops in)]
+        (let [o (addr (aget (.-Ops in) i))]
+          (when (== (.-K o) OMem)
+            (let [a (.ea c in o)
+                  n (conv uint64 (max (.-Size o) 1))]
+              (when (< (- addr a) n)
+                (return (or (not (canonical a)) (not (canonical (- (+ a n) 1))))
+                        (and (or (== (.-Base o) 4) (== (.-Base o) 5)) (!= (.-Seg o) 5) (!= (.-Seg o) 6)))))))))
+    (return (not (canonical addr)) (or (< (+ (- addr (aget (.-R c) 4)) 16) 32) (and (!= in nil) (== (.-Mnem in) "leave"))))))
+
+
+^{:go/end 404} (go/method fault "fault is a memory access's fault: SIGSEGV at the address, a page fault's; or outside the canonical addresses (hole).\n" ^int [^{:tag (* CPU)} c ^uint64 addr]
+  (when [(values out stack) (.hole c addr)] (and out (not injHole))
+    (return (.gp c stack (fmt/Sprintf "access at %#x, not canonical" addr))))
   (.pageFault c addr (.-FaultKind (.-AS c)) (fmt/Sprintf "access at %#x" addr)))
 
 
@@ -504,6 +560,21 @@
         (return v ok))))
 
   (panic (+ "x86i: load of operand kind " (fmt/Sprint (.-K o)))))
+
+
+(go/method alter "alter reads an operand that the instruction writes, too: a page that isn't there is asked for as one to be written, though the read comes first.\n" [^{:tag (* CPU)} c ^{:tag (* Inst)} in ^{:tag (* Opnd)} o ^uint8 size] :results [uint64 bool]
+  (when (!= (.-K o) OMem)
+    (return (.load c in o size)))
+
+  (let [a (.ea c in o)
+      (values v ok) (.Read (.-AS c) a (conv int size))]
+    (when (and (not ok) (.Probe (.-AS c) a (conv int size))) ; it can be written and not read: the read's own fault again
+      (set! (values v ok) (.Read (.-AS c) a (conv int size))))
+
+    (when (not ok)
+      (.fault c (.-FaultAddr (.-AS c))))
+
+    (return v ok)))
 
 
 
@@ -558,6 +629,7 @@
 (go/var ^{:tag uint8 :doc "injection (X86I_INJECT=FAMILY:FLAG, the negative controls' fault): after each instruction of the family, the flag flipped\n"} injFam)
 
 (go/var ^{:tag bool :doc "injEnd (X86I_INJECT=signal:end, emu-signals-1224): the lockstep drops the end that a signal to the process itself gives x86i,\nwhich then runs on: the judge must say so.\n"} injEnd)
+(go/var ^{:tag bool :doc "injHole (X86I_INJECT=fault:page, x86i-sicode-1226): an access outside the canonical addresses is a page fault, as before that branch.\n"} injHole)
 (go/var ^{:tag bool :doc "LoaderInject, when set, alters x86i's own stack for the loader's judge (the negative control X86I_INJECT=loader:random).\n"} LoaderInject)
 (go/var ^uint64 injBit)
 
@@ -581,6 +653,9 @@
     (return nil))
   (when (== spec "signal:end")
     (set! injEnd true)
+    (return nil))
+  (when (== spec "fault:page")
+    (set! injHole true)
     (return nil))
   (when (== spec "rsqrt:table")
     (set! injRsqrtTable true)

@@ -1,0 +1,3035 @@
+(in-ns 'go.arbace.twin) (go/file "judge.go" :imports [
+
+
+    ^{:line 4} [bytes "bytes"]
+    ^{:line 5} [cmp "cmp"]
+    ^{:line 6} [elf "debug/elf"]
+    ^{:line 7} [binary "encoding/binary"]
+    ^{:line 8} [fmt "fmt"]
+    ^{:line 9} [io "io"]
+    ^{:line 10} [maps "maps"]
+    [fnv "hash/fnv"]
+    ^{:line 11} [os "os"]
+    ^{:line 12} [slices "slices"]
+    ^{:line 13} [sort "sort"]
+    ^{:line 14} [strconv "strconv"]
+    ^{:line 15} [strings "strings"]])
+
+
+;; The judge: for the functions whose signatures it is given, what each was called with, what it returned and what it stored, the one build's
+;; against the other's. A line of the file of signatures is NAME RESULT [ARGUMENT...], each a type: p a pointer, b a truth value, u8 u16 u32 u64
+;; an integer of either sign, - nothing (a function without a result; an argument not to be compared), a structure in registers its words.
+;; # a comment. A line of a name alone is a function of the same units that is not judged: its stores are the units' own.
+;;
+;; What it stored is taken from the machine's record of stores between its entry and its return, its callees' among them: each byte outside
+;; their own frames, as it stands at the return; one that a build does not store at all counts where the other's store changed it, so neither a
+;; store's width nor one that changes nothing matters. A place is a symbol of the image and an offset, an object of the callers' stack by the
+;; argument that leads to it, or an address; other programs' stacks are left out.
+;;
+;; The same in two builds, by rule, though the numbers differ: an address of the image, by its symbol, or, but in data that is written, by
+;; what stands there; an address of a stack; a distance to a place of the image, from where it is stored or from the image's start; the digits of an image's address in a text; the flags as pushf saved them, but for the arithmetic ones; the address of
+;; a page fault, by its page; a place in the code noted with the distance of the call there, and that call kept as data beside it, by the function it
+;; goes to; an entry of a table of pages and a gate for an interrupt, by the thing of the image that it leads to; a place in the code that a constant is filled in at, by the constant, which every such place has; the same place in a table between two marks of
+;; the linker's, whatever entry stands there; an argument neither build's code reads; a variable that the other image has not, by its name; a call or a jump written into the code, by where it goes, and the
+;; place of a static call, by whose it is; what is left in a variable that the other image's compiler took apart (NAME.0, NAME.1), by the one place in it that each
+;; part can stand for in every call so far; how many entries a table has that is sorted; and, stored by other code than the units', another slot of one table of
+;; the image (a hash of an address), and how large a result of strcmp, strncmp or memcmp is, but not its sign; or given as an argument beside an address of the image, another in each. An address where a variable without a size stands
+;; is that variable's too, whatever follows it. The memory of the start (__init_begin to __init_end), once free_initmem has given it back and returned, by how far in,
+;; for stores and addresses; and what is stored at a place without a name in a section without contents, or between sections, by that alone. What is left at another place without a name is counted.
+
+(go/type signature (struct
+    ^{:line 40 :tag string} name
+    ^{:line 41 :tag string} ret
+    ^{:line 42 :tag (slice string)} args
+    ^{:tag (slice uint64)} sizes)) ; of what each pointer leads to (p40: 40 bytes), 0 where the file doesn't say
+
+
+^{:go/end 72} (go/func readSignatures [^string file] :results [(map string (* signature)) error]
+  (let [(values b err) (os/ReadFile file)]
+    (when (!= err nil)
+      (return nil err))
+
+    (let [out (lit (map string (* signature)))]
+      (range [i l (strings/Split (conv string b) "\n")]
+        (set! (values l _ _) (strings/Cut l "#"))
+        (let [f (strings/Fields l)]
+          (when (== (len f) 0)
+            (continue))
+
+          (when (== (len f) 1)
+            (aset out (aget f 0) (addr (lit signature :name (aget f 0) :ret "?")))
+            (continue))
+
+          (let [sizes (make (slice uint64) (- (len f) 2))]
+            (range [i t (subslice f 2)]
+              (when [(values n err) (strconv/ParseUint (strings/TrimPrefix t "p") 10 32)] (and (== err nil) (strings/HasPrefix t "p"))
+                (set! (values (aget f (+ i 2)) (aget sizes i)) (values "p" n))))
+
+            (range [_ t (subslice f 1)]
+              (when (not (strings/Contains " p b u8 u16 u32 u64 - " (+ " " t " ")))
+                (return nil (fmt/Errorf "%s:%d: the type %q" file (+ i 1) t))))
+
+
+            (aset out (aget f 0) (addr (lit signature :name (aget f 0) :ret (aget f 1) :args (subslice f 2) :sizes sizes))))))
+
+      (when (== (len out) 0)
+        (return nil (fmt/Errorf "%s: no signature" file)))
+
+      (return out nil))))
+
+
+
+
+(go/type value "value is an argument or a result as the two builds can share it: a number; a place on the caller's stack, whose frames differ; or an\naddress of the image, by the symbol it lies in or by what stands there.\n" (struct
+    ^{:line 77 :tag uint64} v
+    ^{:line 78 :tag string} sym ; the symbol and offset
+    ^{:line 79 :tag string} text ; what an address of the image points at
+    ^{:line 80 :tag byte} kind ; 0 a number, 's' the stack, 'i' the image, 'd' a distance to a place of the image, 'f' flags that pushf saved, 'c' the last page fault's address, 'p' a place in the code and a call's distance from there, by the function it goes to, 'e' a table of pages' entry for a page of the image, or a gate to its code
+    ^{:line 81 :tag string} call ; where a direct call or jump of the image's code stands, the function it goes to
+    ^{:line 82 :tag uint64} far ; and its distance; of saved flags the bits that do not count
+    ^{:line 83 :tag string} bare ; the variables without a size that stand there, a space before and behind each
+    ^{:tag bool} sure ; sym is a name, with the distance into it, that each image gives to one place, and that no compiler numbered
+    ^{:line 84 :tag bool} mine)) ; sym lies in data that is written, by a name that each image gives to one place; of a stack, that it is the first or none of the kernel's
+
+
+^{:go/end 87} (go/func number ^bool [^value a] (and (!= (.-kind a) \s) (!= (.-kind a) \i)))
+
+^{:go/end 118} (go/method same ^bool [^value a ^value b]
+  (when (and (== (.-v a) (.-v b)) (number a) (number b))
+    (return true)) ; whatever either was taken for
+
+  (when (!= (.-kind a) (.-kind b))
+    (return false))
+
+  (switch (.-kind a)
+    (case [\s] ; frames are of another size; the stack is the same one, but for the first, which lies in the image
+      (return (or (== (>> (.-v a) stackBits) (>> (.-v b) stackBits)) (.-mine a))))
+    (case [\i]
+      (when (and (== (.-v a) (.-v b)) (== (.-sym a) "") (== (.-sym b) ""))
+        (return true)) ; a place without a name, or a number that looks like one: a processor's own variable's
+
+      (when (^{:inst [(slice string) string]} slices/ContainsFunc (strings/Fields (.-bare a)) ^{:go/end 103} (fn ^bool [^string n] (strings/Contains (.-bare b) (+ " " n " "))))
+        (return true))
+
+      (when (and (strings/Contains (.-bare a) " =") (strings/Contains (.-bare b) " =")) ; both numbered by the compiler, whose numbers say nothing: another content is another thing
+        (return false))
+
+      (when (and (.-mine a) (.-mine b))
+        (return (== (.-sym a) (.-sym b)))) ; two places that hold the same are two places
+
+      ;; a name decides where both have one, or where the other image has that very thing, too: what stands there says something only of things without a name
+      (when (or (.-sure a) (.-sure b) (and (!= (.-sym a) "") (!= (.-sym b) "") (not (numbered (.-sym a))) (not (numbered (.-sym b)))))
+        (return (== (.-sym a) (.-sym b))))
+
+      (return (or (and (!= (.-sym a) "") (== (.-sym a) (.-sym b))) (and (!= (.-text a) "") (== (.-text a) (.-text b))))))
+    (case [\d \p \e]
+      (return (== (.-sym a) (.-sym b))))
+    (case [\f]
+      (return (== (bit-and-not (.-v a) (.-far a)) (bit-and-not (.-v b) (.-far a)))))
+    (case [\c]
+      (return (== (>> (.-v a) 12) (>> (.-v b) 12)))))
+
+  (== (.-v a) (.-v b)))
+
+
+^{:go/end 132} (go/method String ^string [^value a]
+  (switch (.-kind a)
+    (case [\s]
+      (return (fmt/Sprintf "%#x (its stack)" (.-v a))))
+    (case [\i]
+      (let [s (.-sym a)]
+        (when (== s "")
+          (set! s "the image"))
+
+        (return (fmt/Sprintf "%#x (%s: %s)" (.-v a) s (.-text a))))))
+
+  (fmt/Sprintf "%#x" (.-v a)))
+
+
+(go/type made (struct
+    ^{:line 135 :tag int32} n ; its number
+    ^{:line 136 :tag (* signature)} sig
+    ^{:line 137 :tag (slice value)} args
+    ^{:line 138 :tag value} ret
+    ^{:line 139 :tag bool} back
+    ^{:line 140 :tag uint64} sp
+    ^{:tag uint64} cut ; where the stack begins of a program that was cut off, when an argument leads to its registers; else 0
+    ^{:tag uint64} ip ; and where in its code it was
+    ^{:tag (slice uint64)} hidden ; the words stored that are no cells, each by its address >> 3: a stack's frames left there what they hold
+    ^{:tag (map uint64 bool)} stood ; other's: the bytes that stand for one of the other call's
+    ^{:line 141 :tag int} from ; its first store in keep.stores
+    ^{:tag (slice (* shown))} shown ; of its arguments, those that lead into a caller's frame (prove); not kept with it
+    ^{:line 142 :tag (slice place)} objects
+    ^{:line 143 :tag bool} many
+    ^{:tag bool} away ; it ended while another processor had the turn, which did a part of its work: what that stored isn't here
+    ^{:line 144 :tag bool} freed ; when it returned the image had given the memory of its start back
+    ^{:line 145 :tag (slice cell)} stored
+    ^{:line 146 :tag (slice int)} sorted ; the tables sorted by what it called
+    ^{:line 147 :tag (slice string)} order ; and in which order it left them, whose bytes are not among those stored
+    ^{:line 148 :tag (map spot int)} left)) ; shares's: the first of those that lies at each place of the stack
+
+
+
+
+(go/type cell "cell is a byte stored: where, what it was and is. word is the whole aligned word there, when that counts as an address\nor as flags.\n" (struct
+    ^{:line 154 :tag uint64} at
+    ^{:line 155 :tag byte} was ^byte now
+    ^{:line 156 :tag bool} own
+    ^{:tag bool} far ; by code that ran on another stack than the one this lies in: another program's
+    ^{:tag bool} swung ; what it was, though another value stood there meanwhile: a lock taken and given back, a number raised and lowered
+    ^{:line 157 :tag byte} via ; 0; 1 where the store went by another address of the image's memory, at is the image's; 2 + n where at is a variable of processor n's, whose own address it was
+    ^{:line 158 :tag value} word))
+
+
+(go/const ^{:val 32768} manyStores (<< 1 15)) ; a function that stores more often is not compared by its stores
+
+(go/type store (struct
+    ^{:line 164 :tag uint64} at ^uint64 was ; the bytes before it
+    ^{:line 165 :tag uint8} size
+    ^{:line 166 :tag bool} own ; by the code of the units
+    ^{:tag bool} far ; into a stack, by code that ran on another
+    ^{:line 167 :tag uint64} flags)) ; what pushf stored, 0 for another store
+
+
+
+(go/type keep "keep is the stores of the judged functions that have not returned.\n" (struct
+    ^{:line 172 :tag (slice store)} stores
+    ^{:line 173 :tag (slice (* made))} open ; the calls
+    ^{:tag (map uint64 (slice (* shown)))} after ; of the calls that returned, by the stack, the places in the callers' frames where what they left still stands (prove)
+    ^{:line 174 :tag (map uint64 bool)} stacks ; where the stack pointer has been, by 16 KiB
+    ^{:line 175 :tag (array 16 uint64)} flags ; what pushf saved last
+    ^{:line 176 :tag int} nflags
+    ^{:line 177 :tag (slice uint64)} cpus ; how far each processor's variables lie from the image's
+    ^{:line 178 :tag (map uint64 uint64)} frames ; of a page of the memory that a stack lies in, the stack's address of it
+    ^{:line 179 :tag (slice byte)} spilt ; a bit for each word of the memory: what stands there was stored by a stack's own address
+    ^{:line 180 :tag (map uint64 bool)} tasks ; each task that has kept its registers or was made as a copy of one that may have
+    ^{:line 181 :tag (map uint64 bool)} regs ; the words where they are kept
+    ^{:line 182 :tag (array 2 uint64)} off ; from which byte of a task on to which
+    ^{:line 183 :tag uint64} from ; the task that is being left
+    ^{:line 184 :tag int} kept ; bytes left there by judged calls
+    ^{:tag (map uint64 (map uint64 uint64))} leads ; of a stack, the words elsewhere that lead into it, each with the place it leads to
+    ^{:tag (map uint64 string)} calls ; and how it is called
+    ^{:tag bool} away ; a call that ends now ends on another processor
+    ^{:line 185 :tag bool} freed ; the image has given the memory of its start back
+    ^{:line 186 :tag (slice byte)} shadow)) ; the machine's memory without the stores of the instruction at hand
+
+
+^{:go/end 192} (go/method enter [^{:tag (* keep)} k ^{:tag (* made)} d]
+  (set! (.-from d) (len (.-stores k)))
+  (set! (.-open k) (append (.-open k) d)))
+
+
+
+(go/method others "others keeps the shadow as the memory is, after a store of another processor: no call that is looked at has made it.\n" [^{:tag (* keep)} k ^Machine m]
+  (let [l (.Stores m)]
+    (for [i 0] (< i (len l)) (set! i + 2)
+      (for [(values a n) (values (aget l i) (aget l (+ i 1)))] (> n 0) _
+        (let [c (min (- 8 (bit-and a 7)) n)]
+          (when [b (.Page m a (conv int c))] (== (len b) (conv int c))
+            (copy (subslice (.-shadow k) (- (cap (.Memory m)) (cap b))) b))
+
+          (set! (values a n) (values (+ a c) (- n c))))))))
+
+
+
+^{:go/end 242} (go/method take "take adds an instruction's stores, and gives up on the calls with too many.\n" [^{:tag (* keep)} k ^Machine m ^{:tag (* run)} r ^uint64 at]
+  (let [l (.Stores m)]
+    (when [s (.-Switch (.-shape (.-y r)))] (and (!= s "") (!= (.-from k) 0))
+      (if [i (.index (.-y r) at)] (and (>= i 0) (== (aget (.-name (.-y r)) i) s))
+        (for [i 0] (< i (len l)) (set! i + 2)
+          (.keeps k (aget l i) (aget l (+ i 1))))
+
+
+        (set! (.-from k) 0)))
+
+
+    (for [i 0] (< i (len l)) (set! i + 2)
+      (for [(values a n) (values (aget l i) (aget l (+ i 1)))] (> n 0) _
+        (let [c (min (- 8 (bit-and a 7)) n)]
+          (when [b (.Page m a (conv int c))] (== (len b) (conv int c))
+            (let [o (conv uint64 (- (cap (.Memory m)) (cap b)))]
+              (when (> (len (.-open k)) 0)
+                (let [s (lit store :at a :size (conv uint8 c) :own (.own r at) :far (and (aget (.-stacks k) (>> a stackBits)) (!= (>> a stackBits) (>> (- (.SP m) 1) stackBits))))]
+                  (when (and (== c 8) (.Saves (.-p (.-y r)) (peek m at 4)))
+                    (set! (.-flags s) (.Uint64 binary/LittleEndian b))
+                    (aset (.-flags k) (% (.-nflags k) (len (.-flags k))) (.-flags s))
+                    (inc! (.-nflags k)))
+
+                  (range [j b]
+                    (set! (.-was s) bit-or (<< (conv uint64 (aget (.-shadow k) (+ o (conv uint64 j)))) (* 8 j))))
+
+                  (set! (.-stores k) (append (.-stores k) s))))
+
+              (.spill k o a)
+              (when (== c 8)
+                (.heads k a (.Uint64 binary/LittleEndian b)))
+
+              (.writes k a c)
+              (copy (subslice (.-shadow k) o) b)))
+
+          (set! (values a n) (values (+ a c) (- n c))))))
+
+
+    (.Forget m)
+    (let [low (len (.-stores k))]
+      (range [_ d (.-open k)]
+        (when [(set! (.-many d) (or (.-many d) (> (- (len (.-stores k)) (.-from d)) manyStores)))] (not (.-many d))
+          (set! low (min low (.-from d)))))
+
+
+      (when (or (>= low (* 2 manyStores)) (== low (len (.-stores k)))) ; the front is nobody's
+        (set! (.-stores k) (append (subslice (.-stores k) _ 0) (spread (subslice (.-stores k) low))))
+        (range [_ d (.-open k)]
+          (set! (.-from d) (max 0 (- (.-from d) low))))))))
+
+
+
+
+
+
+^{:go/end 260} (go/method near "near is what an address stands for that is none of the image's own: a place of the image that it leads to, too (via 1), or a processor's variable, by its\nplace among those of the image (via 2 and more). via 0, and v, for any other.\n" [^{:tag (* keep)} k ^Machine m ^{:tag (* symbols)} y ^uint64 v] :results [uint64 byte]
+  (when (and (>= v (.-from y)) (< v (.-to y)))
+    (return v 0))
+
+  (let [(values from to) (values (aget (.-of y) "__per_cpu_start") (aget (.-of y) "__per_cpu_end"))]
+    (range [i o (.-cpus k)]
+      (when [a (- v o)] (and (>= a from) (< a to))
+        (return a (conv byte (+ 2 i)))))
+
+
+    (when [a (.Alias m v (.-from y))] (and (!= a v) (>= a (.-from y)) (< a (.-to y)))
+      (return a 1))
+
+    (return v 0)))
+
+
+
+(go/method abroad "abroad tells whether an address leads to no place of the image.\n" ^bool [^{:tag (* keep)} k ^Machine m ^{:tag (* symbols)} y ^uint64 v]
+  (let [(values a via) (.near k m y v)]
+    (and (== via 0) (or (< a (.-from y)) (>= a (.-to y))))))
+
+
+^{:go/end 274} (go/func processors "processors reads how far each processor's variables lie, into l.\n" ^{:tag (slice uint64)} [^Machine m ^{:tag (* symbols)} y ^{:tag (slice uint64)} l]
+  (set! l (subslice l _ 0))
+  (let [(values at ok) (aget (.-of y) "__per_cpu_offset")]
+    (for [i (conv uint64 0)] (and ok (< i 8)) (inc! i)
+      (let [o (Word m (+ at (* 8 i)))]
+        (when (== o 0)
+          (break))
+
+        (set! l (append l o))))
+
+    ^{:line 273} l))
+
+
+
+^{:go/end 286} (go/method framed "framed notes the pages of a stack: a kernel can see them by another address too, where each compiler's frames lie all the same.\n" [^{:tag (* keep)} k ^Machine m ^uint64 at]
+  (when (== (.-frames k) nil)
+    (set! (.-frames k) (lit (map uint64 uint64))))
+
+  (for [a at] (< a (+ at (<< 1 stackBits))) (set! a + 4096)
+    (when [b (.Page m a 1)] (!= b nil)
+      (aset (.-frames k) (>> (conv uint64 (- (cap (.Memory m)) (cap b))) 12) a))))
+
+
+
+
+
+(go/method heads "heads notes a word stored outside the stacks that leads into one: a task's own list, say, whose head is in a caller's frame.\n" [^{:tag (* keep)} k ^uint64 a ^uint64 v]
+  (when (or (not (aget (.-stacks k) (>> v stackBits))) (!= (bit-and v 7) 0) (aget (.-stacks k) (>> a stackBits)))
+    (return))
+
+  (when (== (.-leads k) nil)
+    (set! (.-leads k) (lit (map uint64 (map uint64 uint64)))))
+
+  (when (== (aget (.-leads k) (>> v stackBits)) nil)
+    (aset (.-leads k) (>> v stackBits) (lit (map uint64 uint64))))
+
+  (aset (aget (.-leads k) (>> v stackBits)) a v))
+
+
+(go/method called "called is the name of what such a word leads to, by where the word is; kept, for each call asks.\n" ^string [^{:tag (* keep)} k ^{:tag (* symbols)} y ^uint64 a]
+  (let [(values s ok) (aget (.-calls k) a)]
+    (when (not ok)
+      (when [p (.place (addr (lit made)) y a)] (!= p "")
+        (set! s (fmt/Sprintf "[%s]->" p)))
+
+      (when (== (.-calls k) nil)
+        (set! (.-calls k) (lit (map uint64 string))))
+
+      (aset (.-calls k) a s))
+
+    s))
+
+
+(go/method led "led adds the objects of the callers' stack that such words lead to still. One that leads below the callers' frames, or was written anew, is forgotten.\n" [^{:tag (* made)} d ^Machine m ^{:tag (* symbols)} y ^{:tag (* keep)} k]
+  (let [l (aget (.-leads k) (>> (- (.-sp d) 1) stackBits))]
+    (when (== (len l) 0)
+      (return))
+
+    (range [_ a (^{:inst [uint64]} slices/Sorted (^{:inst [(map uint64 uint64) uint64 uint64]} maps/Keys l))]
+      (let [v (aget l a)]
+        (when (or (< v (.-sp d)) (!= (Word m a) v))
+          (delete l a)
+          (continue))
+
+        (when [s (.called k y a)] (and (!= s "") (not (^{:inst [(slice place) place]} slices/ContainsFunc (.-objects d) (fn ^bool [^place p] (== (.-at p) v)))))
+          (set! (.-objects d) (append (.-objects d) (lit place :at v :name s))))))
+
+    (^{:inst [(slice place) place]} slices/SortStableFunc (.-objects d) (fn ^int [^place a ^place b] (^{:inst [uint64]} cmp/Compare (.-at a) (.-at b))))))
+
+
+^{:go/end 298} (go/method spill "spill notes a store at a, whose memory begins at o: by a stack's own address or by another.\n" [^{:tag (* keep)} k ^uint64 o ^uint64 a]
+  (when (== (.-spilt k) nil)
+    (set! (.-spilt k) (make (slice byte) (+ (/ (len (.-shadow k)) 64) 1))))
+
+  (if [bit (<< (conv byte 1) (bit-and (>> o 3) 7))] (aget (.-stacks k) (>> a stackBits))
+    (set! (aget (.-spilt k) (>> o 6)) bit-or bit)
+
+    (set! (aget (.-spilt k) (>> o 6)) bit-and-not bit)))
+
+
+
+
+
+^{:go/end 310} (go/method frame "frame tells whether b, the memory at a, is a stack's, by another address than the stack's: one that still is, or, of one that was given back, what its\nframes left there and nobody has written since.\n" ^bool [^{:tag (* keep)} k ^Machine m ^uint64 a ^{:tag (slice byte)} b]
+  (let [o (conv uint64 (- (cap (.Memory m)) (cap b)))
+      (values at ok) (aget (.-frames k) (>> o 12))]
+    (when (or (not ok) (== at (bit-and-not a 4095)))
+      (return false))
+
+    (let [p (.Page m at 1)]
+      (or (and (!= p nil) (== (>> (conv uint64 (- (cap (.Memory m)) (cap p))) 12) (>> o 12))) (and (!= (.-spilt k) nil) (!= (bit-and (>> (aget (.-spilt k) (>> o 6)) (bit-and (>> o 3) 7)) 1) 0))))))
+
+
+
+^{:go/end 313} (go/method leaves "leaves notes the task that Shape.Switch is about to leave.\n" [^{:tag (* keep)} k ^uint64 a] (.task k a) (set! (.-from k) a))
+
+
+^{:go/end 322} (go/method task "task notes one.\n" [^{:tag (* keep)} k ^uint64 a]
+  (when (== (.-tasks k) nil)
+    (set! (values (.-tasks k) (.-regs k)) (values (lit (map uint64 bool)) (lit (map uint64 bool)))))
+
+  (aset (.-tasks k) a true)
+  (.mark k a))
+
+
+^{:go/end 328} (go/method mark [^{:tag (* keep)} k ^uint64 a]
+  (for [i (aget (.-off k) 0)] (< i (aget (.-off k) 1)) (set! i + 8)
+    (aset (.-regs k) (+ a i) true)))
+
+
+
+
+^{:go/end 343} (go/method keeps "keeps learns from a store of Shape.Switch's where a task keeps its registers.\n" [^{:tag (* keep)} k ^uint64 at ^uint64 n]
+  (let [i (- at (.-from k))]
+    (when (or (== (.-from k) 0) (>= i (<< 1 14)) (and (>= i (aget (.-off k) 0)) (<= (+ i n) (aget (.-off k) 1))))
+      (return))
+
+    (when (== (aget (.-off k) 1) 0)
+      (aset (.-off k) 0 i))
+
+    (set! (.-off k) (lit (array 2 uint64) (min (aget (.-off k) 0) i) (max (aget (.-off k) 1) (+ i n))))
+    (range [a (.-tasks k)]
+      (.mark k a))))
+
+
+
+
+^{:go/end 452} (go/method leave "leave takes call n off, with what it stored, now that it returned.\n" [^{:tag (* keep)} k ^Machine m ^{:tag (* run)} r ^int32 n ^bool back]
+  (let [i (^{:inst [(slice (* made)) (* made)]} slices/IndexFunc (.-open k) ^{:go/end 347} (fn ^bool [^{:tag (* made)} d] (== (.-n d) n)))
+      ^{:line 348} d (aget (.-open k) i)]
+    (set! (.-cpus k) (processors m (.-y r) (.-cpus k)))
+    (set! (.-open k) (^{:inst [(slice (* made)) (* made)]} slices/Delete (.-open k) i (+ i 1)))
+    (.shut k d)
+    (defer (^{:go/end 355} (fn []
+          (when [err (.put (.-calls r) d)] (!= err nil)
+            (fail err)))))
+
+
+    (when back
+      (set! (values (.-back d) (.-ret d)) (values true (see m (.-y r) k (.-ret (.-sig d)) (.Result m) (.SP m)))))
+
+    (set! (values (.-freed d) (.-away d)) (values (.-freed k) (.-away k)))
+    (when (or (not back) (.-many d))
+      (return))
+
+    (let [(values was own far) (values (lit (map uint64 byte)) (lit (map uint64 bool)) (lit (map uint64 bool)))
+        ^{:line 364} flags (lit (map uint64 bool))
+        swung (lit (map uint64 bool))]
+      (range [_ s (subslice (.-stores k) (min (.-from d) (len (.-stores k))))]
+        (when (!= (.-flags s) 0)
+          (aset flags (.-flags s) true))
+
+        (when (and (< (.-at s) (.-sp d)) (== (>> (.-at s) stackBits) (>> (- (.-sp d) 1) stackBits)))
+          (continue)) ; the frames of the function and of what it called
+
+        (when (and (!= (>> (.-at s) stackBits) (>> (- (.-sp d) 1) stackBits)) (aget (.-stacks k) (>> (.-at s) stackBits)))
+          (continue)) ; another program's
+
+        (range [j (conv uint64 (.-size s))]
+          (aset own (+ (.-at s) j) (.-own s))
+          (when (or (.-far s) (aget far (+ (.-at s) j)))
+            (aset far (+ (.-at s) j) (.-far s)))
+
+          (let [here (conv byte (>> (.-was s) (* 8 j)))]
+            (if [(values first ok) (aget was (+ (.-at s) j))] (not ok)
+              (aset was (+ (.-at s) j) here)
+              (when (!= here first)
+                (aset swung (+ (.-at s) j) true))))))
+
+
+
+      (range [_ t (.-sorted d)]
+        (let [t (aget (.-tables r) t)]
+          (set! (.-order d) (append (.-order d) (.ordered (.-y r) m t)))
+          (^{:inst [(map uint64 byte) uint64 byte]} maps/DeleteFunc was ^{:go/end 385} (fn ^bool [^uint64 a ^byte _] (and (>= a (.-at t)) (< a (+ (.-at t) (.-size t))))))))
+
+      (let [all (^{:inst [uint64]} slices/Sorted (^{:inst [(map uint64 byte) uint64 byte]} maps/Keys was))
+          ^{:line 388} noted (lit (map uint64 uint64))] ; the places in the code that it noted in the image's data with a call's distance, 0, or was given beside a function, that: the only one a call there can lead to
+        (range [_ p (.-args d)]
+          (when [k (.section (.-y r) (.-v p))] (and (== (.-kind p) \i) (>= k 0) (!= (bit-and ^{:go/via [SectionHeader]} (.-Flags (aget (.-secs (.-y r)) k)) elf/SHF_EXECINSTR) 0))
+            (range [_ q (.-args d)]
+              (when (and (!= (.-v q) (.-v p)) (== (.-kind q) \i) (.begins (.-y r) (.-v q)))
+                (aset noted (.-v p) (.-v q))))))
+
+
+
+
+        (range [_ a all]
+          (when [w (Word m (.half (.-y r) a))] (and (.data (.-y r) a) (!= (.patched (.-y r) w) ""))
+            (let [(values to _ _) (.Noted (.-p (.-y r)) w)]
+              (aset noted (+ (.-from (.-y r)) to) 0))))
+
+
+        (let [read (.readings d m (.-y r) all)]
+          (range [i at all]
+            (let [a at] ; or the image's own address of it
+              (when (aget (.-regs k) (bit-and-not a 7))
+                (inc! (.-kept k))
+                (continue))
+
+              (let [b (peek m a 1)]
+                (when (== (len b) 0)
+                  (continue))
+
+                (when (.frame k m a b)
+                  (when [n (len (.-hidden d))] (or (== n 0) (!= (aget (.-hidden d) (- n 1)) (>> a 3)))
+                    (set! (.-hidden d) (append (.-hidden d) (>> a 3))))
+
+                  (continue))
+
+                (let [c (lit cell :at a :was (aget was a) :now (aget b 0) :own (aget own a) :far (aget far a) :swung (and (aget swung a) (== (aget was a) (aget b 0))))]
+                  (set! (values (.-at c) (.-via c)) (.near k m (.-y r) a))
+                  (when (== (.-via c) 1)
+                    (set! a (.-at c)))
+
+                  (let [w (see m (.-y r) k "p" (Word m (bit-and-not a 7)) (.-sp d))]
+                    (set! (.-v (.-word c)) (.-v w))
+                    (if (or (!= (.-kind w) 0) (and (.-freed k) (!= (.former (.-y r) a) ""))) ; nothing there is the image's code or table any more
+                      (set! (.-word c) w)
+                      (if (aget flags (.-v w))
+                        (set! (.-word c) (lit value :v (.-v w) :kind \f :far (.-Flags (.-shape (.-y r)))))
+                        (if [s (.patched (.-y r) (Word m (.half (.-y r) a)))] (and (!= s "") (or (== (aget read at) "") (.data (.-y r) a))) ; a number that was read off such a call can look like a place noted, but where such are kept
+                          (set! (.-word c) (lit value :v (.-v w) :kind \p :sym s))
+                          (if [(values s k whole) (.instruction (.-y r) m a noted)] (!= s "") (do
+                              (set! (.-word c) (lit value :v (.-v w) :kind \p :sym s :far k))
+                              (when whole
+                                (set! (.-call (.-word c)) s)))
+
+                            (if [s (.rewritten (.-y r) m a ^{:go/end 433} (fn ^bool [^uint64 b] (let [(values _ ok) (aget was (+ (- b a) at))] ok)))] (!= s "")
+                              (set! (.-word c) (lit value :v (.-v w) :kind \p :sym s))
+                              (if [s (aget read at)] (!= s "")
+                                (set! (.-word c) (lit value :v (.-v w) :kind \p :sym s))
+                                (if [(values to bits ok) (.Leads m (.-v w) (.-from (.-y r)))] (and ok (>= to (.-from (.-y r))) (< to (.-to (.-y r))) (!= (.named (.-y r) to) ""))
+                                  (set! (.-word c) (lit value :v (.-v w) :kind \e :sym (fmt/Sprintf "%s, bits %x" (.named (.-y r) to) bits)))
+                                  (if [s (.distance (.-y r) m a)] (!= s "")
+                                    (set! (.-word c) (lit value :v (.-v w) :kind \d :sym s))
+                                    (when [s (digit m (.-y r) a)] (!= s "")
+                                      (set! (.-word c) (lit value :v (conv uint64 (.-now c)) :kind \i :sym s)))))))))))
+
+                    (when (and (!= (.-kind (.-word c)) \p) (not (and (.-freed k) (!= (.former (.-y r) a) ""))) (.data (.-y r) a) (== (% a (conv uint64 (.-Align (.-shape (.-y r))))) 0)) ; else where it stands in the code, too; a small distance is most often a count
+                      (let [(values b n) (values (peek m a (.-Call (.-shape (.-y r)))) (.-Call (.-shape (.-y r))))]
+                        (when [j (.Jump (.-p (.-y r)) b 0)] (and (== (len b) n) (== (.-Len j) n) (not (.-If j)) (>= (- (.-To j) (conv uint64 n)) 4096) (<= (+ i n) (len all)) (== (aget all (- (+ i n) 1)) (+ at (conv uint64 (- n 1)))))
+                          (set! (.-call (.-word c)) (.stands (.-y r) m b)))))
+
+
+                    (set! (.-stored d) (append (.-stored d) c))))))))))))
+
+
+
+
+(go/method half "half is where the eight bytes begin that a place belongs to: where a variable's do that itself begins in the middle of such, else at a multiple of them.\n" ^uint64 [^{:tag (* symbols)} y ^uint64 a]
+  (when (.data y a)
+    (let [i (- (sort/Search (len (.-all y)) (fn ^bool [^int i] (> (.-at (aget (.-all y) i)) a))) 1)]
+      (when (and (>= i 0) (== (bit-and (.-at (aget (.-all y) i)) 7) 4) (< a (+ (.-at (aget (.-all y) i)) (.-size (aget (.-all y) i)))))
+        (return (+ (bit-and-not (- a 4) 7) 4)))))
+
+  (bit-and-not a 7))
+
+
+^{:go/end 471} (go/method patched "patched names the function that a call at a place of the code goes to, noted by a kernel that is about to write it.\n" ^string [^{:tag (* symbols)} y ^uint64 w]
+  ^{:go/breaks [[7 470]]} (let [(values at to ok) (.Noted (.-p y) w)]
+    (when (not ok)
+      (return ""))
+
+    (set! at + (.-from y))
+    (when [k (.section y at)] (or (< k 0) (== (bit-and ^{:go/via [SectionHeader]} (.-Flags (aget (.-secs y) k)) elf/SHF_EXECINSTR) 0))
+      (return ""))
+
+    (when [j (.Jump (.-p y) ((.-code y) at (+ (.-Call (.-shape y)) 1)) at)] (.-If j)
+      (set! to + (conv uint64 (- (.-Len j) (.-Call (.-shape y)))))) ; from behind it
+
+    (when [t (+ at to)] (.begins y t)
+      (return (aget (.-name y) (.index y t))))
+
+    ""))
+
+
+
+
+
+^{:go/end 498} (go/method instruction "instruction names the function that a call goes to, kept as data for one of the places noted, where the byte at a belongs to it: its own (of a longer one all\nbut the first), its length and its kind told once more before it, or behind it what stood at the place before; kind is that of the instruction, where the byte\nfollows from it; whole, whether it begins there.\n" [^{:tag (* symbols)} y ^Machine m ^uint64 a ^{:tag (map uint64 uint64)} noted] :results [^string to ^uint64 kind ^bool whole]
+  (let [n (.-Call (.-shape y))]
+    (for [j -2] (and (<= j n) (> (len noted) 0)) (inc! j)
+      (let [(values b own) (values (peek m (- a (conv uint64 j)) n) (peek m a 1))]
+        (when (or (< (len b) n) (== (len own) 0))
+          (continue))
+
+        (range [_ at (^{:inst [uint64]} slices/Sorted (^{:inst [(map uint64 uint64) uint64 uint64]} maps/Keys noted))]
+          (let [t (.Jump (.-p y) b at)]
+            (when [c ((.-code y) at (+ n 1))] (and (== (len c) (+ n 1)) (== (.-Len (.Jump (.-p y) c at)) (+ n 1)))
+              (set! t (.Jump (.-p y) (append (subslice c _ 1 1) (spread b)) at)))
+
+            (when [to (aget noted at)] (or (< (.-Len t) n) (and (.-If t) (== (.-Len t) n)) (not (.begins y (.-To t))) (and (!= to 0) (!= (.-To t) to)) (and (== j -2) (!= (conv int (aget own 0)) (.-Len t))) (and (== j -1) (not (.-If t)) (!= (aget own 0) (aget b 0))))
+              (continue))
+
+            (when (or (<= j 0) (== j n) (.-If t))
+              (set! kind (+ 1 (conv uint64 (aget b 0)))))
+
+            (return (aget (.-name y) (.index y (.-To t))) kind (== j 0))))))
+
+
+    (return "" 0 false)))
+
+
+
+^{:go/end 504} (go/method data "data tells whether a place is the image's and written.\n" ^bool [^{:tag (* symbols)} y ^uint64 a]
+  (let [k (.section y a)]
+    (and (>= k 0) (!= (bit-and ^{:go/via [SectionHeader]} (.-Flags (aget (.-secs y) k)) elf/SHF_WRITE) 0))))
+
+
+
+
+^{:go/end 528} (go/method stands "stands names the function that the bytes of a call or a jump lead to where they stand in the code at a static call, or at what the linker had it call;\n\"\" if they do not, or lead to another at another such place.\n" [^{:tag (* symbols)} y ^Machine m ^{:tag (slice byte)} b] :results [^string to]
+  (let [at ^{:go/breaks [[3 517]] :go/end 518} (fn ^bool [^uint64 a]
+        (when [t (.-To (.Jump (.-p y) b a))] (and (bytes/Equal (peek m a (len b)) b) (.begins y t))
+          (if [n (aget (.-name y) (.index y t))] (or (== to "") (== n to))
+            (set! to n)
+
+            (return false)))
+
+
+        true)]
+
+    (range [a (.placed y)]
+      (when (not (at a))
+        (return ""))
+
+      (when [j (.Jump (.-p y) ((.-code y) a (+ (.-Call (.-shape y)) 1)) a)] (and (> (.-Len j) 0) (not (at (.-To j))))
+        (return "")))
+
+
+    ^{:line 527} to))
+
+
+
+
+^{:go/end 549} (go/method rewritten "rewritten names the function that a call or a jump leads to, by all but its first byte, which stand in the code around a and are among those stored: a kernel\nwrites the first one last.\n" ^string [^{:tag (* symbols)} y ^Machine m ^uint64 a ^{:tag (func [^uint64 a] [bool])} stored]
+  (when [k (.section y a)] (or (< k 0) (== (bit-and ^{:go/via [SectionHeader]} (.-Flags (aget (.-secs y) k)) elf/SHF_EXECINSTR) 0))
+    (return ""))
+
+  ^{:go/breaks [[3 548]]} (let [n (conv uint64 (- (.-Call (.-shape y)) 1))]
+    (label :next
+      (for [s (+ (- a n) 1)] (<= s a) (inc! s)
+        (range [i n]
+          (when (not (stored (+ s i)))
+            (continue :next)))
+
+
+        (when [(values to ok) (.Rest (.-p y) (peek m s (conv int n)) s)] (and ok (.begins y to))
+          (return (aget (.-name y) (.index y to))))))
+
+
+    ""))
+
+
+
+^{:go/end 576} (go/method readings "readings is the distances of calls that a function read, by where it left them: a number that stands right before the place that a pointer it left leads to.\n" ^{:tag (map uint64 string)} [^{:tag (* made)} d ^Machine m ^{:tag (* symbols)} y ^{:tag (slice uint64)} at]
+  (let [^{:tag (slice uint64)} ends (zero (slice uint64))]
+    (range [i a at]
+      (when (and (> i 0) (== (bit-and-not (aget at (- i 1)) 7) (bit-and-not a 7)))
+        (continue))
+
+      (when [e (Word m (bit-and-not a 7))] (and (> e 4096) (== (% e (conv uint64 (.-Align (.-shape y)))) 0))
+        (when [b (peek m (- e (conv uint64 (.-Call (.-shape y)))) (.-Call (.-shape y)))] (== (len b) (.-Call (.-shape y)))
+          (when [j (.Jump (.-p y) b 0)] (and (== (.-Len j) (.-Call (.-shape y))) (not (.-If j)))
+            (set! ends (append ends e))))))
+
+
+
+
+    (let [l (lit (map uint64 string))]
+      (range [_ a at]
+        (range [_ e ends]
+          (let [(values b c) (values (peek m (bit-and-not a 3) 4) (peek m (- e 4) 4))]
+            (when [(values _ ok) (.Rest (.-p y) c (- e 4))] (and ok (== (len b) 4) (bytes/Equal b c))
+              (aset l a "the distance of a call that it read")))))
+
+
+
+      ^{:line 575} l)))
+
+
+
+
+(go/const ^{:val "the first place of the static call "} firstPlace "the first place of the static call ")
+
+
+(go/method first "first tells whether the entry at a is the only first place of its static call, as in a sorted table: then the name says which it is.\n" ^bool [^{:tag (* symbols)} y ^Machine m ^uint64 a]
+  (let [(values from to) (values (aget (.-of y) "__start_static_call_sites") (aget (.-of y) "__stop_static_call_sites"))
+        key (fn ^uint64 [^uint64 e]
+          (let [b (peek m (+ e 4) 4)]
+            (when (< (len b) 4)
+              (return 0))
+
+            (bit-and-not (+ e 4 (conv uint64 (conv int64 (conv int32 (.Uint32 binary/LittleEndian b))))) 3)))
+        (values mine last n) (values (key (bit-and-not a 7)) (conv uint64 0) 0)]
+    (for [e from] (<= (+ e 8) to) (set! e + 8)
+      (let [k (key e)]
+        (when (and (== k mine) (!= k last))
+          (inc! n))
+
+        (set! last k)))
+
+    (and (!= mine 0) (== n 1))))
+
+
+^{:go/end 602} (go/method entry "entry names the entry of a table that begins at a by its first two words, where both are distances to places with a name: the table of\nthe places where a fault is awaited, say, whose bytes differ between two builds.\n" ^string [^{:tag (* symbols)} y ^Machine m ^uint64 a]
+  (when [(values from to) (values (aget (.-of y) "__start_static_call_sites") (aget (.-of y) "__stop_static_call_sites"))] (and (!= from 0) (>= a from) (< a to) (< (bit-and a 7) 4))
+    ;; one of a static call's own, which each image has another number of
+    (let [key ^{:go/end 589} (fn ^string [^uint64 e]
+          (let [b (peek m (+ e 4) 4)]
+            (when (or (< e from) (< (len b) 4))
+              (return ""))
+
+            (.lies y (bit-and-not (+ e 4 (conv uint64 (conv int64 (conv int32 (.Uint32 binary/LittleEndian b))))) 3))))]
+
+      (when [(values s e) (values (key (bit-and-not a 7)) (bit-and-not a 7))] (and (!= s "") (!= (key (- e 8)) s))
+        (return (fmt/Sprintf "%s%s, marked %d" firstPlace s (bit-and a 7))))))
+
+
+  (when (!= (bit-and a 3) 0)
+    (return ""))
+
+  (let [(values p q) (values (.distance y m a) (.distance y m (+ a 4)))]
+    (when (or (not (strings/HasPrefix p "the distance to ")) (not (strings/HasPrefix q "the distance to ")))
+      (return ""))
+
+    (+ "an entry, " p " and " q)))
+
+
+
+^{:go/end 610} (go/method tab "tab is a place by the linker's mark at or before it in its section, with the distance to the next mark; \"\" where a symbol with a size lies.\n" ^string [^{:tag (* symbols)} y ^uint64 a]
+  (when (!= (.lies y a) "")
+    (return ""))
+
+  (.between y a))
+
+
+
+^{:go/end 623} (go/method lot "lot is the same of a place whose entries are the compiler's variables, all of one name but for a number: that name too.\n" ^string [^{:tag (* symbols)} y ^uint64 a]
+  (let [s (.lies y a)]
+    (when (== s "")
+      (return (.tab y a)))
+
+    ^{:go/breaks [[3 622]]} (let [(values n o _) (strings/Cut s "+")]
+      (when [t (.between y a)] (and (!= t "") (!= (plain n) ""))
+        (return (+ t ", " (plain n) "+" o)))
+
+      "")))
+
+
+
+^{:go/end 635} (go/method between "between is a place by how far behind which mark it lies and how far the next is.\n" ^string [^{:tag (* symbols)} y ^uint64 a]
+  (when (== (.-ends y) nil)
+    (set! (.-ends y) (^{:inst [uint64]} slices/Sorted (^{:inst [(map uint64 (slice string)) uint64 (slice string)]} maps/Keys (.-marks y)))))
+
+  (let [i (- (sort/Search (len (.-ends y)) ^{:go/end 630} (fn ^bool [^int i] (> (aget (.-ends y) i) a))) 1)]
+    (when (or (< i 0) (>= (+ i 1) (len (.-ends y))) (!= (.section y (aget (.-ends y) i)) (.section y a)) (!= (.section y a) (.section y (- (aget (.-ends y) (+ i 1)) 1))))
+      (return ""))
+
+    (fmt/Sprintf "%s+%#x of %#x" (^{:inst [(slice string) string]} slices/Min (aget (.-marks y) (aget (.-ends y) i))) (- a (aget (.-ends y) i)) (- (aget (.-ends y) (+ i 1)) (aget (.-ends y) i)))))
+
+
+
+^{:go/end 655} (go/method distance "distance names the place of the image a 32-bit word is the distance to, from itself or from the image's start.\n" ^string [^{:tag (* symbols)} y ^Machine m ^uint64 a]
+  (let [b (peek m (bit-and-not a 3) 4)]
+    (when (< (len b) 4)
+      (return ""))
+
+    ^{:go/breaks [[4 654]]} (let [v (conv uint64 (conv int64 (conv int32 (.Uint32 binary/LittleEndian b))))]
+      (when [t (+ (bit-and-not a 3) v)] (and (>= a (.-from y)) (< a (.-to y)) (>= t (.-from y)) (< t (.-to y)))
+        (when [s (.named y t)] (!= s "")
+          (return (+ "the distance to " s))))
+
+
+      (when [t (+ (.-from y) v)] (and (> v 4096) (< t (.-to y)))
+        (when [k (.section y t)] (and (>= k 0) (!= (bit-and ^{:go/via [SectionHeader]} (.-Flags (aget (.-secs y) k)) elf/SHF_EXECINSTR) 0))
+          (return (+ "the distance from the start to " (.where y t)))))
+
+
+      "")))
+
+
+
+^{:go/end 682} (go/func digit "digit names a byte of a text that is one of the 16 digits of an image's address, or one of the size of a part of it in K.\n" ^string [^Machine m ^{:tag (* symbols)} y ^uint64 a]
+  (let [hex ^{:go/end 659} (fn ^bool [^byte b] (or (and (>= b \0) (<= b \9)) (and (>= b \a) (<= b \f))))
+      ^{:line 660} b (peek m (- a 16) 33)]
+    (when (or (< (len b) 33) (not (hex (aget b 16))))
+      (return ""))
+
+    (let [(values i j) (values 16 17)]
+      (while (and (> i 0) (hex (aget b (- i 1))))
+        (dec! i))
+
+      (while (and (< j 33) (hex (aget b j)))
+        (inc! j))
+
+      (when [s (.kib y (subslice b i j))] (and (< j 33) (== (aget b j) \K) (!= s ""))
+        (return (fmt/Sprintf "digit %d of the size of %s" (- 17 i) s)))
+
+      (when (!= (- j i) 16)
+        (return ""))
+
+      ^{:go/breaks [[3 681]]} (let [(values v _) (strconv/ParseUint (conv string (subslice b i j)) 16 64)]
+        (when [s (.named y v)] (!= s "")
+          (return (fmt/Sprintf "digit %d of the address %s" (- 17 i) s)))
+
+        ""))))
+
+
+
+^{:go/end 709} (go/method reach "reach is the objects of the callers' stack that the arguments lead to: what they point at, and what the first words there point at.\n" [^{:tag (* made)} d ^Machine m ^Shape s]
+  (let [add ^{:go/breaks [4] :go/end 694} (fn ^bool [^uint64 a ^string name]
+        (range [_ o (.-objects d)]
+          (when (== (.-at o) a)
+            (return false)))
+
+
+        (set! (.-objects d) (append (.-objects d) (lit place :at a :name name)))
+        true)]
+
+    (range [i x (.-args d)]
+      (when (and (== (.-kind x) \s) (>= (.-v x) (.-sp d)))
+        (add (.-v x) (fmt/Sprintf "argument %d" (+ i 1)))))
+
+
+    (for [i 0] (and (< i (len (.-objects d))) (< i 16)) (inc! i)
+      (let [o (aget (.-objects d) i)]
+        (for [k (conv uint64 0)] (< k 64) (set! k + 8)
+          (when [v (Word m (+ (.-at o) k))] (and (>= v (.-sp d)) (== (>> (- v 1) stackBits) (>> (- (.-sp d) 1) stackBits)))
+            (add v (fmt/Sprintf "(%s+%#x)->" (.-name o) k))))))
+
+
+    ;; what the processor pushed when it cut a program off: behind it are that one's frames, where each build has another distance to everything
+    (when [cut (.-Cut s)] (!= cut nil)
+      (range [_ o (.-objects d)]
+        (for [a (.-at o)] (< a (+ (.-at o) 256)) (set! a + 8)
+          (let [^{:tag (array 5 uint64)} w (zero (array 5 uint64))]
+            (range [k w]
+              (aset w k (Word m (+ a (conv uint64 (* 8 k))))))
+
+            (when (and (cut w a) (or (== (.-cut d) 0) (< (+ a 40) (.-cut d))))
+              (set! (values (.-cut d) (.-ip d)) (values (+ a 40) (aget w 0))))))))
+
+
+
+    (^{:inst [(slice place) place]} slices/SortFunc (.-objects d) ^{:go/end 708} (fn ^int [^place a ^place b] (^{:inst [uint64]} cmp/Compare (.-at a) (.-at b))))))
+
+
+
+(go/method above "above tells whether a place lies in the frames of a program that was cut off.\n" ^bool [^{:tag (* made)} d ^uint64 a]
+  (and (!= (.-cut d) 0) (>= a (.-cut d)) (== (>> a stackBits) (>> (- (.-sp d) 1) stackBits))))
+
+
+^{:go/end 725} (go/method place "place is where a byte lies as the two builds can share it, \"\" when they cannot.\n" ^string [^{:tag (* made)} d ^{:tag (* symbols)} y ^uint64 a]
+  (when (.above d a)
+    (return ""))
+
+  (when (== (>> a stackBits) (>> (- (.-sp d) 1) stackBits))
+    (range [_ o (^{:inst [(slice place) place]} slices/Backward (.-objects d))]
+      (when (and (>= a (.-at o)) (< (- a (.-at o)) 256) (not (strings/HasPrefix (.-name o) "["))) ; led's count only where the other call has them, too (shares)
+        (return (fmt/Sprintf "%s+%#x" (.-name o) (- a (.-at o))))))
+
+
+    (return ""))
+
+  (when (and (>= a (.-from y)) (< a (.-to y)))
+    (return (^{:inst [string]} cmp/Or (.named y a) (.blank y a))))
+
+  (fmt/Sprintf "%#x" a))
+
+
+
+
+(go/method meets "meets tells whether a place of the callers' stack in one call and one in the other are as far behind an object that has the same name in both.\n" ^bool [^{:tag (* made)} d ^uint64 a ^{:tag (* made)} o ^uint64 b]
+  (range [_ x (.-objects d)]
+    (range [_ y (.-objects o)]
+      (when (and (== (.-name x) (.-name y)) (>= a (.-at x)) (< (- a (.-at x)) 256) (== (- a (.-at x)) (- b (.-at y))) (not (.parted d x o y (- a (.-at x)))))
+        (return true))))
+
+
+  false)
+
+
+(go/method nearest "nearest is the argument that a place of the stack lies closest behind, and how far.\n" [^{:tag (* made)} d ^uint64 a] :results [^string name ^uint64 far]
+  (set! far 64)
+  (range [_ x (.-objects d)]
+    (when (and (>= a (.-at x)) (< (- a (.-at x)) far) (not (strings/HasPrefix (.-name x) "(")) (not (strings/HasPrefix (.-name x) "[")))
+      (set! (values name far) (values (.-name x) (- a (.-at x))))))
+
+  (return name far))
+
+
+^{:go/end 769} (go/method shares "shares gives what the other run left at a place of the stack that has a name in common with place a here: a word there may lead to the same place, by which\nit is named first, and may be what an earlier call left, so only one of the two has it.\n" [^{:tag (* made)} d ^uint64 a ^{:tag (* made)} o] :results [^cell c ^bool ok]
+  (when (or (!= (>> a stackBits) (>> (- (.-sp d) 1) stackBits)) (.above d a))
+    (return c false))
+
+  (when (== (.-left o) nil)
+    (set! (.-left o) (lit (map spot int)))
+    (range [i c (.-stored o)]
+      (when (or (!= (>> (.-at c) stackBits) (>> (- (.-sp o) 1) stackBits)) (.above o (.-at c)))
+        (continue))
+
+      (range [_ y (.-objects o)]
+        (when [s (lit spot (.-name y) (- (.-at c) (.-at y)))] (< (.-far s) 256)
+          (when [(values _ ok) (aget (.-left o) s)] (not ok)
+            (aset (.-left o) s i))))))
+
+
+
+
+
+  ;; The nearest name counts: a frame has other things behind an object in each build. An argument itself goes before what a word leads to, which may be one
+  ;; that an earlier call left.
+  ;; One that lies closest to the same argument in both, but not as far behind it, is another place, whatever else the two are as far behind.
+  (let [(values best far) (values -1 (conv uint64 0))
+      (values name behind) (.nearest d a)]
+    (range [_ x (.-objects d)]
+      (when (and (>= a (.-at x)) (< (- a (.-at x)) 256))
+        (let [n (- a (.-at x))
+            (values i ok) (aget (.-left o) (lit spot (.-name x) n))]
+          (when (and ok (!= name ""))
+            (let [(values s m) (.nearest o (.-at (aget (.-stored o) i)))]
+              (when (and (== s name) (!= m behind))
+                (continue))))
+
+          (when ok
+            (let [j (^{:inst [(slice place) place]} slices/IndexFunc (.-objects o) (fn ^bool [^place p] (and (== (.-name p) (.-name x)) (== (- (.-at (aget (.-stored o) i)) (.-at p)) n))))]
+              (when (and (>= j 0) (.parted d x o (aget (.-objects o) j) n))
+                (continue))))
+
+          (cond (strings/HasPrefix (.-name x) "(")
+            (set! n + 256)
+            (>= n 64)
+            (set! n + 512))
+
+          (when (and ok ^:go/paren (or (< best 0) (< n far)))
+            (set! (values best far) (values i n))))))
+
+
+
+    (when (< best 0)
+      (return c false))
+
+    (return (aget (.-stored o) best) true)))
+
+
+
+(go/method parted "parted tells whether a place that lies in one call as far behind an object as in the other isn't in that object: another argument leads to a place between the\ntwo in either call, and in the other call it lies elsewhere from the object. An argument that led into the object itself would lie alike in both.\n" ^bool [^{:tag (* made)} d ^place x ^{:tag (* made)} o ^place y ^uint64 far]
+  (let [between (fn ^bool [^{:tag (* made)} d ^place x ^{:tag (* made)} o ^place y]
+        (range [_ p (.-objects d)]
+          (when (or (<= (.-at p) (.-at x)) (> (- (.-at p) (.-at x)) far) (== (.-name p) (.-name x)) (strings/HasPrefix (.-name p) "(") (strings/HasPrefix (.-name p) "["))
+            (continue))
+
+          (range [_ q (.-objects o)]
+            (when (and (== (.-name q) (.-name p)) (!= (- (.-at q) (.-at y)) (- (.-at p) (.-at x))))
+              (return true))))
+
+        false)]
+    (or (between d x o y) (between o y d x))))
+
+
+(go/type spot "spot is a place of the stack: a name that leads there, and how far behind it.\n" (struct
+    ^{:line 773 :tag string} name
+    ^{:line 774 :tag uint64} far))
+
+
+
+
+^{:go/end 806} (go/method filled "filled is the constant known only at the start that is filled in at a place of the code, by the table that names it (__start_runtime_KIND_NAME), and\nwhich byte of it: the two compilers have it at other places and at another number of them, but every place gets the same. fills are its places.\n" ^string [^{:tag (* symbols)} y ^uint64 a]
+  (when (== (.-fill y) nil)
+    (set! (values (.-fill y) (.-fills y) (.-mask y)) (values (lit (map uint64 string)) (lit (map string (slice uint64))) (lit (map string byte))))
+    (range [s from (.-of y)]
+      (let [(values s ok) (strings/CutPrefix s "__start_runtime_")
+          ^{:line 784} to (aget (.-of y) (+ "__stop_runtime_" s))
+          (values kind name two) (strings/Cut s "_")]
+        (when (or (not ok) (not two))
+          (continue))
+
+        (for [] (<= (+ from 4) to) (set! from + 4)
+          (let [b ((.-code y) from 4)]
+            (when (< (len b) 4)
+              (break))
+
+            (let [t (+ from (conv uint64 (conv int64 (conv int32 (.Uint32 binary/LittleEndian b)))))]
+              (range [i bits (.Filled (.-p y) kind)]
+                (let [(values i n) (values (conv uint64 i) (fmt/Sprintf "the constant %s+%#x" name i))]
+                  (aset (.-mask y) n bits)
+                  (when [(values _ ok) (aget (.-fill y) (+ t i))] (not ok)
+                    (set! (values (aget (.-fill y) (+ t i)) (aget (.-fills y) n)) (values n (append (aget (.-fills y) n) (+ t i)))))))))))))
+
+
+
+
+
+  (aget (.-fill y) a))
+
+
+
+
+(go/method several "several tells how many things of the image have a name, and at which places.\n" ^{:tag (slice uint64)} [^{:tag (* symbols)} y ^string n]
+  (when (== (.-spots y) nil)
+    (set! (.-spots y) (lit (map string (slice uint64))))
+    (range [_ p (.-all y)]
+      (when [l (aget (.-spots y) (.-name p))] (or (== (len l) 0) (!= (aget l (- (len l) 1)) (.-at p)))
+        (aset (.-spots y) (.-name p) (append l (.-at p))))))
+
+  (aget (.-spots y) n))
+
+
+(go/method contents "contents is what one of the things that a compiler numbers as it comes by holds, as one word, or, with its name, one of several of a name; \"\" at any\nother place: its words, of those that lead to a string the string, to another place of the image that place's name.\n" ^string [^{:tag (* symbols)} y ^Machine m ^uint64 a]
+  (let [i (- (sort/Search (len (.-all y)) (fn ^bool [^int i] (> (.-at (aget (.-all y) i)) a))) 1)]
+    (when (< i 0)
+      (return ""))
+
+    (let [p (aget (.-all y) i)
+        own (strings/HasPrefix (.-name p) "__UNIQUE_ID_")]
+      (when (and own ^:go/paren (or (!= (.-at p) a) (< (.-size p) 16) (> (.-size p) 256)))
+        (return ""))
+
+      (when (and (not own) ^:go/paren (or (>= a (+ (.-at p) (.-size p))) (< (.-size p) 16) (> (.-size p) 4096) (numbered (.-name p)) (< (len (.several y (.-name p))) 2)))
+        (return ""))
+
+      (when [k (.section y a)] (or (< k 0) (!= (bit-and ^{:go/via [SectionHeader]} (.-Flags (aget (.-secs y) k)) elf/SHF_EXECINSTR) 0))
+        (return ""))
+
+      (let [h (fnv/New64a)]
+        (for [k (conv uint64 0)] (< k (.-size p)) (set! k + 8)
+          (let [w (Word m (+ (.-at p) k))
+              s (fmt/Sprintf "%#x" w)]
+            (when (and (>= w (.-from y)) (< w (.-to y)))
+              (let [b (peek m w 256)]
+                (if [n (bytes/IndexByte b 0)] (and (> n 0) (not (bytes/ContainsFunc (subslice b _ n) (fn ^bool [^rune r] (or (and (< r 32) (!= r \newline) (!= r \tab) (!= r \u0001)) (> r 126))))))
+                  (set! s (fmt/Sprintf "%q" (subslice b _ n)))
+                  (set! s (.named y w)))))
+
+            (fmt/Fprintln h s)))
+
+        (when own
+          (return (fmt/Sprintf "=%x" (.Sum64 h))))
+
+        (fmt/Sprintf "~%s:%x" (.-name p) (.Sum64 h))))))
+
+
+^{:go/breaks [[7 820]] :go/end 821} (go/method named "named is an address of the image by its symbol and offset: one with a size that holds it, else one of the linker's at that very place,\nelse the function before it.\n" ^string [^{:tag (* symbols)} y ^uint64 a]
+  (when [s (.lies y a)] (!= s "")
+    (return s))
+
+  (when [l (aget (.-marks y) a)] (> (len l) 0)
+    (return (^{:inst [(slice string) string]} slices/Min l)))
+
+  (when [k (.section y a)] (and (>= k 0) (!= (bit-and ^{:go/via [SectionHeader]} (.-Flags (aget (.-secs y) k)) elf/SHF_EXECINSTR) 0) (>= a (.-lo y)))
+    (return (.where y a)))
+
+  "")
+
+
+
+^{:go/end 829} (go/func row "row is the bytes stored from cell i on that follow one another, at most n.\n" [^{:tag (slice cell)} l ^int i ^int n] :results [^{:tag (slice byte)} b]
+  (for [k i] (and (< k (len l)) (< k (+ i n)) (== (.-at (aget l k)) (+ (.-at (aget l i)) (conv uint64 (- k i))))) (inc! k)
+    (set! b (append b (.-now (aget l k)))))
+
+  ^{:line 828} b)
+
+
+
+
+^{:go/end 858} (go/method goes "goes tells of the stored byte i and those after it, when they are the whole of what was stored there in the code, or at a static call's place, what\nthey are, and how many bytes: a call or a jump by the function it goes to, else, at such a place, the bytes.\n" [^{:tag (* symbols)} y ^{:tag (slice cell)} l ^int i] :results [string int]
+  (let [(values a n) (values (.-at (aget l i)) (.-Call (.-shape y)))
+      ^{:line 835} k (.section y a)]
+    (when (or (< k 0) (== (bit-and ^{:go/via [SectionHeader]} (.-Flags (aget (.-secs y) k)) elf/SHF_EXECINSTR) 0) (!= (% a (conv uint64 (.-Align (.-shape y)))) 0))
+      (return "" 0))
+
+    (let [b (row l i (+ n 1))]
+      (when (< (len b) n)
+        (return "" 0))
+
+      (let [(values _ call) (aget (.placed y) a)
+          ^{:line 844} j (.Jump (.-p y) b a)
+          ;; where an instruction can begin at any byte, one is known only by standing alone
+          ^{:line 846} whole (or call (== (.-Align (.-shape y)) n) (and ^:go/paren (or (== i 0) (!= (.-at (aget l (- i 1))) (- a 1))) (== (len b) n)))]
+        (when (and (> (.-Len j) 0) ^:go/paren (or (and whole (not (.-If j))) call))
+          (if [to (.named y (.-To j))] (!= to "")
+            (return (+ (.-What j) to) (.-Len j))
+            (when (not (.-If j))
+              (return "" 0))))
+
+
+        (when call
+          (return (fmt/Sprintf "%x" (subslice b _ n)) n))
+
+        (return "" 0)))))
+
+
+
+
+^{:go/end 894} (go/method builds "builds tells the same of the bytes of a call stored in data by a function that was given a place in the code, or that stored the same in the code: the call\nor the jump for that place. Of one that is in the code too, which is judged there, only the function counts: the last of several places can be another in each build.\n" ^string [^{:tag (* made)} d ^{:tag (* symbols)} y ^int i]
+  (let [(values l n) (values (.-stored d) (.-Call (.-shape y)))]
+    (when (or (not (.data y (.-at (aget l i)))) (!= (% (.-at (aget l i)) (conv uint64 (.-Align (.-shape y)))) 0))
+      (return ""))
+
+    (let [b (row l i n)]
+      (when [j (.Jump (.-p y) b 0)] (or (< (len b) n) (== (.-Len j) 0) (.-If j))
+        (return ""))
+
+      (let [to ^{:go/end 877} (fn ^string [^uint64 at]
+            (let [j (.Jump (.-p y) b at)]
+              (when [k (.section y at)] (or (< k 0) (== (bit-and ^{:go/via [SectionHeader]} (.-Flags (aget (.-secs y) k)) elf/SHF_EXECINSTR) 0) (not (.begins y (.-To j))))
+                (return ""))
+
+              (aget (.-name y) (.index y (.-To j)))))]
+
+        (range [j l]
+          (when [s (to (.-at (aget l j)))] (and (!= s "") (bytes/Equal (row l j n) b))
+            (return s)))
+
+
+        (range [_ x (.-args d)]
+          ;; a function is no place for a call: b can be the call of it; and a small distance is most often a count. Either way it must lead to another that was given
+          (let [(values goal fn) (values (.-To (.Jump (.-p y) b (.-v x))) (and (.begins y (.-v x)) (== (.-Len (.Jump (.-p y) ((.-code y) (.-v x) (+ n 1)) (.-v x))) 0)))]
+            (when (or (!= (.-kind x) \i) (and ^:go/paren (or fn (< (- goal (.-v x) (conv uint64 n)) 4096)) (not (^{:inst [(slice value) value]} slices/ContainsFunc (.-args d) ^{:go/end 886} (fn ^bool [^value z] (== (.-v z) goal))))))
+              (continue))
+
+            (when [s (to (.-v x))] (!= s "")
+              (return s))))
+
+
+        (.-call (.-word (aget l i)))))))
+
+
+
+^{:go/end 905} (go/method has "has tells whether the image has a symbol of that name with a size.\n" ^bool [^{:tag (* symbols)} y ^string n]
+  (when (== (.-names y) nil)
+    (set! (.-names y) (lit (map string bool)))
+    (range [_ p (.-all y)]
+      (aset (.-names y) (.-name p) true)))
+
+
+  (aget (.-names y) n))
+
+
+
+
+^{:go/end 916} (go/method written "written tells whether an address lies in data that is written, by a name that each image gives to one place; a compiler numbers a function's own\n(NAME.1), so not these.\n" ^bool [^{:tag (* symbols)} y ^uint64 a]
+  (let [k (.section y a)]
+    (when (or (< k 0) (and (not (strings/HasPrefix ^{:go/via [SectionHeader]} (.-Name (aget (.-secs y) k)) ".data")) (!= ^{:go/via [SectionHeader]} (.-Name (aget (.-secs y) k)) ".bss")))
+      (return false))
+
+    (let [(values name _ _) (strings/Cut (.lies y a) "+0x")]
+      (and (aget (.-both y) name) (not (strings/Contains name "."))))))
+
+
+
+(go/method sure "sure tells whether an address lies in a thing, a function's code included, by a name that each image gives to one place and no compiler numbered.\n" ^bool [^{:tag (* symbols)} y ^uint64 a]
+  (let [(values name _ _) (strings/Cut (.lies y a) "+0x")]
+    (and (!= name "") (aget (.-both y) name) (not (numbered name)))))
+
+
+
+^{:go/end 925} (go/method reads "reads tells whether a function's code may read argument n's register.\n" ^bool [^{:tag (* symbols)} y ^string name ^int n]
+  (let [i (^{:inst [(slice string) string]} slices/Index (.-name y) name)]
+    (when (< i 0)
+      (return true))
+
+    (.Reads (.-p y) (.-code y) (.-begins y) (aget (.-at y) i) n)))
+
+
+^{:go/end 992} (go/func see ^value [^Machine m ^{:tag (* symbols)} y ^{:tag (* keep)} k ^string t ^uint64 v ^uint64 sp]
+  (switch t
+    (case ["-"]
+      (return (lit value)))
+    (case ["b" "u8"]
+      (return (lit value :v (bit-and v 0xff))))
+    (case ["u16"]
+      (return (lit value :v (bit-and v 0xffff))))
+    (case ["u32"]
+      (return (lit value :v (bit-and v 0xffffffff)))))
+
+  (switch
+    (case [(> v (bit-not (conv uint64 4095)))] ; an error's number, though a stack pointer of 0 lay there at the start
+      (return (lit value :v v)))
+    (case [(== (>> (- v 1) stackBits) (>> (- sp 1) stackBits))]
+      (return (lit value :v v :kind \s :mine (or (and (>= v (.-from y)) (< v (.-to y))) (== (>> v 63) 0)))))
+    (case [(and (aget (.-stacks k) (>> v stackBits)) (>= v (.Physical m)))] ; another program's
+      (return (lit value :v v :kind \s :mine (or (and (>= v (.-from y)) (< v (.-to y))) (== (>> v 63) 0)))))
+    (case [(and (!= (bit-and v 2) 0) (^{:inst [(slice uint64) uint64]} slices/Contains (subslice (.-flags k)) v))]
+      (return (lit value :v v :kind \f :far (.-Flags (.-shape y)))))
+    (case [(and (!= v 0) (== v (.Fault m)) (.abroad k m y v))] ; a place of the image has its name
+      (return (lit value :v v :kind \c))))
+
+  (let [was v
+      (values ^:assign v via) (.near k m y v)]
+    (when (>= via 2)
+      (when [s (.named y v)] (!= s "")
+        (return (lit value :v was :kind \i :sym (fmt/Sprintf "%s of processor %d" s (- via 2)) :mine true)))
+
+      (return (lit value :v was)))
+
+    (when (.-freed k)
+      (when [s (.former y v)] (!= s "")
+        (return (lit value :v v :kind \i :sym s :mine true))))
+
+
+    (when (and (>= v (.-from y)) (< v (.-to y)))
+      (let [b (peek m v 64)
+          ^{:line 965} s ""]
+        (if [k (bytes/IndexByte b 0)] (and (> k 0) (not (bytes/ContainsFunc (subslice b _ k) ^{:go/end 968} (fn ^bool [^rune r]
+                  (or (and (< r 32) (!= r \newline) (!= r \return) (!= r \tab) (!= r \u001b) (!= r 1)) (> r 126))))))
+
+          (set! s (fmt/Sprintf "%q" (subslice b _ k)))
+          (when [t (printed m v)] (or (!= t "") (>= (len b) 16)) ; a longer string, whole, else its first 16 bytes
+            (set! s t)
+            (when (== t "")
+              (set! s (fmt/Sprintf "%x" (subslice b _ 16))))))
+
+        (let [w (lit value :v v :kind \i :sym (.named y v) :text s :mine (.written y v) :sure (.sure y v))]
+          (when [l (aget (.-bare y) v)] (> (len l) 0)
+            (set! (.-bare w) (+ " " (strings/Join l " ") " ")))
+
+          (when [s (.contents y m v)] (!= s "")
+            (set! (.-bare w) + (+ " " s " ")))
+
+          (when [j (.Jump (.-p y) b v)] (and (> (.-Len j) 0) (not (.-If j)))
+            (set! (.-far w) (- (.-To j) v (conv uint64 (.-Len j))))
+            (when [k (.section y v)] (and (>= k 0) (!= (bit-and ^{:go/via [SectionHeader]} (.-Flags (aget (.-secs y) k)) elf/SHF_EXECINSTR) 0) (.begins y (.-To j)))
+              (set! (.-call w) (aget (.-name y) (.index y (.-To j))))))
+
+
+          (when (== (.-sym w) "")
+            (set! (.-sym w) (.entry y m v))
+            (when (strings/HasPrefix (.-sym w) firstPlace)
+              (set! (.-sure w) (.first y m v))))
+
+          (when (and (> (len b) 0) (== (aget b 0) 0) (not (.-mine w)) ^:go/paren (or (== (.-sym w) "") (and (strings/HasPrefix (.-sym w) "c2r_str") (not (strings/Contains (.-sym w) "+")))))
+            (set! (.-text w) "\"\"")) ; an empty string, which can be the end of any other
+
+          (return w))))
+
+    (lit value :v v)))
+
+
+(go/method leads "leads tells whether a word is an address: of the image, or of a kernel's other memory, whose lower half can have been taken for a distance.\n" ^bool [^value x]
+  (or (== (.-kind x) \i) (and ^:go/paren (or (== (.-kind x) 0) (== (.-kind x) \d)) (== (>> (.-v x) 47) (- (<< 1 17) 1)))))
+
+
+(go/func within "within tells whether two places are as far into the places of two static calls of a kind, by one pointer: behind the call's first byte, say.\n" ^bool [^{:tag (map uint64 site)} x ^{:tag (map uint64 site)} y ^uint64 p ^uint64 q ^int n]
+  (for [o (conv uint64 1)] (< o (conv uint64 n)) (inc! o)
+    (when [(values s t) (values (aget x (- p o)) (aget y (- q o)))] (and (!= (.-key s) "") (== (.-key s) (.-key t)) (== (.-flags s) (.-flags t)))
+      (return true)))
+
+
+  false)
+
+
+(go/func near "near tells whether an argument is the address of the very instruction that called the function, or of those right before it that put numbers into the\nregisters of its other arguments: the caller says where it is (a label behind the first argument's own instruction), and what else it gives comes between.\n" ^bool [^{:tag (* run)} r ^int i ^value p]
+  (let [f (.from (aget (.-ev r) i) (.-y r))]
+    (when (or (!= (.-kind p) \i) (> (.-v p) f))
+      (return false))
+
+    (let [at (.-v p)]
+      (while (< at f)
+        (when (== (.-Sets (.-shape (.-y r))) nil)
+          (return false))
+
+        (let [n ((.-Sets (.-shape (.-y r))) ((.-code (.-y r)) at 6))]
+          (when (== n 0)
+            (return false))
+
+          (set! at + (conv uint64 n))))
+
+
+      (== at f))))
+
+
+(go/method caller "caller names the function that event i was entered from.\n" ^string [^{:tag (* run)} r ^int i]
+  (let [(values s _ _) (strings/Cut (.where (.-y r) (.from (aget (.-ev r) i) (.-y r))) "+0x")]
+    s))
+
+
+(go/type cutoff "cutoff is what a call left in one word of the frames of a program that was cut off: the bytes stored, which ones, and the whole.\n" (struct
+    ^cell first
+    ^{:tag uint64} bytes ^uint64 now
+    ^{:tag bool} other ^bool taken)) ; it holds another number than before; it stands for one of the other run's
+
+
+(go/method cuts ^{:tag (slice cutoff)} [^{:tag (* made)} d]
+  (let [^{:tag (slice cutoff)} l (zero (slice cutoff))]
+    (range [_ c (.-stored d)]
+      (when (not (.above d (.-at c)))
+        (continue))
+
+      (when (or (== (len l) 0) (!= (>> (.-at (.-first (aget l (- (len l) 1)))) 3) (>> (.-at c) 3)))
+        (set! l (append l (lit cutoff :first c))))
+
+      (let [(values t s) (values (addr (aget l (- (len l) 1))) (* 8 (bit-and (.-at c) 7)))]
+        (set! (.-bytes t) bit-or (<< 0xff s))
+        (set! (.-now t) bit-or (<< (conv uint64 (.-now c)) s))
+        (set! (.-other t) (or (.-other t) (!= (.-now c) (.-was c))))))
+
+
+    l))
+
+
+(go/method uncut "uncut compares what two calls left in the frames of a program that was cut off, which lie otherwise in each build: by what it is, not by where. Each word\nstands for one of the other's.\n" [^{:tag (* verdict)} v ^{:tag (* made)} x ^{:tag (* made)} y ^{:tag (func [^string what ^string p ^string q])} say]
+  (when (or (== (.-cut x) 0) (== (.-cut y) 0))
+    (set! (values (.-cut x) (.-cut y)) (values 0 0)) ; one alone was given such registers: by the places' names
+    (return))
+
+  (let [l (lit (array 2 (slice cutoff)) (.cuts x) (.cuts y))]
+    (range [k l]
+      (range [i (aget l k)]
+        (let [c (addr (aget (aget l k) i))]
+          (when (or (.-taken c) (not (.-other c)))
+            (continue))
+
+          (range [j (aget l (- 1 k))]
+            (when [d (addr (aget (aget l (- 1 k)) j))] (and (not (.-taken d)) ^:go/paren (or (and (== (.-bytes c) (.-bytes d)) (== (.-now c) (.-now d))) (and (!= (.-kind (.-word (.-first c))) 0) (.same (.-word (.-first c)) (.-word (.-first d))))))
+              (set! (values (.-taken c) (.-taken d)) (values true true))
+              (.likened v (.-word (.-first c)) (.-word (.-first d)))
+              (for [m (.-bytes c)] (!= m 0) (set! m >> 8)
+                (set! (.-frames v) + (conv int (bit-and m 1))))
+
+              (break)))
+
+
+          (when (not (.-taken c))
+            (let [t (lit (array 2 string) "no such store" "no such store")]
+              (aset t k (fmt/Sprintf "%#x at %#x" (.-now c) (.-at (.-first c))))
+              (say "what it left in the frames of what was cut off" (aget t 0) (aget t 1))
+              (return))))))))
+
+
+
+(go/method cutting "cutting is where the program was that an interrupt cut off in which event e of run k was done, 0 when it was done in none that is known.\n" ^uint64 [^{:tag (* verdict)} v ^int k ^{:tag (* run)} r ^int e]
+  (while (>= e 0)
+    (when [(values ip ok) (aget (aget (.-cutoffs v) k) e)] ok
+      (return ip))
+
+    (let [in (conv int (.-in (aget (.-ev r) e)))]
+      (when (< in 0) ; the first call on another stack: from the function that was given the registers and went over to it
+        (range [n j (^{:inst [(slice int) int]} slices/Backward (aget (.-cutlist v) k))]
+          (when (or (>= in 0) (< n (- (len (aget (.-cutlist v) k)) 16)))
+            (break))
+
+          (let [f (aget (.-ev r) j)]
+            (when (and (< j e) ^:go/paren (or (== (.-after f) 0) (> (conv int (.-after f)) e)) (== (.-name (.-sig (.get (.-calls r) (.-call f)))) (.caller r e)))
+              (set! in j)))))
+
+      (set! e in)))
+
+  0)
+
+
+(go/method pending "pending is the count that the program which was cut off was about to change in one run, and in the other had changed by the last instruction it did,\nthe one behind the instruction that let the interrupt in: one compiler has another instruction between the two. at is where it lies in each; the\nfirst run's and by are the second's.\n" [^{:tag (* verdict)} v ^{:tag (* run)} a ^{:tag (* run)} b ^int i ^int j] :results [^{:tag (array 2 uint64)} at ^uint64 by ^bool ok]
+  (let [r (lit (array 2 (* run)) a b)
+      s (.-shape (.-y a))
+      ip (lit (array 2 uint64) (.cutting v 0 a i) (.cutting v 1 b j))]
+    (when (or (== (.-Counts s) nil) (== (len (.-Opens s)) 0) (== (aget ip 0) 0) (== (aget ip 1) 0))
+      (return at 0 false))
+
+    (let [(values f _ _) (strings/Cut (.where (.-y a) (aget ip 0)) "+0x")
+        (values g _ _) (strings/Cut (.where (.-y b) (aget ip 1)) "+0x")]
+      (when (!= f g)
+        (return at 0 false)))
+
+    (range [k r]
+      (let [o (- 1 k)
+          (values to by n) ((.-Counts s) ((.-code (.-y (aget r k))) (aget ip k) 8) (aget ip k))]
+        (when (== n 0)
+          (continue))
+
+        (let [from (- (aget ip o) (conv uint64 n))
+            (values to1 by1 n1) ((.-Counts s) ((.-code (.-y (aget r o))) from 8) from)
+            l (len (.-Opens s))
+            name (.named (.-y (aget r k)) to)]
+          (when (and (== n1 n) (== by1 by) (!= name "") (== name (.named (.-y (aget r o)) to1)) (bytes/Equal ((.-code (.-y (aget r o))) (- from (conv uint64 l)) l) (.-Opens s)))
+            (aset at k to)
+            (aset at o to1)
+            (when (== k 1)
+              (set! by (- by)))
+
+            (return at by true)))))
+
+
+    (return at 0 false)))
+
+
+(go/method hides "hides tells whether a call left at a place what a stack's frames hold.\n" ^bool [^{:tag (* made)} d ^uint64 a]
+  (let [(values _ ok) (^{:inst [(slice uint64) uint64]} slices/BinarySearch (.-hidden d) (>> a 3))]
+    ok))
+
+
+(go/method outside "outside tells whether another program left the same byte of the same word in the callers' frames in the other call, where no argument leads: what lies\nbeside the thing that an argument points at is each compiler's choice. Each byte stands for one.\n" ^bool [^{:tag (* verdict)} v ^cell c ^{:tag (* made)} x ^{:tag (* made)} y ^{:tag (* symbols)} s]
+  (when (or (not (.-far c)) (< (.-at c) (.-sp x)) (!= (>> (.-at c) stackBits) (>> (- (.-sp x) 1) stackBits)))
+    (return false))
+
+  (range [_ d (.-stored y)]
+    (when (or (not (.-far d)) (!= (bit-and (.-at d) 7) (bit-and (.-at c) 7)) (aget (.-stood y) (.-at d)) (!= (>> (.-at d) stackBits) (>> (- (.-sp y) 1) stackBits)) (!= (.place y s (.-at d)) ""))
+      (continue))
+
+    (let [(values p q) (values (.-word c) (.-word d))]
+      (cond (!= (.-kind p) (.-kind q))
+        (continue)
+        (== (.-kind p) \s) ; as far from itself
+        (when (!= (- (.-v p) (bit-and-not (.-at c) 7)) (- (.-v q) (bit-and-not (.-at d) 7)))
+          (continue))
+        (== (.-kind p) \i)
+        (when (not (.same p q))
+          (continue))
+        (or (!= (.-v p) (.-v q)) (!= (.-now c) (.-now d)) (!= (.-was c) (.-was d)))
+        (continue)))
+
+    (when (== (.-stood y) nil)
+      (set! (.-stood y) (lit (map uint64 bool))))
+
+    (.likened v (.-word c) (.-word d))
+    (aset (.-stood y) (.-at d) true)
+    (inc! (.-beyond v))
+    (return true))
+
+
+  false)
+
+
+^{:go/end 1002} (go/func entered ^{:tag (* made)} [^Machine m ^{:tag (* symbols)} y ^{:tag (* keep)} k ^{:tag (* signature)} s]
+  (set! (.-cpus k) (processors m y (.-cpus k)))
+  (let [d (addr (lit made :sig s :sp (.SP m)))]
+    (range [i t (.-args s)]
+      (set! (.-args d) (append (.-args d) (see m y k t (.Arg m i) (.-sp d)))))
+
+    (.reach d m (.-shape y))
+    (.led d m y k)
+    ^{:line 1001} d))
+
+
+
+
+(go/type tally "verdict is what the judge found of the calls that stand for each other.\ntally is what one function's calls came to: the bytes stored the same, its differences, and what was counted and not judged.\n" (struct ^int stores ^int bad ^int not))
+
+(go/type verdict (struct
+    ^{:line 1009 :tag int} calls ^int stores ^int calling ^int many ^int unread ^int slots ^int sites ^int places ^int moved ^int sorted ^int signs ^int coded
+    ^{:line 1010 :tag (map string int)} gone ; bytes left in a variable that one image alone has
+    ^{:tag (map string int)} twins ; two such, one of each image, in which a call left the same (single.ae)
+    ^{:tag (map string int)} rivals ; and other bytes
+    ^{:tag (map string int)} singles ; and calls that left something in one, and in none of the other image
+    ^{:tag (map string int)} unasked ; the calls of a helper that only reads which one run alone makes (compare)
+    ^{:tag (array 2 (* symbols))} ys
+    ^{:tag (array 2 int32)} callers ^bool direct ^{:tag (array 2 (* run))} runs ; under's
+    ^{:tag (array 2 int)} followed ^bool astray ; so many events of each run were followed; the two didn't come together again (reached)
+    ^{:tag (map string int)} unmade ; calls that one run alone makes, though as many stand in the caller's code in the other (nest)
+    ^{:tag (map string int)} keyless ; keys whose places are given something in one run, and that have none in the other image (nest)
+    ^{:tag (map string int)} walked ; the judge's calls in a table's walk that was passed over
+    ^{:tag int} unhoused ; functions that count as part of their caller, of which no unit is known (compare)
+    ^{:line 1011 :tag (map uint64 uint64)} there ^{:tag (map uint64 uint64)} back ; the call of the second image that stands for one of the first, and the other way
+    ^{:line 1012 :tag (array 2 (map string int))} copies ; the calls of a compiler's copy of a function, in each
+    ^{:line 1013 :tag (map string int)} of
+    ^{:line 1014 :tag (map string (* tally))} by
+    ^{:line 1015 :tag (slice wrong)} bad
+    ^{:line 1016 :tag int} first
+    ^{:line 1017 :tag (map string (slice uint64))} where ; the places in a variable that a part of it, which one compiler made a variable of its own, can stand for
+    ^{:line 1018 :tag (map string bool)} put ; the parts that were stored to
+    ^{:line 1019 :tag (map string missed)} lost ; the first store of these bytes, by the variable
+    ^{:line 1020 :tag (map string int)} rest ; bytes left in such a variable where no part of the other's can be
+    ^{:line 1021 :tag bool} apart ; the two calls are not each run's n-th
+    ^{:line 1022 :tag int} alone ; calls or jumps left at a static call of a kind that the other image has nowhere
+    ^{:line 1023 :tag (array 2 int)} regs ; bytes left where a task's registers are kept, in each
+    ^{:line 1024 :tag int} filled ; constants written into the code of the second image, of which the first one's has none
+    ^{:line 1025 :tag int} nameless ; bytes left at places of the image that have no name, in either
+    ^{:line 1026 :tag int} hashed ; bytes of an address put into another slot of a table by the units' own code
+    ^{:line 1027 :tag (map string uint64)} flag ; the variables that are a flag in one image, with the number that 1 stands for
+    ^{:line 1028 :tag int} from ; bytes that say where a function was called from, which is part of its caller in one
+    ^{:line 1029 :tag (func [^uint64 p ^uint64 q] [bool])} returns ; whether two places in the code are where one pair of calls returns to (nest)
+    ^{:line 1030 :tag (map string bool)} other ; the objects of which each image has its own contents, by which their walks differ (nest)
+    ^{:line 1031 :tag int} strayed ; bytes left in the callers' stack where no word leads in the other run (nest)
+    ^{:line 1032 :tag int} raised ; bytes of a number that both raise by as much, in calls that come in another order
+    ^{:tag int} patched ; bytes of a number that both raise as often for each place of a static call that is given its function
+    ^{:tag (map string int)} counts ; and how many of each number
+    ^{:tag (map string (* lead))} lead ; and by which functions' calls
+    ^{:tag (array 2 (map int32 (* begun)))} begun
+    ^{:tag (map string int)} farther ; bytes of such a number that differ by the calls made before, for more places
+    ^{:tag bool} labels ; the images have their jump labels in other functions, or in another order (nest)
+    ^{:tag int} labelled ; bytes left at one
+    ^{:tag (array 2 int)} seeks ; the calls of strstr for one character, in each
+    ^{:tag int} ended ; calls that one run returned from and the other had not when the limit ended it
+    ^{:tag (array 2 int)} unmet ; and those at the end that the other run may not have come to
+    ^{:tag (map string int)} blank ; the same by function and section
+    ^{:tag (map string int)} lots ; the calls that store more often than is compared, by name
+    ^{:tag (map string bool)} ways ; the functions that a program calls or does without by what its compiler knows (--ways)
+    ^{:tag (map string int)} parted ; the calls that one run alone has in a function of another unit, for the caller is part of its own caller in the other, and that are as many in both
+    ^{:tag (map string int)} chosen ; the calls of such that one run alone has, in a function of another unit
+    ^{:tag (map string bool)} apiece ; the variables that each image fills by its own layout, by name
+    ^{:tag (map string int)} filling ; and the bytes left in each
+    ^{:tag int} frames ; bytes left in the frames of a program that was cut off
+    ^{:tag (array 2 (map int uint64))} cutoffs ; of the events that were given what an interrupt cut off, where that was, in each
+    ^{:tag (array 2 (slice int))} cutlist ; and these events in their order
+    ^{:tag int} early ; bytes of a count that the program which was cut off had still to change in one run, and had just changed in the other
+    ^{:tag int} beyond ; bytes that another program left in the callers' frames, at a place that an argument leads to in one run alone
+    ^{:tag int} hid ; bytes left where the other run has what a stack's frames left
+    ^{:tag (map string (array 2 (map string int)))} swinging ; those of the call that is judged, by variable
+    ^{:tag int} swayed ; those of both, at another place of the variable in each
+    ^{:tag (array 2 (map string int))} swings ; the bytes that one run alone stored to and left as they had been, by function and place, in each
+    ^{:tag int} here ; arguments that are the address where the function was called
+    ^{:tag (map string int)} raises ; raised by function and place
+    ^{:tag (map string int)} rows ; all that is told and not judged (known.ae)
+    ^{:tag (* pulse)} pulse ; how far it is (state.ae)
+    ^{:tag int} turns
+    ^{:tag bool} gave ; it gave up, or one of the machines did
+    ^{:tag silent} silent)) ; and what passes by less than could be asked for
+
+
+
+
+(go/type missed "missed is a store to a variable that the other image has only parts of, at a place that none of them can stand for: a difference when one of them is never\nstored to, for then it may be that one's.\n" (struct
+    ^{:line 1038} wrong
+    ^{:line 1039 :tag string} name ; the function
+    ^{:line 1040 :tag (slice string)} parts)) ; the variable's
+
+
+
+(go/type wrong "wrong is a difference; they are told in the order of the returns, so the innermost function that shows one comes first.\n" (struct
+    ^{:line 1045 :tag int32} end
+    ^{:line 1046 :tag string} text))
+
+
+
+
+^{:go/end 1063} (go/method rise "rise is by how much the call made the number in the word of a byte it stored greater; 0 for an address (a small number is\nalso a distance, or what pushf saved).\n" ^uint64 [^{:tag (* made)} d ^cell c]
+  (when (or (== (.-kind (.-word c)) \s) (== (.-kind (.-word c)) \i))
+    (return 0))
+
+  (let [was (.-v (.-word c))]
+    (range [_ e (.-stored d)]
+      (when (== (bit-and-not (.-at e) 7) (bit-and-not (.-at c) 7))
+        (let [i (* 8 (bit-and (.-at e) 7))]
+          (set! was (bit-or (bit-and-not was ^uint64 (<< 0xff i)) (<< (conv uint64 (.-was e)) i))))))
+
+
+    (- (.-v (.-word c)) was)))
+
+
+
+(go/const ^{:val ",strcmp,strncmp,memcmp," :doc "comparers are the functions whose result means its sign alone: how large it is follows from where the strings stand in their words.\n"} comparers ",strcmp,strncmp,memcmp,")
+
+(go/func sign "sign is that of an int.\n" ^int [^uint64 v]
+  (^{:inst [int32]} cmp/Compare (conv int32 v) 0))
+
+
+^{:go/breaks [[5 1070]] :go/end 1071} (go/method sorts "sorts is the table that the function entered at event i sorts, if it does.\n" ^{:tag (* table)} [^{:tag (* run)} r ^int i]
+  (when [(values t ok) (aget (.-table r) (conv int32 i))] (and ok (.-sorts (aget (.-tables r) t)))
+    (return (addr (aget (.-tables r) t))))
+
+  nil)
+
+
+
+^{:go/breaks [[5 1085]] :go/end 1086} (go/method along "along tells whether two results are as far from the same place of the image, which the calls were given: its address in the memory, say.\n" ^bool [^{:tag (* made)} x ^{:tag (* made)} y]
+  (range [k p (.-args x)]
+    (when [q (aget (.-args y) k)] (and (== (.-kind p) \i) (== (.-kind q) \i) (!= (.-v p) (.-v q)) (.same p q) (number (.-ret x)) (number (.-ret y)) (== (- (.-v (.-ret x)) (.-v p)) (- (.-v (.-ret y)) (.-v q))))
+      (return true))
+
+    ;; or the slot of a table of 512 words that the number of that place's page chooses
+    (when [q (aget (.-args y) k)] (and (== (.-kind p) \i) (== (.-kind q) \i) (!= (.-v p) (.-v q)) (.same p q) (number (.-ret x)) (number (.-ret y)) (== (>> (.-v (.-ret x)) 12) (>> (.-v (.-ret y)) 12))
+        (== (bit-and (.-v (.-ret x)) 4095) (* (bit-and (>> (.-v p) 12) 511) 8)) (== (bit-and (.-v (.-ret y)) 4095) (* (bit-and (>> (.-v q) 12) 511) 8)))
+      (return true)))
+
+
+  false)
+
+
+(go/method kept "kept is empty unless two calls raised a number by the same m for each call, within them, of a function that is given the places of the static calls: by m*x\nwhere it is called x times and by m*y where y times, since one image has more such places (the trampoline's own jump is one more in both). A number raised\nonce too often is no such one. What it gives is these functions, each with its m.\n" ^{:tag (map int32 uint64)} [^{:tag (* run)} a ^{:tag (* run)} b ^int i ^int j ^uint64 p ^uint64 q]
+  (when (or (== p 0) (== q 0) (== (len (.-site a)) 0) (== (len (.-site b)) 0))
+    (return nil))
+
+  (let [^{:tag (array 2 (map int32 uint64))} n (zero (array 2 (map int32 uint64)))
+      ^{:tag (map int32 bool)} given (lit (map int32 bool))
+      by (lit (map int32 uint64))]
+    (range [k r (lit (array 2 (* run)) a b)]
+      (aset n k (lit (map int32 uint64)))
+      (let [at (aget (lit (array 2 int) i j) k)]
+        (for [e at] (< e (conv int (.-after (aget (.-ev r) at)))) (inc! e)
+          (inc! (aget (aget n k) (.-what (aget (.-ev r) e))))
+          (when [(values _ ok) (aget (.-site r) (conv int32 e))] ok
+            (aset given (.-what (aget (.-ev r) e)) true)))))
+
+
+    (range [f given]
+      (let [(values x y) (values (aget (aget n 0) f) (aget (aget n 1) f))]
+        (when (and (!= x 0) (!= y 0) (== (% p x) 0) (== (% q y) 0) (== (/ p x) (/ q y)))
+          (aset by f (/ p x)))))
+
+
+    by))
+
+
+
+(go/func at "at tells whether an address lies in the five bytes of a jump label.\n" ^bool [^{:tag (* symbols)} y ^uint64 a]
+  (range [o (conv uint64 (.-Call (.-shape y)))]
+    (when [(values _ ok) (aget (.labelled y) (- a o))] ok
+      (return true)))
+
+  false)
+
+
+(go/method turned "turned tells what a call left at the jump label that byte a is one of, and whose it is: a jump, or none, or, by its first byte, something else.\n" [^{:tag (* symbols)} y ^{:tag (slice cell)} l ^uint64 a] :results [^string key ^string is]
+  (let [from a
+      n (.-Call (.-shape y))]
+    (range [o (conv uint64 n)]
+      (when [(values _ ok) (aget (.labelled y) (- a o))] ok
+        (set! from (- a o))
+        (break)))
+
+    (let [b (bytes/Clone ((.-code y) from n))]
+      (range [_ c l]
+        (when (and (>= (.-at c) from) (< (.-at c) (+ from (conv uint64 (len b)))))
+          (aset b (- (.-at c) from) (.-now c))))
+
+      (set! key (aget (.labelled y) from))
+      (when (== (len b) 0)
+        (return key ""))
+
+      (cond (or (> (.-Len (.Jump (.-p y) b from)) 0) (.Leaps (.-p y) b))
+        (return key "a jump")
+        (or (bytes/HasPrefix b (lit (slice byte) 0x0f 0x1f)) (bytes/HasPrefix b (lit (slice byte) 0x66 0x90)) (bytes/Equal b (lit (slice byte) 0x1f 0x20 0x03 0xd5)))
+        (return key "no jump"))
+
+      (return key (fmt/Sprintf "the byte %#x" (aget b 0))))))
+
+
+(go/type begun "begun is where the calls of a function begin among a run's events, those before upto.\n" (struct
+    ^{:tag (slice int)} at
+    ^{:tag int} upto))
+
+
+(go/type lead "lead is of a number that kept took once: the functions that raised it, each with how much by a call, and how many more calls of it the second run had made\nthen, when the two numbers were the same.\n" (struct
+    ^{:tag (map int32 uint64)} by
+    ^{:tag (map int32 uint64)} more))
+
+
+(go/method more "more is how many calls of a function the second run has begun before its event j above those of the first before its event i.\n" ^uint64 [^{:tag (* verdict)} v ^{:tag (* run)} a ^{:tag (* run)} b ^int32 f ^int i ^int j]
+  (let [^{:tag (array 2 int)} n (zero (array 2 int))]
+    (range [k r (lit (array 2 (* run)) a b)]
+      (when (== (aget (.-begun v) k) nil)
+        (aset (.-begun v) k (lit (map int32 (* begun)))))
+
+      (let [l (aget (aget (.-begun v) k) f)
+          end (aget (lit (array 2 int) i j) k)]
+        (when (== l nil)
+          (set! l (addr (lit begun)))
+          (aset (aget (.-begun v) k) f l))
+
+        (for [] (and (< (.-upto l) end) (< (.-upto l) (len (.-ev r)))) (inc! (.-upto l))
+          (when (== (.-what (aget (.-ev r) (.-upto l))) f)
+            (set! (.-at l) (append (.-at l) (.-upto l)))))
+
+        (aset n k (sort/SearchInts (.-at l) end))))
+
+    (conv uint64 (- (aget n 1) (aget n 0)))))
+
+
+(go/method leading "leading notes such a number at place s, which two calls raised by p and q.\n" [^{:tag (* verdict)} v ^{:tag (* run)} a ^{:tag (* run)} b ^int i ^int j ^string s ^cell c ^cell d ^uint64 p ^uint64 q]
+  (when [(values _ ok) (aget (.-lead v) s)] (or ok (!= (- (.-v (.-word c)) p) (- (.-v (.-word d)) q)))
+    (return))
+
+  (when (== (.-lead v) nil)
+    (set! (.-lead v) (lit (map string (* lead)))))
+
+  (let [l (addr (lit lead :by (.kept a b i j p q) :more (lit (map int32 uint64))))]
+    (range [f (.-by l)]
+      (aset (.-more l) f (.more v a b f i j)))
+
+    (aset (.-lead v) s l)))
+
+
+(go/method ahead "ahead tells whether two calls left such a number, noted before, with exactly the difference that the calls make which one run has made more of since, by as\nmuch for each. A function whose calls once did not fit is no longer asked.\n" ^bool [^{:tag (* verdict)} v ^{:tag (* run)} a ^{:tag (* run)} b ^int i ^int j ^string s ^cell c ^cell d]
+  (let [(values l ok) (aget (.-lead v) s)]
+    (when (or (not ok) (not (number (.-word c))) (not (number (.-word d))) (== (.-after (aget (.-ev a) i)) 0) (== (.-after (aget (.-ev b) j)) 0))
+      (return false))
+
+    (let [fit (lit (map int32 uint64))]
+      (range [f m (.-by l)]
+        (when (== (- (.-v (.-word d)) (.-v (.-word c))) (* m (- (.more v a b f (conv int (.-after (aget (.-ev a) i))) (conv int (.-after (aget (.-ev b) j)))) (aget (.-more l) f))))
+          (aset fit f m)))
+
+      (when (== (len fit) 0)
+        (return false))
+
+      (set! (.-by l) fit)
+      true)))
+
+
+^{:go/end 1517} (go/method judge [^{:tag (* verdict)} v ^{:tag (* run)} a ^{:tag (* run)} b ^int i ^int j]
+  (.settle v)
+  (let [(values x y) (values (.get (.-calls a) (.-call (aget (.-ev a) i))) (.get (.-calls b) (.-call (aget (.-ev b) j))))]
+    (.under v a b i j)
+    (inc! (.-calls v))
+    (inc! (aget (.-of v) (.-name (.-sig x))))
+    (range [k d (lit (array 2 (* made)) x y)]
+      (when (!= (.-cut d) 0)
+        (when (== (aget (.-cutoffs v) k) nil)
+          (aset (.-cutoffs v) k (lit (map int uint64))))
+
+        (aset (aget (.-cutoffs v) k) (aget (lit (array 2 int) i j) k) (.-ip d))
+        (aset (.-cutlist v) k (append (aget (.-cutlist v) k) (aget (lit (array 2 int) i j) k)))))
+
+    (when (== (.-by v) nil)
+      (set! (.-by v) (lit (map string (* tally)))))
+
+    (let [t (aget (.-by v) (.-name (.-sig x)))]
+      (when (== t nil)
+        (set! t (addr (lit tally)))
+        (aset (.-by v) (.-name (.-sig x)) t))
+
+      (let [(values stores bad not) (values (.-stores v) (len (.-bad v)) (+ (.-calling v) (.-many v) (.-unread v) (.-slots v) (.-sites v) (.-places v) (.-moved v) (.-sorted v) (.-signs v) (.-raised v) (.-patched v) (.-here v) (.-alone v) (.-from v) (.-hashed v) (.-strayed v)))]
+        (defer (^{:go/end 1105} (fn []
+              (set! (.-stores t) + (- (.-stores v) stores))
+              (set! (.-bad t) + (- (len (.-bad v)) bad))
+              (set! (.-not t) + (- (+ (.-calling v) (.-many v) (.-unread v) (.-slots v) (.-sites v) (.-places v) (.-moved v) (.-sorted v) (.-signs v) (.-raised v) (.-patched v) (.-here v) (.-alone v) (.-from v) (.-hashed v) (.-strayed v)) not)))))
+
+        (let [end (.-after (aget (.-ev a) i))]
+          (when (== end 0)
+            (set! end (- (<< 1 31) 1)))
+
+          (let [differ ^{:go/end 1113} (fn ^wrong [^string what ^string p ^string q]
+                (lit wrong end (fmt/Sprintf "%s, call %d, %s: %s in the first (instruction %d, from %s), %s in the second (instruction %d, from %s)\n" (.-name (.-sig x))
+                    (aget (.-of v) (.-name (.-sig x))) what p (.step a i) (.where (.-y a) (.from (aget (.-ev a) i) (.-y a))) q (.step b j) (.where (.-y b) (.from (aget (.-ev b) j) (.-y b))))))
+
+              ^{:line 1114} say ^{:go/end 1114} (fn [^string what ^string p ^string q] (set! (.-bad v) (append (.-bad v) (differ what p q))))]
+            (range [k (.-args x)]
+              (when (.same (aget (.-args x) k) (aget (.-args y) k))
+                (.framed v x y (aget (.-args x) k) (aget (.-args y) k) (fmt/Sprintf "argument %d" (+ k 1)) k)
+                (.likened v (aget (.-args x) k) (aget (.-args y) k)))
+
+              (when (not (.same (aget (.-args x) k) (aget (.-args y) k)))
+                (when (and (!= (.digits a i (aget (.-args x) k)) "") (== (.digits a i (aget (.-args x) k)) (.digits b j (aget (.-args y) k))))
+                  (continue))
+
+                (when (.stands v a b (aget (.-args x) k) (aget (.-args y) k))
+                  (inc! (.-places v))
+                  (continue))
+
+                (when [(values p q) (values (aget (.placed (.-y a)) (.-v (aget (.-args x) k))) (aget (.placed (.-y b)) (.-v (aget (.-args y) k))))] (and (!= (.-key p) "") (== (.-key p) (.-key q)) (== (.-flags p) (.-flags q)))
+                  (inc! (.-places v))
+                  (continue))
+
+                (when (within (.placed (.-y a)) (.placed (.-y b)) (.-v (aget (.-args x) k)) (.-v (aget (.-args y) k)) (.-Call (.-shape (.-y a)))) ; as far into a static call's place
+                  (inc! (.-places v))
+                  (continue))
+
+                (when (and (near a i (aget (.-args x) k)) (near b j (aget (.-args y) k)) (== (.caller a i) (.caller b j)))
+                  (inc! (.-here v))
+                  (continue))
+
+                (when (page (aget (.-args x) k) (aget (.-args y) k))
+                  (continue))
+
+                (when [p (.filled (.-y a) (.-v (aget (.-args x) k)))] (and (!= p "") (== p (.filled (.-y b) (.-v (aget (.-args y) k))))) ; the place of a constant, which are walked in the order they stand in
+                  (inc! (.-places v))
+                  (continue))
+
+                (when [(values p q) (values (aget (.-args x) k) (aget (.-args y) k))] (and (== (.-kind p) \i) (== (.-kind q) \i) (aget (.-hollow (.-y a)) (.-v p)) (aget (.-hollow (.-y b)) (.-v q))) ; of no size: the name found there is what follows it
+                  (inc! (.-places v))
+                  (continue))
+
+                (when (or (sizeless (.-y a) (.-y b) (aget (.-args x) k) (aget (.-args y) k)) (sizeless (.-y b) (.-y a) (aget (.-args y) k) (aget (.-args x) k)))
+                  (inc! (.-places v))
+                  (continue))
+
+                (when [(values p q) (values (aget (.-args x) k) (aget (.-args y) k))] (and (== (.-kind p) \i) (== (.-kind q) \i) (!= (.-returns v) nil) ((.-returns v) (.-v p) (.-v q)))
+                  (inc! (.-from v))
+                  (continue))
+
+                (when (slotting (.-y a) x y k)
+                  (inc! (.-hashed v))
+                  (continue))
+
+                (when (called (.-y a) (.-y b) (aget (.-args x) k) (aget (.-args y) k))
+                  (inc! (.-from v))
+                  (continue))
+
+                (when [(values s t) (values (.sorts a i) (.sorts b j))] (and (== k 1) (!= s nil) (!= t nil) (== (/ (.-size s) (.-each s)) (.-v (aget (.-args x) k))) (== (/ (.-size t) (.-each t)) (.-v (aget (.-args y) k))))
+                  (continue)) ; each its own table's length
+
+                (when [(values p q) (values (aget (.-args x) k) (aget (.-args y) k))] (and (== (.-kind p) \i) (== (.-kind q) \i) (!= (.tab (.-y a) (.-v p)) "") (== (.tab (.-y a) (.-v p)) (.tab (.-y b) (.-v q))))
+                  (inc! (.-moved v))
+                  (continue))
+
+                (when (< k (.-Args (.-shape (.-y a))))
+                  (when [n (.-name (.-sig x))] (and (not (.reads (.-y a) n k)) (not (.reads (.-y b) n k)))
+                    (inc! (.-unread v))
+                    (continue)))
+
+
+                (say (fmt/Sprintf "argument %d" (+ k 1)) (.String (aget (.-args x) k)) (.String (aget (.-args y) k)))))
+
+
+            (let [yes (lit (map bool string) [true "it returned"] [false "it did not return"])]
+              (when (or (and (not (.-back x)) (.-cut a) (== (.-after (aget (.-ev a) i)) 0)) (and (not (.-back y)) (.-cut b) (== (.-after (aget (.-ev b) j)) 0)))
+                (when (!= (.-back x) (.-back y))
+                  (inc! (.-ended v)))
+
+                (when (not (or (.-back x) (.-back y)))
+                  (.unjudged v (.-name (.-sig x)) (!= (.-after (aget (.-ev a) i)) 0)))
+
+                (return))
+
+              (when (!= (.-back x) (.-back y))
+                (say "the end" (aget yes (.-back x)) (aget yes (.-back y)))
+                (return))
+
+              (when (not (.-back x))
+                (.unjudged v (.-name (.-sig x)) (!= (.-after (aget (.-ev a) i)) 0))
+                (return))
+
+              (when (or (.-away x) (.-away y))
+                (.endless v (.-name (.-sig x)) true))
+
+              (when (and (!= (.-ret (.-sig x)) "-") (.same (.-ret x) (.-ret y)))
+                (.framed v x y (.-ret x) (.-ret y) "the result" -1)
+                (.likened v (.-ret x) (.-ret y)))
+
+              (cond (and (!= (.-ret (.-sig x)) "-") (not (.same (.-ret x) (.-ret y))))
+                (cond (calls (.-args x) (.-args y) (.-y a) (.-y b))
+                  (inc! (.-calling v)) ; it was given a call in the image's code, whose bytes are a distance
+                  (hashes (.-y a) x y)
+                  (inc! (.-hashed v))
+                  (and (strings/Contains comparers (+ "," (.-name (.-sig x)) ",")) (number (.-ret x)) (number (.-ret y)) (== (sign (.-v (.-ret x))) (sign (.-v (.-ret y)))))
+                  (inc! (.-signs v))
+                  (not (.along x y))
+                  (say "the result" (+ (.String (.-ret x)) (.given x)) (+ (.String (.-ret y)) (.given y))))
+
+                (and (!= (.-ret (.-sig x)) "-") (== (.-kind (.-ret x)) \s) (== (.-kind (.-ret y)) \s)) ; as far from what it was given there, if it was given something there
+                (let [(values given far) (values false true)]
+                  (range [k (.-args x)]
+                    (when (and (== (.-kind (aget (.-args x) k)) \s) (== (.-kind (aget (.-args y) k)) \s))
+                      (set! (values given far) (values true (and far (!= (- (.-v (.-ret x)) (.-v (aget (.-args x) k))) (- (.-v (.-ret y)) (.-v (aget (.-args y) k)))))))))
+
+
+                  (when (and given far (!= (.-v (.-ret x)) (.-v (.-ret y))) (not (.meets x (.-v (.-ret x)) y (.-v (.-ret y)))))
+                    (say "the result" (+ (.String (.-ret x)) (.given x)) (+ (.String (.-ret y)) (.given y))))))
+
+
+              (when (or (.-many x) (.-many y))
+                (inc! (.-many v))
+                (inc! (aget (.-lots v) (.-name (.-sig x))))
+                (return))
+
+              (when (and (!= (.sorts a i) nil) (!= (.sorts b j) nil)) ; its table's bytes alone are no cells of its
+                (inc! (.-sorted v)))
+
+              (when (not (^{:inst [(slice string) string]} slices/Equal (.-order x) (.-order y)))
+                (say "what it left of a table that it sorted" (strings/Join (.-order x) "; ") (strings/Join (.-order y) "; "))
+                (return))
+
+              (.uncut v x y say)
+              (let [name ^{:go/end 1212} (fn ^string [^{:tag (* made)} d ^{:tag (* symbols)} y ^cell c]
+                    (let [p (.place d y (.-at c))]
+                      (when (and (!= p "") (>= (.-via c) 2))
+                        (set! p (fmt/Sprintf "%s of processor %d" p (- (.-via c) 2))))
+
+                      ^{:line 1211} p))
+
+                  theirs y
+                  turns (lit (array 2 (map string (map string bool))) (lit _) (lit _)) ; what was left at the jump labels of each key, in each
+                  ^{:line 1213} cells ^{:go/end 1307} (fn [^{:tag (* made)} d ^{:tag (* run)} r] :results [(map string cell) (slice string) (map string (slice cell))]
+                    (let [(values y loose) (values (.-y r) (lit (map string (slice cell)))) ; the bytes of what was taken for a call put together in data
+                        (values m l full) (values (lit (map string cell)) (conv (slice string) nil) (lit (map string (map uint64 cell))))
+                        ^{:line 1216} whole 0] ; so many of the next cells are told already
+                      (range [i c (.-stored d)]
+                        (when (> whole 0)
+                          (dec! whole)
+                          (continue))
+
+                        (when (.above d (.-at c)) ; uncut's
+                          (continue))
+
+                        (when (and (.-freed d) (< (.-via c) 2)) ; a processor's variable is not where the image had its first value, which arm64 keeps there
+                          (when [p (.former y (.-at c))] (!= p "")
+                            (set! (values (aget m p) l) (values c (append l p)))
+                            (continue)))
+
+
+                        (when [k (.section y (.-at c))] (and (== (.-via c) 1) (>= k 0) (!= (bit-and ^{:go/via [SectionHeader]} (.-Flags (aget (.-secs y) k)) elf/SHF_EXECINSTR) 0) (.own r (.-at c)) (== (.filled y (.-at c)) ""))
+                          (inc! (.-coded v))
+                          (continue))
+
+                        (when (and (.-labels v) (at y (.-at c)))
+                          (inc! (.-labelled v))
+                          (let [(values key is) (.turned y (.-stored d) (.-at c))
+                              k 0]
+                            (when (== d theirs)
+                              (set! k 1))
+
+                            (when (== (aget (aget turns k) key) nil)
+                              (aset (aget turns k) key (lit (map string bool))))
+
+                            (aset (aget (aget turns k) key) is true))
+
+                          (continue))
+
+                        (when (> (len (.-apiece v)) 0)
+                          (when [(values o _ _) (strings/Cut (.place d y (.-at c)) "+0x")] (aget (.-apiece v) o)
+                            (when (== (.-filling v) nil)
+                              (set! (.-filling v) (lit (map string int))))
+
+                            (inc! (aget (.-filling v) o))
+                            (continue)))
+
+                        (when (> (len (.-other v)) 0)
+                          (when [(values o _ _) (strings/Cut (.lies y (.-at c)) "+0x")] (aget (.-other v) o)
+                            (inc! (.-coded v))
+                            (continue)))
+
+
+                        (let [s (aget (.placed y) (.-at c))
+                            (values to n) (.goes y (.-stored d) i)]
+                          (when (== to "") ; or put together in data: by the place noted beside it, or by what it was given and wrote
+                            (set! n (.-Call (.-shape y)))
+                            (cond (== (.-kind (.-word c)) \p)
+                              (set! to (.-call (.-word c)))
+                              (or (>= (+ i 1) (len (.-stored d))) (!= (.-kind (.-word (aget (.-stored d) (+ i 1)))) \p))
+                              (set! to (.builds d y i)))
+
+                            (if (and (!= to "") (== (len (row (.-stored d) i n)) n))
+                              (set! to (+ "a call of or a jump to " to))
+
+                              (set! to "")))
+
+
+                          (when (!= to "") ; a call or a jump written whole, by where it goes
+                            (let [p (.place d y (.-at c))]
+                              (when (!= (.-key s) "")
+                                (set! p (.String s)))
+
+                              (set! (values whole p) (values (- n 1) (+ p ": " to)))
+                              (when (and (== (.-key s) "") (strings/HasPrefix to "a call of or a jump to "))
+                                (aset loose p (subslice (.-stored d) i (+ i n))))
+
+                              (when [(values _ ok) (aget m p)] (not ok)
+                                (set! l (append l p)))
+
+                              (set! (values (.-now c) (.-word c)) (values 1 (lit value)))
+                              (set! (.-was c) 0)
+                              (aset m p c)
+                              (continue)))
+
+                          (when [n (.filled y (.-at c))] (!= n "")
+                            (when (== (aget full n) nil)
+                              (set! (values (aget full n) (aget m n)) (values (lit (map uint64 cell)) c))
+                              (set! l (append l n)))
+
+                            (set! (values (.-now c) (.-was c)) (values (bit-and (.-now c) (aget (.-mask y) n)) (bit-and (.-was c) (aget (.-mask y) n))))
+                            (aset (aget full n) (.-at c) c)
+                            (continue))
+
+                          (if [p (name d y c)] (!= p "") (do
+                              (aset m p c)
+                              (set! l (append l p)))
+                            (when (!= (.-now c) (.-was c))
+                              (let [where "a caller's frame"]
+                                (when [s (.section y (.-at c))] (>= s 0)
+                                  (set! where ^{:go/via [SectionHeader]} (.-Name (aget (.-secs y) s))))
+
+                                (inc! (aget (.-blank v) (fmt/Sprintf "%s in %s" (.-name (.-sig d)) where)))
+                                (inc! (.-nameless v)))))))
+
+
+                      (range [_ n (^{:inst [string]} slices/Sorted (^{:inst [(map string (map uint64 cell)) string (map uint64 cell)]} maps/Keys full))] ; a place that has not what the others have
+                        (when (^{:inst [(slice value) value]} slices/ContainsFunc (.-args d) ^{:go/end 1290} (fn ^bool [^value p]
+                              (let [(values f _ _) (strings/Cut (.filled y (.-v p)) "+0x")]
+                                (and (== (.-kind p) \i) (!= f "") (strings/HasPrefix n (+ f "+0x"))))))
+
+                          (continue)) ; it was told which place
+
+                        (range [_ t (aget (.-fills y) n)]
+                          (when [(values c ok) (aget (aget full n) t)] (or (not ok) (!= (.-now c) (.-now (aget m n))))
+                            (let [(values in _ _) (strings/Cut (.lies y t) "+0x")]
+                              (when (not ok)
+                                (set! c (lit cell :at t :now (.-now (aget m n)) :was (bit-not (.-now (aget m n)))))
+                                (set! in + ", where it is not"))
+
+                              (let [p (+ n " in " in)]
+                                (aset m p c)
+                                (set! l (append l p)))))))
+
+
+
+                      (return m l loose)))
+
+                  (values p pl ps) (cells x a)
+                  (values q ql qs) (cells y b)
+                  ;; apiece gives such a call's bytes back their places when the other image has none there: any five bytes can look like one
+                  ^{:line 1311} apiece ^{:go/end 1328} (fn ^{:tag (slice string)} [^{:tag (* made)} d ^{:tag (* symbols)} y ^{:tag (map string cell)} m ^{:tag (slice string)} l ^{:tag (map string (slice cell))} loose ^{:tag (map string cell)} other]
+                    (let [^{:tag (slice string)} out (zero (slice string))]
+                      (range [_ s l]
+                        (let [(values b ok) (aget loose s)]
+                          (when [(values _ too) (aget other s)] (or (not ok) too)
+                            (set! out (append out s))
+                            (continue))
+
+                          (delete m s)
+                          (range [_ c b]
+                            (when [p (name d y c)] (!= p "")
+                              (aset m p c)
+                              (set! out (append out p))))))
+
+
+
+                      ^{:line 1327} out))
+
+                  ^{:line 1329} was (^{:inst [(map string cell) string cell]} maps/Clone p)]
+                (range [_ key (^{:inst [string]} slices/Sorted (^{:inst [(map string (map string bool)) string (map string bool)]} maps/Keys (aget turns 0)))]
+                  (when [(values s t) (values (aget (aget turns 0) key) (aget (aget turns 1) key))] (and (!= t nil) (not (^{:inst [(map string bool) (map string bool) string bool]} maps/Equal s t)))
+                    (say (+ "what it left at the jumps of " key) (strings/Join (^{:inst [string]} slices/Sorted (^{:inst [(map string bool) string bool]} maps/Keys s)) ", ") (strings/Join (^{:inst [string]} slices/Sorted (^{:inst [(map string bool) string bool]} maps/Keys t)) ", "))))
+
+                (set! (values pl ql) (values (apiece x (.-y a) p pl ps q) (apiece y (.-y b) q ql qs was)))
+                (let [miss ^{:go/end 1347} (fn ^{:tag (func [^string n ^string l ^{:tag (slice place)} parts])} [^int k]
+                      ^{:go/end 1346} (fn [^string n ^string l ^{:tag (slice place)} parts]
+                        (when [(values _ ok) (aget (.-lost v) n)] ok
+                          (return))
+
+                        (when (== (.-lost v) nil)
+                          (set! (.-lost v) (lit (map string missed))))
+
+                        (let [t (lit (array 2 string) "no store" "no store")]
+                          (aset t k l)
+                          (let [m (lit missed :wrong (differ (+ "what it left at " n ", of whose parts in the other image one is never written") (aget t 0) (aget t 1)) :name (.-name (.-sig x)))]
+                            (range [_ p parts]
+                              (set! (.-parts m) (append (.-parts m) (.-name p))))
+
+                            (aset (.-lost v) n m)))))
+
+
+                    (values ^:assign pl ^:assign ql s l m) (.pieces v p q pl ql (.-y a) (.-y b) (miss 0))]
+                  (when (== s "")
+                    (set! (values ql pl s m l) (.pieces v q p ql pl (.-y b) (.-y a) (miss 1))))
+
+                  (when (!= s "")
+                    (say (+ "what it left at " s) l m)
+                    (return))
+
+                  (let [tell ^{:go/end 1361} (fn ^string [^cell c]
+                        (when (!= (.-kind (.-word c)) 0)
+                          (return (.String (.-word c))))
+
+                        (fmt/Sprintf "%#x, before %#x, of the word %#x" (.-now c) (.-was c) (.-v (.-word c))))
+
+                      ;; slot tells whether other code than the units' put the same into another slot of the same table, or a pointer to another slot in the same place
+                      ^{:line 1363} slot ^{:go/end 1379} (fn ^bool [^string s ^cell c ^{:tag (map string cell)} there]
+                        ^{:go/breaks [[5 1378]]} (let [(values o _ in) (strings/Cut s "+0x")]
+                          (when (or (.-own c) (not (.leads (.-word c))) (and (!= (.-kind (.-word c)) \i) (not (.large (.-y a) o))))
+                            (return false))
+
+                          (when [(values d ok) (aget there s)] ok
+                            (let [(values to _ _) (strings/Cut (.-sym (.-word c)) "+0x")
+                                (values at _ _) (strings/Cut (.-sym (.-word d)) "+0x")]
+                              (return (and (not (.-own d)) (== (.-kind (.-word d)) \i) (!= to "") (== to at)))))
+
+                          (range [t d there]
+                            (when [(values q _ _) (strings/Cut t "+0x")] (and in (== q o) (not (.-own d)) (.leads (.-word d)) (.same (.-word d) (.-word c)))
+                              (return true)))
+
+
+                          false))
+
+                      ;; hashed tells whether the units' own code put the same address into another slot of the same large table: which, it can have worked out from an address
+                      ^{:line 1381} hashed ^{:go/end 1395} (fn ^bool [^string s ^cell c ^{:tag (* symbols)} y ^{:tag (map string cell)} here ^{:tag (map string cell)} there]
+                        ^{:go/breaks [[4 1394]]} (let [(values o _ _) (strings/Cut s "+0x")]
+                          (when (or (not (.-own c)) (not (.leads (.-word c))) (not (.large y o)))
+                            (return false))
+
+                          (range [t d there]
+                            (when [(values q _ _) (strings/Cut t "+0x")] (and (== q o) (.-own d) (.leads (.-word d)) (.same (.-word d) (.-word c)))
+                              (when [(values e ok) (aget here t)] (or (not ok) (not (.same (.-word e) (.-word c))))
+                                (inc! (.-hashed v))
+                                (return true))))
+
+
+
+                          false))
+
+                      ;; alone tells whether a place is a static call of a kind, by one pointer, that the other image has nowhere
+                      ^{:line 1397} alone ^{:go/end 1409} (fn ^bool [^cell c ^{:tag (* symbols)} y ^{:tag (* symbols)} there]
+                        ^{:go/breaks [5]} (let [(values s ok) (aget (.placed y) (.-at c))]
+                          (when (or (not ok) (and (.-freed x) (!= (.former y (.-at c)) "")))
+                            (return false))
+
+                          (range [at t (.placed there)]
+                            (when (and (== (.-key t) (.-key s)) (== (.-flags t) (.-flags s)) (== (.opcode there at) (.opcode y (.-at c))))
+                              (return false)))
+
+
+                          (inc! (.-alone v))
+                          true))
+
+                      ^{:tag single} lone (zero single)
+                      ;; gone tells whether a place is in a variable that the other image has not: nothing reads it there, so its compiler left it out
+                      ^{:line 1411} gone ^{:go/end 1422} (fn ^bool [^string s ^cell c ^{:tag (* symbols)} y ^{:tag (* symbols)} there]
+                        (set! (values s _ _) (strings/Cut s " of processor "))
+                        ^{:go/breaks [5]} (let [(values n _ _) (strings/Cut s "+0x")]
+                          (when [k (.section y (.-at c))] (or (< k 0) (== (bit-and ^{:go/via [SectionHeader]} (.-Flags (aget (.-secs y) k)) elf/SHF_WRITE) 0) (!= (.lies y (.-at c)) s) (.has there n))
+                            (return false))
+
+                          (when (== (.-gone v) nil)
+                            (set! (.-gone v) (lit (map string int))))
+
+                          (inc! (aget (.-gone v) n))
+                          (.put (addr lone) (== y (.-y a)) s c)
+                          true))
+
+                      ;; slotted tells whether two words lead to slots of one large table where the two calls left the same
+                      ^{:line 1424} slotted ^{:go/end 1434} (fn ^bool [^cell c ^cell d]
+                        ^{:go/breaks [4]} (let [(values o _ _) (strings/Cut (.-sym (.-word c)) "+0x")
+                            (values e _ _) (strings/Cut (.-sym (.-word d)) "+0x")
+                            (values x one) (aget p (.-sym (.-word c)))
+                            (values y two) (aget q (.-sym (.-word d)))]
+                          (when (or (not (.-own c)) (not (.-own d)) (== o "") (!= o e) (not one) (not two) (not (.-own x)) (not (.-own y)) (not (or (== (.-kind (.-word x)) \i) (< (- (bit-and-not (.-at c) 7) (.-v (.-word x))) 64))) (not (.same (.-word x) (.-word y))) (not (.large (.-y a) o))) ; it leads to a place of the image, or back to the very thing this word is in
+                            (return false))
+
+                          (inc! (.-hashed v))
+                          true))
+
+                      ;; beside tells whether two words lead as far from the same place of the image, which the two calls were given: behind its end, say
+                      ^{:line 1436} beside ^{:go/breaks [[3 1442]] :go/end 1443} (fn ^bool [^value p ^value q]
+                        (range [k s (.-args x)]
+                          (when [t (aget (.-args y) k)] (and (== (.-kind p) \i) (== (.-kind q) \i) (== (.-kind s) \i) (!= (.-v s) (.-v t)) (.same s t) (== (- (.-v p) (.-v s)) (- (.-v q) (.-v t))) (<= (- (.-v p) (.-v s)) 4096))
+                            (return true)))
+
+
+                        false)
+
+                      ;; stray tells whether a place of the callers' stack is named by a word of theirs, and the other call was given none there that leads to their stack: a
+                      ;; word behind what the argument points at, which one compiler keeps in a register
+                      ^{:line 1446} stray ^{:go/breaks [5] :go/end 1457} (fn ^bool [^cell c ^{:tag (* made)} x ^{:tag (* made)} y]
+                        (when (or (== (.-returns v) nil) (!= (>> (.-at c) stackBits) (>> (- (.-sp x) 1) stackBits)))
+                          (return false))
+
+                        (range [_ o (.-objects x)]
+                          (when (and (>= (.-at c) (.-at o)) (< (- (.-at c) (.-at o)) 256) (not (strings/HasPrefix (.-name o) "[")) ^:go/paren (or (not (strings/HasPrefix (.-name o) "(")) (^{:inst [(slice place) place]} slices/ContainsFunc (.-objects y) ^{:go/end 1451} (fn ^bool [^place p] (== (.-name p) (.-name o))))))
+                            (return false)))
+
+
+                        (inc! (.-strayed v))
+                        true)
+
+                      ;; what one run had still to change when it was cut off
+                      (values due by owed) (.pending v a b i j)]
+
+                    (range [_ s pl]
+                      (let [c (aget p s)]
+                        (when [(values _ ok) (aget q s)] (not ok)
+                          (when [(values d ok) (.shares x (.-at c) y)] ok
+                            (aset q s d)))
+
+
+                        (when [(values d ok) (aget q s)] (and ^:go/paren (or (and (not ok) (!= (.-now c) (.-was c))) (and ok (!= (.-now c) (.-now d)) (not (.same (.-word c) (.-word d))))) (slot s c q))
+                          (inc! (.-slots v))
+                          (continue))
+
+                        (if [(values d ok) (aget q s)] (and ok (== (.-kind (.-word c)) \s) (== (.-kind (.-word d)) \s) (!= (bit-and (.-v (.-word c)) 3) (bit-and (.-v (.-word d)) 3))) (do ; no word is less aligned
+                            (say (+ "what it left at " s) (tell c) (tell d))
+                            (return))
+                          (cond (and (not ok) (== (.-now c) (.-was c))) (do
+                              (.swing v 0 (.-name (.-sig x)) s c)
+                              (continue))
+                            (and (not ok) (.hides y (.-at c))) (do
+                              (inc! (.-hid v))
+                              (continue))
+                            (and (not ok) (.outside v c x y (.-y b)))
+                            (continue)
+                            (and (not ok) ^:go/paren (or (gone s c (.-y a) (.-y b)) (alone c (.-y a) (.-y b)) (hashed s c (.-y a) p q) (stray c x y)))
+                            (continue)
+                            (not ok) (do
+                              (say (+ "what it left at " s) (tell c) (+ "no store" (besides c y (.-y b))))
+                              (return))
+                            (and ok owed (== (bit-and-not (.-at c) 7) (aget due 0)) (== (bit-and-not (.-at d) 7) (aget due 1))) (do
+                              (when (!= (+ (.-v (.-word c)) by) (.-v (.-word d))) ; the same, too, is wrong then
+                                (say (+ "what it left at " s ", which one run had still to change when the interrupt came") (tell c) (tell d))
+                                (return))
+
+                              (when (!= (.-now c) (.-now d))
+                                (inc! (.-early v)))
+
+                              (continue))
+                            (and (!= (.-now c) (.-now d)) (.-apart v) (!= (.rise x c) 0) (== (.rise x c) (.rise y d))) (do
+                              (when (primal c d (.-y a) (.-y b))
+                                (say (+ "what it left at " s ", a number that both raise by as much and that is another in the two images from the start") (tell c) (tell d))
+                                (return))
+
+                              (inc! (.-raised v))
+                              (when (== (.-raises v) nil)
+                                (set! (.-raises v) (lit (map string int))))
+
+                              (inc! (aget (.-raises v) (+ (.-name (.-sig x)) " at " s)))
+                              (continue))
+                            (and (!= (.-now c) (.-now d)) (.ahead v a b i j s c d)) (do
+                              (when (== (.-farther v) nil)
+                                (set! (.-farther v) (lit (map string int))))
+
+                              (inc! (aget (.-farther v) s))
+                              (continue))
+                            (and (!= (.-now c) (.-now d)) (!= (.rise x c) (.rise y d)) (> (len (.kept a b i j (.rise x c) (.rise y d))) 0)) (do
+                              (.leading v a b i j s c d (.rise x c) (.rise y d))
+                              (when (== (.-counts v) nil)
+                                (set! (.-counts v) (lit (map string int))))
+
+                              (inc! (.-patched v))
+                              (inc! (aget (.-counts v) s))
+                              (continue))
+                            (and (!= (.-now c) (.-now d)) ^:go/paren (or (== (.-kind (.-word c)) 0) (not (.same (.-word c) (.-word d))) (and (== (.-kind (.-word c)) \p) (!= (.-far (.-word c)) 0) (== (.-far (.-word c)) (.-far (.-word d)))))) (do
+                              (when (called (.-y a) (.-y b) (.-word c) (.-word d))
+                                (inc! (.-from v))
+                                (continue))
+
+                              (when (or (slotted c d) (beside (.-word c) (.-word d)))
+                                (continue))
+
+                              (when [t (.lot (.-y a) (.-v (.-word c)))] (and (== (.-kind (.-word c)) \i) (== (.-kind (.-word d)) \i) (!= t "") (== t (.lot (.-y b) (.-v (.-word d)))))
+                                (inc! (.-moved v))
+                                (continue))
+
+                              (say (+ "what it left at " s) (tell c) (tell d))
+                              (return))
+                            (and (!= (.-now c) (.-now d)) (== (.-kind (.-word c)) \p)) (do
+                              (inc! (.-sites v))
+                              (continue))))
+
+                        (when [(values d ok) (aget q s)] (and ok (== (bit-and (.-at c) 7) 0))
+                          (.framed v x y (.-word c) (.-word d) "a word left" -1))
+
+                        (when [(values d ok) (aget q s)] ok
+                          (.likened v (.-word c) (.-word d)))
+
+                        (inc! (.-stores v))))
+
+                    (range [_ s ql]
+                      (when [(values _ ok) (aget p s)] (and (not ok) (!= (.-now (aget q s)) (.-was (aget q s))))
+                        (when (.hides x (.-at (aget q s)))
+                          (inc! (.-hid v))
+                          (continue))
+
+                        (when (.outside v (aget q s) y x (.-y a))
+                          (continue)))
+
+                      (when [(values _ ok) (aget p s)] (not ok)
+                        (when [(values d ok) (.shares y (.-at (aget q s)) x)] (and ok ^:go/paren (or (== (.-now d) (.-now (aget q s))) (and (!= (.-kind (.-word d)) 0) (.same (.-word d) (.-word (aget q s)))))) ; an address is another number in each
+                          (continue)) ; told above
+
+                        (.swing v 1 (.-name (.-sig x)) s (aget q s)))
+
+                      (when [(.filled (.-y a) 0)] (and (== (.filled (.-y b) (.-at (aget q s))) s) (== (len (aget (.-fills (.-y a)) s)) 0))
+                        (inc! (.-filled v)) ; nothing in the first image's code asks for it
+                        (continue))
+
+                      (when [(values _ ok) (aget p s)] (and (not ok) (!= (.-now (aget q s)) (.-was (aget q s))) (not (slot s (aget q s) p)) (not (gone s (aget q s) (.-y b) (.-y a))) (not (alone (aget q s) (.-y b) (.-y a))) (not (hashed s (aget q s) (.-y b) q p)) (not (stray (aget q s) y x)))
+                        (say (+ "what it left at " s) (+ "no store" (besides (aget q s) x (.-y a))) (tell (aget q s)))
+                        (return)))
+
+                    (.pair v lone)))))))))))
+
+
+
+
+
+(go/func primal "primal tells whether a byte that two calls changed was in each what the image has there, and that is another in the two images: nothing had changed it before.\n" ^bool [^cell c ^cell d ^{:tag (* symbols)} p ^{:tag (* symbols)} q]
+  (let [had (fn [^{:tag (* symbols)} s ^uint64 at] :results [^byte b ^bool ok]
+        (when (or (< at (.-from s)) (>= at (.-to s)))
+          (return 0 false))
+
+        (when [l ((.-code s) at 1)] (== (len l) 1)
+          (return (aget l 0) true))
+
+        (return 0 true)) ; of no bytes in the file: zeros
+      (values a one) (had p (.-at c))
+      (values b two) (had q (.-at d))]
+    (and one two (!= a b) (== (.-was c) a) (== (.-was d) b))))
+
+
+(go/method swing "swing counts a byte that run k alone stored to, when another value stood there before the old one came back.\n" [^{:tag (* verdict)} v ^int k ^string name ^string s ^cell c]
+  (when (not (.-swung c))
+    (return))
+
+  (let [(values thing _ _) (strings/Cut s "+0x")]
+    (when (strings/HasPrefix thing "0x")
+      (set! thing "")) ; a place without a name
+
+    (when (== (.-swinging v) nil)
+      (set! (.-swinging v) (lit (map string (array 2 (map string int))))))
+
+    (let [p (aget (.-swinging v) thing)]
+      (when (== (aget p k) nil)
+        (aset p k (lit (map string int))))
+
+      (inc! (aget (aget p k) (+ name " at " s)))
+      (aset (.-swinging v) thing p))))
+
+
+(go/method settle "settle ends a call's: as many bytes put back in each, in one variable, are the same done at another place of it (a table's, which an address chooses);\nall else is one run's alone.\n" [^{:tag (* verdict)} v]
+  (range [_ p (.-swinging v)]
+    (when (== (total (aget p 0)) (total (aget p 1)))
+      (set! (.-swayed v) + (total (aget p 0)))
+      (continue))
+
+    (range [k m p]
+      (range [s n m]
+        (when (== (aget (.-swings v) k) nil)
+          (aset (.-swings v) k (lit (map string int))))
+
+        (set! (aget (aget (.-swings v) k) s) + n))))
+
+  (set! (.-swinging v) nil))
+
+
+^{:go/end 1526} (go/method former "former names a place in the memory that a kernel gives back once it has started, by how far in: what stood there is no more, and it is memory like any other.\n" ^string [^{:tag (* symbols)} y ^uint64 a]
+  (let [(values from to) (values (aget (.-of y) "__init_begin") (aget (.-of y) "__init_end"))]
+    (when (or (== from 0) (< a from) (>= a to))
+      (return ""))
+
+    (fmt/Sprintf "the freed memory+%#x" (- a from))))
+
+
+
+
+^{:go/end 1538} (go/method blank "blank names a place that nothing has a name for and that holds nothing in the image's file, between its sections or in one without contents: a kernel gives that\nmemory out as well, so it is known by how far in the section it lies, or in the image.\n" ^string [^{:tag (* symbols)} y ^uint64 a]
+  (when [k (.section y a)] (>= k 0)
+    (when [s (aget (.-secs y) k)] (== ^{:go/via [SectionHeader]} (.-Type s) elf/SHT_NOBITS)
+      (return (fmt/Sprintf "%s+%#x" ^{:go/via [SectionHeader]} (.-Name s) (- a ^{:go/via [SectionHeader]} (.-Addr s)))))
+
+    (return ""))
+
+  (fmt/Sprintf "the image's blank memory+%#x" (- a (.-from y))))
+
+
+
+^{:go/end 1543} (go/method large "large tells whether a variable can be a table that is entered by a hash.\n" ^bool [^{:tag (* symbols)} y ^string n]
+  (^{:inst [(slice place) place]} slices/ContainsFunc (.-all y) ^{:go/end 1542} (fn ^bool [^place p] (and (== (.-name p) n) (>= (.-size p) 1024)))))
+
+
+
+^{:go/breaks [[5 1552]] :go/end 1553} (go/func besides "besides says where a call stored the same word, for the reader: a place that the two name otherwise.\n" ^string [^cell c ^{:tag (* made)} y ^{:tag (* symbols)} s]
+  (range [_ d (.-stored y)]
+    (when (and (== (.-kind (.-word c)) \i) (== (.-kind (.-word d)) \i) (.same (.-word d) (.-word c)))
+      (return (+ " there, the same at " (^{:inst [string]} cmp/Or (.place y s (.-at d)) (fmt/Sprintf "%#x" (.-at d)))))))
+
+
+  "")
+
+
+
+
+^{:go/end 1571} (go/func slotting "slotting tells whether argument k of the two calls is a slot of the same large table, and they were also given the same thing of the image, which stands\nat another address in each: which slot it is can have been worked out from that.\n" ^bool [^{:tag (* symbols)} s ^{:tag (* made)} x ^{:tag (* made)} y ^int k]
+  ^{:go/breaks [[4 1570]]} (let [(values p q) (values (aget (.-args x) k) (aget (.-args y) k))
+      (values n _ _) (strings/Cut (.-sym p) "+0x")
+      (values m _ _) (strings/Cut (.-sym q) "+0x")]
+    (when (or (!= (.-kind p) \i) (!= (.-kind q) \i) (not (.-mine p)) (not (.-mine q)) (!= n m) (not (.large s n)) (!= (bit-and (.-v p) 7) 0) (!= (bit-and (.-v q) 7) 0))
+      (return false))
+
+    (range [i a (.-args x)]
+      (let [b (aget (.-args y) i)]
+        (when [(values o _ _) (strings/Cut (.-sym a) "+0x")] (and (!= i k) (== (.-kind a) \i) (== (.-kind b) \i) (!= (.-sym a) "") (!= o n) (!= (.-v a) (.-v b)) (.same a b))
+          (return true))))
+
+
+    false))
+
+
+
+(go/func sizeless "sizeless tells whether p is a variable without a size, and q one of the same name that has a byte in the other image: a lock's key, say.\n" ^bool [^{:tag (* symbols)} a ^{:tag (* symbols)} b ^value p ^value q]
+  (and (== (.-kind p) \i) (== (.-kind q) \i) (!= (.-sym q) "") (^{:inst [(slice string) string]} slices/Contains (aget (.-empties a) (.-v p)) (.-sym q))
+    (^{:inst [(slice place) place]} slices/ContainsFunc (.-all b) (fn ^bool [^place o] (and (== (.-at o) (.-v q)) (== (.-size o) 1) (== (.-name o) (.-sym q)))))))
+
+
+^{:go/end 1582} (go/func hashes "hashes tells whether the two results are slots of the same large table, by the rule of slotting.\n" ^bool [^{:tag (* symbols)} s ^{:tag (* made)} x ^{:tag (* made)} y]
+  (let [k (len (.-args x))]
+    (when (!= k (len (.-args y)))
+      (return false))
+
+    (let [(values p q) (values @x @y)]
+      (set! (values (.-args p) (.-args q)) (values (append (^{:inst [(slice value) value]} slices/Clip (.-args x)) (.-ret x)) (append (^{:inst [(slice value) value]} slices/Clip (.-args y)) (.-ret y))))
+      (slotting s (addr p) (addr q) k))))
+
+
+
+^{:go/end 1592} (go/func called "called tells whether two words are the places that a function, which is part of its caller in one image, or both, was called from.\n" ^bool [^{:tag (* symbols)} a ^{:tag (* symbols)} b ^value p ^value q]
+  (when (or (!= (.-kind p) \i) (!= (.-kind q) \i) (== (.-v p) (.-v q)))
+    (return false))
+
+  (let [(values s in) (.after a (.-v p))
+      (values t on) (.after b (.-v q))]
+    (and (!= s "") (!= t "") ^:go/paren (or (== s t) (== s on) (== t in) (folded a b s in t on) (folded b a t on s in)))))
+
+
+(go/func folded "folded tells whether the function on, from which t was called in b, is part of s in a, through others that are part of it, too: a function called from there\nwas called, in a, from where s was. None of them, nor t, is a function in a, and in calls s, in b as in a.\n" ^bool [^{:tag (* symbols)} a ^{:tag (* symbols)} b ^string s ^string in ^string t ^string on]
+  (and (== (len (.body a t)) 0) (== (len (.body a on)) 0) (^{:inst [(slice string) string]} slices/Contains (.callsOf b in) s) (.reaches b a s on 4)))
+
+
+(go/method reaches "reaches tells whether s calls on, itself or through at most so many functions that the other image doesn't have.\n" ^bool [^{:tag (* symbols)} y ^{:tag (* symbols)} other ^string s ^string on ^int deep]
+  (range [_ f (.callsOf y s)]
+    (when (or (== f on) (and (> deep 1) (== (len (.body other f)) 0) (.reaches y other f on (- deep 1))))
+      (return true)))
+
+  false)
+
+
+(go/method body "body is the functions of that name, by their places in name.\n" ^{:tag (slice int)} [^{:tag (* symbols)} y ^string name]
+  (when (== (.-bodies y) nil)
+    (set! (.-bodies y) (lit (map string (slice int))))
+    (range [i s (.-name y)]
+      (aset (.-bodies y) s (append (aget (.-bodies y) s) i))))
+
+  (aget (.-bodies y) name))
+
+
+(go/method callsOf "callsOf is the functions that the code of the functions of that name calls directly.\n" ^{:tag (slice string)} [^{:tag (* symbols)} y ^string name]
+  (when [(values l ok) (aget (.-callees y) name)] ok
+    (return l))
+
+  (let [^{:tag (slice string)} l (zero (slice string))]
+    (range [_ i (.body y name)]
+      (when (== (+ i 1) (len (.-at y)))
+        (continue))
+
+      (for [v (+ (aget (.-at y) i) (conv uint64 (.-Call (.-shape y))))] (<= v (aget (.-at y) (+ i 1))) (inc! v)
+        (when [(values f _) (.after y v)] (and (!= f "") (not (^{:inst [(slice string) string]} slices/Contains l f)))
+          (set! l (append l f)))))
+
+    (when (== (.-callees y) nil)
+      (set! (.-callees y) (lit (map string (slice string)))))
+
+    (aset (.-callees y) name l)
+    l))
+
+
+
+^{:go/end 1605} (go/method after "after gives the function called right before a place of the code, and the one the call stands in; \"\" where there is no direct call.\n" [^{:tag (* symbols)} y ^uint64 v] :results [^string what ^string in]
+  (let [at (- v (conv uint64 (.-Call (.-shape y))))
+      ^{:line 1597} k (.section y at)]
+    (when (or (< k 0) (== (bit-and ^{:go/via [SectionHeader]} (.-Flags (aget (.-secs y) k)) elf/SHF_EXECINSTR) 0))
+      (return "" ""))
+
+    (when [j (.Jump (.-p y) ((.-code y) at (.-Call (.-shape y))) at)] (and (== (.-Len j) (.-Call (.-shape y))) (strings/HasPrefix (.-What j) "a call") (.begins y (.-To j)))
+      (return (aget (.-name y) (.index y (.-To j))) (aget (.-name y) (.index y at))))
+
+    (return "" "")))
+
+
+
+
+^{:go/breaks [9] :go/end 1628} (go/method stands "stands tells whether two arguments are places where a call to the same function stands in the units' code, whose functions the two builds have in\nanother order: of the n-th such place in each. A place stands for one other and keeps it, also while the call there is written anew.\n" ^bool [^{:tag (* verdict)} v ^{:tag (* run)} a ^{:tag (* run)} b ^value p ^value q]
+  (when (or (!= (.-kind p) \i) (!= (.-kind q) \i) (not (.own a (.-v p))) (not (.own b (.-v q))))
+    (return false))
+
+  (range [o (conv uint64 (.-Call (.-shape (.-y a))))]
+    (let [(values x ok) (aget (.-there v) (- (.-v p) o))
+        (values y too) (aget (.-back v) (- (.-v q) o))]
+      (when (or ok too)
+        (return (and ok too (== x (- (.-v q) o)) (== y (- (.-v p) o)))))))
+
+
+  (when (or (== (.-call p) "") (!= (.-call p) (.-call q)))
+    (return false))
+
+  (when (== (.-there v) nil)
+    (set! (values (.-there v) (.-back v)) (values (lit (map uint64 uint64)) (lit (map uint64 uint64)))))
+
+  (set! (values (aget (.-there v) (.-v p)) (aget (.-back v) (.-v q))) (values (.-v q) (.-v p)))
+  true)
+
+
+
+
+
+^{:go/end 1747} (go/method pieces "pieces compares what a call left in the variables that the other image's compiler took apart, and takes it out of the two lists: c is of the image that has them\nwhole, d of the other. Where in the variable a part was is written nowhere: it is a place where the two calls did the same, in this and every call before.\nOf a difference it tells the part and what each left there.\n" [^{:tag (* verdict)} v ^{:tag (map string cell)} c ^{:tag (map string cell)} d ^{:tag (slice string)} cl ^{:tag (slice string)} dl ^{:tag (* symbols)} whole ^{:tag (* symbols)} other ^{:tag (func [^string name ^string what ^{:tag (slice place)} parts])} miss] :results [^{:tag (slice string)} cr ^{:tag (slice string)} dr ^string at ^string one ^string two]
+  (when (== (len (.-fields other)) 0)
+    (return cl dl "" "" ""))
+
+  (let [(values in has) (values (lit (map string (map uint64 cell))) (lit (map string (map uint64 cell)))) ; by the variable, by the part: what is left at each offset
+      ^{:line 1638} take ^{:go/end 1652} (fn ^{:tag (slice string)} [^{:tag (map string cell)} m ^{:tag (slice string)} l ^{:tag (map string (map uint64 cell))} to ^{:tag (func [^string name] [bool])} is]
+        (^{:inst [(slice string) string]} slices/DeleteFunc l ^{:go/end 1651} (fn ^bool [^string s]
+            (let [(values name off _) (strings/Cut s "+0x")]
+              (when (or (not (is name)) (>= (.-via (aget m s)) 2))
+                (return false))
+
+              ^{:go/breaks [5]} (let [(values o _) (strconv/ParseUint off 16 64)]
+                (when (== (aget to name) nil)
+                  (aset to name (lit (map uint64 cell))))
+
+                (aset (aget to name) o (aget m s))
+                (delete m s)
+                true)))))]
+
+
+    (set! cl (take c cl in ^{:go/end 1653} (fn ^bool [^string n] (!= (aget (.-fields other) n) nil))))
+    (set! dl (take d dl has ^{:go/end 1657} (fn ^bool [^string n]
+          (let [k (strings/LastIndexByte n \.)]
+            (and (> k 0) (!= (aget (.-fields other) (subslice n _ k)) nil))))))
+
+    (let [names (lit (map string bool))]
+      (range [n in]
+        (aset names n true))
+
+      (range [n has]
+        (aset names (subslice n _ (strings/LastIndexByte n \.)) true))
+
+      (let [tell ^{:go/end 1671} (fn ^string [^{:tag (map uint64 cell)} m]
+            (when (== (len m) 0)
+              (return "no store"))
+
+            (let [o (^{:inst [(slice uint64) uint64]} slices/Min (^{:inst [uint64]} slices/Collect (^{:inst [(map uint64 cell) uint64 cell]} maps/Keys m)))]
+              (fmt/Sprintf "%#x at +%#x, of the word %#x" (.-now (aget m o)) o (.-v (.-word (aget m o))))))]
+
+        (range [_ n (^{:inst [string]} slices/Sorted (^{:inst [(map string bool) string bool]} maps/Keys names))]
+          (let [size (conv uint64 0)]
+            (range [_ p (.-all whole)]
+              (when (== (.-name p) n)
+                (set! size (max size (.-size p)))))
+
+
+            (let [told (lit (map uint64 bool))]
+              (range [_ p (aget (.-fields other) n)]
+                (let [(values l known) (aget (.-where v) (.-name p))]
+                  (when [step (min 8 (bit-and (.-size p) (- (.-size p))))] (not known)
+                    (for [o (conv uint64 0)] (<= (+ o (.-size p)) size) (set! o + step)
+                      (set! l (append l o))))
+
+
+                  (let [^{:tag (slice uint64)} left (zero (slice uint64))]
+                    (range [_ o l]
+                      (when [same (^{:go/breaks [[3 1697]] :go/end 1698} (fn ^bool []
+                              (range [i (.-size p)]
+                                (let [(values x one) (aget (aget in n) (+ o i))
+                                    (values y two) (aget (aget has (.-name p)) i)]
+                                  (when (or (and one two (!= (.-now x) (.-now y)) (not (and (!= (.-kind (.-word x)) 0) (.same (.-word x) (.-word y))))) (and one (not two) (!= (.-now x) (.-was x))) (and two (not one) (!= (.-now y) (.-was y))))
+                                    (return false))))
+
+
+                              true))]
+                        ^{:line 1698} (and same
+                          (not (^{:inst [(slice place) place]} slices/ContainsFunc (aget (.-fields other) n) (fn ^bool [^place q] ; no two parts lie in one place
+                                (let [w (aget (.-where v) (.-name q))]
+                                  (and (!= (.-name q) (.-name p)) (== (len w) 1) (< o (+ (aget w 0) (.-size q))) (< (aget w 0) (+ o (.-size p)))))))))
+                        (set! left (append left o))))
+
+
+                    (when [(values _ is) (aget (.-flag v) n)] (and ^:go/paren (or is (== (len left) 0)) (== (.-size p) 1) (== (len (aget (.-fields other) n)) 1))
+                      (when [(values one ok) (.setting whole n size (aget in n))] (and ok (.flagged v n one (aget has (.-name p))))
+                        (set! (.-stores v) + (len (aget has (.-name p))))
+                        (range [o size]
+                          (aset told o true))
+
+                        (continue)))
+
+
+                    (when (== (len left) 0)
+                      (let [m (aget in n)]
+                        (when (== (len l) 1)
+                          (set! m (lit (map uint64 cell)))
+                          (range [o c (aget in n)]
+                            (when (and (>= o (aget l 0)) (< (- o (aget l 0)) (.-size p)))
+                              (aset m o c))))
+
+
+
+                        (return cl dl (+ (.-name p) ", a part of " n) (tell m) (tell (aget has (.-name p))))))
+
+                    (when (== (.-where v) nil)
+                      (set! (values (.-where v) (.-put v)) (values (lit (map string (slice uint64))) (lit (map string bool)))))
+
+                    (when [(aset (.-where v) (.-name p) left)] (> (len (aget has (.-name p))) 0)
+                      (aset (.-put v) (.-name p) true))
+
+                    (set! (.-stores v) + (len (aget has (.-name p))))
+                    (range [_ o left]
+                      (range [i (.-size p)]
+                        (aset told (+ o i) true))))))
+
+
+
+              (range [_ o (^{:inst [uint64]} slices/Sorted (^{:inst [(map uint64 cell) uint64 cell]} maps/Keys (aget in n)))]
+                (when [c (aget (aget in n) o)] (and (not (aget told o)) (!= (.-now c) (.-was c)))
+                  (miss n (tell (lit (map uint64 cell) [o c])) (aget (.-fields other) n))
+                  (when (== (.-rest v) nil)
+                    (set! (.-rest v) (lit (map string int))))
+
+                  (inc! (aget (.-rest v) n)))))))
+
+
+
+        (return cl dl "" "" "")))))
+
+
+
+(go/type setting "setting is the number that a call left in a variable of one number, and whether it is another than the image has there; set, whether it stored it.\n" (struct
+    ^{:line 1751 :tag uint64} v
+    ^{:line 1752 :tag bool} set ^bool own))
+
+
+^{:go/end 1774} (go/method setting [^{:tag (* symbols)} y ^string n ^uint64 size ^{:tag (map uint64 cell)} l] :results [^setting f ^bool ok]
+  (let [i (^{:inst [(slice place) place]} slices/IndexFunc (.-all y) ^{:go/end 1756} (fn ^bool [^place p] (and (== (.-name p) n) (== (.-size p) size))))]
+    (when (or (> size 8) (!= (bit-and size (- size 1)) 0) (< i 0))
+      (return f false))
+
+    (let [(values c ^:assign ok) (aget l 0)]
+      (when (not ok)
+        (return f (== (len l) 0)))
+
+      (let [(values at mask) (values (.-at (aget (.-all y) i)) (>> (bit-not (conv uint64 0)) (- 64 (* 8 size))))]
+        (when (or (!= (.-at c) at) (!= (% at size) 0))
+          (return f false))
+
+        (let [first (conv uint64 0)]
+          (range [k b ((.-code y) at (conv int size))]
+            (set! first bit-or (<< (conv uint64 b) (* 8 k))))
+
+          (set! (.-v f) (bit-and (>> (.-v (.-word c)) (* 8 (bit-and at 7))) mask))
+          (return (lit setting (.-v f) true (!= (.-v f) first)) true))))))
+
+
+
+
+^{:go/end 1795} (go/method flagged "flagged tells whether a flag's byte, 0 or 1, is what the variable is at that time in the other image, whose compiler did not see that it has only two values:\nthe image's, and one other, the same at every time.\n" ^bool [^{:tag (* verdict)} v ^string n ^setting f ^{:tag (map uint64 cell)} l]
+  ^{:go/breaks [[6 1794]]} (let [(values c ok) (aget l 0)]
+    (when (or (not ok) (not (.-set f)))
+      (return (and ^:go/paren (or (not ok) (== (.-now c) (.-was c))) (not (.-set f)))))
+
+    (when [(values was ok) (aget (.-flag v) n)] (or (> (.-now c) 1) (!= (.-own f) (== (.-now c) 1)) (and (.-own f) ok (!= was 0) (!= was (.-v f))))
+      (return false))
+
+    (when (== (.-flag v) nil)
+      (set! (.-flag v) (lit (map string uint64))))
+
+    (if (.-own f)
+      (aset (.-flag v) n (.-v f))
+
+      (set! (aget (.-flag v) n) + 0)) ; named, though 1 was not seen yet
+
+    true))
+
+
+^{:go/end 1896} (go/method print [^{:tag (* verdict)} v ^io/Writer w ^{:tag (map string (* signature))} sigs]
+  (let [^{:tag (slice string)} never (zero (slice string))]
+    (range [s sigs]
+      (when (and (== (aget (.-of v) s) 0) (== (aget (.-endless (.-silent v)) s) 0) (!= (.-ret (aget sigs s)) "?") (== (+ (aget (aget (.-copies v) 0) s) (aget (aget (.-copies v) 1) s)) 0))
+        (set! never (append never s))))
+
+
+    (sort/Strings never)
+    (range [_ n (^{:inst [string]} slices/Sorted (^{:inst [(map string missed) string missed]} maps/Keys (.-lost v)))]
+      (when [m (aget (.-lost v) n)] (^{:inst [(slice string) string]} slices/ContainsFunc (.-parts m) ^{:go/end 1806} (fn ^bool [^string p] (not (aget (.-put v) p))))
+        (set! (.-bad v) (append (.-bad v) (.-wrong m)))
+        (inc! (.-bad (aget (.-by v) (.-name m))))))
+
+
+    (range [s t (.-by v)]
+      (when (and (== (aget (.-of v) s) 0) (== (+ (.-stores t) (.-bad t)) 0)) ; none of its calls returned
+        (delete (.-of v) s)
+        (delete (.-by v) s)))
+
+    (fmt/Fprintf w "judged: %d calls of %d functions by their arguments, results and %d bytes stored, %d differences\n" (.-calls v) (len (.-of v)) (.-stores v) (len (.-bad v)))
+    (^{:inst [(slice wrong) wrong]} slices/SortStableFunc (.-bad v) ^{:go/end 1812} (fn ^int [^wrong a ^wrong b] (^{:inst [int32]} cmp/Compare (.-end a) (.-end b))))
+    (range [_ x (subslice (.-bad v) _ (min (len (.-bad v)) (.-first v)))]
+      (io/WriteString w (.-text x)))
+
+    (when (> (.-calling v) 0)
+      (fmt/Fprintf w "not judged: %d results of a function given a place in the code where a call stands, to the same function at another distance\n" (.-calling v)))
+
+    (when (> (.-slots v) 0)
+      (fmt/Fprintf w "not judged: %d bytes that other code than the units' put into, or pointed at, another slot of the same table\n" (.-slots v)))
+
+    (when (> (.-sites v) 0)
+      (fmt/Fprintf w "not judged: %d bytes that note a call at another place of the code, to the same function\n" (.-sites v)))
+
+    (when (> (.-places v) 0)
+      (fmt/Fprintf w "not judged: %d arguments that are the place of a call to the same function, in functions that stand in another order\n" (.-places v)))
+
+    (when (> (.-moved v) 0)
+      (fmt/Fprintf w "not judged: %d arguments, or bytes left of an address, that are the same place of a table, whose entries stand in another order\n" (.-moved v)))
+
+    (when (!= (.-regs v) (lit (array 2 int)))
+      (fmt/Fprintf w "not judged: %d bytes left where a task's registers are kept, and %d\n" (aget (.-regs v) 0) (aget (.-regs v) 1)))
+
+    (when (> (.-filled v) 0)
+      (fmt/Fprintf w "not judged: %d constants written into the code of the second image, and nowhere in that of the first\n" (.-filled v)))
+
+    (when (> (.-nameless v) 0)
+      (fmt/Fprintf w "not judged: %d bytes left at places of the images or of the callers' frames that have no name: %s\n" (.-nameless v) (most (.-blank v) 20)))
+
+    (when (> (.-hashed v) 0)
+      (fmt/Fprintf w "not judged: %d bytes of an address that the units' own code put into another slot of the same table, or that lead to such a slot, or arguments that do\n" (.-hashed v)))
+
+    (range [_ n (^{:inst [string]} slices/Sorted (^{:inst [(map string uint64) string uint64]} maps/Keys (.-flag v)))]
+      (fmt/Fprintf w "judged: %s, a flag in one image, by its being %#x or what it was at first\n" n (aget (.-flag v) n)))
+
+    (when (> (.-from v) 0)
+      (fmt/Fprintf w "not judged: %d bytes or arguments that say where a function was called from that is part of its caller in one of the two\n" (.-from v)))
+
+    (when (> (.-here v) 0)
+      (fmt/Fprintf w "not judged: %d arguments that are the address where the function was called, or of what sets its other arguments right before, in the same function\n" (.-here v)))
+
+    (when (> (.-frames v) 0)
+      (fmt/Fprintf w "judged: %d bytes left in the frames of what an interrupt cut off, by what they are, not by where\n" (.-frames v)))
+
+    (when (> (.-early v) 0)
+      (fmt/Fprintf w "judged: %d bytes of a count that the program an interrupt cut off was about to change in one run and had just changed in the other: by that\n" (.-early v)))
+
+    (when (> (.-beyond v) 0)
+      (fmt/Fprintf w "judged: %d bytes that another program left in the callers' frames, beside what an argument points at, by what they are, not by where\n" (.-beyond v)))
+
+    (.settle v)
+    (when (> (.-swayed v) 0)
+      (fmt/Fprintf w "not judged: %d bytes that both runs stored to and left as they had been, each at another place of the same variable\n" (.-swayed v)))
+
+    (range [k m (.-swings v)]
+      (let [^{:tag (slice string)} l (zero (slice string))
+          sum 0]
+        (range [s n m]
+          (set! sum + n)
+          (set! l (append l (fmt/Sprintf "%s %d" s n))))
+
+        (when (> sum 0)
+          (slices/Sort l)
+          (fmt/Fprintf w "not judged: %d bytes that the %s run alone stored to and left as they had been, another value between: %s\n" sum (aget (lit (array 2 string) "first" "second") k) (strings/Join l "; ")))))
+
+    (when (> (.-hid v) 0)
+      (fmt/Fprintf w "not judged: %d bytes left where the other run has what a stack's frames left\n" (.-hid v)))
+
+    (when (!= (.-seeks v) (lit (array 2 int)))
+      (fmt/Fprintf w "judged: strstr for one character as strchr, %d calls in the first, %d in the second\n" (aget (.-seeks v) 0) (aget (.-seeks v) 1)))
+
+    (when (> (.-ended v) 0)
+      (fmt/Fprintf w "not judged: how %d calls end that one run returned from and that the limit ended the other in\n" (.-ended v)))
+
+    (when (!= (.-unmet v) (lit (array 2 int)))
+      (fmt/Fprintf w "not judged: of these %d and %d at the end, where the limit ended the other run\n" (aget (.-unmet v) 0) (aget (.-unmet v) 1)))
+
+    (when (> (.-labelled v) 0)
+      (fmt/Fprintf w "not judged: %d bytes left at jump labels, which each image has at other places: what each key's were given, and whether a jump was left there, is judged\n" (.-labelled v)))
+
+    (when (> (.-coded v) 0)
+      (fmt/Fprintf w "not judged: %d bytes put into the units' own code by another address of it: each build has other instructions there\n" (.-coded v)))
+
+    (when (> (.-signs v) 0)
+      (fmt/Fprintf w "not judged: how large %d results of strcmp and the like are, which mean their sign alone: it is the same\n" (.-signs v)))
+
+    (when (> (.-sorted v) 0)
+      (fmt/Fprintf w "not judged: the bytes of the tables that %d calls sorted: that the entries are the same as before, and the order that they stand in, is compared\n" (.-sorted v)))
+
+    (when (> (.-alone v) 0)
+      (fmt/Fprintf w "not judged: %d calls or jumps left at a static call whose like the other image has not\n" (.-alone v)))
+
+    (when (> (.-strayed v) 0)
+      (fmt/Fprintf w "not judged: %d bytes left in the callers' stack where a word of theirs leads in one run alone\n" (.-strayed v)))
+
+    (when (> (.-raised v) 0)
+      (fmt/Fprintf w "not judged: %d bytes of a number that both raised by as much, in calls that come in another order: %s\n" (.-raised v) (most (.-raises v) 20)))
+
+    (range [_ s (^{:inst [string]} slices/Sorted (^{:inst [(map string int) string int]} maps/Keys (.-farther v)))]
+      (fmt/Fprintf w "not judged: %d bytes of the number at %s, which differs by exactly what the places of static calls raised it by of which one image has more\n" (aget (.-farther v) s) s))
+
+    (range [_ s (^{:inst [string]} slices/Sorted (^{:inst [(map string int) string int]} maps/Keys (.-filling v)))]
+      (fmt/Fprintf w "not judged: %d bytes left in %s, which each image fills by its own layout (--apiece)\n" (aget (.-filling v) s) s))
+
+    (range [_ s (^{:inst [string]} slices/Sorted (^{:inst [(map string int) string int]} maps/Keys (.-counts v)))]
+      (fmt/Fprintf w "not judged: %d bytes of the number at %s, raised as often in each for every place of a static call that is given its function: one image has more of them\n" (aget (.-counts v) s) s))
+
+    (.lone v w)
+    (range [_ s (^{:inst [string]} slices/Sorted (^{:inst [(map string int) string int]} maps/Keys (.-gone v)))]
+      (fmt/Fprintf w "not judged: %d bytes left in %s, a variable that one image alone has\n" (aget (.-gone v) s) s))
+
+    (range [_ s (^{:inst [string]} slices/Sorted (^{:inst [(map string (slice uint64)) string (slice uint64)]} maps/Keys (.-where v)))]
+      (let [(values n l) (values (subslice s _ (strings/LastIndexByte s \.)) (aget (.-where v) s))]
+        (if (== (len l) 1)
+          (fmt/Fprintf w "judged: %s, a variable of its own in one image, as %s+%#x\n" s n (aget l 0))
+
+          (fmt/Fprintf w "judged: %s, a variable of its own in one image, as one of %d places of %s\n" s (len l) n))))
+
+
+    (range [_ s (^{:inst [string]} slices/Sorted (^{:inst [(map string int) string int]} maps/Keys (.-rest v)))]
+      (fmt/Fprintf w "not judged: %d bytes left in %s, of which the other image has only parts, where none of them can be\n" (aget (.-rest v) s) s))
+
+    (range [i m (.-copies v)]
+      (range [_ s (^{:inst [string]} slices/Sorted (^{:inst [(map string int) string int]} maps/Keys m))]
+        (fmt/Fprintf w "not judged: %d calls in the %s of a compiler's copy of %s, whose arguments can stand elsewhere\n" (aget m s) (aget (lit (slice string) "first" "second") i) s)))
+
+
+    (when (> (.-unread v) 0)
+      (fmt/Fprintf w "not judged: %d arguments that neither build's code reads\n" (.-unread v)))
+
+    (when (> (.-many v) 0)
+      (fmt/Fprintf w "not judged: the stores of %d calls with more than %d: %s\n" (.-many v) manyStores (most (.-lots v) 20)))
+
+    (range [_ f (^{:inst [string]} slices/Sorted (^{:inst [(map string (* tally)) string (* tally)]} maps/Keys (.-by v)))]
+      (let [t (aget (.-by v) f)]
+        (fmt/Fprintf w "of %s: %d calls, %d bytes stored, %d differences, %d left out\n" f (aget (.-of v) f) (.-stores t) (.-bad t) (.-not t))))
+
+    (.tell (.-silent v) w)
+    (when (> (len never) 0)
+      (fmt/Fprintf w "not judged, never entered in both: %d functions: %s\n" (len never) (strings/Join never ", ")))))
+
+
+
+
+(go/func apart "apart finds the parts of a variable that y's compiler took apart where they have C's name (NAME.0, NAME.1) and no longer their own: x has NAME once more than y, and none\nwith a number, and the parts together are no larger than it, each smaller. A static of a function's own has a number in both.\n" [^{:tag (* symbols)} x ^{:tag (* symbols)} y]
+  (range [n parts (.-numbered y)]
+    (when (or (> (len (aget (.-numbered x) n)) 0) (<= (aget (.-sole x) n) (aget (.-sole y) n)) (> (len (aget (.-fields y) n)) 0))
+      (continue))
+
+    (let [(values whole sum most) (values (conv uint64 0) (conv uint64 0) (conv uint64 0))]
+      (range [_ p (.-all x)]
+        (when (== (.-name p) n)
+          (set! whole (max whole (.-size p)))))
+
+      (range [_ p parts]
+        (set! (values sum most) (values (+ sum (.-size p)) (max most (.-size p)))))
+
+      (when (or (> sum whole) (== most whole))
+        (continue))
+
+      (range [_ p parts]
+        (range [i q (.-all y)]
+          (when (and (== (.-at q) (.-at p)) (== (.-size q) (.-size p)) (== (.-name q) n))
+            (set! (.-name (aget (.-all y) i)) (.-name p)))))
+
+      (aset (.-fields y) n parts))))
+
+
+^{:go/end 1950} (go/func unify "unify gives a function's own static, which Rust names after the function too, the name it has in C.\n" [^{:tag (* symbols)} a ^{:tag (* symbols)} b]
+  (apart a b)
+  (apart b a)
+  (let [names ^{:go/end 1906} (fn ^{:tag (map string int)} [^{:tag (* symbols)} y]
+        (let [m (lit (map string int))]
+          (range [_ p (.-all y)]
+            (inc! (aget m (.-name p))))
+
+          ^{:line 1905} m))
+
+      (values na nb) (values (names a) (names b))
+      ;; tail is the end of a name, behind a _, that the other image has once and this one not
+      ^{:line 1909} tail ^{:go/end 1921} (fn ^string [^string n ^{:tag (map string int)} mine ^{:tag (map string int)} other]
+        (for [k (strings/IndexByte n \_)] (and (== (aget other n) 0) (>= k 0) (< (+ k 1) (len n))) _
+          (when [s (subslice n (+ k 1))] (and (== (aget other s) 1) (== (aget mine s) 0))
+            (return s))
+
+          (let [j (strings/IndexByte (subslice n (+ k 1)) \_)]
+            (when (< j 0)
+              (break))
+
+            (set! k + (+ 1 j))))
+
+        ^{:line 1920} n)
+
+      ^{:line 1922} one ^{:go/end 1937} (fn [^{:tag (* symbols)} y ^{:tag (map string int)} mine ^{:tag (map string int)} other]
+        (let [parts (lit (map string (slice place)))]
+          (range [i p (.-all y)]
+            (let [k (strings/LastIndexByte (.-name p) \.)]
+              (when (or (< k 0) (== (aget (.-fields y) (subslice (.-name p) _ k)) nil))
+                (set! (.-name (aget (.-all y) i)) (tail (.-name p) mine other))
+                (continue))
+
+              (let [n (tail (subslice (.-name p) _ k) mine other)]
+                (when [(set! (.-name (aget (.-all y) i)) n)] (> (aget other n) 0) ; else the other image has not the whole of it, and it counts as no part
+                  (set! (.-name (aget (.-all y) i)) + (subslice (.-name p) k))
+                  (aset parts n (append (aget parts n) (aget (.-all y) i)))))))
+
+
+          (set! (.-fields y) parts)))]
+
+    (one b nb na)
+    (one a na nb)
+    (many a b)
+    (many b a)
+    (twice a b)
+    (twice b a)
+    (set! (values na nb) (values (names a) (names b)))
+    (set! (.-both a) (lit (map string bool)))
+    (range [s n na]
+      (aset (.-both a) s (and (== n 1) (== (aget nb s) 1))))
+
+    (set! (.-both b) (.-both a))))
+
+
+
+^{:go/end 1974} (go/func many "many gives variables of one name, one in each of several functions, that name in y, too, where each is one field of its own, as large as every one in x.\n" [^{:tag (* symbols)} x ^{:tag (* symbols)} y]
+  (range [n parts (.-fields y)]
+    (let [(values size l) (values (conv uint64 0) 0)]
+      (range [_ p (.-all x)]
+        (when (== (.-name p) n)
+          (when [(inc! l)] (and (> l 1) (!= (.-size p) size))
+            (set! l (- (len (.-all x)))))
+
+          (set! size (.-size p))))
+
+
+      (when (or (< l 2) (^{:inst [(slice place) place]} slices/ContainsFunc parts ^{:go/end 1964} (fn ^bool [^place p] (or (!= (.-name p) (+ n ".0")) (!= (.-size p) size)))))
+        (continue))
+
+      (range [i p (.-all y)]
+        (when (== (.-name p) (+ n ".0"))
+          (set! (.-name (aget (.-all y) i)) n)))
+
+
+      (delete (.-fields y) n))))
+
+
+
+
+
+^{:go/end 2008} (go/func twice "twice tells variables of one name apart (two functions' statics) of which one is taken apart in y: the others stand whole there, too, of the same size, and\nthe one that is left in x is the one that y has parts of.\n" [^{:tag (* symbols)} x ^{:tag (* symbols)} y]
+  (range [_ n (^{:inst [string]} slices/Sorted (^{:inst [(map string (slice place)) string (slice place)]} maps/Keys (.-fields y)))]
+    (let [^{:tag (slice int)} l (zero (slice int))]
+      (range [i p (.-all x)]
+        (when (== (.-name p) n)
+          (set! l (append l i))))
+
+
+      (let [whole (len l)]
+        (range [_ p (.-all y)]
+          (when [k (^{:inst [(slice int) int]} slices/IndexFunc l ^{:go/end 1988} (fn ^bool [^int i] (== (.-size (aget (.-all x) i)) (.-size p))))] (and (== (.-name p) n) (>= k 0) (> (len l) 1))
+            (set! l (^{:inst [(slice int) int]} slices/Delete l k (+ k 1)))))
+
+
+        (when (or (!= (len l) 1) (== whole 1))
+          (continue))
+
+        (let [m (+ n "#2")]
+          (set! (.-name (aget (.-all x) (aget l 0))) m)
+          (range [i p (aget (.-fields y) n)]
+            (range [k q (.-all y)]
+              (when (== q p)
+                (set! (.-name (aget (.-all y) k)) (+ m (subslice (.-name p) (len n))))))
+
+
+            (set! (.-name (aget (aget (.-fields y) n) i)) (+ m (subslice (.-name p) (len n)))))
+
+          (aset (.-fields y) m (aget (.-fields y) n))
+          (delete (.-fields y) n))))))
+
+
+
+
+^{:go/end 2025} (go/func sizes "sizes names the sections that begin or end on another page in the other image.\n" ^bool [^io/Writer w ^{:tag (slice (* elf/Section))} a ^{:tag (slice (* elf/Section))} b]
+  (let [same true]
+    (range [_ s a]
+      (range [_ t b]
+        (when (or (!= ^{:go/via [SectionHeader]} (.-Name s) ^{:go/via [SectionHeader]} (.-Name t)) (== (bit-and ^{:go/via [SectionHeader]} (.-Flags s) elf/SHF_ALLOC) 0) (== (bit-and ^{:go/via [SectionHeader]} (.-Flags t) elf/SHF_ALLOC) 0))
+          (continue))
+
+        (when [(values e f) (values (>> (+ ^{:go/via [SectionHeader]} (.-Addr s) ^{:go/via [SectionHeader]} (.-Size s) 4095) 12) (>> (+ ^{:go/via [SectionHeader]} (.-Addr t) ^{:go/via [SectionHeader]} (.-Size t) 4095) 12))] (or (!= e f) (!= (>> ^{:go/via [SectionHeader]} (.-Addr s) 12) (>> ^{:go/via [SectionHeader]} (.-Addr t) 12)))
+          (set! same false)
+          (fmt/Fprintf w "the images' sizes: %s is %#x-%#x in the first, %#x-%#x in the second\n" ^{:go/via [SectionHeader]} (.-Name s) ^{:go/via [SectionHeader]} (.-Addr s) (+ ^{:go/via [SectionHeader]} (.-Addr s) ^{:go/via [SectionHeader]} (.-Size s)) ^{:go/via [SectionHeader]} (.-Addr t) (+ ^{:go/via [SectionHeader]} (.-Addr t) ^{:go/via [SectionHeader]} (.-Size t))))))
+
+
+
+    ^{:line 2024} same))
+
+
+
+^{:go/breaks [[6 2043]] :go/end 2044} (go/method digits "digits is a character handed on that is one of the digits of an image's address or of the size of a part of it, by the byte sent next; \"\" when it is none.\n" ^string [^{:tag (* run)} r ^int i ^value x]
+  (when (or (!= (.-kind x) 0) (< (.-v x) \0) (> (.-v x) \f))
+    (return ""))
+
+  (for [k i] (< k (min (+ i 16) (len (.-ev r)))) (inc! k)
+    (when [(values b ok) (aget (.-digit r) k)] ok
+      (when (== (conv uint64 b) (.-v x))
+        (return (^{:inst [string]} cmp/Or (aget (.-size r) k) ((.-said r) (.-what (aget (.-ev r) k))))))
+
+      (return ""))
+
+    (when (< (.-what (aget (.-ev r) k)) 0)
+      (return "")))
+
+
+  "")
+
+
+
+^{:go/end 2050} (go/method own "own tells whether an instruction is in a function of the units.\n" ^bool [^{:tag (* run)} r ^uint64 at]
+  (let [i (.index (.-y r) at)]
+    (and (>= i 0) (aget (.-units r) i))))
+
+
+
+^{:go/end 2059} (go/method given "given is what a call was given, for a difference in its result.\n" ^string [^{:tag (* made)} d]
+  (let [^{:tag (slice string)} l (zero (slice string))]
+    (range [_ a (.-args d)]
+      (set! l (append l (.String a))))
+
+    (+ " given (" (strings/Join l ", ") ")")))
+
+
+
+^{:go/end 2064} (go/func page "page tells whether two places of the image are one page's number, whatever each image has there.\n" ^bool [^value p ^value q]
+  (and (== (.-kind p) \i) (== (.-kind q) \i) (== (.-v p) (.-v q)) (== (bit-and (.-v p) 0xfff) 0)))
+
+
+
+^{:go/end 2077} (go/func given "given tells whether event i of a and event j of b are judged calls with the same arguments.\n" ^bool [^{:tag (* run)} a ^{:tag (* run)} b ^int i ^int j]
+  (when (or (== (.-call (aget (.-ev a) i)) 0) (== (.-call (aget (.-ev b) j)) 0))
+    (return false))
+
+  (^{:inst [(slice value) (slice value) value value]} slices/EqualFunc (.given (.-calls a) (.-call (aget (.-ev a) i))) (.given (.-calls b) (.-call (aget (.-ev b) j))) ^{:go/end 2076} (fn ^bool [^value p ^value q]
+      (when (and (== (.-kind p) \i) (== (.-kind q) \i) (== (.-sym p) "") (== (.-sym q) "") (== (bit-and (bit-or (.-v p) (.-v q)) 0xfff) 0)) ; nothing there has a name: the number says which
+        (return (== (.-v p) (.-v q))))
+
+      (or (.same p q) (page p q)))))
+
+
+
+
+
+^{:go/breaks [[5 2095]] :go/end 2096} (go/func calls "calls tells whether two calls were given places in the code where a call to the same function stands, at another distance; or one such place\nand, as data, a call to be put there, whose distance from it leads to the same function.\n" ^bool [^{:tag (slice value)} p ^{:tag (slice value)} q ^{:tag (* symbols)} a ^{:tag (* symbols)} b]
+  (range [i p]
+    (when (or (== (.-call (aget p i)) "") (!= (.-call (aget p i)) (.-call (aget q i))))
+      (continue))
+
+    (when (!= (.-far (aget p i)) (.-far (aget q i)))
+      (return true))
+
+    (range [k p]
+      (when [s (.named a (+ (.-v (aget p i)) (conv uint64 (.-Call (.-shape a))) (.-far (aget p k))))] (and (!= k i) (!= (.-far (aget p k)) 0) (!= (.-far (aget q k)) 0) (!= (.-far (aget p k)) (.-far (aget q k))) (!= s "") (== s (.named b (+ (.-v (aget q i)) (conv uint64 (.-Call (.-shape b))) (.-far (aget q k))))))
+        (return true))))
+
+
+
+  false)

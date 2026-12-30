@@ -1,0 +1,61 @@
+(ns arbace.kernel.native.unit
+  "A C unit's object by the command recorded for a compiler, with no program of another: the source read by our preprocessor
+  (arbace.kernel.c2r's source-text), the text compiled by arbace.kernel.native.obj. The words are gcc's; those that choose among ways to the
+  same meaning say nothing here, those that ask for code this back end doesn't make are refused by obj.ae, by name."
+  (:require [arbace.string :as str]
+            [arbace.kernel.c2r :as c2r]
+            [arbace.kernel.native.obj :as nobj]
+            [arbace.kernel.passes :as p]
+            [arbace.c.target :as tgt]
+            [arbace.repr.c.host :as host]))
+
+(def ^:private neutral
+  "gcc's words that change no meaning of the unit here: its warnings; how much it optimizes, and where it aligns; what it may not assume or
+  make, which this back end never does (a table of jumps, the memory below the stack pointer, that a pointer read through isn't null)."
+  #"-W.*|--param.*|-pipe|-O[0-3sg]?|-g0?|-falign-.*|-fconserve-stack|-fmin-function-alignment=(1|2|4|8|16)|-fno-allow-store-data-races|-fno-asynchronous-unwind-tables|-f(no-)?omit-frame-pointer|-foptimize-sibling-calls|-fno-(data|function)-sections|-fno-delete-null-pointer-checks|-fno-jump-tables|-fno-stack-clash-protection|-fno-strict-aliasing|-m64|-march=x86-64|-mtune=generic|-mno-red-zone|-mpreferred-stack-boundary=[34]|-mskip-rax-setup|-fmacro-prefix-map=.*")
+
+(def ^:private of-text "The words the preprocessor has had." #"-(nostdinc|[DUI].*|include|imacros|iquote.*|isystem.*|idirafter.*)")
+
+(defn- split
+  "A command's WORDS after the compiler: {:src FILE :pp the preprocessor's, :cc the compiler's}."
+  [words]
+  (loop [[w & more] words m {:pp [] :cc []}]
+    (cond
+      (nil? w) m
+      (= "-c" w) (recur more m)
+      (= "-o" w) (recur (next more) m)
+      (contains? #{"-D" "-U" "-I" "-include" "-imacros" "-iquote" "-isystem" "-idirafter"} w) (recur (next more) (update m :pp conj w (first more)))
+      (str/ends-with? w ".c") (recur more (assoc m :src w))
+      (re-matches #"-W.*|--param.*|-pipe" w) (recur more m) ; (and -Wp,-MMD: the list of what was read)
+      :else (recur more (cond-> (update m :pp conj w) (not (or (re-matches neutral w) (re-matches of-text w))) (update :cc conj w))))))
+
+(defn- home "The checkout: ARBACE_PATH's first part." [] (first (str/split (or (System/getenv "ARBACE_PATH") ".") #":")))
+
+(def ^:private defs (delay (p/read-defs (home))))
+
+(def ^:private i386-host "i386's headers and macros, read once." (delay (host/target-host (home))))
+
+(defn- made
+  "`object` for the bound machine. The object of the unit of the command's WORDS (those after the compiler) run in DIR, H the C headers' host: {:bytes B} or {:refused WHY}; KIND \"unit.s\", its text for the assembler; OWN, native-obj's options (obj/with-options)."
+  [h ^String dir words ^String kind own]
+  (let [{:keys [src pp cc]} (split words) [t why] (if src (@#'c2r/source-text h pp dir src) [nil "no C file"])]
+    (if why
+      {:refused why}
+      (let [d (.toFile (java.nio.file.Files/createTempDirectory "unit" (make-array java.nio.file.attribute.FileAttribute 0))) f (java.io.File. d "unit.i") o (java.io.File. d kind)]
+        (try
+          (spit f t :encoding "ISO-8859-1")
+          (let [[status :as r] (binding [p/*defs* @defs nobj/*opts* (assoc (nobj/with-options nobj/*opts* own) :skip-rax-setup (boolean (some #{"-mskip-rax-setup"} words)))]
+                                 (nobj/build-unit h (str d) "unit" (str f) cc))]
+            (if (= "ok" status) {:bytes (java.nio.file.Files/readAllBytes (.toPath o))} {:refused (str (peek r))}))
+          (finally (run! #(.delete ^java.io.File %) (reverse (file-seq d)))))))))
+
+(defn object
+  "The object of the unit of the command's WORDS (those after the compiler) run in DIR, H the C headers' host: {:bytes B} or {:refused WHY}; KIND \"unit.s\", its text for the assembler.
+  OWN: words of native-obj's own options for it (--regs body, --known-calls, --absent NAME,...).
+  With -m16 or -m32 among the words the unit is i386's (k16-1227), read with that machine's own macros."
+  ([h dir words] (object h dir words "unit.o"))
+  ([h dir words kind] (object h dir words kind nil))
+  ([h dir words kind own]
+   (if (some #{"-m16" "-m32"} words)
+     (binding [tgt/*target* (tgt/named :i386)] (made @i386-host dir words kind own))
+     (made h dir words kind own))))

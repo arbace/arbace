@@ -24,7 +24,7 @@ t=$(mktemp -d "$TMPDIR/cppi-options-test.XXXXXX"); trap 'rm -rf "$t"' EXIT
 n=0 fail=0
 ok() { n=$((n + 1)); echo "ok   $1"; }
 no() { n=$((n + 1)); fail=1; echo "FAIL $1"; }
-root=$here; . "$here/bin/lib/tools.bash"; . "$here/bin/lib/cppi/lists.bash"
+root=$here; . "$here/bin/lib/tools.bash"; . "$here/bin/lib/cppi/lists.bash"; . "$here/bin/lib/core/ask.bash"
 
 # ---- the run lists on a planted g++.dg and libstdc++ testsuite
 g=$t/gxx; mkdir -p "$g"
@@ -220,7 +220,7 @@ printf '#include <thread>\nint main () { std::thread t ([] {}); t.join (); }\n' 
 refusal() { # ARGS PATH WANT (a regex over the refusal, or empty: none)
   local got; got=$(cppi_run_refusal "$1" "$2" 2>&1)
   if [ -z "$3" ]; then [ -z "$got" ] && ok "refusal: [$1] none" || no "refusal: [$1]: [$got], want none"
-  else printf '%s' "$got" | grep -q -E "$3" && ok "refusal: [$1] $3" || no "refusal: [$1]: [$got], want $3"; fi
+  else grep -q -E "$3" <<< "$got" && ok "refusal: [$1] $3" || no "refusal: [$1]: [$got], want $3"; fi
 }
 refusal "-fpermissive " "$t/plain.C" '^-fpermissive: '
 refusal "-fabi-version=8 -fabi-compat-version=8 " "$t/plain.C" '^-fabi-version=8: '
@@ -274,9 +274,9 @@ cppi_run_refusal "-fabi-version=8 " "$t/plain.C" > "$t/j/files/gxx-dg-run/abi/m.
 { echo '{:id "gxx-dg-run/eh/spec5.C" :status 0 :stdout "00"}'; echo '{:id "gxx-dg-run/abi/m.C" :status 0 :stdout "00"}'; } > "$t/ref.edn"
 (cd "$here" && CI_SUBSET=1 CPPI_RUN_REF=$t/ref.edn arbace_tool -m arbace.cpp.check run-judge "$t/j" eval gxx-dg-run) > "$t/j.out" 2>&1
 r() { grep -F "[\"gxx-dg-run/$1\"" "$t/j/results-eval.edn"; }
-r eh/spec5.C | grep -q ':option-refused "-fpermissive: .*" :permissive\]' && ok "run-judge: -fpermissive's row, class permissive" \
+out_has ':option-refused "-fpermissive: .*" :permissive\]' -- r eh/spec5.C && ok "run-judge: -fpermissive's row, class permissive" \
   || no "run-judge: spec5.C: $(r eh/spec5.C; tail -3 "$t/j.out")"
-r abi/m.C | grep -q ':option-refused "-fabi-version=8: .*" :option-refused\]' && ok "run-judge: -fabi-version=8's row, class option-refused" \
+out_has ':option-refused "-fabi-version=8: .*" :option-refused\]' -- r abi/m.C && ok "run-judge: -fabi-version=8's row, class option-refused" \
   || no "run-judge: m.C: $(r abi/m.C; tail -3 "$t/j.out")"
 
 echo "cppi-options-test: $n checks, $([ $fail = 0 ] && echo "all ok" || echo "FAILED")"

@@ -1,0 +1,30 @@
+(ns core.kernel.round-trip-cases
+  "bin/core-kernel c2r-round-trip-cases: arbace.kernel.c2r's round-trip-once (C2R_ASSERTS_ONCE, doc/core/SPEC.md §15.40) asked of small texts in
+  the order units would come: a layout assertion already read back is left out, a new one never is, and FILE holds the whole text."
+  (:require [arbace.kernel.c2r :as c2r] [arbace.string :as str]))
+
+(defn- size-of [t n] (str "const _: () = assert!(core::mem::size_of::<" t ">() == " n ");"))
+(defn- text [& items] (str (str/join "\n" items) "\n"))
+(def ^:private f "pub fn f() -> i32 {\n    1\n}")
+
+(defn -main [root dir]
+  (let [file (str dir "/round-trip-case.rs")
+        ;; the printer's own spelling of the first text: what comes back the same
+        one (text (size-of "u8" 1) (size-of "u16" 2) f)
+        cases [["the first text, whole" one :same]
+               ["the same again" one :same-asserts-once]
+               ["a new assertion beside a known one" (text (size-of "u8" 1) (size-of "u32" 4) f) :same-asserts-once]
+               ["no known one" (text (size-of "u64" 8) f) :same]
+               ;; (each of the two that follow stands beside a known one, so that something is left out)
+               ["a new assertion that does not come back" (text (size-of "u8" 1) "const _: () = assert!(core::mem::size_of::<i8>()==1);" f) :differs]
+               ["a function that does not come back" (text (size-of "u8" 1) "pub fn f()->i32 {\n    1\n}") :differs]
+               ["a text that does not read" (text (size-of "u8" 1) "pub fn f( {\n}") :error]
+               ["none at all" (text f) :same]]
+        bad (vec (for [[what t want] cases
+                       :let [r (c2r/round-trip-once t file root) got (if (vector? r) (first r) r) held (= t (slurp file))]
+                       :when (not (and (= want got) held))]
+                   (str what ": " (pr-str r) ", not " want (when-not held "; the file is not the whole text"))))]
+    (doseq [b bad] (println (str "   FAIL " b)))
+    (println (str "c2r-round-trip-cases: " (- (count cases) (count bad)) " of " (count cases)))
+    (shutdown-agents)
+    (System/exit (if (empty? bad) 0 1))))

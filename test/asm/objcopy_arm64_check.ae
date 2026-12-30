@@ -1,0 +1,112 @@
+(ns asm.objcopy-arm64-check
+  "The steps after a link for AArch64 (kernel-obj-read-1226; doc/asm/ARM64-SURVEY.md, \"After the link\"): test/asm/objcopy-arm64/ holds two small files
+  of GNU ld 2.45.1's, in hexadecimal (link.txt: the loader's relocations without names, as a file that relocates itself has them; named.txt: with
+  them), and what objcopy 2.45.1 made of each: names (a section and the names of a pattern gone), bare (-S), image (-O binary); and link.sorted.txt,
+  the exception table as the kernel's sorttable (7.3.11's) leaves it; early.txt, GNU as 2.45.1's object of early.s, and objcopy's of it with a word before
+  the symbols (names) and before the loaded sections too, its note gone (apart), and with sections added (more); room.txt, a link with its relocations and a room in a segment of its own,
+  and names, all names (none) and everything (bare) taken from it; names.txt, what the name of an added section says of it. Ours must be the same byte for byte. Each control is a rule altered.
+    check ROOT WORK     (bin/repr-asm limits: no host tool)
+    objects ROOT WORK   the objects of the texts, for the record
+    record ROOT WORK    the *.txt from the tools' files in WORK"
+  (:require [arbace.string :as str]
+            [arbace.asm.arm64.obj :as a]
+            [arbace.asm.elf :as elf]
+            [arbace.asm.gld :as gld]
+            [arbace.asm.linux :as linux]
+            [arbace.asm.objcopy :as objcopy]))
+
+(defn- read! ^bytes [^String p] (java.nio.file.Files/readAllBytes (.toPath (java.io.File. p))))
+(defn- write! [^String p ^bytes b] (with-open [o (java.io.FileOutputStream. p)] (.write o b)))
+(def ^:private files ["link" "link.names" "link.bare" "link.image" "link.sorted" "named" "named.names" "named.bare" "named.image" "early" "early.apart" "early.names" "early.more" "room" "room.names" "room.none" "room.bare"])
+
+(defn- hexed "The bytes B in lines of 48." [^bytes b]
+  (str/join (for [row (partition-all 48 (seq b))] (str (str/join (map #(format "%02x" (bit-and 255 (long %))) row)) "\n"))))
+(defn- unhexed ^bytes [s]
+  (let [s (str/replace s "\n" "")] (byte-array (for [i (range 0 (count s) 2)] (unchecked-byte (Integer/parseInt (subs s i (+ (long i) 2)) 16))))))
+
+(def ^:private steps
+  [["names" ["--remove-section=.words" "-w" "--strip-unneeded-symbol=spare_*"]] ["bare" ["-S" "-R" ".words"]] ["image" ["-O" "binary" "-R" ".about" "-S"]]])
+
+(defn- same [what ^bytes got ^bytes want]
+  (when-not (java.util.Arrays/equals got want)
+    [(str what ": " (alength got) " bytes, not " (alength want) "; first other at " (first (remove #(and (< (long %) (alength got)) (= (aget got (int %)) (aget want (int %)))) (range (alength want)))))]))
+
+(defn- by-name [f] (try (f) nil (catch arbace.lang.ExceptionInfo e (:objcopy/refused (ex-data e)))))
+
+(defn- flag-at "Where in the linked file B the word main_extable_sort_needed stands." [^bytes b]
+  (let [o (elf/read-object b) y (first (filter #(= "main_extable_sort_needed" (:name %)) (:symbols o))) s (nth (:sections o) (:shndx y))]
+    (+ (long (:offset s)) (- (long (:value y)) (long (:addr s))))))
+
+(defn- by-its-name
+  "The rows of names.txt, NAMES, that our --add-section answers otherwise: a table of relocations and a room without contents it refuses."
+  [names]
+  (for [l (rest (str/split-lines names)) :let [[nm & ws] (str/split l #" ") [a x] [(take 3 ws) (seq (drop 4 ws))]] [machine [type flags size]] [[183 a] [62 (or x a)]]
+        :let [want (if (contains? #{"0x4" "0x8" "0x9"} type) :added [(Long/decode type) (Long/decode flags) (parse-long size)])
+              got (try ((juxt :type :flags :entsize) (@(resolve 'arbace.asm.objcopy/made) machine nm (byte-array 28))) (catch arbace.lang.ExceptionInfo e (:objcopy/refused (ex-data e))))]
+        :when (not= want got)]
+    (str "the section " nm " of machine " machine ": " (pr-str got) ", not " (pr-str want))))
+
+(defn answers "[[QUESTION DIFFERENCES] ...] with the FILES {NAME BYTES}; in ROOT the texts." [fs ^String work ^String root]
+  (let [out (str work "/out")
+        with-in (fn [^bytes b args] (write! (str work "/in") b) (objcopy/run (concat args [(str work "/in") out])) (read! out))
+        ^bytes link (fs "link") flag (long (flag-at link))
+        poked (fn [at v] (let [c (aclone link)] (aset-byte c (int at) (unchecked-byte v)) c))
+        header (fn [nm] (let [o (elf/read-object link)] (+ (long (:shoff (:header o))) (* 64 (long (:index (first (filter #(= nm (:name %)) (:sections o)))))))))]
+    (concat
+     (for [[from step args] [["room" "names" ["-w" "-R" ".going" "-R" ".rela*" "--strip-unneeded-symbol=by_*"]] ["room" "none" ["-w" "-R" ".going" "-R" ".staying" "-R" ".rela*" "--strip-unneeded-symbol=*"]]
+                             ["room" "bare" ["-S"]]
+                             ["early" "more" (mapcat (fn [[nm f]] ["--add-section" (str nm "=" root "/test/asm/objcopy-arm64/" f)]) [[".told" "far.s"] [".data.told" "room.lds"] [".note.told" "far.s"]])]]
+           :let [what (str from "." step)]]
+       [what (try (same what (with-in (fs from) args) (fs what)) (catch arbace.lang.ExceptionInfo e [(str what ": " (ex-message e))]))])
+     [["a section by its name" (by-its-name (fs "names"))]]
+     (for [[step args] [["early.names" ["--prefix-symbols=own_"]] ["early.apart" ["--prefix-alloc-sections=.first" "--remove-section=.note.gnu.property" "--prefix-symbols=own_"]]]]
+       [step (try (same step (with-in (fs "early") args) (fs step)) (catch arbace.lang.ExceptionInfo e [(str step ": " (ex-message e))]))])
+     [["our assembler's object, laid out as GNU as's" (try (same "early" (objcopy/prefix (fs "ours") "") (fs "early")) (catch arbace.lang.ExceptionInfo e [(ex-message e)]))]]
+     (for [f ["link" "named"] [step args] steps :let [what (str f "." step)]]
+       [what (try (same what (with-in (fs f) args) (fs what)) (catch arbace.lang.ExceptionInfo e [(str what ": " (ex-message e))]))])
+     [["link.sorted" (let [^bytes got (linux/sort-exceptions link) ^bytes want (aclone ^bytes (fs "link.sorted"))]
+                       (concat (when-not (= [1 0] [(gld/u link flag 4) (gld/u got flag 4)]) ["link.sorted: the flag"])
+                               (do (aset-byte want flag (byte 0)) (same "link.sorted" got want))))]
+      ["relocations before their names" (when-not (= :order (by-name #(objcopy/strip (poked (+ (long (header ".rela.dyn")) 40) 5) #{}))) ["not refused"])]
+      ["relocations that aren't loaded" (when-not (= :relocations (by-name #(objcopy/strip (poked (+ (long (header ".left")) 4) 4) #{} #{}))) ["not refused"])]
+      ["another machine" (when-not (= :input-kind (by-name #(objcopy/strip (poked 18 243) #{}))) ["not refused"])]])))
+
+(defmacro ^:private altered [f by] `(fn [run#] (with-redefs [~f ~by] (run#))))
+(def ^:private controls
+  (let [strip objcopy/strip prefix objcopy/prefix sorted linux/sort-exceptions loaded @(resolve 'arbace.asm.objcopy/alloc?) phdrs gld/phdrs-of]
+    [["another processor's object" (altered elf/read-object (let [r elf/read-object] (fn [& a] (assoc-in (apply r a) [:header :machine] 62))))]
+     ["the sections added in the command's order" (altered objcopy/prefix (fn [b p & [r a added]] (prefix b p r a (reverse added))))]
+     ["an added section plain bytes" (altered objcopy/meanings [])]
+     ["x86-64's far data as any" (altered objcopy/large-meanings [])]
+     ["a room's place as if it had contents" (altered objcopy/no-contents? (constantly false))]
+     ["a name of relocations whose part goes kept" (altered objcopy/names-held? (constantly true))]
+     ["empty tables of symbols" (altered objcopy/names-any? (constantly true))]
+     ["the note kept" (altered objcopy/prefix (fn [b p & [_ alloc]] (prefix b p nil alloc)))]
+     ["the sections' names as they were" (altered objcopy/prefix (fn [b p & [removed]] (prefix b p removed)))]
+     ["every section one in memory" (altered objcopy/alloc? (constantly true))]
+     ["the loader's relocations none in memory" (altered objcopy/alloc? (fn [s] (and (not= ".rela.dyn" (:name s)) (loaded s))))]
+     ["the debugging sections kept" (altered gld/debug-section? (constantly false))]
+     ["the names kept" (altered objcopy/strip (fn [b removed & [drop]] (if drop (strip b removed (constantly false)) (strip b removed))))]
+     ["the load address the one it runs at" (altered gld/phdrs-of (fn [b] (map #(assoc (vec %) 4 (nth % 3)) (phdrs b))))]
+     ["the table as it was" (altered linux/sort-exceptions (fn [b] (let [^bytes c (aclone ^bytes b)] (aset-byte c (flag-at b) (byte 0)) c)))]
+     ["the flag as it was" (altered linux/sort-exceptions (fn [b] (let [^bytes c (sorted b)] (aset-byte c (flag-at b) (byte 1)) c)))]]))
+
+(defn check [root work]
+  (.mkdirs (java.io.File. (str work)))
+  (let [fs (into {} (for [f files] [f (unhexed (slurp (str root "/test/asm/objcopy-arm64/" f ".txt")))]))
+        fs (assoc fs "names" (slurp (str root "/test/asm/objcopy-arm64/names.txt")) "ours" (:bytes (a/assemble-gas (str root "/test/asm/objcopy-arm64/early.s"))))
+        rows (vec (answers fs work root)) bad (filter #(seq (second %)) rows)
+        missed (vec (for [[what f] controls :when (not (try (f (fn [] (boolean (some #(seq (second %)) (doall (answers fs work root)))))) (catch Exception _ true)))] what))]
+    (doseq [[n ds] bad d ds] (println (str "FAIL: objcopy-arm64: " n ": " d)))
+    (doseq [w missed] (println (str "FAIL: control objcopy-arm64: with " w " all is as before")))
+    (println (str "repr-asm limits: AArch64's steps after a link: " (- (count rows) (count bad)) " of " (count rows) " as objcopy, sorttable and the rules have them; control: "
+                  (- (count controls) (count missed)) " of " (count controls) " rules altered caught"))
+    (and (empty? bad) (empty? missed))))
+
+(defn -main [verb root work]
+  (let [dir (str root "/test/asm/objcopy-arm64/")
+        ok (case verb
+             "check" (check root work)
+             "objects" (do (doseq [n ["a" "far" "room"] :let [r (a/assemble-gas (str dir n ".s"))]] (write! (str work "/" n ".o") (or (:bytes r) (throw (ex-info (str n ": " (or (:error r) (:what r))) {}))))) true)
+             "record" (do (doseq [f files] (spit (str dir f ".txt") (hexed (read! (str work "/" f))))) true))]
+    (shutdown-agents) (when-not ok (System/exit 1))))

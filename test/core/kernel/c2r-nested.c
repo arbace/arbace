@@ -1,23 +1,31 @@
 /* K2's c2r, GNU's nested functions (arbace.kernel.c2r's nested-frames; doc/core/SPEC.md §15.3; queue 753): a nested function
    is a function of the module; an object of its enclosing function it names is a static mut of the module, set where C
    initializes it, since its owner is never active twice (no path of the call graph back to it). Each shape: a local written by
-   a nested function whose address is called through a pointer (torture-execute's 20000822-1), a local initialized again on
+   a nested function whose address is called through a pointer, a local initialized again on
    each pass of a loop, a parameter, a struct and an array, two levels of nesting (the inner naming the outer's owner's
    object), a nested function as qsort's comparator counting its calls (a callback through musl), a nested function with no
    capture, a block-scope static of a nested function, and a nested function's computed goto through its owner's label
-   pointer (pr71494's shape: the label its own state). Arbace's own, EPL-1.0. */
+   pointer (the label its own state). Arbace's own, EPL-1.0. */
 #include <stdio.h>
 #include <stdlib.h>
 
 struct pt { int x, y; };
 
-static int call(int (*fn)(int *), int *p) { return (*fn)(p); }
+static void two_days(void (*eat)(int), int n) { eat(n); eat(n + 1); }
 
-/* 20000822-1: i written by f2, read by its owner, its address the argument */
-static int escape(void) {
-  int i = 0;
-  int f2(int *p) { i = 1; return *p + 1; }
-  return call(f2, &i);
+/* a jar its owner fills and the nested function empties, handed on by its address */
+static int jar(void) {
+  int sweets = 0, eaten = 0;
+  void take(int n) {
+    int some = n < sweets ? n : sweets;
+    sweets -= some;
+    eaten += some;
+  }
+  for (int week = 1; week < 4; week++) {
+    sweets += 4;
+    two_days(take, week);
+  }
+  return eaten * 100 + sweets;
 }
 
 /* a local of a loop's body, initialized on every pass: the static set each time */
@@ -83,31 +91,37 @@ static int counter(void) {
   return twice(tick());
 }
 
-/* pr71494's shape: a nested function's computed goto through its owner's label pointer, its own label */
-static int labels(void) {
-  void *label = &&out;
-  int i = 0;
-  void test(void) {
-    label = &&out2;
-    goto *label;
-  out2:;
-    i++;
+/* a nested function's computed goto between its own labels through its owner's label pointer; the owner's label untouched */
+static int rooms(void) {
+  void *door = &&hall;
+  int steps = 1;
+  void visit(int turns) {
+    door = &&kitchen;
+    goto *door;
+  cellar:
+    steps += 50;
+    return;
+  kitchen:
+    steps *= turns;
+    door = &&cellar;
+    if (turns > 2) goto *door;
   }
-  goto *label;
-out:
-  i += 2;
-  test();
-  return i;
+  visit(3);
+  visit(2);
+  goto hall;
+  steps = -1;
+hall:
+  return steps;
 }
 
 int main(void) {
-  printf("escape %d\n", escape());
+  printf("jar %d\n", jar());
   printf("loop %d %d\n", loop(4), loop(0));
   printf("param %d\n", param(2, 5));
   printf("aggr %d\n", aggr());
   printf("deep %d\n", deep(2));
   printf(" %d\n", sorted());
   printf("counter %d\n", counter());
-  printf("labels %d\n", labels());
+  printf("rooms %d\n", rooms());
   return 0;
 }

@@ -67,7 +67,7 @@ hsi_plan_corpus() {
 
 # hsi_skipped ID DIVS: success when DIVS (test/haskell/divergences.edn) puts the program in the class :skipped (all.T skips it):
 # it is not run, nor dumped (review 189, L8)
-hsi_skipped() { awk '/^ *\{:id :skipped/ {s=1; next} /^ *\{:id :/ {s=0} s' "$2" | grep -qF "\"$1\""; }
+hsi_skipped() { grep -qF "\"$1\"" <<< "$(awk '/^ *\{:id :skipped/ {s=1; next} /^ *\{:id :/ {s=0} s' "$2")"; }
 
 # hsi_cpu_caps: test/haskell/cpu-caps.tsv as HSI_CPU_CAPS's words, ID=SECONDS (HES97 (a): a program's own CPU limit, cpu_limit's)
 hsi_cpu_caps() { awk -F'\t' '!/^#/ && NF >= 2 {printf "%s=%s ", $1, $2}' "$root/test/haskell/cpu-caps.tsv"; }

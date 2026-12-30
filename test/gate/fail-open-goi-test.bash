@@ -20,7 +20,7 @@ printf 'a.go\nb.go\nk.go\n' > "$t/list"; printf 'a.go\tpass\t\nb.go\tpass\t\nk.g
 out=$(essential_held "$t/list" "$t/res" "$t/refpass")
 [ "$out" = "   regression: k.go: essential, not recorded :pass (its result known speed: slow)" ] \
   && ok "essential_held: a listed program not recorded :pass is a regression line, by name" || no "essential_held: '$out'"
-printf '%s\n' "$out" | sed -nE 's/^   regression: ([^ :]+): .*/\1/p' | grep -qx k.go && ok "its line is one failing() names (a list run's caller reads it)" || no "failing() would not name it"
+grep -qx k.go <<< "$(sed -nE 's/^   regression: ([^ :]+): .*/\1/p' <<< "$out")" && ok "its line is one failing() names (a list run's caller reads it)" || no "failing() would not name it"
 grep -q 'ess=$(essential_held "$list" "$cwork/results.tsv" "$cwork/ref-pass.txt")' "$here/bin/goi" && ok "bin/goi check --essential runs essential_held before its verdict" || no "bin/goi: no essential_held"
 sed -n 's/^ *\["\([^"]*\)" :pass.*/\1/p' "$here/test/goi/check-linux-amd64.edn" > "$t/rp"; grep -v '^#' "$here/test/goi/essential.txt" | grep . > "$t/ess"
 printf '' > "$t/none"; out=$(essential_held "$t/ess" "$t/none" "$t/rp")

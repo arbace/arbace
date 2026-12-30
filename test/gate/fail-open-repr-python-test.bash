@@ -24,7 +24,7 @@ R=$(awk 'index($0, "  run() { echo \"== records $mode: $*\"") { on = 1 } on { pr
 WORK=$t; mode=verify
 ( rc=0; eval "$R"; run false > "$t/r" 2>&1; echo "rc=$rc" >> "$t/r"; cat "$t/r" ) > "$t/rr"
 grep -qx 'rc=1' "$t/rr" && grep -q '^FAIL records verify: false exited non-zero' "$t/rr" && ok "records' run: a verb's bare non-zero exit fails, said" || no "records run: $(cat "$t/rr")"
-( rc=0; eval "$R"; run true > /dev/null 2>&1; echo "rc=$rc" ) | grep -qx 'rc=0' && ok "records' run: a verb that passes leaves rc 0" || no "records run: a pass failed"
+grep -qx 'rc=0' <<< "$(rc=0; eval "$R"; run true > /dev/null 2>&1; echo "rc=$rc")" && ok "records' run: a verb that passes leaves rc 0" || no "records run: a pass failed"
 # ---- a program's run fetches nothing (small-cures-1222): bin/pyi run of a checkout without the tree ran pins --fetch (the
 # tarball, pyperformance, the apks: curl). fetch and pytop as written, a curl that records its call
 eval "$(sed -n '/^fetch() {/,/^}/p' "$f")"
@@ -67,7 +67,7 @@ echo translator > "$r/arbace/c/cf2g.ae"; echo script > "$r/tools/gen.ae"; printf
 fc() { "$r/bin/pyi-clib" forms-check > "$t/o" 2>&1; echo $?; }
 [ "$(fc)" = 1 ] && grep -q 'STALE go/arbace/clib/w/aot: no translator digest' "$t/o" && ok "forms-check: a world without the line is stale by name" || no "forms-check, no line: $(cat "$t/o")"
 echo 'loaded: arbace.string arbace.c.cf2g' > "$t/log"; "$r/bin/pyi-clib" forms-stamp "$w/aot.ae" "$t/log" tools/gen.ae > "$t/o" 2>&1
-sed -n 2p "$w/aot.ae" | grep -q '^;; translator SHA-256 [0-9a-f]\{64\} of: arbace/c/cf2g.ae tools/gen.ae$' && [ "$(sed -n '1p;3p' "$w/aot.ae" | tr '\n' ' ')" = ';; first (body) ' ] \
+grep -q '^;; translator SHA-256 [0-9a-f]\{64\} of: arbace/c/cf2g.ae tools/gen.ae$' <<< "$(sed -n 2p "$w/aot.ae")" && [ "$(sed -n '1p;3p' "$w/aot.ae" | tr '\n' ' ')" = ';; first (body) ' ] \
   && ok "forms-stamp: the second line names the translator's files and digest" || no "forms-stamp: $(cat "$t/o" "$w/aot.ae")"
 [ "$(fc)" = 0 ] && ok "forms-check: a stamped world is current" || no "forms-check, current: $(cat "$t/o")"
 echo changed >> "$r/arbace/c/cf2g.ae"

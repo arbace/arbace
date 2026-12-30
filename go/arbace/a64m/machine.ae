@@ -1,0 +1,388 @@
+;; Package a64m is a small arm64 machine around a64i's supervisor mode (doc/asm/KERNEL-EMU-SURVEY.md §8): one processor, memory, a GICv2, the
+;; generic timer, a PL011, and the firmware's calls by hvc, at the addresses QEMU's `virt` machine has them, which the device tree it writes
+;; states. Its time is the count of the instructions executed, so that every run of a kernel is the same. No Linux process, no host device
+;; and no host clock is behind it. Written from the devices' manuals; nothing of QEMU's.
+(in-ns 'go.arbace.a64m) (go/file "machine.go" :doc "Package a64m is a small arm64 machine around a64i's supervisor mode (doc/asm/KERNEL-EMU-SURVEY.md §8): one processor, memory, a GICv2, the\ngeneric timer, a PL011, and the firmware's calls by hvc, at the addresses QEMU's `virt` machine has them, which the device tree it writes\nstates. Its time is the count of the instructions executed, so that every run of a kernel is the same. No Linux process, no host device\nand no host clock is behind it. Written from the devices' manuals; nothing of QEMU's.\n" :imports [
+
+
+    ^{:line 8} [fmt "fmt"]
+    [maps "maps"]
+    ^{:line 9} [strconv "strconv"]
+    ^{:line 10} [strings "strings"]
+
+    ^{:line 12} [a64i "arbace/a64i"]])
+
+
+
+(go/const "The machine's addresses and interrupts (a shared interrupt's number is 32 less in the device tree).\n"
+  ^{:line 17} [^{:val 1073741824} ramBase 1073741824]
+  ^{:line 18} [^{:val 134217728} gicdBase 134217728]
+  ^{:line 19} [^{:val 134283264} giccBase 134283264]
+  ^{:line 20} [^{:val 150994944} uartBase 150994944]
+  ^{:line 21} [^{:val 33} uartIRQ 33]
+  ^{:line 22} [^{:val 24000000} uartHz 24000000]
+  ^{:line 23} [^{:val 151060480} rtcBase 151060480]
+  ^{:line 24} [^{:val 34} rtcIRQ 34])
+
+
+
+(go/type Config "Config is a machine's.\n" (struct
+    ^{:line 29 :tag int} MemMiB
+    ^{:line 30 :tag uint64} Clock ; the clock's seconds since 1970 at the start
+    ^{:line 31 :tag (map uint32 uint64)} ID ; the processor's ID registers (ReadID)
+    ^{:line 32 :tag (slice byte)} Tree ; the device tree; the machine's own when nil, and then here after Boot
+    ^{:line 33 :tag (func [^byte b])} Out
+    ^{:line 34 :tag (func [^string s])} Log
+    ^{:tag int} CPUs ; how many processors; 0 is one
+    ^{:tag uint64} Every)) ; a turn after so many instructions, too; 0: only where a processor gives its own away
+
+
+
+(go/type Machine "Machine is the board a64i's processor is plugged into (a64i.Board).\n" (struct
+    ^{:line 39} Config
+    ^{:line 40 :tag (* a64i/CPU)} CPU ; with several the one whose turn it is
+    ^{:tag (slice (* a64i/CPU))} All
+    ^{:tag (slice bool)} on
+    ^{:tag int} cur
+    ^{:tag uint64} since ^uint64 began ; the processor's Steps when its turn began, and the time
+    ^{:tag uint64 :doc "Turns counts the turns, Forced those that a processor didn't give away itself, Wrong is a fault put in (the driver's --inject)\n"} Turns ^uint64 Forced
+    ^{:tag (func [^uint64 pa ^int size ^uint64 v]) :doc "OnStore, when not nil, is told each store to a device but the bytes that the serial line sends\n"} OnStore
+    ^{:tag (func [^int from ^uint8 why]) :doc "OnTurn, when not nil, is called when a turn goes from one processor to another, and why (a64i's Away; 0: it was ended)\n"} OnTurn
+    ^{:tag uint64 :doc "Long is a turn, in instructions, that nothing ends (New: 2^26)\n"} Long
+    ^{:tag string} Wrong
+    ^{:line 41 :tag (slice byte)} Mem
+
+    ^{:line 43 :tag uint64 :doc "Loaded is the device's address the last load of one was from; who looks at it empties it.\n"} Loaded
+    ^{:line 44 :tag gic} gic
+    ^{:line 45 :tag uart} uart
+    ^{:line 46 :tag rtc} rtc))
+
+
+
+^{:go/end 56} (go/func New "New is a machine with its memory zero, its processor at the reset's state.\n" ^{:tag (* Machine)} [^Config cfg]
+  (let [m (addr (lit Machine :Config cfg :Mem (make (slice byte) (<< (.-MemMiB cfg) 20))))]
+    (set! (.-Long m) longest)
+    (set! ^{:go/via [Config]} (.-CPUs m) (max (.-CPUs cfg) 1))
+    (let [^{:tag (slice (* a64i/Sys))} peers (zero (slice (* a64i/Sys)))]
+      (for [k 0] (< k ^{:go/via [Config]} (.-CPUs m)) (inc! k)
+        (let [id (.-ID cfg)]
+          (when (> k 0)
+            (set! id (maps/Clone id))
+            (set! (aget id mpidr) + (conv uint64 k)))
+
+          (let [c (a64i/NewSys m id)]
+            (set! (values (.-All m) (.-on m) peers) (values (append (.-All m) c) (append (.-on m) (== k 0)) (append peers (.-Sys c)))))))
+
+      (when (> ^{:go/via [Config]} (.-CPUs m) 1)
+        (range [_ c (.-All m)]
+          (set! (.-Peers (.-Sys c)) peers))))
+
+    (set! (.-CPU m) (aget (.-All m) 0))
+    (.reset (.-gic m) ^{:go/via [Config]} (.-CPUs m))
+    (.reset (.-uart m))
+    ^{:line 55} m))
+
+
+^{:go/end 62} (go/method log [^{:tag (* Machine)} m ^string f & ^{:tag (slice any)} a]
+  (when (!= ^{:go/via [Config]} (.-Log m) nil)
+    (^{:go/via [Config]} (.-Log m) (+ (fmt/Sprintf "%d %x " (.-Steps (.-CPU m)) (.-PC (.-CPU m))) (fmt/Sprintf f (spread a))))))
+
+
+
+
+(go/const ^{:val 1073741824 :doc "Base is where the memory begins.\n"} Base ramBase)
+(go/const ^{:val 49157 :doc "mpidr is MPIDR_EL1's encoding, as ReadID's: which processor one is.\n"} mpidr 49157)
+(go/const ^{:val 67108864 :doc "longest is a turn, in instructions, that nothing ends (a processor that waits for another without a word of it).\n"} longest (<< 1 26))
+(go/const ^{:val 2097152 :doc "late is the time after which a turn ends all the same, with Beat: two of a kernel's ticks, so its interrupts are off. Two builds ask for time at the same\nplaces, so it is the same place in both.\n"} late (<< 1 21))
+
+
+(go/method Mislay "Mislay puts in a fault: \"marked\", a turn leaves the mark of a load-exclusive; \"astray\", a software's interrupt goes to the processor after the one it is for.\n" [^{:tag (* Machine)} m ^string fault]
+  (set! (values (.-Wrong m) (.-astray (.-gic m))) (values fault (== fault "astray"))))
+
+
+(go/method Steps "Steps are the instructions of all processors.\n" ^uint64 [^{:tag (* Machine)} m]
+  (let [n (.-Steps (.-CPU m))]
+    (when (> ^{:go/via [Config]} (.-CPUs m) 1)
+      (set! n 0)
+      (range [_ c (.-All m)]
+        (set! n + (.-Steps c))))
+
+    n))
+
+
+(go/method Step "Step executes one instruction of the processor whose turn it is; the next has the next turn when this one gave its own away.\n" ^int [^{:tag (* Machine)} m]
+  (let [st (.SysStep (.-CPU m))]
+    (when (and (> ^{:go/via [Config]} (.-CPUs m) 1) (== st a64i/StepOK))
+      (return (.after m)))
+
+    st))
+
+
+(go/method Run "Run executes about n instructions, or until the machine stops.\n" ^int [^{:tag (* Machine)} m ^uint64 n]
+  (let [c (.-CPU m)]
+    (when (== ^{:go/via [Config]} (.-CPUs m) 1)
+      (return (.RunSys c (+ (.-Steps c) n))))
+
+    (for [to (+ (.Steps m) n)] (< (.Steps m) to) _
+      (let [c (.-CPU m)
+          left (- (.most m) (- (.-Steps c) (.-since m)))]
+        (when (== (.RunSys c (+ (.-Steps c) (min left (- to (.Steps m))))) a64i/StepStop)
+          (return a64i/StepStop))
+
+        (when [st (.after m)] (!= st a64i/StepOK)
+          (return st))))
+
+    a64i/StepOK))
+
+
+(go/method most "most is how long a turn is at most.\n" ^uint64 [^{:tag (* Machine)} m]
+  (when (!= ^{:go/via [Config]} (.-Every m) 0)
+    (return ^{:go/via [Config]} (.-Every m)))
+
+  (.-Long m))
+
+
+(go/method after "after ends the turn if it is over.\n" ^int [^{:tag (* Machine)} m]
+  (let [c (.-CPU m)
+      s (.-Sys c)]
+    (cond (!= (.-Away s) 0)
+      (return (.turn m))
+      (>= (- (.-Steps c) (.-since m)) (.most m)) (do
+        (when (== ^{:go/via [Config]} (.-Every m) 0)
+          (inc! (.-Forced m)))
+
+        (return (.turn m)))
+      (and (!= (.-Beat s) 0) (>= (- (.Now s) (.-began m)) late)) (do
+        (set! (.-Away s) a64i/AwayLate)
+        (return (.turn m))))
+
+    a64i/StepOK))
+
+
+(go/method turn "turn gives the next processor its turn that is on and has something to do: not one that waits for an interrupt when none is there. When all wait the time\ngoes on to the first timer's. The clock is one, and passes from each to the next.\n" ^int [^{:tag (* Machine)} m]
+  (let [from (.-cur m)
+      why (.-Away (.-Sys (.-CPU m)))]
+    (when (or (== why a64i/AwayEvent) (== why a64i/AwayYield)) ; to wait for another is to ask for time: it may sleep until its timer
+      (.Ask (.-Sys (.-CPU m))))
+
+    (let [now (.Now (.-Sys (.-CPU m)))]
+      (set! (.-Away (.-Sys (.-CPU m))) 0)
+      (while true
+        (let [next a64i/NoEvent]
+          (for [k 1] (<= k ^{:go/via [Config]} (.-CPUs m)) (inc! k)
+            (let [at (% (+ from k) ^{:go/via [Config]} (.-CPUs m))
+                c (aget (.-All m) at)
+                s (.-Sys c)]
+              (when (not (aget (.-on m) at))
+                (continue))
+
+              (.bank (.-gic m) at)
+              (when (or (!= at from) (.-Asleep s))
+                (.SetNow s now))
+
+              (when (.-Asleep s)
+                (let [(values up rings) (.Woken s)]
+                  (when (not up)
+                    (set! next (min next rings))
+                    (continue)))
+
+                (set! (.-Asleep s) false))
+
+              (when (!= at from)
+                (inc! (.-Turns m))
+                (when (!= (.-OnTurn m) nil)
+                  ((.-OnTurn m) from why))
+
+                (when (!= (.-Wrong m) "marked")
+                  (.Unmark s)))
+
+              (set! (values (.-cur m) (.-CPU m) (.-since m) (.-began m)) (values at c (.-Steps c) now))
+              (return a64i/StepOK)))
+
+          (when (== next a64i/NoEvent)
+            (.bank (.-gic m) from)
+            (.Halt (.-Sys (.-CPU m)) "every processor waits, with nothing to wait for")
+            (return a64i/StepStop))
+
+          (set! now next)))
+
+      a64i/StepStop)))
+
+
+^{:go/end 74} (go/method Page "Page is the memory's page at pa (a64i.Board).\n" ^{:tag (slice byte)} [^{:tag (* Machine)} m ^uint64 pa]
+  (let [o (- pa ramBase)]
+    (when (>= o (conv uint64 (len (.-Mem m))))
+      (return nil))
+
+    (subslice (.-Mem m) o (+ o 4096) (+ o 4096))))
+
+
+
+^{:go/end 80} (go/method Device "Device is whether a device's page is at pa: the distributor's, the processor interface's two, the serial line's, the clock's.\n" ^bool [^{:tag (* Machine)} m ^uint64 pa]
+  (let [p (bit-and-not pa 4095)]
+    (or (== p gicdBase) (== p giccBase) (== p (+ giccBase 4096)) (== p uartBase) (== p rtcBase))))
+
+
+
+^{:go/end 106} (go/method Load "Load and Store reach the devices, whose registers are words; a part of one is read by its shift, and written alone.\n" ^uint64 [^{:tag (* Machine)} m ^uint64 pa ^int size]
+  (.Ask (.-Sys (.-CPU m)))
+  (let [^uint32 v (zero uint32)
+      ^{:line 86} o (bit-and pa 4095)]
+    (switch [p (bit-and-not pa 4095)]
+      (case [(> size 4)]
+        (.Stop (.-Sys (.-CPU m)) (fmt/Sprintf "a load of %d bytes from the device at %#x" size pa))
+        (return 0))
+      (case [(== p gicdBase)]
+        (set! (.-Loaded m) pa)
+        (return (conv uint64 (.distRead (.-gic m) o size))))
+      (case [(== p uartBase)]
+        (set! v (.read (.-uart m) (bit-and-not o 3))))
+      (case [(== p rtcBase)]
+        (set! v (.read (.-rtc m) (bit-and-not o 3) (.seconds m))))
+      (default
+        (set! v (.cpuRead (.-gic m) (bit-and-not (- pa giccBase) 3)))))
+
+    (set! (.-Loaded m) pa)
+    (let [x (bit-and (conv uint64 (>> v (* 8 (bit-and pa 3)))) (>> (bit-not (conv uint64 0)) (- 64 (* 8 size))))]
+      (.log m "load %#x size %d = %#x" pa size x)
+      (.attend m)
+      ^{:line 105} x)))
+
+
+^{:go/end 128} (go/method Store [^{:tag (* Machine)} m ^uint64 pa ^int size ^uint64 v]
+  (.Ask (.-Sys (.-CPU m)))
+  (.log m "store %#x size %d = %#x" pa size v)
+  (let [(values o out) (values (bit-and pa 4095) false)]
+    (switch [p (bit-and-not pa 4095)]
+      (case [(> size 4)]
+        (.Stop (.-Sys (.-CPU m)) (fmt/Sprintf "a store of %d bytes to the device at %#x" size pa))
+        (return))
+      (case [(== p gicdBase)]
+        (.distWrite (.-gic m) o size (conv uint32 v)))
+      (case [(== p uartBase)]
+        (let [(values b sent) (.write (.-uart m) (bit-and-not o 3) (conv uint32 v))]
+          (set! out sent)
+          (when (and sent (!= ^{:go/via [Config]} (.-Out m) nil))
+            (^{:go/via [Config]} (.-Out m) b))))
+
+      (case [(== p rtcBase)]
+        (.write (.-rtc m) (bit-and-not o 3) (conv uint32 v) (.seconds m)))
+      (default
+        (.cpuWrite (.-gic m) (- pa (bit-and-not giccBase 3)) (conv uint32 v))))
+
+    (when (and (not out) (!= (.-OnStore m) nil))
+      (.OnStore m pa size v))
+
+    (.attend m)))
+
+
+
+^{:go/end 134} (go/method attend "attend passes the serial line's interrupt on, and has the processor look at its interrupts again.\n" [^{:tag (* Machine)} m]
+  (.line (.-gic m) uartIRQ (.raised (.-uart m)))
+  (.Attend (.-Sys (.-CPU m))))
+
+
+
+^{:go/end 137} (go/method seconds "seconds is the time since the start on the counter's clock.\n" ^uint64 [^{:tag (* Machine)} m] (+ ^{:go/via [Config]} (.-Clock m) (/ (.Count (.-Sys (.-CPU m))) (aget ^{:go/via [Config]} (.-ID m) a64i/SysCNTFRQ))))
+
+
+^{:go/end 140} (go/method Line "Line is one of the processor's own interrupts (a64i.Board).\n" [^{:tag (* Machine)} m ^int irq ^bool level] (.line (.-gic m) irq level))
+
+
+^{:go/end 143} (go/method IRQ "IRQ is whether the interrupt controller signals the processor (a64i.Board).\n" ^bool [^{:tag (* Machine)} m] (>= (.best (.-gic m)) 0))
+
+
+(go/const "The firmware's functions (PSCI 1.1, DEN 0022), and its answers. The SMC convention is version 1.0, which has no call to ask for it.\n"
+  ^{:line 147} [^{:val 2214592512} psciVersion 2214592512]
+  ^{:line 148} [^{:val 2214592518} psciMigrate (+ psciVersion 6)]
+  ^{:line 149} [^{:val 2214592520} psciOff (+ psciVersion 8)]
+  ^{:line 150} [^{:val 2214592521} psciReset (+ psciVersion 9)]
+  ^{:line 151} [^{:val 2214592522} psciFeatures (+ psciVersion 10)]
+  ^{:line 152} [^{:val 3288334337} psciSuspend64 3288334337]
+  [^{:val 2214592514} psciCPUOff (+ psciVersion 2)]
+  ^{:line 153} [^{:val 3288334339} psciCPUOn64 3288334339]
+  ^{:line 154} [^{:val 3288334340} psciAffinity64 3288334340]
+
+  ^{:line 156} [^{:val 18446744073709551615N} notSupported (bit-not (conv uint64 0))]
+  ^{:line 157} [^{:val 18446744073709551614N} badParameter (bit-not (conv uint64 1))]
+  ^{:line 158} [^{:val 18446744073709551612N} alreadyOn (bit-not (conv uint64 3))])
+
+
+
+^{:go/end 193} (go/method Call "Call is hvc: the firmware's functions; one that is not here answers \"not supported\", as the convention has it (a64i.Board).\n" [^{:tag (* Machine)} m ^{:tag (* a64i/CPU)} c]
+  (let [(values f x) (values (conv uint32 (aget (.-X c) 0)) (aget (.-X c) 1))
+      ^{:line 164} r notSupported]
+    (switch f
+      (case [psciVersion]
+        (set! r 65537))
+      (case [psciMigrate]
+        (set! r 2))
+      (case [psciOff]
+        (.Halt (.-Sys c) "SYSTEM_OFF"))
+      (case [psciReset]
+        (.Halt (.-Sys c) "SYSTEM_RESET"))
+      (case [psciFeatures]
+        (switch (conv uint32 x)
+          (case [psciVersion psciMigrate psciOff psciReset psciFeatures psciSuspend64 psciCPUOn64 psciAffinity64]
+            (set! r 0))
+          (case [psciCPUOff]
+            (when (> ^{:go/via [Config]} (.-CPUs m) 1)
+              (set! r 0)))))
+
+      (case [psciCPUOff]
+        (when (> ^{:go/via [Config]} (.-CPUs m) 1)
+          (.log m "processor %d off" (.-cur m))
+          (set! (values (aget (.-on m) (.-cur m)) (.-Away (.-Sys c))) (values false a64i/AwayOff))
+          (return)))
+
+      (case [psciSuspend64] ; of the states a processor may sleep in there is one, wfi's
+        (set! r 0)
+        (.Wait (.-Sys c)))
+      (case [psciCPUOn64]
+        (set! r badParameter)
+        (when (< x (conv uint64 ^{:go/via [Config]} (.-CPUs m)))
+          (if (aget (.-on m) x)
+            (set! r alreadyOn)
+            (do
+              (.Start (.-Sys (aget (.-All m) x)) (aget (.-X c) 2) (aget (.-X c) 3))
+              (set! (values (aget (.-on m) x) r) (values true 0))))))
+
+      (case [psciAffinity64]
+        (set! r badParameter)
+        (when (< x (conv uint64 ^{:go/via [Config]} (.-CPUs m)))
+          (set! r 1) ; off
+          (when (aget (.-on m) x)
+            (set! r 0)))))
+
+
+    (.log m "hvc %#x(%#x) = %#x" f x r)
+    (aset (.-X c) 0 r)))
+
+
+
+
+^{:go/end 222} (go/func ReadID "ReadID reads a table of ID registers: a register a line, its name as the assemblers write its encoding (s3_0_c0_c4_0) and its value in\nhexadecimal, # a comment.\n" [^string text] :results [(map uint32 uint64) error]
+  (let [out (lit (map uint32 uint64))]
+    (range [i l (strings/Split text "\n")]
+      (set! (values l _ _) (strings/Cut l "#"))
+      (let [f (strings/Fields l)]
+        (when (== (len f) 0)
+          (continue))
+
+        (let [(values ^uint32 a ^uint32 b ^uint32 c ^uint32 d ^uint32 e) (zero uint32)]
+          (when [(values n _) (fmt/Sscanf (aget f 0) "s%d_%d_c%d_c%d_%d" (addr a) (addr b) (addr c) (addr d) (addr e))] (or (!= n 5) (!= (len f) 2))
+            (return nil (fmt/Errorf "line %d: sN_N_cN_cN_N VALUE, not %q" (+ i 1) l)))
+
+          (let [(values v err) (strconv/ParseUint (aget f 1) 16 64)]
+            (when (!= err nil)
+              (return nil (fmt/Errorf "line %d: %v" (+ i 1) err)))
+
+            (aset out (bit-or (<< a 14) (<< b 11) (<< c 7) (<< d 3) e) v)))))
+
+    (when (== (aget out a64i/SysMIDR1) 0)
+      (return nil (fmt/Errorf "no MIDR_EL1 (s3_0_c0_c0_0)")))
+
+    (when (== (aget out a64i/SysCNTFRQ) 0)
+      (return nil (fmt/Errorf "no CNTFRQ_EL0 (s3_3_c14_c0_0)")))
+
+    (return out nil)))

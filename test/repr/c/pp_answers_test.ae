@@ -1,0 +1,67 @@
+(ns repr.c.pp-answers-test
+  "The preprocessor's rules that gcc's answers settled (pp-cures-1228, doc/c/SPEC.md §9.1): each directory of test/repr/c/pp-answers is a
+  text, main.c with its headers and its options (opts), and gcc 15.2.0's answer from that directory, `gcc -E -P $(cat opts) main.c`: the
+  text it wrote (gcc.i), or its messages where it ends with an error (gcc.err). bin/repr-c pp-units reads them all in one process; a text's
+  tokens must be gcc's, a string's blanks among them, and one gcc ends on must end. cases.edn names the faults (arbace.repr.c.pp/*fault*,
+  each the rule as it was before) that a text must show: under each it is no longer gcc's. (The lexer's own rules, digits-spliced and
+  names-of-1989, have no fault, nor an option's text.) A text that needs symbolic links names them in links, a line each: the link and where it leads; it is read from a
+  copy with them, since the repository holds none. $PWD in opts and gcc.i is the directory it is read from: gcc's answer was taken with that
+  directory's name in opts, and the name put back as $PWD in what it wrote."
+  (:require [arbace.repr.c.pp :as pp]
+            [arbace.repr.c.ppcheck :as ppcheck]
+            [arbace.string :as str])
+  (:import (java.io File) (java.nio.file Files)))
+
+(defn- place "The directory the text `n` is read from: its own, or a copy in `dir` with its links." ^String [^String base ^String dir n]
+  (let [from (File. (str base "/" n)) links (File. from "links")]
+    (if-not (.exists links)
+      (.getPath from)
+      (let [to (File. (str dir "/" n)) cut (inc (count (.getPath from)))]
+        (when-not (.exists to)
+          (doseq [^File f (file-seq from) :when (.isFile f)
+                  :let [g (File. to (subs (.getPath f) cut))]]
+            (.mkdirs (.getParentFile g))
+            (spit g (slurp f)))
+          (doseq [l (str/split-lines (slurp links))
+                  :let [[link target] (str/split l #" ")]]
+            (Files/createSymbolicLink (.toPath (File. to ^String link)) (.toPath (File. ^String target))
+                                      (make-array java.nio.file.attribute.FileAttribute 0))))
+        (.getPath to)))))
+
+(defn- here "`s` with $PWD the directory `d`, its own name." ^String [^String s ^String d]
+  (.replace s "$PWD" (str (.toRealPath (.toPath (File. d)) (make-array java.nio.file.LinkOption 0)))))
+
+(defn- answers "Of the texts `names`, those whose tokens or end aren't gcc's, a set."
+  [^String base ^String dir names]
+  (let [out (fn [n] (str dir "/" n ".tok"))]
+    (doseq [n names] (.delete (File. ^String (out n))))
+    (spit (str dir "/list")
+          (str/join (for [n names]
+                      (let [d (place base dir n)]
+                        (str (str/join "\t" (into [(out n) d "main.c"] (remove str/blank? (str/split (str/trim (here (slurp (str base "/" n "/opts")) d)) #"\s+")))) "\n")))))
+    (let [said (with-out-str (ppcheck/units-main "test/c/host" 1 (str dir "/list")))
+          st (into {} (map (fn [l] (let [[o s] (str/split l #"\t")] [o s]))) (str/split-lines said))
+          ;; (read as gcc's text is, so that both have one lexer's tokens)
+          toks (fn [n f] (ppcheck/gcc-texts (here (slurp f) (place base dir n))))]
+      (set (remove (fn [n] (let [s (get st (out n)) i (str base "/" n "/gcc.i")]
+                             (if (.exists (File. i)) (and (= s "ok") (= (toks n i) (toks n (out n)))) (= s "errors"))))
+                   names)))))
+
+(defn -main [& [^String root ^String dir]]
+  (.mkdirs (File. dir))
+  (let [base (str root "/test/repr/c/pp-answers")
+        cases (read-string (slurp (str base "/cases.edn")))
+        names (vec (sort (map key cases)))
+        there (vec (sort (map #(.getName ^File %) (filter #(.isDirectory ^File %) (.listFiles (File. base))))))
+        bad (answers base dir names)
+        kept (for [[f ns] (reduce (fn [m [n fs]] (reduce #(update %1 %2 (fnil conj []) n) m fs)) (sorted-map) cases)
+                   :let [b (binding [pp/*fault* f] (answers base dir ns))]
+                   n ns :when (not (b n))]
+               (str n " under " f))
+        ok (and (= names there) (> (count names) 0) (empty? bad) (empty? kept))]
+    (println (str "pp-answers-test: " (- (count names) (count bad)) " of " (count names) " texts gcc's"
+                  (when (seq bad) (str "; other: " (str/join ", " (sort bad))))
+                  "; " (if (seq kept) (str "a fault not seen: " (str/join ", " kept)) (str "each of its " (count (distinct (mapcat val cases))) " faults seen in its texts"))
+                  (when (not= names there) "; cases.edn and the directories differ")))
+    (shutdown-agents)
+    (System/exit (if ok 0 1))))

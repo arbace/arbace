@@ -1,5 +1,5 @@
 /* K3-S7's road to the boot (doc/core/SPEC.md §15.20): what the files the boot runs through need of c2r, each a shape c2r refused
-   or changed before: GNU's cleanup attribute (the kernel's guards) on every way out of a scope, in a loop, before a return's
+   or changed before: GNU's cleanup attribute on every way out of a scope, in a loop, before a return's
    value is lost, in a statement expression and in a scope that ends before its block; a designated initializer whose values
    have effects; an asm operand that is a constant under a register's constraint; an object aligned over its type; an inline function whose
    asm takes a parameter as an immediate, which no wrapper of it can call. Judged by
@@ -18,35 +18,33 @@
 extern void trace(int);
 static int told(int v) { trace(v); return v; }
 
-struct gate { int held, id; };
-static struct gate outer = { 0, 1 }, inner = { 0, 2 };
-typedef struct gate *held_t;
-static inline held_t gate_in(struct gate *g) { g->held++; trace(10 + g->id); return g; }
-static inline void gate_out(held_t *g) { if (*g) { (*g)->held--; trace(20 + (*g)->id); } }
-#define HOLD(name, g) held_t name __attribute__((__cleanup__(gate_out))) = gate_in(g)
-static int seen(void) { return outer.held * 10 + inner.held; }
+/* boxes in one another: an open one is a number, which it is, and it's closed where its scope ends, by whatever way */
+static int depth[2];
+static inline int opened(int which) { depth[which]++; trace(11 + which); return which + 1; }
+static inline void closed(int *box) { if (*box) { depth[*box - 1]--; trace(20 + *box); } }
+static int seen(void) { return depth[0] * 10 + depth[1]; }
 
 /* a local named as c2r names a guard (_c2r_g2; §15.24): with the old map of names the guard hides it, and rustc refuses its reads */
-int guard_names(int k) { int _c2r_g2 = 5, _c2r_g1 = k; HOLD(a, &outer); { HOLD(b, &inner); _c2r_g2 += seen(); _c2r_g1 += _c2r_g2; } return _c2r_g2 * 100 + _c2r_g1; }
+int guard_names(int k) { int _c2r_g2 = 5, _c2r_g1 = k; int a __attribute__((__cleanup__(closed))) = opened(0); { int b __attribute__((__cleanup__(closed))) = opened(1); _c2r_g2 += seen(); _c2r_g1 += _c2r_g2; } return _c2r_g2 * 100 + _c2r_g1; }
 
 int walk(int n) {
-  HOLD(a, &outer);
+  int a __attribute__((__cleanup__(closed))) = opened(0);
   int sum = 0, i;
   for (i = 0; i < n; i++) {
-    HOLD(b, &inner);
+    int b __attribute__((__cleanup__(closed))) = opened(1);
     if (i == 1) continue;
     if (i == 4) return sum * 100 + seen();
     sum += i + seen();
     if (i == 3 && n == 4) break;
   }
-  { HOLD(c, &inner); trace(seen()); }
+  { int c __attribute__((__cleanup__(closed))) = opened(1); trace(seen()); }
   trace(seen());
   return sum;
 }
 int held_once(void) {
-  int v = ({ HOLD(a, &outer); seen(); });
-  ({ HOLD(b, &inner); trace(seen()); });
-  for (HOLD(d, &inner), *once = 0; !once; once = &d) trace(seen() + 100);
+  int v = ({ int a __attribute__((__cleanup__(closed))) = opened(0); seen(); });
+  ({ int b __attribute__((__cleanup__(closed))) = opened(1); trace(seen()); });
+  for (int d __attribute__((__cleanup__(closed))) = opened(1), *step = &d, n = 0; n < 4; n += *step) trace(seen() + 100 + n);
   return v * 100 + seen();
 }
 
@@ -57,16 +55,16 @@ int turns(int n) {
   k--;
 again:
   {
-    HOLD(a, &outer);
+    int a __attribute__((__cleanup__(closed))) = opened(0);
     if (left > 2) { left--; goto again; }
-    HOLD(b, &inner);
+    int b __attribute__((__cleanup__(closed))) = opened(1);
 retry:
     trace(seen() + 200);
     if (k++ < n) goto retry;
     if (left == 1) goto out;
     if (n == 7) return seen();
     left--;
-    { HOLD(c, &outer); if (k > 9) k = 0; }
+    { int c __attribute__((__cleanup__(closed))) = opened(0); if (k > 9) k = 0; }
     if (left > 0) goto again;
   }
   trace(seen() + 300);
@@ -81,8 +79,8 @@ int far(int v) { return far1(v); }
 
 struct desc { unsigned short size; const void *at; int more[2]; };
 int desc_sum(int k) {
-  struct desc d = { .at = (told(3), &outer), .size = (unsigned short)told(k * 8 - 1), .more[1] = told(5) };
-  return d.size + (d.at == &outer) + d.more[0] + d.more[1];
+  struct desc d = { .at = (told(3), &depth), .size = (unsigned short)told(k * 8 - 1), .more[1] = told(5) };
+  return d.size + (d.at == &depth) + d.more[0] + d.more[1];
 }
 
 enum { LEAF = 3 };

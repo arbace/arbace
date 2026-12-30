@@ -189,7 +189,8 @@ the rows' `:cross`, the classes `test/asm/divergences-cross.edn`, the controls `
   x86-64's initial frame state), an FDE for each (PC-relative `sdata4`), the advances from the final offsets.
 - **The file** (`arbace.asm.elf`, ELFWriter): `.strtab` first (StringTableBuilder's tail-merged table, sorted by reversed names),
   each section's data aligned with its `.rela` after it in the table, the groups' sections, `.symtab` (STT_FILE, then the locals, then
-  the rest in registration order; MC's membership: a symbol used by a relocation, else not temporary nor a section's), the
+  the rest in registration order; MC's membership: a symbol used by a relocation, else not temporary nor a section's; a group's
+  signature that nothing defines or uses stands in `.group`, local when no directive binds it: `groups.s`), the
   relocations, the string table, the section headers.
 - **The reader** (`read-object`): any ELF64 little-endian object's header, sections and bytes, symbols and relocations; `canonical`,
   the judge's view (the sections with contents, the symbols, the relocations, by name).
@@ -214,8 +215,8 @@ the rows' `:cross`, the classes `test/asm/divergences-cross.edn`, the controls `
   llvm-mc has it; gas writes ten.
 - **`.subsection N`, `.text N`** for amd64 and arm64 (RVS76). **`.org`, `.skip`, `.rept`, `.if`** of a distance known before the layout.
 - **Macros**: `.altmacro` (`local`, `<...>`, `%expr`, `&name`), `.exitm`, `.print`, `.warning`, `.error`, `.err`. Under `.altmacro` `"&a"` in a
-  string and `local` on its own line are gas's, which llvm-mc has not. Blanks beside an operator are dropped (`m 1 + 2` gives 1+2); `m 5 -2` is two
-  arguments, as in gas; llvm-mc takes 5-2.
+  string and `local` on its own line are gas's, which llvm-mc has not. Blanks beside an operator are dropped (`m 1 + 2` gives 1+2, `m 5 -2` one
+  argument, 5-2), and a comma ends an argument in `[ ]` and `{ }` too, not in `( )`: as llvm-mc has it, on both machines (`arguments.s`). gas's way is told below (Macros).
 - **`. = . + 3`** moves the place as `.org` does.
 - In Intel's syntax a symbol set to a distance not known yet (`.set len, end - msg` before both labels) is memory in `mov eax, len`, read
   at the value, as llvm-mc has it; gas takes the constant.
@@ -225,18 +226,153 @@ the rows' `:cross`, the classes `test/asm/divergences-cross.edn`, the controls `
 - **Quoted names** as values (`.quad "a b"`, `.set x, "a b"`), and `.ascii "a" "b"`, the strings joined; `.asciz "a" "b"` is refused, as in
   llvm-mc, where gas joins them. arm64's `.arch` and `.cpu` with `+crypto` and `+nocrypto` as llvm-mc's: SHA3 and SM4 with them from v8.4 on.
 
-Refused by name, as llvm-mc refuses them: gas's own `.struct`, `.tfloat`, `.string16`, the character without a closing quote (`$'-`),
-`\e` in a string, `&a` in an ordinary macro, a macro called in another case than it was defined; in Intel's syntax `[QWORD PTR x]`,
-`OFFSET (a-b)/4` and a symbol set to a register (`.set r, rbx`, which gas takes). An Intel jump or call through an immediate with a size (`jmp QWORD PTR 5`) is refused; elsewhere the size before a
-constant says nothing (`mov eax, DWORD PTR 5`), as llvm-mc has it. In arm64's assembler a symbol assigned a constant and named as a
-condition or a barrier (`.set eq, 5`) is refused where it stands as one; llvm-mc takes the condition.
+**What was wrong without a word (kernel-obj-read-1226)**, read against GNU as's manual and the ELF gABI; the rows are `test/asm/limits_check.ae`'s `own-lines`:
 
-Refused though gas and llvm-mc take them, no program being known that means them (asm-refuse-1225's 1,455 faulty lines): a load of a pair into
-one register or into its own base (`ldnp x0, x0, [x1]`, "unpredictable"; llvm-mc warns), a negative `.fill` or `.p2align`, a label or a
-`.comm` of a name that has an assigned value (`foo = 1; foo:`), and arm64's `cbz`, `tbz` and the literal `ldr` with `:lo12:`, where llvm-mc drops
-the specifier and relocates the branch as if it were not written.
+- **`.fill N, SIZE, VALUE`** with a SIZE above 4 repeats the value's lowest four bytes, the others zeros (it repeated all eight).
+- **A section without contents** (`.bss`, `@nobits`) given anything but zeros ends the assembly: the bytes were dropped.
+- **A section named again** with another type or other flags ends it; without them it is the same section. gas's own answer (a warning, or an error) is asked.
+- **Two sections of one name about two others** (`"ao",@progbits,.t1`, then `.t2`: gcc's `__patchable_function_entries`) stay two; they were one, about the first.
+- **A `.comm` name** that then gets a label, or another size or alignment, ends it: the label was lost.
+- **A name's own flags** stand beside fewer written ones (`.section .data..x,"a"` is `"aw"`: the kernel's `.data..relocate_kernel`), in both assemblers.
 
-Not yet: APX (the encoder's), `.symver`, `.weakref`, COMDAT groups beyond the one tested, x32 and i386 objects.
+A second reading asked GNU as 2.45.1 for aarch64 what every ELF target of it shares (`measured-lines`; x86's own questions are asked apart). Cured, in the object GNU as writes unless said:
+
+- **Macros**: what gas's reader leaves of a blank decides (gas-cures-1228; every pair of signs asked, on both machines): a run of them, or a comment, is one blank between two signs of names
+  (letters, digits, `_`, `.`, `$`, a quote), on x86 `%`, `(`, `*`, `-` and `[` too, and none anywhere else; `'c'` is its number. Then a comma ends an argument outside a string, in brackets too, and a
+  blank does outside `(` and `[`; a string at an argument's start is all of it, `""` in it a quote. So `m 7 - 3` is three arguments on x86 and one on AArch64. The same in `:vararg`, `.irp`, a parameter's
+  default and `.ifc`; the alternate syntax has no `NAME=VALUE`.
+  A bracket is closed by its own sign alone (gas-rest-1228): `([) a b` is one argument. An argument is `NAME=VALUE` when a `=` comes before any blank, comma, quote or round bracket, and
+  what stands before it must then be a parameter's name: `x+a=1` ends the assembly, `(a=1)` is a text. An empty value, `a=` or `""`, is the parameter's default, and a comma at the end adds
+  no argument. A list of parameters has names alone, one comma at most between two and none behind the last, and nothing behind a vararg. In the alternate syntax texts and strings right
+  behind a `<...>` are one argument with it, and the text's end closes a `<`. The reader keeps every sign in these texts (`?`, a lone quote).
+  `NAME=VALUE` of no parameter, a positional argument after a keyword and two parameters of one name are errors, everywhere; an `.if` left open at a macro's end is one;
+  `.irp a,1,` has one value, `.irpc a` without characters runs once; macros nest 200 deep.
+- **A slash** (x86-64, gas-x86-slash): `/` begins a line comment at a statement's start, behind its labels too; `//` is none elsewhere, so `m // 2` hands on `//2` and `nop // x` is refused.
+- **Symbols**: a name assigned one that has no value yet keeps the first value it gets, not each later (everywhere); an alias has the type and size its value's symbol had when it was
+  assigned; the last `.type` counts; `==` may not be assigned again; an undefined `.local` is global; `..x` is local; a group's name that nothing defines or uses is local, in `.group`, after the others.
+- **Sections and data**: the types and flags of `.plt`, `.got`, `.noinit`, `.persistent`, `.gnu.linkonce.b.*`, `.note.GNU-stack` (`.dynamic`, `.hash`, `.rela*` and such are refused by name); entry sizes of
+  `"S"` and of the constructors' arrays, and another entry size for the same section is an error; `.fill N,,V` writes nothing; `.ident "a","b"` both. Everywhere: an argument too many, `.org` into another section and an alignment by words that don't fit end the assembly.
+- **Frames**: an offset that isn't a multiple of 8, a frame without its end or that ends in another section, `.cfi_restore_state` without its remember end it; a negative offset of the
+  frame's address has its signed form. `.cfi_sections .debug_frame` is taken when no frame follows and refused by name otherwise.
+- **Instructions**: a prefix on a jump's line stays when the jump is made long (`ds jne f`); `enter` and `leave` after `.code16gcc`, and `leavel` in 16-bit code, have their 0x66; an immediate
+  that would lose more than its sign (`movb $0x1ff, %al`, `push $0x80000000`) and a shift by 64 or more are refused by name.
+- **`.code16gcc`**, asked of GNU as statement by statement (201 of them, in each of the three modes; `test/asm/gas/code16gcc.s`): a string instruction without operands addresses by `%si` and `%di`, and
+  `jmp *mem`, `ljmp`, `iret`, `lgdt`, `lidt`, `sgdt` and `sidt` keep 16 bits unless a suffix says otherwise; llvm-mc widens them all. `data32` is a prefix of any instruction (`data32 stosw`). Refused by name, where
+  as takes them: `leavew`, `loopl`, `addr32` before an instruction. Taken where as refuses: `data32` before an instruction that has the prefix already (one is written).
+
+### 7.2 The object GNU as writes (kasm-1226)
+
+The default object is llvm-mc's. `bin/repr-asm object --gas [OPTION...] IN OUT` writes GNU as 2.45.1's, for sources whose reference is gas
+(the kernel's `.S` units): `--64`, `--32`, `-mrelax-relocations=no|yes`, `-mx86-used-note=no|yes`, `-I DIR`, `--gdwarf-3` to `--gdwarf-5`, `--nocompress-debug-sections`; any other option is refused by
+name. It is held to gas's sections (order, type, flags, entry size, alignment, bytes), relocations and symbols in their order; the file's own
+layout (where the string tables and section headers stand) stays Arbace's. `arbace.asm.objcopy/prefix` with "" for its prefix lays an object of 64
+bits out as GNU as does: then the whole file is gas's, byte for byte, which `:file`, its SHA-256 in `test/asm/gas/objects.edn`, holds. One of 32 bits has no such step yet.
+What differs from llvm-mc's:
+
+- **Sections and symbols**: `.text`, `.data` and `.bss` always, aligned to 1; a symbol stands where it was first named, one assigned again
+  included, a `.L` name where an expression first names it; a weak symbol neither defined nor used is left out; `_GLOBAL_OFFSET_TABLE_` is made
+  by the first specifier other than `@PLT` and `@SIZE`; no `.symtab` without a symbol; `.comm` and `.lcomm` without an alignment take the size's;
+  a common symbol that is local (`.lcomm`, or `.local` and `.comm`) stands in `.bss`'s subsection 1, behind all `.bss` holds itself (`commons.s`: ours stood where it was met, seen when K0's C units
+  were assembled from gcc's text and `.bss` came out in another order).
+- **Which jumps grow**: round by round, and one that grew stays long. In a round a target further on is taken to move along with the jumps grown before it, but not when an alignment (or an
+  `.org`) stands between, which may take the movement up (`grow.s`). Ours took every target along; one unit of K0's 574 had a jump of the other size. Asked of the pinned as by 300 texts of
+  random jumps and alignments: all equal with the rule, 11 not without. The rule was tried because it was half remembered; the answers, not the memory, are why it stands.
+- **Relocations**: a jump whose size gas finds is resolved to a global symbol of its own section (no `-mshared`); a call is not; a branch is PLT32 to
+  a weak, global or undefined symbol, else PC32, always PC32 in a 32-bit object (`branches.s`, `branches32.s`: each kind of symbol), and PC32
+  at a call where the symbol stands defined and a later `.globl` or `.weak` changes it (`calls.s`; a jump goes by what it is in the end); `f@PLT` of a local symbol is `f`; the jumps' relocations follow the
+  section's others.
+- **Encodings**: a symbolic immediate is never of 8 bits, the accumulator's form is taken; the sources of a commutative VEX instruction are not
+  exchanged for a shorter prefix; the prefixes stand segment, `67`, `66`, repeat, `f0`.
+- **Padding of code**: `asm/amd64/gas-pad.edn`, measured: `bin/repr-asm gas-pad` (by hand, the pinned binutils) asks as for every length from 1 to
+  4,095 in 64-bit and 32-bit objects, in 64-bit, 32-bit and 16-bit code, after an instruction and after a byte of data, and finds the rows in the
+  answers: the fills of each length to the longest, and from which length on a jump stands first. A longer padding is refused by its name.
+  `.balign N, 0x90` is code's padding, any other fill is itself. Which forms count as data (a `90` first) is asked by `test/asm/gas/pad.s`.
+- **`.note.gnu.property`**, the last section but `.eh_frame`: the ISA level and the features the object's instructions use, by
+  `asm/amd64/gas-note.edn`, measured: `bin/repr-asm gas-note` (by hand, the pinned binutils) assembles each instruction of the table alone, in a
+  64-bit and a 32-bit object, and holds `insn-note` to every answer. An instruction gas refused, or noted in two ways under one spelling here,
+  is refused by its name; `-mx86-used-note=no` leaves the note out.
+- **`.eh_frame`**: PROGBITS, the frames in the source's order, a CIE made where none before it fits, the first instructions of a frame in its CIE; `.cfi_signal_frame` and `.cfi_return_column` behind
+  an instruction are places the table goes on from, though they write nothing (`places.s`).
+- **Merged sections** end with a whole entry, each subsection for itself: filled with zeros (NOPs in code) up to a multiple of the power of two in the entries' size, the section's alignment as it was
+  (`filled.s`).
+
+**How these facts were obtained.** GNU as is GPL, and its source (`tc-i386.c`, `opcodes/`) is not read (doc/asm/AMD64-SURVEY.md): it was not on the
+host. The first version (kasm-1226) was all the same written with some knowledge of that source from memory: its comments named the source's
+functions and tables, its first rule for a branch's relocation was from memory and then corrected by measuring, and the shape of the padding's code
+and of the 32-bit note's exceptions followed what was remembered. Both are now tables written by the commands above from the pinned assembler's
+answers, and the other rules are each held to its answers for files of our own in `test/asm/gas/`.
+
+The check is `bin/repr-asm limits`' last part (`test/asm/gas_check.ae`): `test/asm/gas/*.s` against gas's objects recorded in
+`test/asm/gas/objects.edn` (`bin/repr-asm gas-record`, by hand), with altered records as controls. Not ruled: that the gas object is an option
+and llvm-mc's stays the default; that an unmeasured instruction is refused.
+
+`-gdwarf-3` to `-gdwarf-5` are taken (below); `-g` and `-gdwarf-2`, which mean version 2 to GNU as, are refused.
+
+The same work cured, for every architecture and both objects: a weak or global name assigned a place stays the name its relocations carry
+(a weak alias had become its target's section); `.type f STT_FUNC` without the comma; `.if` of two registers (`\r == %rsp`, through symbols
+too); a symbol for a register given another register after a use; `.incbin` with a skip and a count.
+
+**A selector's instructions, a branch and nought (khost-1226).** Found by Alpine's 55 assembler members of `vmlinux.a` against the recorded objects, asked of the pinned assembler
+(`test/asm/gas/selectors.s`): REX.W is left out where it says nothing, of `mov` between a selector and a register of 64 bits, `lar`, `lsl`, `sldt` and `str` (`smsw` keeps it); a
+branch to a symbol and a number that comes to nought is one to the symbol (PLT32), any other number makes it PC32; of `xchg`'s two
+registers the first (AT&T) stands in the register field. All three had been printed otherwise without a word.
+
+**Tables of data taken whole (khost-1226).** The kernel's table of names is an assembler source of 492,781 lines, nearly all `.byte`, `.long NAME - . + (N)` and comments: 14 minutes, of which the
+preprocessor took more than half (0.9 ms a line; reading 0.4, assembling 0.27). `arbace.asm.gccas` takes 64 and more such lines on end out of the text before the preprocessor and puts one line in
+their place, which names the directives and symbols, so that a macro of such a name shows, and a `#line`; `arbace.asm.obj` gives the bytes and fixups the lines would (`*rows*`). The object is the
+same byte for byte, in 21 s. Where a line isn't what it was taken for (a macro's name, a number too wide, a directive's own macro) the file is assembled line by line, for its errors too.
+`bin/repr-asm rows-check` (in `limits`): six files both ways, five mutants.
+
+**What gcc writes with `-g`, and the loud ones (kernel-obj-read-1226, the third reading).** Measured by the pinned assembler for aarch64 where every
+target shares it (the rows of `limits_check.ae`), else from GNU as's manual and the SDM:
+
+- **`.loc`'s line table** is GNU as's own (`emit-gas-line!`): an entry stands at the next instruction, wherever that is, never at data, and where it is
+  written when it has a `view`; a view's symbol is the count of the entries before it at its address, at the final layout; `view -0` begins a count and
+  writes the address again, `view 0` is checked; the column stays where none is written. The table is of version 5 with a `.file 0`, its names in
+  `.debug_line_str`, else 3; it is written when a `.loc` made an entry, or beside a `.debug_info`. `md5` is refused.
+  GNU as writes the address again where it does not know, as it reads, that the row has moved on from the one before; it doesn't either where its piece of memory ended right at
+  that one, which we do not follow (doc/core/LIMITS.md): the same rows, 32 bytes of the object more.
+- **`.cfi_sections .debug_frame`** with frames, which gcc writes under `-g` without unwind tables.
+- **A macro's name in any case** (`.macro ADD` takes `add` too), and `NAME = 5` an assignment even where NAME is a macro.
+- A register's equated name with a mask (`R{%k1}{z}`), `{load}`, `{store}`, `rex.w` and its like, `movsxd`, `loopl`, `.extern`, `.base64`,
+  `.version`, `unique,N`, `@gnu_unique_object`, a section's type and flags by number.
+
+**What GNU as makes of its own (kernel-obj-read-1226, the fourth reading).** Measured by the pinned assembler for aarch64, and its line rows, files and
+functions on the 112 `.S` units of Linux 7.3.11 at Alpine's configuration equal to ours (each x86 mnemonic a macro of one no-op there):
+
+- **`--gdwarf-N` on a source without `.loc`** (every hand-written `.S` under `-gdwarf-5`): an entry for each instruction of a code section whose line isn't the last
+  one's. The line is the text's, by its `# N "FILE"` lines; all of a macro's instructions are its invocation's line, a repetition's are its body's, each copy again; a
+  line marker in a repetition's body says nothing of what follows `.endr`; a comment over lines leaves what follows it on its first; `# 0` says nothing. Files are
+  numbered in the table's order, section by section, not the text's. The first `.file N` or `.loc` ends all that and drops what was made.
+- **`.debug_info` and its companions** for line entries without one of the file's own, `-g` or not: a unit named by file 1 (or 0), the run's directory, the
+  producer `GNU AS 2.45.1`, and a subprogram for each defined function with a size, in the symbols' order; `.debug_aranges`, and ranges for more
+  sections than one (`.debug_rnglists` in version 5, `.debug_ranges` before). `DW_AT_external` is a flag that is present alone where all are external (from version 4).
+- `.debug_line`'s relocations stand by their places; an i386 object's addresses are 4 bytes.
+- **`.symver`** (`@`, `@@`, `@@@`, `local`, `hidden`, `remove`) and **`.weakref`**, which gcc writes for the attributes of those names; `.largecomm` (`-mcmodel=medium`).
+- By the pinned binutils' answers: `{load}` and `{store}` choose for `xchg`, `test` and `pextrw` too; `bnd` is refused, as binutils 2.45.1 refuses it for x86-64.
+
+- **By the objects of 53 more units, all equal now:** a name of the object's own (`.L`) has its place in the symbol table where a directive says something of
+  it (`.type`, `.size`, `.set` to it), else, when a relocation keeps it, after every other local one; GNU as's own debug sections come before the frames; `.largecomm`
+  makes `.lbss`, though empty; `{load}` and `{store}` of an `xchg` whose second operand is the accumulator.
+
+Alpine's GNU as compresses debug sections that become smaller (zlib) unless `--nocompress-debug-sections` says no; ours are never compressed, and no word is said.
+
+Refused by name, as neither gcc 15.2 for x86-64 nor the kernel at Alpine's configuration writes them: `.nop` (the instruction is `nop`), `.lcomm` with an alignment
+(GNU as refuses it too; gcc writes `.local` and `.comm`), `{disp16}`, a branch hint `jne,pt` (gcc writes the prefix `ds` or `cs`), `.cfi_label`, `.cfi_window_save`
+(SPARC's), `md5` in `.file` (clang's), the flag `l`, `.base64` of a length that is no multiple of four, `movsxd` to 32 bits, a mask by an equated name (`{K}`).
+
+Not yet: APX (the encoder's), COMDAT groups beyond the one tested, x32 and i386 objects.
+
+### 7.3 A build's passes over an object (kobjtool-1226)
+
+`bin/repr-asm objtool PASS... IN OUT` (or `PASS... --list FILE`, a line IN<tab>OUT) does to a finished amd64 object what the Linux kernel's build asks of its
+objtool (`arbace.asm.objtool`; doc/asm/KERNEL-OBJTOOL-SURVEY.md: which option writes what, what a boot needs, how the facts were obtained): `--static-call`
+writes `.static_call_sites`; `--prefix=N` the symbols of the room before the functions; `--hacks=jump_label` makes no-ops of the jumps `__jump_table` marks; `--hacks=noinstr` refuses an object it would change; `--retpoline`,
+`--rethunk` and `--hacks=skylake` write the places of the branches to the thunks and of the other calls; `--ibt`, with `--link`, those of the functions whose address nothing takes; `--orc` the unwinder's
+tables (`arbace.asm.orc`), refusing an object whose stack it cannot follow and saying on stderr what it takes on trust. Two
+checks are made, `--uaccess` and, with `--link`, `--noinstr`: what they find wrong is said on stderr and the object is written all the same. Another option that only checks, or one that is not written here, ends with status 2 and its reason; an object that cannot be kept as it was otherwise, with 1. The check is
+part of `bin/repr-asm limits`: `test/asm/objtool/*.s`, each with its options in its `# objtool:` line, against the real tool's recorded objects
+(`ARBACE_KERNEL_OBJTOOL=EXE bin/repr-asm gas-record`, by hand).
 
 ## 8. The static linker and the runs (AX4, second slice)
 
@@ -263,6 +399,9 @@ AX4 (second slice)").
   program's MC objects); `.got` (an entry for each symbol a GOT relocation keeps: its address, no dynamic relocation), `.got.plt` (three
   header words) when GOTOFF/GOTPC or `_GLOBAL_OFFSET_TABLE_` need it, `.relro_padding` after a RELRO section, `.comment` with the
   linker's line, then `.symtab`, `.shstrtab`, `.strtab`. An executable section's padding is `int3` (0xcc).
+  Inside an output section (kernel-obj-read-1226): `.init_array.N` and `.fini_array.N` by N before those without, `.ctors` and `.dtors` the other way round (sortSection; they
+  stood in the objects' order), a section about another (SHF_LINK_ORDER) in the order of those others. A relocation of 1 or 2 bytes, or of 4 on arm64, in a section that isn't loaded
+  is held to its range (the value was cut). Not yet: `.note.gnu.property` stays each object's own instead of what all have in common; no program header names it.
 - **Program headers** (createPhdrs): PT_PHDR; the PT_LOADs by permission (the first holds the ELF header and the program headers with
   the read-only sections; a RELRO run ends a PT_LOAD; a PROGBITS section after a NOBITS one starts one); PT_TLS; PT_GNU_RELRO;
   PT_GNU_STACK (RW). An empty PT_LOAD is removed after the layout (removeEmptyPTLoad).

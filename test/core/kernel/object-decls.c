@@ -8,7 +8,7 @@
    c2r-objects-judge against gcc's object of this file, linked with object-decls.main.c.
    Arbace's own, EPL-1.0. */
 /* c2r-text: #[used] */
-/* c2r-text: link_section = ".data.keep" */
+/* c2r-text: link_section = "listing" */
 /* c2r-no-undef: isdigit */
 /* c2r-mutant: array-late */
 /* c2r-mutant: static-iptr */
@@ -24,7 +24,6 @@
 /* c2r-mutant: va-member */
 /* c2r-mutant: static-variadic */
 /* c2r-mutant: ptr-unsized */
-/* c2r-mutant: static-cond */
 enum { false, true };
 
 struct row { const char *name; int n; };
@@ -46,9 +45,16 @@ int even(int v) {
   return r;
 }
 
-/* the address of an object and of a function, each through an integer, kept in a section of its own */
-static void * __attribute__((__used__)) __attribute__((__section__(".data.keep"))) keep_rows = (void *)(unsigned long)&rows;
-static void * __attribute__((__used__)) __attribute__((__section__(".data.keep"))) keep_even = (void *)(unsigned long)&even;
+/* a listing of what stands in this file, which the harness walks: a section of its own, of places alone, and at each a line, the name of an object or of a
+   function and its address, which came through an integer */
+struct line { const char *name; void *at; };
+static struct line rows_line = { "the rows", (void *)(unsigned long)&rows };
+static const struct line even_line = { "even", (void *)(unsigned long)&even };
+static struct line * __attribute__((__used__)) __attribute__((__section__("listing"))) first_line = &rows_line;
+static const struct line * __attribute__((__used__)) __attribute__((__section__("listing"))) second_line = &even_line;
+/* a whole object that is such an address, in no section */
+static const char *by_number = (void *)(unsigned long)&digits;
+int digit(int i) { return by_number[i]; }
 
 /* a table's entry assembled at file scope, naming an internal object */
 static int hidden = 41;
@@ -75,9 +81,10 @@ int count_digits(const char *s) {
   return n;
 }
 
-/* a structure named by an operations table's function pointer alone */
+/* a structure named by an operations table's function pointer alone; the second by one nothing here reads or calls */
 struct handle { int fd; };
-struct ops { int (*open)(struct handle *h); int (*id)(int v); };
+struct latch { long key; };
+struct ops { int (*open)(struct handle *h); int (*id)(int v); int (*shut)(struct latch *l, int how); };
 int call_id(const struct ops *o, int v) { return o->open ? -1 : o->id(v); }
 
 /* a member placed past its type's alignment, a compound literal in a static's initializer, a va_list through the unit's own
@@ -100,7 +107,8 @@ int put(char *to, const char *fmt, ...) {
   __builtin_va_end(ap);
   return n;
 }
-static void * __attribute__((__used__)) __attribute__((__section__(".data.keep"))) keep_put = (void *)(unsigned long)&put;
+static struct line put_line = { "put, of any number", (void *)(unsigned long)&put };
+static struct line * __attribute__((__used__)) __attribute__((__section__("listing"))) last_line = &put_line;
 
 struct say { const char *fmt; va_list args; };
 int say_to(char *to, struct say *s) { return vsnprintf(to, 32, s->fmt, s->args); }

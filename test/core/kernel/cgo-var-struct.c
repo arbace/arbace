@@ -31,20 +31,46 @@ static long packed(int n) {
 
 /* copied whole: an assignment, one chained, a statement expression's, an element of an array */
 static void show(const char *s, const void *p, int n) { printf("%s ", s); fwrite(p, 1, n, stdout); printf("\n"); }
-static void copies(void *x, int y) {
-  struct S { char w[y]; } *p = x, a, c;
-  a = ({ struct S b; b = p[2]; p[3] = b; });
-  show("copies", &a, sizeof a);
-  c = a = p[1];
-  show("chained", &c, sizeof c);
-  struct S d, e[y];
-  d = p[0];
-  for (int i = 0; i < y; i++) { e[i] = d; e[i].w[0] = '0' + i; }
-  p += 2;
-  p--;
-  show("elements", e, sizeof e);
-  show("before", p, y);
-  printf("%ld %ld %ld\n", (long)(&e[y - 1] - e), (long)(sizeof e / sizeof *e), (long)((char *)(p + 1) - (char *)x));
+/* Tickets whose seat code has a length known only at run time: does every way of
+   copying a whole ticket carry all of it, and leave the two copies independent?
+   seat_length is 7. */
+static void pass_tickets_along(int seat_length)
+{
+    struct ticket { char gate[2]; char seat[seat_length]; };
+    struct ticket printed, wallet, drawer, pocket, lost, found, spare, stamped, rack[3];
+    struct ticket *every[] = { &printed, &wallet, &drawer, &pocket, &lost, &found,
+                               &spare, &stamped, &rack[0], &rack[1], &rack[2] };
+    for (int i = 0; i < 11; i++) {
+        memcpy(every[i]->gate, "N1", 2);
+        memcpy(every[i]->seat, "ROW12-?", seat_length);
+        every[i]->seat[seat_length - 1] = 'A' + i;
+    }
+    struct ticket *at_counter = &printed, *at_door = &pocket, *at_desk = &lost, *chosen;
+    int next_slot = 1;
+
+    wallet = *at_counter;
+    show("wallet", &wallet, sizeof wallet);
+    *at_door = drawer;
+    show("pocket", at_door, sizeof *at_door);
+    *at_desk = *at_door;
+    show("lost", at_desk, sizeof *at_desk);
+    spare = found = *at_counter;
+    show("found", &found, sizeof found);
+    show("spare", &spare, sizeof spare);
+    stamped = ({ chosen = &rack[2];
+                 chosen->gate[0] = 'Z';
+                 *chosen; });
+    show("stamped", &stamped, sizeof stamped);
+    rack[next_slot++] = wallet;
+    show("rack 1", &rack[1], sizeof rack[1]);
+    printf("next slot %d\n", next_slot);
+
+    printed.seat[seat_length - 1] = 'y';
+    show("printed, changed", &printed, sizeof printed);
+    show("wallet, kept", &wallet, sizeof wallet);
+    spare.seat[seat_length - 1] = 'z';
+    show("spare, changed", &spare, sizeof spare);
+    show("found, kept", &found, sizeof found);
 }
 
 /* one within another, a union, two VLAs */
@@ -62,7 +88,12 @@ static long within(int n, int m) {
 }
 
 /* defined again at each pass of a loop and of a goto; its size alone (sizeof the type, after n changed) */
-static int only(int n) { struct s { char b[n]; } __attribute__((packed)); n++; return sizeof(struct s) + sizeof(int[n]); }
+static int only(int n) {
+  struct Strip { char w[n]; short end; };
+  n = n * 2 + 1;
+  struct Strip two[2];
+  return (int)((char *)&two[1] - (char *)two) * 10000 + (int)(sizeof two - sizeof(struct Strip)) + n;
+}
 static int passes(int n) {
   int s = 0;
   for (int i = 1; i <= n; i++) { struct S { char w[i]; int k; } a; a.k = i; a.w[i - 1] = 1; s = s * 3 + a.k + sizeof a; }
@@ -102,10 +133,26 @@ static long given_set(int n) { VAR(n); return taken(n, 1, b = a) + b.t; }
 static long given_comma(int n) { VAR(n); int k = 0; long r = taken(n, 1, (k++, a)); return r + k; }
 static long member(int n) { VAR(n); int i = (b = a).t; long r = i + (b = a).v[n - 1]; long c = (i++, b).c; return r + c + i; }
 
-/* objects only sizeof names */
-static long only_sized(void *x, int n) {
-  struct s { char w[n]; } *p = x, a, e[n];
-  return (long)(sizeof e / sizeof *e * 100 + sizeof a + sizeof *p);
+/* Seed trays that are only measured, never filled: what does sizeof say of one
+   tray, of a stack of them and of a tray pointed to, after the number of pots
+   has changed? pots_per_tray is 13, trays 3. */
+static void measure_seed_trays(int pots_per_tray, int trays)
+{
+    struct tray {
+        char pots[pots_per_tray];
+        int sown_on_day;
+    };
+    pots_per_tray += 8;
+
+    struct tray bench;
+    struct tray stack[trays];
+    struct tray *lent;
+
+    printf("pots per tray now %d\n", pots_per_tray);
+    printf("one tray %zu\n", sizeof bench);
+    printf("stack of trays %zu\n", sizeof stack);
+    printf("lent tray %zu\n", sizeof *lent);
+    printf("trays in the stack %zu\n", sizeof stack / sizeof stack[0]);
 }
 
 /* aligned above the C stack's 16 bytes: a VLA by its specifier and by its type, in a loop, after a label; a structure by a
@@ -132,17 +179,14 @@ again:;
 }
 
 int main(void) {
-  char x[4][9] = {"abcdefgh", "ABCDEFGH", "zyxwvuts", "ZYXWVUTS"}, y[36];
   printf("after %ld %ld\n", after(5), after(8));
   printf("packed %ld %ld\n", packed(6), packed(15));
-  for (int i = 0; i < 4; i++) memcpy(y + 8 * i, x[i], 8);
-  copies(y, 8);
-  show("moved", y, 32);
+  pass_tickets_along(7);
   printf("within %ld %ld\n", within(3, 5), within(6, 31));
   printf("only %d\n", only(123));
   printf("passes %d\n", passes(6));
   printf("empty %d\n", empty(9));
-  { char room[8]; printf("only sized %ld\n", only_sized(room, 7)); }
+  measure_seed_trays(13, 3);
   for (int n = 2; n < 6; n += 3)
     printf("given %ld %ld %ld %ld, member %ld\n", given(n), given_ptr(n), given_set(n), given_comma(n), member(n));
   printf("aligned"); for (int n = 1; n < 80; n += 13) printf(" %d", aligned(n)); puts("");

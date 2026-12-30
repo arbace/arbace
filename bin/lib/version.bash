@@ -33,6 +33,7 @@
 # namespaces no executable embeds) and test/gate/audit.ae's hosts (test/gate/gate-key-crops-test.bash checks the three).
 # A crop that is embedded (its re-seed window) leaves the list. Not here, as they are C's (embedded since C9) or the four's:
 # bin/lib/ci, bin/lib/repr-c (gate_key's own), repr/java (javac's tool embeds it), go/arbace/{ci,cinterp,crt}.
+# test/gate/go-packages-test.bash holds it to goi's table: no package that go/arbace/gotable.edn lists, or that one of those imports, is here.
 arbace_crop_paths=(
   # the crops' Arbace namespaces (embed.ae's excluded): repr/haskell, rust, ocaml; rsi's and llvmi's tools (W-P5 (a), W-D4 (a))
   arbace/repr/haskell.ae 'arbace/repr/haskell/*' arbace/repr/rust.ae 'arbace/repr/rust/*' arbace/repr/ocaml.ae 'arbace/repr/ocaml/*'
@@ -66,9 +67,16 @@ arbace_crop_paths=(
   go/arbace/hs.ae 'go/arbace/hs/*'
   # x86i's (the x86-64 integer machine, AX5) and the frame of the machine emulators it runs on, a light driver (AXS51 (a))
   go/arbace/x86i.ae 'go/arbace/x86i/*' go/arbace/emu.ae 'go/arbace/emu/*' go/arbace/a64i.ae 'go/arbace/a64i/*'
+  # x86m's (x86i with a kernel's machine around it, ksim-1226), a light driver as x86i's
+  go/arbace/x86m.ae 'go/arbace/x86m/*'
+  # a64m's (a64i with a kernel's machine around it, ksim64-1226), a light driver as a64i's
+  go/arbace/a64m.ae 'go/arbace/a64m/*'
+  # what both use to compare two builds of one kernel
+  go/arbace/twin.ae 'go/arbace/twin/*'
   # rv64i's (RISC-V's machine on the same frame, RV7; RVS20 (a))
   go/arbace/rv64i.ae 'go/arbace/rv64i/*'
-  # ci's functions of machine code on x86i (queue 522c): imported by tools/cirun and cf2g's programs, not by the executable's ci
+  # ci's functions of machine code on x86i (queue 522c): imported by tools/cirun and cf2g's programs, not by the executable's ci, nor by
+  # goi's table (which listed it from 2026-12-18 to 29: every build read the three and no key held them)
   go/arbace/cix86.ae 'go/arbace/cix86/*'
   # wai's (the Wasm engine, a light driver; WAS6 (a), WA4)
   go/arbace/wai.ae 'go/arbace/wai/*'
@@ -114,6 +122,8 @@ arbace_crop_paths=(
   # the core's kernel (doc/core/SPEC.md, CR1): arbace.kernel and arbace.kernel.*, evaluated from the checkout by bin/core-kernel,
   # no executable's until a stage embeds them
   arbace/kernel.ae 'arbace/kernel/*'
+  # and its tool among C's namespaces, a unit's BTF (it requires arbace.kernel's and arbace.asm's: embedded alone, it can't be loaded)
+  arbace/c/btf.ae
   # and its scripts' libraries, as the crops' (proofs-1226): no build reads them (bin/goi's check --list takes named.bash, which every
   # step on the tools declares), each step of the core declares its own (test/bin/core-inputs-test.bash)
   'bin/lib/core/*'

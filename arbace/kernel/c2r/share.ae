@@ -1,0 +1,94 @@
+(ns arbace.kernel.c2r.share
+  "What arbace.kernel.c2r.crate reads of a printed unit (C2R_SHARE=1; doc/core/KERNEL-IDIOM-SURVEY.md §11, a prototype): ID.forms.ae, the unit's Rust
+  as forms; ID.top.txt, a line for each of its C's file-scope forms, LINE tab FORM (its first 140 characters); ID.map.txt, the C's files by line;
+  and of a unit with a C shim ID.shared.edn, what each of the shim's entries is made of, and ID.shared.c, a shim of those alone that any unit may have."
+  (:require [arbace.string :as str] [arbace.repr.c.print :as cp] [arbace.repr.rust.write :as rwr]))
+
+(defn- fault? [n] (= n (System/getenv "C2R_FAULT")))
+(defn- text [f] (str/trim (str/replace (cp/print-unit [f]) #"\s+" " ")))
+
+(defn- mentions
+  "What the C form F may name, its declarations' types in the metadata too: a symbol [:g NAME], a tag [:t NAME]; no member's name, nor one that F declares itself.
+  MEMBERS: F a type's form, and what a pointer in it points to left out, whose members nothing asks for there."
+  [f members]
+  (let [r (volatile! #{}) own (volatile! #{})]
+    ((fn go [x]
+       (letfn [(around [x] (when-let [m (when (instance? arbace.lang.IObj x) (meta x))] (go (:tag m)) (go (:c/after-attrs m))))
+               (member [x] (cond (symbol? x) (around x) (vector? x) (run! member x) :else (go x)))]
+         (when-not (and members (seq? x) (= '* (first x)))
+           (cond (symbol? x) (do (vswap! r conj [:g (str x)]) (when (:tag (meta x)) (vswap! own conj [:g (str x)])))
+                 (and (seq? x) (#{'struct 'union 'enum 'c/struct 'c/union} (first x)))
+                 (do (when (symbol? (second x)) (vswap! r conj [:t (str (second x))])) (run! #(if (and (vector? %) (not= 'enum (first x))) (member %) (when (coll? %) (go %))) (rest x)))
+                 (and (seq? x) (#{'-> '.} (first x))) (do (go (second x)) (run! #(when (coll? %) (go %)) (drop 2 x)))
+                 (coll? x) (run! go x))
+           (around x)))) f)
+    (reduce disj @r @own)))
+
+(defn- defined
+  "The file-scope forms FS by what they define: {[:g NAME] or [:t TAG] FORM}, a definition before a declaration; an enumerator its enum's."
+  [fs]
+  (reduce (fn [m f]
+            (if-not (and (seq? f) (symbol? (first f))) m
+              (let [h (name (first f)) n (second f) type? (#{"struct" "union" "enum"} h) whole? (boolean (if type? (some vector? (drop 1 f)) (or (= "defn" h) (and (= "var" h) (> (count f) 2)))))
+                    ks (concat (when (symbol? n) [[(if type? :t :g) (str n)]])
+                               (when (= "enum" h) (for [e (last (filter vector? f)) :let [e (if (coll? e) (first (filter symbol? (flatten e))) e)] :when (symbol? e)] [:g (str e)])))]
+                (reduce (fn [m k] (if (or whole? (not (contains? m k))) (assoc m k f) m)) m ks))))
+          {} fs))
+
+(defn- own-static
+  "The name of an object that the text of the C form F keeps from one call to the next (`static int n;` in a block), or nil: each unit has its own, whose function it is or not.
+  C2R_FAULT share-shim-static: none."
+  [f] (when-not (fault? "share-shim-static") (some #(when (and (symbol? %) (:static (meta %))) (str %)) (tree-seq coll? seq (if (= "defn" (name (first f))) (drop 2 f) f)))))
+
+(defn shim-parts
+  "Each entry of a unit's shim: {ENTRY {:fn F :parts {NAME TEXT} :types {NAME TEXT} :held WHY}}. F the C function it is or stands in; PARTS the texts of the functions, enums, typedefs
+  and declarations it reaches; TYPES those of the structures (one that the unit doesn't complete left out). HELD: it reaches what is the unit's alone, an object of a function's block that
+  lives on (own-static) among it, or is a function left to C that isn't inline, whose address is one. DS defined's, R translate-program's."
+  [ds {:keys [shims outlined shim-own left]}]
+  (let [static? (fn [f] (:static (meta (second f)))) alone (set (concat (keys (filter val shim-own)) (keys (:objs left)) (keys (filter val (:protos left)))))
+        walk (fn [seed]
+               (loop [todo (seq seed) done #{} parts {} types {} held nil]
+                 (if-let [[k & todo] todo]
+                   (let [f (get ds k) [ns n] k h (when f (name (first f)))]
+                     (cond (or (done k) (nil? f)) (recur todo (conj done k) parts types held)
+                           (= :t ns) (if (some vector? (rest f)) (recur (into todo (mentions f true)) (conj done k) parts (assoc types n (text f)) held) (recur todo (conj done k) parts types held))
+                           (contains? alone n) (recur todo (conj done k) parts types (or held n))
+                           (and (= "var" h) (static? f)) (recur todo (conj done k) parts types (or held n))
+                           ;; a function of external linkage, an object: by its symbol, defined here or not
+                           (or (= "var" h) (and (#{"defn" "declare"} h) (not (static? f)) (not (:inline (meta (second f)))))) (recur todo (conj done k) (assoc parts n "a symbol") types held)
+                           :else (recur (into todo (mentions f (= "typedef" h))) (conj done k) (assoc parts n (text f)) types (or held (when (= "defn" h) (own-static f))))))
+                   {:parts parts :types types :held held})))]
+    (into (sorted-map)
+          (concat (for [[n w] shims :when (and (not= n w) (not (contains? (:imms (meta shims)) n)))]
+                    [w (cond-> (assoc (walk [[:g n]]) :fn n) (and (contains? (:fns left) n) (not (:inline (meta (second (get ds [:g n])))))) (update :held #(or % n)))])
+                  (for [[w f] outlined :let [imm? (= :imm (first f)) n (if imm? (second f) (second (re-matches #"c2r_stmt_[0-9a-f]{8}_(.+)_\d+" w)))]]
+                    [w (-> (walk (if imm? (into (mentions (vals (nth f 2)) false) [[:g n]]) (mentions (drop 2 f) false)))
+                           (assoc :fn n) (update :held #(or % (when-not imm? (own-static f)))) (update :parts assoc "" (if imm? (pr-str (nth f 2)) (str/replace (text f) w ""))))])))))
+
+(defn- shared-shim
+  "The shim of the entries that hold nothing of the unit's alone, SHIM-TEXT's text, or nil."
+  [shim-text rd {:keys [shims shim-objs outlined shim-own left] :as r} parts]
+  (let [ok (into {} (remove (comp :held val)) parts) in? (set (mapcat #(cons (:fn %) (keys (:parts %))) (vals ok))) only (fn [m] (into {} (filter (comp in? key)) m))]
+    (when (seq ok)
+      (shim-text [rd] (with-meta (only shims) (meta shims)) (with-meta (set (filter in? shim-objs)) (meta shim-objs)) (into (sorted-map) (filter (comp ok key)) outlined)
+                 (with-meta {} (dissoc (meta shim-own) :aliases :c-statics))
+                 (when left (assoc left :inl (set (filter in? (:inl left))) :fns (only (:fns left)) :copies (set (filter in? (:copies left))) :protos (only (:protos left)) :objs {}))))))
+
+(defn keep-forms
+  "AT (OUT/ID) the files' path, FS the unit's Rust forms, READ and RD the checker's reading of its C, R the unit's translation
+  (translate-program's), SHIM-TEXT c2r's."
+  [^String at fs read rd r shim-text]
+  (doseq [x [".shared.edn" ".shared.c"]] (.delete (java.io.File. (str at x))))
+  (when (or (seq (:shims r)) (seq (:outlined r)))
+    ;; (GNU's spelling of typeof, which gcc takes under every standard: the unit's own is not said here, and `typeof_unqual` is C23's alone. C2R_FAULT share-std: C23's)
+    (binding [cp/*std* (if (fault? "share-std") cp/*std* :gnu11)]
+      (let [parts (shim-parts (defined (concat (mapcat :forms (vals (:units read))) (:forms read))) r)
+            ;; (c2r refuses a shim whose text would not stand; the unit has its own, whole: its entries stay there, and the word is told. C2R_FAULT share-refused: the unit is refused)
+            [t why] (try [(shared-shim shim-text read r parts) nil]
+                         (catch arbace.lang.ExceptionInfo e (if (and (:c2r/machine (ex-data e)) (not (fault? "share-refused"))) [nil (or (.getMessage e) "refused")] (throw e))))]
+        (when why (println (str "c2r: " at ": no entry of its shim is the shared crate's: " why)))
+        (spit (str at ".shared.edn") (pr-str (if why (into (sorted-map) (for [[w e] parts] [w (update e :held #(or % why))])) parts)))
+        (when t (spit (str at ".shared.c") t)))))
+  (spit (str at ".forms.ae") (rwr/forms-text fs))
+  (spit (str at ".top.txt") (apply str (for [f (:forms read) :let [s (pr-str f)]] (str (:line (meta f)) "\t" (subs s 0 (min 140 (count s))) "\n"))))
+  (spit (str at ".map.txt") (str (pr-str (keys rd)) "\n" (pr-str (:file-map rd)))))

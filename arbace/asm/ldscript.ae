@@ -1,0 +1,422 @@
+(ns arbace.asm.ldscript
+  "The linker scripts' language read into data (doc/core/KERNEL-LINK-SURVEY.md, KL1), and its expressions valued. Written from GNU
+  ld's manual (\"Linker Scripts\", binutils 2.45.1's) and from what the pinned ld makes of scripts of our own; binutils' source was not read.
+
+  `read-script` gives the commands in order, each a vector:
+    [:entry NAME] [:output-format NAME...] [:output-arch NAME] [:search-dir NAME]
+    [:phdrs [{:name :type AST :filehdr :phdrs :at AST :flags AST}]]
+    [:version [{:name :global [PATTERN...] :local [PATTERN...] :needs [NAME...]}]]
+    [:sections [STATEMENT...]], and an assignment or an assertion, which may stand outside too.
+  A STATEMENT:
+    [:assign NAME AST {:provide BOOL :hidden BOOL}]   NAME \".\" is the location counter; `X += E` is read as X = X + E
+    [:assert AST TEXT] [:entry NAME]
+    [:output {:name :addr AST :type :info|:noload|... :at AST :align AST :subalign AST :constraint :phdrs [NAME...] :fill FILL :body [ITEM...]}]
+  An ITEM: an assignment, an assertion, or
+    [:in {:file PATTERN :exclude [PATTERN...] :keep BOOL :specs [{:glob PATTERN :sort [:name|:align|:init|:none...] :exclude [PATTERN...]}]}]
+    [:data 1|2|4|8 AST] [:fill FILL] [:constructors]
+  An AST: a number (64 bits), [:dot], [:sym NAME], C's operators [OP A B] (:+ :- :* :div :rem :shl :shr :and :or :xor := :not= :< :<= :> :>=
+  :land :lor), [:neg A] [:inv A] [:not A] [:if C A B], and the
+  functions [:absolute A] [:addr S] [:loadaddr S] [:sizeof S] [:alignof S] [:align A] [:align A B] [:max A B] [:min A B] [:defined N] [:log2ceil A]
+  [:next A] [:constant N] [:sizeof-headers] [:assert A TEXT]. FILL: [:pattern HEX] (a number written in hex: its digits are the bytes) or [:value AST].
+
+  What is not read ends the reading by name (ex-info, :ldscript/refused): MEMORY and regions, OVERLAY, INCLUDE, INSERT, GROUP and INPUT,
+  INPUT_SECTION_FLAGS, the DATA_SEGMENT_ functions and the rest."
+  (:require [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- line-of [^String t ^long i] (inc (count (filter #(= \newline %) (subs t 0 (min i (count t)))))))
+(defn refuse [what] (throw (ex-info (str "linker script: " what) {:ldscript/refused (str what)})))
+
+;; the reader's place: [TEXT, a volatile of the position]
+(defn- at-end? [[^String t p]] (>= (long @p) (.length t)))
+(defn- stop [[t p] what] (refuse (str "line " (line-of t @p) ": " what)))
+
+(defn- skip!
+  "Past blanks and comments."
+  [[^String t p :as r]]
+  (loop [i (long @p)]
+    (cond (>= i (.length t)) (vreset! p i)
+          (Character/isWhitespace (.charAt t i)) (recur (inc i))
+          (.startsWith t "/*" i) (let [e (.indexOf t "*/" (+ i 2))] (when (neg? e) (stop r "a comment without its end")) (recur (+ e 2)))
+          :else (vreset! p i))))
+
+(defn- re-at
+  "What the pattern matches at the place (which it must begin with \\\\G), after blanks; the place moved past it; nil when nothing."
+  [[^String t p :as r] ^java.util.regex.Pattern re]
+  (skip! r)
+  (let [m (.matcher re t)]
+    (when (.find m (int @p)) (vreset! p (long (.end m))) (.group m))))
+
+(defn- peek-at [[_ p :as r] re] (skip! r) (let [i @p x (re-at r re)] (vreset! p i) x))
+(defn- lit? [[^String t p :as r] ^String s] (skip! r) (when (.startsWith t s (int @p)) (vswap! p + (.length s)) true))
+(defn- lit! [r s] (or (lit? r s) (stop r (str (pr-str s) " expected"))))
+
+(def ^:private name-re #"\G[A-Za-z_.$/][A-Za-z0-9_.$/]*")            ; a symbol, where no operator can stand
+(def ^:private sym-re #"\G[A-Za-z_.$][A-Za-z0-9_.$]*")               ; a symbol in an expression
+(def ^:private section-re #"\G[A-Za-z0-9_.$/~-][A-Za-z0-9_.$/~+-]*") ; an output section's name
+(def ^:private glob-re #"\G[^\s(){};,\"]+")                          ; a pattern, inside parentheses
+(def ^:private num-re #"\G(?:0[xX][0-9a-fA-F]+|[0-9]+)[kKmM]?")
+(def ^:private based-re ; a number with its base behind it, and so are `ah` and `beefx`, whatever symbol has that name (the pinned ld; test/asm/gld/assigned)
+  #"\G(?:[0-9A-Fa-f]+[hHxX]|[0-9]+[oObBdD])(?![A-Za-z0-9_.$])")
+(def ^:private op-re #"\G(?!/DISCARD/)(?:<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%&|^<>])(?!=(?!=))")
+
+(defn- string! [[^String t p :as r]]
+  (lit! r "\"")
+  (let [i (long @p) e (.indexOf t "\"" i)] (when (neg? e) (stop r "a string without its end")) (vreset! p (inc e)) (subs t i e)))
+
+(defn- parse-num ^long [^String s]
+  (let [k (Character/toLowerCase (.charAt s (dec (.length s)))) hex (or (.startsWith s "0x") (.startsWith s "0X"))
+        [d m] (case k \k [(subs s 0 (dec (count s))) 1024] \m [(subs s 0 (dec (count s))) 1048576] [s 1])]
+    (unchecked-multiply (long m) (cond hex (Long/parseUnsignedLong (subs d 2) 16)
+                                       (and (> (count d) 1) (.startsWith ^String d "0")) (Long/parseUnsignedLong d 8)
+                                       :else (Long/parseUnsignedLong d)))))
+
+(defn- parse-based ^long [^String s]
+  (let [n (dec (.length s))] (Long/parseUnsignedLong (subs s 0 n) (case (Character/toLowerCase (.charAt s n)) (\h \x) 16 \o 8 \b 2 10))))
+
+;; the operators' names in the forms: `^` can't stand in a keyword, and the rest of C's follow it
+(def ^:private op-names
+  {"||" :lor "&&" :land "|" :or "^" :xor "&" :and "==" := "!=" :not= "<" :< "<=" :<= ">" :> ">=" :>= "<<" :shl ">>" :shr "+" :+ "-" :- "*" :*
+   "/" :div "%" :rem})
+
+(def ^:private levels
+  {"||" 1 "&&" 2 "|" 3 "^" 4 "&" 5 "==" 6 "!=" 6 "<" 7 "<=" 7 ">" 7 ">=" 7 "<<" 8 ">>" 8 "+" 9 "-" 9 "*" 10 "/" 10 "%" 10})
+
+(declare expr)
+
+(defn- args [r n]
+  (lit! r "(")
+  (let [as (loop [as [(expr r)]] (if (lit? r ",") (recur (conj as (expr r))) as))]
+    (lit! r ")")
+    (when-not (contains? (set n) (count as)) (stop r (str (count as) " arguments")))
+    as))
+(defn- name-arg [r] (lit! r "(") (let [x (if (peek-at r #"\G\"") (string! r) (or (re-at r section-re) (stop r "a name expected")))] (lit! r ")") x))
+
+(defn- primary [r]
+  (cond
+    (lit? r "(") (let [e (expr r)] (lit! r ")") e)
+    (lit? r "-") [:neg (primary r)]
+    (lit? r "+") (primary r)
+    (lit? r "~") [:inv (primary r)]
+    (lit? r "!") [:not (primary r)]
+    (peek-at r based-re) (let [x (re-at r based-re)] (try (parse-based x) (catch NumberFormatException _ (stop r (str "the number " x)))))
+    (peek-at r num-re) (let [x (re-at r num-re)] (try (parse-num x) (catch NumberFormatException _ (stop r (str "the number " x)))))
+    (peek-at r #"\G\"") [:sym (string! r)]
+    :else
+    (let [x (or (re-at r sym-re) (stop r "an expression expected"))]
+      (if-not (peek-at r #"\G\(")
+        (case x "." [:dot] "SIZEOF_HEADERS" [:sizeof-headers] "sizeof_headers" [:sizeof-headers] [:sym x])
+        (case x
+          "ABSOLUTE" (into [:absolute] (args r [1]))
+          "ALIGN" (into [:align] (args r [1 2]))
+          "BLOCK" (into [:align] (args r [1]))
+          "MAX" (into [:max] (args r [2]))
+          "MIN" (into [:min] (args r [2]))
+          "NEXT" (into [:next] (args r [1]))
+          "LOG2CEIL" (into [:log2ceil] (args r [1]))
+          "ADDR" [:addr (name-arg r)]
+          "LOADADDR" [:loadaddr (name-arg r)]
+          "SIZEOF" [:sizeof (name-arg r)]
+          "ALIGNOF" [:alignof (name-arg r)]
+          "DEFINED" [:defined (name-arg r)]
+          "CONSTANT" [:constant (name-arg r)]
+          "ASSERT" (do (lit! r "(") (let [e (expr r)] (lit! r ",") (let [m (string! r)] (lit! r ")") [:assert e m])))
+          (stop r (str "the function " x)))))))
+
+(defn- binary [r ^long lv]
+  (loop [a (primary r)]
+    (let [op (peek-at r op-re) l (when op (long (levels op)))]
+      (if (and l (>= (long l) lv)) (do (re-at r op-re) (recur [(op-names op) a (binary r (inc (long l)))])) a))))
+
+(defn- expr [r]
+  (let [c (binary r 1)]
+    (if (lit? r "?") (let [a (expr r)] (lit! r ":") [:if c a (expr r)]) c)))
+
+(def ^:private assign-re #"\G(?:<<=|>>=|[-+*/&|^]=|=(?!=))")
+
+(defn- assertion [r] (lit! r "(") (let [e (expr r)] (lit! r ",") (let [m (string! r)] (lit! r ")") [:assert e m])))
+
+(defn- provide [r word]
+  (lit! r "(")
+  (let [n (or (re-at r sym-re) (stop r "a symbol expected"))]
+    (lit! r "=")
+    (let [e (expr r)] (lit! r ")") [:assign n e (case word "PROVIDE" {:provide true} "HIDDEN" {:hidden true} {:provide true :hidden true})])))
+
+(defn- apart!
+  "Inside SECTIONS ld reads `x=1` as a name with an `=` in it: an assignment's operator must stand apart from its name."
+  [[^String t p :as r]]
+  (when (re-at [t (volatile! @p)] #"\G(?<!\s)(?:<<=|>>=|[-+*/&|^]=|=(?!=))") (stop r "an assignment's operator that touches its name")))
+
+(defn- assignment
+  "NAME (already read) and its operator: the statement."
+  [r n]
+  (let [op (re-at r assign-re) e (expr r) old (if (= n ".") [:dot] [:sym n])]
+    [:assign n (if (= op "=") e [(op-names (subs op 0 (dec (count op)))) old e]) {}]))
+
+(defn- fill! [r]
+  (if-let [h (peek-at r #"\G0[xX][0-9a-fA-F]+(?![0-9a-zA-Z]|\s*[-+*/%&|<>?])")]
+    (do (re-at r num-re) [:pattern (let [d (subs h 2)] (if (odd? (count d)) (str "0" d) d))])
+    [:value (expr r)]))
+
+(defn- glob! [r] (if (peek-at r #"\G\"") (string! r) (or (re-at r glob-re) (stop r "a pattern expected"))))
+(defn- globs-in-parens [r] (lit! r "(") (loop [gs []] (if (lit? r ")") gs (do (lit? r ",") (recur (conj gs (glob! r)))))))
+
+(def ^:private sorts {"SORT" :name "SORT_BY_NAME" :name "SORT_BY_ALIGNMENT" :align "SORT_BY_INIT_PRIORITY" :init "SORT_NONE" :none})
+
+(defn- spec
+  "One of the section patterns of an input section description."
+  [r]
+  (let [x (glob! r)]
+    (cond
+      (and (sorts x) (peek-at r #"\G\(")) (do (lit! r "(") (let [s (spec r)] (lit! r ")") (update s :sort #(into [(sorts x)] %))))
+      (and (= x "EXCLUDE_FILE") (peek-at r #"\G\(")) (let [ex (globs-in-parens r)] (update (spec r) :exclude #(into ex %)))
+      (peek-at r #"\G\(") (stop r (str x " in an input section description"))
+      :else {:glob x :sort [] :exclude []})))
+
+(defn- input-description [r file]
+  (let [specs (if (lit? r "(")
+                (loop [ss []] (if (lit? r ")") ss (do (lit? r ",") (recur (conj ss (spec r))))))
+                [{:glob "*" :sort [] :exclude []}])]
+    [:in {:file file :exclude [] :keep false :specs specs}]))
+
+(defn- input-item [r x]
+  (cond
+    (and (= x "KEEP") (peek-at r #"\G\(")) (do (lit! r "(") (let [i (input-item r (glob! r))] (lit! r ")") (assoc-in i [1 :keep] true)))
+    (and (= x "EXCLUDE_FILE") (peek-at r #"\G\(")) (let [ex (globs-in-parens r)] (assoc-in (input-item r (glob! r)) [1 :exclude] ex))
+    (and (#{"SORT" "SORT_BY_NAME" "INPUT_SECTION_FLAGS" "INCLUDE" "LINKER_VERSION" "REVERSE"} x)) (stop r x)
+    :else (input-description r x)))
+
+(def ^:private data-sizes {"BYTE" 1 "SHORT" 2 "LONG" 4 "QUAD" 8 "SQUAD" 8})
+
+(defn- body [r]
+  (loop [items []]
+    (cond
+      (lit? r "}") items
+      (or (lit? r ";") (lit? r ",")) (recur items)
+      (at-end? r) (stop r "an output section without its end")
+      :else
+      (let [i @(second r) n (re-at r sym-re)]
+        (cond
+          (and n (do (apart! r) (peek-at r assign-re))) (recur (conj items (assignment r n)))
+          (and n (data-sizes n) (peek-at r #"\G\(")) (recur (conj items [:data (data-sizes n) (first (args r [1]))]))
+          (= n "FILL") (do (lit! r "(") (let [f (fill! r)] (lit! r ")") (recur (conj items [:fill f]))))
+          (= n "ASSERT") (recur (conj items (assertion r)))
+          (#{"PROVIDE" "HIDDEN" "PROVIDE_HIDDEN"} n) (recur (conj items (provide r n)))
+          (= n "CONSTRUCTORS") (recur (conj items [:constructors]))
+          (#{"ASCII" "ASCIZ" "CREATE_OBJECT_SYMBOLS" "SORT_NONE" "SORT_BY_ALIGNMENT" "SORT_BY_INIT_PRIORITY"} n) (stop r n)
+          :else (do (vreset! (second r) i) (recur (conj items (input-item r (glob! r))))))))))
+
+(def ^:private types {"INFO" :info "NOLOAD" :noload "COPY" :info "DSECT" :info "OVERLAY" :info})
+
+(defn- output-section [r nm]
+  (let [[addr type] (loop [addr nil type nil]
+                      (cond (peek-at r #"\G:") [addr type]
+                            (peek-at r #"\G\(\s*[A-Z]+\s*\)") (do (lit! r "(") (let [t (re-at r #"\G[A-Z]+")] (lit! r ")") (recur addr (or (types t) (stop r (str "the section type " t))))))
+                            (peek-at r #"\G\(\s*(?:READONLY|TYPE)\b") (stop r "a section's READONLY or TYPE")
+                            addr (stop r "\":\" expected")
+                            :else (recur (expr r) type)))
+        _ (lit! r ":")
+        attrs (loop [m {}]
+                (let [w (peek-at r #"\G(?:AT|ALIGN|SUBALIGN|ALIGN_WITH_INPUT|ONLY_IF_RO|ONLY_IF_RW|SPECIAL)\b")]
+                  (case w
+                    nil m
+                    ("AT" "ALIGN" "SUBALIGN") (do (re-at r sym-re) (recur (assoc m (keyword (str/lower-case w)) (first (args r [1])))))
+                    (stop r w))))
+        _ (lit! r "{")
+        items (body r)
+        tail (loop [m {:phdrs []}]
+               (cond (peek-at r #"\G:\s*[A-Za-z_]") (do (lit! r ":") (recur (update m :phdrs conj (re-at r sym-re))))
+                     (peek-at r #"\G=") (do (lit! r "=") (recur (assoc m :fill (fill! r))))
+                     (peek-at r #"\G>") (stop r "a memory region")
+                     (peek-at r #"\GAT\s*>") (stop r "a memory region")
+                     :else (do (lit? r ",") m)))]
+    [:output (merge {:name nm :addr addr :type type :body items} attrs tail)]))
+
+(defn- common-statement
+  "What may stand both INSIDE SECTIONS and outside: nil when it is none, the place as it was."
+  [r inside]
+  (let [i @(second r) n (re-at r sym-re)]
+    (cond
+      (nil? n) nil
+      (do (when inside (apart! r)) (peek-at r assign-re)) (assignment r n)
+      (= n "ASSERT") (assertion r)
+      (= n "ENTRY") [:entry (name-arg r)]
+      (#{"PROVIDE" "HIDDEN" "PROVIDE_HIDDEN"} n) (provide r n)
+      :else (do (vreset! (second r) i) nil))))
+
+(defn- sections [r]
+  (lit! r "{")
+  (loop [ss []]
+    (cond
+      (lit? r "}") ss
+      (lit? r ";") (recur ss)
+      (at-end? r) (stop r "SECTIONS without its end")
+      :else (if-let [s (common-statement r true)]
+              (recur (conj ss s))
+              (let [n (if (peek-at r #"\G\"") (string! r) (or (re-at r section-re) (stop r "a statement expected")))]
+                (when (#{"OVERLAY" "INCLUDE" "GROUP" "INSERT"} n) (stop r n))
+                (recur (conj ss (output-section r n))))))))
+
+(defn- phdrs [r]
+  (lit! r "{")
+  (loop [ps []]
+    (cond
+      (lit? r "}") ps
+      (lit? r ";") (recur ps)
+      (at-end? r) (stop r "PHDRS without its end")
+      :else
+      (let [n (re-at r sym-re) ty (expr r)]
+        (recur (conj ps (loop [m {:name n :type ty}]
+                          (cond (lit? r ";") m
+                                :else (let [w (or (re-at r sym-re) (stop r "PHDRS"))]
+                                        (case w
+                                          "FILEHDR" (recur (assoc m :filehdr true))
+                                          "PHDRS" (recur (assoc m :phdrs true))
+                                          ("AT" "FLAGS") (recur (assoc m (keyword (str/lower-case w)) (first (args r [1]))))
+                                          (stop r (str "PHDRS: " w))))))))))))
+
+(defn- version [r]
+  (lit! r "{")
+  (loop [vs []]
+    (cond
+      (lit? r "}") vs
+      (lit? r ";") (recur vs)
+      :else
+      (let [n (or (re-at r #"\G[A-Za-z0-9_.]+") "")]
+        (lit! r "{")
+        (let [v (loop [m {:name n :global [] :local []} k :global]
+                  (cond (lit? r "}") m
+                        (lit? r ";") (recur m k)
+                        (peek-at r #"\Gglobal\s*:") (do (re-at r #"\Gglobal\s*:") (recur m :global))
+                        (peek-at r #"\Glocal\s*:") (do (re-at r #"\Glocal\s*:") (recur m :local))
+                        (peek-at r #"\Gextern\b") (stop r "extern in a version script")
+                        :else (recur (update m k conj (glob! r)) k)))
+              needs (loop [ns []] (if-let [x (re-at r #"\G[A-Za-z0-9_.]+")] (recur (conj ns x)) ns))]
+          (recur (conj vs (assoc v :needs needs))))))))
+
+(defn read-script
+  "The script's commands (see the namespace's text); refused by name and line when something isn't read."
+  [^String text]
+  (let [r [text (volatile! 0)]]
+    (loop [cs []]
+      (skip! r)
+      (cond
+        (at-end? r) cs
+        (lit? r ";") (recur cs)
+        :else
+        (if-let [s (common-statement r false)]
+          (recur (conj cs s))
+          (let [w (or (re-at r sym-re) (stop r "a command expected"))]
+            (case w
+              "SECTIONS" (recur (conj cs [:sections (sections r)]))
+              "PHDRS" (recur (conj cs [:phdrs (phdrs r)]))
+              "VERSION" (recur (conj cs [:version (version r)]))
+              ("OUTPUT_FORMAT" "OUTPUT_ARCH" "SEARCH_DIR")
+              (let [xs (globs-in-parens r)] (recur (conj cs (into [(keyword (str/replace (str/lower-case w) "_" "-"))] xs))))
+              (stop r (str "the command " w)))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; values (the manual's "The Section of an Expression", and what the pinned ld gives for scripts of our own, test/asm/gld/expr): a number;
+;; [:rel SECTION OFFSET], a place in an output section; [:near N], the location counter outside the sections; [:abs N], any other address
+
+(defn- bool ^long [x] (if x 1 0))
+(defn align-up ^long [^long v ^long a]
+  (if (zero? a) v (let [r (Long/remainderUnsigned v a)] (if (zero? r) v (unchecked-add v (unchecked-subtract a r))))))
+
+(defn plain
+  "The 64 bits of a value; `vma` a section's address."
+  ^long [x vma]
+  (cond (number? x) (long x) (not= :rel (first x)) (long (second x)) :else (unchecked-add (long (vma (second x))) (long (nth x 2)))))
+
+(defn- op2 ^long [op ^long a ^long b]
+  (case op
+    :+ (unchecked-add a b) :- (unchecked-subtract a b) :* (unchecked-multiply a b)
+    :div (if (zero? b) (refuse "a division by zero") (quot a b))
+    :rem (if (zero? b) (refuse "a division by zero") (rem a b))
+    ;; the pinned ld's shifts take the count's lowest six bits, its divisions are signed, its comparisons aren't
+    :shl (bit-shift-left a (bit-and b 63)) :shr (unsigned-bit-shift-right a (bit-and b 63))
+    :and (bit-and a b) :or (bit-or a b) :xor (bit-xor a b)
+    :max (if (neg? (Long/compareUnsigned a b)) b a) :min (if (neg? (Long/compareUnsigned a b)) a b)
+    :land (bool (not (or (zero? a) (zero? b)))) :lor (bool (not (and (zero? a) (zero? b))))
+    := (bool (= a b)) :not= (bool (not= a b)) :< (bool (neg? (Long/compareUnsigned a b))) :<= (bool (<= (Long/compareUnsigned a b) 0))
+    :> (bool (pos? (Long/compareUnsigned a b))) :>= (bool (>= (Long/compareUnsigned a b) 0))))
+
+(def ^:dynamic *names* "A volatile that takes the names ev reads the values of, but those of a condition; or nil." nil)
+(def ^:dynamic *other-names* "Beside *names*, a volatile that takes the names of a branch that wasn't taken, but would be were every section at address nought, as ld may have seen them in an earlier pass." nil)
+
+(defn ev
+  "The value of the expression E. CX: :dot (a function: the location counter's value), :in (the output section whose statement this is, or nil),
+  A number without a section that isn't written as one (a size, an alignment, DEFINED, CONSTANT, a comparison) is [:size N] outside the sections: a place it
+  is reckoned with stays in its section, one reckoned with a written number becomes absolute (the pinned ld; test/asm/gld/assigned).
+  :number NAME (an output section's), :sym NAME, :vma :lma :size :algn SECTION, :defined NAME, :constant NAME, :headers (a function), :fail TEXT (an assertion that doesn't hold)."
+  [e cx]
+  (let [vma (:vma cx) abs (fn [x] (plain x vma)) bare (fn [n] (if (:in cx) n [:size n]))]
+    (if (number? e)
+      e
+      (let [[op a b c] e]
+        (case op
+          :dot ((:dot cx))
+          :sym (do (when *names* (vswap! *names* conj a)) ((:sym cx) a))
+          :absolute [:abs (abs (ev a cx))]
+          :addr [:rel ((:number cx) a) 0]
+          :loadaddr [:abs ((:lma cx) a)]
+          :sizeof (bare ((:size cx) a))
+          :alignof (bare ((:algn cx) a))
+          :defined (bare (bool ((:defined cx) a)))
+          :constant (bare ((:constant cx) a))
+          :sizeof-headers (bare (long ((:headers cx))))
+          :assert (let [v (ev a cx)] (when (zero? (abs v)) ((:fail cx) b)) v)
+          ;; (a place is nought in a condition where its section begins: the offset counts)
+          :if (let [was (when *names* @*names*) t (ev a cx) raw (fn [t] (zero? (long (cond (number? t) t (= :rel (first t)) (nth t 2) :else (second t)))))
+                    _ (when *other-names* (when (not= (raw t) (raw (ev a (assoc cx :vma (constantly 0))))) (vswap! *other-names* into (keep #(when (and (vector? %) (= :sym (first %))) (second %)) (tree-seq vector? seq (if (raw t) b c))))))
+                    _ (when *names* (vreset! *names* was)) v (if (raw t) (ev c cx) (ev b cx))]
+                ;; an expression that reads the location counter outside the sections has its place, even as a condition
+                (if (and (number? v) (vector? t) (or (= :near (first t)) (= :near (nth t 2 nil)))) [:near v] v))
+          (:neg :inv :not) (let [v (ev a cx) f (fn ^long [^long x] (case op :neg (unchecked-negate x) :inv (bit-not x) (bool (zero? x))))]
+                        (cond (number? v) (f v) (= :rel (first v)) [:rel (second v) (f (nth v 2))] :else [(first v) (f (second v))]))
+          :log2ceil (let [w (ev a cx) v (abs w) k (loop [k 0] (if (or (= k 63) (>= (Long/compareUnsigned (bit-shift-left 1 k) v) 0)) k (recur (inc k))))] (if (and (vector? w) (= :size (first w))) [:size k] k))
+          :next [:abs (abs (ev [:align a] cx))]
+          :align (let [one (nil? b) x (if one ((:dot cx)) (ev a cx)) n (abs (ev (if one a b) cx))]
+                   ;; an address in a section is aligned as an address
+                   (cond (number? x) (align-up x n)
+                         (= :size (first x)) (align-up (second x) n)
+                         (not= :rel (first x)) [(first x) (align-up (second x) n)]
+                         (not (:in cx)) [:abs (align-up (abs x) n)]
+                         :else [:rel (second x) (unchecked-subtract (align-up (abs x) n) (long (vma (second x))))]))
+          ;; the C operators
+          (let [x (ev a cx) y (ev b cx) kx (if (number? x) :num (first x)) ky (if (number? y) :num (first y)) ks (hash-set kx ky)
+                off (fn [v] (long (cond (number? v) v (= :rel (first v)) (nth v 2) :else (second v))))
+                cmp (contains? #{:= :not= :< :<= :> :>= :land :lor} op)] ; (both sides of && and || are read, whatever the first says)
+            (cond
+              (= ks #{:num}) (op2 op x y)
+              ;; outside the sections: a comparison is a number without a section; a place and such a number are reckoned with by the offset
+              (and (not (:in cx)) cmp) (cond-> [:size (if (= ks #{:rel :size}) (op2 op (off x) (off y)) (op2 op (abs x) (abs y)))]
+                                             (and (contains? ks :near) (every? #{:num :near :size} ks)) (conj :near)) ; (alone it has the counter's place)
+              (every? #{:num :size} ks) (let [v (op2 op (off x) (off y))] (if (and (= ks #{:size}) (#{:max :min} op)) [:size v] v))
+              (= ks #{:rel :size}) [:rel (second (if (= kx :rel) x y)) (op2 op (off x) (off y))]
+              ;; two places in one section: their offsets; the larger or the smaller of them is still a place in it
+              (and (= ks #{:rel}) (= (second x) (second y)))
+              (let [v (op2 op (off x) (off y))] (cond (#{:max :min} op) [:rel (second x) v] (:in cx) v :else [:abs v]))
+              (not (:in cx)) [(if (every? #{:num :near :size} ks) :near :abs) (op2 op (abs x) (abs y))]
+              (= ks #{:rel :num}) (let [v (op2 op (off x) (off y))] (if cmp v [:rel (if (= kx :rel) (second x) (second y)) v]))
+              (and (not cmp) (or (contains? ks :num) (#{:max :min} op))) [:abs (op2 op (abs x) (abs y))]
+              :else (op2 op (abs x) (abs y)))))))))
+
+(defn glob->pattern
+  "A file name pattern of the script (*, ?, [CHARS], \\\\C) as a regular expression."
+  ^java.util.regex.Pattern [^String g]
+  (let [n (count g) sb (StringBuilder.)]
+    (loop [i 0]
+      (when (< i n)
+        (let [c (.charAt g i)]
+          (case c
+            \* (do (.append sb "(?s:.*)") (recur (inc i)))
+            \? (do (.append sb "(?s:.)") (recur (inc i)))
+            \[ (let [e (.indexOf g "]" (+ i 2))]
+                 (when (neg? e) (refuse (str "the pattern " g ": [ without ]")))
+                 (let [in (subs g (inc i) e) neg (or (.startsWith in "!") (.startsWith in "^")) in (if neg (subs in 1) in)]
+                   (.append sb (str (if neg "[^" "[") (str/replace in #"[\\\[\]&^]" "\\\\$0") "]")) (recur (inc e))))
+            \\ (do (.append sb (java.util.regex.Pattern/quote (subs g (min n (inc i)) (min n (+ i 2))))) (recur (+ i 2)))
+            (do (.append sb (java.util.regex.Pattern/quote (str c))) (recur (inc i)))))))
+    (re-pattern (.toString sb))))

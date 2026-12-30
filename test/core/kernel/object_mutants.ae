@@ -1,0 +1,72 @@
+(ns core.kernel.object-mutants
+  "bin/core-kernel c2r-objects-mutants: each mutant of the object fixtures against the fixture's plain raise, all in one process, the fault
+  switched in place (C2R_FAULT is read once, as the namespaces load). A mutant whose text, shim, tables and reading are the plain one's is
+  no control. With C2R_FAULT set: the plan's fixtures raised with it from the start, against the plain ones an earlier run left, for a fault
+  that is read elsewhere than in the places below."
+  (:require [arbace.kernel.c2r :as c2r] [arbace.string :as str] [arbace.repr.c.host :as host]
+            arbace.kernel.c2r.reach arbace.kernel.c2r.refs arbace.kernel.c2r.asm arbace.kernel.c2r.plain arbace.kernel.c2r.tidy arbace.kernel.cfacts
+            arbace.kernel.cfacts.alloc arbace.kernel.cstruct arbace.c.build arbace.c.reorder arbace.c.check))
+
+;; the places a fault is held: its name, a truth of one name, a set of them
+(def ^:private names '[arbace.kernel.c2r/fault arbace.kernel.c2r.reach/fault arbace.kernel.c2r.refs/fault arbace.kernel.c2r.asm/fault arbace.kernel.c2r.plain/fault
+                       arbace.kernel.cfacts/fault arbace.kernel.cfacts.alloc/fault])
+(def ^:private truths '{arbace.c.build/narrow-marks-fault? "narrow-marks" arbace.c.build/volatile-turn-fault? "volatile-turn"
+                        arbace.c.build/asm-inputs-fault? "asm-inputs" arbace.c.reorder/fault? "order-model"
+                        arbace.c.check/enum-consts-fault? "enum-consts" arbace.kernel.cfacts/enum-byte-fault? "enum-byte"
+                        arbace.kernel.cstruct/bits-type-fault? "bits-type" arbace.kernel.cstruct/switch-bits-fault? "switch-bits"
+                        arbace.kernel.cstruct/late-mark-fault? "late-mark" arbace.kernel.cstruct/store-mark-fault? "store-mark"
+                        arbace.kernel.cstruct/asm-chosen-fault? "asm-chosen" arbace.kernel.c2r.tidy/lent-too? "tidy-lent"})
+(def ^:private sets '[arbace.kernel.cstruct/choose-faults])
+
+(defn- held [s] (or (ns-resolve (symbol (namespace s)) (symbol (name s))) (throw (ex-info (str "object-mutants: no " s) {}))))
+
+(defn- fault! [m]
+  (doseq [s names] (alter-var-root (held s) (constantly m)))
+  (doseq [[s w] truths] (alter-var-root (held s) (constantly (= m w))))
+  (doseq [s sets] (alter-var-root (held s) (constantly (if m #{m} #{})))))
+
+(defn -main
+  "ROOT OUT PLAN: a line of PLAN a fixture, tab-separated: ID, its options, what its plain raise must be (`ok`, `refused`), whether a mutant
+  must print it (`printed`, `any`), its mutants, a space between, gcc's object of it (`-`: none), the words that its mutants' refusal or fall
+  must hold (`-`: none). Out: `STATUS ID MUTANT WORDS`, STATUS ok, FAIL or same (the caller asks
+  again, with C2R_FAULT)."
+  [root out plan]
+  (let [late (let [f (System/getenv "C2R_FAULT")] (when-not (str/blank? f) f))
+        h (host/load-host (str root "/test/c/host"))
+        kinds ["rs" "shim.c" "fns.tsv" "asm.tsv" "sizes.tsv" "proofs.tsv" "left.tsv"] ; (the last: what the C shim holds; the two before: the sizes' rows, which a c2r-rows line asks, and what the gcc object proved)
+        raise (fn [id flags dir gcc]
+                (.mkdirs (java.io.File. (str dir)))
+                (doseq [k kinds] (.delete (java.io.File. (str dir "/" id "." k))))
+                (let [opts (vec (remove str/blank? (str/split (str "-std=gnu11 -funsigned-char -ffreestanding " flags) #" ")))
+                      w (java.io.StringWriter.)
+                      row (try (binding [*out* w]
+                                 (let [r (c2r/object-unit h root (str dir) id (str root "/test/core/kernel/object-" id ".c") opts nil nil gcc)]
+                                   (conj (mapv str r) (str "left out:" (str/join "," (map first (#'c2r/unkept opts (:traced (meta r) true) :x86-64)))))))
+                               (catch arbace.lang.ExceptionInfo e ["error" (str e)])
+                               ;; (no word of c2r's own: it fell, which is no refusal)
+                               (catch Throwable e ["fell" (str (.getName (class e)) ": " (.getMessage e))]))]
+                  (into {:row row :read (vec (filter #(str/starts-with? % (str "c2r: " id ": ")) (str/split-lines (str w))))}
+                        (for [k kinds :let [f (java.io.File. (str dir "/" id "." k))]] [k (when (.exists f) (slurp f))]))))
+        say (fn [st id m words] (println (str st "\t" id "\t" m "\t" words)) (flush))
+        judge (fn [id need m plain r words]
+                (let [what (filter #(not= (get plain %) (get r %)) (concat [:read] kinds [:row]))]
+                  (cond (empty? what) (say (if late "FAIL" "same") id m "the same text, tables and reading as without it")
+                        words (let [why (first (filter #(str/includes? (str %) words) (concat (:row r) (:read r) [(get r "fns.tsv")])))] (say (if (and why (nil? (get r "rs"))) "ok" "FAIL") id m (if why (if (get r "rs") "printed, which its line says is refused" (str "refused as its line says: " words)) (str "not refused by a reason that holds: " words))))
+                        (= "fell" (first (:row r))) (say "FAIL" id m (str "c2r fell, no refusal of its own: " (second (:row r))))
+                        (and (= need "printed") (nil? (get r "rs"))) (say "FAIL" id m (str "still not printed: " (first (:row r))))
+                        (nil? (get r "rs")) (say "ok" id m (str "not printed: " (first (:row r))))
+                        :else (say "ok" id m (str "differs in " (str/join ", " (map #(if (string? %) (str "ID." %) ({:read "what is read" :row "its row"} %)) what)))))))]
+    (doseq [l (remove str/blank? (str/split-lines (slurp plan)))]
+      (let [[id flags want need ms gcc words] (str/split l #"\t" -1) gcc (when-not (= "-" gcc) gcc) words (when-not (= "-" words) words) d (str out "/" id) kept (str d "/plain.edn")]
+        (if late
+          (judge id need late (read-string (slurp kept)) (raise id flags (str d "/" late) gcc) words)
+          (let [plain (do (fault! nil) (raise id flags (str d "/plain") gcc))]
+            (spit kept (pr-str plain))
+            (if (or (= "fell" (first (:row plain))) (not= want (if (get plain "rs") "ok" "refused")))
+              (say "FAIL" id "-" (str "without a fault: " (str/join " " (take 2 (:row plain))) ", not " want))
+              (if (and (get plain "rs") (not= (str/blank? (or (get plain "left.tsv") (if (get plain "shim.c") "" "none"))) (nil? (get plain "shim.c"))))
+              (say "FAIL" id "-" "its table of what the C shim holds and its C shim don't agree")
+              (do (doseq [m (str/split ms #" ")] (fault! m) (judge id need m plain (raise id flags (str d "/" m) gcc) words))
+                  (fault! nil)
+                  (when (not= plain (raise id flags (str d "/plain") gcc)) (say "FAIL" id "-" "its plain raise after the mutants is another: a fault stayed")))))))))
+    (shutdown-agents) (System/exit 0)))

@@ -1,0 +1,833 @@
+(in-ns 'go.arbace.a64i) (go/file "sys.go" :imports [
+
+
+    ^{:line 4} [binary "encoding/binary"]
+    ^{:line 5} [fmt "fmt"]
+    ^{:line 6} [bits "math/bits"]
+
+    ^{:line 8} [emu "arbace/emu"]])
+
+
+;; The supervisor's side of a64i (doc/asm/KERNEL-EMU-SURVEY.md §8; the meaning from the Arm ARM, DDI 0487): a CPU whose Sys is set runs a
+;; kernel at EL1 and its programs at EL0 on a Board, where one without runs a Linux process. The instructions a program has too are a64i's
+;; exec's; their loads and stores reach memory through emu's TLB, whose misses come here (view.Page). What this state does not model stops
+;; the machine by name (Stop), never a silent result.
+
+
+(go/type Board "Board is what the processor is plugged into.\n" (interface
+    (Page ^{:tag (slice byte)} [^uint64 pa]) ; the 4,096 bytes of memory at pa (page-aligned), nil: no memory there
+    (Device ^bool [^uint64 pa]) ; whether a device answers at pa
+    (Load ^uint64 [^uint64 pa ^int size])
+    (Store [^uint64 pa ^int size ^uint64 v])
+    (Line [^int irq ^bool level]) ; the processor's own timers' interrupt lines
+    (IRQ ^bool []) ; an interrupt waits for the processor
+    (Call [^{:tag (* CPU)} c]))) ; hvc: the firmware's call, its arguments and results in the registers
+
+
+
+(go/const "The generic timer: one tick of the counter for so many instructions, and the two timers' interrupts.\n"
+  ^{:line 29} [^{:val 16} TickSteps 16]
+  ^{:line 30} [^{:val 27} IRQVirtual 27]
+  ^{:line 31} [^{:val 30} IRQPhysic 30])
+
+
+
+(go/const ^{:val 18446744073709551615N :doc "NoEvent is the time of what never comes.\n"} NoEvent (bit-not (conv uint64 0)))
+
+
+(go/const "SysStep's answers.\n"
+  ^{:line 39} [^{:val 0} StepOK iota]
+  ^{:line 40} [^{:val 1} StepStop]
+  [^{:val 2} StepAway]) ; RunSys's: the processor gives its turn away
+
+
+
+
+(go/const "the views of memory: a program's, the kernel's, the kernel's with PSTATE.PAN set. Each has its own TLB, so that a change of level or\nof PAN empties none.\n"
+  ^{:line 46} [^{:val 0} viewEL0 iota]
+  ^{:line 47} [^{:val 1} viewEL1]
+  ^{:line 48} [^{:val 2} viewPAN]
+  ^{:line 49} [^{:val 3} views])
+
+
+
+(go/type Sys "Sys is the supervisor's state.\n" (struct
+    ^{:line 54 :tag Board} Board
+    ^{:line 55 :tag (* CPU)} c
+
+    ^{:line 57 :tag (map uint32 uint64) :doc "ID are the registers that say what the processor is, by encoding (the board's table)\n"} ID
+    ^{:line 58 :tag uint8} EL ^uint8 SPSel
+    ^{:line 59 :tag uint64} DAIF ; PSTATE's bits 9 to 6
+    ^{:line 60 :tag bool} PAN
+    ^{:line 61 :tag bool} hasPAN
+    ^{:line 62 :tag bool} hasDIT
+    ^{:line 63 :tag bool} hasSSBS
+    ^{:line 64 :tag (array 2 uint64)} sp ; SP_EL0 and SP_EL1 but for the one in use, which is X[31]
+    ^{:line 65 :tag uint64} ELR ^uint64 SPSR ^uint64 ESR ^uint64 FAR ^uint64 VBAR
+    ^{:line 66 :tag uint64} SCTLR ^uint64 TCR ^uint64 TTBR0 ^uint64 TTBR1
+    ^{:line 67 :tag uint64} CPACR ^uint64 PAR ^uint64 TPIDR1 ^uint64 TPIDRRO
+    ^{:line 68 :tag uint64} CNTKCTL
+    ^{:line 69 :tag (array 2 timer)} timer ; the virtual one, the physical one
+    ^{:line 70 :tag (map uint32 uint64)} plain
+    ^{:line 71 :tag (array views (* emu/AS))} as
+    ^{:line 72 :tag int} view
+    ^{:line 73 :tag (array views (array 256 fetched))} ft
+    ^{:line 74 :tag (map codeKey (* sysPage))} code
+    ^{:line 75 :tag uint64} fsc ; the last failed translation's fault status
+
+
+    ^{:line 78 :tag uint64 :doc "at is the count of instructions at which the timers and the interrupts are looked at next (0: now); Skip is the time that passed\nwithout instructions (wfi), less the instructions that took none (refused)\n"} at ^{:tag uint64 :doc "at is the count of instructions at which the timers and the interrupts are looked at next (0: now); Skip is the time that passed\nwithout instructions (wfi), less the instructions that took none (refused)\n"} Skip
+
+
+    ^{:line 81 :tag uint64 :doc "Beat, when set, is the time that passes at each thing the program asks of the machine, and then none passes for its instructions (Ask); Forced counts\nhow often it passed for want of that, beaten is Steps at the last\n"} Beat ^{:tag uint64 :doc "Beat, when set, is the time that passes at each thing the program asks of the machine, and then none passes for its instructions (Ask); Forced counts\nhow often it passed for want of that, beaten is Steps at the last\n"} Forced ^{:tag uint64 :doc "Beat, when set, is the time that passes at each thing the program asks of the machine, and then none passes for its instructions (Ask); Forced counts\nhow often it passed for want of that, beaten is Steps at the last\n"} beaten
+    ^{:line 82 :tag uint64} used ^uint64 since ; the user's instructions since the last thing asked, and aCall for each call of its, up to its last entry; Steps at that
+
+    ^{:line 84 :tag string :doc "Why says why the machine stopped; Halted, that it did of its own will; Enough, that the driver has what it wants\n"} Why
+    ^{:line 85 :tag bool} Halted ^bool Enough
+    ^{:line 86 :tag bool} stopped
+
+
+    ^{:line 89 :tag uint64 :doc "the debug exceptions (sys_debug.go): SS is PSTATE's; stepped, that an instruction was the one; redo, its address with bit 0 while it is executed;\nwatched, that a watchpoint is where the access went, first at watchAt\n"} mdscr
+    ^{:line 90 :tag uint8} debug
+    ^{:line 91 :tag bool} SS ^bool stepped ^bool watched
+    ^{:line 92 :tag uint64} watchAt
+    ^{:line 93 :tag uint64} redo
+    ^{:line 94 :tag (slice point)} breaks ^{:tag (slice point)} watches
+
+    ^{:line 96 :tag (func [^uint64 off ^uint64 esr ^uint64 far ^uint64 elr]) :doc "OnException, when set, is told each exception taken: the vector's offset, and the syndrome (0 for an interrupt)\n"} OnException
+
+    ^{:line 98 :tag (func [^uint32 reg ^uint64 v ^bool write]) :doc "OnReg, when set, is told each system register moved\n"} OnReg
+
+    ^{:line 100 :tag (array 65 uint64) :doc "Exceptions counts the exceptions taken by class (an interrupt's: 64)\n"} Exceptions
+    ^{:line 101 :tag uint64} Interrupts
+
+    ^{:line 103 :tag (map uint32 uint64) :doc "Unknown counts the words of programs that a64i does not know and has taken as undefined\n"} Unknown
+
+    ^{:tag (array 16 uint64) :doc "smooth are pages (+ 1) of memory that an access that isn't aligned may go to, by the last tables asked, those of smoothAS at its Gen (rough)\n"} smooth
+    ^{:tag (* emu/AS)} smoothAS ^uint64 smoothGen
+
+    ^{:tag uint64 :doc "Still is how many instructions a kernel may go on without asking the machine for anything before its time passes all the same (NewSys: 2^26)\n"} Still
+
+    ^{:tag (slice (* Sys)) :doc "Peers are the board's processors, this one too; nil when it is the only one. Then none of what follows is ever set. They take turns, and the board gives\nthem: Away says that this one gives its turn away, and why (AwayWait and so on), Asleep that it waits for an interrupt (wfi)\n"} Peers
+    ^{:tag uint8} Away ^bool Asleep))
+
+
+(go/const "Why a processor gives its turn away.\n"
+  [^{:val 1} AwayWait (+ iota 1)] ; wfi
+  [^{:val 2} AwayEvent] ; wfe
+  [^{:val 3} AwayYield]
+  [^{:val 4} AwayTick] ; the timer's interrupt taken
+  [^{:val 5} AwayOff] ; switched off
+  [^{:val 6} AwayLate]) ; the board ended it: so much time went by (with Beat), as when interrupts are off
+
+
+(go/type timer (struct
+    ^{:line 107 :tag uint64} ctl ^uint64 cval
+    ^{:line 108 :tag bool} line))
+
+
+(go/type fetched (struct
+    ^{:line 112 :tag uint64} page ^uint64 gen
+    ^{:line 113 :tag (slice byte)} b
+    ^{:line 114 :tag (* sysPage)} cp))
+
+
+
+(go/type codeKey "codeKey is a page of code: where it stands and which page of memory it is.\n" (struct
+    ^{:line 119 :tag uint64} va
+    ^{:line 120 :tag (* byte)} b))
+
+
+(go/type sysPage (struct ^{:tag (array 1024 (* sysCached))} ents))
+
+(go/type sysCached (struct
+    ^{:line 126 :tag uint32} w
+    ^{:line 127 :tag uint8} k
+    ^{:line 128 :tag Inst} in
+    ^{:line 129 :tag string} r))
+
+
+
+^{:go/end 144} (go/func NewSys "NewSys is a processor on the board as a reset leaves it at EL1: translation off, interrupts masked.\n" ^{:tag (* CPU)} [^Board b ^{:tag (map uint32 uint64)} id]
+  (let [s (addr (lit Sys :Board b :ID id :Still still :EL 1 :SPSel 1 :DAIF 960 :SCTLR 12912696 :plain (lit (map uint32 uint64)) :code (lit (map codeKey (* sysPage)))))]
+    (range [i (.-as s)]
+      (aset (.-as s) i (emu/NewAS))
+      (set! (.-P (aget (.-as s) i)) (addr (lit view s i))))
+
+    (set! (.-hasPAN s) (!= (bit-and (>> (aget id SysMMFR1) 20) 15) 0))
+    (set! (values (.-hasDIT s) (.-hasSSBS s)) (values (.has s idPFR0 48 1) (.has s idPFR1 4 1)))
+    (set! (.-c s) (addr (lit CPU :Sys s :Pid 1 :Z true)))
+    (.setView s)
+    (.-c s)))
+
+
+
+^{:go/end 151} (go/method Stop "Stop ends the machine's run for the reason why.\n" [^{:tag (* Sys)} s ^string why]
+  (when (not (.-stopped s))
+    (set! (values (.-Why s) (.-stopped s) (.-at s)) (values why true 0))))
+
+
+
+
+^{:go/end 157} (go/method Halt "Halt is a stop of the machine's own will (the firmware's SYSTEM_OFF).\n" [^{:tag (* Sys)} s ^string why]
+  (.Stop s why)
+  (set! (.-Halted s) true))
+
+
+
+^{:go/end 160} (go/method Attend "Attend makes the timers and the interrupts be looked at before the next instruction.\n" [^{:tag (* Sys)} s] (set! (.-at s) 0))
+
+
+^{:go/end 168} (go/method Now "Now is the time in instructions, and Count the counter (CNTVCT, CNTPCT).\n" ^uint64 [^{:tag (* Sys)} s]
+  (when (!= (.-Beat s) 0)
+    (return (.-Skip s)))
+
+  (+ (.-Steps (.-c s)) (.-Skip s)))
+
+
+
+
+
+
+
+^{:go/end 181} (go/method Ask "Ask is one thing asked of the machine: the time read, a timer set, a device's register. Two builds of one program ask for the same in the same order however\nmany instructions each needs between, so with Beat set their times are the same, and their interrupts come at the same place. A program that asks for\nnothing for longer than still would wait forever for a timer: its time passes then all the same. A user's program, which the two builds have in common, is\nat the next timer after spin, about a millisecond's instructions: it waits for one, or computes at the pace it has without Beat. Its own instructions are\ncounted, and its calls each as aCall: how many instructions the kernel needs for one is another number in each build.\n" [^{:tag (* Sys)} s]
+  (when (!= (.-Beat s) 0)
+    (set! (.-Skip s) + (.-Beat s))
+    (set! (values (.-beaten s) (.-at s)) (values (.-Steps (.-c s)) 0))
+    (set! (values (.-used s) (.-since s)) (values 0 (.-Steps (.-c s))))))
+
+
+
+(go/const
+  ^{:line 184} [^{:val 67108864} still (<< 1 26)]
+  ^{:line 185} [^{:val 1048576} spin (<< 1 20)]
+  ^{:line 186} [^{:val 600} aCall 600])
+
+
+^{:go/end 189} (go/method Count ^uint64 [^{:tag (* Sys)} s] (/ (.Now s) TickSteps))
+
+^{:go/end 199} (go/method setView [^{:tag (* Sys)} s]
+  (let [v viewEL1]
+    (cond (== (.-EL s) 0)
+      (set! v viewEL0)
+      (.-PAN s)
+      (set! v viewPAN))
+
+    (set! (values (.-view s) (.-AS (.-c s))) (values v (aget (.-as s) v)))))
+
+
+^{:go/end 205} (go/method flush [^{:tag (* Sys)} s]
+  (range [_ a (.-as s)]
+    (.Flush a)))
+
+
+
+
+^{:go/end 208} (go/method bank "bank is the stack pointer in use: 0 SP_EL0, 1 SP_EL1.\n" ^int [^{:tag (* Sys)} s] (conv int (bit-and (.-EL s) (.-SPSel s))))
+
+^{:go/end 215} (go/method spEL0 ^uint64 [^{:tag (* Sys)} s]
+  (when (== (.bank s) 0)
+    (return (aget (.-X (.-c s)) 31)))
+
+  (aget (.-sp s) 0))
+
+
+^{:go/end 222} (go/method setSPEL0 [^{:tag (* Sys)} s ^uint64 v]
+  (when (== (.bank s) 0)
+    (aset (.-X (.-c s)) 31 v))
+
+  (aset (.-sp s) 0 v))
+
+
+
+^{:go/end 236} (go/method level "level changes to the exception level el with the stack pointer sel, and the view of memory with it.\n" [^{:tag (* Sys)} s ^uint8 el ^uint8 sel]
+  (aset (.-sp s) (.bank s) (aget (.-X (.-c s)) 31))
+  (cond (and (== (.-EL s) 0) (!= el 0))
+    (set! (values (.-used s) (.-beaten s)) (values (- (+ (.-used s) (.-Steps (.-c s))) (.-since s)) (.-Steps (.-c s))))
+    (== el 0)
+    (set! (.-since s) (.-Steps (.-c s))))
+
+  (set! (values (.-EL s) (.-SPSel s)) (values el sel))
+  (aset (.-X (.-c s)) 31 (aget (.-sp s) (.bank s)))
+  (.setView s)
+  (.debugging s))
+
+
+
+^{:go/end 258} (go/method pstate "pstate is the processor's state as SPSR_EL1 holds it.\n" ^uint64 [^{:tag (* Sys)} s]
+  (let [c (.-c s)
+      ^{:line 241} v (bit-or (.NZCV c) (.-DAIF s))]
+    (when (.-DIT c)
+      (set! v bit-or (<< 1 24)))
+
+    (when (.-PAN s)
+      (set! v bit-or (<< 1 22)))
+
+    (when (.-SS s)
+      (set! v bit-or (<< 1 21)))
+
+    (when (.-SSBS c)
+      (set! v bit-or (<< 1 12)))
+
+    (when (== (.-EL s) 1)
+      (set! v bit-or (bit-or 4 (conv uint64 (.-SPSel s)))))
+
+    ^{:line 257} v))
+
+
+
+(go/const "The vectors' kinds, by their place among the four of a group.\n"
+  ^{:line 262} [^{:val 0} vecSync 0]
+  ^{:line 263} [^{:val 128} vecIRQ 128])
+
+
+
+^{:go/end 288} (go/method enter "enter takes an exception to EL1: the state saved, the one the architecture gives a handler, the vector. ret is where it returns to.\n" [^{:tag (* Sys)} s ^uint64 kind ^uint64 ret]
+  (let [off kind]
+    (cond (== (.-EL s) 0)
+      (set! off + 1024)
+      (== (.-SPSel s) 1)
+      (set! off + 512))
+
+    (when (== (.-redo s) (bit-or ret 1)) ; the instruction to step was not executed
+      (set! (.-SS s) true))
+
+    (set! (values (.-SPSR s) (.-ELR s)) (values (.pstate s) ret))
+    (set! (values (.-SS s) (.-stepped s) (.-redo s)) (values false false 0))
+    (set! (.-DAIF s) 960)
+    (when (and (.-hasPAN s) (== (bit-and (>> (.-SCTLR s) 23) 1) 0))
+      (set! (.-PAN s) true))
+
+    (.level s 1 1)
+    (set! (.-PC (.-c s)) (+ (.-VBAR s) off))
+    (when (!= (.-OnException s) nil)
+      ((.-OnException s) off (.-ESR s) (.-FAR s) ret))))
+
+
+
+
+(go/const "The exception classes (ESR_EL1.EC).\n"
+  ^{:line 292} [^{:val 0} ecUnknown 0]
+  ^{:line 293} [^{:val 1} ecWFx 1]
+  ^{:line 294} [^{:val 7} ecFP 7]
+  ^{:line 295} [^{:val 21} ecSVC 21]
+  ^{:line 296} [^{:val 24} ecSys 24]
+  ^{:line 297} [^{:val 32} ecInsn 32] ; from EL0; 33 from EL1
+  ^{:line 298} [^{:val 34} ecPC 34]
+  ^{:line 299} [^{:val 36} ecData 36] ; from EL0; 37 from EL1
+  ^{:line 300} [^{:val 38} ecSP 38]
+  ^{:line 301} [^{:val 48} ecBreak 48] ; from EL0, as the next two
+  ^{:line 302} [^{:val 50} ecStep 50]
+  ^{:line 303} [^{:val 52} ecWatch 52]
+  ^{:line 304} [^{:val 60} ecBRK 60])
+
+
+
+^{:go/end 312} (go/method sync "sync takes a synchronous exception of the class ec with the syndrome iss.\n" [^{:tag (* Sys)} s ^uint64 ec ^uint64 iss ^uint64 ret]
+  (inc! (aget (.-Exceptions s) ec))
+  (set! (.-ESR s) (bit-or (<< ec 26) (<< 1 25) iss))
+  (.enter s vecSync ret))
+
+
+
+^{:go/end 319} (go/method abort "abort is sync for an address: the class for the level it came from.\n" [^{:tag (* Sys)} s ^uint64 ec ^uint64 iss ^uint64 addr ^uint64 ret]
+  (set! (.-FAR s) addr)
+  (.refused s)
+  (.sync s (+ ec (conv uint64 (.-EL s))) iss ret))
+
+
+
+^{:go/end 327} (go/method refused "refused takes the instruction out of the time, which only those that are executed take: not one whose own address or whose access was refused.\n" [^{:tag (* Sys)} s]
+  (when (== (.-Beat s) 0)
+    (dec! (.-Skip s))
+    (set! (.-at s) 0)))
+
+
+
+
+^{:go/end 330} (go/method Views "Views are the memory as the levels see it, each with stores of its own (emu.AS.Log).\n" ^{:tag (slice (* emu/AS))} [^{:tag (* Sys)} s] (subslice (.-as s)))
+
+
+^{:go/end 336} (go/method Look "Look is the physical address that va leads to by the tables, asked without a trace.\n" [^{:tag (* Sys)} s ^uint64 va] :results [^uint64 pa ^bool ok]
+  (let [w (.walk s va)]
+    (return (.-pa w) (not (.-bad w)))))
+
+
+^{:go/end 338} (go/method undefined [^{:tag (* Sys)} s ^uint64 pc] (.sync s ecUnknown 0 pc))
+
+
+^{:go/end 368} (go/method faulted "faulted makes what a64i's exec raised, a signal to a Linux process, the exception it is here.\n" [^{:tag (* Sys)} s ^{:tag (* Inst)} in ^uint64 pc]
+  (let [c (.-c s)
+      (values sig why) (values (.-Signal c) (.-Reason c))]
+    (set! (values (.-Done c) (.-Signal c) (.-Reason c)) (values false 0 ""))
+    (let [wnr (bit-and (.-faultISS c) 64)]
+      (switch
+        (case [(.-stopped s)])
+        (case [(.-watched s)]
+          (set! (values (.-watched s) (.-FAR s)) (values false (.-watchAt s)))
+          (.refused s)
+          (.sync s ecWatch (bit-or debugStatus wnr) pc))
+        (case [(== sig SIGSEGV)]
+          (.abort s ecData (bit-or (.-fsc s) wnr (bit-and (.-faultISS c) 256)) (.-FaultAddr c) pc))
+        (case [(and (== sig SIGBUS) (== why ":sp-alignment"))]
+          (.sync s ecSP 0 pc))
+        (case [(== sig SIGBUS)]
+          (when (or (== (.-Op in) OpSTXR) (== (.-Op in) OpSTLR) (== (.-Op in) OpSTLUR))
+            (set! wnr 64))
+
+          (.abort s ecData (bit-or 33 wnr) (.-FaultAddr c) pc))
+        (case [(== sig SIGTRAP)]
+          (.sync s ecBRK (conv uint64 (.-Imm in)) pc))
+        (case [(and (== sig SIGILL) ^:go/paren (or (== why ":udf") (== why undef)))]
+          (.undefined s pc))
+        (default
+          (.Stop s (fmt/Sprintf "the instruction at %#x: %s" pc why)))))))
+
+
+
+
+
+^{:go/end 401} (go/method attend "attend looks at the timers and the interrupts; true when the processor goes on with the instruction at PC, which is an interrupt's\nhandler's first when one was taken.\n" ^bool [^{:tag (* Sys)} s]
+  (when (or (.-stopped s) (.-Enough s))
+    (return false))
+
+  (let [used (- (+ (.-used s) (.-Steps (.-c s))) (.-since s))]
+    (when (and (!= (.-Beat s) 0) ^:go/paren (or (and (!= (.-EL s) 0) (> (- (.-Steps (.-c s)) (.-beaten s)) (.-Still s))) (and (== (.-EL s) 0) (> used spin))))
+      (.Ask s)
+      (inc! (.-Forced s))
+      (when [t (.timers s)] (and (== (.-EL s) 0) (!= t NoEvent) (> t (.-Skip s)))
+        (set! (.-Skip s) t)))
+
+
+    (let [next (.timers s)]
+      (cond (!= (.-Beat s) 0) (do
+          (set! next (+ (.-Steps (.-c s)) spin 1))
+          (when (and (== (.-EL s) 0) (<= used spin))
+            (set! next - used)))
+
+        (!= next NoEvent)
+        (set! next - (.-Skip s)))
+
+      (set! (.-at s) next)
+      (when (and (== (bit-and (.-DAIF s) 128) 0) (.IRQ (.-Board s)))
+        (inc! (.-Interrupts s))
+        (set! (.-redo s) 0)
+        (when (and (!= (.-Peers s) nil) ^:go/paren (or (.-line (aget (.-timer s) 0)) (.-line (aget (.-timer s) 1))))
+          (set! (.-Away s) AwayTick))
+        (inc! (aget (.-Exceptions s) 64))
+        (.enter s vecIRQ (.-PC (.-c s))))
+
+      (not (.-stopped s)))))
+
+
+
+^{:go/end 421} (go/method timers "timers gives the board the timers' lines as they are now; the time at which the next one rises.\n" ^uint64 [^{:tag (* Sys)} s]
+  (let [next NoEvent
+      ^{:line 406} n (.Count s)]
+    (range [i (.-timer s)]
+      (let [t (addr (aget (.-timer s) i))
+          ^{:line 409} up (and (== (bit-and (.-ctl t) 3) 1) (>= n (.-cval t)))]
+        (when (!= up (.-line t))
+          (set! (.-line t) up)
+          (.Line (.-Board s) (aget (lit (array 2 int) IRQVirtual IRQPhysic) i) up))
+
+        (when (and (== (bit-and (.-ctl t) 3) 1) (not up))
+          (when [(values hi at) (bits/Mul64 (.-cval t) TickSteps)] (== hi 0)
+            (set! next (min next at))))))
+
+
+
+    ^{:line 420} next))
+
+
+
+^{:go/end 436} (go/method Wait "Wait is wfi: the time goes on to the next interrupt.\n" [^{:tag (* Sys)} s]
+  (let [next (.timers s)]
+    (when (.IRQ (.-Board s))
+      (set! (.-at s) 0)
+      (return))
+
+    (when (!= (.-Peers s) nil)
+      (set! (values (.-Asleep s) (.-Away s)) (values true AwayWait))
+      (return))
+
+    (when (== next NoEvent)
+      (.Halt s "wfi with nothing to wait for")
+      (return))
+
+    (set! (.-Skip s) + (- next (.Now s)))
+    (set! (.-at s) 0)))
+
+
+
+(go/method SetNow "SetNow makes it the time now, for a processor whose turn begins: the clock is one for all.\n" [^{:tag (* Sys)} s ^uint64 now]
+  (when (== (.-Beat s) 0)
+    (set! now - (.-Steps (.-c s))))
+
+  (set! (values (.-Skip s) (.-at s)) (values now 0))
+  (set! (values (.-beaten s) (.-used s) (.-since s)) (values (.-Steps (.-c s)) 0 (.-Steps (.-c s)))))
+
+
+(go/method Woken "Woken is whether an interrupt waits for the processor now, masked or not, and when its next timer rings.\n" [^{:tag (* Sys)} s] :results [^bool ok ^uint64 next]
+  (set! next (.timers s))
+  (return (.IRQ (.-Board s)) next))
+
+
+(go/method Start "Start is the processor switched on by the firmware: as a reset leaves it, at entry with x0.\n" [^{:tag (* Sys)} s ^uint64 entry ^uint64 x0]
+  (let [c (.-c s)]
+    (set! (values (.-EL s) (.-SPSel s) (.-DAIF s) (.-SCTLR s) (.-PAN s) (.-CPACR s)) (values 1 1 960 12912696 false 0))
+    (set! (values (.-TCR s) (.-TTBR0 s) (.-TTBR1 s) (.-VBAR s) (.-CNTKCTL s) (.-mdscr s)) (values 0 0 0 0 0 0))
+    (set! (values (.-timer s) (.-plain s) (.-sp s) (.-debug s) (.-SS s) (.-breaks s) (.-watches s)) (values (lit (array 2 timer)) (lit (map uint32 uint64)) (lit (array 2 uint64)) 0 false nil nil))
+    (set! (values (.-X c) (.-PC c) (.-exclValid c)) (values (lit (array 32 uint64) x0) entry false))
+    (.flush s)
+    (.setView s)))
+
+
+(go/method Unmark "Unmark clears the mark of a load-exclusive: another processor has had a turn since.\n" [^{:tag (* Sys)} s] (set! (.-exclValid (.-c s)) false))
+
+
+
+(go/const "The kinds of instruction SysStep tells apart.\n"
+  ^{:line 440} [^{:val 0} kPlain iota] ; a64i's exec's
+  ^{:line 441} [^{:val 1} kFP] ; the same, when CPACR lets the floating-point unit be used
+  ^{:line 442} [^{:val 2} kUnpriv] ; a load or store as a program's (ldtr, sttr)
+  ^{:line 443} [^{:val 3} kSys] ; the supervisor's own (sysExec)
+  ^{:line 444} [^{:val 4} kBad]) ; none
+
+
+
+^{:go/end 518} (go/method SysStep "SysStep executes one instruction of a machine with a kernel's side.\n" ^int [^{:tag (* CPU)} c]
+  (let [s (.-Sys c)]
+    (when (and (>= (.-Steps c) (.-at s)) (not (.attend s)))
+      (return StepStop))
+
+    (let [pc (.-PC c)]
+      (when (and (!= (.-debug s) 0) (.debugged s pc))
+        (return StepOK))
+
+      (let [f (addr (aget (aget (.-ft s) (.-view s)) (bit-and (>> pc 12) 255)))]
+        (when (or (!= (.-page f) (bit-or (bit-and-not pc 4095) 1)) (!= (.-gen f) (.-Gen (.-AS c))) (!= (bit-and pc 3) 0))
+          (when (not (.fetch s pc f))
+            (inc! (.-Steps c))
+            (return StepOK)))
+
+
+        (let [o (bit-and pc 4095)
+            ^{:line 465} w (.Uint32 binary/LittleEndian (subslice (.-b f) o))
+            ^{:line 466} e (aget (.-ents (.-cp f)) (>> o 2))]
+          (when (or (== e nil) (!= (.-w e) w))
+            (when (or (== e nil) (not injWord))
+              (set! e (addr (lit sysCached :w w)))
+              (when [(set! (values (.-in e) (.-k e) (.-r e)) (decodeSys w pc))] (and (< (.-k e) kSys) (.beyond s w (addr (.-in e))))
+                (set! (values (.-k e) (.-r e)) (values kBad undef)))
+
+              (aset (.-ents (.-cp f)) (>> o 2) e)))
+
+
+          (inc! (.-Steps c))
+          (set! (.-Last c) (addr (.-in e)))
+          (when (!= (.-Cover c) nil)
+            (inc! (aget (.-Cover c) (.SysName (.-in e)))))
+
+          (switch (.-k e)
+            (case [kPlain]
+              (.exec c (addr (.-in e))))
+            (case [kFP]
+              (when (and (!= (bit-and (>> (.-CPACR s) 20) 3) 3) ^:go/paren (or (== (.-EL s) 0) (== (bit-and (>> (.-CPACR s) 20) 1) 0)))
+                (.sync s ecFP 31457280 pc)
+                (return StepOK))
+
+              (.exec c (addr (.-in e))))
+            (case [kUnpriv]
+              (if (== (.-EL s) 1) (do
+                  (set! (.-AS c) (aget (.-as s) viewEL0))
+                  (.exec c (addr (.-in e)))
+                  (set! (.-AS c) (aget (.-as s) (.-view s))))
+
+                (.exec c (addr (.-in e)))))
+
+            (case [kSys]
+              (.exec s (addr (.-in e)) pc))
+            (default
+              (cond (== (.-r e) undef)
+                (.undefined s pc)
+                (== (.-EL s) 0) (do ; what a64i cannot tell from an undefined word is one to a program, and told at the end
+                  (when (== (.-Unknown s) nil)
+                    (set! (.-Unknown s) (lit (map uint32 uint64))))
+
+                  (inc! (aget (.-Unknown s) w))
+                  (.undefined s pc)) :else
+
+                (.Stop s (fmt/Sprintf "the instruction %08x at %#x: %s" w pc (.-r e))))
+
+              (return StepOK)))
+
+          (when (.-Done c)
+            (.faulted s (addr (.-in e)) pc))
+
+          ^{:line 517} StepOK)))))
+
+
+
+^{:go/end 528} (go/method RunSys "RunSys executes until the count of instructions is to, or the machine stops.\n" ^int [^{:tag (* CPU)} c ^uint64 to]
+  (while (< (.-Steps c) to)
+    (when (!= (.SysStep c) StepOK)
+      (return StepStop))
+
+    (when (!= (.-Away (.-Sys c)) 0)
+      (return StepAway)))
+
+
+  ^{:line 527} StepOK)
+
+
+
+^{:go/end 561} (go/method fetch "fetch makes f the page of code at pc: false when that is an exception, which is taken.\n" ^bool [^{:tag (* Sys)} s ^uint64 pc ^{:tag (* fetched)} f]
+  (when (!= (bit-and pc 3) 0)
+    (set! (.-FAR s) pc)
+    (.refused s)
+    (.sync s ecPC 0 pc)
+    (return false))
+
+  (let [w (.walk s pc)]
+    (when (and (not (.-bad w)) (not (aget (.can w (.-view s)) 2)))
+      (set! (values (.-fsc w) (.-bad w)) (values (+ 12 (.-level w)) true)))
+
+    (when (.-bad w)
+      (when (not (.-stopped s))
+        (.abort s ecInsn (.-fsc w) pc pc))
+
+      (return false))
+
+    (let [b (.Page (.-Board s) (bit-and-not (.-pa w) 4095))]
+      (when (== b nil)
+        (.Stop s (fmt/Sprintf "a jump to %#x, where physical %#x is no memory" pc (.-pa w)))
+        (return false))
+
+      ^{:go/breaks [4]} (let [k (lit codeKey (bit-and-not pc 4095) (addr (aget b 0)))
+          ^{:line 554} cp (aget (.-code s) k)]
+        (when (== cp nil)
+          (set! cp (new sysPage))
+          (aset (.-code s) k cp))
+
+        (set! @f (lit fetched (bit-or (bit-and-not pc 4095) 1) (.-Gen (.-AS (.-c s))) b cp))
+        true))))
+
+
+
+(go/type walked "walked is a translation: the physical address, the level it ended at and what it permits, or the fault's status.\n" (struct
+    ^{:line 565 :tag uint64} pa ^uint64 level ^uint64 fsc
+    ^{:line 566 :tag uint64} desc ; the last descriptor; 0 with translation off
+    ^{:line 567 :tag bool} user ^bool ro ; AP[1], AP[2], the tables' limits in
+    ^{:line 568 :tag bool} uxn ^bool pxn ^bool wxn
+    ^{:line 569 :tag bool} flat ; translation off
+    ^{:line 570 :tag bool} bad)) ; a fault, whatever its status: an address too wide at level 0 has the status 0
+
+
+
+^{:go/end 584} (go/method can "can is what the view may do there: read, write, execute.\n" ^{:tag (array 3 bool)} [^{:tag (* walked)} w ^int v]
+  (when (.-flat w)
+    (return (lit (array 3 bool) true true true)))
+
+  (when (== v viewEL0)
+    (let [wr (and (.-user w) (not (.-ro w)))]
+      (return (lit (array 3 bool) (.-user w) wr (and (not (.-uxn w)) (not (and (.-wxn w) wr)))))))
+
+  (let [open (not (and (.-user w) (== v viewPAN)))]
+    (lit (array 3 bool) open (and open (not (.-ro w))) (and (not (.-pxn w)) (not (and (.-user w) (not (.-ro w)))) (not (and (.-wxn w) (not (.-ro w))))))))
+
+
+(go/const ^{:val 281474976706560} outMask 281474976706560) ; bits 47 to 12
+
+
+^{:go/end 592} (go/method outBits "outBits is the width of a physical address: the kernel's choice (TCR_EL1.IPS), no more than the processor's.\n" ^uint [^{:tag (* Sys)} s]
+  (let [own (bit-and (aget (.-ID s) SysMMFR0) 15)]
+    (aget (lit (array 8 uint) 32 36 40 42 44 48 48 48) (bit-and (min (bit-and (>> (.-TCR s) 32) 7) own) 7))))
+
+
+
+^{:go/end 667} (go/method walk "walk translates va by the tables, no permission asked.\n" ^walked [^{:tag (* Sys)} s ^uint64 va]
+  (when (== (bit-and (.-SCTLR s) 1) 0)
+    (return (lit walked :pa va :flat true)))
+
+  (let [(values ^uint64 tsz ^uint64 tg ^uint64 epd ^uint64 tbi) (zero uint64)
+      ^{:line 600} base (.-TTBR0 s)
+      ^{:line 601} hi (== (bit-and (>> va 55) 1) 1)]
+    (if hi
+      (set! (values tsz epd tg tbi base) (values (bit-and (>> (.-TCR s) 16) 63) (bit-and (>> (.-TCR s) 23) 1) (bit-xor (bit-and (>> (.-TCR s) 30) 3) 2) (bit-and (>> (.-TCR s) 38) 1) (.-TTBR1 s)))
+
+      (set! (values tsz epd tg tbi) (values (bit-and (.-TCR s) 63) (bit-and (>> (.-TCR s) 7) 1) (bit-and (>> (.-TCR s) 14) 3) (bit-and (>> (.-TCR s) 37) 1))))
+
+    (let [n (conv uint (- 64 tsz))
+        ^{:line 608} top va]
+      (when (== tbi 1)
+        (set! top (conv uint64 (>> (conv int64 (<< va 8)) 8))))
+
+      (when [want (>> (conv int64 top) n)] (or (and hi (!= want -1)) (and (not hi) (!= want 0)) (== epd 1))
+        (return (lit walked :fsc 4 :bad true)))
+
+      (when (!= tg 0)
+        (.Stop s (fmt/Sprintf "translation of %#x by pages that are not 4 KiB (TCR %#x)" va (.-TCR s)))
+        (return (lit walked :fsc 4 :bad true)))
+
+      (let [level (conv uint64 (- 4 (/ (- n 4) 9)))
+          ^{:line 620} sh (conv uint (- 39 (* 9 level)))
+          ^{:line 621} size (<< (conv uint64 8) (- n sh))
+          ^{:line 622} table (bit-and-not (bit-and base 281474976710654) (- size 1))
+          ^{:line 623} idx (bit-and (>> va sh) (- ^uint64 (<< 1 (- n sh)) 1))
+          ^{:line 624} r (lit walked :wxn (== (bit-and (>> (.-SCTLR s) 19) 1) 1))
+          ^{:line 625} wide (.outBits s)]
+        (when (!= (>> table wide) 0)
+          (return (lit walked :bad true)))
+
+        (let [(values ^bool noUser ^bool ro) (zero bool)]
+          (while true
+            (let [p (.Page (.-Board s) (bit-and-not table 4095))]
+              (when (== p nil)
+                (.Stop s (fmt/Sprintf "a translation table at physical %#x, no memory, for %#x" table va))
+                (return (lit walked :fsc 4 :bad true)))
+
+              (let [d (.Uint64 binary/LittleEndian (subslice p (+ (bit-and table 4095) (* idx 8))))]
+                (when (or (== (bit-and d 1) 0) (and (== (bit-and d 2) 0) ^:go/paren (or (== level 0) (== level 3))))
+                  (set! (values (.-fsc r) (.-bad r)) (values (+ 4 level) true))
+                  (return r))
+
+                (when (or (== (bit-and d 2) 0) (== level 3))
+                  (set! (values (.-level r) (.-desc r)) (values level d))
+                  (when (== (bit-and (>> d 10) 1) 0)
+                    (set! (values (.-fsc r) (.-bad r)) (values (+ 8 level) true))
+                    (return r))
+
+                  (let [in (- (<< (conv uint64 1) sh) 1)]
+                    (when (!= (>> (bit-and d outMask) wide) 0)
+                      (set! (values (.-fsc r) (.-bad r)) (values level true))
+                      (return r))
+
+                    (set! (.-pa r) (bit-or (bit-and-not (bit-and d outMask) in) (bit-and va in)))
+                    (set! (values (.-user r) (.-ro r)) (values (and (== (bit-and (>> d 6) 1) 1) (not noUser)) (or (== (bit-and (>> d 7) 1) 1) ro)))
+                    (set! (values (.-pxn r) (.-uxn r)) (values (or (.-pxn r) (== (bit-and (>> d 53) 1) 1)) (or (.-uxn r) (== (bit-and (>> d 54) 1) 1))))
+                    (return r)))
+
+                (set! (values (.-pxn r) (.-uxn r)) (values (or (.-pxn r) (== (bit-and (>> d 59) 1) 1)) (or (.-uxn r) (== (bit-and (>> d 60) 1) 1))))
+                (set! (values noUser ro) (values (or noUser (== (bit-and (>> d 61) 1) 1)) (or ro (== (bit-and (>> d 62) 1) 1))))
+                (when [(set! table (bit-and d outMask))] (!= (>> table wide) 0)
+                  (set! (values (.-fsc r) (.-bad r)) (values level true))
+                  (return r))
+
+                (inc! level)
+                (set! sh - 9)
+                (set! idx (bit-and (>> va sh) 511))))))))))
+
+
+
+
+(go/type view "view is emu's Pager of one view of memory.\n" (struct
+    ^{:line 671 :tag (* Sys)} s
+    ^{:line 672 :tag int} v))
+
+
+(go/const ^{:val 50448} sysMAIR (bit-or (<< 3 14) (<< 10 7) (<< 2 3)))
+
+
+(go/method device "device tells whether data at the translation is a device's: with translation off all of it, else by the page's attribute (a Device type: the upper four bits 0).\n" ^bool [^{:tag (* Sys)} s ^{:tag (* walked)} w]
+  (or (.-flat w) (== (bit-and (>> (aget (.-plain s) sysMAIR) (+ 4 (* 8 (bit-and (>> (.-desc w) 2) 7)))) 15) 0)))
+
+
+(go/method rough "rough tells whether the processor refuses the access to total bytes there because it isn't aligned (asked only for such a one, and for dc zva, whose n is 0):\nSCTLR_EL1.A asks it of every access; a device's memory always does. A translation that fails is told as its own fault, by the access itself.\n" ^bool [^{:tag (* Sys)} s ^uint64 at ^uint64 n ^uint64 total]
+  (when (and (!= n 0) (!= (bit-and (.-SCTLR s) 2) 0))
+    (return true))
+
+  (let [as (.-AS (.-c s))]
+    (when (or (!= (.-smoothAS s) as) (!= (.-smoothGen s) (.-Gen as)))
+      (set! (values (.-smoothAS s) (.-smoothGen s) (.-smooth s)) (values as (.-Gen as) (lit (array 16 uint64)))))
+
+    (range [_ p (lit (array 2 uint64) (bit-and-not at 4095) (bit-and-not (- (+ at total) 1) 4095))]
+      (let [e (addr (aget (.-smooth s) (bit-and (>> p 12) 15)))]
+        (when (== @e (+ p 1))
+          (continue))
+
+        (let [w (.walk s p)]
+          (when (.-bad w)
+            (return false))
+
+          (when (.device s (addr w))
+            (return true))
+
+          (set! @e (+ p 1))))))
+
+  false)
+
+
+^{:go/end 710} (go/method Page [^{:tag (* view)} v ^uint64 addr ^uint8 kind] :results [^{:tag (slice byte)} b ^uint8 perm ^bool dev]
+  (let [s (.-s v)
+      ^{:line 677} w (.walk s addr)]
+    (when (.-bad w)
+      (set! (.-fsc s) (.-fsc w))
+      (return nil 0 false))
+
+    (let [can (.can w (.-v v))
+        ^{:line 683} k 0]
+      (when (== kind emu/FaultWrite)
+        (set! k 1))
+
+      (when (and (!= (bit-and (.-debug s) onWatch) 0) (aget can k) (.watching s addr)) ; such a page never comes into the TLB: each access is asked for, by its address
+        (set! (.-watched s) (.watch s addr (== k 1)))
+        (return nil 0 (not (.-watched s))))
+
+      (when (not (aget can k))
+        (set! (.-fsc s) (+ 12 (.-level w)))
+        (when (or (== k 1) (not (aget can 2)))
+          (return nil 0 false)))
+
+
+      (when [(set! b (.Page (.-Board s) (bit-and-not (.-pa w) 4095)))] (== b nil)
+        (when (not (.Device (.-Board s) (.-pa w)))
+          (.Stop s (fmt/Sprintf "the access at %#x to %#x: nothing is at physical %#x" (.-PC (.-c s)) addr (.-pa w)))
+          (return nil 0 false))
+
+        (return nil 0 (aget can k)))
+
+      (range [i p (lit (array 3 uint8) emu/PermR emu/PermW emu/PermX)]
+        (when (aget can i)
+          (set! perm bit-or p)))
+
+
+      (return b perm false))))
+
+
+^{:go/end 721} (go/method Load [^{:tag (* view)} v ^uint64 addr ^int size] :results [^uint64 x]
+  (let [pa (.-pa (.walk (.-s v) addr))]
+    (when [b (.Page (.-Board (.-s v)) (bit-and-not pa 4095))] (!= b nil) ; a page with a watchpoint
+      (range [i size]
+        (set! x bit-or (<< (conv uint64 (aget b (+ (bit-and pa 4095) (conv uint64 i)))) (* 8 i))))
+
+      (return x))
+
+    (.Load (.-Board (.-s v)) pa size)))
+
+
+^{:go/end 732} (go/method Store [^{:tag (* view)} v ^uint64 addr ^int size ^uint64 x]
+  (let [pa (.-pa (.walk (.-s v) addr))]
+    (when [b (.Page (.-Board (.-s v)) (bit-and-not pa 4095))] (!= b nil)
+      (range [i size]
+        (aset b (+ (bit-and pa 4095) (conv uint64 i)) (conv byte (>> x (* 8 i)))))
+
+      (return))
+
+    (.Store (.-Board (.-s v)) pa size x)))
+
+
+
+^{:go/end 735} (go/method Settle "Settle takes the interrupt that waits, if one does, as the next SysStep would before its instruction; false when the machine has stopped.\n" ^bool [^{:tag (* Sys)} s] (or (< (.-Steps (.-c s)) (.-at s)) (.attend s)))
+
+
+^{:go/end 744} (go/method Taken "Taken is how many exceptions were taken, interrupts apart.\n" ^uint64 [^{:tag (* Sys)} s]
+  (let [^uint64 n (zero uint64)]
+    (range [_ k (subslice (.-Exceptions s) _ 64)]
+      (set! n + k))
+
+    ^{:line 743} n))
+
+
+
+^{:go/end 747} (go/method State "State is the general registers, the stack pointer in use, PC and PSTATE (with the level and the stack pointer's choice).\n" [^{:tag (* Sys)} s] :results [^{:tag (array 32 uint64)} x ^uint64 pc ^uint64 pstate] (return (.-X (.-c s)) (.-PC (.-c s)) (.pstate s)))

@@ -4,20 +4,26 @@
    statement list enclosing both into that list (cgo.ae's flatten-into-blocks): `for (init; c; step) S` as init,
    `top: if !c { goto brk }`, S (its own breaks `goto brk`, its continues `goto cont`), `cont: step`, `goto top`, `brk:`; a
    while's the same, a do-while's its `for {}`'s. A loop whose init declares its variable stays machine (declares; Go's for
-   would own it). The torture tests' shapes: 20040704-1 (into a loop of a false condition), pr77766 (into nested loops),
+   would own it). The shapes: into a loop of a false condition (own); the torture tests' pr77766 (into nested loops),
    vla-dealloc-1, pr38051. Machine before 822 (census :goto-into-block), plain after but declares. The raiser's fault
    open-loop (cgo-controls: an opened loop's breaks kept) breaks it. */
 #include <stdio.h>
 
-/* into a loop of a false condition (20040704-1) */
-static int false_loop(void) {
-  int r = 1;
+/* into a loop of a false condition, by two labels that share its body */
+static int stove(int from, int door) {
+  if (door)
+    goto half;
+  goto whole;
   for (; 0;) {
-    r = 99;
-  label:
-    return r + 1;
+  whole:
+    from += 20;
+  half:
+    from *= 3;
+    if (from < 100)
+      continue;
+    from--;
   }
-  goto label;
+  return from;
 }
 
 /* into a while's body, mid-iteration */
@@ -101,7 +107,7 @@ static int declares(int n) {
 }
 
 int main(void) {
-  printf("false_loop %d into_while %d %d\n", false_loop(), into_while(3), into_while(1));
+  printf("stove %d %d %d into_while %d %d\n", stove(4, 0), stove(4, 1), stove(50, 1), into_while(3), into_while(1));
   printf("into_for %d %d into_do %d %d\n", into_for(2), into_for(5), into_do(3), into_do(1));
   printf("declares %d\n", declares(1));
   return 0;

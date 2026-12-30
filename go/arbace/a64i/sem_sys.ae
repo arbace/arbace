@@ -1,0 +1,653 @@
+(in-ns 'go.arbace.a64i) (go/file "sem_sys.go" :imports [
+
+    ^{:line 3} [fmt "fmt"]])
+
+;; The instructions only a kernel has, or that mean something else under one (doc/asm/KERNEL-EMU-SURVEY.md §8).
+
+
+(go/const "The supervisor's operations, past a64i's own.\n"
+  ^{:line 9} [^{:tag Op :val 128} opSysCall (+ OpSYS 1 iota)] ; Imm: the immediate; Imm2: 1 svc, 2 hvc, 3 smc
+  ^{:line 10} [^{:val 129} opSysBRK]
+  ^{:line 11} [^{:val 130} opSysERET]
+  ^{:line 12} [^{:val 131} opSysWait] ; wfi
+  ^{:line 13} [^{:val 132} opSysMSRI] ; msr PSTATE's field, #Imm: Sys op1<<3|op2
+  ^{:line 14} [^{:val 133} opSysOp] ; sys: tlbi, at, dc, ic: Sys as a register's encoding
+  ^{:line 15} [^{:val 134} opSysMSR]
+  ^{:line 16} [^{:val 135} opSysMRS])
+
+
+^{:go/end 19} (go/func encReg ^uint32 [^uint32 op0 ^uint32 op1 ^uint32 crn ^uint32 crm ^uint32 op2] (bit-or (<< op0 14) (<< op1 11) (<< crn 7) (<< crm 3) op2))
+
+
+(go/const "The system registers with a meaning here, by encoding.\n"
+  ^{:line 23} [^{:val 49152} SysMIDR1 (<< 3 14)]
+  ^{:line 24} [^{:val 49208} SysMMFR0 (bit-or (<< 3 14) (<< 7 3))]
+  ^{:line 25} [^{:val 49209} SysMMFR1 (bit-or (<< 3 14) (<< 7 3) 1)]
+  ^{:line 26} [^{:val 49157} sysMPIDR (bit-or (<< 3 14) 5)]
+  ^{:line 27} [^{:val 49280} sysSCTLR (bit-or (<< 3 14) (<< 1 7))]
+  ^{:line 28} [^{:val 49282} sysCPACR (bit-or (<< 3 14) (<< 1 7) 2)]
+  ^{:line 29} [^{:val 49408} sysTTBR0 (bit-or (<< 3 14) (<< 2 7))]
+  ^{:line 30} [^{:val 49409} sysTTBR1 (bit-or (<< 3 14) (<< 2 7) 1)]
+  ^{:line 31} [^{:val 49410} sysTCR (bit-or (<< 3 14) (<< 2 7) 2)]
+  ^{:line 32} [^{:val 49664} SysSPSR (bit-or (<< 3 14) (<< 4 7))]
+  ^{:line 33} [^{:val 49665} SysELR (bit-or (<< 3 14) (<< 4 7) 1)]
+  ^{:line 34} [^{:val 49672} sysSPEL0 (bit-or (<< 3 14) (<< 4 7) (<< 1 3))]
+  ^{:line 35} [^{:val 49680} sysSPSel (bit-or (<< 3 14) (<< 4 7) (<< 2 3))]
+  ^{:line 36} [^{:val 49682} sysCurEL (bit-or (<< 3 14) (<< 4 7) (<< 2 3) 2)]
+  ^{:line 37} [^{:val 49683} sysPAN (bit-or (<< 3 14) (<< 4 7) (<< 2 3) 3)]
+  ^{:line 38} [^{:val 49808} sysESR (bit-or (<< 3 14) (<< 5 7) (<< 2 3))]
+  ^{:line 39} [^{:val 49920} sysFAR (bit-or (<< 3 14) (<< 6 7))]
+  ^{:line 40} [^{:val 50080} sysPAR (bit-or (<< 3 14) (<< 7 7) (<< 4 3))]
+  ^{:line 41} [^{:val 50688} sysVBAR (bit-or (<< 3 14) (<< 12 7))]
+  ^{:line 42} [^{:val 50696} sysISR (bit-or (<< 3 14) (<< 12 7) (<< 1 3))]
+  ^{:line 43} [^{:val 50820} sysTPIDR1 (bit-or (<< 3 14) (<< 13 7) 4)]
+  ^{:line 44} [^{:val 50952} sysCNTKCTL (bit-or (<< 3 14) (<< 14 7) (<< 1 3))]
+  ^{:line 45} [^{:val 55825} sysDAIF (bit-or (<< 3 14) (<< 3 11) (<< 4 7) (<< 2 3) 1)]
+  ^{:line 46} [^{:val 57089} sysCNTPCT (bit-or (<< 3 14) (<< 3 11) (<< 14 7) 1)]
+  ^{:line 47} [^{:val 57104} sysCNTPTVAL (bit-or (<< 3 14) (<< 3 11) (<< 14 7) (<< 2 3))]
+  ^{:line 48} [^{:val 57112} sysCNTVTVAL (bit-or (<< 3 14) (<< 3 11) (<< 14 7) (<< 3 3))]
+  ^{:line 49} [^{:val 32786} sysMDSCR (bit-or (<< 2 14) (<< 2 3) 2)]
+  ^{:line 50} [^{:val 32900} sysOSLAR (bit-or (<< 2 14) (<< 1 7) 4)]
+  ^{:line 51} [^{:val 32908} sysOSLSR (bit-or (<< 2 14) (<< 1 7) (<< 1 3) 4)])
+
+
+
+(go/var ^{:doc "plainRegs hold what is written and do nothing here: the ones whose working is left out are checked by msr.\n"} plainRegs (lit (map uint32 string)
+    ^{:line 56} [(encReg 3 0 1 0 1) "actlr_el1"]
+    ^{:line 57} [(encReg 3 0 5 1 0) "afsr0_el1"]
+    ^{:line 58} [(encReg 3 0 5 1 1) "afsr1_el1"]
+    ^{:line 59} [(encReg 3 0 10 2 0) "mair_el1"]
+    ^{:line 60} [(encReg 3 0 10 3 0) "amair_el1"]
+    ^{:line 61} [(encReg 3 0 13 0 1) "contextidr_el1"]
+    ^{:line 62} [(encReg 3 2 0 0 0) "csselr_el1"]
+    ^{:line 63} [sysMDSCR "mdscr_el1"]
+    ^{:line 64} [(encReg 2 0 0 2 0) "mdccint_el1"]
+    ^{:line 65} [(encReg 2 0 1 0 4) "oslar_el1"]
+    ^{:line 66} [(encReg 2 0 1 3 4) "osdlr_el1"]))
+
+
+
+(go/var ^{:doc "regNames are the names of the others, for what is told.\n"} regNames (lit (map uint32 string) [sysSCTLR "sctlr_el1"] [sysCPACR "cpacr_el1"] [sysTTBR0 "ttbr0_el1"] [sysTTBR1 "ttbr1_el1"] [sysTCR "tcr_el1"] [SysSPSR "spsr_el1"]
+    ^{:line 71} [SysELR "elr_el1"] [sysSPEL0 "sp_el0"] [sysSPSel "spsel"] [sysCurEL "currentel"] [sysPAN "pan"] [sysESR "esr_el1"] [sysFAR "far_el1"] [sysPAR "par_el1"]
+    ^{:line 72} [sysVBAR "vbar_el1"] [sysISR "isr_el1"] [sysTPIDR1 "tpidr_el1"] [sysCNTKCTL "cntkctl_el1"] [sysDAIF "daif"] [sysCNTPCT "cntpct_el0"]
+    ^{:line 73} [sysCNTPTVAL "cntp_tval_el0"] [(+ sysCNTPTVAL 1) "cntp_ctl_el0"] [(+ sysCNTPTVAL 2) "cntp_cval_el0"]
+    ^{:line 74} [sysCNTVTVAL "cntv_tval_el0"] [(+ sysCNTVTVAL 1) "cntv_ctl_el0"] [(+ sysCNTVTVAL 2) "cntv_cval_el0"] [sysOSLSR "oslsr_el1"]
+    ^{:line 75} [SysCNTVCT "cntvct_el0"] [SysCNTFRQ "cntfrq_el0"] [SysCTR "ctr_el0"] [SysDCZID "dczid_el0"] [SysTPIDR "tpidr_el0"] [SysTPIDRRO "tpidrro_el0"]))
+
+
+^{:go/end 86} (go/func RegName "RegName is the register's name, or its encoding as the assemblers write it.\n" ^string [^uint32 r]
+  (when [n (aget regNames r)] (!= n "")
+    (return n))
+
+  (when [n (aget plainRegs r)] (!= n "")
+    (return n))
+
+  (fmt/Sprintf "s%d_%d_c%d_c%d_%d" (bit-and (>> r 14) 3) (bit-and (>> r 11) 7) (bit-and (>> r 7) 15) (bit-and (>> r 3) 15) (bit-and r 7)))
+
+
+
+^{:go/end 111} (go/method SysName "SysName is Name for a machine with a kernel's side.\n" ^string [^{:tag (* Inst)} in]
+  (switch (.-Op in)
+    (case [opSysCall]
+      (return (aget (lit (slice string) "" "svc" "hvc" "smc") (.-Imm2 in))))
+    (case [opSysBRK]
+      (return "brk"))
+    (case [opSysERET]
+      (return "eret"))
+    (case [opSysWait]
+      (return "wfi"))
+    (case [opSysMSRI]
+      (return (fmt/Sprintf "msr.imm op1=%d op2=%d" (>> (.-Sys in) 3) (bit-and (.-Sys in) 7))))
+    (case [opSysOp]
+      (return (+ "sys " (RegName (.-Sys in)))))
+    (case [opSysMSR]
+      (return (+ "msr " (RegName (.-Sys in)))))
+    (case [opSysMRS]
+      (return (+ "mrs " (RegName (.-Sys in)))))
+    (case [OpInvalid]
+      (return "undefined")))
+
+  (.Name in))
+
+
+
+^{:go/end 114} (go/func debugReg "debugReg is whether r is a breakpoint's or a watchpoint's value or control register.\n" ^bool [^uint32 r] (and (== (>> r 7) (<< 2 7)) (>= (bit-and r 7) 4)))
+
+
+^{:go/end 166} (go/func decodeSys "decodeSys is the word's instruction under a kernel, and its kind: the supervisor's own, else a64i's (Decode).\n" [^uint32 w ^uint64 pc] :results [Inst uint8 string]
+  (switch
+    (case [(== (>> w 24) 212)]
+      (let [(values opc ll imm) (values (bf w 23 21) (bf w 1 0) (conv int64 (bf w 20 5)))]
+        (switch
+          (case [(!= (bf w 4 2) 0)])
+          (case [(and (== opc 0) (!= ll 0))]
+            (return (lit Inst :Op opSysCall :Imm imm :Imm2 (conv int64 ll)) kSys ""))
+          (case [(and (== opc 1) (== ll 0))]
+            (return (lit Inst :Op opSysBRK :Imm imm) kSys "")))
+
+        (return (lit Inst) kBad undef))) ; hlt and dcps without a debugger too
+    (case [(== w 3600745440)]
+      (return (lit Inst :Op opSysERET) kSys ""))
+    (case [(== w 3573751935)]
+      (return (lit Inst :Op opSysWait) kSys ""))
+    (case [(== (>> w 22) 852)]
+      (let [(values l op0 op1 crn crm op2 rt) (values (bf w 21 21) (bf w 20 19) (bf w 18 16) (bf w 15 12) (bf w 11 8) (bf w 7 5) (conv uint8 (bf w 4 0)))
+          ^{:line 135} r (encReg op0 op1 crn crm op2)]
+        (switch
+          (case [(and (== op0 0) (== crn 4) (== l 0) (== rt 31) ^:go/paren (or (and (== op1 3) (>= op2 6)) (and (== op1 0) ^:go/paren (or (== op2 4) (== op2 5)))))]
+            (return (lit Inst :Op opSysMSRI :Sys (bit-or (<< op1 3) op2) :Imm (conv int64 crm)) kSys ""))
+          (case [(== op0 0)])
+          (case [(== op0 1)]
+            (when (== l 1)
+              (return (lit Inst) kBad undef))
+
+            (return (lit Inst :Op opSysOp :Sys r :Rd rt) kSys ""))
+          (case [(or (== r SysNZCV) (== r SysTPIDR))])
+          (case [(or (== r SysFPCR) (== r SysFPSR))]
+            (let [(values in why) (Decode w pc)]
+              (return in kFP why)))
+          (case [(== l 1)]
+            (return (lit Inst :Op opSysMRS :Sys r :Rd rt) kSys ""))
+          (default
+            (return (lit Inst :Op opSysMSR :Sys r :Rd rt) kSys ""))))))
+
+
+  (let [(values in why) (Decode w pc)
+      ^{:line 156} k (conv uint8 kPlain)]
+    (switch
+      (case [(!= why "")]
+        (set! k kBad))
+      (case [(or (isFPOp (.-Op in)) (.-Vreg in))]
+        (set! k kFP))
+      (case [(and (== (bf w 29 24) 56) (== (bf w 21 21) 0) (== (bf w 11 10) 2))]
+        (set! k kUnpriv)))
+
+    (return in k why)))
+
+
+
+^{:go/end 175} (go/method trap "trap is an access EL0 is not given, told by the register's encoding (EC 0x18).\n" [^{:tag (* Sys)} s ^uint32 r ^uint8 rt ^bool read ^uint64 pc]
+  (let [iss (bit-or (<< (conv uint64 (bit-and (>> r 14) 3)) 20) (<< (conv uint64 (bit-and r 7)) 17) (<< (conv uint64 (bit-and (>> r 11) 7)) 14) (<< (conv uint64 (bit-and (>> r 7) 15)) 10) (<< (conv uint64 rt) 5) (<< (conv uint64 (bit-and (>> r 3) 15)) 1))]
+    (when read
+      (set! iss bit-or 1))
+
+    (.sync s ecSys iss pc)))
+
+
+
+^{:go/end 239} (go/method exec "exec is the supervisor's own instructions.\n" [^{:tag (* Sys)} s ^{:tag (* Inst)} in ^uint64 pc]
+  (let [c (.-c s)
+      ^{:line 180} next (+ pc 4)]
+    (switch (.-Op in)
+      (case [opSysCall]
+        (switch
+          (case [(== (.-Imm2 in) 1)]
+            (set! (.-used s) + aCall)
+            (.sync s ecSVC (conv uint64 (.-Imm in)) next)
+            (return))
+          (case [(and (== (.-Imm2 in) 2) (== (.-EL s) 1))]
+            (.Call (.-Board s) c))
+          (default ; smc without EL3 too
+            (.undefined s pc)
+            (return))))
+
+      (case [opSysBRK]
+        (.sync s ecBRK (conv uint64 (.-Imm in)) pc)
+        (return))
+      (case [opSysERET]
+        (when (== (.-EL s) 0)
+          (.undefined s pc)
+          (return))
+
+        (.eret s pc)
+        (return))
+      (case [opSysWait]
+        (when (and (== (.-EL s) 0) (== (bit-and (>> (.-SCTLR s) 16) 1) 0))
+          (.sync s ecWFx 31457280 pc)
+          (return))
+
+        (set! (.-PC c) next)
+        (.Wait s)
+        (return))
+      (case [opSysMSRI]
+        (when (not (.msrImm s in pc))
+          (return)))
+
+      (case [opSysOp]
+        (set! (.-PC c) next)
+        (.sysOp s in pc)
+        (return))
+      (case [opSysMRS]
+        (let [(values v ok) (.mrs s in pc)]
+          (when (not ok)
+            (return))
+
+          (when (!= (.-OnReg s) nil)
+            ((.-OnReg s) (.-Sys in) v false))
+
+          (.set c (.-Rd in) v true false)))
+      (case [opSysMSR]
+        (let [v (.reg c (.-Rd in) false)]
+          (when (!= (.-OnReg s) nil)
+            ((.-OnReg s) (.-Sys in) v true))
+
+          (when (not (.msr s in v pc))
+            (return)))))
+
+
+    (set! (.-PC c) next)))
+
+
+(go/method target "target is where a branch to the address leads: the tag, where TCR_EL1 lets the half have one (TBI), is no part of the program counter, which has bit 55 there.\n" ^uint64 [^{:tag (* Sys)} s ^uint64 a]
+  (let [bit (conv uint 37)]
+    (when (!= (bit-and (>> a 55) 1) 0)
+      (set! bit 38))
+
+    (when (== (bit-and (>> (.-TCR s) bit) 1) 0)
+      (return a))
+
+    (conv uint64 (>> (conv int64 (<< a 8)) 8))))
+
+
+^{:go/end 257} (go/method eret [^{:tag (* Sys)} s ^uint64 pc]
+  (let [c (.-c s)
+      ^{:line 243} v (.-SPSR s)
+      ^{:line 244} m (bit-and v 31)]
+    (when (or (and (!= m 0) (!= m 4) (!= m 5)) (!= (bit-and (>> v 20) 1) 0))
+      (.Stop s (fmt/Sprintf "eret at %#x to a state that is not here: SPSR_EL1 %#x" pc v))
+      (return))
+
+    (.SetNZCV c v)
+    (set! (values (.-DIT c) (.-SSBS c)) (values (and (.-hasDIT s) (== (bit-and (>> v 24) 1) 1)) (and (.-hasSSBS s) (== (bit-and (>> v 12) 1) 1))))
+    (set! (values (.-DAIF s) (.-PAN s)) (values (bit-and v 960) (and (.-hasPAN s) (== (bit-and (>> v 22) 1) 1))))
+    (.level s (conv uint8 (>> m 2)) (conv uint8 (bit-and m 1)))
+    (set! (.-SS s) (and (!= (bit-and (.-debug s) onStep) 0) (== (bit-and (>> v 21) 1) 1)))
+    (set! (.-PC c) (.target s (.-ELR s)))
+    (set! (.-exclValid c) false)
+    (set! (.-at s) 0)))
+
+
+^{:go/end 288} (go/method msrImm ^bool [^{:tag (* Sys)} s ^{:tag (* Inst)} in ^uint64 pc]
+  ^{:go/breaks [4]} (let [imm (conv uint64 (.-Imm in))]
+    (switch (.-Sys in)
+      (case [(bit-or (<< 3 3) 6) (bit-or (<< 3 3) 7)]
+        (when (and (== (.-EL s) 0) (== (bit-and (>> (.-SCTLR s) 9) 1) 0))
+          (.trap s (encReg 0 3 4 (conv uint32 imm) (bit-and (.-Sys in) 7)) 31 false pc)
+          (return false))
+
+        (if (== (bit-and (.-Sys in) 7) 6)
+          (set! (.-DAIF s) bit-or (<< imm 6))
+          (do
+            (set! (.-DAIF s) bit-and-not (<< imm 6))
+            (set! (.-at s) 0)))
+
+        (return true))
+      (case [5]
+        (when (== (.-EL s) 1)
+          (.level s 1 (conv uint8 (bit-and imm 1)))
+          (return true)))
+
+      (case [4]
+        (when (and (== (.-EL s) 1) (.-hasPAN s))
+          (set! (.-PAN s) (== (bit-and imm 1) 1))
+          (.setView s)
+          (return true))))
+
+
+    (.undefined s pc)
+    false))
+
+
+
+^{:go/end 336} (go/method sysOp "sysOp is sys: the TLB's, the caches' and the translation's instructions. PC is the next instruction's already.\n" [^{:tag (* Sys)} s ^{:tag (* Inst)} in ^uint64 pc]
+  (let [c (.-c s)
+      (values op1 crn crm op2) (values (bit-and (>> (.-Sys in) 11) 7) (bit-and (>> (.-Sys in) 7) 15) (bit-and (>> (.-Sys in) 3) 15) (bit-and (.-Sys in) 7))
+      ^{:line 294} x (.reg c (.-Rd in) false)]
+    (switch
+      (case [(and (== op1 3) (== crn 7))] ; a program's too
+        (let [bit (conv uint 26)] ; UCI
+          (when (and (== op2 1) (== crm 4))
+            (set! bit 14)) ; DZE
+
+          (when (or (!= op2 1) (== (aget sysOpNames crm) "") (== crm 12) (== crm 13))
+            (break))
+
+          (when (and (== (.-EL s) 0) (== (bit-and (>> (.-SCTLR s) bit) 1) 0))
+            (.trap s (.-Sys in) (.-Rd in) false pc)
+            (return))
+
+          (when (== crm 4)
+            (let [z (lit Inst :Op OpSYS :Rd (.-Rd in) :Sys 4)]
+              (when [(.sysOp c (addr z))] (.-Done c)
+                (set! (.-PC c) pc))
+
+              (return)))
+
+          (.maintain s x pc)
+          (return)))
+      (case [(== (.-EL s) 0)])
+      (case [(and (== op1 0) (== crn 7) (<= op2 3) (== crm 8))]
+        (.at1 s x op2)
+        (return))
+      (case [(and (== op1 0) (== crn 7) ^:go/paren (or (== crm 1) (== crm 5)) (== op2 0))] ; ic iallu, iallis
+        (return))
+      (case [(and (== op1 0) (== crn 7) (== crm 6) (== op2 1))] ; dc ivac, which may drop what was written: it asks for the right to write
+        (when [w (.walk s x)] (and (not (.-bad w)) (not (aget (.can w (.-view s)) 1)))
+          (.abort s ecData (bit-or 320 12 (.-level w)) x pc)
+          (return))
+
+        (.maintain s x pc)
+        (return))
+      (case [(and (== op1 0) (== crn 7) ^:go/paren (or (== crm 6) (== crm 10) (== crm 14)) (== op2 2))] ; dc isw, csw, cisw
+        (return))
+      (case [(and (== op1 0) (== crn 8) ^:go/paren (or (== crm 3) (== crm 7)) ^:go/paren (or (<= op2 3) (== op2 5) (== op2 7)))] ; tlbi
+        (.flush s)
+        (when (== crm 3) ; is: every processor's
+          (range [_ p (.-Peers s)]
+            (.flush p)))
+
+        (return))
+      (default
+        (.Stop s (fmt/Sprintf "the instruction at %#x: sys %s" pc (RegName (.-Sys in))))
+        (return)))
+
+    (.undefined s pc)))
+
+
+
+^{:go/end 347} (go/method maintain "maintain is a cache's maintenance by address: nothing here, but it faults where the address does not translate.\n" [^{:tag (* Sys)} s ^uint64 x ^uint64 pc]
+  (let [w (.walk s x)]
+    (when (and (not (.-bad w)) (== (.-EL s) 0) (not (aget (.can w viewEL0) 0)))
+      (set! (values (.-fsc w) (.-bad w)) (values (+ 12 (.-level w)) true)))
+
+    (when (and (.-bad w) (not (.-stopped s)))
+      (.abort s ecData (bit-or 320 (.-fsc w)) x pc))))
+
+
+
+
+^{:go/end 367} (go/method at1 "at1 is at s1e1r, s1e1w, s1e0r, s1e0w: the translation into PAR_EL1.\n" [^{:tag (* Sys)} s ^uint64 x ^uint32 op2]
+  (let [w (.walk s x)
+      ^{:line 352} v viewEL1]
+    (when (>= op2 2)
+      (set! v viewEL0))
+
+    (when (and (not (.-bad w)) (not (aget (.can w v) (bit-and op2 1))))
+      (set! (values (.-fsc w) (.-bad w)) (values (+ 12 (.-level w)) true)))
+
+    (when (.-bad w)
+      (set! (.-PAR s) (bit-or (<< 1 11) (<< (.-fsc w) 1) 1))
+      (return))
+
+    (set! (.-PAR s) (bit-or (bit-and (.-pa w) outMask) (<< 1 11) (<< 1 9))) ; NS, unknown by the manual outside the secure state: one, as the reference has it
+    (when (not (.-flat w))
+      (set! (.-PAR s) bit-or (bit-or (<< (bit-and (>> (aget (.-plain s) (encReg 3 0 10 2 0)) (* (bit-and (>> (.-desc w) 2) 7) 8)) 255) 56) (<< (bit-and (>> (.-desc w) 8) 3) 7))))))
+
+
+
+
+^{:go/end 464} (go/method mrs "mrs is the register's value; false when that was an exception.\n" [^{:tag (* Sys)} s ^{:tag (* Inst)} in ^uint64 pc] :results [uint64 bool]
+  (let [r (.-Sys in)]
+    (when (and (== (.-EL s) 0) (not (.userReg s in true pc)))
+      (return 0 false))
+
+    (let [c (.-c s)]
+      (switch r
+        (case [sysSCTLR]
+          (return (.-SCTLR s) true))
+        (case [sysCPACR]
+          (return (.-CPACR s) true))
+        (case [sysTTBR0]
+          (return (.-TTBR0 s) true))
+        (case [sysTTBR1]
+          (return (.-TTBR1 s) true))
+        (case [sysTCR]
+          (return (.-TCR s) true))
+        (case [SysSPSR]
+          (return (.-SPSR s) true))
+        (case [SysELR]
+          (return (.-ELR s) true))
+        (case [sysSPEL0]
+          (when (== (.-SPSel s) 1)
+            (return (.spEL0 s) true))
+
+          (.undefined s pc)
+          (return 0 false))
+        (case [sysSPSel]
+          (return (conv uint64 (.-SPSel s)) true))
+        (case [sysCurEL]
+          (return (<< (conv uint64 (.-EL s)) 2) true))
+        (case [sysESR]
+          (return (.-ESR s) true))
+        (case [sysFAR]
+          (return (.-FAR s) true))
+        (case [sysPAR]
+          (return (.-PAR s) true))
+        (case [sysVBAR]
+          (return (.-VBAR s) true))
+        (case [sysISR]
+          (.timers s)
+          (when (.IRQ (.-Board s))
+            (return 128 true))
+
+          (return 0 true))
+        (case [sysTPIDR1]
+          (return (.-TPIDR1 s) true))
+        (case [SysTPIDRRO]
+          (return (.-TPIDRRO s) true))
+        (case [sysCNTKCTL]
+          (return (.-CNTKCTL s) true))
+        (case [sysDAIF]
+          (return (.-DAIF s) true))
+        (case [SysCNTVCT sysCNTPCT]
+          (.Ask s)
+          (return (.Count s) true))
+        (case [sysCNTVTVAL sysCNTPTVAL]
+          (.Ask s)
+          (return (bit-and (- (.-cval (.timerOf s r)) (.Count s)) 4294967295) true))
+        (case [(+ sysCNTVTVAL 1) (+ sysCNTPTVAL 1)]
+          (.Ask s)
+          (let [t (.timerOf s r)
+              ^{:line 432} v (.-ctl t)]
+            (when (and (== (bit-and v 1) 1) (>= (.Count s) (.-cval t)))
+              (set! v bit-or 4))
+
+            (return v true)))
+        (case [(+ sysCNTVTVAL 2) (+ sysCNTPTVAL 2)]
+          (return (.-cval (.timerOf s r)) true))
+        (case [sysOSLSR]
+          (return (bit-or 8 (<< (bit-and (aget (.-plain s) (encReg 2 0 1 0 4)) 1) 1)) true))
+        (case [sysPAN]
+          (when (.-hasPAN s)
+            (return (bit-and (.pstate s) (<< 1 22)) true)))
+
+        (case [SysDIT SysSSBS]
+          (when (and (.-hasDIT s) (== r SysDIT))
+            (return (.pstateBit c (.-DIT c) 24) true))
+
+          (when (and (== (bit-and (>> (aget (.-ID s) idPFR1) 4) 15) 2) (== r SysSSBS))
+            (return (.pstateBit c (.-SSBS c) 12) true))))
+
+
+      (when [(values v ok) (aget (.-ID s) r)] ok
+        (return v true))
+
+      (when (and (== (>> r 7) (<< 3 7)) (>= (bit-and (>> r 3) 15) 1) (<= (bit-and (>> r 3) 15) 7)) ; the ID registers' space: what the table has not reads as zero
+        (return 0 true))
+
+      (when [(values _ ok) (aget plainRegs r)] (or ok (debugReg r))
+        (return (aget (.-plain s) r) true))
+
+      (.Stop s (fmt/Sprintf "mrs at %#x: the register %s is not modelled" pc (RegName r)))
+      (return 0 false))))
+
+
+^{:go/breaks [[4 470]] :go/end 471} (go/method pstateBit ^uint64 [^{:tag (* CPU)} c ^bool b ^uint n]
+  (when b
+    (return ^uint64 (<< 1 n)))
+
+  0)
+
+
+^{:go/end 478} (go/method timerOf ^{:tag (* timer)} [^{:tag (* Sys)} s ^uint32 r]
+  (when (== (bit-and (>> r 3) 15) 3)
+    (return (addr (aget (.-timer s) 0))))
+
+  (addr (aget (.-timer s) 1)))
+
+
+
+^{:go/end 513} (go/method userReg "userReg is whether EL0 may have the register; when not, the exception is taken.\n" ^bool [^{:tag (* Sys)} s ^{:tag (* Inst)} in ^bool read ^uint64 pc]
+  (let [r (.-Sys in)
+      ^{:line 483} may true]
+    (switch r
+      (case [SysCTR]
+        (set! may (== (bit-and (>> (.-SCTLR s) 15) 1) 1)))
+      (case [SysDCZID])
+      (case [sysDAIF]
+        (set! may (== (bit-and (>> (.-SCTLR s) 9) 1) 1)))
+      (case [SysTPIDRRO])
+      (case [SysCNTVCT]
+        (set! may (!= (bit-and (.-CNTKCTL s) 2) 0)))
+      (case [sysCNTPCT]
+        (set! may (!= (bit-and (.-CNTKCTL s) 1) 0)))
+      (case [SysCNTFRQ]
+        (set! may (!= (bit-and (.-CNTKCTL s) 3) 0)))
+      (case [sysCNTVTVAL (+ sysCNTVTVAL 1) (+ sysCNTVTVAL 2)]
+        (set! may (== (bit-and (>> (.-CNTKCTL s) 8) 1) 1)))
+      (case [sysCNTPTVAL (+ sysCNTPTVAL 1) (+ sysCNTPTVAL 2)]
+        (set! may (== (bit-and (>> (.-CNTKCTL s) 9) 1) 1)))
+      (default
+        (.undefined s pc)
+        (return false)))
+
+    (when (and (not read) ^:go/paren (or (== r SysCTR) (== r SysDCZID) (== r SysTPIDRRO) (== r SysCNTVCT) (== r sysCNTPCT) (== r SysCNTFRQ)))
+      (.undefined s pc)
+      (return false))
+
+    (when (not may)
+      (.trap s r (.-Rd in) read pc))
+
+    ^{:line 512} may))
+
+
+
+^{:go/end 632} (go/method msr "msr writes the register; false when that was an exception or the machine's stop.\n" ^bool [^{:tag (* Sys)} s ^{:tag (* Inst)} in ^uint64 v ^uint64 pc]
+  (let [r (.-Sys in)]
+    (when (and (== (.-EL s) 0) (not (.userReg s in false pc)))
+      (return false))
+
+    ^{:go/breaks [[3 631]]} (let [c (.-c s)]
+      (switch r
+        (case [sysSCTLR]
+          (when (!= (bit-and v (bit-or (<< 1 24) (<< 1 25))) 0)
+            (.Stop s (fmt/Sprintf "msr at %#x: big-endian data (SCTLR_EL1 %#x)" pc v))
+            (return false))
+
+          (when (not (.has s idPFR1 8 2)) ; no memory tags: their switches stay 0
+            (set! v bit-and-not (<< 127 37)))
+
+          (when (!= (bit-xor v (.-SCTLR s)) 0)
+            (set! (.-SCTLR s) v)
+            (.flush s)))
+
+        (case [sysCPACR]
+          (set! (.-CPACR s) (bit-and v (<< 3 20))))
+        (case [sysTTBR0]
+          (when (!= v (.-TTBR0 s))
+            (set! (.-TTBR0 s) v)
+            (.flush s)))
+
+        (case [sysTTBR1]
+          (when (!= v (.-TTBR1 s))
+            (set! (.-TTBR1 s) v)
+            (.flush s)))
+
+        (case [sysTCR]
+          (when (or (!= (bit-and (>> v 39) 3) 0) (!= (bit-and (>> v 59) 1) 0))
+            (.Stop s (fmt/Sprintf "msr at %#x: flags written by the walk, or 52 bits of address (TCR_EL1 %#x)" pc v))
+            (return false))
+
+          (set! (.-TCR s) v)
+          (.flush s))
+        (case [SysSPSR]
+          (set! (.-SPSR s) v))
+        (case [SysELR]
+          (set! (.-ELR s) v))
+        (case [sysSPEL0]
+          (when (== (.-SPSel s) 0)
+            (.undefined s pc)
+            (return false))
+
+          (.setSPEL0 s v))
+        (case [sysSPSel]
+          (.level s 1 (conv uint8 (bit-and v 1))))
+        (case [sysESR]
+          (set! (.-ESR s) v))
+        (case [sysFAR]
+          (set! (.-FAR s) v))
+        (case [sysPAR]
+          (set! (.-PAR s) v))
+        (case [sysVBAR]
+          (set! (.-VBAR s) (bit-and-not v 2047)))
+        (case [sysTPIDR1]
+          (set! (.-TPIDR1 s) v))
+        (case [SysTPIDRRO]
+          (set! (.-TPIDRRO s) v))
+        (case [sysCNTKCTL]
+          (set! (.-CNTKCTL s) v))
+        (case [sysDAIF]
+          (set! (.-DAIF s) (bit-and v 960))
+          (set! (.-at s) 0))
+        (case [sysCNTVTVAL sysCNTPTVAL]
+          (.Ask s)
+          (set! (.-cval (.timerOf s r)) (+ (.Count s) (conv uint64 (conv int64 (conv int32 v)))))
+          (set! (.-at s) 0))
+        (case [(+ sysCNTVTVAL 1) (+ sysCNTPTVAL 1)]
+          (.Ask s)
+          (set! (.-ctl (.timerOf s r)) (bit-and v 3))
+          (set! (.-at s) 0))
+        (case [(+ sysCNTVTVAL 2) (+ sysCNTPTVAL 2)]
+          (.Ask s)
+          (set! (.-cval (.timerOf s r)) v)
+          (set! (.-at s) 0))
+        (case [sysPAN]
+          (when (not (.-hasPAN s))
+            (.undefined s pc)
+            (return false))
+
+          (set! (.-PAN s) (== (bit-and (>> v 22) 1) 1))
+          (.setView s))
+        (case [SysDIT]
+          (when (not (.-hasDIT s))
+            (.undefined s pc)
+            (return false))
+
+          (set! (.-DIT c) (== (bit-and (>> v 24) 1) 1)))
+        (case [SysSSBS]
+          (when (not (.-hasSSBS s))
+            (.undefined s pc)
+            (return false))
+
+          (set! (.-SSBS c) (== (bit-and (>> v 12) 1) 1)))
+        (default
+          (when [(values _ ok) (aget plainRegs r)] (and (not ok) (not (debugReg r)))
+            (.Stop s (fmt/Sprintf "msr at %#x: the register %s is not modelled (%#x)" pc (RegName r) v))
+            (return false))
+
+          (when (or (and (== r sysMDSCR) (!= (bit-and (>> v 13) 1) 0)) (and (debugReg r) (== (bit-and v 1) 1) ^:go/paren (or (and (== (bit-and r 7) 5) (!= (bit-and (>> v 20) 15) 0)) (and (== (bit-and r 7) 7) (!= (bit-and (>> v 20) 1) 0)))))
+            (.Stop s (fmt/Sprintf "msr at %#x: the kernel's own debugging, or a linked breakpoint (%s %#x)" pc (RegName r) v))
+            (return false))
+
+          (aset (.-plain s) r v)
+          (when (== r sysMAIR)
+            (.flush s))
+
+          (when (== r sysMDSCR)
+            (set! (.-mdscr s) v))
+
+          (when (== (>> r 14) 2)
+            (.debugging s))))
+
+
+      true)))

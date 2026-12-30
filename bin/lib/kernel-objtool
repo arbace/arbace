@@ -1,0 +1,36 @@
+#!/bin/bash
+# The Linux kernel's objtool by Arbace, with the tool's own command line and in place, for a build that has it where tools/objtool/objtool would be (kbtf-1226; arbace.asm.objtool,
+# doc/asm/KERNEL-OBJTOOL-SURVEY.md §5.3). An object it refuses stays as it was and the exit is 1, by which make stops.
+# Usage: bin/lib/kernel-objtool OPTION... FILE.o          e.g. --hacks=jump_label --hacks=noinstr --static-call --uaccess FILE.o
+#        bin/lib/kernel-objtool --commands FILE           many command lines in one process, one a line without the tool's name, paths from here
+#        bin/lib/kernel-objtool --serve DIR N             one process for a whole build, N command lines at once, till `bin/lib/kernel-objtool --end DIR`: loading takes longer than most objects
+#   ARBACE_OBJTOOL_AT=DIR  in the build's environment: each call is asked of that process; DIR/ours.tsv has a line for each done, DIR/refused.tsv for each refused, why,
+#                          DIR/warned.tsv for each thing --uaccess and --noinstr find wrong, which the build is told too and goes on
+#   ARBACE_OBJTOOL_ELSE=EXE  with ARBACE_OBJTOOL_AT: what is refused goes to that program, the kernel's own, and its exit is the answer; without it the exit is 1
+#     for make: make ... objtool=bin/lib/kernel-objtool, an absolute path, which stands in every recipe then
+#   ARBACE_OBJTOOL_UNCHECKED  the checks the caller goes without, e.g. "--noabs": they write nothing and are not made here, so each is refused by name unless it stands here
+#   ARBACE_OBJTOOL_REFUSE_BARE=1  with --retpoline and --rethunk: an indirect branch or a return through no thunk is refused (off: not ruled, KO-D2)
+set -euo pipefail
+[ $# -gt 0 ] || { sed -n 's|^# Usage: ||p' "$0" >&2; exit 2; }
+case $1 in
+  --serve) at=${2:?a directory}; : "${3:?how many at once}"; mkdir -p "$at"; [ ! -e "$at/asked" ] || { echo "kernel-objtool: $at has served a build: a new one" >&2; exit 2; }
+    mkfifo "$at/asked"; echo $$ > "$at/pid"; set -- --serve "${3:?how many at once}"; exec <> "$at/asked" ;;
+  --end) echo end > "${2:?a directory}/asked"; exit ;;
+  *) at=${ARBACE_OBJTOOL_AT:-} ;;
+esac
+if [ -n "$at" ] && [ "$1" != --serve ]; then
+  answer=$at/answer.$$; lives() { kill -0 "$(cat "$at/pid")" 2>/dev/null || { echo "kernel-objtool: no process serves $at" >&2; rm -f "$answer"; exit 1; }; }
+  lives; mkfifo "$answer"; exec 4<> "$answer"
+  printf -v asked '%s\t' "$PWD" "$answer" "$@"; asked=${asked%?}
+  # (a pipe takes 4,096 bytes whole, whoever else writes)
+  [ ${#asked} -lt 4096 ] || { echo "kernel-objtool: a command line of ${#asked} bytes" >&2; rm -f "$answer"; exit 1; }
+  printf '%s\n' "$asked" > "$at/asked"
+  until read -r -t 10 code why <&4; do lives; done
+  if [ "$code" = 0 ]; then for ((; why > 0; why--)); do read -r said <&4; echo "${!#}: warning: objtool: $said" >&2; printf '%s\t%s\n' "$said" "${!#}" >> "$at/warned.tsv"; done; fi
+  rm -f "$answer"
+  [ "$code" != 0 ] || { printf '%s\n' "$*" >> "$at/ours.tsv"; exit 0; }
+  printf '%s\t%s\n' "$why" "$*" >> "$at/refused.tsv"
+  [ -n "${ARBACE_OBJTOOL_ELSE:-}" ] || { echo "kernel-objtool: $why" >&2; exit 1; }
+  exec "$ARBACE_OBJTOOL_ELSE" "$@"
+fi
+exec "$(cd "$(dirname "$(readlink -f "$0")")/../.." && pwd)/bin/repr-asm" objtool --as-tool "$@"

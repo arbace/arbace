@@ -1,0 +1,307 @@
+(ns arbace.asm.objcopy
+  "What a build does to a linked ELF file of x86-64 or AArch64 after the link, as GNU objcopy 2.45.1 does it (doc/core/KERNEL-LINK-SURVEY.md, KL2): every symbol and
+  chosen sections removed (-S, -R NAME), and the loaded bytes alone (-O binary); the same with
+  the symbols kept but those named (--strip-unneeded-symbol); a section's contents in a file of their own (--dump-section); and an object whose symbols all get a prefix
+  (--prefix-symbols; khost-1226). Written from binutils' manual, the ELF gABI and the files the pinned
+  objcopy writes; its source was not read (KL-D3). What isn't built is refused by name (ex-info, :objcopy/refused)."
+  (:require [arbace.asm.elf :as elf]
+            [arbace.asm.gld :as gld]
+            [arbace.asm.guard :as guard]
+            [arbace.asm.ldscript :as ls]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- refuse [cls what] (throw (ex-info (str what) {:objcopy/refused cls})))
+(defn- put! [^bytes b ^long at ^long v ^long n] (dotimes [i n] (aset-byte b (+ at i) (unchecked-byte (bit-shift-right v (* 8 i))))))
+(defn- alloc? [s] (not (zero? (bit-and (long (:flags s)) (long elf/SHF_ALLOC)))))
+
+(defn- linked
+  "The file read, one an executable link wrote, of one of the KINDS [CLASS MACHINE]."
+  [^bytes b kinds]
+  (let [o (elf/read-object b nil true) h (:header o)]
+    (when-not (and (contains? kinds [(:class h) (:machine h)]) (contains? #{2 3} (:type h)))
+      (refuse :input-kind (str "not a linked file of " (if (contains? kinds [1 3]) "x86-64, AArch64 or i386" "x86-64 or AArch64 (ELF64)"))))
+    o))
+
+(defn- symbol-entry [^bytes out ^long at names s & [c32]]
+  (let [info (bit-or (bit-shift-left (long (:bind s)) 4) (long (:type s))) nm (get (:at names) (:name s))]
+    (doseq [[d v k] (if c32 [[0 nm 4] [4 (:value s) 4] [8 (:size s) 4] [12 info 1] [13 (:other s) 1] [14 (:shndx s) 2]]
+                        [[0 nm 4] [4 info 1] [5 (:other s) 1] [6 (:shndx s) 2] [8 (:value s) 8] [16 (:size s) 8]])]
+      (put! out (+ at (long d)) (long v) (long k)))))
+
+(defn- no-contents? [s] (= elf/SHT_NOBITS (:type s)))
+(defn- names-held? "Whether the relocations S hold the names they say, INDEX as in goes-too?: not when what they are of goes." [index s] (some? (index (:info s 0))))
+(defn- names-any? "Whether there is a table of the symbols SYMS." [syms] (boolean (seq syms)))
+(defn- goes-too? "Whether the symbol S goes with its section: INDEX, where each section that stays went." [index s]
+  (let [x (long (:shndx s))] (and (< 0 x 0xff00) (nil? (index x)))))
+
+(defn- links-first
+  "The sections SECS as objcopy numbers them: a table of strings whose symbols (.dynsym, type 11) stand behind it goes behind them, and with them, in their order, the sections before them that name it.
+  An output script may put .dynstr first; by experiment (test/asm/gld/shared-plain)."
+  [secs]
+  (reduce (fn [acc s]
+            (let [there? (set (map :index acc)) by (filter #(= (:index s) (:link % 0)) secs) [before [symbols]] (split-with #(not= 11 (:type %)) by)]
+              (into acc (remove #(there? (:index %))) (if (and (= elf/SHT_STRTAB (:type s)) symbols (not (there? (:index symbols)))) (concat before [symbols s]) [s]))))
+          [] secs))
+
+(defn strip
+  "The file B without the sections whose names REMOVED (a predicate) says, and without its symbols and debugging sections, or, given DROP, only without those of the sections that go and
+  those whose names DROP says: sections in memory stay where they are, the others close up behind them, the tables of names are written anew."
+  ^bytes [^bytes b removed & [drop]]
+  (let [o (linked b #{[2 62] [2 183] [1 3]}) c32 (= 1 (aget b 4)) [ph-size sh-size sym-size1 ph-n wa] (if c32 [32 40 16 44 4] [56 64 24 56 8]) sh-size (long sh-size) wa (long wa) sym-size1 (long sym-size1)
+        head (+ (if c32 52 64) (* (long ph-size) (long (gld/u b ph-n 2)))) ; the headers in front, which stay
+        secs (rest (:sections o))
+        _ (doseq [s secs :when (and (removed (:name s)) (alloc? s))] (refuse :remove-loaded (str "the section " (:name s) " is in memory")))
+        rel? (fn [s] (contains? #{elf/SHT_RELA elf/SHT_REL} (:type s))) ; the relocations ld kept go with the symbols, or by their sections' names
+        _ (doseq [s secs :when (and drop (rel? s) (not (alloc? s)) (not (removed (:name s))))] (refuse :relocations (str "the relocations " (:name s))))
+        ;; the loader's relocations are in memory and stay; a section of them stands behind the names it goes by, or objcopy puts these before it (by experiment)
+        _ (doseq [s secs :when (and (alloc? s) (contains? #{elf/SHT_RELA elf/SHT_REL} (:type s)) (< (long (:index s)) (long (:link s 0))))] (refuse :order (str "the relocations " (:name s) " before their names")))
+        ;; objcopy lays a loaded segment out again when a section isn't as far into it in the file as in memory; an empty one may be further
+        ;; into it in the file (the kernel's .data..percpu; by experiment)
+        loads (filter #(= 1 (first %)) (gld/phdrs-of b))
+        _ (doseq [s secs :when (and (alloc? s) (not= elf/SHT_NOBITS (:type s)))
+                  :when (not-any? (fn [[_ _ off vaddr _ _ memsz]] (let [d (- (long (:addr s)) (long vaddr))] (and (<= 0 d (long memsz)) ((if (zero? (long (:size s))) <= =) d (- (long (:offset s)) (long off)))))) loads)]
+            (refuse :moved (str "the section " (:name s) " isn't where its segment's others put it")))
+        _ (doseq [[_ _ off vaddr _ _ memsz] loads :when (zero? (long memsz))] (refuse :moved (str "a loaded segment of nothing at " (gld/hex vaddr) ", which goes")))
+        gone #{elf/SHT_SYMTAB elf/SHT_STRTAB}
+        kept (links-first (remove #(or (removed (:name %)) (and (not (alloc? %)) (or (contains? gone (:type %)) (rel? %) (and (not drop) (gld/debug-section? (:name %)))))) secs))
+        new-index (into {0 0} (map-indexed (fn [i s] [(:index s) (inc (long i))]) kept)) ; a section names another by its number: the loader's do
+        link (fn [s] (or (new-index (:link s 0)) (refuse :links (str "the section " (:name s) " names one that goes"))))
+        _ (doseq [s kept :when (not (zero? (bit-and (long (:flags s)) 0x40)))] (refuse :links (str "the section " (:name s) " is about another")))
+        ;; a symbol a relocation of the file names stays, also when the relocations themselves go, but not when what they are of goes (by experiment)
+        used (let [u (java.util.BitSet.)]
+               (when drop (doseq [s secs :when (and (rel? s) (not (alloc? s)) (names-held? new-index s)) :let [^bytes d (:data s)] at (if c32 (range 5 (alength d) 8) (range 12 (alength d) 24))] (.set u (int (gld/u d at (if c32 3 4))))))
+               u)
+        syms (when drop (vec (for [s (rest (:symbols o)) :let [x (long (:shndx s)) own (< 0 x 0xff00)] :when (not (or (goes-too? new-index s) (and (drop (:name s)) (not (.get used (int (:index s)))))))]
+                               (if own (assoc s :shndx (new-index x 0)) s))))
+        drop (when (names-any? syms) drop) ; (without a symbol there is no table of them)
+        sym-names (when drop (gld/strings (map :name syms)))
+        contents (fn [s] (if (= elf/SHT_NOBITS (:type s)) 0 (long (:size s))))
+        in-memory (reduce max head (for [s kept :when (and (alloc? s) (not (no-contents? s)))] (+ (long (:offset s)) (long (contents s)))))
+        [placed end] (reduce (fn [[acc at] s] (if (alloc? s) [(conj acc s) at]
+                                                  (let [p (ls/align-up at (max 1 (long (:align s))))] [(conj acc (assoc s :offset p)) (+ (long p) (long (contents s)))])))
+                             [[] in-memory] kept)
+        ;; the symbols and their names, when they stay
+        end (long end) sym-off (long (if drop (ls/align-up end wa) end)) sym-size (* sym-size1 (inc (count syms))) str-off (+ sym-off sym-size)
+        tables (when drop [{:name ".symtab" :type elf/SHT_SYMTAB :flags 0 :addr 0 :offset sym-off :size sym-size :link* (+ 2 (count kept)) :align wa :entsize sym-size1
+                            :info (inc (count (filter #(= elf/STB_LOCAL (:bind %)) syms)))}
+                           {:name ".strtab" :type elf/SHT_STRTAB :flags 0 :addr 0 :offset str-off :size (alength ^bytes (:bytes sym-names)) :align 1 :entsize 0}])
+        end (if drop (+ str-off (alength ^bytes (:bytes sym-names))) end)
+        names (gld/strings (concat (map :name tables) [".shstrtab"] (map :name kept))) nb ^bytes (:bytes names)
+        sh-off (long (ls/align-up (+ end (alength nb)) wa)) n (+ 2 (count kept) (count tables))
+        out (byte-array (+ sh-off (* sh-size n)))]
+    (System/arraycopy b 0 out 0 (int head))
+    (put! out (if c32 32 40) sh-off wa) (put! out (if c32 48 60) n 2) (put! out (if c32 50 62) (dec n) 2)
+    (doseq [s placed :when (not= elf/SHT_NOBITS (:type s)) :let [d ^bytes (:data s)]] (System/arraycopy d 0 out (int (:offset s)) (alength d)))
+    (System/arraycopy nb 0 out (int end) (alength nb))
+    (when drop
+      (doseq [[i s] (map-indexed vector syms)] (symbol-entry out (+ sym-off (* sym-size1 (inc (long i)))) sym-names s c32))
+      (let [sb ^bytes (:bytes sym-names)] (System/arraycopy sb 0 out (int str-off) (alength sb))))
+    (doseq [[i s] (map-indexed vector (conj (into placed tables) {:name ".shstrtab" :type elf/SHT_STRTAB :flags 0 :addr 0 :offset end :size (alength nb) :align 1 :entsize 0}))]
+      (let [h (+ sh-off (* sh-size (inc (long i))))]
+        (doseq [[k v] (map-indexed vector [(get (:at names) (:name s)) (:type s) (:flags s) (:addr s) (:offset s) (:size s) (or (:link* s) (link s)) (:info s 0) (:align s) (:entsize s)])]
+          (put! out (+ h (long (nth (if c32 [0 4 8 12 16 20 24 28 32 36] [0 4 8 16 24 32 40 44 48 56]) k))) (long v) (if (contains? #{0 1 6 7} k) 4 wa)))))
+    out))
+
+(defn- overlap "The address at which a section of SECS ([ADDRESS BYTES] each) begins inside another, or nil." [secs]
+  (some (fn [[[a ^bytes d] [b]]] (when (> (+ (long a) (alength d)) (long b)) b)) (partition 2 1 (sort-by first secs))))
+
+(defn binary
+  "The loaded bytes of the file B from the lowest load address on, the holes between the sections zeros."
+  ^bytes [^bytes b removed]
+  (let [segs (filter #(= 1 (first %)) (gld/phdrs-of b))
+        secs (for [s (rest (:sections (linked b #{[2 62] [2 183] [1 3]}))) :when (and (alloc? s) (not= elf/SHT_NOBITS (:type s)) (pos? (long (:size s))) (not (removed (:name s))))]
+               (let [[_ _ off _ paddr filesz] (first (filter (fn [[_ _ off _ _ filesz]] (<= (long off) (long (:offset s)) (+ (long (:offset s)) (long (:size s))) (+ (long off) (long filesz)))) segs))]
+                 (when-not off (refuse :not-loaded (str "the section " (:name s) " is in no loaded segment")))
+                 [(+ (long paddr) (- (long (:offset s)) (long off))) (:data s)]))]
+    (if (empty? secs) (byte-array 0)
+        (let [low (long (reduce min (map first secs))) high (long (reduce max (map (fn [[at ^bytes d]] (+ (long at) (alength d))) secs)))
+              _ (when (> (- high low) 0x40000000) (refuse :too-far (str "the loaded sections lie " (- high low) " bytes apart")))
+              _ (when-let [at (overlap secs)] (refuse :overlap (str "two sections are loaded at 0x" (Long/toHexString (long at)))))
+              out (byte-array (- high low))]
+          (doseq [[at ^bytes d] secs] (System/arraycopy d 0 out (int (- (long at) low)) (alength d)))
+          out))))
+
+(def ^:private meanings
+  "The names whose section GNU objcopy makes of a type and flags of its own (every name asked: test/asm/objcopy-arm64/names.txt): [PATTERN TYPE FLAGS ENTSIZE], the first that fits.
+  Without a type it is refused: a table that names another, or a room without contents, into which GNU's writes the bytes all the same, over the names and symbols behind it."
+  (let [bits elf/SHT_PROGBITS r elf/SHF_ALLOC x (bit-or r elf/SHF_EXECINSTR) w (bit-or r elf/SHF_WRITE)]
+    [[#"\.note\.GNU-stack" bits 0 0] [#"\.note.*" 7 0 0]
+     [#"\.persistent\.bss|\.(bss|tbss|noinit|gnu\.linkonce\.[bn])(\..*)?" nil] [#"\.rela.*|\.rel(\..*)?|\.gnu\.conflict|\.(sym|str|shstr)tab" nil]
+     [#"\.text(\..*)?|\.init|\.fini|\.plt" bits x 0] [#"\.rodata(\..*)?|\.rodata1" bits r 0]
+     [#"\.data(\..*)?|\.data1|\.got|\.persistent(\..*)?|\.gnu\.linkonce\.p(\..*)?" bits w 0] [#"\.tdata(\..*)?" bits (bit-or w elf/SHF_TLS) 0]
+     [#"\.init_array(\..*)?" 14 w 8] [#"\.fini_array(\..*)?" 15 w 8] [#"\.preinit_array(\..*)?" 16 w 8]
+     [#"\.gnu\.lto_.*" bits 0x80000000 0] [#"\.gnu_object_only" 0x6ffffff9 0x80000000 0]
+     [#"\.stab.*str" elf/SHT_STRTAB 0 0] [#"\.hash" 5 r 4] [#"\.gnu\.hash" 0x6ffffff6 r 0] [#"\.dynamic" 6 r 16] [#"\.dynstr" elf/SHT_STRTAB r 0] [#"\.dynsym" 11 r 24]
+     [#"\.relr\.dyn" 19 r 0] [#"\.gnu\.version" 0x6fffffff 0 2] [#"\.gnu\.version_d" 0x6ffffffd 0 0] [#"\.gnu\.version_r" 0x6ffffffe 0 0] [#"\.gnu\.liblist" 0x6ffffff7 r 0]]))
+
+(def ^:private large-meanings
+  "x86-64's besides, of data far away (the flag SHF_X86_64_LARGE)."
+  [[#"\.(lbss|gnu\.linkonce\.lb)(\..*)?" nil] [#"\.ldata(\..*)?" elf/SHT_PROGBITS 0x10000003 0] [#"\.lrodata(\..*)?|\.gnu\.linkonce\.lr\..*" elf/SHT_PROGBITS 0x10000002 0]
+   [#"\.gnu\.linkonce\.lt\..*" elf/SHT_PROGBITS 0x10000006 0]])
+
+(defn- made
+  "The section NAME of the bytes D that --add-section makes in an object of MACHINE, as its name has it."
+  [machine nm ^bytes d]
+  (let [[_ type flags entsize] (or (first (filter #(re-matches (first %) nm) (concat (when (= 62 machine) large-meanings) meanings))) [nil elf/SHT_PROGBITS 0 0])]
+    (when-not type (refuse :added (str "a section " nm ", whose name says a table of others or a room without contents")))
+    {:name nm :type type :flags flags :entsize entsize :size (alength d) :align 1 :link 0 :info 0 :data d}))
+
+(defn- behind-added? "Whether sections ADDED to an object move the numbers of its tables, by which others name them." [added] (boolean (seq added)))
+
+(defn- tables-last
+  "The sections IN of an object some of which stand behind its three tables (objtool writes its own there), as GNU objcopy gives them out: in their order, each one's relocations right
+  behind it, the tables last; nil where they are so already."
+  [in]
+  (let [rela? #(= elf/SHT_RELA (:type %)) tables [".symtab" ".strtab" ".shstrtab"] table? #(some #{(:name %)} tables)]
+    (when (and (= 3 (count (filter table? in))) (not (every? table? (take-last 3 in))))
+      (let [relas (group-by #(long (:info %)) (filter rela? in))]
+        (vec (concat [(in 0)] (mapcat (fn [s] (when-not (or (table? s) (rela? s)) (cons s (relas (long (:index s)))))) (rest in)) (for [nm tables] (first (filter #(= nm (:name %)) in)))))))))
+
+(defn prefix
+  "The object B with P before the name of each symbol but the sections' own: the sections as they were, the tables of names written anew; without the sections whose names REMOVED
+  (a predicate) says, their relocations and the symbols that stand for them, when no other symbol is of one; with ALLOC before the name of each section that is loaded, and in that of its
+  relocations; with the sections ADDED, [[NAME BYTES]...], behind its own, the last of them first. An object as arbace.asm.obj writes it, one table of names in front, comes out as GNU as lays one out: with P \"\" that is all that changes."
+  ^bytes [^bytes b ^String p & [removed alloc added]]
+  (let [o (elf/read-object b nil true) h (:header o) in (vec (:sections o)) lone? (not-any? #(= ".symtab" (:name %)) in) ; (without a symbol GNU as writes neither .symtab nor .strtab)
+        front? (and (= ".strtab" (:name (get in 1))) (or lone? (= ".symtab" (:name (peek in)))))
+        all (if front? (conj (into [(in 0)] (concat (subvec in 2) (when-not lone? [(in 1)]))) {:name ".shstrtab" :index (count in) :type elf/SHT_STRTAB :flags 0 :size 0 :align 1 :link 0 :info 0 :data (byte-array 0)}) in)
+        rela? #(= elf/SHT_RELA (:type %))
+        late (when-not (or front? lone?) (tables-last in)) late? (some? late) all (or late all)
+        goes? (if removed (fn [s] (or (and (pos? (long (:index s))) (removed (:name s))) (and (rela? s) (removed (:name (nth in (:info s))))))) (constantly false))
+        named (fn [s] (cond (or (nil? alloc) (zero? (long (:index s)))) s (alloc? s) (update s :name #(str alloc %))
+                            (and (rela? s) (alloc? (nth in (:info s)))) (update s :name #(str ".rela" alloc (subs % 5))) :else s))
+        stay (mapv named (remove goes? all)) gone (- (count all) (count stay)) own-tables (if lone? 1 3) front (- (count stay) (long own-tables)) ; the tables stay last
+        _ (when-let [nm (or (some (set (map :name stay)) (map first added)) (when (seq added) (some (fn [[k n]] (when (> (long n) 1) k)) (frequencies (map first added)))))] (refuse :added (str "a section " nm " beside one of that name")))
+        secs (-> (subvec stay 0 front) (into (map-indexed (fn [i [nm d]] (assoc (made (:machine h) nm d) :index (+ 1 (count in) (long i)))) (reverse added))) (into (subvec stay front)))
+        n (count secs) now (into {} (map-indexed (fn [i s] [(:index s) i]) secs))
+        _ (when (and (pos? gone) (some #(= elf/SHT_GROUP (:type %)) all)) (refuse :group "a section taken from an object with groups of sections"))
+        to (fn [i what] (or (now i) (refuse :links (str what " of a section that goes: " (:name (nth in i))))))
+        tables (if lone? [".shstrtab"] [".symtab" ".strtab" ".shstrtab"]) k (count tables)
+        _ (when-not (contains? #{[2 62 1] [2 183 1]} [(:class h) (:machine h) (:type h)]) (refuse :input-kind "not an object of x86-64 or AArch64 (ELF64)"))
+        ;; as GNU as and ld -r write one: each section's relocations right behind it, the tables at the end
+        _ (when-not (and (= tables (map :name (take-last k secs))) (or late? (every? #(or (not (rela? %)) (= (:index %) (inc (long (:info %))))) in)) (or (not late?) (= (count all) (count in)))) (refuse :layout "an object whose sections stand in another order than GNU as's"))
+        out? (fn [s] (let [x (long (:shndx s))] (and (or (= elf/STT_SECTION (:type s)) (and (= 183 (:machine h)) (re-matches #"\$[dx](\..*)?" (:name s)))) ; (AArch64's marks of code and data go too)
+                                                 (< 0 x 0xff00) (not (now x))))) all-syms (rest (:symbols o)) lost (count (filter out? all-syms))
+        sym-now (into {0 0} (map-indexed (fn [i s] [(:index s) (inc (long i))]) (remove out? all-syms)))
+        syms (vec (for [s (remove out? all-syms) :let [x (long (:shndx s)) s (if (< 0 x 0xff00) (assoc s :shndx (to x (str "the symbol " (:name s)))) s)]] (if (or (= p "") (= elf/STT_SECTION (:type s))) s (do (when (= "" (:name s)) (refuse :symbols "a symbol without a name")) (update s :name #(str p %))))))
+        strs (gld/strings (map :name syms)) names (gld/strings (concat tables (map :name (drop-last k (rest secs)))))
+        new-data (into (if lone? {(dec n) (:bytes names)} {(- n 2) (:bytes strs) (dec n) (:bytes names)})
+                       (concat
+                        (when (or front? late?) ; a group names its sections by their numbers, behind a word of flags
+                          (for [[i s] (map-indexed vector secs) :when (= elf/SHT_GROUP (:type s))]
+                            [i (let [d (aclone ^bytes (:data s))] (doseq [at (range 4 (alength d) 4)] (put! d at (to (gld/u d at 4) (:name s)) 4)) d)]))
+                        (when (pos? lost) ; the relocations name symbols by their numbers
+                         (cons [(- n 3) (byte-array (* 24 (inc (count syms))))]
+                               (for [[i s] (map-indexed vector secs) :when (rela? s)]
+                                 [i (let [d (aclone ^bytes (:data s))]
+                                      (doseq [at (range 12 (alength d) 24)] (put! d at (or (sym-now (gld/u d at 4)) (refuse :links (str (:name s) ": a relocation to a section that goes"))) 4)) d)])))))
+        order (concat (remove #(rela? (nth secs %)) (range 1 (- n 1))) (filter #(rela? (nth secs %)) (range 1 n)) [(dec n)])
+        size (fn [i] (if-let [d (new-data i)] (alength ^bytes d) (long (:size (nth secs i)))))
+        [at end] (reduce (fn [[m e] i] (let [s (nth secs i) a (long (ls/align-up e (min 8 (max 1 (long (:align s))))))] [(assoc m i a) (if (= elf/SHT_NOBITS (:type s)) a (+ a (long (size i))))])) [{0 0} 64] order)
+        sh-off (long (ls/align-up end 8)) out (byte-array (+ sh-off (* 64 n)))]
+    (System/arraycopy b 0 out 0 64) (put! out 40 sh-off 8) (put! out 60 n 2) (put! out 62 (dec n) 2)
+    (doseq [i (rest (range n)) :let [d ^bytes (or (new-data i) (:data (nth secs i)))]] (System/arraycopy d 0 out (int (at i)) (alength d)))
+    (doseq [[i s] (map-indexed vector syms)] (symbol-entry out (+ (long (at (- n 3))) (* 24 (inc (long i)))) strs s))
+    (doseq [[i s] (map-indexed vector secs) :let [e (+ sh-off (* 64 (long i)))]]
+      (if (< (long (:index s)) (count in)) (System/arraycopy b (int (+ (long (:shoff h)) (* 64 (long (:index s))))) out (int e) 64) (do (put! out (+ e 4) (:type s) 4) (put! out (+ e 8) (:flags s) 8) (put! out (+ e 48) 1 8) (put! out (+ e 56) (:entsize s 0) 8)))
+      (put! out e (get (:at names) (:name s)) 4) (put! out (+ e 24) (at i) 8) (put! out (+ e 32) (size i) 8)
+      (when (and (= i (- n 3)) (not lone?)) (put! out (+ e 44) (- (long (:info s)) lost) 4))
+      (when (or front? late? (pos? gone) (behind-added? added)) ; a section names others by their numbers
+        (put! out (+ e 40) (to (:link s) (:name s)) 4) (when (or (rela? s) (not (zero? (bit-and (long (:flags s)) 0x40)))) (put! out (+ e 44) (to (:info s) (:name s)) 4))))
+    out))
+
+(defn- write-file! "The bytes in the file PATH; into /dev/null nothing, which isn't touched." [^String path ^bytes b]
+  (when-not (= path "/dev/null") (with-open [o (java.io.FileOutputStream. path)] (.write o b))))
+
+(defn- guard-place "What --stack-guard=PLACE says, for guard/placed; nil when it is of another shape." [place]
+  (let [[_ mark sym] (re-matches #"%gs:(\d+)=(\w+)" place) [_ off] (re-matches #"sp_el0\+(\d+)" place)]
+    (cond mark {:mark (parse-long mark) :symbol sym} off {:offset (parse-long off)})))
+
+(defn- read-file ^bytes [^String path] (java.nio.file.Files/readAllBytes (.toPath (java.io.File. path))))
+
+(defn- jumps "The jumps that the file PATH says, for guard/retargeted: a line each, SECTION, OFFSET, OLD and NEW, tabs between." [path]
+  (vec (for [l (str/split-lines (slurp path)) :when (seq l) :let [[s p old new :as e] (str/split l #"\t" -1) at (when p (parse-long p))]]
+         (if (and (= 4 (count e)) at (every? seq e)) [s at old new] (refuse :retarget (str "not SECTION, OFFSET, OLD, NEW: " l))))))
+
+(defn guard-each
+  "The guard's PLACE said in many objects by one process: each of LINES is IN, a tab, OUT, perhaps a tab and a file of jumps to turn (guard/retargeted), and has one line of answer on *out* before the next is read: `ok`, or `refused` and `failed` (a file) with the
+  message, then IN, tabs between. What isn't ok writes no OUT and stops nothing. The number of those."
+  [place lines]
+  (reduce (fn [n line]
+            (let [[in out turned :as l] (str/split line #"\t" -1)
+                  no (try (if (and (<= 2 (count l) 3) (every? seq l)) (do (write-file! out (guard/retargeted (guard/placed (read-file in) place) (when turned (jumps turned)))) nil) ["failed" "not IN, a tab, OUT"])
+                          (catch arbace.lang.ExceptionInfo e (if-let [c (:objcopy/refused (ex-data e))] ["refused" (str "(" (name c) "): " (ex-message e))] (throw e)))
+                          (catch java.io.IOException e ["failed" (str e)]))]
+              (println (str/join "\t" (if no [(first no) in (str/replace (second no) #"\s+" " ")] ["ok" in]))) (flush)
+              (if no (inc (long n)) n)))
+          0 lines))
+
+(defn run
+  "objcopy's command line: [-S] [-R NAME]... [-O binary [-j NAME]...] [-w] [--strip-unneeded-symbol=NAME]... [--dump-section NAME=FILE]... or [--prefix-symbols=P [--prefix-alloc-sections=S] [--remove-section=NAME]...], or --add-section NAME=FILE... of an object,
+  then IN and OUT. With -w the names are patterns. Not GNU's: --stack-guard=%gs:MARK=SYMBOL or --stack-guard=sp_el0+OFFSET alone (arbace.asm.guard);
+  with it @LIST in the place of IN and OUT is a file of such pairs, @- the standard input (guard-each)."
+  [args]
+  (loop [as args m {:removed [] :only [] :dump [] :unneeded [] :add []}]
+    (let [[^String a v & more] as [_ o x] (when a (re-matches #"(--(?:remove-section|only-section|strip-unneeded-symbol|prefix-symbols|prefix-alloc-sections|dump-section|add-section|stack-guard))=(.*)" a))
+          [o x rst] (if o [o x (rest as)] [a v more])
+          k ({"-R" :removed "--remove-section" :removed "-j" :only "--only-section" :only "--strip-unneeded-symbol" :unneeded "--dump-section" :dump "--add-section" :add} o)]
+      (cond (= a "-S") (recur (rest as) (assoc m :strip true))
+            (#{"-w" "--wildcard"} a) (recur (rest as) (assoc m :wild true))
+            (and k x) (recur rst (update m k conj x))
+            (and (= o "--prefix-symbols") x) (recur rst (assoc m :prefix x))
+            (and (= o "--prefix-alloc-sections") x) (recur rst (assoc m :alloc x))
+            (and (= o "--stack-guard") x) (recur rst (assoc m :guard x))
+            (and (= a "-O") (= v "binary")) (recur more (assoc m :binary true))
+            (and a (nil? v) (:guard m) (str/starts-with? a "@"))
+            (let [place (guard-place (:guard m))]
+              (when (or (nil? place) (not= (dissoc m :guard) {:removed [] :only [] :dump [] :unneeded [] :add []})) (refuse :option (str "--stack-guard=" (:guard m) " with another option, or of another shape")))
+              (let [n (long (if (= a "@-") (guard-each place (line-seq (java.io.BufferedReader. *in*))) (with-open [r (java.io.BufferedReader. (java.io.FileReader. (subs a 1)))] (guard-each place (line-seq r)))))]
+                (when (pos? n) (refuse :each (str n " of the objects of " a)))))
+            (or (nil? a) (nil? v) (seq more) (str/starts-with? a "-")) (refuse :option (str "the command line at " (pr-str a)))
+            :else
+            (let [b (read-file a) {:keys [removed only dump unneeded prefix alloc wild strip binary add] place :guard} m
+                  ;; a section's name is a pattern with and without -w; one that a pattern behind a ! fits stays, wherever that one stands (by experiment)
+                  named (fn [ns section?] (if-not (or wild section?) (set ns)
+                                              (let [not? #(str/starts-with? % "!") _ (when (and (not section?) (some not? ns)) (refuse :pattern (first (filter not? ns))))
+                                                    fits (fn [ps] (let [ps (mapv ls/glob->pattern ps)] (fn [n] (boolean (some #(re-matches % n) ps))))) goes (fits (remove not? ns)) stays (fits (map #(subs % 1) (filter not? ns)))]
+                                                (fn [n] (and (goes n) (not (stays n)))))))
+                  removed? (named removed true)
+                  out (cond place (let [to (guard-place place)]
+                                    (when (or prefix alloc strip binary wild (some seq [removed only dump unneeded add]) (nil? to)) (refuse :option (str "--stack-guard=" place " with another option, or of another shape")))
+                                    (guard/placed b to))
+                            (seq add) (do (when (or prefix alloc strip binary (some seq [removed only dump unneeded]) (not= 1 (gld/u b 16 2))) (refuse :option "--add-section with another option, or to what is no object"))
+                                          (arbace.asm.objcopy/prefix b "" nil nil (for [d add :let [[_ nm f] (or (re-matches #"([^=]+)=(.+)" d) (refuse :option (str "--add-section " d)))]] [nm (java.nio.file.Files/readAllBytes (.toPath (java.io.File. ^String f)))])))
+                            prefix (do (when (or strip binary wild (some seq [only dump unneeded])) (refuse :option "--prefix-symbols with another option"))
+                                       (arbace.asm.objcopy/prefix b prefix (when (seq removed) removed?) alloc))
+                            alloc (refuse :option "--prefix-alloc-sections without --prefix-symbols")
+                            binary (let [only? (named only true)] (when (seq unneeded) (refuse :option "-O binary with symbols named")) (arbace.asm.objcopy/binary b #(or (removed? %) (and (seq only) (not (only? %))))))
+                            (seq only) (refuse :option "-j without -O binary")
+                            strip (arbace.asm.objcopy/strip b removed?)
+                            ;; GNU's takes no symbol away for --strip-unneeded-symbol alone (by experiment): then say so
+                            (and (seq unneeded) (empty? removed)) (refuse :alone "--strip-unneeded-symbol without a section removed, by which GNU objcopy 2.45.1 takes no symbol away")
+                            (seq unneeded) (arbace.asm.objcopy/strip b removed? (named unneeded false))
+                            (and (seq removed) (= 1 (gld/u b 16 2))) (arbace.asm.objcopy/prefix b "" removed?) ; an object
+                            (seq removed) (arbace.asm.objcopy/strip b removed? (constantly false))
+                            (seq dump) (when-not (= v "/dev/null") (refuse :symbols "a copy that changes nothing"))
+                            :else (refuse :symbols "a copy that changes nothing"))
+                  dumps (vec (for [d dump :let [[_ nm f] (or (re-matches #"([^=]+)=(.+)" d) (refuse :option (str "--dump-section " d)))
+                                                s (first (filter #(= nm (:name %)) (:sections (elf/read-object b))))]]
+                               (do (when (or (nil? s) (= elf/SHT_NOBITS (:type s)) (zero? (long (:size s)))) (refuse :dump (str "the section " nm (if s " has no contents" " isn't there"))))
+                                   [f (:data s)])))]
+              (doseq [[f d] dumps] (write-file! f d))
+              (when out (write-file! v out)))))))
+
+(defn -main
+  "objcopy's own command line (run)."
+  [& args]
+  (let [st (try (run args) 0
+                (catch arbace.lang.ExceptionInfo e
+                  (let [d (ex-data e)]
+                    (when-not (:objcopy/refused d) (throw e))
+                    (binding [*out* *err*] (println (str "objcopy: not built (" (name (:objcopy/refused d)) "): " (ex-message e))))
+                    1)))]
+    (flush)
+    (when-not (zero? (long st)) (System/exit (int st)))
+    (shutdown-agents)))

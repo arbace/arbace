@@ -1,0 +1,35 @@
+(in-ns 'go.arbace.x86m) (go/file "rtc.go" :imports [])
+
+;; The clock (Config.RTC): the least part of an MC146818 at the ports 0x70 and 0x71, 128 bytes of CMOS; the kernel demo's (kernel-demo, vmm/rtc.go at
+;; 5b14bac). Its time stands still at 2026-12-06 12:00:00 UTC, so that two machines print the same line. No alarm and no interrupt
+;; (line 8): a bit of the register B that would enable one is held and does nothing. An update never seems to be in progress. The other bytes
+;; begin as 0, and hold what is written.
+
+(go/type rtc (struct
+    ^{:line 9 :tag byte} index
+    ^{:line 10 :tag (array 128 byte)} cmos))
+
+
+^{:go/end 19} (go/method reset [^{:tag (* rtc)} c]
+  (set! @c (lit rtc))
+  (range [i v (lit (map byte byte) [0 0x00] [2 0x00] [4 0x12] [6 1] [7 0x06] [8 0x12] [9 0x26] [0x32 0x20] ; BCD: second, minute, hour, Sunday, day, month, year, century
+        ^{:line 16} [0x0a 0x26] [0x0b 0x02] [0x0d 0x80])] ; the usual rate; 24 hours; the battery is good
+    (aset (.-cmos c) i v)))
+
+
+
+^{:go/end 26} (go/method read ^byte [^{:tag (* rtc)} c ^uint16 port]
+  (when (== port 0x70) ; written only
+    (return 0xff))
+
+  (aget (.-cmos c) (.-index c)))
+
+
+^{:go/end 37} (go/method write [^{:tag (* rtc)} c ^uint16 port ^byte v]
+  (switch
+    (case [(== port 0x70)]
+      (set! (.-index c) (bit-and v 0x7f))) ; bit 7 masks the NMI
+    (case [(== (.-index c) 0x0a)]
+      (aset (.-cmos c) 0x0a (bit-and v 0x7f))) ; update in progress is the clock's own
+    (case [(and (!= (.-index c) 0x0c) (!= (.-index c) 0x0d))] ; read only
+      (aset (.-cmos c) (.-index c) v))))

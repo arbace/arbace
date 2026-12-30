@@ -50,6 +50,20 @@ Everything not listed elsewhere in this section is Arbace's own, Copyright (c) t
   `README.md` are Arbace's own.
 - `go/`: jrt's hand-written Go forms (`go/arbace/jrt.ae`, `go/arbace/jrt/`) and the Go build's main package
   (`go/arbace/cmd/arbace/`), except the parts listed in the sections below.
+- The kernel work's tools, fixtures and records, Arbace's own but for the files named at the end: `arbace/asm/`'s linker, archiver, object copier, readers of makefiles, of a script's sentences and of a shell's commands
+  (`arbace/asm/{said,shell}.ae`), BTF and the unwinder's tables; `arbace/c/{btf,target}.ae`; `arbace/kernel/c2r/`, `arbace/kernel/native/`; `go/arbace/{x86m,a64m,twin}`; `bin/lib/kernel-*`; `tools/{abiprobe,kernel-link}/`;
+  `c/target-aarch64/`, `c/target-i386/`, `asm/arm64/gcc-predefined.h`, `asm/kbuild/answers.edn` and `asm/amd64/gas-{note,pad}.edn` (gcc's and GNU as's answers, measured); `test/asm/` but its corpora;
+  `test/core/{kernel,kernel-host,native-obj}/`. No text of the Linux kernel (GPL-2.0) is in them but the words and shapes named here: the kernel is read from the user's own copy of its sources, and so are the fixed words
+  of its scripts, when `arbace/asm/{gentext,genmake}.ae` write a build's files. The files of `test/asm/gentext/said/` and `test/asm/genmake/said/` stand in the place of thirteen files of the kernel: `Makefile`,
+  `init/Makefile`, `kernel/time/timeconst.bc`, `drivers/tty/vt/conmakehash.c`, `arch/x86/tools/{cpufeaturemasks,gen-insn-attr-x86}.awk`, `arch/x86/kernel/cpu/mkcapflags.sh`, `scripts/{mkcompile_h,orc_hash.sh,syscallhdr.sh,
+  syscalltbl.sh,xen-hypercalls.sh}` and `scripts/kconfig/confdata.c`. Their sentences are ours. The order of what is printed, the names of the variables and the short expressions between the sentences are the kernel's, for the
+  tools look for just these. The records beside the fixtures are measured outputs of GCC, GNU binutils, GNU make, pahole, LLVM and the kernel's build tools, run on files of our own; those of `test/asm/{gentext,genmake}/want/`
+  were written by the kernel's scripts with sentences of our own in the place of theirs, and of what the scripts write in their own words only digests are kept. Names of the kernel's files, options, macros and variables stand where
+  a rule or a test needs them. The warnings that `arbace/asm/regions.ae` gives are in objtool's words, so that the two can be compared, and the names of functions there and in `arbace/asm/orc.ae` are objtool's measured answers.
+  Of objtool's source (GPL-2.0) the names of functions, the order of its steps and 158 lines were read, and no line was taken; the details are in doc/asm/KERNEL-OBJTOOL-SURVEY.md. `MODULE_LICENSE("GPL")` and
+  `EXPORT_SYMBOL_GPL` in `test/core/kernel-host/` are data for a check of modules, no license of ours. `tools/kernel-link/xz.c` is ours and is built with liblzma (public domain, pinned with Python's libraries:
+  `tools/pyi/clib/xz/lib.conf`). After musl (MIT, text below, "musl") in `test/core/kernel/`: `mach-longjmp.c` with the `mach-{amd64,arm64,riscv64}-longjmp*.s` made from it, and
+  `rungs/{c/r7_string.c,go/r7_string/main.go,rust/r7_string.rs}`.
 - `test/asm/corpora/a64-box/board/boot_arm64.s` and `test/asm/corpora/a64-box/guest/cmd/bare/bare_arm64.s`: two of the box's
   arm64 assembly files, kept as the assembly crop's corpus `:a64-box` (`test/asm/corpora.edn`) when the box left at the fresh
   repository's trim (GG4; the box is arbace-2026's, `box/go/arbace/box/board/` and `guest/cmd/bare/`). `boot_arm64.s` vendored from
@@ -4296,7 +4310,11 @@ haskell-90's section of musl's `COPYRIGHT`, its part for the whole and for `src/
 `test/core/kernel/mach-amd64-musl.s` (CRS23 A7): the compiled bytes of musl 1.2.6's `strlen`, `memcpy` (as compiled there from C), `memset`, `atoi`,
 `qsort` and `qsort_r` with its own functions (Copyright (C) 2011 by Lynn Ochs, MIT, below), from the `libc.a` of Alpine's package musl-dev 1.2.6-r7;
 and `test/core/kernel/mach-arm64-musl.s` (CRS23 A8): the words of the same functions and of `qsort_nr`'s `wrapper_cmp` from the aarch64 `libc.a` of that
-package, `memcpy` and `memset` there musl's own assembly (`src/string/aarch64`, Arm Limited, MIT, below):
+package, `memcpy` and `memset` there musl's own assembly (`src/string/aarch64`, Arm Limited, MIT, below). It covers too
+`test/core/kernel/mach-longjmp.c`, whose setjmp, longjmp and sigsetjmp are musl 1.2.6's by their instructions (`src/setjmp/ISA/`, `src/signal/ISA/sigsetjmp.s`,
+`src/signal/sigsetjmp_tail.c`), and the 39 files `test/core/kernel/mach-{amd64,arm64,riscv64}-longjmp*.s` that `bin/lib/core/mach-longjmp-rows` makes from it; and
+`test/core/kernel/rungs/c/r7_string.c` with its Go and Rust, `rungs/go/r7_string/main.go` and `rungs/rust/r7_string.rs`, whose function that reads a number is
+written after `src/stdlib/atoi.c`:
 
 ```
 musl as a whole is licensed under the following standard MIT license:

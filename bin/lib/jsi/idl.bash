@@ -48,7 +48,7 @@ jsi_idl_gen() {
   "$root/bin/repr-go" print "$root/go/arbace/js/page/idl.ae" "$w/mod/js/page/idl" > "$w/print.log" 2>&1 || { cat "$w/print.log" >&2; return 1; }
   rm -f "$w/mod/js/page/idl/webgpu.go"
   jsi_idl_go "$w/webgpu.idl" "$w/mod/js/page/idl/webgpu.go"
-  "$goroot/bin/gofmt" -l "$w/mod/js/page/idl/webgpu.go" | grep -q . && { echo "jsi idl gen: webgpu.go is not gofmt's" >&2; return 1; }
+  grep -q . <<< "$("$goroot/bin/gofmt" -l "$w/mod/js/page/idl/webgpu.go")" && { echo "jsi idl gen: webgpu.go is not gofmt's" >&2; return 1; }
   (cd "$w/mod" && "$root/bin/repr-go" read --full --goos linux --goarch amd64 --out "$w/conv" ./js/page/idl) > "$w/read.log" 2>&1 ||
     { tail -5 "$w/read.log" >&2; return 1; }
   cp "$w/conv/go/arbace/js/page/idl/webgpu.ae" "$root/go/arbace/js/page/idl/webgpu.ae"

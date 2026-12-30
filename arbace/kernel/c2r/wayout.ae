@@ -1,0 +1,706 @@
+(ns arbace.kernel.c2r.wayout
+  "The machine code's half of a proof (doc/core/SPEC.md §15.56, the way out): whether the code gcc wrote for a function F has a way from its entry to a return that passes no call of a
+  function A. Where every way through F's text would call A if gcc had answered a `__builtin_constant_p` with 0, such a way says that it answered 1.
+
+  (way-out OBJECT F A), OBJECT as arbace.asm.elf/read-object gives it, x86-64 or aarch64, F and A symbols' names, A one that the object only uses:
+    {:way [[SECTION OFFSET] ...]}   the instructions of a way, in their order, those of the unit's functions it goes through too
+    {:none WHY}                     no way, and everything met was understood
+    {:unsure WHY}                   no way found, and something met was not understood, or the question can't be asked of this object
+  A way is never guessed: what isn't understood ends it. The walk goes the text as gcc and its asm statements wrote it, unpatched, keeps what each register and each place of memory holds as
+  a term over what isn't known, and takes a conditional branch only where all conditions met so far hold together where each thing not known is 0 or 1, or an address where the way reads or
+  writes through it: gcc may know that a thing is a truth or narrow, and the object doesn't say so. A function whose code isn't followed is taken to change no memory: that is one of the
+  things it may do."
+  (:require [arbace.asm.amd64.asm :as x]
+            [arbace.asm.amd64.decode :as d]
+            [arbace.asm.arm64.decode :as d64]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:dynamic *fault* "A rule left out, by its name, for its control." nil)
+(defn- rule? [nm] (not= nm *fault*))
+
+(def ^:private most-steps "Instructions walked for one question, in all its ways." 40000)
+(def ^:private most-visits "How often a way passes one instruction of one call." 8)
+(def ^:private most-tries "How often the conditions of one question are tried." 20000)
+(def ^:private most-calls "How deep a way goes into the unit's own functions." 8)
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; terms: [:i N] a number, [:a KEY] something not known, always the same thing for one KEY, [:m ID] something the terms don't
+;; follow; [:bin OP A B], [:t W A] the low W bits, [:s W A] those with their sign, [:ite PRED A B]. Their metadata: :d the keys a
+;; term hangs on, :z its size, :m whether it is an [:m ID].
+
+(def ^:private ids (atom 0))
+(defn- deps [e] (or (:d (meta e)) #{}))
+(defn- murk? [e] (boolean (:m (meta e))))
+(defn- num* [^long n] (with-meta [:i n] {:d #{} :z 1}))
+(defn- atom* [k] (with-meta [:a k] {:d #{k} :z 1}))
+(defn- murk "Something that hangs on the things DS in a way that isn't followed." [ds] (with-meta [:m (swap! ids inc)] {:d (set ds) :z 1 :m true}))
+(defn- node [v & es]
+  (let [z (reduce + 1 (map #(long (:z (meta %) 1)) es)) ds (reduce into #{} (map deps es))]
+    (if (or (> (long z) 80) (some murk? es)) (murk ds) (with-meta v {:d ds :z z}))))
+
+(defn- mask ^long [^long w] (if (>= w 64) -1 (unchecked-dec (bit-shift-left 1 w))))
+(defn- sx ^long [^long w ^long n] (if (>= w 64) n (let [k (- 64 w)] (bit-shift-right (bit-shift-left n k) k))))
+
+(defn- bin-ev ^long [op ^long a ^long b]
+  (case op :+ (unchecked-add a b) :- (unchecked-subtract a b) :& (bit-and a b) :| (bit-or a b) :x (bit-xor a b) :* (unchecked-multiply a b)
+        :<< (bit-shift-left a (bit-and b 63)) :>> (unsigned-bit-shift-right a (bit-and b 63)) :>>s (bit-shift-right a (bit-and b 63))))
+
+(def ^:private stack-top 0x7ffd00000000)
+(def ^:private places "The symbols and sections met, each with a number of its own." (atom {}))
+(defn- place-of ^long [y] (long (or (get @places y) (get (swap! places (fn [m] (if (contains? m y) m (assoc m y (count m))))) y))))
+(defn- fixed "The value of a thing no condition chooses: an address." [k]
+  (when (vector? k) (case (first k) :sp0 (+ (long stack-top) (long (nth k 1))) :sym (+ 0x100000000000 (* 0x10000000 (bit-and 0x3ffff (place-of (nth k 1))))) :ra (+ 0x200000000 (* 16 (long (nth k 1)))) nil)))
+
+(declare pred-ev)
+(defn- ev "The value of a term that isn't murk." ^long [env e]
+  (case (first e)
+    :i (long (nth e 1)) :a (let [k (nth e 1)] (long (or (fixed k) (get env k 0))))
+    :bin (bin-ev (nth e 1) (ev env (nth e 2)) (ev env (nth e 3)))
+    :t (bit-and (ev env (nth e 2)) (mask (nth e 1))) :s (sx (nth e 1) (ev env (nth e 2)))
+    :ite (ev env (if (pred-ev env (nth e 1)) (nth e 2) (nth e 3)))))
+
+(defn- flags-ev
+  "What the flags are, [ZERO NEGATIVE CARRY OVERFLOW PARITY]. [:fl KIND W A B]: KIND :sub, :subc (AArch64's: the carry is no borrow), :add, :res (of a result, no carry and no overflow), :zn
+  (of a result, carry and overflow not known), :c (the carry alone is known: A isn't 0); [:fl :ccmp PRED FLAGS NZCV]: FLAGS where PRED holds, else the four bits."
+  [env fl]
+  (if (= :ccmp (nth fl 1))
+    (let [n (long (nth fl 4))] (if (pred-ev env (nth fl 2)) (flags-ev env (nth fl 3)) [(bit-test n 2) (bit-test n 3) (bit-test n 1) (bit-test n 0) false]))
+    (let [[_ kind w a b] fl w (long w) a (bit-and (ev env a) (mask w)) b (if b (bit-and (ev env b) (mask w)) 0)
+          r (bit-and (case kind (:sub :subc) (unchecked-subtract a b) :add (unchecked-add a b) a) (mask w)) sign (fn [v] (bit-test (long v) (dec w)))
+          z (zero? r) n (sign r) par (even? (Long/bitCount (bit-and r 255)))]
+      (case kind
+        :sub [z n (neg? (Long/compareUnsigned a b)) (and (not= (sign a) (sign b)) (not= (sign r) (sign a))) par]
+        :subc [z n (not (neg? (Long/compareUnsigned a b))) (and (not= (sign a) (sign b)) (not= (sign r) (sign a))) false]
+        :add [z n (neg? (Long/compareUnsigned r a)) (and (= (sign a) (sign b)) (not= (sign r) (sign a))) par]
+        (:res :zn) [z n false false par]
+        :c [false false (not z) false false]))))
+
+(defn- pred-ev "Whether a predicate that isn't murk holds: [:nz TERM], [:cc CONDITION FLAGS] by x86-64's number, [:cc64 CONDITION FLAGS] by AArch64's." [env p]
+  (if (= :nz (first p)) (not (zero? (ev env (nth p 1))))
+      (let [k (long (nth p 1)) [z n c v par] (flags-ev env (nth p 2)) j (bit-shift-right k 1)
+            r (if (= :cc (first p)) (case j 0 v 1 c 2 z 3 (or c z) 4 n 5 par 6 (not= n v) 7 (or z (not= n v)))
+                  (case j 0 z 1 c 2 n 3 v 4 (and c (not z)) 5 (= n v) 6 (and (not z) (= n v)) 7 true))]
+        (if (and (odd? k) (or (= :cc (first p)) (not= j 7))) (not r) r))))
+
+(defn- clear? "Whether the flags FL say what the condition K asks." [cc k fl]
+  (let [j (bit-shift-right (long k) 1)]
+    (case (nth fl 1) (:sub :add :res) true (:subc :ccmp) (= cc :cc64) :zn (contains? (if (= cc :cc) #{2 4 5} #{0 2 7}) j) :c (= j 1))))
+
+(defn- num? [e] (= :i (first e)))
+(defn- bin [op a b]
+  (cond (and (num? a) (num? b)) (num* (bin-ev op (nth a 1) (nth b 1)))
+        (and (= op :-) (num? b)) (bin :+ a (num* (unchecked-negate (long (nth b 1)))))
+        (and (#{:+ :| :x :<< :>> :>>s} op) (= [:i 0] b)) a
+        (and (#{:+ :| :x :* :&} op) (num? a)) (bin op b a)
+        (and (#{:* :&} op) (= [:i 0] b)) b
+        (and (= op :*) (= [:i 1] b)) a
+        (and (= op :+) (num? b) (= :bin (first a)) (= :+ (nth a 1)) (num? (nth a 3))) (bin :+ (nth a 2) (num* (unchecked-add (long (nth (nth a 3) 1)) (long (nth b 1)))))
+        (and (= op :+) (= :bin (first a)) (= :+ (nth a 1)) (num? (nth a 3))) (bin :+ (bin :+ (nth a 2) b) (nth a 3))
+        (and (= op :+) (= :bin (first b)) (= :+ (nth b 1)) (num? (nth b 3))) (bin :+ (bin :+ a (nth b 2)) (nth b 3))
+        (and (#{:x :-} op) (= a b)) (num* 0)
+        (and (#{:& :|} op) (= a b)) a
+        :else (node [:bin op a b] a b)))
+(defn- low [^long w e]
+  (cond (>= w 64) e (num? e) (num* (bit-and (long (nth e 1)) (mask w)))
+        (and (#{:t :s} (first e)) (<= w (long (nth e 1)))) (low w (nth e 2))
+        (and (= :t (first e)) (<= (long (nth e 1)) w)) e
+        :else (node [:t w e] e)))
+(defn- signed [^long w e] (cond (>= w 64) e (num? e) (num* (sx w (nth e 1))) (and (= :t (first e)) (= w (nth e 1))) (signed w (nth e 2)) :else (node [:s w e] e)))
+(defn- flags [kind w a & [b]] (if b (node [:fl kind w a b] a b) (node [:fl kind w a nil] a)))
+(defn- pred [cc k fl] (cond (nil? fl) (murk #{}) (or (murk? fl) (not (clear? cc k fl))) (murk (deps fl)) :else (node [cc k fl] fl)))
+(defn- nz [e] (node [:nz e] e))
+(defn- ite [p a b] (cond (= a b) a (and (empty? (deps p)) (not (murk? p))) (if (pred-ev {} p) a b) :else (node [:ite p a b] p a b)))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the conditions of a way
+
+(defn- numbers "The numbers in a term." [e] (case (first e) :i [(long (nth e 1))] (:a :m) nil (mapcat numbers (filter vector? e))))
+(defn- addends [e] (if (and (= :bin (first e)) (= :+ (nth e 1))) (into (addends (nth e 2)) (addends (nth e 3))) [e]))
+(defn- pointer-of
+  "The thing that must be a pointer where the way goes to memory at the address A, or nil: the only one that stands in the sum by itself, and no address of the object's or the stack's beside it."
+  [a]
+  (let [ks (keep #(when (= :a (first %)) (nth % 1)) (addends a))] (when (and (= 1 (count ks)) (not (murk? a)) (not (fixed (first ks)))) (first ks))))
+(defn- went "ST where the way has gone to W bytes at the address A." [st a w] (let [k (pointer-of a)] (cond-> (update st :seen conj [a w]) k (update :ptrs conj k))))
+(defn- address "An address for the pointer K: far from all others', a round number." ^long [k] (+ 0x500000000000 (* 0x1000000 (place-of k))))
+
+(def ^:private ^:dynamic *tries* "How many values were tried for this question." (atom 0))
+(defn- holds? "Whether the conditions CS hold with the values ENV." [env cs] (swap! *tries* inc) (every? (fn [[p want]] (= want (pred-ev env p))) cs))
+(defn- solve
+  "ENV changed so that every condition of CS holds that hangs together with the predicate P, or nil where none is found. A thing is 0 or 1: whatever gcc knows of it, a truth, a field's width,
+  an enumeration, has these; one of PTRS is its address and no other number. A way that needs another value isn't shown."
+  [env cs ptrs p]
+  (let [near (loop [ds (set (remove fixed (deps p)))] (let [more (reduce into ds (for [[q] cs :let [e (remove fixed (deps q))] :when (some ds e)] e))] (if (= more ds) ds (recur more))))
+        cs (filterv (fn [[q]] (some near (deps q))) cs)
+        all (when-not (rule? "narrow") (distinct (mapcat (fn [[q]] (mapcat (fn [^long n] [n (unchecked-inc n) (unchecked-dec n) (unchecked-negate n)]) (numbers q))) cs)))
+        ptr? (fn [k] (and (contains? ptrs k) (rule? "pointer")))
+        env (reduce (fn [e k] (if (ptr? k) (assoc e k (address k)) e)) env near)]
+    (if (holds? env cs) env
+        (let [ks (vec (sort-by (fn [k] [(if (contains? (deps p) k) 0 1) (pr-str k)]) (remove ptr? near))) n (count ks)
+              others (fn [env k] (let [v (long (get env k 0))] (map #(assoc env k %) (remove #{v} (distinct (concat [0 1] all))))))
+              ok (fn [e] (and (< (long @*tries*) (long most-tries)) (holds? e cs)))]
+          (or (first (for [k ks e (others env k) :when (ok e)] e))
+              (if (<= n 12)
+                (first (for [b (range (bit-shift-left 1 n)) :let [e (reduce (fn [e i] (assoc e (ks i) (if (bit-test b i) 1 0))) env (range n))] :when (ok e)] e))
+                (first (for [i (range (min n 24)) j (range i) e (others env (ks i)) e (others e (ks j)) :when (ok e)] e))))))))
+
+(defn- assume
+  "The state ST where the predicate P is WANT, or nil where that isn't known to go with what the way has met."
+  [st p want]
+  (if-not (rule? "conditions") st
+    (let [ds (set (remove fixed (deps p)))]
+      (cond (murk? p) (when-not (rule? "murk") st)
+            (empty? ds) (when (= want (pred-ev {} p)) st)
+            :else (let [cs (conj (:cs st) [p want])] (when-let [env (solve (:env st) cs (:ptrs st) p)] (assoc st :env env :cs cs)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; memory: entries {:b BASE :o OFFSET :w BYTES :v TERM}, the newest first; BASE is :fixed where the address is one the walk gives
+;; itself (the stack, a symbol), else the term that is left without its number
+
+(defn- split [a] (cond (every? fixed (deps a)) [:fixed (ev {} a)] (and (= :bin (first a)) (= :+ (nth a 1)) (num? (nth a 3))) [(nth a 2) (long (nth (nth a 3) 1))] :else [a 0]))
+(defn- stack? [b ^long o] (and (= b :fixed) (< (Math/abs (- o (long stack-top))) 0x100000000)))
+(defn- meets? [e b ^long o ^long w] (and (= b (:b e)) (< o (+ (long (:o e)) (long (:w e)))) (< (long (:o e)) (+ o w))))
+
+(defn- ld "[VALUE STATE] of W bytes at the address A, put together of what the entries hold of them; what none holds is a thing not known yet." [st a ^long w]
+  (if (murk? a) [(murk (deps a)) st]
+    (let [[b o] (split a)
+          piece (fn piece [st es ^long o ^long w]
+                  (let [es (drop-while #(not (meets? % b o w)) es) e (first es)]
+                    (if (nil? e) (let [v (low (* 8 w) (atom* [:mem b o w]))] [v (update st :m conj {:b b :o o :w w :v v})])
+                        (let [eo (long (:o e)) from (max o eo) to (min (+ o w) (+ eo (long (:w e)))) v (low (* 8 (- to from)) (if (= from eo) (:v e) (bin :>> (:v e) (num* (* 8 (- from eo))))))
+                              [v st] (if (= from o) [v st] (let [[u st] (piece st (rest es) o (- from o))] [(bin :| u (bin :<< v (num* (* 8 (- from o))))) st]))]
+                          (if (= to (+ o w)) [v st] (let [[u st] (piece st (rest es) to (- (+ o w) to))] [(bin :| v (bin :<< u (num* (* 8 (- to o))))) st]))))))]
+      (if (<= w 8) (piece (went st a w) (:m st) o w) [(murk (reduce into (deps a) (map #(deps (:v %)) (filter #(meets? % b o w) (:m st))))) st]))))
+
+(defn- blur "The state ST where the memory that PRED chooses may hold something else, by the things DS." [st ds pred] (update st :m (fn [m] (apply list (map #(if (pred %) (assoc % :v (murk (into (set ds) (deps (:v %))))) %) m)))))
+
+(defn- put "ST where W bytes at the address A are V." [st a ^long w v]
+  (if (murk? a) (blur st (into (deps a) (deps v)) (constantly true))
+    (let [[b o] (split a) o (long o)]
+      ;; (a place under another name may be this one: `apart?` asks at the way's end)
+      (-> st (update :m (fn [m] (apply list (remove #(and (meets? % b o w) (<= o (long (:o %))) (<= (+ (long (:o %)) (long (:w %))) (+ o w))) m))))
+          (went a w) (update :m conj {:b b :o o :w w :v (low (* 8 w) v)})))))
+
+(defn- apart?
+  "Whether the way's conditions hold together where all that it went to memory through are addresses, each its own, and the places under different names are then different places."
+  [st]
+  (or (not (rule? "apart"))
+      (when-let [env (reduce (fn [env [p]] (or (solve env (:cs st) (:ptrs st) p) (reduced nil))) (:env st) (:cs st))]
+        (let [env (reduce (fn [env k] (let [e (assoc env k (address k))] (if (or (rule? "pointer") (holds? e (:cs st))) e env))) env (:ptrs st))
+              at (distinct (map (fn [[a w]] [(first (split a)) (ev env a) w]) (remove (fn [[a]] (murk? a)) (:seen st))))]
+          (loop [es (sort-by (fn [[_ o]] o) at)]
+            (let [[[b o w] & more] es]
+              (cond (empty? more) true
+                    (some (fn [[c p]] (not= b c)) (take-while (fn [[_ p]] (< (long p) (+ (long o) (long w)))) more)) false
+                    :else (recur more))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the object
+
+(def ^:private no-ways
+  "Sections that name places of the code without going there: what is said of them, and the tables that say where something stands. The exception and the jump-label tables' first column is one too."
+  #"^(\.debug_|\.zdebug_|\.eh_frame|\.orc_|\.BTF|\.comment|\.note|__mcount_loc|__patchable_function_entries|\.smp_locks|\.(retpoline|return|call|tail_call|static_call|cfi|ibt_endbr)_(sites|seal)|\.discard\.|__bug_table$|\.altinstructions$|\.gnu\.|\.modinfo).*")
+
+(defn- model [obj]
+  (let [secs (vec (:sections obj)) syms (vec (:symbols obj)) x86? (= 62 (:machine (:header obj)))
+        exec? (fn [i] (let [s (get secs i)] (boolean (and s (bit-test (long (:flags s)) 2) (= 1 (:type s))))))
+        by-sec (group-by :target (:relocs obj))
+        relocs (memoize (fn [i] (group-by :offset (remove #(zero? (long (:type %))) (get by-sec i)))))
+        defined? (fn [y] (let [i (long (:shndx y))] (and (pos? i) (< i 0xff00))))
+        place (fn [r] (let [y (nth syms (:sym r))] (when (defined? y) [(:shndx y) (+ (long (:value y)) (long (:addend r)))])))
+        named (fn [nm] (filter #(= nm (:name %)) secs))
+        rows (fn [nm ^long size] (for [s (named nm) :let [rs (relocs (:index s))] o (range 0 (- (long (:size s)) size -1) size)] (fn [^long f] (first (get rs (+ (long o) f))))))
+        jumps (into {} (for [at (rows "__jump_table" 16) :let [c (at 0) t (at 4) k (at 8)] :when (and c t k (place c) (place t))]
+                         [(place c) {:to (place t) :key (let [y (nth syms (:sym k)) n (long (:addend k))] [(if (defined? y) [(:shndx y) (+ (long (:value y)) (bit-and n -4))] [(:name y) (bit-and n -4)]) (bit-test n 0)])}]))
+        alt-size (if x86? 14 12) alt-len (if x86? 12 10)
+        alts (for [s (named ".altinstructions") :let [rs (relocs (:index s)) ^bytes b (:data s)] o (range 0 (long (:size s)) alt-size)]
+               (let [r (first (get rs o)) [i a] (when (and r (<= (+ (long o) (long alt-size)) (alength b))) (place r)) size (fn [^long k] (bit-and 255 (long (aget b (+ (long o) (long alt-len) k))))) by (first (get rs (+ (long o) 4)))]
+                 (when i {:sec i :from a :to (+ (long a) (long (size 0))) :by (when by (place by)) :len (size 1) :nops (and by (= "alt_cb_patch_nops" (:name (nth syms (:sym by)))))})))
+        starts (reduce (fn [m y] (let [k [(:shndx y) (:value y)]] (if (and (= 2 (:type y)) (defined? y) (pos? (long (:size y))) (exec? (:shndx y)))
+                                                                     (update m k (fn [g] {:name (or (:name g) (:name y)) :names (conj (or (:names g) #{}) (:name y)) :weak (or (:weak g) (= 2 (:bind y))) :sec (:shndx y) :at (:value y)
+                                                                                          :end (+ (long (:value y)) (max (long (:size y)) (- (long (or (:end g) 0)) (long (:value y)))))})) m))) {} syms)]
+    {:x86? x86? :secs secs :syms syms :relocs relocs :place place :defined? defined? :exec? exec? :jumps jumps :starts starts
+     ;; the places of the code that something names, but a table that only says where something stands
+     :named (delay (reduce (fn [s r]
+                             (let [nm (str (:section r)) p (place r)]
+                               (if (or (nil? p) (not (exec? (first p))) (re-matches no-ways nm) (and (#{"__ex_table" "__jump_table"} nm) (zero? (rem (long (:offset r)) (if (= nm "__ex_table") 12 16)))))
+                                 s (into s (map (fn [^long k] [(first p) (+ (long (second p)) k)])) (cond (or (not x86?) (not (exec? (:target r)))) [0]
+                                                                                                                         ;; (a branch's or a call's four bytes are its last; what stands behind another operand's isn't read here)
+                                                                                                                         (= 4 (long (:type r))) [4] :else [0 1 4 5])))))
+                           (into #{} (for [y syms :when (and (defined? y) (not= 3 (:type y)) (not (str/starts-with? (str (:name y)) "$")))] [(:shndx y) (:value y)])) (:relocs obj)))
+     ;; (rows of another size than the kernel's this is written for read as nonsense)
+     :odd-alts (boolean (some nil? alts)) :alts-by (group-by :sec (remove nil? alts))
+     ;; (AArch64's marks of the code and of the data in it, $x and $d, by their places)
+     :marks (reduce (fn [k y] (if-let [[_ c] (when (and (not x86?) (defined? y)) (re-matches #"\$([xd])(\..*)?" (str (:name y))))] (update k (:shndx y) (fnil update (sorted-map)) (:value y) #(if (= "d" %) % c)) k)) {} syms)
+     :static-calls (set (for [at (rows ".static_call_sites" 8) :let [r (at 0)] :when r] (place r)))
+     :bytes (memoize (fn [i] (mapv #(bit-and 255 (long %)) (:data (nth secs i))))) :table (if x86? (or x/*t* (x/table)) (d64/table))
+     :sweeps (atom {}) :graphs (atom {})}))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the instructions of a function and what each does to the control
+
+(defn- insn-at [m sec ^long off ^long end]
+  (let [bs ((:bytes m) sec) end (min end (count bs))]
+    (if (:x86? m)
+      (when (< off end) (let [i (d/decode (subvec bs off (min end (+ off 15))) 0 64)] (when-not (or (:fail i) (> (+ off (long (:size i))) end)) (assoc i :at off :end (+ off (long (:size i)))))))
+      (when (<= (+ off 4) end) (let [w (d64/decode (subvec bs off (+ off 4)) 0)] (when-not (:fail w) (assoc w :inst (:insn w) :ops (mapv #(if (number? %) % (str %)) (:ops w)) :at off :end (+ off 4))))))))
+
+(defn- data? "Whether the bytes at OFF are data to the assembler that wrote them." [m sec off] (and (rule? "marks") (= "d" (second (first (rsubseq (get (:marks m) sec (sorted-map)) <= off))))))
+
+(defn- relocs-of [m sec i] (let [rs ((:relocs m) sec)] (when (seq rs) (vec (mapcat #(get rs %) (range (:at i) (:end i)))))))
+
+(defn- parts "F and its cold parts, by their names." [m f]
+  (into [f] (when (rule? "cold") (filter (fn [g] (some (fn [^String nm] (some #(re-matches #"\.cold(\.\d+)?" (if (str/starts-with? nm %) (subs nm (count %)) "")) (:names f))) (:names g))) (vals (:starts m))))))
+
+(def ^:private transfers
+  "What may send the control somewhere, or changes the stack in a way that isn't followed: such an instruction ends the way where `flow` doesn't name it."
+  #"^(J|CALL|RET|LRET|IRET|LOOP|SYS|UD|UIRET|ERETS|ERETU|TRAP|INT|HLT|XBEGIN|XABORT|XEND|FARJMP|FARCALL|VMLAUNCH|VMRESUME|RSM|SKINIT|ENCL|SEAM|TDCALL|PUSH|POP(?!CNT)|ENTER|LEAVE).*")
+(def ^:private transfers64 #"^(B|BL|BR.*|BLR.*|RET.*|ERET.*|SVC|HVC|SMC|BRK|HLT|UDF|DCPS.*|DRPS|CBN?Z.*|TBN?Z.*|CB[A-Z]+.*|TSTART|TCOMMIT|TCANCEL|BC?cc|GCS.*)$")
+
+(defn- target
+  "Where a direct branch goes: {:at [SECTION OFFSET]} or {:name UNDEFINED}, or nil."
+  [m sec i]
+  (let [rs (relocs-of m sec i) x86? (:x86? m)]
+    (if-let [r (first rs)]
+      (let [y (nth (:syms m) (:sym r)) tail (if x86? (- (long (:end i)) (long (:offset r))) 0)]
+        (when (and (= 1 (count rs)) (if x86? (and (#{2 4} (long (:type r))) (= 4 tail)) (#{279 280 282 283} (long (:type r)))))
+          (if-let [[s o] ((:place m) r)] {:at [s (+ (long o) tail)]}
+                  (when (and (= (long (:addend r)) (- tail)) (zero? (long (:shndx y))) (seq (:name y))) {:name (:name y)}))))
+      (if x86? {:at [sec (+ (long (:end i)) (long (:imm (first (:mi i)))))]} {:at [sec (+ (long (:at i)) (* 4 (long (peek (:ops i)))))]}))))
+
+(defn- flow
+  "What the instruction does to the control: {:k :next}, :jump, :branch (with :if, what it asks), :call, each with :to; :ret, or :end with :why, and :known where that end is understood."
+  [m sec i]
+  (let [^String nm (:inst i) x86? (:x86? m)
+        end (fn [why & [known]] {:k :end :why why :known known})
+        to (fn [k] (if-let [t (target m sec i)] (assoc k :to t) (end "a branch whose target isn't read")))
+        through (end "a call or a jump through a register or memory")]
+    (if x86?
+      (cond (re-matches #"JMP_[14]" nm) (to {:k :jump}) (re-matches #"JCC_[14]" nm) (to {:k :branch :if [:cc (:imm (nth (:mi i) 1))]})
+            (= nm "CALL64pcrel32") (to {:k :call}) (= nm "RET64") {:k :ret}
+            (re-matches #"^(UD\d.*|TRAP|INT3)$" nm) (if (rule? "trap") (end "a trap" true) {:k :next})
+            (re-matches #"^(JMP|CALL|FARJMP|FARCALL).*" nm) (if (rule? "through") through {:k :next})
+            (re-matches #"^(PUSH64r|PUSH64rmr|PUSH64i8|PUSH64i32|PUSH64rmm|PUSHF64|POP64r|POP64rmr|POPF64|LEAVE64)$" nm) {:k :next}
+            (re-matches transfers nm) (end (str "the instruction " nm))
+            :else {:k :next})
+      (cond (= nm "B") (to {:k :jump}) (= nm "BL") (to {:k :call}) (= nm "Bcc") (to {:k :branch :if [:cc64 (nth (:ops i) 0)]})
+            (re-matches #"CBN?Z[WX]" nm) (to {:k :branch :if [:zero (nth (:ops i) 0) (str/starts-with? nm "CBZ")]})
+            (re-matches #"TBN?Z[WX]" nm) (to {:k :branch :if [:bit (nth (:ops i) 0) (str/starts-with? nm "TBZ") (nth (:ops i) 1)]})
+            (or (and (= nm "RET") (= "LR" (first (:ops i)))) (#{"RETAA" "RETAB"} nm)) {:k :ret}
+            (#{"BRK" "UDF"} nm) (if (rule? "trap") (end "a trap" true) {:k :next})
+            (re-matches #"^(BLR|BR).*" nm) (if (rule? "through") through {:k :next})
+            (re-matches transfers64 nm) (end (str "the instruction " nm))
+            :else {:k :next}))))
+
+(defn- sweep
+  "The function F read from its start to its end, with its cold parts: {:is {[SECTION OFFSET] INSTRUCTION} :targets the places its branches name :whole whether all of it was read :open whether a jump goes where none knows}."
+  [m f]
+  (let [k [(:sec f) (:at f)]]
+    (or (get @(:sweeps m) k)
+        (let [ps (parts m f)
+              rs (binding [x/*t* (if (:x86? m) (:table m) x/*t*)]
+                   (vec (for [p ps] (loop [o (long (:at p)) out []]
+                                      (if (>= o (long (:end p))) [true out] (if (data? m (:sec p) o) (recur (+ o 4) out) (if-let [i (insn-at m (:sec p) o (:end p))] (recur (long (:end i)) (conj out (assoc i :sec (:sec p) :flow (flow m (:sec p) i)))) [false out])))))))
+              is (into {} (for [[_ out] rs i out] [[(:sec i) (:at i)] i]))
+              v {:f f :k k :is is :targets (into #{} (keep #(:at (:to (:flow %)))) (vals is)) :whole (every? first rs)
+                 ;; (where a jump goes by a table or isn't read, a place may be led to that nothing seen names: a table may hold numbers alone)
+                 :open (and (rule? "tables") (boolean (some #(or (= "a branch whose target isn't read" (:why (:flow %))) (re-matches (if (:x86? m) #"JMP(32|64)[rm].*" #"BR(AA|AB|AAZ|ABZ)?") (:inst %))) (vals is))))}]
+          (swap! (:sweeps m) assoc k v) v))))
+
+(defn- pad? [m i] (boolean (re-matches (if (:x86? m) #"NOOP.*|TRAP|INT3" #"NOP") (:inst i))))
+
+(defn- goes-on?
+  "Whether the code behind a call, at P of the function's sweep SW, is where the call comes back to. gcc writes nothing behind one that doesn't, so what stands there is then the end, padding,
+  or the start of something else, which a branch, a table or a name leads to; and code that nothing leads to is reached by the call's coming back alone."
+  [m sw [sec off]]
+  (or (not (rule? "comes-back"))
+      (and (:whole sw) (not (:open sw))
+           (loop [o (long off)]
+             (let [q [sec o] i (get (:is sw) q)]
+               (cond (or (nil? i) (contains? (:targets sw) q) (contains? @(:named m) q)) false
+                     (contains? (:jumps m) q) true
+                     (pad? m i) (recur (long (:end i)))
+                     :else true))))))
+
+(defn- wide "The 64-bit register that the register R is part of." [^String r]
+  (cond (re-matches #"R\d+[BWD]" r) (subs r 0 (dec (count r))) (re-matches #"R.*" r) r (re-matches #"E.*" r) (str "R" (subs r 1)) (re-matches #"[A-D]X|[SD]I|[SB]P" r) (str "R" r)
+        (re-matches #"([SD]I|[SB]P)L" r) (str "R" (subs r 0 2)) (re-matches #"[A-D][LH]" r) (str "R" (subs r 0 1) "X") :else r))
+(defn- reg64 "[THE REGISTER BITS] of an operand's name, or nil." [r]
+  (when (string? r) (cond (= r "FP") ["X29" 64] (= r "LR") ["X30" 64] (= r "SP") ["SP" 64] (= r "WSP") ["SP" 32] (re-matches #"X.*" r) [r 64] (re-matches #"W.*" r) [(str "X" (subs r 1)) 32]
+                          (re-matches #"[BHSDQV]\d+" r) [(str "V" (subs r 1)) 128] :else [r 128])))
+
+(def ^:private makes
+  "Instructions that do nothing but make a number of registers and numbers in a register, their first operand."
+  #"^(MOV(32|64)(rr|ri|ri32)|MOV[SZ]X(32|64)rr\d+|LEA(32r|64r|64_32r)|(ADD|SUB|AND|OR|XOR|SHL|SHR|SAR|INC|DEC|NEG|NOT|IMUL)(32|64)r[^m]*)(_REV|_alt)?$")
+(def ^:private makes64 #"^((ADD|SUB|AND|ORR|EOR|BIC|ORN|EON)[WX]r[a-z]+(64)?|MOV[ZNK][WX]i|[US]?BFM[WX]ri|EXTR[WX]rri|CS(EL|INC|INV|NEG)[WX]r|M(ADD|SUB)[WX]rrr|[US]M(ADD|SUB)Lrrr|ADRP?)$")
+(defn- registers "[WRITTEN READ]: the registers among the operands of the instruction I, the 64-bit ones they are part of." [m i]
+  (let [nm (:inst i) insn (get (:insns (:table m)) nm) os (if (:x86? m) (map #(when (:reg %) (wide (:reg %))) (:mi i)) (map #(first (reg64 %)) (:ops i)))]
+    (mapv #(set (remove nil? %)) (split-at (long (if (:x86? m) (or (:defs insn) 0) (count (:outs insn)))) os))))
+(def ^:private hidden "x86-64 instructions that read or write registers no operand names." #"^(I?MUL\d+[rm]$|I?DIV|C[DQW][DQO]E?|RD|CPUID|CMPXCHG|XGETBV|STOS|MOVS[BWLQ]|LODS|SCAS|CMPS|INS|OUTS|IN\d|VM|ENC|XCHG).*")
+
+(defn- made-for?
+  "Whether the instruction I does nothing but make a value in a register, and some way through F from the place TO behind it reads that register before anything else is put there. gcc leaves no such
+  instruction whose value nothing reads: nothing between reads it, so the block doesn't end at I. A call is taken to keep what the ABI says, and to read nothing."
+  [m sw i to]
+  (let [r (first (first (registers m i))) x86? (:x86? m)]
+    (and (:whole sw) (rule? "made") (re-matches (if x86? makes makes64) (:inst i)) (string? r) (not (contains? #{"RSP" "RBP" "SP" "X29" "X30" "XZR"} r))
+         (loop [todo [to] seen #{}]
+           (if-not (rule? "read") true (when-let [p (peek todo)]
+             (let [i (get (:is sw) p) [out in] (when i (registers m i)) fl (:flow i) back [(first p) (:end i)] at (fn [] (let [q (:at (:to fl))] (when (contains? (:is sw) q) [q]))) go #(into (pop todo) %)]
+               (cond (or (nil? i) (contains? seen p)) (recur (pop todo) seen)
+                     (contains? in r) true
+                     (or (contains? out r) (and x86? (re-matches hidden (:inst i)) (contains? #{"RAX" "RBX" "RCX" "RDX" "RSI" "RDI"} r))) (recur (pop todo) (conj seen p))
+                     :else (recur (case (:k fl) :next (go [back]) :jump (go (at)) :branch (go (into [back] (at)))
+                                        :call (if (re-matches (if x86? #"RBX|R1[2-5]" #"X(19|2[0-8])") r) (go [back]) (pop todo)) (pop todo))
+                                  (conj seen p))))))))))
+
+(def ^:private twice "Functions that come back more than once." #{"setjmp" "_setjmp" "sigsetjmp" "__sigsetjmp" "savectx" "vfork" "getcontext"})
+(defn- plain-name [^String nm] (let [k (.indexOf nm "@")] (if (pos? k) (subs nm 0 k) nm)))
+
+(defn- where
+  "What the place or name TO of a branch or call is for a function read as SW, asked about A: [:in PLACE], [:fn FUNCTION], [:ret], [:other NAME], or [:end WHY KNOWN]."
+  [m sw a to]
+  (if-let [nm (:name to)]
+    (cond ((:a? a) (plain-name nm)) (if (rule? "called") [:end "a call of A" true] [:other nm])
+          (and (:x86? m) (= nm "__x86_return_thunk")) [:ret]
+          (and (rule? "thunk") (re-find #"^(__x86_|__SCT__|__llvm_|__retpoline|srso_|retbleed_|entry_|__static_call)" nm)) [:end "a call through a thunk"]
+          (and (rule? "twice") (twice nm)) [:end "a call that comes back twice"]
+          :else [:other nm])
+    (let [p (:at to) g (get (:starts m) p)]
+      (cond (contains? (:at a) p) (if (rule? "called") [:end "a call of A" true] [:other "A"])
+            (contains? (:is sw) p) [:in p]
+            (nil? g) (if (rule? "into") [:end "a jump to a place that is no function's start and no instruction of the function"] [:ret])
+            (:weak g) (if (rule? "weak") [:end "a weak function of the unit, whose code may be another's"] [:other (:name g)])
+            :else [:fn g]))))
+
+(defn- quiet-row?
+  "Whether what a row R of .altinstructions puts in an instruction's place is all read and goes nowhere. (AArch64's of no length names a function that writes it: the kernel's own for nops alone is known.)"
+  [m r]
+  (or (:nops r)
+      (when-let [[sec off] (:by r)]
+        (let [end (+ (long off) (long (:len r)))]
+          (and (or (:x86? m) (pos? (long (:len r))))
+               (loop [o (long off)] (or (>= o end) (when-let [i (insn-at m sec o end)] (and (= :next (:k (flow m sec i))) (recur (long (:end i))))))))))))
+
+(defn- step
+  "What follows the instruction at P of the sweep SW: [:next PLACE], [:branch CONDITION TAKEN NOT-TAKEN], [:jump WHERE], [:call WHERE PLACE-BEHIND], [:ret], [:end WHY KNOWN]; WHERE as `where` says."
+  [m sw a [sec off :as p]]
+  (let [i (get (:is sw) p) fl (:flow i) next [sec (:end i)] j (get (:jumps m) p)
+        rows (filter (fn [r] (and (<= (long (:from r)) (long off)) (< (long off) (long (:to r))))) (get (:alts-by m) sec)) patched (and (seq rows) (rule? "patched"))
+        to (when (:to fl) (where m sw a (:to fl)))]
+    (cond (nil? i) [:end "a place that is no instruction of the function"]
+          (and (rule? "replaced") (not-every? #(quiet-row? m %) rows)) [:end "an instruction that the kernel replaces at its start by one that may go elsewhere"]
+          (and j (rule? "labels")) (if (#{:next :jump} (:k fl)) [:branch [:key (:key j)] (where m sw a {:at (:to j)}) [:in next]] [:end "a jump label that is neither a nop nor a jump"])
+          (and patched (not= :next (:k fl)) (not (and (not (:x86? m)) (= :jump (:k fl)) (= :in (first to))))) [:end "a branch or call the kernel replaces at its start"]
+          :else (case (:k fl)
+                  :next (if (or (not (rule? "falls")) (goes-on? m sw next) (made-for? m sw i next)) [:next next] [:end "an instruction behind which a place stands that something else leads to: the way may end there"])
+                  :ret [:ret]
+                  ;; (a trap may be a warning's, behind which the kernel goes on: gcc's own has nothing behind it)
+                  :end (if (and (:known fl) (goes-on? m sw next)) [:end "a trap that may come back"] [:end (:why fl) (:known fl)])
+                  :jump [:jump to] :branch [:branch (:if fl) to [:in next]]
+                  :call (cond (= :end (first to)) to
+                              (= :in (first to)) [:end (if (= (second to) (:k sw)) "a function that calls itself" "a call into the function's own code")]
+                              (= :ret (first to)) [:end "a call of a return thunk"]
+                              (and (= :other (first to)) (contains? (:static-calls m) p) (rule? "thunk")) [:end "a static call"]
+                              (not (goes-on? m sw next)) [:end "a call that isn't shown to come back"]
+                              :else [:call to next])))))
+
+(declare graph)
+(def ^:private away [:end "a jump to a function whose code isn't here"])
+(defn- edges
+  "For the steps to a return on paper: {:to [[PLACE COST] ...] :end the ends met}, a place :ret."
+  [m a sw open p]
+  (let [w (fn [to] (case (first to) :in {:to [[(second to) 1]]} :ret {:to [[:ret 1]]} :end {:end [(vec (rest to))]}
+                         :other (if (rule? "away") {:end [(vec (rest away))]} {:to [[:ret 1]]})
+                         :fn (let [g (graph m a (second to) open)] (if (:dist g) {:to [[:ret (inc (long (:dist g)))]]} {:end (:ends g)}))))
+        s (step m sw a p)]
+    (case (first s)
+      :next {:to [[(second s) 1]]} :ret {:to [[:ret 1]]} :end {:end [(vec (rest s))]}
+      :jump (w (second s)) :branch (merge-with into (w (nth s 2)) (w (nth s 3)))
+      :call (let [[_ to back] s] (if (= :fn (first to)) (let [g (graph m a (second to) open)] (if (:dist g) {:to [[back (+ 2 (long (:dist g)))]] :end (:ends g)} {:end (:ends g)})) {:to [[back 1]]})))))
+
+(defn- graph
+  "The function F on paper, no condition looked at: {:dist the fewest steps from its entry to a return, or nil; :at {PLACE those from there}; :ends the ends that are met}. OPEN: the functions
+  whose own is being asked for: one of them called again ends the way."
+  [m a f open]
+  (let [k [(:sec f) (:at f)]]
+    (cond (contains? open k) {:ends [["a function that calls itself"]]}
+          (>= (count open) (long most-calls)) {:ends [["functions called too deep"]]}
+          :else
+          (or (get @(:graphs m) [k open (:key a)])
+              (let [sw (sweep m f)
+                    es (loop [todo [k] out {}] (if-let [p (peek todo)] (if (contains? out p) (recur (pop todo) out) (let [e (edges m a sw (conj open k) p)] (recur (into (pop todo) (remove #(= :ret %) (map first (:to e)))) (assoc out p e)))) out))
+                    back (reduce-kv (fn [b p e] (reduce (fn [b [q c]] (update b q (fnil conj []) [p c])) b (:to e))) {} es)
+                    dist (loop [q (sorted-map 0 [:ret]) seen {}]
+                           (if-let [[c ps] (first q)]
+                             (let [new (remove #(contains? seen %) (distinct ps)) seen (into seen (map (fn [p] [p c])) new)]
+                               (recur (reduce (fn [q [r k]] (if (contains? seen r) q (update q (+ (long c) (long k)) (fnil conj []) r))) (dissoc q c) (mapcat #(get back %) new)) seen))
+                             seen))
+                    v {:dist (get dist k) :at dist :ends (vec (distinct (mapcat :end (vals es))))}]
+                (swap! (:graphs m) assoc [k open (:key a)] v) v)))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; what an instruction does to the registers and the memory, x86-64
+
+(defn- sym-term [m r ^long more]
+  (let [y (nth (:syms m) (:sym r)) d? ((:defined? m) y)]
+    (bin :+ (atom* [:sym (if d? (:shndx y) (:name y))]) (num* (+ (if d? (long (:value y)) 0) (long (:addend r)) more)))))
+
+(defn- all-of [st w] (or (get (:r st) w) (atom* [:reg w])))
+(defn- rg [st ^String r ^long w] (let [v (all-of st (wide r))] (low w (if (re-matches #"[A-D]H" r) (bin :>> v (num* 8)) v))))
+(defn- set-rg [st ^String r ^long w v]
+  (let [k (wide r)]
+    (assoc-in st [:r k] (cond (>= w 64) v (= w 32) (low 32 v) (re-matches #"[A-D]H" r) (bin :| (bin :& (all-of st k) (num* (bit-not 0xff00))) (bin :<< (low 8 v) (num* 8)))
+                              :else (bin :| (bin :& (all-of st k) (num* (bit-not (mask w)))) (low w v))))))
+
+(defn- operands86
+  "The operands of I: {:reg NAME}, {:v TERM} or {:mem ADDRESS} each; nil where a relocation in it isn't understood."
+  [m st sec i]
+  (let [^String nm (:inst i) mi (vec (:mi i)) size (long (if-let [[_ n] (re-matches #"^[A-Z]+?(\d+).*" nm)] (parse-long n) 0))
+        rs (relocs-of m sec i) last-imm? (and (:imm (peek mi)) (not (re-find #"^(SETCC|CMOV)" nm)))
+        immb (long (cond (not last-imm?) 0 (= nm "MOV64ri") 8 (re-find #"(i8|^SH.*i|^RO.*i|^SA.*i)$" nm) 1 (= size 16) 2 (= size 8) 1 :else 4))
+        tail (fn [r] (- (long (:end i)) (long (:offset r)))) imm-r (first (filter #(= immb (long (tail %))) rs)) mem-r (first (filter #(= (+ 4 immb) (long (tail %))) rs))
+        abs? #(contains? #{1 10 11} (long (:type %)))]
+    (when (and (= (count rs) (count (remove nil? [imm-r mem-r]))) (or (nil? imm-r) (abs? imm-r)))
+      (loop [k 0 out []]
+        (if (>= k (count mi)) out
+            (let [[a b c d* e] (subvec mi k (min (count mi) (+ k 5)))]
+              (if (and e (contains? a :reg) (contains? b :imm) (contains? c :reg) (contains? d* :imm) (contains? e :reg))
+                (let [rip? (= "RIP" (:reg a)) base (cond rip? nil (:reg a) (rg st (:reg a) (if (re-matches #"E.*|R\d+D" (:reg a)) 32 64)))
+                      idx (when (:reg c) (bin :* (rg st (:reg c) (if (re-matches #"E.*|R\d+D" (:reg c)) 32 64)) (num* (:imm b))))
+                      disp (cond (and mem-r rip? (#{2 4} (long (:type mem-r)))) (sym-term m mem-r (tail mem-r)) (and mem-r (not rip?) (abs? mem-r)) (sym-term m mem-r 0) mem-r nil
+                                 rip? (bin :+ (atom* [:sym sec]) (num* (+ (long (:end i)) (long (:imm d*))))) :else (num* (:imm d*)))]
+                  (when disp (recur (+ k 5) (conj out {:mem (reduce #(bin :+ %1 %2) (remove nil? [(when (#{"GS" "FS"} (:reg e)) (atom* [:segment (:reg e)])) base idx disp]))}))))
+                (recur (inc k) (conj out (cond (contains? a :imm) {:v (if (and imm-r (= k (dec (count mi)))) (sym-term m imm-r 0) (num* (:imm a)))} (:reg a) {:reg (:reg a)} :else {:v (num* 0)}))))))))))
+
+(defn- val-of "[VALUE STATE] of the operand O, W bits." [st o ^long w] (cond (:mem o) (ld st (:mem o) (quot w 8)) (:reg o) [(rg st (:reg o) w) st] :else [(low w (:v o)) st]))
+(defn- to-op [st o ^long w v] (if (:mem o) (put st (:mem o) (quot w 8) v) (set-rg st (:reg o) w v)))
+
+(def ^:private beside
+  "The registers an x86-64 instruction changes or reads beside its operands."
+  ["RAX" "RCX" "RDX"])
+(def ^:private quiet #"^(NOOP.*|ENDBR64|LOCK_PREFIX|STAC|CLAC|[MLS]FENCE|PAUSE|PREFETCH.*|CLD|CLI|STI|SERIALIZE|CLFLUSH.*|CLWB|WBINVD|WBNOINVD|INVLPG|SWAPGS|FNOP|NOP)$")
+(def ^:private from-outside "Instructions whose answer no register decides." #"^(RDMSR.*|RDTSCP?|RDPMC|CPUID|IN\d.*|RDRAND.*|RDSEED.*|XGETBV|RDPID.*|VMCALL|VMMCALL|VMREAD.*|LAR.*|LSL.*|STR.*|SLDT.*|SMSW.*|MOV64rc|MOV64rd|MOV\d+rs|RDFSBASE.*|RDGSBASE.*)$")
+(defn- new-thing [st] (atom* [:met (count (:path st)) (swap! ids inc)]))
+
+(defn- other86 "An instruction that isn't followed." [m st sec i ops]
+  (let [^String nm (:inst i) os (or ops [])
+        regs (distinct (concat beside (when (re-find #"^(MOVS|CMPS|LODS|STOS|SCAS|INS|OUTS|XLAT|CPUID|CMPXCHG1?\d?B?|VM.*|ENC.*)" nm) ["RBX" "RSI" "RDI"]) (keep (fn [o] (when (:reg o) (wide (:reg o)))) (if ops os (filter :reg (:mi i))))))
+        ds (reduce into #{} (concat (map #(deps (all-of st %)) regs) (keep #(when (:mem %) (deps (:mem %))) os) [(deps (:fl st))]))
+        [ds st] (reduce (fn [[ds st] o] (if (:mem o) (let [[v st] (ld st (:mem o) 8)] [(into ds (deps v)) st]) [ds st])) [ds st] os)
+        fresh (fn [] (if (re-matches from-outside nm) (new-thing st) (murk ds)))
+        defs (set (concat (keep (fn [x] (when (:reg x) (wide (:reg x)))) (take (long (or (:defs (get (:insns (:table m)) nm)) 0)) (:mi i)))
+                          (when-not (re-matches #"^(BT|OUT|WRMSR|LGDT|LIDT|LLDT|LTR|INV|WR|LD|VERW).*" nm) beside) (when (re-find #"^(MOVS|CMPS|LODS|STOS|SCAS|INS|OUTS)" nm) ["RSI" "RDI"]) (when (re-find #"^CPUID|^ENC|^XSTORE" nm) ["RBX"]) (when (re-find #"^VM(M?CALL|RUN)|^TPAUSE|^UMWAIT|^MONITOR|^MWAIT" nm) ["RBX" "RSI" "RDI" "R8" "R9" "R10" "R11" "R12" "R13" "R14" "R15"])))
+        st (cond (re-find #"^(MOVS|STOS|INS)[BWLQ]" nm)
+                 (let [to (all-of st "RDI") cx (all-of st "RCX") unit (case (last nm) \B 1 \W 2 \L 4 8) n (cond (not (:rep (:flags i))) unit (num? cx) (* (long unit) (long (nth cx 1))))
+                       whole? (and n (not (murk? to)) (< 0 (long n) 1048576))]
+                   (cond (and whole? (= [:i 0] (all-of st "RAX")) (str/starts-with? nm "STOS")) (put st to n (num* 0))
+                         (and whole? (every? fixed (deps to)) (stack? :fixed (ev {} to))) (blur st ds #(meets? % :fixed (ev {} to) n))
+                         :else (blur st ds (constantly true))))
+                 (nil? ops) (blur st ds (constantly true))
+                 (:mem (first os)) (let [a (:mem (first os)) [b o] (when-not (murk? a) (split a))]
+                                     (blur st ds (if (and b (stack? b o)) #(and (= b (:b %)) (< (Math/abs (- (long (:o %)) (long o))) 512)) #(not (and b (stack? (:b %) (:o %)))))))
+                 :else st)]
+    (reduce (fn [st r] (assoc-in st [:r r] (fresh))) (assoc st :fl (murk ds)) defs)))
+
+(defn- exec86 [m st sec i]
+  (let [^String nm (:inst i) ops (operands86 m st sec i) [_ op w form] (re-matches #"^([A-Z]+?)(\d+)(.*)$" nm) w (long (if w (parse-long w) 64)) n (count ops)
+        [x y z] ops rax {:reg "RAX"} sp (all-of st "RSP") other #(other86 m st sec i ops)
+        set-fl (fn [st f] (assoc st :fl f))
+        arith (fn [st dst a b op] (let [v (low w (bin (case op ("ADD" "XADD") :+ ("SUB" "CMP") :- ("AND" "TEST") :& "OR" :| "XOR" :x) a b))
+                                        st (set-fl st (case op ("ADD" "XADD") (flags :add w a b) ("SUB" "CMP") (flags :sub w a b) (flags :res w v)))] (if dst (to-op st dst w v) st)))
+        ;; the operand written and the other, whether the first stands twice, once or not at all
+        [dst src] (cond (= 3 n) [x z] (= 2 n) [x y] :else [rax x])]
+    (cond
+      (re-matches quiet nm) st
+      (and (re-matches #"STOS[BWLQ]" nm) (:rep (:flags i)) (num? (all-of st "RCX")) (= [:i 0] (all-of st "RAX")))
+      (let [n (* (long (case (last nm) \B 1 \W 2 \L 4 8)) (long (nth (all-of st "RCX") 1))) st* (other)] (-> st (assoc :m (:m st*) :seen (:seen st*)) (assoc-in [:r "RDI"] (bin :+ (all-of st "RDI") (num* n))) (assoc-in [:r "RCX"] (num* 0))))
+      (nil? ops) (other)
+      (re-matches #"MOV(8|16|32|64)(rr|ri|ri32|rm|mr|mi|mi32|rr_REV|ri_alt)" nm) (let [[v st] (val-of st y w)] (to-op st x w v))
+      (re-matches #"(ADD|SUB|AND|OR|XOR|CMP|TEST)" (str op)) (if-not (<= 1 n 3) (other) (let [[a st] (val-of st dst w) [b st] (val-of st src w)] (arith st (when-not (#{"CMP" "TEST"} op) dst) a b op)))
+      (re-matches #"(INC|DEC|NEG|NOT)" (str op)) (let [[a st] (val-of st x w) one (num* 1) v (low w (case op "INC" (bin :+ a one) "DEC" (bin :- a one) "NEG" (bin :- (num* 0) a) (bin :x a (num* -1))))]
+                                                   (cond-> (to-op st x w v) (#{"INC" "DEC"} op) (set-fl (flags :zn w v)) (= op "NEG") (set-fl (flags :sub w (num* 0) a))))
+      (and (re-matches #"(SHL|SHR|SAR)" (str op)) (re-matches #"(ri|r1|mi|m1)" form)) (let [k (if (str/ends-with? form "1") (num* 1) (:v (peek ops))) [a st] (val-of st x w)
+                                                                                           v (low w (case op "SHL" (bin :<< a k) "SHR" (bin :>> (low w a) k) (bin :>>s (signed w a) k)))]
+                                                                                       (if (and (num? k) (< 0 (long (nth k 1)) w)) (set-fl (to-op st x w v) (flags :zn w v)) (other)))
+      (and (re-matches #"(SHL|SHR|SAR)" (str op)) (re-matches #"[rm]CL" form)) (let [k (bin :& (rg st "CL" 8) (num* (if (= w 64) 63 31))) [a st] (val-of st x w)]
+                                                                                 (set-fl (to-op st x w (low w (case op "SHL" (bin :<< a k) "SHR" (bin :>> (low w a) k) (bin :>>s (signed w a) k)))) (murk (into (deps a) (deps k)))))
+      (re-matches #"MOV(ZX|SX)\d+(rr|rm)\d+.*" nm) (let [from (long (parse-long (second (re-matches #"MOV(?:ZX|SX)\d+(?:rr|rm)(\d+).*" nm)))) [v st] (val-of st y from)] (to-op st x w (if (str/starts-with? nm "MOVZX") v (low w (signed from v)))))
+      (= op "LEA") (if (re-matches #"(32r|64r|64_32r)" (subs nm 3)) (set-rg st (:reg x) (if (= nm "LEA64r") 64 32) (:mem y)) (other))
+      (re-matches #"CMOV(16|32|64)r[rm]" nm) (let [[a st] (val-of st x w) [b st] (val-of st z w)] (to-op st x w (ite (pred :cc (nth (:v (peek ops)) 1) (:fl st)) b a)))
+      (#{"SETCCr" "SETCCm"} nm) (to-op st x 8 (ite (pred :cc (nth (:v (peek ops)) 1) (:fl st)) (num* 1) (num* 0)))
+      (and (= op "SBB") (re-matches #"rr.*" form) (= (:reg y) (:reg z))) (let [c (pred :cc 2 (:fl st)) v (ite c (num* (mask w)) (num* 0))] (set-fl (to-op st x w v) (if (murk? c) c (flags :sub w (num* 0) (ite c (num* 1) (num* 0))))))
+      (re-matches #"(BT|BTS|BTR|BTC)(16|32|64)(rr|ri8|mi8|mr)" nm) (let [k (peek ops) k (if (:reg k) (rg st (:reg k) w) (:v k)) unit (quot w 8)
+                                                                      x (if (= form "mr") {:mem (bin :+ (:mem x) (bin :* (bin :>>s (signed w k) (num* (Long/numberOfTrailingZeros w))) (num* unit)))} x) [a st] (val-of st x w) k (bin :& k (num* (dec w))) bit (bin :<< (num* 1) k) st (set-fl st (flags :c w (bin :& (bin :>> a k) (num* 1))))]
+                                                                  (case op "BT" st "BTS" (to-op st x w (bin :| a bit)) "BTC" (to-op st x w (bin :x a bit)) (to-op st x w (bin :& a (bin :x bit (num* -1))))))
+      (re-matches #"IMUL(32|64)r[rm]i(8|32)" nm) (let [[a st] (val-of st y w) [b st] (val-of st z w)] (set-fl (to-op st x w (bin :* a b)) (murk (into (deps a) (deps b)))))
+      (re-matches #"IMUL(32|64)r[rm]" nm) (let [[a st] (val-of st x w) [b st] (val-of st z w)] (set-fl (to-op st x w (bin :* a b)) (murk (into (deps a) (deps b)))))
+      (= nm "CDQE") (set-rg st "RAX" 64 (signed 32 (rg st "EAX" 32))) (= nm "CWDE") (set-rg st "EAX" 32 (signed 16 (rg st "AX" 16)))
+      (= nm "CQO") (set-rg st "RDX" 64 (bin :>>s (rg st "RAX" 64) (num* 63))) (= nm "CDQ") (set-rg st "EDX" 32 (bin :>>s (signed 32 (rg st "EAX" 32)) (num* 31)))
+      (re-matches #"XCHG\d+(rr|ar)" nm) (let [[a b] (if (= n 4) [x y] (if (= n 2) [x y] [x rax])) va (rg st (:reg a) w) vb (rg st (:reg b) w)] (set-rg (set-rg st (:reg a) w vb) (:reg b) w va))
+      (re-matches #"XCHG\d+rm" nm) (let [[v st] (val-of st z w)] (set-rg (put st (:mem z) (quot w 8) (rg st (:reg x) w)) (:reg x) w v))
+      (re-matches #"XADD\d+rm" nm) (let [[v st] (val-of st z w) r (rg st (:reg x) w)] (set-rg (arith st z v r op) (:reg x) w v))
+      (re-matches #"CMPXCHG(8|16|32|64)rm" nm) (let [[v st] (val-of st x w) old (rg st "RAX" w) f (flags :sub w old v) p (pred :cc 4 f)] (set-fl (set-rg (put st (:mem x) (quot w 8) (ite p (rg st (:reg y) w) v)) "RAX" w (ite p old v)) f))
+      (re-matches #"PUSH64(r|rmr|i8|i32|rmm)" nm) (let [[v st] (val-of st x 64) sp (bin :- sp (num* 8))] (put (assoc-in st [:r "RSP"] sp) sp 8 v))
+      (= nm "PUSHF64") (let [sp (bin :- sp (num* 8))] (put (assoc-in st [:r "RSP"] sp) sp 8 (new-thing st)))
+      (re-matches #"POP64(r|rmr)" nm) (let [[v st] (ld st sp 8)] (set-rg (assoc-in st [:r "RSP"] (bin :+ sp (num* 8))) (:reg x) 64 v))
+      (= nm "POPF64") (assoc-in (set-fl st nil) [:r "RSP"] (bin :+ sp (num* 8)))
+      (= nm "LEAVE64") (let [bp (all-of st "RBP") [v st] (ld st bp 8)] (-> st (assoc-in [:r "RSP"] (bin :+ bp (num* 8))) (assoc-in [:r "RBP"] v)))
+      :else (other))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the same, AArch64
+
+(defn- rx [st r] (let [[k w] (reg64 r)] (cond (= k "XZR") (num* 0) (= w 128) (murk (deps (all-of st k))) :else (low w (all-of st k)))))
+(defn- set-rx [st r v] (let [[k w] (reg64 r)] (if (= k "XZR") st (assoc-in st [:r k] (cond (= w 128) (murk (deps v)) :else (low w v))))))
+
+(defn- bitmask "The number that a logical instruction's thirteen bits stand for." [^long e ^long w]
+  (let [n (bit-and 1 (bit-shift-right e 12)) r (bit-and 63 (bit-shift-right e 6)) s (bit-and 63 e) len (- 63 (Long/numberOfLeadingZeros (bit-or (bit-shift-left n 6) (bit-and 63 (bit-not s))))) size (bit-shift-left 1 len)
+        s (bit-and s (dec size)) r (bit-and r (dec size)) one (mask (inc s)) el (if (zero? r) one (bit-and (mask size) (bit-or (unsigned-bit-shift-right one r) (bit-shift-left one (- size r)))))]
+    (bit-and (mask w) (reduce (fn [^long a ^long k] (bit-or a (bit-shift-left el (* k size)))) 0 (range (quot 64 size))))))
+
+(defn- shifted [v ^long w ^long k] (let [n (bit-and k 63)] (case (bit-shift-right k 6) 0 (low w (bin :<< v (num* n))) 1 (bin :>> (low w v) (num* n)) 2 (low w (bin :>>s (signed w v) (num* n))) (murk (deps v)))))
+(defn- extended [v ^long k] (let [o (bit-shift-right k 3) b (bit-shift-left 8 (bit-and o 3))] (bin :<< (if (>= o 4) (signed b (low b v)) (low b v)) (num* (bit-and k 7)))))
+
+(def ^:private accesses
+  "Loads and stores by the start of the name: whether it loads, its bytes, whether its sign is spread."
+  (into {} (concat (for [l ["LDR" "LDUR" "LDAR" "LDTR" "LDXR" "LDAXR" "LDAPR" "LDLAR"] [s w sg] [["X" 8] ["W" 4] ["B" 1] ["H" 2] ["BB" 1] ["HH" 2] ["SW" 4 true] ["SBW" 1 true] ["SBX" 1 true] ["SHW" 2 true] ["SHX" 2 true]]] [(str l s) [true w sg]])
+                   (for [l ["STR" "STUR" "STLR" "STTR" "STLLR"] [s w] [["X" 8] ["W" 4] ["B" 1] ["H" 2] ["BB" 1] ["HH" 2] ["Q" 16] ["D" 8] ["S" 4]]] [(str l s) [false w nil]])
+                   (for [l ["LDR" "LDUR"] [s w] [["Q" 16] ["D" 8] ["S" 4]]] [(str l s) [true w nil]]))))
+(def ^:private quiet64 #"^(NOP|HINT|PACIA.*|PACIB.*|AUTIA.*|AUTIB.*|XPACLRI|BTI|D[MS]B.*|ISB|SB|CSDB|PRFM.*|PRFUM.*|MSR.*|CLREX|TLBI.*|SYSxt|DGH|ESB|SEV.*|WFE|WFI|YIELD|PSB.*|TSB)$")
+
+(defn- other64 [m st i]
+  (let [^String nm (:inst i) outs (count (:outs (get (:insns (:table m)) nm))) os (:ops i) in (filter reg64 (drop outs os))
+        ds (reduce into #{} (map #(deps (rx st %)) in)) st (if (or (re-find #"^(ST|CPY|SET|DC|SYS|RCW|LDG|LD64|GC)" nm) (re-find #"^(LDADD|LDCLR|LDSET|LDEOR|LDSMAX|LDSMIN|LDUMAX|LDUMIN|SWP|CAS)" nm)) (blur st ds (constantly true)) st)
+        load? (re-find #"^LD" nm)]
+    (reduce (fn [st r] (if (reg64 r) (set-rx st r (if (and (empty? ds) (not load?)) (atom* [:from nm (vec (remove string? os))]) (murk ds))) st)) (assoc st :fl (if (re-find #"S[WX]r|^(FCMP|FCCMP|RMIF|SETF|CFINV|MSRNZCV|PTEST)" nm) (murk ds) (:fl st))) (take outs os))))
+
+(defn- exec64 [m st sec i]
+  (let [^String nm (:inst i) os (:ops i) [a b c d*] os rs (relocs-of m sec i) r (first rs) rt (when r (long (:type r))) w (long (or (second (reg64 a)) 64)) other #(other64 m st i)
+        cnd (fn [k] (pred :cc64 k (:fl st)))
+        add (fn [op s? u v] (let [x (low w (bin op u v))] (set-rx (if s? (assoc st :fl (flags (if (= op :+) :add :subc) w (low w u) (low w v))) st) a x)))
+        [_ stem mode] (re-matches #"^(.*?)(ui|i|roX|roW|pre|post|)$" nm) [load? bytes sg :as acc] (get accesses stem)
+        [_ pair pmode] (re-matches #"^((?:LDP|STP|LDNP|STNP)(?:SW|[WXQDS]))(i|pre|post)$" nm)]
+    (cond
+      (and r (not (or (#{275 276 277 278 284 285 286 299 311 312} rt)))) (reduce (fn [st o] (if (reg64 o) (set-rx st o (murk #{})) st)) (blur st #{} (constantly true)) os)
+      (re-matches quiet64 nm) st
+      (= nm "ADRP") (set-rx st a (atom* [:page (if r (let [y (nth (:syms m) (:sym r))] [(:name y) (:value y) (:shndx y) (:addend r)]) [sec (:at i) b])]))
+      (= nm "ADR") (set-rx st a (if r (murk #{}) (bin :+ (atom* [:sym sec]) (num* (+ (long (:at i)) (long b))))))
+      (and (re-matches #"ADDXri" nm) (= rt 277)) (set-rx st a (sym-term m r 0))
+      (re-matches #"(ADD|SUB)(S?)[WX]ri" nm) (if r (other) (add (if (= \A (.charAt nm 0)) :+ :-) (re-find #"^...S[WX]" nm) (rx st b) (num* (let [k (long c)] (if (> k 4095) (bit-shift-left (bit-and k 4095) 12) k)))))
+      (re-matches #"(ADD|SUB)(S?)[WX]rs" nm) (add (if (= \A (.charAt nm 0)) :+ :-) (re-find #"^...S[WX]" nm) (rx st b) (shifted (rx st c) w d*))
+      (re-matches #"(ADD|SUB)(S?)[WX]rx(64)?" nm) (add (if (= \A (.charAt nm 0)) :+ :-) (re-find #"^...S[WX]" nm) (rx st b) (extended (rx st c) d*))
+      (re-matches #"(AND|ORR|EOR|ANDS)[WX]ri" nm) (let [v (low w (bin (case (subs nm 0 2) "AN" :& "OR" :| :x) (rx st b) (num* (bitmask c w))))] (set-rx (if (str/starts-with? nm "ANDS") (assoc st :fl (flags :res w v)) st) a v))
+      (re-matches #"(AND|ORR|EOR|ANDS|BIC|BICS|ORN|EON)[WX]rs" nm)
+      (let [v2 (shifted (rx st c) w d*) v2 (if (re-find #"^(BIC|ORN|EON)" nm) (bin :x v2 (num* (mask w))) v2) v (low w (bin (case (subs nm 0 2) ("AN" "BI") :& "OR" :| :x) (rx st b) v2))]
+        (set-rx (if (re-find #"^(ANDS|BICS)" nm) (assoc st :fl (flags :res w v)) st) a v))
+      (re-matches #"MOV[ZN][WX]i" nm) (if r (other) (let [v (bit-shift-left (long b) (long c))] (set-rx st a (num* (if (= \Z (.charAt nm 3)) v (bit-not v))))))
+      (re-matches #"MOVK[WX]i" nm) (if r (other) (set-rx st a (bin :| (bin :& (rx st b) (num* (bit-not (bit-shift-left 65535 (long d*))))) (num* (bit-shift-left (long c) (long d*))))))
+      (re-matches #"[US]BFM[WX]ri" nm) (let [r* (long c) s (long d*) sg? (= \S (.charAt nm 0)) v (rx st b)]
+                                         (set-rx st a (if (>= s r*) (let [n (inc (- s r*)) v (low n (bin :>> v (num* r*)))] (if sg? (signed n v) v))
+                                                          (let [n (inc s) v (low n v)] (low w (bin :<< (if sg? (signed n v) v) (num* (- w r*))))))))
+      (re-matches #"BFM[WX]ri" nm) (let [r* (long d*) s (long (nth os 4)) v (rx st c) n (if (>= s r*) (inc (- s r*)) (inc s)) at (if (>= s r*) 0 (- w r*)) v (low n (if (>= s r*) (bin :>> v (num* r*)) v))]
+                                     (set-rx st a (bin :| (bin :& (rx st b) (num* (bit-not (bit-shift-left (mask n) at)))) (bin :<< v (num* at)))))
+      (re-matches #"CS(EL|INC|INV|NEG)[WX]r" nm) (let [v (rx st c)] (set-rx st a (ite (cnd d*) (rx st b) (low w (case (.charAt nm 4) \L v \C (bin :+ v (num* 1)) \V (bin :x v (num* -1)) (bin :- (num* 0) v))))))
+      (re-matches #"CSINC[WX]r" nm) (set-rx st a (ite (cnd d*) (rx st b) (low w (bin :+ (rx st c) (num* 1)))))
+      (re-matches #"CCM[PN][WX][ir]" nm) (let [p (cnd d*) f (flags (if (= \P (.charAt nm 3)) :subc :add) w (rx st a) (if (number? b) (num* b) (rx st b)))]
+                                           (assoc st :fl (if (or (murk? p) (murk? f)) (murk (into (deps p) (deps f))) (node [:fl :ccmp p f c] p f))))
+      (re-matches #"MADD[WX]rrr" nm) (set-rx st a (low w (bin :+ (rx st d*) (bin :* (rx st b) (rx st c)))))
+      (re-matches #"[US]M(ADD|SUB)Lrrr" nm) (let [f (if (= \S (.charAt nm 0)) #(signed 32 %) identity)] (set-rx st a (bin (if (str/includes? nm "ADD") :+ :-) (rx st d*) (bin :* (f (rx st b)) (f (rx st c))))))
+      (re-matches #"EXTR[WX]rri" nm) (let [k (long d*) l (rx st c)] (set-rx st a (if (zero? k) l (low w (bin :| (bin :>> l (num* k)) (bin :<< (rx st b) (num* (- w k))))))))
+      (re-matches #"MSUB[WX]rrr" nm) (set-rx st a (low w (bin :- (rx st d*) (bin :* (rx st b) (rx st c)))))
+      (re-matches #"(LSLV|LSRV|ASRV)[WX]r" nm) (let [k (bin :& (rx st c) (num* (dec w))) v (rx st b)] (set-rx st a (low w (case (subs nm 0 3) "LSL" (bin :<< v k) "LSR" (bin :>> v k) (bin :>>s (signed w v) k)))))
+      ;; (the pair's first register at the lower address)
+      pair (let [load? (str/starts-with? pair "LD") size (long (case (str (last pair)) "Q" 16 ("X" "D") 8 4)) wb (when-not (= pmode "i") a) [t1 t2 bs k] (if wb (rest os) os) at (rx st bs) k (num* (* size (long k)))
+                 moved (bin :+ at k) at (if (= pmode "post") at moved) at2 (bin :+ at (num* size))
+                 st (if load? (let [[v1 st] (ld st at size) [v2 st] (ld st at2 size) f (if (str/ends-with? pair "SW") #(signed 32 %) identity)] (-> st (set-rx t1 (f v1)) (set-rx t2 (f v2))))
+                        (let [v1 (rx st t1) v2 (rx st t2)] (-> st (put at size v1) (put at2 size v2))))]
+             (if wb (set-rx st bs moved) st))
+      (and acc (not= stem nm) (not (and r (#{"pre" "post"} mode))))
+      (let [wb (when (#{"pre" "post"} mode) a) [t bs k] (if wb (rest os) os) base (rx st bs) size (long bytes)
+            moved (case mode "ui" (if r (if (#{311 312} rt) (atom* [:got (:sym r)]) (sym-term m r 0)) (bin :+ base (num* (* size (long k))))) ("roX" "roW") (let [e (long (peek os)) x (rx st k) x (if (= mode "roX") x (if (bit-test e 1) (signed 32 x) x))] (bin :+ base (bin :* x (num* (if (bit-test e 0) size 1)))))
+                        (bin :+ base (num* (long k)))) at (if (= mode "post") base moved)
+            st (if load? (let [[v st] (ld st at size)] (set-rx st t (if (and r (= rt 312)) (sym-term m r 0) (if sg (signed (* 8 size) v) v)))) (put st at size (rx st t)))]
+        (if wb (set-rx st bs moved) st))
+      (and acc (= 2 (count os))) (if load? (let [[v st] (ld st (rx st b) bytes)] (set-rx st a v)) (put st (rx st b) bytes (rx st a)))
+      (re-matches #"STL?XR[BHWX]" nm) (set-rx (put st (rx st c) (case (.charAt nm (dec (count nm))) \B 1 \H 2 \W 4 8) (rx st b)) a (num* 0))
+      (re-matches #"CAS(A|L|AL)?[BHWX]" nm) (let [size (case (.charAt nm (dec (count nm))) \B 1 \H 2 \W 4 8) [v st] (ld st (rx st d*) size) p (pred :cc64 0 (flags :subc (* 8 (long size)) (rx st a) v))] (set-rx (put st (rx st d*) size (ite p (rx st c) v)) a v))
+      (re-matches #"(LDADD|LDCLR|LDSET|LDEOR|SWP)(A|L|AL)?[BHWX]" nm)
+      (let [size (long (case (.charAt nm (dec (count nm))) \B 1 \H 2 \W 4 8)) [v st] (ld st (rx st c) size) u (rx st b)]
+        (set-rx (put st (rx st c) size (case (subs nm 0 3) "SWP" u (case (subs nm 0 5) "LDADD" (bin :+ v u) "LDSET" (bin :| v u) "LDEOR" (bin :x v u) (bin :& v (bin :x u (num* -1)))))) a v))
+      :else (other))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the walk
+
+(defn- after-call "ST behind a call of a function whose code isn't followed." [m st]
+  (let [fresh #(new-thing st)]
+    (if (:x86? m) (-> (reduce #(assoc-in %1 [:r %2] (murk #{})) st ["RCX" "RSI" "RDI" "R8" "R9" "R10" "R11"]) (assoc-in [:r "RAX"] (fresh)) (assoc-in [:r "RDX"] (fresh)) (assoc :fl nil))
+        (-> (reduce #(assoc-in %1 [:r (str "X" %2)] (murk #{})) st (concat (range 2 18) [30])) (assoc-in [:r "X0"] (fresh)) (assoc-in [:r "X1"] (fresh)) (assoc :fl nil)))))
+
+(defn- home? "Whether a return at ST goes to where the frame FR was called from, the stack as it was." [m st fr]
+  (let [k (if (:x86? m) "RSP" "SP") sp (all-of st k)]
+    (and (not (murk? sp)) (every? fixed (deps sp)) (= (ev {} sp) (:sp fr)) (= (:ra fr) (if (:x86? m) (first (ld st sp 8)) (all-of st "X30"))))))
+
+(def ^:dynamic *watch* "Called with the state, the condition and what it was to be where a way is given up for it, to find out why." nil)
+(defn- follow
+  "The states behind ST: {:to STATES}, {:done STATE}; :end what ends there."
+  [m a st]
+  (let [{:keys [sw p frames]} st i (get (:is sw) p) s (step m sw a p) st (update st :path conj p) open #(conj (:open st) (:k (:sw %)))
+        ret (fn [st] (let [fr (peek frames)]
+                       (cond (and (rule? "home") (not (home? m st fr))) {:end [["a return whose stack isn't followed"]]}
+                             (= 1 (count frames)) {:done st}
+                             :else {:to [(-> st (assoc :sw (:sw fr) :p (:back fr) :open (:open fr) :frames (pop frames)) (cond-> (:x86? m) (update-in [:r "RSP"] #(bin :+ % (num* 8)))))]})))
+        go (fn [st to] (case (first to) :in {:to [(assoc st :p (second to))]} :ret (ret st) :end {:end [(vec (rest to))]}
+                             :other (if (rule? "away") {:end [(vec (rest away))]} (ret st))
+                             :fn (let [n (sweep m (second to))] (if (contains? (open st) (:k n)) {:end [["a function that calls itself"]]} {:to [(assoc st :sw n :p (:k n) :open (open st))]}))))
+        exec (fn [] ((if (:x86? m) exec86 exec64) m st (first p) i))]
+    (case (first s)
+      :end {:end [(vec (rest s))]} :next {:to [(assoc (exec) :p (second s))]} :ret (ret st) :jump (go st (second s))
+      :branch (let [[_ c yes no] s
+                    [pr want] (case (first c) :key (let [[k bit] (second c)] [(nz (atom* [:key k])) (not bit)]) (:cc :cc64) [(pred (first c) (second c) (:fl st)) true]
+                                    :zero [(nz (rx st (nth c 1))) (not (nth c 2))] :bit [(nz (bin :& (rx st (nth c 1)) (num* (bit-shift-left 1 (long (nth c 3)))))) (not (nth c 2))])
+                    pr (if (or (murk? pr) (murk? (nth pr 1 nil))) (murk (deps pr)) pr) one (fn [to w] (if-let [st (assume st pr w)] (go st to) (do (when *watch* (*watch* st pr w)) {:end [["conditions that aren't known to hold together"]]})))]
+                (merge-with into (one yes want) (one no (not want))))
+      :call (let [[_ to back] s]
+              (if (= :other (first to)) {:to [(assoc (after-call m st) :p back)]}
+                  (let [n (sweep m (second to)) ra (atom* [:ra (swap! ids inc)]) k (if (:x86? m) "RSP" "SP") sp (all-of st k) sp (if (:x86? m) (bin :- sp (num* 8)) sp)]
+                    (cond (contains? (open st) (:k n)) {:end [["a function that calls itself"]]}
+                          (not (and (not (murk? sp)) (every? fixed (deps sp)))) {:end [["a call whose stack isn't followed"]]}
+                          :else {:to [(-> (if (:x86? m) (put (assoc-in st [:r k] sp) sp 8 ra) (assoc-in st [:r "X30"] ra))
+                                          (assoc :sw n :p (:k n) :open (open st) :frames (conj frames {:sw sw :back back :open (:open st) :sp (ev {} sp) :ra ra})))]})))))))
+
+(defn- look [m a f]
+  (let [sw (sweep m f) sp (atom* [:sp0 (if (:x86? m) 8 0)]) ra (atom* [:ra 0]) far (fn [st] (get (:at (graph m a (:f (:sw st)) (:open st))) (:p st)))
+        st0 {:sw sw :p (:k sw) :open #{} :path [] :r (if (:x86? m) {"RSP" sp} {"SP" sp "X30" ra}) :m () :seen #{} :ptrs #{} :fl nil :env {} :cs [] :visits {} :frames [{:sp (ev {} sp) :ra ra}]}
+        st0 (if (:x86? m) (put st0 sp 8 ra) st0)]
+    (loop [todo (list st0) n 0 ends #{}]
+      (let [st (first todo) k (when st [(count (:frames st)) (:k (:sw st)) (:p st)])]
+        (cond (nil? st) {:unsure (str "no way whose conditions are shown to hold together" (when (seq ends) (str ": " (first (sort (remove #{"conditions that aren't known to hold together"} ends))))))}
+              (or (>= n (long most-steps)) (>= (long @*tries*) (long most-tries))) {:unsure "too many steps"}
+              (>= (long (get (:visits st) k 0)) (long most-visits)) (recur (rest todo) n (conj ends "a loop gone round too often"))
+              :else (let [{:keys [to done end]} (follow m a (update-in st [:visits k] (fnil inc 0)))]
+                      (if (and done (apart? done)) {:way (:path done)}
+                          (recur (into (rest todo) (reverse (sort-by far (filter far to)))) (inc n) (into (if done (conj ends "two places of memory that the conditions make one") ends) (map first end))))))))))
+
+(def ^:private gcc-knows
+  "Functions gcc knows by their names: a call of one may be left out, or be another's."
+  #"^(__builtin_.*|__(mem|str)[a-z]*_chk|mem(cpy|set|move|cmp|chr|pcpy|ccpy)|st[rp]n?(cpy|cat|cmp|casecmp|len|chr|rchr|str|dup|spn|cspn|pbrk|ncpy|ncat|ncmp|nlen|ndup|ncasecmp)|index|rindex|v?s?n?printf|f?put[sc].*|putchar|v?fprintf|malloc|calloc|realloc|free|alloca|abort|exit|abs|labs|llabs|ffs.*|clz.*|ctz.*|popcount.*|bcopy|bcmp|bzero|is[a-z]+|to(upper|lower))$")
+
+(defn way-out "See the namespace." [obj f a]
+  (let [mach (:machine (:header obj)) m (when (#{62 183} mach) (model obj)) in (fn [nm] (filter #(= nm (:name %)) (:symbols obj)))
+        fs (filter #(and (= 2 (:type %)) ((:defined? m) %)) (when m (in f))) fk (when (= 1 (count fs)) [(:shndx (first fs)) (:value (first fs))]) fn* (when fk (get (:starts m) fk))
+        ;; (what gcc made of a part of A has A's name before its own)
+        clone (fn [nm] (and (rule? "clone") (str/starts-with? (str nm) (str a ".")))) at (set (for [y (:symbols obj) :when (and m (clone (:name y)) ((:defined? m) y))] [(:shndx y) (:value y)]))
+        a* {:a? #(boolean (or (= a %) (clone %))) :at at :key a}]
+    (cond (nil? m) {:unsure "a machine that isn't read"}
+          (seq (:late obj)) {:unsure "an object whose relocations were left out"}
+          (nil? fn*) {:unsure "F is no one function of the object"}
+          (contains? at fk) {:unsure "F is a part of A"}
+          (re-matches gcc-knows a) {:unsure "A is a function gcc knows by its name"}
+          (and (rule? "undefined") (not (and (= 1 (count (in a))) (zero? (long (:shndx (first (in a)))))))) {:unsure "A isn't an undefined symbol of the object: gcc may have taken it in whole, or seen what it does"}
+          (:odd-alts m) {:unsure "alternatives that aren't read"}
+          :else (let [g (graph m a* fn* #{})]
+                  (if (:dist g) (binding [*tries* (atom 0)] (look m a* fn*))
+                      (if-let [e (first (remove second (:ends g)))] {:unsure (str "no way: " (first e))} {:none "every way calls A, or traps, or goes round for ever"}))))))

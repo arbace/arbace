@@ -5,5 +5,6 @@
 /* c2r-refused: an assertion that fails for every answer */
 /* c2r-no-undef: bad */
 /* c2r-mutant: assert-set-bool-wrap */
-#define ASSERT_NOT(c) do { extern void bad(void) __attribute__((__error__("bad"))); if (c) bad(); } while (0)
-int b2(int a) { int k = 5; k = a; ASSERT_NOT((_Bool)(2 + 2 * __builtin_constant_p(k)) == 1); return k; }
+/* c2r-gcc-refuses: call to 'bad' declared with attribute error: bad */
+void bad(void) __attribute__((__error__("bad")));
+int b2(int a) { int k = 5; k = a; if ((_Bool)(2 + 2 * __builtin_constant_p(k)) == 1) bad(); return k; }

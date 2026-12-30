@@ -1,0 +1,125 @@
+(in-ns 'go.arbace.twin) (go/file "asks.go" :imports [
+    [fmt "fmt"]
+    [io "io"]
+    [slices "slices"]
+    [strings "strings"]])
+
+;; What each run asks of the machine, held together one by one. With the machine's Beat the clock moves on by what a program asks for, so the time that one run alone asks for puts its clock
+;; ahead from there on, and every later reading of it differs: told here is where. The two are held together by what is asked, not by the function that asks, which is another where a
+;; compiler has made it part of its caller.
+
+(go/type Asker "Asker is a machine that tells what its last step asked of it, none twice, and the words for that.\n" (interface
+    (Asked ^{:tag (slice uint64)} [])
+    (Ask ^string [^uint64 what])))
+
+(go/type ask (struct
+    ^{:tag uint64} what ^string say ^uint64 step ^uint64 at
+    ^{:tag int} ev)) ; so many events before it
+
+(go/const ^{:doc "Together again the two are after so many alike, for which no more than far of them are left out.\n"} alike 8)
+(go/const far 256)
+(go/const ^{:doc "So many alike in a row are looked at, at most.\n"} inRow 2000)
+
+(go/func asks "asks tells where one run asks the machine for something and the other doesn't, the first first of them; all are counted.\n" [^io/Writer w ^{:tag (* names)} n ^{:tag (array 2 (* run))} r ^int first]
+  (let [a (.-asks (aget r 0))
+      b (.-asks (aget r 1))
+      same (fn ^bool [^int i ^int j]
+        (for [k 0] (< k alike) (inc! k)
+          (when (or (>= (+ i k) (len a)) (>= (+ j k) (len b)))
+            (return (and (> k 0) (or (.-cut (aget r 0)) (.-cut (aget r 1)) (and (== (+ i k) (len a)) (== (+ j k) (len b)))))))
+
+          (when (!= (.-what (aget a (+ i k))) (.-what (aget b (+ j k))))
+            (return false)))
+
+        true)
+      within (fn ^{:tag (slice string)} [^{:tag (* run)} r ^ask q] ; the functions that have not returned
+        (let [^{:tag (slice string)} l (zero (slice string))
+            i (- (.-ev q) 1)]
+          (while (and (>= i 0) (< i (len (.-ev r))) (< (len l) 12))
+            (let [e (addr (aget (.-ev r) i))]
+              (when (and (>= (.-what e) 0) (or (== (.-after e) 0) (>= (conv int (.-after e)) (.-ev q))))
+                (set! l (append l (aget (.-is n) (.-what e)))))
+
+              (set! i (conv int (.-in e)))))
+
+          l))
+      tell (fn [^int k ^{:tag (slice ask)} l ^int from ^int to]
+        (for [i from] (< i to) (inc! i)
+          (fmt/Fprintf w "  the %s alone, instruction %d: %s at %s, in: %s\n" (aget (lit (slice string) "first" "second") k) (.-step (aget l i)) (.-say (aget l i)) (.where (.-y (aget r k)) (.-at (aget l i))) (strings/Join (within (aget r k) (aget l i)) " < "))))
+      ; the one too many of several alike in a row, i of a and j of b at their end: moved back to where the functions that ask part. The sum of the names in common is the largest so.
+      back (fn [^int i ^int j ^int x ^int y] :results [^int p ^int q]
+        (let [one (or (and (== x 1) (== y 0)) (and (== x 0) (== y 1)))
+            c 0]
+          (when (not one)
+            (return i j))
+
+          (let [w (.-what (aget a (- (+ i x) 1)))]
+            (when (== y 1)
+              (set! w (.-what (aget b j))))
+
+            (while (and (< c inRow) (> (- i c) 0) (> (- j c) 0) (== (.-what (aget a (- i c 1))) w) (== (.-what (aget b (- j c 1))) w))
+              (inc! c)))
+
+          (let [u a v b
+              (values s t k) (values (- i c) (- j c) 0)]
+            (when (== y 1)
+              (set! (values u v s t k) (values b a t s 1)))
+
+            ; u has c+1 of them from s on, v has c from t on
+            (let [^{:tag (slice (slice string))} us (zero (slice (slice string)))
+                ^{:tag (slice (slice string))} vs (zero (slice (slice string)))
+                common (fn ^int [^{:tag (slice string)} l ^{:tag (slice string)} m]
+                  (let [h 0]
+                    (range [_ f l]
+                      (when (^{:inst [(slice string) string]} slices/Contains m f)
+                        (inc! h)))
+
+                    h))
+                (values sum best at) (values 0 0 0)]
+              (for [g 0] (<= g c) (inc! g)
+                (set! us (append us (within (aget r k) (aget u (+ s g)))))
+                (when (< g c)
+                  (set! vs (append vs (within (aget r (- 1 k)) (aget v (+ t g)))))))
+
+              (for [g 0] (< g c) (inc! g) ; the first is too many
+                (set! sum + (common (aget us (+ g 1)) (aget vs g))))
+
+              (set! best sum)
+              (for [g 0] (< g c) (inc! g) ; and then the one behind it
+                (set! sum + (- (common (aget us g) (aget vs g)) (common (aget us (+ g 1)) (aget vs g))))
+                (when (>= sum best)
+                  (set! (values best at) (values sum (+ g 1)))))
+
+              (return (+ (- i c) at) (+ (- j c) at))))))
+      (values i j held apart) (values 0 0 0 0)]
+    (label :walk
+      (while (and (< i (len a)) (< j (len b)))
+        (when (== (.-what (aget a i)) (.-what (aget b j)))
+          (inc! i)
+          (inc! j)
+          (inc! held)
+          (continue))
+
+        (inc! apart)
+        (when (== apart 1)
+          (fmt/Fprintf w "asked of the machine: the same %d times, then not\n" held))
+
+        (for [d 1] (<= d far) (inc! d)
+          (for [x 0] (<= x d) (inc! x)
+            (when (same (+ i x) (+ j (- d x)))
+              (when (<= apart first)
+                (let [(values p q) (back i j x (- d x))]
+                  (fmt/Fprintf w "apart %d, after %d the same:\n" apart (- held (- i p)))
+                  (tell 0 a p (+ p x))
+                  (tell 1 b q (+ q (- d x)))))
+
+              (set! (values i j) (values (+ i x) (+ j (- d x))))
+              (continue :walk))))
+
+        (fmt/Fprintf w "apart %d, after %d the same, and not together again:\n" apart held)
+        (tell 0 a i (min (+ i alike) (len a)))
+        (tell 1 b j (min (+ j alike) (len b)))
+        (break)))
+
+    (when (> apart 0)
+      (fmt/Fprintf w "asked of the machine: %d and %d times, %d the same, apart at %d places\n" (len a) (len b) held apart))))

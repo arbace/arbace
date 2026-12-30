@@ -1,0 +1,55 @@
+(ns repr.c.pp-units-test
+  "bin/repr-c pp-units (kpp-1226, doc/c/SPEC.md §9.1): the units test/repr/c/pp-units/src/{a,b}.c, which share their headers, read in one
+  process as a build's compiler was given them -- from its own directory out/, with -include, relative -I directories, the kernel code
+  model and a 16-bit wchar_t -- give the tokens and pragmas of gcc 15.2.0's -E (a.tok, b.tok: main host, 2026-12-25), in either order and
+  a second time from what the first left. And a header's #define is an error of the unit that is read with -pedantic-errors though
+  another read it before without; the mutant (arbace.repr.c.pp/*fault* \"memo-any-unit\") must lose that error. Another mutant,
+  \"replay-any-macros\", takes a line's expansion from the unit before though a macro of it differs: b's tokens must not be gcc's then.
+  Then bin/repr-c reprint --units (2026-12-27): c.c and d.c read into forms and printed back, their directives kept, in one process, a
+  line of the standard input each: the text byte for byte, a line that is no unit a row of its own that fails the run and not the next unit.
+  c.c (2026-12-26): __FILE__ in headers whose directories and names are not in their shortest form; the mutant \"file-cleaned\" loses it."
+  (:require [arbace.repr.c.host :as host]
+            [arbace.repr.c.pp :as pp]
+            [arbace.repr.c.ppcheck :as ppcheck]
+            [arbace.repr.c.rtcheck :as rtcheck]
+            [arbace.string :as str])
+  (:import (java.io File)))
+
+(def ^:private opts ["-nostdinc" "-I../src/inc" "-I./gen" "-include" "../src/inc/forced.h" "-std=gnu11" "-Os" "-fno-PIE" "-fshort-wchar" "-mcmodel=kernel" "-isystem" "../src/./sys"])
+
+(defn- units "The rows of the units `us` read in one run, [UNIT whether its tokens are gcc's]" [^String root ^String dir n us]
+  (let [out (fn [i u] (str dir "/" n i u ".tok"))
+        base (str root "/test/repr/c/pp-units")]
+    (spit (str dir "/list" n) (str/join (map-indexed (fn [i u] (str (str/join "\t" (into [(out i u) (str base "/out") (str "../src/" u ".c")] opts)) "\n")) us)))
+    (ppcheck/units-main "test/c/host" 1 (str dir "/list" n))
+    (vec (map-indexed (fn [i u] [u (let [f (File. ^String (out i u))] (and (.exists f) (= (slurp f) (slurp (str base "/" u ".tok")))))]) us))))
+
+(defn- pedantic "The errors of one source read plainly, then with -pedantic-errors" [h ^String f]
+  (vec (for [o [[] ["-pedantic-errors"]]]
+         (count (:errors (pp/preprocess (host/config h (host/file-config o "gnu23") (.getParent (File. f))) f))))))
+
+(defn- reprints "[status [NAME read full lines] ...] of reprint --units over `lines`" [^String root ^String dir lines]
+  (let [st (volatile! nil)
+        out (with-out-str (binding [*in* (java.io.StringReader. (str/join (map #(str (str/join "\t" %) "\n") lines)))]
+                            (vreset! st (rtcheck/reprint-units "test/c/host" [] (str dir "/reprint") false))))]
+    (into [@st] (map #(vec (take 4 (str/split % #"\t"))) (str/split-lines out)))))
+
+(defn -main [& [^String root ^String dir]]
+  (.mkdirs (File. dir))
+  (let [h (host/load-host "test/c/host")
+        rows (into (units root dir "x" ["a" "b" "a" "c"]) (units root dir "y" ["b" "a"]))
+        f (fn [n] (let [p (str (.getAbsolutePath (File. dir)) "/" n ".c")]
+                     (spit (str (.getAbsolutePath (File. dir)) "/" n ".h") "#define V(__VA_ARGS__) 1\n") (spit p (str "#include \"" n ".h\"\nint " n " = V(2);\n")) p))
+        own (pedantic h (f "own")) mutant (binding [pp/*fault* "memo-any-unit"] (pedantic h (f "mutant")))
+        stale (binding [pp/*fault* "replay-any-macros"] (units root dir "m" ["a" "b"]))
+        cleaned (binding [pp/*fault* "file-cleaned"] (units root dir "f" ["c"]))
+        unit (fn [u] (into [u (str (.getAbsolutePath (File. root)) "/test/repr/c/pp-units/out") (str "../src/" u ".c")] opts))
+        good (fn [u] [u "ok" "equal" "written"])
+        printed [(reprints root dir [(unit "c") (unit "d") (unit "c")]) (reprints root dir [(unit "d") ["lost"] (unit "c") (assoc (unit "d") 0 "../d")]) (reprints root dir [])]
+        printed? (= printed [[0 (good "c") (good "d") (good "c")] [1 (good "d") ["lost" "error" "-" "-"] (good "c") ["../d" "error" "-" "-"]] [1 [""]]])
+        ok (and printed? (every? second rows) (= stale [["a" true] ["b" false]]) (= cleaned [["c" false]]) (= own [0 1]) (= mutant [0 0]))]
+    (println (str "pp-units-test: " (count (filter second rows)) " of " (count rows) " units gcc's tokens; -pedantic-errors after a plain read: "
+                  (pr-str own) ", the mutant's " (pr-str mutant) "; the mutant of replays: " (pr-str stale) ", of names: " (pr-str cleaned)
+                  "; printed back: " (if printed? "as they must be" (pr-str printed))))
+    (shutdown-agents)
+    (System/exit (if ok 0 1))))

@@ -1,0 +1,70 @@
+(ns arbace.asm.kunits
+  "Which units a Linux kernel is made of under a configuration, and in what order they stand in vmlinux.a, read from its own makefiles without make (khost-1226;
+  doc/core/KERNEL-HOST-SURVEY.md §6): the kernel's scripts/Makefile.build is read for a directory (arbace.asm.makefile), its lists are asked for, and so for the directories they
+  name. What the makefiles would ask a program for is refused by name where a list needs it."
+  (:require [arbace.asm.makefile :as makefile]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- words [s] (remove str/blank? (str/split (str s) #"\s+")))
+(defn- lines [t] (str/split-lines (str t)))
+
+(defn plain "The path P without its . and .. parts." [p]
+  (str/join "/" (reduce (fn [acc x] (cond (contains? #{"" "."} x) acc (and (= x "..") (seq acc) (not= ".." (peek acc))) (pop acc) :else (conj acc x))) [] (str/split p #"/"))))
+
+(defn kernel
+  "What the makefiles of the kernel in SRC say of ARCH under the configuration whose auto.conf is the text CONFIG: a map for `directory` and `units`. The architecture's makefile is read for the
+  variables it gives every directory (those it, or the top one, exports) and for its part of the lists of directories."
+  [src arch config]
+  (let [read (memoize (fn [^String p] (let [f (java.io.File. p)] (when (.isFile f) (slurp f)))))
+        at #(str src "/" %)
+        ;; a file of the build's own is asked for by a relative path: there is none but the configuration's
+        world {:read (fn [^String p] (cond (str/ends-with? p "include/config/auto.conf") "" (str/starts-with? p "/") (read p)))
+               :there? (fn [^String p] (.exists (java.io.File. (if (str/starts-with? p "/") p (str (at p))))))
+               ;; the one thing about the host an architecture's makefile asks, to choose a default configuration; and the directories make would make, and
+               ;; what an earlier make may have left in the build (its find names no path of the source)
+               :shell (fn [c] (cond (str/starts-with? c "uname -m") "x86_64" (and (str/starts-with? c "find ") (not (re-find #"\s/|[`;|&]" c))) "" (re-find #"^mkdir -p " c) "" :else (makefile/refuse :shell (str "$(shell " c ") asks for a program's output"))))
+               :files (fn [^String p] (when (and (str/starts-with? p "/") (.exists (java.io.File. p))) [p]))}
+        base {"srctree" src "srcroot" src "objtree" "." "SRCARCH" arch "ARCH" arch "KBUILD_BUILTIN" "y" "KBUILD_MODULES" "" "MAKEFLAGS" "rRs"}
+        top (lines (read (at "Makefile")))
+        exported (set (mapcat (fn [l] (when-let [[_ ns] (re-matches #"\s*export\s+([^:=]*?)\s*(?:[:+?]?=.*)?" l)] (words ns))) (concat top (lines (read (at (str "arch/" arch "/Makefile")))))))
+        m (makefile/state base world)]
+    (makefile/run-lines m (concat (lines config) (filter #(re-find #"^(core|drivers|libs)-y\s*:=" %) top)
+                                  (lines (read (at "scripts/Kbuild.include"))) (lines (read (at "scripts/Makefile.compiler"))) (lines (read (at (str "arch/" arch "/Makefile"))))))
+    (let [dirs (fn [k] (words (makefile/expand m (str "$(" k "-y)"))))
+          given (into {} (for [n exported :let [v (get-in @m [:vars n])] :when (and v (not (contains? base n)))
+                               :let [x (try (makefile/expand m (str "$(" n ")")) (catch arbace.lang.ExceptionInfo e (if (:makefile/refused (ex-data e)) nil (throw e))))] :when x] [n x]))]
+      ;; the options are set once: a directory's state begins with them, where its makefile would read them
+      {:src src :world world :options (into {} (filter #(str/starts-with? (key %) "CONFIG_") (:vars @m))) :libs (dirs "libs")
+       :vars (merge base given {"ARCH_CORE" (str/join " " (dirs "core")) "ARCH_DRIVERS" (str/join " " (dirs "drivers")) "ARCH_LIB" (str/join " " (dirs "libs"))})})))
+
+(defn directory
+  "The makefile of the directory D of the kernel K, as scripts/Makefile.build takes it in: the state it leaves."
+  [{:keys [src vars world options]} d]
+  (let [here (if (= d ".") "" (str d "/")) there? (:there? world)
+        m (makefile/state (assoc vars "obj" d "need-builtin" "1" "kbuild-file" (str src "/" here (if (there? (str src "/" here "Kbuild")) "Kbuild" "Makefile"))) world)]
+    (swap! m update :vars #(merge options %))
+    (makefile/run-lines m (lines ((:read world) (str src "/scripts/Makefile.build"))))
+    m))
+
+(defn- listed "The files the list NM of the state M names, those of D's own by the build's paths." [m d nm]
+  (for [w (words (makefile/expand m (str "$(" nm ")")))] (plain (if (str/starts-with? w (str d "/")) w (str d "/" w)))))
+
+(defn units
+  "The members of vmlinux.a, in its order: the objects of every directory's lists, a directory's archive in its place, each object once; the libraries' behind them; those
+  scripts/head-object-list.txt names in front."
+  [{:keys [src libs world] :as k}]
+  (let [state (memoize (fn [d] (directory k d)))
+        built-in (fn built-in [d] (mapcat (fn [p] (if-let [[_ sub] (re-matches #"(.*)/built-in\.a" p)] (built-in sub) [p])) (distinct (listed (state d) d "real-obj-y"))))
+        all (distinct (concat (built-in ".") (mapcat (fn [l] (let [d (plain l)] (listed (state d) d "lib-y"))) (filter #(str/ends-with? % "/") libs))))
+        heads (remove #(or (str/blank? %) (str/starts-with? % "#")) (lines ((:read world) (str src "/scripts/head-object-list.txt"))))
+        head? (fn [p] (some #(str/includes? p %) heads))]
+    (vec (concat (filter head? all) (remove head? all)))))
+
+(defn -main
+  "SRC ARCH AUTO.CONF: the members of vmlinux.a, one a line."
+  [src arch config]
+  (let [st (try (doseq [u (units (kernel src arch (slurp config)))] (println u)) 0
+                (catch arbace.lang.ExceptionInfo e (if (:makefile/refused (ex-data e)) (do (println (str "kunits: " (ex-message e))) 1) (throw e))))]
+    (flush) (shutdown-agents) (when (pos? (long st)) (System/exit 1))))

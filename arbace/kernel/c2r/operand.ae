@@ -1,0 +1,202 @@
+(ns arbace.kernel.c2r.operand
+  "What the C checker knows of an asm statement's operand, as arbace.kernel.c2r.asm's plan asks it (its FACTS): of c2r (doc/core/SPEC.md
+  §15.32, §15.34) and of the core's own native back end (arbace.kernel.native.asmrun). RES-OF gives a form's result of the checker.
+
+  C2R_FAULT asm-written, asm-out-read, asm-steady, asm-local-addr, asm-key, asm-static-mem, imm-generic, seg-asm, asm-percent: c2r's controls, each at its rule."
+  (:require [arbace.c.check :as chk]
+            [arbace.c.target :as tgt]
+            [arbace.kernel.c2r.asm :as gasm]
+            [arbace.kernel.c2r.asm64 :as gasm64]
+            [arbace.kernel.cstruct :as cs]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:private fault (System/getenv "C2R_FAULT"))
+(defn- fault? [w] (= w fault))
+
+(defn- extern-obj? "Whether a declaration's entry is a block-scope `extern` object." [e]
+  (boolean (and (= :obj (:kind e)) (:extern (:m e)))))
+
+(defn reg-label
+  "(865's fix round, the review's F2) A declaration's register variable's register, its asm label's (`register int k
+  asm(\"eax\")`, the kernel's current_stack_pointer, a file-scope one), else nil: gcc's
+  one supported use of it, an asm operand in that register, which no address can pass."
+  [m]
+  (let [m (cs/undatum m) l (:c/asm-label m)]
+    ;; (its name with a % or a # before it is the same register, as gcc's decode_reg_name has it)
+    (when (and (:register m) l)
+      (cond-> (or (second (re-find #"\"([^\"]*)\"" (str l))) (str l)) (not (fault? "asm-percent")) (str/replace #"^[%#]" "")))))
+
+(defn params-only?
+  "Whether the expression X reads parameters of integer types and constants alone (RES-OF a form's result of the checker)."
+  [x res-of]
+  (let [names (filter symbol? (tree-seq seq? #(if (= 'conv (first %)) (drop 2 %) (rest %)) x))]
+    (and (seq names) (not-any? vector? (tree-seq seq? seq x))
+         (every? (fn [y] (let [r (res-of y) e (:entry r)]
+                           (or (integer? (:v r)) (and (= :obj (:kind e)) (:param e) (chk/int-type? (chk/unq (:t e)))))))
+                 names))))
+
+(defn static-at
+  "The place X (PTR?: the pointer X) as a file-scope object's and an offset, {:x NAME :off BYTES :dyn [EXPR SCALE]}, or nil: another's, or no
+  constant one. :dyn an index of parameters alone (params-only?). STEADY of `facts`, given one: a pointer local nothing else writes is its
+  initializer, whose parameters nothing writes either (C2R_FAULT asm-local-addr: not)."
+  [x ptr? res-of & [steady]]
+  (let [ty (fn [x] (chk/unq (or (:t (res-of x)) {})))
+        size (fn [t] (let [n (chk/size-of (chk/unq t))] (when (and (integer? n) (pos? (long n))) n)))
+        int-of (fn [x] (cond (integer? x) x (integer? (:v (res-of x))) (:v (res-of x))))
+        move (fn [a i k sign]
+               (when (and a k)
+                 (if-let [n (int-of i)]
+                   (update a :off + (* sign (long n) (long k)))
+                   (when (and (= 1 sign) (nil? (:dyn a)) (params-only? i res-of)) (assoc a :dyn [i k])))))
+        ;; (an initializer that names its own local ends)
+        held (fn [x] (when (and steady (symbol? x) (= :ptr (:k (ty x))) (not (fault? "asm-local-addr")))
+                       (let [i (steady x) seen (or (:seen (meta steady)) #{}) id (:id (:entry (res-of x)))]
+                         (when (and i (not= :param i) (not (contains? seen id)))
+                           (when-let [a (static-at i true res-of (with-meta steady {:seen (conj seen id)}))]
+                             (when (every? #(or (not (:param (:entry (res-of %)))) (= :param (steady %))) (filter symbol? (tree-seq seq? seq (first (:dyn a))))) a))))))
+        place (fn [x] (static-at x false res-of steady)) ptr (fn [x] (static-at x true res-of steady))
+        member (fn [a] (let [m (:member (res-of x))] (when (and a m (integer? (:off m)) (not (:voff m)) (not (:bits m))) (update a :off + (:off m)))))
+        h (when (and (seq? x) (symbol? (first x))) (first x))
+        pointee (fn [t] (let [t (chk/unq (chk/decay t))] (when (= :ptr (:k t)) (:to t))))]
+    (cond
+      ;; a pointer parameter: a constant at every call, the function a copy for each (a static key; C2R_FAULT asm-key: none)
+      (and ptr? (symbol? x) (not (fault? "asm-key")) (let [e (:entry (res-of x))] (and (= :obj (:kind e)) (:param e) (= :ptr (:k (ty x))))))
+      {:x x :off 0 :key true}
+      (and ptr? (= :array (:k (ty x)))) (place x)
+      (and ptr? (symbol? x)) (held x)
+      ptr? (case h
+             addr (when-not (= :fn (:k (ty (second x)))) (place (second x)))
+             conv (let [t (ty x) y (last x)] (when (or (= :ptr (:k t)) (and (chk/int-type? t) (= 8 (size t)))) (ptr y)))
+             (+ -) (let [[_ a b] x]
+                     (when (= 3 (count x))
+                       (let [k (fn [p] (if-let [t (pointee (ty p))] (size t) (when (= 8 (size (ty p))) 1)))]
+                         ;; (a difference of two pointers is a number of elements: no place but where an element is a byte)
+                         (or (when-let [p (when (or (= '+ h) (= 1 (k a)) (not (pointee (ty b)))) (ptr a))] (move p b (k a) (if (= '- h) -1 1)))
+                             (when (= '+ h) (when-let [p (ptr b)] (move p a (k b) 1)))))))
+             nil)
+      (or (symbol? x) (= 'c/id h))
+      (let [e (:entry (res-of x))]
+        (when (and (symbol? x) (= :obj (:kind e)) (or (:file-scope e) (extern-obj? e) (:static (:m e))) (not (:register (:m e))) (not (:thread_local (:m e))))
+          {:x x :off 0}))
+      (and h (str/starts-with? (name h) ".-")) (member (place (second x)))
+      :else (case h
+              -> (when (= 3 (count x)) (member (ptr (second x))))
+              aget (move (ptr (second x)) (nth x 2) (size (ty x)) 1)
+              arbace.core/deref (ptr (second x))
+              nil))))
+
+(defn wrap-int
+  "The integer N in the C type T; nil for a type that is none."
+  [n t]
+  (let [t (chk/unq (or t {})) t (if (= :enum (:k t)) (if (:rec t) (chk/unq (chk/enum-under t)) {:k :int}) t)
+        w ({:bool 1 :char 1 :schar 1 :uchar 1 :short 2 :ushort 2 :int 4 :uint 4 :long 8 :ulong 8 :llong 8 :ullong 8} (:k t))]
+    (cond (or (nil? w) (nil? n)) nil
+          (= :bool (:k t)) (if (zero? n) 0 1)
+          ;; (a plain char's sign is the unit's option)
+          (= :char (:k t)) (when (<= 0 n 127) n)
+          :else (let [m (.shiftLeft java.math.BigInteger/ONE (int (* 8 (long w)))) u (.mod (biginteger n) m)
+                      signed (#{:schar :short :int :long :llong} (:k t))]
+                  (if (and signed (.testBit u (int (dec (* 8 (long w)))))) (.subtract u m) u)))))
+
+(def ^:private int-kinds #{:char :schar :uchar :short :ushort :int :uint :long :ulong :llong :ullong :enum})
+(defn- whole-why
+  "Why a structure or union of the C type T is no operand in one general register here, or nil: it is one, of 4 or 8 bytes, where gcc 15.2.0 has it in one, by its size and each member's
+  (asked for 44 types on arm64 and on x86-64, one answer, SPEC §15.70). Of what gcc takes, not here: 1, 2 and 16 bytes, and a volatile or _Atomic part, a pointer, a _Bool."
+  [t]
+  (let [part (fn part [t top]
+               (let [u (chk/unq t) n (chk/size-of u) qs (or (chk/quals t) #{})]
+                 (cond (contains? qs :volatile) "volatile" (contains? qs :atomic) "_Atomic"
+                       (int-kinds (:k u)) nil
+                       (not (#{:struct :union :array} (:k u))) (case (:k u) :ptr "a pointer in it" :bool "a _Bool in it" "a member that is no plain integer")
+                       (not (contains? (if top #{4 8} #{1 2 4 8}) n)) (str (when-not top "a member of ") (or n "no") " bytes")
+                       (= :array (:k u)) (part (:of u) false)
+                       :else (some #(part (:t %) false) (.get ^java.util.HashMap (:rec u) :members)))))]
+    (part t true)))
+
+(defn- root-of
+  "The name of the object that the place X lies in, :ptr for one behind a pointer; nil: neither is known."
+  [x res-of]
+  (cond (symbol? x) (when (= :obj (:kind (:entry (res-of x)))) (name x))
+        (not (and (seq? x) (symbol? (first x)))) nil
+        (str/starts-with? (name (first x)) ".-") (root-of (second x) res-of)
+        :else (case (first x)
+                (-> arbace.core/deref) :ptr
+                aget (if (= :array (:k (chk/unq (or (:t (res-of (second x))) {})))) (root-of (second x) res-of) :ptr)
+                nil)))
+
+(defn facts
+  "What the checker's results (RES-OF a form) say of the operand expression X, as arbace.kernel.c2r.asm's plan asks. STEADY gives the
+  initializer of a local nothing else writes: a constant one is the local's value, as gcc finds it (C2R_FAULT asm-steady: not), and :param of
+  such a parameter. FN-OK? whether a function of a type may stand under its name (nil: any), SEG-OF the segment register of a type's named
+  address space."
+  [x res-of steady {:keys [fn-ok? seg-of]}]
+  (let [r (or (res-of x) (when (integer? x) {:t (if (<= -2147483648 x 2147483647) {:k :int} {:k :long})}))
+        t0 (chk/unq (or (:t r) {})) t (chk/unq (or (chk/decay t0) {}))
+        kind (case (:k t)
+               :ptr (if (= :fn (:k (chk/unq (:to t)))) :fnptr :ptr)
+               :nullptr :ptr
+               :enum (if (:rec t) (:k (chk/unq (chk/enum-under t))) :int)
+               (:k t))
+        v (cond (integer? x) x (integer? (:v r)) (:v r))
+        bare (loop [x x] (if (and (seq? x) (= 'conv (first x))) (recur (last x)) x))
+        v (or v (when (and (symbol? bare) (chk/int-type? t) (not (fault? "asm-steady")))
+                  (let [i (steady bare) n (cond (integer? i) i (and i (not= :param i)) (:v (res-of i)))]
+                    ;; (through the local's type and each conversion around it)
+                    (when (integer? n)
+                      (reduce wrap-int n (loop [x x ts ()] (if (symbol? x) (cons (:t (res-of x)) ts) (recur (last x) (cons (:t (res-of x)) ts)))))))))
+        named (if (and (seq? bare) (= 'addr (first bare))) (second bare) bare)
+        e (when (symbol? named) (:entry (res-of named)))
+        ft (when (= :fn (:kind e)) (chk/unq (:t e)))
+        sym (cond (nil? e) nil
+                  ft (if fn-ok? (boolean (fn-ok? ft)) true)
+                  (or (:file-scope e) (extern-obj? e)) (and (not (:register (:m e))) (not (:thread_local (:m e)))
+                                                           (or (not (identical? named bare)) (= :array (:k (chk/unq (:t e)))))))
+        own (:entry r)]
+    {:kind kind :v v :place (boolean (:lv r)) :bits (boolean (:bits r))
+     :width (if (= :array (:k t0)) nil (case kind (:bool :char :schar :uchar) 1 (:short :ushort) 2 (:int :uint) 4 (:long :ulong :llong :ullong :ptr :fnptr) 8 nil))
+     :reg (when (and own (= :obj (:kind own))) (reg-label (:m own)))
+     ;; the register whose address it is, a file-scope register variable's: `*(const long *)sp`
+     :at-reg (when (and (seq? x) (= 'arbace.core/deref (first x)) (:lv r) (not (:bits r)))
+               (let [y (loop [y (second x)] (if (and (seq? y) (= 'conv (first y)) (#{:ptr :long :ulong :llong :ullong} (:k (chk/unq (or (:t (res-of y)) {}))))) (recur (last y)) y))
+                     e (when (symbol? y) (:entry (res-of y)))]
+                 (when (and e (= :obj (:kind e)) (:file-scope e)) (reg-label (:m e)))))
+     :sym (when sym named)
+     ;; (§15.35; C2R_FAULT seg-asm: lost here alone)
+     :seg (when-not (fault? "seg-asm") (when seg-of (seg-of (:t r))))
+     :lit (string? x)
+     :addr (when-not (or sym v) (let [a (static-at x true res-of steady)] (when (or (not (:key a)) (= :param (steady (:x a)))) a)))
+     :at (when (and (:lv r) (not (:bits r)) (not (fault? "asm-static-mem"))) (static-at x false res-of))
+     :const (boolean (and (chk/int-type? t) (nil? v) (not (fault? "imm-generic")) (params-only? x res-of)
+                          (every? #(or (not (:param (:entry (res-of %)))) (= :param (steady %))) (filter symbol? (tree-seq seq? seq x)))))
+     ;; (STEADY's :alone?, where it has one) a local that nothing but its declaration and this operand names, a delay
+     :alone (when-let [f (:alone? (meta steady))] (delay (boolean (and (symbol? x) (f x)))))
+     ;; a structure or union: {:size BYTES :why WORDS}, WORDS why no one register holds it. And of any operand, the object it lies in and the names in it that can say where it is
+     :agg (when (#{:struct :union} kind) {:size (chk/size-of t) :why (whole-why (:t r))})
+     :root (delay (root-of x res-of)) :names (delay (set (for [y (tree-seq coll? seq [x]) :when (symbol? y) :let [e (:entry (res-of y)) k (chk/unq (or (:t e) {}))]
+                                                                                     ;; (an integer under 8 bytes, an index, holds no address)
+                                                                                     :when (and (= :obj (:kind e)) (not (and (int-kinds (:k k)) (< (long (chk/size-of k)) 8))))] (name y))))
+     :param (boolean (some (fn [y] (when (symbol? y) (let [e (:entry (res-of y))] (and (= :obj (:kind e)) (not (:file-scope e)) (not (extern-obj? e))))))
+                           (tree-seq seq? seq x)))}))
+
+(def ^:private plain-heads "What an input may make of the numbers it names and still only read them." #{"conv" "+" "-" "*" "/" "%" "bit-and" "bit-or" "bit-xor" "bit-not" "<<" ">>"})
+
+(defn asm-names
+  "The names an asm statement's form F holds, {NAME HOW}: :read where every operand that names it is an input that hands over a value, in a register or
+  as a constant, made of names, numbers, conversions and arithmetic: the statement cannot write a scalar so named (gcc's manual: an input is not modified; the
+  register of one tied to an output is, not what it was loaded from). Every other :written: an output's, one a place or an address
+  may be made of, a label's. C2R_FAULT asm-written: each; asm-out-read: an output's :read too."
+  [f]
+  (let [names (fn [x] (keep #(when (symbol? %) (name %)) (tree-seq coll? seq x)))
+        ps (when (and (seq? f) (even? (count (drop 2 f)))) (gasm/parts f)) os (when ps (gasm/operands f)) outs (filterv :out os)
+        value? (fn [c] ((if (= :aarch64 (tgt/target :asm-text)) gasm64/by-value? gasm/by-value?) c))
+        ;; (an input tied to an output is where that one is)
+        in? (fn [o] (let [t (:tie (gasm/constraint (:c o))) to (when t (if (re-matches #"[0-9]+" t) (get outs (Long/parseLong t)) (first (filter #(= t (:name %)) outs))))]
+                      (and (value? (:c o)) (or (nil? t) (and to (value? (:c to)))))))
+        plain? (fn plain? [x] (or (symbol? x) (number? x) (and (seq? x) (symbol? (first x)) (contains? plain-heads (name (first x))) (every? plain? (if (= 'conv (first x)) [(last x)] (rest x))))))
+        read? (fn [o] (and (not (fault? "asm-written")) (if (:out o) (fault? "asm-out-read") (in? o)) (plain? (:x o))))]
+    (if (nil? ps)
+      (into {} (for [n (names f)] [n :written]))
+      (into {} (concat (for [o os :when (read? o) n (names (:x o))] [n :read])
+                       (for [n (names [(vals (dissoc ps :inputs :outputs)) (map :x (remove read? os))])] [n :written]))))))

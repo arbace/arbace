@@ -46,16 +46,16 @@ static int loop(int m) {
   return t * 10 + (nseen < 1000);
 }
 
+/* back over the array's declaration, its length going down */
 static int back(void) {
-  int n = 0, t = 0;
-lab:;
-  int x[n % 100 + 1];
-  x[0] = 1;
-  x[n % 100] = 2;
-  t += x[0] + x[n % 100];
-  n++;
-  if (n < 3000) goto lab;
-  return t;
+  int len = 9, got = 0;
+shorter:;
+  short row[len];
+  row[len / 2] = (short) (len * 3);
+  got += row[len / 2] + (int) sizeof row;
+  len -= 2;
+  if (len > 2) goto shorter;
+  return got;
 }
 
 static int fill(int *p, int n) { int s = 0; for (int i = 0; i < n; i++) { p[i] = i + 1; s += p[i]; } return s; }

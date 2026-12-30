@@ -6,7 +6,7 @@
    operand as a double), __builtin_prefetch's arguments evaluated for their effects alone, NaN and infinity constants
    by their bits, __builtin_unreachable as abort. A float's sign read from its own bits (item 481's last commit, main's
    re-check R1: the `sgnf` line; widened first, a negative NaN constant's sign is lost at rustc -O, 0 where gcc prints 1,
-   control signbitf-wide, which rust-front's run does not see: the oracle tier's c2r-rustc at -O does). Arbace's own,
+   control signbitf-wide, which rust-front's run does not see: object-signbit.c's, by its text). Arbace's own,
    EPL-1.0. */
 #include <stdio.h>
 

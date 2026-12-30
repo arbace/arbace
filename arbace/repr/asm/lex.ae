@@ -13,7 +13,8 @@
 
   `*dialect*` (doc/asm/SPEC.md §2, §10) changes the rules for the other dialects, nil being AX1's x86 ELF: {:hash :start}
   (AArch64's ELF and Darwin, LLVM's AArch64MCAsmInfo: `#` a line comment only at the start of a statement, else the
-  punctuator `#` of an immediate), {:semi :comment :sep \"%%\"} (Darwin: `;` a line comment, `%%` the separator), {:high
+  punctuator `#` of an immediate), {:slash :start} (GNU as for x86-64: a `/` begins a line comment at the start of a statement, a
+  label before it or not, and `//` none elsewhere), {:semi :comment :sep \"%%\"} (Darwin: `;` a line comment, `%%` the separator), {:high
   true} (Plan 9: a byte above 127 an identifier's character, Go's `·` and `∕` in UTF-8; `@>` a punctuator). llvm-mc's two lexer
   options merge into it: {:masm-int true} (-masm-integers: MASM's radix suffixes `10h`, `17o`, `101y`, `99t`, `0B0h`, LexDigit's
   LexMasmIntegers branch, and `0x10h`), {:motorola true} (-motorola-integers: `$aBcD` hexadecimal and `%0101` binary).")
@@ -196,6 +197,12 @@
   ^long [^String s ^long i]
   (skip-while s i #(not (or (= % 10) (= % 13) (= % -1)))))
 
+(defn- labels-alone?
+  "Whether the tokens so far (a transient) are labels alone, so that a statement starts behind them."
+  [toks]
+  (let [n (count toks)]
+    (and (even? n) (every? (fn [^long k] (let [t (nth toks k)] (if (even? k) (#{:ident :int :string} (nth t 0)) (and (= :punct (nth t 0)) (= ":" (nth t 3)))))) (range n)))))
+
 (defn lex-statement
   "The tokens of the statement from `i`: {:toks [TOKEN ...] :eos E :next N}, E the offset of the statement's end (its
   `;`, newline, carriage return, or the text's end), N the offset after it. Comments and white space are skipped,
@@ -205,6 +212,7 @@
         hash-start? (= :start (:hash d))
         semi-comment? (= :comment (:semi d))
         sep2 (:sep d)
+        slash-start? (= :start (:slash d))
         high? (:high d)
         ident-start? (if high? (fn [^long c] (or (ident-start? c) (> c 127))) ident-start?)
         ident-char? (if high? (fn [^long c] (or (ident-char? c) (> c 127))) ident-char?)]
@@ -220,7 +228,7 @@
         (or (= c 32) (= c 9) (= c 0) (= c 12) (= c 11)) (recur (inc i) true toks cc)
         (and (= c 35) hash-start? (or cc (pos? (count toks)))) (recur (inc i) false (conj! toks [:punct i (inc i) "#" ws]) cc)
         (= c 35) (recur (long (line-comment-end s i)) true toks cc)
-        (and (= c 47) (= (ch s (inc i)) 47)) (recur (long (line-comment-end s i)) true toks cc)
+        (and (= c 47) (if slash-start? (and (not= (ch s (inc i)) 42) (labels-alone? toks)) (= (ch s (inc i)) 47))) (recur (long (line-comment-end s i)) true toks cc)
         (and (= c 47) (= (ch s (inc i)) 42))
         (let [k (.indexOf s "*/" (int (+ i 2)))]
           (if (neg? k)

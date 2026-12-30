@@ -85,7 +85,7 @@
 (def ^:private softfp "The number a function of softfp's has here." 999)
 (defn- emitted
   "The case CS as MODE has it emitted: {:items :code :body :exits :steps ...}, or {:refused WHY}."
-  [cs {:keys [regs held exe native accepted from-go]}]
+  [cs {:keys [regs held exe native accepted from-go object]}]
   (let [x (tc/code-op cs (boolean (or exe native))) items (atom nil) isa (if exe @(:isa (:target *isa*)) (n/isa-table (:name *isa*))) assemble (:assemble isa)]
     (binding [n/*isa* (assoc isa :table-body! (fn [kd as body e res rcls]
                                                 (binding [*given* (set (keep (fn [a] (when (and (map? a) (:give a)) (or (:r a) (float-name (:d a))))) (:in e)))]
@@ -95,7 +95,9 @@
               n/*steps* (atom []) n/*cuts* (atom []) n/*regs-mode* (or regs :off) n/*regvals* (not (false? held))
               n/*poll* (not exe) n/*entry-poll* (not exe)
               exe/*target* (:target *isa*)
-              n/*exe* (when exe {:statics {tc/buffer-static (:buffer cs) tc/wides-static (:wides cs)} :tls #{} :own (fn [op] (binding [*own-op* true] (@#'exe/own! op)))})]
+              ;; an object's operations are its templates', where an executable has C's softfp; and its division tests no divisor
+              n/*exe* (when exe (cond-> {:statics {tc/buffer-static (:buffer cs) tc/wides-static (:wides cs)} :tls #{} :own (fn [op] (binding [*own-op* true] (@#'exe/own! op)))}
+                                  object (assoc :own (fn [_] nil) :no-div-trap true)))]
       (try (let [frames (into {} (for [cl (:callees cs)] [(:fid cl) (or (n/callee-frame (tc/callee-op cl)) (n/refuse "core.call" nil "no frame to call with"))]))
                  frame (when (or exe native) (or (n/callee-frame x) (n/refuse "core.code" nil "no frame to be called with")))
                  ;; softfp's functions, C the core compiles itself: called, and no run goes into them
@@ -684,7 +686,7 @@
                                                                :poll ([1000 2 1 1000] (rem (+ id (long j)) 4))} p mine)
                           acc (cond-> (reduce (fn [a k] (update a k + (get x k 0))) (update acc :runs inc) [:asked :stepped :unseen]) loose (update :loose inc) none (-> (update :unknown inc) (update-in [:none none] (fnil inc 0))) (:panic (answers [id p])) (update :panics inc))]
                       (if why (reduced (assoc acc :bad-at j :bad (str why ", at " (pr-str (:i p)) (when (some #{:f} (flatten (:body cs))) "")))) (let [new (when-not none (remove @seen @mine))] (vswap! seen into new) (cond-> (assoc acc :seen @seen) (seq new) (update :firsts conj [j (vec new)]))))))
-                  {:runs 0 :asked 0 :stepped 0 :unseen 0 :loose 0 :unknown 0 :panics 0 :none {} :seen #{} :firsts []} (map (fn [p] [(:j (meta p)) p]) (cond->> (few (:points cs)) (:exe mode) (remove #(or (:outside %) (:unaligned %) (#{:depth :entry} (:short %))))))))))))
+                  {:runs 0 :asked 0 :stepped 0 :unseen 0 :loose 0 :unknown 0 :panics 0 :none {} :seen #{} :firsts []} (map (fn [p] [(:j (meta p)) p]) (cond->> (few (:points cs)) (:object mode) (remove :traps) (:exe mode) (remove #(or (:outside %) (:unaligned %) (#{:depth :entry} (:short %))))))))))))
 
 (defn- changing
   "A change of a case's items: the first whose instruction is MNEMONIC, written by the emitter's function IN, becomes the instructions F gives
@@ -893,7 +895,7 @@
   "How a case is emitted: [NAME MODE]. An operation alone and one among others are not tried in the same."
   {:alone [["held" {:held true}] ["executable" {:exe true}] ["slots" {:held false}] ["allocated" {:regs :block}] ["entered natively" {:native true}]]
    :among [["held" {:held true}] ["loop" {:regs :loop}] ["executable loop" {:exe true :regs :loop}]]})
-(defn- modes-of
+(defn- program-modes
   "The modes a case is judged in, and which of its points in each: every one (ALL); else the first two and one of the others in turn, the allocator's
   as well for a kind that then looks in more windows, and of the kinds with the most points the first mode has all, another a third and those that trap."
   [all {:keys [id among exe-only not-exe slow kd]}]
@@ -906,6 +908,12 @@
           (or all among) (map #(vector % vec) ms)
           :else (map-indexed (fn [i m] [m (if (or (zero? (long i)) (not ('#{bin adds pdiff} kd))) vec (fn [ps] (vec (keep-indexed (fn [j p] (when (or (:traps p) (= (rem (+ (long j) id (long i)) 3) 0)) p)) ps))))])
                              (distinct (cond-> [(ms 0) (ms 1) (ms (+ 2 (rem id 3)))] (spare-windows kd) (conj (ms 3))))))))
+(defn- modes-of
+  "program-modes, and an object's for a case that says so (:object), where an executable of the instruction set leaves the operation to C's softfp:
+  every point but a divisor of 0, which has no value there."
+  [all c]
+  (cond-> (vec (program-modes all c))
+    (and (:object c) (:soft-div (:target *isa*))) (conj [["object" {:exe true :object true}] vec])))
 
 (defn- sample-path [root isa] (str root "/test/core/templates/" isa "-sample.edn"))
 (defn- entries [root isa] (read-string (slurp (sample-path root isa))))

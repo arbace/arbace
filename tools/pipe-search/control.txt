@@ -1,0 +1,179 @@
+#!/bin/bash
+# The controls of pipe-search.py. Nothing here is ever run; the search reads it:
+#   python3 -I pipe-search.py --self-test control.sh
+# A line `#= NAME: READER / WHAT` holds for the lines up to the next one: the search must find there exactly these places, and none
+# where it says none. WHAT is what a killed writer does, or why the place cannot go wrong (README.md has the words).
+set -euo pipefail
+
+early() { grep -q "$1"; }
+first() { head -n 1; }
+nested() { first; }
+two() { local x; read -r x; echo "$x"; }
+all() { cat > x; }
+capped() { head -c 100 > a; cat > b; }
+
+# --- the reader, by its command
+#= grep -q: grep -q / runs what follows ||
+many | grep -q X || fail
+#= grep with q among its letters: grep -q / runs what follows ||
+many | LC_ALL=C grep -aqxF -e "$x" || fail
+#= grep --quiet: grep -q / runs what follows ||
+many | grep --quiet X || fail
+#= grep -m: grep -m / ends the script
+x=$(many | grep -m1 X)
+#= grep that asks a file, not the pipe: none
+many | grep -q X file || fail
+#= grep that counts reads to the end: none
+many | grep -c X || fail
+#= grep whose pattern looks like an option: none
+many | grep -e -q || fail
+#= grep with a -q behind its option's word: grep -q / runs what follows ||
+many | grep -xe X -q || fail
+#= head: head / ends the script
+many | head -n 3
+#= head but the last lines reads to the end: none
+many | head -n -1
+#= sed that quits: sed q / ends the script
+many | sed 1q
+#= sed that prints one line reads to the end: none
+many | sed -n 1p
+#= awk that exits: awk exit / ends the script
+many | awk '$1 == "x" { print; exit }'
+#= awk that exits in END, or says the word: none
+many | awk '{ n++ } END { exit n > 3 }'
+many | awk '{ print "exit" }'
+#= read: read / ends the script
+many | read -r x
+#= read to the end of all: none
+many | IFS= read -r -d '' x
+#= a reader started by another command: grep -q / runs what follows ||
+many | timeout 5 busybox grep -q X || fail
+#= a reader that asks nothing of the pipe: no-stdin:true / ends the script
+many | true
+#= a reader with an input of its own: none
+many | grep -q X < file || fail
+#= cmp and diff leave early with a failure of their own: cmp / the reader's own failure
+many | cmp -s - file || fail
+
+# --- a pipe over several lines
+#= split after the bar: grep -q / skips the branch
+if many |
+   grep -q X; then echo found; fi
+#= split before the bar: grep -q / skips the branch
+if many \
+   | grep -q X; then echo found; fi
+#= a backslash behind the bar: grep -q / skips the branch
+if many | \
+   grep -q X; then echo found; fi
+#= split in $( ), a comment behind it: head / ends the script
+x=$(many |
+    sed 's/a/b/' |
+    head -n 1 # one
+)
+#= a bar in quotes is none: none
+echo "many | grep -q X" 'many | head' # many | head
+
+# --- a function or a block behind the pipe
+#= a function that greps: function early: grep -q / runs what follows ||
+many | early X || fail
+#= a function that takes one line: function first: head / ends the script
+x=$(many | first)
+#= a function that reads one line: function two: read / ends the script
+many | two
+#= a function whose reader is a function: function nested: function first: head / ends the script
+many | nested
+#= functions that read to the end: none
+many | all
+many | capped
+#= a block: group:grep -q / ends the script
+many | { echo a; grep -q X; }
+#= a block that drains the rest: none
+many | { head -n 1; cat > rest; }
+#= a loop that breaks: loop:break / ends the script
+many | while read -r a; do [ "$a" != 1 ] || break; done
+#= a loop that breaks an inner loop only: none
+many | while read -r a; do for b in 1 2; do break; done; done
+#= a loop that leaves by its own failure: loop:fails / the reader's own failure
+many | while read -r a; do [ -f "$a" ] || exit 1; done
+
+# --- where the status goes
+#= a failure behind if: grep -q / skips the branch
+if many | grep -q X; then echo FAIL; exit 1; fi
+#= a failure behind if not: grep -q / takes the branch
+if ! many | grep -q X; then echo FAIL; exit 1; fi
+#= a failure behind &&: grep -q / skips what follows &&
+many | grep -q X && fail
+#= && and ||: grep -q / skips &&, runs ||
+many | grep -q X && bad || ok
+#= not and ||: grep -q / skips what follows ||
+! many | grep -q X || fail
+#= not and &&: grep -q / runs what follows &&
+! many | grep -q X && ok
+#= behind a first question: grep -q / skips what follows ||
+[ -s file ] || ! many | grep -q X || fail
+#= while: grep -q / leaves the loop
+while many | grep -q X; do sleep 1; done
+#= until: grep -q / runs the loop again
+until many | grep -q X; do sleep 1; done
+#= asked by $?: grep -q / is seen as 141
+many | grep -q X; st=$?
+#= not, asked by $?: grep -q / is seen as 0
+! many | grep -q X
+say $?
+#= the last command of a function: grep -q / is the function's status
+has() { many | grep -q X; }
+has
+#= || true: head / || true
+many | head -n 3 || true
+#= the value counts, the status is lost: head / status lost
+[ "$(many | head -n 1)" = 1 ] || fail
+#= local, export: head / status lost; head / status lost
+f() { local x=$(many | head -n 1); export y="$(many | head -n 1)"; echo "$x"; }
+f
+#= errexit is off in $( ): head / status lost
+x=$(many | head -n 1; echo b)
+#= an input made by <( ): head / status lost
+while read -r a; do echo "$a"; done < <(many | head -n 1)
+#= an output into >( ): >( head / ends the script
+many > >(head -n 1)
+#= in the background: head / status lost
+many | head -n 1 &
+
+# --- the writer
+#= a writer of one line, not behind a bar of its own: grep -q / one line
+[ -s file ] || ! tail -n 1 file | grep -qv '^ok ' || fail
+#= the first line, by head and by sed: grep -q / one line; grep -q / one line; head / skips what follows &&
+sed -n 1p file | grep -q X && bad
+many | head -n 1 | grep -q X && bad
+#= a few lines are not one: grep -q / skips what follows ||
+! tail -n 2 file | grep -qv '^ok ' || fail
+#= a fixed text is one line, a variable may hold many: grep -q / one line; grep -q / skips the branch
+echo text | grep -q X || fail
+if printf '%s\n' "$x" | grep -q X; then echo found; fi
+
+# --- a shell in the text
+#= bash -c has no pipefail of its own: grep -q / no pipefail
+bash -c 'many | grep -q X || fail'
+#= bash -c that sets it: grep -q / runs what follows ||
+bash -c 'set -o pipefail; many | grep -q X || fail'
+#= bash -c that is given it, quotes in the text: grep -q / runs what follows ||
+bash -o pipefail -c 'many | grep -q '"'X'"' || fail'
+#= a here-document that is a script: grep -q / no pipefail; head / statement without errexit
+cat > other.sh <<'EOF'
+#!/bin/sh
+many | grep -q X || fail
+EOF
+cat > third.sh <<EOF
+#!/bin/bash
+set -o pipefail
+many | head -n 1
+echo "\$x"
+EOF
+#= a here-document that is none: none
+cat <<EOF
+many | grep -q X || fail
+EOF
+#= after a here-document the lines still count: grep -q / runs what follows ||
+many | grep -q X || fail
+#= the end: none
+echo done

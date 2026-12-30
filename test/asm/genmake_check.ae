@@ -1,0 +1,120 @@
+(ns asm.genmake-check
+  "bin/repr-asm genmake-check (korc-1226; doc/core/KERNEL-HOST-SURVEY.md §6): arbace.asm.genmake's texts of inputs of our own (test/asm/genmake/). The scripts here are sentences of our own in the shape of the
+  kernel's (said/), and want/ is what the kernel's scripts and its conf wrote with those sentences in the place of theirs (record.sh, by hand). What must be refused by name; a script of another shape; and rules left out of
+  the source that must be seen, each by the text it is about. With --tree SRC, by hand: the kernel's own scripts, against the digests of what they wrote (sums.txt)."
+  (:require [arbace.string :as str]
+            [arbace.asm.genmake :as g]))
+
+(defn- summed "The digest of the text X and how many lines it has, as sums.txt says them." [^String x]
+  [(str/join (map #(format "%02x" (bit-and 255 (long %))) (.digest (java.security.MessageDigest/getInstance "SHA-256") (.getBytes x "ISO-8859-1")))) (str (count (filter #{\newline} x)))])
+
+(def ^:private mutants
+  ;; the rule, its words in the source, what stands in their place, the text that must tell
+  [["the constant not the best of 32 bits" "(< m 0x80000000)" "(< m 0x40000000)" "ticks.txt"]
+   ["the constant rounded down" "(quot (+' n' (dec d)) d)" "(quot n' d)" "ticks.txt"]
+   ["a ratio not in lowest terms" "[(quot n g) (quot d g)]" "[n d]" "ticks.txt"]
+   ["one tick a second an ordinary number" "(if (= hz 1)" "(if (= hz 0)" "timeconst-1.h"]
+   ["a line of 78 characters with its mark" "(count nm)) 72)" "(count nm)) 73)" "cpufeaturemasks.h"]
+   ["the bit 31 a sign" "(bit-shift-left 1 (rem (long at) 32))" "(unchecked-int (bit-shift-left 1 (rem (long at) 32)))" "the word with bit 31"]
+   ["none of 77" "(count nm)) 72)" "(count nm)) 71)" "cpufeaturemasks.h"]
+   ["a word without a feature asked about" "(filterv #(pos? (long (value %)))" "(filterv #(or true (long (value %)))" "cpufeaturemasks.h"]
+   ["the names' last line left out where no feature is" "(say names-end (peek rows))" "(when (seq here) (say names-end (peek rows)))" "cpufeaturemasks-none.h"]
+   ["a second immediate not said" "(when (next imm) \"INAT_SCNDIMM\")" "nil" "inat-tables.c"]
+   ["a register's name taken for an operand" "UVW][a-z]|T" "UVW][A-Za-z]|T" "inat-tables.c"]
+   ["H an operand that asks that byte" "[CDEGMNPQ" "[CDEGHMNPQ" "inat-tables.c"]
+   ["NTA no operand that asks that byte" "|T[012]|NTA)" "|T[012])" "inat-tables.c"]
+   ["(i64) with (o64) invalid in 64 bits" "(and (ex \"i64\") (not (str/includes? line \"(o64)\")))" "(ex \"i64\")" "inat-tables.c"]
+   ["(!F3) as (F3)" "(ex \"!F3\") (into [1 3])" "(ex \"!F3\") (into [2])" "inat-tables.c"]
+   ["66 with F2 as F2 alone" "(some ex [\"!F3\" \"66&F2\"])" "(some ex [\"!F3\"])" "inat-tables.c"]
+   ["a table that has variants not marked" "(:variant found)" "false" "inat-tables.c"]
+   ["(REX2) without its variant" "(ex \"REX2\") (update-in" "(ex \"rex2\") (update-in" "inat-tables.c"]
+   ["XOP's tables as AVX's" "(or xop? (ex \"xop\"))" "(ex \"xop\")" "inat-tables.c"]
+   ["an escape's table not among AVX's" "(and (= kind :escape) avx)" "(and (= kind :none) avx)" "inat-tables.c"]
+   ["a group numbered where it stands" "(vswap! groups assoc nm n)" "(vswap! groups assoc nm (- 9 n))" "inat-tables.c"]
+   ["a character twice for one glyph" "(distinct (glyphs g))" "(glyphs g)" "consolemap_deftbl.c"]
+   ["a character in capitals another one" "(map #(str/lower-case (second %)) (re-seq" "(map #(second %) (re-seq" "consolemap_deftbl.c"]
+   ["a glyph's second line in its place" "(fnil into [])" "(fn [_ x] (vec x))" "consolemap_deftbl.c"]
+   ["a version's third number over 255" "(min sub 255)" "sub" "version.h"]
+   ["what the configuration adds to the release left out" "(on? config \"LOCALVERSION\"))" "nil)" "utsrelease.h"]
+   ["the localversion files left out" "(str/join (map str/trim files))" "nil" "utsrelease.h"]
+   ["a version of more than 64 characters" "(subs s 0 (min 64 (count s)))" "s" "utsversion.h"]
+   ["the shared processor not said" "(on? config \"PREEMPT_BUILD\") \"PREEMPT\"" "false nil" "utsversion.h"]
+   ["PREEMPT_RT not said" "(on? config \"PREEMPT_RT\") \"PREEMPT_RT\" " "" "utsversion-rt.h"]
+   ["PREEMPT_DYNAMIC not said" "(on? config \"PREEMPT_DYNAMIC\") \"PREEMPT_DYNAMIC\" " "" "utsversion-dynamic.h"]
+   ["a linker's last number said when it is 0" "(when (pos? (rem ld 100)) (str \".\" (rem ld 100)))" "(str \".\" (rem ld 100))" "compile-round.h"]
+   ["def_tristate no word of Kconfig's" "\"def_bool\" \"def_tristate\"" "\"def_bool\"" "auto.conf"]
+   ["imply names nothing" "(attribute-words word) (do" "(= word \"imply\") (recur more nil) (attribute-words word) (do" "auto.conf"]
+   ["a tab 8 wide wherever it stands" "(* 8 (inc (quot w 8)))" "(+ w 8)" "auto.conf"]
+   ["the options in the order of their names' first letters" "[(bucket nm) (- (long n))]" "[nm 0]" "auto.conf"]
+   ["two of one bucket the first named first" "(- (long n))]" "n]" "auto.conf"]
+   ["a help text's words options" "(= word \"help\") (recur more :new)" "(= word \"help\") (recur more nil)" "auto.conf"]
+   ["a string's words options" "#\"\\\"(\\\\.|[^\\\"\\\\])*\\\"|'[^']*'\" \" \"" "#\"\\\"\" \" \"" "auto.conf"]
+   ["a line that goes on read as two" "(and (str/ends-with? l \"\\\\\") more)" "(and (str/ends-with? l \"~\") more)" "auto.conf"]
+   ["a macro's words options" "(recur (+ i 2) (inc depth) out)" "(recur (+ i 2) depth out)" "auto.conf"]
+   ["a part that is loaded as one that is in" "\"_MODULE 1\"" "\" 1\"" "autoconf.h"]
+   ["a string in quotes for make" "(str \"CONFIG_\" nm \"=\" (bare v) \"\\n\")" "(str \"CONFIG_\" nm \"=\" v \"\\n\")" "auto.conf"]
+   ["rustc told of an option once" "(when (#{\"y\" \"m\"} v)" "(when (#{\"y\"} v)" "rustc_cfg"]])
+
+(def ^:private operands "The letters of an operand that asks the byte behind the opcode, each left out."
+  (let [all "CDEGMNPQRSUVW" words "%s][a-z]|T"] (for [c all] [(str "an operand " c " that doesn't ask that byte") (format words all) (format words (str/replace all (str c) "")) "inat-tables.c"])))
+
+(defn -main [root]
+  (let [dir (str root "/test/asm/genmake") tree (System/getenv "GENTEXT_TREE") from (or tree (str dir "/said")) own (memoize #(slurp (str from "/" %) :encoding "ISO-8859-1")) read #(slurp (str dir "/" %)) bad (atom 0) fail (fn [& xs] (swap! bad inc) (println (str "FAIL genmake-check " (str/join xs))))
+        config (read "want/config") numbers (fn [t] (str/join (map #(str " " (second %)) (re-seq #"(?m)^#define [HMUN]\S*\s+(\S+)" t))))
+        version "# a makefile\nVERSION = 1\nPATCHLEVEL = 2\nSUBLEVEL = 300\nEXTRAVERSION =\n"
+        sums (into {} (for [l (str/split-lines (read "sums.txt")) :when (not (str/starts-with? l "#")) :let [[f d n] (str/split l #" ")]] [f [d n]]))
+        texts [["ticks.txt" #(str/join (for [hz (re-seq #"\d+" (read "ticks.in"))] (str hz (numbers (g/ticks (own "kernel/time/timeconst.bc") (parse-long hz))) "\n")))]
+               ["timeconst-1.h" #(g/ticks (own "kernel/time/timeconst.bc") 1)] ["timeconst-300.h" #(g/ticks (own "kernel/time/timeconst.bc") 300)]
+               ["cpufeaturemasks.h" #(g/masks (own "arch/x86/tools/cpufeaturemasks.awk") (read "features.h") config)] ["cpufeaturemasks-none.h" #(g/masks (own "arch/x86/tools/cpufeaturemasks.awk") (read "features.h") "#\n")] ["inat-tables.c" #(g/decoder (own "arch/x86/tools/gen-insn-attr-x86.awk") (read "opcodes.txt"))]
+               ["consolemap_deftbl.c" #(g/font-map (own "drivers/tty/vt/conmakehash.c") (read "font.uni"))]
+               ["compile.h" #(g/compiled (own "scripts/mkcompile_h") config "x86_64" "nobody" "nowhere")] ["compile-round.h" #(g/compiled (own "scripts/mkcompile_h") (str/replace config "LD_VERSION=24501" "LD_VERSION=24600") "x86_64" "nobody" "nowhere")]
+               ["utsversion-rt.h" #(g/build-version (own "init/Makefile") "CONFIG_PREEMPT_BUILD=y\nCONFIG_PREEMPT_DYNAMIC=y\nCONFIG_PREEMPT_RT=y\n" "1" "a day")] ["utsversion-dynamic.h" #(g/build-version (own "init/Makefile") "CONFIG_PREEMPT_BUILD=y\nCONFIG_PREEMPT_DYNAMIC=y\n" "1" "a day")]
+               ["the word with bit 31" #(re-find #"0x[0-9a-f]+" (g/masks (own "arch/x86/tools/cpufeaturemasks.awk") "#define NCAPINTS 1\n#define X86_FEATURE_BOW (0*32+31)\n#define X86_FEATURE_KEEL (0*32+ 3)\n" "#\nCONFIG_X86_REQUIRED_FEATURE_BOW=y\nCONFIG_X86_REQUIRED_FEATURE_KEEL=y\n"))]
+               ["utsversion.h" #(g/build-version (own "init/Makefile") config "7" "Thu Jan  1 00:00:00 UTC 1970 and some more words than fit in")]
+               ["utsrelease.h" #(g/release (own "Makefile") (g/release-name (g/version version) ["-a\n" "-b"] "CONFIG_LOCALVERSION=\"-ours\"\n"))] ["version.h" #(apply g/version-code (own "Makefile") (take 3 (g/version version)))]
+               ["auto.conf" #(:make (g/configuration (own "scripts/kconfig/confdata.c") config (g/options (fn [f] (read (str "tree/" f))) "x86")))] ["autoconf.h" #(:c (g/configuration (own "scripts/kconfig/confdata.c") config (g/options (fn [f] (read (str "tree/" f))) "x86")))]
+               ["rustc_cfg" #(:rustc (g/configuration (own "scripts/kconfig/confdata.c") config (g/options (fn [f] (read (str "tree/" f))) "x86")))]]
+        ;; the sum of the bits, no script's answer: the script by busybox 1.38.0's awk, which record.sh runs, says 0x7fffffff on arm64 (bit 31 lost, all others set) and 0x80000000 on x86-64 (the low bits lost)
+        by-hand {"the word with bit 31" "0x80000008"}
+        try-one (fn [f] (try (f) (catch Throwable e (str (when-let [c (:gentext/refused (ex-data e))] (str "refused " (name c) ": ")) (.getMessage e)))))
+        wrong (fn [only] (into {} (for [[n f] texts :when (or (nil? only) (= n only)) :let [x (try-one f)] :when (cond (by-hand n) (not= x (by-hand n)) tree (not= (sums n) (summed x)) :else (not= x (read (str "want/" n))))] [n x])))
+        table (fn [& ls] #(g/decoder (own "arch/x86/tools/gen-insn-attr-x86.awk") (str "Table: t\n" (str/join "\n" ls) "\nEndTable\n"))) feature (fn [& ls] #(g/masks (own "arch/x86/tools/cpufeaturemasks.awk") (str "#define NCAPINTS 2\n" (str/join "\n" ls) "\n") "#\n"))
+        conf (fn [& ls] #(g/configuration (own "scripts/kconfig/confdata.c") (str "#\n# ours\n# Linux/x86 1 of ours\n#\n" (str/join "\n" ls) "\n") {"A" 0 "B" 1})) kconfig (fn [t] #(g/options {"Kconfig" t} "x86"))
+        refusals [["no ticks" #(g/ticks (own "kernel/time/timeconst.bc") 0) :config] ["a rate nobody asked of" #(g/ticks (own "kernel/time/timeconst.bc") 5000001) :config]
+                  ["two features of one place" (feature "#define X86_FEATURE_A (0*32+1)" "#define X86_FEATURE_B (0*32+1)") :header] ["a place behind the words" (feature "#define X86_FEATURE_A (2*32+1)") :header] ["the very first behind them" (feature "#define X86_FEATURE_A (1*32+31)" "#define X86_FEATURE_B (2*32+ 0)") :header]
+                  ["a place that is another's" (feature "#define X86_FEATURE_A X86_FEATURE_B") :header] ["a bit over 31" (feature "#define X86_FEATURE_A (0*32+32)") :header] ["no number of words" #(g/masks (own "arch/x86/tools/cpufeaturemasks.awk") "" "#\n") :header]
+                  ["a configuration without its heading, for the features" #(g/masks (own "arch/x86/tools/cpufeaturemasks.awk") "#define NCAPINTS 2\n" "CONFIG_A=y\n") :config]
+                  ["three immediates" (table "00: A Ib,Ib,Ib") :map] ["an immediate of no kind" (table "00: A Gv,Ix") :map] ["a place of no kind" (table "00: A Oz") :map] ["a word behind a byte" (table "00: A Ib,Iw") :map] ["a group no opcode names" #(g/decoder (own "arch/x86/tools/gen-insn-attr-x86.awk") "GrpTable: Grp1\n0: A\nEndTable\n") :map]
+                  ["a table nothing leads to" #(g/decoder (own "arch/x86/tools/gen-insn-attr-x86.awk") "Table: t\nReferrer: u\n00: A\nEndTable\n") :map] ["words in parentheses nobody knows" (table "00: A Eb (zz)") :map] ["a prefix nobody knows" (table "00: Who (Prefix)") :map]
+                  ["an opcode twice" (table "00: A" "00: B") :map] ["an opcode over ff" (table "100: A") :map] ["a line of no kind" (table "what") :map] ["a line outside of a table" #(g/decoder (own "arch/x86/tools/gen-insn-attr-x86.awk") "00: A\n") :map]
+                  ["a table without an end" #(g/decoder (own "arch/x86/tools/gen-insn-attr-x86.awk") "Table: t\n00: A\n") :map] ["a table in a table" (table "Table: u") :map] ["XOP's table that is AVX's" (table "AVXcode:" "XOPcode: 1") :map]
+                  ["a range of glyphs" #(g/font-map (own "drivers/tty/vt/conmakehash.c") "0x41-0x42 U+0041-U+0042\n") :map] ["a character of three figures" #(g/font-map (own "drivers/tty/vt/conmakehash.c") "0x41 U+041\n") :map] ["a glyph over ff" #(g/font-map (own "drivers/tty/vt/conmakehash.c") "0x141 U+0041\n") :map] ["no character" #(g/font-map (own "drivers/tty/vt/conmakehash.c") "# none\n") :map]
+                  ["a release of 65 characters" #(g/release (own "Makefile") (str/join (repeat 65 "1"))) :version] ["a version that isn't a number" #(g/version (str/replace version "300" "x")) :version] ["two words in a localversion file" #(g/release-name [1 2 3 ""] ["-a b\n"] "") :version] ["a release git is to name" #(g/release-name [1 2 3 ""] [] "CONFIG_LOCALVERSION_AUTO=y\n") :version] ["a quote in a name" #(g/compiled (own "scripts/mkcompile_h") config "x86_64" "a\"b" "c") :version] ["no compiler's name" #(g/compiled (own "scripts/mkcompile_h") "" "x86_64" "a" "b") :config]
+                  ["another linker's configuration" #(g/compiled (own "scripts/mkcompile_h") (str/replace config "CONFIG_LD_IS_BFD=y" "CONFIG_LD_IS_LLD=y") "x86_64" "a" "b") :config]
+                  ["an option nobody names" (conf "CONFIG_C=y") :config] ["an option twice" (conf "CONFIG_A=y" "CONFIG_A=m") :config] ["a value of no kind" (conf "CONFIG_A=what") :config]
+                  ["a string with a quote in it" (conf "CONFIG_A=\"a\\\"b\"") :config] ["no heading" #(g/configuration (own "scripts/kconfig/confdata.c") "CONFIG_A=y\n" {"A" 0}) :config]
+                  ["a word that isn't Kconfig's" (kconfig "config A\n\tbool\n\twhatever B\n") :kconfig] ["a file named without quotes" (kconfig "source here\n") :kconfig]]
+        ;; a script of another shape: the script, what of it is said otherwise, what then stands there, who reads it
+        but (fn [p a b] (let [t (own p)] (when (and (not tree) (not= 1 (dec (count (str/split t (re-pattern (java.util.regex.Pattern/quote a)) -1))))) (fail "the shape: its words don't stand in " p " once: " a)) (str/replace t a b)))
+        shapes [["a multiplier of another unit" #(g/ticks (but "kernel/time/timeconst.bc" "fmul(s,1000,hz)" "fmul(s,7*x,hz)") 100)] ["a numerator alone" #(g/ticks (but "kernel/time/timeconst.bc" "1000000000/cd, \"\\n\"\n\tprint \"// all" "hz, \"\\n\"\n\tprint \"// all") 100)]
+                ["a heading of the ticks less" #(g/ticks (but "kernel/time/timeconst.bc" "\tprint \"// begin\\n\"\n" "") 100)]
+                ["masks without their number" #(g/masks (but "arch/x86/tools/cpufeaturemasks.awk" "i, masks[i]" "i, 7") (read "features.h") config)] ["a sentence more of the masks" #(g/masks (but "arch/x86/tools/cpufeaturemasks.awk" "print \"// part\";" "print \"// part\"; \n\tprint \"!\";") (read "features.h") config)]
+                ["no rows of prefixes" #(g/decoder (str/replace (own "arch/x86/tools/gen-insn-attr-x86.awk") "prefix_num[" "other[") (read "opcodes.txt"))] ["a table's number in tens" #(g/decoder (but "arch/x86/tools/gen-insn-attr-x86.awk" "table, tname \"[OUR_CODES]\", \"0x%02x\"" "table, tname \"[OUR_CODES]\", \"%d\"") (read "opcodes.txt"))]
+                ["an array of another table" #(g/decoder (but "arch/x86/tools/gen-insn-attr-x86.awk" "\"] = \" gtable[i,j]" "\"] = \" etable[i,j]") (read "opcodes.txt"))]
+                ["characters without their number" #(g/font-map (but "drivers/tty/vt/conmakehash.c" ", nuni)" ", 5)") (read "font.uni"))] ["no here-document" #(g/compiled (but "scripts/mkcompile_h" "<<EOF" "<<END") config "x86_64" "a" "b")]
+                ["another name in the here-document" #(g/compiled (but "scripts/mkcompile_h" "${LD_VERSION}" "${LD}") config "x86_64" "a" "b")]
+                ["no recipe of that name" #(g/release (but "Makefile" "filechk_utsrelease.h" "filechk_other.h") "1")] ["a number more of the version" #(g/version-code (but "Makefile" "echo \\#define OUR_THIRD $(SUBLEVEL)" "echo \\#define OUR_THIRD $(SUBLEVEL); echo $(EXTRA)") 1 2 3)]
+                ["the build's version said as it is" #(g/build-version (but "init/Makefile" "\"$$utsver\"" "\"$$about\"") config "7" "now")] ["a configuration's heading of three lines" #(g/configuration (but "scripts/kconfig/confdata.c" "\tfprintf(fp, \"%s\\n\", postfix);\n" "") config {})]]
+        source (slurp (str root "/arbace/asm/genmake.ae"))]
+    (doseq [[f x] (wrong nil)] (fail f " isn't the kernel's: " (subs x 0 (min 3000 (count x)))))
+    (doseq [[what f cls] refusals :let [r (try (f) "nothing" (catch Throwable e (or (:gentext/refused (ex-data e)) (.getMessage e))))]] (when (not= r cls) (fail what ": refused as " r)))
+    (doseq [[what f] (when-not tree shapes) :let [r (try (f) "nothing" (catch Throwable e (or (:gentext/refused (ex-data e)) (.getMessage e))))]] (when (not= r :script) (fail "the shape: " what ": refused as " r)))
+    ;; a planted fault is caught only where the rules as they are were right
+    (when (pos? (long @bad)) (fail "the controls weren't asked"))
+    (doseq [[what a b n] (when-not (or tree (pos? (long @bad))) (concat mutants operands))]
+      (if (not= 1 (dec (count (str/split source (re-pattern (java.util.regex.Pattern/quote a)) -1)))) (fail "control: " what ": its words don't stand in the source once")
+          (do (load-string (str/replace source a b)) (when (empty? (wrong n)) (fail "control: " what ": not caught by " n)))))
+    (load-string source)
+    (when (seq (wrong nil)) (fail "the source loaded again answers otherwise"))
+    (println (str "genmake-check: " (count texts) " texts as the kernel's, " (count refusals) " refusals, " (if tree "of the tree given: " (str (count shapes) " scripts of another shape, " (+ (count mutants) (count operands)) " mutants: ")) (if (zero? (long @bad)) "ok" (str @bad " failed"))))
+    (flush) (shutdown-agents) (System/exit (if (zero? (long @bad)) 0 1))))

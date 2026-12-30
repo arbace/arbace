@@ -1,0 +1,455 @@
+(ns asm.gld-check
+  "bin/repr-asm gld-check (klink-1226; doc/core/KERNEL-LINK-SURVEY.md, KL1): arbace.asm.gld held to GNU ld. test/asm/gld/NAME/ holds objects
+  in assembly (*.s, in the order of their names), a script (link.lds) and ld.txt, what the pinned ld 2.45.1 made of them as arbace.asm.gld/dump
+  shows a linked file; args, when there is one, holds more of ld's arguments; ours must show the same. objcopy.txt holds the SHA-256 of what objcopy 2.45.1 -S and -O binary make of ld's file:
+  arbace.asm.objcopy must make the same bytes of ours. The exception table of test/asm/gld-extable/ must come out sorted, its entries the same. test/asm/gld-refused/*.lds each end the link by the word its first line gives. The controls: each
+  rule of the linker replaced by a plausible other one, which must be caught by a fixture (mutants)."
+  (:require [arbace.string :as str]
+            [arbace.asm.account :as account]
+            [arbace.asm.amd64.obj :as obj]
+            [arbace.asm.ar :as ar]
+            [arbace.asm.dyn :as dyn]
+            [arbace.asm.gld :as gld]
+            [arbace.asm.elf :as elf]
+            [arbace.asm.ldscript :as ls]
+            [arbace.asm.linux :as linux]
+            [arbace.asm.objcopy :as objcopy]
+            [arbace.repr.asm :as asm]))
+
+(defn- files [dir ext] (sort (for [^java.io.File f (.listFiles (java.io.File. ^String dir)) :when (str/ends-with? (.getName f) ext)] (.getName f))))
+(defn- write! [^String path ^bytes b] (with-open [o (java.io.FileOutputStream. path)] (.write o b)))
+(defn- read! ^bytes [^String path] (java.nio.file.Files/readAllBytes (.toPath (java.io.File. path))))
+
+(defn- args-of [dir] (let [f (java.io.File. (str dir "/args"))] (if (.exists f) (str/split (str/trim (slurp f)) #"\s+") [])))
+
+(defn- objects!
+  "The inputs made of DIR's assembly, written into WORK under the names ld was given (a file without a name of its own is called by them): an object of
+  each file, GNU as's for a shared object and where the file's name begins with gas_, those of lib_*.s in the library lib.a behind the others. i386's when DIR's args say so."
+  [dir work]
+  (.mkdirs (java.io.File. ^String work))
+  (let [i386 (some #{"elf_i386"} (args-of dir))
+        object (fn [f] (let [r (if i386 (obj/assemble (asm/read-items (asm/latin1 (str dir "/" f)) asm/amd64) (if (some #{"-shared"} (args-of dir)) {:rel? true :ptr-mode 32 :mode 32 :backend {:gas true}} {:rel? true :ptr-mode 32})) (obj/assemble-file (str dir "/" f) (if (or (str/starts-with? f "gas_") (some #{"-shared"} (args-of dir))) {:backend {:gas true}} {})))]
+                         (or (:bytes r) (throw (ex-info (str f ": " (dissoc r :bytes)) {})))))
+        o-name #(str/replace % #"\.s$" ".o") {lib true, own false} (group-by #(str/starts-with? % "lib_") (files dir ".s"))
+        os (vec (for [f own] (let [o (str work "/" (o-name f))] (write! o (object f)) o)))]
+    (if lib (let [a (str work "/lib.a")] (write! a (ar/write (mapv (fn [f] [(o-name f) (object f)]) lib))) (conj os a)) os)))
+
+(defn- sha [^bytes b] (str/join (map #(format "%02x" %) (.digest (java.security.MessageDigest/getInstance "SHA-256") b))))
+
+(defn- link-bytes ^bytes [objs script args]
+  (gld/link (assoc (gld/parse-args (concat ["-m" "elf_x86_64" "-z" "max-page-size=0x1000" "--no-warn-rwx-segments" "--build-id=none"] args objs)) :script (ls/read-script script))))
+
+(defn- linked [objs script args] (gld/dump (link-bytes objs script args)))
+
+(defn- entries
+  "The exception table's entries, each [PLACE HANDLER DATA] in addresses, in the table's order; and the word that says whether it is to be sorted."
+  [^bytes b]
+  (let [o (elf/read-object b) sec (fn [n] (first (filter #(= n (:name %)) (:sections o)))) t (sec "__ex_table") d (sec ".data")
+        word (fn [s ^long at] (long (unchecked-int (gld/u (:data s) at 4))))]
+    [(vec (for [i (range 0 (:size t) 12) :let [i (long i) a (+ (long (:addr t)) i)]] [(+ a (long (word t i))) (+ a 4 (long (word t (+ i 4)))) (word t (+ i 8))])) (word d 0)]))
+
+(defn- orc-rows
+  "The unwinder's rows in the table's order, a line each: the place in hexadecimal and the row's six bytes (korc-1226)."
+  [^bytes b]
+  (let [o (elf/read-object b) sec (fn [n] (first (filter #(= n (:name %)) (:sections o)))) ip (sec ".orc_unwind_ip") rows (sec ".orc_unwind")]
+    (str/join (for [i (range (quot (long (:size ip)) 4)) :let [i (long i)]]
+                (str (Long/toHexString (+ (long (:addr ip)) (* 4 i) (long (unchecked-int (gld/u (:data ip) (* 4 i) 4)))))
+                     " " (str/join (for [k (range 6)] (format "%02x" (gld/u (:data rows) (+ (* 6 i) (long k)) 1)))) "\n")))))
+
+(defn- outcome
+  "What the link of OBJS by SCRIPT ends in: links, refused CLASS or error, with the words said."
+  [objs script args]
+  (try (linked objs script args) ["links" ""]
+       (catch arbace.lang.ExceptionInfo e
+         (let [d (ex-data e)]
+           (cond (:gld/refused d) [(str "refused " (name (:gld/refused d))) (ex-message e)]
+                 (:ldscript/refused d) ["refused script" (ex-message e)]
+                 (:gld/error d) ["error" (ex-message e)]
+                 :else (throw e))))))
+
+(defn- outcome-of "The lines in which the link of OBJS by the fixture N of BASE differs from ld's, or how it ended." [n base objs]
+  (try (vec (gld/differences (linked objs (slurp (str base n "/link.lds")) (args-of (str base n))) (str/split-lines (slurp (str base n "/ld.txt")))))
+       (catch arbace.lang.ExceptionInfo e [(str "refused " (some-> (:gld/refused (ex-data e)) name))])))
+
+(def ^:private refusals
+  ;; the script, the objects beside a.o (or :alone in its place), the end, a word of what is said, more arguments
+  [["fine" [] "links" ""]
+   ["fine" ["more"] "error" "multiple definition of _start"]
+   ["fine" ["needs"] "error" "undefined symbol: nobody"]
+   ["fine" [] "refused asked" "-u nowhere" "-u" "nowhere"]
+   ["branch-type" ["typed"] "refused assigned" "hanging"]
+   ["orphan" [] "refused orphan" ".extra"]
+   ["orphan-placed" [] "links" ""]
+   ["orphan-placed" [] "error" "unplaced orphan section .extra" "--orphan-handling=error"]
+   ["tied" ["tied"] "refused section-flags" ".tied"]
+   ["untied" ["tied"] "links" ""]
+   ["no-phdrs" [] "refused stack" "-z noexecstack"]
+   ["no-phdrs" [] "links" "" "-z" "noexecstack"]
+   ["headers-room" [] "refused headers-loaded" "headers" "-z" "noexecstack"]
+   ["sizeof-headers" [] "refused sizeof-headers" "SIZEOF_HEADERS" "-z" "noexecstack"]
+   ["sized" [] "links" ""]
+   ["back" [] "refused load-order" ".data" "-z" "noexecstack"]
+   ["hollow" [] "refused nobits-segment" ".gone" "-z" "noexecstack"]
+   ["dynamic" [] "refused dynamic" ".dynsym" "-z" "noexecstack" "-pie"]
+   ["pie" [] "links" "" "-z" "noexecstack" "-pie"]
+   ["pie" [:alone "absolute"] "refused dynamic-relocation" "R_X86_64_64" "-z" "noexecstack" "-pie"]
+   ["fine" [] "refused machine" "i386" "-m" "elf_i386"]
+   ["fine" [] "refused hash-style" "--hash-style" "-shared"]
+   ["fine" [] "refused orphan" ".dynsym" "-shared" "--hash-style=both"]
+   ["versions" [] "refused version" "VERSION"]
+   ["memory" [] "refused script" "MEMORY"]
+   ["touching" [] "refused script" "touches its name"]
+   ["divide" [] "refused script" "division by zero"]
+   ["assert" [] "error" "the data are five bytes"]
+   ["backwards" [] "error" "backwards"]
+   ["overlap" [] "error" "overlaps .text"]
+   ["overlap-load" [] "error" "load address"]
+   ["file-elsewhere" [] "refused file-pattern" "elsewhere.o"]
+   ["file-archive" [] "refused file-pattern" "*lib.a:a.o"]
+   ["ascii" [] "refused script" "ASCII"]
+   ["chosen" [:alone "chosen"] "refused symbol-type" "pick"]
+   ["once" ["once" "once2"] "refused comdat" ".gnu.linkonce.t.f"]
+   ["once" ["once"] "links" ""]
+   ["property" ["tracked"] "refused properties" "of one object"]
+   ["property" [:alone "tracked"] "links" ""]
+   ["beyond-page" [] "refused alignment" "0x10000"]
+   ["beyond-page" [] "links" "" "-z" "max-page-size=0x10000"]
+   ["provided-twice" ["needs"] "refused provided-twice" "nobody"]
+   ["provided-twice" [] "links" ""]
+   ["undefined-in-script" [] "error" "nobody"]
+   ["absent-assert" [] "error" "nothing stands here"]
+   ["hollow-address" [] "refused hollow-address" ".data"]
+   ["hollow-load" ["void"] "refused hollow-load" "the load address of .extra"]
+   ["nobits-load" [] "refused nobits-load" ".room"]
+   ["bounds" ["hooks"] "links" ""]
+   ["bounds-provided" ["hooks"] "refused start-stop" "__stop_hooks"]
+   ["bounds-provided" [] "links" ""]
+   ["bounds-defined" ["hooks"] "refused start-stop" "__stop_hooks"]
+   ["fine" ["sized"] "refused start-stop" ".sizeof..data"]
+   ["headers-named" ["headers"] "refused start-stop" "__ehdr_start"]
+   ["fine" ["headers"] "links" ""]
+   ["once" ["once" "grouped"] "refused comdat" "a group of its signature"]
+   ["once" ["grouped"] "links" ""]
+   ["far" ["holds"] "error" "R_X86_64_32 doesn't hold"]
+   ["far" ["holds-distance"] "error" "R_X86_64_PC32 doesn't hold"]
+   ["far" ["holds-signed"] "error" "R_X86_64_32S doesn't hold"]
+   ["fine" ["asks-weakly" "asks"] "error" "undefined symbol: nobody"]
+   ["fine" ["asks" "asks-weakly"] "error" "undefined symbol: nobody"]
+   ["fine" ["asks-weakly"] "links" ""]
+   ["fine" ["past-end"] "error" "past the section's end"]
+   ["once" ["gas_far"] "refused section-flags" "0x10000003"]
+   ["note-beside" [] "refused mixed-notes" "no note"]
+   ["no-segment" [] "refused no-segment" ".data"]
+   ["arch" [] "refused machine" "OUTPUT_ARCH(i386)"]
+   ["own-sections" [] "refused own-sections" "one pattern for several" "-shared" "--hash-style=both" "-z" "noexecstack"]
+   ["own-each" [] "links" "" "-shared" "--hash-style=both" "-z" "noexecstack"]
+   ["own-kept" [] "refused own-sections" "KEEP of .plt" "-shared" "--hash-style=both" "-z" "noexecstack"]
+   ["own-version" [] "refused named-section" "begins with the link's own empty .gnu.version" "-shared" "--hash-style=both" "-z" "noexecstack"]
+   ["own-named" [] "refused named-section" "its flags by its name" "-shared" "--hash-style=both" "-z" "noexecstack"]
+   ["named-array" [] "refused named-section" "whose type ld says by its name"]
+   ["named-bytes" [] "refused named-section" "its flags by its name"]
+   ["header-gap" [] "refused header-gap" "a gap between .one and .two"]
+   ["header-relro" [] "refused phdr-type" "0x6474e552"]
+   ["loaded-twice" [] "refused two-loads" ".data: in two loaded segments"]
+   ["own-each" [:alone "void"] "refused dynamic" "gives no name" "-shared" "--hash-style=both" "-z" "noexecstack"]
+   ["own-each" ["absent"] "refused preemptible" "perhaps" "-shared" "--hash-style=both" "-z" "noexecstack"]
+   ["own-each" ["absent-hidden"] "links" "" "-shared" "--hash-style=both" "-z" "noexecstack"]])
+
+(def ^:private refusal-mutants
+  "[WHAT VAR CHANGE BY]: a rule taken out, with which the first row of the refusals of that script, or whose last object is that one, must end otherwise."
+  [;; a rule taken out, and the row of the refusals above that must tell
+   ["the last of two PROVIDEs" #'gld/provided-twice (fn [_] (constantly nil)) "provided-twice"]
+   ["a section aligned to more than a page in a segment that isn't" #'gld/beyond-page (fn [_] (constantly nil)) "beyond-page"]
+   ["a property of one object the image's" #'gld/one-files-property (fn [_] (constantly false)) "property"]
+   ["a section kept once written twice" #'gld/once-again (fn [_] (constantly nil)) "once"]
+   ["a type ld says by the name passed over" #'gld/typed-name? (fn [_] (constantly false)) "named-array"]
+   ["the type of ld's own empty section passed over" #'gld/typed-name? (fn [_] (constantly false)) "own-version"]
+   ["flags ld says by the name passed over" #'gld/flagged-name? (fn [_] (constantly false)) "named-bytes"]
+   ["what ld's own section of the name says passed over" #'gld/typed-otherwise (fn [f] (fn [m type of _] (f m type of #{}))) "own-named"]
+   ["a gap in a program header counted" #'gld/apart? (fn [_] (constantly false)) "header-gap"]
+   ["any type of a program header as it is" #'gld/unlike-others! (fn [_] (constantly nil)) "header-relro"]
+   ["a section in two loaded segments" #'gld/loaded-already? (fn [_] (constantly false)) "loaded-twice"]
+   ["a function chosen at the start called as it is" #'gld/own-way? (fn [_] (constantly false)) "chosen"]
+   ["a file named that is no input passed over" #'gld/unnamed-file (fn [_] (constantly nil)) "file-elsewhere"]
+   ["ARCHIVE:FILE read as a path" #'gld/names-file? (fn [_] (fn [g l] (or (= g "*") (boolean (re-matches (ls/glob->pattern g) l))))) "file-archive"]
+   ["two sections at one address taken" #'gld/overlapping (fn [_] (constantly nil)) "overlap"]
+   ["two sections at one load address taken" #'gld/overlapping (fn [_] (constantly nil)) "overlap-load"]
+   ["the end of a section provided as the script says" #'gld/bounds-asked (fn [_] (constantly {})) "bounds-provided"]
+   ["whether the end of a section is defined as the objects say" #'gld/bounds-asked (fn [_] (constantly {})) "bounds-defined"]
+   ["the place of the headers 0" #'gld/bounds-asked (fn [_] (constantly {})) "headers-named"]
+   ["what a field doesn't hold cut off" #'gld/holds? (fn [_] (constantly true)) "holds"]
+   ["a distance a field doesn't hold cut off" #'gld/holds? (fn [_] (constantly true)) "holds-distance"]
+   ["a name asked for weakly first asked for weakly by all" #'gld/asked-again (fn [_] (fn [old _] old)) "asks"]
+   ["a place past the section's end corrected" #'gld/past-end? (fn [_] (constantly false)) "past-end"]
+   ["a machine's flag dropped" #'gld/strange-flags? (fn [_] (constantly false)) "gas_far"]
+   ["a section kept once beside a group of its signature" #'gld/once-and-grouped (fn [_] (constantly nil)) "grouped"]
+   ])
+
+(defn- thin-check
+  "A thin archive of two members, one of them long-named: its members in order, and one whose size isn't its header's refused."
+  [work a b]
+  (let [dir (str work "/thin") _ (.mkdirs (java.io.File. ^String dir)) long-name "a-name-longer-than-sixteen-bytes.o"
+        _ (write! (str dir "/a.o") a) _ (write! (str dir "/" long-name) b)
+        table (str "a.o/\n" long-name "/\n") pad (fn [s n] (let [s (str s)] (str s (str/join (repeat (- (long n) (count s)) " ")))))
+        head (fn [nm size] (str (pad nm 16) (pad "0" 12) (pad "0" 6) (pad "0" 6) (pad "644" 8) (pad size 10) "`\n"))
+        thin (fn [k] (.getBytes (str "!<thin>\n" (head "//" (count table)) table (when (odd? (count table)) "\n")
+                                     (head "/0" (alength ^bytes a)) (head "/5" (+ (alength ^bytes b) (long k)))) "ISO-8859-1"))
+        path (str dir "/t.a")]
+    (write! path (thin 0))
+    (let [ok (= [(vec a) (vec b)] (mapv (comp vec second) (ar/objects path)))]
+      (write! path (thin 1))
+      (and ok (= :refused (try (ar/objects path) (catch arbace.lang.ExceptionInfo e (if (:ar/refused (ex-data e)) :refused :other))))))))
+
+(defn- without-entries?
+  "Whether an entry size that a section to be merged by nobody has (objtool gives some of its own one; the assembler can't) is gone from the output, as ld
+  leaves it out: the objects OBJS, so altered, linked. Seen on the pinned ld with a real kernel's .orc_unwind and .call_sites."
+  [work objs script args]
+  (let [word (fn [^bytes b at n] (reduce (fn [v k] (bit-or (bit-shift-left (long v) 8) (bit-and 255 (long (aget b (+ (long at) (long k))))))) 0 (range (dec (long n)) -1 -1)))
+        plain? (fn [b h] (and (= 1 (word b (+ (long h) 4) 4)) (zero? (bit-and (long (word b (+ (long h) 8) 8)) (long elf/SHF_MERGE)))))
+        heads (fn [b] (for [i (range (word b 60 2))] (+ (long (word b 40 8)) (* 64 (long i)))))
+        os (vec (for [[i o] (map-indexed vector objs) :let [b (read! o) f (str work "/entries" i ".o")]]
+                  (do (doseq [h (heads b) :when (plain? b h)] (aset-byte b (+ (long h) 56) 4)) (write! f b) f)))
+        b (link-bytes os script args)]
+    (every? #(zero? (long (word b (+ (long %) 56) 8))) (filter #(plain? b %) (heads b)))))
+
+(defn- compressed!
+  "The object at PATH written again with its section NAME as a compiler's -gz leaves it (the gABI's SHF_COMPRESSED): a header and a stream of zlib's behind all else, SHIFT added to the
+  size the header says."
+  [path nm shift]
+  (let [b (read! path) o (elf/read-object b) c32 (= 1 (aget b 4)) s (first (filter #(= nm (:name %)) (:sections o))) ^bytes d (:data s) z (java.util.zip.Deflater.) buf (byte-array (+ 64 (* 2 (alength d))))
+        _ (doto z (.setInput d) (.finish)) n (.deflate z buf) w (if c32 4 8) head (* 3 (long w)) at (alength b) out (java.util.Arrays/copyOf b (int (+ at head n)))
+        h (+ (long (if c32 (gld/u b 32 4) (gld/u b 40 8))) (* (if c32 40 64) (long (:index s))))]
+    (gld/put! out at 1 4) (gld/put! out (+ at (long w)) (+ (alength d) (long shift)) w) (gld/put! out (+ at (* 2 (long w))) (:align s) w)
+    (System/arraycopy buf 0 out (int (+ at head)) n)
+    (doseq [[k v] (if c32 [[8 (bit-or 0x800 (long (:flags s)))] [16 at] [20 (+ head n)] [32 4]] [[8 (bit-or 0x800 (long (:flags s)))] [24 at] [32 (+ head n)] [48 8]])] (gld/put! out (+ h (long k)) v w))
+    (write! path out)))
+
+(defn- accounted
+  "test/asm/account's image, which carries another, by whose tool made its bytes: the rows of the account and its sums."
+  [root work]
+  (let [dir (str root "/test/asm/account") os (into {} (for [o (objects! dir work)] [(str/replace (last (str/split o #"/")) ".o" "") o]))
+        go (fn [ns lds] (let [told (volatile! []) b (gld/link (assoc (gld/parse-args (concat ["-z" "noexecstack"] (map os ns))) :script (ls/read-script (slurp (str dir "/" lds))) :tell #(vswap! told conj %)))]
+                          [b (vec (for [[o at n l in lma] @told :when lma] {:sec o :at at :size n :label (when l (last (str/split l #"/"))) :in in :lma lma}))]))
+        [inner ps] (go ["c" "d"] "inner.lds") [outer qs] (go ["a" "b"] "link.lds")
+        commands {"b.o" ["gcc" "-c" "-o" "b.o" "/src/b.c"] "c.o" ["gcc" "-c" "-o" "c.o" "made/c.c"] "d.o" ["gcc" "-c" "-o" "d.o" "/src/d.S"]}
+        r (account/account (account/carried qs outer "b.o" (objcopy/binary inner #{}) 0x1000 ps) outer (partial account/maker {"a.o" :cc} commands #{"made/c.c"}))]
+    [(:rows r) (:total r) (:ours r)]))
+
+(def ^:private accounted-as
+  ;; the class, the object, the output's section and the object's, the bytes and how many of them aren't zero; all of them; ours
+  [[[:cc "a.o" ".rodata" ".rodata.str" 14 12] [:cc "a.o" ".text" ".text" 5 5]
+    [:gas "d.o" ".data" ".data" 2 2] [:gcc "b.o" ".data" ".data" 4 4] [:gcc "b.o" ".rodata" ".rodata.str" 8 7] [:gcc "b.o" ".text" ".text" 5 5]
+    [:gcc-table "c.o" ".data" ".data" 3 2] [:ld "-" ".data" nil 9 1] [:ld "-" ".text" nil 11 6]]
+   [61 44] [39 24]])
+
+(def ^:private account-mutants
+  [["a string every object's that has it, the last one's" #'gld/merge-sections (fn [f] (fn [is w] (let [r (f is w)] (update r :from update-vals (fn [ps] (mapv (fn [[a n _]] [a n (apply max (map peek ps))]) ps))))))]
+   ["a carried image the object's that carries it" #'account/carried (fn [_] (fn [ps & _] ps))]
+   ["a file the build writes taken for a source" #'account/maker (fn [f] (fn [o c _ p] (f o c (constantly false) p)))]])
+
+(def ^:private mutants
+  ;; the rule, its var, what stands in its place, the fixture that must tell
+  [["a symbol of a section left out: always the section before" #'gld/neighbour
+    (fn [_] (fn [_ _ kept _ i _] (or (first (filter kept (range (dec (long i)) -1 -1))) (first (filter kept (range 300)))))) "empty"]
+   ["a symbol outside the sections: always the section before" #'gld/around
+    (fn [f] (fn [outs attrs kept i _] (f outs attrs kept i false))) "empty2"]
+   ["a section the script only grows: as its inputs say" #'gld/grown-attributes (fn [_] (fn [_ a] a)) "counter2"]
+   ["a division without signs" #'ls/op2 (fn [f] (fn [op a b] (if (= op :div) (Long/divideUnsigned (long a) (long b)) (f op a b)))) "values"]
+   ["a shift by its whole count" #'ls/op2 (fn [f] (fn [op a b] (if (and (= op :shl) (> (long b) 63)) 0 (f op a b)))) "values"]
+   ["comparisons with signs" #'ls/op2 (fn [f] (fn [op a b] (if (= op :<) (if (< (long a) (long b)) 1 0) (f op a b)))) "values"]
+   ["the global symbols in the order they were first seen" #'gld/table-order (fn [_] distinct) "values"]
+   ["the last frame with all its padding" #'dyn/last-word? (fn [_] (constantly false)) "shared"]
+   ["each object's own group of sections" #'gld/one-of-each (fn [_] identity) "shared-i386"]
+   ["a frame of what is gone kept" #'dyn/kept-entries (fn [f] (fn [s _] (f s (constantly false)))) "shared-i386"]
+   ["a filter of 64 bits at least" #'dyn/bloom-shift (fn [f] (fn [n _] (f n 64))) "shared-i386-plain"]
+   ["the properties of an ELF32 file 16 bytes each" #'gld/used-properties (fn [f] (fn [d _] (f d 16))) "shared-i386"]
+   ["a hash table a step larger" #'dyn/buckets (fn [f] (fn [n] (f (* 3 (long n))))) "shared"]
+   ["an alignment one step too far" #'ls/align-up (fn [f] (fn [a n] (f (inc (long a)) n))) "place"]
+   ["the zeros between strings as strings at any place" #'gld/place-alignment (fn [f] (fn [at al es] (if (zero? (rem (long at) (long al))) (f at al es) es))) "strings-pads"]
+   ["merged strings as long as they are" #'gld/merged-length (fn [_] (fn [n _ _] n)) "strings-pads"]
+   ["merged strings in the order of their ends alone" #'gld/one-alignment (fn [_] (constantly nil)) "strings-level"]
+   ["merged strings of one length together, whatever each wants" #'gld/one-alignment (fn [_] (constantly 8)) "strings-order"]
+   ["a segment where the next page begins" #'gld/page-left-out? (fn [_] (fn [e at p] (< (long (ls/align-up e p)) (long (ls/align-up at p))))) "pages-left"]
+   ["sections loaded different ways off in one segment" #'gld/moved-apart? (fn [_] (constantly false)) "moved-apart"]
+   ["no size of a name the script assigns" #'gld/size-kept (fn [_] (constantly 0)) "assigned-size"]
+   ["0 in .debug_ranges too for what is left out" #'gld/left-out-value (fn [_] (constantly 0)) "debug-gone"]
+   ["the inputs' alignment, wherever a section stands" #'gld/placed-alignment (fn [_] (fn [al _] al)) "misplaced"]
+   [".text to be written" #'gld/written-flags (fn [_] (fn [_ flags] flags)) "text-written"]
+   ["the names asked for behind the script's in the table" #'gld/in-table (fn [f] (fn [machine asked script names] (f machine script asked names))) "asked"]
+   ["only the type of a name that stands alone" #'gld/manners (fn [f] (fn [ss own hidden] (update-vals (f ss own hidden) (fn [[t v]] [t 0])))) "assigned"]
+   ["a condition's names read as the others" #'ls/ev (fn [f] (fn g [e cx] (let [ns ls/*names* r (f e cx)] (when (and ns (vector? e) (= :if (first e))) (binding [ls/*names* ns] (f (second e) cx))) r))) "assigned"]
+   ["a number with its base behind it a symbol" #'ls/based-re (fn [_] #"\\G(?!)") "assigned"]
+   ["kept relocations in the files' order" #'gld/in-place (fn [_] (fn [isecs _] isecs)) "i386"]
+   ["only the assigned names in the table before the files'" #'gld/names-first (fn [_] (fn [script _] (#'gld/script-assigned script))) "assigned"]
+   ["an orphan before the names that follow the section it stands behind" #'gld/behind (fn [_] (constantly 0)) "orphans"]
+   ["an orphan behind all up to the next section" #'gld/behind (fn [_] (fn [ss] (count (take-while #(not= :output (first %)) ss)))) "orphans"]
+   ["an orphan behind the last section of its kind" #'gld/stands-behind (fn [f] (fn [names s] (let [n (f names s)] (if (and (= n ".text") (names ".other")) ".other" n)))) "orphans"]
+   ["an orphan that is written with what is read" #'gld/stands-behind (fn [f] (fn [names s] (if (= ".data" (f names s)) ".rodata" (f names s)))) "orphans"]
+   ["an orphan of the output section's name behind what follows" #'gld/with-orphans
+    (fn [f] (fn [ss os fs] (f (vec (for [[k m :as s] ss] (if (and (= k :output) (= ".early" (:name m))) [k (update m :body (fn [b] (vec (take 1 b))))] s))) os fs))) "orphans-end"]
+   ["a section with an address of its own loaded there" #'gld/own-load? (fn [_] (constantly true)) "aligned"]
+   ["the least strict of two visibilities" #'gld/visible (fn [_] (fn ^long [^long o ^long v] (max o v))) "seen"]
+   ["what isn't loaded at no alignment" #'ls/align-up (fn [f] (fn [a n] (if (< (long n) 64) (long a) (f a n)))) "seen"]
+   [".line alone as debugging information" #'gld/debug-section? (fn [f] (fn [nm] (and (f nm) (not= ".lined" nm)))) "undressed-names"]
+   [".zdebug not as debugging information" #'gld/debug-section? (fn [f] (fn [nm] (and (f nm) (not (str/starts-with? nm ".zdebug"))))) "undressed-names"]
+   [".gdb_index not as debugging information" #'gld/debug-section? (fn [f] (fn [nm] (and (f nm) (not= ".gdb_index" nm)))) "undressed-names"]
+   ["an empty section under KEEP as any empty one" #'gld/holds-it? (fn [f] (fn [_ ids sizes] (f nil ids sizes))) "kept"]
+   ["an empty section under KEEP in the file as any empty one" #'gld/held? (fn [_] (constantly false)) "kept"]
+   ["the room for copies as one with contents" #'gld/own-type (fn [_] (constantly elf/SHT_PROGBITS)) "own-empties"]
+   ["the same for i386" #'gld/own-type (fn [_] (constantly elf/SHT_PROGBITS)) "own-empties32"]
+   ["a program header with nothing in it aligned by 1" #'gld/bare-alignment (fn [_] (constantly 1)) "own-empties"]
+   ["the same for i386" #'gld/bare-alignment (fn [_] (constantly 1)) "own-empties32"]
+   ["a loaded segment with nothing in it behind the headers" #'gld/bare-place (fn [_] (fn [_ headers] headers)) "own-empties"]
+   ["a loaded segment with nothing in it behind all before it" #'gld/bare-place (fn [_] (fn [end _] (or end 0x1004))) "headers-of-nothing"]
+   ["KEEP only of what its own statement takes" #'gld/kept-too (fn [_] (constantly [])) "kept-behind"]
+   ["a member for a weak reference" #'gld/fetches? (fn [_] (fn [s] (= elf/SHN_UNDEF (:shndx s)))) "unasked"]
+   ["a section marked to be left out in the link" #'gld/SHF_EXCLUDE (constantly 0) "seen"]
+   ["a name in a dropped group's section as nothing in debugging information" #'gld/twin (fn [_] (constantly nil)) "twins"]
+   ["the ends of a section nobody defined undefined" #'gld/bounds-asked (fn [_] (constantly {})) "bounds"]
+   ["the last object's type" #'gld/joined-type (fn [_] (fn [_ new _ _] new)) "told"]
+   ["the objects' own names in the objects' order" #'gld/files-order (fn [_] (fn [files _] (vec (range (count files))))) "files-order"]
+   ["no name an end" #'gld/ends? (fn [_] (constantly false)) "ends"]])
+
+(def ^:private moved "The links objcopy -S lays out again, which ours refuses by this class." {"empty" "moved" "expr" "moved" "headers-of-nothing" "moved" "aligned" "moved" "own-empties" "moved" "own-empties32" "moved"})
+
+(def ^:private links-wanted "How many directories test/asm/gld has, each with ld's file and objcopy's." 56)
+
+(def ^:private crowds
+  "How the pinned ld orders the names n0, n1, ... of a link of N of them, N -> the SHA-256 of a line a name, its .symtab's globals. By hand: an object of N labels in .text, `ld -z noexecstack -T` a script
+  of .text alone, `readelf -sW`. At all but the first its table grows for a name nobody gave it."
+  {3037 "e41f08c8b645b94e237cc19068641ba79e9021c034ea0ccb0ab039e02c82bc83" 3038 "081213f737e02d7b1c67fd13ab2b7c69b647ece23f1b70744141d1e004963c5b"
+   3069 "a09fec1509b3e046bece78525d4bf6d949c94a6cf5878f8579295db18113e87e" 6143 "431da951f82efb36dbf127197a4c8c24d9332de9992399560f6c17c2bfb72026"})
+
+(defn- crowded "The numbers of crowds whose names ours orders otherwise." []
+  (vec (for [[n want] (sort crowds) :when (not= want (sha (.getBytes (str/join (map #(str % "\n") (#'gld/in-table :x86-64 [] [] (map #(str "n" %) (range n))))) "ISO-8859-1")))] n)))
+
+(defn -main
+  "ROOT WORK [record NAME FILE | NAME...]: record writes NAME's ld.txt from FILE, a file the pinned ld linked; objects DIR WORK only assembles."
+  [root work & args]
+  (let [base (str root "/test/asm/gld/") bad (atom 0) right (atom #{}) fail (fn [& xs] (swap! bad inc) (println (str "FAIL gld-check " (str/join xs))))]
+    (case (first args)
+      "objects" (println (str/join " " (map #(last (str/split % #"/")) (objects! (str base (second args)) work))))
+      "record" (spit (str base (second args) "/ld.txt") (str (str/join "\n" (gld/dump (read! (nth args 2)))) "\n"))
+      "record-objcopy" (spit (str base (second args) "/objcopy.txt") (str "strip " (sha (read! (nth args 2))) "\nbinary " (sha (read! (nth args 3))) "\n"))
+      (let [names (or (seq args) (sort (for [^java.io.File f (.listFiles (java.io.File. base)) :when (.isDirectory f)] (.getName f))))
+            objs (into {} (for [n names] [n (objects! (str base n) (str work "/" n))]))
+            check (fn [n] (gld/differences (linked (objs n) (slurp (str base n "/link.lds")) (args-of (str base n))) (str/split-lines (slurp (str base n "/ld.txt")))))
+            copies (fn [n] (let [b (link-bytes (objs n) (slurp (str base n "/link.lds")) (args-of (str base n)))] (str "strip " (try (sha (objcopy/strip b #{})) (catch arbace.lang.ExceptionInfo e (name (:objcopy/refused (ex-data e) "?")))) "\nbinary " (sha (objcopy/binary b #{})) "\n")))]
+        (doseq [n names]
+          (let [ds (try (check n) (catch arbace.lang.ExceptionInfo e [(ex-message e)]))]
+            (if (seq ds) (fail n ": " (count ds) " lines differ (< ours, > ld's)\n  " (str/join "\n  " (take 12 ds))) (swap! right conj n)))
+          (let [f (str base n "/objcopy.txt")]
+            (if-not (.exists (java.io.File. f)) (fail n ": no objcopy.txt")
+              (let [c (try (copies n) (catch arbace.lang.ExceptionInfo e (ex-message e)))] (when-not (= c (if (moved n) (str/replace (slurp f) #"strip .*" (str "strip " (moved n))) (slurp f))) (fail n ": objcopy's: " (pr-str c)))))))
+        (when (empty? args)
+          (when-not (= links-wanted (count names)) (fail (count names) " links, not " links-wanted))
+          (let [dir (str root "/test/asm/gld-refused") os (into {} (for [o (objects! dir (str work "/refused"))] [(str/replace (last (str/split o #"/")) ".o" "") o]))
+                seen (set (map first refusals))]
+            (doseq [f (files dir ".lds") :when (not (seen (str/replace f ".lds" "")))] (fail "gld-refused/" f ": no row"))
+            (doseq [[s more end word & args] refusals]
+              (let [[e said] (outcome (mapv os (if (= :alone (first more)) (rest more) (cons "a" more))) (slurp (str dir "/" s ".lds")) args)]
+                (when-not (and (= e end) (str/includes? said word)) (fail s " " more ": " e " (" said "), not " end " (" word ")"))))
+            (doseq [[what v f by] refusal-mutants :let [[s more end word & args] (first (filter #(or (= by (first %)) (= by (last (second %)))) refusals))]]
+              (when-not s (fail "control: " what ": no row " by))
+              (let [[e said] (with-redefs-fn {v (f @v)} (fn [] (outcome (mapv os (if (= :alone (first more)) (rest more) (cons "a" more))) (slurp (str dir "/" s ".lds")) args)))]
+                (when (and (= e end) (str/includes? said word)) (fail "control: " what ": not caught by " s))))
+            ;; a member of an archive: named by its name alone refused, by its path and its place in the archive's not
+            (when-not (= [:file-pattern false true] [(try (#'gld/names-file? "*b.o" "d/lib.a(b.o)") (catch arbace.lang.ExceptionInfo e (:gld/refused (ex-data e)))) (#'gld/names-file? "*c.o" "d/lib.a(b.o)") (#'gld/names-file? "*(b.o)" "d/lib.a(b.o)")])
+              (fail "names-file?"))
+            (when-not (thin-check work (read! (os "a")) (read! (os "more"))) (fail "thin archives"))
+            (let [go #(without-entries? work (objs "assigned") (slurp (str base "assigned/link.lds")) (args-of (str base "assigned")))]
+              (when-not (go) (fail "entry sizes"))
+              (when (with-redefs-fn {#'gld/entry-size :entsize} go) (fail "control: entry sizes kept: not caught"))))
+          ;; a section a compiler compressed: written as it was before (what ld makes of the same objects uncompressed); one that isn't what its header says refused
+          (doseq [[n nm] [["debug-gone" ".debug_info"] ["debug-kept32" ".debug_info"]]]
+            (let [dir (str base n) go (fn [shift] (let [os (objects! dir (str work "/z-" n))] (compressed! (first os) nm shift) (outcome-of n base os)))]
+              (when-not (= [[] ["refused compressed"]] [(go 0) (go 1)]) (fail n ", " nm " compressed: " (pr-str [(go 0) (go 1)])))
+              (when (= [] (with-redefs-fn {#'gld/plain (fn [_ s] s)} #(go 0))) (fail "control: " n ": a compressed section as it is: not caught"))))
+          (let [dir (str root "/test/asm/gld-extable") b (link-bytes (objects! dir (str work "/extable")) (slurp (str dir "/link.lds")) [])
+                [before flag] (entries b) [after flag'] (entries (linux/sort-exceptions b))]
+            (when-not (and (= after (sort-by first before)) (not= after before) (= [1 0] [flag flag'])) (fail "the exception table: " before flag " " after flag')))
+          ;; what a kernel that may be loaded elsewhere says of itself: its places to correct, its table of places sorted, its symbols by address
+          (let [dir (str root "/test/asm/gld-load") os (objects! dir (str work "/load")) of (fn [& args] (link-bytes os (slurp (str dir "/link.lds")) args)) b (of "-z" "noexecstack" "--emit-relocs") c (of "-z" "noexecstack" "--emit-relocs" "--strip-debug")
+                words (fn [^bytes x] (mapv #(gld/u x (* 4 (long %)) 4) (range (quot (alength x) 4)))) sec (fn [b n] (some #(when (= n (:name %)) (vec (:data %))) (:sections (elf/read-object b))))
+                rows (fn [b] [(let [d (byte-array (sec b ".orc_unwind_ip"))] (mapv #(unchecked-int (+ (* 4 (long %)) (gld/u d (* 4 (long %)) 4))) (range 3))) (map first (partition 6 (sec b ".orc_unwind")))])
+                script "# ours\n/ [an] /d\n/ s[p]*[[:alpha:]]*$/d\n" maps (fn [] (linux/system-map b script)) want "0000000000000000 N told\n0000000000001234 A apart\nffffffff80001000 T _start\nffffffff80001013 t near\nffffffff80001046 ? odd\n"
+                [r0 u0] (rows b) [r1 u1] (rows (linux/sort-orc b))]
+            (when-not (= [0 0x80001014 0x80001020 0 0x80001003 0x8000100f] (words (linux/load-relocs b)) (words (linux/load-relocs c))) (fail "load-relocs: " (words (linux/load-relocs b)) (words (linux/load-relocs c))))
+            (when-not (and (= [[1 2 3] [2 1 3]] [u0 u1]) (= r1 (sort r0)) (not= r0 r1)) (fail "sort-orc of three: " r0 u0 r1 u1))
+            (when-not (= want (maps)) (fail "system-map: " (maps)))
+            (when (= want (with-redefs-fn {#'gld/debug-section? (constantly true)} maps)) (fail "control: every section unloaded taken as debugging: system-map doesn't tell"))
+            (when-not (= [nil :absolute] [(sec c ".debug_ours") (try (linux/load-relocs (link-bytes (objects! (str root "/test/asm/gld-load/abs") (str work "/load-abs")) (slurp (str dir "/link.lds")) ["-z" "noexecstack" "--emit-relocs"])) (catch arbace.lang.ExceptionInfo e (:linux/refused (ex-data e))))])
+              (fail "load-relocs: an absolute symbol's address")))
+          ;; a flag that has no bytes in the file, where the table's sorting wrote over what stands there
+          (let [dir (str root "/test/asm/gld-extable") os (objects! dir (str work "/extable")) in-bss (str/replace (slurp (str dir "/link.lds")) ".data : { *(.data) }" ".data : { *(.data) } flag : { main_extable_sort_needed = .; . += 4; }")
+                ended (fn [] (try (linux/sort-exceptions (link-bytes [(first os)] in-bss [])) :sorted (catch arbace.lang.ExceptionInfo e (:linux/refused (ex-data e)))))]
+            (when-not (= :symbol (ended)) (fail "the exception table's flag without bytes: " (ended))))
+          ;; section numbers past what the headers' halfwords hold (the gABI's SHN_XINDEX), refused by the reader
+          (let [b (link-bytes (objects! (str root "/test/asm/gld-mcount") (str work "/mcount")) (slurp (str root "/test/asm/gld-mcount/link.lds")) []) sh (gld/u b 40 8)
+                read-as (fn [at & vs] (let [x (aclone ^bytes b)] (doseq [[i v] (map-indexed vector vs)] (aset-byte x (+ (long at) (long i)) (unchecked-byte (long v)))) (try (elf/read-object x) :read (catch arbace.lang.ExceptionInfo e (:elf/error (ex-data e))))))]
+            (when-not (= [:read :section-numbers :section-numbers :section-numbers] [(read-as 0) (read-as 60 0 0) (read-as 62 0xff 0xff) (read-as (+ sh 64 4) 18)]) (fail "section numbers past a halfword")))
+          ;; the tracer's table, among other data, one address in the upper half
+          (let [dir (str root "/test/asm/gld-mcount") b (link-bytes (objects! dir (str work "/mcount")) (slurp (str dir "/link.lds")) [])
+                words (fn [^bytes x] (let [d (first (filter #(= ".data" (:name %)) (:sections (elf/read-object x))))] (mapv #(gld/u (:data d) (* 8 (long %)) 8) (range (quot (long (:size d)) 8)))))
+                want [9 1 0x10000 0x10001 0x10001 0x10002 (unchecked-long 0xffffffff81000000N) 7 3]]
+            (when-not (= want (words (linux/sort-mcount b))) (fail "the tracer's table: " (words (linux/sort-mcount b))))
+            (when (= want (words b)) (fail "control: the tracer's table as it was passes"))
+            (when (= want (with-redefs-fn {#'linux/in-order sort} (fn [] (words (linux/sort-mcount b))))) (fail "control: signed addresses not caught")))
+          ;; the same table among functions: the entries in none of them, as the kernel's own sorttable (7.3.11's, built with CONFIG_BUILDTIME_MCOUNT_SORT) left them with nm -S's list
+          (let [dir (str root "/test/asm/gld-mcount-functions") b (link-bytes (objects! dir (str work "/mcount-functions")) (slurp (str dir "/link.lds")) []) want (slurp (str dir "/sorttable.txt"))
+                table (fn [^bytes x] (let [d (:data (first (filter #(= ".init.data" (:name %)) (:sections (elf/read-object x)))))] (apply str (for [i (range (quot (count d) 8))] (format "%016x\n" (gld/u d (* 8 (long i)) 8))))))
+                got (table (linux/sort-mcount b)) made (fn [v f] (with-redefs-fn {v f} (fn [] (try (table (linux/sort-mcount b)) (catch arbace.lang.ExceptionInfo e (:linux/refused (ex-data e)))))))]
+            (when-not (= want got) (fail "the tracer's table among functions:\n" got))
+            (doseq [[what v f] [["only sorts" #'linux/live (fn [addrs _] addrs)]
+                                ["a function's end taken as in it" #'linux/functions (let [f @#'linux/functions] (fn [o] (map (fn [[a z]] [a (inc (long z))]) (f o))))]
+                                ["what is no function taken for one" #'linux/functions
+                                 (fn [o] (sort (for [y (:symbols o) :when (pos? (long (:size y)))] [(:value y) (+ (long (:value y)) (long (:size y)))])))]]]
+              (when (= want (made v f)) (fail "control: the tracer's table: " what ": not caught")))
+            (when-not (= [[0 5 0] [5 5] :functions :functions]
+                         (for [[as fs] [[[4 5 15] [[5 15]]] [[5 5] [[5 15] [5 16]]] [[15] [[5 15] [5 16]]] [[15] [[1 20] [5 15]]]]] (try (#'linux/live as fs) (catch arbace.lang.ExceptionInfo e (:linux/refused (ex-data e))))))
+              (fail "the tracer's table: functions that overlap")))
+          ;; the unwinder's tables, as the kernel's own sorttable (7.3.11's) left them; unsorted, and with the rows of one place the other way round, as controls
+          (let [dir (str root "/test/asm/gld-orc") b (link-bytes (objects! dir (str work "/orc")) (slurp (str dir "/link.lds")) []) want (slurp (str dir "/sorttable.txt")) got (orc-rows (linux/sort-orc b))
+                turned (str/replace want #"10010 0{12}\n(10010 .*\n)" (fn [[_ l]] (str l "10010 000000000000\n")))]
+            (when-not (= want got) (fail "the unwinder's tables:\n" got))
+            (when (or (= want (orc-rows b)) (= want turned) (= turned got)) (fail "control: the unwinder's tables as they were pass"))
+            (let [plain (link-bytes (objects! (str root "/test/asm/gld-extable") (str work "/extable")) (slurp (str root "/test/asm/gld-extable/link.lds")) [])]
+              (when-not (identical? plain (linux/sort-orc plain)) (fail "sort-orc: a file without the unwinder's tables"))))
+          ;; the image's parts (arbace.asm.linux): the blob's table, the headers' lines, the payload's carrier, the padding
+          (let [dir (str root "/test/asm/gld-image") os (objects! dir (str work "/image")) b (link-bytes os (slurp (str dir "/link.lds")) (args-of dir))
+                words (fn [^bytes x] (mapv #(gld/u x (* 4 (long %)) 4) (range (quot (alength x) 4))))]
+            (when-not (= [2 0x1004 0x1010 2 0x1000 0x100c] (words (linux/realmode-relocs b))) (fail "realmode-relocs: " (words (linux/realmode-relocs b))))
+            (let [by (fn [e more fs] (linux/symbols-by (str "savedcmd_x := nm" (str/join (map #(str " x" %) (range (count fs)))) " | sed -n " e " " more "> x\nmore := 1\n") fs))
+                  own "-e 's/^\\([0-9a-f]*\\) [tTDd] \\(_start\\|sp\\?.t\\)$$/$(pound)at \\2 (0x\\1)/p'" pa "-r -e 's/^([0-9a-f]+) [A-Z] (.+)$$/of_\\2/p'"]
+              (when-not (= "of__start\nof_spot\n" (by pa "| sort | uniq " (concat (map read! os) (map read! os)))) (fail "symbols-by: " (by pa "| sort | uniq " (map read! os))))
+              (when-not (= "#at _start (0x00001000)\n#at spot (0x00001012)\n" (by own "" [b])) (fail "symbols-by: " (by own "" [b])))
+              (when-not (= :sed (try (by "-e 's/a/&/p'" "" [b]) (catch arbace.lang.ExceptionInfo e (:linux/refused (ex-data e))))) (fail "symbols-by: & in what stands in the place")))
+            (doseq [[n end] [[1 4097] [4096 4097] [4097 8193]]]
+              (when-not (= end (alength (linux/image (byte-array n) (byte-array 1)))) (fail "image: a setup part of " n " bytes"))))
+          (doseq [[what v f n] mutants]
+            (let [caught (with-redefs-fn {v (f @v)} (fn [] (try (seq (check n)) (catch arbace.lang.ExceptionInfo _ true))))]
+              ;; (caught only where the rule as it is gives ld's file)
+              (when-not (and caught (@right n)) (fail "control: " what ": not caught by " n))))
+          ;; (i386's bytes: a distance has a sign, an address may be read with or without one. Asked of ld by links of `.byte x - .` and `.byte x`; those it takes and ours ends at by name, an address below -128
+          ;; and a distance of 16 bits read without a sign, stand in KERNEL-LINK-SURVEY.md)
+          (doseq [[pc t v want] [[true 23 127 true] [true 23 128 false] [true 23 200 false] [true 23 -128 true] [true 23 -129 false] [false 22 128 true] [false 22 255 true] [false 22 256 false] [false 22 -128 true]]
+                  :when (not= want (boolean (#'gld/holds? true pc t 1 v)))]
+            (fail "a byte of i386's, " (if pc "a distance" "an address") " of " v ": " (not want) ", not " want))
+          (when-let [ns (seq (crowded))] (fail "the order of the names, of " (str/join ", " ns)))
+          (doseq [[what v f at] [["only names somebody gives in the table" #'gld/last-name (constantly "n0") [3038 3069 6143]]
+                                 ["a table of another third size" #'gld/table-sizes (fn [s] (assoc s 2 8179)) [3069 6143]]]
+                  :let [got (with-redefs-fn {v (f @v)} crowded)]]
+            (when (not= at got) (fail "control: " what ": other orders of " got ", not of " at)))
+          (let [got (accounted root (str work "/account"))]
+            (when-not (= got accounted-as) (fail "the account: " (pr-str got)))
+            (doseq [[what v f] account-mutants]
+              (when (= accounted-as (with-redefs-fn {v (f @v)} (fn [] (try (accounted root (str work "/account")) (catch arbace.lang.ExceptionInfo _ nil))))) (fail "control: account: " what ": not caught"))))
+          (let [alike (with-redefs-fn {#'objcopy/alloc? (constantly true)}
+                        (fn [] (try (= (copies "counter2") (slurp (str base "counter2/objcopy.txt"))) (catch arbace.lang.ExceptionInfo _ false))))]
+            (when alike (fail "control: every section taken as one in memory: objcopy's copies of counter2 don't tell"))
+            (when (with-redefs-fn {#'objcopy/links-first vec} (fn [] (= (copies "shared-plain") (slurp (str base "shared-plain/objcopy.txt"))))) (fail "control: the sections as they stand: objcopy's copy of shared-plain doesn't tell"))))
+        (println (str "gld-check: " (count names) " links against ld 2.45.1's"
+                      (when (empty? args) (str ", " (count refusals) " ends by name, thin archives, the exception table, the account of a small image, " (+ 3 (count mutants) (count refusal-mutants) (count account-mutants)) " mutants")) ": " (if (zero? (long @bad)) "ok" (str @bad " failed"))))))
+    (flush)
+    (when (pos? (long @bad)) (System/exit 1))
+    (shutdown-agents)))

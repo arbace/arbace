@@ -1,0 +1,155 @@
+(ns arbace.asm.said
+  "What a script writes, read from the script: the sentences of its echo, print, printf and here-documents, each as its fixed words and the holes a value goes into (nkt-1228; doc/core/KERNEL-HOST-SURVEY.md §6). Our tools
+  that stand in for a script reckon the values by rules of their own and take the words from the script itself, in the tree a build is of: none of them stands in our sources. A script whose sentences aren't as many as the
+  rules know, or have other holes, is refused by name. Four languages' ways to write: the shell's (:sh), awk's, bc's and C's. Every sentence knows where it stands, so that the check can put another in its place (`swapped`)."
+  (:require [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn refuse [what] (throw (ex-info (str what) {:gentext/refused :script})))
+
+(defn- closing
+  "The place behind the bracket that closes the one at I of S, quotes passed over."
+  ^long [^String s ^long i]
+  (loop [i (inc i) depth 1 q nil]
+    (when (>= i (count s)) (refuse "a bracket nobody closes"))
+    (let [c (.charAt s i)]
+      (cond (= c \\) (recur (+ i 2) depth q) q (recur (inc i) depth (when-not (= c q) q)) (#{\" \'} c) (recur (inc i) depth c)
+            (#{\( \{ \[} c) (recur (inc i) (inc depth) nil) (#{\) \} \]} c) (if (= depth 1) (inc i) (recur (inc i) (dec depth) nil)) :else (recur (inc i) depth nil)))))
+
+(defn- together "PARTS with neighbouring words as one, empty ones left out." [parts]
+  (reduce (fn [acc p] (cond (= p "") acc (and (string? p) (string? (peek acc))) (conj (pop acc) (str (peek acc) p)) :else (conj acc p))) [] parts))
+
+(defn- escaped "The words of S with the escapes a quoted text and printf's format have." [^String s]
+  (str/replace s #"\\(?:([0-7]{1,3})|(\n)|(.))" (fn [[all o nl c]] (cond o (str (char (Integer/parseInt o 8))) nl "" :else (or ({"n" "\n" "t" "\t" "\\" "\\" "\"" "\"" "'" "'" "/" "/"} c) all)))))
+
+(defn- formatted "The parts of printf's FORMAT, one string, with ARGS, each parts: a hole has its argument's text and its own form." [format args]
+  (when-not (and (= 1 (count format)) (string? (first format))) (refuse (str "a format that isn't said: " (pr-str format))))
+  (let [text (fn [a] (str/join (map #(if (string? %) % (:hole %)) a)))]
+    (loop [ts (re-seq #"%%|%[-0-9]*(?:\.(?:\*|[0-9]+))?[a-zA-Z]|[^%]+" (first format)) as args acc []]
+      (if-let [[^String t & more] (seq ts)]
+        (cond (= t "%%") (recur more as (conj acc "%")) (not (str/starts-with? t "%")) (recur more as (conj acc t))
+              :else (let [n (if (str/includes? t "*") 2 1)] (when (< (count as) n) (refuse (str "a format of more than is given: " (first format)))) (recur more (drop n as) (conj acc {:hole (str/join " " (map text (take n as))) :as t}))))
+        (together acc)))))
+
+;; the shell's: a command's words ------------------------------------------------------------
+
+(defn- shell-words
+  "[WORDS END ELSEWHERE?] of the shell's command from I of S: each word parts, a hole what stands behind `$`; ELSEWHERE?: it writes to another place than the script's output."
+  [^String s i]
+  (let [n (count s)
+        hole (fn [^long i] ; at the `$`: [HOLE PLACE]
+               (let [d (when (< (inc i) n) (.charAt s (inc i)))]
+                 (cond (= d \() (let [e (closing s (inc i))] [{:hole (str/trim (subs s (+ i 2) (dec e)))} e]) (= d \{) (let [e (closing s (inc i))] [{:hole (subs s (+ i 2) (dec e))} e])
+                       :else (if-let [w (re-find #"^(?:[A-Za-z_][A-Za-z_0-9]*|[0-9#@])" (subs s (inc i) (min n (+ i 60))))] [{:hole w} (+ i 1 (count w))] ["$" (inc i)]))))]
+    (loop [i (long i) q nil w nil ws [] away false]
+      (let [c (when (< i n) (.charAt s i)) d (when (< (inc i) n) (.charAt s (inc i))) add (fn [x] (conj (or w []) x)) done (fn [] (if w (conj ws (together w)) ws))]
+        (cond
+          (= q \') (cond (nil? c) (refuse "a quote nobody closes") (= c \') (recur (inc i) nil w ws away) :else (recur (inc i) q (add (str c)) ws away))
+          (nil? c) (if q (refuse "a quote nobody closes") [(done) i away])
+          (= c \$) (let [[h j] (hole i)] (recur (long j) q (add h) ws away))
+          (= q \") (cond (= c \") (recur (inc i) nil w ws away) (= c \\) (recur (+ i 2) q (add (if (#{\" \\ \$ \`} d) (str d) (if (= d \newline) "" (str c d)))) ws away) :else (recur (inc i) q (add (str c)) ws away))
+          (= c \\) (recur (+ i 2) nil (if (= d \newline) w (add (str d))) ws away)
+          (#{\" \'} c) (recur (inc i) c (add "") ws away)
+          (#{\space \tab} c) (recur (inc i) nil nil (done) away)
+          (= c \>) (let [[_ to] (re-find #"^>>?\s*([^\s;|]+)" (subs s i))] (recur (+ i (count (re-find #"^>>?\s*[^\s;|]+" (subs s i)))) nil nil (done) (or away (some? to))))
+          (#{\newline \; \| \& \)} c) [(done) i (or away (= c \|))]
+          :else (recur (inc i) nil (add (str c)) ws away))))))
+
+(defn- shell-said [^String s also]
+  (let [m (re-matcher (re-pattern (str "(?m)(?:^|;|\\bthen\\b|\\belse\\b|\\bdo\\b)[ \\t]*(echo|printf" (str/join (map #(str "|" %) also)) ")(?=[ \\t;\\n]|$)")) s)]
+    (loop [i 0 acc []]
+      (if-not (and (<= i (count s)) (.find m i)) acc
+              (let [b (.start m 1) prog (.group m 1) [ws e away] (shell-words s (.end m 1))]
+                (recur (long (max (long e) (inc b)))
+                       (if away acc (conj acc (merge {:at [b e]} (case prog "echo" {:parts (together (conj (vec (mapcat identity (interpose [" "] ws))) "\n"))} "printf" {:parts (formatted (mapv #(if (string? %) (escaped %) %) (first ws)) (rest ws))}
+                                                                       {:call prog :args (vec ws)}))))))))))
+
+;; awk's, bc's and C's: arguments of strings and expressions ------------------------------------
+
+(defn- arguments
+  "[ARGS END] from I of S to the end of a statement, or with IN? to the bracket that closes it: each argument parts, a string's words and the expressions between strings."
+  [^String s i in? words]
+  (let [n (count s) end (fn [^StringBuilder e w] (let [t (str/trim (str e))] (if (= t "") w (conj w {:hole t}))))]
+    (loop [i (long i) e (StringBuilder.) w [] ws [] ]
+      (let [c (when (< i n) (.charAt s i)) d (when (< (inc i) n) (.charAt s (inc i)))]
+        (cond
+          (= c \") (let [j (long (loop [j (inc i)] (when (>= j n) (refuse "a quote nobody closes")) (case (.charAt s j) \\ (recur (+ j 2)) \" j (recur (inc j)))))] (recur (inc j) (StringBuilder.) (conj (end e w) (words (subs s (inc i) j))) ws))
+          (and (= c \\) (= d \newline)) (recur (+ i 2) e w ws)
+          (#{\( \[ \{} c) (let [j (closing s i)] (.append e (subs s i j)) (recur j e w ws))
+          (and (= c \,)) (recur (inc i) (StringBuilder.) [] (conj ws (together (end e w))))
+          (or (nil? c) (if in? (= c \)) (#{\newline \; \} \>} c))) [(conj ws (together (end e w))) i (= c \>)]
+          :else (do (.append e c) (recur (inc i) e w ws)))))))
+
+(defn- printed [^String s how also]
+  (let [c? (= how :c) words (if (= how :bc) #(str/replace % #"\\[nt]" {"\\n" "\n" "\\t" "\t"}) escaped) ; (a bc that doesn't know another escape writes it as it stands)
+        m (re-matcher (re-pattern (if c? "\\b(f?printf)\\(" (str "(?m)(?<![\\w\"])(printf?(?=[ \\t\"])" (str/join (map #(str "|" % "(?=\\()") also)) ")"))) s)]
+    (loop [i 0 acc []]
+      (if-not (and (<= i (count s)) (.find m i)) acc
+              (let [b (.start m 1) prog (.group m 1) call? (contains? (set also) prog) [ws e away] (arguments s (if call? (inc (.end m 1)) (if c? (.end m) (.end m 1))) (or c? call?) words)]
+                (recur (long (max (long e) (inc b)))
+                       (cond (or away (re-find (if call? #"(?m)^[^\n]*(?:function\s+|#[^\n\"]*)$" #"(?m)^\s*#[^\n]*$") (subs s (inc (.lastIndexOf s "\n" (int (dec b)))) b))) acc
+                             call? (conj acc {:at [b (inc (long e))] :call prog :args ws})
+                             :else (let [ws (if (= prog "fprintf") (vec (rest ws)) ws)]
+                                     (conj acc {:at [b e] :parts (if (= prog "print") (together (cond-> (vec (mapcat identity ws)) (not= how :bc) (conj "\n"))) (formatted (first ws) (rest ws)))})))))))))
+
+;; ---------------------------------------------------------------------------------------------
+
+(defn sentences
+  "What the script S, in the language HOW (:sh, :awk, :bc, :c), writes to its output, in the order it stands there: each {:parts [WORDS or {:hole TEXT :as FORM}...] :at [FROM TO]}; a call of one of the functions ALSO {:call NAME :args [PARTS...]}."
+  [how s & also]
+  (if (= how :sh) (shell-said s also) (printed s how also)))
+
+(defn holes [st] (mapv :hole (remove string? (:parts st))))
+
+(defn known
+  "The sentences STS of the script WHAT, when they are as SHAPE says: for each the texts of its holes, a string or a pattern, or :any; else the script is refused."
+  [what sts shape]
+  (let [fits? (fn [st want] (or (= want :any) (if (:call st) (= want (:call st)) (let [hs (holes st)] (and (vector? want) (= (count hs) (count want)) (every? true? (map (fn [h w] (if (string? w) (= h w) (boolean (re-find w h)))) hs want)))))))]
+    (when (not= (count sts) (count shape)) (refuse (str what " writes " (count sts) " sentences, and " (count shape) " are known of it")))
+    (doseq [[i st want] (map vector (range) sts shape)] (when-not (fits? st want) (refuse (str what ": sentence " (inc (long i)) " isn't as it is known: " (pr-str (if (:call st) (:call st) (holes st)))))))
+    (vec sts)))
+
+(defn say
+  "The sentence ST with VALUES in its holes: one behind the other, or a map by the holes' texts."
+  [st values]
+  (let [put (fn [{:keys [hole as]} v] (cond (nil? v) (refuse (str "nothing known for " hole)) (and as (integer? v)) (format as (long v)) :else (str v)))]
+    (loop [ps (:parts st) vs (if (map? values) (map #(get values %) (holes st)) values) acc (StringBuilder.)]
+      (if-let [[p & more] (seq ps)] (if (string? p) (recur more vs (.append acc ^String p)) (recur more (next vs) (.append acc ^String (put p (first vs)))))
+              (str acc)))))
+
+(defn assigned
+  "What the script S gives its variable NAME, each time, as `sentences` without an end of line."
+  [how ^String s ^String name]
+  (let [m (re-matcher (re-pattern (str "(?m)(?:^|[;(){}\\t ])" name (if (= how :sh) "=()" "[ \\t]*=[ \\t]*()(?!=)"))) s)]
+    (loop [i 0 acc []]
+      (if-not (.find m i) acc
+              (let [b (.start m 1) [ws e] (if (= how :sh) (shell-words s b) (arguments s b false escaped)) [_ f] (when (= 1 (count ws)) (re-matches #"(?s)sprintf(\(.*)" (str (:hole (first (first ws))))))
+                    ps (if f (let [[as] (arguments f 1 true escaped)] (formatted (first as) (rest as))) (vec (first ws)))]
+                (recur (long (max (long e) (inc b))) (conj acc {:at [b e] :parts ps})))))))
+
+(defn rows "The rows NAME[\"KEY\"] = \"WORDS\" of the awk script S: {KEY WORDS}." [^String s ^String name]
+  (into {} (map (fn [[_ k v]] [k (escaped v)])) (re-seq (re-pattern (str "(?m)^\\s*" name "\\[\"([^\"]*)\"\\]\\s*=\\s*\"([^\"]*)\"")) s)))
+
+(defn document "The here-document that ends with MARK in the shell's script S, as a sentence." [what ^String s mark]
+  (if-let [[_ t] (re-find (re-pattern (str "(?s)<<\\s*" mark "\\n(.*?\\n)" mark "(?:\\n|$)")) s)]
+    (let [at (.indexOf s ^String t (.indexOf s "<<"))]
+      {:at [at (+ at (count t))] :parts (together (map (fn [[t a b]] (if-let [h (or a b)] {:hole h} t)) (re-seq #"\$\{(\w+)\}|\$(\w+)|\$|[^$]+" t)))})
+    (refuse (str what " has no here-document " mark))))
+
+(defn recipe
+  "The shell's text of the variable NAME of the makefile S, a `define` or an assignment of several lines, as make hands it over: lines that go on joined, make's own `$(pound)` and `$$` taken away."
+  [what s name]
+  (let [q (java.util.regex.Pattern/quote name)
+        t (or (second (re-find (re-pattern (str "(?ms)^define " q "[ \\t]*(?:=[ \\t]*)?\\n(.*?)\\nendef")) s)) (second (re-find (re-pattern (str "(?m)^" q "[ \\t]*:?=[ \\t]*((?:[^\\\\\\n]|\\\\.|\\\\\\n)*)")) s)) (refuse (str what " has no " name)))]
+    (-> t (str/replace #"[ \t]*\\\n[ \t]*" " ") (str/replace "$(pound)" "#") (str/replace "$$" "$"))))
+
+(defn body "The text of the C function NAME in S, from its head to the bracket that closes it." [what ^String s ^String name]
+  (or (re-find (re-pattern (str "(?ms)^[\\w \\t*]*\\b" name "\\([^;{]*\\)\\s*\\{.*?^\\}")) s) (refuse (str what " has no function " name))))
+
+(defn swapped
+  "The script S with the sentences FROM replaced by the texts of the sentences TO, which stand in T: what the check's record is made with, the script's own reckoning in our words."
+  [^String s from ^String t to]
+  (when (not= (count from) (count to)) (refuse (str (count to) " sentences for " (count from))))
+  (loop [[[{[a b] :at} {[c d] :at}] & more] (sort-by #(first (:at (first %))) (map vector from to)) i 0 acc (StringBuilder.)]
+    (if a (recur more (long b) (-> acc (.append (subs s i a)) (.append (subs t c d)))) (str (.append acc (subs s i))))))

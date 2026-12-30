@@ -1,0 +1,63 @@
+(in-ns 'go.arbace.twin) (go/file "fault.go" :imports [
+
+
+    ^{:line 4} [fmt "fmt"]
+    ^{:line 5} [strconv "strconv"]
+    ^{:line 6} [strings "strings"]])
+
+
+
+(go/type fault "fault is a wrong value put into the second image's run (--fault NAME:CALL[:store[N]]): what the judge must find. The run goes on with it.\n" (struct
+    ^{:line 11 :tag string} name
+    ^{:line 12 :tag int} n ; which of its calls
+    ^{:line 13 :tag int} store ; the first byte of the store-th place it left something at; 0 what it returned
+    ^{:line 14 :tag int32} call
+    ^{:line 15 :tag string} done)) ; what was done
+
+
+^{:go/end 37} (go/func readFault [^string s] :results [(* fault) error]
+  (let [p (strings/Split s ":")
+      ^{:line 20} f (addr (lit fault :name (aget p 0)))]
+    (when (and (== (len p) 3) (strings/HasPrefix (aget p 2) "store"))
+      (set! (.-store f) 1)
+      (when [n (subslice (aget p 2) (len "store"))] (!= n "")
+        (set! (values (.-store f) _) (strconv/Atoi n)))
+
+      (when (> (.-store f) 0)
+        (set! p (subslice p _ 2))))
+
+
+    (when (== (len p) 2)
+      (set! (values (.-n f) _) (strconv/Atoi (aget p 1))))
+
+    (when (< (.-n f) 1)
+      (return nil (fmt/Errorf "--fault %s: not NAME:CALL, NAME:CALL:store or NAME:CALL:storeN" s)))
+
+    (return f nil)))
+
+
+
+^{:go/end 67} (go/method put "put changes the lowest bit of the value returned or of the first byte left, now that the call returned.\n" [^{:tag (* fault)} f ^Machine m ^{:tag (* keep)} k]
+  (when (== (.-store f) 0)
+    (let [v (.Result m)]
+      (.SetResult m (bit-xor v 1))
+      (set! (.-done f) (fmt/Sprintf "%s, call %d, instruction %d: it returned %#x, now %#x" (.-name f) (.-n f) (.Steps m) v (bit-xor v 1)))
+      (return)))
+
+  (let [left 0]
+    (range [_ d (.-open k)]
+      (when (or (!= (.-n d) (.-call f)) (.-many d))
+        (continue))
+
+      (range [_ s (subslice (.-stores k) (.-from d))]
+        (when [own (== (>> (.-at s) stackBits) (>> (- (.-sp d) 1) stackBits))] (or (and own (< (.-at s) (.-sp d))) (and (not own) (aget (.-stacks k) (>> (.-at s) stackBits))))
+          (continue)) ; of its frames, or another program's
+
+        (when [(inc! left)] (< left (.-store f))
+          (continue))
+
+        (when [b (.Page m (.-at s) 1)] (== (len b) 1)
+          (set! (aget b 0) bit-xor 1)
+          (aset (.-shadow k) (- (cap (.Memory m)) (cap b)) (aget b 0))
+          (set! (.-done f) (fmt/Sprintf "%s, call %d, instruction %d: it left %#x at %#x, now %#x" (.-name f) (.-n f) (.Steps m) (bit-xor (aget b 0) 1) (.-at s) (aget b 0)))
+          (return))))))

@@ -1,0 +1,82 @@
+(ns arbace.asm.vmlinux
+  "The last link of a Linux kernel, with our linker, in the place of the tree's scripts/link-vmlinux.sh (khost-1226; doc/core/KERNEL-HOST-SURVEY.md §7).
+  - In: the kernel's objects as the build left them, its configuration and its linker script, the linker's words. Out: the kernel's file, ready to be loaded, and System.map, the list of its names.
+  - A kernel may carry a table of its own names, and a table in the file moves what it tells of. So the link is made over with a table of the names as they last stood, until the next table is as long
+    as the one linked in and has its own names at the same places: then what the file carries is true of it. When that does not hold of the third table of names, the kernel is refused.
+  - In the file that is handed out the numbers of the BTF types stand in their places, and the tables that are searched by halves, the unwinder's and the exceptions' among them, are sorted.
+  - What the configuration asks for beyond that is refused by name.
+  - BTF is GIVEN: .tmp_vmlinux1.btf.o, pahole's, of the recorded build or another of the same source. Where this link has its per-CPU variables is written into it, and the numbers of .BTF_ids
+    are put in their places by arbace.asm.btf (korc-1226)."
+  (:require [arbace.asm.btf :as btf]
+            [arbace.asm.elf :as elf]
+            [arbace.asm.gld :as gld]
+            [arbace.asm.linux :as linux]
+            [arbace.asm.objcopy :as objcopy]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- refuse [cls what] (throw (ex-info (str what) {:linux/refused cls})))
+(defn- read! ^bytes [^String p] (java.nio.file.Files/readAllBytes (.toPath (java.io.File. p))))
+(defn- write! [^String p x] (with-open [o (java.io.FileOutputStream. p)] (.write o (if (string? x) (.getBytes ^String x "ISO-8859-1") (bytes x)))))
+
+(defn configured "The options the TEXT of auto.conf sets to y." [text] (set (map second (re-seq #"(?m)^CONFIG_(\w+)=y$" text))))
+
+(defn whole? "Whether the configuration ON? links the kernel's objects into one first, vmlinux.o." [on?] (some on? ["LTO_CLANG" "X86_KERNEL_IBT" "KLP_BUILD"]))
+
+(defn place-types!
+  "The table of types in the object TYPES (.BTF alone) made that of the linked kernel ELF: each per-CPU variable where ELF has it, no type's number moved, the file as it was when none
+  moves (arbace.asm.btf/placed-as-linked, which refuses a variable ELF has not). The functions ELF has not are told: their types stay, since their going would move numbers."
+  [^String types ^String elf say]
+  (let [{ts :types :as whole} (btf/read-any types) now (if (some #(= :datasec (:k %)) ts) (btf/placed-as-linked ts (btf/percpu-symbols elf)) ts)
+        have (into #{} (map first) (btf/function-symbols elf)) lost (count (remove #(or (not= :func (:k %)) (have (:name %))) ts))]
+    (when (pos? lost) (say (str lost " functions of the table of types aren't in the kernel")))
+    (when (not= now ts)
+      (let [b (read! types) s (first (filter #(= ".BTF" (:name %)) (:sections (elf/read-object b (constantly true))))) ^bytes d (btf/write-btf (assoc whole :types now))]
+        (when-not (= (:size s) (alength d)) (refuse :table-size (str (alength d) " bytes of types for .BTF, which has " (:size s))))
+        (say "the per-CPU variables' places in the table of types")
+        (System/arraycopy d 0 b (int (:offset s)) (alength d)) (write! types b)))))
+
+(defn module-types!
+  "The module FILE with the types TYPES, a split table over those of the object BASE (delayed: arbace.asm.btf's), as its section .BTF, which nothing loads, and the numbers of its .BTF_ids written: what
+  the kernel's scripts/gen-btf.sh does behind a module's link; nothing to one that has its own. A function the table names and the module has not is refused: the table is another module's. The names no type has."
+  [^String file ^bytes types base]
+  (when-not (btf/section file ".BTF")
+    (let [have (into #{} (map first) (btf/function-symbols file))]
+      (when-let [n (some #(when (and (= :func (:k %)) (not (have (:name %)))) (:name %)) (:types (btf/read-btf types @base)))] (refuse :types (str "the function " n " isn't in the module")))
+      (write! file (objcopy/prefix (read! file) "" nil nil [[".BTF" types]]))
+      (btf/fill-ids file @base false))))
+
+(defn link!
+  "OUT, a file of the build in DIR, linked: LD the linker's words, KALLSYMS a function that packs the names of one file into the assembler's source another is to hold, given the
+  options too; ASSEMBLE one that makes of a source an object, SCRIPT, delayed, the text that says which names are none (scripts/mksysmap), NO-DEBUG? leaves the debugging sections out of OUT too."
+  [{:keys [^String dir ld out kallsyms assemble script no-debug? say] :or {say (constantly nil)}}]
+  (let [at #(str dir "/" %) f (java.io.File. ^String (at "include/config/auto.conf")) on? (configured (if (.isFile f) (slurp f) (refuse :configuration (str f " isn't there: which tables the kernel has is its to say"))))
+        _ (when-let [c (some on? ["GENERIC_BUILTIN_DTB" "ARCH_WANTS_PRE_LINK_VMLINUX" "VMLINUX_MAP" "KALLSYMS_ABSOLUTE_PERCPU"])] (refuse :configuration (str "CONFIG_" c)))
+        objs (if (whole? on?) "vmlinux.o" "vmlinux.a") names? (on? "KALLSYMS") btf? (on? "DEBUG_INFO_BTF")
+        link (fn [to strip? more]
+               (say (str "link " to))
+               (gld/run (concat ld [(str "--script=" (at "arch/x86/kernel/vmlinux.lds"))] (when strip? ["--strip-debug"]) ["-o" (at to) "--whole-archive" (at objs) (at ".vmlinux.export.o") (at "init/version-timestamp.o") "--no-whole-archive"]
+                                (map at (remove nil? more)))))
+        table (fn [syms name]
+                (kallsyms (concat (when (on? "KALLSYMS_ALL") ["--all-symbols"]) (when (or (on? "64BIT") (on? "RELOCATABLE")) ["--pc-relative"])) syms (str name ".S"))
+                (assemble (str name ".S") (str name ".o")) (str name ".o"))
+        named (fn [k] (let [v (str ".tmp_vmlinux" k)] (say (str "names of " v)) (write! (at (str v ".syms")) (linux/system-map (read! (at v)) @script)) (table (str v ".syms") (str v ".kallsyms"))))
+        btf (when btf? ".tmp_vmlinux1.btf.o")
+        _ (when names?
+             (write! (at ".tmp_vmlinux0.syms") "")
+             (link ".tmp_vmlinux1" true [(table ".tmp_vmlinux0.syms" ".tmp_vmlinux0.kallsyms")])) ; (BTF, which would need the debugging sections here, is given)
+        _ (when btf (when-not names? (link ".tmp_vmlinux1" true nil)) (place-types! (at btf) (at ".tmp_vmlinux1") say)) ; (without a table of names the places are asked of a link all the same)
+        ks (when names?
+             (loop [k 1 o (named 1)]
+               (when (> k 3) (refuse :names "the table of names changes with each link"))
+               (link (str ".tmp_vmlinux" (inc k)) true [o btf])
+               (let [n (named (inc k)) places (fn [p] (vec (sort-by :value (map #(select-keys % [:name :value]) (:symbols (elf/read-object (read! (at p)) (constantly true)))))))]
+                 (if (and (= (.length (java.io.File. ^String (at o))) (.length (java.io.File. ^String (at n)))) (= (places o) (places n))) [n (str ".tmp_vmlinux" (inc k) ".syms")] (recur (inc k) n)))))]
+    (link out no-debug? [(first ks) btf])
+    (when btf? (doseq [n (btf/fill-ids (at out) nil false)] (say (str "no type of the name " n))))
+    (let [b (read! (at out))]
+      (when names?
+        (let [m (linux/system-map b @script)] (write! (at "System.map") m) (when-not (= m (slurp (at (second ks)) :encoding "ISO-8859-1")) (refuse :names "the names of the kernel aren't those of its table"))))
+      (say "sort")
+      (write! (at out) (linux/sort-mcount (linux/sort-orc (linux/sort-exceptions b)))))))

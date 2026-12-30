@@ -55,12 +55,13 @@ int main(int argc, char **argv) {
   table[0] = counter;
   printf("counter %d table0 %ld\n", counter, table[0]);
 
-  char line[4] = "199", *lq = line + 3;
-  while ((*--lq += 1) > '9') *lq = '0';
+  char month[5] = {31, 28, 31, 30, 31}, *mp = month + 5;
+  int over = 0;
+  while ((*--mp -= 28) > 0) over += *mp;
   i = 0; a[1] = 40; p = a;
   t = (p[++i] -= 3);
   t += (*p++ *= 2);
-  printf("upd %s %d %d %d %d\n", line, t, i, a[0], a[1]);
+  printf("over %d from month %d: %d %d; i %d t %d a %d %d\n", over, (int) (mp - month), month[0], month[4], i, t, a[0], a[1]);
   struct link l0 = {0, 7}, l1 = {&l0, 8}, l2 = {&l1, 9}, *lp2 = &l2;
   lp2->up->up->v += 30;
   printf("chain %d %d\n", lp2->up->up->v, lp2->up->v);

@@ -79,7 +79,7 @@ REPR_CPP_CXXDUMP_EXE=$t/cx REPR_CPP_CXXDUMP_CACHE=$t/cache REPR_CPP_ROUNDTRIP_KN
 echo '{:corpora {"tc" {:rejected ["rej.cpp" "gone.cpp" "min.cpp"] :fails {"slow.cpp" :timeout "crash.cpp" :crash "gone2.cpp" :crash}}}}' > "$t/stale.edn"
 rt w12 "$t/stale.edn" --corpus tc; st=$?
 sm=$(cat "$t/w12/summary.edn")
-[ $st = 0 ] && echo "$sm" | grep -q ':oracle-stale 3' && echo "$sm" | grep -q ':oracle-stale-ok 1' && echo "$sm" | grep -q ':oracle-stale-missing 2' && ok "stale: one reads ok, two are missing from the run" || bad "stale: exit $st, $(echo "$sm" | grep -o ':oracle-stale[a-z-]* [0-9nil]*' | tr '\n' ' ')"
+[ $st = 0 ] && grep -q ':oracle-stale 3' <<< "$sm" && grep -q ':oracle-stale-ok 1' <<< "$sm" && grep -q ':oracle-stale-missing 2' <<< "$sm" && ok "stale: one reads ok, two are missing from the run" || bad "stale: exit $st, $(echo "$sm" | grep -o ':oracle-stale[a-z-]* [0-9nil]*' | tr '\n' ' ')"
 # re-review 032 F5: a partial run updates the names it has and keeps the others; --replace-oracle writes the run alone
 printf '%s.cpp\tc++23\t-std=c++23\t%s\t-std=c++23\n' min "$t/src/min.cpp" > "$t/part.tsv"
 printf '%s.cpp\tc++23\t-std=c++23\t%s\t-std=c++23\n' rej "$t/src/rej.cpp" >> "$t/part.tsv"

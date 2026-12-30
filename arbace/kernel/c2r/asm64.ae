@@ -1,0 +1,285 @@
+(ns arbace.kernel.c2r.asm64
+  "GNU C's extended asm statement as Rust's asm!, aarch64: the operand layer beside arbace.kernel.c2r.asm, x86-64's, whose plan, facts and
+  statement's parts these are (doc/core/SPEC.md §15.70). What an operand is on this machine, what gcc 15.2.0 writes in its place, and what stands
+  there in Rust; a form with no rule here is refused by its class, never read by x86-64's.
+
+  The rules. Constraints `r p Q m o I J K L M N Z n i S`, each alone or together, and a tie to an output. A value in a register is `{x:x}`, `%w` its
+  `{x:w}`: gcc writes the 64-bit name for a narrower value too, and neither compiler says what its upper bits hold. A register variable is its register, by its
+  name in the text and in the operand list; so is a clobber: x0 to x17, x20 to x28 and x30, those rustc gives out. Memory is its address in a register,
+  `[{x}]`: `Q` asks for that, and `m` and `o` take it; at the stack pointer, by its global register variable, `[sp]`. A constant its letters take is written as its number, held signed; zero under %w or %x is wzr or xzr. A symbol is a `sym`
+  operand. An asm goto that gives values leaves by stubs, as x86-64's. No att_syntax, no flag output; and the text names no register of the
+  frame, the stack or the way back, but for the stack pointer read by `add`, `sub` or `mov` into another register, a record of all the registers (undumped), and
+  x30 where the statement keeps it itself and puts it back (kept-lr)."
+  (:require [arbace.kernel.c2r.asm :as gasm]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+;; C2R_FAULT, a control's rule broken: asm-mem (a memory operand's address the register beside a number), asm-width (no modifier: every operand 64 bits
+;; wide), asm-address (an operand under %a four bytes on), asm-imm (an immediate one more), asm-late (an early output not told), asm-sym-offset (a symbol's offset left out), asm-goto-out (a label's
+;; way out stores nothing), asm-drop (the template's first line left out), asm-zero (zero's number under %w and %x), asm-imm-any (every
+;; constant an immediate, whatever its letters), asm-top-pure (a statement that reads the stack's top said to read nothing), asm-fixed (a register
+;; variable in whatever register), asm-clobber (a clobber not told), asm-lr-any (kept-lr: whatever stands between the first line and the last, and
+;; whoever reads the register it is kept in), asm-lr-lost (kept-lr: x30 not put back, or from another register),
+;; asm-whole-out and its kin (arbace.kernel.c2r.asm)
+(def ^:private fault (System/getenv "C2R_FAULT"))
+(defn- fault? [w] (= w fault))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the immediates (gcc's constraints as documented, each held to gcc 15.2.0's own answers: test/core/kernel/a64-imms.tsv)
+
+(defn- low "The integer V's low BITS bits, unsigned." ^java.math.BigInteger [v bits]
+  (.mod (biginteger v) (.shiftLeft java.math.BigInteger/ONE (int bits))))
+
+(defn- ones ^java.math.BigInteger [bits] (.subtract (.shiftLeft java.math.BigInteger/ONE (int bits)) java.math.BigInteger/ONE))
+
+(defn logical?
+  "Whether V is a logical immediate of BITS bits: an element of 2, 4, .. BITS bits over and over, itself one run of ones turned round."
+  [v bits]
+  (let [v (low v bits)]
+    (and (not (zero? (.signum v))) (not= v (ones bits))
+         (loop [e (long bits) v v]
+           (let [h (quot e 2)]
+             (if (and (> e 2) (= (.shiftRight v (int h)) (low v h)))
+               (recur h (low v h))
+               (boolean (some (fn [r] (let [x (low (.or (.shiftRight v (int r)) (.shiftLeft v (int (- e (long r))))) e)] (zero? (.signum (.and x (.add x java.math.BigInteger/ONE))))))
+                              (range e)))))))))
+
+(defn- move?
+  "Whether one instruction moves V to a register of BITS bits: 16 bits of it at a multiple of 16, the same of its complement, or a logical immediate."
+  [v bits]
+  (let [one? (fn [^java.math.BigInteger x] (some #(= x (.and x (.shiftLeft (ones 16) (int %)))) (range 0 bits 16))) v (low v bits)]
+    (boolean (or (one? v) (one? (.xor v (ones bits))) (logical? v bits)))))
+
+(defn- add? "Whether V is an immediate of ADD: 12 bits, or 12 bits 12 up." [v]
+  (let [v (biginteger v)] (and (not (neg? (.signum v))) (or (= v (low v 12)) (= v (.and v (.shiftLeft (ones 12) (int 12))))))))
+
+(defn imm-fits?
+  "Whether an operand of the constraint LETTERS takes the integer V, held signed, as an immediate."
+  [letters v]
+  (boolean (some (fn [c] (case c
+                           (\i \n) true
+                           \I (add? v) \J (add? (.negate (biginteger v)))
+                           \K (logical? v 32) \L (logical? v 64)
+                           \M (move? v 32) \N (move? v 64)
+                           \Z (zero? (long v))
+                           false))
+                 letters)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the statement
+
+(def ^:private frame-re
+  "What of the frame, the stack or the way back a text may name: what gcc and rustc hold there is not the same, and gcc's clobber of it has no rule."
+  #"(?i)(?<![A-Za-z0-9_.$])(?:w?sp|fp|lr|[xw](?:29|30)|blr?|ret|br|(?:aut|pac)i?[ab][a-z0-9]*|bl?raa?z?|retaa|retab)(?![A-Za-z0-9_$])")
+
+(def ^:private letters-re #"[rpQmoIJKLMNZniS]+")
+(def ^:private memory-re #"[Qmo]")
+
+(def ^:private stack-read-re
+  "The stack pointer as what one instruction reads into another register; `%` stands for an operand."
+  #"(?i)((?:^|[;\n])[ \t]*(?:add|sub|mov)[ \t]+(?:%|x[0-9]+)[ \t]*,[ \t]*)sp(?![A-Za-z0-9_$])")
+
+(defn- undumped
+  "The text SAID without x29, x30 as the data of a store, where its stores hold each of x0 to x28 too (a crash's record of the registers): then it wants them as
+  they stand, a number neither gcc nor rustc says anything of, as it says nothing of x20's. The address of a store is none of its data."
+  [said]
+  (let [store #"(?i)(?:^|(?<=[;\n]))([ \t]*st(?:r|p|ur)[ \t]+)([^;\n\[]+)\[" named #"(?i)(?<![A-Za-z0-9_.$])(x[0-9]{1,2}|fp|lr)(?![A-Za-z0-9_$])"
+        held (set (for [[_ _ data] (re-seq store said) [_ r] (re-seq named data)] (str/lower-case r)))]
+    (if (or (fault? "asm-dump") (every? held (map #(str "x" %) (range 29))))
+      (str/replace said store (fn [[_ st data]] (str st (str/replace data #"(?i)(?<![A-Za-z0-9_.$])(?:x29|x30|fp|lr)(?![A-Za-z0-9_$])" "%") "[")))
+      said)))
+
+(declare reg-of)
+(defn- kept-lr
+  "Of a statement whose text begins with a copy of x30 into another register, or nil: {:why nil} where it leaves x30 as it found it, by what stands in the text alone: the
+  copy, then nothing but `bl` to the next instruction, `.rept N`, `.endr` and `nop`, then the copy back from the same register. That register is one the compiler is told of,
+  the statement's only operand, a plain output of 8 bytes, or a clobber by its name; and no one reads it after: the number in x30 isn't the same in C and in Rust. Else
+  {:why WORDS}, what is missing. PS the template's pieces, OPS its operands, CLOB the clobbers' numbers.
+  (No other operand: rustc may have one in x30, which the text changes on its way. The output itself may be there: then rustc saved x30 before the statement, as for any that
+  changes it. A .rept without its .endr is no text an assembler takes.)"
+  [ps ops clob facts]
+  (let [lines (into [] (comp (map str/trim) (remove str/blank?))
+                    (str/split (apply str (map #(cond (string? %) % (= :op (first %)) (str "\uE000" (nth % 2) (second %) "\uE001") :else "\uE002") ps)) #"[\n;]"))
+        there (re-matches #"(?i)mov[ \t]+([^\s,]+)[ \t]*,[ \t]*(?:x30|lr)" (or (first lines) ""))
+        back (re-matches #"(?i)mov[ \t]+(?:x30|lr)[ \t]*,[ \t]*([^\s,]+)" (or (peek lines) ""))]
+    (when there
+      (let [held (second there) [_ md j] (re-matches #"\uE000([a-zA-Z]*)([0-9]+)\uE001" held) o (when j (nth ops (Long/parseLong j)))
+            n (when-not j (when (re-matches #"(?i)x[0-9]+" held) (reg-of held))) any (fault? "asm-lr-any")
+            {:keys [kind width bits reg alone]} (when o (facts (:i o)))
+            between (when (> (count lines) 2) (subvec lines 1 (dec (count lines))))
+            odd (first (remove #(re-matches #"(?i)bl[ \t]+\.[ \t]*\+[ \t]*4|\.rept[ \t]+[0-9]+|\.endr|nop" %) between))]
+        {:why (cond
+                (and (fault? "asm-lr-lost") (or (< (count lines) 2) (not back) (not= held (second back)))) nil
+                (or (< (count lines) 2) (not back) (not= (str/lower-case held) (str/lower-case (second back)))) "it isn't put back at the end from the register it was kept in"
+                any nil
+                odd (str "`" (str/replace (str/replace odd #"[\uE000\uE002]" "%") "\uE001" "") "` stands between")
+                (and (nil? j) (or (nil? n) (= 30 n) (not (some #{n} clob)))) "the register it is kept in isn't told to the compiler"
+                (and (nil? j) (seq ops)) "there is another operand, which may be in x30"
+                (nil? j) nil
+                (not (and (:out o) (contains? #{"" "x"} md) (re-matches #"=&?r" (:c o)) kind (= 8 width) (not bits) (not (and reg (= 30 (reg-of reg))))))
+                "the register it is kept in isn't a plain output of 8 bytes"
+                (> (count ops) 1) "there is another operand, which may be in x30"
+                (not (and alone @alone)) "the register it is kept in may be read after the statement")}))))
+
+(defn- reg-of
+  "The number of the general register gcc calls NAME, one an operand or a clobber of rustc's may name; else nil. (rustc: x19 and x29 are LLVM's own,
+  x18 some systems'.)"
+  [name]
+  (when-let [[_ n] (re-matches #"(?i)(?:[xwr]([0-9]{1,2})|lr)" (str name))]
+    (let [n (if n (Long/parseLong n) 30)] (when (and (<= n 30) (not (#{18 19 29} n))) n))))
+
+(defn by-value? "asm/by-value? of aarch64's constraints." [c]
+  (every? #(let [{:keys [tie letters]} (gasm/constraint %)] (or tie (boolean (and letters (re-matches letters-re letters) (not (re-find memory-re letters))))))
+          (str/split c #",")))
+
+(defn- classify "One operand: its place among the rules, or its refusal." [{:keys [i c x out] :as o} facts own]
+  (let [{:keys [early rw flag tie letters]} (gasm/constraint c)
+        {:keys [kind v place bits reg at-reg param sym width lit addr const agg] :as fx} (facts i)
+        what (str "the operand " (pr-str x) " of constraint " c)
+        has (fn [re] (boolean (and letters (re-find re letters))))
+;; (`p`, an address: gcc 15.2 has it in one register, whatever sum it is)
+        general (has #"[rp]") memory (has memory-re)
+        base (merge o {:early early :rw rw :fx fx})
+        v (when (and (integer? v) width (<= (long width) 8)) (gasm/signed-imm v width))]
+    (when-not (or tie (and letters (re-matches letters-re letters))) (gasm/refuse! :constraint what ": no rule for it on aarch64 yet"))
+    (when (and out (has #"p")) (gasm/refuse! :constraint what ", an address written"))
+    (when (and reg (not (reg-of reg))) (gasm/refuse! :register what ", the register variable " reg ": no register rustc lets a statement name"))
+    (cond
+      tie (assoc base :as :tied :tie tie)
+      ;; what stands at the stack pointer: gcc's text is [sp], and no value goes to the statement
+      (and memory (= "sp" at-reg)) (if out (gasm/refuse! :place what ", the stack's own top written") (assoc base :as :top))
+      (and (not out) v (or (imm-fits? letters v) (fault? "asm-imm-any"))) (assoc base :as :imm :v (cond-> v (fault? "asm-imm") inc))
+      (and (not out) sym (has #"[iS]")) (assoc base :as :sym :x sym)
+      (and (not out) lit (has #"[iS]")) (assoc base :as :sym :str true)
+      (and (not out) addr (has #"[iS]") (or (not (:key addr)) (not (or general memory)))) (assoc base :as :sym :of addr)
+      (and (not out) const (not general) (not memory) (has #"[in]")) (assoc base :as :const)
+      (and (not out) (not general) (not memory))
+      (if param (gasm/refuse! :imm-param what ", a parameter, constant only where the function is inlined") (gasm/refuse! :immediate what ", no constant these letters take"))
+      (and general (contains? gasm/kind-width kind) (not bits))
+      (do (when (and out (not place)) (gasm/refuse! :place what ", no place"))
+          (assoc base :as :reg :reg (when (and reg (not (fault? "asm-fixed"))) (reg-of reg)) :k (gasm/carrier kind)))
+      ;; a structure or a union, whole: an integer of its size read from its bytes, or stored over them (SPEC §15.70)
+      (and general agg (not memory))
+      (gasm/whole base what "one general register" letters (cond own "of the native back end's"))
+      memory (cond bits (gasm/refuse! :type what ", a bit-field in memory")
+                   reg (gasm/refuse! :register what ", a register variable in memory")
+                   (not place) (gasm/refuse! :place what ", no place")
+                   :else (assoc base :as :mem))
+      general (gasm/refuse! :type what ", its type in no one general register")
+      :else (gasm/refuse! :constraint what))))
+
+(def ^:private own-pool
+  "The registers a back end that emits the function itself gives out (OWN): those a call may change, but x16, its own, then those a function gives back."
+  [9 10 11 12 13 14 15 17 0 1 2 3 4 5 6 7 8 20 21 22 23 24 25 26 27 28])
+
+(defn- own-text
+  "The template's text SAID as frame-re is asked of it for OWN: a function's call and the way back's register are the text's to name where it says it
+  changes x30, which every function there keeps in its frame."
+  [said clob]
+  (if (some #{30} clob) (str/replace said #"(?i)(?<![A-Za-z0-9_.$])(?:blr?|lr|[xw]30)(?![A-Za-z0-9_$])" " ") said))
+
+(defn- plan* [f facts own]
+  (let [ops (gasm/operands f) tmpl (gasm/template-of f)
+        labels (mapv name (:goto (gasm/parts f)))
+        ps (cond (seq (drop 2 f)) (gasm/pieces tmpl ops labels true)
+                 :else [tmpl])
+        clob (vec (distinct (for [c (:clobbers (gasm/parts f)) :when (not (#{"cc" "memory"} (str c)))]
+                              (or (reg-of c) (gasm/refuse! :clobber "the clobber " c ": no register rustc lets a statement name")))))
+        ;; (a feature's name after `.arch_extension` is no register: `fp`. C2R_FAULT asm-extension: read as one)
+        said (apply str (map #(if (string? %) % "%") ps))
+        kept (when-not own (kept-lr ps ops clob facts)) said (if (and kept (nil? (:why kept))) "" said)
+        _ (when-let [w (re-find frame-re (str/replace (if (fault? "asm-extension") said (str/replace (undumped (if own (own-text said clob) said)) #"(?i)\.arch_extension[ \t]+[a-z0-9+_-]+" " ")) stack-read-re "$1"))] (gasm/refuse! :frame "the text names " w ", of the frame, the stack or the way back: no rule for it on aarch64 yet" (when-let [y (:why kept)] (str " (x30 is kept, but " y ")"))))
+        ops (gasm/whole-alone! (gasm/tie-all (mapv #(classify % facts own) ops)))
+        used (set (for [p ps :when (and (vector? p) (= :op (first p)))] (let [o (nth ops (second p))] (if (= :tied (:as o)) (:to o) (:i o)))))
+        ;; (an operand no text names is evaluated and handed over all the same: x86-64's plan says why)
+        ops (mapv (fn [o] (if (and (not (used (:i o))) (#{:sym :const} (:as o))) (assoc o :as :drop) o)) ops)
+        _ (when-let [n (first (for [[n k] (frequencies (keep #(when (= :reg (:as %)) (:reg %)) ops)) :when (> (long k) 1)] n))]
+            (gasm/refuse! :register "two operands in x" n))
+        ;; (OWN) every operand in a register named here
+        free (atom (vec (remove (set (concat (keep :reg ops) clob)) own-pool)))
+        ops (if-not own ops
+              (mapv (fn [o] (if-not (or (= :mem (:as o)) (and (= :reg (:as o)) (nil? (:reg o)))) o
+                              (let [r (first @free)] (when-not r (gasm/refuse! :register "more operands than registers")) (swap! free #(vec (rest %))) (assoc o :reg r))))
+                    ops))
+        names (gasm/arg-names ops)
+        outs (filterv #(and (:out %) (= :reg (:as %))) ops)
+        exits (boolean (and (not own) (seq labels) (seq outs)))
+        base (when exits (or (first (remove #(re-find (re-pattern (str "(?<![0-9])" (quot % 100) "[0-9][0-9](?![0-9])")) tmpl) (range 9100 9900 100)))
+                             (gasm/refuse! :goto "no numeric label left")))
+        late (and (not-any? #(and (:out %) (= :mem (:as %))) ops) (not (gasm/read-after? ps ops)))
+        reg-text (fn [o md] (if (:reg o) (str (if (= md "w") "w" "x") (:reg o)) (str "{" (nth names (:i o)) (if (and (= md "w") (not (fault? "asm-width"))) ":w}" ":x}"))))
+        render (fn [[_ j md]]
+                 (let [o (nth ops j) t (if (= :tied (:as o)) (nth ops (:to o)) o) n (nth names (:i t))
+                       bad #(gasm/refuse! :modifier "%" md " of the operand " (pr-str (:x o)) ": no rule for it on aarch64 yet")]
+                   (when-not (or (#{"" "w" "x" "c"} md) (and (= "a" md) (= :reg (:as t)))) (bad))
+                   (case (:as t)
+                     :imm (if (and (#{"w" "x"} md) (zero? (long (:v t))) (not (fault? "asm-zero"))) (str md "zr") (str (:v t)))
+                     :sym (let [{:keys [off dyn key]} (:of t) off (if (fault? "asm-sym-offset") 0 (long (or off 0)))]
+                            (when-not (#{"" "c"} md) (bad))
+                            (str "{" n "}" (when key (str gasm/key-open n gasm/key-close)) (cond (pos? off) (str "+" off) (neg? off) (str off))
+                                 (when dyn (str "+{" n "_at}" (when (not= 1 (second dyn)) (str "*" (second dyn)))))))
+                     ;; (its value is not known here: %w and %x of a zero are a register)
+                     :const (if (#{"" "c"} md) (str "{" n "}") (bad))
+                     :top (if (= md "c") (bad) "[sp]")
+                     :mem (if (= md "c") (bad) (str "[" (if (:reg t) (str "x" (:reg t)) (str "{" n "}")) (when (fault? "asm-mem") ", 1") "]"))
+                     ;; (%a: the register as an address)
+                     :reg (case md "c" (bad) "a" (str "[" (reg-text t "") (when (fault? "asm-address") ", 4") "]") (reg-text t md))
+                     (bad))))
+        body (apply str (for [p ps] (cond (string? p) (-> p (str/replace "{" "{{") (str/replace "}" "}}"))
+                                          (= :label (first p)) (if exits (str (+ (long base) 1 (long (second p))) "f") (str "{l" (second p) "_}"))
+                                          :else (render p))))
+        lines (if (str/includes? body "\"") [body] (vec (remove str/blank? (map str/trim (str/split-lines body)))))
+        ;; (`/* */`: `#` begins no comment on this machine, `//` hides what a `;` would part)
+        idle (for [o ops :when (and (#{:reg :mem} (:as o)) (not (:reg o)) (not (used (:i o))))] (str "/* {" (nth names (:i o)) "} */"))
+        ;; (a label the text jumps to by none of its lines, as arbace.kernel.c2r.asm's)
+        idle (concat idle (when-not exits (for [k (range (count labels)) :when (not (some #(= [:label k] %) ps))] (str "/* {l" k "_} */"))))
+        slot (fn [o] (str (nth names (:i o)) "_to"))
+        stores (for [o outs :let [w (long (gasm/kind-width (:k o)))]] (str "str" ({1 "b" 2 "h"} w) " " (reg-text o (if (= w 8) "x" "w")) ", [{" (slot o) "}]"))
+        idle (if own nil idle)
+        lines (vec (if exits
+                     (concat lines stores [(str "b " base "f")]
+                             (mapcat (fn [k] (concat [(str (+ (long base) 1 (long k)) ":")] (when-not (fault? "asm-goto-out") stores) [(str "b {l" k "_}")])) (range (count labels)))
+                             idle [(str base ":")])
+                     (concat lines idle)))
+        lines (if (fault? "asm-drop") (vec (rest lines)) lines)
+        live (filter #(#{:mem :reg :sym :const} (:as %)) ops)
+        raise (vec (sort-by (juxt #(= :before (:how %)) :op)
+                            (concat (for [o live :when (= :mem (:as o))] {:op (:i o) :how :addr :x (:x o)})
+                                    (for [o live :when (= :sym (:as o))] {:op (:i o) :how (cond (:str o) :str (:key (:of o)) :key :else :sym) :x (:x (:of o) (:x o)) :off (:off (:of o) 0)})
+                                    (for [o live :when (= :const (:as o))] {:op (:i o) :how :const :x (:x o)})
+                                    (for [o live :let [d (:dyn (:of o))] :when d] {:op (:i o) :how :index :x (first d) :by (second d)})
+                                    (for [o live :when (and (= :reg (:as o)) (or (not (:out o)) (:rw o)))] (cond-> {:op (:i o) :how (if (:out o) :before :value) :x (:x o) :kind (:k o)} (:whole o) gasm/whole-raise))
+                                    (for [o live :when (:in-op o)] {:op (:in-op o) :how :value :x (:x (nth ops (:in-op o))) :kind (:k o)}))))
+        results (vec (for [o outs] {:op (:i o) :x (:x o) :kind (:k o) :through (not (symbol? (:x o))) :whole (:whole o)
+                                    :low (and (= :bool (:kind (:fx o))) (not= :uchar (:k o)))}))
+        at (fn [xs j] (first (keep-indexed (fn [n x] (when (and (= j (:op x)) (not= :index (:how x))) n)) xs)))
+        args (for [o live :let [i (at raise (or (:in-op o) (:i o))) t (at results (:i o)) where (if (:reg o) (str "(\"x" (:reg o) "\")") "(reg)")
+                                lateness (if (or (and late (not (:early o))) (fault? "asm-late")) "late" "")]]
+               (merge {:n (when-not (:reg o) (nth names (:i o))) :in i :out t}
+                      (cond (= :sym (:as o)) {:spec "sym"}
+                            (= :const (:as o)) {:spec "const"}
+                            ;; (never late: its register is none of the pointers')
+                            (and exits t) {:spec (str (if i "inout" "out") where) :out nil}
+                            (and i t) {:spec (str "inout" where)}
+                            t {:spec (str lateness "out" where)}
+                            :else {:spec (str "in" where)})))
+        cargs (for [n clob :when (not (or (fault? "asm-clobber") (some #(and (= :reg (:as %)) (= n (:reg %))) ops)))] {:spec (str "out(\"x" n "\")")})
+        sargs (for [o outs :when exits] {:n (slot o) :spec "in(reg)" :slot (at results (:i o))})
+        dargs (for [o live :when (:dyn (:of o))]
+                {:n (str (nth names (:i o)) "_at") :spec "const" :in (first (keep-indexed (fn [n x] (when (and (= (:i o) (:op x)) (= :index (:how x))) n)) raise))})
+        largs (for [[k l] (map-indexed vector labels)] {:n (str "l" k "_") :spec "label" :to k})]
+    ;; (rustc: the registers by name after every operand that has one)
+    {:own (when own {:regs (into {} (for [o ops :let [t (if (= :tied (:as o)) (nth ops (:to o)) o)] :when (:reg t)] [(:i o) (:reg t)])) :clobbers clob :names names
+                     :widths (into {} (for [o ops :when (and (= :reg (:as o)) (:k o))] [(:i o) (gasm/kind-width (:k o))]))})
+     :raise raise :results results :labels labels :template lines :args (vec (concat (filter :n args) sargs dargs largs (remove :n args) cargs)) :exits exits
+     ;; (no text here pushes: frame-re. Never `pure` nor `nomem`: gcc makes one of two like statements that read the stack's top, but not across a call, a
+     ;; barrier or an atomic access; rustc, told nothing, of no two)
+     :options (if (and (fault? "asm-top-pure") (some #(= :top (:as %)) ops) (seq outs)) ["pure" "nomem" "nostack"] ["nostack"])}))
+
+(defn plan
+  "The statement F as asm!'s parts for aarch64 (arbace.kernel.c2r.asm's namespace text), or {:why [CLASS TEXT]}. OWN: for a back end that lays the
+  text into its own function, as x86-64's plan says it (arbace.kernel.native.obj-arm64): :own's :regs {OP N} :widths {OP BYTES} :clobbers [N ...] :names."
+  [f facts & [own]]
+  (try (plan* f facts own)
+       (catch arbace.lang.ExceptionInfo e (if-let [w (:arbace.kernel.c2r.asm/why (ex-data e))] {:why w} (throw e)))))

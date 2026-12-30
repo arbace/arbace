@@ -192,9 +192,9 @@ run_list_gxxdg() {
     sel=$(grep -o -m1 'dg-do run.*' "$cppi_gxxdg/$f")
     case $sel in *xfail*) continue ;; esac
     # a selector naming targets: kept when one is x86_64's, i?86's or any Linux's (native, c++NN and the ABI's names kept)
-    if printf '%s' "$sel" | grep -q -E '[a-z0-9?*]+-[*a-z0-9]+-[*a-z0-9]+'; then
-      printf '%s' "$sel" | grep -q -E 'x86_64-|i\?86-|\*-\*-linux|\*-\*-gnu' || continue
-      printf '%s' "$sel" | grep -q -E '!|mingw|darwin|ia64|hpux' && continue
+    if grep -q -E '[a-z0-9?*]+-[*a-z0-9]+-[*a-z0-9]+' <<< "$sel"; then
+      grep -q -E 'x86_64-|i\?86-|\*-\*-linux|\*-\*-gnu' <<< "$sel" || continue
+      grep -q -E '!|mingw|darwin|ia64|hpux' <<< "$sel" && continue
     fi
     case $sel in *arm*-*|*ia64*|*mips*|*powerpc*|*sparc*|*aarch64*) continue ;; esac
     std=gnu++17

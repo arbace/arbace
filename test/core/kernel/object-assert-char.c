@@ -4,5 +4,5 @@
    refused it. The mutant assert-set-char-signed does the same. Arbace's own, EPL-1.0. */
 /* c2r-no-undef: bad */
 /* c2r-mutant: assert-set-char-signed */
-#define ASSERT_NOT(c) do { extern void bad(void) __attribute__((__error__("bad"))); if (c) bad(); } while (0)
-int c200n(int a) { int k = 5; k = a; ASSERT_NOT((char)(200 | __builtin_constant_p(k)) < 0); return k; }
+void bad(void) __attribute__((__error__("bad")));
+int c200n(int a) { int k = 5; k = a; if ((char)(200 | __builtin_constant_p(k)) < 0) bad(); return k; }

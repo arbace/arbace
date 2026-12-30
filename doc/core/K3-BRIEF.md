@@ -212,7 +212,7 @@ The printed functions by rung:
 | class | own | hdr | note |
 |---|---|---|---|
 | `c2r-asm` | 22 | 145 (51 distinct) | a non-empty asm statement in the function. The commonest header ones: `native_save_fl` (17 TUs), `__kmalloc_index` (10), `native_irq_enable`/`_disable` (8 each), `__preempt_count_add`/`_dec_and_test` (8), `variable_test_bit` (7), `native_pause`, `get_current`, `instrument_atomic_write` (6). Own: `start_kernel`, `x86_64_start_kernel`, `vprintk_emit`, `console_trylock_spinning`, `strlcat`, ... |
-| `c2r-frame` | 3 | 0 | `console_trylock`, `__console_unlock`, `console_unblank`: `__builtin_return_address` (`_RET_IP_`, lockdep's) |
+| `c2r-frame` | 3 | 0 | `console_trylock`, `__console_unlock`, `console_unblank`: `__builtin_return_address` (`_RET_IP_`, lockdep's); printed since SPEC §15.36 |
 | `c2r-unraised` | 4 | 0 | a jump out of a statement expression cstruct leaves as a `core.form` (`devkmsg_read`, `syslog_print`, `legacy_kthread_func`); a goto into a block as well (`serial_core_remove_one_port`) |
 | `c2r-vla`, `c2r-va`, `c2r-wide`, `c2r-setjmp`, `c2r-nested`, `c2r-escape` | 0 | 0 | none reached. The variadic definitions (`vprintk`-family, `panic`) are printed as round 10's V |
 | `c2r-address` | n/a | n/a | a run's class. The kernel's equivalent is the transcript's `:layout-address` (KDS §7.1) |

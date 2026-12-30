@@ -17,9 +17,9 @@ w=$root/.tmp/float-huge-read; rm -rf "$w"; mkdir -p "$w"
 bad=0
 # row NAME [OPTION...]: test/c/NAME.c's forms are test/c/NAME.ae's, its reprint the source in mode :full, its :lines print read again the same forms
 row() {
-  local n=$1 st src=$root/test/c/$1.c; shift
+  local n=$1 st src=$root/test/c/$1.c; [ -f "$src" ] || src=$n.c; shift
   (ulimit -v 4194304; "$root/bin/repr-c" read "$@" "$src") > "$w/forms.ae" 2> "$w/read.err"; st=$?
-  if [ "$st" = 0 ] && cmp -s <(grep -v '^(in-ns ' "$w/forms.ae") "$root/test/c/$n.ae"; then echo "ok:  $n: the forms"
+  if [ "$st" = 0 ] && cmp -s <(grep -v '^(in-ns ' "$w/forms.ae") "${src%.c}.ae"; then echo "ok:  $n: the forms"
   else echo "BAD: $n: the forms (read exits $st: $(grep -v 'warning\|Auto-box\|recur arg' "$w/read.err" | grep -m1 -i 'error\|exception'))"; bad=1; fi
   (ulimit -v 4194304; "$root/bin/repr-c" reprint --reread "$@" -o "$w/out" "$src") > "$w/reprint.out" 2> "$w/reprint.err"
   if grep -q "^$n.c"$'\tok\tequal\twritten\tequal\t' "$w/reprint.out"; then echo "ok:  $n: the reprint (:full byte for byte, :lines reread equal)"
@@ -39,4 +39,25 @@ elif grep -q 'refused: option -traditional-cpp: not modelled' "$w/pp.err" && [ !
 else echo "BAD: pp -traditional-cpp: $(tail -1 "$w/pp.err")"; bad=1; fi
 if (ulimit -v 4194304; arbace_tool -p "$root/test" -m repr.c.pp-file-cache-test "$w/cache") > "$w/cache.out" 2>&1; then echo "ok:  $(tail -1 "$w/cache.out")"
 else echo "BAD: pp-file-cache-test: $(tail -1 "$w/cache.out")"; bad=1; fi
+# -include (kpp-1226): a header unit of its own at the forms' head, which the print leaves to the option; its name read from the working
+# directory; twice, the second with other macros; without the option the read is an error
+cp "$root"/test/c/options/forced-include*.h "$w/out/"
+if (cd "$root/test/c/options" && row forced-include -include forced-include.h -include forced-include.h; exit "$bad"); then :; else bad=1; fi
+if "$root/bin/repr-c" read "$root/test/c/options/forced-include.c" > "$w/noforce" 2>&1; then echo "BAD: forced-include without its options: read"; bad=1
+else echo "ok:  forced-include without its options: an error"; fi
+# a build's units in one process, their tokens gcc -E's (kpp-1226)
+if (ulimit -v 8388608; arbace_tool -p "$root/test" -m repr.c.pp-units-test "$root" "$w/units") > "$w/units.out" 2>&1; then echo "ok:  $(tail -1 "$w/units.out")"
+else echo "BAD: pp-units-test: $(tail -1 "$w/units.out")"; bad=1; fi
+# the rules of the preprocessor that gcc's answers settled (pp-cures-1228)
+if (ulimit -v 8388608; arbace_tool -p "$root/test" -m repr.c.pp-answers-test "$root" "$w/answers") > "$w/answers.out" 2>&1; then echo "ok:  $(tail -1 "$w/answers.out")"
+else echo "BAD: pp-answers-test: $(tail -1 "$w/answers.out")"; bad=1; fi
+# __LINE__ in the arguments of a call over several lines (pp-line-1227)
+if (ulimit -v 8388608; arbace_tool -p "$root/test" -m repr.c.pp-line-test "$root" "$w/pp-line") > "$w/pp-line.out" 2>&1; then echo "ok:  $(tail -1 "$w/pp-line.out")"
+else echo "BAD: pp-line-test: $(tail -1 "$w/pp-line.out")"; bad=1; fi
+# an assembler source's lines, gcc -E's (klink-1226)
+if (ulimit -v 8388608; arbace_tool -p "$root/test" -m repr.c.pp-asm-test "$root" "$w/pp-asm") > "$w/pp-asm.out" 2>&1; then echo "ok:  $(tail -1 "$w/pp-asm.out")"
+else echo "BAD: pp-asm-test: $(tail -1 "$w/pp-asm.out")"; bad=1; fi
+# a line directive between C's tokens is no part of ci's tree (kspeed-1226)
+if (ulimit -v 8388608; arbace_tool -p "$root/test" -m repr.c.line-place-test "$root" "$w/line-place") > "$w/line-place.out" 2>&1; then echo "ok:  $(tail -1 "$w/line-place.out")"
+else echo "BAD: line-place-test: $(tail -1 "$w/line-place.out")"; bad=1; fi
 [ "$bad" = 0 ] && echo "float-huge-read: ok" || { echo "float-huge-read: bad"; exit 1; }

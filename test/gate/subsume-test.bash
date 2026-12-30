@@ -82,7 +82,7 @@ grep -q "covered *e1 *covered by f1: its run in this gate checks every case of t
 grep -q '7 covered' "$t/p1.out" && ok "the summary counts the covered checks" || no "the summary: $(sed -n 1p "$t/p1.out")"
 
 # ---- 2. :subsumes is in no key
-grep '^decl ' "$t/p1/plan/f1.inputs" | grep -q subsumes && no "f1's decl line holds :subsumes" || ok ":subsumes is in no key (f1's decl line leaves it out)"
+grep -q subsumes <<< "$(grep '^decl ' "$t/p1/plan/f1.inputs")" && no "f1's decl line holds :subsumes" || ok ":subsumes is in no key (f1's decl line leaves it out)"
 
 # ---- 3. the controls
 plan "$t/p2" full --rerun

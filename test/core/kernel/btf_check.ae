@@ -1,0 +1,211 @@
+(ns core.kernel.btf-check
+  "kbtf-1226: the BTF of our own C files against what pahole made of gcc's objects of them (doc/core/BTF.md), and what a kernel's link does with BTF:
+  units made one, the kfuncs' tags, the ids. Records: test/core/kernel/btf/NAME.btf and units.edn, written by `record` with the pinned gcc and a pahole.
+
+  check ROOT TMP; record ROOT TMP GCC PAHOLE LD."
+  (:require [arbace.asm.btf :as btf]
+            [arbace.asm.elf :as elf]
+            [arbace.c.btf :as cbtf]
+            [arbace.kernel.c2r.reach :as reach]
+            [arbace.repr.c.host :as host]
+            [arbace.string :as str]))
+
+(def ^:private names ["types" "uses" "scope" "scope-order" "objects" "removed"])
+(def ^:private apart "Files judged each alone, not in the linked object: kernel-btf-read-1226, orc-cures-1228." ["forms" "results"])
+(def ^:private options ["-std=gnu11"])
+(def ^:private features ["--btf_features=encode_force,var,float,enum64,decl_tag,type_tag,optimized_func,consistent_func" "--btf_features=layout"])
+
+(defn- shown [ds] (vec (sort (map (fn [[k n what a b]] (str/join "|" [(name k) n (name what) (or a "") (or b "")])) ds))))
+
+(defn- command! [& cmd]
+  (let [p (.start (doto (ProcessBuilder. ^java.util.List (vec cmd)) (.inheritIO)))] (when-not (zero? (.waitFor p)) (throw (ex-info (str/join " " cmd) {})))))
+
+(defn- made [h dir tmp facts n whole?] (cbtf/unit-btf (cbtf/read-unit h options dir (str dir "/" n ".c") tmp whole?) facts))
+
+(def ^:private faults
+  "Each rule left out, and a file whose BTF must differ then."
+  {:typedef-name "types" :casts "uses" :base-types "removed" :function-name "scope" :taken "scope-order" :declared-array "objects" :removed "removed" :acts "removed"
+   :results "forms" :no-prototype "forms" :array-pointer "forms" :array-typedef "forms" :enum-sign "forms" :empty-percpu "forms" :percpu-sections "forms" :declared-words "forms" :index-quals "forms" :unaligned "results"})
+
+(def ^:private cut-faults "The same of the reduction's own rules (arbace.kernel.c2r.reach)." {"reach-braced" "forms" "reach-literal" "forms"})
+
+(defn- refused "The class of what F is refused by, or nil." [f] (try (f) nil (catch arbace.lang.ExceptionInfo e (:btf/refused (ex-data e)))))
+
+(defn- read-rows
+  "The reader on bytes that are no BTF, one wrong word each: a refusal by name, never a type."
+  [^bytes b say]
+  (let [with (fn [n at v] (let [^bytes c (aclone b)] (.putInt (doto (java.nio.ByteBuffer/wrap c) (.order java.nio.ByteOrder/LITTLE_ENDIAN)) (int at) (int v)) [n c]))
+        word (fn [at] (.getInt (doto (java.nio.ByteBuffer/wrap b) (.order java.nio.ByteOrder/LITTLE_ENDIAN)) (int at)))]
+    (doseq [[[n c] cls] [[["cut short" (java.util.Arrays/copyOf b (- (alength b) 5))] :header] [(with "big-endian" 0 0x00019feb) :magic] [(with "a header past the end" 4 0x7fffffff) :header]
+                         [(with "types that end within one" 12 (- (long (word 12)) 4)) :header] [(with "strings without their last zero" 20 (dec (long (word 20)))) :string]
+                         [(with "a kind unknown" 36 (bit-shift-left 25 24)) :kind] [(with "a name past the strings" 32 0x7000000) :string] [(with "a type that is not there" 40 0xffffff) :reference]]]
+      (say (str "read: " n ": refused") (= cls (refused #(btf/read-btf c)))))))
+
+(defn- parts-rows
+  "The merge by parts: the second unit only declares x, of which the first and the third have a definition each; the first two alone would join them."
+  [say]
+  (let [int4 {:k :int :name "i4" :size 4 :enc 1 :offset 0 :bits 32}
+        x (fn [m] [int4 {:k :struct :name "x" :size 4 :members [{:name m :type 1 :at 0}]} {:k :ptr :type 2} {:k :var :name m :type 3 :linkage 1}])
+        us [(x "a") [{:k :fwd :name "x" :union false} {:k :ptr :type 1} {:k :struct :name "holder" :size 8 :members [{:name "p" :type 2 :at 0}]}] (x "b") (x "a")]
+        made (atom {}) keep (fn [k make] (or (@made k) (let [ts (make)] (swap! made assoc k ts) ts)))]
+    (doseq [w [1 2 3 4]] (reset! made {})
+      (say (str "merge: by parts of " w ", as at once") (= (btf/dedup us) (btf/by-parts (count us) (partial nth us) w keep))))
+    (say "control: a part that does not know the names of several definitions joins what the whole keeps apart"
+         (not= (btf/dedup us) (btf/dedup [(btf/dedup (subvec us 0 2)) (btf/dedup (subvec us 2))])))))
+
+(defn- linked-rows
+  "The functions of two units a link leaves one place for, by the objects' symbols: [NAME BINDING CLONE]."
+  [say]
+  (let [unit (fn [& fs] (into [{:k :func-proto :type 0 :params []}] (for [f fs] {:k :func :name f :type 1 :linkage 0})))
+        left (fn [& symbols] (mapv (fn [ts] (vec (keep #(when (= :func (:k %)) (:name %)) ts))) (btf/linked [(unit "f" "g") (unit "f" "h")] symbols)))]
+    (say "link: a clone and the parts cut off it are one place" (= [["f" "g"] ["f" "h"]] (left [["f" 0 "isra.0"] ["f" 0 "isra.0.cold"] ["f" 0 "part.0"] ["g" 0 nil] ["g" 0 "cold"]] [["h" 0 "constprop.0"] ["h" 0 "constprop.0.cold"]])))
+    (say "link: two clones are two places, and the name goes" (= [["g"] ["h"]] (left [["f" 0 "isra.0"] ["f" 0 "constprop.0"] ["g" 0 nil]] [["h" 0 nil]])))
+    (say "link: static in two units, the name goes; of a weak one and a strong one the strong stays" (= [[["g"] ["h"]] [["g"] ["f" "h"]]] [(left [["f" 0 nil] ["g" 0 nil]] [["f" 0 nil] ["h" 0 nil]]) (left [["f" 2 nil] ["g" 0 nil]] [["f" 1 nil] ["h" 0 nil]])]))))
+
+(defn- leave-rows
+  "What goes with a function that is taken out: the tags on it, no tag of another's; and that nothing else is lost or moved (orc-cures-1228)."
+  [say]
+  (let [void {:k :func-proto :type 0 :params []} tag (fn [nm on at] {:k :decl-tag :name nm :type on :component at :attr false})
+        ;; aa stands before f, whose tags fell to it; the last structure, its section and its tag stand behind what goes
+        ts [{:k :int :name "i4" :size 4 :enc 1 :offset 0 :bits 32} void {:k :func-proto :type 1 :params [["x" 1]]} {:k :func :name "aa" :type 2 :linkage 0} {:k :func :name "f" :type 3 :linkage 0}
+            (tag "bpf_kfunc" 5 -1) (tag "nullable" 5 0) {:k :func :name "g" :type 2 :linkage 0} (tag "bpf_kfunc" 8 -1) {:k :var :name "v" :type 1 :linkage 0}
+            {:k :datasec :name ".data..percpu" :size 4 :vars [[10 0 4]]} {:k :struct :name "s" :size 4 :flag false :members [{:name "m" :type 1 :at 0 :width 0}]} (tag "kept" 12 0)]
+        text (fn [ts] (set (map #(nth % 2) (btf/definitions {:types ts})))) kept (fn [] (btf/at-one-address ts [["aa" 1 nil] ["g" 1 nil]]))
+        want (disj (text ts) "func f 0 (x: int i4) -> int i4" "(x: int i4) -> int i4" "tag \"bpf_kfunc\" -1 on func f" "tag \"nullable\" 0 on func f")]
+    (say "merge: a function that goes takes its tags and its prototype with it, and nothing else moves" (and (= 4 (- (count ts) (count want))) (= [want (- (count ts) 4)] [(text (kept)) (count (kept))])))
+    (say "control tags-stay: a tag of the function that went is on another" (contains? (text (binding [btf/*fault* :tags-stay] (kept))) "tag \"nullable\" 0 on func aa"))
+    (say "merge: a type that goes while something other than a tag names it is refused" (= :reference (refused #((deref #'btf/leave) (conj ts {:k :ptr :type 5}) #{5} nil))))
+    (doseq [[what cls t] [["an array of 2^32 elements" :size {:k :array :type 1 :index 1 :n 0x100000000}] ["a structure of 2^32 bytes and 4" :size {:k :struct :name "h" :size 0x100000004 :members []}]
+                          ["a member at bit 2^35" :size {:k :struct :name "h" :size 8 :members [{:name "b" :type 1 :at 0x800000000 :width 0}]}]
+                          ["a variable at 2^32 of its section" :size {:k :datasec :name "d" :size 8 :vars [[1 0x100000000 4]]}]]
+            :let [f #(btf/write-btf {:types [(first ts) t]})]]
+      (say (str "write: " what " is refused") (= cls (refused f)))
+      (say (str "control narrow: " what " is written, cut") (nil? (refused #(binding [btf/*fault* :narrow] (f))))))
+    (let [many (fn [n] {:types [{:k :ptr :type 0}] :base {:count n :strings-size 0 :names []}})]
+      (say "write: more types than BTF has numbers for are refused, as many are not" (= [:most nil] [(refused #(btf/write-btf (many 0xfffff))) (refused #(btf/write-btf (many 0xffffe)))]))
+      (say "control most: they are written" (nil? (refused #(binding [btf/*fault* :most] (btf/write-btf (many 0xfffff)))))))))
+
+(defn- split-rows
+  "A module's types over the kernel's: x is the base's, y the base only declares and the module defines, z the module only declares."
+  [say]
+  (let [int4 {:k :int :name "i4" :size 4 :enc 1 :offset 0 :bits 32} struct4 (fn [n m] {:k :struct :name n :size 4 :members [{:name m :type 1 :at 0}]})
+        read (fn [ts] (btf/read-btf (btf/write-btf {:types ts})))
+        base (read [int4 (struct4 "x" "a") {:k :fwd :name "y" :union false} {:k :ptr :type 3} (struct4 "z" "a")])
+        units [(:types (read [int4 (struct4 "x" "a") {:k :ptr :type 2} (struct4 "y" "own") {:k :ptr :type 4} {:k :fwd :name "z" :union false} {:k :ptr :type 6}]))]
+        ts (btf/split (:types base) units) nb (count (:types base)) b (btf/write-btf {:types ts :base base}) again (btf/read-btf b base)
+        to (fn [n] (count (filter #(and (= :ptr (:k %)) (= n (:type %))) ts)))]
+    (say "split: the module's own types alone, a reference to the base's by the base's number" (= [1 1 {:ptr 3 :struct 1}] [(to 2) (to 5) (frequencies (map :k ts))]))
+    (say "split: what the base only declares and the module defines is the module's own" (= [0 1] [(to 3) (to (+ nb 1 (count (take-while #(not= "y" (:name %)) ts))))]))
+    (say "split: written over the base's strings and read over the base, the same" (and (= ts (:types again)) (java.util.Arrays/equals b (btf/write-btf again))))
+    (say "control: the base's strings are not written again" (< (alength b) (alength (btf/write-btf {:types ts}))))
+    (say "control: a base with one definition twice is refused" (= :base (refused #(btf/split (conj (:types base) (first (:types base))) units))))))
+
+(defn- percpu-rows
+  "Units with per-CPU variables merged: one section, with the places the link gave."
+  [say]
+  (let [unit (fn [size nm] [{:k :int :name (str "i" size) :size size :enc 1 :offset 0 :bits (* 8 (long size))} {:k :var :name nm :type 1 :linkage 1} {:k :var :name "same" :type 1 :linkage 0}
+                            {:k :datasec :name ".data..percpu" :size (* 2 (long size)) :vars [[2 0 size] [3 size size]]}])
+        ts (btf/dedup [(unit 4 "a") (unit 4 "b")])
+        text (fn [ts] (set (for [[k _ x] (btf/definitions {:types ts}) :when (= k :datasec)] x)))]
+    (say "merge: per-CPU variables where the link has them, a static one of two units twice"
+         (= #{"section .data..percpu 32 {var same 0 int i4 0 4; var a 1 int i4 8 4; var same 0 int i4 16 4; var b 1 int i4 28 4}"}
+            (set (map #(str/replace % #"var (\w+) (\d+) (\d+)" (fn [[_ n o z]] (str "var " n " " (if (= n "same") 0 1) " int i4 " o " " z)))
+                      (text (btf/placed ts [["b" 28 4] ["a" 8 4] ["same" 0 4] ["same" 16 4]]))))))
+    (say "merge: a variable a type of its own for each place" (= 4 (count (filter #(= :var (:k %)) (btf/placed ts [["b" 28 4] ["a" 8 4] ["same" 0 4] ["same" 16 4]])))))
+    (say "merge: units without per-CPU variables get no section from the link" (= #{} (text (btf/placed [{:k :int :name "i4" :size 4 :enc 1 :offset 0 :bits 32}] [["a" 8 4]]))))
+    (say "control: per-CPU variables of two units without the link are refused" (= :percpu (refused #(btf/placed ts nil))))
+    (say "control: one the link has not is refused" (= :percpu (refused #(btf/placed ts [["a" 8 4] ["same" 0 4]]))))
+    (say "write: a member beside bit-fields past 24 bits is refused"
+         (= :offset (refused #(btf/write-btf {:types [{:k :struct :name "s" :size 8388608 :flag true :members [{:name "m" :type 0 :at 0x1000000 :width 3}]}]}))))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the link: an object with a section .BTF_ids of our own, as include/linux/btf_ids.h lays it out
+
+(def ^:private link-types
+  [{:k :ptr :type 0} {:k :struct :name "bpf_prog_aux" :size 0 :flag false :members []} {:k :ptr :type 2} {:k :int :name "int" :size 4 :enc 1 :offset 0 :bits 32}
+   {:k :func-proto :type 4 :params [["a" 1] ["aux" 3]]} {:k :func :name "k_implicit" :linkage 0 :type 5}
+   {:k :func-proto :type 1 :params [["m" 1] ["at" 1]]} {:k :func :name "k_arena" :linkage 0 :type 7}
+   {:k :func-proto :type 0 :params []} {:k :func :name "k_fast" :linkage 0 :type 9} {:k :func :name "hook" :linkage 0 :type 9}])
+
+(defn- ids-object [^String path]
+  (let [w (java.io.ByteArrayOutputStream.) at (volatile! 0)
+        word (fn [n] (dotimes [i 4] (.write w (int (bit-and 0xff (bit-shift-right (long n) (* 8 i)))))) (let [a @at] (vswap! at + 4) a))
+        ys (java.util.ArrayList.) sym (fn [nm at size] (.add ys {:name nm :value at :size size :bind elf/STB_LOCAL :type 0 :other 0 :shndx 0 :key nm}))
+        set8 (fn [nm flags fs] (sym (str "__BTF_ID__set8__" nm) (word 0) (+ 8 (* 8 (count fs)))) (word flags)
+               (doseq [[f n fl] fs] (sym (str "__BTF_ID__func__" f "__" n) (word 0) 4) (word fl)))]
+    (set8 "kfuncs" 1 [["k_implicit" 1 (bit-shift-left 1 16)] ["k_fast" 2 (bit-shift-left 1 12)] ["k_arena" 3 (bit-or (bit-shift-left 1 13) (bit-shift-left 1 15))]])
+    (set8 "hooks" 0 [["hook" 4 0]])
+    (sym "__BTF_ID__set__few" (word 0) 12)
+    (sym "__BTF_ID__func__hook__5" (word 0) 4) (sym "__BTF_ID__struct__bpf_prog_aux__6" (word 0) 4)
+    (sym "__BTF_ID__struct__nowhere__7" (word 0) 4)
+    (with-open [o (java.io.FileOutputStream. path)]
+      (.write o (elf/write-object {:sections [{:name ".BTF_ids" :type 1 :flags 2 :align 4 :data (.toByteArray w)}] :symbols (vec ys)})))))
+
+(defn- words [^bytes b] (let [bb (doto (java.nio.ByteBuffer/wrap b) (.order java.nio.ByteOrder/LITTLE_ENDIAN))] (vec (for [i (range (quot (alength b) 4))] (.getInt bb (int (* 4 (long i))))))))
+
+(defn- link-rows [tmp say]
+  (let [f (str tmp "/ids.o") _ (ids-object f)
+        flags (btf/kfunc-flags f) ts (btf/kfuncs link-types flags)
+        text (fn [nm] (set (for [[k n x] (btf/definitions {:types ts}) :when (= n nm)] x)))
+        n (fn [k nm] (inc (long (first (keep-indexed (fn [i t] (when (and (= k (:k t)) (= nm (:name t))) i)) ts)))))
+        at-type (fn [i] (nth ts (dec (long i))))
+        {:keys [bytes missing]} (btf/resolve-ids f ts)
+        kf (sort [[(n :func "k_implicit") (bit-shift-left 1 16)] [(n :func "k_fast") (bit-shift-left 1 12)] [(n :func "k_arena") 40960]])]
+    (say "link: the kfuncs of the sets that say so" (= #{"k_implicit" "k_fast" "k_arena"} (set (keys flags))))
+    (say "link: a tag on each, bpf_fastcall by its flag"
+         (= {"bpf_kfunc" 3 "bpf_fastcall" 1} (frequencies (map :name (filter #(= :decl-tag (:k %)) ts)))))
+    (let [again (fn [] (frequencies (map :name (filter #(= :decl-tag (:k %)) (btf/kfuncs ts (dissoc flags "k_implicit"))))))]
+      (say "link: over a table that has the tags none comes twice" (= {"bpf_kfunc" 3 "bpf_fastcall" 1} (again)))
+      (say "control tags-twice: two more, and one" (= {"bpf_kfunc" 5 "bpf_fastcall" 2} (binding [btf/*fault* :tags-twice] (again)))))
+    (say "link: implicit arguments: the function without them, and NAME_impl with them"
+         (= [1 2] (mapv #(count (:params (at-type (:type (at-type (n :func %)))))) ["k_implicit" "k_implicit_impl"])))
+    (say "link: an arena's pointers" (= 2 (count (re-seq #"address_space\(1\)" (str (first (text "k_arena")))))))
+    (say "link: a set8's count, flags and pairs, a set's count and ids, a name without a type 0 and told"
+         (= [(concat [3 1] (apply concat kf) [1 0 (n :func "hook") 0] [2] (sort [(n :func "hook") (n :struct "bpf_prog_aux")]) [0]) ["struct nowhere"]] [(words bytes) missing]))
+    (with-open [o (java.io.RandomAccessFile. f "rw")] (.seek o (+ 64 8)) (.write o 7))
+    (say "control: a section with its ids already is refused" (try (btf/kfunc-flags f) false (catch arbace.lang.ExceptionInfo e (= :resolved (:btf/refused (ex-data e))))))))
+
+(defn -main [verb root tmp & [gcc pahole ld]]
+  (let [dir (str root "/test/core/kernel/btf") at (fn [n x] (str dir "/" n x)) h (host/load-host (str root "/test/c/host")) bad (volatile! 0)
+        say (fn [what ok] (println (str (if ok "ok" "FAIL") "\t" what)) (when-not ok (vswap! bad inc)))]
+    (.mkdirs (java.io.File. ^String tmp))
+    (if (= verb "record")
+      (let [o (fn [n] (str tmp "/" n ".o"))
+            pahole! (fn [out in] (apply command! pahole "-J" (concat features [(str "--btf_encode_detached=" out) in])))]
+        (doseq [n (concat names apart)] (command! gcc "-std=gnu11" "-O2" "-gdwarf-5" "-w" "-c" (at n ".c") "-o" (o n)) (pahole! (at n ".btf") (o n)))
+        (apply command! ld "-r" "-o" (o "all") (map o names)) (pahole! (at "all" ".btf") (o "all"))
+        (spit (at "units" ".edn")
+              (str ";; What gcc's object of each file defines, and where our BTF of it is not pahole's: written by `record` (test/core/kernel/btf_check.ae)\n{"
+                   (str/join "\n " (for [n (concat names apart) :let [facts (cbtf/object-facts (o n))]]
+                                     (str (pr-str n) " " (pr-str (into (sorted-map) (assoc (update-vals facts #(vec (sort %)))
+                                                                                          :differs (shown (:differences (btf/compare-btf (made h dir tmp facts n false) (btf/read-any (at n ".btf")))))))))))
+                   "}\n")))
+      (let [units (read-string (slurp (at "units" ".edn")))
+            facts (fn [n] (-> (units n) (update :functions set) (update :objects set)))
+            against (fn [n b] (shown (:differences (btf/compare-btf b (btf/read-any (at n ".btf"))))))]
+        (doseq [n (concat names apart) :let [b (java.nio.file.Files/readAllBytes (.toPath (java.io.File. ^String (at n ".btf"))))]]
+          (say (str n ": pahole's bytes read and written") (java.util.Arrays/equals ^bytes b ^bytes (btf/write-btf (btf/read-btf b))))
+          (say (str n ": the BTF of the C text, reduced to what its types come from") (= (:differs (units n)) (against n (made h dir tmp (facts n) n false))))
+          (say (str n ": of the whole text") (= (:differs (units n)) (against n (made h dir tmp (facts n) n true)))))
+        (doseq [[fault n] (sort faults)]
+          (say (str "control " (name fault) ": " n " differs") (not= (:differs (units n)) (binding [cbtf/*fault* fault] (against n (made h dir tmp (facts n) n false))))))
+        (let [made (made h dir tmp (facts "results") "results" false) said (into {} (map (fn [[w ns]] [(keyword (re-find #"memory|text|per-CPU" w)) ns])) (cbtf/told made))]
+          (say "results: what is left out is told: functions with a result in memory, a per-CPU variable of a function"
+               (= {:memory ["result_beside" "result_late" "result_long" "result_shared"] :per-CPU ["deep" "hidden"]} (update (dissoc said :text) :per-CPU (fn [ns] (mapv #(first (str/split % #"\.")) ns))))))
+        (doseq [[fault n] (sort cut-faults)]
+          (say (str "control " fault ": " n " differs") (not= (:differs (units n)) (with-redefs-fn {#'reach/fault fault} #(against n (made h dir tmp (facts n) n false))))))
+        (doseq [[n text] [["_Atomic" "_Atomic int a;"] ["a type tag" "int __attribute__((btf_type_tag(\"t\"))) *p;"] ["a declaration's tag" "int __attribute__((__used__, __btf_decl_tag__ ( \"t\"))) a;"]] :let [f (java.io.File. ^String tmp "refused.c")]]
+          (spit f (str text "\n"))
+          (say (str n ": refused by name") (= :type (refused #(made h tmp tmp nil "refused" false)))))
+        (read-rows (java.nio.file.Files/readAllBytes (.toPath (java.io.File. ^String (at "types" ".btf")))) say)
+        (parts-rows say)
+        (linked-rows say)
+        (leave-rows say)
+        (split-rows say)
+        (percpu-rows say)
+        (let [us (mapv #(:types (btf/read-any (at % ".btf"))) names) all (btf/read-any (at "all" ".btf"))]
+          (say "merge: the units' types as one, as pahole's of the linked object" (empty? (:differences (btf/compare-btf {:types (btf/dedup us)} all))))
+          (say "control: the units' types beside each other are not" (seq (:differences (btf/compare-btf {:types (btf/dedup (subvec us 1))} all)))))
+        (link-rows tmp say)
+        (println (if (zero? (long @bad)) "btf-check: ok" (str "btf-check: " @bad " FAILED")))))
+    (shutdown-agents) (System/exit (if (zero? (long @bad)) 0 1))))

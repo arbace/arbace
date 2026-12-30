@@ -2,7 +2,7 @@
    run must equal ci's. Every function here holds an asm statement whose template is empty, the only asm ci's builder takes
    (build.ae's empty-asm? and lower-asm): an optimization barrier runs nothing, and an output tied to an input is the
    assignment lower-asm makes of it, and a read-write operand of effects evaluates them (gcc's torture tests' shapes:
-   bitfld-5, pr49390, pr65053-2, pr84524, 990130-1, pr85156). Machine before 803 (the ladder's M, mach.asm), plain after: the
+   bitfld-5, pr49390, pr65053-2, pr84524). Machine before 803 (the ladder's M, mach.asm), plain after: the
    asm prints as nothing, its lowered statements as any other. */
 #include <stdio.h>
 
@@ -42,15 +42,16 @@ static unsigned in_only(unsigned u) {
   return u ^ 5u;
 }
 
-/* a read-write operand of effects (990130-1): lower-asm evaluates *ptr() once, an lvalue as a statement whose call and read
-   the plain function keeps; and __builtin_expect's second argument evaluated, its value not used (pr85156's z++) */
-static int dummy;
-static int *ptr(void) { ++calls; return &dummy; }
+/* a read-write operand of effects (peg moves along the array): lower-asm evaluates peg()[1] once, an lvalue as a statement whose call and read
+   the plain function keeps; and __builtin_expect's second argument evaluated (spare's addition), its value not used */
+static int pegs[3];
+static int *peg(void) { return pegs + (calls++ & 1); }
 
-static int effects(int z) {
-  asm("" : "+r"(*ptr()));
-  if (__builtin_expect(dummy == 0, z++)) return z * 10;
-  return z;
+static int effects(int asked) {
+  int spare = 0;
+  asm volatile("" : "+m"(peg()[1]));
+  long got = __builtin_expect(asked * 5L - pegs[1], spare += asked + 1);
+  return (int) got * 100 + spare;
 }
 
 struct bf { unsigned a : 3, b : 5; };

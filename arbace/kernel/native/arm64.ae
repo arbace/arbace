@@ -470,7 +470,8 @@
   (let [signed (#{'ci/SDiv 'ci/SRem} h)
         rem? (#{'ci/SRem 'ci/URem} h)
         ;; a constant divisor neither 0 nor -1, with the allocator: no trap to test for (§32)
-        safe (and (regs?) (:c b) (if signed (not (#{0 -1} (signed-at (:c b) (:c z)))) (not (zero? (bit-and (long (:c b)) (long (:c z)))))))
+        safe (or (:no-div-trap *exe*) ; (an object's, as gcc's: A64's division by 0 gives 0, and nothing is tested)
+                 (and (regs?) (:c b) (if signed (not (#{0 -1} (signed-at (:c b) (:c z)))) (not (zero? (bit-and (long (:c b)) (long (:c z))))))))
         ra (reg! a) rb (reg! b)
         own (fn [[r o]] (if o r (let [n (alloc!)] (ins! (list 'mov (X n) (X r))) n)))
         x (own ra) y (own rb)
@@ -757,25 +758,33 @@
 
 (defn- gen-move!
   "crt's Move (memmove) of the constant n bytes from s to d: inline when both ranges are inside a window and do not overlap
-  backwards (a forward copy is memmove's when d <= s or the ranges are apart), else the operation's evaluator step."
+  backwards (a forward copy is memmove's when d <= s or the ranges are apart), else the operation's evaluator step. In an
+  executable up to rt-inline bytes, as amd64's (a small structure in whole words, as gcc's: another processor sees no half of
+  one, kread2-1226), the first 16 all read before one is written; ranges that overlap, and more, are the runtime's."
   [d s n]
   (when-not (or (:c n) *exe*) (refuse "native" nil "a copy of a size not constant"))
   (let [nv n n (:c n)]
     (cond
-      (and *exe* (or (nil? n) (> n 1))) (if (and n (zero? n)) (do (done! d) (done! s)) (rt-args! "rt.memmove" d s nv))
+      (and *exe* (or (nil? n) (> n rt-inline) (and (> n 1) (= "copy-bytes" (:fault *exe*))))) (rt-args! "rt.memmove" d s nv)
       (zero? n) (do (done! d) (done! s))
+      (and *exe* (<= n 16))
+      (let [[dr down] (reg! d) [sr sown] (reg! s) t1 (alloc!) t2 (alloc!)
+            ps (map (fn [[i w] t] [i w t]) (mapcat (fn [[i w]] (if (= w 16) [[i 8] [(+ (long i) 8) 8]] [[i w]])) (chunks n)) [t1 t2 16 17])]
+        (doseq [[i w t] ps] (ins! (list (ld-of w) (width-reg w t) (mem (X sr) (imm i)))))
+        (doseq [[i w t] ps] (ins! (list (st-of w) (width-reg w t) (mem (X dr) (imm i)))))
+        (release! t1) (release! t2) (when down (release! dr)) (when sown (release! sr)))
       (> n max-inline) (do (done! d) (done! s) (b! (slow-label!)))
       :else
       (let [[dr down] (reg! d) [sr sown] (reg! s)
             hs (host-range! sr n false)
             hd (host-range! dr n true)
-            t1 (alloc!) t2 (alloc!)]
+            t1 (alloc!) t2 (alloc!) over (when *exe* (label!)) end (when *exe* (label!))]
         (when (> n 1)
           ;; 1 <= hd - hs <= n-1: the ranges overlap with the destination after the source
           (ins! (list 'sub (X 16) (X hd) (X hs)))
           (ins! (list 'sub (X 16) (X 16) (imm 1)))
           (ins! (list 'cmp (X 16) (imm (dec n))))
-          (bcond! "lo" (slow-label!)))
+          (bcond! "lo" (or over (slow-label!))))
         (far-chunks! n [hs hd]
           (fn [i w]
             (if (= w 16)
@@ -783,6 +792,10 @@
                   (ins! (list 'stp (X t1) (X t2) (mem (X hd) (imm i)))))
               (do (ins! (list (ld-of w) (width-reg w t1) (mem (X hs) (imm i))))
                   (ins! (list (st-of w) (width-reg w t1) (mem (X hd) (imm i))))))))
+        (when *exe*
+          (b! end) (deflabel! over)
+          (rt-args! "rt.memmove" {:r hd} {:r hs} {:c n})
+          (deflabel! end))
         (doseq [r [t1 t2 hs hd]] (release! r))
         (when down (release! dr)) (when sown (release! sr))))))
 
@@ -1302,14 +1315,16 @@
     ;; remainder of the dividend's sign, signed MIN / -1 wrapped to MIN by fix!) on the magnitudes: a divisor below 2^32 by
     ;; three udivs of 64 by 32 bits (the dividend's high limb, then its low limb's halves, each with the remainder before),
     ;; one of 2^32 or more by one udiv when the dividend's magnitude is below 2^64; a divisor of 0 (the step raises crt's
-    ;; SIGFPE), or of 2^64 or more, or of 2^32 or more with a dividend of 2^64 or more, the operation's step
+    ;; SIGFPE), or of 2^64 or more, or of 2^32 or more with a dividend of 2^64 or more, the operation's step. An executable
+    ;; and an object have no step: there the general case is a loop, a bit of the quotient a turn (knative-1226; the fault
+    ;; kread2-1226's: it was their stop), and in an object a divisor of 0 stops nothing (:no-div-trap)
     (let [[tx a b] as t (wt tx e env)
           _ (wcheck! t true (str "a division " h))
           rem? (= h 'ci/WRem)
           sg (:signed t)
           va (wown! (wreg! (gen a e env) t)) vb (wown! (wreg! (gen b e env) t))
           [alo ahi] (:w va) [blo bhi] (:w vb)
-          slow (slow-label!)
+          far (if *exe* (label!) (slow-label!))
           s (when sg (alloc!))
           abs! (fn [lo hi]
                  (let [pos (label!)]
@@ -1324,8 +1339,8 @@
         (when-not rem? (ins! (list 'eor (X s) (X s) (X (or bhi blo)))))
         (abs! alo ahi)
         (abs! blo bhi))
-      (when bhi (cbnz! bhi slow))
-      (cbz! blo slow)
+      (when bhi (cbnz! bhi far))
+      (when-not (:no-div-trap *exe*) (cbz! blo (slow-label!)))
       (if-not ahi
         ;; one limb: the magnitudes below 2^64
         (let [q (alloc!)]
@@ -1334,7 +1349,7 @@
             (ins! (list 'msub (X alo) (X q) (X blo) (X alo)))
             (ins! (list 'mov (X alo) (X q))))
           (release! q))
-        (let [qh (alloc!) r (alloc!) big (label!) done (label!)]
+        (let [qh (alloc!) r (alloc!) big (label!) done (label!) end (label!)]
           (ins! (list 'lsr (X 16) (X blo) (imm 32)))
           (cbnz! 16 big)
           ;; d below 2^32: qh = ahi / d, then (r:alo's high half) / d and (r:alo's low half) / d, each below 2^64
@@ -1354,7 +1369,7 @@
           (b! done)
           ;; d of 2^32 or more: the dividend below 2^64, or the step
           (deflabel! big)
-          (cbnz! ahi slow)
+          (cbnz! ahi far)
           (ins! (list 'udiv (X 17) (X alo) (X blo)))
           (ins! (list 'msub (X r) (X 17) (X blo) (X alo)))
           (ins! (list 'mov (X alo) (X 17)))
@@ -1362,6 +1377,27 @@
           (when rem?
             (ins! (list 'mov (X alo) (X r)))
             (ins! (list 'movz (X ahi) (imm 0))))
+          (when *exe*
+            (b! end)
+            ;; (qh:r) the remainder so far, of the dividend's bits taken, 127 at most before a turn, so none leaves it: the next
+            ;; one into it, d taken from it where it holds d, a bit of the quotient then into the place the dividend's left
+            (deflabel! far)
+            (let [turn (label!) less (label!) next (label!)]
+              (ins! (list 'movz (X r) (imm 0))) (ins! (list 'movz (X qh) (imm 0))) (ins! (list 'movz (X 16) (imm (if (= "wdiv-short" (:fault *exe*)) 127 128))))
+              (deflabel! turn)
+              (ins! (list 'adds (X alo) (X alo) (X alo))) (ins! (list 'adcs (X ahi) (X ahi) (X ahi)))
+              (ins! (list 'adcs (X r) (X r) (X r))) (ins! (list 'adc (X qh) (X qh) (X qh)))
+              (ins! (list 'subs (X r) (X r) (X blo))) (ins! (list 'sbcs (X qh) (X qh) (X bhi)))
+              (bcond! "lo" less)
+              (ins! (list 'orr (X alo) (X alo) (imm 1)))
+              (b! next)
+              (deflabel! less)
+              (ins! (list 'adds (X r) (X r) (X blo))) (ins! (list 'adc (X qh) (X qh) (X bhi)))
+              (deflabel! next)
+              (ins! (list 'sub (X 16) (X 16) (imm 1)))
+              (cbnz! 16 turn))
+            (when rem? (ins! (list 'mov (X alo) (X r))) (ins! (list 'mov (X ahi) (X qh))))
+            (deflabel! end))
           (release! qh) (release! r)))
       (when (and sg *wdiv-sign*)
         (let [pos (label!)]
@@ -2140,6 +2176,28 @@
           (ins! (list (if (or (zero? i) (not *wcarry*)) m0 mi) (X r1) (X r1) (X r2)))
           (when (= i (dec L)) (mfix! t r1))
           (ins! (list 'str (X r1) (limb-mem kd i)))))
+      ;; crt's Mul modulo 2^(64 L), by columns, three limbs accumulated (x0 a product's upper half); of the last column the low halves alone
+      (= h '.Mul)
+      (let [[_ _ a b] body ka (wk a e) kb (wk b e)]
+        (when (or (= kd ka) (= kd kb)) (refuse "native" nil "a product into its operand's register"))
+        (area! ka kb kd)
+        (loop [c 0 [a0 a1 a2 :as acc] [(alloc!) (alloc!) (alloc!)]]
+          (when (zero? c) (doseq [r acc] (ins! (list 'movz (X r) (imm 0)))))
+          (let [top (= c (dec L))]
+            (doseq [i (range (inc c))]
+              (ins! (list 'ldr (X r1) (limb-mem ka i)))
+              (ins! (list 'ldr (X r2) (limb-mem kb (- c i))))
+              (when-not top (ins! (list 'umulh (X 0) (X r1) (X r2))))
+              (ins! (list 'mul (X r1) (X r1) (X r2)))
+              (ins! (list (if top 'add 'adds) (X a0) (X a0) (X r1)))
+              (when-not top
+                (ins! (list 'adcs (X a1) (X a1) (X 0)))
+                (ins! (list 'adc (X a2) (X a2) '(reg xzr)))))
+            (when top (mfix! t a0))
+            (ins! (list 'str (X a0) (limb-mem kd c)))
+            (if top
+              (doseq [r acc] (release! r))
+              (do (ins! (list 'movz (X a0) (imm 0))) (recur (inc c) [a1 a2 a0]))))))
       ('#{.Neg .Not} h)
       (let [ka (wk (nth body 2) e)]
         (area! ka kd)
@@ -2576,9 +2634,11 @@
         (ins! (list 'add (X t) (X n) (imm 15)))
         (ins! (list 'and (X t) (X t) (imm -16)))
         (ins! (list 'sub (X t) (X sp) (X t)))
-        (ins! (list 'ldr (X 17) (ctx env-lo)))
-        (ins! (list 'cmp (X t) (X 17)))
-        (bcond! "lo" slow)
+        ;; (an object's stack has no lowest address of ours to ask)
+        (when-not (:own-stack *exe*)
+          (ins! (list 'ldr (X 17) (ctx env-lo)))
+          (ins! (list 'cmp (X t) (X 17)))
+          (bcond! "lo" slow))
         (when (= kd 'vlalloc)
           (slot-st! sp (sl :start)) (slot-st! t (sl :end)) (slot-st! t (sl :last)))
         (when *vla-sp* (sp-st! t))

@@ -1,3 +1,3 @@
-struct X { int a; int b; int z[]; };
-struct X x = { .b = 40, .z = {} };
-int main(void) { static struct X s = { .a = 3, .z = {} }; return (x.b != 40) + (x.a != 0) * 2 + (s.a != 3) * 4; }
+struct shelf { char row; long load; short books[]; };
+struct shelf top = {.load = 652, {}}, low = {'c', .load = 7, {}};
+int main(void) { return (top.row != 0) + (top.load != 652) * 2 + (top.books != (short *) (&top + 1)) * 4 + (low.row != 'c') * 8 + (low.load != 7) * 16 + ((char *) low.books - (char *) &low != sizeof low) * 32; }

@@ -1,0 +1,235 @@
+(ns arbace.asm.recorded
+  "A build done again without make, from what it recorded (khost-1226; doc/core/KERNEL-HOST-SURVEY.md §6): kbuild leaves for each file it makes a file
+  .NAME.cmd with the command and the files the compiler read. `graph` makes of them, for one file, what must be made before it; `build` makes all that in another
+  directory, each command as soon as what it needs is there.
+  - A command's needs: the files its record lists, and each word of it that names a file of the build. A file of the build nobody recorded a command of is GIVEN: make wrote
+    it itself; it's copied from the recorded build and named in the outcome. Unless `extra` says that `own` makes it (:made): then `own` is given an empty command.
+  - `own` is asked first who does a command (arbace.asm.kbuild); what it leaves is the shell's.
+  - A command that ends badly ends the build: nothing more is begun, what runs is waited for."
+  (:require [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn refuse [cls what] (throw (ex-info (str what) {:recorded/refused cls})))
+
+(defn plain
+  "The path P seen from the build's directory DIR: without DIR before it, `.` and `x/..` taken out; one that leads out of it stays absolute, or is refused."
+  [^String dir ^String p]
+  (let [p (if (str/starts-with? p (str dir "/")) (subs p (inc (count dir))) p) abs? (str/starts-with? p "/")
+        parts (reduce (fn [acc x] (case x ("" ".") acc ".." (if (or (empty? acc) (= ".." (peek acc))) (conj acc x) (pop acc)) (conj acc x))) [] (str/split p #"/"))]
+    (str (when abs? "/") (str/join "/" parts))))
+
+(defn command
+  "The command in the text of a .cmd file, make's escapes taken off; nil when there is none."
+  [text]
+  (when-let [[_ c] (re-find #"^(?:saved)?cmd_\S+ :=(.*)" text)]
+    (-> (str/trim c) (str/replace "$(pound)" "#") (str/replace "$$" "$"))))
+
+(defn- listed
+  "The files of the build in DIR, and the source, that the record says the compiler read; what make would only look for ($(wildcard ...)) left out, and so is what lies outside: a kernel's
+  build has ten million such lines. And those an assembler's source takes in whole (.incbin), which no compiler lists: a Makefile names them by hand."
+  [^String dir ^String text]
+  (let [[_ src] (re-find #"(?m)^source_\S+ := (\S+)" text) at (.indexOf text "\ndeps_") inside (str dir "/")
+        deps (when-not (neg? at)
+               (loop [i (inc (.indexOf text "\n" (int (inc at)))) acc []] ; the lines behind it that begin with two blanks, each but the last ending in a backslash
+                 (if (or (zero? i) (not (.startsWith text "  " (int i)))) acc
+                     (let [e (.indexOf text "\n" (int i)) end (if (neg? e) (count text) e) c (when (< (+ i 2) end) (.charAt text (+ i 2)))]
+                       (recur (if (neg? e) 0 (inc e))
+                              (if (or (= c \$) (and (= c \/) (not (.startsWith text inside (int (+ i 2)))))) acc
+                                  (conj acc (str/trim (subs text i (if (= \\ (.charAt text (dec end))) (dec end) end))))))))))]
+    (concat (when src [src])
+            (when (and src (str/ends-with? src ".S"))
+              (let [^String p (if (str/starts-with? src "/") src (str dir "/" src)) f (java.io.File. p)] (when (.isFile f) (map second (re-seq #"\.incbin\s+\"([^\"]+)\"" (slurp f))))))
+            deps)))
+
+(defn- cmd-files [^java.io.File d]
+  (mapcat (fn [^java.io.File f] (cond (java.nio.file.Files/isSymbolicLink (.toPath f)) nil (.isDirectory f) (cmd-files f) (re-matches #"\..*\.cmd" (.getName f)) [f])) (.listFiles d)))
+
+(defn read-build
+  "{FILE {:command C :listed [FILE...]}} of every command recorded under DIR, the lists delayed. (A header stands in thousands of the lists: each path is made plain once and kept once, as a string of its own: a piece of a text may hold the whole of it.)"
+  [^String dir]
+  (let [own (fn [^String t] (.toString (StringBuilder. t))) seen (java.util.HashMap.) plain (fn [_ p] (or (.get seen p) (let [q (own (plain dir p))] (.put seen (own p) q) q)))]
+  (into {} (for [^java.io.File f (cmd-files (java.io.File. dir))
+                 :let [text (slurp f) c (command text) nm (.getName f)] :when c]
+             [(plain dir (str (.getParent f) "/" (subs nm 1 (- (count nm) 4)))) {:command (own c) :listed (delay (mapv #(plain dir %) (listed dir (slurp f))))}]))))
+
+(defn words
+  "What may be a file in the command C; in `printf \"P%s \" A B... | xargs` PA, PB..."
+  [c]
+  (let [ws (fn [t] (remove str/blank? (str/split t #"[\s;|&<>\"'()={}]+")))]
+    (concat (ws c) (for [[_ p ns] (re-seq #"printf \"([^\"%\\]*)%s \" ([^;|]*)\| xargs " c) n (ws ns)] (str p n)))))
+
+(defn graph
+  "What GOAL needs in the build RECORDED under DIR: {:needs {FILE #{FILE...}} :given #{FILE...}}. EXTRA says of a file what else it needs, which its command doesn't show, and
+  in what command's doing it is made when it has none of its own (a record may say so too, :with), or what it needs when `own` makes it without one ({:needs [...]}, {:with FILE} or {:made [...]}); NOT-NEEDED, a predicate, takes files out."
+  [^String dir recorded goal extra not-needed?]
+  (let [file? (memoize (fn [^String p] (.isFile (java.io.File. dir p))))]
+    (loop [todo (if (string? goal) [goal] goal) needs {} given #{}]
+      (if-let [t (peek todo)]
+        (let [todo (pop todo) {:keys [with made] more :needs} (extra t) with (or with (:with (recorded t)))]
+          (cond
+            (or (needs t) (given t)) (recur todo needs given)
+            with (recur (conj todo with) (assoc needs t #{with}) given)
+            (recorded t)
+            (let [{c :command l :listed} (recorded t)
+                  ds (into #{} (comp (map #(plain dir %)) (remove #(or (= t %) (= t (:with (extra %))) (= t (:with (recorded %))) (re-find #"^(\.\.)?/" %) (not-needed? %))) (filter #(or (recorded %) (:with (extra %)) (:made (extra %)) (file? %)))) (concat @l more (words c)))]
+              (recur (into todo ds) (assoc needs t ds) given))
+            made (let [ds (into #{} (filter #(or (recorded %) (:made (extra %)) (file? %))) (map #(plain dir %) made))] (recur (into todo ds) (assoc needs t ds) given))
+            (file? t) (recur todo needs (conj given t))
+            :else (refuse :missing (str t ": no recorded command makes it, and the build hasn't it"))))
+        {:needs needs :given given}))))
+
+(defn order
+  "The files of NEEDS, each behind what it needs; a circle is refused."
+  [needs]
+  (loop [left (into {} (for [[t ds] needs] [t (set (filter needs ds))])) acc []]
+    (if (empty? left) acc
+        (let [now (sort (for [[t ds] left :when (empty? ds)] t))]
+          (when (empty? now) (refuse :circle (str "files that need each other: " (str/join " " (take 5 (sort (keys left)))))))
+          (recur (into {} (for [[t ds] (reduce dissoc left now)] [t (reduce disj ds now)])) (into acc now))))))
+
+(defn record-path "Where the record of FILE's command stands, seen from the build." [^String file] (let [i (inc (.lastIndexOf file "/"))] (str (subs file 0 i) "." (subs file i) ".cmd")))
+
+(defn- list-of "The text of the list that DIR's build kept of what the compiler read for FILE: its record's, or the list the preprocessor wrote where nobody made a record of it; nil when there is none."
+  [^String dir ^String file]
+  (let [r (str dir "/" (record-path file))] (some (fn [^String p] (when (.isFile (java.io.File. p)) (slurp p))) [r (str (subs r 0 (- (count r) 4)) ".d")])))
+
+(defn- sources
+  "[PATH LISTED?] of each file of the source tree TREE that the TEXT names, its path seen from TREE; LISTED? where it stands behind AT, in the compiler's list, and not in a command's words, which may name what is no file. DIR, where the tree holds the build, isn't of the tree; it names it by `../` then."
+  [^String text ^String tree ^String dir at]
+  (let [own (when (str/starts-with? dir (str tree "/")) (subs dir (inc (count tree)))) up (when own (str/join (repeat (count (str/split own #"/")) "../")))
+        end? #{\space \newline \tab \\ \" \' \; \) \( \< \> \| \, \:}
+        scan (fn [^String needle free?]
+               (loop [i (.indexOf text needle) acc []]
+                 (if (neg? i) acc
+                     (let [b (+ i (count needle)) e (long (loop [k b] (if (or (>= k (count text)) (end? (.charAt text k))) k (recur (inc k))))) p (subs text b e)
+                           ok (and (pos? (count p)) (or (not free?) (zero? i) (not (re-matches #"[\w./-]" (str (.charAt text (dec i)))))) (not (and own (or (= p own) (str/starts-with? p (str own "/"))))))]
+                       (recur (.indexOf text needle (int (max e (inc i)))) (if ok (conj acc [p (> i (long at))]) acc))))))]
+    (concat (scan (str tree "/") false) (when up (scan up true)))))
+
+(defn touched
+  "The first file of the source tree that FILE was made of and that isn't now as it was then, or nil: one written after FILE was, as make has it, or one that is gone. C: FILE's command. LISTS: the directories of the builds, the first
+  that has a list of what the compiler read is asked. WAS: the tree's names in those lists, SRC the tree now: where that is another, the two files must be the same. MADE: the file whose time says when FILE was made.
+  A time is all that is asked: a source put there with an older one (cp -p) isn't seen, nor is a header read by a compiler that kept no list. What stands outside the tree (the compiler's own headers) isn't looked at."
+  [{:keys [lists was ^String src ^java.io.File made]} file c]
+  (let [then (.lastModified made) ^String text (some #(list-of % file) lists) dir (or (first lists) "") file? (fn [^String p] (.isFile (java.io.File. p)))
+        ;; (in a record the source and the list stand behind the command; the other kind is a list and no more)
+        at (cond (nil? text) 0 (re-find #"^(saved)?cmd_" text) (let [i (.indexOf text "\nsource_")] (if (neg? i) (count text) i)) :else -1)
+        seen (java.util.HashSet.)
+        ;; what an assembler's source takes in whole is in no list
+        taken (fn [tree p] (when (str/ends-with? p ".S") (let [f (str tree "/" p)] (when (file? f) (for [[_ n] (re-seq #"\.incbin\s+\"([^\"/][^\"]*)\"" (slurp f)) :when (file? (str tree "/" n))] [n true])))))
+        bad (fn [^String tree [^String p listed?]]
+              (when (.add seen (str tree "/" p))
+                (let [f (java.io.File. (str tree "/" p))]
+                  (cond (.isDirectory f) nil
+                        (not (.isFile f)) (when listed? p)
+                        (> (.lastModified f) then) p
+                        (= tree src) nil
+                        :else (let [g (java.io.File. (str src "/" p))] (when-not (and (.isFile g) (or (= (.getCanonicalPath f) (.getCanonicalPath g)) (java.util.Arrays/equals (java.nio.file.Files/readAllBytes (.toPath f)) (java.nio.file.Files/readAllBytes (.toPath g))))) p))))))]
+    (some (fn [[t at tree]] (when t (some (fn [x] (or (bad tree x) (some #(bad tree %) (taken tree (first x))))) (sources t tree dir at))))
+          (concat (for [w (distinct was)] [text at w]) [[c (count (str c)) src]]))))
+
+(defn- in-dir ^java.io.File [^String dir ^String f] (let [x (java.io.File. f)] (if (.isAbsolute x) x (java.io.File. dir f))))
+
+(defn- startable
+  "[ARGV IN OUT] of the command C when it asks nothing of a shell but to start one program, named by its path, and to join files to it (`< IN`, `> OUT`), else nil. A program that is
+  itself a script of one `exec` of quoted words and \"$@\" is those words. Any other script is the shell's, with a first line that names its interpreter or without one (no kernel starts that), and so is a
+  number before a `<` or `>`, which names another stream (`2> x`). A program is told the name it was called by, as the shell tells it."
+  [dir ^String c]
+  (when-let [[_ ws in out] (and (not (re-find #"\s\d+[<>]" c)) (re-matches #"\s*([A-Za-z0-9_./][A-Za-z0-9_./=:,+%@ -]*?)\s*(?:<\s*([A-Za-z0-9_./-]+)\s*)?(?:>\s*([A-Za-z0-9_./-]+)\s*)?" c))]
+    (let [[^String prog & args] (str/split ws #" +") f (in-dir dir prog)]
+      (when (and (str/includes? prog "/") (not (str/includes? prog "=")) (.isFile f))
+        (let [b (with-open [s (java.io.FileInputStream. f)] (let [b (byte-array 1024) n (.read s b)] (String. b 0 (int (max 0 n)) "ISO-8859-1")))
+              [_ ws2] (re-matches #"#!/bin/sh\nexec ((?:'[^'\n]*' )+)\"\$@\"\n" b)]
+          (cond ws2 [(into (mapv second (re-seq #"'([^']*)'" ws2)) args) in out]
+                (str/starts-with? b "\u007fELF") [(into [prog] args) in out]
+                :else nil))))))
+
+(def only "nil, or the programs a build may start, each by its path, of all others the first is a bad end: {PATH how often it was started}, an atom, in an atom (--only-ours). A shell is one of the others." (atom nil))
+
+(defn- foreign "Why the program P may not be started, or nil; one that may is counted." [p]
+  (when-let [a @only] (if (contains? @a p) (do (swap! a update p inc) nil) (str "a program that isn't ours: " p))))
+
+(defn start
+  "The program ARGV in DIR with ENV, no shell between: its input the file IN, its output the file OUT, when they are given. nil, or how it ended."
+  [^String dir env argv in out]
+  (or (foreign (first argv)) (let [pb (doto (ProcessBuilder. ^java.util.List argv) (.directory (java.io.File. dir)) (.redirectErrorStream (nil? out)))
+        _ (doto (.environment pb) (.putAll ^java.util.Map env) (.put "PWD" (.getCanonicalPath (java.io.File. dir)))) ; (as a shell that steps into DIR leaves it)
+        copy (fn [^java.io.InputStream from ^java.io.OutputStream to] (let [b (byte-array 65536)] (loop [] (let [n (.read from b)] (when (pos? n) (.write to b 0 n) (recur))))))
+        p (.start pb)
+        ;; (threads of their own: `future`'s pool is another's to shut)
+        aside (fn [f] (let [r (promise) ^Runnable g (fn [] (deliver r (try (f) (catch Throwable e (str e)))))] (.start (Thread. g)) r))
+        feed (let [o (.getOutputStream p)] ; (a program that ends without reading all it is given isn't at fault for that)
+               (aside #(if in (with-open [i (java.io.FileInputStream. (in-dir dir in))] (try (with-open [o o] (copy i o)) (catch java.io.IOException _ nil)) nil) (do (.close o) nil))))
+        errs (when out (aside #(slurp (.getErrorStream p))))
+        said (if out (do (with-open [o (java.io.FileOutputStream. (in-dir dir out))] (copy (.getInputStream p) o)) @errs) (slurp (.getInputStream p)))
+        st (.waitFor p)]
+    (cond (not (zero? st)) (str "status " st ": " (str/trim said)) @feed (str "its input: " @feed) :else nil))))
+
+(defn shell
+  "The command C in DIR, with ENV: nil, or how it ended. By the shell, as make does it; a `startable` one is started without a shell between."
+  [^String dir env c]
+  (let [[argv in out] (or (startable dir c) [["/bin/sh" "-c" (str "set -e; " c)]])] (start dir env argv in out)))
+
+(defn behind
+  "FILES and all that NEEDS (graph's) makes of them."
+  [needs files]
+  (let [users (reduce (fn [m [t ds]] (reduce #(update %1 %2 conj t) m ds)) {} needs)]
+    (loop [now (set files) all #{}] (if (empty? now) all (recur (into #{} (comp (mapcat users) (remove all) (remove now)) now) (into all now))))))
+
+(defn- stepped-into!
+  "Makes the directories under TO that the command C names only to leave them again (`a/../b`): the shell can't unless they are there."
+  [to c]
+  (doseq [w (words c) [_ d] (re-seq #"(?:^|=)([\w.-]+(?:/[\w.-]+)*?)/\.\./" w)] (.mkdirs (java.io.File. ^String to ^String d))))
+
+(defn copy!
+  "The file FROM copied to TO, its time and its rights with it, under another name until it is whole: a run that is cut short leaves no half of it under its own."
+  [^java.io.File from ^java.io.File to]
+  (let [part (java.io.File. (.getParentFile to) (str "." (.getName to) ".part"))
+        opts (fn ^{:tag "[Ljava.nio.file.CopyOption;"} [& os] (into-array java.nio.file.CopyOption os))]
+    (java.nio.file.Files/copy (.toPath from) (.toPath part) ^{:tag "[Ljava.nio.file.CopyOption;"} (opts java.nio.file.StandardCopyOption/COPY_ATTRIBUTES java.nio.file.StandardCopyOption/REPLACE_EXISTING))
+    (java.nio.file.Files/move (.toPath part) (.toPath to) ^{:tag "[Ljava.nio.file.CopyOption;"} (opts java.nio.file.StandardCopyOption/ATOMIC_MOVE java.nio.file.StandardCopyOption/REPLACE_EXISTING))
+    nil))
+
+(defn build
+  "GOAL of the build recorded under FROM made in the directory TO, empty but for files put there in place of given ones (:there): {:done [[FILE WHO]...] :given #{...} :there #{...}} or {:failed FILE :why WHY}. AS makes a recorded command one of TO; OWN is given the
+  file and its command and returns {:who W :do F}, F a function without arguments that makes the file and returns nil or why it can't, or nil when the shell is to do it, as WHO-ELSE names it. JOBS at once.
+  RECORDS: read-build's of FROM, when it is read already or changed. MADE: the files an earlier run in TO made whole.
+  UNTIL: a time (System/currentTimeMillis) after which no file is begun any more: what runs then is waited for, and {:left N} says how many files are still to be made.
+  KEEP-GOING: a file that can't be made ends nothing: what isn't made of it is made all the same, and {:failures [[FILE WHO WHY]...] :left N} names each; TOLD of each as it comes. N counts those too."
+  [{:keys [keep-going told from until records made to goal as own who-else env jobs extra not-needed? say] :or {as identity own (constantly nil) who-else (constantly "shell") env {} jobs 1 extra (constantly nil) not-needed? (constantly false) say (constantly nil) told (constantly nil)}}]
+  (let [recorded (or records (read-build from)) {:keys [needs given]} (graph from recorded goal extra not-needed?)
+        needs (into {} (remove #(and (contains? made (key %)) (.isFile (java.io.File. ^String to ^String (key %))))) needs)
+        todo (order needs) users (reduce (fn [m [t ds]] (reduce #(update %1 %2 conj t) m (filter needs ds))) {} needs)
+        pool (java.util.concurrent.Executors/newFixedThreadPool (int jobs)) finished (java.util.concurrent.LinkedBlockingQueue.) over? (atom false)
+        there (set (filter #(.isFile (java.io.File. ^String to ^String %)) given)) given (reduce disj given there)
+        parent! (fn [t] (.mkdirs (.getParentFile (java.io.File. ^String to ^String t))))
+        _ (doseq [t given] (parent! t) (copy! (java.io.File. ^String from ^String t) (java.io.File. ^String to ^String t)))
+        _ (doseq [t todo] (parent! t))
+        ;; (a bad end is told here, before the pool's thread takes up what waits: told by the loop below, it came too late for one more file of each thread)
+        ended! (fn [r] (when (and (peek r) (not keep-going)) (reset! over? true)) (.put finished r))
+        start! (fn [t] (let [^Runnable job (fn [] (when-not @over? (if (and until (> (System/currentTimeMillis) (long until))) (.put finished [t :late nil]) (ended!
+                                                        (try (if-let [c (or (some-> (:command (recorded t)) as) (when (:made (extra t)) ""))]
+                                                               (let [_ (stepped-into! to c) {:keys [who] f :do} (or (own t c) {:who (who-else c) :do #(shell to env c)}) bad (f)]
+                                                                 [t who (or bad (when-not (.exists (java.io.File. ^String to ^String t)) "its command made no such file"))])
+                                                               [t nil (when-not (.isFile (java.io.File. ^String to ^String t)) "the command it comes with made no such file")])
+                                                             (catch Throwable e [t "?" (str "threw: " (or (ex-message e) e))]))))))]
+                         (.execute pool job)))]
+    (try
+      (loop [left (into {} (for [t todo] [t (count (filter needs (needs t)))])) running 0 begin (filter #(zero? (long (left %))) todo) done [] late? false failures []]
+        (doseq [t begin] (start! t))
+        (let [running (+ running (count begin))]
+          (if (zero? running)
+            (if (or late? (seq failures)) {:left (- (count todo) (count done)) :done done :late late? :failures failures} {:done done :given given :there there})
+            (let [[t who bad] (.take finished)]
+              (cond
+                (= who :late) (recur left (dec running) [] done true failures)
+                (and bad keep-going)
+                (do (told t who bad) (recur left (dec running) [] done late? (conj failures [t who bad]))) ; (what is made of it keeps its count above zero: it is never begun)
+                bad
+                {:failed t :why bad :who who} ; what waits in the pool isn't begun any more
+                :else
+                (let [left (reduce #(update %1 %2 dec) left (users t))]
+                  (say t who (inc (count done)) (count todo))
+                  (recur left (dec running) (filter #(zero? (long (left %))) (users t)) (conj done [t who]) late? failures)))))))
+      (finally (.shutdown pool) (.awaitTermination pool 1 java.util.concurrent.TimeUnit/HOURS)))))

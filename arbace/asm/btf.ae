@@ -1,0 +1,709 @@
+(ns arbace.asm.btf
+  "BTF, the BPF Type Format (doc/core/BTF.md): the C types of a kernel or a module as its section .BTF holds them. Written from the format's
+  document (Documentation/bpf/btf.rst of Linux 7.3.11), the header that gives its numbers to user space (include/uapi/linux/btf.h) and what
+  pahole 1.32, run as a tool, writes; neither pahole's nor libbpf's source was read.
+
+  A BTF is {:types [T ...] :layout ROWS-OR-NIL :names [STRING ...]} (:names, of one read: its strings in their order, which is no order of its types), the type of number N at N-1 (0 is void); a T is a map, its references numbers:
+    {:k :int :name :size :enc 0|1|2|4 (signed, char, bool) :offset :bits}
+    {:k :ptr|:volatile|:const|:restrict :type} {:k :typedef :name :type} {:k :type-tag :name :type :attr BOOLEAN}
+    {:k :array :type :index :n} {:k :fwd :name :union BOOLEAN} {:k :float :name :size}
+    {:k :struct|:union :name :size :flag BOOLEAN :members [{:name :type :at BIT :width BITS}]}   (:width 0: no bit-field)
+    {:k :enum|:enum64 :name :size :signed BOOLEAN :values [[NAME VALUE] ...]}
+    {:k :func-proto :type :params [[NAME TYPE] ...]} (a last [\"\" 0]: variadic) {:k :func :name :type :linkage 0|1|2}
+    {:k :var :name :type :linkage} {:k :datasec :name :size :vars [[TYPE OFFSET SIZE] ...]}
+    {:k :decl-tag :name :type :component N :attr BOOLEAN}     (component -1: the whole)"
+  (:require [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- refuse [cls what] (throw (ex-info (str what) {:btf/refused cls})))
+
+;; a rule left out, by its name (test/core/kernel/btf_check.ae's controls); nil: none
+(def ^:dynamic *fault* nil)
+
+(def ^:private kinds [:void :int :ptr :array :struct :union :enum :fwd :typedef :volatile :const :restrict :func :func-proto :var :datasec :float :decl-tag
+                      :type-tag :enum64])
+(def ^:private kind-number (into {} (map-indexed (fn [i k] [k i]) kinds)))
+(def layouts
+  "The layout section's rows, by kind: the bytes after a type of its own, and of each of its elements; as pahole 1.32 writes them, which has rows for
+  three kinds (20 to 22) the kernel's header does not number: a type of those is refused."
+  [[0 0] [4 0] [0 0] [12 0] [0 12] [0 12] [0 8] [0 0] [0 0] [0 0] [0 0] [0 0] [0 0] [0 8] [4 0] [0 12] [0 0] [4 0] [0 0] [0 12] [4 4] [0 4] [0 12]])
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; reading
+
+(declare renumber)
+
+(defn read-btf
+  "The BTF of the bytes `b`, a section .BTF's. :strings-of-base: with `base` (another BTF) a module's, whose numbers and strings follow the base's."
+  ([^bytes b] (read-btf b nil))
+  ([^bytes b base]
+   (let [bb (doto (java.nio.ByteBuffer/wrap b) (.order java.nio.ByteOrder/LITTLE_ENDIAN))
+         u32 (fn [^long at] (bit-and 0xffffffff (long (.getInt bb (int at)))))
+         _ (when (or (< (alength b) 24) (not= 0xeb9f (bit-and 0xffff (long (.getShort bb 0))))) (refuse :magic "no BTF: its first two bytes are not 9f eb"))
+         _ (when (not= 1 (.get bb 2)) (refuse :version (str "BTF of version " (.get bb 2))))
+         hdr (long (u32 4)) _ (when-not (<= 24 hdr (alength b)) (refuse :header (str "a header of " hdr " bytes")))
+         types-at (+ hdr (long (u32 8))) types-end (+ types-at (long (u32 12))) strs-at (+ hdr (long (u32 16))) strs-len (long (u32 20))
+         _ (when (> (max types-end (+ strs-at strs-len)) (alength b)) (refuse :header "a section past the end of the bytes"))
+         _ (when-not (or (zero? strs-len) (zero? (aget b (int (+ strs-at strs-len -1))))) (refuse :string "strings that do not end in a zero byte"))
+         rows-of (when (>= hdr 32) (seq (for [i (range (quot (long (u32 28)) 4)) :let [a (+ hdr (long (u32 24)) (* 4 (long i)))]] [(bit-and 255 (long (aget b (int a)))) (bit-and 255 (long (aget b (int (inc a)))))])))
+         base-strs (long (:strings-size base 0)) base-string (:string base)
+         cache (java.util.HashMap.)
+         string (fn [off]
+                  (let [off (long off)]
+                    (cond (< off base-strs) (base-string off)
+                          (>= (- off base-strs) strs-len) (refuse :string (str "a name at " off ", past the strings"))
+                          :else (or (.get cache off)
+                                    (let [s (+ strs-at (- off base-strs)) e (loop [i s] (if (zero? (aget b (int i))) i (recur (inc i))))
+                                          v (String. b (int s) (int (- (long e) s)) "UTF-8")]
+                                      (.put cache off v) v)))))
+         rows (fn [at n size f] (mapv (fn [i] (f (+ (long at) (* (long i) (long size))))) (range n)))
+         types (loop [at types-at out (transient [])]
+                 (if (>= at types-end)
+                   (persistent! out)
+                   (let [nm (string (u32 at)) info (long (u32 (+ at 4))) x (long (u32 (+ at 8))) n (bit-and info 0xffffff) kn (bit-and 0x7f (bit-shift-right info 24))
+                         flag (= 1 (bit-shift-right info 31)) k (or (nth kinds kn nil) (refuse :kind (str "a type of kind " kn))) p (+ at 12)
+                         _ (let [[own each] (nth layouts kn)] (when (> (+ p (long own) (if (= k :func) 0 (* n (long each)))) types-end) (refuse :header "a type past the end of the types")))
+                         t (case k
+                             :int (let [v (long (u32 p))] {:k k :name nm :size x :enc (bit-and 15 (bit-shift-right v 24)) :offset (bit-and 255 (bit-shift-right v 16)) :bits (bit-and 255 v)})
+                             (:ptr :volatile :const :restrict) {:k k :type x}
+                             :typedef {:k k :name nm :type x}
+                             :type-tag {:k k :name nm :type x :attr flag}
+                             :array {:k k :type (u32 p) :index (u32 (+ p 4)) :n (u32 (+ p 8))}
+                             (:struct :union) {:k k :name nm :size x :flag flag
+                                               :members (rows p n 12 (fn [^long q] (let [o (long (u32 (+ q 8)))]
+                                                                                     {:name (string (u32 q)) :type (u32 (+ q 4)) :at (if flag (bit-and o 0xffffff) o)
+                                                                                      :width (if flag (bit-shift-right o 24) 0)})))}
+                             :enum {:k k :name nm :size x :signed flag
+                                    :values (rows p n 8 (fn [^long q] [(string (u32 q)) (if flag (long (.getInt bb (int (+ q 4)))) (u32 (+ q 4)))]))}
+                             :enum64 {:k k :name nm :size x :signed flag
+                                      :values (rows p n 12 (fn [^long q] (let [v (.getLong bb (int (+ q 4)))]
+                                                                           [(string (u32 q)) (if (or flag (>= v 0)) v (+ (bigint v) 18446744073709551616N))])))}
+                             :fwd {:k k :name nm :union flag}
+                             :func {:k k :name nm :type x :linkage n}
+                             :func-proto {:k k :type x :params (rows p n 8 (fn [^long q] [(string (u32 q)) (u32 (+ q 4))]))}
+                             :var {:k k :name nm :type x :linkage (u32 p)}
+                             :datasec {:k k :name nm :size x :vars (rows p n 12 (fn [^long q] [(u32 q) (u32 (+ q 4)) (u32 (+ q 8))]))}
+                             :float {:k k :name nm :size x}
+                             :decl-tag {:k k :name nm :type x :component (long (.getInt bb (int p))) :attr flag}
+                             (refuse :kind (str "a type of kind " kn)))
+                         [own each] (nth layouts kn)]
+                     (recur (+ p (long own) (if (= k :func) 0 (* n (long each)))) (conj! out t)))))]
+     ;; (a type's references are numbers of types, the base's with them)
+     (let [top (+ (long (:count base 0)) (count types))]
+       (dotimes [i (count types)] (renumber (nth types i) (fn [r] (when (> (long r) top) (refuse :reference (str "type " (+ (long (:count base 0)) 1 i) " refers to " r ", of " top))) r))))
+     {:types types :base base :names (loop [o base-strs out []] (if (< (- o base-strs) strs-len) (let [^String v (string o)] (recur (+ o 1 (alength (.getBytes v "UTF-8"))) (conj out v))) out)) :layout (vec rows-of) :first (inc (long (:count base 0))) :count (+ (long (:count base 0)) (count types)) :strings-size (+ base-strs strs-len) :string string})))
+
+(defn- text-at "The string at `o` of the bytes `b`, to its zero byte." [^bytes b ^long o]
+  (loop [e o] (if (zero? (aget b (int e))) (String. b (int o) (int (- e o)) "ISO-8859-1") (recur (inc e)))))
+
+(defn- with-elf
+  "(f SECTIONS PIECE) on the 64-bit little-endian ELF file at `path`, of which only the section table and names are read: SECTIONS {:name :at :size
+  :addr :link} each, (PIECE AT N) a buffer of the file's bytes."
+  [^String path f]
+  (with-open [r (java.io.RandomAccessFile. path "r")]
+    (let [piece (fn [at n] (let [b (byte-array n)] (.seek r (long at)) (.readFully r b) (doto (java.nio.ByteBuffer/wrap b) (.order java.nio.ByteOrder/LITTLE_ENDIAN))))
+          ^java.nio.ByteBuffer h (piece 0 64)
+          n (bit-and 0xffff (long (.getShort h 60)))
+          ^java.nio.ByteBuffer t (piece (.getLong h 40) (* 64 n))
+          _ (when (or (not= [0x7f 69 76 70 2 1] (mapv #(long (.get h (int %))) (range 6))) (zero? n) (= 0xffff (bit-and 0xffff (long (.getShort h 62))))) (refuse :elf (str path ": no 64-bit little-endian ELF file, or one of 65,280 sections or more")))
+          raw (vec (for [i (range n) :let [o (* 64 (long i))]]
+                     {:name (.getInt t (int o)) :addr (.getLong t (int (+ o 16))) :at (.getLong t (int (+ o 24))) :size (.getLong t (int (+ o 32))) :link (.getInt t (int (+ o 40)))}))
+          names (nth raw (bit-and 0xffff (long (.getShort h 62))))
+          ^bytes nb (.array ^java.nio.ByteBuffer (piece (:at names) (:size names)))]
+      (f (mapv #(update % :name (fn [o] (text-at nb (long o)))) raw) piece))))
+
+(defn section
+  "The bytes of the section `nm` of the ELF file at `path`; nil: none."
+  ^bytes [^String path ^String nm]
+  (with-elf path (fn [secs piece] (when-let [s (first (filter #(= nm (:name %)) secs))] (.array ^java.nio.ByteBuffer (piece (:at s) (:size s)))))))
+
+(defn read-any
+  "The BTF of the file at `path`: raw, or an ELF file's section .BTF."
+  ([path] (read-any path nil))
+  ([^String path base]
+   (let [head (with-open [f (java.io.RandomAccessFile. path "r")] (let [b (byte-array 4)] (.readFully f b) (map long b)))]
+     (read-btf (if (= [0x7f 69 76 70] head)
+                 (or (section path ".BTF") (refuse :section (str path " has no section .BTF")))
+                 (java.nio.file.Files/readAllBytes (.toPath (java.io.File. path))))
+               base))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; writing
+
+(def ^:private most
+  "The most the kernel's header (include/uapi/linux/btf.h of 7.3.11) allows: a type's number, a name's place, a type's elements."
+  {:types 0xfffff :name 0xffffff :elements 0xffffff})
+
+(defn- fits
+  "The number `v`, which goes into the field `what` of the type `t`: refused when that has not its 32 bits."
+  [v t what]
+  (when-not (or (<= 0 (long v) 0xffffffff) (= *fault* :narrow)) (refuse :size (str (subs (str (:k t)) 1) " " (pr-str (or (:name t) "")) ": " what " of " v ", more than the 32 bits BTF has for it")))
+  v)
+
+(defn write-btf
+  "The bytes of a BTF; its strings those of :names, then any other in the order the types first name them, each once. With :base, the BTF it is over, the
+  strings the base has are the base's."
+  ^bytes [{:keys [types layout names base]}]
+  (let [so (java.io.ByteArrayOutputStream.) offs (java.util.HashMap.) under (long (:strings-size base 0))
+        _ (if base (loop [o 0 ns (seq (:names base))] (when ns (let [^String n (first ns)] (.put offs n o) (recur (+ o 1 (alength (.getBytes n "UTF-8"))) (next ns))))) (do (.write so 0) (.put offs "" 0)))
+        string (fn [^String s] (or (.get offs s) (let [o (+ under (.size so)) b (.getBytes s "UTF-8")] (.write so b 0 (alength b)) (.write so 0) (.put offs s o) o)))
+        _ (run! string names)
+        to (java.io.ByteArrayOutputStream.)
+        w32 (fn [^java.io.ByteArrayOutputStream o v] (let [v (unchecked-long v)] (dotimes [i 4] (.write o (int (bit-and 255 (bit-shift-right v (* 8 i))))))))
+        t! (fn [& vs] (doseq [v vs] (w32 to v)))
+        n-types (+ (long (:count base 0)) (count types))
+        _ (when (and (> n-types (long (:types most))) (not= *fault* :most)) (refuse :most (str n-types " types, more than the " (:types most) " BTF has numbers for")))
+        head (fn [nm k flag n x] (when (> (long n) (long (:elements most))) (refuse :most (str (subs (str k) 1) " " nm ": " n " elements, more than BTF counts")))
+               (t! (string (or nm "")) (bit-or (if flag 0x80000000 0) (bit-shift-left (long (kind-number k)) 24) (long n)) x))]
+    (doseq [{:keys [k name size type] :as t} types :let [size (if size (fits size t "a size") size)]]
+      (case k
+        :int (do (head name k false 0 size) (t! (bit-or (bit-shift-left (long (:enc t)) 24) (bit-shift-left (long (:offset t)) 16) (long (:bits t)))))
+        (:ptr :volatile :const :restrict) (head nil k false 0 type)
+        :typedef (head name k false 0 type)
+        :type-tag (head name k (:attr t) 0 type)
+        :array (do (head nil k false 0 0) (t! type (:index t) (fits (:n t) t "a number of elements")))
+        (:struct :union) (do (head name k (:flag t) (count (:members t)) size)
+                             (doseq [m (:members t)]
+                               ;; with bit-fields a member's place has 24 bits: past 2 MiB it would run into its width
+                               (when (and (:flag t) (> (long (:at m)) 0xffffff)) (refuse :offset (str (subs (str k) 1) " " (:name t) ": its member " (:name m) " at bit " (:at m) ", past what BTF says beside bit-fields")))
+                               (t! (string (:name m)) (:type m) (if (:flag t) (bit-or (bit-shift-left (long (:width m)) 24) (long (:at m))) (fits (:at m) t (str "a bit " (:name m) " is at"))))))
+        :enum (do (head name k (:signed t) (count (:values t)) size) (doseq [[n v] (:values t)] (t! (string n) (unchecked-long v))))
+        :enum64 (do (head name k (:signed t) (count (:values t)) size)
+                    (doseq [[n v] (:values t)] (let [v (unchecked-long v)] (t! (string n) (bit-and v 0xffffffff) (unsigned-bit-shift-right v 32)))))
+        :fwd (head name k (:union t) 0 0)
+        :func (head name k false (:linkage t) type)
+        :func-proto (do (head nil k false (count (:params t)) type) (doseq [[n p] (:params t)] (t! (string n) p)))
+        :var (do (head name k false 0 type) (t! (:linkage t)))
+        :datasec (do (head name k false (count (:vars t)) size) (doseq [[v o s] (:vars t)] (t! v (fits o t "a variable's place") (fits s t "a variable's size"))))
+        :float (head name k false 0 size)
+        :decl-tag (do (head name k (:attr t) 0 type) (t! (:component t)))))
+    (when (> (+ under (.size so)) (long (:name most))) (refuse :most (str "strings of " (+ under (.size so)) " bytes, past the last place BTF has for a name")))
+    (let [out (java.io.ByteArrayOutputStream.) lay (* 4 (count layout)) tn (.size to) sn (.size so)
+          put (fn [^java.io.ByteArrayOutputStream p] (.write out (.toByteArray p) 0 (.size p)))]
+      (doseq [v [0x9f 0xeb 1 0]] (.write out (int v)))
+      (doseq [v (if (seq layout) [32 0 tn (+ tn lay) sn tn lay] [24 0 tn tn sn])] (w32 out v))
+      (put to)
+      (when (seq layout) (doseq [[a b] layout] (.write out (int a)) (.write out (int b)) (.write out 0) (.write out 0)))
+      (put so)
+      (.toByteArray out))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; printing
+
+(defn lines
+  "The BTF as text, in the form the format's document shows types in: a type a line, `[N] KIND 'NAME' FIELD=...`, its members under it."
+  [{:keys [types] at :first}]
+  (let [q #(str "'" (if (= "" %) "(anon)" %) "'") link #(nth ["static" "global" "extern"] % %)]
+    (mapcat (fn [i {:keys [k name size type] :as t}]
+              (let [h (str "[" i "] " (str/upper-case (str/replace (subs (str k) 1) "-" "_")) " " (q (or name "")))]
+                (case k
+                  :int [(str h " size=" size " bits_offset=" (:offset t) " nr_bits=" (:bits t) " encoding=" (case (long (:enc t)) 0 "(none)" 1 "SIGNED" 2 "CHAR" 4 "BOOL" (:enc t)))]
+                  (:ptr :volatile :const :restrict :typedef) [(str h " type_id=" type)]
+                  :type-tag [(str h " type_id=" type (when (:attr t) " attribute"))]
+                  :array [(str h " type_id=" type " index_type_id=" (:index t) " nr_elems=" (:n t))]
+                  (:struct :union) (cons (str h " size=" size " vlen=" (count (:members t)))
+                                         (map #(str "\t" (q (:name %)) " type_id=" (:type %) " bits_offset=" (:at %) (when (pos? (long (:width %))) (str " bitfield_size=" (:width %)))) (:members t)))
+                  (:enum :enum64) (cons (str h " encoding=" (if (:signed t) "SIGNED" "UNSIGNED") " size=" size " vlen=" (count (:values t)))
+                                        (map (fn [[n v]] (str "\t" (q n) " val=" v)) (:values t)))
+                  :fwd [(str h " fwd_kind=" (if (:union t) "union" "struct"))]
+                  :func [(str h " type_id=" type " linkage=" (link (:linkage t)))]
+                  :func-proto (cons (str h " ret_type_id=" type " vlen=" (count (:params t))) (map (fn [[n p]] (str "\t" (q n) " type_id=" p)) (:params t)))
+                  :var [(str h " type_id=" type ", linkage=" (link (:linkage t)))]
+                  :datasec (cons (str h " size=" size " vlen=" (count (:vars t))) (map (fn [[v o s]] (str "\ttype_id=" v " offset=" o " size=" s)) (:vars t)))
+                  :float [(str h " size=" size)]
+                  :decl-tag [(str h " type_id=" type " component_idx=" (:component t) (when (:attr t) " attribute"))])))
+            (iterate inc (or at 1)) types)))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; comparing, whatever the numbers
+
+(defn definitions
+  "Each type of a BTF said without numbers, as [KIND NAME TEXT]: a reference to a type with a name is `KIND NAME` (a forward declaration's the kind it
+  declares, so that what refers to it is one text whether the type is defined or not), to one without its own text. Two BTFs with one type a
+  kind and name and the same definitions are the same up to numbering. The qualifiers of one type are a set: gcc nests them in the order in which the
+  unit first needed them. Of a BTF over a :base its own types alone."
+  [{:keys [types base]}]
+  (let [ts (into (vec (:types base)) types) memo (java.util.HashMap.)]
+    (letfn [(refer [id]
+              (let [id (long id)]
+                (or (.get memo id)
+                    (let [v (if (zero? id) "void"
+                                (let [{:keys [k name] :as t} (nth ts (dec id) nil)]
+                                  (cond (nil? t) (str "?" id)
+                                        (= k :fwd) (str (if (:union t) "union " "struct ") name)
+                                        (and (#{:struct :union :enum :enum64 :typedef :int :float :func :var} k) (not= "" name)) (str (subs (str k) 1) " " name)
+                                        :else (text t))))]
+                      (.put memo id v) v))))
+            (text [{:keys [k name size type] :as t}]
+              (case k
+                :int (str "int " name " " size " " (:enc t) " " (:offset t) ":" (:bits t))
+                :ptr (str "*" (refer type))
+                (:volatile :const :restrict) (loop [qs #{(subs (str k) 1)} n (long type)]
+                                               (let [u (when (pos? n) (nth ts (dec n) nil))]
+                                                 (if (#{:volatile :const :restrict} (:k u)) (recur (conj qs (subs (str (:k u)) 1)) (long (:type u))) (str (str/join " " (sort qs)) " " (refer n)))))
+                :typedef (str "typedef " name " = " (refer type))
+                :type-tag (str "tag " (pr-str name) (when (:attr t) " attribute") " " (refer type))
+                :array (str "[" (:n t) "](" (refer type) " by " (refer (:index t)) ")")
+                (:struct :union) (str (subs (str k) 1) " " name " " size " {" (str/join "; " (map #(str (:name %) " @" (:at %) (when (pos? (long (:width %))) (str ":" (:width %))) " " (refer (:type %))) (:members t))) "}")
+                (:enum :enum64) (str (subs (str k) 1) " " name " " size (if (:signed t) " signed {" " {") (str/join "; " (map (fn [[n v]] (str n "=" v)) (:values t))) "}")
+                :fwd (str "forward " (if (:union t) "union " "struct ") name)
+                :func (str "func " name " " (:linkage t) " " (refer type))
+                :func-proto (str "(" (str/join ", " (map (fn [[n p]] (str n ": " (if (and (= "" n) (= 0 p)) "..." (refer p)))) (:params t))) ") -> " (refer type))
+                :var (str "var " name " " (:linkage t) " " (refer type))
+                :datasec (str "section " name " " size " {" (str/join "; " (map (fn [[v o s]] (str (refer v) " " o " " s)) (:vars t))) "}")
+                :float (str "float " name " " size)
+                :decl-tag (str "tag " (pr-str name) " " (:component t) (when (:attr t) " attribute") " on " (refer type))))]
+      (mapv (fn [t] [(:k t) (or (:name t) "") (text t)]) types))))
+
+(defn compare-btf
+  "Two BTFs compared by their definitions: {:counts {KIND {:same N :a N :b N}} :differences [[KIND NAME WHAT A B] ...]}, WHAT :a or :b (only there) or
+  :differs (one with the name on each side)."
+  [a b]
+  (let [da (definitions a) db (definitions b) fa (frequencies da) fb (frequencies db)
+        less (fn [x y] (mapcat (fn [[d n]] (repeat (max 0 (- (long n) (long (get y d 0)))) d)) x))
+        oa (less fa fb) ob (less fb fa)
+        named (fn [ds] (into {} (for [[[k n] xs] (group-by (fn [[k n]] [(if (= k :fwd) :struct k) n]) ds) :when (and (not= "" n) (= 1 (count xs)))] [[k n] (first xs)])))
+        na (named oa) nb (named ob) both (filter nb (keys na)) pa (set (map na both)) pb (set (map nb both))
+        same (reduce (fn [m [d n]] (update m (first d) (fnil + 0) (min (long n) (long (get fb d 0))))) {} fa)]
+    {:counts (into {} (for [k (rest kinds) :let [n (fn [ds] (count (filter (fn [d] (= k (first d))) ds)))] :when (or (pos? (long (n da))) (pos? (long (n db))))]
+                        [k {:same (get same k 0) :a (- (long (n da)) (long (get same k 0))) :b (- (long (n db)) (long (get same k 0)))}]))
+     :differences (concat (for [i both] [(first (na i)) (second i) :differs (nth (na i) 2) (nth (nb i) 2)])
+                          (for [d oa :when (not (pa d))] [(first d) (second d) :a (nth d 2) nil])
+                          (for [d ob :when (not (pb d))] [(first d) (second d) :b nil (nth d 2)]))}))
+
+(defn- renumber
+  "The type `t` with each reference n given as (f n), n not 0."
+  [t f]
+  (let [g (fn [n] (if (zero? (long n)) 0 (f n)))]
+    (case (:k t)
+      (:struct :union) (assoc t :members (mapv #(assoc % :type (g (:type %))) (:members t)))
+      :func-proto (assoc t :type (g (:type t)) :params (mapv (fn [[n p]] [n (g p)]) (:params t)))
+      :array (assoc t :type (g (:type t)) :index (g (:index t)))
+      :datasec (assoc t :vars (mapv (fn [[v o z]] [(g v) o z]) (:vars t)))
+      (if (:type t) (assoc t :type (g (:type t))) t))))
+
+(defn- leave
+  "The types `ts` without those the set `gone` numbers and without a prototype of `left` nothing refers to then. A declaration tag goes with what it is on; anything else that
+  refers to a type taken out is refused."
+  [ts gone left]
+  (let [ts (vec ts) used (java.util.HashSet.)
+        gone (loop [gone (set gone)]
+               (let [more (when-not (or (empty? gone) (= *fault* :tags-stay)) (seq (keep-indexed (fn [i t] (when (and (= :decl-tag (:k t)) (gone (:type t)) (not (gone (inc (long i))))) (inc (long i)))) ts)))]
+                 (if more (recur (into gone more)) gone)))
+        _ (dotimes [i (count ts)] (when-not (gone (inc i)) (renumber (nth ts i) (fn [n] (.add used (long n)) n))))
+        gone (into gone (remove #(.contains used (long %)) left))
+        number (vec (reductions (fn [n i] (if (gone i) n (inc (long n)))) 0 (range 1 (inc (count ts)))))]
+    (vec (for [[i t] (map-indexed vector ts) :when (not (gone (inc (long i))))]
+           (renumber t (fn [r] (when (and (gone r) (not= *fault* :tags-stay))
+                                 (refuse :reference (str (subs (str (:k t)) 1) " " (pr-str (or (:name t) "")) " refers to " (:name (nth ts (dec (long r))) (:k (nth ts (dec (long r))))) ", which is taken out")))
+                         (nth number r)))))))
+
+(defn function-symbols
+  "The functions the ELF object at `path` defines: [[NAME BINDING CLONE] ...], BINDING 0 local, 1 global, 2 weak; CLONE what the compiler wrote after the name
+  (\"constprop.0\"), or nil."
+  [path]
+  (with-elf path
+    (fn [secs piece]
+      (when-let [y (first (filter #(= ".symtab" (:name %)) secs))]
+        (let [^java.nio.ByteBuffer t (piece (:at y) (:size y)) st (nth secs (:link y)) ^bytes nb (.array ^java.nio.ByteBuffer (piece (:at st) (:size st)))]
+          (vec (for [i (range (quot (long (:size y)) 24)) :let [o (* 24 (long i)) info (bit-and 0xff (long (.get t (int (+ o 4)))))]
+                     :when (and (= 2 (bit-and info 15)) (not (zero? (.getShort t (int (+ o 6))))))]
+                 (let [nm (text-at nb (long (.getInt t (int o)))) d (.indexOf ^String nm ".")]
+                   (if (pos? d) [(subs nm 0 d) (bit-shift-right info 4) (subs nm (inc d))] [nm (bit-shift-right info 4) nil])))))))))
+
+(defn- piece? "Whether a clone is a part cut off its function, or off a clone of it (\"isra.0.cold\"), no function of its own." [clone] (boolean (and clone (re-find #"(^|\.)(part|cold)(\.|$)" clone))))
+
+(defn- unlinked
+  "For each unit the names of its functions a link leaves no place to look for (linked); `told` the names each unit's BTF has a function of."
+  [told symbols]
+  (let [all (for [[u ys] (map-indexed vector symbols) [nm bind clone] ys :when (not (piece? clone))] [nm u bind])
+        by (group-by first all)
+        many (set (for [[nm ys] by :when (> (+ (count (filter #(zero? (long (nth % 2))) ys)) (if (some #(pos? (long (nth % 2))) ys) 1 0)) 1)] nm))
+        ;; (a definition its unit tells no type of, an alias, leaves the word to the others)
+        holds (into {} (for [[nm ys] by :let [g (filter #(and (pos? (long (nth % 2))) ((nth told (second %)) nm)) ys)] :when (> (count g) 1)] [nm (second (or (first (filter #(= 1 (long (nth % 2))) g)) (first g)))]))]
+    (vec (map-indexed (fn [u names] (set (filter (fn [nm] (or (many nm) (when-let [h (holds nm)] (not= h u)))) names))) told))))
+
+(defn- function-names [ts] (set (keep #(when (= :func (:k %)) (:name %)) ts)))
+
+(defn- without-functions "The types `ts` without the functions of `names`, and without the prototypes only those had." [ts names]
+  (let [out (for [[i t] (map-indexed vector ts) :when (and (= :func (:k t)) (names (:name t)))] [(inc (long i)) (:type t)])]
+    (if (seq out) (leave ts (set (map first out)) (map second out)) ts)))
+
+(defn linked
+  "The units `units`, each a vector of types, without the functions a link leaves no place to look for, by their objects' `symbols` (function-symbols, one
+  each): a name at several addresses, `static` in more than one unit, says none; of a weak function and another definition the weak goes, of weak ones
+  all but the first."
+  [units symbols]
+  (mapv without-functions units (unlinked (mapv function-names units) symbols)))
+
+(defn at-one-address
+  "The types `ts` without the functions that the linked kernel, whose SYMBOLS (function-symbols) are given, has at several addresses or not at all, as pahole leaves them out: for tables
+  merged without their objects, a finished one of the units in C among them. A function of which only what the compiler made of it is there counts by that."
+  [ts symbols]
+  (let [n (frequencies (map first (remove #(nth % 2) symbols))) clones (frequencies (map first (filter #(and (nth % 2) (not (piece? (nth % 2)))) symbols)))]
+    (without-functions ts (set (remove #(= 1 (or (n %) (clones %))) (function-names ts))))))
+
+(defn- named "The name by which the type is referred to whatever its members, or nil." [t] (when (and (#{:struct :union :enum :enum64 :fwd} (:k t)) (not= "" (:name t))) (:name t)))
+(defn- family [t] (case (:k t) (:enum :enum64) :enum :fwd (if (:union t) :union :struct) (:k t)))
+(defn- open? "Whether the type is a declaration without its members." [t] (or (= :fwd (:k t)) (and (= :enum (:k t)) (empty? (:values t)))))
+
+(defn dedup
+  "The types of the units `units`, each a vector of types numbered from 1 within itself, as one vector in which no definition stands twice, in the
+  order of their first places. A structure, union or enumeration with a name is that name to what refers to it, unless the units define several
+  under it: then each is itself, and what refers to one is not what refers to another. A declaration without its members is the one definition of its
+  name when there is one, else a type of its own. KNOWN: names [FAMILY NAME] that have several definitions, also where these units have one or none
+  (by-parts). The result's metadata :several: those, and the ones found."
+  ([units] (dedup units #{}))
+  ([units known]
+  (let [units (vec units)
+        n (reduce + 0 (map count units))
+        base (vec (reductions + 0 (map count units)))
+        ;; a class of each type under `several`, {[FAMILY NAME] {type's place -> which definition}}: equal keys, one class
+        classes (fn [several]
+                  (let [^objects of (object-array n) ids (java.util.HashMap.)
+                        id! (fn [key] (or (.get ids key) (let [i (inc (.size ids))] (.put ids key i) i)))]
+                    (dotimes [u (count units)]
+                      (let [ts (nth units u) b (long (nth base u))
+                            ;; by a stack of its own: a chain of types is as long as the text made it
+                            cls (fn cls [^long i depth]
+                                  (let [at (+ b (dec i)) t (nth ts (dec i))]
+                                    (or (aget of at)
+                                        (let [_ (when (> (long depth) 400) (refuse :cycle (str "type " i " refers to itself through no named type")))
+                                              c (id! (renumber t (fn [r] (let [rt (nth ts (dec (long r)))]
+                                                                         (if-let [nm (named rt)]
+                                                                           [(family rt) nm (when-let [m (several [(family rt) nm])] (m (+ b (dec (long r)))))]
+                                                                           (cls (long r) (inc (long depth))))))))]
+                                          (aset of at c) c))))]
+                        (dotimes [i (count ts)] (cls (inc i) 0))))
+                    of))
+        places (vec (for [u (range (count units)) i (range (count (nth units u)))] [u i]))
+        type-at (fn [p] (let [[u i] (nth places p)] (nth (nth units u) i)))
+        by-name (group-by (fn [p] (let [t (type-at p)] [(family t) (named t)])) (filter #(named (type-at %)) (range n)))
+        ;; which names have several definitions grows until it stands
+        [several ^objects of] (loop [several {} sizes nil]
+                       (let [^objects of (classes several)
+                             now (into {} (for [[k ps] by-name :let [defs (remove #(open? (type-at %)) ps) m (into {} (map (fn [p] [p (aget of p)]) defs))]
+                                                :when (or (known k) (> (count (set (vals m))) 1))] [k m]))
+                             s (into {} (map (fn [[k m]] [k (count (set (vals m)))]) now))]
+                         (if (= s sizes) [several of] (recur now s))))
+        ;; the place that stands for each: its class's first, a declaration's the only definition of its name
+        first-of (java.util.HashMap.)
+        _ (dotimes [p n] (when-not (.containsKey first-of (aget of p)) (.put first-of (aget of p) p)))
+        full (into {} (for [[k ps] by-name :when (not (several k)) :let [d (first (remove #(open? (type-at %)) ps))] :when d] [k (.get first-of (aget of d))]))
+        stands (fn [p] (let [t (type-at p)] (or (when (and (named t) (open? t)) (full [(family t) (named t)])) (.get first-of (aget of p)))))
+        kept (vec (filter #(= % (stands %)) (range n)))
+        number (into {} (map-indexed (fn [i p] [p (inc (long i))]) kept))]
+    (with-meta (mapv (fn [p] (let [b (long (nth base (first (nth places p))))] (renumber (type-at p) (fn [r] (number (stands (+ b (dec (long r))))))))) kept)
+      {:several (into known (keys several))}))))
+
+(defn by-parts
+  "What dedup makes of `n` units at once, made of parts of at most `width` units, so that no more are held together. LOAD gives a unit's types by its number.
+  A part alone would give a declaration `struct x;` the one definition it has at hand, where the units define several x. So the names of several
+  definitions are gathered over all the parts and the whole is done again with them known, until a round finds none new: then no part has joined what the
+  whole keeps apart. KEEP, a function [KEY MAKE], gives the types of a part made before under KEY, or those MAKE makes."
+  [n load width keep]
+  (loop [round 0 known #{}]
+    (let [found (volatile! known)
+          part (fn [level i make] (let [ts (keep [round level i] make)] (vswap! found into (:several (meta ts))) ts))
+          out (loop [level 0 n (long n) load load]
+                (let [ps (vec (partition-all (if (zero? level) width (max 2 (quot (long width) 8))) (range n)))
+                      one (fn [i] (part level i #(dedup (mapv load (nth ps i)) known)))]
+                  (if (<= (count ps) 1) (one 0)
+                    (do (dotimes [i (count ps)] (one i)) (recur (inc level) (long (count ps)) one)))))]
+      (if (= @found known) out (recur (inc round) @found)))))
+
+(defn split
+  "The types of a module, of its units' types `units`, over the kernel's `base`, a vector of types: only what the base has not, numbered after it; a
+  reference to what it has is the base's number. Nothing of the base changes: a structure it only declares and the module defines is the module's own."
+  [base units]
+  (let [base (vec base) nb (count base) own (dedup units) names (fn [f ts] (into #{} (comp (filter f) (filter named) (map (juxt family named))) ts))
+        declared (reduce disj (names open? base) (names (complement open?) base))
+        all (dedup [base own] (into #{} (filter declared) (names (complement open?) own)))]
+    (when-not (= base (subvec all 0 (min nb (count all)))) (refuse :base "the base has a definition twice, which no table of types made by one merge has"))
+    (subvec all nb)))
+
+(defn- percpu? [t] (and (= :datasec (:k t)) (str/starts-with? (:name t) ".data..percpu")))
+
+(defn placed
+  "The types `ts` of several units with their per-CPU sections as the one of the linked kernel: a unit's says where a variable is in the unit alone,
+  and what reads BTF looks into the first section of the name. LINK: the variables' places, [[NAME OFFSET SIZE] ...] (percpu-symbols); nil: none given.
+  A name the link has several times is that of `static` variables of several units: their types must be one, or their sizes tell them apart."
+  [ts link]
+  (let [secs (filter percpu? ts) at (fn [n] (nth ts (dec (long n))))
+        vs (vec (for [s secs [v _ size] (:vars s)] [v (:name (at v)) size]))]
+    (if (or (empty? vs) (and (nil? link) (empty? (next secs)) (= ".data..percpu" (:name (first secs))))) (vec ts)
+      (let [_ (when (nil? link) (refuse :percpu "merge: per-CPU variables of several units, whose places the link gives: --link=ELF, the linked kernel"))
+            by (group-by second vs)
+            rows (sort-by first (for [[nm off size] (distinct link) :let [of (seq (distinct (map first (filter #(= size (nth % 2)) (by nm)))))] :when (by nm)]
+                                  (cond (nil? of) (refuse :percpu (str "merge: the per-CPU variable " nm " has " size " bytes in the linked kernel, in no unit"))
+                                        (next of) (refuse :percpu (str "merge: per-CPU variables " nm " of one size and several types: which is where is not told"))
+                                        :else [off (first of) size])))
+            _ (when-let [nm (first (remove (set (map first link)) (keys by)))] (refuse :percpu (str "merge: the per-CPU variable " nm " is not in the linked kernel")))
+            ;; a variable is one place's: a type of its own for each further one
+            [rows more] (reduce (fn [[out more seen] [off v size]] (if (seen v) [(conj out [(+ (count ts) 1 (count more)) off size]) (conj more (at v)) seen] [(conj out [v off size]) more (conj seen v)]))
+                                [[] [] #{}] rows)
+            one {:k :datasec :name ".data..percpu" :size (reduce max 0 (map (fn [[_ o z]] (+ (long o) (long z))) rows)) :vars rows}
+            gone (set (keep-indexed (fn [i t] (when (percpu? t) (inc (long i)))) ts))]
+        (leave (conj (into (vec ts) more) one) gone nil)))))
+
+(defn placed-as-linked
+  "The types `ts` of a whole kernel with the variables of its per-CPU section where another link of the same source has them, no type's number moved: LINK, [[NAME OFFSET SIZE] ...]
+  (percpu-symbols). For a kernel some of whose units another compiler made, over the table made of the kernel it stands for: that compiler places a unit's variables in an order of its own.
+  A size stays the type's; an object may have more bytes, never fewer. Several variables of one name are told apart by their types' sizes, or are of one type; else refused, as is one LINK has not."
+  [ts link]
+  (let [ts (vec ts) k (or (first (keep-indexed (fn [i t] (when (percpu? t) i)) ts)) (refuse :percpu "place: the table has no per-CPU section"))
+        at (fn [v] (nth ts (dec (long v)))) have (group-by first (distinct link)) by (group-by (fn [[v]] (:name (at v))) (:vars (nth ts k)))
+        rows (for [[nm es] by
+                   :let [ls (sort-by second (have nm)) es (sort-by second es) one? (= 1 (count (set (map (fn [[v]] (:type (at v))) es))))
+                         _ (when (not= (count ls) (count es)) (refuse :percpu (str "place: the per-CPU variable " nm (if (seq ls) (str " stands " (count ls) " times in the linked kernel, " (count es) " in the table") " is not in the linked kernel"))))
+                         ls (if one? ls
+                              (for [[_ _ size] es :let [of (filter #(= size (nth % 2)) ls)]]
+                                (if (= 1 (count of)) (first of) (refuse :percpu (str "place: per-CPU variables " nm " of several types: which is where is not told")))))]
+                   [[v _ size] [_ off bytes]] (map vector es ls)]
+               (if (< (long bytes) (long size)) (refuse :percpu (str "place: the per-CPU variable " nm " has " bytes " bytes in the linked kernel, its type " size)) [v off size]))
+        rows (vec (sort-by second rows)) end (reduce max 0 (map (fn [[_ o z]] (+ (long o) (long z))) rows))]
+    (update ts k assoc :vars rows :size (max (long end) (if (= rows (:vars (nth ts k))) (long (:size (nth ts k))) 0)))))
+
+(defn- text-order "The order of the texts `a` and `b` by their bytes, as C's strcmp has it." [^String a ^String b]
+  (java.util.Arrays/compareUnsigned (.getBytes a "UTF-8") (.getBytes b "UTF-8")))
+
+(defn- in-name-order? [ts] (not-any? (fn [[a b]] (pos? (long (text-order (:name a "") (:name b ""))))) (partition 2 1 ts)))
+
+(defn by-names
+  "The types `ts` in the order of their names, those without one first, equal names as they stood, and renumbered: as resolve_btfids leaves them. The kernel looks a name of
+  vmlinux's types up by halving and never tests that they stand so (kernel/bpf/btf.c of 7.3.11, btf_check_sorted); of a module's it does. With `nb` they stand
+  behind a base's `nb` types, whose numbers stay."
+  ([ts] (by-names ts 0))
+  ([ts nb]
+  (let [nb (long nb) ts (vec ts) order (vec (sort (fn [i j] (text-order (:name (nth ts i) "") (:name (nth ts j) ""))) (range (count ts))))
+        number (long-array (inc (count ts)))]
+    (dotimes [k (count order)] (aset number (int (inc (long (nth order k)))) (+ nb (inc k))))
+    (mapv (fn [i] (renumber (nth ts i) (fn [r] (let [r (long r)] (if (<= r nb) r (aget number (int (- r nb)))))))) order))))
+
+(defn- id-name
+  "[KIND NAME] of the symbol of an id, a set's without a number."
+  [nm]
+  (let [[_ kind what] (or (re-matches #"__BTF_ID__([a-z0-9]+?)__(.*)" nm) (refuse :id-symbol (str nm ": no name of an id")))]
+    ;; the last number alone is the macro's: a name may end in one of its own
+    (if (#{"set" "set8"} kind) [kind what]
+        [kind (second (or (re-matches #"(.+)__[0-9]+" what) (refuse :id-symbol (str nm ": without its number"))))])))
+
+(defn- id-symbols
+  "The symbols of the section .BTF_ids of the ELF file at `path`, in the order of their places: [OFFSET SIZE NAME]."
+  [path]
+  (with-elf path
+    (fn [secs piece]
+      (let [k (first (keep-indexed (fn [i s] (when (= ".BTF_ids" (:name s)) i)) secs)) base (long (:addr (nth secs k)))
+            y (or (first (filter #(= ".symtab" (:name %)) secs)) (refuse :no-ids (str path ": no symbols")))
+            ^java.nio.ByteBuffer t (piece (:at y) (:size y)) st (nth secs (:link y))
+            ^bytes nb (.array ^java.nio.ByteBuffer (piece (:at st) (:size st)))]
+        (sort (for [i (range (quot (long (:size y)) 24)) :let [o (* 24 (long i))] :when (= k (bit-and 0xffff (long (.getShort t (int (+ o 6))))))
+                    :let [nm (text-at nb (long (.getInt t (int o))))] :when (str/starts-with? nm "__BTF_ID__")]
+                [(- (.getLong t (int (+ o 8))) base) (.getLong t (int (+ o 16))) nm]))))))
+
+(defn percpu-symbols
+  "The variables of the section .data..percpu of the linked ELF file at `path`: [[NAME OFFSET SIZE] ...]."
+  [path]
+  (with-elf path
+    (fn [secs piece]
+      (let [k (or (first (keep-indexed (fn [i s] (when (= ".data..percpu" (:name s)) i)) secs)) (refuse :percpu (str path ": no section .data..percpu"))) base (long (:addr (nth secs k)))
+            y (or (first (filter #(= ".symtab" (:name %)) secs)) (refuse :percpu (str path ": no symbols")))
+            ^java.nio.ByteBuffer t (piece (:at y) (:size y)) st (nth secs (:link y)) ^bytes nb (.array ^java.nio.ByteBuffer (piece (:at st) (:size st)))]
+        (vec (for [i (range (quot (long (:size y)) 24)) :let [o (* 24 (long i)) size (.getLong t (int (+ o 16)))]
+                   :when (and (= 1 (bit-and 15 (long (.get t (int (+ o 4)))))) (= k (bit-and 0xffff (long (.getShort t (int (+ o 6)))))) (pos? size))]
+               [(first (str/split (text-at nb (long (.getInt t (int o)))) #"\.")) (- (.getLong t (int (+ o 8))) base) size]))))))
+
+(defn- first-ids "{[KIND NAME] NUMBER}, of several types the first." [ts]
+  (reduce (fn [m [i t]] (let [k [(:k t) (:name t)]] (if (m k) m (assoc m k (inc (long i)))))) {} (map-indexed vector ts)))
+
+(defn- in-order "The members of a set, [ID FLAGS] each, by their ids." [rows] (sort rows))
+(defn- missing-name "How a name no type has is told." [kind what] (str kind " " what))
+
+(defn- same-flags
+  "The flags of the function `n`, of several sets, `m` those known: refused when they differ, as the kernel's tool ends there."
+  [m [n f]]
+  (when-not (= f (get m n f)) (refuse :kfunc (str n ": a kfunc of two sets with flags of its own in each, " (m n) " and " f)))
+  (assoc m n f))
+
+(defn- flags-of
+  "kfunc-flags of the section's bytes `bb` with the symbols `ys` (id-symbols), of the file at `path`."
+  [path ^java.nio.ByteBuffer bb ys]
+  (let [at-name (into {} (for [[at _ nm] ys :let [[k w] (id-name nm)] :when (= k "func")] [at w]))]
+    (reduce #'same-flags {}
+            (for [[at size nm] ys :when (and (= "set8" (first (id-name nm))) (odd? (.getInt bb (int (+ (long at) 4)))))
+                  o (range (+ (long at) 8) (+ (long at) (long size)) 8)]
+              [(or (at-name o) (refuse :id-symbol (str nm ": a member at " o " without a name"))) (.getInt bb (int (+ (long o) 4)))]))))
+
+(defn resolve-ids
+  "The section .BTF_ids of the ELF file at `path` with each id its symbol asks for (btf.rst, 4.3; include/linux/btf_ids.h): {:bytes :missing [NAME ...]}
+  over the types `ts`, a module's behind its base's. A set is its count, then its ids in order; a set8 its count, its flags, then pairs of an id and its
+  flags in the ids' order. Of several types of one kind and name the first has it, so the base's before the module's; a name no type has stays 0 and is told
+  (both as the kernel's resolve_btfids answered on objects of ours). A section with an id in it already is refused: its flags no longer stand by their names."
+  [path ts]
+  (let [^bytes b (or (section path ".BTF_ids") (refuse :no-ids (str path ": no section .BTF_ids")))
+        bb (doto (java.nio.ByteBuffer/wrap b) (.order java.nio.ByteOrder/LITTLE_ENDIAN))
+        kinds {"struct" :struct "union" :union "typedef" :typedef "func" :func}
+        ids (first-ids ts)
+        missing (java.util.ArrayList.) sets (java.util.ArrayList.) ys (id-symbols path)]
+    (doseq [[at size nm] ys :let [at (long at) size (long size) head (case (first (id-name nm)) "set" 4 "set8" 8 4)]]
+      (when-not (and (>= at 0) (zero? (rem at 4)) (>= size head) (zero? (rem size head)) (<= (+ at size) (alength b))) (refuse :id-symbol (str nm ": " size " bytes at " at " of a section of " (alength b))))
+      (when-not (zero? (.getInt bb (int at))) (refuse :resolved (str path ": its .BTF_ids has its ids already (" nm ")"))))
+    (when (and (empty? ys) (pos? (alength b))) (refuse :no-ids (str path ": its .BTF_ids has " (alength b) " bytes and no symbol __BTF_ID__ that says what they are")))
+    ;; (asked here, for a table that is given goes through no merge, where kfunc-flags is)
+    (flags-of path bb ys)
+    (doseq [[at size nm] ys]
+      (let [[kind what] (id-name nm)]
+        (if (#{"set" "set8"} kind)
+          (.add sets [at size kind])
+          (let [id (ids [(or (kinds kind) (refuse :id-symbol (str nm ": of a kind " kind))) what])]
+            (when-not id (.add missing (missing-name kind what)))
+            (.putInt bb (int at) (int (or id 0)))))))
+    (doseq [[at size kind] sets]
+      (let [wide (= kind "set8") head (if wide 8 4) at (long at) n (quot (- (long size) head) head)
+            rows (vec (in-order (for [i (range n) :let [o (+ at head (* head (long i)))]] [(.getInt bb (int o)) (if wide (.getInt bb (int (+ o 4))) 0)])))]
+        (.putInt bb (int at) (int n))
+        (dotimes [i n]
+          (let [o (+ at head (* head i)) [id fl] (nth rows i)]
+            (.putInt bb (int o) (int id))
+            (when wide (.putInt bb (int (+ o 4)) (int fl)))))))
+    {:bytes b :missing (vec missing)}))
+
+(defn fill-ids
+  "The section .BTF_ids of the linked file (or module) at `path` resolved in its place, over its own section .BTF, whose numbers follow those of the BTF `base` when given:
+  the names no type has, or nil when it has no such section. With `strict` a name missing is refused, and the file left as it was."
+  [^String path base strict]
+  (when (section path ".BTF_ids")
+    (when-not (or base (in-name-order? (:types (read-any path)))) (refuse :order (str path ": its types don't stand in the order of their names, by which the kernel looks one up")))
+    (let [all (into (vec (:types base)) (:types (read-any path base)))
+          _ (when (> (count all) (long (:types most))) (refuse :most (str path ": " (count all) " types, more than the " (:types most) " the kernel takes")))
+          {:keys [^bytes bytes missing]} (resolve-ids path all)
+          at (with-elf path (fn [secs _] (:at (first (filter #(= ".BTF_ids" (:name %)) secs)))))]
+      (when (and strict (seq missing)) (refuse :missing (str path ": no type has the name of " (str/join ", " missing))))
+      (with-open [f (java.io.RandomAccessFile. path "rw")] (.seek f (long at)) (.write f bytes))
+      missing)))
+
+(defn kfunc-flags
+  "The functions a BPF program may call, with their flags, {NAME FLAGS}: the members of each set8 of the section .BTF_ids of the ELF file at `path`
+  whose own flags have BTF_SET8_KFUNCS (include/linux/btf_ids.h). The section is one without its ids yet: with them a set stands in their order, and
+  its symbols no longer say whose flags are whose."
+  [path]
+  (if-let [^bytes b (section path ".BTF_ids")]
+    (let [bb (doto (java.nio.ByteBuffer/wrap b) (.order java.nio.ByteOrder/LITTLE_ENDIAN)) ys (id-symbols path)]
+      (doseq [[at _ nm] ys :when (= "func" (first (id-name nm)))]
+        (when-not (zero? (.getInt bb (int at))) (refuse :resolved (str path ": its .BTF_ids has its ids already (func " (second (id-name nm)) ")"))))
+      (flags-of path bb ys))
+    {}))
+
+(defn kfuncs
+  "The types `ts` with what the kernel's link adds for the functions of `flags` (kfunc-flags): the declaration tags bpf_kfunc and bpf_fastcall; the pointers
+  into an arena, a result's or a parameter's, as pointers to void with address_space(1); and a function with implicit arguments twice, NAME_impl as it
+  is defined, NAME without its arguments from the first that points to a struct bpf_prog_aux or btf_struct_meta on (Documentation/bpf/kfuncs.rst)."
+  [ts flags]
+  (let [out (java.util.ArrayList. ^java.util.Collection ts) left (java.util.ArrayList.) of (java.util.HashMap.)
+        put (fn [t] (or (.get of t) (do (.add out t) (.put of t (.size out)) (.size out))))
+        has (fn [f bit] (bit-test (long f) bit))
+        fn-ids (into {} (keep-indexed (fn [i t] (when (= :func (:k t)) [(:name t) (inc (long i))])) ts))
+        ;; (a table that has been through a link has its tags)
+        tag (fn [id nm] (let [t {:k :decl-tag :name nm :type id :component -1 :attr false}] (when-not (and (.containsKey of t) (not= *fault* :tags-twice)) (.add out t))))
+        pointee (fn [n] (let [p (when (pos? (long n)) (nth ts (dec (long n))))] (when (and (= :ptr (:k p)) (pos? (long (:type p)))) (:name (nth ts (dec (long (:type p))))))))]
+    (dotimes [i (count ts)] (when-not (.containsKey of (nth ts i)) (.put of (nth ts i) (inc i))))
+    (doseq [[nm fl] (sort flags) :let [id (long (or (fn-ids nm) (refuse :kfunc (str nm ": in a set of kfuncs, no function of the types")))) f (nth ts (dec id)) p (nth ts (dec (long (:type f))))]]
+      (tag id "bpf_kfunc")
+      (when (has fl 12) (tag id "bpf_fastcall"))
+      (let [arena (fn [n] (if (= :ptr (:k (when (pos? (long n)) (nth ts (dec (long n)))))) (put {:k :ptr :type (put {:k :type-tag :name "address_space(1)" :type 0 :attr true})})
+                              (refuse :kfunc (str nm ": an arena's pointer that is none"))))
+            q (cond-> p (has fl 13) (update :type arena) (has fl 14) (update-in [:params 0 1] arena) (has fl 15) (update-in [:params 1 1] arena))
+            short (if (has fl 16) (update q :params (fn [ps] (vec (take-while (fn [[_ n]] (not (#{"bpf_prog_aux" "btf_struct_meta"} (pointee n)))) ps)))) q)]
+        (when (has fl 16)
+          (when (= short q) (refuse :kfunc (str nm ": implicit arguments, and none seen")))
+          (when-not (fn-ids (str nm "_impl")) (.add out (assoc f :name (str nm "_impl") :type (put q)))))
+        (when-not (= short p) (.add left (:type f)) (.set out (int (dec id)) (assoc f :type (put short))))))
+    ;; a prototype that was a function's and is no one's now goes
+    (leave out #{} left)))
+
+(defn- spit-whole "TEXT or bytes written to the file `path` whole or not at all." [^String path x]
+  (let [t (java.io.File. (str path ".new"))]
+    (with-open [o (java.io.FileOutputStream. t)] (.write o (if (string? x) (.getBytes ^String x "UTF-8") ^bytes x)))
+    (java.nio.file.Files/move (.toPath t) (.toPath (java.io.File. path)) (into-array java.nio.file.CopyOption [java.nio.file.StandardCopyOption/REPLACE_EXISTING]))))
+
+(defn- merged-in
+  "The files `fs`, [FILE] or [FILE OBJECT], merged by parts of `width` units whose results stand in the directory `dir`, so that what one run has made
+  the next one takes. After `seconds` no part is begun: refused as :again."
+  [fs ^String dir width seconds]
+  (let [end (+ (System/currentTimeMillis) (* 1000 (long seconds))) at (fn [& xs] (str dir "/" (apply str xs)))
+        there? (fn [f] (.exists (java.io.File. ^String f)))
+        inputs (apply str (for [[f o] fs] (str f "\t" (.length (java.io.File. ^String f)) "\t" o "\n")))
+        inputs (str width "\n" inputs)
+        _ (.mkdirs (java.io.File. dir))
+        _ (if (there? (at "inputs")) (when (not= inputs (slurp (at "inputs"))) (refuse :merge (str "merge: " dir " holds the parts of other files"))) (spit-whole (at "inputs") inputs))
+        units (fn [i] (:types (read-any (first (nth fs i)))))
+        gone (cond (nil? (second (first fs))) nil
+                   (there? (at "gone")) (read-string (slurp (at "gone")))
+                   :else (let [g (unlinked (mapv #(function-names (units %)) (range (count fs))) (mapv #(function-symbols (second %)) fs))] (spit-whole (at "gone") (pr-str g)) g))
+        load (fn [i] (if gone (without-functions (units i) (nth gone i)) (units i)))
+        keep (fn [k make]
+               (let [f (at (str/join "-" k) ".btf") names (at (str/join "-" k) ".names")]
+                 (if (there? f) (with-meta (:types (read-any f)) {:several (read-string (slurp names))})
+                   (do (when (> (System/currentTimeMillis) end) (refuse :again (str "merge: not done, at part " (str/join "-" k) "; the same command goes on from there")))
+                       (let [ts (make)]
+                         (spit-whole names (pr-str (:several (meta ts)))) (spit-whole f (write-btf {:types ts :layout layouts})) ts)))))]
+    (by-parts (count fs) load width keep)))
+
+(defn -main
+  "print FILE [BASE] | compare A B [--all] | same FILE... | ids ELF TYPES [WANT] [--base=BASE] | fill FILE [--base=BASE] [--strict] | merge OUT [--base=BASE] [--ids=ELF] [--link=ELF] [--once=ELF] [--parts=DIR [--width=N] [--for=SECONDS]] [--list=FILE] FILE[=OBJECT]... | place TYPES OUT --link=ELF: FILE raw BTF or an ELF file with a section .BTF. compare: exit 1 when they differ. same: each file
+  read and written is the same bytes. ids: the section .BTF_ids of ELF resolved over the types of TYPES, equal to WANT's, or its ids printed. fill: FILE's section .BTF_ids resolved in its place over its
+  .BTF; names no type has are told, and with --strict end it; a file without that section stays. merge: the
+  files' types as one, each definition once (dedup), with their OBJECTs only the functions a link leaves one place for (linked), with what the kernel's link adds for the kfuncs of ELF's .BTF_ids (kfuncs), the per-CPU variables where the linked kernel --link has them (placed), of the functions those --once has at one address (at-one-address), in the order of their names (by-names), written to OUT; --base: a module's, over the
+  kernel's types BASE, whose numbers and strings it goes on from (split), and which print, compare (--base-b: B's own), same, ids and fill take too;
+  --list: the files a line each; --parts: made by parts of N units, whose results stand in DIR, so that few are held at once and a run goes on where one stopped (by-parts, the same types). place: the table TYPES of a kernel for
+  another link of the same source, ELF, some units of which another compiler made: its per-CPU variables where ELF has them (placed-as-linked), its functions that ELF has not told, written to OUT."
+  [& args]
+  (try
+    (let [plain (vec (remove #(str/starts-with? % "--") args)) [verb a b] plain all (some #{"--all"} args)
+          opt (fn [n] (first (keep #(when (str/starts-with? % (str "--" n "=")) (subs % (+ 3 (count n)))) args)))
+          base (some-> (opt "base") read-any) base-b (if-let [f (opt "base-b")] (read-any f) base)
+          code (case verb
+                 "print" (do (run! println (lines (read-any a (if b (read-any b) base)))) 0)
+                 "compare" (let [{:keys [counts differences]} (compare-btf (read-any a base) (read-any b base-b))]
+                             (doseq [k kinds :let [{:keys [same a b]} (counts k)] :when same] (println (str (subs (str k) 1) "\t" same " same\t" a " only first\t" b " only second")))
+                             (doseq [[k n what x y] (if all differences (take 40 differences))]
+                               (println (str (subs (str what) 1) "\t" (subs (str k) 1) " " n)) (when x (println (str "\t< " x))) (when y (println (str "\t> " y))))
+                             (if (empty? differences) 0 1))
+                 "same" (let [oks (mapv (fn [^String f]
+                                          (let [elf? (not (str/ends-with? f ".btf"))
+                                                ^bytes b (if elf? (section f ".BTF") (java.nio.file.Files/readAllBytes (.toPath (java.io.File. f))))
+                                                ok (java.util.Arrays/equals b (write-btf (read-btf b base)))]
+                                            (println (str (if ok "same" "differs") "\t" f)) ok))
+                                        (rest plain))]
+                          (if (every? true? oks) 0 1))
+                 "merge" (let [ids (first (keep #(second (re-matches #"--ids=(.*)" %)) args)) fs (vec (concat (map #(str/split % #"=" 2) (drop 2 plain)) (when-let [l (opt "list")] (map #(str/split % #"=" 2) (str/split-lines (slurp l))))))
+                               parts (opt "parts") us (if parts [] (mapv #(:types (read-any (first %))) fs))
+                               _ (when-not (or (every? second fs) (not-any? second fs)) (refuse :merge "merge: an object for each file, or for none"))
+                               us (cond parts us (second (first fs)) (linked us (mapv #(function-symbols (second %)) fs)) :else us)
+                               link (first (keep #(second (re-matches #"--link=(.*)" %)) args)) ts (if parts (merged-in fs parts (parse-long (or (opt "width") "64")) (parse-long (or (opt "for") "1000000"))) (dedup us)) ts (if-let [k (opt "once")] (at-one-address ts (function-symbols k)) ts) ts (placed ts (when link (percpu-symbols link))) nb (count (:types base)) ts (if base (into (vec (:types base)) (split (:types base) [ts])) ts) ts (if ids (kfuncs ts (kfunc-flags ids)) ts)
+                               _ (when-not (or (nil? base) (= (:types base) (subvec ts 0 nb))) (refuse :base "merge: a kfunc of the module's sets is the base's")) ts (by-names (subvec (vec ts) nb) nb)]
+                           (with-open [o (java.io.FileOutputStream. ^String a)] (.write o ^bytes (write-btf {:types ts :layout layouts :base base})))
+                           (println (str (count fs) " units, " (if parts "" (str (reduce + (map count us)) " types, ")) (count ts) " kept")) 0)
+                 "place" (let [link (or (opt "link") (refuse :percpu "place: --link=ELF, the linked kernel")) whole (read-any a base) ts (:types whole)
+                               now (placed-as-linked ts (percpu-symbols link)) old (into {} (for [t ts :when (percpu? t) [v off] (:vars t)] [v off]))
+                               moved (for [t now :when (percpu? t) [v off] (:vars t) :when (not= off (old v))] v)
+                               have (into #{} (map first) (function-symbols link)) lost (sort (distinct (for [t ts :when (and (= :func (:k t)) (not (have (:name t))))] (:name t))))]
+                           (doseq [n lost] (println (str "no function\t" n)))
+                           (with-open [o (java.io.FileOutputStream. (str (or b (refuse :percpu "place: TYPES OUT"))))] (.write o ^bytes (write-btf (assoc whole :types now :base base))))
+                           (println (str (count old) " per-CPU variables, " (count moved) " placed anew; " (count (filter #(= :func (:k %)) ts)) " functions, " (count lost) " not in the linked kernel")) 0)
+                 "ids" (let [{:keys [^bytes bytes missing]} (resolve-ids a (into (vec (:types base)) (:types (read-any b base)))) want (nth plain 3 nil)
+                             bb (doto (java.nio.ByteBuffer/wrap bytes) (.order java.nio.ByteOrder/LITTLE_ENDIAN)) n (quot (alength bytes) 4)]
+                         (doseq [m missing] (println (str "missing\t" m)))
+                         (if-not want
+                           (do (doseq [[at _ nm] (id-symbols a)] (println (str at "\t" (.getInt bb (int at)) "\t" (subs nm 10)))) (if (seq missing) 1 0))
+                           (let [wb (doto (java.nio.ByteBuffer/wrap (section want ".BTF_ids")) (.order java.nio.ByteOrder/LITTLE_ENDIAN))
+                                 diff (if (= (.capacity wb) (alength bytes)) (count (remove #(= (.getInt bb (int (* 4 (long %)))) (.getInt wb (int (* 4 (long %))))) (range n))) n)]
+                             (println (str (- n (long diff)) " of " n " words the same"))
+                             (if (zero? (long diff)) 0 1))))
+                 "fill" (let [missing (fill-ids a base (some #{"--strict"} args))]
+                          (binding [*out* *err*] (doseq [m missing] (println (str "repr-asm btf: " a ": no type has the name of " m ", whose id stays 0")))) 0)
+                 (do (binding [*out* *err*] (println "repr-asm btf: ids ELF TYPES [WANT] [--base=BASE] | fill FILE [--base=BASE] [--strict] | merge OUT [--base=BASE] [--ids=ELF] [--link=ELF] [--once=ELF] [--parts=DIR [--width=N] [--for=SECONDS]] [--list=FILE] FILE[=OBJECT]... | place TYPES OUT --link=ELF | print FILE [BASE] | compare A B [--all] | same FILE...")) 2))]
+      (shutdown-agents) (System/exit code))
+    (catch arbace.lang.ExceptionInfo e
+      (if (:btf/refused (ex-data e)) (do (binding [*out* *err*] (println (str "repr-asm btf: " (.getMessage e)))) (System/exit 1)) (throw e)))))

@@ -1,40 +1,34 @@
-//! rungs-by-hand, shape 2: a two-pointer loop to an end pointer (../c/r2_twoptr.c, the fixture's own code in the shape of
-//! gcc's torture 961125-1.c:2 begfield). The pair (p, end) is one slice, `&s[..]` from p to end; the moving pointers p and
-//! q are indices into it, and the pointer returned is that index (the caller adds its own offset when it compares).
-//! `fields` and `skip` are counts every caller passes non-negative: `usize`.
+//! rungs-by-hand, shape 2: a two-pointer loop to an end pointer (../c/r2_twoptr.c, the fixture's own code and task). The pair
+//! (p, end) is one slice, from p to end; the pointer that moves and the one it may not go back over are indices into it, and
+//! the pointer returned is that index: the caller adds its own offset where it compares or prints.
 //! Expected output: ../expected/r2_twoptr.out.
 
-/// The offset in `s` of the field after `fields` separators, then `skip` bytes more when they fit.
-pub fn field_start(s: &[u8], sep: u8, mut fields: usize, skip: usize) -> usize {
-    let end = s.len();
+pub fn worth(s: &[u8], zero: u8, least: usize) -> usize {
+    let keep = if s.len() >= least { least } else { s.len() };
     let mut p = 0;
-    while fields > 0 && p < end {
-        let mut q = p;
-        while q < end && s[q] != sep {
-            q += 1;
-        }
-        p = if q < end { q + 1 } else { q };
-        fields -= 1;
+    while p < s.len() && s[p] >= zero && s[p] <= zero + 9 {
+        p += 1;
     }
-    if end - p >= skip {
-        p += skip;
+    while p > keep && s[p - 1] == zero {
+        p -= 1;
     }
     p
 }
 
 fn main() {
-    let s = b":ab";
-    if field_start(&s[..3], b':', 1, 1) != 2 {
+    let sum = b"7300";
+    if worth(sum, b'0', 1) != 2 {
         std::process::abort();
     }
-    println!("first: {}", field_start(&s[..3], b':', 1, 1));
-
-    let line = b"alpha:beta:gamma:delta";
-    for f in 0..=5 {
-        for k in [0, 3] {
-            println!("fields {} skip {} -> {}", f, k, field_start(line, b':', f, k));
-        }
+    if worth(sum, b'0', 3) != 3 || worth(&sum[..1], b'0', 6) != 1 {
+        std::process::abort();
     }
-    // a window that ends before the line does: end inside the array (the C's line + 6 .. line + 12)
-    println!("window -> {}", 6 + field_start(&line[6..12], b':', 2, 9));
+    let text = "3.1400 m, 20.0000 kg, .5";
+    let line = text.as_bytes();
+    for least in (0..6).step_by(2) {
+        let a = 2 + worth(&line[2..8], b'0', least);
+        let b = 13 + worth(&line[13..24], b'0', least);
+        println!("{least}: {} and {}", &text[..a], &text[10..b]);
+    }
+    println!("{} {}", 5 + worth(&line[5..5], b'0', 0), 13 + worth(&line[13..16], b'0', 1));
 }

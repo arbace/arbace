@@ -22,7 +22,7 @@
 (def SHF_GROUP 0x200) (def SHF_TLS 0x400)
 (def STB_LOCAL 0) (def STB_GLOBAL 1) (def STB_WEAK 2)
 (def STT_NOTYPE 0) (def STT_OBJECT 1) (def STT_FUNC 2) (def STT_SECTION 3) (def STT_FILE 4) (def STT_TLS 6)
-(def SHN_UNDEF 0) (def SHN_ABS 0xfff1) (def SHN_COMMON 0xfff2)
+(def SHN_UNDEF 0) (def SHN_ABS 0xfff1) (def SHN_COMMON 0xfff2) (def SHN_X86_64_LCOMMON 0xff02)
 (def EM_X86_64 62) (def EM_386 3)
 
 ;; ---------------------------------------------------------------------------------------------------------------------
@@ -72,17 +72,53 @@
     {:bytes (.toByteArray o) :offsets (assoc offs "" 0)}))
 
 ;; ---------------------------------------------------------------------------------------------------------------------
+;; relocations left as bytes (korc-1226): a kernel's debugging information has fourteen million, which nothing here asks for
+(defn- longs-of ^java.nio.LongBuffer [^bytes b] (.asLongBuffer (.order (java.nio.ByteBuffer/wrap b) java.nio.ByteOrder/LITTLE_ENDIAN)))
+
+(defn renumbered
+  "A copy of the ELF64 SHT_RELA entries `b` with each symbol's number put through `index`, a map; 0, no symbol, stays."
+  ^bytes [^bytes b index]
+  (let [r (aclone b) l (longs-of r) n (quot (alength r) 24)
+        ^longs to (long-array (inc (long (reduce max 0 (filter int? (keys index))))) -1)
+        _ (doseq [[k v] index :when (int? k)] (aset to (int k) (long v)))
+        _ (aset to 0 0)]
+    (loop [i 0]
+      (when (< i n)
+        (let [at (inc (* 3 i)) v (.get l (int at)) k (unsigned-bit-shift-right v 32) j (aget to (int k))]
+          (when (neg? j) (throw (ex-info (str "a relocation of a symbol that isn't there: " k) {:elf/error :symbol})))
+          (when-not (= j k) (.put l (int at) (bit-or (bit-shift-left j 32) (bit-and v 0xffffffff))))
+          (recur (inc i)))))
+    r))
+
+(defn renumbering
+  "Of two tables of ELF64 SHT_RELA entries, the map of A's symbol numbers to B's when that is all they differ in; else nil."
+  [^bytes a ^bytes b]
+  (when (= (alength a) (alength b))
+    (let [x (longs-of a) y (longs-of b) n (* 3 (quot (alength a) 24)) to (java.util.HashMap.)]
+      (loop [i 0 last -1 its -1]
+        (if (>= i n)
+          (into {} to)
+          (let [p (.get x (int (inc i))) q (.get y (int (inc i))) k (unsigned-bit-shift-right p 32) j (unsigned-bit-shift-right q 32)]
+            (when (and (= (.get x (int i)) (.get y (int i))) (= (.get x (int (+ i 2))) (.get y (int (+ i 2)))) (= (bit-and p 0xffffffff) (bit-and q 0xffffffff)))
+              (if (= k last)
+                (when (= j its) (recur (+ i 3) k j))
+                (let [was (.get to k)] (if (nil? was) (do (.put to k j) (recur (+ i 3) k j)) (when (= j (long was)) (recur (+ i 3) k j))))))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
 ;; the writer (ELFWriter::writeObject)
 
 (defn write-object
   "The bytes of the ELF64 relocatable object `obj` ({:machine :osabi :sections :symbols :files}), as ELFWriter lays it out:
   the header, each section's data aligned (a section followed in the table by its .rela when it has relocations, a group's
   section before its first member), the groups' contents, .symtab (locals first: STT_FILE before them, then the rest in
-  registration order), the relocations, .llvm_addrsig when ADDRSIG is given, .strtab, the section headers."
-  ^bytes [{:keys [machine osabi sections symbols files class rel eflags addrsig] :or {machine 62 osabi 0 class 64 eflags 0}}]
+  registration order), the relocations, .llvm_addrsig when ADDRSIG is given, .strtab, the section headers. A section's :rela-bytes in
+  place of its :relocs: ELF64 SHT_RELA entries whose symbol numbers are the symbols' keys."
+  ^bytes [{:keys [machine osabi sections symbols files class rel eflags addrsig bare] :or {machine 62 osabi 0 class 64 eflags 0}}]
   ;; (x86-objs, AXS101: CLASS 32 an ELF32 file, ELFWriter's is64Bit false: the 52-byte header, 40-byte section headers, 16-byte
   ;; symbols, 4-byte alignments; REL true SHT_REL relocations, `.rel` sections with implicit addends: i386's, hasRelocationAddend)
-  (let [o (out)
+  ;; (kasm-1226: BARE true: without a symbol no .symtab, as GNU as writes it; the .strtab stays. LLVM's writer has always both.
+  ;; kobjtool-1226: and the groups' sections before every other, GNU as's place for them)
+  (let [o (java.io.ByteArrayOutputStream. (int (+ 4096 (long (reduce + (for [s sections ^bytes d [(:data s) (:rela-bytes s)] :when d] (alength d)))))))
         c32 (= 32 (long class))
         wa (if c32 4 8)
         ;; the section table: .strtab first (its index the header's e_shstrndx)
@@ -101,24 +137,26 @@
         groups (java.util.LinkedHashMap.)
         rels (java.util.ArrayList.)
         offsets (java.util.HashMap.)
+        group! (fn [s] (let [g (:group s)]
+                         (or (get groups g)
+                             (let [k (add! {:name ".group" :type SHT_GROUP :flags 0 :align 4 :entsize 4 :group-of g :comdat (:comdat s)})]
+                               (.put groups g k) k))))
+        _ (when bare (doseq [s sections :when (:group s)] (group! s)))
         _ (doseq [[i s] (map-indexed vector sections)]
             (let [start (align! o (long (:align s 1)))
                   _ (when-not (= SHT_NOBITS (:type s)) (bytes! o (:data s)))
                   end (pos o)
-                  g (:group s)
-                  gidx (when g (or (get groups g)
-                                   (let [k (add! {:name ".group" :type SHT_GROUP :flags 0 :align 4 :entsize 4 :group-of g :comdat (:comdat s)})]
-                                     (.put groups g k) k)))
+                  gidx (when (:group s) (group! s))
                   si (add! (assoc s :offsets [start end]))]
               (when (some? (:link-section s)) (.put offsets [:link si] (:link-section s)))
               (.put ordinal (long i) si)
-              (when (seq (:relocs s))
+              (when (or (:rela-bytes s) (seq (:relocs s)))
                 (let [ri (add! {:name (str (if rel ".rel" ".rela") (:name s)) :type (if rel SHT_REL SHT_RELA)
                                 :flags (if (pos? (bit-and (long (:flags s)) SHF_GROUP)) SHF_GROUP SHF_INFO_LINK)
                                 :align wa :entsize (if c32 (if rel 8 12) (if rel 16 24)) :rela-of i})]
                   (.add rels [ri i])
                   (when gidx (.put offsets [:members gidx] (conj (vec (get offsets [:members gidx])) si ri)))))
-              (when (and gidx (not (seq (:relocs s)))) (.put offsets [:members gidx] (conj (vec (get offsets [:members gidx])) si)))))
+              (when (and gidx (not (or (:rela-bytes s) (seq (:relocs s))))) (.put offsets [:members gidx] (conj (vec (get offsets [:members gidx])) si)))))
         ;; the groups' contents
         _ (doseq [[_ gi] groups]
             (let [start (align! o 4) g (.get table (dec (long gi)))]
@@ -128,7 +166,8 @@
         ;; 615: `.addrsig`'s table (writeObject: SHT_LLVM_ADDRSIG, SHF_EXCLUDE, added to the table before .symtab)
         addrsig-idx (when addrsig (add! {:name ".llvm_addrsig" :type SHT_LLVM_ADDRSIG :flags SHF_EXCLUDE :align 1}))
         ;; the symbol table
-        symtab-idx (add! {:name ".symtab" :type SHT_SYMTAB :flags 0 :align wa :entsize (if c32 16 24)})
+        symtab-idx (when-not (and bare (empty? symbols) (empty? files))
+                     (add! {:name ".symtab" :type SHT_SYMTAB :flags 0 :align wa :entsize (if c32 16 24)}))
         ;; sizes-1224: the header's e_shnum and a symbol's st_shndx are of 16 bits, their values from SHN_LORESERVE (0xff00) on reserved;
         ;; the larger table's form (SHN_XINDEX, .symtab_shndx) is not written, and an index was cut to its 16 bits
         _ (when (>= (inc (.size table)) 0xff00)
@@ -142,12 +181,12 @@
         globals (remove #(= STB_LOCAL (:bind %)) symbols)
         index (java.util.HashMap.)
         sym-start (align! o wa)
-        shndx (fn [s] (let [x (:shndx s)] (case x :abs SHN_ABS :common SHN_COMMON :undef SHN_UNDEF (get ordinal (long x)))))
+        shndx (fn [s] (let [x (:shndx s)] (case x :abs SHN_ABS :common SHN_COMMON :large-common SHN_X86_64_LCOMMON :undef SHN_UNDEF (if (vector? x) (get groups (second x)) (get ordinal (long x))))))
         sym! (fn [^long nm ^long info ^long other ^long ndx ^long value ^long size]
                (if c32
                  (do (le! o nm 4) (le! o value 4) (le! o size 4) (.write o (int info)) (.write o (int other)) (le! o ndx 2))
                  (do (le! o nm 4) (.write o (int info)) (.write o (int other)) (le! o ndx 2) (le! o value 8) (le! o size 8))))
-        _ (sym! 0 0 0 0 0 0)
+        _ (when symtab-idx (sym! 0 0 0 0 0 0))
         nidx (volatile! 1)
         sym-pos (into {} (map-indexed (fn [i s] [(:key s) i]) symbols))
         pending (volatile! files)
@@ -165,10 +204,12 @@
         _ (file! Long/MAX_VALUE)
         last-local (+ 1 (count files) (count locals))
         sym-end (pos o)
-        _ (.set table (dec (long symtab-idx)) (assoc (.get table (dec (long symtab-idx))) :offsets [sym-start sym-end] :link strtab-idx :info last-local))
+        _ (when symtab-idx
+            (.set table (dec (long symtab-idx)) (assoc (.get table (dec (long symtab-idx))) :offsets [sym-start sym-end] :link strtab-idx :info last-local)))
         ;; the relocations
         _ (doseq [[ri i] rels]
             (let [start (align! o wa)]
+              (when-let [d (:rela-bytes (nth sections i))] (bytes! o (renumbered d index)))
               (doseq [r (:relocs (nth sections i))]
                 (let [si (long (if (:sym r) (get index (:sym r)) 0))]
                   (if c32
@@ -221,16 +262,25 @@
 (defn- cstr ^String [^bytes b ^long at]
   (loop [e at] (if (or (>= e (alength b)) (zero? (aget b e))) (String. b (int at) (int (- e at)) "ISO-8859-1") (recur (inc e)))))
 
+(defn- rela64 "The entry at AT of the ELF64 bytes B of a table for the section TARGET of the name SECTION; without RELA? it has no addend of its own." [section target rela? ^bytes b ^long at]
+  (let [info (u b (+ at 8) 8)]
+    {:section section :target target :offset (u b at 8) :type (bit-and info 0xffffffff) :sym (unsigned-bit-shift-right info 32) :addend (if rela? (u b (+ at 16) 8) 0) :rel (not rela?)}))
+
 (defn read-object
   "An ELF64 little-endian object's bytes as data: {:header {:class :data :osabi :type :machine :flags :entry :shstrndx} :sections
   [{:index :name :type :flags :addr :offset :size :link :info :align :entsize :data BYTES}] :symbols [{:index :name :value :size
-  :bind :type :other :shndx}] :relocs [{:section NAME :target INDEX :offset :type :sym INDEX :addend}]}."
-  [^bytes b]
+  :bind :type :other :shndx}] :relocs [{:section NAME :target INDEX :offset :type :sym INDEX :addend}]}.
+  SKIP?, of a section: its bytes stay empty and its relocations unread, for one who has no use for them (a kernel's debugging sections are nine tenths of it). NO-RELOCS?: no relocation is read, their sections
+  keep their bytes; or a predicate of a section, whose relocations (ELF64's SHT_RELA) are then not in :relocs but under :late, {TARGET [RELOCATION...]}, made of B anew
+  each time they are walked: half a kilobyte less for each, and a kernel's debugging sections have fifteen million."
+  [^bytes b & [skip? no-relocs?]]
   (when-not (and (> (alength b) 52) (= 0x7f (aget b 0)) (= (int \E) (aget b 1)) (#{1 2} (long (aget b 4))) (= 1 (aget b 5)))
     (throw (ex-info "not an ELF little-endian object" {:elf/error :not-elf64})))
   ;; (x86-objs, AXS101: an ELF32 file too, its 40-byte section headers, 16-byte symbols, REL's 8-byte and RELA's 12-byte entries)
   (let [c32 (= 1 (long (aget b 4)))
         shoff (if c32 (u b 32 4) (u b 40 8)) shnum (if c32 (u b 48 2) (u b 60 2)) shstrndx (if c32 (u b 50 2) (u b 62 2))
+        ;; 65,280 sections or more, or their names in one so far on: the gABI has the numbers in the first section's header, unread here
+        _ (when (or (= 0xffff (long shstrndx)) (and (zero? (long shnum)) (pos? (long shoff)))) (throw (ex-info "an ELF file of 65,280 sections or more, or whose names stand in one so far on" {:elf/error :section-numbers})))
         raw (vec (for [i (range shnum) :let [h (+ shoff (* (if c32 40 64) i))]]
                    (if c32
                      {:index i :name-off (u b h 4) :type (u b (+ h 4) 4) :flags (u b (+ h 8) 4) :addr (u b (+ h 12) 4) :offset (u b (+ h 16) 4)
@@ -240,13 +290,17 @@
                       :size (u b (+ h 32) 8) :link (u b (+ h 40) 4) :info (u b (+ h 44) 4) :align (u b (+ h 48) 8)
                       :entsize (u b (+ h 56) 8)})))
         shstr (:offset (nth raw shstrndx))
+        raw (mapv #(assoc % :name (cstr b (+ (long shstr) (long (:name-off %))))) raw)
+        skipped (if skip? (set (for [s raw :when (skip? (if (#{SHT_RELA SHT_REL} (:type s)) (nth raw (:info s)) s))] (:index s))) #{})
+        late? (fn [s] (and (fn? no-relocs?) (not c32) (= SHT_RELA (:type s)) (not (skipped (:index s))) (no-relocs? (nth raw (:info s)))))
         secs (vec (for [s raw]
                     (-> s
-                        (assoc :name (cstr b (+ (long shstr) (long (:name-off s))))
-                               :data (if (= SHT_NOBITS (:type s)) (byte-array 0)
+                        (assoc :data (if (or (= SHT_NOBITS (:type s)) (skipped (:index s)) (late? s)) (byte-array 0)
                                          (java.util.Arrays/copyOfRange b (int (:offset s)) (int (+ (long (:offset s)) (long (:size s)))))))
                         )))
         symtab (first (filter #(= SHT_SYMTAB (:type %)) secs))
+        ;; SHT_SYMTAB_SHNDX: symbols' sections by number in a table of their own
+        _ (when (some #(= 18 (:type %)) secs) (throw (ex-info "an ELF file whose symbols' section numbers stand in a table of their own (SHT_SYMTAB_SHNDX)" {:elf/error :section-numbers})))
         syms (when symtab
                (let [stroff (:offset (nth secs (:link symtab)))]
                  (vec (for [i (range (quot (long (:size symtab)) (if c32 16 24)))
@@ -256,7 +310,7 @@
                            :other (u b (+ h 13) 1) :shndx (u b (+ h 14) 2) :value (u b (+ h 4) 4) :size (u b (+ h 8) 4)}
                           {:index i :name (cstr b (+ (long stroff) (u b h 4))) :name-off (u b h 4) :bind (bit-shift-right info 4) :type (bit-and info 15)
                            :other (u b (+ h 5) 1) :shndx (u b (+ h 6) 2) :value (u b (+ h 8) 8) :size (u b (+ h 16) 8)})))))
-        relocs (vec (for [s secs :when (#{SHT_RELA SHT_REL} (:type s))
+        relocs (vec (for [s (when-not (true? no-relocs?) secs) :when (and (#{SHT_RELA SHT_REL} (:type s)) (not (skipped (:index s))) (not (late? s)))
                           :let [rela (= SHT_RELA (:type s)) z (if c32 (if rela 12 8) (if rela 24 16))]
                           i (range (quot (long (:size s)) z))
                           :let [h (+ (long (:offset s)) (* z i))]]
@@ -264,12 +318,12 @@
                         (let [info (u b (+ h 4) 4)]
                           {:section (:name (nth secs (:info s))) :target (:info s) :offset (u b h 4) :type (bit-and info 0xff)
                            :sym (unsigned-bit-shift-right info 8) :addend (if rela (long (unchecked-int (u b (+ h 8) 4))) 0) :rel (not rela)})
-                        (let [info (u b (+ h 8) 8)]
-                          {:section (:name (nth secs (:info s))) :target (:info s) :offset (u b h 8) :type (bit-and info 0xffffffff)
-                           :sym (unsigned-bit-shift-right info 32) :addend (if rela (u b (+ h 16) 8) 0) :rel (not rela)}))))]
+                        (rela64 (:name (nth secs (:info s))) (:info s) rela b h))))]
     {:header {:class (aget b 4) :data (aget b 5) :osabi (aget b 7) :type (u b 16 2) :machine (u b 18 2) :flags (u b (if c32 36 48) 4)
               :entry (if c32 (u b 24 4) (u b 24 8)) :shstrndx shstrndx :shoff shoff}
-     :sections secs :symbols (or syms []) :relocs relocs}))
+     :sections secs :symbols (or syms []) :relocs relocs
+     :late (update-vals (group-by :info (filter late? secs))
+                        (fn [ss] (eduction (mapcat (fn [s] (let [nm (:name (nth secs (:info s))) at (long (:offset s))] (map #(rela64 nm (:info s) true b (+ at (* 24 (long %)))) (range (quot (long (:size s)) 24)))))) ss)))}))
 
 (defn read-file [^String path] (read-object (java.nio.file.Files/readAllBytes (.toPath (java.io.File. path)))))
 

@@ -1,0 +1,415 @@
+(ns arbace.c.btf
+  "The BTF of a C unit from its source, as pahole makes it from the DWARF gcc writes for it (doc/core/BTF.md): the unit read and checked
+  (arbace.kernel.cstruct/read-tu), the types it uses written as arbace.asm.btf's. Which types a unit uses, and how each is said, was asked of gcc
+  15.2 and pahole 1.32 with files of our own (test/core/btf/); no source of pahole's or libbpf's was read.
+
+  Numbers and names come from the checker's types: a typedef's name is a type's metadata (:c/typedef), a structure's members stand in its record."
+  (:require [arbace.asm.btf :as btf]
+            [arbace.asm.elf :as elf]
+            [arbace.c.check :as chk]
+            [arbace.c.run :as run]
+            [arbace.kernel.c2r.reach :as reach]
+            [arbace.kernel.cstruct :as cs]
+            [arbace.repr.c.host :as host]
+            [arbace.repr.c.pp :as pp]
+            [arbace.repr.c.ppcheck :as ppcheck]
+            [arbace.string :as str])
+  (:import (java.util ArrayList HashMap HashSet IdentityHashMap)))
+
+(set! *warn-on-reflection* true)
+
+;; a rule left out, by its name (test/core/kernel/btf_check.ae's controls); nil: none
+(def ^:dynamic *fault* nil)
+
+(defn- refuse [cls what] (throw (ex-info (str what) {:btf/refused cls})))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; one type
+
+(def ^:private int-kinds
+  "gcc's name, size and encoding (1 signed, 4 bool) of each base type."
+  {:bool ["_Bool" 1 4] :char ["char" 1 1] :schar ["signed char" 1 1] :uchar ["unsigned char" 1 0] :short ["short int" 2 1] :ushort ["short unsigned int" 2 0]
+   :int ["int" 4 1] :uint ["unsigned int" 4 0] :long ["long int" 8 1] :ulong ["long unsigned int" 8 0] :llong ["long long int" 8 1]
+   :ullong ["long long unsigned int" 8 0] :int128 ["__int128" 16 1] :uint128 ["__int128 unsigned" 16 0]})
+(def ^:private float-kinds {:float ["float" 4] :double ["double" 8] :ldouble ["long double" 16]})
+
+(defn- table
+  "The types being written: {:types ArrayList, :of the number of a type without references to itself, by its map, :recs that of a record}."
+  [unsigned-char] {:types (ArrayList.) :of (HashMap.) :recs (IdentityHashMap.) :unsigned-char unsigned-char})
+
+(defn- put!
+  "The number of the type `m`, which is written once."
+  [{:keys [^ArrayList types ^HashMap of]} m]
+  (or (.get of m) (do (.add types m) (.put of m (.size types)) (.size types))))
+
+(declare number array titled)
+
+(defn- plain-quals [t] (disj (set (filter #{:const :volatile :restrict} (chk/quals t))) nil))
+
+(defn- under
+  "The number `n` under the qualifiers `qs`: const innermost, then volatile, then restrict."
+  [tab n qs]
+  (reduce (fn [n q] (if (contains? qs q) (put! tab {:k q :type n}) n)) n [:const :volatile :restrict]))
+
+(defn- without
+  "The type `t` less the qualifiers `qs`, an array's its elements'."
+  [t qs]
+  (if (= :array (:k t))
+    (assoc t :of (without (:of t) qs))
+    (let [q (reduce disj (or (:q t) #{}) qs)] (if (empty? q) (dissoc t :q) (assoc t :q q)))))
+
+(defn- untitled "The type without its typedef's name." [t] (vary-meta t dissoc :c/typedef))
+
+(defn- result
+  "The type a function that returns `t` is said to return: a result has no qualifiers, and a typedef that brings one is not named."
+  [t]
+  (let [td (:c/typedef (meta t))]
+    (cond (or (= *fault* :results) (empty? (plain-quals t))) t
+          (and td (seq (plain-quals (:t td)))) (recur (:t td))
+          :else (without t (plain-quals t)))))
+
+(defn- names-it?
+  "Whether the typedef `td` still says what `t` is: an array a declaration completed is another type."
+  [td t]
+  (let [d (:t td)] (and (= (:k d) (:k t)) (or (not= :array (:k t)) (= (:n d) (:n t))))))
+
+(defn- record
+  "The number of the structure, union or enumeration of the record `r`: written once, its number given before its members are."
+  [{:keys [^ArrayList types ^IdentityHashMap recs] :as tab} t]
+  (let [^HashMap r (:rec t) k (:k t) nm (or (.get r :tag) "") done (.get r :complete)]
+    (or (.get recs r)
+        (let [at (.size types)]
+          (.add types nil) (.put recs r (inc at))
+          (.set types at
+                (cond
+                  (= k :enum)
+                  (let [u (chk/enum-under t) _ (when done (number tab u)) [_ signed] (chk/int-bits u) size (if done (long (chk/size-of t)) 4) cs (.get r :consts)]
+                    {:k (if (> size 4) :enum64 :enum) :name nm :size size :signed (boolean (and done signed (or (and (> size 4) (not= *fault* :enum-sign)) (some neg? (vals cs)))))
+                     :values (vec (for [n (.get r :names)] [n (get cs n)]))})
+                  (not done) {:k :fwd :name nm :union (= k :union)}
+                  :else
+                  (let [ms (remove #(and (:bits %) (nil? (:name %))) (.get r :members)) flag (boolean (some :bits ms))]
+                    {:k k :name nm :size (long (.get r :size)) :flag flag
+                     :members (mapv (fn [m] {:name (or (:name m) "") :type (number tab (:t m)) :at (+ (* 8 (long (:off m))) (long (or (:bitoff m) 0))) :width (long (or (:bits m) 0))}) ms)})))
+          (inc at)))))
+
+(defn- params-of
+  "A prototype's parameters [[NAME TYPE] ...]; [\"\" 0] last: variadic, or a declarator without a prototype, unless it is the function's definition
+  (`names`), which has those it says."
+  [tab t names]
+  (cond-> (vec (map-indexed (fn [i p] [(or (nth names i nil) "") (number tab p)]) (:params t)))
+    (or (:variadic t) (and (not (:proto t)) (or (nil? names) (= *fault* :no-prototype)))) (conj ["" 0])))
+
+(defn- array
+  "The number of the array type `t` itself, without its elements' qualifiers around it."
+  [tab t]
+  (let [e (:of t)]
+    (put! tab {:k :array :type (if (= :array (:k e)) (array tab (untitled e)) (number tab e)) :index (number tab chk/t-int) :n (long (or (:n t) 0))})))
+
+(defn- titled
+  "The number of the typedef `td` itself. An array's own qualifiers are not said in it: they stand where the name is used."
+  [tab td]
+  (let [d (:t td) in (:c/typedef (meta d)) more (when (= :array (:k d)) (reduce disj (plain-quals d) (when in (plain-quals (:t in)))))]
+    (put! tab {:k :typedef :name (:name td)
+               :type (cond (not= :array (:k d)) (number tab d)
+                           (nil? in) (array tab d)
+                           (and (seq more) (not= *fault* :array-typedef)) (array tab (untitled (without d more)))
+                           :else (titled tab in))})))
+
+(defn- number
+  "The number of the checker's type `t`; 0 is void. gcc's ways: an array of a typedef's arrays and an array typedef under a qualifier of its own
+  lose the typedef's name; a qualifier written with an array's elements is the array's too, not behind a pointer; one a typedef's name has beside it
+  there is lost, and the name with it."
+  [tab t]
+  (when (and (contains? (chk/quals t) :atomic) (not= *fault* :atomic)) (refuse :type "an _Atomic type, which BTF has no kind for"))
+  (let [td (:c/typedef (meta t)) qs (plain-quals t) tq (when td (plain-quals (:t td))) iq (when-not (= *fault* :index-quals) (:c/index-quals (meta t)))]
+    (cond
+      ;; a parameter `int a[const 2]` is a const pointer
+      iq (if (:atomic iq) (refuse :type "an _Atomic parameter, which BTF has no kind for") (under tab (number tab (vary-meta t dissoc :c/index-quals)) iq))
+      (and td (or (= *fault* :typedef-name) (not (names-it? td t)))) (recur tab (untitled t))
+      (and td (not (every? qs tq))) (recur tab (untitled t))
+      (and td (= :array (:k t)) (not= qs tq)) (let [more (reduce disj qs tq)] (under tab (number tab (untitled (without t more))) more))
+      ;; (an array of const elements is const where the typedef is used, not in the typedef)
+      td (under tab (titled tab td) (if (= :array (:k t)) qs (reduce disj qs tq)))
+      (= :array (:k t)) (under tab (array tab t) qs)
+      (seq qs) (under tab (number tab (without t qs)) qs)
+      :else
+      (let [k (:k t)]
+        (case k
+          :void 0
+          :ptr (let [to (:to t) d (:c/typedef (meta to)) qs (plain-quals to)]
+                 (put! tab {:k :ptr :type (cond (not= :array (:k to)) (number tab to)
+                                                (= *fault* :array-pointer) (number tab (untitled (without to qs)))
+                                                (nil? d) (array tab to)
+                                                (= (plain-quals (:t d)) qs) (titled tab d)
+                                                :else (array tab (untitled (without to (reduce disj qs (plain-quals (:t d)))))))}))
+          (:struct :union) (record tab t)
+          :enum (if (:rec t) (record tab t) (number tab chk/t-uint))
+          :fn (put! tab {:k :func-proto :type (number tab (result (:ret t))) :params (params-of tab t nil)})
+          :bitint (if-let [d (:bitfield t)] (number tab d) (refuse :type (str "_BitInt(" (:n t) ")")))
+          (if-let [[nm size enc] (int-kinds k)]
+            (put! tab {:k :int :name nm :size size :enc (if (and (= k :char) (:unsigned-char tab)) 0 enc) :offset 0 :bits (* 8 (long size))})
+            (if-let [[nm size] (float-kinds k)]
+              (put! tab {:k :float :name nm :size size})
+              (refuse :type (str "a type " (name k) ", which BTF has no kind for")))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; what a unit uses
+
+(defn- items
+  "The unit's file-scope forms, the headers' first, a group's declarators each its own."
+  [rd]
+  (let [flat (fn flat [f] (if (and (seq? f) (= 'c/group (first f))) (mapcat flat (drop 2 f)) [f]))]
+    (vec (filter seq? (mapcat flat (concat (mapcat :forms (vals (:units rd))) (:forms rd)))))))
+
+(defn- ident "The C name the form x is, or nil." [x] (cond (symbol? x) (name x) (and (seq? x) (= 'c/id (first x))) (str (second x)) :else nil))
+
+(declare truth)
+
+(defn- acts?
+  "Whether the expression x surely does something beside its value: an assignment, a statement expression of more than one statement. Of a call and of a
+  volatile object's reading, which do too, it says no: that leaves open what it could settle."
+  [rs x]
+  (when (seq? x)
+    (let [[h a & more] x]
+      (case h
+        (set! aset inc! dec! pre-inc! pre-dec!) true
+        stmt-expr (or (some? more) (and (seq? a) (contains? '#{let def} (first a))) (acts? rs a))
+        (sizeof sizeof-type alignof alignof-type typeof typeof-unqual generic types-compatible? offsetof __builtin_constant_p) false
+        (and or) (loop [xs (rest x)]
+                   (cond (empty? xs) false (acts? rs (first xs)) true (= (= h 'or) (truth rs (first xs))) false :else (recur (rest xs))))
+        (if ?) (or (acts? rs a) (case (truth rs a) true (acts? rs (first more)) false (acts? rs (second more)) (boolean (some #(acts? rs %) more))))
+        (boolean (some #(acts? rs %) (rest x)))))))
+
+(defn- truth
+  "Whether the condition `c` is true whatever runs, false, or nil: by the checker's constants, and in part by its operands. A
+  __builtin_constant_p the checker says 0 of is asked again by gcc after it has inlined: it settles nothing, unless its operand acts, for which gcc
+  says 0 at once."
+  [^IdentityHashMap rs c]
+  (let [r (.get rs c) v (when (map? r) (:v r))
+        v (when-not (and (seq? c) (some #(and (seq? %) (= '__builtin_constant_p (first %)) (= 0 (:v (.get rs %))) (or (= *fault* :acts) (not (acts? rs (second %))))) (tree-seq coll? seq c))) v)]
+    (cond (integer? v) (not (zero? v))
+          (not (seq? c)) (when (integer? c) (not (zero? c)))
+          (= 'and (first c)) (let [ts (map #(truth rs %) (rest c))] (cond (some false? ts) false (every? true? ts) true))
+          (= 'or (first c)) (let [ts (map #(truth rs %) (rest c))] (cond (some true? ts) true (every? false? ts) false))
+          (= 'not (first c)) (let [t (truth rs (second c))] (when (some? t) (not t))))))
+
+(defn- entered? "Whether the form x has a place in it that is jumped to." [x]
+  (boolean (some #(or ('#{c/default default} %) (and (seq? %) ('#{label c/label case c/case c/default default} (first %)))) (tree-seq coll? seq x))))
+
+(defn- ends?
+  "Whether nothing runs after the statement x where it stands."
+  [rs x]
+  (when (seq? x)
+    (case (first x)
+      (return goto break continue) true
+      do (boolean (some #(ends? rs %) (rest x)))
+      when (and (true? (truth rs (second x))) (boolean (some #(ends? rs %) (drop 2 x))))
+      if (let [[_ c a b] x t (truth rs c)] (cond (true? t) (ends? rs a) (false? t) (ends? rs b) :else (and (ends? rs a) (ends? rs b))))
+      false)))
+
+(defn- folded
+  "The parts of the form `f` that never run as the text stands, which the compiler drops before it asks what a function names: what a constant condition
+  keeps out, what follows a return, an operand only its type is asked of, a value cast to void. A part that is jumped into stays."
+  [rs f]
+  (let [[op c & more] f
+        out (case op
+              (when while) (when (false? (truth rs c)) more)
+              (if ?) (case (truth rs c) true (rest more) false (take 1 more) nil)
+              for (when (false? (truth rs (first more))) (rest more))
+              and (rest (drop-while #(not (false? (truth rs %))) (rest f)))
+              or (rest (drop-while #(not (true? (truth rs %))) (rest f)))
+              (sizeof alignof typeof typeof-unqual) (rest f)
+              conv (when (and (= 'void c) (ident (first more))) more)
+              nil)
+        out (when-not (some entered? out) out)]
+    (concat out (when-not ('#{? and or conv} op) (take-while #(not (entered? %)) (rest (drop-while #(not (ends? rs %)) (rest f))))))))
+
+(defn- parts
+  "Every form within the form f, itself too, and what stands in the metadata of each (a declarator's type, a bit-field's width): [FORM RUNS], RUNS false
+  within what folded says."
+  [rs f]
+  (let [out (ArrayList.)
+        walk (fn walk [x runs]
+               (when (or (symbol? x) (coll? x))
+                 (when-not (map? x) (.add out [x runs]))
+                 (doseq [v (vals (meta x)) :when (or (symbol? v) (coll? v))] (walk v runs))
+                 (cond (map? x) (doseq [[a b] x] (walk a runs) (walk b runs))
+                       (coll? x) (let [no (when (and runs (seq? x) (symbol? (first x)) (not= *fault* :removed)) (folded rs x))]
+                                   (doseq [y x] (walk y (and runs (not-any? #(identical? % y) no))))))))]
+    (walk f true)
+    out))
+
+(defn- cast-type
+  "The type a cast's target counts as a use of, or nil: the typedef, structure, union or enumeration at the end of its pointers and arrays; a base
+  type or a function's is none."
+  [t]
+  (cond (= *fault* :casts) nil
+        (:c/typedef (meta t)) (let [td (:c/typedef (meta t))] (vary-meta (:t td) assoc :c/typedef td)) ; without the qualifiers the cast adds
+        (= :ptr (:k t)) (recur (:to t))
+        (= :array (:k t)) (recur (:of t))
+        (#{:struct :union :enum} (:k t)) (if (:q t) (dissoc t :q) t)
+        :else nil))
+
+(defn- defined-functions
+  "The unit's function definitions: {NAME {:form :params NAMES :t TYPE}}, NAMES the parameters' (nil: one without)."
+  [^IdentityHashMap rs its]
+  (into {} (for [f its :when (= 'c/defn (first f))
+                 :let [[_ nm ps] f e (.get rs nm)] :when (map? e)]
+             [(:name e) {:form f :t (or (.get rs ps) (:t e))
+                         :params (vec (for [p ps :when (not= '& p)] (when (and (ident p) (map? (.get rs p))) (:name (.get rs p)))))}])))
+
+(defn- uses
+  "What the unit uses: {:types [TYPE ...] :functions #{NAME ...}}, from the functions `roots` and every variable it defines on, through each function
+  reached; `enums` the unit's enumerations by their enumerators' names. A
+  variable or a function only named where nothing runs (folded) is not used; a type is, there too."
+  [^IdentityHashMap rs its fns enums roots]
+  (let [types (ArrayList.) seen (HashSet.) queue (java.util.ArrayDeque.)
+        use! (fn [t] (if (= :fn (:k t)) (do (.add types (result (:ret t))) (.addAll types ^java.util.Collection (vec (:params t)))) (when t (.add types t))))
+        ;; an object's own form at file scope says its types alone: what its value spells is told by :taken (unit-btf)
+        vars (for [f its :when (= 'c/var (first f)) :let [e (.get rs (second f))] :when (map? e)] [(:name e) e f])
+        own? (fn [f] (or (not (:extern (meta (second f)))) (> (count f) 2)))
+        mine (set (for [[n _ f] vars :when (own? f)] n))
+        visit (fn [f inside?]
+                (doseq [[x runs] (parts rs f) :let [r (.get rs x) nm (ident x) e (when (map? r) (or (:entry r) r))]]
+                  (cond
+                    (and nm (= :fn (:kind e)) (:entry r)) (when runs
+                                                              ;; a function the unit defines has its definition's words, whatever a declaration before says
+                                                              (let [d (fns (:name e))]
+                                                                (use! (:t (if (and d (not= *fault* :declared-words)) d e)))
+                                                                (when (and (.add seen (:name e)) d) (.add queue (:form d)))))
+                    (and nm (#{:obj :fn} (:kind e))) (when (or runs (not (:entry r))) (use! (:t e)))
+                    (not inside?) nil
+                    (#{"__func__" "__FUNCTION__" "__PRETTY_FUNCTION__"} nm) (when-not (= *fault* :function-name) (use! (update (:t r) :of assoc :q #{:const})))
+                    nm (use! (enums nm))
+                    (and (map? r) (seq? x) ('#{conv compound-lit} (first x))) (use! (cast-type (:t r))))))]
+    ;; an array declared without its size and defined with it is said twice
+    (doseq [[n e f] vars] (cond (own? f) (visit f false) (and (mine n) (not= *fault* :declared-array) (= :array (:k (:t e)))) (use! (:t e))))
+    (doseq [n roots] (when-let [d (fns n)] (when (.add seen n) (.add queue (:form d)))))
+    (while (not (.isEmpty queue)) (visit (.poll queue) true))
+    {:types (vec types) :functions (set seen)}))
+
+(defn object-facts
+  "What the unit's object says: {:functions #{NAME ...}; :clones those of which it has only what the compiler made of them for its calls (`f.isra.0`,
+  `f.constprop.0`), whose parameters need not stand where they are declared; :objects its variables; :percpu [[NAME OFFSET SIZE GLOBAL] ...]}, SECTION
+  last where it is one of its own (`.data..percpu..read_mostly`), which the kernel's link puts into .data..percpu."
+  [^String path]
+  (let [o (elf/read-file path) pc (into {} (for [s (:sections o) :when (re-matches #"\.data\.\.percpu(\.\..*)?" (:name s))] [(:index s) (:name s)])) ys (btf/function-symbols path)
+        plain (set (for [[n _ clone] ys :when (nil? clone)] n))]
+    {:functions plain :clones (set (for [[n _ clone] ys :when (and clone (not (plain n)))] n))
+     :objects (set (for [y (:symbols o) :when (and (= elf/STT_OBJECT (:type y)) (pos? (long (:shndx y))))] (first (str/split (:name y) #"\."))))
+     :percpu (vec (sort-by second (for [y (:symbols o) :when (and (pc (:shndx y)) (= elf/STT_OBJECT (:type y)))] (cond-> [(:name y) (:value y) (:size y) (not= elf/STB_LOCAL (:bind y))] (not= ".data..percpu" (pc (:shndx y))) (conj (pc (:shndx y)))))))}))
+
+(defn- leaves
+  "The scalars of the type `t` from the byte `off` on, as the x86-64 ABI classifies a structure's: [KIND OFFSET ALIGNMENT] each; a bit-field, which is never unaligned to it, of
+  alignment 1. Of an array gcc asks the first element's alignment alone (its answers: result_shifted of test/core/kernel/btf/results.c)."
+  [t ^long off]
+  (case (:k t)
+    (:struct :union) (mapcat (fn [m] (let [o (+ off (long (or (:off m) 0)))] (if (:bits m) [[:bits o 1]] (leaves (:t m) o)))) (.get ^HashMap (:rec t) :members))
+    :array (when (pos? (long (or (:n t) 0))) (leaves (:of t) off))
+    [[(:k t) off (long (chk/size-of t))]]))
+
+(defn- in-memory?
+  "Whether the type of a result is a structure the x86-64 ABI returns in memory: of more than 16 bytes, one with a field that is not aligned as its type is (a packed
+  structure's), or one in which a long double shares its place with something else."
+  [t]
+  (and (#{:struct :union} (:k t))
+       (or (> (long (chk/size-of t)) 16)
+           (let [ls (leaves t 0) x87? #(= :ldouble (first %))]
+             (and (not= *fault* :unaligned)
+                  (or (boolean (some (fn [[_ o a]] (pos? (rem (long o) (max 1 (long a))))) ls)) (and (some x87? ls) (not-every? x87? ls))))))))
+
+(defn unit-btf
+  "The BTF of the checked unit `tu` (read-unit) whose object says `facts` (object-facts); nil: every external definition is in it. :unknown the
+  functions of the object the C text has none of (an asm's, an alias): they have no type here, as the compiler's debug information has none. :left the
+  functions a BPF program could not take the arguments of: of which only a clone is there, and those that return a structure in memory (the
+  address it goes to moves each parameter to the next register). :unsaid the per-CPU variables of the object that are none of the C text's file scope (one a function defines), which are left out
+  as pahole leaves them."
+  [tu facts]
+  (let [u (:unit tu) ^IdentityHashMap rs (:results u) its (items (:rd u)) fns (defined-functions rs its)
+        enums (into {} (for [t (:enums tu) n (.get ^HashMap (:rec t) :names)] [n t]))
+        tags (into {} (concat (for [^HashMap r (:records tu) :when (.get r :tag)] [(.get r :tag) {:k (.get r :kind) :rec r}])
+                              (for [t (:enums tu) :let [n (.get ^HashMap (:rec t) :tag)] :when n] [n t])))
+        typedefs (into {} (for [f its :when (= 'c/typedef (first f)) :let [e (.get rs (second f))] :when (map? e)] [(ident (second f)) (:t e)]))
+        ;; what is spelled outside every function goes with the next object defined, when that is in the object file
+        taken (for [[o vs] (when-not (= *fault* :taken) (:taken (:cut tu))) :when (or (nil? facts) (contains? (:objects facts) o)) v vs]
+                (if (vector? v) (tags (first v)) (or (enums v) (typedefs v) (refuse :taken (str v ", spelled at file scope: neither an enumerator nor a typedef")))))
+        own (or (:functions facts) (set (for [[n d] fns :when (= :x (:linkage (.get rs (second (:form d)))))] n)))
+        types (into (:types (uses rs its fns enums (into (set own) (:clones facts)))) (remove nil? taken))
+        tab (table (:unsigned-char u))]
+    (doseq [t types] (number tab t))
+    ;; gcc drops a type nothing uses and keeps the base types it is made of
+    (when-not (= *fault* :base-types) (doseq [k (sort (:bases (:cut tu)))] (number tab {:k k})))
+    (doseq [n (sort own) :let [d (fns n)] :when (and d (not (in-memory? (:ret (:t d)))))]
+      (put! tab {:k :func :name n :linkage 0
+                 :type (put! tab {:k :func-proto :type (number tab (result (:ret (:t d)))) :params (params-of tab (:t d) (:params d))})}))
+    (doseq [[sec pc] (sort-by key (group-by #(if (= *fault* :percpu-sections) ".data..percpu" (nth % 4 ".data..percpu"))
+                                              ;; (one of no size is left out, as pahole does: a section's variable has bytes)
+                                              (sort-by second (remove #(and (zero? (long (nth % 2))) (not= *fault* :empty-percpu)) (:percpu facts)))))]
+      (let [entry (into {} (for [f its :when (= 'c/var (first f)) :let [e (.get rs (second f))] :when (map? e)] [(:name e) e]))
+            vs (vec (for [[n off size global] pc :when (entry n)] [(put! tab {:k :var :name n :type (number tab (:t (entry n))) :linkage (if global 1 0)}) off size]))]
+        (put! tab {:k :datasec :name sec :size (reduce max 0 (map (fn [[_ o z]] (+ (long o) (long z))) vs)) :vars vs})))
+    {:types (btf/dedup [(vec (:types tab))]) :layout btf/layouts
+     :unsaid (let [named (set (for [f its :when (= 'c/var (first f)) :let [e (.get rs (second f))] :when (map? e)] (:name e)))]
+               (vec (for [[n _ size] (:percpu facts) :when (and (pos? (long size)) (not (named n)))] n)))
+     :unknown (vec (sort (remove fns own))) :left (vec (sort (concat (:clones facts) (filter #(some-> (fns %) :t :ret in-memory?) own))))}))
+
+(defn told
+  "What the BTF `made` (unit-btf) has no word of, [WHY [NAME ...]] each: nobody who reads the table alone would know."
+  [made]
+  (remove (comp empty? second)
+          [["no type for a function with a structure returned in memory, or of which only a clone is there" (:left made)]
+           ["no type for a function of the object that the C text does not define" (:unknown made)]
+           ["no type for a per-CPU variable that is none of the text's file scope" (:unsaid made)]]))
+
+(defn- preprocessed
+  "The source `path` after the preprocessor, a unit whose compiler ran in `dir` with `opts`: its tokens and pragmas a line each."
+  [h opts ^String dir ^String path]
+  (let [fc (host/file-config opts "gnu23")]
+    (when-let [m (host/config-refusal fc)] (refuse :read (str path ": " m)))
+    (let [r (binding [pp/*stable* true] (pp/preprocess (assoc (host/config h fc dir) :pragma-marks :all) path))]
+      (when (or (seq (:errors r)) (:panic r)) (refuse :read (str path ": the preprocessor: " (or (first (:errors r)) "stopped"))))
+      (ppcheck/token-lines r))))
+
+(defn- text-options "`opts` without those the preprocessed text has had." [opts]
+  (loop [[^String o & more :as os] (seq opts) acc []]
+    (cond (empty? os) acc
+          (#{"-D" "-U" "-I" "-include" "-imacros" "-iquote" "-isystem" "-idirafter"} o) (recur (next more) acc)
+          (re-find #"^-([DUI]|include|imacros|iquote|isystem|idirafter).|^-nostdinc$" o) (recur more acc)
+          :else (recur more (conj acc o)))))
+
+(defn read-unit
+  "The C file `path` read and checked with the options `opts` as from the directory `dir`, its enumerations kept; only what its types can come from
+  (arbace.kernel.c2r.reach under *types*), unless `whole?`. `tmp`: a directory for the reduced text, deleted after. What the compiler says of the text
+  (-W...) changes no type and is left out; any other option the reader has no answer for is refused by its name."
+  [h opts ^String dir ^String path ^String tmp whole?]
+  (let [recs (ArrayList.) opts (vec (remove #(re-find #"^-W(?![pal],)" %) opts)) en (ArrayList.)
+        ^String text (preprocessed h opts dir path)
+        ;; (its argument is a string: linux/btf.h has a function btf_decl_tag)
+        _ (when-let [[_ a] (when-not (= *fault* :tags) (re-find #"\b_*(btf_(?:type|decl)_tag)_*\s*\((?:\s|#[^\n]*\n)*\"" text))] (refuse :type (str path ": the attribute " a ", which is not written yet")))
+        cut (binding [reach/*types* true] (reach/reduce-text text))
+        read (fn [opts dir path] (binding [chk/*enums* en chk/*rec-order* recs run/*zero-init* true] (cs/read-tu h opts dir path)))
+        tu (if (and (:text cut) (not whole?))
+             (let [g (java.io.File. tmp (.getName (java.io.File. path)))]
+               (try (java.nio.file.Files/write (.toPath g) (.getBytes ^String (:text cut) "ISO-8859-1") ^"[Ljava.nio.file.OpenOption;" (make-array java.nio.file.OpenOption 0))
+                    (read (text-options opts) tmp (.getName g))
+                    (finally (.delete g))))
+             (read opts dir path))]
+    (when (:whole cut) (refuse :read (str path ": its items are not told apart: " (:whole cut))))
+    (when-not (= :ok (:status tu)) (refuse :read (str path ": " (name (:status tu)) ": " (:message tu))))
+    (assoc tu :enums (vec en) :records (vec recs) :cut (dissoc cut :text))))
+
+(defn -main
+  "unit ROOT TMP OUT OBJECT|- DIR FILE OPTION...: the BTF of the C file, compiled in DIR with the options into OBJECT, written to OUT."
+  [verb & args]
+  (try
+    (case verb
+      "unit" (let [[root tmp ^String out obj dir path & opts] args
+                   tu (read-unit (host/load-host (str root "/test/c/host")) (vec opts) dir path tmp false)
+                   made (unit-btf tu (when (not= "-" obj) (object-facts obj)))]
+               (with-open [o (java.io.FileOutputStream. out)] (.write o (btf/write-btf made)))
+               (binding [*out* *err*]
+                 (doseq [[what ns] (told made)] (println (str "btf: " path ": " what ": " (str/join ", " ns)))))))
+    (shutdown-agents) (System/exit 0)
+    (catch arbace.lang.ExceptionInfo e
+      (if (:btf/refused (ex-data e)) (do (binding [*out* *err*] (println (str "btf: " (.getMessage e)))) (System/exit 1)) (throw e)))))

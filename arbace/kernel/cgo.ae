@@ -383,7 +383,7 @@
   beside statements, so that no folding, conversion or part of it can lose them. Fault (test/core/kernel/cgo-effects.c):
   const-effect, the constant kept."
   [v]
-  (if (and (map? v) (seq (:s v)) (some v [:c :cc :wc]) (:e v) (:g v) (not (fault? "const-effect")))
+  (if (and (map? v) (seq (:s v)) (some v [:c :cc :wc]) (some? (:e v)) (:g v) (not (fault? "const-effect")))
     (assoc (bind (dissoc v :c :cc :wc :native-cc ::place ::real)) :ct (:ct v))
     v))
 
@@ -2084,7 +2084,8 @@
       ;; its other arguments evaluated too (pr85156; assume_aligned's offset, c2r-silent-1224), right after the first's value.
       ;; Fault (test/c/run/builtin-operands.c): assume-offset, the offset dropped
       (#{"__builtin_expect" "__builtin_expect_with_probability" "__builtin_assume_aligned"} nm)
-      (let [x (conv (first vs) g)
+      (let [_ (when (:c.expect a) (machine! nm " of an operand gcc may fold, dropping what its other operand does"))
+            x (conv (first vs) g)
             more (if (and (= nm "__builtin_assume_aligned") (fault? "assume-offset")) [] (filter #(or (seq (:s %)) (:call? %)) (rest vs)))]
         (if (empty? more)
           x
@@ -2435,7 +2436,11 @@
   (let [nm (op-nm op) a (attrs op) ct (:c.type a)
         ;; a compound literal read whole is its value; any other use makes its object
         vs (if (and (some #(= :clit (:place %)) vs) (not (and (= 'flat.load nm) (or (agg-g ct) (scalar? ct) (vec-info ct))))) (mapv solid vs) vs)
-        a (if (:c.fold a) (assoc a :c.head (or (get (:fold-heads @*f*) (first (results op))) (machine! "a fold step of no head"))) a)]
+        a (if (:c.fold a) (assoc a :c.head (or (get (:fold-heads @*f*) (first (results op))) (machine! "a fold step of no head"))) a)
+        ;; a cast's, a literal's or a va_arg's type with sizes of an effect (cstruct's type-sizes, SPEC §15.72): the machine's function evaluates them
+        _ (when (and ('#{num.conv place.compound-lit core.va-arg} nm) (seq (regions op)) (not (= :void (:k (chk/unq ct))))) (machine! "a type whose sizes have an effect"))
+        ;; (and one in a structure defined there)
+        _ (when (and ('#{num.conv place.compound-lit core.va-arg} nm) (facts/pointed-size-effect? op)) (machine! "a type whose sizes have an effect, below a pointer"))]
     (case nm
       core.lit (lit-of a)
       core.enum-ref (lit-of a)
@@ -2470,7 +2475,8 @@
                        ;; a VLA in room of its own (vla-room): its size in a variable
                        (if-let [b (:bytes p)] (conv {:e b :g 'int64 :s [] :reads #{b}} (gtype ct)) (dyn-sizeof ops (gtype ct)))))
                    (and (= 'sizeof-type (first (cs/undatum (:c.form a)))) (:tt (:c.res a)))
-                   (let [[s d] (dyn-size! (second (cs/undatum (:c.form a))) (:tt (:c.res a)))]
+                   (let [_ (when (facts/pointed-size-effect? op) (machine! "a type whose sizes have an effect, below a pointer"))
+                         [s d] (dyn-size! (second (cs/undatum (:c.form a))) (:tt (:c.res a)))]
                      (conv (assoc (if (integer? (:size d)) (lit-val (:size d) 'int64) (var-val (:size d))) :s s) (gtype ct)))
                    :else (machine! "a query of no constant"))
       flat.offset (let [[x y] vs
@@ -3200,6 +3206,7 @@
   a structure of variable size evaluated there; none for any other."
   [op]
   (let [a (attrs op)
+        _ (when (facts/pointed-size-effect? op) (machine! "a type whose sizes have an effect, below a pointer"))
         base (fn base [t] (let [u (chk/unq t)] (case (:k u) :array (base (:of u)) :ptr (base (:to u)) u)))
         [tf t] (if (= 'type.tag (op-nm op))
                  [(cs/undatum (:c.form a)) (when-let [r (:rec (get (:c.sub a) [2]))] {:k (or (:kind (get (:c.sub a) [2])) :struct) :rec r})]
@@ -3247,6 +3254,8 @@
         static? (:static (:m (:c.res a))) extern? (:extern (:m (:c.res a)))
         off (when-not (or static? extern?) (get (:frame @*f*) pv))
         _ (when (and static? (:thread_local (:m (:c.res a))) (not (fault? "tls-block"))) (machine! "a thread-local object"))
+        ;; (vla-size and dyn-size! evaluate those the object's own room needs, and no other: `int (*p)[f ()]` lost the call)
+        _ (when (facts/pointed-size-effect? op) (machine! "a type whose sizes have an effect, below a pointer"))
         why (when static?
               (cond (not= :ok (get (:fates @*f*) pv)) "an address-taken local"
                     (frame-only? ct) "a block-scope static of no Go value"
@@ -3680,7 +3689,8 @@
       ;; a static_assert and an attribute declaration (`[[fallthrough]];`) state nothing at run time (c2r-vla-params-1225). Fault: body-said
       (unit.static-assert core.hint) (if (fault? "body-said") (machine! "a statement " nm) [])
       ;; a block's typedef names a type (queue 863); a variably modified one's sizes are evaluated where it stands (6.7.9p3)
-      type.typedef (if (vm-type? (get-in (:c.sub a) [[1] :t])) (machine! "a block's typedef of a variable type") [])
+      type.typedef (if (vm-type? (get-in (:c.sub a) [[1] :t])) (machine! "a block's typedef of a variable type")
+                     (do (when (facts/pointed-size-effect? op) (machine! "a type whose sizes have an effect, below a pointer")) []))
       ;; what cstruct leaves as C's form (§11.2's core.form): __label__'s declaration emits nothing (queue 863, CR4b-Q28 (a)),
       ;; its labels the function's own (two blocks labelling one: goto-pass's "a label twice")
       ;; Fault (test/core/kernel/cgo-local-labels.c): label-decl, the declaration taken as a statement that leaves the function
@@ -3772,7 +3782,7 @@
                         :else (machine! "a VLA in a statement expression of an aggregate or an array"))
                 ;; a structure of variable size: its address (its bytes stand until the next room is taken: dyn-copy)
                 b (if (:dyn v) (let [a (bind (assoc (:addr (:dyn v)) :g 'int64))] (assoc v :s (into (vec (:s v)) (:s a)) :dyn (assoc (:dyn v) :addr (assoc a :s []) :left true)))
-                    (if (and (:e v) (:g v)) (bind v) (machine! "a VLA in a statement expression of no scalar value")))]
+                    (if (and (some? (:e v)) (:g v)) (bind v) (machine! "a VLA in a statement expression of no scalar value")))]
             (doseq [x (:s b)] (.add out x))
             (.put vals k (assoc b :s [])))))
       (swap! *f* assoc :cenv env0 :vla-mark mark0 :outermost out0 :block-jumps jumps0)

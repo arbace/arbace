@@ -29,6 +29,6 @@ run() { (export REPR_C_C23_WORK=$t/w; "$T/bin/lib/repr-c/c23check" "$@") > "$t/o
 [ "$(STUB_RT=1 run)" = 1 ] && grep -q '^FAIL: c23: the round trip failed' "$t/out" && ok "a failing round trip fails the check, said" || no "a failing round trip passed: $(tail -3 "$t/out")"
 [ "$(STUB_RT=1 ARBACE_C_JUDGE=gcc run)" = 1 ] && ok "the records' mode (ARBACE_C_JUDGE=gcc): a failing round trip fails" || no "records mode passed: $(tail -3 "$t/out")"
 [ "$(STUB_RT=0 STUB_JUDGE=1 run)" = 1 ] && ok "a passing round trip leaves a failing judge's verdict" || no "a failing judge passed"
-grep -c '> "$work.rt.log" 2>&1 || status=1$' "$here/bin/lib/repr-c/c23check" | grep -qx 2 && ok "c23check: both round trips' statuses kept (the oracle's and the default)" || no "c23check: a round trip's status discarded"
+grep -qx 2 <<< "$(grep -c '> "$work.rt.log" 2>&1 || status=1$' "$here/bin/lib/repr-c/c23check")" && ok "c23check: both round trips' statuses kept (the oracle's and the default)" || no "c23check: a round trip's status discarded"
 echo "fail-open-c23-test: $n checks, $([ $fail = 0 ] && echo "all ok" || echo "FAILED")"
 exit $fail

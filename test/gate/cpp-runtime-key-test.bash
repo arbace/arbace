@@ -11,6 +11,7 @@ set -uo pipefail
 src=$(cd "$(dirname "$0")/../.." && pwd)
 export TMPDIR=${TMPDIR:-$src/.tmp/tmp}; mkdir -p "$TMPDIR"
 d=$(mktemp -d "$src/.tmp/cpp-runtime-key-test.XXXXXX"); trap 'rm -rf "$d"' EXIT
+. "$src/bin/lib/core/ask.bash" # out_has
 rel=${d#"$src"/}
 fails=0
 ok() { echo "ok:   $1"; }
@@ -64,7 +65,7 @@ c1=c/target/libraries.txt c2=cpp/target/libraries.sha256
   || bad "a list left out of the key: $(holes "$c1 $c2" "$c1"), $(holes "$c1 $c2" "$c2")"
 # the edited-during-the-build line: a closure file newer than the build's start key
 printf '%s\n' "$rel/ns/demo.ae" > "$d/l2"; touch -d '2000-01-01' "$d/since"
-rt_closure_lines "$d/l2" "$d/since" | grep -q '^edited during the build  ' && ok "a file edited during the build: a line no checkout matches" \
+out_has '^edited during the build  ' -- rt_closure_lines "$d/l2" "$d/since" && ok "a file edited during the build: a line no checkout matches" \
   || bad "a file edited during the build: $(rt_closure_lines "$d/l2" "$d/since")"
 # the gate's step: runtime-ci alone
 for f in test/gate/steps.edn test/gate/crops/cpp.edn; do

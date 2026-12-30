@@ -73,7 +73,7 @@
 ;; -x86-pad-for-align and --mc-relax-all, as X86AsmBackend's constructor reads them
 
 (def ^:dynamic *opts*
-  "{:cpu NAME :boundary N :kinds #{:fused :jcc :jmp :call :ret :indirect} :prefix-max N :pad-for-align BOOL :relax-all BOOL
+  "{:gas BOOL (GNU as's object, not llvm-mc's: kasm-1226) :cpu NAME :boundary N :kinds #{:fused :jcc :jmp :call :ret :indirect} :prefix-max N :pad-for-align BOOL :relax-all BOOL
   :relax-relocations BOOL}."
   {})
 
@@ -242,10 +242,180 @@
     mem (let [[h m & r] op] (if (and (map? m) (seq? (:disp m))) (list* h (update m :disp #(o/subst-consts ctx %)) r) op))
     op))
 
+;; ---------------------------------------------------------------------------------------------------------------------
+;; GNU as's objects (kasm-1226; doc/asm/AMD64.md §7.2): what gas 2.45.1 decides otherwise than llvm-mc, measured on it
+
+(defn- folded-now
+  "An operand's distance of two places known already a constant, as gas folds it (`add $(b-a), %rax`: test/asm/gas/values.s)."
+  [ctx op]
+  (let [now (fn [e] (if (seq? e) (or (o/absolute ctx e) e) e))]
+    (case (when (seq? op) (first op))
+      imm (list 'imm (now (second op)))
+      ind (list 'ind (folded-now ctx (second op)))
+      mem (let [[h m & r] op] (if (and (map? m) (contains? m :disp)) (list* h (update m :disp now) r) op))
+      op)))
+
+(defn- stands-local?
+  "Whether the expression names a symbol that is defined where it stands (one assigned: whose place was known then) and is not yet weak or global: a call there keeps PC32 when a later
+  .globl or .weak makes it so, a jump does not (branches.s)."
+  [ctx e]
+  (when-let [e (loop [e e] ; (of a sum the one name in it: `call here + 0`)
+                 (cond (or (symbol? e) (and (seq? e) (= 'sym (first e)))) e
+                       (seq? e) (let [es (filter #(or (symbol? %) (seq? %)) (rest e))] (when (= 1 (count es)) (recur (first es))))))]
+    (let [y @(o/symbol! ctx (o/sym-name e))] (and (or (:chunk y) (:placed y)) (contains? #{nil elf/STB_LOCAL} (:bind y))))))
+
+(defn- of-later?
+  "Whether the expression is a symbol alone that nothing has defined where it stands."
+  [ctx e]
+  (and (or (symbol? e) (and (seq? e) (= 'sym (first e)))) (let [y @(o/symbol! ctx (o/sym-name e))] (not (or (:chunk y) (:var y) (:common y))))))
+
+(defn- branch-kind
+  "A branch's relocation: PLT32 when its symbol is weak, global or not defined in the end, else PC32, as always in a 32-bit object and at a
+  call that stands-local? has marked. Measured: test/asm/gas/branches.s and branches32.s ask as for a call, a jump and a conditional jump to
+  a symbol of each kind. A number beside the symbol makes it PC32, unless it comes to nought (test/asm/gas/selectors.s).
+  (C counts from the field's end, four bytes on.) A call whose name is assigned a number behind it (:call-ahead) keeps PLT32, without a
+  symbol, and a jump does not: test/asm/gas/fields.s."
+  [ctx _c v kind]
+  (if (and (or (= kind :branch) (and (= kind :call-ahead) (or (:rel? o/*arch*) (:add v)))) (nil? (:spec v))
+           (or (:rel? o/*arch*) (not= -4 (long (:c v 0))) (nil? (:add v)) (= elf/STB_LOCAL (o/binding-of ctx (:add v)))))
+    :branch-local
+    (if (= kind :call-ahead) :branch kind)))
+
+(defn- table-file [^String nm]
+  (let [t (System/getenv "REPR_ASM_TABLE")] (if t (str (.getParentFile (.getAbsoluteFile (java.io.File. ^String t))) "/" nm) (str "asm/amd64/" nm))))
+
+(def ^:private gas-pads
+  ;; asm/amd64/gas-pad.edn beside the table: {:largest N :after-data BYTES :pads {"OBJECT/MODE" {:fill [BYTES ...] :jump [[N OPCODE SIZE] ...]}}}
+  (delay (let [f (table-file "gas-pad.edn") t (df/shaped f (df/read-file f) [:as :largest :after-data :pads])
+               bytes-of (fn [^String h] (vec (for [i (range 0 (count h) 2)] (Long/parseLong (subs h i (+ (long i) 2)) 16))))]
+           {:largest (:largest t) :after-data (bytes-of (:after-data t))
+            :pads (into {} (for [[ks {:keys [fill jump]}] (:pads t) k (str/split ks #" ")]
+                             [k {:fill (mapv bytes-of fill) :jump (vec (for [[n op size] jump] [n (bytes-of op) size]))}]))})))
+
+(defn pad-of
+  "The N bytes a pad table's row ({:fill :jump}) says: the fill of its length, one longer than the longest the fill of what is left and then
+  the longest; from the length a jump's row names on, the last such row's opcode with the distance over the rest, then the rest's fill."
+  [{:keys [fill jump]} ^long n]
+  (let [longest (count fill)
+        fill-of (fn [^long n] (if (zero? n) [] (let [k (inc (rem (dec n) longest))] (concat (nth fill (dec k)) (mapcat (fn [_] (peek fill)) (range (quot (- n k) longest)))))))]
+    (if-let [[_ op size] (last (filter (fn [[from]] (<= (long from) n)) jump))]
+      (let [over (- n (count op) (long size))] (concat op (map #(bit-and 0xff (bit-shift-right over (* 8 (long %)))) (range size)) (fill-of over)))
+      (fill-of n))))
+
+(defn- gas-code-align
+  "The N bytes that pad code in GNU as's object, as asm/amd64/gas-pad.edn has them, measured for every length to its :largest in 64-bit and
+  32-bit objects, in 64-bit, 32-bit and 16-bit code, after an instruction and after data; a longer one is refused."
+  [mode n after-data?]
+  (let [{:keys [largest after-data pads]} @gas-pads n (long n)]
+    (when (> n (long largest)) (o/unsupported :gas-pad (str "a padding of " n " bytes: what as writes is measured to " largest " (asm/amd64/gas-pad.edn)")))
+    (let [row (pads (str (if (:rel? o/*arch*) 32 64) "/" mode))]
+      (if (and after-data? (pos? n)) (concat after-data (pad-of row (- n (count after-data)))) (pad-of row n)))))
+
+(defn- gas-nops
+  "The N bytes of GNU as's `.nops N, SIZE`: without a size (0) what pads code, else what is left first and then no-ops of SIZE bytes. as puts a jump over many
+  of these too, from a length on that is not measured: 88 bytes and more with a size are refused."
+  [mode n size]
+  (let [n (long n) size (long size)]
+    (if (zero? size)
+      (gas-code-align mode n false)
+      (let [{:keys [fill]} ((:pads @gas-pads) (str (if (:rel? o/*arch*) 32 64) "/" mode))]
+        (when (> n 87) (o/unsupported :gas-pad (str ".nops " n ", " size ": what as writes for a size given is measured to 87 bytes")))
+        (when (> size (count fill)) (o/fail (str "invalid single nop size: " size " (expect within [0, " (count fill) "])")))
+        (pad-of {:fill (subvec fill 0 size)} n)))))
+
+(def ^:private gas-notes
+  ;; asm/amd64/gas-note.edn beside the table: {KEY [64-BIT-OBJECT'S 32-BIT-OBJECT'S]}, each [ISA-1-USED FEATURE-2-USED] or nil
+  (delay (let [f (table-file "gas-note.edn")] (into {} (for [[v ks] (:note (df/shaped f (df/read-file f) [:as :note])) k (str/split ks #"\s+")] [k v])))))
+
+(defn note-key
+  "The key of the instruction `inst` in gas-note.edn."
+  [^String inst]
+  (let [{:keys [enc map ops print]} (insn-info inst)
+        mn (or (first (re-seq #"[a-z0-9]+" (str/trim (str (first (filter string? print)))))) "")
+        any? (fn [re] (some (fn [[_ c]] (re-find re c)) ops))
+        rs (str (when (any? #"^VR512|zmem") "z") (when (or (any? #"^VR256|ymem|vy\d+") (str/includes? inst "Z256")) "y")
+                (when (any? #"^VR128|^FR|xmem|vx\d+") "x") (when (any? #"^VR64$") "m") (when (any? #"^TILE") "t") (when (any? #"^RST") "s")
+                (when (any? #"^VK") "k"))
+        e (str ({"EncVEX" "v" "EncEVEX" "e" "EncXOP" "o"} enc) rs)]
+    (str mn (when (and (= mn "pextrw") (= map "TA")) "/TA") (when (seq e) (str "." e)))))
+
+(defn insn-note
+  "What GNU as notes for the instruction `inst` in a 64-bit object, or a 32-bit one (`i386?`): [ISA-1-USED FEATURE-2-USED] by `facts`
+  (gas-note.edn's), or nil when it was not measured."
+  [facts ^String inst i386?]
+  (nth (facts (note-key inst)) (if i386? 1 0) nil))
+
+(defn- note-insn!
+  "The instruction added to what the object's property note says it uses."
+  [inst]
+  (let [[isa feature] (or (insn-note @gas-notes inst (:rel? o/*arch*))
+                          (o/unsupported :gas-note (str "what gas notes for " inst " is not known (asm/amd64/gas-note.edn)")))]
+    (swap! *st* update :note (fn [[i f]] [(bit-or (long (or i 0)) (long isa)) (bit-or (long (or f 1)) (long feature))]))))
+
+(defn- gas-note!
+  "The .note.gnu.property the pinned as writes unless -mx86-used-note=no: the psABI's properties of the ISA levels and the features used,
+  over the object's instructions."
+  [ctx]
+  (let [[isa feature] (or (:note @*st*) [0 1]) wide (not (:rel? o/*arch*))
+        w (fn [& vs] (mapcat (fn [v] (map #(bit-and 0xff (bit-shift-right (long v) (* 8 (long %)))) (range 4))) vs))
+        prop (fn [t v] (concat (w t 4 v) (when wide (w 0))))
+        body (concat (prop 0xc0010002 isa) (prop 0xc0010001 feature))]
+    (o/section! ctx ".note.gnu.property" 7 elf/SHF_ALLOC 0 nil false)
+    (o/ensure-align! (o/cur-sec ctx) (if wide 8 4))
+    (o/bytes! ctx (concat (w 4 (count body) 5) [0x47 0x4e 0x55 0] body))))
+
+(defn- gas-prefixes
+  "The instruction's legacy prefixes in gas's order (a segment's, 0x67, 0x66, the repeats, lock: test/asm/gas/prefixes.s, each
+  pair in both orders), its own among them; llvm-mc writes the repeats and lock first."
+  [r]
+  (let [k (fn [b] (case (if (number? b) (long b) -1) (0x26 0x2e 0x36 0x3e 0x64 0x65) 1 0x67 2 0x66 3 (0xf2 0xf3) 4 0xf0 5 nil))
+        [ps more] (split-with k (:bytes r))]
+    (if (next ps) (cond-> (assoc r :bytes (vec (concat (sort-by k ps) more))) (:lead r) (update :lead #(vec (sort-by k %)))) r)))
+
+(defn- led-by
+  "The encoding R with the bytes PS before it, kept as its :lead for when it is encoded anew (a jump made long)."
+  [ps r]
+  (if (seq ps)
+    (assoc r :lead (vec ps) :bytes (into (vec ps) (:bytes r)) :fixups (mapv (fn [fx] (with-meta (update (vec fx) 0 + (count ps)) (meta fx))) (:fixups r)))
+    r))
+
+(defn- wide-frame
+  "`enter` and `leave` in 16-bit code with 32-bit operands, as `leavel` names them and .code16gcc makes them (GNU as's manual, i386-16bit); llvm-mc writes them without the prefix."
+  [mn mode r]
+  (if (and (= 16 mode) (contains? #{"LEAVE" "ENTER"} (:inst r)) (or (:gcc @*st*) (str/ends-with? (str mn) "l"))) (update r :bytes #(into [0x66] %)) r))
+
+(def ^:dynamic *sixteen*
+  "The instructions .code16gcc leaves in 16-bit size when no suffix says otherwise (GNU as's manual, i386-16bit, names the ones it widens: calls, returns, the stack's;
+  these are held by test/asm/gas/code16gcc.s)."
+  #{"jmp" "ljmp" "iret" "lgdt" "lidt" "sgdt" "sidt"})
+
+(defn- data32
+  "R of the form F in 16-bit code with the 0x66 its `data32` asks for, when nothing in it has asked for one: GNU as's prefix is one of the instruction's, whatever its operands."
+  [f mode r]
+  (if (and (= 16 mode) (map? (second f)) (some #{'data32} (:prefix (second f))) (:bytes r)
+           (not-any? #{0x66} (take-while #{0x26 0x2e 0x36 0x3e 0x64 0x65 0x66 0x67 0xf0 0xf2 0xf3} (:bytes r))))
+    (led-by [0x66] r) r))
+
+(defn- gas-order
+  "The encodings of one line with gas-prefixes' order: a prefix llvm-mc writes as an instruction of its own (xacquire's) is gas's
+  prefix of the instruction it stands before."
+  [rs]
+  (loop [rs (seq rs) out []]
+    (if-let [[r n] rs]
+      (if (and n (prefix? (:inst r)) (:bytes n) (every? number? (:bytes r)))
+        (recur (cons (led-by (:bytes r) n) (nnext rs)) out)
+        (recur (next rs) (conj out (gas-prefixes r))))
+      out)))
+
+(defn- names-offsets? "Whether the expression E names the table of offsets, itself and not its distance from a place, which already counts from there." [e]
+  (or (and (symbol? e) (= "_GLOBAL_OFFSET_TABLE_" (name e)))
+      (and (seq? e) (not (and (= '- (first e)) (= 3 (count e)) (not (number? (nth e 2))))) (boolean (some names-offsets? (rest e))))))
+
 (defn- emit-insn! [ctx f]
   (let [f (let [f (o/resolve-expr ctx f)] (apply list (first f) (map #(consts-now ctx %) (rest f))))
+        f (if (:gas o/*arch*) (apply list (first f) (map #(folded-now ctx %) (rest f))) f)
         mode @(:mode ctx)
-        rs (binding [x/*intel* @(:intel ctx) x/*gcc* (boolean (:gcc @*st*))] (x/assemble-insn f mode @(:syms ctx)))
+        rs (binding [x/*intel* @(:intel ctx) x/*gcc* (boolean (and (:gcc @*st*) (not (and (:gas o/*arch*) (*sixteen* (str (first f)))))))] (x/assemble-insn f mode @(:syms ctx)))
         ;; MCObjectStreamer::emitInstruction: the LFI rewriter's emissions in the instruction's place (instructions, its
         ;; temporary label, its error)
         rs (if *lfi*
@@ -255,6 +425,7 @@
                                     [r]))
                           rs))
              rs)
+        rs (if (:gas o/*arch*) (gas-order (map #(data32 f mode (wide-frame (first f) mode %)) rs)) rs)
         hooks (or (auto-padding?) (:pad-for-align *opts*))]
     (doseq [r rs]
       (cond
@@ -262,8 +433,13 @@
         (:error r) (o/fail (:error r))
         (:unsupported r) (o/unsupported (:unsupported r) (str (:what r)))
         :else
-        (do (doseq [op (:mi r)] (when-let [e (:expr op)] (o/visit-syms! ctx e)))
+        (do (let [es (keep :expr (:mi r))
+                  ;; (gas meets an instruction's names as they are written, AT&T's immediate before the place in memory: test/asm/gas/order.s; a form has its target first)
+                  written (when (and (:gas o/*arch*) (next es)) (mapv #(if (string? %) % (name %)) (filter #(or (symbol? %) (string? %)) (tree-seq coll? seq (if @(:intel ctx) (rest f) (reverse (rest f)))))))
+                  es (if written (sort-by (fn [e] (let [i (.indexOf ^java.util.List written (first (o/names-in e)))] (if (neg? i) (count written) i))) es) es)]
+              (doseq [e es] (o/visit-syms! ctx e)))
             (when (:wait r) (o/bytes! ctx [0x9b]))
+            (when (and (:gas o/*arch*) (not (false? (:used-note *opts*)))) (note-insn! (:inst r)))
             (when hooks (begin-insn! ctx r))
             (let [;; X86AsmParser's processInstruction: {disp32} (or .d32) on JMP_1 or JCC_1 forces the relaxed form, JMP_2 or
                   ;; JCC_2 in 16-bit mode (x86-objs: MC/X86's Relocations/x86-16)
@@ -278,8 +454,15 @@
                                                          :allow-pad allow})))
                 (let [ch (o/cur-data! ctx) ^java.util.ArrayList b (:bytes @ch) base (.size b)]
                   (doseq [v (:bytes r)] (.add b (if (= v :fixup) 0 v)))
-                  (doseq [[off size e kind pcrel adj] (:fixups r)]
-                    (.add ^java.util.ArrayList (:fixups @ch) (o/with-pos ctx [(+ base (long off)) size e kind pcrel adj]))))))
+                  (doseq [[off size e kind pcrel adj] (:fixups r)
+                          :let [kind (cond (not (and (= kind :branch) (:gas o/*arch*))) kind
+                                           (stands-local? ctx e) :branch-local
+                                           (of-later? ctx e) :call-ahead
+                                           :else kind)
+                                e (if (and (:gas o/*arch*) (not pcrel) (<= 4 (long size)) (names-offsets? e)) (list '+ e off) e)]] ; (GNU as counts from the instruction's start)
+                    (.add ^java.util.ArrayList (:fixups @ch)
+                          (o/with-pos ctx [(+ base (long off)) size e kind pcrel adj])))
+                  (when (and (:gas o/*arch*) (prefix? (:inst r))) (o/after-data! ctx true)))))
             (when hooks (end-insn! ctx r)))))))
 
 (defn- needs-relax? [ctx c ^long stretch]
@@ -295,7 +478,7 @@
 (defn- relax! [c]
   (let [m @c inst (relaxed-opcode (:inst m) (:mode m))
         enc (binding [x/*t* (obj-table)] (x/encode inst (:mi m) (:mode m) (disj (set (:flags m)) :use-vex :use-vex2 :use-evex)))]
-    (swap! c assoc :inst inst :enc enc :relaxed true)))
+    (swap! c assoc :inst inst :enc (led-by (:lead (:enc m)) enc) :relaxed true)))
 
 (defn- relax-enc
   "The instruction `r` relaxed until it needs no relaxation (MCObjectStreamer::emitInstruction under RelaxAll)."
@@ -304,7 +487,7 @@
     (if (may-relax? (:inst r) (:mi r))
       (let [inst (relaxed-opcode (:inst r) mode)
             enc (binding [x/*t* (obj-table)] (x/encode inst (:mi r) mode (disj (set (:pflags r)) :use-vex :use-vex2 :use-evex)))]
-        (recur (assoc enc :inst inst :mi (:mi r) :pflags (:pflags r))))
+        (recur (assoc (led-by (:lead r) enc) :inst inst :mi (:mi r) :pflags (:pflags r))))
       r)))
 
 ;; ---------------------------------------------------------------------------------------------------------------------
@@ -438,7 +621,19 @@
          (into {} (for [i (range 16 32)] [(str "xmm" i) (+ 67 (- i 16))]))
          (into {} (for [i (range 8)] [(str "k" i) (+ 118 i)]))))
 
+(def ^:private dwarf-regs-386
+  (merge (zipmap ["eax" "ecx" "edx" "ebx" "esp" "ebp" "esi" "edi" "eip"] (range 9))
+         (into {} (for [i (range 8) [r n] [["st" 11] ["xmm" 21] ["mm" 29]]] [(str r i) (+ (long n) (long i))]))
+         {"eflags" 9 "es" 40 "cs" 41 "ss" 42 "ds" 43 "fs" 44 "gs" 45}))
+
 (def ^:private tls-specs #{"GOTTPOFF" "INDNTPOFF" "NTPOFF" "GOTNTPOFF" "TLSCALL" "TLSDESC" "TLSGD" "TLSLD" "TLSLDM" "TPOFF" "DTPOFF"})
+
+(def ^:private offsets-name "The table of offsets' name, which GNU as takes for the distance to it." "_GLOBAL_OFFSET_TABLE_")
+
+(defn- offsets-type
+  "The relocation GNU as writes for a reference by TYPE to the name NM: to the table of offsets R_386_GOTPC, R_X86_64_GOTPC32 or R_X86_64_GOTPC64, where the field holds as much."
+  [type nm]
+  (if (= nm offsets-name) (get (if (:rel? o/*arch*) {1 10, 2 10, 4 10} {1 29, 24 29, 2 26, 10 26, 11 26}) type type) type))
 
 (defn- reloc-type-386
   "X86ELFObjectWriter::getRelocType for EM_386 (getType64's field type, then getRelocType32; x86-objs, AXS101): R_386_*."
@@ -447,6 +642,7 @@
         rt (case kind
              (:signed :signed-relax :riprel :riprel-relax :riprel-relax-rex :riprel-relax-rex2 :riprel-movq-load
               :riprel-movq-load-rex2 :riprel-relax-evex :branch) :32
+             :branch-local (if (= 2 size) :16 :32)
              :none :none
              (case size 1 :8 2 :16 4 :32 8 :64))
         _ (when (= rt :64) (o/fail "unsupported relocation type"))
@@ -470,7 +666,7 @@
         rt (case kind
              (:signed :signed-relax) (if (and (nil? spec) (not pcrel)) :32s :32)
              (:riprel :riprel-relax :riprel-relax-rex :riprel-relax-rex2 :riprel-movq-load :riprel-movq-load-rex2 :riprel-relax-evex
-              :branch) :32
+              :branch :branch-local) :32
              :none :none
              (case size 1 :8 2 :16 4 :32 8 :64))
         bad (fn [] (o/unsupported :relocation (str spec " " rt)))
@@ -551,6 +747,7 @@
 (def arch
   "x86-64's part of arbace.asm.obj (its *arch*)."
   {:machine elf/EM_X86_64
+   :named-type (fn [type nm] (offsets-type type nm))
    ;; asm-ordinary-1225: numbered subsections, the shared assembler's (RVS76 (a))
    :subsections true
    :wrap (fn [t] (binding [x/*t* (obj-table)] (t)))
@@ -577,7 +774,7 @@
    :directive directive
    :reloc-directives-merged true
    ;; a macro's or a repetition's body read in the syntax current at its expansion (AX11)
-   :read-text (fn [ctx src] (asm/read-items src {:arch :amd64 :syntax (if @(:intel ctx) :intel :att)}))
+   :read-text (fn [ctx src] (asm/read-items src {:arch :amd64 :syntax (if @(:intel ctx) :intel :att) :fold-macros (:gas o/*arch*)}))
    ;; an instruction's form printed back (a macro's invocation the reader did not know)
    :insn-text (fn [ctx f] (asm/print-text [f] {:arch :amd64 :syntax (if @(:intel ctx) :intel :att)}))
    :nops nops
@@ -594,12 +791,18 @@
   :lfi (an LFI triple's run: the LFI rewriter, arbace.asm.amd64.lfi, and its ABI note; x86-print)."
   [items & [opts]]
   (binding [o/*arch* (cond-> arch
+                       ;; an i386 ELF object's frames (kasm-1226: x86-64's CIE and register numbers had been written)
+                       (and (:rel? opts) (not (:format opts)))
+                       (assoc :dwarf-regs dwarf-regs-386 :cie {:ra 8 :data-align -4 :init [0x0c 4 4 0x88 1] :cfa 4} :code-ptr-size 4 :eh-frame-type elf/SHT_PROGBITS)
+                       (:gas (:backend opts)) (assoc :gas true :blank-signs #{\% \( \* \- \[} :nop-fill 0x90 :at-end (fn [ctx] (doseq [sec (vec (:sections ctx))] (o/fill-entries! ctx sec))) :code-align gas-code-align :gas-nops gas-nops :fixup-kind branch-kind :eh-frame-type elf/SHT_PROGBITS)
+                       (and (:gas (:backend opts)) (not (false? (:used-note (:backend opts))))) (assoc :finish gas-note!)
                        ;; i386's ELF32 (x86-objs, AXS101: EM_386, REL relocations)
                        (:rel? opts) (assoc :rel? true :machine elf/EM_386 :elf-class 32)
                        ;; the streamer's finishImpl: the LFI ABI note (emitLFINoteSection)
                        (:lfi opts) (assoc :finish (fn [ctx] (o/run-items! ctx (asm/read-items lfi/note-text asm/amd64)))))
             *opts* (or (:backend opts) {})
             *lfi* (boolean (:lfi opts))
+            x/*gas* (boolean (:gas (:backend opts)))
             ;; `>>` keeps the sign in COFF alone (MCAsmInfo's UseLogicalShr)
             x/*ashr* (= :coff (:format opts))
             *st* (atom {:allow #{}})
@@ -611,11 +814,37 @@
                       nil)]
     (o/assemble items (dissoc opts :backend :rel? :lfi :format :ptr-mode :unwind))))
 
+(def gas-dialect "GNU as's AT&T text: a macro's name in any case." (assoc asm/amd64 :fold-macros true))
+
 (defn assemble-file
   "The object of the file at PATH; OPTIONS {:defsym [[SYM VALUE]...]}: llvm-mc's --defsym (AXS94 (a)), by keyword as arm64's
   (review 1111 (2))."
   ([^String path] (assemble (asm/read-items (asm/latin1 path) asm/amd64)))
-  ([^String path {:keys [defsym]}] (assemble (asm/read-items (asm/latin1 path) asm/amd64) {:defsym defsym})))
+  ([^String path opts]
+   (let [gas? (:gas (:backend opts)) text (asm/latin1 path)]
+     (assemble (asm/read-items text (if gas? gas-dialect asm/amd64)) (cond-> opts (and gas? (:lines opts)) (update :lines #(merge {:file path :text text} %)))))))
+
+(defn gas-options
+  "GNU as's own words before `object`'s files, [OPTIONS INCLUDE-DIRS REST]: --64, --32, -mrelax-relocations=no|yes,
+  -mx86-used-note=no|yes, -I DIR, -gdwarf-3, -4, -5 and --gdwarf-N (:lines, arbace.asm.obj/assemble's: the lines of the source its own),
+  --nocompress-debug-sections (as none is compressed here; Alpine's GNU as makes them smaller by zlib unless told not to)."
+  [args]
+  (loop [as args o {:backend {:gas true} :lines {:dir (System/getProperty "user.dir")}} dirs []]
+    (case (first as)
+      "--64" (recur (next as) o dirs)
+      "--32" (recur (next as) (assoc o :rel? true :mode 32) dirs)
+      "-mrelax-relocations=no" (recur (next as) (assoc-in o [:backend :relax-relocations] false) dirs)
+      "-mrelax-relocations=yes" (recur (next as) o dirs)
+      "-mx86-used-note=no" (recur (next as) (assoc-in o [:backend :used-note] false) dirs)
+      "-mx86-used-note=yes" (recur (next as) o dirs)
+      "-I" (recur (nnext as) o (conj dirs (second as)))
+      ("-gdwarf-3" "--gdwarf-3") (recur (next as) (assoc-in o [:lines :version] 3) dirs)
+      ("-gdwarf-4" "--gdwarf-4") (recur (next as) (assoc-in o [:lines :version] 4) dirs)
+      ("-gdwarf-5" "--gdwarf-5") (recur (next as) (assoc-in o [:lines :version] 5) dirs)
+      "--nocompress-debug-sections" (recur (next as) o dirs)
+      (if (and (first as) (.startsWith ^String (first as) "-"))
+        (throw (ex-info (str "object --gas: an option not known: " (first as)) {}))
+        [o dirs as]))))
 
 (defn value [ctx e depth] (binding [o/*arch* arch] (o/value ctx e depth)))
 
@@ -624,7 +853,10 @@
 (defn control [subj-path ref-name record] (binding [o/*arch* arch] (o/control assemble-file subj-path ref-name record)))
 
 (defn -main
-  "object IN.s OUT.o: the object written (exit 1 with the class when it cannot be); dump OBJ: an object read back, canonically;
+  "object [--gas [GAS-OPTION...]] IN.s OUT.o: the object written, llvm-mc's or with --gas GNU as's (exit 1 with the class when it cannot be); dump OBJ: an object read back, canonically;
   check LIST WORK RECORD; control SUBJECT REFNAME RECORD."
   [verb & args]
-  (binding [o/*arch* arch] (apply o/main assemble-file verb args)))
+  (if (and (= verb "object") (= "--gas" (first args)))
+    (let [[opts dirs files] (gas-options (next args))]
+      (binding [o/*arch* arch o/*include-dirs* dirs] (apply o/main #(assemble-file % opts) verb files)))
+    (binding [o/*arch* arch] (apply o/main assemble-file verb args))))

@@ -1,0 +1,121 @@
+(in-ns 'go.arbace.a64i) (go/file "sys_debug.go" :imports [])
+
+;; The debug exceptions of a program at EL0 (DDI 0487, chapter D2): software step, breakpoints and watchpoints. At EL1 they are off, and
+;; stop the machine by name when a kernel asks for them (MDSCR_EL1.KDE).
+
+
+(go/const "The kinds of debug exceptions on, for the level the processor is at (Sys.debug).\n"
+  ^{:line 8} [^{:val 1} onStep 1]
+  ^{:line 9} [^{:val 2} onBreak 2]
+  ^{:line 10} [^{:val 4} onWatch 4])
+
+
+(go/const ^{:val 34} debugStatus 34) ; the fault status of a debug exception
+
+
+(go/type point "point is a breakpoint or a watchpoint that is on: for a watchpoint the bytes watched from at on, or a range of 1<<mask bytes.\n" (struct
+    ^{:line 17 :tag uint64} at
+    ^{:line 18 :tag uint64} bytes ^uint64 mask
+    ^{:line 19 :tag bool} load ^bool store))
+
+
+^{:go/end 22} (go/func sysMDBG ^uint32 [^uint32 n ^uint32 op2] (encReg 2 0 0 n op2))
+
+
+^{:go/end 48} (go/method debugging "debugging works out which debug exceptions are on: at a change of the level or of a debug register.\n" [^{:tag (* Sys)} s]
+  (set! (.-debug s) 0)
+  (when (or (!= (.-EL s) 0) (== (bit-and (.-mdscr s) (bit-or 1 (<< 1 15))) 0) (!= (bit-and (aget (.-plain s) sysOSLAR) 1) 0))
+    (return))
+
+  (set! (.-debug s) (conv uint8 (bit-and (.-mdscr s) 1)))
+  (when (== (bit-and (>> (.-mdscr s) 15) 1) 0)
+    (return))
+
+  (set! (values (.-breaks s) (.-watches s)) (values (subslice (.-breaks s) _ 0) (subslice (.-watches s) _ 0)))
+  (range [n (conv uint32 16)]
+    (when [c (aget (.-plain s) (sysMDBG n 5))] (== (bit-and c 5) 5) ; on, for EL0
+      (set! (.-breaks s) (append (.-breaks s) (lit point :at (bit-and-not (aget (.-plain s) (sysMDBG n 4)) 3))))
+      (set! (.-debug s) bit-or onBreak))
+
+    (when [c (aget (.-plain s) (sysMDBG n 7))] (== (bit-and c 5) 5)
+      (set! (.-watches s) (append (.-watches s) (lit point :at (bit-and-not (aget (.-plain s) (sysMDBG n 6)) 7) :bytes (bit-and (>> c 5) 255) :mask (bit-and (>> c 24) 31) :load (== (bit-and (>> c 3) 1) 1) :store (== (bit-and (>> c 4) 1) 1))))
+      (set! (.-debug s) bit-or onWatch)))
+
+
+  (when (!= (bit-and (.-debug s) onWatch) 0)
+    (.Flush (aget (.-as s) viewEL0)))) ; of the pages that have come under one
+
+
+
+
+^{:go/breaks [[7 75]] :go/end 76} (go/method debugged "debugged is before a program's instruction at pc: true when a debug exception came in its place.\n" ^bool [^{:tag (* Sys)} s ^uint64 pc]
+  (when (and (!= (bit-and (.-debug s) onStep) 0) (not (.-SS s))) ; the instruction before was the one
+    (let [iss (conv uint64 debugStatus)]
+      (when (.-stepped s)
+        (set! iss bit-or (<< 1 24))
+        (when (== (.-Op (.-Last (.-c s))) OpLDXR)
+          (set! iss bit-or (<< 1 6))))
+
+
+      (set! (.-redo s) 0)
+      (.sync s ecStep iss pc)
+      (return true)))
+
+  (when (!= (bit-and (.-debug s) onBreak) 0)
+    (range [_ b (.-breaks s)]
+      (when (== (.-at b) pc)
+        (.sync s ecBreak debugStatus pc)
+        (return true))))
+
+
+
+  (when (!= (bit-and (.-debug s) onStep) 0)
+    (set! (values (.-SS s) (.-stepped s) (.-redo s)) (values false true (bit-or pc 1))))
+
+  false)
+
+
+
+^{:go/breaks [[5 85]] :go/end 86} (go/method watching "watching is whether addr's page has a watchpoint.\n" ^bool [^{:tag (* Sys)} s ^uint64 addr]
+  (range [_ w (.-watches s)]
+    (when [n (max (.-mask w) 12)] (== (>> (.-at w) n) (>> (>> (<< addr 8) 8) n))
+      (return true)))
+
+
+  false)
+
+
+
+
+^{:go/end 122} (go/method watch "watch is whether a program's access at addr meets a watchpoint. The access is the whole instruction's for one register or a pair, whichever part of it\nis asked for, and one element from addr on for the others.\n" ^bool [^{:tag (* Sys)} s ^uint64 addr ^bool write]
+  (let [in (.-Last (.-c s))
+      ^{:line 92} n (<< (conv uint64 1) (.-Size in))]
+    (when (or (.-Pair in) (== (.-Op in) OpLDP) (== (.-Op in) OpSTP))
+      (set! n * 2))
+
+    (switch (.-Op in)
+      (case [OpLDR OpSTR OpLDP OpSTP]
+        (set! (values addr _ _) (.address (.-c s) in)))
+      (case [OpLDRLIT]
+        (set! addr (.-Target in))))
+
+    ^{:go/breaks [[3 121]]} (let [a (>> (<< addr 8) 8)]
+      (range [_ w (.-watches s)]
+        (when (or (and write (not (.-store w))) (and (not write) (not (.-load w))))
+          (continue))
+
+        (when (!= (.-mask w) 0)
+          (when [b (bit-and-not (.-at w) (- ^uint64 (<< 1 (.-mask w)) 1))] (and (> (+ a n) b) (< a (+ b ^uint64 (<< 1 (.-mask w)))))
+            (set! (.-watchAt s) (max a b))
+            (return true))
+
+          (continue))
+
+        (range [k (conv uint64 8)]
+          (when (and (== (bit-and (>> (.-bytes w) k) 1) 1) (>= (+ (.-at w) k) a) (< (+ (.-at w) k) (+ a n)))
+            (set! (.-watchAt s) (max a (+ (.-at w) k)))
+            (return true))))
+
+
+
+      false)))

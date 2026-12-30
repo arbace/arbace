@@ -362,7 +362,7 @@ case_hs_control_edit() {
   while IFS='|' read -r find repl n want; do
     for u in low moved; do
       cp "$d/$u" "$d/u"; m=$(hs_control_edit "$find" "$repl" "$d/u") || { why+=" [$find on $u: refused: $m]"; continue; }
-      [ "$(diff "$d/$u" "$d/u" | grep -c '^>')" = 1 ] && sed -n "${n}p" "$d/u" | sed 's/%1\([0-9][0-9]\)/%\1/g; s/%0/%/g' | grep -qF -- "$want" ||
+      [ "$(diff "$d/$u" "$d/u" | grep -c '^>')" = 1 ] && grep -qF -- "$want" <<< "$(sed -n "${n}p" "$d/u" | sed 's/%1\([0-9][0-9]\)/%\1/g; s/%0/%/g')" ||
         why+=" [$find on $u: $(diff "$d/$u" "$d/u" | tr '\n' ' ')]"
     done
   done <<'EOF'
@@ -495,7 +495,7 @@ case_ocaml_fallbacks() {
     && ok "ocaml-fallbacks: the census counts the rows' units on oi" || bad "ocaml-fallbacks: census $got"
   ocaml_run_record_write "$d/rec.edn" "$d/rows"
   # (queue 794c, CR11-O27 (a)) the record's :fallbacks ROW -> CLASS -> N, a row only when it left a unit to oi, no totals beside
-  tr '\n' ' ' < "$d/rec.edn" | grep -q ':fallbacks { *"b" {"absent" 2 "effects" 1}}' && ! grep -q '"a" {' "$d/rec.edn" && ! grep -q ':fallback-rows' "$d/rec.edn" \
+  grep -q ':fallbacks { *"b" {"absent" 2 "effects" 1}}' <<< "$(tr '\n' ' ' < "$d/rec.edn")" && ! grep -q '"a" {' "$d/rec.edn" && ! grep -q ':fallback-rows' "$d/rec.edn" \
     && grep -q ':refused {:lib-absent 1}' "$d/rec.edn" \
     && ok "ocaml-fallbacks: the record counts them by row and class (:fallbacks {ROW {CLASS N}}, the clean row absent)" || bad "ocaml-fallbacks: record $(tr '\n' ';' < "$d/rec.edn")"
 }

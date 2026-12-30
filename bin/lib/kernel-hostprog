@@ -1,0 +1,40 @@
+#!/bin/bash
+# A program a kernel build compiled for itself (HOSTCC: scripts/, arch/x86/tools/, tools/) made by ci from the same sources: the recorded
+# command lines (.NAME.cmd) of a finished build give its files and options, no compiler of the host (khost-1226; doc/core/KERNEL-HOST-SURVEY.md).
+# Usage: bin/lib/kernel-hostprog BUILD-DIR PROGRAM OUT.nodes    PROGRAM by its path in the build; run it as .tmp/ci/cirun OUT.nodes ARG...
+set -euo pipefail
+root=$(cd "$(dirname "$0")/../.." && pwd)
+[ $# = 3 ] || { sed -n 's|^# Usage: ||p' "$0" >&2; exit 2; }
+ko=$(cd "$1" && pwd) p=$2 out=$(cd "$(dirname "$3")" && pwd)/$(basename "$3")
+abs() { case $1 in /*) echo "$1" ;; *) echo "$ko/$1" ;; esac; }
+srcs=() opts=()
+# command FILE: the words of the command recorded for FILE, up to the first `;`
+command_of() { local f=./$1; f=$ko/${f%/*}/.${f##*/}.cmd; [ -f "$f" ] || { echo "kernel-hostprog: no recorded command of $1" >&2; exit 1; }; sed -n '1{s/^[^=]*:= *//;s/;.*//;p;q}' "$f"; }
+add_opt() { local o; for o in "${opts[@]}"; do [ "$o" != "$1" ] || return 0; done; opts+=("$1"); }
+# take FILE: its sources and options, through its objects
+take() {
+  local a i c
+  c=$(command_of "$1") || exit 1
+  read -ra a <<< "$c"
+  for ((i = 1; i < ${#a[@]}; i++)); do
+    case ${a[i]} in
+      -o) i=$((i + 1)) ;;
+      -I) i=$((i + 1)); add_opt "-I$(abs "${a[i]}")" ;;
+      -I*) add_opt "-I$(abs "${a[i]#-I}")" ;;
+      -include) i=$((i + 1)); opts+=(-include "$(abs "${a[i]}")") ;;
+      -c|-g|-l*|-W*|-MMD|-MD) ;;
+      -*) add_opt "${a[i]//\\\"/\"}" ;;
+      *.o) take "${a[i]}" ;;
+      *.c) srcs+=("$(abs "${a[i]}")") ;;
+      *) echo "kernel-hostprog: $1: the word ${a[i]}" >&2; exit 1 ;;
+    esac
+  done
+}
+take "$p"
+# <linux/...> and <asm/...>, which a compiler finds in the host's /usr/include, are the tree's own user headers here
+if [ -e "$ko/source" ]; then
+  ks=$(readlink -f "$ko/source")
+  for d in "$ko/arch/x86/include/generated/uapi" "$ks/arch/x86/include/uapi" "$ks/include/uapi"; do opts+=(-idirafter "$d"); done
+fi
+cd "$root" && bin/ci musl have || { echo "kernel-hostprog: $p isn't made" >&2; exit 1; }
+bin/ci nodes "${opts[@]}" -o "$out" "${srcs[@]}"

@@ -1,0 +1,50 @@
+#!/bin/bash
+# C units of a finished Linux build compiled by Arbace alone, for bin/lib/kernel-link --objects=DIR (khost-1226; doc/core/KERNEL-HOST-SURVEY.md §5): each OBJECT's
+# recorded command (.NAME.o.cmd) names its source and the preprocessor's options; our preprocessor makes the text (bin/repr-c pp-units), our native back end the object (bin/core-kernel
+# native-obj). Nothing of the host's toolchain is run. The build is only read.
+# Usage: bin/lib/kernel-objects BUILD-DIR DIR OBJECT...
+#   DIR/OBJECT    the object before objtool's passes, which kernel-link runs
+#   DIR/OBJECT.by its record, KEY TAB VALUE a line: native, Arbace's commit; unit, the source as the command names it; command, the SHA-256 of the compile's words
+#                 (arbace.asm.kbuild/command-digest); text, that of the preprocessed text; object, that of the object. kernel-link counts an object as ours by this record, stops at one that isn't it.
+# A unit the back end refuses is named and has no object; exit 1 then. An object of an earlier run that stands there is none any more: its record says `refused` and why.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/../.." && pwd); . "$root/bin/lib/tmpdir.bash"
+[ $# -ge 3 ] || { sed -n 's|^# Usage: ||p' "$0" >&2; exit 2; }
+ko=$(cd "$1" && pwd); mkdir -p "$2"; dir=$(cd "$2" && pwd); shift 2
+at=$(git -C "$root" rev-parse HEAD); [ -z "$(git -C "$root" status --porcelain -- arbace asm bin go c)" ] || { echo "kernel-objects: this checkout isn't its commit $at: commit first" >&2; exit 1; }
+tree=$(realpath "$ko/source" 2>/dev/null || echo "$ko"); refused() { echo "refused  $1: $2"; bad=1; [ ! -f "$dir/$1.by" ] || printf 'refused\t%s\n' "$2" > "$dir/$1.by"; }
+w=$(mktemp -d "$TMPDIR/kernel-objects.XXXXXX"); trap 'rm -r "${w:?}"' EXIT
+bad=0
+for o in "$@"; do
+  f=$ko/${o%/*}/.${o##*/}.cmd; id=$(tr / _ <<<"${o%.o}"); [ -f "$f" ] || { echo "kernel-objects: no recorded command of $o" >&2; exit 1; }
+  # the command's words, make's escapes and the shell's quotes taken off, without what follows it
+  mapfile -t a < <(sed -n '1{s/^[^=]*:= //;s/  *; .*//;s/\$(pound)/#/g;s/\$\$/$/g;p}' "$f" | xargs -n1 printf '%s\n')
+  src=; pp=(); cc=()
+  for ((i = 1; i < ${#a[@]}; i++)); do
+    case ${a[i]} in
+      -o) i=$((i + 1)) ;; -c | -Wp,* | -W*) ;;
+      -include | -I | -D | -U | -isystem) pp+=("${a[i]}" "${a[i + 1]}"); i=$((i + 1)) ;;
+      -I* | -D* | -U* | -nostdinc | -f*-prefix-map=*) pp+=("${a[i]}") ;;
+      *.c) src=${a[i]} ;; *.S) echo "kernel-objects: $o is assembled, not compiled: kernel-link --asm makes it" >&2; exit 1 ;;
+      -std=* | -funsigned-char | -fms-extensions | -fshort-wchar | -fno-strict-overflow | -fno-common | -fno-builtin-wcslen | -fstrict-flex-arrays=* | \
+      -ftrivial-auto-var-init=* | -fzero-init-padding-bits=* | -mno-sse* | -mno-mmx | -mno-3dnow | -mno-avx | -mno-80387 | -mno-fp-ret-in-387) pp+=("${a[i]}"); cc+=("${a[i]}") ;;
+      # what asks nothing of our back end's code: how gcc lays out or optimizes its own, and what ours does whatever is asked
+      -falign-* | -fmin-function-alignment=16 | -fconserve-stack | -fno-allow-store-data-races | -fno-asynchronous-unwind-tables | -fno-delete-null-pointer-checks | -fno-stack-clash-protection | -fno-strict-aliasing | \
+      -f*omit-frame-pointer | -fno-jump-tables | -fno-function-sections | -fno-data-sections | -m64 | -march=x86-64 | -mtune=* | -mno-red-zone | -mskip-rax-setup | -mpreferred-stack-boundary=[34]) pp+=("${a[i]}") ;;
+      # any other goes to it, which takes it or refuses it by name (-fPIC, -m16, -pg, -fcf-protection=branch, ..)
+      -f* | -m* | -p | -pg) pp+=("${a[i]}"); cc+=("${a[i]}") ;;
+      *) pp+=("${a[i]}") ;;
+    esac
+  done
+  [ -n "$src" ] || { echo "kernel-objects: the command of $o names no C source" >&2; exit 1; }
+  { printf '%s\t%s\t%s' "$w/$id.i" "$ko" "$src"; printf '\t%s' "${pp[@]}"; echo; } > "$w/$id.pp"
+  "$root/bin/repr-c" pp-units "$w/$id.pp" >&2 || { refused "$o" "the preprocessor"; continue; }
+  printf '%s\t%s\t%s\n' "$id" "$w/$id.i" "${cc[*]} -ffreestanding" > "$w/$id.tsv"; rm -rf "${w:?}/o"
+  if "$root/bin/core-kernel" native-obj "$w/$id.tsv" "$w/o" --skip-rax-setup >&2 && [ -f "$w/o/$id.o" ]; then
+    mkdir -p "$dir/$(dirname "$o")"; cp "$w/o/$id.o" "$dir/$o"
+    c=$(sed -n '1{s/^[^=]*:= *//;s/  *; .*//;s/\$(pound)/#/g;s/\$\$/$/g;s/^[^ ]* *//;s/ *$//;p}' "$f"); c=${c//"$ko/"/}; c=${c//"$ko"/@B}; c=${c//"$tree"/@S}
+    printf 'native\t%s\nunit\t%s\ncommand\t%s\ntext\t%s\nobject\t%s\n' "$at" "$src" "$(printf %s "$c" | sha256sum | cut -c1-64)" "$(sha256sum < "$w/$id.i" | cut -c1-64)" "$(sha256sum < "$dir/$o" | cut -c1-64)" > "$dir/$o.by"
+    echo "made     $o"
+  else refused "$o" "$(cut -f2- "$w/o/objects.tsv" 2>/dev/null | head -1 | cut -c1-300)"; fi
+done
+exit $bad

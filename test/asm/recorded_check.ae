@@ -1,0 +1,495 @@
+(ns asm.recorded-check
+  "bin/repr-asm recorded-check (khost-1226; doc/core/KERNEL-HOST-SURVEY.md §6): arbace.asm.recorded on a small build of our own, made here with the commands a build would have recorded:
+  what a file needs is found (words, the compiler's list, a printf's names, what is given), all is made in another directory; what is missing, a circle, a command that fails or makes
+  nothing end it by name. And arbace.asm.kbuild's reading of a command's pieces. No host tool but the shell, cat, head and xargs. WORK is a new directory.
+  What make, gcc's -MD, realpath and the shell say of the same was asked of them by hand (`cases`); the shell is asked here again."
+  (:require [asm.commands :refer [command-of]]
+            [arbace.string :as str]
+            [arbace.asm.ar :as ar]
+            [arbace.asm.btf :as btf]
+            [arbace.asm.elf :as elf]
+            [arbace.asm.gld :as gld]
+            [arbace.asm.gldr :as gldr]
+            [arbace.asm.kbuild :as kbuild]
+            [arbace.asm.amd64.obj :as obj]
+            [arbace.asm.objcopy :as objcopy]
+            [arbace.asm.recorded :as recorded]
+            [arbace.asm.vmlinux :as vmlinux]))
+
+(defn- write! [dir p text] (let [f (java.io.File. (str dir "/" p))] (.mkdirs (.getParentFile f)) (spit f text)))
+(defn- cmd-path [p] (let [i (inc (.lastIndexOf ^String p "/"))] (str (subs p 0 i) "." (subs p i) ".cmd")))
+
+(def ^:private files
+  ;; the build's own, and the source's
+  {"given.h" "given\n" "last.h" "last\n" "sub/deep.h" "deep\n" "made.txt" "old\n" "rule.h" "make's\n" "../src/in.txt" "source\n" "../src/deep.sh" "cat sub/deep.h\n" "../src/d.S" ".data\n\t.incbin \"side.txt\"\n"})
+
+(def ^:private commands
+  ;; FILE, its command (make's escapes on it; @ the build's directory), what the compiler's list says it read; :bare, that list's last line has no backslash behind it; :old, a record that begins `cmd_`, as older kernels have it
+  {"made.txt" ["cat @/../src/in.txt a.txt sub/b.txt given.h > made.txt"]
+   "a.txt" ["cat @/../src/in.txt > a.txt; echo '$(pound)' $$(sh @/../src/deep.sh) >> a.txt" ["@/../src/in.txt" "sub/../sub/deep.h" "$(wildcard include/config/X)"]]
+   "sub/b.txt" ["true; printf \"sub/%s \" c.txt d.txt | xargs cat > sub/b.txt"]
+   "sub/c.txt" ["echo c > sub/c.txt"]
+   "sub/d.txt" ["sh @/../src/deep.sh > sub/d.txt; cat s*.txt > sub/d.txt" ["@/../src/d.S"]]
+   "stamp" ["echo side > side.txt; echo s > stamp"]
+   "unasked" ["false"]})
+
+(def ^:private want "source\nsource\n# deep\nc\nside\ngiven\n")
+(defn- extra [t] ({"side.txt" {:with "stamp"} "rule.h" {:made ["stamp"]}} t))
+;; a file no command is recorded of, which a rule of the tool's makes of another one
+(defn- own [to] (fn [t c] (when (= [t c] ["rule.h" ""]) {:who "ours" :do (fn [] (spit (str to "/rule.h") (slurp (str to "/stamp"))) nil)})))
+
+(def ^:private all #{"made.txt" "a.txt" "sub/b.txt" "sub/c.txt" "sub/d.txt" "side.txt" "stamp"})
+(defn- made
+  "What comes of the small build with CHANGES to its commands (nil: none recorded): how it ended (:end), the goal's text, the files :done, those :given and those :there before; :have, which of the seven are there then.
+  PUT: texts put into the new directory beforehand; MADE: the files an earlier run is said to have made whole; JOBS at once."
+  [work n changes {:keys [put made jobs] :or {jobs 3}}]
+  (let [w (str work "/" n) from (str w "/from") to (str w "/to") cs (merge commands changes)]
+    (doseq [[p t] files] (write! from p t))
+    (.mkdirs (java.io.File. to))
+    (doseq [[p t] put] (write! to p t))
+    (doseq [[p [c ls how]] cs :when c]
+      (write! from (cmd-path p)
+              (str/replace (str (if (:old how) "cmd_" "savedcmd_") p " := " c "\n"
+                                (when ls (str "\nsource_" p " := " (first ls) "\n\ndeps_" p " := \\\n" (str/join " \\\n" (map #(str "  " %) (rest ls))) (if (:bare how) "\n" " \\\n") "\n" p ": $(deps_" p ")\n")))
+                           "@" from)))
+    (try (let [{:keys [failed why done given there]} (recorded/build {:from from :to to :goal "made.txt" :as #(str/replace % (str from "/") (str to "/../from/")) :jobs jobs :made made :extra extra :own (own to)})
+               f (java.io.File. (str to "/made.txt"))]
+           {:end (if failed (str "failed " failed ": " why) "made") :text (when (.exists f) (slurp f)) :done (set (map first done)) :given given :there there :have (set (filter #(.exists (java.io.File. (str to "/" %))) all))})
+         (catch arbace.lang.ExceptionInfo e {:end (name (:recorded/refused (ex-data e)))}))))
+
+(def ^:private whole {:end "made" :text want :done all :given #{"given.h" "sub/deep.h"} :there #{} :have all})
+(defn- ended "A build that ends at a file, WHY, with the files HAVE there." [why & have] {:end (str "failed " why) :text nil :done #{} :given nil :there nil :have (set have)})
+(def ^:private ends
+  ;; [NAME CHANGES what comes of it, and how it is asked]
+  [["plain" {} whole]
+   ["ruled" {"sub/c.txt" ["cat rule.h > sub/c.txt"]} (assoc whole :text (str/replace want "\nc\n" "\ns\n") :done (conj all "rule.h"))]
+   ["stepped" {"sub/c.txt" ["echo c > only/by/../../sub/c.txt"]} whole]
+   ["missing" {"sub/c.txt" ["cat gone.txt > sub/c.txt"] "side.txt" nil "stamp" nil} {:end "missing"}]
+   ["circle" {"sub/c.txt" ["cat a.txt > sub/c.txt"] "a.txt" ["cat sub/b.txt > a.txt"]} {:end "circle"}]
+   ["fails" {"sub/c.txt" ["echo no; exit 3"]} (ended "sub/c.txt: status 3: no" "a.txt" "stamp" "side.txt") {:jobs 1}]
+   ["nothing" {"sub/d.txt" ["cat side.txt"]} (ended "sub/d.txt: its command made no such file" "a.txt" "stamp" "sub/c.txt" "side.txt") {:jobs 1}]
+   ;; make 4.4.1 does `set -e; false; echo c > FILE`, as kbuild writes its recipes, to `Error 1` and no FILE
+   ["behind a bad end" {"sub/c.txt" ["false; echo c > sub/c.txt"]} (ended "sub/c.txt: status 1: " "a.txt" "stamp" "side.txt") {:jobs 1}]
+   ;; of two goals the first of which fails, `make -j1` doesn't begin the second
+   ["one at a time" {"a.txt" ["exit 3"]} (ended "a.txt: status 3: ") {:jobs 1}]
+   ;; the last line of a list as gcc 15.2.0's -MD ends it, a file nothing else names on it; make 4.4.1 has it in $^
+   ["last line" {"sub/c.txt" ["echo c > sub/c.txt" ["@/../src/d.S" "sub/deep.h" "last.h"] #{:bare}]} (update whole :given conj "last.h")]
+   ["older record" {"sub/c.txt" ["echo c > sub/c.txt" nil #{:old}]} whole]
+   ;; files outside the build with a name one of its own has
+   ["outside" {"sub/c.txt" ["echo c > sub/c.txt" ["@/../src/d.S" "../made.txt" "../../made.txt" "sub/../../../made.txt"]]} whole]
+   ;; a file an earlier run made, which make leaves alone too, and one it is said to have made, which is gone
+   ["made before" {} (assoc whole :text (str/replace want "\nc\n" "\nkept\n") :done (disj all "sub/c.txt")) {:made #{"sub/c.txt" "stamp"} :put {"sub/c.txt" "kept\n"}}]
+   ;; a file put there in place of a given one
+   ["there before" {} (assoc whole :text (str/replace want "\ngiven\n" "\nmine\n") :given #{"sub/deep.h"} :there #{"given.h"}) {:put {"given.h" "mine\n"}}]])
+
+(def ^:private paths
+  ;; seen from /x/y/b; `realpath -m --relative-to=/x/y/b` of coreutils says the same
+  [["a/../../c" "../c"] ["../../c" "../../c"] ["../c" "../c"] ["a/../c" "c"] ["./a//c" "a/c"] ["a/b/../../../../c" "../../c"] ["/x/y/b/a/../c" "c"] ["/x/y/b/../../c" "../../c"]])
+
+(def ^:private programs
+  ;; [COMMAND, its status, what is in o then (nil: no such file; :words: a complaint)]: the shell's own answers
+  [["false; echo c > o" 1 nil]
+   ["./cat /proc/self/cmdline > o" 0 "./cat\u0000/proc/self/cmdline\u0000"]
+   ["./cat b.txt > o" 0 "b\n"] ["./up.sh b.txt > o" 0 "b\n"] ["./cat < b.txt > o" 0 "b\n"] ["./up.sh < b.txt > o" 0 "b\n"]
+   ["./bare.sh b.txt > o" 0 "b\n"] ["./gone.sh > o" 127 ""]
+   ["./cat nofile > o" 1 ""] ["./cat nofile 2> o" 1 :words] ["./cat 2 > o" 0 "two\n"]])
+
+(defn- by-shell "The command C in DIR with ENV by the shell alone, as make gives it one: as recorded/shell tells it." [dir env c]
+  (let [pb (doto (ProcessBuilder. ["/bin/sh" "-c" (str "set -e; " c)]) (.directory (java.io.File. (str dir))) (.redirectErrorStream true)) p (do (.putAll (.environment pb) env) (.start pb)) said (slurp (.getInputStream p)) st (.waitFor p)]
+    (when-not (zero? st) (str "status " st ": " (str/trim said)))))
+
+(defn- run-programs "What comes of each of `programs` in WORK/N: [COMMAND STATUS O], and whether the shell alone ends it with the same words and leaves the same." [work n]
+  (vec (for [[k [c]] (map-indexed vector programs)]
+         (let [go (fn [who f]
+                    (let [d (str work "/" n "/" k who)]
+                      (write! d "b.txt" "b\n") (write! d "2" "two\n") (write! d "up.sh" "#!/bin/sh\nexec '/bin/cat' \"$@\"\n") (write! d "bare.sh" "exec /bin/cat \"$@\"\n") (write! d "gone.sh" "#!/none/sh\n")
+                      (doseq [s ["up.sh" "bare.sh" "gone.sh"]] (.setExecutable (java.io.File. (str d "/" s)) true))
+                      (java.nio.file.Files/createSymbolicLink (.toPath (java.io.File. (str d "/cat"))) (.toPath (java.io.File. "/bin/cat")) (make-array java.nio.file.attribute.FileAttribute 0))
+                      (let [bad (f d) o (java.io.File. (str d "/o"))] [bad (when (.exists o) (slurp o))])))
+               [bad o :as ours] (go "ours" #(try (recorded/shell % {} c) (catch Throwable e (str "threw: " (ex-message e)))))]
+           [c (if bad (parse-long (or (second (re-find #"^status (\d+): " bad)) "-1")) 0) (if (and o (str/includes? o "nofile")) :words o) (= ours (go "sh" #(by-shell % {} c)))]))))
+
+(defn- stands "The directory a program finds in PWD, whether it is the one it was started in: by recorded/shell, and by the shell alone; it is told of another before." [work n]
+  (vec (for [[who f] [["ours" recorded/shell] ["sh" by-shell]] :let [d (str work "/" n "/" who)]]
+         (do (write! d "up.sh" "#!/bin/sh\nexec '/bin/cat' \"$@\"\n") (.setExecutable (java.io.File. (str d "/up.sh")) true)
+             (or (f d {"PWD" "/"} "./up.sh /proc/self/environ > o") (= (.getCanonicalPath (java.io.File. d)) (second (re-find #"(?:^|\u0000)PWD=([^\u0000]*)" (slurp (str d "/o"))))))))))
+
+(def ^:private cases
+  "{NAME [F WANT]}: F of WORK and the name of a new directory there gives what is held against WANT."
+  (into {"paths" [(fn [_ _] (mapv (fn [[p]] [p (recorded/plain "/x/y/b" p)]) paths)) paths]
+         "programs" [run-programs (mapv #(conj % true) programs)]
+         "stands" [stands [true true]]
+         "behind" [(fn [_ _] (recorded/behind {"a" ["b"] "c" ["a" "d"] "e" ["d"]} ["b"])) #{"b" "a" "c"}]}
+        (for [[n changes w how] ends] [n [(fn [work d] (made work d changes how)) w]])))
+(defn- outcome "What the case NAME gives in WORK/D." [work d name] (try ((first (cases name)) work (str/replace d " " "-")) (catch Throwable e [:threw (ex-message e)])))
+
+(def ^:private pieces
+  [["ar cr a b;  ld x;  true" ["ar cr a b" "ld x"]] ["sed 's/;/x/' a > b; ./t --x  b" ["sed 's/;/x/' a > b" "./t --x  b"]] ["(dd if=a; cat b) > c" ["(dd if=a; cat b) > c"]]
+   ["if a; then b; fi" nil] ["cd x; ld a" nil] ["ld a || ld b" nil] ["echo \\; a;b" ["echo \\; a" "b"]]])
+
+(defn- taken [stub]
+  ;; a command, the text of b.o; what ours says of it (nil: it isn't ours) and what of the file is left
+  [["the stub of an object with addresses in its debugging sections alone" stub ".section .n1,\"a\",@progbits\n.long 1\n.data\nd: .long 7\n.section .debug_x,\"\",@progbits\n.quad d\n" ["ours" nil false]]
+   ["with an address in its data" stub ".section .n1,\"a\",@progbits\n.long 1\n.data\nd: .quad d\n" ["ours" "b.o: holds absolute addresses" false]]
+   ["another file looked at" (str/replace stub "-r b.stub.o" "-r c.stub.o") "" nil]
+   ["the relocations of a kernel, another looked at" "t/relocs v > r;t/relocs --abs-relocs w" "" nil]
+   ["a script of sed's with a file more" "sed -n 's/a/b/p' b.s b.s > o.txt" "" nil]])
+
+(defn- take!
+  "What `taken` says of the command C in the directory TO, where b.o is the object of the text S."
+  [^String to c s]
+  (.mkdirs (java.io.File. to)) (spit (str to "/b.s") s) (let [put (fn [b] (with-open [o (java.io.FileOutputStream. (str to "/b.o"))] (.write o ^bytes b)))]
+    (put (:bytes (obj/assemble-file (str to "/b.s") {}))) (put (gldr/link (:inputs (gld/parse-args ["-r" (str to "/b.o")]))))) ; laid out as binutils does
+  (when-let [[who f] (kbuild/step {:to to} c)]
+    [who (f) (let [o (java.io.File. (str to "/b.stub.o"))] (and (.exists o) (boolean (some #(= ".n1" (:name %)) (:sections (elf/read-object (java.nio.file.Files/readAllBytes (.toPath o))))))))]))
+
+(def ^:private mutants
+  ;; the fault, which case tells it
+  [["what a rule makes copied" "ruled" #'extra (fn [f] (fn [t] (dissoc (f t) :made)))]
+   ["the names of a printf not seen" "plain" #'recorded/words (fn [_] (fn [c] (remove str/blank? (str/split c #"[\s;|&<>\"'()={}]+"))))]
+   ["the compiler's list not read" "plain" #'recorded/listed (fn [_] (constantly nil))]
+   ["make's escapes left" "plain" #'recorded/command (fn [_] (fn [t] (second (re-find #"^savedcmd_\S+ :=(.*)" t))))]
+   ["a directory only stepped through not made" "stepped" #'recorded/stepped-into! (fn [_] (constantly nil))]
+   ["a command's bad end not heard" "fails" #'recorded/shell (fn [f] (fn [d e c] (f d e c) nil))]
+   ["what a file needs not waited for" "plain" #'recorded/graph (fn [f] (fn [& a] (update (apply f a) :needs update-vals (constantly #{}))))]])
+
+(def ^:private planted
+  ;; the fault, what arbace/asm/recorded.ae says once and what it says with the fault, the cases each of which tells it
+  [["a path that leads out loses its `..`, all of it"
+    "(if (or (empty? acc) (= \"..\" (peek acc))) (conj acc x) (pop acc))"
+    "(if (empty? acc) acc (pop acc))"
+    ["paths" "outside"]]
+   ["a path that leads out twice loses its `..`"
+    "(if (or (empty? acc) (= \"..\" (peek acc))) (conj acc x) (pop acc))"
+    "(if (empty? acc) (conj acc x) (pop acc))"
+    ["paths" "outside"]]
+   ["an older kernel's record not read"
+    "^(?:saved)?cmd_\\S+ :=(.*)"
+    "^savedcmd_\\S+ :=(.*)"
+    ["older record"]]
+   ["the last line of the compiler's list lost"
+    "(if (or (zero? i) (not (.startsWith text \"  \" (int i)))) acc"
+    "(if (or (zero? i) (not (.startsWith text \"  \" (int i))) (neg? (.indexOf text \"\\\\\" (int i)))) acc"
+    ["last line"]]
+   ["what an assembler's source takes in forgotten"
+    "(when (.isFile f) (map second (re-seq"
+    "(when false (map second (re-seq"
+    ["plain"]]
+   ["a file that isn't there not refused"
+    "(file? t) (recur todo needs (conj given t))"
+    "true (recur todo needs (conj given t))"
+    ["missing"]]
+   ["a script started without a shell"
+    "(str/starts-with? b \"\\u007fELF\")"
+    "(re-find #\"^(\\u007fELF|#!)\" b)"
+    ["programs"]]
+   ["a script without a first line started as a program"
+    "(str/starts-with? b \"\\u007fELF\")"
+    "(not (str/starts-with? b \"#!\"))"
+    ["programs"]]
+   ["another stream's number taken for a word"
+    "(not (re-find #\"\\s\\d+[<>]\" c))"
+    "true"
+    ["programs"]]
+   ["a program told another name"
+    "[(into [prog] args) in out]"
+    "[(into [(str f)] args) in out]"
+    ["programs"]]
+   ["a program told of another directory"
+    "(.put \"PWD\" (.getCanonicalPath (java.io.File. dir)))"
+    "(identity)"
+    ["stands"]]
+   ["a program's input not given"
+    "(aside #(if in (with-open"
+    "(aside #(if false (with-open"
+    ["programs"]]
+   ["a program's bad end lost, its output in a file"
+    "st (.waitFor p)]"
+    "st (if out (do (.waitFor p) 0) (.waitFor p))]"
+    ["programs"]]
+   ["the shell goes on behind a bad end"
+    "(str \"set -e; \" c)"
+    "c"
+    ["behind a bad end" "programs"]]
+   ["what is made of a file, one step of it"
+    "(if (empty? now) all (recur"
+    "(if (or (empty? now) (> (count all) 1)) all (recur"
+    ["behind"]]
+   ["a file an earlier run made done again"
+    "(remove #(and (contains? made (key %))"
+    "(remove #(and false (contains? made (key %))"
+    ["made before"]]
+   ["a file said to be made and gone not done again"
+    "(and (contains? made (key %)) (.isFile (java.io.File. ^String to ^String (key %))))"
+    "(contains? made (key %))"
+    ["made before"]]
+   ["a file there before copied over"
+    "there (set (filter #(.isFile (java.io.File. ^String to ^String %)) given))"
+    "there #{}"
+    ["there before"]]
+   ["the build goes on after a bad end"
+    "(when (and (peek r) (not keep-going)) (reset! over? true))"
+    "nil"
+    ["one at a time"]]])
+
+(defn- plant!
+  "Each of `planted` put into the text of recorded.ae and that loaded; the text as it is loaded again behind them. RIGHT: the cases that came out right without a fault; no other one counts. FAIL is told what isn't caught."
+  [work root right fail]
+  (let [text (slurp (str root "/arbace/asm/recorded.ae"))]
+    (try (doseq [[k [what old new names]] (map-indexed vector planted)]
+           (if (or (= old new) (not= 2 (count (str/split text (re-pattern (java.util.regex.Pattern/quote old)) -1)))) (fail "control: " what ": its place isn't there once")
+             (do (load-string (str/replace text old new))
+                 (doseq [n names] (cond (not (right n)) (fail "control: " what ": the case `" n "` isn't right without it") (= (second (cases n)) (outcome work (str "p" k "-" n) n)) (fail "control: " what ": not caught by `" n "`"))))))
+         (finally (load-string text)))
+    (when-not (= (second (cases "plain")) (outcome work "as it is" "plain")) (fail "recorded.ae as it is, loaded again"))))
+
+(defn- typed-ends
+  "A module's types put into it behind its link, and the kernel's table made that of another link: what is made of an object with a function and three variables of each processor's, in WORK."
+  [work]
+  (let [at #(str work "/ty/" %) raw #(java.nio.file.Files/readAllBytes (.toPath (java.io.File. ^String (at %)))) out! (fn [f b] (with-open [o (java.io.FileOutputStream. ^String (at f))] (.write o ^bytes b)))
+        table (fn [ts & [base]] (btf/write-btf {:types ts :layout btf/layouts :base base}))
+        int4 {:k :int :name "int" :size 4 :enc 1 :offset 0 :bits 32} kernel [int4 {:k :var :name "first" :type 1 :linkage 1} {:k :var :name "second" :type 1 :linkage 1} {:k :datasec :name ".data..percpu" :size 16 :vars [[3 4 4] [2 12 4]]}]
+        base (delay (btf/read-btf (table kernel))) module (fn [f] (table [{:k :func-proto :type 1 :params []} {:k :func :name f :type 5 :linkage 0}] @base)) none (atom []) said (atom [])
+        go (fn [who theirs] (out! "m.ko" (raw "m.o"))
+             (let [{f :do} ((kbuild/typed (fn [_ _] {:who who :do (constantly nil)}) (at "") #{"m.ko"} (constantly theirs) base #(swap! none conj [%1 %2]) #(swap! said conj %)) "m.ko" "ld")]
+               [(f) (some-> (btf/section (at "m.ko") ".BTF") vec)]))]
+    (write! work "ty/m.s" ".text\n.globl f\n.type f, @function\nf: ret\n.section .data..percpu,\"aw\"\n.type second, @object\n.size second, 4\nsecond: .long 1\n.long 0\n.type first, @object\n.size first, 4\nfirst: .long 2\n")
+    (out! "m.o" (:bytes (obj/assemble-file (at "m.s") {})))
+    (out! "t.o" (objcopy/prefix (raw "m.o") "" nil nil [[".BTF" (table kernel)]]))
+    (let [own (module "f") ends [(go "ours" [own]) (go "ours" [(module "g")]) (go "ours" [nil "why"]) (go "the record's, copied" [own])]
+          places (fn [] (:vars (nth (:types (btf/read-any (at "t.o"))) 3))) p0 (places) _ (vmlinux/place-types! (at "t.o") (at "m.o") (constantly nil)) p1 (places) b (vec (raw "t.o")) _ (vmlinux/place-types! (at "t.o") (at "m.o") (constantly nil))]
+      (out! "m.ko" (raw "m.o")) (vmlinux/module-types! (at "m.ko") own base)
+      {:ends (= ends [[nil (vec own)] ["its types: the function g isn't in the module" nil] [nil nil] [nil nil]]) :none @none :said @said
+       :again (let [x (vec (raw "m.ko"))] (vmlinux/module-types! (at "m.ko") (module "g") base) (= x (vec (raw "m.ko"))))
+       :places [p0 p1 (= b (vec (raw "t.o")))]})))
+
+(defn- alike-ends "Which of three files gets the build ID of a fourth, in WORK: one that differs from it in debugging bytes, one whose code differs, one of the same ID." [work]
+  (let [at #(str work "/id/" %) raw #(vec (java.nio.file.Files/readAllBytes (.toPath (java.io.File. ^String (at %)))))
+        make (fn [f code id debug] (write! work (str "id/" f ".s") (str ".text\n" code "\n.section .note,\"a\",@note\n.long 4, 1, 1\n.asciz \"GNU\"\n.long 9\n.long 4, 4, 3\n.asciz \"GNU\"\n.long " id "\n.section .debug_x,\"\",@progbits\n.ascii \"" debug "\"\n"))
+               (with-open [o (java.io.FileOutputStream. ^String (at f))] (.write o ^bytes (:bytes (obj/assemble-file (at (str f ".s")) {})))))]
+    (make "theirs" "ret" 7 "there") (make "ours" "ret" 5 "here!") (make "want" "ret" 7 "here!") (make "other" "nop" 5 "here!") (make "same" "ret" 7 "here!")
+    (let [before (raw "other")]
+      [(kbuild/named-alike! (at "ours") (at "theirs")) (= (raw "ours") (raw "want")) (kbuild/named-alike! (at "other") (at "theirs")) (= before (raw "other")) (kbuild/named-alike! (at "same") (at "theirs"))])))
+
+(defn- again
+  "Builds gone on with, and files copied from a given one, by arbace.asm.kbuild/run (kgiven-1228): b, c, x, z of our own, each made of the one before, in WORK/again/N; what comes out of each of CASES. A source is changed by giving it another text and
+  a time behind the files made of it: the tiny builds here take no second."
+  [work n cases]
+  (let [w (str (.getCanonicalPath (java.io.File. (str work))) "/again/" n) src (str w "/src") from (str w "/b") at #(str w "/" %) text #(let [f (java.io.File. (at %))] (when (.isFile f) (slurp f)))
+        old! (fn [p s] (.setLastModified (java.io.File. (at p)) (- (System/currentTimeMillis) (* 1000 (long s)))))
+        put! (fn [p t s] (write! w p t) (old! p s))
+        cmds {"b" (str "head -c 99 " src "/a.txt > b") "c" "cat b g.txt > c" "x" "head -c 99 c > x" "z" "cat x c > z" "y" "head -c 9 g.txt > y"}
+        lines (atom "") go (fn [out & args] (.mkdirs (java.io.File. (at out)))
+                             (let [r (atom nil) s (with-out-str (reset! r (try (apply kbuild/run from (at out) src (if (some #(str/starts-with? % "--goal=") args) "--jobs=1" "--goal=z") "--jobs=1" args) (catch arbace.lang.ExceptionInfo e (println (ex-message e)) 1))))] (reset! lines s) @r))
+        ;; as bin/lib/kernel-build hands on what a run said
+        then (fn [out & args] (let [d (java.io.File. (at (str out "/.kernel-build.done")))] (spit d (str (when (.isFile d) (slurp d)) @lines)) (apply go out (str "--resume=" d) args)))
+        made #(sort (map second (re-seq #"(?m)^\[\d+/\d+\] [^\t]*\t(\S+)" @lines)))
+        all #(mapv (fn [f] (text (str % "/" f))) ["b" "c" "x" "z"]) of (fn [a & [g]] (let [c (str a (or g "g\n"))] [a c c (str c c)]))]
+    (put! "src/Makefile" "VERSION = 1\n" 100) (put! "src/a.txt" "one\n" 100) (put! "src/h.h" "h\n" 100) (put! "b/g.txt" "g\n" 100) (put! "b/include/config/auto.conf" "CONFIG_64BIT=y\n" 100)
+    (java.nio.file.Files/createSymbolicLink (.toPath (java.io.File. (at "b/source"))) (.toPath (java.io.File. src)) (make-array java.nio.file.attribute.FileAttribute 0))
+    (doseq [[t c] cmds] (put! (str "b/" (cmd-path t)) (str "savedcmd_" t " := " c "\n" (when (= t "x") (str "\nsource_x := " src "/a.txt\n\ndeps_x := \\\n  " src "/h.h \\\n\nx: $(deps_x)\n"))) 50))
+    (doseq [[t x] (map vector ["b" "c" "x" "z"] (of "one\n"))] (put! (str "b/" t) x 50))
+    (letfn [(case-of [k] (case k
+              ;; all is as it was: every file the given build's, by a command no shell runs
+              :given [(go "o1" "--given") (all "o1") (count (re-seq #"the record's, copied\t" @lines))]
+              ;; a source the command names, and a header only the compiler's list names, changed since
+              :source (do (put! "src/a.txt" "two\n" 10) (let [r [(go "o2" "--given") (first (all "o2")) (boolean (re-find #"what it is made of changed" @lines))]] (put! "src/a.txt" "one\n" 100) r))
+              :header (do (put! "src/h.h" "k\n" 10) (let [r [(go "o3" "--given") (vec (take 2 (all "o3"))) (boolean (re-find #"kernel-build: x " @lines))]] (put! "src/h.h" "h\n" 100) r))
+              ;; a run whole, b put there anew, --changed=b failing at c, then --resume
+              :changed (let [a (go "o4") _ (write! w "o4/b" "new\n")
+                             f (with-redefs [recorded/shell (fn [_ _ _] "no")] (then "o4" "--changed=b")) r (then "o4")] [a f r (all "o4") (made)])
+              ;; the same run cut short before anything was taken out of what it goes on from
+              :killed (let [_ (go "o5") _ (write! w "o5/b" "new\n") _ (write! w "o5/.kernel-build.changed" "b\n") r (then "o5")] [r (all "o5") (then "o5") (made)])
+              ;; a source changed between a run and the one that goes on; a given file cut off
+              :resumed (let [_ (go "o6")] (put! "src/a.txt" "two\n" -5) (let [r [(then "o6") (all "o6")]] (put! "src/a.txt" "one\n" 100) r))
+              :cut (let [_ (go "o7")] (write! w "o7/g.txt" "") [(then "o7") (all "o7") (made)])
+              :nothing (let [_ (go "o8")] [(then "o8") (made)])
+              ;; its time over before a file is begun, then gone on with
+              :late (let [a (go "o9" "--seconds=-1") b (made)] [a b (then "o9" "--seconds=600") (all "o9")])
+              ;; b can't be made: what needs it isn't begun, y is made, and each that failed is told; then gone on with
+              :keep (let [sh recorded/shell a (with-redefs [recorded/shell (fn [d e c] (if (str/ends-with? c "> b") "no" (sh d e c)))] (go "o10" "--goal=z,y" "--keep-going")) l @lines b (made)]
+                      [a b (boolean (re-find #"(?m)^kernel-build: 1 files could not be made, and 3 that need them:\n  b \(.*\): no$" l)) (then "o10" "--goal=z,y") (made) (all "o10")])))]
+      (into {} (for [k cases] [k (case-of k)])))))
+
+(def ^:private again-want
+  (let [of (fn [a] (let [c (str a "g\n")] [a c c (str c c)]))]
+    {:given [0 (of "one\n") 4] :source [1 nil true] :header [1 ["one\n" "one\ng\n"] true] :changed [0 1 0 (of "new\n") ["c" "x" "z"]] :killed [0 (of "new\n") 0 []]
+     :resumed [0 (of "two\n")] :cut [0 (of "one\n") ["c" "x" "z"]] :nothing [0 []] :late [3 [] 0 (of "one\n")]
+     :keep [1 ["y"] true 0 ["b" "c" "x" "z"] (of "one\n")]}))
+
+(def ^:private again-faults
+  ;; the fault, which case tells it
+  [["a source changed since not seen" :source #'recorded/touched (fn [_] (constantly nil))]
+   ["the compiler's list not looked at" :header #'recorded/list-of (fn [_] (constantly nil))]
+   ["a run told whole for ever" :changed #'kbuild/whole-still (fn [f] (fn [needs said anew old?] (assoc (f needs said anew old?) :made (into #{} (keep #(second (re-matches #"\[\d+/\d+\] [^\t]*\t(\S+)" %))) said))))]
+   ["a time that is over not seen" :late #'recorded/build (fn [f] (fn [m] (f (dissoc m :until))))]
+   ["an end at the first that fails" :keep #'recorded/build (fn [f] (fn [m] (f (dissoc m :keep-going))))]
+   ["what is made of a cut file kept" :cut #'recorded/behind (fn [_] (fn [_ files] (set files)))]])
+
+(defn- packed "What the step says that packs PACKED by xz, when that ends badly, by the command C." [work c]
+  (let [[_ f] (kbuild/step {:to work :xz (fn [_ _] "status 1: no")} c)] (f)))
+
+(defn- by-objects
+  "Whose object of the unit s/w.o is taken, by its record's lines MORE: compiled's, that it was compiled by the command C."
+  [work more]
+  (let [d (java.io.File. (str work "/objs/s"))] (.mkdirs d) (spit (java.io.File. d "w.o") "o")
+    (spit (java.io.File. d "w.o.by") (str "native\tx\nobject\t" (#'kbuild/sha256 (.getBytes "o")) "\n" more))
+    (first (kbuild/step {:to work :objects (str work "/objs") :own-cc? true :host (delay nil)} "gcc -c -o s/w.o s/w.c"))))
+
+(defn- linked-kernel
+  "The last link of a kernel of one object of ours whose configuration asks for types and not for a table of names, in the new directory TO: where the given table has its variables behind it, and what is told."
+  [to]
+  (let [at #(str to "/" %) out! (fn [f b] (.mkdirs (.getParentFile (java.io.File. ^String (at f)))) (with-open [o (java.io.FileOutputStream. ^String (at f))] (.write o ^bytes b))) said (atom [])
+        object (fn [f text] (write! to (str f ".s") text) (:bytes (obj/assemble-file (at (str f ".s")) {}))) empty-one ".text\n"
+        table (btf/write-btf {:types [{:k :datasec :name ".data..percpu" :size 8 :vars [[2 0 4]]} {:k :var :name "first" :type 3 :linkage 1} {:k :int :name "int" :size 4 :enc 1 :offset 0 :bits 32}] :layout btf/layouts})]
+    (write! to "include/config/auto.conf" "CONFIG_64BIT=y\nCONFIG_DEBUG_INFO_BTF=y\n")
+    (write! to "arch/x86/kernel/vmlinux.lds" "ENTRY(f)\nSECTIONS { . = 0x1000; .text : { *(.text) } .BTF : { *(.BTF) } .BTF_ids : { *(.BTF_ids) } __ex_table : { *(__ex_table) } .data : { *(.data) } . = 0x3000; .data..percpu : { *(.data..percpu) } }\n")
+    (out! "m.o" (object "m" ".text\n.globl f\n.type f, @function\nf: ret\n.section .BTF_ids,\"a\"\n.type __BTF_ID__struct__gone__1, @object\n.size __BTF_ID__struct__gone__1, 4\n__BTF_ID__struct__gone__1: .long 0\n.section __ex_table,\"a\"\n.long 0, 0, 0\n.data\n.globl main_extable_sort_needed\nmain_extable_sort_needed: .long 1\n.section .data..percpu,\"aw\"\n.long 0\n.type first, @object\n.size first, 4\nfirst: .long 2\n"))
+    (out! ".vmlinux.export.o" (object "e" empty-one)) (out! "init/version-timestamp.o" (object "v" empty-one))
+    (out! "vmlinux.a" (:write (ar/run to ["cr" "vmlinux.a" "m.o"])))
+    (out! ".tmp_vmlinux1.btf.o" (objcopy/prefix (object "t" empty-one) "" nil nil [[".BTF" table]]))
+    [(try (vmlinux/link! {:dir to :out "vmlinux" :ld ["-m" "elf_x86_64" "-z" "noexecstack"] :script (delay "") :say #(swap! said conj %)}) "linked" (catch arbace.lang.ExceptionInfo e (ex-message e)))
+     (:vars (nth (:types (btf/read-any (at ".tmp_vmlinux1.btf.o"))) 0)) (filterv #(str/starts-with? % "no type") @said)]))
+
+(defn of-build
+  "By hand, --build BUILD: of the commands a real build recorded, how many of several programs are known by what those do together; each of that kind that isn't, by name."
+  [build]
+  (let [cs (for [f (file-seq (java.io.File. ^String build)) :when (re-find #"/\.[^/]+\.cmd$" (str f)) :let [c (try (recorded/command (slurp f)) (catch Throwable _ nil))] :when c] [(str f) (str/trim c)])
+        ps (for [[f c] cs p (if (kbuild/whole c) [c] (or (kbuild/pieces c) [c]))] [f p]) kinds (frequencies (keep #(first (kbuild/whole (second %))) ps))
+        more (remove #(kbuild/whole (second %)) (filter #(re-find #"^\s*[({]|^\s*for\s|;\s*if\s" (second %)) ps))]
+    (doseq [[f] more] (println (str "not known by what it does: " f)))
+    (println (str "recorded-check: " (count cs) " commands of the build, known whole: " (str/join ", " (for [[k n] (sort-by key kinds)] (str n " " (name k)))) "; not known: " (count more)))
+    (flush) (shutdown-agents) (System/exit 0)))
+
+(defn -main [work root]
+  (let [of (command-of root) stub (of "b.stub.o") loose (of "x.so") bad (atom 0) fail (fn [& xs] (swap! bad inc) (println (str "FAIL recorded-check " (str/join xs))))
+        right (into #{} (for [[n [_ w]] cases :let [got (outcome work n n)] :when (or (= w got) (fail n ": " (pr-str got) ", not " (pr-str w)))] n))]
+    (doseq [[c w] pieces :let [got (kbuild/pieces c)]] (when-not (= got w) (fail "the pieces of " c ": " (pr-str got))))
+    (doseq [[k [what c s w]] (map-indexed vector (taken stub)) :let [got (take! (str work "/t" k) c s)]] (when-not (= got w) (fail what ": " (pr-str got))))
+    (let [{:keys [bad of]} (#'kbuild/check-of loose) b #(java.nio.file.Files/readAllBytes (.toPath (java.io.File. (str work "/t" % "/b.o"))))]
+      (when-not (= ["x.so" true false] [of (boolean (bad (b 1))) (boolean (bad (b 2)))]) (fail "a library with something left for a loader")))
+    (let [[_ f] (kbuild/step {:to (str work "/t0")} "sed -n 's/.*lon\\(g\\) *.*/\\1!/p' b.s > o.txt")] (f) (when-not (= "g!\ng!\n" (slurp (str work "/t0/o.txt"))) (fail "sed -n > file")))
+    (let [bs (.getBytes (str/join (repeat 9000 "a line of ours\n")) "ISO-8859-1") [_ f] (kbuild/step {:to (str work "/t0")} "cat big b.s | gzip -n -f -9 > o.gz") at #(java.io.File. (str work "/t0/" %))]
+      (with-open [o (java.io.FileOutputStream. ^java.io.File (at "big"))] (.write o ^bytes bs)) (f)
+      (when-not (= (str (slurp (at "big")) (slurp (at "b.s"))) (slurp (java.util.zip.GZIPInputStream. (java.io.FileInputStream. ^java.io.File (at "o.gz"))))) (fail "a gzip stream read back")))
+    ;; the size of a file made before, in a command said without a record
+    (let [n (.length (java.io.File. (str work "/t0/big"))) c (#'kbuild/sized (str work "/t0") "printf @size(big none)@ > size.bin")]
+      (when-not (and (nil? (recorded/shell (str work "/t0") {} c)) (= n (reduce + (map-indexed (fn [i b] (* (bit-and 255 (long b)) (bit-shift-left 1 (* 8 (long i))))) (java.nio.file.Files/readAllBytes (.toPath (java.io.File. (str work "/t0/size.bin")))))))) (fail "a file's size: " c)))
+    ;; a script nobody here makes the text of is the shell's, whatever only a shell reads in its line; a second step of a unit asked for in another way than kbuild's is refused
+    ;; the record modpost reads of an object that exports nothing
+    (let [{:keys [who] f :do} ((kbuild/versioned (fn [_ _] {:who "ours" :do (constantly nil)}) (constantly "") work {} nil) "d/v.o" "as x")]
+      (.mkdirs (java.io.File. (str work "/d"))) (f)
+      (when-not (and (= who "ours") (= "savedcmd_d/v.o := as x\n\n" (slurp (str work "/d/.v.o.cmd")))) (fail "the record of an object without versions")))
+    ;; whose options the numbers of the names' table are assembled with
+    (let [c #(str "/x/gcc -Iinclude " % " -c -o a.o /s/a." %2) k "-D__KERNEL__" rs [["a" {:command (c (str k " -m16 -g") "S")}] ["b" {:command (c (str k " -m32 -g") "S")}] ["c" {:command (c "-O2" "S")}] ["d" {:command (str (c (str k " -m64 -g") "S") " ; ./tools/objtool/objtool a.o")}] ["e" {:command (c (str k " -m64") "c")}]]]
+      (when (not= [(c (str k " -m64 -g") "S") (c (str k " -m64") "c") nil] [(kbuild/unit-command rs "S") (kbuild/unit-command rs "c") (kbuild/unit-command (take 3 rs) "S")]) (fail "a unit for its options: " (pr-str (kbuild/unit-command rs "S")))))
+    ;; a list of names
+    (let [c (of "order") [w f] (kbuild/step {:to work} c)]
+      (when f (f)) (when-not (and (= w "ours") (kbuild/whole c) (= "d/a.o\nb.o\n" (slurp (str work "/order")))) (fail "a list of names")))
+    ;; the members of archives, the compiler's own left out
+    (let [c (of "names") [w f] (with-redefs [ar/run (fn [_ [o a]] (when (= [o a] ["t" "x.a"]) {:names ["p.o" "q.o"]}))] (let [[w f] (kbuild/step {:to work} c)] (when f (f)) [w f]))]
+      (when-not (and (= w "ours") (= [c] (if (kbuild/whole c) [c] (kbuild/pieces c))) (= "p.o\nq.o\n" (slurp (str work "/names")))) (fail "the members of archives")))
+    ;; commands of several programs, each known by what they do together, and none when one of them does something else
+    (doseq [[t w but] [["order" [:names ["d/a.o" "b.o"] "order"] ["echo b.o" "echo $(b)"]] ["names" [:members ["x.a" "/g/libgcc.a"] "names"] ["ar t" "ar p"]] ["image" [:image "head" "body" "image"] ["conv=sync" "conv=swab"]]
+                       ["packed" [:xz "body" "packed"] ["xz_wrap.sh" "gz_wrap.sh"]] ["moves" [:relocs "prog" "moves"] ["--abs-relocs" "--text"]]]
+            :let [c (of t) d (str/replace c (first but) (second but))]]
+      (when (or (not= w (kbuild/whole c)) (= c d) (kbuild/whole d)) (fail "what " t " is made by: " (pr-str (kbuild/whole c) (kbuild/whole d)))))
+    (doseq [[c d] [[stub "; exit 0; fi"] [loose "; true; fi"]] :let [d (str/replace c #"; (/bin/false|exit 1); fi" d)]] (when (or (= c d) (not= :checked (first (kbuild/whole c))) (kbuild/whole d)) (fail "a check that ends well: " d)))
+    (let [c (of "front")] (when-not (and (= "ours" (first (kbuild/step {:to work} c))) (nil? (kbuild/step {:to work} (str/replace c "ar t x.a | sed" "ar t y.a | sed")))) (fail "the front of an archive")))
+    ;; a list of words in a file
+    (let [at #(str work "/t0/" %) ask #(try (vec (kbuild/listed-words at %)) (catch arbace.lang.ExceptionInfo _ :refused))]
+      (spit (at "parts.mod") "d/a.o\nd/b.o\n") (spit (at "odd.mod") "'a b.o'\n")
+      (when (not= [["-r" "d/a.o" "d/b.o" "-o" "m.o"] :refused] [(ask ["-r" "@parts.mod" "-o" "m.o"]) (ask ["@odd.mod"])]) (fail "a list of parts")))
+    ;; a linker's script is the same whatever its comments; a header isn't
+    (let [b #(.getBytes ^String % "ISO-8859-1") x (b "# 1 \"a\"\n/* one\n of ours */ a = 1;\n\n") y (b "a  = 1;\n")]
+      (when (not= [true false false] [(kbuild/alike-files? "a.lds" x y) (kbuild/alike-files? "a.lds" x (b "a = 2;")) (kbuild/alike-files? "a.h" x y)]) (fail "the same script")))
+    ;; what ours refuses is another's only when that is there, else it stays refused
+    (let [no #(throw (ex-info "no" {})) run (fn [f copy] (try (or ((kbuild/or-else f copy)) :done) (catch arbace.lang.ExceptionInfo e (ex-message e))))]
+      (when (not= [:done "no" "why" :done] [(run no (constantly true)) (run no (constantly nil)) (run (constantly "why") (constantly true)) (run (constantly nil) no)]) (fail "a refusal of ours, with a copy and without")))
+    (when-not (= "ours" (first (kbuild/step {:to work} "ld -o a.so -shared --hash-style=both -m elf_x86_64 a.o"))) (fail "a shared object of amd64 isn't ours"))
+    ;; who writes a unit's text for the assembler (numbers are read off it): our compiler when asked, but for -m32; not run here
+    (doseq [[opts c w] [[{:own-cc? true} "gcc -O2 -S -o off.s off.c" "our compiler"] [{} "gcc -O2 -S -o off.s off.c" nil] [{:own-cc? true} "gcc -m16 -S -o off.s off.c" "our compiler"] [{:own-cc? true} "gcc -m32 -S -o off.s off.c" nil]]
+            :let [[who] (kbuild/step (assoc opts :to work :host (delay nil)) c)]]
+      (when-not (= w who) (fail c " with " opts " is made by " (pr-str who))))
+    ;; a build given beside --own-cc: a C unit copied from it is said to be, in its line and at the end; the plain words are the planted fault
+    (let [own (fn [t _] (case t "a.o" {:who "our compiler" :do (constantly nil)} "b.o" {:who "our compiler" :do (constantly nil)} "c.o" {:who "ours" :do (constantly nil)} "e.o" {:who "ours" :do #(throw (ex-info "no" {}))} "f.o" {:who "our compiler + ours" :do (constantly nil)} nil))
+          ends #(let [had (atom []) refused (atom {}) f (kbuild/given-or own {:theirs? (fn [t _] (not= t "b.o")) :copied (fn [t] (swap! had conj t)) :refused refused :run (constantly nil)})
+                      done (vec (for [t ["a.o" "b.o" "c.o" "d.o" "e.o" "f.o"] :let [{:keys [who] g :do} (f t (str "gcc -c -o " t " x.S"))]] (do (g) [t who])))]
+                  [(mapv second done) @had (vec (keys @refused)) (vec (kbuild/not-compiled done [(str "[1/2] " kbuild/gccs-copy "\tz.o") "[2/2] our compiler\ty.o" "words"]))])
+          want [[kbuild/gccs-copy "our compiler" "ours" "the record's, copied" "ours" kbuild/gccs-copy] ["a.o" "d.o" "e.o" "f.o"] ["e.o"] ["a.o" "f.o" "z.o"]]
+          by (fn [more] (let [d (java.io.File. (str work "/objs/s")) b (.getBytes "o")] (.mkdirs d) (spit (java.io.File. d "u.o") "o")
+                          (spit (java.io.File. d "u.o.by") (str "native\tx\nobject\t" (str/join (map #(format "%02x" %) (.digest (java.security.MessageDigest/getInstance "SHA-256") b))) "\n" more))
+                          (try (first (kbuild/step {:to work :objects (str work "/objs") :own-cc? true :host (delay nil)} "gcc -c -o s/u.o s/u.c")) (catch arbace.lang.ExceptionInfo e (ex-message e)))))]
+      (when (not= ["ours" "s/u.o, in --objects, holds a planted fault: branch:f:1"] [(by "") (by "planted\tbranch:f:1\n")]) (fail "an object with a planted fault: " (pr-str (by "planted\tbranch:f:1\n"))))
+      (when (not= want (ends)) (fail "a copy in our compiler's place: " (pr-str (ends))))
+      (when (= want (with-redefs [kbuild/gccs-copy "the record's, copied"] (ends))) (fail "control: a silent copy: not caught")))
+    (when-let [[who] (kbuild/step {:to work} "sh /s/other.sh < /s/in > out")] (fail "a script of others: " who))
+    (let [r (try ((kbuild/versioned (fn [_ _] nil) (constantly "genksyms < u.i") work {} nil) "u.o" "cc -c -o u.o u.c") "taken" (catch arbace.lang.ExceptionInfo e (ex-message e)))]
+      (when-not (str/includes? (str r) "another way to the versions of u.o") (fail "the versions asked for in another way: " r)))
+    ;; the types of a module and of the kernel
+    (let [want {:ends true :none [["m.ko" "why"]] :said [] :again true :places [[[3 4 4] [2 12 4]] [[3 0 4] [2 8 4]] true]} got (typed-ends work)]
+      (when (not= got want) (fail "types behind a link: " (pr-str got)))
+      (when (= want (with-redefs [btf/function-symbols (constantly [["f"] ["g"]])] (typed-ends work))) (fail "control: a table of another module's functions taken: not caught"))
+      (when (= want (with-redefs [btf/percpu-symbols (constantly [["first" 12 4] ["second" 4 4]])] (typed-ends work))) (fail "control: the places of the table's own kernel kept: not caught")))
+    ;; builds gone on with, and a given one's files
+    (let [got (again work "ours" (keys again-want))] (doseq [[k w] again-want] (when (not= w (got k)) (fail "a build gone on with, " (name k) ": " (pr-str (got k)) ", not " (pr-str w))))
+      (doseq [[k [what c v f]] (map-indexed vector again-faults)] (when (or (not= (again-want c) (got c)) (= (again-want c) (get (with-redefs-fn {v (f @v)} #(again work (str "m" k) [c])) c))) (fail "control: " what ": not caught"))))
+    (when (not= "status 1: no" (packed work (of "packed"))) (fail "why xz failed: " (pr-str (packed work (of "packed")))))
+    (when (not= ["ours" "our compiler"] [(by-objects work "") (by-objects work "refused\tno\n")]) (fail "an object whose unit was refused since: " (by-objects work "refused\tno\n")))
+    (let [w #(write! work (str "conf/" %1 "/.config") %2)] (w "a" "CONFIG_A=y\n") (w "b" "CONFIG_A=y\n") (w "c" "CONFIG_B=y\n")
+      (when (not= [true false false] (map (fn [[a b]] (kbuild/same-configuration? (str work "/conf/" a) (str work "/conf/" b))) [["a" "b"] ["a" "c"] ["a" "none"]])) (fail "the same configuration")))
+    ;; what a command asks of a compiler, whichever it is and wherever; kernel-objects says it by sed
+    (let [d #(kbuild/command-digest % "/b" "/s")]
+      (when (not= [true false false] [(= (d "gcc -I/s/i  -c -o a.o /s/a.c ; ./t a.o") (kbuild/command-digest "/x/cc -I/r/i  -c -o a.o /r/a.c" "/c" "/r")) (= (d "gcc -O2 -c a.c") (d "gcc -c a.c")) (= (d "gcc -c /s/a.c") (d "gcc -c /s/b.c"))]) (fail "the digest of a command")))
+    ;; no program of another's: a script of one exec is that program, counted; the shell, and a program that isn't named, are not started
+    (let [d (str work "/only") ends (fn [names] (let [a (atom (zipmap names (repeat 0)))] (try (reset! recorded/only a) [(recorded/shell d {} "./up.sh b.txt > o") (recorded/shell d {} "cat b.txt > p") (get @a "/bin/cat") (.exists (java.io.File. (str d "/p")))] (finally (reset! recorded/only nil)))))
+          want [nil "a program that isn't ours: /bin/sh" 1 false]]
+      (write! d "b.txt" "b\n") (write! d "up.sh" "#!/bin/sh\nexec '/bin/cat' \"$@\"\n") (.setExecutable (java.io.File. (str d "/up.sh")) true)
+      (when (not= want (ends ["/bin/cat"])) (fail "programs of others: " (pr-str (ends ["/bin/cat"]))))
+      (when (not= "a program that isn't ours: /bin/cat" (first (ends []))) (fail "a program nobody named was started"))
+      (when (= want (with-redefs-fn {#'recorded/foreign (constantly nil)} #(ends ["/bin/cat"]))) (fail "control: any program started: not caught")))
+    ;; what our compiler is asked of each unit
+    (let [f (str work "/asked") ask (fn [t] (spit f t) (try (kbuild/asked-of f) (catch arbace.lang.ExceptionInfo e (subs (ex-message e) (+ 2 (count f)))))) g (ask "# ours\n*\t--regs body --place-always\na/b.o\t--absent f,g --alone\nc.o\t--alone\n")]
+      (when (not= [["--regs" "body" "--place-always" "--absent" "f,g"] ["--regs" "body" "--place-always"] #{"a/b.o" "c.o"} true nil] [(:own (g "a/b.o")) (:own (g "x.o")) (:files (meta g)) (and (some? (:alone (g "c.o"))) (identical? (:alone (g "c.o")) (:alone (g "a/b.o")))) (:alone (g "x.o"))]) (fail "what a unit is asked: " (pr-str (g "a/b.o"))))
+      (doseq [[t why] [["a.o --regs body" "not FILE TAB OPTIONS"] ["a.o\t--rags body" "--rags: no option"] ["a.o\t--alone\na.o\t--alone" "a file twice"]]] (when-not (str/includes? (str (ask t)) why) (fail "asked: " t ": " (ask t))))
+      ;; the words reach the compiler, for an object and for a text (a compiler of ours that says them, in the real one's place)
+      (let [had (atom []) in (create-ns 'arbace.kernel.native.unit) real (ns-resolve in 'object)]
+        (when-not real
+          (intern in 'object (fn [_ _ _ kind own] (swap! had conj [kind own]) {:refused "asked"}))
+          (doseq [c ["gcc -c -o a/b.o b.c" "gcc -S -o x.s x.c"]] ((second (kbuild/step {:to work :own-cc? true :cc-with g :host (delay nil)} c))))
+          (remove-ns 'arbace.kernel.native.unit)
+          (when (not= [["unit.o" ["--regs" "body" "--place-always" "--absent" "f,g"]] ["unit.s" ["--regs" "body" "--place-always"]]] @had) (fail "the options at the compiler: " (pr-str @had))))))
+    ;; a program for ci, by the commands of its objects
+    (let [cs {"t/p.o" "gcc -Wall -O2 -I t/inc -DX=\\\"y\\\" -c -o t/p.o t/p.c" "t/q.o" "gcc -Wall -O2 -It/inc -include t/first.h -c -o t/q.o /s/q.c"} got (try (kbuild/host-program "gcc -o t/p t/p.o t/q.o -lelf; ./x t/p" cs) (catch arbace.lang.ExceptionInfo e (ex-message e)))]
+      (when (not= [#{"t/p.c" "/s/q.c"} #{["-O2"] ["-I" "t/inc"] ["-DX=\"y\""] ["-include" "t/first.h"]} 4 ["t/p.o" "t/q.o"]] [(set (:files got)) (set (:opts got)) (count (:opts got)) (:objects got)]) (fail "a program's sources: " (pr-str got)))
+      (when-not (str/includes? (try (str (kbuild/host-program "gcc -o t/p t/p.o t/r.a" cs)) (catch arbace.lang.ExceptionInfo e (ex-message e))) "t/r.a") (fail "a program of an archive, which nobody reads")))
+    ;; a kernel with types and without a table of its names; a name no type has is told
+    (let [want ["linked" [[2 4 4]] ["no type of the name struct gone"]] got (linked-kernel (str work "/link"))]
+      (when (not= want got) (fail "types without a table of names: " (pr-str got)))
+      (when (= want (with-redefs [vmlinux/place-types! (constantly nil)] (linked-kernel (str work "/link2")))) (fail "control: the given build's places kept: not caught")))
+    ;; a file made of what it was made of
+    (let [parts {"m.ko" ["x.o" "m.mod.o"] "x.o" ["a.o" "b.o"] "y.o" ["a.o" "c.o"] "z.o" ["a.o"]} ask #(mapv (kbuild/as-it-was #{"a.o" "b.o" "m.mod.o"} (complement #{"z.o"}) %) ["a.o" "x.o" "m.ko" "y.o" "z.o" "c.o"])]
+      (when (not= [true true true false false false] (ask parts)) (fail "made of what it was made of: " (pr-str (ask parts)))))
+    ;; the build ID of a file made in another directory
+    (let [want [true true false true false] got (alike-ends work)]
+      (when (not= got want) (fail "a build ID taken: " (pr-str got)))
+      (when (= want (with-redefs-fn {#'kbuild/loaded (constantly nil)} #(alike-ends work))) (fail "control: the ID taken for other code: not caught")))
+    ;; a command that needs no shell, and one that does; what is made of a file
+    (let [dir (str work "/t0") f (java.io.File. (str dir "/up.sh")) at #(slurp (str dir "/" %)) argv #(#'recorded/startable dir %)]
+      (spit f "#!/bin/sh\nexec '/bin/cat' '-u' \"$@\"\n") (.setExecutable f true)
+      (when-not (= [["/bin/cat" "-u" "b.s"] nil "o2.txt"] (argv "./up.sh b.s > o2.txt")) (fail "a script of one exec: " (pr-str (argv "./up.sh b.s > o2.txt"))))
+      (doseq [c ["cat b.s" "./up.sh 'b.s'" "./up.sh b.s | ./up.sh" "A=./up.sh b.s" "./up.sh $x" "./none.sh b.s"]] (when (argv c) (fail "taken from the shell: " c)))
+      (when-not (and (nil? (recorded/shell dir {} "./up.sh < b.s > o2.txt")) (= (at "b.s") (at "o2.txt"))) (fail "a program's input and output"))
+      (when-not (re-matches #"(?s)status 1: .*nofile.*" (str (recorded/shell dir {} "./up.sh nofile > o3.txt"))) (fail "a program's bad end, its output in a file"))
+      (when-not (= "" (at "o3.txt")) (fail "a program's words in its output")))
+    (when-not (= ["ours" "b.o: holds absolute addresses" false] (with-redefs [gld/debug-section? (constantly false)] (take! (str work "/tm") stub (nth (first (taken stub)) 2)))) (fail "control: debugging sections looked at too: not caught"))
+    ;; an object with a section and its relocations behind its tables (objcopy-late.txt: GNU as 2.45.1's of a text of ours, .marks and .rela.marks put there by hand); the digest is of what GNU objcopy 2.45.1 makes of it
+    (let [h (apply str (str/split-lines (slurp (str root "/test/asm/objcopy-late.txt")))) in (byte-array (map #(unchecked-byte (Integer/parseInt (subs h % (+ 2 (long %))) 16)) (range 0 (count h) 2)))
+          sum (fn [] (try (str/join (map #(format "%02x" %) (.digest (java.security.MessageDigest/getInstance "SHA-256") (objcopy/prefix in "ours_")))) (catch arbace.lang.ExceptionInfo e (.getMessage e))))]
+      (when (not= "874af9963123acace508f7720e8b7743630f072644e0096d5f2b1be2f8e6b421" (sum)) (fail "a section behind the tables: " (sum)))
+      (when-not (re-find #"another order" (with-redefs-fn {#'objcopy/tables-last (constantly nil)} sum)) (fail "control: the sections' order as it is: not caught")))
+    (doseq [[k [what n v f]] (map-indexed vector mutants)]
+      (when-not (and (right n) (not= (second (cases n)) (with-redefs-fn {v (f @v)} #(outcome work (str "m" k "-" n) n)))) (fail "control: " what ": not caught by `" n "`")))
+    (plant! work root right fail)
+    (println (str "recorded-check: " (count ends) " small builds, " (count paths) " paths, " (count programs) " programs, " (count pieces) " commands taken apart, " (+ 2 (count (taken stub))) " taken whole, " (+ 5 (count mutants) (count planted)) " mutants, " (count again-want) " builds gone on with, " (+ 1 (count again-faults)) " faults of theirs: " (if (zero? (long @bad)) "ok" (str @bad " failed"))))
+    (flush) (shutdown-agents) (when (pos? (long @bad)) (System/exit 1))))

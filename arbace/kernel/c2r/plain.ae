@@ -1,0 +1,393 @@
+(ns arbace.kernel.c2r.plain
+  "The plain rules over a function c2r prints (doc/core/SPEC.md §15.48; KERNEL-IDIOM-SURVEY.md §4, rules 3, 4, 5 and 9), on the Rust forms
+  (doc/rust/SPEC.md) of its body, before arbace.kernel.c2r.tidy: what C's macros and declarations leave there, said once and where it
+  belongs. Each is decided by the forms alone:
+    - dead shapes: `do { S } while (0)`, a loop that ends in its own break and is never continued, is S (a labelled block when S still breaks
+      out of it); a constant of `&&`, `||`, `!` and of an `if` folded, the branch not taken gone, an operand with an effect never; a block
+      with no declaration spliced into the statements about it; an `if` alone in an `else` is an `else if`;
+    - a truth value converted once: `(B as u8) != 0` is B, `!!B` is B, `!(a == b)` is `a != b` (not of an order: a NaN's);
+    - a scalar local declared where its first value is given: `let mut x: T = 0; .. x = e;` with nothing between that names x is `let x: T =
+      e;`, both statements of one block, `mut` only while something still changes it;
+    - a loop's label only where a jump leaves an inner loop or a labelled block (Rust's E0695);
+    - the null pointer without its type where the place it goes to says it.
+  Then, of an object's unit, a literal of constants with an array in it is `const { }` (constants, §15.88).
+  And over the items of a program (strings, rule 8): a string literal written where it stands, when that is one place.
+  C2R_FAULT plain: none of them; plain-do0, plain-and, plain-order, plain-late, plain-asm, plain-label: each beyond its condition, refused by the
+  judge of its fixture (test/core/kernel/object-plain-*.c).")
+
+(def ^:private fault (System/getenv "C2R_FAULT"))
+(defn- fault? [nm] (= fault nm))
+
+(defn- like "The form y with x's metadata." [x y] (if-let [m (meta x)] (with-meta y m) y))
+(defn- head? [x h] (and (seq? x) (= h (first x))))
+(defn- quoted? [x] (head? x 'quote))
+(def ^:private or-sym (symbol "||"))
+(defn- some-form? "Whether f holds of x or of a form in it." [f x] (boolean (some f (tree-seq coll? seq x))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; blocks: a form that opens one is its head [..], its statements [..] and, of an `if`, the else forms after them, a chain flat as repr/rust
+;; writes it: (if c a (else if d b) (else e))
+
+(defn- block-of [x]
+  (when (seq? x)
+    (let [v (vec x)
+          at (fn [i] (when (>= (count v) (long i)) {:head (subvec v 0 i) :stmts (subvec v i) :elses []}))]
+      (case (first x)
+        (do unsafe loop) (at (if (quoted? (second x)) 2 1))
+        while (at (if (quoted? (second x)) 3 2))
+        if (when-let [b (at 2)] (let [[ss es] (split-with #(not (head? % 'else)) (:stmts b))] (assoc b :stmts (vec ss) :elses (vec es))))
+        else (at (if (= 'if (second x)) 3 1))
+        nil))))
+
+(defn- block-form [x {:keys [head stmts elses]}] (like x (apply list (concat head stmts elses))))
+
+(defn- label-of "The label of a labelled block or loop, or nil." [x]
+  (when (and (seq? x) (contains? '#{do loop while} (first x)) (quoted? (second x))) (second (second x))))
+(defn- jump-to? "Whether x is a jump (one of heads) to the label L." [x heads l]
+  (and (seq? x) (contains? heads (first x)) (quoted? (second x)) (= l (second (second x)))))
+(defn- used? "Whether something in xs jumps to L." [xs l] (some-form? #(jump-to? % '#{break continue} l) xs))
+(defn- unlabel [x] (like x (apply list (first x) (drop 2 x))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; truth values
+
+(def ^:private comparisons '#{== != < > <= >=})
+(defn- bool? "Whether the form x is a Rust bool by its own head." [x]
+  (or (boolean? x)
+      (and (seq? x)
+           (or (contains? comparisons (first x)) (contains? '#{&& .is_null .is_some .is_none} (first x)) (= or-sym (first x))
+               (and (= '! (first x)) (bool? (second x)))))))
+(defn- zero-lit? [x] (or (and (int? x) (zero? (long x))) (and (head? x :lit) (int? (second x)) (zero? (long (second x))))))
+(def ^:private int-types '#{i8 u8 i16 u16 i32 u32 i64 u64 i128 u128 isize usize})
+(defn- as-int-of-bool "The bool B of `B as T`, T an integer type, or nil." [x]
+  (when (and (head? x 'as) (= 3 (count x)) (contains? int-types (nth x 2)) (bool? (second x))) (second x)))
+
+(declare negated)
+(defn- truth
+  "x, a form whose parts are done, a truth value said once and the constants of it folded."
+  [x]
+  (if-not (and (seq? x) (symbol? (first x)))
+    x
+    (let [[h a b] x n (count x) b? (some? (as-int-of-bool a))]
+      (cond
+        (and (= n 3) b? (zero-lit? b) (= '!= h)) (as-int-of-bool a)
+        (and (= n 3) b? (zero-lit? b) (= '== h)) (negated (as-int-of-bool a))
+        (and (= n 3) (= 'as h) b? (contains? int-types b)) (list 'as (as-int-of-bool a) b)
+        (and (= n 2) (= '! h) (bool? a)) (negated a)
+        (and (= n 3) (= '&& h)) (cond (false? a) false (true? a) b (true? b) a (and (false? b) (fault? "plain-and")) false :else x)
+        (and (= n 3) (= or-sym h)) (cond (true? a) true (false? a) b (false? b) a :else x)
+        :else x))))
+
+(defn- negated "The bool form a negated." [a]
+  (cond (boolean? a) (not a)
+        (head? a '!) (second a)
+        (and (seq? a) (= 3 (count a)) (= '== (first a))) (list '!= (second a) (nth a 2))
+        (and (seq? a) (= 3 (count a)) (= '!= (first a))) (list '== (second a) (nth a 2))
+        (and (fault? "plain-order") (seq? a) (= 3 (count a)) (= '< (first a))) (list '>= (second a) (nth a 2))
+        (and (seq? a) (= 2 (count a)) (= '.is_some (first a))) (list '.is_none (second a))
+        (and (seq? a) (= 2 (count a)) (= '.is_none (first a))) (list '.is_some (second a))
+        :else (list '! a)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; dead shapes
+
+(defn- assign? "Whether x is an assignment, a compound one too." [x]
+  (and (seq? x) (symbol? (first x)) (not (contains? '#{== != <= >=} (first x))) (.endsWith (str (first x)) "=")))
+
+(def ^:private statement-heads '#{let return break continue loop while :semi})
+(declare typed?)
+(defn- arm-typed? "Whether the value of a branch (its head and its statements) has a type of its own, or it gives none." [arm]
+  (let [ss (drop (if (= 'if (second arm)) 3 1) arm)] (or (empty? ss) (typed? (last ss)))))
+(defn- typed?
+  "Whether the value of the form x has a type of its own, or x is a statement: a bare number, or an operation on such alone, took its type
+  from the conditional it stood in (rustc's E0689, a guessed i32)."
+  [x]
+  (cond (or (symbol? x) (boolean? x) (nil? x)) true
+        (not (seq? x)) false
+        (or (contains? statement-heads (first x)) (assign? x) (contains? '#{as :lit . :index * &raw} (first x)) (bool? x)) true
+        (contains? '#{do unsafe} (first x)) (or (nil? (next x)) (typed? (last x)))
+        (= 'if (first x)) (let [{:keys [stmts elses]} (block-of x)] (or (empty? elses) (boolean (some arm-typed? (cons (cons 'do stmts) elses)))))
+        (contains? '#{match else} (first x)) false
+        (contains? '#{<< >>} (first x)) (typed? (second x))
+        (contains? '#{+ - / % & ! bit-xor} (first x)) (boolean (some typed? (rest x)))
+        (contains? #{(symbol "|") (symbol "^")} (first x)) (boolean (some typed? (rest x)))
+        :else true))
+
+(defn- chosen
+  "The statements STMTS of a constant if's branch in the if's place: a block, or its one statement or value; nil when its value would lose
+  its type."
+  [stmts]
+  (cond (empty? stmts) (list 'do)
+        (not (typed? (last stmts))) nil
+        (or (next stmts) (head? (first stmts) 'let)) (apply list 'do stmts)
+        :else (first stmts)))
+
+(defn- else-if? [e] (= 'if (second e)))
+(defn- fold-if
+  "x, an if, without the branches a constant condition of it or of its else ifs rules out; another as it is."
+  [x]
+  (let [{:keys [head stmts elses] :as b} (block-of x) c (peek head)]
+    (cond (true? c) (or (chosen stmts) x)
+          (false? c) (let [[e & more] elses]
+                       (cond (nil? e) (list 'do)
+                             (else-if? e) (fold-if (apply list (concat (rest e) more)))
+                             :else (or (chosen (rest e)) x)))
+          (some #(and (else-if? %) (boolean? (nth % 2))) elses)
+          (let [es (loop [[e & more] elses out []]
+                     (cond (nil? e) out
+                           (and (else-if? e) (true? (nth e 2))) (conj out (apply list 'else (drop 3 e)))
+                           (and (else-if? e) (false? (nth e 2))) (recur more out)
+                           :else (recur more (conj out e))))]
+            (if (some arm-typed? (cons (cons 'do stmts) es)) (block-form x (assoc b :elses es)) x))
+          :else x)))
+
+(defn- once
+  "x, a loop that ends in its own break and is never continued, as the block it is; one that begins with it, nothing."
+  [x]
+  (let [l (label-of x) {:keys [stmts]} (when (and l (= 'loop (first x))) (block-of x)) e (when (seq stmts) (peek stmts))
+        own? (fn [e] (and l (seq? e) (= 2 (count e)) (jump-to? e '#{break} l)))]
+    (if (own? (first stmts)) (list 'do)
+    (if (and (own? e)
+             (not (some-form? #(and (seq? %) (= 1 (count %)) (contains? '#{break continue} (first %))) stmts))
+             (or (fault? "plain-do0") (not (some-form? #(jump-to? % '#{continue} l) stmts))))
+      (let [b (pop stmts)] (like x (apply list 'do (concat (when (used? b l) [(list 'quote l)]) b))))
+      x))))
+
+(defn- plain-block? [x] (and (head? x 'do) (not (quoted? (second x)))))
+(defn- splice "The statements ss with each block that declares nothing in its place." [ss]
+  (vec (mapcat (fn [s] (if (and (plain-block? s) (not-any? #(head? % 'let) (rest s))) (rest s) [s])) ss)))
+
+(defn- shape "x, a form whose parts are done, without its dead shapes." [x]
+  (if-let [b (block-of x)]
+    (let [b (update b :stmts splice)
+          e (peek (:elses b)) more (when e (pop (:elses b)))
+          b (cond (nil? e) b
+                  (= 1 (count e)) (assoc b :elses more)
+                  ;; an if alone in an else: its branches the chain's
+                  (and (= 2 (count e)) (head? (second e) 'if))
+                  (let [i (block-of (second e))]
+                    (assoc b :elses (-> more (conj (like e (apply list 'else (concat (:head i) (:stmts i))))) (into (:elses i)))))
+                  :else b)
+          x (block-form x b) l (label-of x)
+          x (if (and l (not (used? (rest x) l))) (unlabel x) x)]
+      (case (first x) if (fold-if x) loop (once x) x))
+    x))
+
+(defn- up "x with f of each form in it, the inner ones first." [f x]
+  (cond (seq? x) (if (= 'quote (first x)) x (f (like x (apply list (map #(up f %) x)))))
+        (vector? x) (like x (mapv #(up f %) x))
+        :else x))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; labels
+
+(defn- near
+  "The statements xs of the loop labelled L, its jumps bare where they stand in no inner loop and no labelled block."
+  [xs l]
+  (letfn [(go [x]
+            (cond (and (seq? x) (= 2 (count x)) (jump-to? x '#{break continue} l)) (like x (list (first x)))
+                  (and (seq? x) (= 'quote (first x))) x
+                  (and (seq? x) (contains? '#{loop while} (first x)) (not (fault? "plain-label"))) x
+                  (and (head? x 'do) (quoted? (second x))) x
+                  (seq? x) (like x (apply list (map go x)))
+                  (vector? x) (like x (mapv go x))
+                  :else x))]
+    (mapv go xs)))
+
+(defn- labels "x, a form whose parts are done, a loop without the label no jump needs (the dispatch tier's 'd stays)." [x]
+  (let [l (label-of x)]
+    (if (and l (contains? '#{loop while} (first x)) (not= 'd l))
+      (let [b (update (block-of x) :stmts near l) x (block-form x b)]
+        (if (used? (rest x) l) x (unlabel x)))
+      x)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; a local declared where it gets its first value
+
+(defn- names?
+  "Whether x names the local v, a part of it too (`v.0`), or a text in x holds its name as a word (an asm!'s operands are text:
+  `inout(reg) v => w`). C2R_FAULT plain-asm: the texts not asked."
+  [v x]
+  (let [n (str v)
+        ident? (fn [c] (or (Character/isLetterOrDigit (char c)) (= \_ c)))
+        word? (fn [^String s]
+                (loop [i (.indexOf s n)]
+                  (cond (neg? i) false
+                        (and (or (zero? i) (not (ident? (.charAt s (dec i)))))
+                             (let [e (+ i (count n))] (or (= e (count s)) (not (ident? (.charAt s e)))))) true
+                        :else (recur (.indexOf s n (inc i))))))]
+    ((fn in? [x]
+       (cond (symbol? x) (word? (str x))
+             (string? x) (and (not (fault? "plain-asm")) (word? x))
+             ;; a member of the local's name is no use of it: (. a v)
+             (and (head? x '.) (= 3 (count x)) (symbol? (nth x 2))) (in? (second x))
+             (coll? x) (boolean (some in? x))
+             :else false))
+     x)))
+
+(defn- null-ptr? [x] (and (seq? x) (= 1 (count x)) (head? (first x) :turbofish) (= 'core.ptr/null_mut (second (first x)))))
+(defn- const-scalar? "Whether x is a scalar constant, as an uninitialized C local is printed." [x]
+  (or (number? x) (boolean? x) (= 'None x) (head? x :lit) (and (head? x '-) (= 2 (count x)) (number? (second x)))
+      (null-ptr? x)))
+
+(defn- fresh-let "The local of `let mut v: T = CONST` (or without mut), or nil." [s]
+  (when (and (head? s 'let) (= 3 (count s)) (head? (second s) :has) (= 3 (count (second s))) (const-scalar? (nth s 2)))
+    (let [p (second (second s))] (cond (symbol? p) p (and (head? p 'mut) (symbol? (second p))) (second p)))))
+
+(defn- place-root "The name a place is a part of, reached through no pointer." [p]
+  (cond (symbol? p) p (and (seq? p) (contains? '#{. :index :paren} (first p))) (place-root (second p)) :else nil))
+(defn- changes? "Whether x may change the local v: assigned, borrowed for writing, its address let out, or in an asm!." [v x]
+  (let [v? (fn [p] (let [r (place-root p)] (and r (names? v r))))]
+    (some-form? #(and (seq? %) (seq %)
+                      (or (and (assign? %) (v? (second %)))
+                          ;; (`&raw const` too: cast to *mut it may be written through, and rustc says nothing)
+                          (and (= '&raw (first %)) (v? (nth % 2 nil)))
+                          (and (= '&mut (first %)) (v? (second %)))
+                          ;; a method that borrows it for writing: .as_deref_mut and its like
+                          (and (symbol? (first %)) (.startsWith (str (first %)) ".")
+                               (or (.contains (str (first %)) "mut") (contains? '#{.take .insert .replace .next} (first %))) (v? (second %)))
+                          ;; (a macro's name, not the operator `!`)
+                          (and (symbol? (first %)) (not= '! (first %)) (.endsWith (name (first %)) "!") (names? v %))))
+                x)))
+
+(defn- late
+  "The statements ss of a block, each scalar local declared where it is first given a value, one that nothing names gone."
+  [ss]
+  (loop [i 0 ss (vec ss)]
+    (if (>= i (count ss))
+      ss
+      (let [s (nth ss i) v (fresh-let s)
+            j (when v (first (filter #(names? v (nth ss %)) (range (inc i) (count ss)))))
+            j (if (and j (fault? "plain-late")) (first (filter #(and (head? (nth ss %) '=) (= v (second (nth ss %)))) (range (inc i) (count ss)))) j)
+            a (when j (nth ss j))]
+        (cond
+          (nil? v) (recur (inc i) ss)
+          (and (nil? j) (not (fault? "plain-late"))) (recur i (into (subvec ss 0 i) (subvec ss (inc i))))
+          (and a (head? a '=) (= 3 (count a)) (= v (second a)) (not (names? v (nth a 2))))
+          (let [[_ [has _ t]] s more (subvec ss (inc (long j)))
+                l (list 'let (list has (if (changes? v more) (list 'mut v) v) t) (nth a 2))]
+            (recur i (-> (subvec ss 0 i) (into (subvec ss (inc i) j)) (conj l) (into more))))
+          :else (recur (inc i) ss))))))
+
+(defn- lates "x, a form whose parts are done, its block's locals declared late." [x]
+  (if-let [b (when-not (head? x 'unsafe) (block-of x))] (block-form x (update b :stmts late)) x))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the null pointer where its type is said beside it
+
+(defn- null-cast? "Whether x is the null pointer, cast to a pointer or not (`null_mut::<u8>() as *mut T`: still null)." [x]
+  (or (null-ptr? x) (and (head? x 'as) (= 3 (count x)) (head? (nth x 2) '*mut) (null-cast? (second x)))))
+(defn- null-in "x, null_mut without its type when it is the null pointer." [x] (if (null-cast? x) (list 'core.ptr/null_mut) x))
+(defn- nulls
+  "x, a form whose parts are done, with the null pointer it gives to a place of a known type named without it: a local's of a written
+  type, an assigned one's, a member's, a function's value. An argument keeps it (`...` has no type)."
+  [x]
+  (cond (and (head? x 'let) (= 3 (count x)) (head? (second x) :has)) (like x (list 'let (second x) (null-in (nth x 2))))
+        (and (head? x '=) (= 3 (count x))) (like x (list '= (second x) (null-in (nth x 2))))
+        (and (head? x 'return) (= 2 (count x))) (like x (list 'return (null-in (second x))))
+        (head? x :braces) (like x (apply list (map null-in x)))
+        ;; one that keeps its type: said once
+        (and (head? x 'as) (null-cast? x)) (let [t (second (nth x 2))] (list (apply list :turbofish 'core.ptr/null_mut (if (vector? t) [:of t] [t]))))
+        :else x))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; a value of constants said to be one
+
+(defn- zero-elt? "Whether x is an integer's zero or false, an array of which rustc clears in its place." [x] (or (zero-lit? x) (false? x)))
+(defn- struct-lit? [x] (and (seq? x) (= 2 (count x)) (symbol? (first x)) (head? (second x) :braces)))
+(defn- constant?
+  "Whether rustc's const evaluation gives the value x of an initializer: numbers, null pointers, None, zeroed memory, and structures and arrays of
+  these; no name, so no place, no address and no call besides."
+  [x]
+  (cond (or (number? x) (boolean? x) (= 'None x)) true
+        (head? x :lit) true
+        (head? x '-) (and (= 2 (count x)) (constant? (second x)))
+        (null-cast? x) true
+        (= x '(core.ptr/null_mut)) true
+        (= x '(unsafe (core.mem/zeroed))) true
+        (head? x :repeat) (and (= 3 (count x)) (int? (nth x 2)) (constant? (second x)))
+        (vector? x) (every? constant? x)
+        (struct-lit? x) (every? constant? (take-nth 2 (drop 2 (second x))))
+        :else false))
+(defn- built-aside?
+  "Whether rustc makes a part of the literal x in memory of its own first, by a loop, and copies it (SPEC §15.88): an array of four or more of one element
+  that is no zero of an integer."
+  [x]
+  (or (and (head? x :repeat) (int? (nth x 2)) (<= 4 (long (nth x 2))) (not (zero-elt? (second x))))
+      (cond (head? x :repeat) (recur (second x)) (struct-lit? x) (boolean (some built-aside? (take-nth 2 (drop 2 (second x))))) (vector? x) (boolean (some built-aside? x)) :else false)))
+
+(defn constants
+  "The form x of a function's body with each literal of constants that has such an array in `const { }`: the widest, so the array alone where a member
+  beside it is no constant. C2R_FAULT frame-const: none."
+  [x]
+  (cond (fault? "frame-const") x
+        (and (or (struct-lit? x) (head? x :repeat)) (constant? x) (built-aside? x)) (like x (list 'const (list 'do x)))
+        (or (head? x 'const) (quoted? x)) x
+        (seq? x) (like x (apply list (map constants x)))
+        (vector? x) (like x (mapv constants x))
+        :else x))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; string literals in place
+
+(defn- held-bytes
+  "[N S] of a static's form F that is an array of N bytes: S the string of them, nil where the initializer is no list of literals; nil of
+  another static."
+  [f]
+  (let [[t x] (take-last 2 f)]
+    (when (and (vector? t) (= 2 (count t)) (#{"u8" "i8"} (str (first t))) (integer? (second t)))
+      [(long (second t))
+       (cond (and (vector? x) (every? integer? x)) (apply str (map #(char (bit-and (long %) 255)) x))
+             (and (seq? x) (head? (last x) :bytes)) (second (last x)))])))
+
+(defn strings
+  "The items FORMS of a program with each string literal of STRS ([BYTES SYM]: the static SYM holds BYTES, a string of its bytes with their
+  NUL) that stands at one place alone, as `&raw const SYM as T`, written there: `c\"..\".as_ptr()`, its static gone. One place is one object, as
+  the static was; a literal at two places (`__func__` twice, equal literals) keeps its static, as do one with a NUL inside or a byte
+  that is no ASCII character (a C string literal has none), a wide one, and one named otherwise (an asm's `sym`, a text). The statics'
+  null members without their type too (nulls).
+  A literal whose bytes another static array of the unit holds (`__func__`'s, C's `char a[] = \"..\"`) keeps its static: the two are two objects
+  in C, and LLVM gives a constant with no name of its own the place of an equal one that has one. An array whose bytes are not known here is
+  taken as equal. A static that is no array of bytes is not asked (doc/core/LIMITS.md).
+  In a hosted program (OBJECT nil) a static's initializer keeps its literals' statics: as_ptr there is a call to evaluate at compile time,
+  which rust-front does not (its `no value for static`).
+  C2R_FAULT plain-str-twin: a literal of another static's bytes too; plain-str-nul: one with a NUL inside too; plain-str-static: a hosted static's too."
+  [strs object forms]
+  (let [ascii? (fn [^String b] (every? #(let [c (int %)] (or (< 0 c 128) (and (zero? c) (fault? "plain-str-nul")))) (subs b 0 (dec (count b)))))
+        null-members (map #(if (and (head? % 'rs/static) (not (fault? "plain"))) (up nulls %) %))
+        cands (into {} (for [[b y] strs :when (and (string? b) (.endsWith ^String b "\u0000") (ascii? b))] [y (subs b 0 (dec (count b)))]))]
+    (if (or (empty? cands) (fault? "plain"))
+      (into [] null-members forms)
+      (let [;; S of `&raw const S as T`, its address as a pointer's
+            at (fn [x] (when (and (head? x 'as) (= 3 (count x)))
+                         (let [a (second x)] (when (and (head? a '&raw) (= 3 (count a)) (= 'const (second a))) (nth a 2)))))
+            all (java.util.HashMap.) raws (java.util.HashMap.) in-text (java.util.HashSet.)
+            _ (when-not (or object (fault? "plain-str-static"))
+                (doseq [f (tree-seq coll? seq forms) :when (head? f 'rs/static) x (tree-seq coll? seq f) :when (contains? cands (at x))]
+                  (.add in-text (at x))))
+            _ (doseq [x (tree-seq coll? seq forms)]
+                (cond (symbol? x) (when (contains? cands x) (.merge all x 1 +))
+                      (and (string? x) (.contains ^String x "c2r_str_")) (doseq [y (re-seq #"c2r_str_[0-9]+" x)] (.add in-text (symbol y)))
+                      (at x) (when (contains? cands (at x)) (.merge raws (at x) 1 +))))
+            ;; what the unit's other arrays of bytes hold
+            others (when-not (fault? "plain-str-twin")
+                     (set (for [f (tree-seq coll? seq forms) :when (and (head? f 'rs/static) (not (contains? cands (if (= 'mut (second f)) (nth f 2) (second f)))))
+                                :let [b (held-bytes f)] :when b] b)))
+            twin? (fn [^String t] (let [n (inc (count t))] (or (contains? others [n nil]) (contains? others [n (str t "\u0000")]))))
+            ;; twice in all: its static and its one place
+            here (into {} (filter (fn [[y t]] (and (= 2 (.get all y)) (= 1 (.get raws y)) (not (.contains in-text y)) (not (and others (twin? t))))) cands))
+            put (fn put [x]
+                  (cond (contains? here (at x)) (like x (list 'as (list '.as_ptr (list :cstr (get here (at x)))) (nth x 2)))
+                        (seq? x) (like x (apply list (map put x)))
+                        (vector? x) (like x (mapv put x))
+                        :else x))]
+        (into [] (comp (remove #(and (head? % 'rs/static) (contains? here (second %)))) (map put) null-members) forms)))))
+
+(defn body
+  "The statements STMTS of a function's body, plain."
+  [stmts]
+  (if (fault? "plain")
+    stmts
+    (let [ss (mapv #(up (comp shape truth) %) stmts)
+          ss (splice (mapv #(up shape (up labels %)) (splice ss)))]
+      (mapv #(up nulls %) (late (mapv #(up lates %) ss))))))

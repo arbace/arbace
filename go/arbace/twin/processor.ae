@@ -1,0 +1,126 @@
+(in-ns 'go.arbace.twin) (go/file "processor.go" :imports [])
+
+;; What the comparison asks of a processor and of the machine that runs an image; all else here holds for each.
+
+
+(go/type Shape "Shape is a processor's numbers.\n" (struct
+    ^{:line 7 :tag int} Align ; code begins at multiples of it
+    ^{:line 8 :tag int} Call ; the bytes of a direct call
+    ^{:line 9 :tag int} Args ; so many arguments are in registers
+    ^{:line 10 :tag uint64} Brink ; a function may ask, of a place in the code it is given, for so many bytes behind it, which a page's end can part from it; 0: none does
+    ^{:line 11 :tag uint64} Flags ; the arithmetic ones of the flags that an instruction can save on the stack
+    ^{:tag (func [^{:tag (array 5 uint64)} w ^uint64 at] [bool])} Cut ; whether these words, which lie at at, are what the processor pushed when it cut a program off, on that one's stack; nil: it pushes nothing
+    ^{:tag (func [^{:tag (slice byte)} b] [int])} Sets ; the length of the instruction at the front of b when all it does is put a number into the register of an argument, else 0; nil: not known
+    ^{:tag (func [^{:tag (slice byte)} b ^uint64 at] [uint64 uint64 int])} Counts ; the variable of 8 bytes to which the instruction at the front of b, whose address is at, adds a number, that number, and the instruction's length, 0 when there is none such; nil: not known
+    ^{:tag (slice byte)} Opens ; the instruction that lets interrupts in, but none before the one behind it is done; nil: there is no such rule
+
+
+    ^{:line 14 :tag string :doc "Switch is the function that leaves one task, its first argument, for another and keeps the registers in it, \"\" where they go to the stack: what they hold is\nthe compiler's choice, as a frame is. Copy is the one that gives its first argument all that another task has.\n"} Switch ^{:tag string :doc "Switch is the function that leaves one task, its first argument, for another and keeps the registers in it, \"\" where they go to the stack: what they hold is\nthe compiler's choice, as a frame is. Copy is the one that gives its first argument all that another task has.\n"} Copy))
+
+
+
+(go/type Jump "Jump is a direct call or jump written in the code.\n" (struct
+    ^{:line 19 :tag string} What ; "a call of ", say
+    ^{:line 20 :tag uint64} To
+    ^{:line 21 :tag int} Len ; its bytes, 0 when there is none
+    ^{:line 22 :tag bool} If)) ; on a condition
+
+
+
+(go/type Processor "Processor is what an instruction is.\n" (interface
+    (Shape ^Shape [])
+
+    (^{:doc "Jump is the call or the jump that stands at the front of b, whose address is at, one of the processor's widest kind.\n"} Jump ^Jump [^{:tag (slice byte)} b ^uint64 at])
+
+    (^{:doc "Rest is where a call or a jump leads of which all but the first byte, any, is b, whose address is at; ok, whether the processor has such.\n"} Rest [^{:tag (slice byte)} b ^uint64 at] :results [^uint64 to ^bool ok])
+
+    (^{:doc "Leaps tells whether an unconditional direct jump of any width stands there.\n"} Leaps ^bool [^{:tag (slice byte)} b])
+
+    (^{:doc "Points tells whether a call or a jump stands there whose goal is in a register or in memory.\n"} Points ^bool [^{:tag (slice byte)} b])
+
+    (^{:doc "Prefixed tells whether a direct call or jump stands there behind a prefix that means nothing, as a compiler writes one that is to be replaced.\n"} Prefixed ^bool [^{:tag (slice byte)} b])
+
+    (^{:doc "Saves tells whether an instruction stands there that stores the flags.\n"} Saves ^bool [^{:tag (slice byte)} b])
+
+    (^{:doc "Opcode is what stands at a static call's place: enough to tell a call from a jump and a jump on one condition from another.\n"} Opcode ^string [^{:tag (func [^uint64 at ^int n] [(slice byte)])} code ^uint64 at])
+
+
+    (^{:doc "Noted reads a word by which a kernel notes a call it is about to write into its code: how far its place is from the image's start, and where it goes from\nthere.\n"} Noted [^uint64 w] :results [^uint64 at ^uint64 to ^bool ok])
+
+    (^{:doc "Filled is the bits of each byte that a constant of a kind has at a place of the code, where a kernel fills it in at its start; nil for another kind.\n"} Filled ^{:tag (slice byte)} [^string kind])
+
+
+    (^{:doc "Alternatives is how many entries of each kind a kernel's table of alternatives has: of one kind are those for which the kernel does the same; nil for a table\nthat is none.\n"} Alternatives ^{:tag (map string int)} [^{:tag (func [^uint64 at ^int n] [(slice byte)])} code ^{:tag (slice byte)} table ^uint64 at])
+
+
+    (^{:doc "Reads tells whether the code from a function's entry may read argument n's register before it writes it, along every path; what it does not follow it\ntakes for a read. begins tells whether a function begins at a place.\n"} Reads ^bool [^{:tag (func [^uint64 at ^int n] [(slice byte)])} code ^{:tag (func [^uint64 a] [bool])} begins ^uint64 entry ^int n])
+
+    (^{:doc "Second tells whether a function's name is one that gives way to another at the same place.\n"} Second ^bool [^string name])))
+
+
+
+(go/type Machine "Machine is one image's run.\n" (interface
+    (Step ^bool []) ; one instruction; false when the machine stopped
+    (Why ^string [])
+    (Steps ^uint64 [])
+    (Time [] :results [^uint64 ticks ^uint64 forced])
+    (PC ^uint64 [])
+    (SP ^uint64 [])
+    (Arg ^uint64 [^int n]) ; at a function's entry, argument n from 0 on
+    (Return ^uint64 []) ; and where it returns to
+
+    (^{:doc "Left tells whether the call that was entered with sp and ret is over after this step, and whether it returned.\n"} Left [^uint64 sp ^uint64 ret] :results [^bool over ^bool back])
+
+    (^{:doc "Empties tells whether this step left the stack it was on with no call on it (a return to a program).\n"} Empties ^bool [])
+    (Result ^uint64 [])
+    (SetResult [^uint64 v])
+    (Fault ^uint64 []) ; the last page fault's address
+    (Memory ^{:tag (slice byte)} [])
+    (Physical ^uint64 []) ; behind the last address of the memory
+
+    (^{:doc "Page is the bytes from va on, a part of Memory, at most n and none beyond va's page; nil where there is none. It leaves no trace.\n"} Page ^{:tag (slice byte)} [^uint64 va ^int n])
+
+    (^{:doc "Alias is the image's address of the place in memory that another address va of the kernel's leads to, too; from is the image's first. va, when there is none.\n"} Alias ^uint64 [^uint64 va ^uint64 from])
+
+
+    (^{:doc "Leads tells whether a word can be one that the processor reads and that holds an address of the image otherwise than as it is, an entry of a table of pages or a\ngate for an interrupt: the address, and the word's bits besides.\n"} Leads [^uint64 w ^uint64 from] :results [^uint64 at ^uint64 bits ^bool ok])
+
+    (^{:doc "Stores is the instruction's stores, an address and a length each; Forget empties it; Log says whether they are wanted.\n"} Stores ^{:tag (slice uint64)} [])
+    (Forget [])
+    (Log [^bool on])))
+
+
+
+(go/type Loader "Loader is a machine that tells the reads of the stacks, too, which prove.ae asks for. Watch names their pages; it is given anew when another stack is\nknown. Loads is the reads since the last Unload, an address and a length each.\n" (interface
+    (Watch [^{:tag (func [^uint64 page] [bool])} f])
+    (Loads ^{:tag (slice uint64)} [])
+    (Unload [])))
+
+
+
+(go/type Sharer "Sharer is a machine with other processors besides the one that is looked at: they go on inside Step. Other gives it what is to be done after each of\ntheir instructions; while that runs, Stores and Forget are theirs.\n" (interface
+    (Other [^{:tag (func [])} f])))
+
+
+
+^{:go/end 100} (go/func peek "peek is memory as the kernel sees it, up to the first page that is none, read without a trace: no bit of a table's entry changes, no fault.\n" [^Machine m ^uint64 va ^int n] :results [^{:tag (slice byte)} b]
+  (while (< (len b) n)
+    (let [p (.Page m (+ va (conv uint64 (len b))) (- n (len b)))]
+      (when (== p nil)
+        (break))
+
+      (when (and (== b nil) (== (len p) n))
+        (return p))
+
+      (set! b (append b (spread p)))))
+
+  ^{:line 99} b)
+
+
+
+^{:go/end 109} (go/func Word "Word is eight bytes there, 0 for those that are not.\n" ^uint64 [^Machine m ^uint64 va]
+  (let [^uint64 v (zero uint64)]
+    (range [i b (peek m va 8)]
+      (set! v bit-or (<< (conv uint64 b) (* 8 i))))
+
+    ^{:line 108} v))

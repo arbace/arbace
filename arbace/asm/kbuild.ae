@@ -1,0 +1,612 @@
+(ns arbace.asm.kbuild
+  "The commands of a Linux build that our own tools do in place of the host's, for arbace.asm.recorded (khost-1226; doc/core/KERNEL-HOST-SURVEY.md §6): the archives (ar), the links
+  (ld, ld -r, the last one scripts/link-vmlinux.sh does), objcopy, objtool's passes, the assembler's sources and the linker's scripts made from .lds.S (gcc), the lines of
+  symbols nm and sed make, the real-mode code's table, the image; a C unit where an object of our back end is there. The rest is the shell's: gcc for C, the kernel's own programs, its scripts."
+  (:require [arbace.asm.ar :as ar]
+            [arbace.asm.btf :as btf]
+            [arbace.asm.elf :as elf]
+            [arbace.asm.gccas :as gccas]
+            [arbace.asm.genmake :as genmake]
+            [arbace.asm.gentext :as gentext]
+            [arbace.asm.gld :as gld]
+            [arbace.asm.gldr :as gldr]
+            [arbace.asm.kmake :as kmake]
+            [arbace.asm.linux :as linux]
+            [arbace.asm.made :as made]
+            [arbace.asm.makefile :as makefile]
+            [arbace.asm.objcopy :as objcopy]
+            [arbace.asm.objtool :as objtool]
+            [arbace.asm.recorded :as recorded]
+            [arbace.asm.shell :as shell]
+            [arbace.asm.symver :as symver]
+            [arbace.asm.vmlinux :as vmlinux]
+            [arbace.repr.c.host :as host]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- read! ^bytes [^String p] (java.nio.file.Files/readAllBytes (.toPath (java.io.File. p))))
+(defn- write! [^String p x] (with-open [o (java.io.FileOutputStream. p)] (.write o (if (string? x) (.getBytes ^String x "ISO-8859-1") (bytes x)))))
+
+(defn pieces
+  "The commands the shell would run one after another in C, or nil when one hangs on another or on the shell itself."
+  [^String c]
+  (let [ps (loop [i 0 b 0 q nil depth 0 acc []]
+             (if (= i (count c)) (conj acc (subs c b))
+                 (let [x (.charAt c i)]
+                   (cond (= x \\) (recur (min (count c) (+ i 2)) b q depth acc)
+                         q (recur (inc i) b (when-not (= x q) q) depth acc)
+                         (contains? #{\" \'} x) (recur (inc i) b x depth acc)
+                         (contains? #{\( \{} x) (recur (inc i) b q (inc depth) acc)
+                         (contains? #{\) \}} x) (recur (inc i) b q (dec depth) acc)
+                         (and (= x \;) (zero? depth)) (recur (inc i) (inc i) q depth (conj acc (subs c b i)))
+                         :else (recur (inc i) b q depth acc)))))
+        ps (vec (remove #{"" "true" ":"} (map str/trim ps)))]
+    (when-not (some #(re-find #"^(if|for|while|case|cd|set|export|trap|[A-Za-z_]\w*=\S*)(\s|$)|&&|\|\|" %) ps) ps)))
+
+(defn relocation-types
+  "The types of the relocations the ELF file B holds, a set of numbers; NAMES?, a predicate of the name of the section a table is of, says which count."
+  [^bytes b & [names?]]
+  (let [{:keys [header sections]} (elf/read-object b nil true) secs (vec sections) wide (= 2 (:class header))]
+    (set (for [s secs :when (and (#{elf/SHT_RELA elf/SHT_REL} (:type s)) (or (nil? names?) (names? (:name (nth secs (:info s))))))
+               :let [^bytes d (:data s) n (+ (if wide 16 8) (if (= elf/SHT_RELA (:type s)) (if wide 8 4) 0))] at (range 0 (alength d) n)]
+           (if wide (gld/u d (+ (long at) 8) 4) (gld/u d (+ (long at) 4) 1))))))
+
+(defn- check-of
+  "The command C, one that hangs on a check of what it made, by what it does: {:make the command that makes the file, :of the file, :bad? and :why what must not hold of its relocations}, or nil."
+  [^String c]
+  (when (str/includes? c "; if ")
+    (let [ends-badly? (fn [then f] (let [ws (map :ws (shell/flat then))] ; words said, the file taken away where it is named, and the bad end
+                                     (and (#{["/bin/false"] ["false"] ["exit" "1"]} (last ws)) (every? #(or (= "echo" (first %)) (= ["rm" "-f" f] %)) (butlast ws)))))
+          [a q z & more :as cs] (:list (shell/parsed c))]
+      (when-not more
+        (or ;; a shared object: linked, then nothing in it may be left to a loader, but for relocations that say nothing
+            (when-let [{f '?f then '?then} (and q (nil? z) (shell/like '{:if {:list [{:pipe [{:ws ["readelf" "-rW" ?f]} {:ws ["grep" "-v" "_NONE"]} {:ws ["grep" "-q" ?any]}]}]} :then ?then} q))]
+              (when (and (= ["ld" "-o" f] (vec (take 3 (:ws a)))) (ends-badly? then f) (nil? (:else q))
+                         ;; what is looked for is a relocation of any kind
+                         (when-let [w (last (:ws (last (:pipe (first (:list (:if q)))))))] (and (re-find (re-pattern w) "0 1 R_ANY_KIND 2") (not (re-find (re-pattern w) "Offset Info Type")))))
+                {:make (:src a) :of f :bad #(seq (disj (relocation-types %) 0)) :why "holds dynamic relocations"}))
+            ;; an object of the EFI stub: no address in it but those of its debugging sections; the stripped copy that is looked at is written over by the last command
+            (when-let [{to '?to from '?from then '?then} (shell/like '[{:ws ["strip" "--strip-debug" "-o" ?to ?from]} {:if {:list [{:pipe [{:ws ["objdump" "-r" ?to]} {:ws ["grep" "R_X86_64_64"]}]}]} :then ?then} {:ws ["objcopy" ?option ?from ?to]}] cs)]
+              (when (and (ends-badly? then to) (nil? (:else q)) (str/starts-with? (second (:ws z)) "--remove-section="))
+                {:make (:src z) :of from :bad #((relocation-types % (complement gld/debug-section?)) 1) :why "holds absolute addresses"})))))))
+
+(defn whole
+  "What the command C does that is taken whole, though the shell would run several programs for it: [KIND ...] by what they do together, or nil."
+  [^String c]
+  (if-let [k (check-of c)]
+    [:checked k]
+    (when (re-find #"^\s*[({]|^\s*for\s|;\s*\S*relocs\s" c)
+      (let [cs (:list (shell/parsed c)) [x] cs one? (= 1 (count cs)) names? (fn [ws] (every? #(and (string? %) (re-matches #"[\w./-]+" %)) ws))]
+        (or ;; the second call only says that no address stays where it is, of which ours refuses to write a list
+            (when-let [{a '?a out '?out r '?r} (shell/like '[{:ws [?r ?a] :out ?out} {:ws [?r "--abs-relocs" ?a]}] cs)] (when (re-find #"(^|/)relocs$" r) [:relocs a out]))
+            (when one?
+              (or ;; names, a line each
+                  (when-let [{l '?l out '?out} (shell/like '{:list ?l :out ?out} x)] (when (and (seq l) (every? #(and (= "echo" (first (:ws %))) (= 2 (count (:ws %))) (names? (:ws %)) (= #{:ws :src} (set (keys %)))) l)) [:names (mapv #(second (:ws %)) l) out]))
+                  ;; the members of all archives but the compiler's own
+                  (when-let [{as '?as out '?out} (shell/like '{:for ?v :of ?as :do {:list [{:case [{:var ?v}] :of [[[{:like "*libgcc.a"}] {:list []}] [[{:like "*"}] {:list [{:ws ["ar" "t" [{:var ?v}]]}]}]]}]} :out ?out} x)] (when (every? string? as) [:members as out]))
+                  ;; two files, the first filled up to a page's end
+                  (when-let [{a '?a b '?b out '?out} (shell/like '{:list [{:ws ["dd" & ?a]} {:ws ["cat" ?b]}] :out ?out} x)]
+                    (when-let [f (and (= #{"bs=4k" "conv=sync" "status=none"} (set (remove #(str/starts-with? % "if=") a))) (= 4 (count a)) (some #(second (re-matches #"if=(\S+)" %)) a))] [:image f b out]))
+                  ;; a file packed by the build's script for xz, and its size behind it
+                  (when-let [{a '?a s '?s n '?n out '?out} (shell/like '{:list [{:pipe [{:ws ["cat" ?a]} {:ws ["sh" ?s]}]} {:ws ["printf" ?n]}] :out ?out} x)] (when (and (re-find #"/xz_wrap\.sh$" s) (re-matches #"[\\0-9]+" n)) [:xz a out])))))))))
+
+(def ^:private unchecked "objtool's checks, which change nothing and aren't made." #{"--noabs"})
+
+(defn- laid-out "An object of our assembler's as GNU as lays one out; one of 32 bits as it is." ^bytes [^bytes b] (if (= 2 (aget b 4)) (objcopy/prefix b "") b))
+
+(defn- by-record "The record of an object of bin/lib/kernel-objects', {KEY VALUE}, or nil when there is none." [^String objects out]
+  (let [f (java.io.File. (str objects "/" out ".by"))] (when (and objects (.isFile f)) (into {} (map #(vec (str/split % #"\t" 2))) (str/split-lines (slurp f))))))
+
+(defn- sha256 [^bytes b] (str/join (map #(format "%02x" %) (.digest (java.security.MessageDigest/getInstance "SHA-256") b))))
+
+(defn command-digest
+  "The digest of what the command C asks of a compiler, whichever that is and wherever the build TO and the tree SRC stand: its words behind the first one, to the end of the compile (bin/lib/kernel-objects says it the same way)."
+  [c to src]
+  (sha256 (.getBytes (-> (str/trim c) (str/replace #"(?s) +; .*" "") (str/replace #"^\S+ *" "") str/trim (str/replace (str to "/") "") (str/replace to "@B") (str/replace src "@S")) "ISO-8859-1")))
+
+(defn- compiled
+  "Who makes the object, or the assembler's text, of the C unit OUT, of gcc's words WS: our back end's object in OBJECTS, when it is there and is what its record says. One that a later run of bin/lib/kernel-objects refused is none."
+  [^String objects ^String to out]
+  (let [f (java.io.File. (str objects "/" out)) by (java.io.File. (str objects "/" out ".by"))]
+    (when (and objects (.isFile f) (.isFile by))
+      (let [r (by-record objects out) b (read! (str f))]
+        (when-not (or (r "refused") (= (r "object") (sha256 b))) (recorded/refuse :record (str out " isn't the object its record is of")))
+        ;; (passed over, it would be gcc's in its place, and a control that proves nothing)
+        (when (r "planted") (recorded/refuse :planted (str out ", in --objects, holds a planted fault: " (r "planted"))))
+        (when (and (r "native") (not (r "refused"))) (fn [] (write! (str to "/" out) b)))))))
+
+(defn listed-words
+  "The words WS of a program of binutils', each `@FILE` the words that stand in it (a module's list of its parts); AT the path of a name."
+  [at ws]
+  (mapcat (fn [^String w] (if (str/starts-with? w "@")
+                            (let [t (slurp (at (subs w 1)) :encoding "ISO-8859-1")] (if (re-find #"['\"\\]|(^|\s)@" t) (recorded/refuse :list (str w ": a quoted word, or a list in a list")) (remove str/blank? (str/split t #"\s+")))) [w])) ws))
+
+(defn host-program
+  "What the command C, a compiler's that links a program for the build itself, is made of, through its objects' own commands (COMMAND-OF a file): {:files [...] :opts [...]}, paths as they stand there, :objects those gone through. Warnings,
+  debugging and libraries (-l) say nothing to a program ci runs; a word nobody knows is refused."
+  [c command-of]
+  (let [unquoted #(str/replace % "\\\"" "\"")]
+    (loop [todo [c] m {:files [] :opts [] :objects []}]
+      (if-let [[c & more] (seq todo)]
+        (let [[m deeper]
+              (loop [ws (rest (gccas/words (first (pieces c)))) m m deeper []]
+                (if-let [[^String w & ws] (seq ws)]
+                  (let [opt (fn [& o] (if (some #{(vec o)} (:opts m)) m (update m :opts conj (vec o))))]
+                    (cond (= w "-o") (recur (rest ws) m deeper)
+                          (#{"-I" "-include"} w) (recur (rest ws) (opt w (first ws)) deeper)
+                          (str/starts-with? w "-I") (recur ws (opt "-I" (subs w 2)) deeper)
+                          (re-matches #"-c|-g|-l.*|-W.*|-MM?D" w) (recur ws m deeper)
+                          (str/starts-with? w "-") (recur ws (opt (unquoted w)) deeper)
+                          (str/ends-with? w ".c") (recur ws (update m :files conj w) deeper)
+                          (str/ends-with? w ".o") (recur ws (update m :objects conj w) (conj deeper (or (command-of w) (recorded/refuse :missing (str w ": no command makes it")))))
+                          :else (recorded/refuse :word (str "a word of a program's command: " w))))
+                  [m deeper]))]
+          (recur (into (vec deeper) more) m))
+        m))))
+
+(defn- this-program "The path of the executable that runs this." [] (str (java.nio.file.Files/readSymbolicLink (.toPath (java.io.File. "/proc/self/exe")))))
+
+(defn- host-program!
+  "The program the command C of the file T makes, compiled for ci into NODES by a run of this program itself (arbace.c.run, as bin/ci nodes): nil, or why not. HOME: the checkout; TO, SRC: the build's directory and its sources'."
+  [home to src env c command-of nodes]
+  (let [at #(if (str/starts-with? % "/") % (str to "/" %)) {:keys [files opts]} (host-program c command-of)
+        ;; <linux/...> and <asm/...>, which a compiler finds in the host's own headers, are the tree's here
+        own (mapcat #(vector "-idirafter" %) [(str to "/arch/x86/include/generated/uapi") (str src "/arch/x86/include/uapi") (str src "/include/uapi")])
+        me (this-program)]
+    (.mkdirs (.getParentFile (java.io.File. ^String nodes)))
+    (recorded/start home env (vec (concat [me "-m" "arbace.c.run" (str home "/test/c/host") "nodes"] (mapcat (fn [[a b]] (cond (= a "-I") [(str "-I" (at b))] b [a (at b)] :else [a])) opts) own ["-o" (str nodes ".part")] (map at files))) nil (str nodes ".said"))
+    (if (.renameTo (java.io.File. (str nodes ".part")) (java.io.File. ^String nodes)) nil (str "no program for ci: " (str/trim (slurp (str nodes ".said")))))))
+
+(defn asked-of
+  "What the file F asks of our compiler for each unit, --cc-with's: lines of `FILE TAB OPTIONS`, native-obj's own (--regs body, --absent NAME,...); those of the file `*` are every unit's, a unit's own come behind them; `#` begins a remark.
+  The word --alone: no two units that have it are compiled at once, for the memory they take; --mutant NAME plants a fault, for a control, and `run` says so first. A function of the file made: {:own WORDS :alone LOCK}."
+  [^String f]
+  (let [rows (for [l (str/split-lines (slurp f)) :when (not (or (str/blank? l) (str/starts-with? l "#"))) :let [[t ws & more] (str/split l #"\t")]]
+               (if (and ws (nil? more)) [t (str/split (str/trim ws) #"\s+")] (recorded/refuse :cc-with (str f ": not FILE TAB OPTIONS: " l))))
+        of (into {} rows) lock (Object.)
+        bad (remove #{"--regs" "--place" "--place-always" "--known-calls" "--small-frames" "--absent" "--peep" "--passes" "--frame-max" "--mutant" "--alone"} (mapcat (fn [[_ ws]] (filter #(str/starts-with? % "--") ws)) rows))]
+    (when (seq bad) (recorded/refuse :cc-with (str f ": " (first bad) ": no option of our compiler for a build")))
+    (when-not (apply distinct? nil (map first rows)) (recorded/refuse :cc-with (str f ": a file twice")))
+    (with-meta (fn [t] (let [ws (concat (of "*") (when-not (= t "*") (of t)))] {:own (vec (remove #{"--alone"} ws)) :alone (when (some #{"--alone"} ws) lock)})) {:files (set (remove #{"*"} (keys of))) :planted (sort (for [[t ws] of :when (some #{"--mutant"} ws)] t))})))
+
+(defn step
+  "What does the one command P in TO: [WHO F], or nil when none of ours does. OPTS: :objects, :host, delayed, the C headers' host, :build-id, :xz a function that packs bytes, :src; of the kernel's
+  last link: :no-debug?, its debugging sections left out, :assembler a function that gives the command of a unit in the assembler's language. :own-as?: of a C unit the compiler writes the
+  assembler's text alone, which is ours to assemble; :own-cc?: one with no object in :objects is compiled by our back end (arbace.kernel.native.unit), but for one of -m32, with what :cc-with (`asked-of`) says of it; :env the shell's. :programs [DIR CI MAKE]: the programs the build makes for itself, as DIR has them (NAME.nodes, bin/lib/kernel-hostprog), run by CI; MAKE, or nil: a function that makes the NODES of a command."
+  [{:keys [^String to objects host build-id src xz no-debug? assembler compiler own-as? own-cc? cc-with env programs program?] :as opts} ^String p]
+  (let [nodes-of (fn [out] (str (first programs) "/" (if (nth programs 2) (str/replace out "/" "__") (last (str/split out #"/"))) ".nodes")) ; (made here, two of one name in two directories are two)
+        ours-of (fn [out ws kind] (let [{:keys [own alone]} (when cc-with (cc-with out)) f #((requiring-resolve 'arbace.kernel.native.unit/object) @host to ws kind own)] (if alone (locking alone (f)) (f))))
+        at #(if (str/starts-with? % "/") % (str to "/" %)) ws (delay (gccas/words p)) none (fn [f] (fn [] (f) nil))
+        [_ prog] (re-find #"^(\S+)" p) inner (when-let [[_ a t] (re-matches #"(.*\S)\s*>\s*(\S+)" p)] [a (at t)])
+        [kind & of] (whole p) tree (delay (let [[x & more] (:list (shell/parsed p))] (when-not more x)))
+        ws-at (fn [ws] (mapv #(if (.isFile (java.io.File. (str to "/" %))) (at %) %) ws))]
+    (cond
+      (= kind :checked) (let [[{:keys [make of bad why]}] of [who f] (step opts make)]
+                     (when f [who #(or (f) (when (bad (read! (at of))) (str of ": " why)))]))
+      (= kind :relocs) (let [[a out] of] ["ours" (none #(write! (at out) (linux/load-relocs (read! (at a)))))])
+      (= kind :names) (let [[ns out] of] ["ours" (none #(spit (at out) (str/join (map (fn [n] (str n "\n")) ns))))])
+      (= kind :members)
+      (let [[as out] of] ["ours" (none #(spit (at out) (str/join (for [a as :when (not (str/ends-with? a "libgcc.a")) n (:names (ar/run to ["t" a]))] (str n "\n")))))])
+      (= kind :image) (let [[a b out] of] ["ours" (none #(write! (at out) (linux/image (read! (at a)) (read! (at b)))))])
+      (= kind :xz) (when xz (let [[a out] of] ["ours" #(xz (at a) (at out))])) ; (nil, or why it can't)
+      (and inner (= prog "sed"))
+      (when-let [[_ o script file & more] (try (vec (gccas/words (first inner))) (catch arbace.lang.ExceptionInfo _ nil))]
+        (when (and file (nil? more) (#{"-n" "-ne"} o) (not (str/starts-with? file "-"))) ["ours" (none #(write! (second inner) (made/sed script (slurp (at file) :encoding "ISO-8859-1"))))]))
+      (re-matches #"mkdir -p [A-Za-z0-9_./-]+" p) ["ours" (none #(.mkdirs (java.io.File. ^String (at (subs p 9)))))]
+      (re-matches #"rm -f [A-Za-z0-9_./-]+" p) ["ours" (none #(java.nio.file.Files/deleteIfExists (.toPath (java.io.File. ^String (at (subs p 6))))))]
+      ;; ar, and the call that puts the members a list names first
+      (re-find #"^(printf .*\| xargs )?ar [^$]*$" p) (when-let [a (ar/recorded (str "rm -f " (second (or (re-find #"\bar \S+ (\S+)" p) [nil ""])) "; " p))] ["ours" (none #(write! (at (second a)) (:write (ar/run to a true))))])
+      ;; the members a list's lines are part of, before the first one
+      (re-find #"^ar mPi " p)
+      (when-let [{a '?a lst '?lst} (shell/like '{:ws ["ar" "mPi" [{:of {:list [{:pipe [{:ws ["ar" "t" ?a]} {:ws ["sed" "-n" "1p"]}]}]}}] ?a [{:of {:list [{:pipe [{:ws ["ar" "t" ?a]} {:ws ["grep" "-F" "-f" ?lst]}]}]}}]]} @tree)]
+        (do ["ours" (none #(let [ns (:names (ar/run to ["t" a])) hs (remove str/blank? (str/split-lines (slurp (at lst)))) ms (filterv (fn [n] (some (fn [h] (str/includes? n h)) hs)) ns)]
+                                         (when-let [w (:write (ar/run to (into ["mPi" (first ns) a] ms)))] (write! (at a) w))))]))
+      (re-find #"^printf .*\| xargs ld -r " p)
+      (when-let [{form '?form ns '?ns out '?out} (shell/like '{:pipe [{:ws ["printf" ?form & ?ns]} {:ws ["xargs" "ld" "-r" "-o" ?out]}]} @tree)]
+        (when-let [[_ pre] (and (every? string? ns) (seq ns) (re-matches #"([^%\\\s]*)%s " form))]
+          ["ours" (none #(gldr/run (concat ["-r" "-o" (at out)] (map (fn [n] (at (str pre n))) ns))))]))
+      (= prog "ld") ["ours" (none #(let [ws (loop [ws (listed-words at (rest @ws)) acc []] (if-let [[a b] (seq ws)] (if (= a "-o") (recur (nnext ws) (conj acc a (at b))) (recur (next ws) (conj acc (if (.isFile (java.io.File. ^String (at a))) (at a) a)))) acc))
+                                         ws (if (and build-id (re-find #" -o vmlinux\S*( |$)" p)) (map (fn [w] (if (str/starts-with? w "--build-id=sha1") build-id w)) ws) ws)] ; the kernel's own, no vDSO's
+                                     (if (some #{"-r"} ws)
+                                       (gldr/run (if (and no-debug? (some #{(at "vmlinux.o")} ws)) (conj (vec ws) "-S") ws)) ; the kernel in one object
+                                       (gld/run ws))))]
+      (re-find #"/scripts/link-vmlinux\.sh$" prog)
+      (let [[_ ld flags more out] @ws]
+        (when (and (= ld "ld") out)
+          ["ours" (none #(vmlinux/link! {:dir to :out out :say (fn [s] (println (str out ": " s)) (flush)) :no-debug? no-debug? :ld (concat (str/split (str/trim flags) #"\s+") (map (fn [w] (if (and build-id (str/starts-with? w "--build-id=")) build-id w)) (str/split (str/trim more) #"\s+")))
+                                         :script (delay (slurp (str src "/scripts/mksysmap")))
+                                         :kallsyms (fn [opts syms s] (when-let [bad (recorded/shell to {"LC_ALL" "C"} (str "scripts/kallsyms " (str/join " " opts) " " syms " > " s))] (recorded/refuse :kallsyms bad)))
+                                         ;; the script assembles with the options every unit has: those of any other, whose own say nothing to a text of numbers
+                                         :assemble (fn [s o] (let [r (gccas/object @host to [] (assoc (gccas/split (next (gccas/words (assembler)))) :file s))] (if-let [b (:bytes r)] (write! (at o) b) (recorded/refuse :kallsyms (str "our assembler: " (:refused r))))))}))]))
+      ;; the scripts whose text we make ourselves; another is the shell's
+      (re-find #"^sh \S*/(syscallhdr|syscalltbl|mkcapflags|xen-hypercalls|gen_initramfs|orc_hash)\.sh( |$)" p)
+      ["ours" (none #(let [[f x] (gentext/text to (gentext/words p gccas/words) (fn [] [@host (:pp (gccas/split (next (gccas/words (compiler)))))]))] (write! (at f) x)))]
+      (= prog "objcopy") ["ours" (none #(let [ws (vec (rest @ws)) n (count ws) dump (fn [w] (if-let [[_ s f] (re-matches #"(\.[^=]+)=([^/].*)" w)] (str s "=" (at f)) w))]
+                                          (objcopy/run (concat (map-indexed (fn [i w] (if (= "--dump-section" (get ws (dec (long i)))) (dump w) w)) (subvec ws 0 (- n 2))) (map at (subvec ws (- n 2)))))))]
+      (re-find #"(^|/)objtool$" prog)
+      (let [opts (butlast (rest @ws))] [(when-not (every? unchecked opts) "ours") #(objtool/tool (concat opts [(at (last @ws))]) {:without unchecked})])
+      (re-find #"(^|-|/)gcc$" prog)
+      (let [w (try (vec @ws) (catch arbace.lang.ExceptionInfo _ nil)) out (when w (second (drop-while #(not= "-o" %) w))) src (when w (last (filter #(re-find #"\.[cS]$" %) w)))]
+        (cond (and programs out (not-any? #{"-c" "-S" "-E"} w) (or (nth programs 2) (.isFile (java.io.File. ^String (nodes-of out)))))
+              ["ours, run by ci" #(or (when-let [make (nth programs 2)] (make p (nodes-of out))) (do (write! (at out) (str "#!/bin/sh\nexec '" (second programs) "' '" (nodes-of out) "' \"$@\"\n")) (.setExecutable (java.io.File. ^String (at out)) true) nil))]
+              (nil? src) nil
+              (and (str/ends-with? src ".S") (some #{"-c" "-E"} w))
+              ["ours" #(let [r (gccas/object @host to [] (gccas/split (next w)))] (if-let [b (:bytes r)] (write! (at out) (laid-out b)) (str "our assembler: " (:refused r))))]
+              ;; a unit's text in the assembler's language, which numbers are read off (a header of offsets)
+              (some #{"-S"} w) (or (when-let [f (compiled objects to out)] ["ours" (none f)])
+                                   (when (and own-cc? (not-any? #{"-m32"} w))
+                                     ["our compiler" #(let [r (ours-of out (next w) "unit.s")]
+                                                        (if-let [b (:bytes r)] (write! (at out) b) (str "our compiler: " (:refused r))))]))
+              (some #{"-c"} w) (or (when-let [f (compiled objects to out)] ["ours" (none f)])
+                                   (when (and own-cc? (not-any? #{"-m32"} w)) ; (a vDSO of 32 bits: position-independent code, which i386's back end doesn't make)
+                                     ["our compiler" #(let [r (ours-of out (next w) "unit.o")]
+                                                        (if-let [b (:bytes r)] (write! (at out) b) (str "our compiler: " (:refused r))))])
+                                   (when-let [[_ a o c] (and own-as? (re-matches #"(.*) -c -o (\S+) (\S+\.c)\s*" p))]
+                                     ["gcc's cc1, our assembler"
+                                      #(or (recorded/shell to env (str a " -S -o " o ".s " c))
+                                           (locking opts (let [r (gccas/object @host to [] (assoc (gccas/split (next w)) :file (str o ".s")))] (if-let [b (:bytes r)] (write! (at o) (laid-out b)) (str "our assembler: " (:refused r))))))]))))
+      (re-matches #"cat [A-Za-z0-9_./-]+ > \S+" p) ["ours" (none #(write! (second inner) (read! (at (subs (first inner) 4)))))]
+      (and inner (re-find #"^nm [^|]*\| sed -n " p)) ["ours" (none #(write! (second inner) (linux/symbols-by (str "cmd_x := " p) (map (fn [f] (read! (at f))) (:files (linux/symbol-command p))))))]
+      (re-find #"/relocs --realmode " p) ["ours" (none #(write! (second inner) (linux/realmode-relocs (read! (at (last (str/split (first inner) #"\s+")))))))]
+      ;; the payload packed: a gzip stream of the same bytes, not the recorded compressor's own stream
+      (and inner (re-find #"^cat [^|]* \| gzip " p))
+      (when-let [{fs '?fs os '?os out '?out} (shell/like '{:pipe [{:ws ["cat" & ?fs]} {:ws ["gzip" & ?os] :out ?out}]} @tree)]
+        (when (and (every? string? fs) (seq fs) (= #{"-n" "-f" "-9"} (set os))) ["ours" (none #(write! (at out) (linux/gzip (mapv (fn [f] (read! (at f))) fs))))]))
+      ;; a program the build made here, for ci, where none of ours does its work
+      (and program? (program? (second (re-find #"^(?:\./)?(\S+)" p)))) ["ours, run by ci" #(recorded/shell to env p)])))
+
+(defn makefiles
+  "The rules by which make itself writes a file, read from the kernel's makefiles in SRC: a function of a file of the build in TO, {:needs [...] :text F}, F a function that gives its
+  text, or nil when they have none for it that asks no more than echo and sed (arbace.asm.made). What the text says is theirs."
+  [src arch]
+  (let [read (fn [^String p] (let [f (java.io.File. p)] (when (.isFile f) (slurp f)))) at #(str src "/" %) there? (fn [^String p] (.isFile (java.io.File. p)))
+        world {:read read :there? there? :files (fn [p] (when (there? p) [p]))}
+        vars {"srctree" src "objtree" "." "SRCARCH" arch}
+        state (memoize (fn [obj] ; the directory's makefile, as the one that reads them all takes it in
+                         (let [m (makefile/state (assoc vars "obj" obj "src" (at obj)) world)]
+                           (doseq [f ["scripts/Kbuild.include" "scripts/Makefile.lib" (if (= obj ".") "Kbuild" (str obj "/Makefile"))]] (when-let [t (read (at f))] (makefile/run-lines m (str/split-lines t)))) m)))
+        headers (memoize (fn [obj] ; the headers an architecture takes from the general ones
+                           (let [uapi (if (str/includes? obj "/uapi/") "uapi/" "")
+                                 m (makefile/state (assoc vars "obj" obj "generic" (str "include/" uapi "asm-generic") "kbuild-file" (at (str "arch/" arch "/include/" uapi "asm/Kbuild")))
+                                                       ;; it looks for headers an earlier make left, and makes the directory: here there is none, and the build makes it
+                                                       (assoc world :shell (fn [c] (if (re-find #"^(test -d \S+ && find |mkdir -p )" c) "" (makefile/refuse :shell c)))))]
+                             (makefile/run-lines m (str/split-lines (read (at "scripts/Makefile.asm-headers")))) m)))
+        text-of (fn [m t]
+                  (when-let [{:keys [needs recipe auto]} (makefile/rule m t)]
+                    (when-let [[_ nm more] (re-matches #"\$\(call filechk,([^,()]+)(?:,([^()]*))?\)" (str/trim recipe))]
+                      (let [auto (into (assoc auto "1" nm) (map-indexed (fn [i a] [(str (+ 2 (long i))) a]) (when more (str/split more #","))))]
+                        {:needs (remove #{"FORCE"} needs) :text (fn [file] (made/text (makefile/expand m auto (str "$(filechk_" nm ")")) file))}))))]
+    (memoize (fn [^String t]
+               (cond
+                 (re-find #"-offsets\.h$|/bounds\.h$" t) (text-of (state (if (str/starts-with? t "include/generated/") "." (subs t 0 (.lastIndexOf t "/")))) t)
+                 (re-matches #"arch/[^/]+/include/generated/(uapi/)?asm/[^/]+\.h" t)
+                 (let [m (headers (subs t 0 (.lastIndexOf t "/")))] (when (some #{t} (mapcat :needs (filter #(= ["all"] (:targets %)) (:rules @m)))) (text-of m t))))))))
+
+(defn written
+  "The files a build has conf, awk, bc and lines of shell write, by arbace.asm.genmake from the sources SRC and the build's .config: `makefiles`' kind of function. FROM is the recorded build: what a localversion file in its
+  directory says is given, like .config. SAID is what the builder says of itself, as for make
+  (KBUILD_BUILD_VERSION, _TIMESTAMP, _USER, _HOST; the environment): a header of a word that isn't said is the recorded build's."
+  [src from arch said]
+  (let [at #(slurp (str src "/" %)) config ".config" named (delay (genmake/options at arch)) known (delay (genmake/version (at "Makefile"))) conf (delay (at "scripts/kconfig/confdata.c"))
+        configured (memoize (fn [text] (genmake/configuration @conf text @named))) of (fn [f] {:needs [config] :text f}) build (when (and (said "VERSION") (said "TIMESTAMP")) (of #(genmake/build-version (at "init/Makefile") (% config) (said "VERSION") (said "TIMESTAMP"))))]
+    (fn [^String t]
+      (case t
+        "include/config/auto.conf" (of #(:make (configured (% config))))
+        "include/generated/autoconf.h" (of #(:c (configured (% config))))
+        "include/generated/rustc_cfg" (of #(:rustc (configured (% config))))
+        "include/generated/timeconst.h" (of #(genmake/ticks (at "kernel/time/timeconst.bc") (genmake/hz (% config))))
+        "arch/x86/include/generated/asm/cpufeaturemasks.h" (of #(genmake/masks (at "arch/x86/tools/cpufeaturemasks.awk") (at "arch/x86/include/asm/cpufeatures.h") (% config)))
+        "arch/x86/lib/inat-tables.c" {:needs [] :text (fn [_] (genmake/decoder (at "arch/x86/tools/gen-insn-attr-x86.awk") (at "arch/x86/lib/x86-opcode-map.txt")))}
+        "include/config/kernel.release" (when-not (.exists (java.io.File. (str src "/.git"))) ; (a tree of git's: its state is git's to say)
+                                         (of #(str (genmake/release-name @known (for [d [from src] f (sort (.list (java.io.File. ^String d))) :when (re-find #"^localversion.*(?<!~)$" f)] (slurp (str d "/" f))) (% config)) "\n")))
+        "include/generated/utsrelease.h" {:needs ["include/config/kernel.release"] :text #(genmake/release (at "Makefile") (str/trim (% "include/config/kernel.release")))}
+        "include/generated/uapi/linux/version.h" {:needs [] :text (fn [_] (apply genmake/version-code (at "Makefile") (take 3 @known)))}
+        ("init/utsversion-tmp.h" "include/generated/utsversion.h") build
+        "include/generated/compile.h" (when (and (said "USER") (said "HOST")) (of #(genmake/compiled (at "scripts/mkcompile_h") (% config) "x86_64" (said "USER") (said "HOST"))))
+        "drivers/tty/vt/consolemap_deftbl.c" {:needs [] :text (fn [_] (genmake/font-map (at "drivers/tty/vt/conmakehash.c") (at "drivers/tty/vt/cp437.uni")))}
+        ;; what comes made: scripts/Makefile.lib copies FILE_shipped to FILE
+        (when (.isFile (java.io.File. (str src "/" t "_shipped"))) {:needs [] :text (fn [_] (at (str t "_shipped")))})))))
+
+(defn doing
+  "arbace.asm.recorded's `own`: the command C of the file T by ours whole, or by turns: a piece none of ours does is the shell's, and named."
+  [opts env who-else]
+  (fn [t c]
+    (if-let [{f :text} ((:makes opts) t)] {:who "ours" :do (fn [] (write! (str (:to opts) "/" t) (f (fn [n] (slurp (str (:to opts) "/" n))))) nil)}
+    (when-let [ps (if (whole c) [c] (pieces c))]
+      (let [steps (mapv #(or (step opts %) [(who-else %) (fn [] (recorded/shell (:to opts) env %))]) ps)]
+        (when (some #(re-find #"\bour" %) (map first steps))
+          {:who (str/join " + " (distinct (keep first steps)))
+           :do (fn [] (some (fn [[who f]] (if (= who "ours") (locking opts (f)) (f))) steps))}))))))
+
+(declare who-else)
+(defn versioned
+  "OWN (`doing`'s, or one that copies), and behind it, for a unit whose symbols have versions (CONFIG_MODVERSIONS), what they are, put where make keeps its record of the unit, for modpost: arbace.asm.symver in place of the
+  kernel's genksyms. VERSIONS: the command make would do, of a file, \"\" of an object without any (modpost asks for the record of each), or nil; H, delayed: the headers' host for our preprocessor, or nil and the compiler makes the text."
+  [own versions to env h]
+  (fn [t c]
+    (let [{:keys [who] f :do :as s} (own t c)]
+      (if-let [v (versions t)]
+        (let [{:keys [object] file :to :as asked} (or (when (= v "") {:to (str/replace t #"[^/]+$" #(str "." % ".cmd"))}) (symver/command v) (recorded/refuse :versions (str "another way to the versions of " t ": " v)))]
+          {:who (or who (when-not s (who-else c)))
+           :do (fn [] (or (if f (f) (recorded/shell to env c))
+                          (try (write! (str to "/" file) (str "savedcmd_" t " := " c "\n\n" (when object (symver/of-command (when h @h) to asked (read! (str to "/" object)))))) nil
+                               (catch arbace.lang.ExceptionInfo e (if (:symver/refused (ex-data e)) (str "the versions of its symbols: " (ex-message e)) (throw e))))))})
+        s))))
+
+(defn- id-in "Where the build ID stands in the ELF file of the sections SECS: [OFFSET BYTES], or nil." [secs]
+  (first (for [{:keys [^bytes data align offset]} (filter #(= 7 (:type %)) secs) ; (SHT_NOTE)
+               :let [al (max 4 (long align)) up (fn [^long x] (* al (quot (+ x (dec al)) al)))]
+               at (loop [p 0 found nil]
+                    (if (or found (> (+ p 12) (alength data))) found
+                      (let [nz (gld/u data p 4) dz (gld/u data (+ p 4) 4) d (long (up (+ p 12 nz))) end (+ d dz)]
+                        (recur (long (up end)) (when (and (= 3 (gld/u data (+ p 8) 4)) (= 4 nz) (<= end (alength data)) (= "GNU" (String. data (int (+ p 12)) 3 "ISO-8859-1"))) [[(+ (long offset) d) dz]])))))]
+           at)))
+
+(defn- loaded "What a loader sees of the ELF file B, its build ID at [AT N] apart." [^bytes b [at n]]
+  (let [b (aclone b)] (java.util.Arrays/fill b (int at) (int (+ (long at) (long n))) (byte 0))
+    (vec (for [s (:sections (elf/read-object b)) :when (gld/on? (:flags s) elf/SHF_ALLOC)] (conj ((juxt :name :type :flags :addr :size) s) (vec (:data s)))))))
+
+(defn named-alike!
+  "Give the file OURS the build ID of THEIRS when a loader finds nothing else between them, and say whether it did. The ID is a digest of the debugging sections too, and those hold the directory of
+  the build: a vDSO made elsewhere has another one, and with it another C text of its image. Where anything loaded differs OURS keeps its own."
+  [ours theirs]
+  (let [a (read! ours) b (read! theirs) [x n :as i] (id-in (:sections (elf/read-object a))) [y m :as j] (id-in (:sections (elf/read-object b)))]
+    (boolean (when (and i j (= n m) (not (java.util.Arrays/equals (java.util.Arrays/copyOfRange a (int x) (int (+ (long x) (long n)))) (java.util.Arrays/copyOfRange b (int y) (int (+ (long y) (long m))))))
+                        (= (loaded a i) (loaded b j)))
+               (System/arraycopy b (int y) a (int x) (int n)) (write! ours a) true))))
+
+(defn identified "OWN, and behind a link of a shared object in TO that is ours, named-alike! to what COPIES, a build given or nil, has of it; TOLD of each that got its ID." [own to copies told]
+  (fn [t c]
+    (let [{:keys [who] f :do :as s} (own t c) theirs (when copies (java.io.File. (str copies "/" t)))]
+      (if (and f theirs (str/starts-with? (str who) "ours") (re-find #"^ld .*-shared .*--build-id" (str c)) (.isFile ^java.io.File theirs))
+        (assoc s :do (fn [] (or (f) (do (when (named-alike! (str to "/" t) (str theirs)) (told t)) nil))))
+        s))))
+
+(defn as-it-was
+  "Whether a file is what the build given has: a function of the file. It is when SAME? says so of its bytes; else when it is made there too, by a command ALIKE?, and each of its PARTS is as it was: two
+  linkers may write one join in two orders. A file without parts has only its bytes."
+  [same? alike? parts]
+  (fn was? [t] (boolean (or (same? t) (and (alike? t) (seq (parts t)) (every? was? (parts t)))))))
+
+(defn typed
+  "OWN, and behind it, in the build TO, for a module whose types the build puts into it (CONFIG_DEBUG_INFO_BTF_MODULES; TYPES? of a file), those of THEIRS, [TABLE] or [nil WHY], over the kernel's, BASE, delayed. A module without
+  any is told by NONE: the kernel takes it, and knows no types of it."
+  [own to types? theirs base none say]
+  (fn [t c]
+    (let [{:keys [who] f :do :as s} (own t c)]
+      (if-not (and f (types? t) (not= who "the record's, copied"))
+        s
+        (assoc s :do (fn [] (or (f) (let [[^bytes table why] (theirs t c)]
+                                      (if-not table (do (none t why) nil)
+                                              (try (doseq [n (vmlinux/module-types! (str to "/" t) table base)] (say (str t ": no type of the name " n))) nil
+                                                   (catch arbace.lang.ExceptionInfo e (if (or (:linux/refused (ex-data e)) (:btf/refused (ex-data e)) (:objcopy/refused (ex-data e))) (str "its types: " (ex-message e)) (throw e)))))))))))))
+
+(defn who-else "What the shell runs for the command C." [c]
+  (cond (re-find #"^\S*gcc .* -c " c) (if (re-find #"\.S\s*(;|$)" c) "gcc, as" "gcc") (re-find #"^\S*gcc .* -S " c) "gcc, a text" (re-find #"^\S*gcc " c) "gcc, host program" (re-find #"^sh " c) "script"
+        (re-find #"^(\./)?(arch|scripts|tools)/" c) "the build's program" :else "shell"))
+
+(defn without-modules
+  "The RECORDS of a build with modules as they'd be of the kernel alone: modpost asked of vmlinux.o, not of the modules' objects too, as scripts/Makefile.modpost asks when there are none.
+  Its C file, what the kernel exports, is the same one."
+  [records]
+  (if-let [c (when-not (records "vmlinux.symvers") (:command (records "Module.symvers")))]
+    (assoc records "vmlinux.symvers" {:command (-> c (str/replace " -T modules.order" "") (str/replace "-o Module.symvers" "-o vmlinux.symvers")) :listed (delay [])})
+    records))
+
+(defn last-link
+  "The files the last link of the build configured by the text AUTO (auto.conf) takes besides those every kernel's does: {:whole [...] :names [...] :btf [...]}."
+  [auto]
+  (let [on? (vmlinux/configured auto)]
+    {:whole (when (vmlinux/whole? on?) ["vmlinux.o"]) :names (when (on? "KALLSYMS") ["scripts/kallsyms"]) :btf (when (on? "DEBUG_INFO_BTF") [".tmp_vmlinux1.btf.o"])}))
+
+(defn- sized
+  "The command C, where `@size(FILE ...)@` stands for how many bytes files hold (arbace.asm.kmake), for the directory TO: kbuild's four bytes of it, the least first; 0 of a file that isn't there."
+  [to c]
+  (str/replace c #"@size\(([^)]*)\)@" (fn [[_ fs]] (let [n (reduce + 0 (map #(.length (java.io.File. (str to "/" %))) (str/split fs #"\s+")))] (str/join (for [i (range 4)] (format "\\\\%03o" (bit-and 255 (bit-shift-right (long n) (* 8 (long i)))))))))))
+
+(defn extra
+  "What the command of the file T needs or makes that neither its words nor its list say. The configuration's header is read by every compile, and kbuild takes it out of every
+  list: what a unit depends on are the options it names. MAKES (`makefiles`): the files make itself writes; ON? (`last-link`): what the kernel's last link takes."
+  [makes on? t]
+  (case t
+    "vmlinux.unstripped" {:needs (into ["vmlinux.a" ".vmlinux.export.o" "init/version-timestamp.o" "arch/x86/kernel/vmlinux.lds" "include/config/auto.conf"]
+                                       (mapcat on? [:whole :names :btf]))}
+    ".vmlinux.export.c" {:with "vmlinux.symvers"}
+    (if (re-find #"\.(o|s|lds)$" t) {:needs ["include/generated/autoconf.h"]} (when-let [{:keys [needs]} (makes t)] {:made needs}))))
+
+(defn- linked
+  "What of an object's bytes a link takes, the debugging sections aside: as' and ours are compressed or not, laid out one way or another."
+  [b]
+  (let [{:keys [sections symbols relocs]} (elf/canonical (elf/read-object b)) debug? #(re-find #"^\.debug_" (str %))]
+    ;; (9: SHT_REL, whose entries are among the relocations)
+    [(sort-by (juxt first str) (remove #(or (debug? (first %)) (= 9 (second %))) sections)) (sort-by str (remove #(debug? (nth % 4)) symbols)) (remove #(debug? (first %)) relocs)]))
+
+(defn alike-files?
+  "Whether the file T is the same to what is made of it, by its bytes A and B: an object by what a link takes of it, a linker's script but for its comments, blanks and line marks; any other byte for byte."
+  [^String t ^bytes a ^bytes b]
+  (or (java.util.Arrays/equals a b)
+      (cond (str/ends-with? t ".o") (and (> (alength a) 52) (> (alength b) 52) (= [127 69 76 70] (map #(aget a %) (range 4)) (map #(aget b %) (range 4))) (= (linked a) (linked b)))
+            (str/ends-with? t ".lds") (let [bare #(remove str/blank? (str/split (str/replace (String. ^bytes % "ISO-8859-1") #"(?m)/\*(?s:.*?)\*/|^#[^\n]*$" " ") #"\s+"))] (= (bare a) (bare b)))
+            :else false)))
+
+(defn unit-command
+  "The compile of the first unit of 64 bits among RECORDS, [[FILE {:command C}]...], whose source ends in .KIND (c, S)."
+  [records kind]
+  (some (fn [[_ {c :command}]] (when (and (re-find (re-pattern (str "^\\S*gcc .* -D__KERNEL__ .* -c -o \\S+ \\S+\\." kind "\\s*(;|$)")) (str c)) (not (re-find #" -m(16|32) " c))) (first (pieces c)))) records))
+
+(defn or-else "F, but where it refuses its work by an exception COPY is asked with that: true when it did the work, else the refusal stands." [f copy]
+  (fn [] (try (f) (catch arbace.lang.ExceptionInfo e (if (copy e) nil (throw e))))))
+
+(def gccs-copy "Who makes a C unit that --own-cc would compile, when --given has it as it was." "the record's, copied: gcc's own object, NOT compiled by ours")
+
+(defn given-or
+  "OWN, a function of a file and its command, with a build given: what isn't ours is that build's, COPIED, when THEIRS? says that all it is made of is as it was there; what ours REFUSED is too, and noted. A C unit that our
+  compiler was to make and that is copied all the same says so, gccs-copy: with the plain words nobody saw that it is gcc's. RUN runs a command of the build's own program."
+  [own {:keys [theirs? copied refused run]}]
+  (fn [t c]
+    (let [{:keys [who] :as s} (own t c) who (or who (when-not s (who-else c)))]
+      (cond (str/starts-with? (str who) "ours") (assoc s :do (or-else (:do s) (fn [e] (when (theirs? t c) (swap! refused assoc t (ex-message e)) (copied t) true))))
+            ;; modpost is run, for what it writes hangs on the units' versions, which are ours, not copied
+            (and (not (re-find #"(^|/)scripts/mod/modpost " (str c))) (theirs? t c)) {:who (if (str/starts-with? (str who) "our compiler") gccs-copy "the record's, copied") :do #(do (copied t) nil)}
+            (and s (re-find #"^(gcc's cc1, our assembler|our compiler)( \+ ours)?$" (str who))) s ; (--own-as, --own-cc)
+            (= who "the build's program") (or s {:who who :do #(run c)})
+            :else {:who who :do #(str "what it is made of changed, and --given has no " who)}))))
+
+(defn not-compiled
+  "The files of DONE, [[FILE WHO] ...], and of the lines SAID of the runs before this one, that are gcc's though --own-cc was asked, in order: nothing else at the end names them."
+  [done said]
+  (sort (distinct (concat (for [[t w] done :when (str/starts-with? (str w) gccs-copy)] t)
+                          (keep (fn [l] (let [[_ w t] (re-matches #"\[\d+/\d+\] ([^\t]*)\t(\S+)" l)] (when (str/starts-with? (str w) gccs-copy) t))) said)))))
+
+(defn same-configuration? "Whether the builds in A and B have the same .config." [a b]
+  (let [[x y] (map #(java.io.File. (str % "/.config")) [a b])] (boolean (and (.isFile ^java.io.File x) (.isFile ^java.io.File y) (java.util.Arrays/equals (read! (str x)) (read! (str y)))))))
+
+(defn whole-still
+  "What of a build begun before is still whole. NEEDS: the graph's. SAID: the lines its runs said, [n/m] WHO TAB FILE, or nil when all of it is said to be whole. ANEW: files put there by hand since. OLD?: whether a file isn't as it would be made now.
+  {:made #{FILE...}, what needn't be made again; :said the lines that still hold, for the run after this one}. What is made of a file that is put there anew or made anew isn't whole, whatever was said of it."
+  [needs said anew old?]
+  (let [file #(second (re-matches #"\[\d+/\d+\] [^\t]*\t(\S+)" %)) had (if said (into #{} (comp (keep file) (filter needs)) said) (set (keys needs))) anew (set anew) had (into had anew)
+        gone (into (reduce disj (recorded/behind needs anew) anew) (recorded/behind needs (filter old? (reduce disj had anew)))) made (reduce disj had gone) named (into #{} (keep file) said)]
+    {:made made :said (concat (filter #(some-> (file %) made) said) (for [f (sort made) :when (not (named f))] (str "[0/0] there before\t" f)))}))
+
+(defn run
+  "RECORD OUT SRC [--make=VAR=VALUE]... [--jobs=N] [--objects=DIR] [--build-id=ID] [--xz=EXE] [--goal=FILE,...] [--no-debug] [--own-as] [--own-cc [--cc-with=FILE]] [--seconds=N] [--keep-going] [--programs[=DIR] --ci=EXE] [--only-ours] [--given] [--changed=FILE,...] [--resume=LOG] [--dry [--each]]: the goals, bzImage when none is said, made in OUT.
+  RECORD `-`: no build by make came before: the commands are those the makefiles of SRC say for OUT/.config and the variables --make gives (arbace.asm.kmake), with the answers of the compiler in asm/kbuild/answers.edn;
+  --given=BUILD then names a build of the same SRC whose files are copied where they are made of the same by the same command.
+  0, or 1 when a file couldn't be made, or 3 when --seconds were over before all was made (no file is begun after them); what is refused before anything is made is thrown."
+  [record to src & args]
+  (let [walked? (= record "-") from (if walked? to record) home (str (first (str/split (or (System/getenv "ARBACE_PATH") ".") #":")))
+        opt (fn [k] (some #(when (str/starts-with? % (str "--" k "=")) (subs % (+ 3 (count k)))) args)) flag #(some #{(str "--" %)} args)
+        was (if walked? src (str (.toRealPath (.toPath (java.io.File. (str from "/source"))) (make-array java.nio.file.LinkOption 0))))
+        as #(-> (if walked? (sized to %) (str/replace % from to)) (str/replace was src))
+        said #(let [v (System/getenv (str "KBUILD_BUILD_" %))] (when-not (str/blank? v) v)) rules (makefiles src "x86") texts (written src from "x86" said) makes #(or (texts %) (rules %))
+        auto (if walked? ((:text (makes "include/config/auto.conf")) #(slurp (str to "/" %))) (let [f (java.io.File. (str from "/include/config/auto.conf"))] (if (.isFile f) (slurp f) "")))
+        extra (partial extra makes (last-link auto))
+        goals (str/split (or (opt "goal") "arch/x86/boot/bzImage") #",") modules (filterv #(str/ends-with? % ".ko") goals)
+        ;; the image by one make, the modules by the next, as they are asked of make
+        walk (delay (let [given {:src src :out to :config (slurp (str to "/.config")) :table (read-string (slurp (str home "/asm/kbuild/answers.edn")))
+                                 :vars (into {} (for [a args :let [[_ n v] (re-matches #"--make=(\w+)=(.*)" a)] :when n] [n v]))
+                                 :env (into {"LC_ALL" "C"} (for [n ["VERSION" "TIMESTAMP" "USER" "HOST"] :let [v (said n)] :when v] [(str "KBUILD_BUILD_" n) v]))}]
+                      (reduce (fn [w g] (kmake/kernel (assoc given :goals g :from w))) nil (cond-> [["bzImage"]] (seq modules) (conj modules)))))
+        records (delay (if walked? (kmake/records @walk makes) (without-modules (recorded/read-build from))))
+        ;; a script has what the makefiles export (XZ, say); of a record that isn't known
+        env (merge (when walked? (:env @walk)) {"srctree" src "objtree" "." "SRCARCH" "x86" "KCONFIG_CONFIG" ".config" "LC_ALL" "C"})
+        xz (when-let [x (opt "xz")] (fn [a b] (or (recorded/start to env [x] a (str b ".tmp")) (do (linux/-main "payload" (str b ".tmp") a b) (.delete (java.io.File. (str b ".tmp"))) nil))))
+        ;; the options of a unit of the kernel's own: none of 16 or 32 bits, as the boot's and a vDSO's first ones are
+        unit #(as (or (unit-command (sort-by key @records) %) (recorded/refuse :missing (str "a unit of " % ", for its options"))))
+        assembler (partial unit "S") compiler (partial unit "c")
+        programs (when-let [d (or (opt "programs") (when (flag "programs") (str to "/.kernel-build.programs")))]
+                   [d (or (opt "ci") (recorded/refuse :missing "--programs without --ci"))
+                    (when (flag "programs") (fn [c nodes] (host-program! home to src env c #(some-> (:command (@records %)) as) nodes)))])
+        opts {:to to :env env :own-as? (flag "own-as") :own-cc? (flag "own-cc") :cc-with (some-> (opt "cc-with") asked-of) :programs programs :makes makes :no-debug? (flag "no-debug") :assembler assembler :compiler compiler :src src :objects (opt "objects") :build-id (some-> (opt "build-id") (->> (str "--build-id="))) :xz xz :host (delay (host/load-host (str home "/test/c/host")))}
+        count-by #(sort-by (comp - val) (frequencies %))
+        ;; (a program that ci runs needs none of its objects: those compiled for the host, not for the kernel)
+        host-program? (memoize (fn [t] (and programs (let [c (str (:command (@records t)))] (and (re-find #"^\S*gcc .* -o " c) (not (re-find #" (-[cSE]|-D__KERNEL__) " c)))))))
+        ;; (what those objects read of the build, made here with the program, stands before the program)
+        extra (fn [t] (let [x (extra t)]
+                        (if-not (and (flag "programs") (host-program? t)) x
+                                (update x :needs concat (mapcat #(let [r (@records %)] (concat (some-> (:listed r) deref) (recorded/words (:command r)))) (:objects (host-program (:command (@records t)) #(:command (@records %)))))))))
+        host-object? (memoize (fn [t] (and programs (str/ends-with? t ".o") (let [c (str (:command (@records t)))] (and (re-find #"^\S*gcc .* -c " c) (not (str/includes? c "-D__KERNEL__")))))))
+        not-needed? #(or (re-find #"(^|/)tools/objtool/" %) (host-object? %))
+        graph (delay (recorded/graph from @records goals extra not-needed?))
+        ;; --given: what isn't ours is the record's, copied, when all it is made of is as it was there; else the build's own program makes it, and what only gcc or a script could is refused
+        copies (if walked? (opt "given") (when (flag "given") from)) whole (fn [d t] (let [b (read! (str d "/" t))] (write! (str to "/" t) b) (when (.canExecute (java.io.File. (str d "/" t))) (.setExecutable (java.io.File. (str to "/" t)) true))))
+        ;; the types of the kernel (BTF), which pahole makes, are that build's (KH-D6); where this link has the variables, and the numbers in .BTF_ids, are ours
+        ;; the types of a kernel of another configuration are another kernel's
+        _ (when (and walked? copies (not (flag "dry")))
+            (doseq [t (:btf (last-link auto)) :when (.isFile (java.io.File. (str copies "/" t)))]
+              (if (same-configuration? copies to) (do (whole copies t) (println (str "given: " t ", as " copies " has it"))) (println (str "not given: " t ": " copies " has another configuration, and so other types")))))
+        same? (fn [t] (let [f #(java.io.File. (str % "/" t))] (or (not (.isFile ^java.io.File (f copies))) (and (.isFile ^java.io.File (f to)) (alike-files? t (read! (str copies "/" t)) (read! (str to "/" t)))))))
+        ;; the build --given names says how it made a file: by another command it is another file
+        theirs (delay (if walked? (recorded/read-build copies) {})) alike? (fn [t c] (let [o (:command (@theirs t))] (or (nil? o) (= (str/trim (as (str/replace o copies to))) (str/trim c)))))
+        ;; the source tree, by the names the given build has for it; whether a file is as its sources are now (recorded/touched), one that build made (its own time) or MADE, another
+        trees (delay (let [f (java.io.File. (str (or copies from src) "/source"))] (distinct (concat (when (.exists f) [(.getCanonicalPath f) (str (java.nio.file.Files/readSymbolicLink (.toPath f)))]) [src]))))
+        source-of (fn [lists made t c] (recorded/touched {:lists (remove nil? lists) :was @trees :src src :made made} t c))
+        as-its-sources? (memoize (fn [t] (let [c (some-> (:command (@records t)) as)]
+                                           ;; (a compile that build kept no record of: nobody knows which headers it read)
+                                           (and (or (not (re-find #"^\S*(gcc|g\+\+|cc) .*-[cSE] " (str c))) (.isFile (java.io.File. (str copies "/" (recorded/record-path t)))))
+                                                (nil? (source-of [copies] (java.io.File. (str copies "/" t)) t c))))))
+        ;; what a file is made of: all that stands before it, or, where that build's compiler left a list, what it read of it
+        of (fn [t] (let [ds (get (:needs @graph) t)] (if-let [l (seq (some-> (:listed (@theirs t)) deref))] (filter (into (set (:needs (extra t))) (map #(recorded/plain copies %)) l) ds) ds)))
+        ;; what a command makes beside its own file comes with it when that is copied
+        beside (delay (reduce (fn [m t] (if-let [w (or (:with (extra t)) (:with (@records t)))] (update m w conj t) m)) {} (keys (:needs @graph))))
+        ;; an object of --objects is of the record's sources: where the unit reads something that isn't as it was there, or was compiled from another text or by another command, it is another unit's
+        stale? (memoize (fn [t] (when-let [r (by-record (opt "objects") t)]
+                                  (let [c (as (str (:command (@records t))))
+                                        why (cond (r "refused") (str "it was refused: " (r "refused")) (not (every? same? (get (:needs @graph) t))) "what the unit reads of the build isn't as it was there"
+                                                  (and (r "command") (not= (r "command") (command-digest c to src))) "it was compiled by another command"
+                                                  :else (when-let [s (source-of [copies (when-not walked? from)] (java.io.File. (str (opt "objects") "/" t ".by")) t c)] (str s " was changed since")))]
+                                    (when why (println (str "not taken from --objects: " t ": " why))) why))))
+        opts (cond-> opts (flag "programs") (assoc :program? host-program?))
+        fresh (doing (dissoc opts :objects) env who-else)
+        ;; what ours refuses when it is to make it is the record's too, and named with the reason at the end; without --given the build stops there
+        refused (atom (sorted-map)) theirs? (fn [t c] (and (.isFile (java.io.File. (str copies "/" t))) (alike? t c) (every? same? (of t)) (as-its-sources? t))) copied (fn [t] (doseq [f (cons t (@beside t))] (whole copies f)))
+        given (fn [own] (let [own (fn [t c] ((if (stale? t) fresh own) t c))]
+                          (if-not copies own (given-or own {:theirs? theirs? :copied copied :refused refused :run #(recorded/shell to env %)}))))
+        versions? (delay (boolean (some (comp :versions val) @records)))
+        ;; a module's types are the given build's, when all it is made of is as it was there (KH-D6); ours from the C text (arbace.c.btf) take minutes a unit, and aren't asked for here
+        untyped (atom (sorted-map)) table (str to "/.tmp_vmlinux1.btf.o")
+        types-of (fn [t c] (let [b (when (and copies (.isFile (java.io.File. (str copies "/" t)))) (btf/section (str copies "/" t) ".BTF"))]
+                             (cond (not (.isFile (java.io.File. ^String table))) [nil "no table of the kernel's types"] (nil? copies) [nil "no build given that has them"] (nil? b) [nil "the build given has none"]
+                                   ;; (the kernel is among a module's parts for its table of types alone, which is the given build's: its file has no debugging sections here)
+                                   (and (alike? t c) (as-its-sources? t) (every? (as-it-was same? #(when-let [c (:command (@records %))] (and (@theirs %) (alike? % (as c)) (as-its-sources? %))) of) (remove #{"vmlinux"} (of t)))) [b]
+                                   :else [nil "what it is made of isn't as it was where they come from"])))
+        ;; --changed: these files are put there anew; what is made of them is made again. --resume=LOG: what the runs before made whole. A file made before one of its sources was written isn't, nor what was made of a given one that
+        ;; is there cut off. The names stand in OUT/.kernel-build.changed until LOG says no more of what is made of them that it is whole: a run cut short in between is told of them by that
+        _ (doseq [t (sort (:files (meta (:cc-with opts)))) :when (not (contains? (:needs @graph) t))] (recorded/refuse :cc-with (str t ": the build makes no such file")))
+        _ (doseq [t (:planted (meta (:cc-with opts)))] (println (str "PLANTED: " t " is compiled with a fault, by --cc-with")))
+        dry? (flag "dry") waiting (java.io.File. (str to "/.kernel-build.changed")) lines #(if (.isFile (java.io.File. (str %))) (remove str/blank? (str/split-lines (slurp %))) [])
+        begun? (or (opt "changed") (opt "resume"))
+        anew (when begun? (let [fs (distinct (concat (some-> (opt "changed") (str/split #",")) (lines waiting))) no (remove #(contains? (:needs @graph) %) fs)]
+                            (when (seq no) (when-not dry? (spit waiting (str/join (map #(str % "\n") (remove (set no) fs))))) (recorded/refuse :missing (str "--changed=" (first no) ": no file this build makes")))
+                            (when-not dry? (spit waiting (str/join (map #(str % "\n") fs))) (doseq [f fs] (.setLastModified (java.io.File. (str to "/" f)) (System/currentTimeMillis))))
+                            fs))
+        cut (when (and begun? (not walked?)) (vec (for [t (:given @graph) :let [a (java.io.File. (str from "/" t)) b (java.io.File. (str to "/" t))] :when (and (.isFile b) (not (java.util.Arrays/equals (read! (str a)) (read! (str b)))))] t)))
+        made (when begun?
+               (let [old (atom (sorted-map)) needs (:needs @graph)
+                     {:keys [made said]} (whole-still needs (when-let [l (opt "resume")] (lines l)) anew
+                                                      (fn [t] (or (some (set cut) (needs t))
+                                                                  (when-let [c (:command (@records t))] (let [f (java.io.File. (str to "/" t))] (when (.isFile f) (when-let [s (source-of [copies (when-not walked? from) to] f t (as c))] (swap! old assoc t s))))))))]
+                 (doseq [[t s] @old] (println (str "made again: " t ": " s " was changed since")))
+                 (when-not dry?
+                   (doseq [t cut] (println (str "given again: " t ": it wasn't the recorded build's")) (recorded/copy! (java.io.File. (str from "/" t)) (java.io.File. (str to "/" t))))
+                   (when-let [l (opt "resume")]
+                     (spit (str l ".part") (str/join (map #(str % "\n") said))) (recorded/copy! (java.io.File. (str l ".part")) (java.io.File. (str l))) (spit waiting "")))
+                 made))
+        ;; who would make what, nothing run
+        would (delay (let [r @records needs (:needs @graph) own (doing opts env who-else)] (vec (for [t (recorded/order needs)] [t (if-let [c (some-> (:command (r t)) as)] (or (:who (own t c)) (who-else c)) (if (:made (extra t)) "ours" "with another"))]))))
+        ;; --only-ours: what another's program would make is refused before anything is made, and a program that isn't ours is not started, whoever asks for it
+        _ (when (flag "only-ours")
+            (when (or (opt "given") (flag "given") (not walked?)) (recorded/refuse :foreign "--only-ours, and a build of another's compiler to copy from"))
+            (when-let [ts (seq (for [[t w] @would :when (not (every? #(re-find #"^(ours\b|our compiler$|with another$)" %) (str/split w #" \+ ")))] (str t " (" w ")")))]
+              (recorded/refuse :foreign (str (count ts) " files that no program of ours makes: " (str/join ", " ts))))
+            (reset! recorded/only (atom (into {} (for [p [(opt "ci") (opt "xz") (when (flag "programs") (this-program))] :when p] [p 0])))))
+        end (try
+              (if (flag "dry")
+                (let [whos @would {:keys [given]} @graph]
+                  (when (flag "each") (doseq [[t w] whos] (println (str w "\t" t))))
+                  (doseq [[w n] (count-by (map second whos))] (println (format "%5d  %s" n w)))
+                  (doseq [g (sort given)] (println "given " g)) 0)
+                (let [{:keys [done given there failed why who left late failures]}
+                      (recorded/build {:keep-going (flag "keep-going") :told (fn [t who why] (println (str "not made: " t " (" who "): " why)) (flush)) :until (some-> (opt "seconds") Long/parseLong (* 1000) (+ (System/currentTimeMillis))) :from from :records @records :to to :goal goals :made made :as as :own (-> (versioned (given (doing opts env who-else)) #(or (some-> (:versions (@records %)) as) (when (and @versions? (str/ends-with? % ".o")) "")) to env (when (flag "own-cc") (:host opts))) (typed to #(:types (@records %)) types-of (delay (btf/read-any table)) #(swap! untyped assoc %1 %2) #(println %)) (identified to copies #(println (str "build ID: " % " has the given build's, whose loaded bytes are the same")))) :who-else who-else :env env :jobs (Long/parseLong (or (opt "jobs") "4")) :extra extra
+                                       :not-needed? not-needed? :say (fn [t who i n] (println (str "[" i "/" n "] " (or who "-") "\t" t)) (flush))})]
+                  (cond failed (do (println (str "kernel-build: " failed " (" who "): " why)) 1)
+                      (and left (not late))
+                      (do (println (str "kernel-build: " (count failures) " files could not be made, and " (- (long left) (count failures)) " that need them:")) (doseq [[t who why] (sort failures)] (println (str "  " t " (" who "): " why))) 1)
+                      left (do (println (str "kernel-build: its time is over, " left " files are still to be made: --resume goes on")) 3)
+                      :else
+                      (do (doseq [[w n] (count-by (map (fn [[t w]] (if (@refused t) "the record's, copied, for ours refused" w)) done))] (println (format "%5d  %s" n (or w "with another"))))
+                          (when-let [ts (seq (not-compiled done (some-> (opt "resume") slurp str/split-lines)))]
+                            (println (str "NOT COMPILED BY OURS though --own-cc was asked: " (count ts) " C unit(s), gcc's objects copied from --given: " (str/join " " ts))))
+                          (doseq [[t why] @refused] (println (str "refused by ours: " t ": " why))) (doseq [[t why] @untyped] (println (str "without types: " t ": " why))) (when (seq there) (println (format "%5d  %s" (count there) (if made "there from the run begun before: given to it, or the configuration's" "the configuration's, by its own program"))))
+                          (when-not walked? (println (format "%5d  given: make wrote them, taken from the recorded build" (count given)))) 0))))
+              (catch arbace.lang.ExceptionInfo e (println (str "kernel-build: " (ex-message e))) 1))]
+    ;; what this run started, a line a program: how often, its digest, its path
+    (when-let [a @recorded/only]
+      (with-open [w (java.io.FileWriter. (str to "/.kernel-build.started") true)]
+        (doseq [[p n] (sort @a) :when (pos? (long n))] (.write w (str n "\t" (str/join (map #(format "%02x" (bit-and 255 (long %))) (.digest (java.security.MessageDigest/getInstance "SHA-256") (read! p)))) "\t" p "\n")))))
+    (flush) end))
+
+(defn -main "`run` as a program." [& args]
+  (let [end (try (apply run args) (catch arbace.lang.ExceptionInfo e (println (str "kernel-build: " (ex-message e))) 1))] (flush) (shutdown-agents) (System/exit end)))

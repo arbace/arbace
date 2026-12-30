@@ -34,7 +34,7 @@ lines() { grep -c 'pass store' "$1.out"; }
 
 plan "$t/p1" "$t/nostore" || no "1. the plan failed: $(head -5 "$t/p1.out")"
 if [ "$(lines "$t/p1")" = 1 ] && grep -qF "the pass store $t/nostore is absent: every step plans as never passed" "$t/p1.out" \
-   && grep -q 'core1 .*never passed' "$t/p1.out" && sed -n 2p "$t/p1.out" | grep -q '^   the pass store '; then
+   && grep -q 'core1 .*never passed' "$t/p1.out" && grep -q '^   the pass store ' <<< "$(sed -n 2p "$t/p1.out")"; then
   ok "1. a store that does not exist: said once, right under the header, the step says never passed"
 else no "1. absent: $(head -5 "$t/p1.out")"; fi
 mkdir -p "$t/empty"; plan "$t/p2" "$t/empty"

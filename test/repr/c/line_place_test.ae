@@ -1,0 +1,35 @@
+(ns repr.c.line-place-test
+  "kspeed-1226: a line directive among C's tokens (`#line N`, gcc -E's `# N \"FILE\"`) says where the lines after it stand and is no part of the
+  tree: ci's read (arbace.repr.c.convert/*include-inside*) of test/repr/c/line-place/a.i is the read of the same text without its line
+  directives, the forms' lines aside. The text levels' read, which is printed, keeps each one that stands between statements. The mutant
+  (*fault* \"line-place\") must differ: a branch with a line directive before its only statement was a block."
+  (:require [arbace.repr.c :as rc]
+            [arbace.repr.c.convert :as convert]
+            [arbace.repr.c.host :as host]
+            [arbace.string :as str])
+  (:import (java.io File)))
+
+(defn- shown "The forms with their metadata but the lines, as text."
+  [forms]
+  (letfn [(strip [x]
+            (let [y (cond (seq? x) (apply list (map strip x)) (vector? x) (mapv strip x) (map? x) (into {} (map (fn [[k v]] [(strip k) (strip v)]) x)) :else x)
+                  m (not-empty (dissoc (meta x) :line :c/line))]
+              (if (instance? arbace.lang.IObj y) (with-meta y (when m (strip m))) y)))]
+    (binding [*print-meta* true] (mapv #(pr-str (strip %)) forms))))
+
+(defn -main [& [^String root ^String dir]]
+  (.mkdirs (File. dir))
+  (let [text (slurp (str root "/test/repr/c/line-place/a.i"))
+        _ (spit (str dir "/a.i") text)
+        _ (spit (str dir "/b.i") (str (str/join "\n" (remove #(re-find #"^#" %) (str/split-lines text))) "\n"))
+        h (host/load-host (str root "/test/c/host"))
+        fc (host/file-config ["-std=gnu23"] "gnu23")
+        read (fn [f] (let [r (rc/read-c (host/config h fc dir) fc f false)] (or (:forms r) (throw (ex-info (pr-str (dissoc r :forms)) {})))))
+        [a b] (binding [convert/*include-inside* true] [(shown (read "a.i")) (shown (read "b.i"))])
+        mutant (binding [convert/*include-inside* true convert/*fault* "line-place"] (shown (read "a.i")))
+        kept (count (re-seq #"c/directive" (str/join "\n" (shown (read "a.i")))))
+        row [(= a b) (= mutant b) kept]]
+    (println (str "line-place-test: the read without the line directives, the mutant's, the text level's directives: " (pr-str row)))
+    (when-not (= a b) (doseq [[x y] (map vector a b) :when (not= x y)] (println x) (println y)))
+    (shutdown-agents)
+    (System/exit (if (and (= a b) (not= mutant b) (pos? (long kept))) 0 1))))

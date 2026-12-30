@@ -1,0 +1,236 @@
+(in-ns 'go.arbace.x86mdriver) (go/file "x87_linux_amd64.go" :imports [
+
+
+    ^{:line 4} [bytes "bytes"]
+    ^{:line 5} [binary "encoding/binary"]
+    ^{:line 6} [fmt "fmt"]
+    ^{:line 7} [io "io"]
+    ^{:line 8} [rand "math/rand/v2"]
+    ^{:line 9} [runtime "runtime"]
+    ^{:line 10} [strings "strings"]
+
+    ^{:line 12} [x86i "arbace/x86i"]
+    ^{:line 13} [x86m "arbace/x86m"]])
+
+
+;; The x87 beside this host's processor (x86m x87): every instruction of the opcodes d8 to df, on numbers drawn from a seed, among them each kind that
+;; the arithmetic tells apart. One small program does the work on both machines: a case's whole state restored, the flags set, the
+;; instruction, the flags and the whole state stored. What it leaves is compared byte for byte.
+
+(go/const
+  ^{:line 21} [^{:val 2048} caseSize 2048] ; a case: the state before at 0, after at 512, the memory operand at 1024, the flags before at 1056, after at 1064
+  ^{:line 22} [^{:val 64} caseBatch 64]
+  ^{:line 23} [^{:val 2097152} casesAt 0x200000]
+  ^{:line 24} [^{:val 1048576} x87Code 0x100000])
+
+
+(go/type real80 (struct
+    ^{:line 28 :tag uint16} se
+    ^{:line 29 :tag uint64} m))
+
+
+
+(go/var ^{:doc "specials stand at the edges: of the format and the two narrower ones, of the integers, of what is a number at all.\n"} specials (lit (slice real80) (lit _ 0 0) (lit _ 0 1) (lit _ 0 (- (<< 1 63) 1)) (lit _ 0 (<< 1 63)) (lit _ 0 (+ (<< 1 62) 5)) (lit _ 1 (<< 1 63)) (lit _ 1 (bit-not (conv uint64 0))) (lit _ 2 (<< 1 63)) (lit _ 0x7ffe (bit-not (conv uint64 0))) (lit _ 0x7ffe (<< 1 63)) (lit _ 0x7ffd (bit-not (conv uint64 0)))
+    (lit _ 0x7fff (<< 1 63)) (lit _ 0x7fff (bit-or (<< 1 63) 1)) (lit _ 0x7fff (<< 3 62)) (lit _ 0x7fff (bit-or (<< 3 62) 7)) (lit _ 0x7fff 0) (lit _ 0x7fff 5) (lit _ 5 77)
+    (lit _ 0x3fff (<< 1 63)) (lit _ 0x3fff (bit-or (<< 1 63) 1)) (lit _ 0x3ffe (<< 1 63)) (lit _ 0x3ffe (bit-not (conv uint64 0))) (lit _ 0x3ffe (bit-or (<< 1 63) 1)) (lit _ 0x4000 (<< 1 63)) (lit _ 0x4000 (<< 0xa 60)) (lit _ 0x400e (<< 0xc 60)) (lit _ 0x4010 (<< 1 63))
+    (lit _ 0x403e (<< 1 63)) (lit _ 0x403e (bit-not (conv uint64 0))) (lit _ 0x403d (bit-not (conv uint64 0))) (lit _ 0x403f (<< 1 63)) (lit _ 0x401e (<< 1 63)) (lit _ 0x401d (<< 0xffffffff 32)) (lit _ 0x401d 0xffffffff80000000) (lit _ 0x400e (<< 1 63)) (lit _ 0x400d (<< 0xffff 48))
+    (lit _ 0x3f81 (<< 1 63)) (lit _ 0x3f80 (bit-not (conv uint64 0))) (lit _ 0x3f6a (<< 1 63)) (lit _ 0x3f69 (<< 1 63)) (lit _ 0x3f69 (bit-or (<< 1 63) 1)) (lit _ 0x407e (<< 0xffffff 40)) (lit _ 0x407e (<< 0xffffff8 36))
+    (lit _ 0x3c01 (<< 1 63)) (lit _ 0x3c00 0xfffffffffffff800) (lit _ 0x3c00 0xfffffffffffffc00) (lit _ 0x3bcd (<< 1 63)) (lit _ 0x3bcc (bit-or (<< 1 63) 1)) (lit _ 0x43fe 0xfffffffffffff800) (lit _ 0x43fe 0xfffffffffffffc00)))
+
+^{:go/end 55} (go/func drawn ^real80 [^{:tag (* rand/Rand)} r]
+  (let [x (aget specials (.IntN r (len specials)))]
+    (switch (.IntN r 8)
+      (case [3] ; any bits, a few of them no number
+        (set! x (lit real80 (conv uint16 (.Uint32 r)) (bit-or (.Uint64 r) (<< (conv uint64 (min (.IntN r 8) 1)) 63)))))
+      (case [4]
+        (set! x (lit real80 (conv uint16 (- (+ 0x3fff (.IntN r 140)) 70)) (bit-or (<< 1 63) (.Uint64 r)))))
+      (case [5] ; few bits: exact results, and ties
+        (set! x (lit real80 (conv uint16 (- (+ 0x3fff (.IntN r 20)) 6)) (bit-or (<< 1 63) (bit-and-not (.Uint64 r) (- ^uint64 (<< 1 (+ 40 (.IntN r 23))) 1))))))
+      (case [6] ; near a format's end
+        (set! x (lit real80 (conv uint16 (+ (aget (lit (slice int) 0 1 40 0x3f81 0x3f6a 0x3c01 0x3bcd 0x407e 0x43fe 0x7fe0) (.IntN r 10)) (.IntN r 30))) (bit-or (<< 1 63) (<< (>> (.Uint64 r) (.IntN r 64)) (.IntN r 64))))))
+      (case [7]
+        (set! x (lit real80 0 (>> (.Uint64 r) (.IntN r 64))))))
+
+    (lit real80 (bit-xor (.-se x) (<< (conv uint16 (.IntN r 2)) 15)) (.-m x))))
+
+
+
+^{:go/end 88} (go/func operand "operand is what lies in memory: 32 bytes, whose first are a number of the instruction's format or any.\n" [^{:tag (* rand/Rand)} r ^byte op] :results [^{:tag (array 32 byte)} b]
+  (let [le binary/LittleEndian]
+    (for [i 0] (< i 32) (set! i + 8)
+      (.PutUint64 le (subslice b i) (.Uint64 r)))
+
+    (let [(values x whole) (values (drawn r) (conv uint64 (>> (conv int64 (.Uint64 r)) (.IntN r 64))))
+        ^{:line 64} kind (.IntN r 4)]
+      (switch
+        (case [(== kind 0)])
+        (case [(and (>= op 0xda) (== (bit-and op 1) 0) (!= op 0xdc)) (== op 0xdf) (and (== op 0xdb) (== kind 1))]
+          (.PutUint64 le (subslice b) whole))
+        (case [(== op 0xdb)]
+          (.PutUint64 le (subslice b) (.-m x))
+          (.PutUint16 le (subslice b 8) (.-se x)))
+        (default ; x's bits in 4 bytes or 8, its exponent brought into the format, or to its ends
+          (let [(values fb most) (values 23 255)]
+            (when (>= op 0xdc)
+              (set! (values fb most) (values 52 2047)))
+
+            (let [e (+ (- (conv int (bit-and (.-se x) 0x7fff)) 0x3fff) (>> most 1))]
+              (when (== (bit-and (.-se x) 0x7fff) 0x7fff)
+                (set! e most))
+
+              (let [v (bit-or (<< (conv uint64 (min (max e 0) most)) fb) (>> (<< (.-m x) 1) (- 64 fb)))]
+                (when (!= (>> (.-se x) 15) 0)
+                  (set! v bit-or (<< (conv uint64 (+ most 1)) fb)))
+
+                (.PutUint64 le (subslice b) v))))))
+
+      ^{:line 87} b)))
+
+
+
+
+^{:go/end 126} (go/func draw "draw writes a case: the control word's precision and rounding any, every exception masked; the status word any, the top too; the registers\nfull, empty by their tags, or with room for one more.\n" [^{:tag (* rand/Rand)} r ^{:tag (slice byte)} b ^byte op ^byte rm]
+  (let [le binary/LittleEndian]
+    (clear b)
+    (.PutUint16 le b (bit-or (<< (conv uint16 (.IntN r 16)) 8) 0x7f))
+    (let [(values sw tags) (values (bit-and (conv uint16 (.Uint32 r)) 0x7f7f) (conv byte 0xff))]
+      (switch (.IntN r 8)
+        (case [0 1]
+          (set! tags (conv byte (.Uint32 r))))
+        (case [2 3 4]
+          (set! (values sw tags) (values (bit-and-not sw (<< 7 11)) 0x7f))))
+
+      (.PutUint16 le (subslice b 2) sw)
+      (aset b 4 tags)
+      (.PutUint32 le (subslice b 24) 0x1f80)
+      (let [^{:tag (array 8 real80)} x (zero (array 8 real80))]
+        (range [i x]
+          (aset x i (drawn r)))
+
+        (switch (.IntN r 6)
+          (case [0]
+            (aset x 1 (lit real80 (bit-xor (.-se (aget x 0)) (<< (conv uint16 (.IntN r 2)) 15)) (.-m (aget x 0)))))
+          (case [1 2]
+            (set! (.-se (aget x 1)) (+ (.-se (aget x 0)) (conv uint16 (- (.IntN r 140) 70))))))
+
+        (range [i v x]
+          (.PutUint64 le (subslice b (+ 32 (* 16 i))) (.-m v))
+          (.PutUint16 le (subslice b (+ 40 (* 16 i))) (.-se v)))
+
+        (let [m (operand r op)]
+          (when (and (== op 0xd9) ^:go/paren (or (== (>> rm 3) 4) (== (>> rm 3) 5))) ; a control word to load
+            (set! (aget m 0) bit-or 63))
+
+          (copy (subslice b 1024) (subslice m))
+          (.PutUint64 le (subslice b 1056) (bit-or 2 (bit-and (.Uint64 r) 0x8d5))))))))
+
+
+
+^{:go/end 237} (go/func x87Judge "x87Judge runs cases cases of each instruction, printing the first differences; inject is the instruction whose result x86i's is spoilt for once.\n" [^io/Writer w ^{:tag (slice x86m/CpuidRow)} cpuid ^int cases ^uint64 seed ^string inject] :results [bool error]
+  (runtime/LockOSThread)
+  (defer (runtime/UnlockOSThread))
+  (let [le binary/LittleEndian
+      ^{:line 133} m (x86m/New (lit x86m/Config :MemMiB 8 :TSCkHz 1000000 :Cpuid cpuid))]
+    (when [err (.Boot m (lit x86m/Entry :At x87Code) "" nil)] (!= err nil)
+      (return false err))
+
+    (let [c (.-CPU m)]
+      (set! (.-CR4 (.-Sys c)) bit-or 0x600) ; fxsave has the vector registers, so that its area is whole
+      (let [(values v err) (newVcpu m)]
+        (when (!= err nil)
+          (return false err))
+
+        (let [r (rand/New (rand/NewPCG seed 87))
+            ^{:line 144 :tag (slice string)} refused (zero (slice string))
+            (values insns none done bad) (values 0 0 0 0)]
+          (for [op 0xd8] (<= op 0xdf) (inc! op)
+            (for [rm 0] (< rm 256) (inc! rm)
+              (let [mem (< rm 0xc0)]
+                (when (and mem (!= (bit-and rm 0xc7) 0x07)) ; the operand at rdi is the only one
+                  (continue))
+
+                (let [code (lit (slice byte) 0x0f 0xae 0x0f 0xff 0xb7 0x20 4 0 0 0x9d) ; fxrstor (rdi); push 1056(rdi); popf
+                    ^{:line 153} at (len code)]
+                  (if mem
+                    (set! code (append code (conv byte op) (conv byte (bit-or rm 0x80)) 0 4 0 0)) ; 1024(rdi)
+
+                    (set! code (append code (conv byte op) (conv byte rm))))
+
+                  (set! code (append code 0x9c 0x8f 0x87 0x28 4 0 0 0x0f 0xae 0x87 0 2 0 0)) ; pushf; pop 1064(rdi); fxsave 512(rdi)
+                  (set! code (append code 0x48 0x81 0xc7 0 8 0 0 0xff 0xc9 0x75 (conv byte (- (- (len code)) 11)) 0xf4))
+                  (copy (subslice (.-Mem m) x87Code) code)
+                  (copy (subslice (.-mem v) x87Code) code)
+                  (set! (.-RIP c) (+ x87Code (conv uint64 at)))
+                  (let [(values in _) (.Inst c)]
+                    (when (== in nil)
+                      (set! (values (.-Why (.-Sys c)) (.-Signal c)) (values "" 0))
+                      (inc! none)
+                      (continue))
+
+                    (let [name (.-Mnem in)]
+                      (for [(values n shown) (values 0 0)] (< n cases) _
+                        (let [batch (min caseBatch (- cases n))]
+                          (when (== n 0)
+                            (set! batch 1)) ; an instruction that is not modelled is known by its first case
+
+                          (let [recs (subslice (.-Mem m) casesAt (+ casesAt (* batch caseSize)))]
+                            (for [i 0] (< i batch) (inc! i)
+                              (draw r (subslice (subslice recs (* i caseSize)) _ caseSize) (conv byte op) (conv byte rm)))
+
+                            (let [theirs (subslice (.-mem v) casesAt (+ casesAt (* batch caseSize)))]
+                              (copy theirs recs)
+                              (set! (values (.-RIP c) (aget (.-R c) 7) (aget (.-R c) 1)) (values x87Code casesAt (conv uint64 batch)))
+                              (.Put (.-F c) 2 (bit-not (conv uint64 0)))
+                              (when [err (.set v c)] (!= err nil)
+                                (return false err))
+
+                              (when [st (.RunSys c (+ (.-Steps c) (conv uint64 (* 10 batch))))] (!= st x86i/StepOK)
+                                (let [why (.-Why (.-Sys c))]
+                                  (when (and (== n 0) (strings/Contains why "unimplemented"))
+                                    (set! (values (.-Why (.-Sys c)) (.-Signal c)) (values "" 0))
+                                    (set! refused (append refused name))
+                                    (break))
+
+                                  (return false (fmt/Errorf "%s: x86m: %s" name why))))
+
+                              (while true
+                                (when [(values _ err) (number (.-fd v) kvmRun 0)] (!= err nil)
+                                  (when (== (.Error err) "interrupted system call")
+                                    (continue))
+
+                                  (return false (fmt/Errorf "%s: KVM_RUN: %v" name err)))
+
+                                (break))
+
+                              (when [e (.Uint32 le (subslice (.-run v) 8))] (!= e exitHLT)
+                                (return false (fmt/Errorf "%s (%02x %02x): KVM's exit %d" name op rm e)))
+
+                              (when (== n 0)
+                                (inc! insns))
+
+                              (when (and (== name inject) (== n 0))
+                                (set! (aget recs (+ 512 32)) bit-xor 1))
+
+                              (for [i 0] (< i batch) (inc! i)
+                                (let [(values a b) (values (subslice (subslice recs (* i caseSize)) _ caseSize) (subslice (subslice theirs (* i caseSize)) _ caseSize))]
+                                  (copy (subslice a (+ 512 28) (+ 512 32)) (subslice b (+ 512 28))) ; the mask of MXCSR, cpuid's not the x87's
+                                  (when (and (bytes/Equal (subslice a _ (+ 512 416)) (subslice b _ (+ 512 416))) (bytes/Equal (subslice a 1024 1072) (subslice b 1024 1072)))
+                                    (continue))
+
+                                  (when [(inc! bad)] (< shown 2)
+                                    (inc! shown)
+                                    (let [f ^{:go/end 225} (fn ^string [^{:tag (slice byte)} q]
+                                          (let [s (subslice q 512)]
+                                            (fmt/Sprintf "control %04x, status %04x, tags %02x, st0 %04x:%016x, st1 %04x:%016x, memory %x, flags %x" (.Uint16 le s) (.Uint16 le (subslice s 2)) (aget s 4) (.Uint16 le (subslice s 40)) (.Uint64 le (subslice s 32)) (.Uint16 le (subslice s 56)) (.Uint64 le (subslice s 48)) (subslice q 1024 1034) (.Uint64 le (subslice q 1064)))))]
+
+                                      (fmt/Fprintf w "%s (%02x %02x), case %d: control %04x, status %04x, tags %02x, st0 %04x:%016x, st1 %04x:%016x\n  x86i's %s\n  the processor's %s\n" name op rm (+ n i)
+                                        (.Uint16 le a) (.Uint16 le (subslice a 2)) (aget a 4) (.Uint16 le (subslice a 40)) (.Uint64 le (subslice a 32)) (.Uint16 le (subslice a 56)) (.Uint64 le (subslice a 48)) (f a) (f b))))))
+
+
+                              (set! n + batch)
+                              (set! done + batch)))))))))))
+
+
+
+          (fmt/Fprintf w "x86m x87: %d instructions, %d cases from the seed %d, %d differ; %d encodings are no instruction, refused by name: %s\n" insns done seed bad none (strings/Join refused " "))
+          (return (== bad 0) nil))))))

@@ -1,0 +1,405 @@
+What arbace.asm.orc does with input no object of the kernel shows, by linux/objtool_types.h and tools/objtool/Documentation/objtool.txt (asm.gas-check). A text each.
+# Two pieces of our own for texts that speak of an instruction by its label (doc/asm/KERNEL-OBJTOOL-SURVEY.md §6.1). Neither stands at the instruction: a text
+# writes its code first, a label where something is to be said, and says it afterwards, a line a row, in the order the rows are to have.
+
+# STACK PLACE KIND BASE AWAY SIGNAL: a row of .discard.unwind_hints, 12 bytes: at PLACE the stack is of KIND (0 to 7), counted from the register BASE (0 to 10)
+# plus AWAY, SIGNAL 1 when an interrupt entered the frame. The second word holds AWAY, BASE and KIND from its low end, the third SIGNAL and the padding.
+	.macro STACK place kind base=0 away=0 signal=0
+	.section .discard.unwind_hints,"",@progbits
+	.balign 4
+	.long \place - ., (\away & 0xffff) + (\base << 16) + (\kind << 24), \signal
+	.previous
+	.endm
+
+# REMARK PLACE KIND: a row of .discard.annotate_insn, 8 bytes: the remark KIND (1 to 9) on the instruction at PLACE.
+	.macro REMARK place kind
+	.section .discard.annotate_insn,"M",@progbits,8
+	.long \place - ., \kind
+	.previous
+	.endm
+
+	.macro FUNC name
+	.type \name,@function
+\name:
+	.endm
+	.text
+### type | refused an annotation at .text+0x0 of type 8, signal 0
+1:	ret
+	STACK 1b 8 3 8
+### type | refused an annotation at .text+0x0 of type 2, signal 2
+1:	ret
+	STACK 1b 2 3 8 2
+### type | refused .discard.annotate_insn+0x0: an annotation of type 10
+1:	ret
+	REMARK 1b 10
+### type | refused .discard.annotate_insn+0x0: an annotation of type 263
+1:	ret
+	REMARK 1b 263
+### place | refused .discard.unwind_hints+0x0: no place of the object
+	STACK g 0
+### place | refused .discard.annotate_insn+0x0: no place of the object
+	.section .discard.annotate_insn,"M",@progbits,8
+	.long 0, 8
+### place | refused __ex_table+0x4: no place of the object
+	FUNC f
+	ret
+	.size f,.-f
+	.section __ex_table,"a"
+	.long f-., 0, 0
+### place | refused __jump_table+0x4: no place of the object
+	FUNC f
+	ret
+	.size f,.-f
+	.section __jump_table,"aw"
+	.long f-., 0
+	.quad 0
+### place | refused .altinstructions+0x4: no place of the object
+	FUNC f
+	nop
+	ret
+	.size f,.-f
+	.section .altinstructions,"aM",@progbits,14
+	.long f-., 0, 1
+	.byte 1, 1
+### twice | refused two annotations at .text+0x0 that differ
+1:	ret
+	STACK 1b 6
+	STACK 1b 3 3 0
+### unread | refused the section .discard.reachable speaks of code and is not read here
+	FUNC f
+	ret
+	.size f,.-f
+	.section .discard.reachable,"",@progbits
+	.long f-.
+### unread | refused the section __ex_table.text speaks of code and is not read here
+	FUNC f
+	ret
+	.size f,.-f
+	.section __ex_table.text,"a"
+	.long f-., f-., 0
+### code | refused .discard.unwind_hints+0x0: no place in code
+	FUNC f
+	ret
+	.size f,.-f
+	.data
+1:	.long 0
+	STACK 1b 0
+### code | refused .discard.annotate_insn+0x0: no place in code
+	FUNC f
+	ret
+	.size f,.-f
+1:
+	REMARK 1b 8
+### marks | rows .text 0[3 8 0 0 2 0] 5[3 16 0 0 2 0] 6[3 8 0 0 2 0] 7[0 0 0 0 0 0]
+	FUNC f
+1:	mov (%rdi),%rax
+	ret
+2:	push %rbx
+	pop %rbx
+	ret
+	.size f,.-f
+	.section __ex_table,"a"
+	.long 1b-., 2b-., 0
+### both | rows .text 0[3 8 0 0 2 0] 5[3 16 0 0 2 0] 6[3 8 0 0 2 0] 8[3 16 0 0 2 0] 9[3 8 0 0 2 0] a[0 0 0 0 0 0]
+	FUNC f
+1:	mov (%rdi),%rax
+	ret
+2:	push %rbx
+	pop %rbx
+	ret
+3:	push %rcx
+	pop %rcx
+	ret
+	.size f,.-f
+	.section __ex_table,"a"
+	.long 1b-., 2b-., 0
+	.long 1b-., 3b-., 0
+### begins | rows .text 0[3 8 0 0 2 0] b[3 16 0 0 2 0] c[3 8 0 0 2 0] d[0 0 0 0 0 0]
+	FUNC f
+	xbegin 1f
+	xend
+	ret
+1:	push %rbx
+	pop %rbx
+	ret
+	.size f,.-f
+### begins | refused a branch of 16 bits at 0+0
+	FUNC f
+	.byte 0x66, 0x0f, 0x84, 0, 0
+	ret
+	.size f,.-f
+### within | refused a call at f+0x0 into the middle of f+0x6 without an annotation
+	FUNC f
+	call 1f
+	ret
+1:	push %rcx
+	pop %rcx
+	ret
+	.size f,.-f
+### ends | refused the alternative at f+0x0 ends within an instruction
+	FUNC f
+	nop
+	nop
+	nop
+	ret
+	.size f,.-f
+	.section .altinstructions,"aM",@progbits,14
+	.long f-., 2f-., 1
+	.byte 3, 1
+	.section .altinstr_replacement,"ax"
+2:	mov %ecx,%eax
+	nop
+	nop
+### clobbers | refused a return at f+0xa with a frame on the stack
+	FUNC f
+	mov %rsp,%rax
+	push %rbx
+	vmcall
+	mov %rax,%rsp
+	ret
+	.size f,.-f
+### clobbers | refused a return at f+0xa with a frame on the stack
+	FUNC f
+	mov %rsp,%rax
+	push %rbx
+	rdpkru
+	mov %rax,%rsp
+	ret
+	.size f,.-f
+### clobbers | refused a return at f+0x9 with a frame on the stack
+	FUNC f
+	mov %rsp,%rax
+	push %rbx
+	int $0x80
+	mov %rax,%rsp
+	ret
+	.size f,.-f
+### clobbers | refused a return at f+0x11 with a frame on the stack
+	FUNC f
+	mov %rsp,%rax
+	push %rbx
+	movabs 0x1122334455667788,%rax
+	mov %rax,%rsp
+	ret
+	.size f,.-f
+### shared | refused two paths reach .other+0x3 with other stacks: [3 8 0 0 2 0] and [3 16 0 0 2 0]
+	FUNC f
+	mov %rsp,%r10
+	push %rbx
+	jmp both
+	.size f,.-f
+	FUNC h
+	push %rbx
+	jmp both
+	.size h,.-h
+	.section .other,"ax"
+both:	mov %r10,%rsp
+	nop
+	ret
+### cell | rows .text 0[3 8 0 0 2 0] 1[3 16 8 -16 2 0] 2[3 8 0 0 2 0] 3[0 0 0 0 0 0]
+	FUNC f
+	push %rbp
+	pop %rcx
+	ret
+	.size f,.-f
+### cell | refused the caller's frame pointer is lost at f+0x3
+	FUNC f
+	push %rbp
+	xor %ebp,%ebp
+	add $8,%rsp
+	call g
+	ret
+	.size f,.-f
+### cell | refused the caller's frame pointer is lost at f+0x3
+	FUNC f
+	push %rbp
+	xor %ebp,%ebp
+	movl $0,(%rsp)
+	call g
+	ret
+	.size f,.-f
+### cell | refused the caller's frame pointer is lost at f+0x3
+	FUNC f
+	push %rbp
+	xor %ebp,%ebp
+	mov %rdi,(%rsp)
+	call g
+	ret
+	.size f,.-f
+### cell | refused the caller's frame pointer is lost at f+0x4
+	FUNC f
+	push %rbp
+	push %rbx
+	xor %ebp,%ebp
+	popq (%rsp)
+	call g
+	ret
+	.size f,.-f
+### cell | refused the caller's frame pointer is lost at f+0x3
+	FUNC f
+	push %rbp
+	xor %ebp,%ebp
+	movl $0,-2(%rsp)
+	call g
+	ret
+	.size f,.-f
+### unreached | said no path reaches the code at h+0x3 and in 1 functions more: it has no rows
+	FUNC f
+	ret
+	int3
+	nop
+	ud2
+	.size f,.-f
+	FUNC h
+	jmp *%rax
+	nop
+	push %rbx
+	pop %rbx
+	ret
+	.size h,.-h
+	FUNC k.cold
+	push %rbx
+	ret
+	.size k.cold,.-k.cold
+### exchange | rows .text 0[3 8 0 0 2 0] b[7 0 0 0 2 0] 12[0 0 0 0 0 0]
+	FUNC f
+	lea 8(%rsp),%rax
+	xchg %rax,%r13
+	and $-32,%rsp
+1:	call g
+	jmp 1b
+	.size f,.-f
+### stores | refused the caller's frame pointer is lost at f+0xa
+	FUNC f
+	sub $24,%rsp
+	mov %rbp,(%rsp)
+	xor %ebp,%ebp
+	movups %xmm0,(%rsp)
+	call g
+	mov (%rsp),%rbp
+	add $24,%rsp
+	ret
+	.size f,.-f
+### stores | refused the caller's frame pointer is lost at f+0xb
+	FUNC f
+	sub $24,%rsp
+	mov %rbp,8(%rsp)
+	xor %ebp,%ebp
+	mov %rax,4(%rsp)
+	call g
+	mov 8(%rsp),%rbp
+	add $24,%rsp
+	ret
+	.size f,.-f
+### below | refused the caller's frame pointer is lost at f+0xc
+	FUNC f
+	push %r13
+	lea 16(%rsp),%r13
+	and $-32,%rsp
+	push %rbp
+	mov $1,%ebp
+	call g
+	pop %rbp
+	lea -16(%r13),%rsp
+	pop %r13
+	ret
+	.size f,.-f
+### again | rows .text 0[3 8 0 0 2 0] 4[3 32 0 0 2 0] 9[3 32 8 -16 2 0] 16[3 32 0 0 2 0] 1d[3 32 8 -16 2 0] 27[3 32 0 0 2 0] 2b[3 8 0 0 2 0] 2c[0 0 0 0 0 0]
+	FUNC f
+	sub $24,%rsp
+	mov %rbp,16(%rsp)
+	mov %rdi,%rbp
+	call g
+	mov 16(%rsp),%rbp
+	test %eax,%eax
+	je 1f
+	mov %rax,%rbp
+	call g
+	mov 16(%rsp),%rbp
+1:	add $24,%rsp
+	ret
+	.size f,.-f
+### callers | refused the alternatives at f+0x1 leave other stacks at the last byte of a call of one of them, at f+0x5
+	FUNC f
+	push %rbx
+1:	call g
+	pop %rbx
+	ret
+	.size f,.-f
+	.section .altinstr_replacement,"ax"
+2:	push %rax
+	nopl (%rax)
+	pop %rax
+	.section .altinstructions,"aM",@progbits,14
+	.long 1b-., 2b-., 1
+	.byte 5, 5
+### callers | refused the alternatives at f+0x1 leave other stacks at the last byte of a call of one of them, at f+0x5
+	FUNC f
+	push %rbx
+1:	push %rax
+	nopl (%rax)
+	pop %rax
+	pop %rbx
+	ret
+	.size f,.-f
+	.section .altinstr_replacement,"ax"
+2:	call g
+	.section .altinstructions,"aM",@progbits,14
+	.long 1b-., 2b-., 1
+	.byte 5, 5
+### nobody's | said the code at h+0x0 is of no function with a type and a size: it has no rows
+	FUNC f
+	ret
+	.size f,.-f
+	FUNC h
+	push %rbx
+	pop %rbx
+	ret
+### nobody's | said the code at h+0x0 and at 1 places more is of no function with a type and a size: it has no rows
+	FUNC f
+	ret
+	.size f,.-f
+h:	push %rbx
+	pop %rbx
+	ret
+	.size h,.-h
+	.section .other,"ax"
+	nop
+	ret
+### never | said the frame pointer is changed at f+0x0 and was never saved: the rows from there on give it as the caller's
+	FUNC f
+	xor %ebp,%ebp
+1:	call g
+	jmp 1b
+	.size f,.-f
+### nearest | refused a return at f+0x11 with a frame on the stack
+	FUNC f
+	nop
+	test %edi,%edi
+	je 2f
+	jmp 3f
+2:	push %rcx
+1:	nop
+	pop %rcx
+	ret
+3:	nop
+	call g
+	ret
+	.size f,.-f
+	STACK f 6
+	STACK 1b 6
+	STACK 3b 7
+### nearest | refused an annotation at f+0x9 restores what is saved at f+0x6, which no path has come to before it
+	FUNC f
+	test %edi,%edi
+	jne 3f
+	ret
+	push %rcx
+1:	nop
+	pop %rcx
+	ret
+3:	nop
+	ret
+	.size f,.-f
+	STACK 1b 6
+	STACK 3b 7

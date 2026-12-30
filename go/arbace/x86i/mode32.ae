@@ -1,0 +1,281 @@
+(in-ns 'go.arbace.x86i) (go/file "mode32.go" :imports [])
+
+;; 32-bit code in supervisor mode: what a kernel's image runs from its 32-bit entry until its far jump into 64-bit code (KE7). Such an
+;; instruction is spelled as 64-bit mode has it, with an address size of 32 bits, and given to the one decoder; what 64-bit mode means otherwise
+;; by the same bytes is respelled here or has its own routine: inc and dec of one byte, a displacement without a base, the stack's words of four
+;; bytes, the tables' operands of six. What is neither is refused by name, and so are 16-bit code, a segment that does not begin at 0, a 16-bit
+;; address or stack word, and an exception before long mode.
+
+
+^{:go/end 10} (go/method narrow "narrow tells whether the code segment is 32-bit code.\n" ^bool [^{:tag (* Sys)} s] (or (== (bit-and (.-Attr (aget (.-Seg s) segCS)) 0x2000) 0) (== (bit-and (.-EFER s) eferLMA) 0)))
+
+
+^{:go/end 15} (go/method forget "forget drops the instructions decoded: the same bytes are others in the other mode.\n" [^{:tag (* CPU)} c]
+  (set! (values (.-pages c) (.-cross c) (.-fpage c)) (values (lit (map uint64 (* codePage))) (lit (map uint64 (* cached))) 0)))
+
+
+
+^{:go/breaks [[5 25]] :go/end 26} (go/method flat "flat stops the machine when a segment 32-bit code addresses through does not begin at 0.\n" ^bool [^{:tag (* Sys)} s]
+  (range [i g (.-Seg s)]
+    (when (and (!= i segFS) (!= i segGS) (!= (.-Base g) 0) (.narrow s))
+      (.stop s ":unimplemented a segment with a base in 32-bit code: %#x, selector %#x" (.-Base g) (.-Sel g))
+      (return false)))
+
+
+  true)
+
+
+
+^{:go/end 40} (go/func opcode32 "opcode32 is where the opcode stands after the prefixes, and whether one makes the operand 16-bit; -1 when there is none.\n" [^{:tag (slice byte)} b] :results [^int at ^bool short]
+  (range [i x b]
+    (switch x
+      (case [0x66]
+        (set! short true))
+      (case [0xf0 0xf2 0xf3 0x2e 0x36 0x3e 0x26 0x64 0x65])
+      (default
+        (return i short))))
+
+
+  (return -1 short))
+
+
+
+^{:go/end 89} (go/func decode32 "decode32 is Decode of 32-bit code.\n" [^{:tag (slice byte)} b] :results [(* Inst) int]
+  (let [(values p short) (opcode32 b)]
+    (when (or (< p 0) (>= (+ p 1) (len b)))
+      (return (addr (lit Inst :Len 1)) DecInvalid))
+
+    (let [refused (addr (lit Inst :Len (conv uint8 (+ p 1))))
+        (values op next) (values (aget b p) (aget b (+ p 1)))
+        ^{:line 50} branch (or (== (>> op 4) 7) (== op 0xe8) (== op 0xe9) (== op 0xeb) (== op 0xc2) (== op 0xc3) (== op 0xca) (== op 0xcb) (== (bit-and-not op 3) 0xe0))
+        ^{:line 51} stack (or (== (>> op 4) 5) (== op 0x68) (== op 0x6a) (== op 0x8f) (== op 0x9c) (== op 0x9d) (== op 0xc9) (and (== op 0xff) (>= (bit-and (>> next 3) 7) 2)))]
+      (switch op
+        (case ^{:go/breaks [25]} [0x67 0x06 0x07 0x0e 0x16 0x17 0x1e 0x1f 0x27 0x2f 0x37 0x3f 0x60 0x61 0x62 0x63 0x82 0x9a 0xc4 0xc5 0xc8 0xcc 0xcd 0xce 0xcf
+            0xd4 0xd5 0xd6 0xea]
+          (return refused DecUnsupported))
+        (case [0x0f]
+          (set! branch (== (>> next 4) 8))
+          (switch next
+            (case [0x05 0x07 0x34 0x35 0xa0 0xa1 0xa8 0xa9]
+              (return refused DecUnsupported))
+            (case [0x01]
+              (when (and (< (+ p 2) (len b)) (== (>> (aget b (+ p 2)) 6) 3))
+                (return refused DecUnsupported)))))
+
+
+        (case [0xff]
+          (when [r (bit-and (>> next 3) 7)] (or (== r 3) (== r 5))
+            (return refused DecUnsupported))))
+
+
+      (when (and short ^:go/paren (or branch stack))
+        (return refused DecUnsupported))
+
+      (let [t (append (lit (slice byte) 0x67) (spread (subslice b _ p)))
+          ^{:line 75} more (conv uint8 1)] ; the bytes the spelling has more
+        (if (== (>> op 4) 4)
+          (set! (values t more) (values (append t 0xff (bit-or 0xc0 (bit-and op 15))) 2))
+
+          (set! t (append t (spread (subslice b p)))))
+
+        (let [(values in r) (Decode t false)]
+          (set! (.-Len in) (- (max (.-Len in) (+ more 1)) more))
+          (range [i (.-Ops in)]
+            (when (and (== (.-K (aget (.-Ops in) i)) OMem) (== (.-Base (aget (.-Ops in) i)) RIP))
+              (set! (.-Base (aget (.-Ops in) i)) -1)))
+
+
+          (return in r))))))
+
+
+
+^{:go/end 122} (go/func bind32 "bind32 gives an instruction of 32-bit code its routine where 64-bit mode's does not serve.\n" [^{:tag (* Inst)} in ^{:tag (slice byte)} b]
+  (let [(values p _) (opcode32 b)
+      (values op reg) (values (aget b p) (conv byte 0))]
+    (when (or (== op 0xff) (== op 0x0f))
+      (set! reg (bit-and (>> (aget b (+ p 1)) 3) 7)))
+
+    (let [^execFn f (zero execFn)]
+      (switch
+        (case [(== (>> op 3) (>> 0x50 3)) (== op 0x68) (== op 0x6a) (and (== op 0xff) (== reg 6))]
+          (set! f push32))
+        (case [(== (>> op 3) (>> 0x58 3)) (== op 0x8f)]
+          (set! f pop32))
+        (case [(== op 0x9c) (== op 0x9d)]
+          (set! f flags32))
+        (case [(== op 0xe8) (and (== op 0xff) (== reg 2))]
+          (set! f call32))
+        (case [(and (== op 0xff) (== reg 4))]
+          (set! f jmp32))
+        (case [(== op 0xc2) (== op 0xc3)]
+          (set! f ret32))
+        (case [(== op 0xca) (== op 0xcb)]
+          (set! f retf32))
+        (case [(== op 0xc9)]
+          (set! f leave32))
+        (case [(and (== op 0x0f) (== (aget b (+ p 1)) 0x01) (< (bit-and (>> (aget b (+ p 2)) 3) 7) 4))]
+          (set! f table32))
+        (default
+          (return)))
+
+      (set! (values (.-exec in) (.-fam in)) (values f famMisc)))))
+
+
+^{:go/end 132} (go/method push4 ^bool [^{:tag (* CPU)} c ^uint64 v]
+  ^{:go/breaks [4]} (let [sp (bit-and (- (aget (.-R c) 4) 4) 0xffffffff)]
+    (when (not (.Write (.-AS c) sp 4 (bit-and v 0xffffffff)))
+      (.fault c (.-FaultAddr (.-AS c)))
+      (return false))
+
+    (aset (.-R c) 4 sp)
+    true))
+
+
+^{:go/end 142} (go/method pop4 [^{:tag (* CPU)} c] :results [uint64 bool]
+  (let [(values v ok) (.Read (.-AS c) (aget (.-R c) 4) 4)]
+    (when (not ok)
+      (.fault c (.-FaultAddr (.-AS c)))
+      (return 0 false))
+
+    (aset (.-R c) 4 (bit-and (+ (aget (.-R c) 4) 4) 0xffffffff))
+    (return v true)))
+
+
+^{:go/end 150} (go/func push32 ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+  (let [(values v ok) (.load c in (addr (aget (.-Ops in) 0)) 4)]
+    (when (or (not ok) (not (.push4 c v)))
+      (return stopSignal))
+
+    (.done c)))
+
+
+^{:go/end 163} (go/func pop32 ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+  (let [sp (aget (.-R c) 4)
+      (values v ok) (.pop4 c)]
+    (when (not ok)
+      (return stopSignal))
+
+    (when (not (.store c in (addr (aget (.-Ops in) 0)) 4 v))
+      (aset (.-R c) 4 sp)
+      (return stopSignal))
+
+    (.done c)))
+
+
+^{:go/end 177} (go/func flags32 ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+  (when (== (subslice (.-Mnem in) _ 4) "push")
+    (when (not (.push4 c (bit-and-not (.Get (.-F c)) (<< 3 16))))
+      (return stopSignal))
+
+    (return (.done c)))
+
+  (let [(values v ok) (.pop4 c)]
+    (when (not ok)
+      (return stopSignal))
+
+    (.popped c v)))
+
+
+^{:go/end 189} (go/func call32 ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+  (let [(values t ok) (values (+ (.-next c) (conv uint64 (.-Imm (aget (.-Ops in) 0)))) true)]
+    (when [k (.-K (aget (.-Ops in) 0))] (or (== k OReg) (== k OMem))
+      (set! (values t ok) (.load c in (addr (aget (.-Ops in) 0)) 4)))
+
+    (when (or (not ok) (not (.push4 c (.-next c))))
+      (return stopSignal))
+
+    (set! (.-RIP c) (bit-and t 0xffffffff))
+    ^{:line 188} stepOK))
+
+
+^{:go/end 198} (go/func jmp32 ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+  (let [(values t ok) (.load c in (addr (aget (.-Ops in) 0)) 4)]
+    (when (not ok)
+      (return stopSignal))
+
+    (set! (.-RIP c) t)
+    ^{:line 197} stepOK))
+
+
+^{:go/end 210} (go/func ret32 ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+  (let [(values t ok) (.pop4 c)]
+    (when (not ok)
+      (return stopSignal))
+
+    (when (== (len (.-Ops in)) 1)
+      (aset (.-R c) 4 (bit-and (+ (aget (.-R c) 4) (bit-and (conv uint64 (.-Imm (aget (.-Ops in) 0))) 0xffff)) 0xffffffff)))
+
+    (set! (.-RIP c) t)
+    ^{:line 209} stepOK))
+
+
+
+^{:go/end 236} (go/func retf32 "retf32 is a far return at the same privilege, a boot's way into 64-bit code.\n" ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+  (let [(values s sp) (values (.-Sys c) (aget (.-R c) 4))
+      (values ip ok) (.pop4 c)]
+    (when (not ok)
+      (return stopSignal))
+
+    (let [(values cs ^:assign ok) (.pop4 c)]
+      (when (not ok)
+        (aset (.-R c) 4 sp)
+        (return stopSignal))
+
+      (when (!= (conv uint8 (bit-and cs 3)) (.-CPL s))
+        (return (.stop s ":unimplemented a far return to another privilege at %#x" (.-RIP c))))
+
+      (when (not (.loadCS s (conv uint16 cs) (.-CPL s)))
+        (aset (.-R c) 4 sp)
+        (return stopSignal))
+
+      (when (== (len (.-Ops in)) 1)
+        (aset (.-R c) 4 (bit-and (+ (aget (.-R c) 4) (bit-and (conv uint64 (.-Imm (aget (.-Ops in) 0))) 0xffff)) 0xffffffff)))
+
+      (set! (.-RIP c) ip)
+      ^{:line 235} stepOK)))
+
+
+^{:go/end 245} (go/func leave32 ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+  (let [(values v ok) (.Read (.-AS c) (aget (.-R c) 5) 4)]
+    (when (not ok)
+      (return (.fault c (.-FaultAddr (.-AS c)))))
+
+    (set! (values (aget (.-R c) 4) (aget (.-R c) 5)) (values (bit-and (+ (aget (.-R c) 5) 4) 0xffffffff) v))
+    (.done c)))
+
+
+
+^{:go/end 277} (go/func table32 "table32: lgdt, lidt, sgdt and sidt, whose base has four bytes.\n" ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+  (let [s (.-Sys c)
+      ^{:line 250} t (addr (.-GDT s))]
+    (when (== (aget (.-Mnem in) 1) \i)
+      (set! t (addr (.-IDT s))))
+
+    (let [a (.ea c in (addr (aget (.-Ops in) 0)))]
+      (when (== (aget (.-Mnem in) 0) \s)
+        (when (not (.umip c))
+          (return stopSignal))
+
+        (when (or (not (.Write (.-AS c) a 2 (conv uint64 (.-Limit t)))) (not (.Write (.-AS c) (+ a 2) 4 (bit-and (.-Base t) 0xffffffff))))
+          (return (.fault c (.-FaultAddr (.-AS c)))))
+
+        (return (.done c)))
+
+      (when (not (.priv c))
+        (return stopSignal))
+
+      (let [(values l ok) (.Read (.-AS c) a 2)]
+        (when (not ok)
+          (return (.fault c (.-FaultAddr (.-AS c)))))
+
+        (let [(values b ^:assign ok) (.Read (.-AS c) (+ a 2) 4)]
+          (when (not ok)
+            (return (.fault c (.-FaultAddr (.-AS c)))))
+
+          (set! @t (lit Table b (conv uint16 l)))
+          (.done c))))))
+
+^{:go/end 286} (go/method decode "decode is Decode as the code segment has it: a program's code is 64-bit.\n" [^{:tag (* CPU)} c ^{:tag (slice byte)} b] :results [(* Inst) int]
+  (when (and (!= (.-Sys c) nil) (.narrow (.-Sys c)))
+    (return (decode32 b)))
+  (Decode b false))

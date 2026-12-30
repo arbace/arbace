@@ -1,0 +1,344 @@
+(ns arbace.asm.gld-arm64
+  "What belongs to AArch64 in a link after GNU ld (doc/asm/ARM64-SURVEY.md, \"ld for AArch64, asked\"), as functions of sections, symbols and
+  relocations alone: arbace.asm.gld lays out and asks. Written from the ELF for the Arm 64-bit Architecture (AAELF64), the ELF gABI's SHT_RELR, Arm's
+  notice of erratum 843419 and from the files GNU ld 2.45.1 writes; binutils' source was not read.
+
+    a word of the command      asked-for?, option, missing-words
+    a relocation               relocations, relocate!, relocate-absent!
+    the loader's part          made, table-kind, loader-entry, empty-entry?, relr-words, relr-size, relr-filled, rela-order, rela-bytes, numbered-sections, dynamic-numbers, numbered-provided, table-symbols
+    the rest                   features, features-note, keeps-local?, mark, code-runs
+    the erratum 843419         memory?, erratum-843419, mend!, mend-head!, mend-size, mend-name, section-numbers, by-adr?
+
+  What ld would mend by a branch out of reach's code of its own, or write cut off without a word ends the link by name (ex-info,
+  :gld/refused); what ld ends too, a value its field doesn't hold, is an error (:gld/error)."
+  (:require [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- refuse [cls what] (throw (ex-info (str what) {:gld/refused cls})))
+(defn- wrong [what] (throw (ex-info (str what) {:gld/error true})))
+(defn- hex [v] (str "0x" (Long/toHexString (long v))))
+(defn- u ^long [^bytes b ^long at ^long n] (loop [i (dec n) v 0] (if (neg? i) v (recur (dec i) (bit-or (bit-shift-left v 8) (bit-and (long (aget b (+ at i))) 0xff))))))
+(defn- put! [^bytes b ^long at ^long v ^long n] (dotimes [i n] (aset-byte b (+ at i) (unchecked-byte (bit-shift-right v (* 8 i))))))
+
+(def machine "The numbers a file of this machine is known by; its code's gaps are zeros." {:class 64 :em 183 :format "elf64-littleaarch64" :name "an AArch64 ELF64 object" :max-page 0x10000})
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the command's words
+
+(def ^:private words
+  "Each word of the command that is this machine's or its loader's: what it asks for."
+  {["-EL"] {} ["-maarch64elf"] {} ["-m" "aarch64elf"] {}         ; what is made anyway
+   ["-X"] {:drop-own true}
+   ["-n"] {:no-pages true}                                       ; a segment is aligned as its sections are, not to a page
+   ["--pic-veneer"] {}                                           ; how a veneer is made: none is, relocate! refuses
+   ["-z" "notext"] {}                                          ; only a table the script leaves out would tell
+   ["--no-apply-dynamic-relocs"] {:places-hold-nothing true}
+   ["--fix-cortex-a53-843419"] {:erratum-843419 true}            ; the sequence is looked for, and mended
+   ["-z" "pack-relative-relocs"] {:packed true}})
+
+(defn asked-for? "Whether the command ARGS asks for this machine: its options are known then, wherever they stand." [args]
+  (boolean (or (some #{"-maarch64elf"} args) (some #{["-m" "aarch64elf"]} (partition 2 1 args)))))
+
+(defn option
+  "Of the command's next words A and B: [ASKED N], a map of what they ask for and how many words they are; nil when they aren't this machine's."
+  [a b]
+  (or (when-let [m (words [a])] [m 1])
+      (when-let [m (words [a b])] [m 2])
+      (when (or (= a "-EB") (and (str/starts-with? (str a) "--fix-cortex-a53-")) (and (= a "-m") b) (re-matches #"-maarch64.*" (str a)))
+        (refuse :option (if (= a "-m") (str a " " b) a)))))
+
+(defn missing-words
+  "The words without which a shared object of this machine would come out otherwise than here: those of them ASKED (option's maps in one) doesn't have."
+  [asked]
+  (vec (for [[k w] [[:places-hold-nothing "--no-apply-dynamic-relocs"] [:packed "-z pack-relative-relocs"] [:drop-own "-X"]] :when (not (get asked k))] w)))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the relocations: AAELF64's, those a kernel has and their neighbours
+
+(def relocations
+  "TYPE -> {:name :of :size :unit :field}: the value is :of the target's address S+A and the place's P: S+A itself, their :distance, the distance of their
+  :pages, or the target's :low twelve bits, :entry-pages and :entry-low the same of the target's entry in .got; UNIT, the bytes its field counts in;
+  :branch, one ld gives a veneer when its target is out of reach."
+  (let [r (fn [nm of field unit & more] (apply hash-map :name (str "R_AARCH64_" nm) :of of :field field :unit unit :size (case field :word8 8 4) more))]
+    {257 (r "ABS64" :address :word8 1) 258 (r "ABS32" :address :unsigned4 1)
+     260 (r "PREL64" :distance :word8 1) 261 (r "PREL32" :distance :signed4 1)
+     273 (r "LD_PREL_LO19" :distance :imm19 4) 274 (r "ADR_PREL_LO21" :distance :adr 1) 275 (r "ADR_PREL_PG_HI21" :pages :adr 4096)
+     277 (r "ADD_ABS_LO12_NC" :low :imm12 1) 278 (r "LDST8_ABS_LO12_NC" :low :imm12 1) 284 (r "LDST16_ABS_LO12_NC" :low :imm12 2)
+     285 (r "LDST32_ABS_LO12_NC" :low :imm12 4) 286 (r "LDST64_ABS_LO12_NC" :low :imm12 8) 299 (r "LDST128_ABS_LO12_NC" :low :imm12 16)
+     279 (r "TSTBR14" :distance :imm14 4) 280 (r "CONDBR19" :distance :imm19 4)
+     282 (r "JUMP26" :distance :imm26 4 :branch true) 283 (r "CALL26" :distance :imm26 4 :branch true)
+     311 (r "ADR_GOT_PAGE" :entry-pages :adr 4096) 312 (r "LD64_GOT_LO12_NC" :entry-low :imm12 8)}))
+
+(def ^:private fields "A field's bits, whether they have a sign, and where they stand in the instruction: [BITS SIGNED [[FROM WIDTH TO]...]]."
+  {:imm26 [26 true [[0 26 0]]] :imm19 [19 true [[0 19 5]]] :imm14 [14 true [[0 14 5]]] :adr [21 true [[0 2 29] [2 19 5]]] :imm12 [12 false [[0 12 10]]]
+   :signed4 [32 true nil] :unsigned4 [32 false nil] :word8 [64 true nil]})
+
+(defn- relocation [t what] (or (relocations t) (refuse :relocation (str what ": the relocation type " t))))
+(defn size "The bytes a relocation of type T fills." ^long [t what] (long (:size (relocation t what))))
+(defn address? "Whether a relocation of type T is a whole address, which the loader has to know of." [t] (= 257 t))
+(defn short-address? "Whether a relocation of type T is an address in fewer bytes than the loader corrects." [t] (= 258 t))
+(defn from-its-place? "Whether what a relocation of type T writes is the same wherever the whole stands: a distance, one of pages, or a place in a page." [t] (contains? #{:distance :pages :low} (:of (relocations t))))
+(defn call? "Whether a relocation of type T is a branch's by 26 bits." [t] (contains? #{282 283} t))
+(defn entry? "Whether a relocation of type T asks for its symbol's entry in .got." [t] (contains? #{:entry-pages :entry-low} (:of (relocations t))))
+
+(defn- fits? [^long v ^long bits signed] (or (= 64 bits) (if signed (let [h (bit-shift-left 1 (dec bits))] (<= (- h) v (dec h))) (<= 0 v (dec (bit-shift-left 1 bits))))))
+
+(defn- fill-field!
+  "V, which its field holds in units, into the field of the 4 or 8 bytes at AT."
+  [^bytes b ^long at {:keys [field size]} ^long v]
+  (if-let [parts (nth (fields field) 2)]
+    (put! b at (reduce (fn [w [from width to]] (let [m (dec (bit-shift-left 1 (long width))) to (long to)]
+                                                  (bit-or (bit-and (long w) (bit-not (bit-shift-left m to))) (bit-shift-left (bit-and (bit-shift-right v (long from)) m) to))))
+                       (u b at 4) parts) 4)
+    (put! b at v size)))
+
+(defn relocate!
+  "The relocation of type T at AT of the bytes B, which stand at the address P: its target's address S+A, SA, or, for one of entry?, its entry's. WHAT, how it
+  is named when it can't be."
+  [^bytes b ^long at t ^long sa ^long p what]
+  (let [{:keys [of field unit branch size] :as r} (relocation t what) unit (long unit) [bits signed] (fields field)
+        page (fn [^long x] (bit-and x -4096))
+        _ (when (> (+ at (long size)) (alength b)) (wrong (str what ": past the section's end")))
+        v (long (case of :address sa :distance (unchecked-subtract sa p) (:pages :entry-pages) (unchecked-subtract (long (page sa)) (long (page p))) (:low :entry-low) (bit-and sa 0xfff)))
+        n (quot v unit) says (reify Object (toString [_] (str what ": " (:name r))))]
+    (when-not (zero? (rem v unit))
+      ;; ld ends for a load; a branch it cuts off without a word
+      ((if (contains? #{279 280 282 283} t) (partial refuse :branch-place) wrong) (str says " to " (hex sa) ", " (hex v) " is no multiple of " unit)))
+    (when-not (fits? n bits signed)
+      (if branch (refuse :veneer (str says " out of reach of " (hex sa) ": ld would write a veneer")) (wrong (str says " doesn't hold " (hex v)))))
+    (fill-field! b at r n)))
+
+(defn relocate-absent!
+  "As relocate!, for a weak symbol nobody defines, A the addend: 0 is its address, but what is relative to the place is as if it stood there, and a branch by 26
+  bits the next instruction's place, a NOP. One that others may see (not HIDDEN) has its number for the loader: ADRP and a call of it, which would need an
+  entry, are refused."
+  [^bytes b ^long at t ^long a hidden ^long p what]
+  (let [{:keys [of branch] :as r} (relocation t what)]
+    (cond
+      (and (not hidden) (or branch (= :pages of))) (refuse :absent (str what ": " (:name r) " to a weak symbol which nobody defines and others may"))
+      (= 258 t) (refuse :absent (str what ": " (:name r) " to a weak symbol which nobody defines"))
+      branch (put! b at 0xd503201f 4)
+      (= :distance of) (relocate! b at t (unchecked-add p a) p what)
+      (= :pages of) (relocate! b at t p p what)
+      :else (relocate! b at t a p what))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the loader's part: .relr.dyn, .rela.dyn, .got
+
+(def ^:private RELATIVE 1027) (def ^:private GLOB_DAT 1025) (def ^:private ABS64 257)
+
+(defn loader-entry
+  "What the loader is left of an address: ABS64 at PLACE, or an entry of .got (GOT?), of a symbol KIND, :place, :absolute or :absent (weak, nobody's), HIDDEN; OWN, a
+  local one: ld adds where the image stands to its address even when it is absolute; ALIGN the alignment of the input section; VALUE its S+A. [:relr PLACE], the place holds VALUE; [:rela [PLACE TYPE SYMBOL ADDEND]], the place
+  holds 0; [:empty], VALUE and an empty entry; nil, nothing: 0 there."
+  [{:keys [place align kind own hidden got? value name addend]}]
+  (let [step (and (even? (long place)) (or got? (<= 2 (long align))))]
+    (case (if (and own (= kind :absolute)) :place kind)
+      :absent (when-not hidden [:rela [place (if got? GLOB_DAT ABS64) name (if got? 0 addend)]])
+      :absolute (if (or got? (even? (long place))) [:empty] [:rela [place RELATIVE nil value]])
+      :place (if step [:relr place] [:rela [place RELATIVE nil value]]))))
+
+(defn empty-entry?
+  "Whether a relocation of type T in an input section the script leaves out, LOADED, leaves an empty entry in .rela.dyn: an address by a symbol that isn't local (OWN)."
+  [t loaded own]
+  (boolean (and (= ABS64 t) loaded (not own))))
+
+(defn relr-words
+  "The words of .relr.dyn for the even PLACES (the gABI's SHT_RELR): a place, then words whose lowest bit is 1 and whose others tell of the next 63 words each."
+  [places]
+  (loop [ps (seq (sort (distinct places))) acc []]
+    (if-not ps
+      acc
+      (let [p (long (first ps))
+            _ (when (odd? p) (wrong (str "the odd place " (hex p) " in .relr.dyn")))
+            [ps acc] (loop [ps (next ps) base (+ p 8) acc (conj acc p)]
+                       (let [near (take-while (fn [q] (let [d (- (long q) base)] (and (< -1 d (* 63 8)) (zero? (rem d 8))))) ps)]
+                         (if (empty? near) [ps acc]
+                             (recur (nthnext ps (count near)) (+ base (* 63 8))
+                                    (conj acc (reduce (fn [w q] (bit-or (long w) (bit-shift-left 1 (inc (quot (- (long q) base) 8))))) 1 near))))))]
+        (recur (seq ps) acc)))))
+
+(defn relr-size
+  "How many words .relr.dyn has after the layout number PASS (the first is 1, made with none) that asks for WANTED, HAD before: ld takes what is asked for six
+  times, then lets it grow only, or two layouts could ask for each other for ever. relr-filled fills it."
+  ^long [^long pass ^long had ^long wanted]
+  (if (<= pass 6) wanted (max had wanted)))
+
+(defn relr-filled "The WORDS of .relr.dyn in its SIZE of them: words that tell of nothing behind." [words ^long size]
+  (into (vec words) (repeat (- size (count words)) 1)))
+
+(defn rela-order
+  "The entries [PLACE TYPE SYMBOL ADDEND] of .rela.dyn as ld orders them, EMPTY empty ones among them: the relative ones by place, the empty, then the others by
+  symbol, a symbol's where its first place stands."
+  [entries empties]
+  (let [relative? #(= RELATIVE (second %)) by-place (sort-by first (remove relative? entries))
+        first-of (reduce (fn [m [p _ s]] (if (contains? m s) m (assoc m s p))) {} by-place)]
+    (vec (concat (sort-by first (filter relative? entries)) (repeat empties [0 0 nil 0]) (sort-by (fn [[p _ s]] [(first-of s) p]) by-place)))))
+
+(defn rela-bytes
+  "The bytes of the ordered ENTRIES, NUMBERS the symbols' (dynamic-numbers)."
+  ^bytes [entries numbers]
+  (let [b (byte-array (* 24 (count entries)))]
+    (doseq [[k [p t s a]] (map-indexed vector entries) :let [at (* 24 (long k))]]
+      (put! b at p 8) (put! b (+ at 8) t 4) (put! b (+ at 12) (if s (or (numbers s) (wrong (str "no number for " s))) 0) 4) (put! b (+ at 16) a 8))
+    b))
+
+(defn numbered-provided
+  "How many of the script's PROVIDED names (by PROVIDE alone) have a number of their own in the table the loader would read: those that are HIDDEN? where an object
+  names them, are named by one object (NAMED-BY, a name's number of them) and by no branch (CALLED?)."
+  [provided hidden? named-by called?]
+  (count (filter #(and (hidden? %) (= 1 (named-by %)) (not (called? %))) (distinct provided))))
+
+(defn numbered-sections
+  "Whether an output section that is read only takes a number, and one to be written ({:read-only :written}): SECTIONS are the loaded ones, {:name :type :flags :made}, MADE the names of the
+  link's own in them. A table doesn't count, nor one of the link's own under its own name."
+  [sections]
+  (let [own (filter #(and (pos? (bit-and 2 (long (:flags %)))) (contains? #{1 8} (:type %)) (not (contains? (:made %) (:name %)))) sections) w? #(odd? (long (:flags %)))]
+    {:read-only (boolean (some (complement w?) own)) :written (boolean (some w? own))}))
+
+(defn dynamic-numbers
+  "The numbers of the ABSENT weak symbols in the table the loader would read, though the script leaves it out: after the first, one for the sections that
+  are read only, one for those to be written (numbered-sections), PROVIDED (numbered-provided), the names in the order of ORDER, ld's table's."
+  [{:keys [read-only written provided order]} absent]
+  (let [from (+ 1 (if read-only 1 0) (if written 1 0) (long provided))]
+    (into {} (map-indexed (fn [k nm] [nm (+ from (long k))]) (filter (set absent) order)))))
+
+(def table-bytes "What stands in .got before the first symbol's entry, and all of .got.plt: zeros." {".got" 8 ".got.plt" 24})
+
+(defn first-entry "What .got's first entry, a zero else, holds in a shared object for programs: where .dynamic is." [dynamic] dynamic)
+
+(defn load-alignment "What a loaded segment says it is aligned to: the PAGE; without pages (-n) as much as the SECTIONS want that stand in it." [no-pages page sections] (if no-pages (reduce max 1 sections) page))
+
+(defn own-section "The section _DYNAMIC says it stands in: none, an absolute address, where x86-64's and i386's says .dynamic's NUMBER." [number] 0xfff1)
+
+(def table-name "The local name of .got's place." "_GLOBAL_OFFSET_TABLE_")
+(def own-names "What ld puts into its table of names before the first file's: that there are two is asked of it, by where the table grows." ["_DYNAMIC" table-name])
+
+(def made
+  "What the link makes of its own, before it is known how long: [NAME SIZE ALIGN FLAGS TYPE ENTRY-SIZE]; those of no size give their output section their alignment and their flags. The last
+  eight always stay empty here."
+  [[".got" 8 8 3 1 8] [".got.plt" 24 8 3 1 8] [".relr.dyn" 0 8 2 19 8] [".rela.dyn" 0 8 2 4 24]
+   [".plt" 0 4 6 1 0] [".rela.plt" 0 8 2 1 0] [".rela.got" 0 8 2 1 0] [".dynbss" 0 1 3 8 0] [".data.rel.ro" 0 1 3 1 0] [".gnu.version" 0 2 2 1 0] [".gnu.version_d" 0 8 2 1 0] [".gnu.version_r" 0 8 2 1 0]])
+
+(defn asked-as
+  "The input section S under the name a script finds it by. ld's relocations for the loader stand in a section for each section they are in (.rela.data), and together only in the output: a statement that asks
+  for `.rela.*` finds them all, one for .rela.dyn by name none."
+  [s]
+  (if (and (:made s) (= ".rela.dyn" (:name s))) (assoc s :name ".rela.*") s))
+
+(defn table-symbols
+  "The symbols of .got's entries in their order, that of ORDER, the names in the order of ld's table: ASKED, the [TYPE SYMBOL OWN] of the kept sections'
+  relocations, OWN for a local symbol's, which is refused (as writes it as a distance in its section, and ld's entry then holds the section's address)."
+  [asked order]
+  (let [names (set (for [[t s own] asked :when (entry? t)] (do (when own (refuse :own-entry (str (:name (relocations t)) " to a symbol of the object's own"))) s)))]
+    (filterv names (distinct order))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; notes, names
+
+(def ^:private FEATURE-1-AND 0xc0000000)
+
+(defn- stated "The features of the notes D, one behind the other in an object's section, together; 0 when they speak of others only." ^long [^bytes d]
+  (loop [at 0 end 0 v 0]
+    (cond (< at end) (let [t (u d at 4) n (u d (+ at 4) 4)]
+                       (when-not (and (= t FEATURE-1-AND) (= n 4)) (refuse :properties (str "the property " (hex t) " of " n " bytes")))
+                       (recur (+ at 16) end (bit-or v (u d (+ at 8) 4))))
+          (and (= at (alength d)) (pos? at)) v
+          :else (let [n (if (<= (+ at 16) (alength d)) (u d (+ at 4) 4) -1) end (+ at 16 n)]
+                  (when-not (and (>= n 0) (zero? (rem n 16)) (<= end (alength d)) (= [4 5 0x554e47] [(u d at 4) (u d (+ at 8) 4) (u d (+ at 12) 4)])) (refuse :properties "a note .note.gnu.property that isn't one of properties alone"))
+                  (recur (+ at 16) end v)))))
+
+(defn features
+  "What every object states of itself in its note .note.gnu.property, NOTES an object's note each, nil for one without; 0 when one says nothing."
+  ^long [notes]
+  (if (or (empty? notes) (some nil? notes)) 0 (long (reduce #(bit-and (long %1) (long %2)) (map stated notes)))))
+
+(defn features-note "The one note for the FEATURES, or nil: neither a note nor its alignment." ^bytes [^long features]
+  (when-not (zero? features)
+    (let [b (byte-array 32)] (doseq [[at v] [[0 4] [4 16] [8 5] [12 0x554e47] [16 FEATURE-1-AND] [20 4] [24 features]]] (put! b at v 4)) b)))
+
+(defn keeps-local?
+  "Whether an object's local symbol of the name NM stays in the table of symbols: DROP-OWN, -X, takes those of .L; without it only those of a MERGED section go."
+  [^String nm drop-own merged]
+  (not (and (.startsWith nm ".L") (or drop-own merged))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the erratum
+
+(defn memory?
+  "Whether the instruction W reads or writes memory in ld's eyes, as what follows the ADRP: every load and store the architecture has, but for a load of a pair (LDP, LDNP, LDPSW, LDXP, LDAXP), CASP,
+  CAS with acquire and LSE's other atomic ones. Asked of ld by 120,000 random words."
+  [^long w]
+  (let [bits (fn ^long [^long hi ^long lo] (bit-and (bit-shift-right w lo) (dec (bit-shift-left 1 (inc (- hi lo)))))) c (int (bits 29 24))
+        vectors? (fn [] (and (zero? (bits 31 31)) (or (= 1 (bits 23 23)) (zero? (bits 20 16)))))]
+    (case c
+      0x08 (not= 3 (bits 22 21))                                 ; exclusive, ordered, compare and swap
+      (0x18 0x1c 0x39 0x3d) true                                 ; from a place by its distance; by an unsigned number
+      (0x28 0x29 0x2c 0x2d) (zero? (bits 22 22))                 ; pairs
+      (0x38 0x3c) (or (zero? (bits 21 21)) (= 2 (bits 11 10)))   ; by another number, by a register
+      0x0c (and (vectors?) (zero? (bits 21 21)) (contains? #{0 2 4 6 7 8 10} (bits 15 12)))
+      0x0d (vectors?)
+      false)))
+
+(defn erratum-843419
+  "Where in B, the code at the address P, a Cortex-A53 may take a wrong address, as [ADRP ACCESS], offsets: ADRP in a page's last two words, a load or store, then as the next or the one after it a load
+  or store by the page's register and a number without a sign, the first of the two that is one. RUNS: [START END] of the code between data, each looked at by itself."
+  [^bytes b ^long p runs]
+  (vec (for [[from to] runs :let [from (long from) to (long to)]
+             page (range (bit-and (+ p from) -4096) (+ p to) 4096) o [0xff8 0xffc]
+             :let [at (- (+ (long page) (long o)) p)]
+             :when (and (>= at from) (<= (+ at 12) to))
+             :let [w (u b at 4) rd (bit-and w 31)
+                   uses? (fn [^long at] (and (<= (+ at 4) to) (let [x (u b at 4)] (and (= 0x39000000 (bit-and x 0x3b000000)) (= rd (bit-and (bit-shift-right x 5) 31))))))
+                   access (first (filter uses? [(+ at 8) (+ at 12)]))]
+             :when (and access (= 0x90000000 (bit-and w 0x9f000000)) (memory? (u b (+ at 4) 4)))]
+         [at access])))
+
+;; What ld writes against it (--fix-cortex-a53-843419, asked of ld): behind each input section with such places a room of its own, aligned to 8, a multiple of a page so that what follows keeps its place in
+;; its page: a branch over it, a NOP, and 8 bytes for each place. Where ADR reaches the page ADRP names, it takes ADRP's place, and the 8 bytes are written and never run; else the access moves
+;; there, a branch in its place. The places are sought once, before any room is made: one that comes only by the rooms stays, one that goes keeps its 8 bytes.
+
+(defn mend-size "The size of the room for N places." [^long n] (* 4096 (quot (+ 8 (* 8 n) 4095) 4096)))
+
+(defn mend-name "The name of what mends the access at the offset AT of the section numbered SEC of the file numbered FILE." [file sec at] (format "e843419@%04x_%08x_%x" file sec at))
+
+(defn section-numbers
+  "The numbers ld gives the sections of the objects read, in their order: FILES' [{INDEX TYPE}...], the ELF sections' types by their indexes. From 16 on, each section but the tables of symbols, names
+  and relocations; behind the first object's 15 of the link's own. A vector of {INDEX NUMBER}."
+  [files]
+  (loop [fs files n 16 acc []]
+    (if-let [f (first fs)]
+      (let [is (for [[i t] (sort-by key f) :when (not (contains? #{0 2 3 4 9 18} t))] i)]
+        (recur (next fs) (+ n (count is) (if (empty? acc) 15 0)) (conj acc (zipmap is (range n (+ n (count is)))))))
+      acc)))
+
+(defn by-adr? "Whether ADR at the address P reaches the page of the address V." [^long p ^long v] (<= -0x100000 (- (bit-and v -4096) p) 0xfffff))
+
+(defn- branch ^long [^long d] (when-not (<= -0x8000000 d 0x7fffffc) (refuse :veneer "a branch out of reach, for the erratum 843419")) (bit-or 0x14000000 (bit-and (bit-shift-right d 2) 0x3ffffff)))
+
+(defn mend!
+  "Writes into B one place's mending: the ADRP at the offset A, the access at C, the 8 bytes at S (offsets in B); P the ADRP's address, V its target's, R the address of the 8 bytes. The relocations are applied."
+  [b a c s p v r]
+  (let [[a c s p v r] (map long [a c s p v r]) q (+ p (- c a)) d (- (bit-and v -4096) p) w (u b a 4)]
+    (put! b s (u b c 4) 4)
+    (put! b (+ s 4) (branch (- q r)) 4)
+    (if (by-adr? p v)
+      (put! b a (bit-or 0x10000000 (bit-and w 31) (bit-shift-left (bit-and d 3) 29) (bit-shift-left (bit-and (bit-shift-right d 2) 0x7ffff) 5)) 4)
+      (put! b c (branch (- r q)) 4))))
+
+(defn mend-head! "The room's first 8 bytes, at S in B: over its SIZE bytes." [b s size] (put! b s (branch size) 4) (put! b (+ (long s) 4) 0xd503201f 4))
+
+(defn table-kind
+  "What the link's own among the input sections IS says of their output section: {:type :entsize}. The type is that of the loader's table that stands first; the entries' size .got's, wherever it
+  stands, else that of a .rela.dyn that stands first, though empty, else that of a .relr.dyn with something in it (FILLED? of a section), wherever; nil: nothing."
+  [is filled?]
+  (let [f (first is) t (:type f) relr (first (filter #(and (= 19 (:type %)) (filled? %)) is))
+        size (cond (some #(contains? #{".got" ".got.plt"} (:made %)) is) 8 (= 4 t) (:entsize f) relr (:entsize relr) (= 19 t) 0)]
+    (merge (when (contains? #{4 19} t) {:type t}) (when size {:entsize size}))))
+
+(defn mark "What a mapping symbol NM says of what follows it, :code or :data (AAELF64: $x, $d, and either with a dot and more); nil: none." [^String nm]
+  (cond (or (= nm "$x") (.startsWith nm "$x.")) :code (or (= nm "$d") (.startsWith nm "$d.")) :data))
+
+(defn code-runs "The [START END] of code in a section of SIZE bytes by its mapping symbols MARKS ({:name :value})." [marks size]
+  (vec (for [[[a k] [b]] (partition 2 1 [[size]] (sort-by first (map (fn [y] [(:value y) (mark (:name y))]) marks))) :when (= k :code)] [a b])))

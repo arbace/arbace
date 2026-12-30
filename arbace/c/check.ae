@@ -3,7 +3,7 @@
   expression's type and constant value, the integer promotions and the usual arithmetic conversions
   (6.3), lvalue, array and function conversions, null pointer constants, constant expressions and their
   values (6.6: enumerators, sizeof, alignof, constexpr objects, case labels, array sizes), layout by the
-  SysV x86-64 psABI as gcc 15.2 lays out (sizes, alignments, members' offsets, bit-fields, packed,
+  psABI of the unit's machine (arbace.c.target: SysV's x86-64 one unless another is bound) as gcc 15.2 lays out (sizes, alignments, members' offsets, bit-fields, packed,
   aligned), linkage (6.2.2), arrays completed by their initializers, `auto`'s, `__auto_type`'s and
   `typeof`'s types, `_Generic`'s selection, `_BitInt`. Arbace's own (CS8 (a)); cc's checker is its oracle
   where it succeeds (bin/ci annotations, arbace.repr.c.annot).
@@ -20,6 +20,7 @@
   {:k :fn :ret T :params [T] :variadic bool :proto bool}, {:k :struct|:union|:enum :rec R} (R a mutable
   record of the tag: its members, layout, completeness), {:k :nullptr}, {:k :invalid}; qualifiers in :q."
   (:require [arbace.repr.c.pp :as pp]
+            [arbace.c.target :as tgt]
             [arbace.string :as str])
   (:import (java.util ArrayList HashMap HashSet IdentityHashMap)))
 
@@ -42,8 +43,9 @@
   :pragma whether it has a `#pragma GCC system_header` line (review 031's finding F)}; read only when a pedwarn is judged. The
   main file's ext lines are the cx's :ext-lines." (delay {:ext #{} :pragma false}))
 (def ^:dynamic *unit-line?*
-  "CS214 (R5): whether *line* is the line of a form in its own unit's file (a reread unit's forms carry :line); the forms
-  read from C carry none in a unit, and *line* is then the line of the `#include` in the main file." false)
+  "CS214 (R5): whether *line* is the line of a form in its own unit's file: a reread unit's forms carry :line, a unit read from C
+  by ci has its forms' places beside them (:form-pos, error-place); the text levels' reads have neither, and *line* is then the
+  line of the `#include` in the main file." false)
 (def ^:dynamic *system-unit*
   "CS214 (R5): whether the unit being checked is a system header (its file under a directory of the host's search list):
   gcc gives no pedwarn there." false)
@@ -66,8 +68,8 @@
     (when @(cx :annotating)
       ;; GNU's vector types (cc's checker reads them as their elements)
       (when (.contains s "vector(") (when-let [^java.util.Set fs (cx :feats)] (.add fs :vector-types)))
-      ;; after-tag 276: x86-64's va_list (va-list-forms), cc's void *
-      (when (.contains s "__va_list_tag") (when-let [^java.util.Set fs (cx :feats)] (.add fs :cc-va-list)))
+      ;; after-tag 276: the machine's va_list (arbace.c.target's :va-list), cc's void *
+      (when (.contains s ^String (tgt/target :va-tag)) (when-let [^java.util.Set fs (cx :feats)] (.add fs :cc-va-list)))
       (.add a s))))
 
 (defn- feat!
@@ -117,7 +119,18 @@
              (not (contains? (if (and *unit* *unit-line?*) (:ext @*unit-info*) (or (cx :ext-lines) #{})) *line*)))
     (err! msg)))
 
-(defn- line-of [f] (or (:line (meta f)) *line*))
+(defn- place-line
+  "error-place: the line of the form `f` in its header (the read's :places, arbace.repr.c.convert: where it is not its item's), or
+  nil."
+  [f]
+  (when-let [^IdentityHashMap m (cx :places)] (.get m f)))
+
+(defn- form-line
+  "The line the form `f` stands on in its own file, or nil."
+  [f]
+  (or (:line (meta f)) (place-line f)))
+
+(defn- line-of [f] (or (form-line f) *line*))
 
 (defn- record!
   "CS95 (a): the result of the form `f` (an expression's {:t :v :lv :bits ...}, a declarator's entry) in
@@ -162,13 +175,20 @@
 (def t-llong {:k :llong})
 (def t-double {:k :double})
 (def t-float {:k :float})
+;; The target's own words (arbace.c.target): long's bytes, a pointer's too, and what size_t, ptrdiff_t and an integer of 8 bytes are there
+(defn long-size "The bytes of long and of a pointer." ^long [] (long (tgt/target :long)))
+(defn size-type "size_t, sizeof's type." [] {:k (tgt/target :size-t)})
+(defn ptrdiff-type "ptrdiff_t, two pointers' difference." [] {:k (tgt/target :ptrdiff-t)})
+(defn int64-type "The integer type gcc names a 64-bit one by: long where it has them, else long long." [signed]
+  (if (= 8 (long-size)) (if signed t-long t-ulong) (if signed t-llong {:k :ullong})))
+(defn- long-fits? "Whether long holds the integer v, signed." [v] (if (= 8 (long-size)) (<= -9223372036854775808 v 9223372036854775807) (<= -2147483648 v 2147483647)))
 (def t-invalid {:k :invalid})
 (def t-nullptr {:k :nullptr})
 
 (defn ptr [t] {:k :ptr :to t})
 (defn arr [t n] {:k :array :of t :n n})
 
-(def ^:private base-syms
+(def ^:private base-type-names
   '{void :void _Bool :bool char :char signed-char :schar unsigned-char :uchar short :short unsigned-short :ushort
     int :int unsigned :uint long :long unsigned-long :ulong long-long :llong unsigned-long-long :ullong
     __int128 :int128 unsigned-__int128 :uint128 float :float double :double long-double :ldouble
@@ -178,6 +198,10 @@
     ;; GNU's names on x86-64 (review 110's finding 2): __float128 is _Float128 in C, __float80 is long double (x87); the
     ;; converter writes them for the suffixes q and w and for the type name __float128
     __float128 :float128 __float80 :ldouble})
+
+(defn- base-syms "The kind of the base type named `f`, nil where the machine has none of the name (aarch64: no __float128, no __float80)."
+  [f]
+  (when-let [k (base-type-names f)] (when-not (contains? (tgt/target :no-types) (name f)) k)))
 
 (def ^:private int-info
   ;; kind [bits signed rank]
@@ -197,11 +221,29 @@
 (defn qual [t q] (if (= :array (:k t)) (assoc t :of (qual (:of t) q)) (update t :q (fnil conj #{}) q)))
 (defn quals [t] (if (= :array (:k t)) (quals (:of t)) (or (:q t) #{})))
 
+(def ^:private space-names "The named address spaces' qualifiers, x86-64's two (SPEC §5.7), to their spelling." {:seg-gs "__seg_gs" :seg-fs "__seg_fs"})
+(defn space
+  "The named address space an object of type t lies in, :seg-gs or :seg-fs, or nil for the generic one: one more qualifier of the type (an
+  array's its elements'), which a value's reading drops as any."
+  [t]
+  (let [q (quals t)] (cond (empty? q) nil (contains? q :seg-gs) :seg-gs (contains? q :seg-fs) :seg-fs)))
+(defn- own-space "The array type t as its declarator makes it: marked :space-own when its elements lie in a space (typeof-unq)." [t] (if (and (map? t) (space t)) (assoc t :space-own true) t))
+(defn- spaces-differ?
+  "Whether the pointer types ta and tb point into two address spaces, neither of which encloses the other on x86 (gcc's
+  addr_space_superset). CI_SPACE_MUTANT=one: never, one flat space."
+  [ta tb]
+  (and (= :ptr (:k ta)) (= :ptr (:k tb)) (not= (space (:to ta)) (space (:to tb))) (not= "one" (System/getenv "CI_SPACE_MUTANT"))))
+
 (defn- typeof-unq
-  "typeof_unqual's type: without its qualifiers and _Atomic, an array without its elements' but for their _Atomic (gcc's bugs 112841, 117781)."
+  "typeof_unqual's type: without its qualifiers and _Atomic, an array without its elements' but for their _Atomic (gcc's bugs 112841, 117781)
+  and for the address space they were declared an array of (`int __seg_gs a[4]`, :space-own: grokdeclarator builds the array of the
+  element in its space, which its main variant keeps; an array type put in a space whole, by a typedef's name or as a member, loses it)."
   [t]
   (if (= :array (:k t))
-    (assoc t :of (let [e (:of t)] (cond (= :array (:k e)) (typeof-unq e) (contains? (quals e) :atomic) (qual (unq e) :atomic) :else (unq e))))
+    (let [own (when (:space-own t) (space t))
+          go (fn go [t] (assoc t :of (let [e (:of t) a (contains? (quals e) :atomic)]
+                                       (if (= :array (:k e)) (go e) (cond-> (unq e) a (qual :atomic) own (qual own))))))]
+      (go t))
     (unq t)))
 
 (defn- char-signed? [] (not (cx :unsigned-char)))
@@ -233,6 +275,7 @@
     :bitint [(long (:n t)) (not (:u t))]
     :enum (int-bits (enum-under t))
     :char [8 (char-signed?)]
+    (:long :ulong) [(* 8 (long-size)) (= :long (:k t))]
     (let [[b s] (int-info (:k t))] [(long (or b 32)) (if (nil? s) true s)])))
 
 (defn- rank [t]
@@ -255,11 +298,17 @@
             r (if (and signed (>= (.bitLength r) (int bits)) (.testBit r (int (dec bits)))) (.subtract r m) r)]
         (if (< (.bitLength r) 63) (long r) (bigint r))))))
 
-(defn- ldouble-size [] (long (or (cx :ldouble-size) 16)))
+(defn- x87? "Whether long double and _Float64x are x87's extended format; else they are binary128's, as _Float128." [] (= :x87 (tgt/target :long-double)))
+
+(defn- ldouble-size
+  "long double's bytes: the reading's own word, which says 16 for every caller, but for a machine that has it smaller."
+  [] (let [n (long (tgt/target :ldouble-size))] (if (= 16 n) (long (or (cx :ldouble-size) 16)) n)))
 
 (declare size-of align-of complete-record! vla? var-size? vm-type? pv-of vm-recover)
 
-(defn- bitint-size [n] (cond (<= n 8) 1 (<= n 16) 2 (<= n 32) 4 (<= n 64) 8 :else (* 8 (quot (+ n 63) 64))))
+(defn- bitint-size [n] (cond (<= n 8) 1 (<= n 16) 2 (<= n 32) 4 (<= n 64) 8 :else (let [l (long (tgt/target :bitint-limb))] (* (quot l 8) (quot (+ (long n) (dec l)) l)))))
+
+(defn- max-object "The largest object's bytes: PTRDIFF_MAX." ^long [] (if (= 8 (long-size)) Long/MAX_VALUE 2147483647))
 
 (defn size-of
   "A type's size in bytes, or nil (incomplete, a VLA)."
@@ -268,7 +317,8 @@
     (:bool :char :schar :uchar) 1
     (:short :ushort :float16 :bf16) 2
     (:int :uint :float :float32 :dec32) 4
-    (:long :ulong :llong :ullong :double :float64 :float32x :dec64 :ptr :nullptr) 8
+    (:long :ulong :ptr :nullptr) (long-size)
+    (:llong :ullong :double :float64 :float32x :dec64) 8
     (:int128 :uint128 :float128 :float64x :float128x :dec128 :dec64x) 16
     :ldouble (ldouble-size)
     :void 1
@@ -279,16 +329,16 @@
     :enum (size-of (enum-under t))
     :array (when (and (:n t) (not (:vla t)))
              (when-let [s (size-of (:of t))]
-               (let [n (*' s (:n t))] (when (<= n Long/MAX_VALUE) (long n)))))
+               (let [n (*' s (:n t))] (when (<= n (max-object)) (long n)))))
     (:struct :union) (let [^HashMap r (:rec t)] (when (.get r :complete) (.get r :size)))
     nil))
 
 (defn- too-large?
-  "Whether an array type's size is past the largest object's, 2^63 - 1 bytes, where size-of has none."
+  "Whether an array type's size is past the largest object's (max-object), where size-of has none."
   [t]
   (and (= :array (:k t)) (:n t) (not (:vla t))
        (or (too-large? (:of t))
-           (when-let [s (size-of (:of t))] (> (*' s (:n t)) Long/MAX_VALUE)))))
+           (when-let [s (size-of (:of t))] (> (*' s (:n t)) (max-object))))))
 
 (declare align-of*)
 
@@ -304,13 +354,26 @@
   (case (:k t)
     (:array) (align-of (:of t))
     :complex (align-of (:of t))
-    :ldouble (ldouble-size)
-    :bitint (min (if (:bitfield t) 16 8) (bitint-size (:n t)))
+    :ldouble (let [n (ldouble-size)] (if (= 12 n) 4 n))
+    :bitint (min (if (:bitfield t) 16 (quot (long (tgt/target :bitint-limb)) 8)) (bitint-size (:n t)))
     :enum (align-of (enum-under t))
     (:struct :union) (let [^HashMap r (:rec t)] (long (or (.get r :align) 1)))
-    (:void :fn) 1
-    :vector (long (:n t))
+    :void 1
+    :fn (long (tgt/target :fn-align))
+    :vector (let [n (long (:n t)) m (tgt/target :vector-align)] (if m (min n (long m)) n))
     (long (or (size-of t) 1))))
+
+(declare user-aligned?)
+
+(defn- field-align-of
+  "The alignment the type t asks as a member: its own, and at most the target's :field-align where its machine's mode is an integer's or a
+  double's and no attribute gave it one (i386's ADJUST_FIELD_ALIGN, gcc's x86_field_alignment: a long long stands at a multiple of 4)."
+  [t]
+  (let [a (long (align-of t)) most (tgt/target :field-align)]
+    (if (or (nil? most) (<= a (long most)) (user-aligned? t)) a
+      (let [e (loop [t t] (if (= :array (:k t)) (recur (:of t)) t)) atomic? (contains? (or (:q e) #{}) :atomic)
+            e (unq e) e (if (= :complex (:k e)) (:of e) e) e (if (= :enum (:k e)) (enum-under e) e)]
+        (if (and (not atomic?) (or (contains? #{:llong :ullong :double :float64 :float32x :bitint} (:k e)) (and (= :vector (:k e)) (= 8 (:n e))))) (long most) a)))))
 
 (defn- user-aligned?
   "Whether an attribute gave type t its alignment, its own, a member's or a member's type's (gcc's TYPE_USER_ALIGN)."
@@ -326,7 +389,7 @@
   min_align_of_type; 16, or an ISA option's, :biggest-align), but where the program aligned T itself (c-reads-1224: a vector of 32
   bytes gives 16 and 32)."
   [t]
-  (let [a (long (align-of t)) big (long (or (cx :biggest-align) 16))]
+  (let [a (field-align-of t) big (long (or (cx :biggest-align) 16))]
     (if (or (<= a big) (user-aligned? t)) a big)))
 
 (defn- rec-of [t] (:rec t))
@@ -454,7 +517,9 @@
       (case ka
         :ptr (compatible? (:to a) (:to b))
         :array (and (compatible? (:of a) (:of b)) (or (nil? (:n a)) (nil? (:n b)) (:vla a) (:vla b) (= (:n a) (:n b))))
-        :fn (and (compatible? (unq (:ret a)) (unq (:ret b)))
+        ;; (kernel-attrs-1226: gcc's ix86_comp_type_attributes: a function of the other convention, or one that keeps no register)
+        :fn (and (= (filterv (or (:cconv a) #{}) ["ms_abi" "no_callee_saved_registers"]) (filterv (or (:cconv b) #{}) ["ms_abi" "no_callee_saved_registers"]))
+                 (compatible? (unq (:ret a)) (unq (:ret b)))
                  (or (and (not (:proto a)) (not (:proto b)))
                      (and (not (:proto a)) (self-promoting? b a))
                      (and (not (:proto b)) (or (self-promoting? a b) (old-style-as? a b)))
@@ -478,7 +543,7 @@
                                                           (or (not (.get ra :fixed)) (compatible? (unq (.get ra :under)) (unq (.get rb :under))))))
                                                  (or (> (long *compat-depth*) 2)
                                                      (binding [*compat-depth* (inc (long *compat-depth*))]
-                                                       (every? true? (map (fn [x y] (and (= (:bits x) (:bits y)) (= (boolean (:mpacked x)) (boolean (:mpacked y))) (= (:align x) (:align y))
+                                                       (every? true? (map (fn [x y] (and (= (:bits x) (:bits y)) (= (:counted-by x) (:counted-by y)) (= (boolean (:mpacked x)) (boolean (:mpacked y))) (= (:align x) (:align y))
                                                                      (mcompat? (:t x) (:t y) (nil? (:name x)))))
                                                                           (.get ra :members) (.get rb :members))))))
                                             (identical? (.get ra :scope) (.get rb :scope))))))
@@ -530,6 +595,7 @@
           :ptr (adds? (:to a) (:to b) seen)
           :array (or (and (not (sized-by-first? a b)) (some? (or (:n b) (:vla b)))) (adds? (:of a) (:of b) seen))
           :fn (or (adds? (:ret a) (:ret b) seen)
+                  (some? (some #(not (contains? (:cconv a) %)) (:cconv b))) ; (merge_attributes)
                   (and (:proto b) (not (:proto a)))
                   (and (:proto a) (:proto b)
                        (some true? (map (fn [p q] (let [p (unq p) q (unq q)]
@@ -556,7 +622,9 @@
     (case (:k a)
       :ptr (assoc a :to (merge-types (:to a) (:to b) made))
       :array (assoc (if (or (sized-by-first? a b) (not (or (:n b) (:vla b)))) a b) :of (merge-types (:of a) (:of b) made))
-      :fn (let [ret (merge-types (:ret a) (:ret b) made)]
+      :fn (let [ret (merge-types (:ret a) (:ret b) made)
+                cs (into (or (:cconv a) #{}) (:cconv b))
+                [a b] (if (seq cs) [(assoc a :cconv cs) (assoc b :cconv cs)] [a b])]
             (cond (not (:proto b)) (assoc a :ret ret)
                   (not (:proto a)) (assoc b :ret ret)
                   :else (assoc a :ret ret
@@ -887,6 +955,14 @@
 ;; only a declaration can have goes on to the declaration when the name, a function's or an array's declarator is next to the `*`:
 ;; gcc 15.2's grokdeclarator gives it ATTR_FLAG_DECL_NEXT, FUNCTION_NEXT or ARRAY_NEXT, decl_attributes returns it and the
 ;; declaration takes it (c/c-decl.cc:7235 and :7766, attribs.cc:777); with another `*` next it is dropped with a warning.
+(def call-attrs
+  "GNU's attributes of a function's type that say how it is called or which registers it keeps, on x86-64 (gcc 15.2's
+  config/i386/i386-options.cc, ix86_gnu_attributes: those of function_type_required that it does not ignore there)."
+  #{"ms_abi" "sysv_abi" "interrupt" "no_caller_saved_registers" "no_callee_saved_registers" "force_align_arg_pointer"})
+
+(defn- less-call-attrs "An attribute form, `(__attribute__ A ..)`, without its call-attrs." [a]
+  (apply list (first a) (remove #(when-let [n (cond (symbol? %) % (and (vector? %) (symbol? (first %))) (first %))] (call-attrs (str/replace (name n) #"^__|__$" ""))) (rest a))))
+
 (defn- star-decl-attrs
   "The attribute forms after the `*`s of the type form `t`, next to the name, that are the declaration's, the outermost type's first."
   [t]
@@ -898,7 +974,8 @@
         fn (recur (if (> (count t) 2) (nth t 2) (:tag (meta (second t)))) true out)
         (const volatile restrict atomic) (recur (last t) next? out)
         * (let [as (seq (filter #(and (seq? %) (= '__attribute__ (first %))) (:c/attrs (meta t))))]
-            (if (and as (not next?)) out (recur (second t) false (concat as out))))
+            ;; (kernel-attrs-1226: a call-attrs one is the function's the pointer leads to, when it does, and no more the declaration's)
+            (if (and as (not next?)) out (recur (second t) false (concat (if (and (seq? (second t)) (= 'fn (first (second t)))) (map less-call-attrs as) as) out))))
         out))))
 
 (defn decl-meta
@@ -958,9 +1035,31 @@
   of a function shows (a pragma, an address space): the builder refuses the unit by this name (queue 870, SPEC §14)."
   :arbace.c.check/unsupported)
 
+(defn section-note?
+  "Whether the construct WHAT is a section the start or the exit code runs: an object of the unit's own holds it as gcc's does (c2r), so
+  another construct takes its place."
+  [what]
+  (str/starts-with? (str what) "the attribute section"))
+
 (defn- unsupported! [what]
   (when-let [^IdentityHashMap rs (cx :results)]
-    (when-not (.containsKey rs unsupported-key) (.put rs unsupported-key what))))
+    (when (or (not (.containsKey rs unsupported-key)) (section-note? (.get rs unsupported-key))) (.put rs unsupported-key what))))
+
+(def space-key
+  "The key of a check's :results that holds the first named address space of the unit (SPEC §5.7): ci has no segment base, so its builder
+  refuses the unit by this name as it does unsupported-key's, and c2r, whose object can say it, prints it (doc/core/SPEC.md §15.35)."
+  :arbace.c.check/space)
+
+(defn- note-space! [h]
+  (when-let [^IdentityHashMap rs (cx :results)]
+    (when-not (.containsKey rs space-key) (.put rs space-key (str "the address space " h)))))
+
+(defn- placed-space!
+  "gcc's error of what cannot lie in a named address space (c-decl.cc's grokdeclarator): a declared object, parameter or member of type t,
+  `what` its words for it; q the name."
+  [t what q]
+  (when-let [k (when-not (= :fn (:k (unq t))) (space t))]
+    (err! (str "'" (space-names k) "' " what (when q (str " '" q "'"))))))
 
 (defn- sso-attr!
   "After-tag 419 (the user's ruling of 2026-12-22): GNU's scalar_storage_order among the attributes `as` (attr-items'), spelled
@@ -1188,9 +1287,9 @@
   bytes; a mode not known here kept the type without a word (c-front-silent-1224)."
   [t md]
   (let [u (unq t) k (:k u) no (str "mode '" md "' applied to inappropriate type")
-        iks {"QI" [:schar :uchar] "HI" [:short :ushort] "SI" [:int :uint] "DI" [:long :ulong] "TI" [:int128 :uint128]}
+        iks {"QI" [:schar :uchar] "HI" [:short :ushort] "SI" [:int :uint] "DI" (if (= 8 (long-size)) [:long :ulong] [:llong :ullong]) "TI" (when (= 8 (long-size)) [:int128 :uint128])}
         fks {"HF" :float16 "BF" :bf16 "SF" :float "DF" :double "XF" :ldouble "TF" :float128 "SD" :dec32 "DD" :dec64 "TD" :dec128}
-        md1 (case md "byte" "QI" ("word" "pointer" "unwind_word" "libgcc_shift_count" "libgcc_cmp_return") "DI" md)
+        md1 (case md "byte" "QI" ("word" "pointer" "unwind_word" "libgcc_shift_count" "libgcc_cmp_return") (if (= 8 (long-size)) "DI" "SI") md)
         whole? (and (int-type? u) (not (#{:bool :bitint} k)))
         real? (and (float-type? u) (not= :complex k))
         sign (fn [ks] {:k (if (second (int-bits u)) (first ks) (second ks))})
@@ -1211,11 +1310,33 @@
           :else (do (when (= :vector (:k r)) (feat! :vector-types))
                     (assoc-in-mode (cond-> r (:q t) (assoc :q (:q t))))))))
 
+(defn- call-typed
+  "kernel-attrs-1226: the type `t` with the call-attrs among the attributes `as` (attr-items'), a function type's :cconv, the set of
+  their names: t's own, or of the function t points to; of any other type gcc 15.2 ignores them with a warning (attribs.cc's
+  decl_attributes, function_type_required). ci's builder refuses ms_abi (foreign-convention) and does not read :cconv; the core's
+  printer of C as Rust does (arbace.kernel.c2r's fn-abi)."
+  [t as]
+  (if-let [ns (seq (filter call-attrs (map first as)))]
+    (let [on (fn [f] (let [cs (into (or (:cconv f) #{}) ns)]
+                       (when (and (cs "ms_abi") (cs "sysv_abi")) (err! "'ms_abi' and 'sysv_abi' attributes are not compatible"))
+                       (assoc f :cconv cs)))]
+      (cond (= :fn (:k t)) (on t)
+            (and (= :ptr (:k t)) (= :fn (:k (:to t)))) (assoc t :to (on (:to t)))
+            :else t))
+    t))
+
+(defn- fn-call-typed
+  "A declared or defined function's type `t` with the call-attrs of its metadata `m`: those after its result's `*` are the result's
+  when it points to a function (attribs.cc: the type at hand before the one to come)."
+  [t m]
+  (call-typed t (decl-attr-items (if (and (= :ptr (:k (:ret t))) (= :fn (:k (:to (:ret t))))) (dissoc m :c/ret-type) m))))
+
 (defn- vectorize
   "A type whose attributes in `m` hold GNU's vector_size(N): the vector type of N bytes (read and checked,
-  out of eval and AOT by design, doc/c/SPEC.md §14)."
+  out of eval and AOT by design, doc/c/SPEC.md §14); and a function's or a pointer to one's with its call-attrs (call-typed)."
   [t m]
   (let [as (apply attrs-of m all-attr-keys)
+        t (call-typed t as)
         md-of (fn [args] (str/replace (str (first args)) #"^__|__$" ""))
         mode-at (first (filter #(= "mode" (first %)) as))
         t (if-let [[_ args] (when-not (#{:ptr :array :fn} (:k (unq t))) mode-at)] ; queue 873: a pointer keeps its type
@@ -1268,6 +1389,12 @@
 ;; ---------------------------------------------------------------------------------------------
 ;; Struct, union and enum layout
 
+;; kspeed-1226: bound to a list by a caller that numbers the unit's records by their definitions (arbace.kernel.cstruct/raise), it takes each
+;; struct and union in the order the text defines them, which no other declaration changes; the last check-unit's alone
+(def ^:dynamic ^java.util.ArrayList *rec-order* nil)
+;; kbtf-1226: bound to a list by a caller that writes the unit's types down (arbace.c.btf), it takes each enumeration as it is completed
+(def ^:dynamic ^java.util.ArrayList *enums* nil)
+
 (defn- new-rec [kind tag]
   (let [r (HashMap.)]
     (.put r :kind kind) (.put r :tag tag) (.put r :complete false) (.put r :scope (:tags (top-scope)))
@@ -1278,7 +1405,7 @@
 (defn- member-align
   "A member's alignment: its type's (1 when packed), raised by its aligned attribute, capped by #pragma pack."
   [m packed max-align]
-  (let [ta (long (align-of (:t m)))
+  (let [ta (field-align-of (:t m))
         base (if (or packed (:mpacked m)) 1 ta)
         a (if (:align m) (max base (long (:align m))) base)]
     ;; CS290 (a): #pragma pack caps an aligned attribute's alignment too (gcc's layout_decl caps DECL_ALIGN by
@@ -1289,7 +1416,7 @@
   "What a bit-field raises its record's alignment to, given member-align's a: a, and under #pragma pack its type's too, as far as the
   pack, a packed one's as well (gcc's update_alignment_for_field asks DECL_PACKED only without a maximum; c-silent-2-1223)."
   [m a max-align]
-  (if max-align (max (long a) (min (long (align-of (:t m))) (long max-align))) a))
+  (if max-align (max (long a) (min (field-align-of (:t m)) (long max-align))) a))
 
 (defn- ms-layout!
   "The 244 request (Mac VM's report 244, item 4): a structure with GNU's `ms_struct` attribute laid out as gcc documents the
@@ -1305,7 +1432,7 @@
         next-align (fn [a] (let [z @zw] (reset! zw nil) (if z (max (long a) (long z)) a)))]
     (doseq [m members]
       (let [t (:t m)
-            ta (long (align-of t))
+            ta (field-align-of t)
             a (member-align m packed max-align)
             mpacked (or packed (:mpacked m))
             w (:bits m)
@@ -1344,10 +1471,14 @@
     [@off @al]))
 
 (defn- layout!
-  "Lays out the record `r`'s members [{:name :t :bits :align :packed}] as gcc 15.2 does on x86-64."
+  "Lays out the record `r`'s members [{:name :t :bits :align :packed}] as gcc 15.2 does on the unit's machine (arbace.c.target). On
+  aarch64 an unnamed bit-field aligns its record too: one of a width by its type as a named one, packed and under #pragma pack alike;
+  one of width 0 by its type and its own `aligned` whatever packs the record (test/c/target-aarch64.c; kernel-arm64-c2r-1226)."
   [^HashMap r members kind packed max-align]
   (let [out (ArrayList.)
-        ms (.get r :ms)]
+        ms (.get r :ms)
+        anon (tgt/target :unnamed-bits)
+        zero-align (fn [m] (max (field-align-of (:t m)) (long (or (:align m) 1))))]
     (cond
       ;; the 244 request: GNU's ms_struct (ms-layout!)
       (and ms (not= kind :union))
@@ -1367,6 +1498,8 @@
             (when (or (not (and (:bits m) (nil? (:name m))))
                       (and ms (pos? (long (:bits m))) (not (or packed (:mpacked m)))))
               (swap! al max (if (:bits m) (bit-record-align m a max-align) a)))
+            (when (and anon (:bits m) (nil? (:name m)))
+              (swap! al max (if (zero? (long (:bits m))) (zero-align m) (bit-record-align m a max-align))))
             (swap! sz max s)
             (.add out (assoc m :off 0 :bitoff (when (:bits m) 0)))))
         ;; its own `aligned`, as a structure's (c-silent-2-1223: dropped, `union { char a; } __attribute__((aligned(8)))` of size 1)
@@ -1377,7 +1510,7 @@
       (let [off (atom 0) al (atom 1) vseen (atom false)] ; off in bits
         (doseq [m members]
           (let [t (:t m)
-                ta (long (align-of t))
+                ta (field-align-of t)
                 a (member-align m packed max-align)
                 packed (or packed (:mpacked m))]
             (if-let [w (:bits m)]
@@ -1388,7 +1521,8 @@
                   ;; CS290 (a): a zero-width bit-field aligns to its type's alignment even under #pragma pack (gcc 15.2 on
                   ;; x86-64, as 95_bitfields' packed tests 3 and 4 show: tcc's expected output is gcc's)
                   ;; its own `aligned` with it, which the pack does not lower either (c-silent-2-1223)
-                  (do (swap! off #(align-up % (*' 8 (max ta (long (or (:align m) 1))))))
+                  (do (swap! off #(align-up % (*' 8 (long (zero-align m)))))
+                      (when anon (swap! al max (zero-align m)))
                       (.add out (assoc m :off (quot @off 8) :bitoff 0)))
                   :else
                   ;; gcc's rule: the field lies within a window of its type's size that begins at a boundary of
@@ -1411,7 +1545,7 @@
                                      (not (and (contains? #{8 16 32 64} w) (zero? (rem at w))))
                                      (> (+' (- o (*' ab (quot o ab))) w) unit))))
                         (swap! off #(align-up % (*' 8 ta))))
-                      (when (:name m) (swap! al max (bit-record-align m a max-align)))
+                      (when (or anon (:name m)) (swap! al max (bit-record-align m a max-align)))
                       (let [o @off
                             ;; the type's own unit where its alignment is past its size
                             ua (min (long a) (long (quot unit 8)))
@@ -1433,7 +1567,7 @@
           (.put r :size (align-up (quot (+' @off 7) 8) al))
           (.put r :align al))))
     ;; sizes-1224: gcc's finish_struct; a size past 64 bits was cut to them, or an oversized member counted as none
-    (when (or (> (.get r :size) Long/MAX_VALUE) (some #(too-large? (:t %)) members))
+    (when (or (> (.get r :size) (max-object)) (some #(too-large? (:t %)) members))
       (err! (str "type '" (tstr {:k kind :rec r}) "' is too large"))
       (.put r :size (long (.get r :align))))
     ;; (a member's line was duplicate-members!'s alone: a raiser writes metadata into its datum, and c2r reads members as maps)
@@ -1472,6 +1606,12 @@
 
 (def ^:dynamic *base* nil) ; c/base: a c/group's shared type
 (def ^:dynamic *base-form* nil) ; a c/group's shared type form (K3-D5's *enum-post*)
+(def ^:dynamic *group-hid*
+  "What the names meant before the earlier declarators of the same declaration hid them, each name with its entry: `tag tag, more;` declares two objects of the
+  type tag, `typeof (x) *x, y;` a pointer and an object of the outer x's type (C23 6.2.1p7: a name's scope begins after its declarator, and the specifiers
+  stand before all of them; c-typedef-group-1227). let-bindings sets it for a ^:c/grouped declarator; nil otherwise."
+  nil)
+(def ^:dynamic *group-types* "*group-hid* while the declarator's type is read (decl-type); nil in what is the declarator's own: an array's bound, the parameters, the initializer." nil)
 
 (def ^:dynamic *enum-post*
   "K3-D5: the GNU attributes written after the type specifiers of the declaration whose base type form is being parsed,
@@ -1559,7 +1699,9 @@
 
 
 (def ^:dynamic *auto-init*
-  "Whether the initializer of a C23 `auto` object is being checked: a tag it declares is an error (CS152)."
+  "Whether the initializer of a C23 `auto` or constexpr object is being checked: a tag it declares is an error (CS152). gcc's __auto_type is
+  no such object, in any -std: it may define a structure in its initializer, unless it stands in one's itself (gcc 15.2's answers,
+  c-auto-tag-1227: c-parser.cc's start_underspecified_init is C23's alone). C2R_FAULT auto-tag: refused as C23's."
   false)
 
 (def ^:dynamic *tag-context*
@@ -1587,8 +1729,11 @@
   (not *in-init*))
 
 (def ^:dynamic *underspec*
-  "c-tails: the name of the underspecified object (C23 auto, constexpr) whose initializer is being checked: c-typeck.cc's
-  \"underspecified 'X' referenced in its initializer\" for a use of it there, whatever an outer scope declares."
+  "c-tails: the underspecified objects (C23 auto, constexpr) whose initializers are being checked, an outer one's too, each [NAME ENTRY],
+  what the name is before it (nil: nothing): c-typeck.cc's \"underspecified 'X' referenced in its initializer\" for a use of it there,
+  whatever an outer scope declares; a declaration of the name inside the initializer (a statement expression's own object, as a
+  macro in its own argument has) hides it (c-decl.cc binds it in its scope; kernel-random-1226;
+  C2R_FAULT=auto-hidden: the name alone asked)."
   nil)
 
 (def ^:private ^:dynamic *tag-alone* "Whether a declaration of a structure's or union's tag alone, without a storage class (gcc: \"does not redeclare tag\"), is checked." false)
@@ -1640,7 +1785,7 @@
   [m]
   (cond (not (vector? m)) 0
         (= :int (first m)) (* 8 (long (second m)))
-        (= m [:float :ld]) (if (= 16 (long (size-of {:k :ldouble}))) 80 64)
+        (= m [:float :ld]) (if (= 16 (long (size-of {:k :ldouble}))) 80 64) ; (x87's; binary128's mode is :tf)
         (= :float (first m)) ({:sf 32 :df 64 :hf 16 :bf 16 :tf 128} (second m))
         (= :dec (first m)) ({:dec32 32 :dec64 64 :dec128 128 :dec64x 128} (second m))
         (= :complex (first m)) (* 2 (long (mode-precision (second m))))
@@ -1658,7 +1803,7 @@
     :bitint (int-mode (size-of t))
     (:float :float32) [:float :sf]
     (:double :float64 :float32x) [:float :df]
-    (:ldouble :float64x) [:float :ld]
+    (:ldouble :float64x) [:float (if (x87?) :ld :tf)]
     :float16 [:float :hf]
     :bf16 [:float :bf]
     (:float128 :float128x) [:float :tf]
@@ -1825,7 +1970,14 @@
   (let [m (meta p)]
     (if (and (or (symbol? p) (and (seq? p) (= 'c/id (first p)))) (:tag m))
       (vectorize t m)
-      (if-let [as (seq (mapcat #(get (:c/spec m) %) [:c/decl-attrs :c/type-attrs]))] (vectorize t {:c/gnu-attrs (vec as)}) t))))
+     (let [t (call-typed t (attr-items (star-decl-attrs p)))]
+      (if-let [as (seq (mapcat #(get (:c/spec m) %) [:c/decl-attrs :c/type-attrs]))] (vectorize t {:c/gnu-attrs (vec as)}) t)))))
+
+(defn- type-name
+  "A type name's type (a cast's, typeof's), with the call-attrs after a `*` before its declarator's parenthesis: `void
+  *__attribute__((ms_abi)) (*)(int)`, which a declaration would give what it declares."
+  [tf]
+  (call-typed (parse-type tf) (attr-items (star-decl-attrs tf))))
 
 (defn- paren-typed
   "The type `t` with the type attributes of the parentheses (`pas`, :c/paren-attrs) its declarator stood in."
@@ -1862,10 +2014,17 @@
   brackets (after-tag 271's q5.c; gcc 15.2's grokdeclarator, c-decl.cc:7220 and 7583)"
   nil)
 
+(defn- index-quals "The pointer `p` a parameter's array type `t` is adjusted to, with its brackets' qualifiers as metadata." [p t]
+  (if-let [q (:c/index-quals (meta t))] (vary-meta p assoc :c/index-quals q) p))
+
 (defn- param-type
   "A parameter's type form's type (*param-type*)."
   [tf]
-  (binding [*param-type* tf] (parse-type tf)))
+  (let [t (binding [*param-type* tf] (parse-type tf)) iq (seq (:c/quals (meta tf)))
+        ;; `int a[const 2]`: the pointer it is adjusted to is const, which only the unit's BTF asks so far (kbtf-1226: arbace.c.btf)
+        t (if (and iq (= :array (:k t))) (vary-meta t assoc :c/index-quals (set (map keyword iq))) t)]
+    (when-not (= :array (:k t)) (placed-space! t (if *decl-name* "specified for parameter" "specified for unnamed parameter") *decl-name*))
+    t))
 
 (defn parse-type
   "A type form's type (§5.1), with the type attributes of its parentheses (:c/paren-attrs) and after its `*` (queue 873)."
@@ -1983,6 +2142,13 @@
       (> v (long wide)) (do (err! (str "width of " q " exceeds its type")) (long wide))
       :else (long v))))
 
+(defn- before-group
+  "F called where the names an earlier declarator of the declaration hid (*group-types*) mean what they did before it: in a scope of its own that has them."
+  [f]
+  (if-let [hid (seq *group-types*)]
+    (binding [*group-types* nil] (with-scope (doseq [[n e] hid] (declare! n e)) (f)))
+    (f)))
+
 (defn- parse-type*
   "A type form's type; struct, union and enum definitions in it defined where they stand,
   their annotations and their expressions' written."
@@ -1994,7 +2160,7 @@
       (if (= k :char) t-char {:k k})
       (if (= f 'c/base)
         (or *base* t-invalid)
-        (let [e (lookup (name f))]
+        (let [e (lookup (name f)) e (if *group-types* (get *group-types* (name f) e) e)]
           (if (and e (= :typedef (:kind e)))
             (:t e)
             (do (err! (str "unknown type name '" f "'")) t-invalid)))))
@@ -2012,12 +2178,15 @@
                    (when-not (or (= :invalid (:k u)) (and (ptr-type? u) (not= :fn (:k (unq (:to u)))))) (err! "invalid use of 'restrict'"))
                    (qual t :restrict))
         _Nonnull (parse-type a)
-        (__seg_gs __seg_fs) (do (unsupported! (str "the address space " h)) (parse-type a))
+        (__seg_gs __seg_fs) (let [t (parse-type a) k (if (= h '__seg_gs) :seg-gs :seg-fs) o (space t)]
+                              (note-space! h)
+                              (when (and o (not= o k)) (err! (str "incompatible address space qualifiers '" (space-names o) "' and '" h "'")))
+                              (if (and o (not= o k)) t (qual t k)))
         atomic (let [t (parse-type a)]
                  (case (:k (unq t)) :array (err! "'_Atomic'-qualified array type") :fn (err! "'_Atomic'-qualified function type")
                    (when (and (:c/of (meta f)) (seq (quals t))) (err! "'_Atomic' applied to a qualified type")))
                  (qual t :atomic))
-        array (cond
+        array (own-space (cond
                 (do (type-pos-attrs! (:c/attrs (meta f)) :array) false) nil
                 ;; `[static 3]`, `[const 3]`, `[__attribute__((x)) 3]` outside a parameter's own array declarator (gcc 15.2's
                 ;; c-decl.cc:7220 and 7583; after-tag 271, 879's review 6 (b))
@@ -2030,7 +2199,7 @@
                 (= 2 (count f)) (arr (element-check! (parse-type a)) nil)
                 ;; 814's second review, L1: an array's size is folded with in_init false (c-decl.cc:7361), in a static
                 ;; initializer's sizeof too
-                :else (let [r (binding [*static-init* false *decl-name* nil] (ex a)) n (:v r) el (element-check! (parse-type b))
+                :else (let [r (binding [*static-init* false *decl-name* nil *group-types* nil] (ex a)) n (:v r) el (element-check! (parse-type b))
                             st (some-> (:t r) unq)]
                         (cond
                           ;; queue 838: a size of a type not integral (6.7.7.3p1), grokdeclarator's error, its size 1 as
@@ -2042,7 +2211,7 @@
                           (do (err! (if *decl-name* (str "size of array '" *decl-name* "' is negative") "size of unnamed array is negative"))
                               (arr el 1))
                           ;; sizes-1224: gcc's word for a count that is itself past 2^63 - 1
-                          (and (integer? n) (> n Long/MAX_VALUE))
+                          (and (integer? n) (> n (max-object)))
                           (do (err! (if *decl-name* (str "size of array '" *decl-name* "' is too large") "size of unnamed array is too large"))
                               (arr el 1))
                           ;; c-words-1224: a size whose expression is a comma's (`a[(1, 2)]`) is no integer constant expression
@@ -2059,10 +2228,10 @@
                               (when (and (:nice r) *decl-name* (file-scope?))
                                 (pedwarn! (str "variably modified '" *decl-name* "' at file scope")))
                               (when (and *decl-name* (file-scope?) (comma-left? a)) (err! (str "variably modified '" *decl-name* "' at file scope")))
-                              (if (when-not (or (#{:invalid :fn} (:k (unq el))) (var-size? el) (incomplete-type? el)) (> (*' (bigint n) (size-of el)) Long/MAX_VALUE))
-                                (do (err! (str "size of " (if *decl-name* (str "array '" *decl-name* "'") "unnamed array") " exceeds maximum object size '9223372036854775807'")) (arr el 1))
+                              (if (when-not (or (#{:invalid :fn} (:k (unq el))) (var-size? el) (incomplete-type? el)) (> (*' (bigint n) (size-of el)) (max-object)))
+                                (do (err! (str "size of " (if *decl-name* (str "array '" *decl-name* "'") "unnamed array") " exceeds maximum object size '" (max-object) "'")) (arr el 1))
                                 (arr el (long n))))
-                          :else (assoc (arr el nil) :vla true))))
+                          :else (assoc (arr el nil) :vla true)))))
         fn (let [ps a _ (type-pos-attrs! (:c/attrs (meta f)) :function)
                  ret (result-check! (parse-type (if (> (count f) 2) b (or (:tag (meta ps)) 'int))))
                  kr (:c/kr (meta ps))
@@ -2074,7 +2243,7 @@
                                   (let [pm (meta p)
                                         nm (ident p)
                                         t (binding [*decl-name* nm]
-                                           (binding [*prototype* true]
+                                           (binding [*prototype* true *group-types* nil]
                                             (cond (and nm (not (seq? p)) (or (:tag pm) (and kr (:c/implicit-int pm))))
                                                 (with-post (:tag pm) pm (param-type (or (:tag pm) 'int)))
                                                 (and nm (seq? p) (= 'c/id (first p)))
@@ -2085,22 +2254,22 @@
                                                           (param-type p)))))
                                         t (param-vectorize t p)
                                         _ (void-param! t (when (or (:tag pm) (seq? p)) nm) (and (= 1 (count ps)) (not variadic)) p) ; (`(void)`'s form is the symbol void)
-                                        _ (when (and nm pm) (binding [*line* (or (:line pm) *line*)] (attr-operands! nm pm :obj true) (decl-position-attrs! pm :param t)
+                                        _ (when (and nm pm) (binding [*line* (or (:line pm) (place-line p) *line*)] (attr-operands! nm pm :obj true) (decl-position-attrs! pm :param t)
                                                                                                      (alignas! pm "parameter" nm t) (when-not kr (implicit-int! pm nm))))
                                         ;; c-tails: c-decl.cc's grokdeclarator, a parameter's storage class other than register
                                         _ (when (and pm (some #(or (get pm %) (get (:c/spec pm) %)) [:auto :static :extern :thread_local :constexpr :typedef]))
-                                            (binding [*line* (or (:line pm) *line*)]
+                                            (binding [*line* (or (:line pm) (place-line p) *line*)]
                                               (err! (if (and nm (or (:tag pm) (and (seq? p) (= 'c/id (first p)))))
                                                       (str "storage class specified for parameter '" nm "'")
                                                       "storage class specified for unnamed parameter"))))
-                                        at (case (:k t) :array (ptr (:of t)) :fn (ptr t) t)]
+                                        at (case (:k t) :array (index-quals (ptr (:of t)) t) :fn (ptr t) t)]
                                     (when (and nm (not kr) (or (:tag pm) (seq? p)))
                                       ;; item 376 (decision 86, gcc 15.2's answer data/885u k36, line 1): a prototype's parameter
                                       ;; named as an enumerator its list declares before it, as params-of's (k22)
                                       (when (= :enumconst (:kind (.get ^HashMap (:ord (top-scope)) nm)))
-                                        (binding [*line* (or (:line pm) *line*)]
+                                        (binding [*line* (or (:line pm) (place-line p) *line*)]
                                           (err! (str "'" nm "' redeclared as different kind of symbol"))))
-                                      (param-once! nm (:line pm))
+                                      (param-once! nm (or (:line pm) (place-line p)))
                                       ;; in scope for the later parameters' types (int a[n])
                                       (declare! nm {:kind :obj :t at :linkage :n})
                                       (ann! (str "d " nm " n " (tstr at))))
@@ -2118,10 +2287,10 @@
                     (do (err! (str "both '_Complex' and '" (tstr u) "' in declaration specifiers")) t-invalid)))
         bit-int (do (feat! :cc-bitint) {:k :bitint :n (bitint-width a false)})
         unsigned-bit-int (do (feat! :cc-bitint) {:k :bitint :n (bitint-width a true) :u true})
-        typeof (let [r (unevaluated (comp vm-type? unq :t) (ex a))] (when (bit-field? r) (err! "'typeof' applied to a bit-field")) (or (:t r) t-invalid))
-        typeof-unqual (let [r (unevaluated (comp vm-type? unq :t) (ex a))] (when (bit-field? r) (err! "'typeof_unqual' applied to a bit-field")) (typeof-unq (or (:t r) t-invalid)))
-        typeof-type (parse-type a)
-        typeof-unqual-type (typeof-unq (parse-type a))
+        typeof (let [r (before-group #(unevaluated (comp vm-type? unq :t) (ex a)))] (when (bit-field? r) (err! "'typeof' applied to a bit-field")) (or (:t r) t-invalid))
+        typeof-unqual (let [r (before-group #(unevaluated (comp vm-type? unq :t) (ex a)))] (when (bit-field? r) (err! "'typeof_unqual' applied to a bit-field")) (typeof-unq (or (:t r) t-invalid)))
+        typeof-type (type-name a)
+        typeof-unqual-type (typeof-unq (type-name a))
         c/id (parse-type (symbol a))
         (do (err! (str "unknown type form " (pr-str h))) t-invalid)))
     :else t-invalid))
@@ -2136,10 +2305,54 @@
 
 (defn- no-member!
   "A member declaration without a declarator that is no structure or union without a tag (`int;`, `struct S { .. };`, a typedef's
-  name) declares nothing (gcc without -fms-extensions, which ci refuses): it was laid out as a member (c-front-silent-1224)."
+  name) declares nothing (gcc without -fms-extensions, under which ms-member takes it): it was laid out as a member (c-front-silent-1224)."
   []
   (pedwarn! "declaration does not declare anything")
   [])
+
+(defn- ms-member
+  "A member declaration `m` of a type alone, tagged or a typedef's name: under -fms-extensions an unnamed member when it is a
+  structure or a union (gcc's c-decl.cc, grokfield), its type complete; an attribute written there is dropped and an alignment
+  specifier taken (gcc 15.2: test/c/options/ms-members-q.c); else nothing (kernel-1226)."
+  [m]
+  (let [spec (:c/spec (meta m)) m (if spec (vary-meta m dissoc :c/spec) m) t (parse-type m)]
+    (if (and (cx :ms-extensions) (#{:struct :union} (:k (unq t))))
+      (do (when (incomplete-type? t) (err! "unnamed field has incomplete type"))
+          [{:name nil :t t :align (declared-align spec)}])
+      (no-member!))))
+
+(defn- counted-by!
+  "GNU's counted_by on a member of type t (bits: a bit-field's width): the name of the member that counts its elements, or nil, with gcc
+  15.2's errors (c-attribs.cc's handle_counted_by_attribute); whether the name is a member's is asked at the `}` (counted-by-members)."
+  [t bits as line]
+  (binding [*line* line]
+    (reduce (fn [had [an args]]
+              (let [u (unq t) a (first args)
+                    no! (fn [m] (err! m) had)]
+                (cond (not= an "counted_by") had
+                      (not= 1 (count args)) (no! "wrong number of arguments specified for 'counted_by' attribute")
+                      (or bits (not= :array (:k u))) (no! "'counted_by' attribute is not allowed for a non-array field")
+                      (or (:n u) (:vla u)) (no! "'counted_by' attribute is not allowed for a non-flexible array member field")
+                      (not (symbol? a)) (no! "'counted_by' argument is not an identifier")
+                      (and had (not= had (name a))) (no! (str "'counted_by' argument '" (name a) "' conflicts with previous declaration '" had "'"))
+                      :else (name a))))
+            nil as)))
+
+(defn- counted-by-members
+  "A definition's members ms, the counter of its flexible array member asked for (c-decl.cc's verify_counted_by_attribute): a member of the
+  same structure, one of an anonymous member's too, of an integer type; else gcc's error, and the array has none."
+  [ms]
+  (let [seek (fn seek [ms n] (some (fn [m] (cond (= n (:name m)) m
+                                                 (and (nil? (:name m)) (record-type? (:t m))) (seek (.get ^HashMap (:rec (:t m)) :members) n))) ms))]
+    (mapv (fn [m]
+            (if-let [n (:counted-by m)]
+              (let [c (seek ms n)
+                    bad! (fn [w] (binding [*line* (or (:line (meta m)) *line*)] (err! (str "argument '" n "' to the 'counted_by' attribute is not a field declaration " w))) (dissoc m :counted-by))]
+                (cond (nil? c) (bad! (str "in the same structure as '" (:name m) "'"))
+                      (not (int-type? (unq (:t c)))) (bad! "with an integer type")
+                      :else m))
+              m))
+          ms)))
 
 (defn- member-forms
   "A member list's members: [{:name :t :bits :align}] (anonymous members with :name nil). group?: a (c/group T ...)'s declarators, whose
@@ -2153,7 +2366,7 @@
              (and (seq? m) (= 'c/static-assert (first m))) (do ((resolve 'arbace.c.check/check-decl) m) [])
              (and (seq? m) (= 'c/bits (first m)))
              ;; c-silent-2-1223: a nameless bit-field's own `aligned` moves it and what follows, as a named one's; it was dropped
-             (let [[_ t w] m tt (with-post t (meta m) (parse-type t)) wv (binding [*line* (or (:line (meta m)) *line*)] (member-check! nil tt true (assoc (exi w) :comma (comma-left? w))))
+             (let [[_ t w] m tt (with-post t (meta m) (parse-type t)) wv (binding [*line* (line-of m)] (member-check! nil tt true (assoc (exi w) :comma (comma-left? w))))
                    as (attrs-of (less-post (meta m) t) :c/attrs :c/after-attrs :c/decl-attrs)
                    al (seq (keep #(when (= "aligned" (first %)) (aligned-value (second %))) as))]
                [(cond-> {:name nil :t tt :bits (long (or wv 0))}
@@ -2164,23 +2377,23 @@
                (binding [*base* bt *base-form* (second m)] (member-forms (drop 2 m) true)))
              (and (seq? m) (seq? (unqualified m)) ('#{struct union} (first (unqualified m)))) ; (a qualified one too: `const struct { int a; };`)
              ;; the struct's or union's own attribute: of several aligned the last (after-tag 258; gcc 15.2, main 2026-12-20)
-             (let [t (parse-type m) m (unqualified m)]
-               (if (some #(and (not (vector? %)) (ident %)) (rest m)) (no-member!)
+             (let [m0 m t (parse-type m) m (unqualified m)]
+               (if (some #(and (not (vector? %)) (ident %)) (rest m)) (ms-member m0)
                 [{:name nil :t t :align (last (keep #(when (= "aligned" (first %)) (aligned-value (second %))) (attrs-of (meta m) :c/after-attrs)))}]))
-             (and (symbol? m) (not group?) (not (contains? (meta m) :tag))) (do (parse-type m) (no-member!))
+             (and (symbol? m) (not group?) (not (contains? (meta m) :tag))) (ms-member m)
              (ident m)
              (let [mm (meta m)
                    _ (attr-args! mm)
                    t (vectorize (binding [*decl-name* (ident m)] (with-post (:tag mm) mm (parse-type (:tag mm)))) mm)
-                   _ (binding [*line* (or (:line mm) *line*)] (decl-position-attrs! mm :member t))
+                   _ (binding [*line* (line-of m)] (decl-position-attrs! mm :member t) (placed-space! t "specified for structure field" (ident m)))
                    ;; queue 838: a member of a structure or union defined at file scope may not be variably modified
                    ;; (grokdeclarator's FIELD context at file scope; in a block GNU's, CS106)
                    ;; the fix round (M1): its size then 1, as gcc's, so the structure is not variably modified after it
                    t (if (and (file-scope?) (vm-type? (unq t)))
-                       (do (binding [*line* (or (:line mm) *line*)] (err! (str "variably modified '" (ident m) "' at file scope")))
+                       (do (binding [*line* (line-of m)] (err! (str "variably modified '" (ident m) "' at file scope")))
                            (vm-recover t))
                        t)
-                   bits (binding [*line* (or (:line mm) *line*)]
+                   bits (binding [*line* (line-of m)]
                           (member-check! (ident m) t (contains? mm :c/bits) (when (contains? mm :c/bits) (assoc (exi (:c/bits mm)) :comma (comma-left? (:c/bits mm))))))
                    ;; F1 (crops-silent-2-1223): -funsigned-bitfields makes a bit-field of an integer type unsigned unless its
                    ;; specifiers say signed or name a typedef declared signed (the read's :c/signed); _BitInt, _Bool and enumerations keep
@@ -2201,15 +2414,16 @@
                    ;; a bit-field's type aligned in its declarator's parentheses aligns the bit-field (gcc 15.2: main's bf3)
                    al (if (and (some? bits) (:talign t) (instance? arbace.lang.IMeta (:tag mm)) (:c/paren-attrs (meta (:tag mm))))
                         (max (long (or al 1)) (long (:talign t))) al)]
-               (when (and (some? bits) (contains? (quals t) :atomic)) (binding [*line* (or (:line mm) *line*)] (err! (str "bit-field '" (ident m) "' has atomic type"))))
-               (binding [*line* (or (:line mm) *line*)]
+               (when (and (some? bits) (contains? (quals t) :atomic)) (binding [*line* (line-of m)] (err! (str "bit-field '" (ident m) "' has atomic type"))))
+               (binding [*line* (line-of m)]
                  (alignas! mm (when (contains? mm :c/bits) "bit-field") (ident m) t)
                  (implicit-int! mm (ident m)))
-               [(cond-> (with-meta {:name (ident m) :t t} {:line (or (:line mm) *line*)})
+               [(cond-> (with-meta {:name (ident m) :t t} {:line (line-of m)})
+                  (some #(= "counted_by" (first %)) (decl-attr-items mm)) (as-> x (if-let [c (counted-by! t bits (decl-attr-items mm) (line-of m))] (assoc x :counted-by c) x))
                   (some? bits) (assoc :bits (long bits))
                   al (assoc :align al)
                   mpacked (assoc :mpacked true))])
-             :else (do (parse-type m) (no-member!))))
+             :else (ms-member m))) ; (a qualified one: `const named;`)
          ms)))
 
 (defn- duplicate-members!
@@ -2290,6 +2504,7 @@
          (not-any? #(vm-type? (:t %)) ma)
          (not-any? #(vm-type? (:t %)) mb)
          (every? true? (map (fn [x y] (and (= (:name x) (:name y)) (= (:bits x) (:bits y)) (= (:align x) (:align y))
+                                           (= (:counted-by x) (:counted-by y))
                                            (= (boolean (:mpacked x)) (boolean (:mpacked y)))
                                            (type-eq (:t x) (:t y))))
                             ma mb))
@@ -2325,7 +2540,8 @@
                          (new-rec kind nil))
             _ (.put r :defining true)
             _ (when redef (.put redef :redefining true))
-            ms (member-forms body)
+            _ (when (and *rec-order* (not redef)) (.add *rec-order* r))
+            ms (counted-by-members (member-forms body))
             _ (duplicate-members! ms)
             ;; c-decl.cc's finish_struct: a flexible array member is the last (a union's any, gcc 15)
             _ (when (= kind :struct)
@@ -2352,7 +2568,7 @@
         (.put r :ident-attrs (set (keep #(when (#{"transaction_safe"} (first %)) (first %)) as)))
         ;; the 244 request: GNU's ms_struct (gcc_struct the default here; of the two the first written wins, gcc ignoring the
         ;; other as incompatible)
-        (.put r :ms (= "ms_struct" (some #(#{"ms_struct" "gcc_struct"} (first %)) as)))
+        (.put r :ms (and (tgt/target :ms-struct) (= "ms_struct" (some #(#{"ms_struct" "gcc_struct"} (first %)) as))))
         ;; CS290 (a): the pack state as it is now, at the `}` (a #pragma pack inside a body, or among the members, changes it)
         (let [pk (:pack @(cx :pack-state))]
           (when pk (feat! :cc-attr-layout))
@@ -2403,8 +2619,7 @@
       (fits -2147483648 2147483647) t-int
       (and (not neg) (not (fits 0 18446744073709551615))) {:k :uint128}
       (and neg (not (fits -9223372036854775808 9223372036854775807))) {:k :int128}
-      (not neg) t-ulong
-      :else t-long)))
+      :else (int64-type neg))))
 
 (declare enum-packed-type)
 
@@ -2414,7 +2629,7 @@
   negative, as for a packed one): the integer type of the mode's bits; a mode of no integer refused in gcc's words, and values the
   mode cannot hold (\"specified mode too small for enumerated values\")."
   [vals md]
-  (let [md (case md "byte" "QI" ("word" "pointer") "DI" md)
+  (let [md (case md "byte" "QI" ("word" "pointer") (if (= 8 (long-size)) "DI" "SI") md)
         bits ({"QI" 8 "HI" 16 "SI" 32 "DI" 64 "TI" 128} md)
         need (enum-packed-type vals)]
     (cond (nil? bits) (do (err! (str "mode '" md "' applied to inappropriate type")) nil)
@@ -2423,7 +2638,7 @@
           :else (let [signed (boolean (some neg? vals))]
                   (case (long bits)
                     8 (if signed {:k :schar} {:k :uchar}) 16 (if signed {:k :short} {:k :ushort})
-                    32 (if signed t-int t-uint) 64 (if signed t-long t-ulong) (if signed {:k :int128} {:k :uint128}))))))
+                    32 (if signed t-int t-uint) 64 (int64-type signed) (if signed {:k :int128} {:k :uint128}))))))
 
 (defn- enum-packed-type
   "gcc's compatible type of a packed enumeration (K3-D5; gcc 15.2's c-decl.cc finish_enum, 10175-10235, under TYPE_PACKED, 10201):
@@ -2440,7 +2655,7 @@
     (cond (<= p 8) (if signed {:k :schar} {:k :uchar})
           (<= p 16) (if signed {:k :short} {:k :ushort})
           (<= p 32) (if signed t-int t-uint)
-          (<= p 64) (if signed t-long t-ulong)
+          (<= p 64) (int64-type signed)
           :else (if signed {:k :int128} {:k :uint128}))))
 
 (def ^:dynamic *enum-decl*
@@ -2538,7 +2753,7 @@
             (let [e (first es)
                   [nm vf] (if (vector? e) [(ident (first e)) (second e)] [(ident e) nil])
                   has-vf (and (vector? e) (>= (count e) 2)) ; `X = nullptr` has the value nil in the forms
-                  _ (binding [*line* (or (:line (meta e)) *line*)] (tag-attrs! (:c/attrs (meta e)) true))
+                  _ (binding [*line* (line-of e)] (tag-attrs! (:c/attrs (meta e)) true))
                   ;; 814's second review, L1: gcc folds an enumerator's value with in_init false wherever it stands (c-decl.cc:
                   ;; 10373-10386), a static initializer's sizeof(enum {...}) too
                   rv (when has-vf (binding [*static-init* false] (exi vf)))
@@ -2569,7 +2784,7 @@
                                    ;; 10506-10530) takes long or unsigned long, else the widest literal type of the same
                                    ;; signedness (__int128, queue 826's review, p5b); past 128 bits an error (10402)
                                    (cond (= (wrap v pt) v) pt
-                                         (< (long bits) 64) (if signed t-long t-ulong)
+                                         (< (long bits) 64) (int64-type signed)
                                          ;; a type wider than intmax_t: gcc's pedwarn (10437-10456; c23-enum-2)
                                          (< (long bits) 128) (do (pedwarn! (str "enumerator value outside the range of '"
                                                                                 (if signed "intmax_t" "uintmax_t") "'"))
@@ -2597,6 +2812,7 @@
                 (.remove r :defining)
                 (when redef (.remove redef :redefining))
                 (.put r :consts (zipmap names vals))
+                (.put r :names names) (when *enums* (.add *enums* t)) ; (kbtf-1226: in their order)
                 ;; a repeated definition (C23 6.7.3.3): the same enumerators with the same values, the same underlying type
                 (when redef
                   (if (and (= (.get redef :consts) (.get r :consts))
@@ -2727,11 +2943,14 @@
               (round-ratio (.multiply u (.pow BigInteger/TEN (int (- s)))) BigInteger/ONE p emin))]
       (if (neg? (.signum x)) (.negate r) r))))
 
-(def ^:private wide-formats
+(def ^:private wide-format-table
   ;; [significand bits, smallest normal exponent, largest exponent] of the kinds wider than double whose constants keep an
   ;; exact value (:ld), as on the target (linux-amd64): long double and _Float64x are x87's extended format (a 64-bit
   ;; significand), _Float128 is IEEE binary128 (113 bits); review 110's finding 2. _Float128x has none (gcc: not supported).
   {:ldouble [64 -16382 16383] :float64x [64 -16382 16383] :float128 [113 -16382 16383]})
+
+(defn- wide-formats "wide-format-table's row of the kind k, where long double is binary128 (x87?) _Float128's." [k]
+  (if (and (#{:ldouble :float64x} k) (not (x87?))) (wide-format-table :float128) (wide-format-table k)))
 
 (def ^:private wide-kinds
   ;; the kinds wider than double: a value of one of them with no exact value (:ld) is not exact (review 079's finding 1a)
@@ -2964,8 +3183,8 @@
   "A bare literal's type and value (§8)."
   [x]
   (cond
-    (instance? Long x) (let [v (long x)] {:t (cond (<= -2147483648 v 2147483647) t-int :else t-long) :v v})
-    (big? x) {:t (if (<= (compare x 18446744073709551615N) 0) t-ulong {:k :int128}) :v x}
+    (instance? Long x) (let [v (long x)] {:t (cond (<= -2147483648 v 2147483647) t-int (long-fits? v) t-long :else t-llong) :v v})
+    (big? x) {:t (if (<= (compare x 18446744073709551615N) 0) (int64-type false) {:k :int128}) :v x}
     (instance? Character x) {:t t-int :v (long (int (char x)))}
     (instance? Double x) {:t t-double :v x :written true}
     (instance? java.math.BigDecimal x) {:t t-double :v (.doubleValue ^java.math.BigDecimal x) :written true}
@@ -3387,7 +3606,7 @@
 (defn- null-const? [r]
   (and (some? (:v r)) (integer? (:v r)) (zero? (:v r))
        (or (int-type? (unq (:t r)))
-           (and (ptr-type? (unq (:t r))) (void-type? (unq (:to (unq (:t r)))))))))
+           (and (ptr-type? (unq (:t r))) (void-type? (unq (:to (unq (:t r))))) (nil? (space (:to (unq (:t r)))))))))
 
 (defn- null-const-npc?
   "A null pointer constant for nullptr_t conversions: an integer constant expression of value 0 without a floating
@@ -3406,7 +3625,7 @@
 (defn cmp-lane
   "The lane type of a vector comparison's result, 0 or -1: the signed integer of the lane's size (gcc's c_common_type_for_size)."
   [es]
-  (case (long es) 1 {:k :schar} 2 {:k :short} 4 t-int 8 t-long 16 {:k :int128}))
+  (case (long es) 1 {:k :schar} 2 {:k :short} 4 t-int 8 (int64-type true) 16 {:k :int128}))
 
 (defn- opaque-vector
   "The type of a vector comparison: gcc's opaque vector, which any vector of its size takes (`UV4 r = u < v;`); the mark is on the type
@@ -3419,9 +3638,12 @@
 
 (defn- invalid-operands ^String [op] (str "invalid operands to binary " (c-op op)))
 
-(def ^:private mantissa-bits
-  "The significand bits of the binary floating kinds."
+(def ^:private mantissa-table
+  "The significand bits of the binary floating kinds, long double and _Float64x x87's."
   {:bf16 8 :float16 11 :float 24 :float32 24 :double 53 :float64 53 :float32x 53 :ldouble 64 :float64x 64 :float128 113 :float128x 113})
+
+(defn- mantissa-bits "mantissa-table's, long double's and _Float64x's the machine's." [k]
+  (if (and (#{:ldouble :float64x} k) (not (x87?))) 113 (mantissa-table k)))
 
 (defn- vector-class
   "What gcc compares of two vectors' elements: the integer class (its sign aside: int-class; long and long long are two), else the kind."
@@ -3441,7 +3663,7 @@
         plain? (and (contains? int-info tk) (not= :bool tk))
         dec? (contains? dec-kinds ek) sdec? (contains? dec-kinds tk)
         ;; TYPE_PRECISION, the format's bits but for x87's 80: what gcc compares where a radix differs
-        width (fn [k] (cond (= :ldouble k) 80 (= :float64x k) 80 :else (case (long (or (mantissa-bits k) 0)) (8 11) 16 24 32 53 64 113 128 (case k :dec32 32 :dec64 64 128))))]
+        width (fn [k] (cond (and (#{:ldouble :float64x} k) (x87?)) 80 :else (case (long (or (mantissa-bits k) 0)) (8 11) 16 24 32 53 64 113 128 (case k :dec32 32 :dec64 64 128))))]
     (cond
       (and sdec? (int-type? e)) "cannot mix operands of decimal floating and vector types"
       (and dec? plain?) trunc ; (an integer constant too, `d - 1`)
@@ -3505,9 +3727,11 @@
       ('#{and or} op) nil
       (or (ptr-type? ta) (ptr-type? tb))
       (cond
-        (cmp-ops op) (when-not (and (or (ptr-type? ta) (whole? ta)) (or (ptr-type? tb) (whole? tb))) inv)
+        (cmp-ops op) (cond (not (and (or (ptr-type? ta) (whole? ta)) (or (ptr-type? tb) (whole? tb)))) inv
+                           (and (spaces-differ? ta tb) (not (and ('#{== !=} op) (or (null-const? ra) (null-const? rb))))) "comparison of pointers to disjoint address spaces")
         (= '+ op) (if (or (and (ptr-type? ta) (whole? tb)) (and (whole? ta) (ptr-type? tb))) (incomplete (if (ptr-type? ta) ta tb)) inv)
         (= '- op) (cond (and (ptr-type? ta) (whole? tb)) (incomplete ta)
+                        (spaces-differ? ta tb) inv
                         (and (ptr-type? ta) (ptr-type? tb))
                         (if (or (compatible? (unq* (:to ta)) (unq* (:to tb))) (= :invalid (:k (unq (:to ta)))) (= :invalid (:k (unq (:to tb)))))
                           (let [to (unq (:to ta))]
@@ -3625,7 +3849,7 @@
       (and (= op '-) (ptr-type? ta) (int-type? tb)) (res ta)
       (and (= op '-) (ptr-type? ta) (ptr-type? tb))
       ;; queue 838's fix round (H1): two address constants' difference folded too (pv-of: a pointer constant's value as before)
-      (res t-long :nice true :v (let [a (pv-of ra) b (pv-of rb)]
+      (res (ptrdiff-type) :nice true :v (let [a (pv-of ra) b (pv-of rb)]
                        (when (and (integer? a) (integer? b))
                          (let [s (long (or (size-of (unq (:to ta))) 1))] (when (pos? s) (quot (-' a b) s))))))
       (and (arith-type? ta) (arith-type? tb))
@@ -3724,6 +3948,7 @@
       (and (ptr-type? tb) (null-const? ra)) tb
       (and (= :nullptr (:k ta)) (ptr-type? tb)) tb
       (and (= :nullptr (:k tb)) (ptr-type? ta)) ta
+      (spaces-differ? ta tb) (do (err! "pointers to disjoint address spaces used in conditional expression") t-invalid)
       (and (ptr-type? ta) (ptr-type? tb))
       ;; _Atomic is no qualifier here: a pointer to an _Atomic type when both are
       (let [ea (:to ta) eb (:to tb) q (cond-> (into (quals ea) (quals eb)) (not (and (:atomic (quals ea)) (:atomic (quals eb)))) (disj :atomic))
@@ -3760,7 +3985,7 @@
 (defn- ident-expr [^String n]
   (let [e (lookup n)]
     (cond
-      (and *underspec* (= n *underspec*))
+      (some (fn [[m b]] (and (= n m) (or (identical? e b) (= "auto-hidden" (System/getenv "C2R_FAULT"))))) *underspec*)
       (do (err! (str "underspecified '" n "' referenced in its initializer")) (res t-invalid))
       (nil? e)
       (cond
@@ -4126,6 +4351,16 @@
         f (.longValue (.and n (biginteger 0xfffffffffffff)))]
     (Double/longBitsToDouble (bit-or 0x7ff8000000000000 f))))
 
+(defn- va-list-operand?
+  "Whether a va_ builtin takes an operand of type `t` (pointing at `to`): the decayed address of the machine's va_list, or cc's `void *`;
+  where va_list is a structure (aarch64), that structure alone, no pointer to it."
+  [t to]
+  (let [tag (str (tgt/target :va-tag))]
+    (case (first (tgt/target :va-list))
+      * (and (= :ptr (:k (unq t))) (contains? #{:char :void} (:k (unq (:to (unq t))))))
+      array (or (.contains ^String (tstr t) tag) (= :void (:k to)))
+      (let [u (unq t)] (and (= :struct (:k u)) (= tag (str (.get ^HashMap (:rec u) :tag))))))))
+
 (defn- call
   "A call's result: the callee's result, its arguments checked."
   [f args form]
@@ -4138,7 +4373,9 @@
         _ (when (and (= fname "__builtin_c23_va_start") (empty? args)) (err! "expected expression before ')' token"))
         rf (if (and fname (nil? known) (not= fname "__func__") (nil? bk))
              (cond
-               (or (str/starts-with? fname "__builtin_") (str/starts-with? fname "__sync_") (str/starts-with? fname "__atomic_"))
+               (and (or (str/starts-with? fname "__builtin_") (str/starts-with? fname "__sync_") (str/starts-with? fname "__atomic_"))
+                    ;; (another machine's builtin is no builtin here: arbace.c.target)
+                    (not (some->> (tgt/target :no-builtins) (str/starts-with? fname))))
                (do (feat! :cc-undeclared-builtin)
                    (let [ret (get builtin-types fname (get floatn-builtin-types fname ::none)) none? (= ret ::none)
                          known-fn (or (math-builtin-fns fname) (sign-builtin-fns fname) (lib-builtin-fns fname))]
@@ -4242,12 +4479,26 @@
     (when (and (record-type? t) (incomplete-type? t)) (err! (str "invalid use of undefined type '" (tstr t) "'"))))
   r)
 
+(defn- space-args!
+  "gcc's error of a builtin given a pointer into a named address space: its parameters are generic pointers (`__builtin_memcpy`, the
+  __atomic and __sync ones too, resolved to a function of `volatile void *`). Those that take any type, and a variadic one's further
+  arguments, take it; one the caller judges by its prototype ft is its (call)."
+  [^String b ras ft]
+  (when-not (or (:proto ft) (re-matches #"__builtin_(constant_p|choose_expr|classify_type|has_attribute|types_compatible_p|v?(f|s|sn)?printf(_unlocked)?|(add|sub|mul)_overflow)" b))
+    (doseq [[i r] (map-indexed vector ras) :let [t (decay (unq (:t r)))]
+            :when (and (ptr-type? t) (space (:to t)) (not (null-const? r)) (not= "one" (System/getenv "CI_SPACE_MUTANT")))]
+      ;; (gcc 15.2: the atomics by the function of the object's size, `__atomic_load_n (p, 0)` of an int's __atomic_load_4)
+      (let [w (when (re-find #"^__(atomic|sync)_" b) (size-of (:to t)))
+            b (if (and (#{1 2 4 8 16} w) (not (re-find #"_(1|2|4|8|16)$" b))) (str (str/replace b #"_n$" "") "_" w) b)]
+        (err! (str "passing argument " (inc (long i)) " of '" b "' from pointer to non-enclosed address space"))))))
+
 (defn- builtin-args!
   "gcc's errors of the arguments ras of a type-generic builtin b (c-common.cc's check_builtin_function_arguments, c-parser.cc's
   own builtins): the checker gave each a result whatever it was given, and `__builtin_choose_expr` of a condition that is no constant
   was its third operand (c-front-silent-1224)."
   [^String b ras ft]
   ;; (__builtin_choose_expr judges its condition alone: the operand it does not choose may be of type void or incomplete)
+  (space-args! b ras ft)
   (doseq [r (if (= b "__builtin_choose_expr") (take 1 ras) ras)] (when (= :void (:k (unq (:t r)))) (err! "invalid use of void expression")) (undefined-value! r))
   (when (and (re-matches #"__builtin_((clz|ctz|ffs|popcount|parity|clrsb)(l|ll|imax)?|bswap(16|32|64|128)|abs|labs|llabs|imaxabs|expect)" b)
              (not (:proto ft)) (seq ras) (not= :void (:k (unq (:t (first ras))))))
@@ -4294,7 +4545,7 @@
         (when-not (or (integer? (:v (first ras))) (not= 3 n)) (err! "first argument to '__builtin_choose_expr' not a constant"))
         (#{"__builtin_va_start" "__builtin_c23_va_start" "__builtin_va_end"} b)
         (let [t (first ts) to (when (ptr-type? t) (unq (:to t)))]
-          (cond (not (or (.contains ^String (tstr t) "__va_list_tag") (= :void (:k to))))
+          (cond (not (va-list-operand? t to))
                 (err! (cond (ptr-type? t) (str "passing argument 1 of '" b "' from incompatible pointer type")
                             (int-type? t) (str "passing argument 1 of '" b "' makes pointer from integer without a cast")
                             :else (str "incompatible type for argument 1 of '" b "'")))
@@ -4322,6 +4573,12 @@
                              (not (and (= :bool (:k to)) (re-find #"fetch" b)))))
             (err! (str "operand type '" (tstr t) "' is incompatible with argument 1 of '" b "'"))))))))
 
+(def ^:dynamic *optimized*
+  "Whether the unit is read for code gcc optimizes (c2r's object alone, arbace.kernel.c2r/object-unit): __builtin_constant_p answers as gcc's front end
+  does from -O1 on, of a const scalar's name too (known-const?); else as at -O0, which ci's judge is." false)
+
+(declare known-const?)
+
 (defn- call-builtin [^String b ras ft & [args]]
   (builtin-args! b ras ft)
   (when (#{"__builtin_constant_p" "__builtin_choose_expr" "__builtin_expect" "__builtin_inf" "__builtin_huge_val" "__builtin_inff"
@@ -4331,7 +4588,10 @@
     ;; 1 for a constant (the checker's value), or a string literal's address (string-address?: gcc's -O0 meaning, queue 817's M5);
     ;; item 362 (decision 86, gcc 15.2's answers data/885r: v20 20, v17 27): a complex constant is one when both its parts are
     ;; (`full-cv`, a COMPLEX_CST), not when const_binop declined a part
-    "__builtin_constant_p" (res t-int :v (if (or (some? (:v (first ras))) (full-cv (first ras)) (string-address? (first args) (:t (first ras)))) 1 0))
+    ;; (*optimized*: a const scalar's too, known-const?) What keeps a comma, `(3, 4) + 1`, is none, at any level. C2R_FAULT const-p-comma: one
+    "__builtin_constant_p" (res t-int :v (if (and (not (and (seq args) (comma-left? (first args)) (not= "const-p-comma" (System/getenv "C2R_FAULT"))))
+                                              (or (some? (:v (first ras))) (full-cv (first ras)) (string-address? (first args) (:t (first ras)))
+                                                 (and *optimized* (seq args) (not (:eff (first ras))) (known-const? (first args))))) 1 0))
     "__builtin_choose_expr" (let [c (:v (first ras))] (if (and (number? c) (not (zero? c))) (second ras) (nth ras 2 (res t-int))))
     "__builtin_expect" (res t-long :v (:v (first ras)))
     ("__builtin_roundeven" "__builtin_roundevenf" "__builtin_roundevenl") (roundeven-call b ras)
@@ -4545,7 +4805,7 @@
 
 (defn- sizeof-res [t]
   (let [s (size-of (unq t))]
-    (res t-ulong :v (when (and s (not (:vla t))) s) :vla-expr (boolean (:vla t)))))
+    (res (size-type) :v (when (and s (not (:vla t))) s) :vla-expr (boolean (:vla t)))))
 
 (defn- vla? [t] (case (:k t) :array (or (:vla t) (vla? (:of t))) false))
 
@@ -4564,13 +4824,13 @@
         type-op (:c/type (meta f))
         ;; a type operand keeps its qualifiers (C2y), an expression's lvalue conversion drops them (DR 481)
         _ (when type-op (pedwarn-c2y! "ISO C does not support use of type name as the controlling operand of '_Generic' before C2Y"))
-        ct (if type-op (parse-type ctl) (let [r (unevaluated (constantly false) (ex ctl))] (unq (decay (value-type r)))))
+        ct (if type-op (type-name ctl) (let [r (unevaluated (constantly false) (ex ctl))] (unq (decay (value-type r)))))
         chosen (atom nil)
         default (atom nil)
         seen (ArrayList.)
         rs (doall (for [a assocs]
                     (let [[tf e] a
-                          t (when-not (= tf :default) (parse-type tf))
+                          t (when-not (= tf :default) (type-name tf))
                           ;; C23 6.5.2 p2: an association's type name is a complete object type; C2y allows an incomplete or a
                           ;; function type, and gcc 15 pedwarns before C2y (review 027's finding 2; CS174 (a) made it an error)
                           _ (when t
@@ -4595,6 +4855,42 @@
     ;; the chosen association, for ci's builder (CS95 (a))
     (when a (record! a :chosen) (some-> *chosen* (vreset! a)))
     r))
+
+(declare nested-arrow)
+
+(defn- counted-by-ref
+  "gcc 15's __builtin_counted_by_ref (c-parser.cc's RID_BUILTIN_COUNTED_BY_REF): of a flexible array member with counted_by, the address of
+  its counter (c-typeck.cc's build_counted_by_ref: `&p->nr`, of the counter's type with p's qualifiers), marked :by-ref, the counter's
+  result (by-ref-form); of any other array a null pointer constant of type void *, its argument not evaluated. C2R_FAULT=counted-null:
+  the second for the first."
+  [args]
+  (let [x (first args)
+        h (when (seq? x) (first x))
+        [b m arrow] (cond (= '-> h) [(nested-arrow (second x) (butlast (drop 2 x))) (last x) true]
+                          (and (symbol? h) (str/starts-with? (name h) ".-") (= 2 (count x))) [(ex (second x)) h false])
+        r (cond (not= 1 (count args)) (do (run! ex args) nil)
+                b (record! x (emit! (member-of b (cond-> (name m) (not arrow) (subs 2)) arrow)))
+                :else (ex x))
+        c (when (and b (= :array (:k (unq (:t r))))) (:counted-by (:member r)))
+        c (when (and c (not= "counted-null" (System/getenv "C2R_FAULT"))) (member-of b c arrow))]
+    (cond
+      (nil? r) (do (err! "wrong number of arguments to '__builtin_counted_by_ref'") (res t-invalid))
+      (= :invalid (:k (unq (:t r)))) (res t-invalid)
+      (not= :array (:k (unq (:t r)))) (do (err! "the argument to '__builtin_counted_by_ref' must be an array") (res t-invalid))
+      (nil? c) (res (ptr t-void) :v 0)
+      (:bits c) (do (err! "'__builtin_counted_by_ref' of an array whose counter is a bit-field: not modelled") (res t-invalid))
+      :else (assoc (res (ptr (:t c)) :addr true :pv (:at c)) :by-ref c))))
+
+(defn by-ref-form
+  "The form a call f of __builtin_counted_by_ref stands for where its result r has the counter's (:by-ref), `(addr (.-nr base))` or
+  `(addr (-> p nr))` over f's own base, its two new forms' results given to put!, a function of a form and a result."
+  [f r put!]
+  (let [x (second f) nm (:name (:member (:by-ref r)))
+        m (if (= '-> (first x)) (with-meta (apply list (concat (butlast x) [(symbol nm)])) (meta x)) (with-meta (list (symbol (str ".-" nm)) (second x)) (meta x)))
+        a (with-meta (list 'addr m) (meta f))]
+    (put! m (:by-ref r))
+    (put! a (dissoc r :by-ref))
+    a))
 
 (declare probe-type probe-let)
 
@@ -5311,6 +5607,7 @@
             ka (:k ua) kb (:k ub)]
         (cond
           (or (= :invalid ka) (= :invalid kb)) nil
+          (spaces-differ? dt st) (err! (str ctx " from pointer to non-enclosed address space"))
           (or (= :void ka) (= :void kb) (compatible? ua ub)
               (and (int-type? ua) (int-type? ub)
                    ;; two enumerations that are not compatible (another content, another fixed type) are incompatible (CS152)
@@ -5387,20 +5684,20 @@
           (walk [t x]
             (let [f1 (second x)]
               (when (and (nil? (nnext x)) (= :array (:k (unq t))) (int-type? (unq (:of (unq t)))) (string-form? f1))
-                (binding [*line* (or (:line (meta x)) *line*)] (string-fits! t f1)))
+                (binding [*line* (line-of x)] (string-fits! t f1)))
               (when (and (nnext x) (= :array (:k (unq t))) (string-form? f1) (let [et (unq (:of (unq t)))] (and (int-type? et) (= (long (size-of et)) (long (string-unit f1))))))
-                (binding [*line* (or (:line (meta x)) *line*)] (err! (str "excess elements in '" (tstr (unq t)) "' initializer")))))
+                (binding [*line* (line-of x)] (err! (str "excess elements in '" (tstr (unq t)) "' initializer")))))
             (loop [els (rest x) i 0]
               (when-let [e (first els)]
                 (if (or (keyword? e) (and (seq? e) (= 'at (first e))))
-                  (let [et (binding [*line* (or (:line (meta e)) (:line (meta x)) *line*)] (reduce #(if %1 (step %1 %2) (reduced nil)) t (if (keyword? e) [e] (rest e)))) v (second els)]
+                  (let [et (binding [*line* (or (form-line e) (line-of x))] (reduce #(if %1 (step %1 %2) (reduced nil)) t (if (keyword? e) [e] (rest e)))) v (second els)]
                     (when (and et (seq? v) (= 'init (first v))) (walk et v))
                     ;; what follows goes on from the place named: not followed
                     (recur (nnext els) nil))
                   (let [et (nth-type t i) list? (and (seq? e) (= 'init (first e)))]
                     ;; (an array of anything but integers takes it for its first element's: `char a[2][2][3] = { "a" }`,
                     ;; `const char *a[][2] = { "a", "b", "c" }`)
-                    (when (and et (string-form? e) (or (not= :array (:k (unq et))) (int-type? (unq (:of (unq et)))))) (binding [*line* (or (:line (meta x)) *line*)] (string-fits! et e)))
+                    (when (and et (string-form? e) (or (not= :array (:k (unq et))) (int-type? (unq (:of (unq et)))))) (binding [*line* (line-of x)] (string-fits! et e)))
                     (when (and et list?) (walk et e))
                     (recur (next els) (when (and et (or list? (not (#{:array :struct :union :vector} (:k (unq et)))))) (inc (long i)))))))))]
     (when-not (#{:invalid} (:k (unq t))) (walk t init))))
@@ -5432,7 +5729,7 @@
               :when (#{:store :bits} op)
               :let [r (.get rs v)] :when r]
         (narrow-to! v dt (:bits bm) true)
-        (binding [*line* (or (:line (meta v)) *line*)] (ptr-conv! dt r "initialization"))))))
+        (binding [*line* (line-of v)] (ptr-conv! dt r "initialization"))))))
 
 (defn- const-member?
   "Whether an object of the record type t has a const member, of its own or of a member's (C23 6.3.2.1p1: not modifiable)."
@@ -5556,6 +5853,17 @@
           (cond (not= found ::none) [found (:t (nth ms k))]
                 (= :struct (:k ut)) [nil (:t (nth ms k))]
                 :else nil))))))
+
+(defn init-member
+  "Of the initializer {:ini FORM :t TYPE :rs RESULTS} of a const object (an entry's :const-init, or a part of it by this function) that of the member MN: the same, :ini nil for
+  one no element initializes (zero); nil when unknown, or where MN is a bit-field."
+  [{:keys [ini t rs]} mn]
+  (let [m (member (unq t) mn)]
+    (when (and m (not (:bits m)) (not (:width m)))
+      (if (nil? ini)
+        (when (= :struct (:k (unq t))) {:ini nil :t (:t m) :rs rs})
+        (when (and (seq? ini) ('#{init compound-lit} (first ini)))
+          (when-let [[e mt] (cx-element t (if (= 'init (first ini)) (rest ini) (drop 2 ini)) mn rs)] {:ini e :t mt :rs rs}))))))
 
 (defn- cx-init
   "The initializer of x, a constexpr object's name or a member of one (`.-`, nested): [form type results], form nil for a
@@ -5813,6 +6121,10 @@
 
 (def ^:private ^:dynamic *fold-arg* "Whether an argument of a builtin's call is read: gcc's fold takes no const object's value there." false)
 
+(def ^:private ^:dynamic *asked*
+  "What of a const object const-class reads when __builtin_constant_p of optimized code asks it (known-const?): :fn, in a function: a scalar's value,
+  by its name; :file, at file scope: none; :cmp, there under a comparison or a condition: what an initializer may. nil: an initializer asks." nil)
+
 (defn- quietly
   "`f` called with neither annotation nor error kept."
   [f]
@@ -5824,7 +6136,17 @@
   (or (when (seq? f) (when-let [^IdentityHashMap m (cx :results)] (let [r (.get m f)] (when (map? r) r))))
       (quietly #(ex f))))
 
-(declare const-class class-truth)
+(declare const-class class-truth near-numbers)
+
+(defn- maybe-null?
+  "Whether the address `at` (const-lval's) may be null to gcc: a weak symbol's; to __builtin_constant_p of optimized code (*asked*) one's too
+  that the unit has only declared so far (`static int *const p = &other; p != 0`)."
+  [at]
+  (or (:weak at)
+      (when-let [b (when (and *asked* (string? (:base at))) (:base at))]
+        (let [e (lookup b)]
+          (and e (or (= :fn (:kind e)) (= :x (:linkage e)))
+               (not (.contains ^HashSet (cx (if (= :fn (:kind e)) :fn-defined :obj-defined)) b)))))))
 
 (defn- string-bytes
   "The bytes of a string form's value and whether it is a u8 literal: [bytes u8?], or nil for another form."
@@ -5850,6 +6172,12 @@
     __builtin_choose_expr (when-some [v (class-truth (const-class (second f)))] (nth f (if v 2 3) nil))
     nil))
 
+(defn- stepped
+  "The address `at` (const-lval's) moved by a number that is not 0: :stepped, to __builtin_constant_p, when it was a part's, an element's or a member's (:sub), whichever type
+  it was moved by. gcc's front end has the difference of `&buf[2]` and `buf`, and of `buf + 4` and `buf`, but not of `&buf[2] + 2` and `buf` (gcc 15.2, 98 forms at file scope)."
+  [at]
+  (if (:sub at) (assoc at :stepped true) at))
+
 (defn- const-lval
   "What the lvalue (or the function) f is to a constant expression: {:at A :rd R}: A its address, {:base KEY :al ALIGNMENT :weak W :str S} of an
   object of static storage, a function or a string, {:num true} of a number's; R what a read of it is, :any a constant, {:cls C} of the
@@ -5859,12 +6187,17 @@
         ;; equal strings are one object to a constant's difference and comparison (gcc's operand_equal_p), as they are when they run
         str-at (fn [] {:at {:base (if-let [[bs] (string-bytes f)] [:string bs] (if (seq? f) [:string (rest f)] [:string nm])) :al 1 :str (not nm)} :rd :any})
         ;; an element's or a member's address, at offset 0 too: gcc knows an object's not to be null, not a part's
-        in (fn [l] (if (map? (:at l)) (assoc-in l [:at :part] true) l))
+        in (fn [l] (let [l (if (map? (:at l)) (assoc-in l [:at :part] true) l)] (if (and l *asked*) (cond-> (assoc l :sub true) (map? (:at l)) (assoc-in [:at :sub] true)) l)))
         through (fn [p] ; the object the pointer p points to
-                  (let [p (if (and (seq? p) (= 'c/expr (first p))) (second p) p)]
+                  (let [p (if (and (seq? p) (= 'c/expr (first p))) (second p) p)
+                        ;; (to __builtin_constant_p a cast to the object's own type changes nothing: `*(const int *) &k`)
+                        p (if (and *asked* (seq? p) (= 'conv (first p)))
+                            (let [q (loop [q p] (if (and (seq? q) (#{'c/expr 'conv} (first q))) (recur (last q)) q)) to (:to (unq (:t (res-of p))))]
+                              (if (and (seq? q) (= 'addr (first q)) to (let [o (:t (res-of (second q)))] (and (= (quals o) (quals to)) (compatible? (unq o) (unq to))))) q p))
+                            p)]
                     (if (and (seq? p) (= 'addr (first p)))
                       (const-lval (second p))
-                      (let [c (const-class p)] (case (:k c) :at {:at (:at c)} :num {:at {:num true}} nil)))))
+                      (let [c (const-class p)] (case (:k c) :at {:at (stepped (:at c))} :num {:at {:num true}} nil)))))
         part (fn [l ^String mn t]
                  (let [rd (:rd l) ut (unq t)]
                    (assoc (in l) :rd (cond (= :any rd) :any
@@ -5931,27 +6264,49 @@
 (defn- class-truth
   "Whether the constant of class c is not 0; nil when that is not known."
   [c]
-  (case (:k c) :at (when-not (:weak (:at c)) true) :num (when (number? (:v c)) (not (zero? (:v c)))) nil))
+  (case (:k c) :at (when-not (maybe-null? (:at c)) true) :num (when (number? (:v c)) (not (zero? (:v c)))) nil))
 
-(defn- sampled
-  "The class of the integer expression f that reads objects and yet has one value, which gcc folds (`gi - gi`, `gi * 0`, `(gi & 7) < 8`):
-  its value for several values of those, or nil. (gcc knows it by its rules, not all such; the value is the same.)"
+(def ^:private ^:dynamic *classes*
+  "What class-once found, by *asked*, *fold-arg* and the expression itself, while one outermost `sampled` runs (an atom), and :n how many; nil outside one." nil)
+
+(def ^:private most-classes "The expressions one `sampled` may ask the class of." 20000)
+
+(defn- class-once
+  "const-class of an expression in one that `sampled` tries, asked once however many values are tried and however deep it stands: it hangs on none of them, and each asking
+  tries all values again, so `!!(p->a[i] != 3) ? 1 : 2` under a __builtin_expect took some 60^5 steps and never ended. More than most-classes, and the unit is refused by
+  name. C2R_FAULT classes-again: asked anew each time."
   [f]
+  (let [memo *classes* k [*asked* *fold-arg*]
+        ^IdentityHashMap m (or (get @memo k) (let [m (IdentityHashMap.)] (swap! memo assoc k m) m))]
+    (cond (and (.containsKey m f) (not= "classes-again" (System/getenv "C2R_FAULT"))) (.get m f)
+          (<= (long most-classes) (long (:n @memo 0))) (do (unsupported! "a constant expression of more parts than the checker tries values of") nil)
+          :else (do (swap! memo update :n (fnil inc 0))
+                    (let [c (const-class f)] (.put m f c) c)))))
+
+(defn- sampled*
+  "The class of the integer expression f that reads objects and yet has one value, which gcc folds (`gi - gi`, `gi * 0`, `(gi & 7) < 8`):
+  its value for several values of those, or nil. (gcc knows it by its rules, not all such; the value is the same.) The values are numbers of
+  every size, then near-numbers', which a comparison may single out (`gi == 5`, `gi % 1000 == 77`)."
+  [f near]
   (letfn [(rd [f k] ; an object or a member of one
             (let [r (res-of f) t (value-type r)]
               (when (and (int-type? t) (not-any? #{:volatile :atomic} (quals (:t r))))
                 (assoc r :t t :bits nil
-                       :v (wrap (nth [0 1 -1 2 7 100 -128 255 -300 65537 1000003 -1000003 1073741823 -1073741822 2000000011 -2000000011 12345 -6]
-                                     (mod (+ k (* 7 (mod (hash (pr-str f)) 1009) (inc (quot k 5)))) 18)) t)))))
+                       :v (let [h (mod (hash (pr-str f)) 1009)]
+                            (wrap (if (< k 36)
+                                    (nth [0 1 -1 2 7 100 -128 255 -300 65537 1000003 -1000003 1073741823 -1073741822 2000000011 -2000000011 12345 -6] (mod (+ k (* 7 h (inc (quot k 5)))) 18))
+                                    ;; first the same number for every object, then others
+                                    (let [k (- k 36) n (count near)] (nth near (mod (+ k (* h (quot k n))) n))))
+                                  t))))))
           (path? [f] (or (symbol? f) (and (seq? f) (symbol? (first f)) (or (= 'c/id (first f)) (and (str/starts-with? (name (first f)) ".-") (path? (second f)))))))
-          (truth [f k] (if-let [r (ev f k)] (const-truth r) (class-truth (const-class f))))
+          (truth [f k] (if-let [r (ev f k)] (const-truth r) (class-truth (class-once f))))
           (ev [f k]
             (let [r (res-of f) h (when (seq? f) (first f)) as (when (seq? f) (rest f))
                   fold (fn [h] (let [rs (map #(ev % k) as)] (when (every? #(some? (:v %)) rs) (reduce #(quietly (fn [] (binary h %1 %2))) rs))))
                   out (fn [v] (when (some? v) (res t-int :v (if v 1 0))))]
               (cond
                 (some? (:v r)) r
-                (path? f) (let [c (const-class f)] (if c (when (and (integer? (:v c)) (int-type? (unq (:t r)))) (assoc r :t (unq (:t r)) :v (:v c))) (rd f k)))
+                (path? f) (let [c (class-once f)] (if c (when (and (integer? (:v c)) (int-type? (unq (:t r)))) (assoc r :t (unq (:t r)) :v (:v c))) (rd f k)))
                 (not (symbol? h)) nil
                 (= 'c/expr h) (ev (first as) k)
                 (and (#{'+ '- 'bit-not} h) (= 1 (count as)))
@@ -5967,8 +6322,48 @@
                 (= 'conv h) (when-let [x (ev (second as) k)] (let [[v _] (conv-res x (:t r))] (when (integer? v) (res (unq (:t r)) :v v))))
                 :else nil)))]
     (when (int-type? (unq (:t (res-of f))))
-      (let [vs (keep #(:v (ev f %)) (range 36))] ; undefined for some values (gi / gi): none of those
-        (when (and (<= 8 (count vs)) (integer? (first vs)) (apply = vs)) {:k :num :v (first vs)})))))
+      (loop [k 0 n 0 v nil]
+        (if (= k (+ 36 (* 2 (count near))))
+          (when (<= 8 n) {:k :num :v v})
+          (let [x (:v (ev f k))]
+            (cond (nil? x) (recur (inc k) n v) ; undefined for some values (gi / gi): none of those
+                  (not (integer? x)) nil
+                  (or (zero? n) (= x v)) (recur (inc k) (inc n) x)
+                  :else nil)))))))
+(defn- sampled "sampled*'s answer, one memo (class-once) for all that is asked on the way." [f near]
+  (if *classes* (sampled* f near) (binding [*classes* (atom {})] (sampled* f near))))
+
+(defn- near-numbers
+  "The numbers the expression f holds, those next to them, and what an operation of two of them gives: where a comparison in it may turn."
+  [f]
+  (let [cs (vec (take 8 (distinct (filter integer?
+                                          (map #(cond (integer? %) % (char? %) (long %) (and (symbol? %) (lookup (name %))) (:v (or (res-of %) {})) :else nil)
+                                               (mapcat #(if (seq? %) (rest %) nil) (tree-seq seq? seq (list 'c/expr f))))))))]
+    ;; (a shift's count, each)
+    (vec (distinct (concat [0 1] (when (some '#{<< >>} (tree-seq seq? seq f)) (range 2 64)) (mapcat (fn [c] [c (inc c) (dec c) (-' c)]) cs)
+                           (for [a cs b cs :when (not (identical? a b))
+                                 x [(+' a b) (-' a b) (*' a b) (when-not (zero? b) (quot a b)) (when (< 0 b 64) (.shiftRight (biginteger a) (int b))) (when (< 0 b 64) (.shiftLeft (biginteger a) (int b))) (.xor (biginteger a) (biginteger b))] :when x]
+                             x))))))
+
+(defn- identity-class
+  "The class of the expression f that reads objects nobody knows and yet has one value by its form, to __builtin_constant_p of optimized code (*asked*),
+  or nil: `n * 0`, `n & 0`, `n % 1`, `n - n`, `n ^ n`, `n == n`, `n && 0`, `n || 1`, what stands beside the constant doing nothing. No number is tried there, as
+  `sampled` does for an initializer: one never tried may turn the answer. CLASS: an operand of a condition's. C2R_FAULT const-p-sampled: they are."
+  [f class]
+  (let [[h a b & more] (when (seq? f) f)
+        still? (fn [x] (= :none (operand-effects x (res-of x))))
+        zero (fn [x] (let [c (const-class x)] (and (= :num (:k c)) (number? (:v c)) (zero? (:v c)))))
+        num (fn [v] {:k :num :v v})]
+    (cond
+      (= "const-p-sampled" (System/getenv "C2R_FAULT")) (sampled f (near-numbers f))
+      (or (nil? b) (not (symbol? h)) (not (int-type? (unq (:t (res-of f)))))) nil
+      ('#{and or} h) (let [xs (rest f)] (when (and (every? still? xs) (some #(= (= 'or h) (class-truth (class %))) xs)) (num (if (= 'or h) 1 0))))
+      more nil
+      (not (and (still? a) (still? b))) nil
+      (and ('#{* bit-and} h) (or (zero a) (zero b))) (num 0)
+      (and (= '% h) (let [c (const-class b)] (and (= :num (:k c)) (= 1 (:v c))))) (num 0)
+      ;; (a floating number may be no number)
+      (and (= a b) (let [t (unq (:t (res-of a)))] (or (int-type? t) (and (ptr-type? t) (not= 'bit-xor h))))) (case h (- bit-xor != < >) (num 0) (== <= >=) (num 1) nil))))
 
 (defn- const-class
   "What the expression f, checked, is to an object of static storage's initializer: {:k :num :v V} a number's constant (V nil when it is not
@@ -5984,7 +6379,14 @@
                (let [l (const-lval f)]
                  (if (#{:array :fn} (:k t))
                    (at (:at l))
-                   (let [rd (when-not *fold-arg* (:rd l))]
+                   (let [rd (when-not (or *fold-arg*
+                                          (case *asked*
+                                            nil false
+                                            :file true
+                                            ;; (gcc's decl_constant_value takes no volatile object's, and in a function no element's, no member's)
+                                            (or (some #{:volatile :atomic} (quals (:t r)))
+                                                (and (= :fn *asked*) (or (:sub l) (not (or (scalar-type? t) (complex-type? t))))))))
+                              (:rd l))]
                      (cond (nil? rd) nil
                            (:cls rd) (:cls rd)
                            (ptr-type? t) {:k :at :at {:base (Object.) :al 1}}
@@ -5992,7 +6394,7 @@
                                                      (when x (first (conv-res x t)))))
                            :else num)))))
         off (fn [x c k] ; the address x moved by the number c, k bytes each
-              (assoc-in (if (and (integer? (:v c)) (zero? (:v c))) x (assoc-in x [:at :part] true)) [:at :al] (let [v (:v c)] (if (integer? v) (let [o (*' v k)] (if (zero? o) (:al (:at x)) (min (long (:al (:at x) 1)) (long (min 4096 (Long/lowestOneBit (long (mod o 4096)))))))) 1))))
+              (assoc-in (if (and (integer? (:v c)) (zero? (:v c))) x (-> x (assoc-in [:at :part] true) (update :at stepped))) [:at :al] (let [v (:v c)] (if (integer? v) (let [o (*' v k)] (if (zero? o) (:al (:at x)) (min (long (:al (:at x) 1)) (long (min 4096 (Long/lowestOneBit (long (mod o 4096)))))))) 1))))
         step (fn [x] (let [p (decay (unq (:t (res-of x))))] (if (ptr-type? p) (or (size-of (unq (:to p))) 1) 1)))
         arith (fn [h x y a b] ; x h y, the classes a and b
                 (let [[ka kb] [(:k a) (:k b)] va (:v a) vb (:v b)
@@ -6002,13 +6404,18 @@
                     (= :num ka kb)
                     ;; (a divisor whose value is not known here, a builtin's or two addresses' difference, is left to the load: gcc knows it)
                     (when-not (and (#{'/ '%} h) (int-type? (unq (:t (res-of y)))) (some? vb) (zero? vb))
-                      (assoc num :v (let [ra (assoc (res-of x) :v va) rb (assoc (res-of y) :v vb)]
-                                      (when (and (number? va) (number? vb)) (:v (quietly #(binary h ra rb)))))))
+                      (let [both (and (number? va) (number? vb)) ra (assoc (res-of x) :v va) rb (assoc (res-of y) :v vb)
+                            v (when both (:v (quietly #(binary h ra rb))))]
+                        ;; (to __builtin_constant_p what has no value of two numbers, a shift by more than the width, is no constant)
+                        (when-not (and *asked* both (nil? v) (every? #(int-type? (unq (:t (res-of %)))) [x y])) (assoc num :v v))))
                     (= :at ka kb)
                     (let [[p q] [(:at a) (:at b)] same (= (:base p) (:base q))]
                       (case h
-                        - (when (or same (and (= :label (:base p)) (= :label (:base q)))) num)
-                        (== !=) (when-not (or (:weak p) (:weak q)) num)
+                        ;; (two pointers', not two addresses held as integers, which gcc folds. C2R_FAULT const-p-stepped: as any difference)
+                        - (when (and (or same (and (= :label (:base p)) (= :label (:base q))))
+                                     (not (and *asked* (or (:stepped p) (:stepped q)) (ptr? x) (ptr? y) (not= "const-p-stepped" (System/getenv "C2R_FAULT")))))
+                            num)
+                        (== !=) (when-not (or (maybe-null? p) (maybe-null? q)) num)
                         (< <= > >=) (when same num)
                         nil))
                     (= :at ka)
@@ -6020,26 +6427,34 @@
                       (bit-or bit-xor << >>) (when (and (some? vb) (zero? vb)) a)
                       bit-and (when (al a vb) (assoc num :v 0))
                       % (when (or (al a vb) (and (integer? vb) (= vb (:al (:at a))))) (assoc num :v 0))
-                      (== !=) (when-not (:weak (:at a)) num)
-                      (< <= > >=) (when (and (ptr? x) (not (:weak (:at a)))) num)
+                      (== !=) (when-not (maybe-null? (:at a)) num)
+                      (< <= > >=) (when (and (ptr? x) (not (maybe-null? (:at a)))) num)
                       nil)
                     :else
                     (case h
                       (+ * bit-and bit-or bit-xor == !=) (recur h y x b a)
-                      (< <= > >=) (when (and (ptr? y) (not (:weak (:at b)))) num)
-                      nil))))]
+                      (< <= > >=) (when (and (ptr? y) (not (maybe-null? (:at b)))) num)
+                      nil))))
+        ;; an operand of a comparison or a condition: gcc folds it at file scope too, a pointer aside
+        ;; (within an initializer: an array's length and an enumerator there take no object's value. C2R_FAULT const-p-length: they do)
+        cond-class (fn [x] (if (and (= :file *asked*) (or *static-init* (= "const-p-length" (System/getenv "C2R_FAULT"))) (not (ptr? x))) (binding [*asked* :cmp] (const-class x)) (const-class x)))
+        sampled (fn [f] (if *asked* (identity-class f cond-class) (sampled f (near-numbers f))))]
     (cond
       (= :invalid (:k t)) num
       (= 'comma h) nil
       (= 'conv h)
-      (when-let [x (const-class b)]
+      (when-let [x (if (and *asked* (bool-type? t) (not (bool-type? (unq (:t (res-of b)))))) (cond-class b) (const-class b))]
         (let [from (unq (:t (res-of b)))]
           (cond (= :void (:k t)) nil
-                (= :num (:k x)) (assoc num :v (if (some? (:v r)) (:v r) (when (number? (:v x)) (first (conv-res (assoc (res-of b) :v (:v x)) t)))))
-                (ptr-type? t) x
-                (bool-type? t) (when-not (:weak (:at x)) (assoc num :v 1))
+                (= :num (:k x)) (let [v (if (some? (:v r)) (:v r) (when (number? (:v x)) (first (conv-res (assoc (res-of b) :v (:v x)) t))))]
+                                  ;; (a floating number outside the integer type, `(int) 3e9f`, is no constant to __builtin_constant_p)
+                                  (when-not (and *asked* (nil? v) (number? (:v x)) (float-type? from) (int-type? t)) (assoc num :v v)))
+                ;; (gcc's ADDR_SPACE_CONVERT_EXPR of an address is no constant: initializer_constant_valid_p has no case of it)
+                (ptr-type? t) (when-not (spaces-differ? t (decay from)) x)
+                (bool-type? t) (when-not (maybe-null? (:at x)) (assoc num :v 1))
                 (int-type? t) (when (= 64 (long (first (int-bits t)))) x)
                 :else nil)))
+      (and *asked* (:eff r)) nil
       (or (some? (:v r)) (:ld r) (:dec r)) (assoc num :v (:v r))
       (and (:cv r) (every? some? (:cv r))) num
       nm (read)
@@ -6069,16 +6484,17 @@
                   xc))
               (sampled f)))
         (* / % << >> bit-and bit-or bit-xor < <= > >= == !=)
-        (or (loop [x a xc (const-class a) ys (drop 2 f)]
-              (if (and xc (seq ys)) (recur x (arith h x (first ys) xc (const-class (first ys))) (next ys)) xc))
+        (or (let [class (if (and *asked* ('#{< <= > >= == !=} h) (not (some ptr? (rest f)))) cond-class const-class)]
+              (loop [x a xc (class a) ys (drop 2 f)]
+                (if (and xc (seq ys)) (recur x (arith h x (first ys) xc (class (first ys))) (next ys)) xc)))
             (sampled f))
-        not (let [x (const-class a) v (class-truth x)]
+        not (let [x (cond-class a) v (class-truth x)]
               (cond (some? v) (assoc num :v (if v 0 1)) (= :num (:k x)) num :else (sampled f)))
         (and or)
         (or (loop [xs (rest f) sure true]
               (if-not (seq xs)
                 (if sure (assoc num :v (if (= 'and h) 1 0)) num)
-                (let [x (const-class (first xs)) v (class-truth x)]
+                (let [x (cond-class (first xs)) v (class-truth x)]
                   (cond (= v (= 'or h)) (if sure (assoc num :v (if v 1 0)) num)
                         (some? v) (recur (next xs) sure)
                         (= :num (:k x)) (recur (next xs) false)
@@ -6086,7 +6502,7 @@
                         (not sure) num
                         :else nil))))
             (sampled f))
-        ? (let [x (const-class a) v (class-truth x) [p q] (if (= 3 (count (rest f))) [b c] [a b])]
+        ? (let [x (cond-class a) v (class-truth x) [p q] (if (= 3 (count (rest f))) [b c] [a b])]
             (cond (some? v) (const-class (if v p q))
                   (= :num (:k x)) (let [p (const-class p) q (const-class q)] (if (= :num (:k p) (:k q)) num (when-let [c (or p q)] (if (= :num (:k c)) num c)))) ; which is read is not known here
                   :else (or (when (and (= p q) (not= p a) (= :none (operand-effects a (res-of a)))) (const-class p)) (sampled f))))
@@ -6105,20 +6521,30 @@
             (cond
               (nil? g) nil
               (= :obj (:kind (lookup g))) nil
+              (= g "__builtin_counted_by_ref") (let [r (res-of f)] (if (:by-ref r) (const-class (by-ref-form f r record!)) num))
               (= g "__builtin_choose_expr") (when-some [x (chosen-operand (cons '__builtin_choose_expr as))] (const-class x))
               (#{"__builtin_constant_p" "__builtin_classify_type" "__builtin_LINE" "__builtin_types_compatible_p" "__builtin_has_attribute"} g) num
               (#{"__builtin_FILE" "__builtin_FUNCTION"} g) {:k :at :at {:base (Object.) :al 1 :str true}}
               (#{"expect" "expect_with_probability" "assoc_barrier"} bare) (const-class (first as))
-              (and (folded-builtin? g) (or (str/starts-with? g "__") (not= :i (:linkage (lookup g)))) (binding [*fold-arg* true] (every? const-class as)))
+              (and (folded-builtin? g) (or (str/starts-with? g "__") (not= :i (:linkage (lookup g)))) (binding [*fold-arg* (not= :fn *asked*)] (every? const-class as)))
               (if (ptr-type? t) {:k :at :at {:base (Object.) :al 1}} num)
               :else nil)))))))
+
+(defn- known-const?
+  "Whether __builtin_constant_p of the expression f is 1 for gcc's front end in code it optimizes (*optimized*; gcc 16.2, some 300 operands in 7 places at -O0 to -O2):
+  in a function a const scalar whose initializer is a constant is one by its name (any linkage; a pointer's is a number or a string), a member or an element of
+  a const object none; at file scope, as at every level, only what a comparison or a condition makes of them. C2R_FAULT const-p-member: a member too."
+  [f]
+  (binding [*fold-arg* false *asked* (cond (= "const-p-member" (System/getenv "C2R_FAULT")) :cmp (file-scope?) :file :else :fn)]
+    (let [c (const-class f)]
+      (case (:k c) :num true :at (boolean (and (:str (:at c)) (not (:part (:at c))))) false))))
 
 (defn- init-constant!
   "Whether the initializer `init` of an object of type t and static storage (6.7.11p5) is constant for gcc, each value that is not an error
   at its line when `say`. rs has check-init's results."
   [t init ^IdentityHashMap rs say]
   (let [bad (volatile! false)
-        no! (fn [e msg] (vreset! bad true) (when say (binding [*line* (or (when (instance? arbace.lang.IMeta e) (:line (meta e))) *line*)] (err! msg))))
+        no! (fn [e msg] (vreset! bad true) (when say (binding [*line* (line-of e)] (err! msg))))
         walked (delay ; the type each value of a list is converted to
                  (let [m (IdentityHashMap.)]
                    (try (doseq [[op _ dt v] (first (init-walk t init {:vtype (fn [x] (:t (or (.get rs x) (res-of x)))) :chosen chosen-of :flex (atom 0)
@@ -6155,10 +6581,50 @@
 
 (declare inline-static!)
 
+(defn- fp-held?
+  "Whether a value of type `t` holds a floating or a vector one: itself, an element, a member, or, a function or a pointer to one, its
+  result or a parameter (kernel-1226)."
+  [t]
+  (let [t (unq t)]
+    (case (:k t)
+      (:array :complex) (fp-held? (:of t))
+      :vector true
+      :ptr (let [u (unq (:to t))] (and (= :fn (:k u)) (fp-held? u)))
+      :fn (boolean (or (fp-held? (:ret t)) (some fp-held? (:params t))))
+      (:struct :union) (let [^HashMap rec (:rec t) ^IdentityHashMap memo (cx :no-fp) v (.get memo rec)]
+                         (if (some? v) v
+                           (let [ms (.get rec :members)]
+                             (.put memo rec false)      ; (a structure that names itself, through a pointer to a function)
+                             (let [v (boolean (some #(fp-held? (:t %)) ms))]
+                               (if ms (.put memo rec v) (.remove memo rec))
+                               v))))
+      (boolean (and (arith-type? t) (not (int-type? t)))))))
+
+(defn- no-fp!
+  "Under an option that takes a register file away (arbace.repr.c.host/no-fp?), a floating or vector value refused by name, once a line:
+  how it is passed and computed is not modelled (kernel-1226)."
+  [t]
+  (when (and t (fp-held? t))
+    ;; (once a line of the list it goes to: one a quiet check drops does not count for the unit's)
+    (let [^IdentityHashMap at (cx :no-fp-at) es (cx :errors) ^HashSet ls (or (.get at es) (let [n (HashSet.)] (.put at es n) n))]
+      (when (.add ls *line*) (err! "a floating or vector value under -mno-sse, -mno-80387 or -mno-fp-ret-in-387: not modelled")))))
+
+(def ^:dynamic ^:private *fp-place* "The form taken as a place in memory: an asm's memory operand, `&`'s, sizeof's (fp-stands?)." nil)
+
+(defn- fp-stands?
+  "Whether the floating value of type `t` form `f` names needs no register file under -mno-80387 (arbace.repr.c.host/no-fp?'s :memory;
+  kernel-survey-1-1226, doc/c/SPEC.md §9.1): gcc's i386 refuses one in a register alone, passed or returned (i386.cc's construct_container),
+  and gives arithmetic to soft-float calls, so an object in memory stands: named as a place, and the constants of a static
+  object's initializer, which gcc folds. C2R_FAULT=fp-place refuses them as before."
+  [f t]
+  (and (= :memory (cx :no-fp-kind)) (or *static-init* (and (some? *fp-place*) (identical? f *fp-place*)))
+       (let [t (unq t)] (and (arith-type? t) (not (int-type? t)) (not (#{:complex :vector} (:k t)))))
+       (not= "fp-place" (System/getenv "C2R_FAULT"))))
+
 (defn ex
   "An expression form's result, its annotations written (and recorded, CS95 (a))."
   [f]
-  (record! f (ex* f)))
+  (let [r (record! f (ex* f))] (when (and (cx :no-fp) (not (and (:t r) (fp-stands? f (:t r))))) (no-fp! (:t r))) r))
 
 (defn- ex*
   [f]
@@ -6220,7 +6686,7 @@
                       ;; item 333: ~ of a complex constant is its conjugate (GNU's CONJ_EXPR), its imaginary part negated
                       (emit! (with-cv (res t :v (when (and (integer? (:v r)) (int-type? t)) (wrap (.not (biginteger (:v r))) t)))
                                       (when-let [[re im] (when (complex-type? t) (:cv r))] [re (some-> im neg-part)]))))
-            addr (let [r (ex (first args))]
+            addr (let [r (binding [*fp-place* (first args)] (ex (first args)))]
                    (when (:bits r) (err! "cannot take address of bit-field"))
                    (when (:reg r) (err! (str "address of " (:reg r) " requested")))
                    (when-not (or (and (:lv r) (not (:rv r))) (:bits r) (:str r) (string? (first args)) (:untyped r) (#{:fn :invalid} (:k (unq (:t r))))) (err! "lvalue required as unary '&' operand"))
@@ -6298,7 +6764,7 @@
                                                (when-let [sz (size-of (unq et))] (+' b (*' k sz))))))
                                   :reg (when (= :array (:k (unq (:t ra)))) (:reg ra)))))
             -> (let [[p & ms] args] (nested-arrow p ms))
-            conv (let [[tf e] args t (parse-type tf) r (ex e)
+            conv (let [[tf e] args t (type-name tf) r (ex e)
                        _ (when (and (= :nullptr (:k (unq t))) (not (#{:nullptr :invalid} (:k (decay (unq (:t r))))))
                                     (not (null-const-npc? r)))
                            (err! (str "conversion of " (tstr (decay (unq (:t r)))) " to nullptr_t")))
@@ -6337,25 +6803,27 @@
                                                   ;; a cast's own result cast again, _Float128 too (snan-conv-to)
                                                   :snan-conv (snan-conv-to r ut))
                                              cv) r))))
-            sizeof (let [r (unevaluated (comp var-size? :t) (ex (first args)))]
+            sizeof (let [r (unevaluated (comp var-size? :t) (binding [*fp-place* (first args)] (ex (first args))))]
                      (if (bit-field? r) (err! "'sizeof' applied to a bit-field") (sized! (:t r) "sizeof"))
-                     (emit! (if (var-size? (:t r)) (res t-ulong) (sizeof-res (:t r)))))
-            sizeof-type (let [t (parse-type (first args)) _ (sized! t "sizeof")] (emit! (if (var-size? t) (res t-ulong :tt t) (sizeof-res t)))) ; :tt, the builder's (queue 165)
+                     (emit! (if (var-size? (:t r)) (res (size-type)) (sizeof-res (:t r)))))
+            sizeof-type (let [t (parse-type (first args)) _ (sized! t "sizeof")] (emit! (if (var-size? t) (res (size-type) :tt t) (sizeof-res t)))) ; :tt, the builder's (queue 165)
             alignof (let [r (unevaluated (constantly false) (ex (first args)))
                           dal (when (and (:entry r) (or (symbol? (first args)) (and (seq? (first args)) (= 'c/id (first (first args))))))
                                 (:dalign (:entry r)))
                           oal (when dal (:oalign (:entry r)))]
                       (when (bit-field? r) (err! "'_Alignof' applied to a bit-field"))
-                      (emit! (res t-ulong :v (or (:malign r) oal (if dal (max (long dal) (long (align-of (:t r)))) (align-of (:t r)))))))
+                      (emit! (res (size-type) :v (or (:malign r) oal (if dal (max (long dal) (long (align-of (:t r)))) (align-of (:t r)))))))
             alignof-type (let [t (parse-type (first args))]
                            (when (incomplete-type? t) (err! "invalid application of 'alignof' to incomplete type"))
-                           (emit! (res t-ulong :v (if (:c/gnu (meta f)) (align-of t) (min-align-of t)))))
+                           (emit! (res (size-type) :v (if (:c/gnu (meta f)) (align-of t) (min-align-of t)))))
             generic (emit! (generic-select f))
+            __builtin_counted_by_ref (emit! (counted-by-ref args))
             compound-lit (let [[tf & els] args
                                n-errors (.size ^ArrayList (cx :errors))
                                cx? (:constexpr (meta f))
-                               t (binding [*tag-context* (if cx? "'constexpr' compound literal" *tag-context*)] (parse-type tf))
+                               t (binding [*tag-context* (if cx? "'constexpr' compound literal" *tag-context*)] (type-name tf))
                                _ (when cx? (constexpr-object-check! t))
+                               _ (when (space t) (err! "compound literal qualified by address-space qualifier"))
                                t (case (:k (unq t)) :fn (do (err! "compound literal has function type") t-invalid) :void (do (err! "invalid initializer") t-invalid)
                                    (if (and (#{:struct :union :enum} (:k (unq t))) (incomplete-type? t))
                                      (do (err! (if (= :enum (:k (unq t))) "conversion to incomplete type" (str "invalid use of undefined type '" (tstr (unq t)) "'"))) t-invalid)
@@ -6400,7 +6868,9 @@
                                  rr (res t :lv true :av (when (and (scalar-type? (unq t)) (= 1 (count els)))
                                                           (let [e (first els)] (cond (integer? e) e (instance? Character e) (long (int (char e))) :else nil))))]
                              (emit! (if al (assoc rr :declared-align al) rr))))
-            stmt-expr (let [_ (when (file-scope?) (err! "braced-group within expression allowed only inside a function")) ; c-parser.cc
+            stmt-expr (let [;; c-parser.cc's building_stmt_list_p: a parameter list outside every function is not inside one either
+                            _ (when (or (file-scope?) (and (nil? (cx :fn-name)) (not= "statement-expr" (System/getenv "CI_WORDS_MUTANT"))))
+                                (err! "braced-group within expression allowed only inside a function"))
                             r (binding [*sx-scope* (conj *sx-scope* (Object.))] (with-scope (check-block-items args)))]
                         (emit! (res (if r (decay (value-type r)) t-void) :sx true))) ; (gcc takes `({ s; }).a = 1`)
             lit (emit! (assoc (lit-form f) :written true))
@@ -6419,11 +6889,11 @@
                             ;; its parts (item 327), cfold's
                             (emit! (with-cv (res ct) (imaginary-cv ct (first args))))))
             va-arg (let [[ap tf] args
-                         t (unq (parse-type tf))]
+                         t (unq (type-name tf))]
                      ;; cc's Builtin: (*(T*)__builtin_va_arg_impl(ap))
                      (ann! (str "e " (tstr (decay t)))) (ann! (str "e " (tstr (ptr t)))) (ann! "e int") (ann! "e *fn()int")
                      (let [r (ex ap) at (decay (unq (:t r))) to (when (ptr-type? at) (unq (:to at)))]
-                       (when-not (or (= :invalid (:k (unq (:t r)))) (:untyped r) (= :void (:k to)) (.contains ^String (tstr at) "__va_list_tag"))
+                       (when-not (or (= :invalid (:k (unq (:t r)))) (:untyped r) (va-list-operand? at to))
                          (err! "first argument to 'va_arg' not of type 'va_list'")))
                      (cond (= :fn (:k t)) (err! (str "second argument to 'va_arg' is a function type '" (tstr t) "'"))
                            (or (= :void (:k t)) (incomplete-type? t)) (err! (str "second argument to 'va_arg' is of incomplete type '" (tstr t) "'")))
@@ -6448,7 +6918,7 @@
                                (= :array (:k t)) (recur (unq (:of t)) (next ps))
                                :else (err! "subscripted value is neither array nor pointer")))))
                        ;; :tt, the builder's: an offset through members or elements of variable size is the run time's (CS106)
-                       (res t-ulong :tt t :v (loop [t (unq t) off 0 ps (seq path)]
+                       (res (size-type) :tt t :v (loop [t (unq t) off 0 ps (seq path)]
                                          (if-not ps
                                            off
                                            (let [p (first ps)]
@@ -6458,7 +6928,7 @@
                                                (and (= :array (:k t)) (not (keyword? p)))
                                                (when-let [i (when-not (var-size? (:of t)) (const-int p))] (recur (unq (:of t)) (+ off (* (long i) (long (or (size-of (unq (:of t))) 0)))) (next ps)))
                                                :else nil))))))
-            types-compatible? (let [[a b] args ta (unq (parse-type a)) tb (unq (parse-type b))]
+            types-compatible? (let [[a b] args ta (unq (type-name a)) tb (unq (type-name b))]
                                 ;; cc's Builtin: __ccgo__types_compatible_p((t1){}, (t2){})
                                 (feat! :cc-builtin-fold)
                                 (ann! "e int") (ann! "e *fn()int") (ann! (str "e " (tstr (decay ta)))) (ann! (str "e " (tstr (decay tb))))
@@ -6556,6 +7026,15 @@
     (if-let [n (init-count (:of t) init)] (vary-meta (assoc t :n (long n)) assoc :c/counted true) t)
     t))
 
+(defn- length-before
+  "T, the type of an array N declared here without a length and given an initializer, with the length an earlier declaration in this scope gave
+  it: gcc merges the two before it reads the list (c-decl.cc's start_decl, duplicate_decls; 6.2.7's composite type), so the elements after the
+  list's are zero ones and those past the length are excess. A block's extern gives the file scope none. nil where there is no such length."
+  [n t]
+  (when (and (= :array (:k (unq t))) (nil? (:n t)) (not (:vla t)))
+    (let [p (.get ^HashMap (:ord (top-scope)) n) pt (when (and p (= :obj (:kind p)) (not (:block-only p)) (not (:param p))) (unq (:t p)))]
+      (when (and pt (= :array (:k pt)) (:n pt) (compatible? (:t p) t)) (assoc t :n (:n pt))))))
+
 (def ^:private spec-modifiers #{"long" "short" "signed" "__signed" "__signed__" "unsigned" "_Complex" "__complex" "__complex__" "_Sat"})
 
 (defn- bad-specs-msg
@@ -6638,9 +7117,15 @@
         tyof? (fn [mm] (or (:c/auto-type mm) (:auto mm)
                            (some #{'typeof 'typeof-type 'typeof-unqual 'typeof-unqual-type} (tree-seq coll? seq (:tag mm)))))
         _ (when (and prev* (not param) (not dk) (not (tyof? m)) (not (tyof? (:m prev*)))
-                     (not (compatible? (constexpr-as-const (:m prev*) (:t prev*)) (constexpr-as-const m t)))
+                     ;; (a length its initializer alone counted is none here: a block's `extern int a[6];` before the file's `int a[] = { 1 };`)
+                     (not (compatible? (constexpr-as-const (:m prev*) (:t prev*)) (constexpr-as-const m (if (:c/counted (meta t)) (dissoc t :n) t))))
                      (not= :invalid (:k (:t prev*))) (not= :invalid (:k t)))
-            (err! (str "conflicting types for '" n "'")))
+            (err! (let [w #(or (space-names (space %)) "generic")]
+                    (if (not= (w t) (w (:t prev*))) (str "conflicting named address spaces (" (w t) " vs " (w (:t prev*)) ") for '" n "'") (str "conflicting types for '" n "'")))))
+        ;; (gcc's grokdeclarator: a typedef and an object of static storage alone may be of a named address space)
+        _ (when (and (not param) (not fn?) (not (file-scope?)) (not (:static m)) (not (:extern m)))
+            (placed-space! t (cond (:register m) "combined with 'register' qualifier for" (and (:auto m) (not (:c/auto-type m))) "combined with 'auto' qualifier for"
+                                   :else "specified for auto variable") n))
         ;; (6.2.2p7: a block's extern takes the linkage of the declaration visible there, and a local one that hides the file's static
         ;; one gives it none)
         _ (when (and (not param) (not prev) (not (file-scope?)) (or (:extern m) (and fn? (not (:c/nested m)) (not (:auto m)) (not (:static m)))))
@@ -7413,6 +7898,9 @@
       (:static m) t
       :else (do (err! "non-nested function with variably modified type") t))))
 
+(defn- decl-type "The type F of a declarator, the names of its specifiers as they were before its group (*group-hid*)." [f]
+  (if *group-hid* (binding [*group-types* *group-hid*] (parse-type f)) (parse-type f)))
+
 (defn- check-var
   "(c/var name init?), its cleanup handler after its initializer."
   [f]
@@ -7459,7 +7947,12 @@
                 (when (and (not (file-scope?)) (:extern (:m prev)))
                   (err! (str "declaration of '" n "' with no linkage follows extern declaration"))))
             _ (when (and (seq? init) (= 'init (first init))) (err! "expected expression before '{' token"))
-            r (binding [*auto-init* true *underspec* n] (ex init)) t (decay (value-type r))
+            r (binding [*auto-init* (or *auto-init* (not (:c/auto-type m)) (= "auto-tag" (System/getenv "C2R_FAULT")))
+                         ;; gcc's __auto_type binds its name after the initializer: the outer object of the name is meant in it (gcc 15.2's
+                         ;; run, random-questions-1); C23's auto binds it before and refuses it.
+                         ;; C2R_FAULT auto-outer: refused as C23's
+                         *underspec* (if (or (not (:c/auto-type m)) (#{"auto-outer" "auto-hidden"} (System/getenv "C2R_FAULT"))) (conj *underspec* [n (lookup n)]) *underspec*)]
+                 (ex init)) t (decay (value-type r))
             _ (when (and (:c/auto-type m) (:bits r) (:lv r)) (err! "'__auto_type' used with a bit-field initializer"))
             _ (when (= :void (:k (unq t))) (err! (str "variable or field '" n "' declared void")))
             _ (undefined-value! r)
@@ -7468,12 +7961,12 @@
             ;; kernel-demo K1: gcc's `const __auto_type x = ...` (:c/auto-quals): the initializer's type so qualified
             t (reduce (fn [t q] (qual t (keyword (name q)))) t (:c/auto-quals m))
             ;; C23's `const auto x = ...`: its qualifiers stand on the implicit int (they were dropped: x took an assignment, c-silent-4-1223)
-            t (reduce qual t (when (and (not (:c/auto-type m)) (:tag m)) (quals (parse-type (:tag m)))))]
+            t (reduce qual t (when (and (not (:c/auto-type m)) (:tag m)) (quals (decl-type (:tag m)))))]
         (feat! :cc-auto)
-        (record! nm (declare-object! n t m :obj nil false))
-        ;; a const object's constant, for the reads of it, as below
-        (when (and (contains? (quals t) :const) (not (contains? (quals t) :volatile)) (not (:constexpr m)) (scalar-type? (unq t)) (lookup n))
-          (when-let [c (const-class init)]
+        ;; a const object's constant, for the reads of it, as below (asked before it is declared: init's names are the outer scope's)
+        (let [c (when (and (contains? (quals t) :const) (not (contains? (quals t) :volatile)) (not (:constexpr m)) (scalar-type? (unq t))) (const-class init))]
+          (record! nm (declare-object! n t m :obj nil false))
+          (when (and c (lookup n))
             (record! nm (declare! n (assoc (lookup n) :const-init {:cls (if (and (= :num (:k c)) (some? (:v c))) (assoc c :v (first (conv-res (assoc r :v (:v c)) t))) c)}))))))
       (let [_ (when (file-scope?) ; c-tails: c-decl.cc's grokdeclarator
                 (cond (:auto m) (err! (str "file-scope declaration of '" n "' specifies 'auto'"))
@@ -7491,7 +7984,7 @@
                   (when (and (not (file-scope?)) (:extern (:m prev)))
                     (err! (str "declaration of '" n "' with no linkage follows extern declaration")))))
             t (binding [*tag-context* (if cx? "underspecified object declaration" *tag-context*)]
-                (vectorize (binding [*decl-name* n] (with-post (:tag m) m (parse-type (or (:tag m) 'int)))) m))
+                (vectorize (binding [*decl-name* n] (with-post (:tag m) m (decl-type (or (:tag m) 'int)))) m))
             _ (when cx? (constexpr-object-check! t))
             t (static-vla-check! n t m)
             _ (alignas! m (when (and (:register m) (not (file-scope?))) "'register' object") n t)
@@ -7538,9 +8031,12 @@
             _ (when (and (not has-init) defines (:thread_local m) (= :array (:k (unq t))) (nil? (:n (unq t))) (not (:vla (unq t))))
                 (err! (if (:static m) (str "array size missing in '" n "'") (str "storage size of '" n "' isn't known"))))
             t (object-check! n t m has-init init)
-            t (complete-array t (when has-init init))
+            t (or (when has-init (length-before n t)) (complete-array t (when has-init init)))
             ;; the object is in scope in its own initializer (6.2.1)
+            before (when (and *optimized* (not has-init) (not= :fn (:k (unq t))) (or (file-scope?) (:extern m))) (lookup n))
             e (record! nm (declare-object! n t m (if (= :fn (:k (unq t))) :fn :obj) nil false))
+            ;; (declared again, a const object keeps its initializer for __builtin_constant_p)
+            e (if (and (:const-init before) (:linkage e) (= (:linkage before) (:linkage e))) (record! nm (declare! n (assoc e :const-init (:const-init before)))) e)
             ;; queue 880 (item 272): a file-scope object defined, a tentative definition included, before what follows
             _ (when (and (file-scope?) (not= :fn (:k (unq t))) (or has-init (not (:extern m))))
                 (some-> ^HashSet (cx :obj-defined) (.add n)))]
@@ -7552,27 +8048,27 @@
         (when has-init
           (let [rs (IdentityHashMap.)
                 n-errors (.size ^ArrayList (cx :errors))
-                r (binding [*auto-init* (if (:constexpr m) true *auto-init*) *underspec* (if (:constexpr m) n *underspec*)
+                r (binding [*auto-init* (if (:constexpr m) true *auto-init*) *underspec* (if (:constexpr m) (conj *underspec* [n (lookup n)]) *underspec*)
                             *init-results* rs
                             ;; queue 854: c-parser.cc's start_init (TREE_STATIC (d) || constexpr): gcc's in_init
                             *in-init* (boolean (or (file-scope?) (:static m) (:constexpr m)))
                             ;; queue 814 (review 814's H1, ported at the merge): gcc's require_constant, static storage or constexpr
                             *static-init* (boolean (or (file-scope?) (:static m) (:thread_local m) (:constexpr m)))]
                     (if (and (seq? init) (= 'init (first init))) (do (check-init init) (list-conv! t init rs) nil) (ex init)))
-                _ (when r (binding [*line* (or (and (seq? init) (:line (meta init))) (:c/init-line (meta f)) *line*)] (ptr-conv! t r "initialization")))
+                _ (when r (binding [*line* (or (and (seq? init) (form-line init)) (:c/init-line (meta f)) *line*)] (ptr-conv! t r "initialization")))
                 _ (when r (narrow-to! init t nil true))
                 ;; c-silent-4-1223: an array is initialized by a list or a string, an object of static storage by an array compound literal
                 ;; too (`char a[4] = str;` was given str's address for its bytes)
                 _ (when (and r (= :array (:k (unq t))) (not (:str r)))
                     (let [lit? (and (seq? init) (= 'compound-lit (first init)))]
                       (when-not (and lit? (or (file-scope?) (:static m) (:constexpr m)) (compatible? (unq* t) (unq* (:t r))))
-                        (binding [*line* (or (and (seq? init) (:line (meta init))) (:c/init-line (meta f)) *line*)]
+                        (binding [*line* (or (and (seq? init) (form-line init)) (:c/init-line (meta f)) *line*)]
                           (err! (if (and lit? (compatible? (unq* t) (unq* (:t r)))) "array initialized from non-constant array expression" "invalid initializer"))))))
                 ;; item 382 (decision 86, gcc 15.2's answers data/885w v99, v100): a static or file-scope object's initializer
                 ;; whose value hides a side effect (:eff, `__imag__ vd` of a volatile vd: build_unary_op's omit_one_operand keeps
                 ;; a COMPOUND_EXPR) is no constant (c-typeck.cc's digest_init under require_constant: !TREE_CONSTANT)
                 _ (when (and r (or (and (:eff r) (not (:constexpr m))) (and (some? (:v r)) (comma-left? init))) (or (file-scope?) (:static m) (:constexpr m)))
-                    (binding [*line* (or (and (seq? init) (:line (meta init))) (:c/init-line (meta f)) *line*)]
+                    (binding [*line* (or (and (seq? init) (form-line init)) (:c/init-line (meta f)) *line*)]
                       (err! "initializer element is not constant")))
                 ;; c-silent-4-1223: every value of an object of static storage constant, as gcc's (init-constant!); a const object's
                 ;; initializer kept where it is constant, for the reads of it
@@ -7580,7 +8076,7 @@
                 static? (and (or (file-scope?) (:static m) (:thread_local m)) (not (:constexpr m)))
                 _ (when (and (or static? const?) (= n-errors (.size ^ArrayList (cx :errors))))
                     (when r (.put rs init r))
-                    (binding [*line* (or (and (seq? init) (:line (meta init))) (:c/init-line (meta f)) *line*)]
+                    (binding [*line* (or (and (seq? init) (form-line init)) (:c/init-line (meta f)) *line*)]
                       (when (and (init-constant! t init rs static?) const?)
                         (record! nm (declare! n (assoc (or (lookup n) e) :const-init
                                                        (if (or (not (scalar-type? (unq t))) (and (seq? init) (#{'init 'compound-lit} (first init))))
@@ -7592,7 +8088,7 @@
                 ;; review 6 (a), fx1.c: a union's member's)
                 fi (flex-init t init)
                 ;; both when both hold, the nested context's first (queue 884: gcc 15.2's run of 271-nested's n6.c)
-                _ (binding [*line* (or (and (seq? init) (:line (meta init))) (:c/init-line (meta f)) *line*)]
+                _ (binding [*line* (or (and (seq? init) (form-line init)) (:c/init-line (meta f)) *line*)]
                     (when (:nested fi) (err! "initialization of flexible array member in a nested context"))
                     (when (and (not (file-scope?)) (not (:static m)) (not (:extern m)) (not (:thread_local m)) (not (:constexpr m))
                                (or (pos? (long (or (:bytes fi) 0))) (:given fi)))
@@ -7637,14 +8133,14 @@
                                  ;; enumerator its list declares before it
                                  (when (= :enumconst (:kind (.get ^HashMap (:ord (top-scope)) nm)))
                                    (err! (str "'" nm "' redeclared as different kind of symbol")))
-                                 (param-once! nm (:line pm))
-                                 (declare! nm {:kind :obj :t (case (:k (unq t)) :array (ptr (:of (unq t))) :fn (ptr t) t) :linkage :n})
+                                 (param-once! nm (or (:line pm) (place-line p)))
+                                 (declare! nm {:kind :obj :t (case (:k (unq t)) :array (index-quals (ptr (:of (unq t))) t) :fn (ptr t) t) :linkage :n})
                                  [nm t pm p])
                                (let [t (param-vectorize (param-type p) p)]
                                  (void-param! t nil (and (= 1 (count ps)) (not variadic)) p)
                                  (when-not (and (= :void (:k t)) (= 1 (count ps))) [nil t pm])))))
                          ps))
-        adj (fn [t] (case (:k (unq t)) :array (ptr (:of (unq t))) :fn (ptr t) t))]
+        adj (fn [t] (case (:k (unq t)) :array (index-quals (ptr (:of (unq t))) t) :fn (ptr t) t))]
     [named {:k :fn :ret ret :params (mapv (comp adj second) named) :variadic variadic
             :proto (boolean (and (not kr) (or (seq ps) variadic (c23?))))
             :empty-list (and (not kr) (empty? ps) (not variadic))}]))
@@ -7743,9 +8239,9 @@
               :let [[c x] (if (vector? (first o)) (rest o) o)]
               :when (and (string? c) (some? x))
               :let [out? (boolean (some #(identical? o %) (:outputs kv)))
-                    r (ex x) p (when out? (asm-place x)) r (if (identical? p x) r (if out? (quietly #(ex p)) r)) t (unq (:t r))
                     ;; a constraint of memory alone takes the place, whatever its type
-                    mem? (boolean (re-matches #"[=+&%*!?,#]*[moV<>][=+&%*!?,#moV<>]*" c))]
+                    mem? (boolean (re-matches #"[=+&%*!?,#]*[moV<>][=+&%*!?,#moV<>]*" c))
+                    r (binding [*fp-place* (when mem? x)] (ex x)) p (when out? (asm-place x)) r (if (identical? p x) r (if out? (quietly #(ex p)) r)) t (unq (:t r))]
               :when (not (or (:untyped r) (= :invalid (:k t))))]
         (cond (and mem? (:bits r)) (err! "cannot take address of bit-field")
               ;; (gcc's word when it compiles, not under -fsyntax-only: a value, or a void place, has no memory of its own)
@@ -7777,7 +8273,7 @@
         n (ident nm)
         kr (:c/kr (meta ps))
         _ (when (and kr (seq ps) (>= (std-num) 123))
-            (binding [*line* (or (:line (meta ps)) *line*)] (pedwarn! "old-style function definition")))
+            (binding [*line* (line-of ps)] (pedwarn! "old-style function definition")))
         ;; the result type first: a struct it defines is the enclosing scope's (packed after an enumeration's `}` its: K3-D5)
         ret (binding [*decl-name* n] (result-check! (fn-result (with-post (:tag (meta ps)) m (parse-type (or (:tag (meta ps)) 'int))) m)))
         ;; queue 838's fix round (M2): a file-scope definition returning a variably modified type, as its declaration
@@ -7788,10 +8284,12 @@
         node-key (volatile! nil)]
     (with-scope ;; the parameters' scope (the body's block shares it)
       (let [[named ft] (params-of ps ret)
+            ft (fn-call-typed ft m)
             ;; the function itself is declared in the enclosing scope
             pscope (pop-scope!)]
         (let [_ (when-let [tab (and (file-scope?) (cx :fn-attrs))] (swap! tab assoc :top n))
-              fe (record! nm (declare-object! n ft (if (file-scope?) m (assoc m :c/nested true)) :fn nil false))]
+              fe (record! nm (declare-object! n ft (if (file-scope?) m (assoc m :c/nested true)) :fn nil false))
+              _ (when (cx :no-fp) (no-fp! ft))]
           (vreset! node-key (or (:nfn fe) n))
           (when (file-scope?)
             (.add ^HashSet (cx :fn-defined) n)
@@ -7815,9 +8313,9 @@
         ;; CS297 (a): none under -Wno-implicit-int, a warning (not the checker's) under -Wno-error=implicit-int
         (when (and kr (c99?) (not (cx :permissive)) (not (cx :no-implicit-int)))
           (doseq [[pn _ pm] named :when (and pn (:c/implicit-int pm))]
-            (binding [*line* (or (:line (meta ps)) *line*)]
+            (binding [*line* (line-of ps)]
               (err! (str "type of '" pn "' defaults to 'int'")))))
-        (binding [*line* (or (:line (meta ps)) (:line m) *line*)]
+        (binding [*line* (or (form-line ps) (line-of nm))]
           (if (and (:c/implicit-int (meta ps)) (:auto m) (c23?))
             (err! "'auto' requires a plain identifier, possibly with attributes, as declarator")
             (implicit-int! (meta ps) nil))
@@ -7825,15 +8323,15 @@
           (when (:thread_local m) (err! "function definition declared '_Thread_local'"))
           (when (:register m) (err! "function definition declared 'register'"))
           (when (and (not= :void (:k (unq ret))) (incomplete-type? ret)) (err! "return type is an incomplete type")))
-        (doseq [[i [pn pt pm]] (map-indexed vector named)
+        (doseq [[i [pn pt pm psym]] (map-indexed vector named)
                 :let [at (unq pt)]
                 :when (and pn (not (#{:void :array :fn} (:k at))) (incomplete-type? at))]
-          (binding [*line* (or (:line pm) *line*)] (err! (str "parameter " (inc (long i)) " ('" pn "') has incomplete type"))))
-        (doseq [[pn _ pm] named :when pm] (binding [*line* (or (:line pm) *line*)] (alignas! pm "parameter" pn nil) (when-not kr (implicit-int! pm pn))))
+          (binding [*line* (or (:line pm) (place-line psym) *line*)] (err! (str "parameter " (inc (long i)) " ('" pn "') has incomplete type"))))
+        (doseq [[pn _ pm psym] named :when pm] (binding [*line* (or (:line pm) (place-line psym) *line*)] (alignas! pm "parameter" pn nil) (when-not kr (implicit-int! pm pn))))
         (doseq [[pn pt pm psym] named]
           ;; c-tails: as parse-type's parameters, a defined function's parameter with a storage class other than register
           (when (and pm (not kr) (some #(get pm %) [:auto :static :extern :thread_local :constexpr :typedef]))
-            (binding [*line* (or (:line pm) *line*)]
+            (binding [*line* (or (:line pm) (place-line psym) *line*)]
               (err! (if pn (str "storage class specified for parameter '" pn "'") "storage class specified for unnamed parameter"))))
           (when pn
             (record! psym
@@ -7869,11 +8367,11 @@
     (if (vector? ps)
       (let [tf (list 'fn ps (or (:tag (meta ps)) 'int))
             t (fn-vm-check! n (binding [*decl-name* n] (with-post tf m (parse-type tf))) m)
-            t (assoc t :ret (fn-result (:ret t) m))]
+            t (fn-call-typed (assoc t :ret (fn-result (:ret t) m)) m)]
         (when (:thread_local m) (err! "storage class specifier '_Thread_local' in a function declaration"))
         (fn-declared! n t m (assoc (meta ps) :names (seq ps)))
         (record! nm (declare-object! n t m :fn nil false)))
-      (let [t (fn-vm-check! n (binding [*decl-name* n] (with-post (:tag m) m (parse-type (:tag m)))) m)]
+      (let [t (call-typed (fn-vm-check! n (binding [*decl-name* n] (with-post (:tag m) m (parse-type (:tag m)))) m) (decl-attr-items m))]
         (fn-declared! n t m nil)
         (record! nm (declare-object! n t m :fn nil false))))))
 
@@ -7915,7 +8413,8 @@
     (let [t (if (and (file-scope?) (vm-type? (unq t))) (do (err! (str "variably modified '" n "' at file scope")) (vm-recover t)) t)]
       (ann! (str "d " n " n " (tstr t)))
       (note-vm-decl! t)
-      (record! nm (declare! n {:kind :typedef :t t})))))
+      ;; kbtf-1226: the name stays with the type as metadata, which no comparison reads: {:name :t}, :t the type the typedef names
+      (record! nm (declare! n {:kind :typedef :t (vary-meta t assoc :c/typedef {:name n :t t})})))))
 
 (defn- unbuilt-decl!
   "After-tag 227 (main's gcc 15.2 runs, data/c276): what a declaration asks that gcc gives an effect and ci doesn't build, refused
@@ -7965,7 +8464,7 @@
       c/static-assert (let [[_ e] f errs (.size ^ArrayList (cx :errors)) r (exi e)]
                         ;; (fault-classes-1223: one whose value this reading does not compute had been taken as true without a word)
                         (when (and *unjudged* (nil? (:v r)) (= errs (.size ^ArrayList (cx :errors))))
-                          (swap! *unjudged* conj (str (cx :file-name) ":" (if *unit* *line* (presumed *line*)) ": static assertion not judged: its condition has no value here")))
+                          (swap! *unjudged* conj (str (or *unit* (cx :file-name)) ":" (if *unit* *line* (presumed *line*)) ": static assertion not judged: its condition has no value here")))
                         ;; one that no fold makes a constant (6.7.12p2; it was taken, c-constraints-1224)
                         (when (and (nil? (:v r)) (= errs (.size ^ArrayList (cx :errors))) (int-type? (unq (:t r))) (never-constant? e)) (err! "expression in static assertion is not constant"))
                         (when (and (nil? (:v r)) (= errs (.size ^ArrayList (cx :errors))) (arith-type? (unq (:t r))) (not (int-type? (unq (:t r))))) (err! "expression in static assertion is not an integer"))
@@ -7999,12 +8498,15 @@
 (defn- let-bindings
   "A let's binding vector checked into the current scope."
   [bv]
-  (loop [xs (seq bv)]
+  (loop [xs (seq bv) hid nil]
     (when xs
-      (let [x (first xs)]
-        (if (decl-form? x)
-          (do (check-decl x) (recur (next xs)))
-          (do (check-decl (with-meta (list 'c/var x (second xs)) (meta x))) (recur (nnext xs))))))))
+      (let [x (first xs) d? (decl-form? x) nm (if (and d? (= 'c/var (first x))) (second x) x)
+            hid (when (:c/grouped (meta nm)) hid)
+            ;; (what this declarator hides from the specifiers of the ones after it)
+            n (when nm (ident nm)) e (when n (lookup n)) hid* (if (and e (not (contains? hid n))) (assoc hid n e) hid)]
+        (binding [*group-hid* hid]
+          (if d? (check-decl x) (at-line x (check-decl (with-meta (list 'c/var x (second xs)) (meta x))))))
+        (recur (if d? (next xs) (nnext xs)) hid*)))))
 
 (defn- switch-label!
   "gcc's errors of a case or default label (`what`) by its place (c-typeck.cc's do_case, c_check_switch_jump_warnings)."
@@ -8281,6 +8783,11 @@
                               ;; linemarkers before it in that entry leave it, queue 136's), the line regex's :pragma left out. nil for a
                               ;; unit read back from .ae (musl's cache): the unit's status and the regex's pragma for the whole file, as before
                               fsys (:form-sys uf)
+                              ;; error-place: where each form stands, [FILE LINE] (:form-pos): a header this unit's header includes is folded
+                              ;; into the unit, its forms' errors and `__extension__` lines its own file's
+                              fpos (:form-pos uf)
+                              info-of (fn [p] (let [^HashMap m (cx :unit-infos)]
+                                                (or (.get m p) (let [d (delay (assoc (read-info p) :pragma false))] (.put m p d) d))))
                               unit-info (if fsys (delay (assoc (read-info (:path uf)) :pragma false)) unit-info)]
                         (binding [*cx* (assoc *cx* :annotating (atom false))
                                   *unit* (str (or (:path uf) u))
@@ -8288,33 +8795,33 @@
                                   *unit-info* unit-info]
                           ;; each of the unit's forms at its own line, as the main file's are
                           (doseq [[i g] (map-indexed vector (:forms uf))]
-                            (binding [*line* (or (and (seq? g) (:line (meta g))) *line*)
-                                      *unit-line?* (boolean (and (seq? g) (:line (meta g))))
-                                      *system-unit* (if fsys (boolean (nth fsys i *system-unit*)) *system-unit*)]
-                              (check-top g))))))))
+                            (let [[p pl] (nth fpos i nil) ln (or (and (seq? g) (:line (meta g))) pl)]
+                              (binding [*line* (or ln *line*)
+                                        *unit-line?* (boolean ln)
+                                        *unit* (or p *unit*)
+                                        *unit-info* (if p (info-of p) *unit-info*)
+                                        *system-unit* (if fsys (boolean (nth fsys i *system-unit*)) *system-unit*)]
+                                (check-top g)))))))))
         c/pragma (pragma-pack! f)
         c/asm (do (feat! :asm) (asm-operand-exprs! f) nil)
         (c/define c/undef c/directive c/file c/header) nil
         (if (decl-form? f) (check-decl (strip-list-directives f)) nil)))))
 
-(def va-list-forms
-  "x86-64's va_list as gcc's builtin type (i386.cc's ix86_build_builtin_va_list_64), struct __va_list_tag[1], in place of cc's
-  prelude typedef `void *__builtin_va_list` (after-tag 276; doc/c/SPEC.md §7.9): a va_list parameter is the caller's tag's address
-  and the builtins take the decayed address (arbace.c.build)."
-  '(c/typedef __builtin_va_list (array 1 (struct __va_list_tag [^{:tag unsigned} gp_offset ^{:tag unsigned} fp_offset
-                                                              ^{:tag (* void)} overflow_arg_area ^{:tag (* void)} reg_save_area]))))
-
 (defn- va-list-builtin
-  "A builtin form, the prelude's typedef of __builtin_va_list given x86-64's type (va-list-forms)."
+  "A builtin form, the prelude's typedef of __builtin_va_list (cc's `void *`) given gcc's builtin type for the machine
+  (arbace.c.target's :va-list; after-tag 276; doc/c/SPEC.md §7.9): on x86-64 struct __va_list_tag[1], so that a va_list parameter is
+  the caller's tag's address and the builtins take the decayed address (arbace.c.build); on aarch64 a structure, passed as a copy."
   [f]
-  (if (and (seq? f) (= 'c/typedef (first f)) (= '__builtin_va_list (second f))) (with-meta va-list-forms (meta f)) f))
+  (if (and (seq? f) (= 'c/typedef (first f)) (= '__builtin_va_list (second f)))
+    (with-meta (list 'c/typedef '__builtin_va_list (tgt/target :va-list)) (meta f))
+    f))
 
 (defn- new-cx [std opts]
   {:std std :scopes (ArrayList.) :errors (ArrayList.) :annot nil :annotating (atom false)
    :done-units (HashSet.) :defs (IdentityHashMap.) :inline-statics (ArrayList.) :fn-extdef (HashSet.) :ext-types (HashMap.) :obj-defined (HashSet.) :tentative (ArrayList.)
    :fn-attrs (when (:results opts) (atom {:i 0 :fns {}})) :used-fns (HashSet.) :fn-defined (HashSet.) :fn-hard (HashSet.) :fn-decl-at (HashMap.) :fn-alias-at (java.util.LinkedHashMap.) :asm-names (HashMap.) :units {} :pack-state (atom {}) :ldouble-size (:ldouble-size opts 16)
-   :unsigned-char (:unsigned-char opts) :unsigned-bitfields (:unsigned-bitfields opts) :pedantic (:pedantic opts) :ext-lines (:ext-lines opts) :sys-dirs (:sys-dirs opts) :base (:base opts)
-   :permissive (:permissive opts) :no-implicit-int (:no-implicit-int opts) :gnu89-inline (if (nil? (:gnu89-inline opts)) *gnu89-inline* (:gnu89-inline opts)) :no-c2y-compat (:no-c2y-compat opts) :no-c23-compat (:no-c23-compat opts) :exec-charset (:exec-charset opts)
+   :unsigned-char (if (nil? (:unsigned-char opts)) (tgt/target :char-unsigned) (:unsigned-char opts)) :unsigned-bitfields (:unsigned-bitfields opts) :ms-extensions (:ms-extensions opts) :no-fp (when (:no-fp opts) (IdentityHashMap.)) :no-fp-kind (:no-fp opts) :no-fp-at (IdentityHashMap.) :pedantic (:pedantic opts) :ext-lines (:ext-lines opts) :sys-dirs (:sys-dirs opts) :base (:base opts)
+   :unit-infos (HashMap.) :permissive (:permissive opts) :no-implicit-int (:no-implicit-int opts) :gnu89-inline (if (nil? (:gnu89-inline opts)) *gnu89-inline* (:gnu89-inline opts)) :no-c2y-compat (:no-c2y-compat opts) :no-c23-compat (:no-c23-compat opts) :exec-charset (:exec-charset opts)
    :biggest-align (:biggest-align opts)})
 
 (defn- late-aligns!
@@ -8335,15 +8842,17 @@
   "Checks a read (arbace.repr.c/read-c's {:forms :units}) at the standard `std` (a keyword), the
   builtins' forms `builtins` declared first: {:errors [...] :items [[line [annotation...]] ...]} (the
   items when `annotate`)."
-  [rd std builtins & {:keys [annotate ldouble-size unsigned-char unsigned-bitfields results pedantic ext-lines sys-dirs base notes no-c2y-compat no-c23-compat exec-charset permissive no-implicit-int gnu89-inline compile biggest-align]}]
+  [rd std builtins & {:keys [annotate ldouble-size unsigned-char unsigned-bitfields ms-extensions no-fp results pedantic ext-lines sys-dirs base notes no-c2y-compat no-c23-compat exec-charset permissive no-implicit-int gnu89-inline compile biggest-align]}]
   (let [rd (update rd :forms scope-labels) ; a block's own labels by name (ci's check-read did it: the same forms again)
-        c (assoc (new-cx std {:ldouble-size (or ldouble-size 16) :unsigned-char unsigned-char :unsigned-bitfields unsigned-bitfields :pedantic pedantic :ext-lines ext-lines :sys-dirs sys-dirs :base base
+        c (assoc (new-cx std {:ldouble-size (or ldouble-size 16) :unsigned-char unsigned-char :unsigned-bitfields unsigned-bitfields :ms-extensions ms-extensions :no-fp no-fp :pedantic pedantic :ext-lines ext-lines :sys-dirs sys-dirs :base base
                                       :permissive permissive :no-implicit-int no-implicit-int :gnu89-inline gnu89-inline :no-c2y-compat no-c2y-compat :no-c23-compat no-c23-compat :exec-charset exec-charset :results results :biggest-align biggest-align})
                  :units (into {} (for [[k u] (:units rd)] [(str k) u]))
-                 :line-map (:line-map rd) :file-name (second (:file-form rd))
+                 :places (:places rd) :line-map (:line-map rd) :file-name (second (:file-form rd))
                  :results (when results (IdentityHashMap.)))
         items (ArrayList.)]
     (binding [*cx* c]
+      (when *rec-order* (.clear *rec-order*))
+      (when *enums* (.clear *enums*))
       (push-scope!)
       (binding [*cx* (assoc *cx* :annotating (atom false))]
         (doseq [f builtins] (try (check-top (va-list-builtin f)) (catch Exception _ nil))))

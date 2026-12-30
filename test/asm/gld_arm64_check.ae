@@ -1,0 +1,291 @@
+(ns asm.gld-arm64-check
+  "Questions to GNU ld for AArch64 (kernel-obj-read-1226; doc/asm/ARM64-SURVEY.md, \"ld for AArch64, asked\"): test/asm/gld-arm64/NAME/ holds a small
+  text for each (*.s, linked in the order of their names; its first line says what is asked), a script (link.lds), ld's arguments (args) and ld.txt,
+  the file ld 2.45.1 made of our assembler's objects, as arbace.asm.gld/dump shows a linked one; the relocations of .rela.dyn, which it leaves out,
+  are lines of their own. arbace.asm.gld's own link of the same objects must be that file, all its bytes.
+  What a file can't show (how far a field reaches, the erratum's sequences, the words of the command) is held to ld's answers in the tables below.
+  The controls: a rule of arbace.asm.gld-arm64, or of gld where AArch64 differs, altered.
+    check ROOT                  (bin/repr-asm limits: no host tool)
+    objects ROOT NAME WORK      the objects of NAME's texts, written into WORK, their paths in ld's order
+    record ROOT NAME LINKED     NAME's ld.txt from the file ld wrote"
+  (:require [arbace.string :as str]
+            [arbace.asm.ar :as ar]
+            [arbace.asm.arm64.obj :as a]
+            [arbace.asm.elf :as elf]
+            [arbace.asm.gld :as gld]
+            [arbace.asm.gld-arm64 :as m]
+            [arbace.asm.ldscript :as ls]))
+
+(defn- texts [dir] (sort (filter #(str/ends-with? % ".s") (.list (java.io.File. ^String dir)))))
+
+(defn- object [path] (let [r (a/assemble-gas path)] (or (:bytes r) (throw (ex-info (str path ": " (or (:error r) (:what r))) {})))))
+
+(defn objects
+  "The objects of DIR's texts as GNU as makes them, written into WORK; their paths."
+  [dir ^String work]
+  (.mkdirs (java.io.File. work))
+  (vec (for [f (texts dir) :let [p (str work "/" (str/replace f #"\.s$" ".o"))]]
+         (do (with-open [o (java.io.FileOutputStream. ^String p)] (.write o (bytes (object (str dir "/" f))))) p))))
+
+(defn dump
+  "gld/dump's lines of the linked file B, and those of the relocations left to the loader: place, type, symbol's number, addend."
+  [^bytes b]
+  (let [read elf/read-object o (read b)
+        ls (with-redefs [elf/read-object #(assoc (read %) :relocs [])] (gld/dump b)) ; (.rela.dyn is about no section and names no table)
+        rela (first (filter #(= ".rela.dyn" (:name %)) (:sections o)))
+        at (long (:offset rela 0))]
+    (vec (concat (butlast ls)
+                 (for [i (range (quot (long (:size rela 0)) 24)) :let [o (+ at (* 24 (long i)))]]
+                   (str/join " " ["dynamic" (gld/hex (gld/u b o 8)) (gld/u b (+ o 8) 4) (gld/u b (+ o 12) 4) (gld/hex (gld/u b (+ o 16) 8))]))
+                 [(last ls)]))))
+
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the links
+
+(defn- link-in
+  "The inputs of the link in DIR, their objects written into WORK."
+  [dir work] {:objects (objects dir work) :script (ls/read-script (slurp (str dir "/link.lds"))) :args (str/split (str/trim (slurp (str dir "/args"))) #"\s+")})
+
+(defn- link-of
+  "gld's file of the inputs LINK, by the command `gld-record` gives ld."
+  ^bytes [{:keys [objects script args]} & more]
+  (gld/link (apply assoc (gld/parse-args (concat ["--build-id=none" "-m" "aarch64elf" "--no-warn-rwx-segments"] args ["-z" "noexecstack"] objects)) :script script more)))
+
+(defn- against
+  "What differs between ld's file WANT (dump's lines) and gld's of LINK, a line each."
+  [want link]
+  (try (gld/differences (dump (link-of link)) want) (catch arbace.lang.ExceptionInfo e [(str "ends: " (ex-message e))])))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the ends of what a field reaches: an instruction, the distance of its target, ld 2.45.1's bytes (2026-12-26), or how the link ends
+
+(def ^:private reaches
+  (let [M 0x100000 G 0x40000000]
+    [[282 0x14000000 (- (* 128 M) 4) 0x15ffffff] [282 0x14000000 (* 128 M) :veneer] [282 0x14000000 (* -128 M) 0x16000000] [282 0x14000000 (- (* -128 M) 4) :veneer]
+     [283 0x94000000 (- (* 128 M) 4) 0x95ffffff] [283 0x94000000 (* 128 M) :veneer]
+     [280 0xb4000000 (- M 4) 0xb47fffe0] [280 0xb4000000 M :error] [280 0xb4000000 (- M) 0xb4800000] [280 0xb4000000 (- -4 M) :error]
+     [279 0x36080000 32764 0x360bffe0] [279 0x36080000 32768 :error] [279 0x36080000 -32768 0x360c0000] [279 0x36080000 -32772 :error]
+     [273 0x58000000 (- M 4) 0x587fffe0] [273 0x58000000 M :error] [273 0x58000000 (- M) 0x58800000] [273 0x58000000 0x102 :error]
+     [274 0x10000000 (dec M) 0x707fffe0] [274 0x10000000 M :error] [274 0x10000000 (- M) 0x10800000] [274 0x10000000 (- -1 M) :error]
+     [275 0x90000000 (dec (* 4 G)) 0xf07fffe0] [275 0x90000000 (* 4 G) :error] [275 0x90000000 (* -4 G) 0x90800000] [275 0x90000000 (dec (* -4 G)) :error]
+     [261 0 (dec (* 2 G)) 0x7fffffff] [261 0 (* 2 G) :error] [261 0 (* -2 G) 0x80000000] [261 0 (dec (* -2 G)) :error]
+     [277 0x91000000 0x1fff 0x913ffc00] [278 0x39400000 0x1fff 0x397ffc00] [284 0x79400000 0x1ffe 0x795ffc00] [284 0x79400000 0x1fff :error]
+     [285 0xb9400000 0x1ffc 0xb94ffc00] [285 0xb9400000 0x1ffe :error] [286 0xf9400000 0x1ff8 0xf947fc00] [286 0xf9400000 0x1ffc :error]
+     [299 0x3dc00000 0x1ff0 0x3dc3fc00] [299 0x3dc00000 0x1ff8 :error]
+     ;; (ld cuts these off without a word)
+     [282 0x14000000 0x102 :branch-place] [283 0x94000000 6 :branch-place] [280 0xb4000000 0x102 :branch-place] [279 0x36000000 2 :branch-place]
+     [999 0 0 :relocation]]))
+(def ^:private address-reaches [[5 5] [0x7fffffff 0x7fffffff] [0x80000000 0x80000000] [0xffffffff 0xffffffff] [0x100000000 :error] [-1 :error] [-0x80000000 :error]])
+
+;; a weak symbol nobody defines, hidden: type, instruction, addend, ld's bytes
+(def ^:private absents [[261 0 8 8] [260 0 8 8] [275 0x90000000 0 0x90000000] [277 0x91000000 4 0x91001000] [283 0x94000000 0 0xd503201f] [282 0x14000000 0 0xd503201f] [280 0xb4000000 0 0xb4000000]])
+
+;; words behind the ADRP that ld takes for a load or store, and such that it doesn't: some of 120,000 random ones asked of it
+(def ^:private memory-words
+  [[0xc88819aa 0x48120485 0x88ab98dd 0x48a0cf98 0x0853d3bf 0x08d42688 0x0c402388 0x0c4082bd 0x4c9da925 0x4c8503bd 0x0d20bf1c 0x0d409537 0x0deeef49 0x4d80ca19
+     0x988010e5 0xd8a086bd 0x1860dbd0 0x1860ad37 0x1cb91257 0x1ca4a078 0xdc40cb8f 0x1ce75076 0xa88056c5 0x28a009c6 0x293f32a9 0xe938d813 0x2c20fb1f 0x6c2083ca
+     0xad80899e 0x2db1496e 0x38ce3179 0x78dae123 0xb8df3614 0xf8469670 0x389c9b1e 0xf8c0d81a 0x78c0fe2e 0x7840dfa5 0x79a5a4fb 0x79209cba 0x79eaa723 0xf940567c
+     0x3c4b0019 0x7c80a138 0x7c80b673 0x7cc0e6f3 0x3c38fa1b 0x7c7ba90a 0x7c00dcb1 0x3c001f5b 0x7d85afb8 0x3daf2eea 0x7df19783 0x7df91110]
+   [0x009ab2bf 0x00c01739 0x41009d82 0x01e0701c 0x443b7f3d 0x0460db6b 0x05b90d07 0x05d216d2 0x48e07bcb 0x09182c07 0x89eb3061 0x4aa0961a 0x4afd77d3 0x4b327242
+     0xcb796605 0xcc7e7761 0xcc80d33d 0x8d3e00fc 0xcdc0817c 0xce3d5428 0x0e5538f3 0x4f207494 0x4f739847 0x50213b04 0xd060f520 0x5100f4d0 0x51ce8218 0x14a062a5
+     0x14e0a11d 0x15a04139 0xd5558c53 0x19bec3f4 0xd95e428e 0x1aa07d0b 0x1a6ac120 0x5b807ab3 0x9bcc5bd1 0xdd20cfe4 0xdd52d4fe 0x1eb07cbd 0x1e77b087 0x1f8017c4
+     0x1f66ed68 0x201ba3b1 0x20627a2d 0x61ad0287 0x2160373d 0x24003b3b 0x644800c6 0x6500f229 0x25701f3d 0x68c0d3a8 0x2967ddcb 0xaa20535d 0xaad8ba7f 0x6b848ee3
+     0x6bfdbe4d 0x6ccc5cb6 0x6de0e8a4 0x6e2bb2f8 0x6eef9cb1 0x2f2058eb 0x2f508734 0x70a009fb 0x70c733f7 0x712035ff 0x31c5d1b7 0x749af35d 0x34dd093d 0xf50d3ff1
+     0x35609526 0xf86062c0 0x78726634 0xf860eeb7 0x7a0ac1d2 0x7a60f70c 0xbb0082df 0x7be7a096 0x7c61d26e 0x7cec464e 0x7cf77c18 0x3e80f413 0x3e405771 0x3fb0e5e5
+     0x3ff92444]])
+
+;; the erratum's sequence from the address given on, and whether ld 2.45.1 rewrites it (--fix-cortex-a53-843419)
+(def ^:private sequences
+  (let [L "ldr x1, [x0, 8]" M "ldr x2, [x3]"]
+    [[0xff8 [M L] true] [0xffc [M L] true] [0xff4 [M L] false] [0x1000 [M L] false] [0xff8 [M "nop" L] true] [0xff8 [M "b .+8" L] true] [0xff8 [M "nop" "nop" L] false]
+     [0xff8 ["add x2, x2, 1" L] false] [0xff8 ["ldr x0, [x3]" L] true] [0xff8 ["str x2, [x3]" L] true] [0xff8 ["stp x2, x4, [x3]" L] true] [0xff8 ["ldp x2, x4, [x3]" L] false]
+     [0xff8 ["ldp q2, q3, [x3]" L] false] [0xff8 ["ldpsw x2, x4, [x3]" L] false] [0xff8 ["ldnp x2, x4, [x3]" L] false] [0xff8 ["ldaxp x2, x4, [x3]" L] false]
+     [0xff8 ["ldxr x2, [x3]" L] true] [0xff8 ["ldar x2, [x3]" L] true] [0xff8 ["stxr w2, x4, [x3]" L] true] [0xff8 ["ldr x2, ." L] true] [0xff8 ["ldr q2, [x3]" L] true]
+     [0xff8 ["ld1 {v0.2d}, [x3]" L] true] [0xff8 ["st1 {v0.2d}, [x3]" L] true] [0xff8 [M "str x1, [x0, 8]"] true] [0xff8 [M "ldrb w1, [x0, 8]"] true] [0xff8 [M "ldr q1, [x0, 16]"] true]
+     [0xff8 [M "ldur x1, [x0, 8]"] false] [0xff8 [M "ldp x1, x2, [x0]"] false] [0xff8 [M "prfm pldl1keep, [x0, 8]"] true] [0xff8 [M "ldr x1, [x4, 8]"] false] [0xff8 [M ".word 0" L] false]]))
+
+(defn- ended [f] (try (f) (catch arbace.lang.ExceptionInfo e (let [d (ex-data e)] (or (:gld/refused d) (when (:gld/error d) :error) (throw e))))))
+
+(defn- code-runs "The pieces of the object's .text between its marks $x and $d." [o]
+  (let [t (first (filter #(= ".text" (:name %)) (:sections o))) ms (sort-by first (for [y (:symbols o) :when (and (= (:index t) (:shndx y)) (#{"$x" "$d"} (:name y)))] [(:value y) (:name y)]))]
+    [(:data t) (for [[[a n] [b]] (partition 2 1 [[(:size t)]] ms) :when (= n "$x")] [a b])]))
+
+(defn- answers
+  "Everything held, WHAT -> whether it is as ld has it."
+  [root links code]
+  (let [dir (str root "/test/asm/gld-arm64/") P 0x4000000000
+        word (fn [f] (let [b (byte-array 8)] (ended #(do (f b) (gld/u b 0 4)))))]
+    (concat
+     (for [[n want link] links] [n (against want link)])
+     (for [[t w d want] reaches :let [got (word (fn [b] (gld/put! b 0 w 4) (m/relocate! b 0 t (+ P (long d)) P "x")))]] [(str "type " t " at " d) (when (not= want got) [(str "ld " want ", ours " got)])])
+     (for [[v want] address-reaches :let [got (word #(m/relocate! % 0 258 v P "x"))]] [(str "ABS32 of " v) (when (not= want got) [(str "ld " want ", ours " got)])])
+     (for [[t w a want] absents :let [got (word (fn [b] (gld/put! b 0 w 4) (m/relocate-absent! b 0 t a true P "x")))]] [(str "type " t " to nothing") (when (not= want got) [(str "ld " want ", ours " got)])])
+     (for [[t w] [[275 0x90000000] [283 0x94000000] [282 0x14000000]] :when (not= :absent (word #(m/relocate-absent! % 0 t 0 false P "x")))] [(str "type " t " to nothing others see") ["isn't refused"]])
+     (for [[[at _ want :as c] [bs runs]] code :let [got (boolean (seq (m/erratum-843419 bs at runs)))]] [(str "the erratum " c) (when (not= want got) [(str "ld " want ", ours " got)])])
+     (for [[what ok] [["the command" (= [[:drop-own :erratum-843419 :no-pages :packed :places-hold-nothing] [1 1 1 1 1 2 1 1 2]]
+                                        (let [os (mapv #(apply m/option %) [["-EL" "x"] ["-maarch64elf" "x"] ["-X" "x"] ["-n" "x"] ["--pic-veneer" "x"] ["-z" "notext"] ["--no-apply-dynamic-relocs" "x"] ["--fix-cortex-a53-843419" "x"] ["-z" "pack-relative-relocs"]])]
+                                          [(vec (sort (keys (apply merge (map first os))))) (mapv second os)]))]
+                      ["another machine's words" (every? #(= :option (ended (fn [] (apply m/option %)))) [["-EB" "x"] ["-maarch64linuxb" "x"] ["-m" "elf_x86_64"] ["--fix-cortex-a53-843419=full" "x"] ["--fix-cortex-a53-835769" "x"]])]
+                      ["words that aren't its own" (every? #(nil? (apply m/option %)) [["-z" "now"] ["-T" "x"] ["a.o" "b.o"]])]
+                      ;; the command as arbace.asm.gld reads it
+                      ["the machine by its option, before its other words or behind" (every? #(= [:aarch64 65536 {:places-hold-nothing true :packed true :drop-own true}] ((juxt :machine :max-page :arm64) (gld/parse-args %)))
+                                                                                            [["-EL" "-X" "-maarch64elf" "-z" "pack-relative-relocs" "-shared" "--no-apply-dynamic-relocs"]
+                                                                                             ["-z" "pack-relative-relocs" "-X" "--no-apply-dynamic-relocs" "-shared" "-m" "aarch64elf"]])]
+                      ["a page the command gives" (= 4096 (:max-page (gld/parse-args ["-maarch64elf" "-z" "max-page-size=0x1000"])))]
+                      ["the words without the machine" (= [:option :option :option :option :machine] (mapv #(ended (fn [] (gld/parse-args %))) [["-EL"] ["-X"] ["-z" "notext"] ["-maarch64linux"] ["-m" "aarch64linux"]]))]
+                      ["an object of another machine" (let [b (object (str dir "relative/a.s")) read #(ended (fn [] (count (:relocs (gld/read-input % false 0 ["a.o" b])))))] (= [:machine :machine 2] (mapv read [:x86-64 :i386 :aarch64])))]
+                      ;; (a kernel has fifteen million of them, half a kilobyte each as data)
+                      ["the relocations of debugging information as bytes, and the same"
+                       (let [b (object (str dir "debug-gone/a.s")) read #(gld/read-input :aarch64 % 0 ["a.o" b]) early (read false) late (read :late)]
+                         (and (= 42 (count (:relocs (:o early)))) (empty? (:relocs (:o late))) (not-any? counted? (vals (:relocs late)))
+                              (= (:relocs early) (update-vals (:relocs late) #(into [] %)))))]
+                      ["a command that asks for another output" (let [link (nth (first links) 2) end (fn [f] (ended #(do (link-of (update link :args f)) :links)))]
+                                                                   (= [:links :option :option :option :option :option]
+                                                                      (cons (end identity) (concat (for [w ["-shared" "-Bsymbolic" "-X"]] (end (fn [as] (remove #(= w %) as))))
+                                                                                                   (for [w ["-pie" "--emit-relocs"]] (end (fn [as] (conj (vec as) w))))))))]
+                      ["a command for another shared object for programs" (let [link (some (fn [[n _ l]] (when (= n "programs") l)) links) end (fn [f] (ended #(do (link-of (update link :args f)) :links)))]
+                                                                            (= [:links :option :option :option :option :option :option :option :option]
+                                                                               (cons (end identity) (concat (for [w ["-shared" "-Bsymbolic" "-n"]] (end (fn [as] (remove #(= w %) as))))
+                                                                                                            (for [w ["-pie" "--emit-relocs" "--eh-frame-hdr" "--hash-style=both" "-X"]] (end (fn [as] (conj (vec as) w))))))))]
+                      ["an address in a shared object for programs, and an entry of .got"
+                       (let [link (some (fn [[n _ l]] (when (= n "programs-plain") l)) links)
+                             end (fn [t] (let [f (java.io.File/createTempFile "address" ".s")]
+                                           (try (spit f t) (let [o (str f ".o")] (with-open [w (java.io.FileOutputStream. o)] (.write w (bytes (object (str f)))))
+                                                             (try (ended #(do (link-of (update link :objects conj o)) :links)) (finally (.delete (java.io.File. o))))) (finally (.delete f)))))]
+                         (= [:links :dynamic-relocation :relocation]
+                            (mapv end ["\t.text\n\tbl one\n" "\t.section .rodata, \"a\"\n\t.xword one\n" "\t.text\n\tadrp x0, :got:one\n\tldr x0, [x0, :got_lo12:one]\n"])))]
+                      ["a script that asks for .rela.dyn by that name" (let [[_ _ link] (first (filter #(= "undressed" (first %)) links)) s (slurp (str dir "undressed/link.lds"))]
+                                                                         (= [:links :orphan] (for [t [s (str/replace s "*(.rela.*)" "*(.rela.dyn)")]] (ended #(do (link-of (assoc link :script (ls/read-script t))) :links)))))]
+                      ["what is memory to ld" (= [#{true} #{false}] (map #(set (map m/memory? %)) memory-words))]
+                      ["what ADR reaches" (= [true true false true false] (map #(m/by-adr? 0x100ff8 %) [0x100000 0x200fff 0x201000 0x1000 0xfff]))]
+                      ;; (.o files and members of an archive, one of them taken: asked of ld's names for the erratum's places)
+                      ["the numbers of files and sections"
+                       (let [[a b] (mapv #(vector "x.o" (object (str dir "erratum/" % ".s"))) ["a" "b"]) ; (a.s calls nothing; b.s is asked for)
+                             fs (gld/on-demand [{:input a} {:library [] :archive true} {:library [b] :archive true}] (fn [i x] (gld/read-input :aarch64 false i x)) ["behind"])]
+                         (= [[0 3] [{1 16, 3 17} {1 33, 2 34, 5 35} {1 36}]] [(map :opened fs) (m/section-numbers [{0 0, 1 1, 2 4, 3 8, 4 2, 5 3} {0 0, 1 1, 2 1, 3 4, 4 9, 5 7} {0 0, 1 1}])]))]
+                      ;; (`ar cDPrsT x.a a.o b.o` of GNU ar 2.45.1)
+                      ["ar's table of names"
+                       (let [b (ar/archive {:thin true :table true} (for [n ["a" "b"]] {:name (str n ".o") :bytes (object (str root "/test/asm/ar-arm64/" n ".s"))})) t (String. b "ISO-8859-1")
+                             at (fn [i] (reduce #(+ (* 256 (long %1)) (bit-and (long (aget b (+ (long i) (long %2)))) 255)) 0 (range 4)))]
+                         (= [[186 186 186 186 246] ["one" "late" "two" "room" "three"]] [(vec (for [i (range (at 68))] (at (+ 72 (* 4 (long i)))))) (vec (take (at 68) (str/split (subs t (+ 72 (* 4 (long (at 68))))) #"\u0000")))]))]
+                      ["a place that comes by the rooms alone is said"
+                       (let [notes (fn [n] (let [said (atom [])] (link-of (nth (first (filter #(= n (first %)) links)) 2) :note #(swap! said conj %)) @said))]
+                         (and (every? empty? (map notes ["erratum" "erratum-many" "erratum-near" "erratum-order"]))
+                              (= [["0x42ff8" "b.o" ".text+0xfe0" "left as ld leaves it"]]
+                                 (map #(rest (re-find #" at (0x[0-9a-f]+), .*?([^/ ]+): (\S+), .*: (left as ld leaves it)$" %)) (notes "erratum-moved")))))]
+                      ["words left out" (= ["--no-apply-dynamic-relocs" "-z pack-relative-relocs" "-X"] (m/missing-words {}))]
+                      ;; (an object of as's, a global absolute name made local by objcopy; as itself writes the number)
+                      ["a local absolute symbol" (= [[:relr 16] [:rela [17 1027 nil 8]]] (for [p [16 17]] (m/loader-entry {:place p :align 8 :kind :absolute :own true :value 8})))]
+                      ;; (objects of as --keep-locals)
+                      ["-X" (= [false false true true true] (for [[nm x merged] [[".Lone" true false] [".Ls" false true] [".Lone" false false] ["L_upper" true false] ["$d" true true]]] (m/keeps-local? nm x merged)))]
+                      ["an entry of .got for a symbol of the object's own" (= :own-entry (ended #(m/table-symbols [[311 "here" true]] ["here"])))]
+                      ["another property" (= :properties (ended #(m/features [(byte-array [4 0 0 0 16 0 0 0 5 0 0 0 0x47 0x4e 0x55 0 2 0 0 0 4 0 0 0 1 0 0 0 0 0 0 0])])))]]]
+       [what (when-not ok ["isn't so"])]))))
+
+(defmacro ^:private altered [f by] `(fn [run#] (with-redefs [~f ~by] (run#))))
+(def ^:private controls
+  "Each a rule altered: (fn [RUN]: what RUN gives with it)."
+  (let [handed gld/handed-on entry m/loader-entry order m/rela-order numbers m/dynamic-numbers provided m/numbered-provided segments @(resolve 'arbace.asm.gld/default-segments) relocate m/relocate! absent m/relocate-absent! memory @(resolve 'arbace.asm.gld-arm64/memory?)
+        entry-by (fn [f] (fn [run] (with-redefs [m/loader-entry (fn [e] (entry (f e)))] (run))))]
+    (concat
+     [["kept when any input is" (altered gld/handed-on (fn [is info f] (bit-or (long (handed is info f)) (if (some #(gld/on? (:flags %) gld/RETAIN) is) (long gld/RETAIN) 0))))]
+      ["kept when the first with contents is" (altered gld/handed-on (fn [is info f] (handed (concat (filter #(pos? (long (:size %))) is) is) info f)))]
+      ["an INFO section without its flags" (altered gld/handed-on (fn [is _ f] (handed is false f)))]
+      ["never kept" (altered gld/handed-on (fn [is info f] (bit-and-not (long (handed is info f)) (long gld/RETAIN))))]
+      ["an address by its input's alignment" (entry-by #(assoc % :align 8))]
+      ["an address at an odd place" (altered m/loader-entry (fn [e] (let [r (entry e)] (if (and (= :rela (first r)) (odd? (long (:place e)))) [:relr (dec (long (:place e)))] r))))]
+      ["an absolute symbol's empty entry" (altered m/loader-entry (fn [e] (let [r (entry e)] (when-not (= [:empty] r) r))))]
+      ["a local absolute symbol" (altered m/loader-entry (fn [e] (entry (if (= :absolute (:kind e)) (assoc e :own false) e))))]
+      ["a hidden symbol nobody defines" (entry-by #(assoc % :hidden false))]
+      ["an entry of .got for the loader" (entry-by #(dissoc % :got?))]
+      ["empty entries by local symbols" (altered m/empty-entry? (fn [t loaded _] (and (= 257 t) loaded)))]
+      ["empty entries of what isn't loaded" (altered m/empty-entry? (fn [t _ own] (and (= 257 t) (not own))))]
+      ["a run's words of 63" (altered m/relr-words (fn [ps] (vec (sort ps))))]
+      ["a table that only grows" (altered m/relr-size (fn [_ had wanted] (max (long had) (long wanted))))]
+      ["six layouts that let it shrink" (altered m/relr-size (fn [n had wanted] (if (<= (long n) 7) wanted (max (long had) (long wanted)))))]
+      ["a table that rests" (altered m/relr-size (fn [_ _ wanted] wanted))]
+      ["the words that tell of nothing" (altered m/relr-filled (fn [ws n] (into (vec ws) (repeat (- (long n) (count ws)) 0))))]
+      ["the order by symbol" (altered m/rela-order (fn [es n] (let [r (order es n)] (vec (sort-by #(if (= 1027 (second %)) 0 (first %)) r)))))]
+      ["the empty ones after the relative" (altered m/rela-order (fn [es n] (vec (concat (repeat n [0 0 nil 0]) (order es 0)))))]
+      ["a number for what is read only" (altered m/dynamic-numbers (fn [k a] (numbers (assoc k :read-only false) a)))]
+      ["a number for what is written" (altered m/dynamic-numbers (fn [k a] (numbers (assoc k :written true) a)))]
+      ["the numbers in the table's order" (altered m/dynamic-numbers (fn [k a] (numbers (update k :order sort) a)))]
+      ["provided names hidden" (altered m/numbered-provided (fn [p _ n c] (provided p (constantly true) n (constantly false))))]
+      ["provided names of one object" (altered m/numbered-provided (fn [p h _ c] (provided p h (constantly 1) c)))]
+      ["provided names not called" (altered m/numbered-provided (fn [p h n _] (provided p h n (constantly false))))]
+      [".got's first" (altered m/table-bytes {".got" 0 ".got.plt" 24})]
+      [".got's first in a shared object for programs" (altered m/first-entry (constantly 0))]
+      ["_DYNAMIC in its section" (altered m/own-section identity)]
+      ["a segment without pages" (altered m/load-alignment (fn [_ page _] page))]
+      ["an address in a shared object for programs taken for a distance" (altered m/from-its-place? (constantly true))]
+      [".got's entries in the table's order" (altered m/table-symbols (fn [a _] (vec (distinct (for [[t nm] a :when (m/entry? t)] nm)))))]
+      ["the features every object states" (altered m/features (fn [ns] (reduce bit-or 0 (map #(if % (gld/u % 24 4) 0) ns))))]
+      ["-X" (altered m/keeps-local? (fn [nm _ merged] (not (and merged (str/starts-with? nm ".L")))))]
+      ["the machine by its option" (altered m/asked-for? (constantly false))]
+      ["a target nobody defines" (altered m/relocate-absent! (fn [b at t a h p w] (relocate b at t a p w)))]
+      ["code in a segment apart" (altered gld/default-segments (fn [o a k v l s p r _] (segments o a k v l s p r true)))]
+      ["a segment where the next page begins" (altered gld/page-left-out? (fn [e at p] (< (long (ls/align-up e p)) (long (ls/align-up at p)))))]
+      ["no size of a name the script assigns" (altered gld/size-kept (constantly 0))]
+      ["merged strings in the order of their ends alone" (altered gld/one-alignment (constantly nil))]
+      ["merged strings of one length together, whatever each wants" (altered gld/one-alignment (constantly 8))]
+      ["a .plt of the link's own" (altered m/made (conj (filterv #(not= ".plt" (first %)) m/made) [".plt" 16 16 6 1 0]))]
+      ["the empty sections of ld's own" (altered m/made (subvec m/made 0 4))]
+      ["ld's own .dynbss with contents" (altered m/made (mapv #(if (= ".dynbss" (first %)) (assoc % 4 1) %) m/made))]
+      [".rela.dyn before .relr.dyn" (altered m/made (into (mapv m/made [0 1 3 2]) (subvec m/made 4)))]
+      ["a name of ld's own behind all others" (altered gld/table-order (let [f gld/table-order] (fn [ns] (f (concat ns [" "])))))]
+      ["KEEP of what is empty" (altered gld/holds-it? (let [f @#'gld/holds-it?] (fn [_ ids sizes] (f nil ids sizes))))]
+      ["-S that leaves .lined" (altered gld/debug-section? (let [f gld/debug-section?] (fn [nm] (and (not= nm ".lined") (f nm)))))]
+      ["the entries' size of .rela.dyn" (altered m/made (mapv #(assoc % 5 0) m/made))]
+      ["the entries' size of a section .got shares" (altered m/table-kind (fn [is _] (when (contains? #{4 19} (:type (first is))) (select-keys (first is) [:type :entsize]))))]
+      ["the entries' size of a .relr.dyn that is empty" (altered m/table-kind (let [f m/table-kind] (fn [is _] (f is (constantly true)))))]
+      ["the entries' size of a .relr.dyn behind others" (altered m/table-kind (let [f m/table-kind] (fn [is _] (f is (constantly false)))))]
+      ["the type of a section that begins with a loader's table" (altered m/table-kind (fn [is _] (when (some #(#{".got" ".got.plt"} (:made %)) is) {:entsize 8})))]
+      [".text to be written" (altered gld/written-flags (fn [_ flags] flags))]
+      ["a number by the link's own sections, whatever holds them" (altered m/numbered-sections (let [f m/numbered-sections] (fn [ss] (f (remove #(some string? (:made %)) ss)))))]
+      ["all relocations read before the link" (altered gld/read-input (let [f gld/read-input] (fn [m d i o] (f m (when-not (= :late d) d) i o))))]
+      ["those left as bytes forgotten" (altered elf/read-object (let [f elf/read-object] (fn [& as] (dissoc (apply f as) :late))))]
+      ["-S that leaves tables of its own names" (altered gld/debug-section? (let [f gld/debug-section?] (fn [nm] (and (not= nm ".gdb_index") (f nm)))))]
+      ["the name the script asks for .rela.dyn by" (altered m/asked-as identity)]
+      ["0 in .debug_ranges too for what is left out" (altered gld/left-out-value (constantly 0))]
+      ["the inputs' alignment, wherever a section stands" (altered gld/placed-alignment (fn [al _] al))]
+      ["a call to nothing" (altered m/relocate-absent! (fn [b at t a h p w] (if (contains? #{282 283} t) (relocate b at t p p w) (absent b at t a h p w))))]
+      ["the erratum's load of a pair" (altered m/memory? (fn [w] (= 0x08000000 (bit-and (long w) 0x0a000000))))]
+      ["the erratum's memory" (altered m/memory? (constantly true))]
+      ["ld's own names in its table" (altered m/own-names [])]
+      ["no names of AArch64's in ar's table" (altered ar/machines #{[1 3] [2 62]})]
+      ["nothing said of a place that comes by the rooms" (altered gld/unmended (constantly []))]
+      ["the erratum's rooms no page long" (altered m/mend-size (fn [n] (+ 8 (* 8 (long n)))))]
+      ["the erratum by a branch alone" (altered m/by-adr? (constantly false))]
+      ["the erratum's rooms in the order of their addresses" (altered gld/mendings (let [f @#'gld/mendings] (fn [fs is lay k] (vec (sort-by #(aget ^longs (:offs lay) (int (:of %))) (f fs is lay k))))))]
+      ["the erratum's places in their order" (altered gld/mendings (let [f @#'gld/mendings] (fn [& as] (mapv (fn [r] (update r :hits (partial sort-by second))) (apply f as)))))]
+      ["the numbers without the link's own sections" (altered m/section-numbers (let [f m/section-numbers] (fn [fs] (vec (map-indexed (fn [i ns] (if (zero? (long i)) ns (update-vals ns #(- (long %) 15)))) (f fs))))))]
+      ["the erratum by pieces of code" (altered m/erratum-843419 (let [f m/erratum-843419] (fn [b p runs] (f b p [[0 (alength ^bytes b)]]))))]]
+     (for [t (sort (keys m/relocations)) :when (not (contains? #{311 312} t))]
+       [(str "the relocation type " t) (fn [run] (with-redefs [m/relocations (update m/relocations t #(assoc % :of (if (= :address (:of %)) :distance :address) :field (if (= :word8 (:field %)) :word8 :signed4) :unit 1))] (run)))])
+     (for [[t of] [[311 :entry-low] [312 :address]]] [(str "the relocation type " t) (fn [run] (with-redefs [m/relocations (update m/relocations t assoc :unit 1 :of of)] (run)))]))))
+
+(def ^:private answers-wanted "How many answers check has to compare: a folder that is gone is a fault." 153)
+
+(defn check [root]
+  (let [code (vec (for [[at is _ :as c] sequences]
+                    (let [f (java.io.File/createTempFile "erratum" ".s")]
+                      (spit f (str "\t.text\n\tadrp x0, .\n" (str/join (map #(str "\t" % "\n") is)) "\tnop\n\tnop\n"))
+                      (try [c (code-runs (elf/read-object (object (str f))))] (finally (.delete f))))))
+        dir (str root "/test/asm/gld-arm64/")
+        links (vec (for [n (sort (for [^java.io.File f (.listFiles (java.io.File. ^String dir)) :when (.isDirectory f)] (.getName f)))] [n (str/split-lines (slurp (str dir n "/ld.txt"))) (link-in (str dir n) (str root "/.tmp/repr-asm/gld-arm64-check/" n))]))
+        rows (vec (answers root links code)) bad (filter #(seq (second %)) rows)
+        missed (vec (for [[what f] controls :when (not (try (f (fn [] (boolean (some #(seq (second %)) (answers root links code))))) (catch Exception _ true)))] what))]
+    (doseq [[n ds] bad d ds] (println (str "FAIL: gld-arm64: " n ": " (subs d 0 (min 700 (count d))))))
+    (doseq [w missed] (println (str "FAIL: control gld-arm64: with " w " altered all is as before")))
+    (println (str "repr-asm limits: AArch64's part of a link: " (- (count rows) (count bad)) " of " (count rows) " answers of GNU ld's; control: " (- (count controls) (count missed)) " of " (count controls) " rules altered caught"))
+    (when (not= answers-wanted (count rows)) (println (str "FAIL: gld-arm64: " (count rows) " answers to compare, not " answers-wanted)))
+    (and (= answers-wanted (count rows)) (empty? bad) (empty? missed))))
+
+(defn -main [verb root & [nm path]]
+  (let [dir (str root "/test/asm/gld-arm64/" nm)
+        ok (case verb
+             "check" (check root)
+             "objects" (do (println (str/join " " (objects dir path))) true)
+             "record" (do (spit (str dir "/ld.txt") (str/join (map #(str % "\n") (dump (java.nio.file.Files/readAllBytes (.toPath (java.io.File. ^String path))))))) true))]
+    (shutdown-agents) (when-not ok (System/exit 1))))

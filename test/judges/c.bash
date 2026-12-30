@@ -18,7 +18,7 @@ c23() { # VERB WORK: the self judge (c23check) or the records' (records): its ex
 c23_work() { # DIR [NAME...]: DIR/c23's forms.tsv with the rows of NAME... (all files when none), syn.tsv and syn-print.tsv
   local w=$1 f; shift; mkdir -p "$w/c23"; : > "$w/c23/forms.tsv"; : > "$w/c23/syn.tsv"; : > "$w/c23/syn-print.tsv"
   for f in $( (cd "$here/test/c/c23" && ls -- *.c) ); do
-    if [ $# = 0 ] || printf '%s\n' "$@" | grep -qxF "$f"; then printf '%s\tok\tequal\tequal\t-\tequal\n' "$f" >> "$w/c23/forms.tsv"; fi
+    if [ $# = 0 ] || grep -qxF "$f" <<< "$(printf '%s\n' "$@")"; then printf '%s\tok\tequal\tequal\t-\tequal\n' "$f" >> "$w/c23/forms.tsv"; fi
     case $f in lib_memccpy.c|lib_strdup.c|lib_timegm.c) printf '%s\t1\n' "$f" ;; *) printf '%s\t0\n' "$f" ;; esac >> "$w/c23/syn.tsv"
     printf '%s\t0\n' "$f" >> "$w/c23/syn-print.tsv"
   done

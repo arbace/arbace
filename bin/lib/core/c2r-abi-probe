@@ -1,0 +1,208 @@
+# A unit's own types, asked of gcc and of its Rust (doc/core/SPEC.md §15.47; tools/abiprobe/README.md), sourced by bin/core-kernel:
+#
+#   bin/core-kernel c2r-abi-probe LIST OUT      the oracle tier's: for each unit of LIST (c2r-objects's rows: ID PATH OPTS [DIR]) a program made from
+#                                               the types it holds. tools/abiprobe/probe.py cuts its text to the types and writes C functions that
+#                                               lay out, read, write, copy, build and pass each; gcc at its pin compiles them, c2r prints them and rustc
+#                                               at its pin compiles that, by the ways the unit itself goes; one program runs each against the other,
+#                                               at opt-level 1 and 2. A line a unit: its differences, layout, by value, padding, enums; the functions c2r refuses, by their
+#                                               reasons (OUT/ID.refused.tsv). Exit 1 at a difference. OUT/proved.txt: the digests of the types with none and
+#                                               nothing refused, the others behind them `asked`: a shape is asked once; ABI_PROBE_MOST (60): the types one program asks, a unit
+#                                               with more has several; ABI_PROBE_PARTS: at most so many programs a unit in this
+#                                               run (all), a later run going on where OUT/proved.txt stands.
+#   bin/core-kernel c2r-abi-probe --judge [FAULT..]  the fixture test/core/kernel/abi-probe.c, equal, and each of its controls refused in its own part:
+#                                               `/* abi-mutant: FAULT PART */`; `/* abi-refused: N .. */`: c2r refuses N of its functions, no more.
+#   bin/core-kernel c2r-abi-probe --a64 LIST PACK    the same for the machine aarch64 (SPEC.md §15.69; the units' OPTS hold --target=aarch64-linux-gnu), into a new
+#                                               directory that an arm64 host runs by itself: PACK/run.sh (tools/abiprobe/run-a64.sh) over c/, the C, and o/, the Rust objects,
+#                                               with out/, the run made here. What makes it: ARBACE_A64_GCC, ARBACE_A64_OBJCOPY and ARBACE_A64_NM, gcc 15.2.0 and
+#                                               binutils for aarch64 (an arm64 host's own, or called through an emulator), ARBACE_A64_RUN, the word before a program
+#                                               (qemu-aarch64; none on arm64), ARBACE_A64_CORE, a sysroot with aarch64-unknown-none-softfloat's libcore. A shape is asked
+#                                               once: PACK/proved.txt.
+#   bin/core-kernel c2r-abi-probe --a64 --judge PACK    the fixture test/core/kernel/abi-probe-a64.c into PACK, equal, and its controls, each told by run.sh itself.
+
+# An OUT under /dev is refused by its name, as c2r-objects's is (bin/lib/out-path.bash).
+# abi_cc: gcc's options for the probe besides the unit's: no kernel's relocations, C's own type punning
+abi_cc=(-w -Os -fno-pie -fno-strict-aliasing -fno-delete-null-pointer-checks -mno-red-zone -mpreferred-stack-boundary=3)
+
+# abi_names IN OUT ME OTHER: abp_x_* is the other language's function, abp_* this one's
+abi_names() {
+  nm "$1" | awk -v me="$3" -v other="$4" '$NF ~ /^abp_x_/ { print $NF, other substr($NF, 7); next } $NF ~ /^abp_/ { print $NF, me substr($NF, 5) }' | sort -u > "$2.syms"
+  objcopy --redefine-syms="$2.syms" "$1" "$2"
+}
+
+# abi_unit ID PATH OPTS DIR OUT: 0 equal, 1 a difference, 2 not asked (the reason printed)
+abi_unit() {
+  local id=$1 path=$2 dir=$4 out=$5 opts part=0 asked=0 rc=0 o l libs r n
+  read -ra opts <<< "$3"
+  libs=$("$ARBACE_RUSTC" --print target-libdir) || return 2
+  if [ -n "$dir" ]; then (cd "$dir" && "$ARBACE_GCC" "${opts[@]}" -E -P -o "$out/$id.i" "$path") || { echo "$id: not preprocessed"; return 2; }
+  else cp "$path" "$out/$id.i"; fi
+  # -P's lines carry no numbers: the probe's own marks stand alone
+  "$ARBACE_GCC" "${opts[@]}" -w -O2 -gbtf -x cpp-output -c "$out/$id.i" -o "$out/$id.o" 2> "$out/$id.err" || { echo "$id: gcc refuses the unit: $(grep -m1 error "$out/$id.err")"; return 2; }
+  while [ -f "$out/$id.$((part + 1)).out" ]; do part=$((part + 1)); done
+  while :; do
+    part=$((part + 1)); asked=$((asked + 1)); n=$id.$part; l=("$out/$n.C.o" "$out/$n.R.o")
+    ABI_PROBE_DONE=$out/proved.txt ABI_PROBE_MOST=${ABI_PROBE_MOST:-60} python3 -I "$root/tools/abiprobe/probe.py" "$out/$id.i" "$out/$id.o" "$out" "$n" "${opts[@]}" "${abi_cc[@]}" > "$out/$n.log" 2>&1 ||
+      { echo "$n: $(tail -1 "$out/$n.log")"; return 2; }
+    r=$(awk -F'\t' '$NF == "ok"' "$out/$n.types.tsv" | wc -l)
+    [ "$r" -gt 0 ] || { [ "$asked" -gt 1 ] || echo "$id: no shape not asked before ($(awk -F'\t' '$NF == "proved"' "$out/$n.types.tsv" | wc -l) proved, $(awk -F'\t' '$NF == "asked"' "$out/$n.types.tsv" | wc -l) asked)"; break; }
+    "$ARBACE_GCC" "${opts[@]}" "${abi_cc[@]}" -x cpp-output -c "$out/$n.c" -o "$out/$n.c.o" 2> "$out/$n.err" || { echo "$n: gcc refuses the probe: $(grep -m1 error "$out/$n.err")"; return 2; }
+    printf '%s\t%s\t%s\n' "$n" "$out/$n.c" "$3" > "$out/$n.list"
+    # (a function c2r refuses goes to the shim and is C itself: refused by its name, never counted equal; the text is not read back, being run)
+    rm -f "$out/$n.rs"; C2R_LEAVE=1 C2R_ROUND_TRIP=none c2r_objects "$out/$n.list" "$out" > "$out/$n.raise.log" 2>&1 || true
+    [ -f "$out/$n.rs" ] || { echo "$n: not printed: $({ awk -F'\t' '$1 ~ /^\(/ { print $1 " " $5 }' "$out/$n.fns.tsv" 2> /dev/null; grep -v '^ARBACE_HOST_EXE\|^not in the Rust: ' "$out/$n.raise.log"; } | head -1 | cut -c1-200)"; return 2; }
+    awk -F'\t' '$4 != "-" && $1 ~ /^abp_/ { print $1 "\t" $5 }' "$out/$n.fns.tsv" > "$out/$n.refused.tsv"
+    "$ARBACE_GCC" -w -O1 -fno-pie -mincoming-stack-boundary=3 -c "$out/$n.main.c" -o "$out/$n.m.o" || return 2
+    abi_names "$out/$n.c.o" "$out/$n.C.o" C_ R_
+    [ -f "$out/$n.shim.c" ] && { "$ARBACE_GCC" "${opts[@]}" "${abi_cc[@]}" -c "$out/$n.shim.c" -o "$out/$n.s.o" && abi_names "$out/$n.s.o" "$out/$n.S.o" S_ C_ && l+=("$out/$n.S.o") || return 2; }
+    # (ID.PART.out stands once the part is through: a run cut short asks it again)
+    : > "$out/$n.run"
+    for o in 1 2; do
+      RUSTC_BOOTSTRAP=1 "$ARBACE_RUSTC" "${c2r_rustc_options[@]}" --edition 2024 --crate-name u --crate-type lib --emit "obj=$out/$n.r.o" --target x86_64-alpine-linux-musl -C panic=abort -C codegen-units=1 \
+        -C "opt-level=$o" -C relocation-model=static -A warnings "$out/$n.rs" 2> "$out/$n.err" || { echo "$n: rustc refuses it: $(grep -m1 '^error' "$out/$n.err")"; return 1; }
+      abi_names "$out/$n.r.o" "$out/$n.R.o" R_ C_
+      "$ARBACE_GCC" -static -no-pie "$out/$n.m.o" "${l[@]}" "$out/rt.o" -Wl,--gc-sections -Wl,--unresolved-symbols=ignore-all "$libs"/libcore-*.rlib "$libs"/libcompiler_builtins-*.rlib -o "$out/$n.exe" 2> "$out/$n.err" ||
+        { echo "$n: not linked: $(tail -1 "$out/$n.err")"; return 2; }
+      timeout 120 "$out/$n.exe" >> "$out/$n.run" 2>&1; r=$?
+      echo "$n at $o: $(tail -1 "$out/$n.run")"
+      case $r in 0) ;; 1) rc=1 ;; *) echo "$n: the program did not end ($r)"; mv "$out/$n.run" "$out/$n.out"; return 1 ;; esac
+    done
+    mv "$out/$n.run" "$out/$n.out"
+    awk -F'\t' 'FILENAME == ARGV[1] { sub(/^abp_x?_?[a-z]*_/, "", $1); bad[$1] = 1; next } FILENAME == ARGV[2] { if (/^FAIL/) { t = $0; sub(/^FAIL [0-9] /, "", t); sub(/:.*/, "", t); no[t] = 1 }; next }
+      $NF == "ok" { print $(NF - 1) (($1 in bad) || ($2 in no) ? " asked" : "") }' "$out/$n.refused.tsv" "$out/$n.out" "$out/$n.types.tsv" >> "$out/proved.txt"
+    rm -f "$out/$n".{c.o,C.o,C.o.syms,r.o,R.o,R.o.syms,s.o,S.o,S.o.syms,m.o}
+    [ -n "$(awk -F'\t' '$NF == "later"' "$out/$n.types.tsv")" ] && [ "$asked" != "${ABI_PROBE_PARTS:-0}" ] || break
+  done
+  return $rc
+}
+
+# abi_syms ME OTHER: abi_names' list, of the names nm prints
+abi_syms() { awk -v me="$1" -v other="$2" '$NF ~ /^abp_x_/ { print $NF, other substr($NF, 7); next } $NF ~ /^abp_/ { print $NF, me substr($NF, 5) }' | sort -u; }
+
+# abi_each LIST CMD OUT: `CMD ID PATH OPTS DIR OUT` for each unit of LIST, the last one's line without a line feed too (a column may be empty: a tab is no space here); status 1 where one isn't 0, 2 for a LIST of no unit or with two of one ID
+abi_each() {
+  local l id path opts dir n=0 bad=0; . "$root/bin/lib/core/unit-list.bash"; unit_list_ok "core-kernel c2r-abi-probe" "$1" || return 2
+  while IFS= read -r l <&3 || [[ -n $l && ${C2R_LISTS_FAULT:-} != last ]]; do
+    [[ $l == *[![:space:]]* ]] || continue
+    IFS=$'\x1f' read -r id path opts dir _ <<< "${l//$'\t'/$'\x1f'}"
+    n=$((n + 1)); "$2" "$id" "$path" "$opts" "$dir" "$3" || bad=$((bad + 1))
+  done 3< "$1"
+  echo "core.kernel c2r-abi-probe: $n units, $bad with a difference or not asked"
+  [ $bad = 0 ]
+}
+
+# abi_controls FILE [FAULT...]: the controls of the fixture's head, or those named, `FAULT PART WORDS` a line; a line of another shape, a FAULT that has none, and a head of none are named, status 1. C2R_LISTS_FAULT=controls: whatever there is
+abi_controls() {
+  local f=$1 all m w=; shift
+  all=$(sed -n 's|^/\* abi-mutant: \([a-z0-9-][a-z0-9-]* [1-4]\( .*\)\{0,1\}\) \*/$|\1|p' "$f")
+  if [ -z "$all" ]; then w="no control in ${f##*/}"; elif [ "$(grep -c 'abi-mutant:' "$f")" != "$(wc -l <<< "$all")" ]; then w="a control's line not read in ${f##*/}"; fi
+  for m in "$@"; do grep -q "^$m " <<< "$all" || w="no control $m in ${f##*/}"; done
+  [ -z "$w" ] || [ "${C2R_LISTS_FAULT:-}" = controls ] || { echo "core-kernel c2r-abi-probe --judge: $w" >&2; return 1; }
+  if [ $# = 0 ]; then printf '%s\n' "$all"; else for m in "$@"; do grep "^$m " <<< "$all" || true; done; fi
+}
+
+# abi_a64_unit ID PATH OPTS DIR PACK: the programs of a unit made and run; 0 equal, 1 a difference, 2 not asked
+abi_a64_unit() {
+  local id=$1 path=$2 all=$3 pack=$5 w=$5/work opts=() cc=(-w -O1 -fno-pie -fno-stack-protector -fno-strict-aliasing -fno-delete-null-pointer-checks) part=0 n l o rc=0 left=${ABI_PROBE_PARTS:-1000}
+  for o in $3; do [[ $o == --target=* ]] || opts+=("$o"); done
+  [ -z "$4" ] || { echo "$id: a source, not its preprocessed text"; return 2; }
+  mkdir -p "$w" "$pack/c" "$pack/o"
+  # (a run cut short goes on: gcc's object of the unit is kept, and a part's number is taken once)
+  [ -s "$w/$id.o" ] || { "$ARBACE_A64_GCC" "${opts[@]}" -w -O2 -gbtf -x cpp-output -c "$path" -o "$w/$id.new.o" 2> "$w/$id.err" && mv "$w/$id.new.o" "$w/$id.o"; } || { echo "$id: gcc refuses the unit: $(grep -m1 error "$w/$id.err")"; return 2; }
+  while [ -f "$w/$id.$((part + 1)).list" ]; do part=$((part + 1)); done
+  while [ $((left--)) -gt 0 ]; do
+    part=$((part + 1)); n=$id.$part
+    # (what is no shape of the unit's is asked in the pack's first program, and in every control's)
+    [ -n "${ABI_CONTROL:-}" ] || ! grep -qx fixed "$pack/proved.txt" || export ABI_PROBE_FIXED=0
+    ABI_PROBE_MACHINE=aarch64 ABI_PROBE_OBJCOPY=$ARBACE_A64_OBJCOPY ARBACE_GCC=$ARBACE_A64_GCC ABI_PROBE_DONE=$pack/proved.txt ABI_PROBE_MOST=${ABI_PROBE_MOST:-60} \
+      python3 -I "$root/tools/abiprobe/probe.py" "$path" "$w/$id.o" "$w" "$n" "${opts[@]}" "${cc[@]}" > "$w/$n.log" 2>&1 || { echo "$n: $(tail -1 "$w/$n.log")"; return 2; }
+    awk -F'\t' '$NF == "ok" { n++ } END { exit !n }' "$w/$n.types.tsv" || { [ $part -gt 1 ] || echo "$id: no shape not asked before"; break; }
+    printf '%s\t%s\t%s\n' "$n" "$w/$n.c" "$all" > "$w/$n.list"
+    C2R_LEAVE=1 C2R_ROUND_TRIP=none c2r_objects "$w/$n.list" "$w" > "$w/$n.raise.log" 2>&1 || true
+    [ -f "$w/$n.rs" ] || { echo "$n: not printed: $({ awk -F'\t' '$1 ~ /^\(/ { print $1 " " $5 }' "$w/$n.fns.tsv" 2> /dev/null; tail -2 "$w/$n.raise.log"; } | head -1 | cut -c1-200)"; return 2; }
+    awk -F'\t' '$4 != "-" && $1 ~ /^abp_/ { print $1 "\t" $5 }' "$w/$n.fns.tsv" > "$w/$n.refused.tsv"
+    for l in 1 2; do
+      RUSTC_BOOTSTRAP=1 "$ARBACE_RUSTC" --sysroot "$ARBACE_A64_CORE" -Cllvm-args=-force-attribute=null_pointer_is_valid -Zmerge-functions=disabled "--remap-path-prefix=$w/=" --edition 2024 --crate-name u \
+        --crate-type lib --emit "obj=$w/$n.r.o" --target aarch64-unknown-none-softfloat -C panic=abort -C codegen-units=1 -C "opt-level=$l" -C relocation-model=static -C force-frame-pointers=y \
+        -C force-unwind-tables=no -A warnings "$w/$n.rs" 2> "$w/$n.err" || { echo "$n: rustc refuses it: $(grep -m1 '^error' "$w/$n.err")"; return 2; }
+      "$ARBACE_A64_NM" "$w/$n.r.o" | abi_syms R_ C_ > "$w/$n.R.syms"; "$ARBACE_A64_OBJCOPY" --redefine-syms="$w/$n.R.syms" "$w/$n.r.o" "$pack/o/$n.$l.o" || return 2
+    done
+    # (the C's names by its text: run.sh compiles it)
+    grep -o 'abp_[a-z0-9_]*' "$w/$n.c" | abi_syms C_ R_ > "$pack/c/$n.C.syms"
+    [ ! -f "$w/$n.shim.c" ] || { grep -o 'abp_[a-z0-9_]*' "$w/$n.shim.c" | abi_syms S_ C_ > "$pack/c/$n.S.syms"; cp "$w/$n.shim.c" "$pack/c/"; }
+    echo "${opts[*]} ${cc[*]}" > "$pack/c/$n.opts"; cp "$w/$n.c" "$w/$n.main.c" "$pack/c/"
+    [ -z "${ABI_CONTROL:-}" ] || { mkdir -p "$pack/control"; echo "$ABI_CONTROL" > "$pack/control/$n.want"; }
+    GCC=$ARBACE_A64_GCC OBJCOPY=$ARBACE_A64_OBJCOPY RUN=${ARBACE_A64_RUN:-} bash "$pack/run.sh" "$n" > "$w/$n.run" || rc=1
+    sed "s/^/   /" "$w/$n.run"; [ ! -s "$w/$n.refused.tsv" ] || echo "   $n: $(wc -l < "$w/$n.refused.tsv") functions refused by c2r"
+    [ -n "${ABI_CONTROL:-}" ] || awk -F'\t' 'FILENAME == ARGV[1] { sub(/^abp_x?_?[a-z]*_/, "", $1); bad[$1] = 1; next } FILENAME == ARGV[2] { if (/^FAIL/) { t = $0; sub(/^FAIL [0-9] /, "", t); sub(/:.*/, "", t); no[t] = 1 }; next }
+      $NF == "ok" { print $(NF - 1) (($1 in bad) || ($2 in no) ? " asked" : "") }' "$w/$n.refused.tsv" "$pack/out/$n.out" "$w/$n.types.tsv" >> "$pack/proved.txt"
+    [ -n "${ABI_CONTROL:-}" ] || grep -qx fixed "$pack/proved.txt" || echo fixed >> "$pack/proved.txt"
+    # (a control asks its first part alone: its digests are not kept)
+    [ -z "${ABI_CONTROL:-}" ] && [ -n "$(awk -F'\t' '$NF == "later"' "$w/$n.types.tsv")" ] || break
+  done
+  return $rc
+}
+
+run_c2r_abi_probe_a64() {
+  local judge= pack opts f=$root/test/core/kernel/abi-probe-a64.c m p o controls rc=0
+  [ "${1:-}" != --judge ] || { judge=1; shift; set -- "$f" "$@"; }
+  [ $# = 2 ] && [ -f "$1" ] || { echo "core-kernel c2r-abi-probe --a64: LIST PACK | --judge PACK" >&2; return 2; }
+  . "$root/bin/lib/out-path.bash" && arbace_out_ok "core-kernel c2r-abi-probe" "$2" || return 2
+  [ -z "$judge" ] || controls=$(abi_controls "$f") || return 2
+  for m in GCC OBJCOPY NM; do p=ARBACE_A64_$m; command -v "${!p:-}" > /dev/null || { echo "core-kernel c2r-abi-probe --a64: $p names no program (the oracle tier's)" >&2; return 2; }; done
+  [ -d "${ARBACE_A64_CORE:-}/lib/rustlib/aarch64-unknown-none-softfloat" ] || { echo "core-kernel c2r-abi-probe --a64: ARBACE_A64_CORE holds no aarch64-unknown-none-softfloat" >&2; return 2; }
+  . "$root/bin/lib/repr-rust/rustc-pin.bash"; rustc_pin_path
+  mkdir -p "$2"; pack=$(cd "$2" && pwd); cp "$root/tools/abiprobe/run-a64.sh" "$pack/run.sh"; touch "$pack/proved.txt"
+  if [ -z "$judge" ]; then abi_each "$1" abi_a64_unit "$pack"; return; fi
+  opts=$(sed -n 's|^/\* c2r-flags: \(.*\) \*/$|\1|p' "$f"); mkdir -p "$pack/work"
+  "$ARBACE_A64_GCC" -std=gnu11 -E -P "$f" -o "$pack/work/fixture.i" || return 2
+  # (the controls first, while no shape stands as asked)
+  while read -r m p o; do
+    # (a PACK gone on with: its controls were asked, and each is to have been seen)
+    if [ -s "$pack/proved.txt" ]; then grep -q "^FAIL $p " "$pack/out/$m".*.out 2> /dev/null || { echo "$m: a control that the earlier run of this PACK didn't see"; rc=1; }
+    else ( export C2R_FAULT=$m ABI_CONTROL=$p ABI_PROBE_ONLY=$o; abi_a64_unit "$m" "$pack/work/fixture.i" "$opts" '' "$pack" ) || rc=1; fi
+  done <<< "$controls"
+  abi_a64_unit base "$pack/work/fixture.i" "$opts" '' "$pack" || rc=1
+  return $rc
+}
+
+abi_tools() {
+  . "$root/bin/lib/repr-c/gcc-pin.bash"; gcc_pin_env; . "$root/bin/lib/repr-rust/rustc-pin.bash"; rustc_pin_path
+  printf '%s\n' '#![no_std]' '#[panic_handler] fn p(_: &core::panic::PanicInfo) -> ! { loop {} }' > "$1/rt.rs"
+  "$ARBACE_RUSTC" --edition 2024 --crate-type lib --emit "obj=$1/rt.o" --target x86_64-alpine-linux-musl -C panic=abort "$1/rt.rs"
+  touch "$1/proved.txt"
+}
+
+run_c2r_abi_probe() {
+  if [ "${1:-}" = --a64 ]; then shift; run_c2r_abi_probe_a64 "$@"; return; fi
+  if [ "${1:-}" = --judge ]; then shift; run_c2r_abi_probe_judge "$@"; return; fi
+  [ $# = 2 ] && [ -f "$1" ] || { echo "core-kernel c2r-abi-probe: LIST OUT | --judge [FAULT..]" >&2; return 2; }
+  local out
+  . "$root/bin/lib/out-path.bash" && arbace_out_ok "core-kernel c2r-abi-probe" "$2" || return 2
+  . "$root/bin/lib/core/unit-list.bash"; unit_list_ok "core-kernel c2r-abi-probe" "$1" || return 2
+  mkdir -p "$2"; out=$(cd "$2" && pwd); abi_tools "$out" || return 2
+  abi_each "$1" abi_unit "$out"
+}
+
+run_c2r_abi_probe_judge() {
+  local out=$work/abi-probe f=$root/test/core/kernel/abi-probe.c opts r m p controls rc=0
+  controls=$(abi_controls "$f" "$@") || return 2
+  # an output under /dev is refused by its name (the rule alone is asked, in bash and in probe.py; links and `..`: test/bin/out-path-test.bash)
+  . "$root/bin/lib/out-path.bash" || return 2
+  for p in /dev/stdout /dev/null /dev/shm/x /dev//./new; do
+    if arbace_out_ok judge "$p" 2> /dev/null; then echo "   FAIL an output is taken: $p"; rc=1; fi
+    if python3 -I "$root/tools/abiprobe/probe.py" --out-ok "$p" 2> /dev/null; then echo "   FAIL probe.py takes an output: $p"; rc=1; fi
+  done
+  for p in "$out" "$out/new/x" "$f"; do
+    arbace_out_ok judge "$p" && python3 -I "$root/tools/abiprobe/probe.py" --out-ok "$p" || { echo "   FAIL an output is refused: $p"; rc=1; }
+  done
+  [ $rc != 0 ] || echo "   ok   outputs under /dev: refused by name"
+  rm -rf "${out:?}"; mkdir -p "$out"; abi_tools "$out" || return 2
+  opts=$(sed -n 's|^/\* c2r-flags: \(.*\) \*/$|\1|p' "$f"); "$ARBACE_GCC" $opts -E -P "$f" -o "$out/fixture.i" || return 2
+  if r=$(abi_unit base "$out/fixture.i" "$opts" '' "$out") && [ "$(cut -f1 "$out"/base.*.refused.tsv | sort -u | wc -l)" = "$(sed -n 's|^/\* abi-refused: \([0-9]*\) .*|\1|p' "$f")" ]; then echo "   ok   abi-probe: ${r##*$'\n'}"; else echo "   FAIL abi-probe: $r"; cat "$out"/base.*.refused.tsv | head -5; return 1; fi
+  while read -r m p _; do
+    mkdir -p "$out/$m"; cp "$out"/rt.o "$out/$m/"; : > "$out/$m/proved.txt"
+    r=$(export C2R_FAULT=$m; abi_unit "$m" "$out/fixture.i" "$opts" '' "$out/$m") || true
+    if grep -q "^FAIL $p " "$out/$m"/*.out 2> /dev/null; then echo "   ok   mutant $m refused in part $p: $(grep -h -m1 "^FAIL $p " "$out/$m"/*.out | cut -c1-140)"; else echo "   FAIL mutant $m: no difference in part $p: $r"; rc=1; fi
+  done <<< "$controls"
+  return $rc
+}

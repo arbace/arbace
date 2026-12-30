@@ -352,6 +352,8 @@ void __atomic_store();
 ;; c-rows (*recover*): the recovery's messages (eh-soft!), by identity, which do not hide a later error of their line
 ;; (dedupe-errors), and the last token the parse consumed (must-semi's position for gcc's missing `;`)
 (def ^:const SOFTS 17) (def ^:const LAST 18)
+;; endless-enum: LAST as the error before found it (stuck!): the errors since the last token taken are counted
+(def ^:const ERRLAST 19)
 ;; queue 157 (review 130's finding 4): the preprocessor's entry function (arbace.repr.c.pp/stream's :entry) and the entries' first
 ;; tokens, an ArrayList of [seq entry] in seq order, one each time the entry changes (the converter's :entries)
 (def ^:const ENTRY 11) (def ^:const ENTRIES 12)
@@ -401,15 +403,30 @@ void __atomic_store();
 (defn- tpos ^String [^PTok t] (tree/pos-string t))
 (defn- rname ^String [c] (tree/kind-name c))
 
-(def ^:const max-eof-errors
-  "Arbace: the errors at the end of the input after which a parse gives up, a panic. cc's error recovery
-  can loop there without consuming anything (a shift at eof leaves the eof), adding an error each time;
-  cc then runs until tools/ccdump's timeout, whose dump is a panic too."
+(def ^:dynamic *max-stuck*
+  "Arbace: the errors with no token taken between them after which a parse gives up, a panic (`:stuck`, which read-c gives as the
+  errors before it). cc's error recovery can loop at the end of the input without consuming anything (a shift at eof leaves the
+  eof), adding an error each time; cc then runs until tools/ccdump's timeout, whose dump is a panic too."
   100000)
+
+(def ^:dynamic *fault*
+  "endless-enum's mutant (test/c/judge_test.ae's broken-programs-end): \"enum-eof\", the `enum` before the end of the file not taken,
+  as before." nil)
+
+(defn- stuck!
+  "An error counted against *max-stuck*: those since the last token taken (none is taken at the end of the input), whatever
+  token stands there. A loop that reports the same token again and again ends the parse, and not the machine's memory."
+  [^Parser p]
+  (let [^objects st (.-st p) l (aget st LAST)]
+    (when-not (identical? l (aget st ERRLAST)) (aset st ERRLAST l) (aset st EOFERRS nil))
+    (let [n (inc (long (or (aget st EOFERRS) 0)))]
+      (aset st EOFERRS n)
+      (when (> n (long *max-stuck*)) (throw (ex-info "too many errors at one token (cc's recovery loops)" {:panic true :stuck true}))))))
 
 (defn- eh-soft!
   "An error of the recovery (*recover*): counted apart, the parse goes on."
   [^Parser p ^String msg]
+  (stuck! p)
   (.add ^ArrayList (.-errs p) msg)
   (.add ^java.util.Set (aget ^objects (.-st p) PERRS) msg)
   (when-let [^java.util.Set ss (aget ^objects (.-st p) SOFTS)] (.add ss msg))
@@ -419,11 +436,7 @@ void __atomic_store();
   (.add ^java.util.Set (aget ^objects (.-st p) PERRS) msg)
   (aset ^objects (.-st p) HARD (inc (long (or (aget ^objects (.-st p) HARD) 0))))
   (.add ^ArrayList (.-errs p) msg)
-  (let [^ArrayList ts (.-toks p)]
-    (when (and (pos? (.size ts)) (= (.-ch ^PTok (.get ts 0)) :eof))
-      (let [n (inc (long (or (aget ^objects (.-st p) EOFERRS) 0)))]
-        (aset ^objects (.-st p) EOFERRS n)
-        (when (> n max-eof-errors) (throw (ex-info "too many errors at the end (cc's recovery loops)" {:panic true})))))))
+  (stuck! p))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Scopes (parser.go's Scope)
@@ -1810,8 +1823,8 @@ void __atomic_store();
           qual (some #(= (.get ^HashMap % :Case) :DeclarationSpecifiersTypeQual) specs)
           tagattrs (some (fn [n] (when-let [ts (.get ^HashMap n :TypeSpecifier)]
                                    (case (.get ^HashMap ts :Case)
-                                     :TypeSpecifierStructOrUnion (.get ^HashMap (.get ^HashMap ts :StructOrUnionSpecifier) :AttributeSpecifierList)
-                                     :TypeSpecifierEnum (.get ^HashMap (.get ^HashMap ts :EnumSpecifier) :AttributeSpecifierList)
+                                     :TypeSpecifierStructOrUnion (some-> ^HashMap (.get ^HashMap ts :StructOrUnionSpecifier) (.get :AttributeSpecifierList)) ; (nil: a specifier in error)
+                                     :TypeSpecifierEnum (some-> ^HashMap (.get ^HashMap ts :EnumSpecifier) (.get :AttributeSpecifierList))
                                      nil)))
                          specs)
           at (tpos (.get r :Token))]
@@ -1828,7 +1841,7 @@ void __atomic_store();
       (when n
         (let [ts (.get ^HashMap n :TypeSpecifier)
               cs (when ts (.get ^HashMap ts :Case))
-              def? (or def? (and (= cs :TypeSpecifierEnum) (= (.get ^HashMap (.get ^HashMap ts :EnumSpecifier) :Case) :EnumSpecifierDef)))]
+              def? (or def? (and (= cs :TypeSpecifierEnum) (= (some-> ^HashMap (.get ^HashMap ts :EnumSpecifier) (.get :Case)) :EnumSpecifierDef)))]
           (if (and def? (= cs :TypeSpecifierBool))
             (eh-soft! p (str (tpos (.get ^HashMap ts :Token)) ": expected ';', identifier or '(' before '" (src (.get ^HashMap ts :Token)) "'"))
             (recur (.get ^HashMap n :DeclarationSpecifiers) def?)))))))
@@ -2264,7 +2277,7 @@ void __atomic_store();
                        r))]
            (recur r))
       \[ (if (std-attr-at? p 0) ; go-whim: C23 attributes after the declarator, not an array
-           (if (and *recover* (= (.get ^HashMap r :Case) :DirectDeclaratorFuncIdent) (= (pkc p (std-attrs-end p)) \)))
+           (if (and *recover* r (= (.get ^HashMap r :Case) :DirectDeclaratorFuncIdent) (= (pkc p (std-attrs-end p)) \)))
              ;; CS160: gcc refuses attributes after an identifier list inside parentheses and goes on
              (do (eh-soft! p (str (tpos (tok0 p)) ": unexpected '[', expected ')'"))
                  (attribute-specifier-list-opt p)
@@ -2654,7 +2667,9 @@ void __atomic_store();
   (if (or (= (pkc p 1) :ATTRIBUTE) (std-attr-at? p 1)) ; go-whim
     (enum-specifier-attributes p)
     (let [r (case (pkc p 1)
-              :eof (do (unexpected-eof p) :return)
+              ;; endless-enum: the `enum` taken, or the specifiers' loop (declaration-specifiers, specifier-qualifier-list) reads it for
+              ;; ever; cc leaves it and never ends
+              :eof (do (unexpected-eof p) (when-not (= *fault* "enum-eof") (sh p)) :return)
               :IDENTIFIER (case (pkct p 2)
                             \{ (let [r (node "EnumSpecifier" :Case :EnumSpecifierDef :Token (sh p) :Token2 (sh p) :Token3 (sh p) :EnumeratorList (enumerator-list p))]
                                  (.put r :scope (slot p SCOPE))
@@ -3002,7 +3017,7 @@ void __atomic_store();
   or {:panic msg} where cc would panic."
   [cfg sources ^String main]
   (let [{:keys [errors next layer kept entry pragmas cut?]} (pp/stream cfg sources main)
-        st (object-array 19)
+        st (object-array 20)
         _ (do (aset st SCOPE (new-scope* nil)) (aset st SEQ (Long/valueOf 0)) (aset st LDOK false) (aset st ENTRY entry) (aset st ENTRIES (ArrayList.))
               (aset st PRAGFN pragmas) (aset st PRAGMAS (ArrayList.))
               (aset st PERRS (java.util.Collections/newSetFromMap (java.util.IdentityHashMap.)))
@@ -3027,13 +3042,15 @@ void __atomic_store();
             {:tree tu :errors (dedupe-errors errors (aget st PERRS) (aget st SOFTS)) :notree true :layer layer :kept kept :entries (vec (aget st ENTRIES)) :pragmas (vec (aget st PRAGMAS))})))
       (catch StackOverflowError _ {:panic "stack overflow"})
       (catch Exception e
-        (if (:panic (ex-data e)) {:panic (ex-message e)} (throw e))))))
+        (cond (:stuck (ex-data e)) {:panic (ex-message e) :stuck (dedupe-errors errors (aget st PERRS) (aget st SOFTS))}
+              (:panic (ex-data e)) {:panic (ex-message e)}
+              :else (throw e))))))
 
 (defn parse
   "Parses the file `name` (read relative to (:base cfg)) as tools/ccdump's tree mode does: the
   predefined macros, cc's Builtin, the file."
   [cfg ^String name]
-  (parse-sources cfg [["<predefined>" (:predefined cfg)] ["<builtin>" builtin] [name nil]] name))
+  (parse-sources cfg (remove nil? [["<predefined>" (:predefined cfg)] ["<builtin>" builtin] (pp/forced-source cfg) [name nil]]) name))
 
 (defn result-dump
   "A parse's result as tools/ccdump's tree mode writes it; a tree only where cc returns one."
@@ -3048,7 +3065,7 @@ void __atomic_store();
                (if as
                  (if (= (first as) "--std") (recur (nnext as) (conj out (str "-std=" (second as)))) (recur (next as) (conj out (first as))))
                  out))
-        [opts files] (split-with #(.startsWith ^String % "-") args)
+        [opts files] (host/split-options args)
         fc (host/file-config (vec opts) "gnu23")]
     (doseq [f files]
       (print (result-dump (parse (host/config h fc ".") f))))

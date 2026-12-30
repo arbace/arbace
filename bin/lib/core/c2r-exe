@@ -1,0 +1,47 @@
+# c2r compiled (kspeed-1226; doc/core/SPEC.md §15.40), sourced by bin/core-kernel after $root and the tools are set. WRITTEN, NOT RUN: its
+# builds are heavy. No shipped executable embeds arbace.kernel.* (bin/lib/version.bash's arbace_crop_paths), so stage 0 and a gate's build
+# alike evaluate c2r from the checkout. As the Rust front (RF14a, bin/lib/repr-rust/compiled.bash), it is a user's program of bin/arbace-go
+# --build-program: src/ holds each file c2r's namespaces load that no base embeds, and c2rexe.main, whose -main is arbace.main/main, so
+# that the program takes `-m arbace.kernel.c2r objects ...` as the arbace executable does. The C reader (arbace.repr.c.*, arbace.c.*) is the
+# base's, compiled: build the program on a base of the same checkout.
+#
+#   run_c2r_exe   builds the program unless the main checkout's .tmp/c2r-exe has it at its key, prints its path (a base build when the
+#                 checkout has none, then c2j, j2g over the whole program and Go's build: under bin/heavy-lock); then ARBACE_HOST_EXE=PATH
+#                 before bin/core-kernel c2r-objects
+c2r_exe_prog() { # DIR: the program directory
+  local d=$1 t ex p
+  . "$root/bin/lib/attach/program.bash"; . "$root/bin/lib/version.bash"
+  t=$(mktemp -d "${TMPDIR:-$root/.tmp/tmp}/c2r-exe.XXXXXX") || return 1
+  # after c2r, what it resolves at a run
+  printf '%s\n' arbace.main arbace.kernel.c2r arbace.repr.c.ppcheck arbace.repr.rust.write arbace.kernel.cgostore > "$t/nss"
+  : > "$t/loaded"
+  ARBACE_LOADED_LOG=$t/loaded attach_loads "$t/nss" > "$t/loads" && ! grep '^NOTLOADED' "$t/loads" >&2 || { rm -rf "$t"; return 1; }
+  ex=$( (cd "$root" && arbace_tool -e "(require 'arbace.j2g.embed) (doseq [p arbace.j2g.embed/excluded] (println p))") | grep '^arbace/' | grep -v '^arbace/lang/') || { rm -rf "$t"; return 1; }
+  rm -rf "$d"; mkdir -p "$d/src/c2rexe" || return 1
+  while read -r p; do
+    [[ $p == arbace/* && -f $root/$p ]] && attach_of_no_base "$p" "$ex" || continue
+    mkdir -p "$d/src/${p%/*}" && cp "$root/$p" "$d/src/$p" || return 1
+  done < <({ awk '{ print $3 }' "$t/loads"; sed 's/$/.ae/' "$t/loaded"; } | LC_ALL=C sort -u)
+  rm -rf "$t"
+  [ -f "$d/src/arbace/kernel/c2r.ae" ] || { echo "c2r-exe: the loads of arbace.kernel.c2r do not name its own file" >&2; return 1; }
+  printf '{:main c2rexe.main :name "c2r"}\n' > "$d/program.edn"
+  cat > "$d/src/c2rexe/main.ae" <<'EOS'
+(ns c2rexe.main
+  "c2r compiled (bin/lib/core/c2r-exe): the command line is arbace.main's, as the arbace executable's (-m NS ARG...)."
+  (:require arbace.main arbace.kernel.c2r arbace.repr.c.ppcheck arbace.repr.rust.write arbace.kernel.cgostore))
+
+(defn -main [& args] (apply arbace.main/main args))
+EOS
+}
+
+run_c2r_exe() {
+  local prog=$root/.tmp/c2r-exe-prog/c2r key store d
+  c2r_exe_prog "$prog" || { echo "core-kernel c2r-exe: the program directory was not made ($prog)" >&2; return 1; }
+  # the key: the program's files, this file and the base's key
+  key=$( { (cd "$prog" && find . -type f | LC_ALL=C sort | xargs -d '\n' sha256sum); sha256sum < "$root/bin/lib/core/c2r-exe"; arbace_aot_key "$root"; } | sha256sum | cut -c1-24)
+  store=$(cd "$(git -C "$root" rev-parse --path-format=absolute --git-common-dir)/.." && pwd)/.tmp/c2r-exe; d=$store/$key
+  [ ! -x "$d/c2r" ] || { echo "$d/c2r"; return 0; }
+  mkdir -p "$d" && (cd "$root" && bin/arbace-go --build-program "$prog" -o "$d/c2r.new") > "$store/$key.build.log" 2>&1 && mv -f "$d/c2r.new" "$d/c2r" ||
+    { tail -20 "$store/$key.build.log" >&2; echo "core-kernel c2r-exe: the build failed ($store/$key.build.log)" >&2; return 1; }
+  echo "$d/c2r"
+}

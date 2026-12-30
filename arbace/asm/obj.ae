@@ -41,7 +41,15 @@
   the FDE's range a fixup too); :after-layout (fn [ctx]: after the layout, before the fixups); :directive (fn [ctx h args]: :unhandled when it is not the arch's); :cfi (fn [h args]: an arch's CFI
   instruction, or nil); :nops (fn [n mode]: the code alignment's padding) and :nops-max (fn [mode]); :min-inst-align (a code
   section's least alignment); :dwarf-regs; :cie {:ra :data-align :init :cfa}; :eh-frame-type; :on-data (fn [ctx]: before data
-  is emitted, AArch64's $d); :finish (fn [ctx]: before the layout)."
+  is emitted, AArch64's $d); :finish (fn [ctx]: before the layout); :gas (kasm-1226: the object GNU as writes, where it is not
+  llvm-mc's: the sections every object has, the padding of code, the symbols' and the relocations' order, a jump to a global
+  symbol of its own section, amd64's; doc/asm/AMD64.md §7.2), with :code-align (fn [mode n after-data?]: the padding's bytes) and
+  :fixup-kind (fn [ctx chunk value kind]: a fixup's kind at the end); and for AArch64's (kernel-obj-read-1226, doc/asm/ARM64-SURVEY.md):
+  :on-place (fn [ctx what]: :data, :fill, :org or :align comes next), :before-insn (fn [ctx]), :at-end (fn [ctx]: the text read, its
+  subsections still apart), :blank-signs (the signs a macro's argument keeps a blank between, as between names), :nop-fill (the byte an
+  alignment of code names for its own padding), :before-symbols (fn [ctx]: the layout made, before the relocations), :section-symbols (every section's in
+  .symtab), :names-merged? (fn [type addend]: a relocation against a merged section names the symbol), :insn-unit (what the line table
+  counts in) and :cie's :code-align."
   nil)
 
 (def ^:dynamic *fmt*
@@ -73,6 +81,11 @@
   rule for a relocation's symbol, the Mach-O writer's: x86-objs)."
   nil)
 
+(def ^:dynamic *named-numbers*
+  "Whether `value` keeps a weak or global name that was assigned a number as a name, {:add SYMBOL :c C :number N}, C + N its value: GNU as's
+  relocations are by it, for another object may say otherwise."
+  false)
+
 (def literal "A literal's 64 bits, or the refusal of one past them (x/literal)." x/literal)
 (def const-value "An expression's constant value (x/const-value, the shell's expressions)." x/const-value)
 
@@ -92,9 +105,10 @@
    :ltmp (volatile! -1)                   ; RV5: MCContext's "tmp" temporary symbols' numbers (:llvm-temp-names)
    :relax-steps (volatile! 0)             ; MCAssembler's RelaxationSteps statistic (llvm-mc --stats; x86-print)
    :again (volatile! #{})                 ; asm-ordinary-1225: the symbols assigned again after a use
+   :waiting (volatile! {})                ; a name assigned to others while it had no value -> those
    :syms (volatile! {})                   ; assignments for the matcher (name -> expression)
    :files (java.util.ArrayList.) :sec-names (java.util.HashMap.)
-   :frames (java.util.ArrayList.) :frame (volatile! nil)
+   :frames (java.util.ArrayList.) :frame (volatile! nil) :cfi-sections (volatile! ['.eh_frame])
    :mode (volatile! 64) :intel (volatile! false)
    :reloc-directives (java.util.ArrayList.)   ; .reloc's [OFFSET-EXPR TYPE EXPR PLACE] (AR6, arm64's; the place: review 1111 (6))
    :pos (volatile! nil)                      ; the current item's [START END] (ARS43 (a): the diagnostics' place)
@@ -107,8 +121,10 @@
    ;; expansion's text its `<instantiation>` buffer and the invoking item's place), and the parse over (AsmParser::Run's end: an
    ;; error after it, at the layout, has no instantiation notes)
    :inst (volatile! []) :parsed (volatile! false)
-   :dwarf-files (java.util.TreeMap.) :dwarf-dirs (java.util.ArrayList.) :loc-seen (volatile! false)
+   :dwarf-files (java.util.TreeMap.) :dwarf-dirs (java.util.ArrayList.) :dwarf-dir0 (volatile! nil) :loc-seen (volatile! false)
    :dwarf-loc (volatile! {:file 0 :line 0 :col 0 :flags 1 :isa 0 :disc 0})
+   ;; GNU as's -g: what the run says of its text ({:version V :dir D :file F}), and the lines' places while it makes entries of its own
+   :as-debug (volatile! nil) :lines (volatile! nil) :line-last (volatile! nil)
    :line-secs (java.util.LinkedHashMap.)
    ;; 613's F4: MCELFObjectWriter's SeenGnuAbi (markGnuAbi: a `.type` @gnu_indirect_function, a switch to a SHF_GNU_RETAIN
    ;; section), the header's EI_OSABI ELFOSABI_GNU (3)
@@ -147,10 +163,10 @@
 (defn symbol! [ctx ^String n]
   (let [^java.util.LinkedHashMap m (:symbols ctx) n (canon-name ctx n)]
     (or (.get m n)
-        (let [a (atom {:name n :type 0 :vis 0 :temp (if-let [t (:temp? *fmt*)] (boolean (t n)) (.startsWith n ".L"))})] (.put m n a) a))))
+        (let [a (atom {:name n :type 0 :vis 0 :temp (if-let [t (:temp? *fmt*)] (boolean (t n)) (or (.startsWith n ".L") (and (:gas *arch*) (.startsWith n ".."))))})] (.put m n a) a))))
 
 (defn register! [ctx ^String n0]
-  (symbol! ctx n0)
+  (let [s (symbol! ctx n0)] (when (:weakref-only @s) (swap! s dissoc :weakref-only)))
   (let [n (canon-name ctx n0)]
   (when (.add ^java.util.HashSet (:registered ctx) n) (.add ^java.util.ArrayList (:order ctx) n))))
 
@@ -167,6 +183,19 @@
   (let [pre (fn [^String p] (or (= nm p) (.startsWith nm (str p "."))))]
     (cond (.startsWith nm ".note") 7 (pre ".init_array") 14 (pre ".bss") elf/SHT_NOBITS (pre ".tbss") elf/SHT_NOBITS
           (pre ".fini_array") 15 (pre ".preinit_array") 16 :else elf/SHT_PROGBITS)))
+
+(def ^:private gas-names
+  "[PREFIX? NAME TYPE FLAGS] of the names GNU as knows and llvm-mc not, or otherwise: measured, gas-any.edn."
+  [[false ".note.GNU-stack" 1 0] [true ".gnu.linkonce.b" 8 3] [false ".plt" 1 6] [false ".got" 1 3] [true ".persistent.bss" 8 3] [true ".persistent" 1 3] [true ".noinit" 8 3]])
+
+(defn- default-of
+  "[TYPE FLAGS] of a section named NM with neither written."
+  [^String nm]
+  (or (when (:gas *arch*)
+        (when (or (contains? #{".hash" ".dynamic" ".dynsym" ".gnu.version" ".gnu_object_only"} nm) (re-find #"^\.(rela?($|\.)|gnu\.lto_)" nm))
+          (unsupported :section-type (str nm ": a name GNU as gives a type of its own")))
+        (some (fn [[p? n t f]] (when (or (= nm n) (and p? (.startsWith nm (str n ".")))) [t f])) gas-names))
+      [(default-type nm) (default-flags nm)]))
 
 (defn new-chunk [kind m] (atom (assoc m :kind kind :offset 0)))
 (defn data-chunk [] (new-chunk :data {:bytes (java.util.ArrayList.) :fixups (java.util.ArrayList.)}))
@@ -241,7 +270,8 @@
         same (and (identical? sec cur) (= sub (cur-sub cur)))]
     ;; a .loc does not bleed into another section (MCStreamer::switchSection, AX11; MC/X86's line-table-sections), nor another
     ;; subsection (changeSection's clearDwarfLocSeen)
-    (when-not same (vreset! (:loc-seen ctx) false))
+    ;; (GNU as's waits for the next instruction, wherever that is)
+    (when-not (or same (:gas *arch*)) (vreset! (:loc-seen ctx) false))
     (vreset! (:prev ctx) cur)
     (vreset! (:prev-sub ctx) (cur-sub cur))
     (vreset! (:cur ctx) sec)
@@ -255,6 +285,20 @@
   "RV9: the subsection `section!` switches to (ELFAsmParser's parseSectionSwitch, `.pushsection NAME, N`; the arch's
   :subsections)."
   0)
+
+(defn- section-id
+  "What tells one section from another: the name, the group and, of a section about another (SHF_LINK_ORDER), that one's symbol LINK,
+  and the number UNIQUE GNU as's `unique,N` gives it."
+  [nm group link unique]
+  (if-let [k (seq (concat (when link [:about link]) (when unique [:unique unique])))] [nm group (vec k)] [nm group]))
+
+(defn- changed-section
+  "What an ELF section OLD, named again with a TYPE or FLAGS (nil: not written), has otherwise, or nil: later uses may leave them out, not change them. (.eh_frame's type has two names.)"
+  [old type flags entsize]
+  (let [{nm :name t :type f :flags es :entsize} @old]
+    (cond (and entsize (= f flags) (not= es entsize)) (str "changed section entsize for " nm ", expected: " es)
+          (and type (not= type t) (not= nm ".eh_frame")) (str "changed section type for " nm ", expected: 0x" (Long/toHexString t))
+          (and flags (not= flags f)) (str "changed section flags for " nm ", expected: 0x" (Long/toHexString f)))))
 
 (defn section! [ctx ^String nm type flags entsize group comdat & [unique]]
   ;; (UNIQUE: a section of the same name kept apart, COFF's unique sections: Win64's .xdata and .pdata of a text section but
@@ -313,10 +357,13 @@
 
 (defn tmp! [ctx] (let [n (str ".Ltmp" (vswap! (:tmp ctx) inc) "\u0000")] (llvm-temp! ctx n false) n))
 
+(defn- common-clash? "Whether a symbol that is common as HAS ([SIZE ALIGN] or nil) can't become WANT, another common or a place (nil)." [has want] (boolean (and has (not= has want))))
+
 (defn label! [ctx ^String n]
   (let [s (symbol! ctx n)]
-    (when (or (:chunk @s) (:var @s)) (fail (str "invalid symbol redefinition")))
-    (register! ctx n)
+    (when (or (:chunk @s) (:var @s) (common-clash? (:common @s) nil)) (fail (str "invalid symbol redefinition")))
+    ;; (gas's object has a local label's symbol where an expression first names it: test/asm/gas/symbols.s)
+    (when-not (and (:gas *arch*) (:temp @s)) (register! ctx n))
     (when-let [f (:before-label *fmt*)] (f ctx s))
     (let [c (cur-data! ctx)]
       (swap! s assoc :chunk c :off (.size ^java.util.ArrayList (:bytes @c)))
@@ -347,7 +394,7 @@
     :else e))
 
 ;; asm-ordinary-1225: a symbol assigned a constant stands for it from where it is read (AsmParser::parsePrimaryExpr, "substitute it now
-;; to preserve semantics in the face of reassignment"; gas's symbol_clone_if_forward_ref). Beside a label it had been looked up at the
+;; to preserve semantics in the face of reassignment"; the pinned as gives the lines below 0 and 8 too). Beside a label it had been looked up at the
 ;; layout: each of `.set i, 0; .quad t+8*i; .set i, 1; .quad t+8*i` had the last i.
 (defn subst-consts [ctx e]
   (let [syms @(:syms ctx)]
@@ -361,10 +408,10 @@
 
 (defn expr-now "resolve-expr, the constants of now in it." [ctx e] (subst-consts ctx (resolve-expr ctx e)))
 
-(declare code-section? unquote-arg)
+(declare code-section? unquote-arg base-of base-size merged-type)
 
 ;; asm-ordinary-1225
-(defn- absolute
+(defn absolute
   "The expression's value now, before the layout, or nil: a constant, or one of labels whose distances are known already
   (`.if .-start == 8`, `.rept (b-a)/2`), one section's with only data and fills of a constant size between them
   (MCExpr's AttemptToFoldSymbolOffsetDifference). RISC-V's has its own (:fold): its linker may shorten what stands between."
@@ -436,16 +483,48 @@
         e2 (walk e)]
     (if-let [v (const-value e2 @(:syms ctx))] v e2)))
 
+(defn names-in "The symbols the expression E names." [e]
+  (cond (symbol? e) [(name e)] (and (seq? e) (= 'sym (first e))) [(str (second e))]
+        (and (seq? e) (= 'at (first e))) (names-in (second e)) (seq? e) (mapcat names-in (rest e)) :else nil))
+
+(defn- settle!
+  "N, which has a value, is about to get another: those assigned it before it had one have the value now (MCContext::cloneSymbol, GNU as alike)."
+  [ctx n]
+  (when-let [ws (get @(:waiting ctx) n)]
+    (let [v (get @(:syms ctx) n)
+          put (fn walk [e] (cond (or (and (symbol? e) (= n (name e))) (and (seq? e) (= 'sym (first e)) (= n (str (second e))))) v
+                                 (and (seq? e) (not= 'sym (first e))) (apply list (first e) (map walk (rest e))) :else e))]
+      (doseq [w ws :let [s (symbol! ctx w)] :when (some? (:var @s))]
+        (swap! s update :var put) (vswap! (:syms ctx) update w put)
+        (doseq [x (names-in v)] (vswap! (:waiting ctx) update x (fnil conj #{}) w)))
+      (vswap! (:waiting ctx) dissoc n))))
+
 (defn- reg-value?
   "Whether the value `v` of an assignment is a register (`.set r, %rbx`; x86-64's AT&T syntax, asm-takes-1225)."
   [v]
   (and (:reg-values *arch*) (seq? v) (= 'pct (first v)) (= 2 (count v))))
 
+(defn- late-name?
+  "GNU as's table has a name of the object's own (.L) where a directive says something of it, else, when a relocation keeps it, after all others."
+  [s]
+  (and (:gas *arch*) (:temp @s) (not (:section-sym @s))))
+
+(defn- own-name?
+  "Whether the symbol S must be defined in the object: LLVM's temporary ones, to GNU as a numbered label alone (a .L name that nothing defines
+  is another object's as any other)."
+  [s]
+  (and (:temp @s) (or (not (:gas *arch*)) (str/includes? (:name @s) "\u0000"))))
+
 (defn visit-syms!
   "Registers the symbols an expression names, left to right (MCStreamer::visitUsedExpr), each marked as used (:ref)."
   [ctx e]
-  (cond (or (symbol? e) (and (seq? e) (= 'sym (first e)))) (let [n (sym-name e)] (register! ctx n) (swap! (symbol! ctx n) assoc :ref true))
-        (and (seq? e) (= 'at (first e))) (visit-syms! ctx (second e))
+  (cond (or (symbol? e) (and (seq? e) (= 'sym (first e)))) (let [n (sym-name e) s (symbol! ctx n)] (when-not (late-name? s) (register! ctx n)) (swap! s assoc :ref true))
+        (and (seq? e) (= 'at (first e)))
+        (do (when (and (:gas *arch*) (#{3 62} (:machine *arch*)) (not (#{"PLT" "SIZE"} (str/upper-case (str (nth e 2))))))
+              ;; any other specifier makes the table's symbol, before the operand's
+              (register! ctx "_GLOBAL_OFFSET_TABLE_")
+              (swap! (symbol! ctx "_GLOBAL_OFFSET_TABLE_") #(if (:bind %) % (assoc % :bind elf/STB_GLOBAL))))
+            (visit-syms! ctx (second e)))
         (reg-value? e) nil
         (seq? e) (doseq [a (rest e)] (visit-syms! ctx a))
         :else nil))
@@ -465,45 +544,88 @@
                            :else nil))
           :else nil)))
 
+(defn- view-number
+  "The view of the line entry `en`: how many entries before it stand at its address with none of them forced to 0 after them."
+  ^long [ctx en]
+  (let [at (fn [x] (second (sym-offset ctx (symbol! ctx (:label x)) 0)))
+        a (at en)]
+    (loop [x en n 0]
+      (let [p (:before x)]
+        (if (or (nil? p) (:reset x) (not= a (at p))) n (recur p (inc n)))))))
+
+(declare binding-of)
+
+(defn- named-number
+  "The number N of the assigned symbol S as a name's value, where one is asked for and S is weak or global and assigned once (GNU as's object)."
+  [ctx s ^long n]
+  (when (and *named-numbers* (:gas *arch*) (not (contains? @s :var-last)) (not= elf/STB_LOCAL (binding-of ctx s)))
+    {:add s :c 0 :number n}))
+
+(defn- as-number "The value V, a name for a number as its number." [v]
+  (if-let [n (:number v)] {:c (unchecked-add (long (:c v)) (long n)) :of-name true} v))
+
+(defn- sum-of-names? "Whether both sides of a sum came from names, whose numbers are added then." [va vb]
+  (boolean (and (or (:add va) (:of-name va)) (or (:add vb) (:of-name vb)))))
+
 (defn value
   "MCValue of the expression: {:add SYMBOL-ATOM :sub SYMBOL-ATOM :c CONSTANT :spec SPECIFIER}, symbols assigned a constant
   folded, a difference of two symbols defined in one section folded (the layout's offsets)."
   [ctx e depth]
   (let [cv (fn [v] (when (and (nil? (:add v)) (nil? (:sub v))) (:c v)))
-        k (fn [c] {:c c})]
+        k (fn [c & [of]] (if of {:c c :of-name true} {:c c}))]
     (cond
       (integer? e) (k (literal e))
+      ;; a `.loc`'s view (GNU as): the rows of the line table before it at its address, at this layout
+      (and (seq? e) (= 'asm/view (first e))) (k (view-number ctx (second e)))
       (or (symbol? e) (and (seq? e) (= 'sym (first e))))
       (let [s (symbol! ctx (sym-name e)) m @s]
-        (if (and (:var m) (not (:chunk m)) (not (and *keep-var* (*keep-var* ctx s))))
+        (if (and (:var m) (not (:chunk m))
+                 (not (if *fmt*
+                        (and *keep-var* (*keep-var* ctx s))
+                        ;; kasm-1226: outside a set, a symbol assigned a place of a section is a symbol of its own, with its own binding
+                        ;; (MCExpr.cpp's canExpand: `!Sym.isInSection()`; gas alike): `.weak w; .set w, f; call w` calls w, which
+                        ;; another object may define. It had called f.
+                        (and (not *in-set*) (let [o (sym-offset ctx s depth)] (and o (not= :abs (first o))))))))
           (let [v (value ctx (:var m) (inc (long depth)))]
             ;; a variable is its value (evaluateAsRelocatable follows it)
-            v)
+            (or (when (and *named-numbers* (or (:number v) (cv v))) (named-number ctx s (long (:c (as-number v)))))
+                (cond-> (as-number v) *named-numbers* (assoc :of-name true))))
           {:add s :c 0}))
       (and (seq? e) (= 'at (first e)))
       (assoc (value ctx (second e) depth) :spec (str/upper-case (str (nth e 2))))
       (and (seq? e) (= 2 (count e)))
-      (let [v (value ctx (second e) depth) c (cv v)]
+      (let [v (value ctx (second e) depth) v (if (= '+ (first e)) v (as-number v)) c (cv v)]
         (case (first e)
           + v
           ;; MCExpr's unary minus: -(a - b + c) is b - a - c; a lone symbol negated is not relocatable (LLVM's "expected
           ;; relocatable expression" at a fixup, ARS43 (a))
-          - (cond c (k (unchecked-negate (long c)))
+          - (cond c (k (unchecked-negate (long c)) (:of-name v))
                   (and (:add v) (:sub v)) {:add (:sub v) :sub (:add v) :c (- (long (:c v)))}
                   (and (:add v) (nil? (:sub v))) (unsupported :not-relocatable (pr-str e))
                   :else (unsupported :expression (pr-str e)))
-          (if c (k (case (first e) bnot (bit-not (long c)) lnot (if (zero? (long c)) 1 0))) (unsupported :expression (pr-str e)))))
+          (if c (k (case (first e) bnot (bit-not (long c)) lnot (if (zero? (long c)) 1 0)) (:of-name v)) (unsupported :expression (pr-str e)))))
       (seq? e)
-      (let [[op a b] e va (value ctx a depth) vb (value ctx b depth) ca (cv va) cb (cv vb)]
+      (let [[op a b] e va (value ctx a depth) vb (value ctx b depth)
+            ;; (a name for a number stays one only alone, a number written beside it or a symbol taken from it; :of-name, a number that
+            ;; came from a name)
+            of (or (:of-name va) (:of-name vb) (:number va) (:number vb))
+            [va vb] (cond (= op '-) [va (as-number vb)]
+                          (not= op '+) [(as-number va) (as-number vb)]
+                          (sum-of-names? va vb) [(as-number va) (as-number vb)]
+                          :else [va vb])
+            ca (cv va) cb (cv vb)]
         (cond
           (and ca cb (not (#{'+ '-} op)))
-          (k (long (or (const-value (list op ca cb) {}) (unsupported :expression (pr-str e)))))
+          (k (long (or (const-value (list op ca cb) {}) (unsupported :expression (pr-str e)))) of)
           (= op '+) (cond (and (:add va) (:add vb)) (unsupported :expression (pr-str e))
                           (and (:sub va) (:sub vb)) (unsupported :expression (pr-str e))
                           :else {:add (or (:add va) (:add vb)) :sub (or (:sub va) (:sub vb)) :c (unchecked-add (long (:c va)) (long (:c vb)))
-                                 :spec (or (:spec va) (:spec vb))})
-          (= op '-) (let [r {:add (:add va) :sub (:add vb) :c (unchecked-subtract (long (:c va)) (long (:c vb))) :spec (:spec va)}]
-                      (when (or (:sub va) (:sub vb) (and (:add vb) (nil? (:add va)) false)) (unsupported :expression (pr-str e)))
+                                 :spec (or (:spec va) (:spec vb)) :number (or (:number va) (:number vb))
+                                 :of-name (and of (nil? (:number va)) (nil? (:number vb)))})
+          ;; (kobjtool-1226: `a - . - 4` too, each side's symbols where the sign puts them; it had been refused)
+          (= op '-) (let [r {:add (or (:add va) (:sub vb)) :sub (or (:sub va) (:add vb)) :c (unchecked-subtract (long (:c va)) (long (:c vb))) :spec (:spec va) :number (:number va)
+                             :of-name (and of (nil? (:number va)))}]
+                      (when (or (and (:add va) (:sub vb)) (and (:sub va) (:add vb))) (unsupported :expression (pr-str e)))
                       ;; MCExpr's Sub: a subtracted symbol with a specifier is not relocatable (`a@GOT - b@GOT`; x86-objs, for
                       ;; the formats' writers: ELF's keeps its own reading)
                       (when (and *fmt* (:add va) (:add vb) (:spec vb)) (unsupported :not-relocatable (pr-str e)))
@@ -528,6 +650,102 @@
   (let [^java.util.ArrayList b (:bytes @(cur-data! ctx))] (doseq [v bs] (.add b (bit-and (long v) 0xff)))))
 
 (declare label! tmp!)
+;; ---- GNU as's own line entries (-g on a source without .loc; measured by its arm64 one, test/asm/limits_check.ae)
+
+(defn- line-places
+  "The lines of the text T from [FILE LINE] on, a map from where each begins to its [FILE LINE], as GNU as counts them: `# N \"NAME\"` at a
+  line's start names the next (N 0 says nothing); a comment over lines leaves what follows it on its first; the lines of a
+  repetition's body say nothing of those after it. EVERY: how many lines of T are one copy of a repetition's body, each counted anew."
+  ^java.util.TreeMap [^String t file line every]
+  (let [n (.length t) m (java.util.TreeMap.)
+        eol (fn [^long i] (let [e (.indexOf t "\n" (int i))] (if (neg? e) n e)))
+        ;; (from I to after the newline that ends the line, and how many newlines on the way)
+        line-end (fn [^long i]
+                   (loop [i i nl 0 q false]
+                     (if (>= i n)
+                       [n nl]
+                       (let [c (.charAt t i)]
+                         (cond (= c \newline) [(inc i) (inc nl)]
+                               q (cond (= c \\) (recur (+ i 2) nl true) (= c \") (recur (inc i) nl false) :else (recur (inc i) nl true))
+                               (= c \") (recur (inc i) nl true)
+                               (= c \#) (recur (long (eol i)) nl false)
+                               (= c \') (recur (if (and (< (inc i) n) (= \newline (.charAt t (inc i)))) (inc i) (+ i 2)) nl false)
+                               (.startsWith t "/*" (int i))
+                               (let [e (.indexOf t "*/" (int (+ i 2))) e (if (neg? e) n (+ e 2))]
+                                 (recur e (+ nl (count (filter #(= \newline %) (subs t i e)))) false))
+                               :else (recur (inc i) nl false))))))]
+    (loop [i 0 at [file line] nls 0 macros 0 reps 0]
+      (when (< i n)
+        (.put m i at)
+        (let [text (subs t i (eol i))
+              [e k] (line-end i)
+              nls (+ nls (long k))
+              [f l] at
+              [_ num nm] (when (zero? reps) (re-find #"^#[ \t]*([0-9]+)[ \t]+\"((?:[^\"\\]|\\.)*)\"" text))
+              head (second (re-find #"^\s*(?:[\w.$]+:\s*)*\.(macro|endm|rept|rep|irp|irpc|endr)\b" text))
+              at (cond (and num (pos? (Long/parseLong num))) [(str/replace nm #"\\(.)" "$1") (Long/parseLong num)]
+                       :else [f (+ (long l) (long k))])]
+          (recur (long e)
+                 (if (and every (pos? (long every)) (zero? (rem nls (long every)))) [file line] at)
+                 nls
+                 (case head "macro" (inc macros) "endm" (max 0 (dec macros)) macros)
+                 (cond (pos? macros) 0 (contains? #{"rept" "rep" "irp" "irpc"} head) (inc reps) (= head "endr") (max 0 (dec reps)) :else reps)))))
+    m))
+
+(defn- line-now
+  "The [FILE LINE] of the statement being assembled: a macro's are all its invocation's."
+  [ctx]
+  (let [{:keys [at ^String text ^java.util.TreeMap places]} @(:lines ctx)]
+    (or at
+        (let [n (.length text)
+              i (loop [i (long (first @(:pos ctx)))]
+                  (cond (>= i n) (dec n)
+                        (or (Character/isWhitespace (.charAt text i)) (= \; (.charAt text i))) (recur (inc i))
+                        (= \# (.charAt text i)) (let [e (.indexOf text "\n" (int i))] (recur (if (neg? e) n e)))
+                        (.startsWith text "/*" (int i)) (let [e (.indexOf text "*/" (int i))] (recur (if (neg? e) n (+ e 2))))
+                        :else i))]
+          (.getValue (.floorEntry places i))))))
+
+(declare line-entry! code-section?)
+
+(defn- own-line!
+  "The line entry of an instruction of a code section, where its line isn't the last one's; its file by its name until own-files!."
+  [ctx]
+  (when (code-section? (cur-sec ctx))
+    (let [[file line :as at] (line-now ctx)]
+      (when (not= at @(:line-last ctx))
+        (vreset! (:line-last ctx) at)
+        (vreset! (:dwarf-loc ctx) {:file file :line line :col 0 :flags 1 :isa 0 :disc 0})
+        (vreset! (:loc-seen ctx) true)
+        (line-entry! ctx)))))
+
+(defn- own-files!
+  "The files' numbers and directories of the entries own-line! made: in the order the table has them, section by section."
+  [ctx]
+  (when @(:lines ctx)
+    (let [nums (java.util.HashMap.) ^java.util.ArrayList dirs (:dwarf-dirs ctx)
+          number (fn [^String file]
+                   (or (.get nums file)
+                       (let [k (inc (.size nums)) i (.lastIndexOf file "/")
+                             di (if (pos? i)
+                                  (let [d (subs file 0 i) j (.indexOf dirs d)] (if (neg? j) (do (.add dirs d) (.size dirs)) (inc j)))
+                                  0)]
+                         (.put nums file k)
+                         (.put ^java.util.TreeMap (:dwarf-files ctx) (long k) [di (if (pos? i) (subs file (inc i)) file)])
+                         k)))]
+      (doseq [^java.util.Map$Entry e (:line-secs ctx)]
+        (.setValue e (java.util.ArrayList. ^java.util.Collection (mapv #(update % :file number) (sort-by :sub (.getValue e)))))))))
+
+(defn- own-lines-off!
+  "At the first `.file N` or `.loc` of a file its own lines stand alone: the entries made before it are dropped."
+  [ctx]
+  (when @(:lines ctx)
+    (vreset! (:lines ctx) nil)
+    (vreset! (:loc-seen ctx) false)
+    (vreset! (:dwarf-loc ctx) {:file 0 :line 0 :col 0 :flags 1 :isa 0 :disc 0})
+    (.clear ^java.util.LinkedHashMap (:line-secs ctx)) (.clear ^java.util.TreeMap (:dwarf-files ctx)) (.clear ^java.util.ArrayList (:dwarf-dirs ctx))
+    (doseq [s (:sections ctx)] (swap! s dissoc :line-before))))
+
 (defn line-entry!
   "MCDwarfLineEntry::make (AX12): a .loc seen makes a line entry at the next instruction or data (emitInstruction, emitBytes,
   emitValueImpl, and a .loc itself: two in a row), a temporary label at the current place with the current .loc, added to the
@@ -538,20 +756,42 @@
       (label! ctx n)
       (vreset! (:loc-seen ctx) false)
       (when-not (.containsKey ls (:index @sec)) (.put ls (:index @sec) (java.util.ArrayList.)))
-      (.add ^java.util.ArrayList (.get ls (:index @sec)) (assoc @(:dwarf-loc ctx) :label n)))))
+      (if (:gas *arch*)
+        ;; (the entry before it in its subsection with no instruction since, which its view counts from; a view of 0 to be checked)
+        (let [m @(:dwarf-loc ctx) sub (cur-sub sec)
+              en (assoc m :label n :sub sub :before (get (:line-before @sec) sub))
+              v (:view m)]
+          (swap! sec assoc-in [:line-before sub] (dissoc en :view))
+          (when (string? v)
+            (let [s (symbol! ctx v)]
+              (when (or (:var @s) (:chunk @s)) (fail (str "symbol `" v "' is already defined")))
+              (register! ctx v)
+              (swap! s assoc :var (list 'asm/view en) :taken true)))
+          (vswap! (:dwarf-loc ctx) dissoc :view :reset)
+          (.add ^java.util.ArrayList (.get ls (:index @sec)) en))
+        (.add ^java.util.ArrayList (.get ls (:index @sec)) (assoc @(:dwarf-loc ctx) :label n))))))
+
+(defn after-data!
+  "For the padding of gas's code: whether what stands last in the current subsection is data (which forms are: test/asm/gas/pad.s)."
+  [ctx data?]
+  (let [sec (cur-sec ctx)] (swap! sec update :data-last (if data? (fnil conj #{}) (fnil disj #{})) (cur-sub sec))))
 
 (defn data-only!
   "Before data that makes no line entry is emitted (emitFill, emitValueToOffset): the arch's hook (AArch64's $d mapping symbol)."
-  [ctx]
-  (when-let [f (:on-data *arch*)] (f ctx)))
+  [ctx & [what]]
+  (when (:gas *arch*) (after-data! ctx true))
+  (when-let [f (:on-data *arch*)] (f ctx))
+  ;; (an arch's :on-place: :data, :fill, :org or, by align!, :align comes next: GNU as's mapping symbols differ by which)
+  (when-let [f (:on-place *arch*)] (f ctx (or what :org))))
 
 (defn data!
   "Before data is emitted (emitBytes, emitValueImpl): a line entry for a .loc seen, then the arch's hook (AArch64's $d mapping
   symbol)."
   [ctx]
   (if (:mc-line-order *arch*)
-    (do (data-only! ctx) (line-entry! ctx))
-    (do (line-entry! ctx) (data-only! ctx))))
+    (do (data-only! ctx :data) (line-entry! ctx))
+    ;; (GNU as makes no line entry at data)
+    (do (when-not (:gas *arch*) (line-entry! ctx)) (data-only! ctx :data))))
 
 (defn- value-fits!
   "A constant datum `c` of the expression `e` fits its `size` bytes, signed or not (isUIntN, isIntN), else LLVM's error: a folded
@@ -571,14 +811,20 @@
         (seq? e) (apply list (first e) (map quoted-names (rest e)))
         :else e))
 
-(defn emit-value! [ctx e ^long size]
+(defn- constant-now "The number of the expression E as it was read, or nil: to GNU as a name for a name with a number is none yet." [ctx e]
+  (const-value e (if (:gas *arch*) {} @(:syms ctx))))
+(defn- pooled "A pool's value: what its names stood for at the instruction is in it already." [_ e] e)
+
+(defn emit-value!
+  "SIZE bytes of the expression E's value; READ?: it is the text of a place before, the constants of then in it already."
+  [ctx e ^long size & [read?]]
   ;; (the arch's :mc-line-order, RISC-V's: RISCVELFStreamer::emitValueImpl's mapping symbol, MCStreamer::emitValueImpl's used
   ;; symbols, then MCObjectStreamer's line entry, the symbol table's order)
   (if (:mc-line-order *arch*) (data-only! ctx) (data! ctx))
-  (let [e (expr-now ctx (quoted-names e))
+  (let [e ((if read? pooled expr-now) ctx (quoted-names e))
         _ (visit-syms! ctx e)
         _ (when (:mc-line-order *arch*) (line-entry! ctx))
-        c (const-value e @(:syms ctx))]
+        c (constant-now ctx e)]
     (when c (value-fits! e (long c) size))
     (if c
       (bytes! ctx (for [i (range size)] (bit-shift-right (long c) (* 8 i))))
@@ -637,16 +883,22 @@
 (defn align! [ctx ^long a fill ^long fsize max nops?]
   (let [sec (cur-sec ctx)]
     (when-not (and (pos? a) (zero? (bit-and a (dec a)))) (fail "alignment must be a power of 2"))
+    (when-let [f (:on-place *arch*)] (f ctx :align))
     (add-chunk! sec (new-chunk :align {:align a :fill (long (or fill 0)) :fsize fsize :max (if (and max (pos? (long max))) (long max) a)
-                                       :nops nops? :mode @(:mode ctx)}))
+                                       :nops nops? :mode @(:mode ctx) :after-data (contains? (:data-last @sec) (cur-sub sec))}))
     (ensure-align! sec a)))
+
+(defn- fill-value
+  "The value V a `.fill` repeats in SIZE bytes: its lowest four, the others zeros (GNU as's manual; llvm-mc's emitFill)."
+  ^long [^long v ^long size]
+  (if (> size 4) (bit-and v 0xffffffff) v))
 
 ;; emitFill: a fill fragment of its own (MCFillFragment), its count evaluated at the layout
 (defn fill! [ctx n ^long vsize v & [no-mapping?]]
-  (when-not no-mapping? (data-only! ctx))
+  (when-not no-mapping? (data-only! ctx :fill))
   (let [n (expr-now ctx n)]
     (visit-syms! ctx n)
-    (add-chunk! (cur-sec ctx) (new-chunk :fill {:count n :vsize vsize :value (long v) :size 0 :pos @(:pos ctx)}))))
+    (add-chunk! (cur-sec ctx) (new-chunk :fill {:count n :vsize vsize :value (fill-value v vsize) :size 0 :pos @(:pos ctx)}))))
 
 ;; emitValueToOffset (.org, ARS47 (a)): an org fragment (MCOrgFragment), its size the target's offset less its own at the layout,
 ;; its bytes the fill value's
@@ -657,12 +909,28 @@
 
 (defn code-section? [sec] (pos? (bit-and (long (:flags @sec)) elf/SHF_EXECINSTR)))
 
+(defn fill-entries!
+  "GNU as: each subsection of a section SEC of merged entries is filled up to a multiple of the greatest power of two in the entries' size (`aM`,8 with
+  9 bytes is 16 long); the section's own alignment is as it was. Whether SEC is one."
+  [ctx sec]
+  (let [m @sec e (long (or (:entsize m) 0)) a (bit-and e (- e))]
+    (when (and (pos? (bit-and (long (:flags m)) elf/SHF_MERGE)) (> a 1))
+      (doseq [sub (if (:subs m) (vec (keys (:subs m))) [0])]
+        (switch! ctx sec sub)
+        (align! ctx a 0 1 nil (code-section? sec)))
+      (swap! sec assoc :align (:align m))
+      true)))
+
 (defn emit-insn! [ctx f]
   ;; (with the arch's :mc-line-order its own :emit-insn! makes the line entry, after the mapping symbol and the operands'
   ;; symbols: RISCVELFStreamer::emitInstruction, MCStreamer::emitInstruction, then MCObjectStreamer's MCDwarfLineEntry::make)
+  (when-let [f (:before-insn *arch*)] (f ctx))
+  (when @(:lines ctx) (own-line! ctx))
   (when-not (:mc-line-order *arch*) (line-entry! ctx))
+  (when (:gas *arch*) (let [sec (cur-sec ctx)] (when (:line-before @sec) (swap! sec update :line-before dissoc (cur-sub sec)))))
   ;; MCObjectStreamer::emitInstruction: the section has instructions (Mach-O's S_ATTR_SOME_INSTRUCTIONS)
   (swap! (cur-sec ctx) assoc :has-insns true)
+  (when (:gas *arch*) (after-data! ctx false))
   ((:emit-insn! *arch*) ctx f))
 
 (defn type-of [t]
@@ -670,6 +938,7 @@
     (case (str/lower-case t)
       ("function" "stt_func") elf/STT_FUNC ("object" "stt_object") elf/STT_OBJECT ("tls_object" "stt_tls") elf/STT_TLS
       ("common" "stt_common") elf/STT_OBJECT ("notype" "stt_notype") elf/STT_NOTYPE ("gnu_indirect_function") 10
+      "gnu_unique_object" (if (:gas *arch*) elf/STT_OBJECT (unsupported :directive (str ".type " t)))
       (unsupported :directive (str ".type " t)))))
 
 (defn combine-type [t1 t2]
@@ -698,12 +967,19 @@
 (defn cfi! [ctx ^String h args]
   (let [cv (fn [e] (or (const-value (resolve-expr ctx e) @(:syms ctx)) (unsupported :cfi (str "." h " " (pr-str e)))))
         frame (fn [] (or @(:frame ctx) (fail (str "this directive must appear between .cfi_startproc and .cfi_endproc directives"))))
+        frame (fn [] (let [fr (frame)]
+                       (when-not (identical? (:sec @fr) (cur-sec ctx)) (fail (str "." h " in another section than its .cfi_startproc")))
+                       fr))
+        ;; (an offset that isn't a multiple of the data alignment lost its rest)
+        off-of! (fn [e] (let [v (long (cv e))]
+                                   (when-not (zero? (rem v (long (:data-align (:cie *arch*))))) (fail (str "register save offset not a multiple of " (abs (long (:data-align (:cie *arch*)))))))
+                                   v))
         insn! (fn [m] (let [fr (frame) n (tmp! ctx)] (label! ctx n) (swap! fr update :insns conj (assoc m :label n))))]
     (case h
       "cfi_startproc" (let [n (tmp! ctx) fr (atom {:insns [] :simple (= 'simple (first args)) :ra (:ra (:cie *arch*))})]
                         (when @(:frame ctx) (fail "starting new .cfi frame before finishing the previous one"))
                         (label! ctx n)
-                        (swap! fr assoc :begin n)
+                        (swap! fr assoc :begin n :sec (cur-sec ctx))
                         (.add ^java.util.ArrayList (:frames ctx) fr)
                         (vreset! (:frame ctx) fr))
       "cfi_endproc" (let [fr (frame) n (tmp! ctx)] (label! ctx n) (swap! fr assoc :end n) (vreset! (:frame ctx) nil))
@@ -711,19 +987,22 @@
       "cfi_def_cfa_offset" (insn! {:op :def-cfa-offset :off (cv (first args))})
       "cfi_adjust_cfa_offset" (insn! {:op :adjust-cfa-offset :off (cv (first args))})
       "cfi_def_cfa_register" (insn! {:op :def-cfa-register :reg (dwarf-reg ctx (first args))})
-      "cfi_offset" (insn! {:op :offset :reg (dwarf-reg ctx (first args)) :off (cv (second args))})
+      "cfi_offset" (insn! {:op :offset :reg (dwarf-reg ctx (first args)) :off (off-of! (second args))})
       "cfi_rel_offset" (insn! {:op :rel-offset :reg (dwarf-reg ctx (first args)) :off (cv (second args))})
-      "cfi_val_offset" (insn! {:op :val-offset :reg (dwarf-reg ctx (first args)) :off (cv (second args))})
+      "cfi_val_offset" (insn! {:op :val-offset :reg (dwarf-reg ctx (first args)) :off (off-of! (second args))})
       "cfi_restore" (doseq [r args] (insn! {:op :restore :reg (dwarf-reg ctx r)}))
       "cfi_undefined" (doseq [r args] (insn! {:op :undefined :reg (dwarf-reg ctx r)}))
       "cfi_same_value" (insn! {:op :same-value :reg (dwarf-reg ctx (first args))})
       "cfi_register" (insn! {:op :register :reg (dwarf-reg ctx (first args)) :reg2 (dwarf-reg ctx (second args))})
       "cfi_remember_state" (insn! {:op :remember})
-      "cfi_restore_state" (insn! {:op :restore-state})
+      "cfi_restore_state" (do (when (and (:gas *arch*) (not (> (count (filter #(= :remember (:op %)) (:insns @(frame)))) (count (filter #(= :restore-state (:op %)) (:insns @(frame)))))))
+                                (fail "CFI state restore without previous remember"))
+                              (insn! {:op :restore-state}))
       "cfi_escape" (insn! {:op :escape :bytes (mapv #(bit-and (long (cv %)) 0xff) args)})
       "cfi_gnu_args_size" (insn! {:op :args-size :off (cv (first args))})
-      "cfi_signal_frame" (swap! (frame) assoc :signal true)
-      "cfi_return_column" (swap! (frame) assoc :ra (dwarf-reg ctx (first args)))
+      ;; (GNU as advances to the place of these two, though the table says nothing there)
+      "cfi_signal_frame" (do (swap! (frame) assoc :signal true) (when (:gas *arch*) (insn! {:op :place})))
+      "cfi_return_column" (do (swap! (frame) assoc :ra (dwarf-reg ctx (first args))) (when (:gas *arch*) (insn! {:op :place})))
       ("cfi_personality" "cfi_lsda")
       (let [enc (long (cv (first args)))]
         (if (= enc 0xff)
@@ -761,17 +1040,34 @@
   (let [v (binding [*in-set* false *final-layout* false] (value ctx (list '- (symbol a) (symbol b)) 0))]
     (boolean (or (:add v) (:sub v)))))
 
+(declare emit-frames-in!)
+
 (defn emit-frames!
-  "MCDwarfFrameEmitter::emit for .eh_frame, after the layout of the code: the frames sorted by their CIE's key, a CIE for each
-  key, an FDE for each frame (FrameEmitterImpl's EmitCIE, EmitFDE, emitCFIInstruction; the advances encoded from the final
-  offsets, as the DwarfFrame fragments relax to)."
+  "The frames' tables, after the layout of the code: .eh_frame, and GNU as's .debug_frame where .cfi_sections names it (the kernel's
+  asm/dwarf2.h does, in files that may have no frame), always the second."
   [ctx]
   (let [frames (vec (filter #(:end @%) (:frames ctx)))
         ;; the format's compact unwind first (MCDwarfFrameEmitter::emit: Mach-O's __LD,__compact_unwind, x86-objs), which
         ;; gives the frames .eh_frame keeps (CanOmitDwarf's)
         frames (if-let [f (and (seq frames) (:compact-unwind! *fmt*))] (vec (f ctx frames)) frames)]
     (when (seq frames)
-      (let [sec (if-let [f (:eh-frame-section *fmt*)] (f ctx) (section! ctx ".eh_frame" (or (:eh-frame-type *arch*) 0x70000001) elf/SHF_ALLOC 0 nil false))
+      (let [ss (set (map sym-name @(:cfi-sections ctx)))]
+        (when-not (or (= ss #{".eh_frame"}) (and (:gas *arch*) (every? #{".eh_frame" ".debug_frame"} ss)))
+          (unsupported :cfi (str ".cfi_sections " (pr-str @(:cfi-sections ctx)))))
+        (when (ss ".eh_frame") (emit-frames-in! ctx frames true))
+        (when (ss ".debug_frame") (emit-frames-in! ctx frames false))))))
+
+(defn- emit-frames-in!
+  "MCDwarfFrameEmitter::emit for .eh_frame: the frames sorted by their CIE's key, a CIE for each
+  key, an FDE for each frame (FrameEmitterImpl's EmitCIE, EmitFDE, emitCFIInstruction; the advances encoded from the final
+  offsets, as the DwarfFrame fragments relax to). Without `eh?` .debug_frame, as GNU as writes it (measured, arm64's): a CIE's
+  id -1 and its augmentation empty or S, no personality and no LSDA, an FDE's CIE by its offset, relocated, its addresses whole,
+  each entry padded to an address's size."
+  [ctx frames eh?]
+  (do
+    (do
+      (let [sec (if-let [f (:eh-frame-section *fmt*)] (f ctx) (if eh? (section! ctx ".eh_frame" (or (:eh-frame-type *arch*) 0x70000001) elf/SHF_ALLOC 0 nil false) (section! ctx ".debug_frame" elf/SHT_PROGBITS 0 0 nil false)))
+            ptr (long (or (:code-ptr-size *arch*) 8))
             ;; MCObjectFileInfo's FDECFIEncoding: DW_EH_PE_pcrel | DW_EH_PE_sdata4, sdata8 (0x1c) under llvm-mc's --large-eh-encoding
             ;; or --large-code-model (judge-rest: AArch64's, `assemble`'s :large-eh; x86-64's large personality, LSDA and TType
             ;; encodings are not built, its checks never pass it): the CIE's augmentation data, the FDE's pc_begin and range in
@@ -806,18 +1102,25 @@
                            (out! (repeat size 0))))
             off-of (fn [n] (second (sym-offset ctx (symbol! ctx n) 0)))
             relaxed? (fn [a b] (and (:cfi-relax *arch*) (relaxed-diff? ctx a b)))
-            key (fn [fr] (let [m @fr] [(or (:personality m) "") (long (or (:pers-enc m) 0)) (long (or (:lsda-enc m) -1)) (boolean (:signal m))
+            key (fn [fr] (let [m (cond-> @fr (not eh?) (dissoc :personality :pers-enc :lsda-enc))] [(or (:personality m) "") (long (or (:pers-enc m) 0)) (long (or (:lsda-enc m) -1)) (boolean (:signal m))
                                        (boolean (:simple m)) (long (:ra m))]))
-            sorted (sort-by key (fn [a b] (compare a b)) frames)
+            ;; gas: the frames in the source's order
+            sorted (if (:gas *arch*) frames (sort-by key (fn [a b] (compare a b)) frames))
             cfa (volatile! 0)
+            saved (volatile! ())
+            ;; GNU as's form of a negative offset of the frame's address (DW_CFA_def_cfa_sf, DW_CFA_def_cfa_offset_sf), which the others' can't hold
+            below? (fn [v] (and (:gas *arch*) (neg? (long v))))
+            scaled (fn [v] (let [al (long (:data-align (:cie *arch*)))] (when-not (zero? (rem (long v) al)) (fail "CFA offset not a multiple of the data alignment")) (sleb (quot (long v) al))))
             insn-bytes (fn [i]
                          (let [{:keys [op reg reg2 off]} i]
                            (case op
-                             :def-cfa (do (vreset! cfa off) (concat [0x0c] (uleb reg) (uleb off)))
+                             :def-cfa (do (vreset! cfa off) (if (below? off) (concat [0x12] (uleb reg) (scaled off)) (concat [0x0c] (uleb reg) (uleb off))))
                              (:def-cfa-offset :adjust-cfa-offset)
-                             (do (vreset! cfa (if (= op :adjust-cfa-offset) (+ (long @cfa) (long off)) off)) (concat [0x0e] (uleb @cfa)))
+                             (do (vreset! cfa (if (= op :adjust-cfa-offset) (+ (long @cfa) (long off)) off)) (if (below? @cfa) (cons 0x13 (scaled @cfa)) (concat [0x0e] (uleb @cfa))))
                              :def-cfa-register (concat [0x0d] (uleb reg))
-                             (:offset :rel-offset) (let [o (quot (- (long off) (if (= op :rel-offset) (long @cfa) 0)) (long (:data-align (:cie *arch*))))]
+                             (:offset :rel-offset) (let [d (- (long off) (if (= op :rel-offset) (long @cfa) 0)) al (long (:data-align (:cie *arch*)))
+                                                         _ (when-not (zero? (rem d al)) (fail (str "register save offset not a multiple of " (abs al))))
+                                                         o (quot d al)]
                                                      (cond (neg? o) (concat [0x11] (uleb reg) (sleb o))
                                                            (< (long reg) 64) (concat [(+ 0x80 (long reg))] (uleb o))
                                                            :else (concat [0x05] (uleb reg) (uleb o))))
@@ -826,32 +1129,58 @@
                              :undefined (concat [0x07] (uleb reg))
                              :same-value (concat [0x08] (uleb reg))
                              :register (concat [0x09] (uleb reg) (uleb reg2))
-                             :remember [0x0a]
-                             :restore-state [0x0b]
+                             ;; (gas's .cfi_adjust_cfa_offset counts from the restored state's offset, MC's from the last one written: test/asm/gas/cfi.s)
+                             :remember (do (vswap! saved conj @cfa) [0x0a])
+                             :restore-state (do (when (and (:gas *arch*) (seq @saved)) (vreset! cfa (first @saved)) (vswap! saved rest)) [0x0b])
                              :escape (:bytes i)
+                             :place []
                              :args-size (concat [0x2e] (uleb off)))))
-            advance (fn [^long d] (cond (zero? d) [] (< d 64) [(bit-or 0x40 d)] (< d 256) [0x02 d]
+            advance (fn [^long d0] (let [ca (long (:code-align (:cie *arch*) 1)) _ (when-not (zero? (rem d0 ca)) (fail "a frame's place that is no multiple of an instruction's size")) d (quot d0 ca)]
+                      (cond (zero? d) [] (< d 64) [(bit-or 0x40 d)] (< d 256) [0x02 d]
                                         (< d 65536) [0x03 (bit-and d 0xff) (bit-shift-right d 8)]
-                                        :else (concat [0x04] (for [i (range 4)] (bit-and (bit-shift-right d (* 8 i)) 0xff)))))
-            n (count sorted)]
+                                        :else (concat [0x04] (for [i (range 4)] (bit-and (bit-shift-right d (* 8 i)) 0xff))))))
+            n (count sorted)
+            ;; gas's, measured by test/asm/gas/cfi.s's frames, one a question: a frame's instructions before its first advance (or remember,
+            ;; escape) are its CIE's, and a CIE serves each later frame of its key that starts with the same ones, the newest such CIE
+            first-insns (fn [m] (take-while (fn [i] (and (= (off-of (:label i)) (off-of (:begin m))) (not (#{:remember :escape :args-size} (:op i))))) (:insns m)))
+            plain (fn [is] (mapv #(dissoc % :label) is))
+            ;; a :place where the one before it stands is nothing
+            placed (fn [m] (if (some #(= :place (:op %)) (:insns m))
+                             (assoc m :insns (first (reduce (fn [[out at] i] (let [o (off-of (:label i))] [(if (and (= :place (:op i)) (= o at)) out (conj out i)) o]))
+                                                            [[] (off-of (:begin m))] (:insns m))))
+                             m))
+            cies (volatile! [])
+            cie-labels (volatile! {})
+            find-cie (fn [kk m] (some (fn [[k is start cfa1]]
+                                        (when (and (= k kk) (= is (take (count is) (plain (first-insns m)))))
+                                          [start (count is) cfa1]))
+                                      (rseq @cies)))]
         (here!)
+        (when-not eh? (pad! ptr))
         (loop [frs sorted last-key nil cie-start nil k 0]
           (when (seq frs)
-            (let [fr (first frs) m @fr kk (key fr)
-                  cie-start (if (and cie-start (= kk last-key))
-                              cie-start
+            (let [fr (first frs) m (placed @fr) kk (key fr)
+                  found (when (:gas *arch*) (find-cie kk m))
+                  cie-start (if (if (:gas *arch*) found (and cie-start (= kk last-key)))
+                              (if found (first found) cie-start)
                               ;; EmitCIE
                               (let [start (.size b)]
-                                (u32! 0) (u32! 0) (out! [1])
-                                (out! (string-bytes (str "z" (when (:personality m) "P") (when (:lsda m) "L") "R" (when (:signal m) "S"))))
-                                (out! [0]) (out! (uleb 1)) (out! (sleb (:data-align (:cie *arch*)))) (out! [(:ra m)])
-                                (out! (uleb (+ (if (:personality m) (+ 1 (enc-size (:pers-enc m))) 0) (if (:lsda m) 1 0) 1)))
-                                (when (:personality m) (out! [(:pers-enc m)]) (sym-value! (:personality m) (:pers-enc m) true))
-                                (when (:lsda m) (out! [(:lsda-enc m)]))
-                                (out! [fde-enc])
+                                (when-not eh? (vswap! cie-labels assoc start (here!)))
+                                (u32! 0) (u32! (if eh? 0 0xffffffff)) (out! [1])
+                                (out! (string-bytes (if eh? "z" "")))
+                                (out! (string-bytes (if-not eh? (if (:signal m) "S" "") (str (when (:personality m) "P") (when (:lsda m) "L") "R" (when (:signal m) "S")))))
+                                (out! [0]) (out! (uleb (:code-align (:cie *arch*) 1))) (out! (sleb (:data-align (:cie *arch*)))) (out! [(:ra m)])
+                                (when eh? (out! (uleb (+ (if (:personality m) (+ 1 (enc-size (:pers-enc m))) 0) (if (:lsda m) 1 0) 1))))
+                                (when (and eh? (:personality m)) (out! [(:pers-enc m)]) (sym-value! (:personality m) (:pers-enc m) true))
+                                (when (and eh? (:lsda m)) (out! [(:lsda-enc m)]))
+                                (when eh? (out! [fde-enc]))
                                 (vreset! cfa 0)
                                 (when-not (:simple m) (out! (:init (:cie *arch*))) (vreset! cfa (:cfa (:cie *arch*))))
-                                (pad! 4)
+                                (when (:gas *arch*)
+                                  (doseq [i (first-insns m)] (out! (insn-bytes i)))
+                                  (vswap! cies conj [kk (plain (first-insns m)) start @cfa]))
+                                (when eh? (when-let [f (:on-place *arch*)] (f ctx :align)))
+                                (pad! (if eh? 4 ptr))
                                 (set32! start (- (.size b) start 4))
                                 start))
                   init-cfa (if (:simple m) 0 (:cfa (:cie *arch*)))
@@ -859,19 +1188,23 @@
                   len-at (.size b)
                   _ (u32! 0)
                   fde-start (.size b)
-                  _ (u32! (- fde-start cie-start))
-                  _ (sym-value! (:begin m) fde-enc)
+                  _ (if eh?
+                      (u32! (- fde-start cie-start))
+                      (do (.add ^java.util.ArrayList (:fixups @ch) [(.size b) 4 (symbol (get @cie-labels cie-start)) nil false 0])
+                          (u32! 0)))
+                  _ (sym-value! (:begin m) (if eh? fde-enc (if (= ptr 4) 3 4)))
                   ;; (RV9, :cfi-relax: the range end less begin as a fixup, makeEndMinusStartExpr's emitAbsValue, resolved when it
                   ;; folds, else the arch's pair of relocations, RISC-V's ADD32/SUB32)
                   _ (if (:cfi-relax *arch*)
                       (let [size (enc-size fde-enc)]
                         (.add ^java.util.ArrayList (:fixups @ch) [(.size b) size (list '- (symbol (:end m)) (symbol (:begin m))) nil false 0])
                         (out! (repeat size 0)))
-                      (let [r (- (long (off-of (:end m))) (long (off-of (:begin m))))] (out! (for [i (range (enc-size fde-enc))] (bit-shift-right r (* 8 i))))))
-                  _ (out! (uleb (if (:lsda m) (enc-size (:lsda-enc m)) 0)))
-                  _ (when (:lsda m) (sym-value! (:lsda m) (:lsda-enc m)))
-                  _ (vreset! cfa init-cfa)
-                  _ (loop [is (:insns m) base (:begin m)]
+                      (let [r (- (long (off-of (:end m))) (long (off-of (:begin m))))] (out! (for [i (range (if eh? (enc-size fde-enc) ptr))] (bit-shift-right r (* 8 i))))))
+                  _ (when eh? (out! (uleb (if (:lsda m) (enc-size (:lsda-enc m)) 0))))
+                  _ (when (and eh? (:lsda m)) (sym-value! (:lsda m) (:lsda-enc m)))
+                  [_ in-cie cie-cfa] (when (:gas *arch*) (find-cie kk m))
+                  _ (vreset! cfa (or cie-cfa init-cfa))
+                  _ (loop [is (drop (or in-cie 0) (:insns m)) base (:begin m)]
                       (when (seq is)
                         (let [i (first is) d (- (long (off-of (:label i))) (long (off-of base)))]
                           (if (and (not (zero? d)) (relaxed? (:label i) base))
@@ -887,7 +1220,7 @@
                           (recur (rest is) (:label i)))))
                   ;; (the last FDE padded to the code pointer's size, MCAsmInfo::getCodePointerSize: 8, or the arch's
                   ;; :code-ptr-size, RV9: RISC-V's 4 on RV32)
-                  _ (pad! (if (= (inc k) n) (long (or (:code-ptr-size *arch*) 8)) (enc-size fde-enc)))]
+                  _ (pad! (if (or (not eh?) (= (inc k) n)) ptr (enc-size fde-enc)))]
               (set32! len-at (- (.size b) fde-start))
               (recur (rest frs) kk cie-start (inc k)))))))))
 
@@ -927,11 +1260,34 @@
         end (long (loop [e end0] (if (and (pos? e) (or (nil? rd) (> e (long rd))) (path-sep? (.charAt p (dec e)))) (recur (dec e)) e)))]
     (if (and rd (= end (long rd)) (not was-sep)) (subs p 0 (inc (long rd))) (subs p 0 end))))
 
+(defn- dwarf-file-gas!
+  "GNU as's `.file N \"NAME\"` and `.file 0 \"DIR\" \"NAME\"` (measured): NAME's directory is all before its last `/`, `/x.c` has none; file 0's
+  DIR is the directory 0 of a line table of version 5, which a file in that directory names too."
+  [ctx n ss]
+  (own-lines-off! ctx)
+  (when (neg? (long n)) (fail "file number less than one"))
+  (let [[d nm] (if (= 2 (count ss)) ss [nil (first ss)])
+        ^java.util.ArrayList dirs (:dwarf-dirs ctx)
+        ^java.util.TreeMap fs (:dwarf-files ctx)
+        ^String nm nm
+        _ (when (and (= 0 n) (not (.containsKey fs 0)) (pos? (.size fs))) (unsupported :debug-line ".file 0 after another file"))
+        _ (when (and (= 0 n) d) (vreset! (:dwarf-dir0 ctx) d))
+        i (.lastIndexOf nm "/")
+        [d nm] (cond (and d (not= 0 n)) [d nm]
+                     (pos? i) [(subs nm 0 i) (subs nm (inc i))]
+                     :else [nil nm])
+        di (cond (or (nil? d) (= d @(:dwarf-dir0 ctx))) 0
+                 :else (let [k (.indexOf dirs d)] (if (neg? k) (do (.add dirs d) (.size dirs)) (inc k))))]
+    (when-let [old (.get fs n)] (when-not (= old [di nm]) (fail (str "file number " n " already allocated"))))
+    (.put fs n [di nm])))
+
 (defn dwarf-file!
   "`.file N \"NAME\"` or `.file N \"DIR\" \"NAME\"` (AsmParser::parseDirectiveFile, MCDwarfLineTableHeader::tryGetFile at
   DWARF 4, llvm-mc's default): a NAME with a directory and no DIR split into both, the directory numbered from 1 in the order
   met (0: none), file N recorded; the same file again is allowed, another one under N an error."
   [ctx [n & ss]]
+  (if (:gas *arch*)
+    (dwarf-file-gas! ctx n ss)
   (let [[d nm] (if (= 2 (count ss)) ss ["" (first ss)])
         ^String nm nm ^String d d
         ;; tryGetFile: filename and parent_path (`/x.c`: the directory `/`; review 1111 (7))
@@ -944,9 +1300,9 @@
         ^java.util.TreeMap fs (:dwarf-files ctx)]
     (when (< (long n) 1) (unsupported :debug-line (str ".file " n " (DWARF 5's root file)")))
     (when-let [old (.get fs n)] (when-not (= old [di nm]) (fail "file number already allocated")))
-    (.put fs n [di nm])))
+    (.put fs n [di nm]))))
 
-(declare chunk-size)
+(declare chunk-size code-section? binding-of symver! weakref!)
 (defn line-addr-bytes
   "MCDwarfLineAddr::encode at DWARF 4's parameters (line base -5, line range 14, opcode base 13, minimum instruction length
   1): a line delta and an address delta as a special opcode, DW_LNS_const_add_pc and one, or DW_LNS_advance_line,
@@ -995,6 +1351,223 @@
     (swap! (symbol! ctx n) assoc :chunk c :off 0)
     n))
 
+(defn- address-size "An address's bytes in the object." ^long [] (quot (long (or (:elf-class *arch*) 64)) 8))
+
+(defn- emit-gas-info!
+  "The .debug_info GNU as makes for line entries whose file has none (measured by its arm64 one): a unit of the first file, the sections
+  that have entries, and a subprogram for each defined function with a size, in the symbols' order; beside it .debug_abbrev,
+  .debug_aranges, .debug_str and, for more sections than one, their ranges. SECS: the sections' numbers in their entries' order."
+  [ctx secs]
+  (let [{:keys [version dir]} @(:as-debug ctx)
+        ^java.util.TreeMap fs (:dwarf-files ctx) ^java.util.ArrayList dirs (:dwarf-dirs ctx)
+        v (long (if (.containsKey fs 0) 5 (or version 3)))
+        psz (address-size)
+        ;; (each section's bytes: numbers, and [:ref SIZE EXPR])
+        le (fn [^long n ^long k] (for [i (range k)] (bit-and (bit-shift-right n (* 8 i)) 0xff)))
+        size-of (fn [items] (reduce (fn [^long a x] (+ a (if (vector? x) (long (second x)) 1))) 0 items))
+        sec-ref (fn [nm] (let [i (some #(when (= nm (:name @%)) (:index @%)) (:sections ctx))] (symbol (sec-key ctx i))))
+        put (fn [items]
+              (let [ch (do (data! ctx) (cur-data! ctx)) ^java.util.ArrayList b (:bytes @ch)]
+                (doseq [x items]
+                  (if (vector? x)
+                    (do (.add ^java.util.ArrayList (:fixups @ch) [(.size b) (second x) (nth x 2) nil false 0]) (dotimes [_ (second x)] (.add b 0)))
+                    (.add b (bit-and (long x) 0xff))))))
+        code (vec (for [i secs] [(symbol (sec-key ctx i)) (reduce + (map chunk-size (:chunks @(.get ^java.util.ArrayList (:sections ctx) (int i)))))]))
+        many? (> (count code) 1)
+        [di nm] (.get fs (if (.containsKey fs 0) 0 1))
+        funs (vec (for [n (:order ctx)
+                        :let [s (symbol! ctx n) m @s]
+                        :when (and (not (reg-value? (:var m))) (contains? #{elf/STT_FUNC 10} (merged-type ctx m)) (not (:common m)) (sym-offset ctx s 0))
+                        :let [z (when-let [e (or (:size-expr m) (base-size ctx m))] (:c (value ctx e 0)))]
+                        :when (and z (not (zero? (long z))))]
+                    {:name (:name m) :key n :size (long z) :external (if (= elf/STB_GLOBAL (binding-of ctx s)) 1 0)}))
+        external? (some #(= 1 (:external %)) funs)
+        ;; (from version 4 on a flag that is there says it, where all are external)
+        present? (and (>= v 4) (seq funs) (every? #(= 1 (:external %)) funs))
+        strs (into [(if (zero? (long di)) nm (str (.get dirs (dec (int di))) "/" nm)) (or dir ".") "GNU AS 2.45.1"] (map :name funs))
+        str-at (vec (reductions + 0 (map #(inc (count (string-bytes %))) strs)))
+        off (if (>= v 4) 0x17 0x06) high (if (>= v 4) 0x0f 0x01)
+        range-of (fn [sym ^long z] (concat [[:ref psz sym]] (if (>= v 4) (uleb z) [[:ref psz (list '+ sym z)]])))
+        mk (fn [nm type flags ent align items]
+             (let [sec (section! ctx nm type flags ent nil false)]
+               (when (pos? (long (reduce + 0 (map chunk-size (:chunks @sec)))))
+                 (unsupported :debug-info (str "a " nm " of the file's own beside line entries and no .debug_info")))
+               (put items) (swap! sec assoc :align align)))
+        strp (fn [i] [:str 4 i])
+        body (fn [^long type-at]
+               (concat (if (= v 5) (concat (le 5 2) [1 psz] [[:sec 4 ".debug_abbrev"]]) (concat (le v 2) [[:sec 4 ".debug_abbrev"]] [psz]))
+                       [1 [:sec 4 ".debug_line"]]
+                       (if many? [[:ranges 4]] (apply range-of (first code)))
+                       (map strp [0 1 2]) (le 0x8001 2)
+                       (when (seq funs)
+                         (concat (mapcat (fn [i f] (concat [2 (strp (+ 3 (long i)))] (when (and external? (not present?)) [(:external f)]) (uleb type-at) (range-of (symbol (:key f)) (:size f))))
+                                         (range) funs)
+                                 [3 0]))))
+        ;; (the type's own offset stands in each subprogram: its bytes until they no longer move it)
+        type-at (loop [t 0] (let [n (+ 4 (- (long (size-of (body t))) 2))] (if (= n t) t (recur n))))
+        info (body type-at)]
+    ;; the sections, then what they refer to
+    (let [names [".debug_info" ".debug_abbrev" ".debug_aranges" ".debug_str"]
+          ranges (if (= v 5) ".debug_rnglists" ".debug_ranges")
+          total (reduce + (map second code))
+          str-base (volatile! nil)
+          fix (fn [items] (map (fn [x] (if (vector? x)
+                                         (case (first x)
+                                           :ref x
+                                           :sec [:ref 4 (sec-ref (nth x 2))]
+                                           :str [:ref 4 (list '+ (sec-ref ".debug_str") (nth str-at (nth x 2)))]
+                                           :ranges [:ref 4 (list '+ (sec-ref ranges) (if (= v 5) 12 0))])
+                                         x))
+                               items))]
+      (doseq [n (cond-> names many? (conj ranges))]
+        (mk n elf/SHT_PROGBITS (if (= n ".debug_str") (bit-or elf/SHF_MERGE elf/SHF_STRINGS) 0) (if (= n ".debug_str") 1 0)
+            (if (contains? #{".debug_aranges" ".debug_ranges"} n) (* 2 psz) 1) []))
+      (doseq [n [".debug_info" ".debug_abbrev" ".debug_line" ".debug_line_str" ranges ".debug_str"]]
+        (when (some #(= n (:name @%)) (:sections ctx))
+          ;; (the sections' symbols in the order GNU as first uses them)
+          (doto ^java.util.ArrayList (:order ctx) (.remove ^Object (name (sec-ref n))) (.add (name (sec-ref n))))))
+      (let [fill (fn [nm items] (section! ctx nm nil nil nil nil false) (put items))]
+        (fill ".debug_info" (concat (le (size-of info) 4) (fix info)))
+        (fill ".debug_abbrev"
+              (concat [1 0x11 (if (seq funs) 1 0) 0x10 off] (if many? [0x55 off] [0x11 1 0x12 high]) [0x03 0x0e 0x1b 0x0e 0x25 0x0e 0x13 0x05 0 0]
+                      (when (seq funs) (concat [2 0x2e 0 0x03 0x0e] (when external? [0x3f (if present? 0x19 0x0c)]) [0x49 0x15 0x11 1 0x12 high 0 0 3 0x3b 0 0 0]))
+                      [0]))
+        (fill ".debug_aranges"
+              (let [head (concat (le 2 2) (fix [[:sec 4 ".debug_info"]]) [psz 0])
+                    pad (mod (- (+ 4 (long (size-of head)))) (* 2 psz))
+                    rest (concat head (repeat pad 0) (mapcat (fn [[s z]] (concat [[:ref psz s]] (le z psz))) code) (repeat (* 2 psz) 0))]
+                (concat (le (size-of rest) 4) rest)))
+        (fill ".debug_str" (mapcat #(concat (string-bytes %) [0]) strs))
+        (when many?
+          (fill ranges
+                (if (= v 5)
+                  (let [rest (concat (le 5 2) [psz 0] (le 0 4) (mapcat (fn [[s z]] (concat [7 [:ref psz s]] (uleb z))) code) [0])]
+                    (concat (le (size-of rest) 4) rest))
+                  (concat (repeat psz 0xff) (repeat psz 0)
+                          (mapcat (fn [[s z]] [[:ref psz s] [:ref psz (list '+ s z)]]) code) (repeat (* 2 psz) 0)))))))))
+
+(defn- pop-drops-loc?
+  "Whether .popsection, back to the subsection SUB of the section S, drops a .loc no instruction has taken yet: LLVM's does when the place changes, GNU as's never."
+  [ctx s sub]
+  (not (or (:gas *arch*) (and (identical? s (cur-sec ctx)) (= sub (cur-sub (cur-sec ctx)))))))
+
+(defn- ident-last
+  "The symbols in their order; where every section has one (GNU as for AArch64), that of the section only .ident made is the last."
+  [ctx]
+  (let [ks (when (:section-symbols *arch*) (set (keep #(when (:by-ident @%) (:sym-key @%)) (:sections ctx))))]
+    (if (seq ks) (concat (remove ks (:order ctx)) ks) (:order ctx))))
+
+(defn- moved-on?
+  "Whether GNU as knows, as it reads the row E, that it stands behind the row P of the same subsection: by the bytes from P to the first thing between them whose size
+  comes later (a padding, a room, a jump that may grow, of which one byte is sure), or by those from the last such to E. The others don't count: asked with 2,057
+  sequences for AArch64, 1,111 for x86-64."
+  [ctx p e]
+  (let [at (fn [l] (let [m @(symbol! ctx l)] [(:chunk m) (long (:off m))])) [pc po] (at p) [ec eo] (at (:label e))]
+    (if (identical? pc ec) (> (long eo) (long po))
+        (let [^java.util.ArrayList cs (:chunks @(.get ^java.util.ArrayList (:sections ctx) (int (:sec @pc)))) i (.indexOf cs pc) j (.indexOf cs ec)
+              sure (fn [k step end n] ; the data from the chunk K on, as far as the first that isn't
+                     (loop [k (long k) n (long n)]
+                       (if (= k (long end)) [n true]
+                           (let [c (.get cs k)] (case (:kind @c) :data (recur (+ k (long step)) (+ n (chunk-size c))) :relax [(if (pos? (long step)) (inc n) n) false] [n false])))))
+              [n whole] (sure (inc i) 1 j (- (chunk-size pc) (long po)))]
+          (or (pos? (long n)) (pos? (long eo)) (and (not whole) (pos? (long (first (sure (dec j) -1 i 0))))))))))
+
+(defn- emit-gas-line!
+  "GNU as's .debug_line, after the layout of the code (measured by its arm64 one, test/asm/limits_check.ae): written when a .loc made an
+  entry or the file has a section of that name, which must be empty; version 5 with a file 0, its directories and files by their
+  offsets in .debug_line_str, or what -gdwarf-N says (5 with no file 0: file 1 again, in the run's directory), else 3; a sequence for each section, its entries by their subsections, the rows as
+  MCDwarfLineAddr's, one whose view is made 0 by its address again."
+  [ctx]
+  (let [^java.util.TreeMap fs (:dwarf-files ctx) ^java.util.LinkedHashMap secs (:line-secs ctx)
+        sized (fn [nm] (some #(when (= nm (:name @%)) (reduce + (map chunk-size (:chunks @%)))) (:sections ctx)))
+        named (sized ".debug_line") info? (pos? (long (or (sized ".debug_info") 0)))]
+    ;; (one with no file at all beside a .debug_info, unless the file has its own)
+    (when (or (and (pos? (.size fs)) (or named info? (pos? (.size secs)))) (and info? (zero? (long (or named 0)))))
+      (when (pos? (long (or named 0))) (fail "duplicate .debug_line sections"))
+      (let [{:keys [version dir]} @(:as-debug ctx)
+            v5? (or (.containsKey fs 0) (= 5 version))
+            v (if v5? 5 (or version 3))
+            psz (address-size)
+            ;; (the advances are counted in instructions: AArch64's 4 bytes; the end's rounded down)
+            unit (long (:insn-unit *arch* 1))
+            units (fn [^long d end?] (when-not (or end? (zero? (rem d unit))) (fail "a line's place that is no multiple of an instruction's size")) (quot d unit))
+            top (long (or (last (keys fs)) 0))
+            _ (doseq [i (range 1 (inc top))] (when-not (.containsKey fs i) (fail (str "unassigned file number " i))))
+            files (cond->> (vals fs) (and v5? (not (.containsKey fs 0))) (cons (.get fs 1)))
+            dirs (vec (:dwarf-dirs ctx))
+            u32 (fn [^long v] (for [i (range 4)] (bit-and (bit-shift-right v (* 8 i)) 0xff)))
+            put! (fn [ch bs] (let [^java.util.ArrayList b (:bytes @ch)] (doseq [v bs] (.add b (bit-and (long v) 0xff)))))
+            line-sec (section! ctx ".debug_line" elf/SHT_PROGBITS 0 0 nil false)
+            _ (data! ctx)
+            ch (cur-data! ctx)
+            ^java.util.ArrayList b (:bytes @ch)
+            base (.size b)
+            out! (fn [bs] (put! ch bs))
+            off-of (fn [n] (second (sym-offset ctx (symbol! ctx n) 0)))
+            strs (volatile! [])
+            str! (fn [s] (vswap! strs conj [(.size b) s]) (out! (u32 0)))]
+        (out! (u32 0))
+        (out! (if v5? [5 0 psz 0] [v 0]))
+        (let [len-at (.size b)]
+          (out! (u32 0))
+          (out! (cons unit (if (>= (long v) 4) [1 1 0xfb 14 13] [1 0xfb 14 13])))
+          (out! [0 1 1 1 1 0 0 0 1 0 0 1])
+          (if v5?
+            (do (out! [1 1 0x1f]) (out! (uleb (inc (count dirs)))) (str! (or @(:dwarf-dir0 ctx) dir ".")) (doseq [d dirs] (str! d))
+                (out! [2 1 0x1f 2 0x0f]) (out! (uleb (count files)))
+                ;; (file 1's name again is the same string)
+                (doseq [[i [di nm]] (map-indexed vector files)]
+                  (if (and (= 1 i) (not (.containsKey fs 0))) (do (vswap! strs conj [(.size b) :before]) (out! (u32 0))) (str! nm))
+                  (out! (uleb di))))
+            (do (doseq [d dirs] (out! (concat (string-bytes d) [0]))) (out! [0])
+                (doseq [[di nm] (vals fs)] (out! (concat (string-bytes nm) [0] (uleb di) [0 0]))) (out! [0])))
+          (let [n (- (.size b) len-at 4)] (dotimes [i 4] (.set b (+ len-at i) (bit-and (bit-shift-right n (* 8 i)) 0xff)))))
+        (doseq [[si es] secs]
+          (let [end (reduce + (map chunk-size (:chunks @(.get ^java.util.ArrayList (:sections ctx) (long si)))))]
+            (loop [es (seq (sort-by :sub es)) file 1 last-line 1 col 0 flags 1 isa 0 prev nil]
+              (if-let [e (first es)]
+                (let [fl (long (:flags e)) ld (- (long (:line e)) last-line)]
+                  (when (and (= 0 (:view e)) (not (zero? (view-number ctx e)))) (fail "view number mismatch"))
+                  (when (not= file (long (:file e))) (out! (concat [0x04] (uleb (:file e)))))
+                  (when (not= col (long (:col e))) (out! (concat [0x05] (uleb (:col e)))))
+                  (when-not (zero? (long (:disc e)))
+                    (out! (concat [0x00] (uleb (inc (count (uleb (:disc e))))) [0x04] (uleb (:disc e)))))
+                  (when (not= isa (long (:isa e))) (out! (concat [0x0c] (uleb (:isa e)))))
+                  (when (odd? (bit-xor fl flags)) (out! [0x06]))
+                  (when (pos? (bit-and fl 2)) (out! [0x07]))
+                  (when (pos? (bit-and fl 4)) (out! [0x0a]))
+                  (when (pos? (bit-and fl 8)) (out! [0x0b]))
+                  (if (and prev (or (not (:reset e)) (moved-on? ctx prev e)))
+                    (out! (line-addr-bytes ld (units (- (long (off-of (:label e))) (long (off-of prev))) false)))
+                    (do (out! [0x00 (inc psz) 0x02])
+                        (register! ctx (:label e))
+                        (.add ^java.util.ArrayList (:fixups @ch) [(.size b) psz (symbol (:label e)) nil false 0])
+                        (out! (repeat psz 0))
+                        (out! (line-addr-bytes ld 0))))
+                  (recur (next es) (long (:file e)) (long (:line e)) (long (:col e)) fl (long (:isa e)) (:label e)))
+                (when prev (out! (line-addr-bytes :end (units (- (long end) (long (off-of prev))) true))))))))
+        (let [len (- (.size b) base 4)]
+          (dotimes [i 4] (.set b (+ base i) (bit-and (bit-shift-right len (* 8 i)) 0xff))))
+        ;; .debug_line_str's strings after the file's own, one each
+        (when (seq @strs)
+          (let [sec (section! ctx ".debug_line_str" elf/SHT_PROGBITS (bit-or elf/SHF_MERGE elf/SHF_STRINGS) 1 nil false)
+                n (reduce + (map chunk-size (:chunks @sec)))]
+            ;; (gcc's own strings before them, laid out already)
+            (data! ctx)
+            (add-chunk! sec (data-chunk))
+            (swap! (cur-data! ctx) assoc :offset n))
+          (let [before (volatile! nil)]
+            (doseq [[at s] @strs]
+              (when-not (= s :before)
+                (let [n (tmp! ctx)]
+                  (label! ctx n)
+                  (register! ctx n)
+                  (put! (cur-data! ctx) (concat (string-bytes s) [0]))
+                  (vreset! before n)))
+              (.add ^java.util.ArrayList (:fixups @ch) [at 4 (symbol @before) nil false 0]))
+            ;; (the relocations by their places)
+            (.sort ^java.util.ArrayList (:fixups @ch) (reify java.util.Comparator (compare [_ a b] (Long/compare (long (first a)) (long (first b))))))))))))
+
 (defn emit-debug-line!
   "MCDwarfLineTable::emit at DWARF 4 (MCDwarfLineTableHeader::Emit, emitOne, MCObjectStreamer's emitDwarfAdvanceLineAddr and
   emitDwarfLineEndEntry), after the layout of the code: when a .file N made the table, .debug_line with its header (the
@@ -1005,6 +1578,12 @@
   as the Dwarf fragments relax to); DW_LNE_end_sequence at the section's end."
   [ctx]
   (let [^java.util.TreeMap fs (:dwarf-files ctx)]
+    (if (:gas *arch*)
+      (let [ks (vec (keys (:line-secs ctx)))
+            info? (some #(and (= ".debug_info" (:name @%)) (pos? (long (reduce + 0 (map chunk-size (:chunks @%)))))) (:sections ctx))]
+        (own-files! ctx)
+        (emit-gas-line! ctx)
+        (when (and (seq ks) (not info?)) (emit-gas-info! ctx ks)))
     (when (pos? (.size fs))
       (when-not (= (vec (keys fs)) (vec (range 1 (inc (.size fs))))) (unsupported :debug-line "a file number left unassigned"))
       (if-let [f (:debug-section *fmt*)] (f ctx "debug_line") (section! ctx ".debug_line" elf/SHT_PROGBITS 0 0 nil false))
@@ -1061,7 +1640,7 @@
                          (if (odd? (bit-xor (long (:flags e)) flags)) (long (:flags e)) flags) (long (:isa e)) (:label e)))
                 (when prev (advance! :end (or end-label "") prev (- (long end) (long (off-of prev)))))))))
         (let [len (- (.size b) base 4)]
-          (dotimes [i 4] (.set b (+ base i) (bit-and (bit-shift-right len (* 8 i)) 0xff))))))))
+          (dotimes [i 4] (.set b (+ base i) (bit-and (bit-shift-right len (* 8 i)) 0xff)))))))))
 
 (defn loc!
   "`.loc FILE [LINE [COLUMN]] [OPTION...]` (AsmParser::parseDirectiveLoc, MCObjectStreamer::emitDwarfLocDirective; AX12): a .loc
@@ -1072,16 +1651,18 @@
         cv (fn [e] (let [e (resolve-expr ctx e)] (or (const-value e @(:syms ctx)) (unsupported :debug-line (str ".loc " (pr-str a))))))]
     (when-not (integer? n) (unsupported :debug-line (str ".loc " (pr-str a))))
     ;; at the file number's token (parseDirectiveLoc's Loc; review 1111 (1))
-    (when (< (long n) 1) (fail "file number less than one in '.loc' directive" :first-operand))
+    (when (< (long n) (if (and (:gas *arch*) (.containsKey ^java.util.TreeMap (:dwarf-files ctx) 0)) 0 1)) (fail "file number less than one in '.loc' directive" :first-operand))
     (when-not (.containsKey ^java.util.TreeMap (:dwarf-files ctx) n) (fail "unassigned file number in '.loc' directive" :first-operand))
     (let [[line more] (if (integer? (first more)) [(first more) (rest more)] [0 more])
-          [col more] (if (integer? (first more)) [(first more) (rest more)] [0 more])
+          ;; (GNU as's column stays the last one's where none is written)
+          [col more] (if (integer? (first more)) [(first more) (rest more)] [(if (:gas *arch*) (:col @(:dwarf-loc ctx)) 0) more])
           _ (when (neg? (long line)) (fail "line number less than zero in '.loc' directive"))
           _ (when (neg? (long col)) (fail "column position less than zero in '.loc' directive"))
-          m (loop [os more m {:file n :line line :col col :flags (bit-and (long (:flags @(:dwarf-loc ctx))) 1) :isa 0 :disc 0}]
+          m (loop [os more m {:file n :line line :col col :flags (bit-and (long (:flags @(:dwarf-loc ctx))) 1) :isa (if (:gas *arch*) (:isa @(:dwarf-loc ctx)) 0) :disc 0}]
               (if (empty? os)
                 m
-                (let [o (first os) on (when (symbol? o) (name o))]
+                (let [o (first os) on (cond (symbol? o) (name o) (= '(- view 0) o) "view-0")
+                      on (if (and (#{"view" "view-0"} on) (not (:gas *arch*))) "?" on)]
                   (case on
                     "basic_block" (recur (rest os) (update m :flags bit-or 2))
                     "prologue_end" (recur (rest os) (update m :flags bit-or 4))
@@ -1093,10 +1674,20 @@
                                   (fail "is_stmt value not 0 or 1")))
                     "isa" (let [v (cv (second os))] (when (neg? (long v)) (fail "isa number less than zero")) (recur (drop 2 os) (assoc m :isa v)))
                     "discriminator" (recur (drop 2 os) (assoc m :disc (cv (second os))))
+                    ;; GNU as's view: a symbol to hold the entry's, 0 where it must be 0, -0 where it is made 0
+                    "view-0" (recur (rest os) (assoc m :view 0 :reset true))
+                    "view" (let [v (second os)]
+                             (cond (= 0 v) (recur (drop 2 os) (assoc m :view 0))
+                                   (symbol? v) (recur (drop 2 os) (assoc m :view (name v)))
+                                   :else (fail "numeric view can only be asserted to zero")))
                     (if on (fail "unknown sub-directive in '.loc' directive") (fail "unexpected token in '.loc' directive"))))))]
+      (own-lines-off! ctx)
       (line-entry! ctx)
       (vreset! (:dwarf-loc ctx) m)
-      (vreset! (:loc-seen ctx) true))))
+      (vreset! (:loc-seen ctx) true)
+      ;; (one with a view stands where it is written, not at the next instruction)
+      (when (:view m)
+        (if (code-section? (cur-sec ctx)) (line-entry! ctx) (vreset! (:loc-seen ctx) false))))))
 
 (defn expr-text
   "A section's name read as an expression (`.note.GNU-stack` is (- .note.GNU stack)), as its tokens spell it (parseSectionName)."
@@ -1108,6 +1699,35 @@
         (and (seq? e) (= 2 (count e)) ('#{- +} (first e))) (str (first e) (expr-text (second e)))
         :else (unsupported :section-name (pr-str e))))
 
+(def ^:dynamic *include-dirs*
+  "Where `.incbin` looks for a file that is not found as it is written (the -I directories)."
+  [])
+
+(defn- incbin!
+  "AsmParser's processIncbinFile (kasm-1226): the file's bytes from SKIP, COUNT of them at most."
+  [ctx path skip n]
+  (when-not (string? path) (fail "expected string in '.incbin' directive"))
+  (when (neg? (long (or skip 0))) (fail "skip is negative"))
+  (let [f (first (filter #(.isFile ^java.io.File %)
+                         (cons (java.io.File. ^String path)
+                               (when-not (.startsWith ^String path "/") (map #(java.io.File. ^String % ^String path) *include-dirs*)))))]
+    (when-not f (fail (str "Could not find incbin file '" path "'")))
+    (when-not (and n (neg? (long n)))
+      (let [bs (java.nio.file.Files/readAllBytes (.toPath ^java.io.File f))
+            from (min (alength bs) (long (or skip 0)))
+            to (if n (min (alength bs) (+ from (long n))) (alength bs))]
+        (data! ctx)
+        (bytes! ctx (for [i (range from to)] (aget bs i)))))))
+
+(def ^:private most-args
+  "How many arguments a directive takes at most, for those that would drop another without a word."
+  (into {} (for [[n hs] {0 ["previous" "popsection" "cfi_endproc" "cfi_remember_state" "cfi_restore_state" "cfi_signal_frame"]
+                         1 ["text" "data" "bss" "subsection" "cfi_startproc" "cfi_def_cfa_offset" "cfi_adjust_cfa_offset" "cfi_def_cfa_register" "cfi_same_value"
+                            "cfi_return_column" "cfi_gnu_args_size"]
+                         2 ["skip" "space" "zero" "org" "size" "type" "cfi_def_cfa" "cfi_offset" "cfi_rel_offset" "cfi_val_offset" "cfi_register" "cfi_personality" "cfi_lsda"]
+                         3 ["align" "balign" "p2align" "balignw" "balignl" "p2alignw" "p2alignl" "fill" "comm" "lcomm" "incbin"]}
+                 h hs] [h n])))
+
 (defn directive! [ctx f]
   (if (and (= 'asm/directive (first f)) (string? (second f)))
     ;; the reader's generic form of a directive it does not name, (asm/directive "NAME" ARGS...): the directive NAME (queue 372:
@@ -1117,6 +1737,7 @@
         cv (fn [e] (let [e (resolve-expr ctx e)] (or (absolute ctx e) (unsupported :expression (str "." h " " (pr-str e))))))
         ;; the format's directives first (DarwinAsmParser's, COFFAsmParser's; x86-objs: COFF's .reloc names), then the arch's,
         ;; then the generic ones
+        _ (when-let [mx (and (nil? *fmt*) (most-args h))] (when (> (count args) (long mx)) (fail "junk at end of line")))
         own (if-let [d (:directive *fmt*)] (d ctx h args) :unhandled)
         own (if (= own :unhandled) (if-let [d (:directive *arch*)] (d ctx h args) :unhandled) own)
         ;; RV9: a subsection's number (MCStreamer::switchSection's evaluateAsAbsolute and its range), with the arch's :subsections
@@ -1142,27 +1763,46 @@
             [nm fl ty & more] args
             nm (expr-text nm)
             _ (when (= h "pushsection") (vswap! (:stack ctx) conj [(cur-sec ctx) @(:prev ctx) (cur-sub (cur-sec ctx)) @(:prev-sub ctx)]))
-            extra (when (string? fl)
+            extra (cond
+                    ;; (GNU as's flags by their number)
+                    (and (:gas *arch*) (string? fl) (re-matches #"0x[0-9a-fA-F]+|[0-9]+" fl)) (Long/decode fl)
+                    (string? fl)
                     (reduce (fn [a c] (bit-or (long a) (long (case c \a elf/SHF_ALLOC \x elf/SHF_EXECINSTR \w elf/SHF_WRITE
                                                                    \M elf/SHF_MERGE \S elf/SHF_STRINGS \T elf/SHF_TLS \G elf/SHF_GROUP
                                                                    \e 0x80000000 \o 0x80 \R 0x200000
                                                                    (unsupported :section-flag (str c))))))
                             0 fl))
-            flags (bit-or (long (default-flags nm)) (long (or extra 0)))
+            [type0 flags0] (default-of nm)
+            ;; (a name's own flags stand beside those written, fewer or not: both assemblers, measured)
+            flags (bit-or (long flags0) (long (or extra 0)))
             tname (when ty (cond (and (seq? ty) (#{'at 'pct} (first ty))) (str (second ty)) :else (str ty)))
             type (if tname
+                   (if (and (:gas *arch*) (re-matches #"[0-9]+" tname))
+                   (parse-long tname)
                    (case tname "progbits" elf/SHT_PROGBITS "nobits" elf/SHT_NOBITS "note" 7 "init_array" 14 "fini_array" 15
-                         "preinit_array" 16 "unwind" 0x70000001 (unsupported :section-type tname))
-                   (default-type nm))
+                         "preinit_array" 16 "unwind" 0x70000001 (unsupported :section-type tname)))
+                   type0)
+            ;; (GNU as keeps the constructors' type: "ignoring incorrect section type for .init_array")
+            type (if (and (:gas *arch*) (contains? #{14 15 16} type0)) type0 type)
             merge? (pos? (bit-and flags elf/SHF_MERGE))
             group? (pos? (bit-and flags elf/SHF_GROUP))
-            [entsize more] (if merge? [(let [n (cv (first more))] ; (sh_entsize; sizes-1224)
+            [entsize more] (cond merge? [(let [n (cv (first more))] ; (sh_entsize; sizes-1224)
                                          (when-not (pos? (long n)) (fail "entry size must be positive"))
-                                         (when (> (long n) 0xffffffff) (fail "entry size must fit in 32 bits")) n) (rest more)] [0 more])
+                                         (when (> (long n) 0xffffffff) (fail "entry size must fit in 32 bits")) n) (rest more)]
+                             ;; GNU as: strings' entry size without M too, 1 if none is written; the arrays of addresses have one
+                             (and (:gas *arch*) (pos? (bit-and flags elf/SHF_STRINGS))) (if (integer? (first more)) [(long (first more)) (rest more)] [1 more])
+                             (and (:gas *arch*) (contains? #{14 15 16} type)) [(quot (long (or (:elf-class *arch*) 64)) 8) more]
+                             :else [0 more])
             [link-sym more] (if (pos? (bit-and flags 0x80)) [(sym-name (first more)) (rest more)] [nil more])
-            [group comdat] (if group? [(sym-name (first more)) (= 'comdat (second more))] [nil false])]
-        (when (some #{'unique} (map #(when (symbol? %) %) more)) (unsupported :section-unique (pr-str f)))
-        (let [sec (binding [*subsection* psub] (section! ctx nm type flags entsize group comdat))]
+            [group comdat more] (if group? [(sym-name (first more)) (= 'comdat (second more)) (if (= 'comdat (second more)) (nnext more) (next more))] [nil false more])
+            [unique more] (if (and (:gas *arch*) (= 'unique (first more)) (integer? (second more))) [(second more) (nnext more)] [nil more])]
+        (when (and (some #{'unique} (map #(when (symbol? %) %) more)) (not (and (:gas *arch*) (= 'unique (first more)) (integer? (second more))))) (unsupported :section-unique (pr-str f)))
+        (when-let [old (.get ^java.util.HashMap (:by-key ctx) (section-id nm group link-sym unique))]
+          (when-let [what (changed-section old (when tname type) (when (or extra tname) flags) (when merge? entsize))] (fail what)))
+        (when (seq more) (fail "junk at end of line"))
+        (when (and group (= group nm) (:gas *arch*)) (unsupported :directive (str ".section " nm ": a group named by its own section")))
+        ;; a section whose name has flags keeps them beside those written, without a word, as GNU as does (test/asm/gas/flags.s)
+        (let [sec (binding [*subsection* psub] (section! ctx nm type flags entsize group comdat (nth (section-id nm group link-sym unique) 2 nil)))]
           (when link-sym (swap! sec assoc :link-sym link-sym))
           sec))
       "previous" (when-let [p @(:prev ctx)] (switch! ctx p @(:prev-sub ctx)))
@@ -1172,7 +1812,7 @@
                        (vswap! (:stack ctx) pop)
                        ;; MCStreamer::popSection changes the section when it differs: a .loc seen is cleared (AX12); RV9: the
                        ;; pair, a subsection's too
-                       (when-not (and (identical? s (cur-sec ctx)) (= sub (cur-sub (cur-sec ctx)))) (vreset! (:loc-seen ctx) false))
+                       (when (pop-drops-loc? ctx s sub) (vreset! (:loc-seen ctx) false))
                        (when (and s (:subsections *arch*) (not (and (identical? s (cur-sec ctx)) (= sub (cur-sub s)))))
                          (enter-sub! s sub) (new-fragment! s 1))
                        (vreset! (:cur ctx) s) (vreset! (:prev ctx) p) (vreset! (:prev-sub ctx) (long (or psub 0)))))
@@ -1187,12 +1827,22 @@
       "local" (doseq [s args] (bind! ctx (sym-name s) elf/STB_LOCAL))
       ("hidden" "protected" "internal")
       (doseq [s args] (register! ctx (sym-name s)) (swap! (symbol! ctx (sym-name s)) assoc :vis ({"hidden" 2 "protected" 3 "internal" 1} h)))
-      "type" (let [[s t] args n (sym-name s)]
+      ;; (kasm-1226: the comma is optional, ELFAsmParser's parseDirectiveType and gas alike: `.type f STT_FUNC`,
+      ;; `.type f @function`, which reads as a name with a specifier)
+      "type" (let [[s t] (let [a (first args)]
+                           (cond (or (next args) (nil? a)) args
+                                 (and (vector? a) (= 2 (count a))) a
+                                 (and (seq? a) (= 'at (first a)) (= 3 (count a))) [(second a) (list 'at (nth a 2))]
+                                 :else (fail "expected STT_<TYPE_IN_UPPER_CASE>, '#<type>', '@<type>', '%<type>' or \"<type>\"")))
+                   n (sym-name s)]
                (let [ty (type-of t)]
                  ;; (MCELFStreamer::emitSymbolAttribute's MCSA_ELF_TypeIndFunction: markGnuAbi, 613's F4)
                  (when (= 10 (long ty)) (vreset! (:gnu-abi ctx) true))
-                 (register! ctx n) (swap! (symbol! ctx n) update :type #(combine-type % ty))))
-      "size" (let [[s e] args] (swap! (symbol! ctx (sym-name s)) assoc :size-expr (value-now ctx (expr-now ctx e))))
+                 ;; (GNU as's @gnu_unique_object: an object whose binding is STB_GNU_UNIQUE, whatever else binds it)
+                 (when (re-find #"gnu_unique_object" (str t)) (vreset! (:gnu-abi ctx) true) (swap! (symbol! ctx n) assoc :one-only true))
+                 (register! ctx n) (swap! (symbol! ctx n) update :type #(if (:gas *arch*) ty (combine-type % ty)))))
+      "size" (let [[s e] args] (when (:gas *arch*) (register! ctx (sym-name s)))
+               (swap! (symbol! ctx (sym-name s)) assoc :size-expr (value-now ctx (expr-now ctx e))))
       ("byte") (doseq [e args] (emit-value! ctx e 1))
       ("short" "value" "2byte" "word" "hword") (doseq [e args] (emit-value! ctx e 2))
       ("long" "int" "4byte") (doseq [e args] (emit-value! ctx e 4))
@@ -1207,20 +1857,45 @@
           (let [e (expr-now ctx e) _ (visit-syms! ctx e) c (const-value e @(:syms ctx))]
             (if c
               (do (data! ctx) (bytes! ctx (leb-bytes k (unchecked-long c) 1)))
-              (add-chunk! (cur-sec ctx) (new-chunk :leb {:leb k :e e :pos @(:pos ctx) :bytes [0]}))))))
+              (do (when (:gas *arch*) (after-data! ctx true))
+                  (when-let [f (:on-place *arch*)] (f ctx :data))
+                  (add-chunk! (cur-sec ctx) (new-chunk :leb {:leb k :e e :pos @(:pos ctx) :bytes [0]})))))))
       ;; asm-ordinary-1225: the alternate macro syntax, in force where a macro is used (expand-body, alt-args)
       ("altmacro" "noaltmacro") (do (when (seq args) (fail (str "unexpected token in '." h "' directive")))
                                     (vreset! (:alt ctx) (= h "altmacro")) nil)
       ;; `.ascii "a" "b"`, blanks alone between: the strings joined; .asciz and .string take none so, as in llvm-mc
       "ascii" (doseq [s args] (data! ctx) (bytes! ctx (mapcat string-bytes (if (vector? s) s [s]))))
+      ;; gcc 15's large arrays, in GNU as's reading (each string whole groups of four, `=` ends it)
+      "base64" (if-not (:gas *arch*)
+                 (unsupported :directive ".base64")
+                 (doseq [s args]
+                   (when-not (string? s) (fail "expected double quote enclosed string as argument to .base64 pseudo-op"))
+                   (when-let [c (re-find #"[^A-Za-z0-9+/=]" s)] (fail (str "invalid character '" c "' found inside .base64 string")))
+                   (when (= "" s) (fail ".base64 string terminated unexpectedly"))
+                   (when (re-find #"=[^=]" s) (fail "no base64 characters expected after '=' padding characters"))
+                   (when-not (zero? (rem (count s) 4)) (unsupported :directive (str ".base64 " (pr-str s) ": not whole groups of four")))
+                   (data! ctx)
+                   (bytes! ctx (.decode (java.util.Base64/getDecoder) ^String s))))
+      ;; GNU as's note of a version: its name, type 1, nothing described
+      "version" (if-not (:gas *arch*)
+                  (unsupported :directive ".version")
+                  (let [cur (cur-sec ctx) prev @(:prev ctx) psub @(:prev-sub ctx) bs (concat (string-bytes (first args)) [0])]
+                    (section! ctx ".note" 7 0 0 nil false)
+                    (data! ctx)
+                    (align! ctx 4 0 1 nil false)
+                    (bytes! ctx (concat [(count bs) 0 0 0 0 0 0 0 1 0 0 0] bs (repeat (mod (- (count bs)) 4) 0)))
+                    (vreset! (:cur ctx) cur) (vreset! (:prev ctx) prev) (vreset! (:prev-sub ctx) psub)))
       ("asciz" "string") (doseq [s args] (data! ctx) (bytes! ctx (concat (string-bytes s) [0])))
+      "incbin" (incbin! ctx (first args) (when (second args) (cv (second args))) (when (nth args 2 nil) (cv (nth args 2))))
       ("zero" "skip" "space") (let [[n v] args] (fill! ctx n 1 (if v (cv v) 0)))
       ;; ARS47 (a): parseDirectiveOrg, an org fragment (MCOrgFragment) whatever the target
       "org" (let [[t v] args] (data-only! ctx) (org! ctx t (if v (cv v) 0)))
-      "fill" (let [[n sz v] args sz (if sz (long (cv sz)) 1) v (if v (cv v) 0)]
+      "fill" (let [[n sz v] args
+                   ;; (`.fill 3,,2`: GNU as takes the size left out for 0)
+                   sz (cond sz (long (cv sz)) (and (:gas *arch*) (> (count args) 1)) 0 :else 1) v (if v (cv v) 0)]
                ;; (the arch's :fill-no-mapping, RISC-V's: `.fill` is MCStreamer::emitFill's three-operand form, which
                ;; RISCVELFStreamer does not override, no $d; `.zero` and `.space` its two-operand one, which it does)
-               (when-not (neg? sz) (fill! ctx n (min 8 sz) v (:fill-no-mapping *arch*))))
+               (when (pos? sz) (fill! ctx n (min 8 sz) v (:fill-no-mapping *arch*))))
       ("align" "balign" "p2align" "balignw" "balignl" "p2alignw" "p2alignl")
       (let [[a fl mx] args
             a (long (cv a))
@@ -1229,11 +1904,20 @@
             a (if (.startsWith h "p2") (bit-shift-left 1 a) (if (zero? a) 1 a))
             _ (when (and (zero? (bit-and a (unchecked-dec a))) (not (< 0 a 0x100000000))) (fail "alignment must be smaller than 2**32"))
             fsize (cond (.endsWith h "w") 2 (.endsWith h "l") 4 :else 1)]
-        (if (and (code-section? (cur-sec ctx)) (nil? fl))
+        (if (and (code-section? (cur-sec ctx))
+                 (or (nil? fl) (and (:nop-fill *arch*) (= 1 fsize) (= (:nop-fill *arch*) (bit-and 0xff (long (cv fl)))))))
           (align! ctx a 0 1 (when mx (cv mx)) true)
           (align! ctx a (when fl (cv fl)) fsize (when mx (cv mx)) false)))
-      ("comm" "lcomm")
-      (let [[s size al] args n (sym-name s) size (long (cv size)) al (if al (long (cv al)) 1) sym (symbol! ctx n)]
+      ("comm" "lcomm" "largecomm")
+      (let [_ (when (and (= h "largecomm") (not (and (:gas *arch*) (= 62 (:machine *arch*))))) (unsupported :directive ".largecomm"))
+            [s size al] args n (sym-name s) size (long (cv size)) sym (symbol! ctx n)
+            _ (when (and (:gas *arch*) (= h "lcomm") al) (fail "junk at end of line"))
+            ;; gas aligns by the size when none is written: a common symbol's power of 2 not below it, to 16; .lcomm's below, to 8
+            al (cond al (long (cv al))
+                     (not (:gas *arch*)) 1
+                     (= h "lcomm") (cond (>= size 8) 8 (>= size 4) 4 (>= size 2) 2 :else 1)
+                     (= elf/STB_LOCAL (:bind @sym)) 1
+                     :else (first (filter #(or (>= (long %) size) (= 16 (long %))) [1 2 4 8 16])))]
         ;; (parseDirectiveComm's checks, sizes-1224: a negative size and any alignment were taken)
         (when (neg? size) (fail "size must be non-negative"))
         (when-not (and (pos? al) (zero? (bit-and al (dec al)))) (fail "alignment must be a power of 2"))
@@ -1243,16 +1927,26 @@
         (when (= h "lcomm") (swap! sym assoc :bind elf/STB_LOCAL))
         (when-not (:bind @sym) (swap! sym assoc :bind elf/STB_GLOBAL))
         (swap! sym assoc :type elf/STT_OBJECT :size-expr size)
+        (when (and (= h "largecomm") (= elf/STB_LOCAL (:bind @sym))) (unsupported :directive ".largecomm of a local symbol"))
+        (when (= h "largecomm")
+          (swap! sym assoc :large true)
+          ;; (its section is made, though nothing is put there)
+          (let [cur (cur-sec ctx) sub (when cur (cur-sub cur)) prev @(:prev ctx) psub @(:prev-sub ctx)]
+            (section! ctx ".lbss" elf/SHT_NOBITS (bit-or elf/SHF_ALLOC elf/SHF_WRITE 0x10000000) 0 nil false)
+            (vreset! (:cur ctx) cur) (vreset! (:prev ctx) prev) (vreset! (:prev-sub ctx) psub)))
         (if (= elf/STB_LOCAL (:bind @sym))
-          (let [cur (cur-sec ctx) prev @(:prev ctx) psub @(:prev-sub ctx)]
-            (section! ctx ".bss" elf/SHT_NOBITS (bit-or elf/SHF_ALLOC elf/SHF_WRITE) 0 nil false)
+          (let [cur (cur-sec ctx) prev @(:prev ctx) psub @(:prev-sub ctx) csub (cur-sub cur)]
+            ;; (GNU as puts them in .bss's subsection 1, behind all that .bss itself holds: test/asm/gas/commons.s)
+            (binding [*subsection* (if (:gas *arch*) 1 0)] (section! ctx ".bss" elf/SHT_NOBITS (bit-or elf/SHF_ALLOC elf/SHF_WRITE) 0 nil false))
             (align! ctx al 0 1 nil false)
             (label! ctx n)
             (fill! ctx size 1 0)
             (vreset! (:cur ctx) cur) (vreset! (:prev ctx) prev) (vreset! (:prev-sub ctx) psub)
+            (when (and cur (:gas *arch*) (:subsections *arch*)) (enter-sub! cur csub))
             ;; (RV9: popSection's changeSection back, a new fragment)
             (when (and cur (:subsections *arch*)) (new-fragment! cur 1)))
-          (swap! sym assoc :common [size al])))
+          (do (when (common-clash? (:common @sym) [size al]) (fail (str "Symbol: " n " redeclared as different type") s))
+              (swap! sym assoc :common [size al]))))
       ;; (dropped-words-2-1224: `.equiv` is `.equ` of a symbol not defined before, an error when it is, a label or a
       ;; variable (AsmParser's parseDirectiveSet with allow_redef false, MCParserUtils::parseAssignmentExpression's "redefinition
       ;; of 'NAME'"; gas's `.equiv` likewise): it had been refused by name, `directive: .equiv`. Main's word of 2026-12-24, against
@@ -1266,7 +1960,7 @@
       ;; value yet, is llvm-mc 23.1.5's "cyclic dependency detected for symbol 'NAME'" (gas: "symbol definition loop
       ;; encountered"); an empty value, `.equiv a,`, is parsePrimaryExpr's "unknown token in expression", and a second one,
       ;; `.equiv a, 1, 2`, parseEOL's "expected newline": both had been taken. Built as main ruled, not ruled by the user.)
-      ("set" "equ" "=" "equiv")
+      ("set" "equ" "=" "equiv" "==")
       (if (and (= h "=") (= '(asm/dot) (first args)) (= 2 (count args)))
        ;; `. = . + 3` moves the place, as .org does (parseAssignment's emitValueToOffset)
        (do (data-only! ctx) (org! ctx (second args) 0))
@@ -1275,16 +1969,30 @@
                     (> (count args) 2) (fail "expected newline"))
             [s e0] args n (sym-name s) e0 (resolve-expr ctx (quoted-names e0)) e (value-now ctx e0) sym (symbol! ctx n)]
         (when (uses-sym? ctx e n) (fail (str "cyclic dependency detected for symbol '" n "'")))
-        (when (or (:equiv @sym) (and (= "equiv" h) (or (:chunk @sym) (some? (:var @sym))))) (fail (str "redefinition of '" n "'")))
+        (when (or (:equiv @sym) (and (#{"equiv" "=="} h) (or (:chunk @sym) (some? (:var @sym))))) (fail (str "redefinition of '" n "'")))
         (when (:chunk @sym) (fail "redefinition of a label"))
         ;; asm-ordinary-1225: assigned again, the symbol takes the table's last place; used before, it keeps its first value for
         ;; what is written already (:var), the table's is the last (:var-last), and resolve-expr gives the one of now
-        (when (some? (:var @sym))
+        (when (and (some? (:var @sym)) (not (:gas *arch*)))
           (let [^java.util.ArrayList o (:order ctx) c (canon-name ctx n)] (.remove o ^Object c) (.add o c)))
+        ;; (GNU as's table has the assigned name before those of its value)
+        (when (:gas *arch*)
+          (register! ctx n)
+          ;; (a name of the object's own that is all of the value, or all but a constant, is said something of)
+          (let [xs (when-not (reg-value? e0) (names-in e0))] (when (and (= 1 (count xs)) (not= "." (first xs))) (register! ctx (first xs)))))
         (let [used (:ref @sym)] (visit-syms! ctx e0) (register! ctx n) (when-not used (swap! sym dissoc :ref)))
+        ;; what was assigned this name while it had no value keeps the value it got first, not each later one
+        (when (some? (:var @sym)) (settle! ctx n))
+        (when-not (integer? e) (doseq [x (names-in e)] (vswap! (:waiting ctx) update x (fnil conj #{}) n)))
         (if (and (some? (:var @sym)) (:ref @sym))
           (do (vswap! (:again ctx) conj n) (swap! sym assoc :var-last e :var-pos @(:pos ctx)))
-          (swap! sym assoc :var e :var-pos @(:pos ctx) :equiv (= "equiv" h)))
+          (swap! sym assoc :var e :var-pos @(:pos ctx) :equiv (boolean (#{"equiv" "=="} h))))
+        ;; (kasm-1226: whether what it is assigned has its place already, for gas's calls: arbace.asm.amd64.obj/stands-local?)
+        (when (:gas *arch*)
+          (swap! sym assoc :placed (some? (try (sym-offset ctx sym 0) (catch arbace.lang.ExceptionInfo _ nil))))
+          ;; GNU as gives the name the type and the size its value's symbol has by now, if that stands defined; else what it has at the end
+          (when-let [b (and (:placed @sym) (base-of ctx @sym))]
+            (let [t (merged-type ctx @sym) z (or (:size-expr @b) (base-size ctx @b))] (swap! sym #(cond-> (assoc % :type t :taken true) z (assoc :size-expr z))))))
         (vswap! (:syms ctx) assoc n e)))
       "file" (cond (and (= 1 (count args)) (string? (first args)))
                    (.add ^java.util.ArrayList (:files ctx) [(first args) (.size ^java.util.ArrayList (:order ctx))])
@@ -1293,11 +2001,16 @@
                         (<= 2 (count (first args)) 3))
                    (dwarf-file! ctx (first args))
                    :else (unsupported :debug-line (str ".file " (pr-str args))))
+      ("symver" "weakref")
+      (do (when-not (:gas *arch*) (unsupported :directive (str "." h)))
+          (if (= h "symver") (symver! ctx (first args)) (weakref! ctx args)))
       "ident" (let [cur (cur-sec ctx) prev @(:prev ctx) psub @(:prev-sub ctx)
+                    named (.get ^java.util.HashMap (:by-key ctx) [".comment" nil])
                     sec (section! ctx ".comment" elf/SHT_PROGBITS (bit-or elf/SHF_MERGE elf/SHF_STRINGS) 1 nil false)]
+                (when-not named (swap! sec assoc :by-ident true))
                 (data! ctx)
                 (when-not (:seen-ident @sec) (bytes! ctx [0]) (swap! sec assoc :seen-ident true))
-                (bytes! ctx (concat (string-bytes (first args)) [0]))
+                (doseq [a (if (:gas *arch*) args (take 1 args))] (bytes! ctx (concat (string-bytes a) [0])))
                 (vreset! (:cur ctx) cur) (vreset! (:prev ctx) prev) (vreset! (:prev-sub ctx) psub)
                 (when (and cur (:subsections *arch*)) (new-fragment! cur 1)))
       "even" (if (code-section? (cur-sec ctx)) (align! ctx 2 0 1 nil true) (align! ctx 2 0 1 nil false))
@@ -1331,8 +2044,10 @@
       "warning" (binding [*out* *err*] (println (str "warning: " (or (first args) ".warning directive invoked in source file"))))
       "error" (fail (str (or (first args) ".error directive invoked in source file")))
       "err" (fail ".err encountered")
+      ;; the default, ignored (AsmParser's and GNU as's)
+      "extern" nil
       "loc" (loc! ctx (let [a (first args)] (if (vector? a) a (vec args))))
-      "cfi_sections" (when-not (= ['.eh_frame] (vec args)) (unsupported :cfi (str ".cfi_sections " (pr-str args))))
+      "cfi_sections" (vreset! (:cfi-sections ctx) (vec args))
       (if (.startsWith h "cfi_")
         (cfi! ctx h args)
         (unsupported :directive (str "." h)))))))
@@ -1351,6 +2066,12 @@
 (defn relax-align! [c ^long offset]
   (let [m @c a (long (:align m)) pad (mod (- a (mod offset a)) a)]
     (swap! c assoc :size (if (> pad (long (:max m))) 0 pad))))
+
+(defn- check-aligns!
+  "An alignment filled by words (`.balignw`, `.balignl`) whose padding isn't a multiple of them: both assemblers end with an error; a word was cut."
+  [ctx]
+  (doseq [sec (:sections ctx) c (:chunks @sec) :let [m @c] :when (and (= :align (:kind m)) (not (:nops m)) (pos? (long (mod (long (:size m 0)) (long (:fsize m))))))]
+    (report! ctx nil (str "alignment padding (" (:size m) " bytes) not a multiple of " (:fsize m)) nil)))
 
 (defn relax-boundary!
   "MCAssembler::relaxBoundaryAlign (queue 337): a boundary alignment's padding, the distance to its boundary when the chunks it
@@ -1414,13 +2135,69 @@
             (if (and (:add v) (or (nil? o) (= :abs (first o))))
               (chunk-error! ctx c "expected absolute expression" (:target m))
               (let [t (+ (long (:c v)) (long (if o (second o) 0))) size (- t offset)]
+                (when (and o (not= (first o) (:sec m))) (chunk-error! ctx c "the .org target is in another section" (:target m)))
                 (if (or (neg? size) (>= size 0x40000000))
                   (chunk-error! ctx c (str "invalid .org offset '" t "' (at offset '" offset "')") (:target m))
                   (swap! c assoc :size size))))))))
 
-(defn binding-of [ctx s] (let [m @s] (or (:bind m) (if (or (:chunk m) (:section-sym m) (and (:var m) (defined? ctx s))) elf/STB_LOCAL elf/STB_GLOBAL))))
+(defn- symver!
+  "GNU as's `.symver NAME, NAME2@VERSION[, local|hidden|remove]` (measured by its arm64 one): kept with the symbol until the end, symvers!."
+  [ctx text]
+  (let [[n v how & more] (map #(str/replace % #"\"|\s" "") (str/split (str text) #","))]
+    (when-not (and n v (not (str/blank? n)) (not (str/blank? v))) (fail "expected comma after name in .symver"))
+    (when-not (str/includes? v "@") (fail (str "missing version name in `" v "' for symbol `" n "'")))
+    (when (or more (not (contains? #{nil "local" "hidden" "remove"} how))) (fail "junk at end of line"))
+    (swap! (symbol! ctx n) (fn [m] (cond-> (update m :symvers (fn [vs] (if (some #{v} vs) vs (conj (vec vs) v)))) how (assoc :symver-how how))))))
+
+(defn- symvers!
+  "Each symbol's versions, at the end: an undefined one takes its version's name; a defined one stays beside a symbol of each version, the
+  last written first, behind all others, or is renamed (`@@@`, `remove`)."
+  [ctx]
+  (doseq [n (vec (:order ctx)) :let [s (symbol! ctx n) m @s vs (:symvers m) how (:symver-how m)] :when vs]
+    (when (:common m) (fail (str "`" (first vs) "' can't be versioned to common symbol '" n "'")))
+    (if-not (defined? ctx s)
+      (do (when (next vs) (fail (str "multiple versions [`" (peek vs) "'|`" (peek (pop vs)) "'] for symbol `" n "'")))
+          (when (and (re-find #"(?<!@)@@(?!@)" (first vs)) (:ref m)) (fail (str "invalid attempt to declare external version name as default in symbol `" (first vs) "'")))
+          (swap! s assoc :out-name (str/replace (first vs) "@@@" "@")))
+      (if (or (= how "remove") (some #(str/includes? % "@@@") vs))
+        (do (when (next vs) (unsupported :directive (str ".symver of " n ", which it removes, with more versions than one")))
+            (swap! s assoc :out-name (str/replace (first vs) "@@@" "@@")))
+        (do (doseq [v (rseq vs)]
+              (let [b (binding-of ctx s)]
+                (register! ctx v)
+                (swap! (symbol! ctx v) assoc :var (symbol n) :bind b :vis (:vis m) :temp false)))
+            (case how "local" (swap! s assoc :local-late true) "hidden" (swap! s assoc :vis 2) nil))))))
+
+(defn- weakref!
+  "GNU as's `.weakref ALIAS, TARGET` (measured by its arm64 one): ALIAS is another name of TARGET, which is weak where nothing else names it."
+  [ctx args]
+  (let [[a t & more] args]
+    (when (or more (nil? a) (nil? t)) (fail "expected symbol name"))
+    (let [a (sym-name a) t (sym-name t) s (symbol! ctx a)]
+      (when (or (:chunk @s) (:var @s) (:common @s)) (fail (str "symbol `" a "' is already defined")))
+      (loop [x t] (when x (when (= x a) (fail (str a ": would close weakref loop: " a " => " t))) (recur (:weakref @(symbol! ctx x)))))
+      (swap! s assoc :weakref t :var (symbol t) :var-pos @(:pos ctx))
+      ;; (the target's place in the table is here; whether anything else names it, register! says)
+      (when-not (.contains ^java.util.ArrayList (:order ctx) t) (register! ctx t) (swap! (symbol! ctx t) assoc :weakref-only true))
+      (vswap! (:syms ctx) assoc a (symbol t)))))
+
+(defn- weakrefs!
+  "The targets of the names .weakref made that nothing else names, weak."
+  [ctx]
+  (doseq [n (:order ctx) :let [s (symbol! ctx n) m @s]]
+    (when (and (:weakref-only m) (not (or (:bind m) (:chunk m) (:var m) (:common m)))) (swap! s assoc :bind elf/STB_WEAK))))
+
+(defn binding-of [ctx s] (let [m @s] (or (when (:one-only m) 10) (:bind m) (if (or (:chunk m) (:section-sym m) (and (:var m) (defined? ctx s))) elf/STB_LOCAL elf/STB_GLOBAL))))
 
 (defn defined? [ctx s] (some? (sym-offset ctx s 0)))
+
+(defn- chunk-of
+  "The chunk the symbol S stands in, an assigned one its value's."
+  [ctx s]
+  (loop [s s n 0]
+    (let [m @s] (or (:chunk m) (when (and (:var m) (< n 32)) (when-let [b (:add (value ctx (:var m) 0))] (recur b (inc n))))))))
+
+(def ^:dynamic *still-over-aligns* "gas's rule of a jump over an alignment while the jumps grow; false in its control." true)
 
 (defn eval-fixup
   "evaluateFixup: [VALUE RESOLVED MCVALUE] of the fixup [OFF SIZE EXPR KIND PCREL ADJ] in chunk c (at fixup offset FOFF in its
@@ -1429,19 +2206,25 @@
   (or
   ;; RV5: the arch's own evaluation of a fixup (RISCVAsmBackend::evaluateFixup: %pcrel_lo's value is its %pcrel_hi's)
   (when-let [f (:eval-fixup *arch*)] (f ctx c fx stretch))
-  (let [v (binding [*in-set* false] (value ctx (if (zero? (long adj)) e (list '+ e adj)) 0))
+  (let [v (binding [*in-set* false *named-numbers* true] (value ctx (if (zero? (long adj)) e (list '+ e adj)) 0))
+        ;; (a field that has no relocation of its own takes the number)
+        v (if (and (:number v) (nil? (:spec v)) (when-let [f (:number-field? *arch*)] (f kind))) (as-number v) v)
+        ;; gas: a call through the table of a symbol that stays the object's own is a plain one
+        v (if (and (:gas *arch*) pcrel (:add v) (= "PLT" (str (:spec v))) (= elf/STB_LOCAL (binding-of ctx (:add v)))) (dissoc v :spec) v)
         v (if pcrel (update v :c #(- (long %) (long ((:pcrel-bias *arch*) size)))) v)
         cm @c
         foff (+ (long (:offset cm)) (long off))
         oa (when (:add v) (sym-offset ctx (:add v) 0))
         ob (when (:sub v) (sym-offset ctx (:sub v) 0))
-        later? (fn [s] (when-let [ch (:chunk @s)] (and (= (:sec @ch) (:sec cm)) (> (long (:order @ch)) (long (:order cm))))))
+        later? (fn [s] (when-let [ch (chunk-of ctx s)] (and (= (:sec @ch) (:sec cm)) (> (long (:order @ch)) (long (:order cm))))))
         val (cond-> (long (:c v))
               oa (+ (long (second oa)))
               ob (- (long (second ob))))
         val (if pcrel
               (cond-> (- val foff)
-                (and (:add v) (later? (:add v))) (+ stretch)
+                ;; (gas: what an alignment stands before isn't taken to move along, as that may take it up; a target passed that way isn't behind the jump
+                ;; for it. The next round sees where it stands: test/asm/gas/grow.s)
+                (and (:add v) (later? (:add v))) (as-> x (if (and *still-over-aligns* (:gas *arch*) (pos? stretch) (not= (:region @(chunk-of ctx (:add v))) (:region cm))) (max 0 x) (+ x stretch)))
                 (and (:sub v) (later? (:sub v))) (- stretch))
               val)
         resolved (if pcrel
@@ -1449,7 +2232,11 @@
                      ;; the format's writer decides (MachObjectWriter's atoms, WinCOFFObjectWriter's functions; x86-objs)
                      (boolean (and (:add v) (nil? (:sub v)) oa (not= :abs (first oa)) (f ctx v c)))
                      (boolean (and (:add v) (nil? (:sub v)) oa (not= :abs (first oa)) (= (first oa) (:sec cm))
-                                   (= elf/STB_LOCAL (binding-of ctx (:add v))) (not= 10 (:type @(:add v))))))
+                                   (let [b (binding-of ctx (:add v))]
+                                     (or (= elf/STB_LOCAL b)
+                                         ;; gas without -mshared: a jump whose size it finds, to a global symbol of its section
+                                         (and (:gas *arch*) (= :relax (:kind cm)) (= elf/STB_GLOBAL b))))
+                                   (not= 10 (:type @(:add v))))))
                    (and (nil? (:add v)) (nil? (:sub v))))]
     [val resolved v])))
 
@@ -1471,6 +2258,8 @@
   "MCAssembler::layoutSection: each chunk's offset, the alignments' padding at it."
   [ctx sec]
   (let [^java.util.ArrayList cs (:chunks @sec)]
+    ;; (:region, how many alignments and .orgs stand before it: gas's rule of a jump over one, eval-fixup's)
+    (when (:gas *arch*) (loop [i 0 k 0] (when (< i (.size cs)) (let [c (.get cs i)] (swap! c assoc :region k) (recur (inc i) (if (#{:align :org} (:kind @c)) (inc k) k))))))
     (loop [o 0 i 0] (when (< i (.size cs)) (let [c (.get cs i)] (swap! c assoc :offset o) (case (:kind @c) :align (relax-align! c o) :fill (relax-fill! ctx c) :org (relax-org! ctx c o) nil)
                                               (recur (+ o (chunk-size c)) (inc i)))))))
 
@@ -1499,6 +2288,24 @@
         (cond (not @changed) [any (inc iters)]
               (< iters (* 16 (+ 2 (.size cs)))) (recur (inc iters) true)
               :else (fail "the layout does not settle"))))))
+
+(defn- told-in-bss?
+  "Whether the chunk C puts something other than zeros into a section without contents."
+  [c]
+  (let [m @c]
+    (case (:kind m)
+      :data (or (pos? (.size ^java.util.ArrayList (:fixups m))) (some #(not (zero? (long %))) (:bytes m)))
+      :fill (and (pos? (long (:size m))) (not (zero? (long (:value m)))))
+      :org (and (pos? (long (:size m))) (not (zero? (long (:value m)))))
+      :align (and (pos? (long (:size m 0))) (not (:nops m)) (not (zero? (long (:fill m)))))
+      :leb (some #(not (zero? (long %))) (:bytes m))
+      true)))
+
+(defn- check-bss!
+  "A SHT_NOBITS section has no bytes in the file: what isn't zero in it would be lost."
+  [ctx]
+  (doseq [sec (:sections ctx) :let [m @sec] :when (= elf/SHT_NOBITS (:type m)) c (:chunks m) :when (told-in-bss? c)]
+    (fail (str "non-zero initializer found in section '" (:name m) "'"))))
 
 (defn join-subsections!
   "RV9: MCAssembler::layout's first step, each section's subsections' chunks chained in their numbers' order into one list, its
@@ -1550,11 +2357,14 @@
   {:offset :sym KEY :type :addend} of their section."
   [ctx]
   (let [relocs (java.util.HashMap.) dirs (java.util.LinkedHashMap.)]
-    (doseq [sec (:sections ctx) c (:chunks @sec) :when (#{:data :relax} (:kind @c))]
+    (doseq [sec (:sections ctx)
+            ;; (gas makes a jump's fixup when it finds the jump's size, after the section's others)
+            ks (if (:gas *arch*) [#{:data} #{:relax}] [#{:data :relax}])
+            c (:chunks @sec) :when (ks (:kind @c))]
       (let [m @c
             bs (if (= :data (:kind m)) (:bytes m) (java.util.ArrayList. ^java.util.Collection (map #(if (= % :fixup) 0 %) (:bytes (:enc m)))))
             fxs (if (= :data (:kind m)) (:fixups m) (:fixups (:enc m)))]
-        (doseq [fx fxs]
+        (doseq [fx fxs :let [one! (fn [fx]
           (try
           (let [[off size _ kind pcrel] fx
                 [val resolved v] (eval-fixup ctx c fx 0)
@@ -1596,7 +2406,7 @@
                         (fail "expected relocatable expression"))
                     _ (when (and (nil? add) (:spec v) ((:tls-specs *arch*) (:spec v)))
                         (fail "relocation for a thread-local variable points to an absolute symbol"))
-                    _ (when (and add (:temp @add) (not (defined? ctx add)))
+                    _ (when (and add (own-name? add) (not (defined? ctx add)))
                         (fail (str "Undefined temporary symbol " (:name @add))))
                     [pcrel addend] (if-let [sub (:sub v)]
                                      (let [ob (sym-offset ctx sub 0)]
@@ -1605,19 +2415,22 @@
                                        (when-not (= (first ob) (:sec m)) (fail "Cannot represent a difference across sections"))
                                        [true (+ (long (:c v)) (- foff (long (second ob))))])
                                      [pcrel (long (:c v))])
+                    kind (if-let [f (:fixup-kind *arch*)] (f ctx c v kind) kind)
                     type ((:reloc-type *arch*) kind size (:spec v) pcrel)
                     am (when add @add)
+                    type (if-let [f (when (and add (:gas *arch*)) (:named-type *arch*))] (f type (:name am)) type)
                     oa (when add (sym-offset ctx add 0))
                     sec-sym? (and add (= elf/STB_LOCAL (binding-of ctx add)) oa (not= :abs (first oa))
                                   (not= 10 (:type am))
                                   (let [ts @(.get ^java.util.ArrayList (:sections ctx) (first oa)) fl (long (:flags ts))]
-                                    (and (not (and (pos? (bit-and fl elf/SHF_MERGE)) (not (zero? addend))))
+                                    (and (not (and (pos? (bit-and fl elf/SHF_MERGE)) ; (gas: under a PC-relative relocation whatever its addend; measured, knative-1226)
+                                                   (if-let [f (:names-merged? *arch*)] (f type addend) (or (not (zero? addend)) (and (:gas *arch*) pcrel)))))
                                          (zero? (bit-and fl elf/SHF_TLS))))
                                   (not ((:keep-symbol? *arch*) (:spec v))))
                     [key addend] (cond sec-sym? [(sec-key ctx (first oa)) (+ addend (long (second oa)))]
                                        add [(:name am) addend]
                                        :else [nil addend])]
-                (when key (swap! (symbol! ctx key) assoc :used-in-reloc true))
+                (when key (when (late-name? (symbol! ctx key)) (register! ctx key)) (swap! (symbol! ctx key) assoc :used-in-reloc true))
                 ;; an arch of REL relocations (i386's, queue 337: :rel?) keeps the addend in the field (the implicit addend)
                 (put! (if (:rel? *arch*) addend 0) true)
                 ;; RV5: the arch's relocations around this one (RISC-V's R_RISCV_VENDOR before, R_RISCV_RELAX after)
@@ -1636,6 +2449,17 @@
               (cond (:obj/error d) (report! ctx pos (:obj/error d) e)
                     (#{:expression :not-relocatable} (:obj/unsupported d)) (report! ctx pos "expected relocatable expression" e)
                     :else (throw ex))))))
+                             told (fn ^long [] (count (.get relocs (:sec m)))) more (:more (meta fx)) was (when more (told))]]
+          (one! fx)
+          ;; a table's rows (rows!), alike but for the number each adds to a distance from its own place: one relocation of the first with its addend says the others'
+          (when more
+            (let [[off size e kind pcrel adj] fx n0 (long (first more)) size (long size) l (peek (.get relocs (:sec m)))]
+              (if (and (= (told) (inc (long was))) (:gas *arch*) (not (:rel? *arch*)) (nil? *fmt*) (:sub (value ctx e 0)))
+                (.put relocs (:sec m) (into (vec (.get relocs (:sec m))) (map-indexed (fn [i n] (assoc l :offset (+ (long (:offset l)) (* size (inc (long i)))) :addend (+ (long (:addend l)) (- (long n) n0)))) (rest more))))
+                (loop [i 1 ns (next more)]
+                  (when ns
+                    (one! (with-meta [(+ (long off) (* i size)) size (list '+ e (- (long (first ns)) n0 (* i size))) kind pcrel adj] (dissoc (meta fx) :more)))
+                    (recur (inc i) (next ns))))))))
         (when (= :relax (:kind m)) (swap! c assoc :final (vec bs)))))
     ;; .reloc's relocations (MCObjectStreamer::emitRelocDirective), in their order: the offset's section and place, the type
     ;; given, the expression's symbol and addend
@@ -1649,7 +2473,7 @@
                         (when (and dsec (nil? (:add vo)) (nil? (:sub vo))) [dsec 0])
                         (fail ".reloc offset is not relative to a section" off-e))
             _ (when (or (= :abs sec) (:sub vo)) (fail ".reloc offset is not relative to a section" off-e))
-            v (value ctx e 0)
+            v (binding [*named-numbers* true] (value ctx e 0))
             _ (when (:sub v) (unsupported :expression (str ".reloc " (pr-str e))))
             add (:add v)
             ;; AX11: the symbol named, a local one too, not its section's (llvm-mc 23.1.5 keeps `.Lbase` in MC/X86's
@@ -1657,7 +2481,7 @@
             [key addend] (cond (and add (:section-sym @add)) [(sec-key ctx (:section-sym @add)) (long (:c v))]
                                add [(:name @add) (long (:c v))]
                                :else [nil (long (:c v))])]
-        (when key (swap! (symbol! ctx key) assoc :used-in-reloc true))
+        (when key (when (late-name? (symbol! ctx key)) (register! ctx key)) (swap! (symbol! ctx key) assoc :used-in-reloc true))
         (.put dirs sec (conj (vec (.get dirs sec)) {:offset (+ (long o) (long (:c vo))) :sym key :type type :addend addend})))
         (catch arbace.lang.ExceptionInfo ex
           (if-let [m (:obj/error (ex-data ex))] (report! ctx pos m (or (:obj/expr (ex-data ex)) off-e)) (throw ex)))))
@@ -1680,11 +2504,13 @@
   (let [o (java.io.ByteArrayOutputStream.)]
     (doseq [c (:chunks @sec) :let [m @c]]
       (case (:kind m)
-        :data (doseq [b (:bytes m)] (.write o (int b)))
+        :data (.write o (byte-array (map unchecked-byte (:bytes m))))
         :relax (doseq [b (:final m)] (.write o (int b)))
         :leb (doseq [b (:bytes m)] (.write o (int b)))
-        :nops (let [mx (long ((:nops-max *arch*) (:mode m))) ctl (long (:ctl m)) ctl (if (pos? ctl) (min ctl mx) mx)]
-                (loop [n (long (:size m))] (when (pos? n) (let [k (min n ctl)] (doseq [b ((:nops *arch*) k (:mode m))] (.write o (int b))) (recur (- n k))))))
+        :nops (if-let [f (:gas-nops *arch*)]
+                (doseq [b (f (:mode m) (:size m) (:ctl m))] (.write o (int b)))
+                (let [mx (long ((:nops-max *arch*) (:mode m))) ctl (long (:ctl m)) ctl (if (pos? ctl) (min ctl mx) mx)]
+                  (loop [n (long (:size m))] (when (pos? n) (let [k (min n ctl)] (doseq [b ((:nops *arch*) k (:mode m))] (.write o (int b))) (recur (- n k)))))))
         :fill (let [n (quot (long (:size m)) (long (:vsize m)))]
                 ;; a large fill is not held in memory (a SHT_NOBITS section's bytes are not written)
                 (when (> (long (:size m)) 0x4000000) (unsupported :large-fill (str (:size m))))
@@ -1701,7 +2527,7 @@
         :boundary (doseq [b ((:nops *arch*) (long (:size m 0)) (:mode m))] (.write o (int b)))
         :align (let [n (long (:size m 0))]
                  (if (:nops m)
-                   (doseq [b ((:nops *arch*) n (:mode m))] (.write o (int b)))
+                   (doseq [b (if-let [f (:code-align *arch*)] (f (:mode m) n (:after-data m)) ((:nops *arch*) n (:mode m)))] (.write o (int b)))
                    (dotimes [i n] (.write o (int (bit-and (bit-shift-right (long (:fill m)) (* 8 (mod i (long (:fsize m))))) 0xff))))))))
     (.toByteArray o)))
 
@@ -1716,21 +2542,60 @@
 ;; writeSymbol: the type merged with the base's (mergeTypeForSet), the size inherited from it when unset
 (defn merged-type [ctx m]
   (let [t (long (:type m))]
-    (if-let [b (base-of ctx m)]
+    (if-let [b (when-not (:taken m) (base-of ctx m))]
       (let [bt (long (:type @b))]
         (case t 10 (if (#{2 1 0 6} bt) 10 bt) 2 (if (#{1 0 6} bt) 2 bt) 1 (if (= bt 0) 1 bt) 6 (if (#{1 0 10 2} bt) 6 bt) bt))
       t)))
 
-(defn base-size [ctx m] (when-let [b (base-of ctx m)] (:size-expr @b)))
+(defn base-size [ctx m] (when-let [b (when-not (:taken m) (base-of ctx m))] (:size-expr @b)))
+
+(defn- foreign-name? "Whether GNU as has the symbol M, a name of .L, in the table: one that .globl, .weak or .comm says is for other objects." [m]
+  (boolean (and (:gas *arch*) (or (:common m) (contains? #{elf/STB_GLOBAL elf/STB_WEAK} (:bind m))))))
 
 (defn in-symtab? [ctx m]
-  (cond (:used-in-reloc m) true
-        (:section-sym m) false
+  (cond (or (:weakref m) (:gone m)) false
+        (:used-in-reloc m) true
+        ;; (GNU as for AArch64 has every section's symbol)
+        (:section-sym m) (boolean (:section-symbols *arch*))
+        ;; gas leaves a weak symbol out that nothing uses and nothing defines
+        ;; (but keeps one of .L)
+        (and (:gas *arch*) (= elf/STB_WEAK (:bind m)) (not (:chunk m)) (not (:var m)) (not (:common m)) (not (:temp m))) false
         (and (:var m) (not (:chunk m)) (not (defined? ctx (atom m)))
              (let [v (value ctx (:var m) 0)] (or (:add v) (:sub v))))
         false
-        (:temp m) false
+        (:temp m) (foreign-name? m)
         :else true))
+
+;; khost-1226: a table of data, line after line of one kind, taken whole (kallsyms.S: 492,000 lines). arbace.asm.gccas takes its lines out of the text before the preprocessor and the reader see
+;; them, and puts one directive there; here they give the bytes and the fixups their lines would. What isn't as the lines are taken to be is `rows-fault`: the file is assembled line by line then.
+(def ^:dynamic *rows*
+  "The tables taken out of a text, by number: vectors of groups {:dir NAME :size BYTES :numbers \"N,N...\"} or {:dir NAME :size BYTES :form ITEM :adds [N...]}, ITEM the first line's, the others the same but for N."
+  nil)
+
+(defn rows-fault [what] (throw (ex-info (str "a table's rows: " what) {:obj/rows true})))
+
+(defn row-number ^long [^String s ^long size]
+  (let [v (try (if (or (.startsWith s "0x") (.startsWith s "0X")) (Long/parseUnsignedLong (subs s 2) 16) (Long/parseLong s)) (catch NumberFormatException _ (rows-fault s)))]
+    (when (and (< size 8) (not (<= 0 v (dec (bit-shift-left 1 (* 8 size)))))) (rows-fault s))
+    v))
+
+(def ^:private byte-texts "The texts of the bytes, to their numbers."
+  (delay (let [m (java.util.HashMap.)] (dotimes [i 256] (doseq [t [(str i) (format "0x%x" i) (format "0x%02x" i) (format "0x%X" i) (format "0x%02X" i)]] (.put m t i))) m)))
+
+(defn- rows! [ctx groups]
+  (doseq [{:keys [dir ^long size ^String numbers form adds]} groups]
+    (when (.containsKey ^java.util.HashMap (:macros ctx) (str "." dir)) (rows-fault "a macro has the directive's name"))
+    (if form
+      (let [_ (directive! ctx form)
+            ch (cur-data! ctx) ^java.util.ArrayList fx (:fixups @ch) ^java.util.ArrayList b (:bytes @ch) k (dec (.size fx))]
+        ;; the first line's fixup says what the others add: MORE, applied by apply-fixups!
+        (when-not (and (>= k 0) (= (- (.size b) size) (long (first (.get fx k))))) (rows-fault "no fixup"))
+        (.set fx k (vary-meta (.get fx k) assoc :more adds))
+        (.addAll b (java.util.Collections/nCopies (int (* size (dec (count adds)))) 0)))
+      (let [_ (data! ctx) ^java.util.ArrayList b (:bytes @(cur-data! ctx)) ts (.split numbers ",")]
+        (if (= 1 size)
+          (let [^java.util.HashMap m @byte-texts] (.addAll b (java.util.ArrayList. ^java.util.Collection (mapv (fn [t] (or (.get m t) (row-number t 1))) ts))))
+          (doseq [t ts] (let [v (row-number t size)] (dotimes [i size] (.add b (bit-and 0xff (bit-shift-right v (* 8 i))))))))))))
 
 (defn item!
   "One form of the file: a label, an assignment, a directive or an instruction."
@@ -1743,9 +2608,12 @@
           (let [k (inc (long (or (.get ^java.util.HashMap (:locals ctx) l) 0)))]
             (llvm-temp! ctx (local-name ctx l k) true)
             (label! ctx (local-name ctx l k))
+            ;; (GNU as's own name for it, where a relocation is by it)
+            (when (:gas *arch*) (swap! (symbol! ctx (local-name ctx l k)) assoc :out-name (str ".L" l "\u0002" k)))
             (.put ^java.util.HashMap (:locals ctx) l k))
           (label! ctx (sym-name l))))
-      (#{'asm/= 'asm/== 'asm/set 'asm/equ} h) (directive! ctx (cons 'asm/= (rest f)))
+      (#{'asm/= 'asm/set 'asm/equ} h) (directive! ctx (cons 'asm/= (rest f)))
+      (and *rows* (= h 'asm/arbace.rows)) (rows! ctx (nth *rows* (second f)))
       (= "asm" (namespace h)) (directive! ctx f)
       :else (emit-insn! ctx f))))
 
@@ -1760,6 +2628,7 @@
 
 (defn- cond-ignore? [ctx] (boolean (:ignore (peek @(:conds ctx)))))
 
+(declare scrubbed)
 (defn- cond-met?
   "The condition of the conditional directive `h` with `args`."
   [ctx ^String h args]
@@ -1769,9 +2638,12 @@
         defined (fn [s] (let [a (.get ^java.util.LinkedHashMap (:symbols ctx) (canon-name ctx (sym-name s)))]
                           (boolean (when a (let [m @a] (or (:chunk m) (:var m) (some? (:section-sym m))))))))
         text (fn [] (str/trim (str (or (first args) ""))))
-        two (fn [] (let [t (str (or (first args) "")) i (.indexOf t ",")]
+        ;; (GNU as compares what its reader left of the blanks)
+        two (fn [] (let [t (str (or (first args) "")) ^String t (if (:gas *arch*) (scrubbed t) t) i (.indexOf t ",")]
                      (when (neg? i) (fail (str "expected comma after first string for '." h "' directive")))
-                     [(str/trim (subs t 0 i)) (str/trim (subs t (inc i)))]))]
+                     [(str/trim (subs t 0 i)) (str/trim (subs t (inc i)))]))
+        same? (fn [] (let [[a b] (two)]
+                       (= a b)))]
     (case h
       ("if" "ifne" "elseif") (not (zero? (cv (first args))))
       "ifeq" (zero? (cv (first args)))
@@ -1780,7 +2652,7 @@
       "ifdef" (defined (first args))
       ("ifndef" "ifnotdef") (not (defined (first args)))
       "ifb" (= "" (text)) "ifnb" (not= "" (text))
-      "ifc" (let [[a b] (two)] (= a b)) "ifnc" (let [[a b] (two)] (not= a b))
+      "ifc" (same?) "ifnc" (not (same?))
       "ifeqs" (= (first args) (second args)) "ifnes" (not= (first args) (second args)))))
 
 (defn- conditional!
@@ -1798,11 +2670,26 @@
       ;; the state pushed before the condition is evaluated (parseDirectiveIf): a condition in error is reported (ARS43 (a)) and
       ;; its block assembled, its .endif matched
       (let [p (cond-ignore? ctx)
+            ;; (GNU as reads a skipped .ifc's strings all the same)
+            _ (when (and p (:gas *arch*) (#{"ifc" "ifnc"} h) (neg? (.indexOf (str (or (first args) "")) ","))) (fail (str "bad format for ." h)))
             c (when-not p (try (cond-met? ctx h args)
                                (catch arbace.lang.ExceptionInfo ex
                                  (vswap! st conj {:parent p :met false :ignore false})
                                  (throw ex))))]
         (vswap! st conj {:parent p :met (boolean c) :ignore (boolean (or p (not c)))})))))
+
+(defn- skipped-conditional!
+  "A statement of a block that is passed over and that the reader could not read, (asm/unread TEXT MESSAGE): one that opens or turns a
+  block counts as any other; what it asks isn't looked at, but for the strings and names GNU as reads all the same."
+  [ctx f]
+  (when-let [h (second (re-find #"^\s*\.(\w+)" (str (second f))))]
+    (let [h (str/lower-case h) st (:conds ctx) top (peek @st)]
+      (cond
+        (not (cond-heads h)) nil
+        (and (:gas *arch*) (#{"ifc" "ifnc" "ifdef" "ifndef" "ifnotdef" "ifeqs" "ifnes"} h)) (fail (str (nth f 2)))
+        (= h "elseif") (if (and top (not (:else top)) (or (:parent top) (:met top))) (vswap! st #(conj (pop %) (assoc top :ignore true))) (fail (str (nth f 2))))
+        (#{"else" "endif"} h) (fail (str (nth f 2)))
+        :else (vswap! st conj {:parent true :met false :ignore true})))))
 
 (defn- read-body
   "The body's text read by the arch, the macros defined so far known to the reader as invocations (each declared before the
@@ -1887,12 +2774,14 @@
       (if (and (< (inc i) n) (= \\ (.charAt t (inc i)))) (when (q? (+ i 3)) (+ i 4)) (when (q? (+ i 2)) (+ i 3))))))
 
 (defn- one-arg
-  "parseMacroArgument: the place after the argument that starts at `i` of `t`: a comma outside parentheses ends it, and so
-  does a blank, but beside an operator (`1 - 2`); a string is whole (asm-ordinary-1225: a blank or a comma inside one had ended it)."
+  "parseMacroArgument: the place after the argument that starts at `i` of `t`: a comma outside parentheses ends it (one in brackets too), and so
+  does a blank outside them, but beside an operator (`1 - 2`, `1 -2`); a string is whole (asm-ordinary-1225: a blank or a comma inside one had ended it)."
   ^long [^String t ^long i]
   (let [n (.length t)
         skip (fn [^long j] (loop [j j] (if (and (< j n) (blank? (.charAt t j))) (recur (inc j)) j)))
-        op? #{\+ \* \/ \| \& \^ \< \> \= \! \~}]
+        name? (fn [^long j] (and (<= 0 j) (< j n) (ident-char? (.charAt t j))))
+        ;; (a dot is one when it stands alone)
+        op? (fn [^long j] (or (#{\+ \- \* \/ \| \& \^ \< \> \= \! \~} (.charAt t j)) (and (= \. (.charAt t j)) (not (name? (dec j))) (not (name? (inc j))))))]
     (loop [j i depth 0]
       (if (>= j n)
         n
@@ -1900,18 +2789,13 @@
           (cond
             (= c \") (recur (quoted-end t j) depth)
             (char-end t j) (recur (long (char-end t j)) depth)
-            (#{\( \[} c) (recur (inc j) (inc depth))
-            (#{\) \]} c) (recur (inc j) (max 0 (dec depth)))
+            (= \( c) (recur (inc j) (inc depth))
+            (= \) c) (recur (inc j) (max 0 (dec depth)))
             (pos? depth) (recur (inc j) depth)
             (= c \,) j
             (blank? c)
-            (let [k (long (skip j)) d (when (< k n) (.charAt t k)) after (when (< (inc k) n) (.charAt t (inc k)))
-                  l (when (> j i) (.charAt t (dec j)))]
-              (cond (nil? d) j
-                    ;; an operator before the blank, or after it; `-` and `%` only with a blank after them too (`1 -2` and
-                    ;; `%eax %ebx` are two arguments, as GNU as reads them)
-                    (or (op? l) (= \- l) (op? d) (and (#{\- \%} d) after (blank? after))) (recur k depth)
-                    :else j))
+            (let [k (long (skip j))]
+              (if (and (< k n) (or (and (> j i) (op? (dec j))) (op? k))) (recur k depth) j))
             :else (recur (inc j) depth)))))))
 
 (defn- glued
@@ -1925,26 +2809,81 @@
         (let [c (.charAt a i)]
           (cond (or (= c \") (char-end a i)) (let [e (long (or (char-end a i) (min n (quoted-end a i))))] (.append sb (subs a i e)) (recur e depth))
                 (and (blank? c) (zero? depth)) (recur (inc i) depth)
-                :else (do (.append sb c) (recur (inc i) (long (case c (\( \[) (inc depth) (\) \]) (max 0 (dec depth)) depth))))))))))
+                :else (do (.append sb c) (recur (inc i) (long (case c \( (inc depth) \) (max 0 (dec depth)) depth))))))))))
 
+(defn- scrubbed
+  "The text T as GNU as's reader hands it on (measured, every pair of signs): outside strings a comment is a blank, a character `'c` or `'c'` its number, and
+  a run of blanks is one between two signs of names, or of the arch's :blank-signs, a quote or a backslash behind it; none stands elsewhere."
+  ^String [^String t]
+  (let [t (str/trim t) n (.length t) sb (StringBuilder.) signs (:blank-signs *arch*)
+        name? (fn [c] (or (ident-char? c) (> (int c) 127) (contains? signs c) (#{\" \'} c)))
+        blank-at (fn [^long i] (cond (>= i n) nil
+                                     (blank? (.charAt t i)) (inc i)
+                                     (.startsWith t "/*" (int i)) (let [e (.indexOf t "*/" (int (+ i 2)))] (if (neg? e) n (+ e 2)))))]
+    ;; (TIGHT: behind a character's number no blank stays)
+    (loop [i 0 tight false]
+      (if (>= i n)
+        (str sb)
+        (let [c (.charAt t i)]
+          (cond (= c \") (let [e (min n (quoted-end t i))] (.append sb (subs t i e)) (recur e false))
+                (blank-at i) (let [j (long (loop [j i] (if-let [k (blank-at j)] (recur (long k)) j)))]
+                               (when (and (< j n) (pos? (.length sb)) (not tight) (name? (.charAt sb (dec (.length sb)))) (or (name? (.charAt t j)) (= \\ (.charAt t j)))) (.append sb " "))
+                               (recur j false))
+                (and (= c \') (< (inc i) n))
+                (let [esc? (and (= \\ (.charAt t (inc i))) (< (+ i 2) n)) d (.charAt t (if esc? (+ i 2) (inc i))) e (+ i (if esc? 3 2))]
+                  (.append sb (str (or (when esc? ({\n 10 \t 9 \b 8 \f 12 \r 13} d)) (int d))))
+                  (recur (if (and (< e n) (= \' (.charAt t e))) (inc e) e) true))
+                :else (do (.append sb c) (recur (inc i) false))))))))
+
+(defn- gas-string-end
+  "The place after the string that starts at `i` of `t`, two quotes in it one of its own."
+  ^long [^String t ^long i]
+  (let [n (.length t)] (loop [j (min n (quoted-end t i))] (if (and (< j n) (= \" (.charAt t j))) (recur (min n (quoted-end t j))) j))))
+
+(defn- closes? [c open] (= c (first open)))
+
+(defn- gas-arg-end
+  "The place after the argument that starts at `i` of the text `t` GNU as's reader left: a string at its start is all of it; else a comma ends it, in brackets
+  too, and a blank outside `(` and `[`, each closed by its own sign alone (any other closing one is a character). A text held by the alternate syntax is an argument of its own."
+  ^long [^String t ^long i]
+  (let [n (.length t)]
+    (cond (>= i n) n
+          (= \" (.charAt t i)) (gas-string-end t i)
+          (= \u0001 (.charAt t i)) (inc (.indexOf t "\u0002" (int i)))
+          :else (loop [j i open ()]
+                  (if (>= j n)
+                    n
+                    (let [c (.charAt t j)]
+                      (cond (= c \") (recur (min n (quoted-end t j)) open)
+                            (or (= c \,) (= c \u0001) (and (blank? c) (empty? open))) j
+                            :else (recur (inc j) (case c \( (conj open \)) \[ (conj open \]) (if (closes? c open) (rest open) open))))))))))
+
+(declare keyword-of)
 (defn- split-args
-  "parseMacroArguments: the arguments' texts, and from each to the end what a vararg takes: [[ARG REST]...]."
-  [^String t]
-  (let [t (str/trim t) n (.length t)
+  "parseMacroArguments: the arguments' texts, and from each to the end what a vararg takes: [[ARG REST]...]. GNU as's text is
+  `scrubbed`; with NAMED?, its `NAME=` belongs to the argument behind it."
+  [^String t & [named?]]
+  (let [gas? (:gas *arch*) t (str/trim t) n (.length t)
         skip (fn [^long j] (loop [j j] (if (and (< j n) (blank? (.charAt t j))) (recur (inc j)) j)))]
     (if (zero? n)
       []
       (loop [i 0 out []]
-        (let [i (long (skip i)) e (one-arg t i) out (conj out [(glued (subs t i e)) (subs t i)]) k (long (skip e))]
+        (let [i (long (skip i)) more (subs t i)
+              e (long (cond (not gas?) (one-arg t i)
+                            (and named? (keyword-of more)) (gas-arg-end t (inc (.indexOf t "=" (int i))))
+                            :else (gas-arg-end t i)))
+              out (conj out [(if gas? (subs t i e) (glued (subs t i e))) more]) k (long (skip e))]
           (cond (>= k n) out
                 (= \, (.charAt t k)) (if (>= (long (skip (inc k))) n) (conj out ["" ""]) (recur (inc k) out))
                 :else (recur k out)))))))
 
 (defn- unquote-arg
-  "An argument's text without its strings' quotes (expandMacro's getStringContents; a vararg's keeps them)."
+  "An argument's text without its strings' quotes (expandMacro's getStringContents; a vararg's keeps them); GNU as's loses them where a string is all of it."
   ^String [^String a]
-  (if (neg? (.indexOf a (int \")))
-    a
+  (cond
+    (neg? (.indexOf a (int \"))) a
+    (:gas *arch*) (if (= \" (.charAt a 0)) (str/replace (subs a 1 (max 1 (dec (gas-string-end a 0)))) "\"\"" "\"") a)
+    :else
     (let [sb (StringBuilder.) n (.length a)]
       (loop [i 0]
         (if (>= i n)
@@ -1953,9 +2892,34 @@
                 (= \" (.charAt a i)) (let [e (quoted-end a i)] (.append sb (subs a (inc i) (max (inc i) (dec e)))) (recur e))
                 :else (do (.append sb (.charAt a i)) (recur (inc i)))))))))
 
+(defn- gas-head
+  "The name at the start of `t`, a text GNU as's reader left, and what follows its separator (blanks, a comma among them; ALT, the
+  alternate syntax: an `&` before it), or nil: [NAME REST SEPARATOR]."
+  [t alt]
+  (when-let [[_ nm sep r] (re-matches (if alt #"(?s)([A-Za-z_.$\x80-\xff][\w.$\x80-\xff]*)(?:\s*&)?(\s*,?\s*)(.*)" #"(?s)([A-Za-z_.$\x80-\xff][\w.$\x80-\xff]*)(\s*,?\s*)(.*)") t)] [nm r sep]))
+
+(defn- gas-macro-params
+  "macro-params as GNU as reads them: names alone, a default ended by `gas-arg-end`, one comma at most between two and none behind the last, nothing
+  behind a vararg."
+  [^String head alt]
+  (let [[nm r sep] (or (gas-head (scrubbed head) alt) (fail "missing macro name"))
+        bad (fn [] (fail (str "bad parameter list for macro '" nm "'")))]
+    [nm (loop [^String t r sep sep out []]
+          (cond (= "" t) (if (str/includes? sep ",") (bad) out)
+                (:vararg (peek out)) (bad)
+                :else
+                (let [[pn] (or (gas-head t alt) (bad)) t (str/trim (subs t (count pn))) t (if (and alt (str/starts-with? t "&")) (subs t 1) t)
+                      [_ q r] (or (re-matches #"(?s):\s*(req|vararg)(?![\w.$])\s*(.*)" t) [nil nil t]) r (str r)
+                      _ (when (str/starts-with? r ":") (fail (str "missing or unknown qualifier of parameter '" pn "' in macro '" nm "'")))
+                      eq? (str/starts-with? r "=") e (if eq? (gas-arg-end r 1) 0)
+                      [_ sep more] (re-matches #"(?s)(\s*,?\s*)(.*)" (subs r e))]
+                  (recur more sep
+                         (conj out {:name pn :default (when eq? (str/trim (subs r 1 e))) :req (= q "req") :vararg (= q "vararg")})))))]))
+
 (defn- macro-params
   "A .macro's head: [NAME [{:name :default :req :vararg}...]], parameters separated by commas or blanks."
-  [^String head]
+  [^String head alt]
+  (if (:gas *arch*) (gas-macro-params head alt)
   (let [h (str/trim head)
         [_ nm rest] (or (re-matches #"(?s)([^\s,]+)[\s,]*(.*)" h) (fail "expected identifier in '.macro' directive"))]
     [nm (loop [t (str/trim rest) out []]
@@ -1964,11 +2928,12 @@
             (let [[_ pn q eq r] (or (re-matches #"(?s)([^\s:=,]+)\s*(?::\s*(\w+))?\s*(=?)\s*(.*)" t) (fail (str "bad macro parameter " t)))
                   r (str r) e (if (= "=" eq) (one-arg r 0) 0)]
               (recur (str/replace (subs r e) #"^[\s,]+" "")
-                     (conj out {:name pn :default (when (= "=" eq) (str/trim (subs r 0 e))) :req (= q "req") :vararg (= q "vararg")})))))]))
+                     (conj out {:name pn :default (when (= "=" eq) (glued (subs r 0 e))) :req (= q "req") :vararg (= q "vararg")})))))])))
 
 (defn- alt-args
   "split-args in the alternate macro syntax, where an argument `<TEXT>` is TEXT (a `!` before a character keeps it, inner
-  brackets counted as GNU as counts them) and `%EXPR` the value of EXPR, up to the next comma; a vararg's text is as written."
+  brackets counted as GNU as counts them) and `%EXPR` the value of EXPR, up to the next comma; a vararg's text is as written. GNU as's
+  text is `scrubbed`."
   [ctx ^String t]
   (let [n (.length t) held (java.util.ArrayList.) sb (StringBuilder.)
         hold! (fn [i j v] (.append sb (str "\u0001" (.size held) "\u0002")) (.add held [v (subs t i j)]))
@@ -1977,24 +2942,31 @@
       (when (< i n)
         (let [c (.charAt t i)]
           (cond
-            (and start? (= c \<))
+            (and (= c \<) (or start? (:gas *arch*)))
             (let [v (StringBuilder.)
-                  j (long (loop [j (inc i) d 0]
-                            (when (>= j n) (fail "expected '>' at the end of the argument"))
-                            (let [x (.charAt t j)]
-                              (cond (and (= x \!) (< (inc j) n)) (do (.append v (.charAt t (inc j))) (recur (+ j 2) d))
-                                    (and (= x \>) (zero? d)) (inc j)
-                                    :else (do (.append v x) (recur (inc j) (case x \< (inc d) \> (dec d) d)))))))]
+                  text (fn [^long i] ; (the text's end closes GNU as's too)
+                         (loop [j (inc i) d 0]
+                           (if (>= j n)
+                             (if (and (:gas *arch*) (= \< (.charAt t i))) n (fail "expected '>' at the end of the argument"))
+                             (let [x (.charAt t j) q? (= \" (.charAt t i))]
+                               (cond (and (= x \!) (= (inc j) n) (:gas *arch*)) (fail "expected a character behind '!'")
+                                     (and (= x \!) (< (inc j) n)) (do (.append v (.charAt t (inc j))) (recur (+ j 2) d))
+                                     (and (= x (if q? \" \>)) (zero? d)) (inc j)
+                                     :else (do (.append v x) (recur (inc j) (long (if q? d (case x \< (inc d) \> (dec d) d))))))))))
+                  ;; (GNU as: the texts and strings right behind it are one with it)
+                  j (long (loop [j (long (text i))] (if (and (:gas *arch*) (< j n) (#{\< \"} (.charAt t j))) (recur (long (text j))) j)))]
               (hold! i j (str v)) (recur j false))
             (and start? (= c \%))
-            (let [j (long (loop [j (inc i) d 0]
+            (let [j (long (if (:gas *arch*) (gas-arg-end t (inc i)) (loop [j (inc i) d 0]
                             (if (>= j n) j
                               (let [x (.charAt t j)]
-                                (if (and (= x \,) (zero? d)) j (recur (inc j) (case x \( (inc d) \) (dec d) d)))))))]
+                                (if (and (= x \,) (zero? d)) j (recur (inc j) (case x \( (inc d) \) (dec d) d))))))))]
               (hold! i j (str (or (absolute ctx (resolve-expr ctx (head-expr ctx (subs t (inc i) j))))
                               (fail "expected absolute expression"))))
               (recur j true))
-            (= c \") (let [j (min n (quoted-end t i))] (.append sb (subs t i j)) (recur j false))
+            (= c \") (let [j (min n (quoted-end t i))]
+                       (when (and start? (:gas *arch*) (< j n) (#{\< \"} (.charAt t j))) (fail "a string and a text behind it as one argument of the alternate syntax"))
+                       (.append sb (subs t i j)) (recur j false))
             :else (do (.append sb c) (recur (inc i) (boolean (or (#{\, \=} c) (Character/isWhitespace c)))))))))
     (mapv (fn [[a more]] [(back 0 a) (back 1 more)]) (split-args (str sb)))))
 
@@ -2021,40 +2993,68 @@
   ^String [b]
   (let [b (str b)] (cond (str/starts-with? b "\r\n") (subs b 2) (str/starts-with? b "\n") (subs b 1) :else b)))
 
+(defn- newlines ^long [s] (count (filter #(= \newline %) (str s))))
+
 (defn- instantiate!
   "The expanded text read and run as one instantiation (AsmParser's `<instantiation>` buffer, its items' places in it, the
   invoking item's place its note's), nested at most 20 deep (AsmMacroMaxNestingDepth: checked at a macro's entry, a
   repetition's instantiation counted but not checked, as handleMacroEntry and instantiateMacroLikeBody)."
-  ([ctx text] (instantiate! ctx text true))
-  ([ctx ^String text check-depth]
-   (when (and check-depth (>= (long @(:depth ctx)) 20)) (fail "macros cannot be nested more than 20 levels deep"))
-   (let [at @(:pos ctx) conds @(:conds ctx)]
+  ([ctx text] (instantiate! ctx text true nil))
+  ;; (EVERY: how many lines of the text are one copy of a repetition's body)
+  ([ctx ^String text check-depth every]
+   (when (and check-depth (>= (long @(:depth ctx)) (if (:gas *arch*) 200 20))) (fail (str "macros cannot be nested more than " (if (:gas *arch*) 200 20) " levels deep")))
+   (let [at @(:pos ctx) conds @(:conds ctx) lines @(:lines ctx)]
+     (when (and lines (not (:at lines)))
+       (let [[file line] (line-now ctx)]
+         (vreset! (:lines ctx) (if every {:text text :places (line-places text file (inc (long line)) every)} {:at [file line]}))))
      (vswap! (:depth ctx) inc)
      (vswap! (:inst ctx) conj {:buf text :at (when at (subvec at 0 (min 3 (count at))))})
      (try (run-items! ctx (read-body ctx text))
+          (when (and check-depth (:gas *arch*) (> (count @(:conds ctx)) (count conds))) (vreset! (:conds ctx) conds) (fail "end of macro inside conditional"))
           ;; an .exitm: the conditionals opened in the instantiation closed
           (catch arbace.lang.ExceptionInfo ex (if (:obj/exitm (ex-data ex)) (vreset! (:conds ctx) conds) (throw ex)))
-          (finally (vswap! (:inst ctx) pop) (vswap! (:depth ctx) dec) (vreset! (:pos ctx) at))))))
+          (finally (when @(:lines ctx) (vreset! (:lines ctx) lines)) (vswap! (:inst ctx) pop) (vswap! (:depth ctx) dec) (vreset! (:pos ctx) at))))))
+
+(defn- keyword-of
+  "The parameter's name an argument written T gives its value to (`NAME=VALUE`), or nil: `NAME==VALUE` is one to GNU as alone, and every sign before the
+  `=` counts there, up to a blank, a comma, a quote or a round bracket (`x+a=1` names `x+a`, which is no parameter)."
+  [t]
+  (second (re-find (if (:gas *arch*) #"^([^\s,\"()=]*)=" #"^\s*([A-Za-z_.$][\w.$]*)\s*=(?!=)") (str t))))
+
+(defn- macro-key
+  "The name a macro is kept by: GNU as's in any case."
+  [nm]
+  (if (:gas *arch*) (str/lower-case nm) nm))
+
+(defn- put-arg! [^java.util.HashMap vals p v] (if (and (:gas *arch*) (= "" v)) (.remove vals p) (.put vals p v)))
 
 (defn- invoke-macro! [ctx ^String nm ^String argt]
-  (let [m (or (.get ^java.util.HashMap (:macros ctx) nm) (fail (str "unknown macro " nm)))
+  (let [m (or (.get ^java.util.HashMap (:macros ctx) (macro-key nm)) (fail (str "unknown macro " nm)))
         ps (:params @m)
         alt @(:alt ctx)
-        args (if alt (alt-args ctx (or argt "")) (split-args (or argt "")))
+        gas? (:gas *arch*)
+        argt (if gas? (scrubbed (or argt "")) (or argt ""))
+        args (if alt (alt-args ctx argt) (split-args argt true))
+        ;; (GNU as: a comma at the end adds none, and an empty value is the parameter's default)
+        args (if (and gas? (next args) (= "" (second (peek args)))) (pop args) args)
         ;; a Darwin macro without parameters takes its arguments by position, `$0`.. (x86-objs)
         darwin (when (and (= :macho (:id *fmt*)) (empty? ps)) (mapv first args))
         ;; keyword arguments NAME=VALUE, the rest by position; a vararg takes the rest joined by commas
         vals (java.util.HashMap.)
-        _ (loop [as (if darwin [] args) k 0]
+        _ (loop [as (if darwin [] args) k 0 named? false]
             (when (seq as)
-              (let [[a more] (first as) [_ kn kv] (re-matches #"(?s)\s*([A-Za-z_.$][\w.$]*)\s*=(?!=)(.*)" a)]
+              ;; (GNU as has no NAME=VALUE in the alternate syntax)
+              (let [plain (if (and alt (:gas *arch*)) identity unquote-arg)
+                    [a more] (first as) kn (when-not (and alt (:gas *arch*)) (keyword-of more)) kv (when kn (second (re-matches #"(?s)[^=]*=(.*)" a)))]
                 (cond
-                  (and kn (some #(= kn (:name %)) ps)) (do (.put vals kn (unquote-arg (str/trim kv))) (recur (rest as) k))
+                  (and kn (some #(= kn (:name %)) ps)) (do (put-arg! vals kn (plain (str/trim kv))) (recur (rest as) k true))
+                  kn (fail (str "parameter named '" kn "' does not exist for macro '" nm "'"))
+                  named? (fail "cannot mix positional and keyword arguments")
                   (>= k (count ps)) (fail "too many positional arguments")
-                  (:vararg (nth ps k)) (.put vals (:name (nth ps k)) more)
+                  (:vararg (nth ps k)) (put-arg! vals (:name (nth ps k)) more)
                   ;; (an empty argument is the parameter's default)
-                  (= "" a) (recur (rest as) (inc k))
-                  :else (do (.put vals (:name (nth ps k)) (unquote-arg a)) (recur (rest as) (inc k)))))))]
+                  (= "" a) (recur (rest as) (inc k) false)
+                  :else (do (put-arg! vals (:name (nth ps k)) (plain a)) (recur (rest as) (inc k) false))))))]
     (doseq [p ps :when (not (.containsKey vals (:name p)))]
       (when (:req p) (fail (str "missing value for required parameter '" (:name p) "' in macro '" nm "'")))
       (.put vals (:name p) (let [d (or (:default p) "")] (cond (and alt (re-find #"^[<%]" d)) (ffirst (alt-args ctx d))
@@ -2082,14 +3082,17 @@
     (let [h (first f) hn (when (and (symbol? h) (= "asm" (namespace h))) (name h))]
       (cond
         (and hn (cond-heads hn)) (conditional! ctx hn (rest f))
-        (cond-ignore? ctx) nil
+        ;; (and an .elseif behind the block that was taken)
+        (or (cond-ignore? ctx) (and (= hn "unread") (:met (peek @(:conds ctx))) (re-find #"(?i)^\s*\.elseif\b" (str (second f)))))
+        (when (= hn "unread") (skipped-conditional! ctx f))
         ;; a statement the reader kept as its text inside a conditional block (ARS49 (a)), assembled: its message
         (= hn "unread") (fail (str (nth f 2)))
-        (= hn "macro") (let [[nm ps] (macro-params (second f))]
-                         (when (.containsKey ^java.util.HashMap (:macros ctx) nm) (fail (str "macro '" nm "' is already defined")))
-                         (.put ^java.util.HashMap (:macros ctx) nm (atom {:params ps :body (body-of (nth f 2)) :count 0})))
+        (= hn "macro") (let [[nm ps] (macro-params (second f) @(:alt ctx))]
+                         (when-not (or (empty? ps) (apply distinct? (map :name ps))) (fail (str "macro '" nm "' has two parameters of one name")))
+                         (when (.containsKey ^java.util.HashMap (:macros ctx) (macro-key nm)) (fail (str "macro '" nm "' is already defined")))
+                         (.put ^java.util.HashMap (:macros ctx) (macro-key nm) (atom {:params ps :body (body-of (nth f 2)) :count 0})))
         (= hn "purgem") (let [nm (str/trim (str (second f)))]
-                          (when-not (.remove ^java.util.HashMap (:macros ctx) nm) (fail (str "macro '" nm "' is not defined"))))
+                          (when-not (.remove ^java.util.HashMap (:macros ctx) (macro-key nm)) (fail (str "macro '" nm "' is not defined"))))
         ;; asm-ordinary-1225: parseDirectiveExitMacro, the innermost instantiation left (a repetition is one)
         (= hn "exitm") (if (seq @(:inst ctx))
                          (throw (ex-info ".exitm" {:obj/exitm true}))
@@ -2097,7 +3100,7 @@
         (= hn "invoke") (invoke-macro! ctx (sym-name (second f)) (when (> (count f) 2) (str (nth f 2))))
         ;; a macro defined by an expansion, which the file's reader took for an instruction: its text printed back (AsmParser
         ;; looks a statement's name up among the macros before the instructions)
-        (and (nil? hn) (symbol? h) (.containsKey ^java.util.HashMap (:macros ctx) (name h)) (:insn-text *arch*))
+        (and (nil? hn) (symbol? h) (.containsKey ^java.util.HashMap (:macros ctx) (macro-key (name h))) (:insn-text *arch*))
         (let [t (str/trim ((:insn-text *arch*) ctx f))]
           (invoke-macro! ctx (name h) (str/trim (subs t (min (count t) (count (name h)))))))
         (#{"rept" "rep"} hn)
@@ -2106,16 +3109,25 @@
           (when (neg? (long c)) (fail "Count is negative"))
           ;; the copies one instantiation, as parseDirectiveRept's buffer, a body with no backslash too (review 1111 (1): its
           ;; items' places and its count toward the nesting limit)
-          (instantiate! ctx (apply str (for [k (range c)] (if (str/includes? body "\\") (expand-body body [] {} nil k) body))) false))
+          (instantiate! ctx (apply str (for [k (range c)] (if (str/includes? body "\\") (expand-body body [] {} nil k) body))) false (newlines body)))
         (#{"irp" "irpc"} hn)
         (let [alt @(:alt ctx)
-              [p & vs] (if alt (alt-args ctx (second f)) (split-args (second f)))
-              p (first p)
+              ;; (GNU as: the name ends at the first sign that is none of a name's)
+              [p r] (when (:gas *arch*) (or (gas-head (scrubbed (str (second f))) alt) (fail "missing model parameter")))
+              [p & vs] (cond (not p) (update (vec (if alt (alt-args ctx (second f)) (split-args (second f)))) 0 first)
+                             (= hn "irpc") [p [nil r]]
+                             :else (cons p (if alt (alt-args ctx r) (split-args r))))
               ;; (an .irpc's text is the rest of the line, its quotes off, its blanks no characters: GNU as's)
               vs (if (= hn "irpc")
-                   (map str (remove blank? (unquote-arg (str (second (first vs))))))
-                   (if (seq vs) (map (comp unquote-arg first) vs) [""]))]
-          (instantiate! ctx (apply str (for [v vs] (expand-body (body-of (nth f 2)) [p] (doto (java.util.HashMap.) (.put p v)) nil 0 nil alt))) false))
+                   (let [t (str (second (first vs)))
+                         cs (if (:gas *arch*)
+                              ;; (a string's blanks are characters)
+                              (map str (mapcat (fn [[_ q p]] (if q q (remove #{\space \"} p))) (re-seq #"\"([^\"]*)\"|([^\"]+|\")" t)))
+                              (map str (remove blank? (unquote-arg t))))] (if (and (:gas *arch*) (empty? cs)) [""] cs))
+                   ;; (GNU as: a comma at the end adds none)
+                   (let [vs (if (and (:gas *arch*) (next vs) (= "" (second (last vs)))) (butlast vs) vs)]
+                     (if (seq vs) (map (comp (if (and alt (:gas *arch*)) identity unquote-arg) first) vs) [""])))]
+          (instantiate! ctx (apply str (for [v vs] (expand-body (body-of (nth f 2)) [p] (doto (java.util.HashMap.) (.put p v)) nil 0 nil alt))) false (newlines (body-of (nth f 2)))))
         :else (item! ctx f)))
       (catch arbace.lang.ExceptionInfo ex
         (if (:obj/error (ex-data ex)) (report! ctx @(:pos ctx) (:obj/error (ex-data ex)) (:obj/expr (ex-data ex))) (throw ex))))))
@@ -2123,7 +3135,7 @@
 (defn assemble
   "The ELF64 object of the forms `items` ([FORM START END] as arbace.repr.asm/read-items gives them): {:bytes BYTES}, or
   {:unsupported CLASS :what TEXT}, or {:error MESSAGE :errors [...]} (the namespace's doc)."
-  [items & [{:keys [mode defsym large-eh] :or {mode 64}}]]
+  [items & [{:keys [mode defsym large-eh lines] :or {mode 64}}]]
   ((or (:wrap *arch*) (fn [t] (t)))
    (fn []
     (let [ctx-of (volatile! nil)]
@@ -2131,6 +3143,11 @@
       (let [ctx (cond-> (merge (new-ctx) (when-let [f (:state *fmt*)] (f))) large-eh (assoc :large-eh true))]
         (vreset! ctx-of ctx)
         (vreset! (:mode ctx) mode)
+        ;; (GNU as's -g, `lines`: {:version V :dir D :file F :text T}, without a version only what is written of a .loc's file)
+        (when (:gas *arch*)
+          (vreset! (:as-debug ctx) (dissoc lines :text))
+          (when (and (:version lines) (:text lines))
+            (vreset! (:lines ctx) {:text (:text lines) :places (line-places (:text lines) (or (:file lines) "") 1 nil)})))
         ;; initSections: .text, aligned to 4 by an empty code alignment (the format's: Mach-O's __TEXT,__text alone, COFF's
         ;; .text, .data and .bss; x86-objs)
         (if-let [f (:init! *fmt*)]
@@ -2138,7 +3155,12 @@
           (do (section! ctx ".text" elf/SHT_PROGBITS (bit-or elf/SHF_ALLOC elf/SHF_EXECINSTR) 0 nil false)
               (vreset! (:prev ctx) nil)
               ;; (RV5: the arch's text section alignment, MCObjectFileInfo::getTextSectionAlignment: RISC-V's 2 with Zca)
-              (align! ctx (long (if-let [f (:text-align *arch*)] (f ctx) 4)) 0 1 nil true)))
+              (if (:gas *arch*)
+                ;; gas's every object: .text, .data and .bss, none aligned
+                (let [text (cur-sec ctx)]
+                  (directive! ctx '(asm/data)) (directive! ctx '(asm/bss))
+                  (switch! ctx text) (vreset! (:prev ctx) nil))
+                (align! ctx (long (if-let [f (:text-align *arch*)] (f ctx) 4)) 0 1 nil true))))
         ;; llvm-mc's --defsym NAME=VALUE: the symbol's value, set before the file (ARS49 (a): the error runs' `.ifdef ERR`)
         (doseq [[n v] defsym]
           (let [sym (symbol! ctx n)] (register! ctx n) (swap! sym assoc :var v) (vswap! (:syms ctx) assoc n v)))
@@ -2148,8 +3170,11 @@
         (run-items! ctx items)
         (vreset! (:pos ctx) nil)
         (vreset! (:parsed ctx) true)
+        ;; (a frame without its end was left out without a word)
+        (when @(:frame ctx) (report! ctx nil "Unfinished frame!" nil))
         (when (seq @(:conds ctx)) (report! ctx nil "unmatched .ifs or .elses" nil))
         (when (errors? ctx) (throw (ex-info "errors" {:obj/errors true})))
+        (when-let [f (:at-end *arch*)] (f ctx))
         (join-subsections! ctx)
         (when-let [f (:finish *arch*)] (f ctx))
         ;; the format's streamer's finishImpl (COFF's Win64 unwind tables; x86-objs)
@@ -2157,17 +3182,22 @@
         ;; the format's finishImpl before the layout (Mach-O's atoms; x86-objs)
         (when-let [f (:before-layout *fmt*)] (f ctx))
         (layout! ctx)
+        (when (nil? *fmt*) (check-bss! ctx) (check-aligns! ctx))
         ;; MCAsmBackend::finishLayout (X86's padding of instructions into the alignments, queue 337), then layoutSection again
         (when-let [f (:finish-layout *arch*)] (when (f ctx) (doseq [sec (:sections ctx)] (layout-section! ctx sec))))
         ;; the instructions' places at the layout (arm64's eval, arbace.asm.arm64.eval: AR5)
         (when-let [f (:after-layout *arch*)] (f ctx))
-        (emit-frames! ctx)
-        (emit-debug-line! ctx)
+        ;; (GNU as writes its own debug sections before the frames)
+        (if (:gas *arch*) (do (emit-debug-line! ctx) (emit-frames! ctx)) (do (emit-frames! ctx) (emit-debug-line! ctx)))
         ;; the format's executePostLayoutBinding (Mach-O's section addresses; x86-objs)
         (when-let [f (:post-layout *fmt*)] (f ctx))
+        (when (:gas *arch*) (weakrefs! ctx) (symvers! ctx))
+        (when-let [f (:before-symbols *arch*)] (f ctx))
         (let [relocs (apply-fixups! ctx)
+              ;; (`.symver ..., local`: the relocations are by the name still)
+              _ (doseq [n (:order ctx) :let [s (symbol! ctx n)] :when (:local-late @s)] (swap! s assoc :bind elf/STB_LOCAL))
               ;; MCAssembler's writeFragment for FT_Nops: a .nops's controlled length above the maximum NOP size (queue 337)
-              _ (doseq [sec (:sections ctx) c (:chunks @sec) :let [m @c] :when (= :nops (:kind m))]
+              _ (doseq [sec (:sections ctx) c (:chunks @sec) :let [m @c] :when (and (= :nops (:kind m)) (not (:gas-nops *arch*)))]
                   (let [mx (long ((:nops-max *arch*) (:mode m)))]
                     (when (> (long (:ctl m)) mx)
                       (report! ctx (:pos m) (str "illegal NOP size " (:ctl m) ". (expected within [0, " mx "])") nil))))
@@ -2211,17 +3241,28 @@
                                                           (let [o (sym-offset ctx (symbol! ctx l) 0)] (when (and o (not= :abs (first o))) (first o)))))}
                                (= elf/SHT_NOBITS (:type m)) (assoc :size (reduce + (map chunk-size (:chunks m))) :data (byte-array 0))
                                (not= elf/SHT_NOBITS (:type m)) (assoc :data (section-bytes s)))))
-              syms (vec (for [n (:order ctx) :let [s (symbol! ctx n) m @s] :when (in-symtab? ctx m)]
+              ;; a symbol of a group's name that nothing defines or uses is the object's own, in the group's section; GNU as's stands last and has no
+              ;; binding or visibility of its own, LLVM's stands in its place and keeps what a directive gave it
+              alone? (let [gs (if *fmt* #{} (set (keep #(:group @%) secs))) gas? (:gas *arch*)]
+                       (fn [n m] (and (contains? gs n) (not (:used-in-reloc m)) (not (:chunk m)) (not (:var m)) (not (:common m))
+                                      (or (not gas?) (and (zero? (long (or (:vis m) 0))) (contains? #{nil elf/STB_WEAK} (:bind m)))))))
+              syms (vec (for [n (let [lone (fn [n] (alone? n @(symbol! ctx n))) order (ident-last ctx)] (if (:gas *arch*) (concat (remove lone order) (filter lone order)) order)) ; (those last)
+                              :let [s (symbol! ctx n) m @s] :when (or (alone? n m) (in-symtab? ctx m))]
                           (let [o (sym-offset ctx s 0)
                                 size (when-let [e (or (:size-expr m) (base-size ctx m))] (let [v (value ctx e 0)]
                                                                     (if (or (:add v) (:sub v)) (unsupported :size (pr-str e)) (:c v))))]
-                            (when (and (:temp m) (not o) (not (:section-sym m))) (fail (str "Undefined temporary symbol " n)))
+                            (when (and (own-name? s) (not o) (not (:common m)) (not (:section-sym m))) (fail (str "Undefined temporary symbol " n)))
                             {:key n :name (or (:out-name m) (if (:section-sym m) (:name @(nth secs (:section-sym m))) n))
                              ;; a section symbol a TLS specifier made STT_TLS keeps its name (llvm-mc's .tdata in tls-dtprel64)
                              :section-sym (and (some? (:section-sym m)) (= elf/STT_SECTION (merged-type ctx m)))
-                             :bind (binding-of ctx s) :type (merged-type ctx m)
+                             :bind (let [b (binding-of ctx s)]
+                                     (cond (alone? n m) (if (:gas *arch*) elf/STB_LOCAL (or (:bind m) elf/STB_LOCAL))
+                                           ;; (GNU as: `.local a` of what stays undefined says nothing)
+                                           (and (:gas *arch*) (= elf/STB_LOCAL b) (nil? o) (not (:common m)) (not (:section-sym m))) elf/STB_GLOBAL
+                                           :else b))
+                             :type (merged-type ctx m)
                              :other (bit-or (long (or (:vis m) 0)) (long (or (:st-other m) 0)))
-                             :shndx (cond (:common m) :common (nil? o) :undef (= :abs (first o)) :abs :else (first o))
+                             :shndx (cond (:common m) (if (:large m) :large-common :common) (alone? n m) [:group n] (nil? o) :undef (= :abs (first o)) :abs :else (first o))
                              :value (cond (:common m) (second (:common m)) o (second o) :else 0)
                              :size (or size 0)})))]
           ;; a group's signature symbol keyed for the group's sh_info
@@ -2230,7 +3271,7 @@
                                      ;; RV5: the header's e_flags (RISC-V's RVC, float ABI, RVE, TSO)
                                      :eflags (if-let [f (:eflags *arch*)] (f ctx) 0)
                                      ;; an arch's ELF32 with REL relocations (i386's; x86-objs, AXS101)
-                                     :class (or (:elf-class *arch*) 64) :rel (boolean (:rel? *arch*))
+                                     :class (or (:elf-class *arch*) 64) :rel (boolean (:rel? *arch*)) :bare (boolean (:gas *arch*))
                                      :symbols (mapv #(cond-> % true (assoc :key (:key %))) syms)
                                      :addrsig addrsig
                                      ;; each STT_FILE before the local symbols registered after its .file (the first before all)

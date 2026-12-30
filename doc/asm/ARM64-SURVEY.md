@@ -3298,3 +3298,242 @@ After: arm64 read 6,656 pass / 0 / 0, AOT 3,173 / 0 / 0, print 12,671 / 0 / 0 (e
 Since 2026-12-07 (branch `asm-follow-1207`) the shared linker lays out `.relro_padding` as lld does (RVS74 (a)), refuses an
 STT_GNU_IFUNC on this target (RVS75 (b)), keeps `.eh_frame`'s ZERO terminator (RVS77 (a)) and applies the relocations of non-allocated
 sections (review 613's F1): doc/asm/RISCV64-SURVEY.md, "As built: RVS74, RVS75, RVS77".
+
+## As built: the object GNU as writes for AArch64 (2026-12-26; branch `kernel-obj-read-1226`)
+
+`bin/repr-asm --arch arm64 object --gas [OPTION...] IN OUT` writes GNU as 2.45.1's object (`gas-arch`, `assemble-gas`, arbace/asm/arm64/obj.ae), for sources whose
+reference is gas: the 76 `.S` units of an arm64 kernel 7.3.11. llvm-mc's object stays the default. Options: `-EL`, `-mabi=lp64`, `-march=`, `-mcpu=`, `-I DIR`,
+`--gdwarf-3` to `--gdwarf-5`, `--nocompress-debug-sections`; any other is refused by name, `--compress-debug-sections=zlib` too.
+
+Every rule is measured from the objects of GNU as 2.45.1 for AArch64, for texts of our own; its sources were not read. What differs from llvm-mc's:
+
+- **`$x` and `$d`.** The state is a section's, over its subsections. Data in a section without code says nothing until an alignment, a room (`.skip`) or code comes; an
+  alignment in code is code; `.org` says nothing. Code behind data in a code section is aligned to 4 first. Each subsection ends in an alignment to nothing. A padding of code
+  that is no multiple of 4 has a `$d` and a `$x` of its own, behind all symbols the text made. Of several at one place the last stays, none at a section's end.
+- **Symbols.** Every section has its symbol, where the section is first named. What the assembler makes itself comes in an order of its own (`gas-symbols!`).
+- **Alignment.** A section is aligned to 4 only once an instruction stands in it.
+- **Pools** (`ldr x0, =V`). No constant becomes a move. There is a pool for each section, subsection and size, the smaller first; at the end the one made last comes first.
+- **`.req`, `.unreq`.** A name is known as written, all small and all capital; a second `.req` of it and one of a register's own name are passed over, as gas does with a
+  warning (none is printed here). In a branch, `adr` and `adrp` the last operand is a place, never a register's name.
+- **Constants.** 64 bits, `>>` without a sign; `add`, `sub`, `cmp`, `cmn`, `adds`, `subs` of a negative one are the other instruction.
+- **Relocations.** A local symbol is its section and a distance, but one in a section of merged pieces keeps its name in PREL16 to PREL64, and in every other
+  relocation, data's or an instruction's, where something is added (`pieces.s`: a linker that joins equal pieces would find another one by the section's distance). A numbered label's name is gas's (`.L5^B1`).
+- **Frames and lines** are counted in instructions (4 bytes), the data in eights, with a `$d` in the first CIE.
+- **`uxtw x0, w1`** is `mov w0, w1` (ORR), not LLVM's UBFM. `wrffr p0.b` and `rdffr p0.b` are taken; SVE as a whole is AR11's.
+- **What is x86's alike** (doc/asm/AMD64.md: macros' arguments, merged sections' last entries, the frame's directives that are places): `arguments.s`, `filled.s`, `places.s`. AArch64 has no signs a blank
+  stays beside but those of names; `.balign N, 0x90` writes the byte, which is no NOP here.
+- **SVE's counts without a pattern** (`cntb x0`, `incd x0`, `uqdecw w0`, ...: `counts.s`) were encoded wrongly before 2026-12-28, silently and in clang's way too: as with `mul #2`, the
+  multiplier written into a field that holds one less. With a pattern, for a vector, and `sqincb x0, w0` and its kind are refused, as before.
+- **A line's row with `view -0`** (`views.s`; x86 alike) is written by its address again unless gas knows, reading it, that it stands behind the row before: by the bytes from that row to the first
+  padding, room or jump that may grow (its first byte counts), or by those from the last of them on; what lies between two of them doesn't count. Of 2,057 sequences asked for AArch64 six differ,
+  each a `.skip 0` straight after a row, an instruction and a padding (a longer line table, the same rows, nothing said); of x86's 1,111 none. A `.loc` no instruction has taken yet stays over `.popsection`.
+- **`.comment`** has the last of all local symbols when `.ident` made it (`comment.s`), its usual place when `.section .comment` did (`comment-first.s`).
+
+Checked by `bin/repr-asm limits`: `test/asm/gas-arm64/*.s` and `unit.S` against recorded objects (`bin/repr-asm --arch arm64 gas-record AS CC`, by hand), and with each rule left out at least one
+file differs (`test/asm/gas_arm64_check.ae`). By hand, against the same `as` on the kernel's preprocessed texts: 76 of 76 objects equal in their sections, bytes, relocations and symbols,
+debug sections included; the texts stay outside the repository.
+
+Known differences: a feature that `-march` or `.arch_extension` doesn't name is not refused, as gas refuses it (`setp` without `mops`). Refused by name here: section groups; a line entry or a
+frame at a place that is no multiple of 4; a pool's value of more than 64 bits; an
+immediate's name that is assigned a number only later. Silent: a room whose size is such a name (`.zero nine` before `nine = 9`) has a mark `$d`, in gas's object none.
+
+Names other objects may see (2026-12-26, for x86 as well: `arbace.asm.obj`'s gas mode; RISC-V has none). A name of `.L` is in the table when `.globl`, `.weak` or `.comm` names it or a
+relocation to it stays, defined or not; an undefined one is another object's, a numbered label's (`1f`) alone an error. A weak or global name that is assigned a number, `nine = 9`, stays a
+relocation's symbol where it is named before the assignment: alone, with a written number, less another name's number (`nine - two` is `nine - 2`), less a place. In a sum with another name it is
+its number, as when negated, multiplied or subtracted, in a size, an LEB, and for AArch64 in an immediate without a specifier. After the assignment it is its number everywhere. A name for a name
+(`a = b`) follows the same rule by its own binding. `test/asm/gas-arm64/names.s`; x86's `test/asm/gas/names.s` and `names32.s`, from an answer to the same text.
+
+From a compiler's command (2026-12-26): `arbace.asm.gccas` with `recorded --arch arm64 BUILD-DIR OUT-DIR -- OBJECT...` makes a unit from its `.S`, by our preprocessor with the names gcc 15.2.0
+for AArch64 defines before one (`asm/arm64/gcc-predefined.h`, by its `-dM -E`). `-mabi=lp64` and `-mlittle-endian` restate what it does anyway; every other `-m` is refused by name, for it
+changes the names defined. Headers are the command's own alone: no system directory is known. By hand, against that gcc on the kernel's recorded commands: 76 of 76 objects equal as above, debug
+sections included, and its four linker scripts equal without blanks and comments. The files as a whole are not equal: the tables of names and symbols stand elsewhere in ours.
+
+C units (2026-12-26, by hand): gcc 15.2.0's text of 60 units from 38 directories of that kernel, assembled by ours and by GNU as 2.45.1: 60 of 60 objects equal as above, debug sections included.
+
+Built as recommended, not ruled by the user: that the gas object is an option; that what gas only warns of is silent.
+
+### ld for AArch64, asked (2026-12-26)
+
+What GNU ld 2.45.1 answers where the arm64 kernel's link would go wrong without a word: `-shared -Bsymbolic -z notext --no-apply-dynamic-relocs -z pack-relative-relocs`, and a script that
+discards `.dynsym`. From ld's outputs alone. A small text for each question is in `test/asm/gld-arm64/`, with ld's file recorded (`ld.txt`; `bin/repr-asm --arch arm64 gld-record LD`, by
+hand; its README has the questions). `arbace.asm.gld-arm64` holds what they say as functions of sections, symbols and
+relocations, and `arbace.asm.gld` asks it; `bin/repr-asm limits` holds gld's own file of the same objects to ld's, all its bytes, and each rule altered is caught (`test/asm/gld_arm64_check.ae`). Where a text allowed two explanations, another tells them apart.
+
+- **ABS64 to a place in the image** (`relative`). To `.relr.dyn` when the place is even and its input section's alignment is 2 or more; else to `.rela.dyn` as RELATIVE. The input section's
+  alignment decides, not the output's. A place in `.relr.dyn` holds the address; one in `.rela.dyn` holds 0. A place that is even but no multiple of 8 goes to `.relr.dyn` too.
+- **Packing** (`packed`). A word of the place, then words of 63 places each, as the ELF gABI describes; a place out of step begins anew.
+- **A table whose size moves what it tells of** (`packed-shrinks`, `packed-restless`, `packed-late`). ld lays out again with the size the last layout asked for, smaller ones too, six times; from the
+  seventh layout on `.relr.dyn` grows only, and what is too much is words 1, which tell of nothing. So the size depends on how often ld lays out, and a linker that lets it only grow, or shrink always, gives
+  another file. `.rela.dyn` can't change so: an input section aligned to 2 or more leaves a place even or odd wherever it goes, and the empty entries come from the inputs.
+- **Empty entries** (`left-empty`). ABS64 in a discarded loaded section leaves a NONE entry in `.rela.dyn` when its symbol isn't local: global, weak, hidden, undefined or the
+  script's, whatever the section's alignment. By a local symbol: nothing. PREL32, PREL64, a section that isn't loaded, one with SHF_EXCLUDE: nothing.
+- **Absolute symbols** (`absolute`). The value stands as it is, with no relocation, and a symbol that isn't local leaves a NONE entry; a local one, which as itself writes as its
+  number, is relocated as a place in the image is (an object changed by `objcopy --localize-symbol`). At an odd place ld writes a RELATIVE all the same.
+  Assigned in SECTIONS, `name = other + 1` is absolute; `name = other` after SECTIONS is not.
+- **An undefined weak symbol** keeps ABS64, or GLOB_DAT in `.got`, with its number in the discarded `.dynsym` (`weak-order`, `provided`, `no-table`): 1 for the null entry; one if an
+  output section is loaded and read only, one if one is to be written (`numbers`; no table counts, nor one of ld's own under its own name); then the provided names below; then the undefined weak ones in the order of ld's table of names.
+  A hidden one gets no relocation and is 0; PREL32 to a weak one writes 0, not a distance.
+- **Provided names that take a number** (`provided`): by PROVIDE, not by an assignment or PROVIDE_HIDDEN; hidden or internal where they are named; named by one object only; reached by no CALL26 or
+  JUMP26. The kernel's 24 are exactly these.
+- **The order in `.rela.dyn`** (`weak-order`): the RELATIVE by place, then the others grouped by symbol, a group where its first place stands. The NONE
+  (`absolute`, `left-empty`) stand between them, their place being 0.
+- **`.got`, `.got.plt`** (`table-of-addresses`, `no-table`): 8 and 24 bytes of zeros are there even when nothing asks. An entry for each symbol follows, in the order of ld's table of names, not of the requests; a defined
+  one's goes to `.relr.dyn`. One for a local symbol, which as writes as a distance in its section, holds the section's own address: refused here.
+- **Merged strings** (`strings`) reached by the section's symbol: each relocation's distance names its string by itself, for ADR_PREL_PG_HI21 and ADD_ABS_LO12_NC as for ABS64.
+- **Gaps** in code are zeros (`gaps`), not `nop`. **-X** (`names`) drops the local names that begin with `.L`, `$x` and `$d` stay; without it only those in merged sections go.
+- **`.note.gnu.property`** (`property-shared`, `property-lost`): the features every object states; no note, and nothing of its alignment, when none is left or one object has no such note.
+- **What a field reaches**, asked of ld one distance after another (the table `reaches`): PREL32 from -2^31 to 2^31 - 1 only; ABS32 from 0 to 2^32 - 1, for an absolute symbol alone; a branch by 26 bits
+  out of reach gets a veneer, and is refused here by name. A branch to a target that is no multiple of 4 away ld cuts off without a word: refused here. To a weak symbol nobody defines, hidden: PREL32 and
+  PREL64 hold the addend, ADRP its own page, a CALL26 or JUMP26 becomes a NOP; ADRP or a call to one others may see is refused.
+- **`-S`** (`undressed`) leaves out the debugging sections that aren't loaded and their own names, also `.line*` (`line-names`), `.stab*`, `.gdb_index`. A script's `*(.rela.dyn)` finds nothing: before the output there is a
+  section `.rela.NAME` for each section relocated, which `*(.rela.*)` finds. The first is refused here by name (`:orphan`).
+- **The erratum 843419** (`sequences`, `memory-words`): ADRP in a page's last two words, a load or store after it, then as the next or the one after a load or store by ADRP's register and an unsigned number,
+  within one input section's code. Which words are loads and stores to ld was asked with 120,000 random ones: all of the architecture's but loads of a pair, CASP, CAS with acquire and LSE's other atomic ones.
+- **What ld writes against it** (`erratum`, `erratum-many`, `erratum-near`, `erratum-order`, `erratum-moved`). Behind the input section comes a room aligned to 8, a multiple of 4096 bytes: a branch over it, a NOP, 8
+  bytes for each place in the order of a table of names. The access moves there, followed by a branch back, and a branch takes its place; its name is `e843419@FILE_SECTION_OFFSET`, FILE counting archives too, SECTION from
+  16 on, with 15 of ld's own behind the first file's. Where ADR reaches ADRP's page it is written instead, and the 8 bytes stay, unnamed and never run.
+- **ld seeks the places once**, before it makes any room. A room moves what follows by a page and up to 7 bytes: a sequence that comes only by that **stays in ld's file, unmended**, and in ours, which is the same
+  (`erratum-moved`). A finding about ld 2.45.1, from its files alone; it says nothing. Ours writes a note on stderr for each such place, `left as ld leaves it`, which changes neither the file nor the exit
+  status. None is left in the three kernels linked here.
+- **The table of names** (`names-many`, `names-few`) has two of ld's own before the first file's, and none behind the others' as x86's has. It decides when the table grows, and so the order of the symbols.
+- **Merged strings at places of their own** (`strings-wide`, `strings-level`): sorted by their ends, a string is held by the last one kept before it, if that ends in it and has a place for it, else by
+  none. Where all want one alignment, the strings of the same length by it are sorted together. One zero between two strings, an empty string at any place, makes the difference.
+- **Program headers without PHDRS** (`pages-left`): a gap begins a segment when it leaves out a whole page of the largest (64 KiB), not when it reaches into the next. Code after data begins none, as it
+  does for x86-64.
+- **The size of a name the script assigns** (`size-kept`): the object's, when an object defines the name too; else 0, whatever it is assigned from.
+- **A place in a section left out** (`debug-gone`), spoken of in debugging information: 0 in the field, whatever is added, for an address as for a distance; in `.debug_ranges` 1. Spoken of
+  elsewhere it ends the link. x86-64's ld says the same.
+- **Memory.** Debugging information's relocations stay the file's bytes and are read again each time they are walked (`elf/read-object`'s `:late`): a kernel has fifteen million, half a
+  kilobyte each as data. The link with debugging information (319 MB) is ld's file whole within 8 GiB.
+- **The alignment written** (`misplaced`) for a section at an address the script gives is no more than that address has. x86-64's too.
+- **An output section's kind.** `.text` is never to be written, whatever is put into it (`numbers`; x86-64's neither). One that begins with a table for the loader has that table's type and entry size (`size-kept`);
+  else one with `.got` or `.got.plt` anywhere in it has entries of 8 (`strings`).
+- **`SHF_GNU_RETAIN`** (`kept-first`): an output section has the flag when the first input placed in it has it, also an empty one; what the second has doesn't count, nor bytes of the script's before it.
+  What is discarded or collected before isn't placed, so the next is the first. The header says nothing of it in a linked file. `--gc-sections` leaves the rule as it is; ours still refuses that option.
+  Of an `(INFO)` section only "in memory" is taken away: written, code, merged and strings stay. x86-64's ld says the same
+  (`test/asm/gld-retain/`, held by `ldr-check`; of merged strings in an INFO section it wasn't asked). i386's wasn't asked and is left without both.
+- **`.plt`** (`plt-place`): nothing is left of one nobody asks for, nor of its alignment, where it stands alone.
+- **What ld has of its own and leaves empty** (`own-empty`): in an output section with others, `.plt` leaves its alignment (4) and "code", `.dynbss` and `.data.rel.ro` "to be written", `.rela.plt`, `.rela.got`,
+  `.gnu.version_d` and `.gnu.version_r` an alignment of 8, `.gnu.version` one of 2. `.dynbss` has no contents: a `.bss` that begins with it stays one. Under KEEP they are refused by name.
+- **The entries' size of a section shared with the loader's tables** (`own-entries`, `own-entries-empty`): `.got`'s 8 before all; else 24 where `.rela.dyn` stands first, though empty; else 8 where a `.relr.dyn` with something
+  in it stands anywhere. By one pattern for both, `.relr.dyn` comes before `.rela.dyn`.
+- **KEEP** (`kept-void`) of an input with nothing in it leaves the output section, with its alignment and its place in the file, as x86-64's does.
+- **A program header that no section stands in** (`hollow-segments`), of a note or of `.dynamic`, is aligned to 8.
+- **The command's words.** `-EL`, `-maarch64elf`, `--pic-veneer`, `-z notext` change nothing here; `-X`, `--no-apply-dynamic-relocs` and `-z pack-relative-relocs` are what is made, and a shared object
+  without them is to be refused; `--fix-cortex-a53-843419` asks for the mending. `-EB`, another `-m` and other forms of the errata's options are refused.
+
+**The link** (`arbace.asm.gld`, 2026-12-26). By hand, on this kernel's objects without their debugging information and with the build's own script and command, gld's file is ld's: 35,866,968 bytes, all
+the same, in about 45 seconds. Refused by name: veneers, an entry of `.got` for a local symbol, and a command without `-shared -Bsymbolic`, `-X`, `--no-apply-dynamic-relocs`
+and `-z pack-relative-relocs`, or with `-pie`, `--hash-style`, `--eh-frame-hdr`, `--emit-relocs` or `--discard-none`. Two kernels with units in Rust, which meet the erratum at seven places and at three, are ld's whole files too. So is one with 96 units in Rust, whose objects mark sections `SHF_GNU_RETAIN`, from `vmlinux.unstripped` to `Image`, its build ID its own digest. With `-S` (`undressed`) and the objects as the
+build left them it is ld's file too, 35,869,064 bytes, within 4 GiB. Built as recommended, not ruled by the user.
+
+**The vDSO's link** (2026-12-29). With `-soname` the output is another kind, a shared object for programs: it keeps the tables for a loader, which the image's script leaves out, and is made as x86-64's vDSO is
+(`arbace.asm.dyn`; doc/core/KERNEL-LINK-SURVEY.md §8). By the arm64 kernel's own command, script and five objects of gcc's the file is the build's `vdso.so.dbg` byte for byte, its debugging information,
+its table of names and its build ID with it (43,552 bytes), and after `objcopy -S` its `vdso.so` (4,968 bytes). What is AArch64's in it (`programs`, `programs-plain`):
+
+- Without `--hash-style` only the GNU table of names is made, and `.dynamic` has no word about the other: 17 entries, the last six empty.
+- `.got` has one entry, the place of `.dynamic`, and `.got.plt` three zeros, though nobody asks for them; the section that takes them in is said to be written and, by an empty `.plt`, code, with entries of 8 bytes.
+- `-n`: the loaded segment is aligned as the most of its sections, not to a page. Only for one loaded segment that the script names; else refused.
+- Relocations are distances, pages and places in a page. An address, an entry of `.got`, and `-soname` without `-shared -Bsymbolic -n` or with the image's own words, `--hash-style`, `--eh-frame-hdr`, `-pie`, `--emit-relocs` are refused by name.
+
+- `_DYNAMIC` is a local name with an absolute address; x86-64's says the number of its section.
+
+### `ld -r`, asked (2026-12-26)
+
+Objects joined into one, by `arbace.asm.gldr`, for AArch64 and x86-64 alike; with a script (`-T`), as a kernel module is, without one, as `vmlinux.o` is. The questions are texts of
+`test/asm/ldr-script/`, its README says which asks what; `bin/repr-asm [--arch arm64] ldr-record LD` writes ld 2.45.1's answers, `bin/repr-asm limits` holds ours to them.
+
+- **A section the script doesn't name** (`kinds`, `memo`) goes behind the last that came of its kind (code, written, without contents, read only), at first behind the script's section `.text`, `.data`, `.bss` or
+  `.rodata`, though that be empty. Notes stand together, those aligned to more first; a note counts as the last read-only section too, and what belongs behind one goes behind all that follow it, as does
+  anything that would come before two of them. Checked against ld on 1,400 random joins of up to 15 sections.
+- **A script without `.rodata`** (`bytes`, `sorted`): what is read only goes behind the last of the script's sections that hold nothing else, or without one behind the last code; a note is placed as code.
+  2,100 random joins. Refused by name when such a script puts code into a section other than `.text`.
+- **What isn't loaded** (`unloaded`, `unloaded-stack`) stands last: debugging information as it comes, the others each behind the last of them, the first of them at the end. 400 random joins.
+- **Sections of one name and several kinds** (`mixed`): the first says where, and what one is, code or written to, all are.
+- **Bytes only the script writes** (`bytes`): the section's name says what it is; `.plt`, `.init`, `.fini` and `.text.*` code, `.data.*` written, any other read only.
+- **Left out** (`void`, `void-all`): debugging information holds 0, in `.debug_ranges` 1, and the relocation goes; where none is left, the last stays as one that does nothing. So do the names defined there.
+- **`-z noexecstack`** (`stack`) makes a `.note.GNU-stack`, before all debugging information; with a script always, without one when no file has it. Its address is 0, or for a join without a
+  script the size of the section before it. **The build ID** (`seal`) stands as a note of the first file's, digested as in a link.
+- **Gaps** (`gaps`): AArch64's no-operation, over and over from the gap's first byte, in `.text`, `.init` and `.fini` without a script; elsewhere, and with a script everywhere, zeros.
+- **x86-64's `.note.gnu.property`** (`agreed`, `apart`, `silent`, `silent-all`): one note of what the files' say, by the psABI's three kinds. The features (from 0xc0000002) are the bits all have; what is
+  needed (from 0xc0008000) the bits any has; what is used (from 0xc0010000) the bits any has, gone when a file doesn't speak of it. No note when nothing is left. A property of another kind is refused by name.
+  A link that isn't `-r` (`arbace.asm.gld`) joins what is used only and refuses the rest by name.
+- **`SHF_GNU_RETAIN`** (`kept`, `kept-placed` for AArch64, `test/asm/gld-retain/` for x86-64): without a script, sections of one name are two when one is to be kept and one not, each where it comes among its kind;
+  not so `.text`, `.data`, `.rodata` and the others ld's own script names, nor any a script names: those are one, marked when the first is. The header says GNU's (`EI_OSABI` 3) when an input of a GNU
+  object had the mark, though it be left out. Refused by name: two such sections of one name that a script doesn't name.
+- **Groups** dissolved (`family`): of two of one name the first stays, its sections as any others.
+
+**A script that says where** (2026-12-29; `places`, `standing`). nVHE's own link moves the location counter between its sections and inside them, and gives names. ld then writes addresses into an object that is not linked:
+
+- The counter runs on from section to section, each at its alignment. A section the script doesn't name is at 0, and the counter goes on behind it, so what follows starts anew.
+- A section with statements alone is kept, written to and not loaded, and doesn't move the counter. One without even that is left out, but what the script says before it still counts.
+- `ALIGN` inside a section aligns the address, not the place in it. A name's value is its place in its section; the names go into ld's table before the files'.
+- With none of `.text`, `.rodata`, `.data`, `.bss` in the script, a section it doesn't name goes behind the last of the script's own of its kind.
+- Relocations stay as they are, with the places in their sections.
+
+By the kernel's three commands gcc's 35 objects of nVHE, their debugging information in them, give the build's `kvm_nvhe.tmp.o`, `kvm_nvhe.rel.o` and `kvm_nvhe.o` byte for byte (9 MB each). On x86-64 1,017 random joins are the pinned ld's byte for byte.
+Refused by name: a script with places that has one of the four names above, room in a section without an input, `PROVIDE`, a byte or a filling, an address of a section's own, a name that is no place in its section, or that a file has too.
+
+### After the link (2026-12-26)
+
+The steps between ld's file and the arm64 kernel's Image are those of x86-64, with the same tools of ours. From the file GNU ld 2.45.1 writes with the build's own command (319 MB, its debugging
+information in it) each gives the build's file byte for byte:
+
+| Step | Ours | What it changes |
+|---|---|---|
+| `resolve_btfids` | `arbace.asm.btf fill` | 4,516 bytes of `.BTF_ids` |
+| `sorttable` | `arbace.asm.linux sort-exceptions` | 1 byte, the flag: this kernel's table comes out of the link in order |
+| `objcopy --remove-section -w --strip-unneeded-symbol` | `arbace.asm.objcopy` | `vmlinux`, 319,080,552 bytes |
+| `objcopy -O binary -R ... -S` | `arbace.asm.objcopy` | `Image`, 28,559,872 bytes |
+
+The same steps after gld's own link with `-S` give the build's `Image` and `System.map` too, by our tools alone but for what the build's link takes in: gcc's objects, the `efi` library and the table of
+names, an object of the kernel's own `kallsyms`, `as` and gcc's preprocessor. 73 seconds.
+
+**One build through ours** (2026-12-26). The build's own steps after the compiler, one after another, each reading what ours wrote in the steps before, end in the build's `Image` byte for byte. So is each
+file on the way: the 593 archives with `vmlinux.a`, `vmlinux.o` (for modpost; the links read `vmlinux.a`), `.tmp_vmlinux1`, `.tmp_vmlinux2`, the names and the table's text of both, `vmlinux.unstripped`
+with its BTF ids filled and its exceptions sorted, `System.map`, `vmlinux`.
+
+- Not ours in it: gcc's objects; `.tmp_vmlinux1.btf.o` (pahole's), `.vmlinux.export.o` and the three `.kallsyms.o`, copied from the build; the kernel's own `scripts/kallsyms`, run on our files; the objects of
+  `kernel/pi`, KVM and the EFI stub, and the vDSO, as the build has them.
+- It took three runs on one tree, not one: the first made the archives, the second `vmlinux.o`, the third all from `.tmp_vmlinux1` to `Image`, in 20 minutes. What changed between them is the limit of the heap
+  (`GOMEMLIMIT`, under 8 GiB of address space): at 6 GiB the links with debugging information ran out of memory, at 3 GiB `vmlinux.o` took 13 minutes and `.tmp_vmlinux1` wasn't done after 17. At 4,700 MiB
+  each of the two links takes 9 to 10 minutes.
+
+**With our assembler's objects** (2026-12-26), in the stripped link, `.tmp_vmlinux2`:
+
+- `.tmp_vmlinux1.kallsyms.o` by ours, laid out by `arbace.asm.objcopy/prefix` with an empty prefix, is the build's file.
+- That object and the 50 `.S` units that go into the kernel, all by ours, in place of GNU as's: `.tmp_vmlinux2` is the build's, byte for byte, its symbols' order included.
+- With 60 C units by ours too, from gcc's text, it is the same file as with GNU as's objects of the same texts. It isn't the build's: gcc's text made again (`-S` in place of `-c`) gives 23 of the 60 units
+  another `.init.text`, by GNU as as well. This kernel has gcc's latent-entropy plugin on, which puts made-up numbers into such code; that this is the reason wasn't tested.
+- Not linked so: the debugging information of these units, and `vmlinux.unstripped`. The archives' files differ where a member is ours as the assembler writes it, before that step of layout.
+
+**What the build of that kernel still needs a GNU tool for** (2026-12-26). Its recorded commands, and what of them ours does byte for byte:
+
+| Tool | By ours | Still GNU's |
+|---|---|---|
+| `ar` | all 593 archives, the list of `vmlinux.a`'s members (`ar t`) | none; the move of first members (`ar mPi`) changes nothing in this build and wasn't run |
+| `ld -r` | `vmlinux.o`, 224 joined objects, 876 modules, `kvm_nvhe.rel.o`; since 2026-12-29 `kvm_nvhe.tmp.o` | none |
+| `ld` | `vmlinux.unstripped`; since 2026-12-29 the vDSO | `vmlinuz.efi.elf` |
+| `objcopy` | `vmlinux`, `Image`, `modules.builtin.modinfo`, `vdso.so`, `kvm_nvhe.o`, the six objects of `kernel/pi` (the kernel's own `relacheck` then changes one, `idreg-override`, as it does GNU's) | the 34 of the EFI stub, `vmlinuz.o` and `vmlinuz.efi`, not tried |
+| `strip`, `objdump` | none | the 34 objects of the EFI stub |
+| `nm` | `System.map` (`arbace.asm.linux system-map`) | the vDSO's offsets, one symbol for `vmlinuz.o` |
+| `as` | `.tmp_vmlinux1.kallsyms.o`; the contents of the 76 `.S` units and of 60 C units, and `.tmp_vmlinux2` linked from the 50 of the first in it | all others, called by gcc |
+| gcc | the preprocessor for the `.S` units and four linker scripts | every C unit (5,734), and the programs the build runs on its host |
+
+For `Image` alone that leaves gcc with its `as`, and `ld`, `objcopy`, `strip`, `objdump` and `nm` for the parts put into it: the vDSO, KVM's object, the EFI stub.
+
+Only objcopy had to learn anything: the machine, and that relocations in memory are the loader's and stay (`.rela.dyn` names no table of symbols there). GNU's objcopy puts a table of names that
+stands behind the relocations going by it before them, and numbers the sections anew; ours refuses such a file by name (`:order`). A symbol only the loader's relocations name isn't held by them: their
+numbers are those of `.dynsym`.
+
+More of objcopy's rules, asked in small files (2026-12-28, `early.more`, `room.*`, `names.txt` below): of several `--add-section` the last comes first, and a section's type and flags go by its name. A
+name of relocations (`.rela*`) or of a room without contents (`.bss.x`, `.tbss`, `.noinit`) ours refuses: into such a room GNU's writes the bytes all the same, over the symbols and names behind it. The
+relocations of a section that goes hold no symbol; without a symbol there are no `.symtab` and `.strtab`; a room's place in the file doesn't push back what isn't loaded. One difference stays on purpose:
+a section without contents before one with contents in the same segment GNU's objcopy complains of, moves the contents and ends with 0; ours copies them where they are, the sounder file.
+
+`test/asm/objcopy-arm64/` has two small files of ld's and what objcopy and the kernel's own sorttable made of them (`bin/repr-asm --arch arm64 objcopy-record LD OBJCOPY SORTTABLE AS`, by hand), the
+exception table out of its order; `bin/repr-asm limits` holds ours to them. sorttable doesn't find the flag of the small file and says so, for a reason not looked for: there only its table is compared.
+
+**A prefix for the names** (`--prefix-symbols=P`, with `--remove-section` and `--prefix-alloc-sections=S`): GNU's objcopy gives it to every symbol but the sections' own, the file's name and the marks `$x` and `$d`
+included; S goes before the names of the loaded sections and into those of their relocations. The mark of a section that goes, goes with it; any other symbol there is refused by name. With an empty prefix
+the same step lays our assembler's object out as GNU as does, so `test/asm/gas-arm64/` is held by the sum of each whole file too, 14 of 14.

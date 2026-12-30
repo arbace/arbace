@@ -3,8 +3,12 @@
   each after a header of 60 bytes (its name in 16, its date, owner, group and mode, its size in 10 decimal digits, \"`\\n\"), each at
   an even offset; `/` the symbol table, `//` the table of names longer than 15 bytes, which a member names as `/OFFSET` (each ended by
   \"/\\n\"), a short name ended by `/`. Nothing of the archive is taken on trust: a header that is not one, a size that is no number or
-  runs past the end, a name past the table, each is refused by name (ex-info, :ar/refused)."
-  (:require [arbace.string :as str]))
+  runs past the end, a name past the table, each is refused by name (ex-info, :ar/refused). A thin archive (\"!<thin>\\n\", klink-1226)
+  holds the headers alone, its members' bytes stand in the files the names lead to from the archive's own directory.
+  `run` is ar's command line for what a build asks of it: a new archive (r, with T a thin one), members moved (m), the names (t); from ar's manual and
+  what the pinned 2.45.1 writes (khost-1226), its source not read."
+  (:require [arbace.asm.elf :as elf]
+            [arbace.string :as str]))
 
 (set! *warn-on-reflection* true)
 
@@ -21,7 +25,7 @@
         (let [_ (when (> (+ o 60) n) (refuse (str "a header past the end at " o)))
               _ (when-not (= "`\n" (s (+ o 58) 2)) (refuse (str "no header at " o)))
               raw (str/trim (s o 16)) sz (str/trim (s (+ o 48) 10))
-              size (if (re-matches #"[0-9]+" sz) (Long/parseLong sz) (refuse (str "the size " (pr-str sz) " of the member at " o " is no number")))
+              size (long (if (re-matches #"[0-9]+" sz) (Long/parseLong sz) (refuse (str "the size " (pr-str sz) " of the member at " o " is no number"))))
               d (+ o 60) end (+ d size)
               _ (when (> end n) (refuse (str "the member at " o " is " size " bytes, past the end (" (- n d) " left)")))
               nm (cond (#{"/" "//"} raw) raw
@@ -33,36 +37,200 @@
                 (= raw "/") (recur nxt longs acc)
                 :else (recur nxt longs (conj acc [nm (java.util.Arrays/copyOfRange b (int d) (int end))]))))))))
 
-(defn write
-  "The archive of MEMBERS, [[NAME BYTES] ...], as GNU ar writes one with no symbol table (D, deterministic: date, owner and group 0, mode
-  644): a name longer than 15 bytes in the table of names."
-  ^bytes [ms]
+(defn- elf? [^bytes b] (and (>= (alength b) 4) (= 0x7f (aget b 0)) (= "ELF" (String. b 1 3 "ISO-8859-1"))))
+
+(def machines "The classes and machines whose names ar's table takes." #{[1 3] [2 62] [2 183]})
+
+(defn- defined-names
+  "The names an ELF object of x86 or AArch64 defines for others, in its symbol table's order; nil for a file that is no object, and one of another machine ends by name."
+  [^bytes b]
+  (when (and (elf? b) (>= (alength b) 20) (= 1 (aget b 5)) (= 1 (aget b 16)))
+    (when-not (contains? machines [(aget b 4) (+ (bit-and (aget b 18) 0xff) (* 256 (bit-and (aget b 19) 0xff)))]) (refuse "a table of names with an object of a machine other than x86 and AArch64"))
+    (vec (for [s (:symbols (elf/read-object b)) :when (and (pos? (long (:index s))) (not= elf/STB_LOCAL (:bind s)) (not= elf/SHN_UNDEF (:shndx s)))] (:name s)))))
+
+(defn- in-table? "Whether a member's name stands in the table of names." [thin nm] (boolean (or thin (> (count nm) 15))))
+(defn- same-place? "Whether a member's name shares the place in the table of the one before it, LAST-NAME." [thin nm last-name] (boolean (and thin (= nm last-name))))
+
+(defn archive
+  "The archive of MEMBERS, [{:name :bytes :slash}...], as GNU ar writes one with D (date, owner and group 0, mode 644). A name longer than 15 bytes stands in the
+  table of names, in a THIN archive every one, one equal to the one before it sharing its place. TABLE puts the objects' defined names first. :slash: the
+  field of a thin member's name ends in a `/`, which a path of 15 bytes leaves there, and which goes along into another archive (by experiment). A thin archive of nothing is an ordinary one."
+  ^bytes [{:keys [thin table]} ms]
   (let [o (java.io.ByteArrayOutputStream.)
-        put (fn [^String t] (let [bs (.getBytes t "ISO-8859-1")] (.write o bs 0 (alength bs))))
-        pad (fn [^String t k] (str t (apply str (repeat (- (long k) (count t)) " "))))
-        header (fn [nm size] (put (str (pad nm 16) (pad "0" 12) (pad "0" 6) (pad "0" 6) (pad "644" 8) (pad (str size) 10) "`\n")))
-        longs (apply str (for [[nm] ms :when (> (count nm) 15)] (str nm "/\n")))
-        at (into {} (second (reduce (fn [[i m] [nm]] (if (> (count nm) 15) [(+ (long i) (count nm) 2) (assoc m nm i)] [i m])) [0 {}] ms)))]
-    (put "!<arch>\n")
-    (when (seq longs) (header "//" (count longs)) (put longs) (when (odd? (count longs)) (put "\n")))
-    (doseq [[^String nm ^bytes bs] ms]
-      (header (if-let [i (at nm)] (str "/" i) (str nm "/")) (alength bs))
-      (.write o bs 0 (alength bs))
-      (when (odd? (alength bs)) (put "\n")))
+        raw (fn [^bytes bs] (.write o bs 0 (alength bs))) put (fn [^String t] (raw (.getBytes t "ISO-8859-1")))
+        pad (fn [t k] (str t (str/join (repeat (- (long k) (count (str t))) " "))))
+        even (fn [t with] (if (odd? (count t)) (str t with) t))
+        header (fn [nm mode size] (when (> (count (str size)) 10) (refuse (str "a member of " size " bytes"))) (put (str (pad nm 16) (if mode (str (pad "0" 12) (pad "0" 6) (pad "0" 6) (pad mode 8)) (pad "" 32)) (pad size 10) "`\n")))
+        thin (and thin (seq ms)) long? (fn [nm] (in-table? thin nm))
+        [longs at] (reduce (fn [[^String t at last-name] {nm :name}]
+                             (cond (not (long? nm)) [t (conj at nil) last-name]
+                                   (same-place? thin nm last-name) [t (conj at (peek (filterv some? at))) nm]
+                                   :else [(str t nm "/\n") (conj at (count t)) nm]))
+                           ["" [] nil] ms)
+        longs (even longs "\n")
+        names (when table (mapv #(defined-names (:bytes %)) ms)) table (some some? names)
+        flat (vec (mapcat (fn [i ns] (map #(vector i %) ns)) (range) names))
+        strs (when table (let [t (str/join (map #(str (second %) "\u0000") flat))] (even t "\u0000"))) t-size (+ 4 (* 4 (count flat)) (count strs))
+        first-at (+ 8 (if table (+ 60 t-size) 0) (if (seq longs) (+ 60 (count longs)) 0))
+        places (vec (reductions (fn [p {b :bytes}] (let [n (alength ^bytes b)] (+ (long p) 60 (if thin 0 (+ n (rem n 2)))))) first-at ms))]
+    (put (if thin "!<thin>\n" "!<arch>\n"))
+    (when table
+      (when (> (long (peek places)) 0xffffffff) (refuse "an archive of more than 4 GiB"))
+      (header "/" "0" t-size)
+      (doseq [w (cons (count flat) (map #(nth places (first %)) flat)) k [24 16 8 0]] (.write o (int (bit-and (bit-shift-right (long w) (long k)) 0xff))))
+      (put strs))
+    (when (seq longs) (header "//" nil (count longs)) (put longs))
+    (doseq [[{nm :name bs :bytes slash :slash} at] (map vector ms at)]
+      (header (if at (let [f (str "/" at)] (if (and thin slash) (str (pad f 15) "/") f)) (str nm "/")) "644" (alength ^bytes bs))
+      (when-not thin (raw bs) (when (odd? (alength ^bytes bs)) (put "\n"))))
     (.toByteArray o)))
 
-(defn- elf? [^bytes b] (and (>= (alength b) 4) (= 0x7f (aget b 0)) (= "ELF" (String. b 1 3 "ISO-8859-1"))))
+(defn write
+  "The archive of MEMBERS, [[NAME BYTES] ...], with no table of what they define."
+  ^bytes [ms]
+  (archive {} (map (fn [[nm b]] {:name nm :bytes b}) ms)))
+
+(defn thin? [^bytes b] (and (>= (alength b) 8) (= "!<thin>\n" (String. b 0 8 "ISO-8859-1"))))
+
+(defn thin-members
+  "The names of a thin archive's members in their order, each with the size its header gives, and whether the header's name field ends in `/`: [[NAME SIZE SLASH] ...]. The name of a member lies in
+  the table of names; an archive inside (`/OFFSET:PLACE`) is refused."
+  [^bytes b]
+  (let [n (alength b) s (fn [o k] (String. b (int o) (int k) "ISO-8859-1"))]
+    (when-not (thin? b) (refuse "not a thin archive"))
+    (loop [o 8 longs nil acc []]
+      (if (>= o n)
+        acc
+        (let [_ (when (> (+ o 60) n) (refuse (str "a header past the end at " o)))
+              _ (when-not (= "`\n" (s (+ o 58) 2)) (refuse (str "no header at " o)))
+              raw (str/trim (s o 16)) sz (str/trim (s (+ o 48) 10))
+              size (long (if (re-matches #"[0-9]+" sz) (Long/parseLong sz) (refuse (str "the size " (pr-str sz) " of the member at " o " is no number"))))
+              d (+ o 60)]
+          (if (#{"/" "//" "/SYM64/"} raw)
+            (do (when (> (+ d size) n) (refuse (str "the table at " o " runs past the end")))
+                (recur (+ d size (rem size 2)) (if (= raw "//") (s d size) longs) acc))
+            (let [i (when-let [[_ i] (re-matches #"/([0-9]+)(?:\s+/)?" raw)] (Long/parseLong i)) ; `ar m` leaves the field's own `/`
+                  e (when (and i longs (< i (count longs))) (str/index-of longs "/\n" i))]
+              (cond i (recur d longs (conj acc [(if e (subs longs i e) (refuse (str "the name " raw " is past the table of names"))) size (= \/ (.charAt ^String (s o 16) 15))]))
+                    (str/starts-with? raw "/") (refuse (str "the member " raw " of a thin archive"))
+                    :else (recur d longs (conj acc [(str/replace raw #"/$" "") size]))))))))))
 
 (defn objects
   "The ELF files PATH names, [[LABEL BYTES] ...]: FILE.a every member that is ELF, each labelled FILE.a(MEMBER); FILE.a(MEMBER) that
-  member, refused when there is none or it is no ELF; any other path the file itself."
-  [^String path]
+  member, refused when there is none or it is no ELF; any other path the file itself. For a link the members that are no ELF matter, as they do to ld: NEED :whole, each is refused,
+  also an empty one; :asked, an archive none of whose members is ELF is, since it has no table of names."
+  [^String path & [need]]
   (let [[_ a m] (re-matches #"(.*\.a)(?:\((.+)\))?" path)
-        read (fn [^String f] (java.nio.file.Files/readAllBytes (.toPath (java.io.File. f))))]
+        read (fn [^String f] (java.nio.file.Files/readAllBytes (.toPath (java.io.File. f))))
+        members (fn [bs] (if-not (thin? bs)
+                           (members bs)
+                           (vec (for [[nm size] (thin-members bs)]
+                                  (let [f (if (str/starts-with? nm "/") nm (str (when-let [d (.getParent (java.io.File. ^String a))] (str d "/")) nm)) x (read f)]
+                                    (when-not (= size (alength ^bytes x)) (refuse (str a "'s member " nm " has " (alength ^bytes x) " bytes, its header says " size)))
+                                    [nm x])))))]
     (cond
       (nil? a) [[path (read path)]]
-      (nil? m) (vec (for [[nm bs] (members (read a)) :when (elf? bs)] [(str a "(" nm ")") bs]))
+      (nil? m) (let [ms (members (read a)) others (remove (comp elf? second) ms)]
+                 (when (and (seq others) (or (= need :whole) (and (= need :asked) (= (count others) (count ms)))))
+                   (refuse (str a "(" (first (first others)) ") is no ELF file")))
+                 (vec (for [[nm bs] ms :when (elf? bs)] [(str a "(" nm ")") bs])))
       :else (let [hits (filter #(= m (first %)) (members (read a)))]
               (cond (empty? hits) (refuse (str a " has no member " m))
                     (not (elf? (second (first hits)))) (refuse (str a "(" m ") is no ELF file"))
                     :else [[path (second (first hits))]])))))
+
+(defn- basename [^String p] (subs p (inc (.lastIndexOf p "/"))))
+
+(defn- relative
+  "The file TO, a real path, as seen from the directory FROM, one too."
+  [^String from ^String to]
+  (let [parts #(vec (remove #{""} (str/split % #"/"))) a (parts from) b (parts to) k (count (take-while true? (map = a b)))]
+    (str/join "/" (concat (repeat (- (count a) k) "..") (drop k b)))))
+
+(defn run
+  "ar's command line, names seen from the directory DIR: {:write BYTES} or {:names [NAME...]}, or {} when there is nothing to do. With ANEW an archive that is there
+  counts as taken away before, as a build does it."
+  [^String dir [opts & args] & [anew]]
+  (let [opts (str/replace (or opts (refuse "no operation")) #"^-" "") on (set (seq opts)) full (on \P)
+        _ (when-let [x (first (remove (set "rmtcDPsSTiba") opts))] (refuse (str "the letter " x)))
+        op (let [os (filter on [\r \m \t])] (if (= 1 (count os)) (first os) (refuse (str "the operation of " (pr-str opts)))))
+        _ (when (and (= op \m) (on \T)) (refuse "m with T"))
+        table (not= \S (last (filter #{\s \S} opts)))              ; the last one said holds
+        [pos args] (if (some on [\i \b \a]) [(first args) (rest args)] [nil args])
+        _ (when (and pos (= op \r)) (refuse "a place for new members"))
+        [^String a & fs] args _ (when-not a (refuse "no archive named"))
+        file (fn ^java.io.File [^String p] (if (str/starts-with? p "/") (java.io.File. p) (java.io.File. dir p)))
+        read (fn [p] (let [f (file p)] (when-not (.isFile f) (refuse (str p ": no such file"))) (java.nio.file.Files/readAllBytes (.toPath f))))
+        real (fn [^java.io.File f] (str (.toRealPath (.toPath f) (make-array java.nio.file.LinkOption 0))))
+        in-dir (fn [^String p nm] (if (or (str/starts-with? nm "/") (neg? (.lastIndexOf p "/"))) nm (str (subs p 0 (inc (.lastIndexOf p "/"))) nm)))
+        ;; a thin archive's members: the path each was found by, and its bytes, which are as many as its header says
+        thin-files (fn [p bs] (vec (for [[nm size slash] (thin-members bs) :let [u (in-dir p nm) x (read u)]]
+                                     (do (when-not (= size (alength ^bytes x)) (refuse (str p "'s member " nm " has " (alength ^bytes x) " bytes, its header says " size)))
+                                         {:name nm :path u :bytes x :slash slash}))))
+        old (delay (let [bs (read a)] (if (thin? bs) (thin-files a bs) (mapv (fn [[nm b]] {:name nm :path nm :bytes b}) (members bs)))))]
+    (case op
+      \t (do (when (seq fs) (refuse "t of some members")) {:names (mapv :path @old)})
+      \r (do (when (and (not anew) (.exists (file a))) (refuse (str a " is there already: only new archives are written")))
+             (let [here (delay (real (.getAbsoluteFile (or (.getParentFile (file a)) (java.io.File. dir)))))
+                   place (fn [p] (if (str/starts-with? p "/") p (relative @here (real (file p)))))
+                   ms (mapcat (fn [p] (let [b (read p) ordinary (and (>= (alength ^bytes b) 8) (= "!<arch>\n" (String. ^bytes b 0 8 "ISO-8859-1")))]
+                                        (cond (not (on \T)) [{:name (if full p (basename p)) :path p :bytes b}]
+                                              (thin? b) (map #(assoc % :name (place (:path %))) (thin-files p b))
+                                              ordinary (if (= 8 (alength ^bytes b)) [] (refuse (str p ": the members of an ordinary archive in a thin one")))
+                                              :else [{:name (place p) :path p :bytes b :slash (= 15 (count (if full p (basename p))))}])))
+                              fs)]
+               {:write (archive {:thin (on \T) :table table} ms)}))
+      \m (if (empty? fs) {}
+             (let [said #(if full (:path %) (basename (:path %))) want #(if full % (basename %))
+                   at (fn [ms p] (or (first (keep-indexed (fn [i m] (when (= (want p) (said m)) i)) ms)) (refuse (str "no entry " p " in archive " a))))
+                   ;; each file after the one moved before it
+                   ms (loop [ms @old fs fs behind nil]
+                        (if (empty? fs) ms
+                            (let [i (long (at ms (first fs))) m (nth ms i) _ (when (and pos (= (said m) (want pos))) (refuse "a member moved to its own place"))
+                                  ms (into (subvec ms 0 i) (subvec ms (inc i)))
+                                  k (long (cond behind (inc (long (first (keep-indexed #(when (identical? %2 behind) %1) ms)))) (nil? pos) (count ms) (on \a) (inc (long (at ms pos))) :else (at ms pos)))]
+                              (recur (into (conj (subvec ms 0 k) m) (subvec ms k)) (rest fs) m))))]
+               {:write (archive {:thin (thin? (read a)) :table table} ms)})))))
+
+(defn recorded
+  "The call of ar a build of kbuild's recorded in the text L of a .cmd file: ar's words; `printf \"P%s \" A B... | xargs` gives the members' names their directory. Nil when
+  it holds none; a command of another form is refused."
+  [l]
+  (let [ws (fn [s] (vec (remove #{""} (str/split (str/trim s) #"\s+")))) l (str/trim l)]
+    (or (when-let [[_ o a] (re-matches #"rm -f (\S+);\s*ar ([^;|&$`\"'<>]+?)\s*(?:;.*)?" l)] (let [as (ws a)] (when (= o (second as)) as)))
+        (when-let [[_ o p ms a] (re-matches #"rm -f (\S+);\s*printf \"([^\"%\\]*)%s \" ([^;|&$`\"'<>]+?)\s*\| xargs ar ([^;|&$`\"'<>]+)" l)]
+          (let [as (ws a)] (when (and (= o (second as)) (= 2 (count as))) (into as (map #(str p %) (ws ms))))))
+        (when (re-find #"(^|[\s;|])ar\s" l) (refuse (str "the recorded command " l))))))
+
+(defn build
+  "Every archive a finished build under the directory KO recorded the making of (.NAME.a.cmd), made again from the files it names there; [EQUAL DIFFERENT], the second the names of
+  those whose bytes aren't the build's."
+  [^String ko]
+  (let [walk (fn walk [^java.io.File d] (mapcat (fn [^java.io.File f] (cond (java.nio.file.Files/isSymbolicLink (.toPath f)) nil (.isDirectory f) (walk f) (re-matches #"\..*\.a\.cmd" (.getName f)) [f])) (sort (.listFiles d))))]
+    (reduce (fn [[same other] ^java.io.File c]
+              (if-let [[_ a :as call] (recorded (str/replace (first (str/split-lines (slurp c))) #"^[^=]*:= *" ""))]
+                (if (java.util.Arrays/equals ^bytes (:write (run ko call true)) ^bytes (java.nio.file.Files/readAllBytes (.toPath (java.io.File. ko ^String a))))
+                  [(inc (long same)) other] [same (conj other a)])
+                [same other]))
+            [0 []] (walk (java.io.File. ko)))))
+
+(defn -main
+  "names FILE.a: the names of its ELF members, a line each. build DIR: a build's archives made again and compared (build), exit 1 when one differs. Else ar's command line, --dir=DIR before it for the directory the names are seen from."
+  [verb & args]
+  (let [st (try
+             (case verb
+               "build" (let [[n other] (build (first args))] (doseq [a other] (println "differs " a)) (println (str "archives " n " equal, " (count other) " not")) (when (seq other) (refuse "archives differ")))
+               "names"
+               (let [path (first args)] (doseq [[^String l _] (objects path)] (println (subs l (inc (count path)) (dec (count l))))))
+               (let [[dir as] (if (str/starts-with? verb "--dir=") [(subs verb 6) args] ["." (cons verb args)]) {bs :write :keys [names]} (run dir as)
+                     a (first (drop (if (re-find #"[iba]" (first as)) 2 1) as))]
+                 (doseq [n names] (println n))
+                 (when bs (with-open [o (java.io.FileOutputStream. (if (str/starts-with? a "/") (java.io.File. ^String a) (java.io.File. ^String dir ^String a)))] (.write o (bytes bs))))))
+             0
+             (catch arbace.lang.ExceptionInfo e
+               (when-not (:ar/refused (ex-data e)) (throw e))
+               (binding [*out* *err*] (println (ex-message e)))
+               1))]
+    (flush)
+    (when-not (zero? (long st)) (System/exit (int st)))
+    (shutdown-agents)))

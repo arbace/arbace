@@ -189,7 +189,7 @@ aot_prog() {
   rss=$(sed -n 's/.*Maximum resident set size (kbytes): *//p' "$n/build.log")
   printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$pk" "$(( (t1 - t0) / 1000000 ))" "${rss:--}" "$rc" "$*" >> "$aot_work/builds.tsv"
   if [ "$rc" != 0 ]; then
-    mkdir -p "$aot_work/failed"; grep -v '^	' "$n/build.log" | head -20 > "$aot_work/failed/$pk"; rm -rf "$n"; exec {lk}>&-
+    mkdir -p "$aot_work/failed"; grep -v '^	' "$n/build.log" | sed -n 1,20p > "$aot_work/failed/$pk"; rm -rf "$n"; exec {lk}>&-
     return 1
   fi
   # a cut entry (no program: nothing can run it) set aside, then the rename: the one publish; should another builder have

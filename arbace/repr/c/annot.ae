@@ -10,6 +10,7 @@
   errors) and bin/ci annot (its annotations)."
   (:require [arbace.repr.c :as rc]
             [arbace.c.check :as chk]
+            [arbace.c.target :as tgt]
             [arbace.repr.c.host :as host]
             [arbace.repr.c.parse :as parse]
             [arbace.repr.c.results :as results]
@@ -27,10 +28,10 @@
 (def ^:private builtin-cache (atom {}))
 
 (defn builtin-forms
-  "cc's Builtin's declarations as C forms, read at the standard of `fc` (cached by standard)."
+  "cc's Builtin's declarations as C forms, read at the standard of `fc` (cached by standard and machine: wchar_t's type is one of them)."
   [h fc]
-  (let [std (:std fc)]
-    (or (get @builtin-cache std)
+  (let [std (:std fc) cached [std (tgt/target :name)]]
+    (or (get @builtin-cache cached)
         (let [dir (str (or (System/getenv "TMPDIR") ".tmp/tmp") "/ci-builtin")
               f (java.io.File. (str dir "/builtin-" std ".c"))]
           (.mkdirs (java.io.File. dir))
@@ -40,10 +41,10 @@
           (let [tmp (java.io.File. (str (.getPath f) ".tmp" (System/nanoTime) "-" (.getId (Thread/currentThread)) "-" (rand-int 1000000000)))]
             (spit tmp (str/replace parse/builtin "#ifndef __builtin_va_list" "#if 1"))
             (when-not (.renameTo tmp f) (.delete tmp)))
-          (let [fc2 (assoc fc :pre "" :inc [] :args [])
+          (let [fc2 (assoc fc :pre "" :inc [] :args [] :forced nil)
                 rd (rc/read-c (host/config h fc2 dir) fc2 (.getAbsolutePath f) false)
                 forms (if (:forms rd) (:forms rd) [])]
-            (swap! builtin-cache assoc std forms)
+            (swap! builtin-cache assoc cached forms)
             forms)))))
 
 ;; ---------------------------------------------------------------------------------------------
@@ -54,7 +55,7 @@
   errors: [text errors]."
   [h fc rd & {:keys [compile]}]
   (let [r (chk/check-unit rd (keyword (:std fc)) (builtin-forms h fc) :annotate true :compile compile
-                          :unsigned-char (some #{"-funsigned-char"} (:args fc)) :unsigned-bitfields (host/unsigned-bitfields? (:args fc))
+                          :unsigned-char (host/unsigned-char? (:args fc)) :unsigned-bitfields (host/unsigned-bitfields? (:args fc)) :ms-extensions (host/ms-extensions? (:args fc)) :no-fp (host/no-fp? (:args fc))
                           :pedantic (:pedantic fc) :ext-lines (:ext-lines rd) :sys-dirs (host/sys-dirs h fc) :base (:base rd) :notes (:notes rd)
                           :no-c2y-compat (:no-c2y-compat fc) :permissive (:permissive fc) :no-implicit-int (:no-implicit-int fc) :no-c23-compat (:no-c23-compat fc) :exec-charset (:exec-charset fc)
                           :biggest-align (:biggest-align fc))
@@ -370,7 +371,7 @@
                (if as
                  (if (= (first as) "--std") (recur (nnext as) (conj out (str "-std=" (second as)))) (recur (next as) (conj out (first as))))
                  out))
-        [opts files] (split-with #(.startsWith ^String % "-") args)]
+        [opts files] (host/split-options args)]
     [(vec opts) (vec files)]))
 
 (defn -main [cmd & args]

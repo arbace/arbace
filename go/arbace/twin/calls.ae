@@ -1,0 +1,314 @@
+(in-ns 'go.arbace.twin) (go/file "calls.go" :imports [
+
+
+    ^{:line 4} [bytes "bytes"]
+    ^{:line 5} [flate "compress/flate"]
+    ^{:line 6} [binary "encoding/binary"]
+    ^{:line 7} [errors "errors"]
+    ^{:line 8} [io "io"]
+    ^{:line 9} [sort "sort"]])
+
+
+
+
+(go/type ledger "A ledger is what the judged calls of a run did, each in a few bytes once it has returned, in memory or in a file (--spill): a boot of a\ndistribution's kernel makes millions of them.\n" (struct
+    ^{:line 15 :tag (slice int64)} at ; where the record of each begins, in what the blocks hold together
+    ^{:line 16 :tag (slice byte)} last ; the records after the last block
+    ^{:line 17 :tag (slice int64)} from ; where each block begins there, and last
+    ^{:line 18 :tag (slice byte)} b ; the blocks, each compressed
+    ^{:line 19 :tag (slice int)} ends ; where each ends
+    ^{:line 20 :tag bool} full ; b has a file's size and no more
+    ^{:line 21 :tag (* flate/Writer)} pack
+    ^{:line 22 :tag (array 8 block)} read ; the blocks read last
+    ^{:line 23 :tag int} turn
+    ^{:line 24 :tag (map string (* signature))} sigs))
+
+
+(go/type block (struct
+    ^{:line 28 :tag int} n ; 1 + its number
+    ^{:line 29 :tag (slice byte)} b))
+
+
+(go/const
+  ^{:line 33} [^{:val 31} letter 0x1f] ; of a value's kind, a small letter's
+  ^{:line 34} [^{:val 32} hasBare (<< 1 5)] ; the variables without a size that stand there follow, last
+  ^{:line 35} [^{:val 64} hasNames (<< 1 6)] ; beside it: the value's names follow
+  ^{:line 36} [^{:val 128} isMine (<< 1 7)]
+
+  ^{:line 38} [^{:val 1} isOwn (<< 1 0)] ; of bytes stored
+  ^{:line 39} [^{:val 2} sameWord (<< 1 1)] ; the word is that of the bytes before
+  ^{:line 40} [^{:val 4} hasVia (<< 1 2)]
+  ^{:line 41} [^{:val 8} oneWas (<< 1 3)] ; they all were the same
+  ^{:line 42} [^{:val 16} oneNow (<< 1 4)]
+  ^{:line 43} [^{:val 32} ofWord (<< 1 5)] ; they are the word's, from its lowest
+
+  [^{:val 64} isFar (<< 1 6)]
+  [^{:val 128} isSwung (<< 1 7)]
+
+  ^{:line 45} [^{:val 262144} aBlock (<< 1 18)]) ; and the rest of the call's record that goes over it
+
+
+^{:go/end 50} (go/func putString ^{:tag (slice byte)} [^{:tag (slice byte)} b ^string s]
+  (append (binary/AppendUvarint b (conv uint64 (len s))) (spread s)))
+
+
+^{:go/end 72} (go/func putValue ^{:tag (slice byte)} [^{:tag (slice byte)} b ^value x]
+  (let [k (bit-and (.-kind x) letter)
+      ^{:line 54} names (or (!= (.-sym x) "") (!= (.-text x) "") (!= (.-call x) "") (!= (.-far x) 0))]
+    (when names
+      (set! k bit-or hasNames))
+
+    (when (.-mine x)
+      (set! k bit-or isMine))
+
+    (when (!= (.-bare x) "")
+      (set! k bit-or hasBare))
+
+    (set! b (binary/AppendUvarint (append b k) (.-v x)))
+    (when names
+      (set! b (binary/AppendUvarint (putString (putString (putString (putBool b (.-sure x)) (.-sym x)) (.-text x)) (.-call x)) (.-far x))))
+
+    (when (!= (.-bare x) "")
+      (set! b (putString b (.-bare x))))
+
+    ^{:line 71} b))
+
+
+^{:go/end 79} (go/func putBool ^{:tag (slice byte)} [^{:tag (slice byte)} b ^bool x]
+  (when x
+    (return (append b 1)))
+
+  (append b 0))
+
+
+
+^{:go/end 171} (go/method put "put keeps a call.\n" ^error [^{:tag (* ledger)} c ^{:tag (* made)} d]
+  (when (== (.-from c) nil)
+    (set! (.-from c) (lit (slice int64) 0)))
+
+  (let [b (.-last c)]
+    (set! b (putString b (.-name (.-sig d))))
+    (set! b (binary/AppendUvarint (binary/AppendUvarint (binary/AppendUvarint b (.-sp d)) (.-cut d)) (.-ip d)))
+    (set! b (putBool (putBool (putBool (putBool b (.-back d)) (.-many d)) (.-freed d)) (.-away d)))
+    (set! b (binary/AppendUvarint b (conv uint64 (len (.-args d)))))
+    (range [_ x (.-args d)]
+      (set! b (putValue b x)))
+
+    (set! b (putValue b (.-ret d)))
+    (set! b (binary/AppendUvarint b (conv uint64 (len (.-objects d)))))
+    (range [_ o (.-objects d)]
+      (set! b (putString (binary/AppendUvarint b (.-at o)) (.-name o))))
+
+    (set! b (binary/AppendUvarint b (conv uint64 (len (.-order d)))))
+    (range [_ s (.-order d)]
+      (set! b (putString b s)))
+
+    (set! b (binary/AppendUvarint b (conv uint64 (len (.-hidden d)))))
+    (let [last (conv uint64 0)]
+      (range [_ a (.-hidden d)]
+        (set! (values b last) (values (binary/AppendUvarint b (- a last)) a))))
+
+    (set! b (binary/AppendUvarint b (conv uint64 (len (.-stored d)))))
+    (let [(values at word) (values (conv uint64 0) (lit value))]
+      (for [i 0] (< i (len (.-stored d))) _ ; by address: each time the bytes side by side that one word left, or words that are the same
+        (let [(values l s) (values (subslice (.-stored d) i) (aget (.-stored d) i))
+            ^{:line 107} n 1]
+          (while (and (< n (len l)) (== (.-at (aget l n)) (+ (.-at s) (conv uint64 n))) (== (.-own (aget l n)) (.-own s)) (== (.-far (aget l n)) (.-far s)) (== (.-swung (aget l n)) (.-swung s)) (== (.-via (aget l n)) (.-via s)) (== (.-word (aget l n)) (.-word s)))
+            (inc! n))
+
+          (let [k (conv byte (bit-or oneWas oneNow ofWord))]
+            (when (.-own s)
+              (set! k bit-or isOwn))
+
+            (when (.-far s)
+              (set! k bit-or isFar))
+
+            (when (.-swung s)
+              (set! k bit-or isSwung))
+
+            (when (and (> i 0) (== (.-word s) word))
+              (set! k bit-or sameWord))
+
+            (when (!= (.-via s) 0)
+              (set! k bit-or hasVia))
+
+            (range [m x (subslice l _ n)]
+              (when (!= (.-was x) (.-was s))
+                (set! k bit-and-not oneWas))
+
+              (when (!= (.-now x) (.-now s))
+                (set! k bit-and-not oneNow))
+
+              (when (or (> m 7) (!= (.-now x) (conv byte (>> (.-v (.-word s)) (* 8 m)))))
+                (set! k bit-and-not ofWord)))
+
+
+            (set! b (binary/AppendUvarint (binary/AppendUvarint (append b k) (- (.-at s) at)) (conv uint64 n)))
+            (range [m x (subslice l _ n)]
+              (when (or (== m 0) (== (bit-and k oneWas) 0))
+                (set! b (append b (.-was x)))))
+
+
+            (range [m x (subslice l _ n)]
+              (when (and (== (bit-and k ofWord) 0) ^:go/paren (or (== m 0) (== (bit-and k oneNow) 0)))
+                (set! b (append b (.-now x)))))
+
+
+            (when (!= (.-via s) 0)
+              (set! b (append b (.-via s))))
+
+            (when (== (bit-and k sameWord) 0)
+              (set! b (putValue b (.-word s))))
+
+            (set! i + n)
+            (set! (values at word) (values (.-at (aget l (- n 1))) (.-word s))))))
+
+      (let [n (len (.-from c))]
+        (set! (values (aget (.-at c) (- (.-n d) 1)) (.-last c)) (values (+ (aget (.-from c) (- n 1)) (conv int64 (len (.-last c)))) b))
+        (when (< (len b) aBlock)
+          (return nil))
+
+        ^{:go/breaks [8]} (let [^bytes/Buffer to (zero bytes/Buffer)]
+          (if (== (.-pack c) nil)
+            (set! (values (.-pack c) _) (flate/NewWriter (addr to) flate/BestSpeed))
+
+            (.Reset (.-pack c) (addr to)))
+
+          (.Write (.-pack c) b)
+          (.Close (.-pack c))
+          (when (and (.-full c) (< (- (cap (.-b c)) (len (.-b c))) (.Len to)))
+            (return (errors/New "the calls judged need more room than their file has")))
+
+          (set! (.-b c) (append (.-b c) (spread (.Bytes to))))
+          (set! (values (.-ends c) (.-from c) (.-last c)) (values (append (.-ends c) (len (.-b c))) (append (.-from c) (+ (aget (.-from c) (- n 1)) (conv int64 (len b)))) (subslice b _ 0)))
+          nil)))))
+
+
+
+^{:go/end 196} (go/method record "record is what was kept from a place on, to its block's end.\n" ^{:tag (slice byte)} [^{:tag (* ledger)} c ^int64 at]
+  (let [n (- (sort/Search (len (.-from c)) ^{:go/end 175} (fn ^bool [^int k] (> (aget (.-from c) k) at))) 1)]
+    (set! at - (aget (.-from c) n))
+    (when (== n (len (.-ends c)))
+      (return (subslice (.-last c) at)))
+
+    (range [_ x (.-read c)]
+      (when (== (.-n x) (+ n 1))
+        (return (subslice (.-b x) at))))
+
+
+    (let [from 0]
+      (when (> n 0)
+        (set! from (aget (.-ends c) (- n 1))))
+
+      (let [b (make (slice byte) (- (aget (.-from c) (+ n 1)) (aget (.-from c) n)))]
+        (when [(values _ err) (io/ReadFull (flate/NewReader (bytes/NewReader (subslice (.-b c) from (aget (.-ends c) n)))) b)] (!= err nil)
+          (panic err))
+
+        (aset (.-read c) (% (.-turn c) (len (.-read c))) (lit block (+ n 1) b))
+        (inc! (.-turn c))
+        (subslice b at)))))
+
+
+(go/type taker (struct ^{:tag (slice byte)} b))
+
+^{:go/end 204} (go/method octet ^byte [^{:tag (* taker)} t]
+  (let [x (aget (.-b t) 0)]
+    (set! (.-b t) (subslice (.-b t) 1))
+    ^{:line 203} x))
+
+
+^{:go/end 210} (go/method number ^uint64 [^{:tag (* taker)} t]
+  (let [(values x n) (binary/Uvarint (.-b t))]
+    (set! (.-b t) (subslice (.-b t) n))
+    ^{:line 209} x))
+
+
+^{:go/end 217} (go/method text ^string [^{:tag (* taker)} t]
+  (let [n (.number t)
+      ^{:line 214} s (conv string (subslice (.-b t) _ n))]
+    (set! (.-b t) (subslice (.-b t) n))
+    ^{:line 216} s))
+
+
+^{:go/end 232} (go/method value ^value [^{:tag (* taker)} t]
+  (let [k (.octet t)
+      ^{:line 221} x (lit value :v (.number t) :mine (!= (bit-and k isMine) 0))]
+    (when (!= (bit-and k letter) 0)
+      (set! (.-kind x) (+ (- \a 1) (bit-and k letter))))
+
+    (when (!= (bit-and k hasNames) 0)
+      (set! (values (.-sure x) (.-sym x) (.-text x) (.-call x) (.-far x)) (values (== (.octet t) 1) (.text t) (.text t) (.text t) (.number t))))
+
+    (when (!= (bit-and k hasBare) 0)
+      (set! (.-bare x) (.text t)))
+
+    ^{:line 231} x))
+
+
+
+^{:go/end 238} (go/method given "given is what call n was given, without the rest, which can be long.\n" ^{:tag (slice value)} [^{:tag (* ledger)} c ^int32 n]
+  (let [(values d _) (.head c n)]
+    (.-args d)))
+
+
+^{:go/end 247} (go/method head [^{:tag (* ledger)} c ^int32 n] :results [(* made) taker]
+  (let [t (lit taker (.record c (aget (.-at c) (- n 1))))
+      ^{:line 242} d (addr (lit made :n n :sig (aget (.-sigs c) (.text t)) :sp (.number t) :cut (.number t) :ip (.number t) :back (!= (.octet t) 0) :many (!= (.octet t) 0) :freed (!= (.octet t) 0) :away (!= (.octet t) 0)))]
+    (for [k (.number t)] (> k 0) (dec! k)
+      (set! (.-args d) (append (.-args d) (.value t))))
+
+    (return d t)))
+
+
+
+^{:go/end 296} (go/method get "get is call n as it was kept.\n" ^{:tag (* made)} [^{:tag (* ledger)} c ^int32 n]
+  (let [(values d t) (.head c n)]
+    (set! (.-ret d) (.value t))
+    (for [k (.number t)] (> k 0) (dec! k)
+      (let [at (.number t)]
+        (set! (.-objects d) (append (.-objects d) (lit place :at at :name (.text t))))))
+
+    (for [k (.number t)] (> k 0) (dec! k)
+      (set! (.-order d) (append (.-order d) (.text t))))
+
+    (let [last (conv uint64 0)]
+      (for [k (.number t)] (> k 0) (dec! k)
+        (set! last + (.number t))
+        (set! (.-hidden d) (append (.-hidden d) last))))
+
+    (let [(values at word) (values (conv uint64 0) (lit value))]
+      (for [left (.number t)] (> left 0) _
+        (let [k (.octet t)]
+          (set! at + (.number t))
+          (let [n (.number t)
+              (values was now) (values (subslice (.-b t) _ 1) (conv (slice byte) nil))]
+            (when (== (bit-and k oneWas) 0)
+              (set! was (subslice (.-b t) _ n)))
+
+            (set! (.-b t) (subslice (.-b t) (len was)))
+            (when (== (bit-and k ofWord) 0)
+              (when [(set! now (subslice (.-b t) _ 1))] (== (bit-and k oneNow) 0)
+                (set! now (subslice (.-b t) _ n)))
+
+              (set! (.-b t) (subslice (.-b t) (len now))))
+
+            (let [via (conv byte 0)]
+              (when (!= (bit-and k hasVia) 0)
+                (set! via (.octet t)))
+
+              (when (== (bit-and k sameWord) 0)
+                (set! word (.value t)))
+
+              (for [m (conv uint64 0)] (< m n) (inc! m)
+                (let [s (lit cell :at (+ at m) :was (aget was (min m (conv uint64 (- (len was) 1)))) :own (!= (bit-and k isOwn) 0) :far (!= (bit-and k isFar) 0) :swung (!= (bit-and k isSwung) 0) :via via :word word)]
+                  (if (== now nil)
+                    (set! (.-now s) (conv byte (>> (.-v word) (* 8 m))))
+
+                    (set! (.-now s) (aget now (min m (conv uint64 (- (len now) 1))))))
+
+                  (set! (.-stored d) (append (.-stored d) s))))
+
+              (set! at + (- n 1))
+              (set! left - n)))))
+
+      ^{:line 295} d)))

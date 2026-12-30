@@ -7,6 +7,8 @@
 # And goi's table (goi-table-1222): each arbace package that go/arbace/gotable.edn lists, and each it imports, is one that
 # arbace.go.table/program-path? reads from go/, a listed one with forms in every configuration; else only a whole build's
 # table step says "no forms of arbace/cix86", 22 minutes in.
+# And none of those packages, which every build of an executable reads, stands in bin/lib/version.bash's arbace_crop_paths, the files every key
+# leaves out: else a change of one leaves an old executable at an unchanged key (arbace/cix86, x86i and emu, 2026-12-22 to 28: out of the table since).
 # And what the writer of a module (arbace.build.go) reads of go/ (leftovers-last-1222: bin/jrt test had printed no module since af3062046):
 # a package has one package file, at go/PATH.ae, but for the files `beside` names; each embedded file of a package's :embed-files is where the
 # writer takes it, with the digest the forms give.
@@ -14,6 +16,7 @@
 set -uo pipefail -f
 root=$(cd "$(dirname "$0")/../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/core/ask.bash" # out_lacks
 root=${1:-$root}
 d=$(mktemp -d "$TMPDIR/go-packages.XXXXXX"); trap 'rm -rf "${d:?}"' EXIT
 fails=0; n=0
@@ -114,14 +117,18 @@ done
 out=$(imports corebound; imp[corebound]+=" scm"; closed control corebound coreflat coreread ci crt)
 [ "$out" = "FAIL: control: not in its list: scm (of corebound)" ] && echo "ok:   control: an import outside the list is named" || bad "the control: $out"
 
-# goi_table TABLE.ae GOTABLE.edn: the faults of goi's list, a line each, and last the count of the packages read
+# goi_table TABLE.ae GOTABLE.edn VERSION.bash: the faults of goi's list, a line each, and last the count of the packages read
 goi_table() {
-  local names listed outs p q f l w plain; local -A seen=()
+  local names listed outs p q f l w plain crops; local -A seen=()
   # program-path?'s strings, after its argument vector (the doc string before it): one that ends in / is a prefix
   names=$(sed -n '/^(defn-* program-path?/,/^$/p' "$1" | sed '1,/^  \[^String p\]/d; s/;.*//' | grep -oE '"arbace[A-Za-z0-9_/]*"' | tr -d '"')
   listed=$(sed 's/;.*//' "$2" | tr '\n' ' ' | grep -oE '^[^:]*:packages +\[[^]]*\]' | grep -oE '"arbace[A-Za-z0-9_/]*"' | tr -d '"')
   outs=$(sed 's/;.*//' "$2" | tr '\n' ' ' | grep -oE ':packages-out-in +\{("[a-z0-9/]+" +\{("[^"]*" +"[^"]*" *)*\} *)*\}' | grep -oE '"arbace/[A-Za-z0-9_/]*" +"[^"]*"')
   [ -n "$names" ] && [ -n "$listed" ] || { echo "program-path? of $1 or :packages of $2 not found: they moved, this check with them"; return; }
+  crops=$(env -i PATH="$PATH" bash -c '. "$1"; printf "%s\n" "${arbace_crop_paths[@]}"' _ "$3")
+  grep -qx 'go/arbace/a64i\.ae' <<< "$crops" || { echo "arbace_crop_paths of $3 not found: it moved, this check with it"; return; }
+  # the file, or one in the directory, of package $1 by a pattern of the list (find -path's: * takes a / too)
+  unkeyed() { local x; while IFS= read -r x; do [[ go/$1.ae == $x || go/$1/x.ae == $x ]] && return; done <<< "$crops"; return 1; }
   named() { local x; for x in $names; do case $x in */) [[ $1 == "$x"* ]] && return ;; *) [ "$1" = "$x" ] && return ;; esac; done; return 1; }
   while read -r p w; do
     [ -n "$p" ] || continue
@@ -133,7 +140,7 @@ goi_table() {
     f=$root/go/$p.ae; plain=
     [ -f "$f" ] && for l in $(sed -n 's/^(load "\([^"]*\)").*/\1/p' "$f"); do
       [[ $l =~ _(test|linux|tamago|darwin|windows|other|unix|amd64|arm64)$ ]] && continue
-      l=$(dirname "$f")/$l.ae; [ -f "$l" ] && ! head -c 4000 "$l" | grep -q '"//go:build ' && { plain=1; break; }
+      l=$(dirname "$f")/$l.ae; [ -f "$l" ] && out_lacks '"//go:build ' -- head -c 4000 "$l" && { plain=1; break; }
     done
     [ -n "$plain" ] || echo "$p is listed and has no file that every configuration has"
   done
@@ -141,22 +148,28 @@ goi_table() {
   while [ $# -gt 0 ]; do
     p=$1; shift; [ -z "${seen[$p]:-}" ] || continue; seen[$p]=1
     named "$p" || echo "program-path? does not name $p"
+    ! unkeyed "$p" || echo "arbace_crop_paths leaves $p out of every key, and the builds read it"
     [ "$p" = arbace ] || { imports "${p#arbace/}"; for q in ${imp[${p#arbace/}]}; do set -- "$@" "arbace/$q"; done; }
   done
   echo "${#seen[@]} packages"
 }
-T=$root/arbace/go/table.ae G=$root/go/arbace/gotable.edn
-out=$(goi_table "$T" "$G")
-if [[ $out =~ ^[0-9]+\ packages$ ]]; then echo "ok:   goi's table: $out listed or imported, each read from go/, the listed in every configuration"
+T=$root/arbace/go/table.ae G=$root/go/arbace/gotable.edn V=$root/bin/lib/version.bash
+out=$(goi_table "$T" "$G" "$V")
+if [[ $out =~ ^[0-9]+\ packages$ ]]; then echo "ok:   goi's table: $out listed or imported, each read from go/ and in the keys, the listed in every configuration"
 else while IFS= read -r l; do [[ $l =~ ^[0-9]+\ packages$ ]] || bad "goi's table: ${l:-it said nothing}"; done <<< "$out"; fi
-# the controls: program-path? without arbace/cix86 (as it was), a listed package without forms, one left out with no reason
-sed '/^      (contains?/,/} p)$/s| "arbace/cix86"||' "$T" > "$d/table.ae"
-sed 's|:packages \["arbace" |&"arbace/nosuch" |; s|\({"arbace/cix86" "\)[^"]*"|\1"|' "$G" > "$d/gotable.edn"
-out=$(goi_table "$d/table.ae" "$d/gotable.edn" )
-[ "$(sed '$d' <<< "$out")" = "arbace/cix86 is in :packages-out-in with no reason
+# the controls: program-path? without arbace/libm, a listed package without forms, one left out with no reason; and
+# arbace_crop_paths with libm and, only imported, coreflat
+sed '/^      (contains?/,/} p)$/s| "arbace/libm"||' "$T" > "$d/table.ae"
+sed 's|:packages \["arbace" |&"arbace/nosuch" |; s|^ :exclude-in |:packages-out-in {"tamago" {"arbace/libm" ""}} &|' "$G" > "$d/gotable.edn"
+sed "s|^arbace_crop_paths=(|&go/arbace/libm.ae 'go/arbace/coreflat/*'|" "$V" > "$d/version.bash"
+out=$(goi_table "$d/table.ae" "$d/gotable.edn" "$V")
+[ "$(sed '$d' <<< "$out")" = "arbace/libm is in :packages-out-in with no reason
 arbace/nosuch is listed and has no file that every configuration has
 program-path? does not name arbace/nosuch
-program-path? does not name arbace/cix86" ] && echo "ok:   controls: goi's table: an unnamed package, one without forms and one out for no reason are named" || bad "goi's table's controls: $out"
+program-path? does not name arbace/libm" ] && echo "ok:   controls: goi's table: an unnamed package, one without forms and one out for no reason are named" || bad "goi's table's controls: $out"
+out=$(goi_table "$T" "$G" "$d/version.bash" | LC_ALL=C sort)
+[ "$(grep -v ' packages$' <<< "$out")" = "arbace_crop_paths leaves arbace/coreflat out of every key, and the builds read it
+arbace_crop_paths leaves arbace/libm out of every key, and the builds read it" ] && echo "ok:   control: a listed package and one only imported are named when no key holds them" || bad "the keys' control: $out"
 
 # a package file of another package than its place's, with the reason it is one (the writer leaves it out of a module)
 beside='

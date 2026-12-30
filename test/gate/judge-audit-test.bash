@@ -7,6 +7,7 @@
 set -uo pipefail
 here=$(cd "$(dirname "$0")/../.." && pwd); src=${JUDGE_AUDIT_SRC:-$here}
 export TMPDIR=${TMPDIR:-$here/.tmp/tmp}; mkdir -p "$TMPDIR"
+. "$here/bin/lib/core/ask.bash" # out_has
 t=$(mktemp -d "$TMPDIR/judge-audit-test.XXXXXX"); trap 'rm -rf "$t"' EXIT
 n=0 fail=0
 # must fail|pass NAME WORDS CMD...: CMD's status, and WORDS in its output when it fails
@@ -107,7 +108,7 @@ schemes2() { # CORPUS STATUS JUDGE
   run_scheme --corpus "$corpus"; local st=$?
   echo "asked: $(paste -sd' ' "$t/asked")"; return $st
 }
-schemes2_asked() { schemes2 check 255 0 | grep -q '^asked: judge --only s/y 255 Exception: y dumps$'; }
+schemes2_asked() { out_has '^asked: judge --only s/y 255 Exception: y dumps$' -- schemes2 check 255 0; }
 must pass "scheme: a program without a dump whose end si's judge takes" "" schemes2 check 255 0
 must pass "scheme: si's judge is given the expansion's status and error, and the dumps are judged beside" "" schemes2_asked
 must fail "scheme: a program without a dump whose end si's judge rejects" "FAIL s/y: no dump, and its expansion's end is not what si's record says" schemes2 check 255 1
@@ -264,12 +265,15 @@ mfloor() { # REPORTS: mlir-flat diff's floor over a run of those native reports 
 }
 must fail "mlir-flat diff: a run with no native report" "floor: no report of any native run" mfloor ""
 must fail "mlir-flat diff: a family with no record" "no record for \"random mlir-flat diff x\"" mfloor "1\tmain\tnative\t9 words, 1 exits; 1 entries, 1 steps (core.call 1); 0 yields; 0 nested\n"
-objs() { # NM: the symbols' comparison with nm a stub printing NM
-  local o=$t w=; nmout=$1; nm() { printf "$nmout"; }; eval "$(grep '^c2r_object_globals()' "$L/c2r-objects")"; eval "$(grep '^c2r_weak_bodies()' "$L/c2r-objects")"
-  eval "cmpr() { $(sed -n '/^  ld -r -o "\$o\/unit.o"/,/the symbols differ/p' "$L/c2r-objects" | sed 1d); return 0; }"; cmpr
+objs() { # NM: the symbols' comparison with nm a stub printing NM (both places that make it, one after the other; the join before it a stub)
+  local o=$t w= links=(); nmout=$1; ld() { :; }; nm() { printf "$nmout"; return "${nmst:-0}"; }; eval "$(body "$L/c2r-objects" c2r_globals_told)"; eval "$(grep '^c2r_object_globals()' "$L/c2r-objects")"; eval "$(grep '^c2r_weak_bodies()' "$L/c2r-objects")"
+  eval "cmpr() { $(sed -n '/^  ld -r -o "\$o\/unit.o"/,/the symbols differ/p' "$L/c2r-objects"); return 0; }"; cmpr
 }
 must pass "c2r-objects: the same symbols" "" objs '0 T f\n'
-must fail "c2r-objects: nm names nothing" "nothing compared" objs ''
+must fail "c2r-objects: nm names what the comparison leaves out alone" "nothing compared" objs '0 T c2r_f\n'
+must pass "c2r-objects: a unit with no global of its own (SPEC 15.60)" "" objs ''
+unread() { local nmst=1; objs ''; }
+must fail "c2r-objects: nm does not read the object" "nm does not read" unread
 
 # ---- repr-asm print-oracle without llvm-mc; net-check with both clients dead
 poracle() { # MC [B-LINE KNOWN]: a.s printed as llvm-mc prints it; with B-LINE b.s too, printed B-LINE; KNOWN the known list's rows

@@ -1,0 +1,142 @@
+# c2r's object units for the machine aarch64 (doc/core/SPEC.md §15.69), sourced by bin/core-kernel after $root, $work and the tools are set:
+#
+#   bin/core-kernel c2r-objects-a64 [ID...]        the fixtures test/core/kernel/a64-ID.c (all, or those named) printed with --target=aarch64-linux-gnu, their
+#                                                  texts and refusals held to the lines of their heads, with their controls: test/core/kernel/a64_texts.ae.
+#                                                  No host toolchain. What the Rust does nobody asks here: that is a rustc's for aarch64, and a run's.
+#   bin/core-kernel c2r-objects-a64 --gcc [ID...]  the C alone, by the pinned gcc of an arm64 host: each fixture compiled, its harness a64-ID.main.c linked with
+#                                                  it and run, the output a64-ID.out's (one of no harness: compiled); gcc's answers of a64-imms.tsv asked again; and of a
+#                                                  fixture with a line `/* c2r-plan-mutants: FAULT ... */` each asm statement as c2r's plan has it, written as C (a64_asm.ae):
+#                                                  the same output, the same instructions but in the functions of its line `c2r-plan-apart`, and with each FAULT not
+#                                                  (of one with a line `/* c2r-gcc-refuses: N WORDS */`: gcc refuses it, by N errors of those WORDS; of one with a line
+#                                                  `/* c2r-gcc-object: FILE */`, SPEC.md §15.55: gcc's object and its sums made again are the recorded FILE and FILE.sums. Two lines say of a
+#                                                  record that is no object of the fixture's own text: `/* c2r-gcc-made-of: A/B */`, B in the place of A; `/* c2r-gcc-sums-as-if */`, the sums
+#                                                  say this text's all the same. ARBACE_C2R_RECORD=1: the records written)
+#   Both hold the directory to test/core/kernel/a64-fixtures.tsv first, `ID WORDS` a line, what is asked of each fixture: a fixture, harness, output or object that is gone, or that no line has, is a fault by its name.
+
+# c2r_a64_fixtures D: the directory D's fixtures a64-ID.c and their records are those of D/a64-fixtures.tsv, both ways; else a line for each that isn't, status 1. WORDS: `run` with a harness and
+# its output, `refused` by gcc, else `compiled`; `object`, `plans`: its head asks for them. C2R_LISTS_FAULT=fixtures: whatever is there
+c2r_a64_fixtures() {
+  local d=$1 f i w o; [ "${C2R_LISTS_FAULT:-}" != fixtures ] || return 0
+  [ -f "$d/a64-fixtures.tsv" ] || { echo "   FAIL no list $d/a64-fixtures.tsv"; return 1; }
+  for f in "$d"/a64-*.c; do
+    i=${f##*/a64-}; i=${i%.c}; [[ $i != *.main && -f $f ]] || continue
+    w=compiled
+    if grep -q '^/\* c2r-gcc-refuses: ' "$f"; then w=refused; elif [ -f "$d/a64-$i.main.c" ]; then w=run; [ -f "$d/a64-$i.out" ] || w+=" no-output"; elif [ -f "$d/a64-$i.out" ]; then w+=" output-alone"; fi
+    o=$(sed -n 's|^/\* c2r-gcc-object: \(.*\) \*/$|\1|p' "$f")
+    if [ -n "$o" ]; then w+=" object"; [ -f "$d/$o" ] || w+=" no-$o"; [ -f "$d/$o.sums" ] || w+=" no-$o.sums"; elif [ -f "$d/a64-$i.o" ] || [ -f "$d/a64-$i.o.sums" ]; then w+=" object-alone"; fi
+    ! grep -q '^/\* c2r-plan-mutants: ' "$f" || w+=" plans"
+    printf '%s\t%s\n' "$i" "$w"
+  done | awk -F'\t' '/^#/ { next } FILENAME != "-" { if (NF) { if ($1 in l) { print "   FAIL " $1 ": twice in the list"; bad = 1 } l[$1] = $2; n++ } next } { h[$1] = $2; if (!($1 in l)) { print "   FAIL " $1 ": not in the list, here: " $2; bad = 1 } else if (l[$1] != $2) { print "   FAIL " $1 ": listed: " l[$1] "; here: " $2; bad = 1 } }
+    END { for (i in l) if (!(i in h)) { print "   FAIL " i ": listed, no fixture"; bad = 1 } if (!n) { print "   FAIL no fixture in the list"; bad = 1 } exit bad }' "$d/a64-fixtures.tsv" -
+}
+
+# c2r_a64_ids D [ID...]: those named, or every fixture of D/a64-fixtures.tsv, a line each; one that the list doesn't have, or none, by its name, status 1. C2R_LISTS_FAULT=ids: whatever is named
+c2r_a64_ids() {
+  local d=$1 i; shift
+  [ $# -gt 0 ] || { awk -F'\t' '!/^#/ && NF { print $1; n++ } END { exit !n }' "$d/a64-fixtures.tsv" || { echo "core-kernel c2r-objects-a64: no fixture in the list" >&2; return 1; }; return 0; }
+  for i in "$@"; do grep -qxF -e "$i" <<< "$(cut -f1 "$d/a64-fixtures.tsv")" || [ "${C2R_LISTS_FAULT:-}" = ids ] || { echo "core-kernel c2r-objects-a64: no fixture $i" >&2; return 1; }; printf '%s\n' "$i"; done
+}
+
+# c2r_a64_planned LINE: whether LINE, a64_asm.ae's, says that each statement came from its plan. C2R_LISTS_FAULT=plans: whatever it says
+c2r_a64_planned() {
+  [ "${C2R_LISTS_FAULT:-}" != plans ] || return 0
+  [[ $1 =~ :\ ([0-9]+)\ of\ ([0-9]+)\ statements ]] && [ "${BASH_REMATCH[1]}" = "${BASH_REMATCH[2]}" ] && [ "${BASH_REMATCH[1]}" != 0 ]
+}
+c2r_a64_compile() { "$ARBACE_GCC" -std=gnu11 -ffreestanding -mgeneral-regs-only -fno-pie -O2 -w "$@"; }
+
+# c2r_a64_blocks S APART: the asm statements' text in gcc's assembly S, a line each with its function, registers numbered as they first appear in it
+c2r_a64_blocks() {
+  awk -v apart=" $2 " '!on && /^[a-z_][a-z_0-9]*:/ { f = $1; sub(/:.*/, "", f) } /^\/\/ [0-9]+ "/ { end(); next } /^#(NO_)?APP/ { on = /^#APP/; end(); next } /^\t*\.(loc|file)/ { next } on { t = t " ; " $0 }
+    function end(  o, r, n, m, k) { if (t == "") return
+      gsub(/\/\*[^*]*\*\//, "", t); gsub(/[ \t]+/, " ", t); gsub(/ ?;[ ;]*/, ";", t); gsub(/, /, ",", t); gsub(/\.L[0-9]+/, "LABEL", t); o = ""; n = 0; split("", m)
+      while (match(t, /[^A-Za-z0-9_.][xw][0-9]+/)) { r = substr(t, RSTART + 2, RLENGTH - 2); if (!(r in m)) m[r] = "r" n++; o = o substr(t, 1, RSTART + 1) m[r]; t = substr(t, RSTART + RLENGTH) }
+      o = o t; t = ""; if (o ~ /[a-z]/ && !index(apart, " " f " ")) print f, o }' "$1"
+}
+
+# c2r_a64_imms OUT: a64-imms.tsv as gcc has it
+c2r_a64_imms() {
+  local t=$root/test/core/kernel/a64-imms.tsv
+  awk -F'\t' '!/^#/ { split("I J K L M N Z", l, " "); ty = $1; sub("-", " ", ty); v = $2 == "-9223372036854775808" ? "(-9223372036854775807L - 1)" : $2 "L"; n++
+    for (i = 1; i <= 7; i++) printf "void f%d_%d(void) { asm volatile(\"//@%d %s %%0\" :: \"%sr\"((%s)%s)); }\n", n, i, n, l[i], l[i], ty, v }' "$t" > "$1.c"
+  c2r_a64_compile -S "$1.c" -o "$1.s" || return 1
+  awk -F'\t' 'FILENAME ~ /\.s$/ { if (split($0, p, " ") == 3 && p[1] ~ /^\/\/@/ && p[3] !~ /^x/) got[substr(p[1], 4)] = got[substr(p[1], 4)] p[2]; next } /^#/ { next }
+    { n++; g = got[n] == "" ? "-" : got[n]; if (g != $3) { print $1, $2, "recorded " $3 ", gcc " g; bad = 1 } } END { exit bad || n < 600 }' "$1.s" "$t"
+}
+
+# c2r_a64_plan ID OUT [FAULT]: 0 when the fixture ID with its asm statements from their plans gives a64-ID.out; else why, in one line
+c2r_a64_plan() {
+  local d=$root/test/core/kernel o=$2/plan-$1${3:+-$3} w
+  rm -rf "${o:?}"; mkdir -p "$o"
+  C2R_FAULT=${3:-} GOMEMLIMIT=${GOMEMLIMIT:-6GiB} arbace_tool -p "$root/test" -m core.kernel.a64-asm "$root" "$o" "$1" > "$o/log" 2>&1 || { echo "no plan's text: $(grep -m1 'rror' "$o/log" | cut -c1-150)"; return 1; }
+  w=$(grep -m1 '^core.kernel a64-asm: ' "$o/log"); echo "$w"
+  # (a statement without a plan stays the other compiler's, and is no comparison)
+  [ -n "${3:-}" ] || c2r_a64_planned "$w" || { echo "not every statement from its plan: $w"; return 1; }
+  c2r_a64_compile -c "$o/$1.plan.c" -o "$o/$1.o" 2> "$o/cc" || { echo "gcc refuses it: $(grep -m1 rror "$o/cc" | cut -c1-150)"; return 1; }
+  "$ARBACE_GCC" -std=gnu11 -w -no-pie "$d/a64-$1.main.c" "$o/$1.o" -o "$o/exe" 2> "$o/ld" || { echo "not linked: $(tail -2 "$o/ld" | head -1 | cut -c1-150)"; return 1; }
+  timeout 20 "$o/exe" > "$o/out" 2> /dev/null || { echo "status $?"; return 1; }
+  cmp -s "$o/out" "$d/a64-$1.out" || { echo "another output: $(diff "$d/a64-$1.out" "$o/out" | grep -m1 '^>')"; return 1; }
+}
+
+# c2r_a64_object ID OUT: OUT/FILE and OUT/FILE.sums, gcc's object of the fixture a64-ID.c as its lines say (bin/lib/kernel-gcc-objects)
+c2r_a64_object() {
+  local f=$root/test/core/kernel/a64-$1.c o=$2/of-$1 w
+  rm -rf "${o:?}"; mkdir -p "$o/text"; w=$(sed -n 's|^/\* c2r-gcc-made-of: \(.*\) \*/$|\1|p' "$f")
+  if [ -n "$w" ]; then A=${w%%/*} B=${w#*/} awk '{ while (i = index($0, ENVIRON["A"])) { printf "%s%s", substr($0, 1, i - 1), ENVIRON["B"]; $0 = substr($0, i + length(ENVIRON["A"])) } print }' "$f" > "$o/text/a64-$1.c"; else cp "$f" "$o/text/a64-$1.c"; fi
+  printf '%s\t%s\t%s\n' "a64-$1" "$o/text/a64-$1.c" "--target=aarch64-linux-gnu -std=gnu11 -ffreestanding -mgeneral-regs-only $(sed -n 's|^/\* c2r-flags: \(.*\) \*/$|\1|p' "$f")" > "$o/units.tsv"
+  "$root/bin/lib/kernel-gcc-objects" "$o/units.tsv" "$o" > "$o/log" 2>&1 || { grep -m1 'refused\|kernel-gcc' "$o/log"; return 1; }
+  if grep -q '^/\* c2r-gcc-sums-as-if \*/$' "$f"; then sed -i "s/^text\t.*/text\t$(sha256sum < "$f" | cut -c1-64)/" "$o/a64-$1.o.sums"; fi
+}
+
+run_c2r_objects_a64() {
+  local gcc= ids i d=$root/test/core/kernel out=$work/c2r-a64 rc=0 st w f faults
+  [ "${1:-}" != --gcc ] || { gcc=1; shift; }
+  c2r_a64_fixtures "$d" || rc=1
+  w=$(c2r_a64_ids "$d" "$@") || return 2
+  mapfile -t ids <<< "$w"
+  if [ -z "$gcc" ]; then
+    . "$root/bin/lib/repr-c/sysroot.bash"; c_sysroot || return 1
+    export REPR_ASM_TABLE=${REPR_ASM_TABLE:-$root/asm/amd64/table.edn}
+    rm -rf "${out:?}"; mkdir -p "$out"
+    (unset C2R_FAULT C2R_ASM C2R_ASSERTS_ONCE C2R_LEAVE C2R_OWN_PART C2R_REFS C2R_WHOLE CI_FAULT CGO_FAULT
+      GOMEMLIMIT=${GOMEMLIMIT:-6GiB} arbace_tool -p "$root/test" -m core.kernel.a64-texts "$root" "$out" "${ids[@]}") 2>&1 | { grep -v '^Reflection warning\|recur arg\|^Auto-boxing' || true; }
+    st=${PIPESTATUS[0]}; [ "$st" = 0 ] && [ $rc = 0 ]; return
+  fi
+  [ "$(uname -m)" = aarch64 ] || { echo "core-kernel c2r-objects-a64 --gcc: an arm64 host's" >&2; return 2; }
+  if [ -z "${ARBACE_GCC:-}" ]; then . "$root/bin/lib/repr-c/gcc-pin.bash"; gcc_pin_env; fi
+  command -v "$ARBACE_GCC" > /dev/null || { echo "core-kernel c2r-objects-a64: no $ARBACE_GCC: the oracle tier's host only" >&2; return 2; }
+  mkdir -p "$out/gcc"
+  if w=$(c2r_a64_imms "$out/gcc/imms"); then echo "   ok   a64-imms.tsv: as gcc has it"; else echo "   FAIL a64-imms.tsv: $(head -3 <<< "$w" | paste -sd';' -)"; rc=1; fi
+  . "$root/bin/lib/repr-c/sysroot.bash"; c_sysroot || return 1
+  for i in "${ids[@]}"; do
+    w=$(sed -n 's|^/\* c2r-gcc-refuses: \(.*\) \*/$|\1|p' "$d/a64-$i.c")
+    if [ -n "$w" ]; then
+      if c2r_a64_compile -c "$d/a64-$i.c" -o "$out/gcc/$i.o" 2> "$out/gcc/$i.err"; then echo "   FAIL $i: gcc takes it"; rc=1; continue; fi
+      f=$(grep 'error:' "$out/gcc/$i.err" | grep -cF "${w#* }")
+      if [ "$f" = "${w%% *}" ]; then echo "   ok   $i: gcc refuses it, $f times: ${w#* }"; else echo "   FAIL $i: gcc refuses it, but $f times for: ${w#* }"; rc=1; fi
+      continue
+    fi
+    c2r_a64_compile $(sed -n 's|^/\* c2r-flags: \(.*\) \*/$|\1|p' "$d/a64-$i.c") -c "$d/a64-$i.c" -o "$out/gcc/$i.o" || { echo "   FAIL $i: gcc refuses it"; rc=1; continue; }
+    w=$(sed -n 's|^/\* c2r-gcc-object: \(.*\) \*/$|\1|p' "$d/a64-$i.c")
+    if [ -n "$w" ]; then
+      if ! f=$(c2r_a64_object "$i" "$out/gcc"); then echo "   FAIL $i: no object: $f"; rc=1
+      else
+        [ -z "${ARBACE_C2R_RECORD:-}" ] || cp "$out/gcc/of-$i/a64-$i.o" "$out/gcc/of-$i/a64-$i.o.sums" "$d/"
+        if [ "$w" = "a64-$i.o" ] && cmp -s "$out/gcc/of-$i/$w" "$d/$w" && cmp -s "$out/gcc/of-$i/$w.sums" "$d/$w.sums"; then echo "   ok   $i: gcc's object and its sums as recorded"; else echo "   FAIL $i: gcc's object isn't the recorded $w"; rc=1; fi
+      fi
+    fi
+    [ -f "$d/a64-$i.main.c" ] || { echo "   ok   $i: compiled"; continue; }
+    "$ARBACE_GCC" -std=gnu11 -w -no-pie "$d/a64-$i.main.c" "$out/gcc/$i.o" -o "$out/gcc/$i.exe" || { echo "   FAIL $i: its harness"; rc=1; continue; }
+    timeout 20 "$out/gcc/$i.exe" > "$out/gcc/$i.out" 2>&1; st=$?
+    if [ $st = 0 ] && cmp -s "$out/gcc/$i.out" "$d/a64-$i.out"; then echo "   ok   $i: $(wc -l < "$out/gcc/$i.out") lines as recorded"; else echo "   FAIL $i: status $st: $(diff "$d/a64-$i.out" "$out/gcc/$i.out" | grep '^[<>]' | head -3 | paste -sd' ' -)"; rc=1; fi
+    faults=$(sed -n 's|^/\* c2r-plan-mutants: \(.*\) \*/$|\1|p' "$d/a64-$i.c"); [ -n "$faults" ] || continue
+    if w=$(c2r_a64_plan "$i" "$out/gcc"); then echo "   ok   $i: $w, the same output"; else echo "   FAIL $i, its statements from their plans: $w"; rc=1; continue; fi
+    c2r_a64_compile -S "$d/a64-$i.c" -o "$out/gcc/$i.s"; c2r_a64_compile -S "$out/gcc/plan-$i/$i.plan.c" -o "$out/gcc/$i.plan.s"
+    w=$(sed -n 's|^/\* c2r-plan-apart: \(.*\) \*/$|\1|p' "$d/a64-$i.c")
+    c2r_a64_blocks "$out/gcc/$i.s" "$w" > "$out/gcc/$i.blocks"; c2r_a64_blocks "$out/gcc/$i.plan.s" "$w" > "$out/gcc/$i.plan.blocks"
+    if [ -s "$out/gcc/$i.blocks" ] && cmp -s "$out/gcc/$i.blocks" "$out/gcc/$i.plan.blocks"; then echo "   ok   $i: $(wc -l < "$out/gcc/$i.blocks") statements, the same instructions; not asked: $w"
+    else echo "   FAIL $i: other instructions: $(diff "$out/gcc/$i.blocks" "$out/gcc/$i.plan.blocks" | grep '^[<>]' | head -4 | paste -sd' ' -)"; rc=1; fi
+    for f in $faults; do if w=$(c2r_a64_plan "$i" "$out/gcc" "$f"); then echo "   FAIL $i, mutant $f: the same output"; rc=1; elif [[ $w == "no plan's text"* ]] && ! grep -q ': refused: ' "$out/gcc/plan-$i-$f/log"; then echo "   FAIL $i, mutant $f: not judged: $w"; rc=1; else echo "   ok   $i, mutant $f: $(tail -1 <<< "$w")"; fi; done
+  done
+  echo "core.kernel c2r-objects-a64 --gcc: ${#ids[@]} fixtures, $([ $rc = 0 ] && echo passed || echo FAILED)"
+  return $rc
+}

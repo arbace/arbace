@@ -5,23 +5,19 @@
 #include <stdlib.h>
 
 // 1: scans to a length (by hand: &[f64], &mut [f64])
-static int below(int n, const double c[], const double b[], const double w[], double x) {  //: below.c slice len n, below.b slice len n, below.w slice len n
-  int k = 0;
-  double q = 1.0;
-  for (int i = 0; i < n; i++) {
-    if (q != 0.0) q = (c[i] - x) - w[i] / q;
-    else q = (c[i] - x) - b[i] * 4.0;
-    if (q < 0) k++;
-  }
-  return k;
+static int short_days(int n, const double shelf[], const double sold[], const double broken[], double mark) {   //: short_days.shelf slice len n, short_days.sold slice len n, short_days.broken slice len n
+  int days = 0;
+  for (int i = 0; i < n; i++) if (shelf[i] - sold[i] - broken[i] < mark) days++;
+  return days;
 }
-static void diag(int n, double *c, double *b) {                               //: diag.c slice-mut len n, diag.b slice-mut len n
-  for (int i = 0; i < n; i++) { b[i] = i * 0.5; c[i] = (double) (i + 1) * (i + 2); }
+static void fill(int n, double *shelf, double *sold) {                        //: fill.shelf slice-mut len n, fill.sold slice-mut len n
+  for (int i = 0; i < n; i++) { shelf[i] = 40 - i * 7 % 23; sold[i] = i % 4 * 2.5 + 3; }
 }
 
 // 2 and 8: a pointer stepped to an end and returned (by hand: a slice and an index)
-static char *field(char *p, char *lim, int tab) {                             //: field.p - reassigned, field.lim - compared
-  while (p < lim && *p != tab) ++p;
+static char *worth(char *p, char *lim) {                                      //: worth.p - reassigned, worth.lim - compared
+  while (p < lim && *p >= '0' && *p <= '9') p++;
+  while (p[-1] == '0') p--;
   return p;
 }
 static char *stamp(char *dest, char c) { dest[0] = c; return dest; }          //: stamp.dest - returned
@@ -47,7 +43,12 @@ static int halvings(double x, int *e) {                                       //
 
 // 4: a tree of the heap (by hand: &TreeNode over an owned tree)
 struct tree { struct tree *left, *right; };
-static long check(struct tree *t) { return t->left ? 1 + check(t->left) + check(t->right) : 1; }  //: check.t - source loaded
+static long weigh(struct tree *t) {                                           //: weigh.t - source loaded
+  long w = 1;
+  if (t->left) w += weigh(t->left);
+  if (t->right) w += 2 * weigh(t->right);
+  return w;
+}
 
 // 5: a swap whose two pointers may be equal (by hand: Cell, or the slice's own swap)
 static void swap(int *a, int *b) { int t = *a; *a = *b; *b = t; }             //: swap.a ref-mut borrow two-names, swap.b ref-mut borrow two-names
@@ -57,7 +58,11 @@ static void pairs(int *base, int n) {                                         //
 }
 
 // 6: a matrix by rows (by hand: &[[i32; 2]])
-static int trace(int a[][2]) { int s = 0; for (int j = 0; j < 2; ++j) s += a[j][0] + a[j][1]; return s; }  //: trace.a slice
+static int two_rows(int a[][2]) {                                             //: two_rows.a slice
+  int s = 0;
+  for (int r = 0; r < 2; r++) s += a[r][0] * 10 + a[r][1];
+  return s;
+}
 static void rows(unsigned char *map, int width, int n) {                      //: rows.map - copied
   for (int y = 0; y < n; y++) { unsigned char *row = map + width * y; for (int x = 0; x < width; x++) row[x] |= 1; }
 }
@@ -67,20 +72,20 @@ static int digits(const char *s) { int n = 0; while (*s) n = 10 * n + (*s++ - '0
 
 int main(void) {
   enum { N = 12 };
-  double c[N], b[N], w[N], *heap, bound;
+  double shelf[N], sold[N], broken[N], *heap, bound;
   int count, e = 0, v[7] = {5, 3, 9, 1, 0, 7, 2}, x = 4, y = 5, m[3][2] = {{10, 20}, {30, 40}, {50, 60}};
-  char s[] = "alpha:beta";
+  char s[] = "70500 m";
   unsigned char map[12] = {0};
   struct tree *t = calloc(1, sizeof *t);
-  diag(N, c, b);
-  for (int i = 0; i < N; i++) w[i] = b[i] * b[i];
-  printf("%d %d\n", below(N, c, b, w, 19.0), below(5, c, b, w, 30.0));
+  fill(N, shelf, sold);
+  for (int i = 0; i < N; i++) broken[i] = i * i * 0.125;
+  printf("%d %d\n", short_days(N, shelf, sold, broken, 20.0), short_days(5, shelf, sold, broken, 22.5));
   make(4, &heap);
-  range(c, N, &bound, &count);
+  range(broken, N, &bound, &count);
   printf("%.2f %d %d %d\n", bound, count, halvings(10.0, &e), e);
   swap(&x, &x); swap(&x, &y); pairs(v, 7); pairs(v + 2, 3);
   rows(map, 3, 4);
-  printf("%d %d %d %d %ld %d\n", second(v), trace(m), trace(m + 1), digits("42"), check(t), (int) (field(s, s + 10, ':') - s));
+  printf("%d %d %d %d %ld %d\n", second(v), two_rows(m), two_rows(m + 1), digits("42"), weigh(t), (int) (worth(s, s + 7) - s));
   printf("%s %d\n", stamp(s, 'A'), map[3]);
   return 0;
 }

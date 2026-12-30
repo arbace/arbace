@@ -100,7 +100,7 @@
                           --regs-no-freload the float ones not, --regs-no-step not stored before an operation that is always its step,
                           --regs-no-lend a call given no register of its loop's (it is refused: too few temporaries),
                           --regs-share two slots in one register, --regs-dead-loads a value nothing reads loaded, --regs-edge a yield resuming past its loads, --regs-jump a goto
-                          out of a loop that stores nothing, --regs-alias a variable's copy held in the variable's own register,
+                          out of a loop that stores nothing, --regs-alias a variable's copy held in the variable's own register, --regs-way (an object's) a && or || left by the wrong side,
                           --regs-no-leaf and --regs-no-leaf-edge the register only a loop without calls has (it is the arena's top elsewhere)
                           not loaded after a step and after a yield, --regs-retarget-any a value still read made in the variable's register
                           alone, --regs-fuse-far a compare joined to a branch another operation stands before;
@@ -320,6 +320,9 @@
                                ; in *steps* with a ud2 in its place
 (def ^:dynamic *wrets* {})     ; a function whose every wide return's type is known -> that type (unit-wrets, queue 862)
 
+(defn- value-control? "Whether a value region's statements may leave it by the machine's own jumps: an object's (*exe*'s :value-control), whose state is all in slots." [] (:value-control *exe*))
+(defn- value-jumps "The jumps a value region begins with." [] (if (value-control?) *jumps* {}))
+
 ;; cr12-regs-1222 (BACKEND-PILOT.md §30): the register allocator
 (defn regs-of [m] (or ({"off" :off "block" :block "loop" :loop} m) (throw (ex-info (str "--regs " m ": off, block or loop") {}))))
 (def ^:dynamic *regs-mode* (regs-of (or (System/getenv "CORE_KERNEL_REGS") "off")))
@@ -336,6 +339,7 @@
 ;; index of the operation being emitted (-1 none, the function's own code), and each instruction's item carries it as metadata
 ;; (::at): the items are the same list, whatever looks at the last one, counts or moves them
 (def ^:dynamic *pcs* false)
+(def ^:dynamic *ways* #{})     ; the scf.and's and scf.or's of an object that are the ways of the next operation's jump, no value (regs/ways)
 (def ^:dynamic *fused* #{})    ; the conditions the next operation alone tests: their compare's flags are kept, not a value (regs/fused)
 (def ^:dynamic *cold* nil)     ; an atom, the code laid out after the function's body (cold!): {:items [...] :from ITEMS-BEFORE-IT}; nil it stays in line
 (def ^:dynamic *origins* nil)  ; an atom: a value, or a variable's [:slot K] -> the window its address was made in (origin!)
@@ -343,6 +347,7 @@
 (def ^:dynamic *cold-span* 100000) ; how many items code may stay from its cold paths (arm64's conditional branches reach 2^18 words)
 (def ^:dynamic *cond* nil)     ; [VALUE HELD]: the condition of the control operation being emitted, held in a register
 (defn regs? [] (not= :off *regs-mode*))
+(defn regs-mutant? [k] (contains? *regs-mutants* k))
 (defn mapped "The register of the integer slot, nil when it is in memory." [slot] (when *rmap* (get (:i *rmap*) slot)))
 (defn fmapped "The register of the float slot, nil when it is in memory." [slot] (when *rmap* (get (:f *rmap*) slot)))
 (defn dead? "Whether nothing reads the value v (its slot need not be written)." [v] (contains? *dead* v))
@@ -379,7 +384,14 @@
 ;; the operation being emitted, marked on its instructions when the addresses are asked for (*pcs*); nil otherwise
 (def ^:dynamic *at* nil)
 (defn- at-op "The item it of the operation being emitted." [it] (if *at* (with-meta it {::at *at*}) it))
-(defn ins! [f] (swap! *items* conj (at-op [:ins f])))
+(def ^:dynamic *slots-of*
+  "A function of a form, the numbers of the integer slots it names in the frame, where one that a register holds there may not be named
+  (an object's, arbace.kernel.native.obj): its frame's word is an older value, or one nobody reads. nil: not asked."
+  nil)
+(defn ins! [f]
+  (when-let [m (and *slots-of* (seq (:i *rmap*)))]
+    (when-let [s (first (filter (into {} m) (*slots-of* f)))] (refuse "native" nil "the frame's word of slot " s " asked, which a register holds here: " (pr-str f))))
+  (swap! *items* conj (at-op [:ins f])))
 (defn reins! "The last item, an instruction, made form; it stays its operation's." [form] (swap! *items* (fn [is] (conj (pop is) (with-meta [:ins form] (meta (peek is)))))))
 (defn label! [] (keyword (str "L" (swap! *nlab* inc))))
 (defn deflabel! [l] (swap! *defined* conj l) (swap! *items* conj [:label l]))
@@ -563,7 +575,7 @@
       (when (and (some leaf (vals (:i a))) (not-any? leaf (vals (:i b)))) ((isa :arena-ld!)))
       (load-regs! b moves))))
 
-(defn- with-mem!
+(defn with-mem!
   "(f), an operation that reads and writes the frame itself or changes every register (a call): the mapped slots in memory, and their
   registers f's own to use as temporaries (G8: an aggregate argument needs six); its result goes to its slot, since they are loaded again."
   [f]
@@ -581,6 +593,19 @@
       (back! *free* is) (back! *ffree* fs)
       (when-not (:no-load *regs-mutants*) (load-regs!))
       r)))
+
+(defn with-kept!
+  "(f), an object's call by the machine's convention (arbace.kernel.native.obj): of the mapped slots, those in a register the callee gives
+  back (the ISA's :kept) stay there, f reading them by slot-ld!; the others, and those in the registers takes, which f changes, are in memory
+  around it and loaded again. (--regs-kept-any, a control: every register taken for kept.)"
+  [f & [takes]]
+  (if-not *rmap*
+    (f)
+    (let [m *rmap* kept? (if (:kept-any *regs-mutants*) (constantly true) (set (remove (set takes) (:kept (isa :regs)))))
+          stays (fn [cls s] (and (= :i cls) (kept? (get (:i m) s)))) moves (complement stays)]
+      (when-not (:no-call-store *regs-mutants*) (store-regs! m moves))
+      (binding [*rmap* (assoc m :i (into {} (filter (fn [[s _]] (stays :i s)) (:i m))) :f {}) *pendable* #{}] (f))
+      (when-not (:no-load *regs-mutants*) (load-regs! m moves)))))
 
 (defn poll-resume
   "Where a poll's yield resumes for a back edge to the label l: at the loads before it when a mapping holds there (G4)."
@@ -1010,7 +1035,7 @@
         y (last ops)]
     (when-not (and y (= 'scf.yield (k/op-name y)) (= 1 (count (nth y 3))))
       (refuse opname nil "a value region without its scf.yield"))
-    (binding [*jumps* {} *in-value* true]
+    (binding [*jumps* (value-jumps) *in-value* true]
       (doseq [o (butlast ops)] (op! o))
       (or (held-yield! y)
           (do (spill-all!) (slot-of (first (nth y 3))))))))
@@ -1040,10 +1065,18 @@
   {"eq" "ne" "ne" "eq" "lt" "ge" "ge" "lt" "le" "gt" "gt" "le" "lo" "hs" "hs" "lo" "ls" "hi" "hi" "ls" "mi" "pl" "pl" "mi"})
 (defn- test!
   "To the label l when the condition at the place p (cond-place, a value region's) is want, else on: by the flags its compare left
-  (:cc, *fused*), or by its register."
+  (:cc, *fused*), by the ways of a scf.and or a scf.or (:way, *ways*), or by its register."
   [p l want]
-  (if-let [cc (:cc p)]
-    (bcond! (if (= want (not (:cc *regs-mutants*))) cc (inverse-cond cc)) l)
+  (cond
+    (:cc p) (bcond! (if (= want (not (:cc *regs-mutants*))) (:cc p) (inverse-cond (:cc p))) l)
+    (:way p)
+    (let [op (:way p) and? (= 'scf.and (k/op-name op)) ends (not and?) ; what either side is when it alone decides
+          on (label!)]
+      ;; the left side alone sends to l what it decides as want, past the right side what it decides otherwise
+      (test! (binding [*cond* (:cond p)] (cond-place (first (nth op 3)))) (if (= (= ends want) (not (:way *regs-mutants*))) l on) ends)
+      (test! (value-region! (k/op-name op) (first (:regions (k/op-opts op)))) l want)
+      (deflabel! on))
+    :else
     (let [[r :as c] (val-reg! p)] (if want (cbnz! r l) (cbz! r l)) (done-reg! c))))
 
 (defn- to-slot! [from to] (let [[r :as v] (val-reg! from)] (slot-st! r to) (done-reg! v)))
@@ -1068,7 +1101,7 @@
         y (last ops)]
     (when-not (and y (= 'scf.yield (k/op-name y)) (= 1 (count (nth y 3))))
       (refuse opname nil "a value region without its scf.yield"))
-    (binding [*jumps* {} *in-value* true]
+    (binding [*jumps* (value-jumps) *in-value* true]
       (doseq [o (butlast ops)] (op! o))
       (or (when-let [h (held-yield! y)] [(if (:d h) :f :i) h (first (nth y 3))])
           (do (spill-all!) (vslot-of (first (nth y 3))))))))
@@ -1124,7 +1157,8 @@
   (let [code (long code)]
     (cond
       (= code 0) nil
-      (and *in-value* (or (= code 1) (>= code 16) (and (#{2 3} code) (not (get *jumps* (if (= 2 code) :brk :cont))))))
+      (and *in-value* (not (and (value-control?) (or (not (#{2 3} code)) (get *jumps* (if (= 2 code) :brk :cont)))))
+           (or (= code 1) (>= code 16) (and (#{2 3} code) (not (get *jumps* (if (= 2 code) :brk :cont))))))
       (refuse opname nil "control out of a value region")
       (= code 1) (binding [*rmap* nil] (return! :void nil))
       (= code 2) (if-let [l (:brk *jumps*)] (b! l) (binding [*rmap* nil] (return! :void nil)))
@@ -1272,7 +1306,9 @@
                  (when (and (= 2 (count rs)) (seq (region-ops (rs 1)))) (stmts! (rs 1)))
                  (deflabel! end)))
       (scf.and scf.or)
-      (if (regs?)
+      (cond
+        (contains? *ways* res) (swap! *pending* assoc res {:way op :cond *cond*})
+        (regs?)
         (let [yes (label!) no (label!) end (label!)
               test! (fn [p] (if (= opname 'scf.and) (test! p no false) (test! p yes true)))
               put! (fn [x] (if-let [q (mapped (slot-of res))] (mov-imm! q x) (let [r (alloc!)] (mov-imm! r x) (slot-st! r (slot-of res)) (release! r))))]
@@ -1280,6 +1316,7 @@
           (test! (value-region! opname (rs 0)))
           (if (= opname 'scf.and) (do (put! 1) (b! end) (deflabel! no) (put! 0)) (do (put! 0) (b! end) (deflabel! yes) (put! 1)))
           (deflabel! end))
+        :else
                        (let [yes (label!) no (label!) end (label!) r (alloc!) free (or *exe* *andor-free*)]
                          (slot-ld! r (slot-of (first args)))
                          (if (= opname 'scf.and) (cbz! r no) (cbnz! r yes))
@@ -1302,7 +1339,7 @@
                   (deflabel! other) (done-reg! c)
                   (to-slot! (value-region! opname (rs 0)) (slot-of res))
                   (deflabel! end))
-      (scf.seq scf.stmt-expr) (to-slot! (value-region! opname (rs 0)) (slot-of res))
+      (scf.seq scf.stmt-expr) (do (when (and (value-control?) (= opname 'scf.stmt-expr)) (spill-all!)) (to-slot! (value-region! opname (rs 0)) (slot-of res)))
       scf.loop (loop-region! op
                  #(let [[rc rst rb] rs
                      top (label!) cont (label!) brk (label!) cnd (label!)
@@ -1315,7 +1352,7 @@
                  (when (seq (region-ops rst)) (binding [*jumps* {} *in-value* true] (doseq [o (region-ops rst)] (op! o)) (spill-all!)))
                  (deflabel! cnd)
                  (if has-c
-                   (test! (value-region! opname rc) top true)
+                   (test! (binding [*jumps* nil] (value-region! opname rc)) top true)
                    (b! top))
                  (deflabel! brk)))
       scf.switch (let [brk (label!) [r :as c] (val-reg! (cond-place (first args))) t (alloc!)
@@ -1334,14 +1371,14 @@
                    (if (zero? dflt) (b! brk) (b! (go dflt)))
                    (binding [*jumps* (assoc *jumps* :brk brk)] (stmts! (rs 0)))
                    (deflabel! brk))
-      cf.label (do (when *in-value* (refuse opname nil "a label in a value region"))
+      cf.label (do (when *in-value* (if (value-control?) (spill-all!) (refuse opname nil "a label in a value region")))
                    (let [code (lng (:label as))]
                      (swap! *labels* update :defs conj code)
                      (when (contains? (:back *rplan*) code) (entry-loads! (keyword (str "C" code))))
                      (deflabel! (keyword (str "C" code)))))
       cf.br (jump! opname (:label as))
       core.return (cond
-                    *in-value* (refuse opname nil "a return in a value region")
+                    (and *in-value* (not (value-control?))) (refuse opname nil "a return in a value region")
                     (empty? args) (return! :void nil)
                     ;; an aggregate's (ci's RetM): to Go its evaluator step (P6 (b)); to a native caller (queue 832) the
                     ;; result's bytes copied to the hidden address in the slot :slot, that address the value (the step's
@@ -1498,7 +1535,7 @@
   "The body of ci's bit native nm over its operand, or nil."
   [nm]
   (let [u64 '(conv uint64 ($i 0)) u32 '(conv uint64 (conv uint32 ($i 0)))
-        [_ op l] (re-matches #"__builtin_(clz|ctz|popcount|parity)(l|ll)?" nm)
+        [_ op l] (re-matches #"__builtin_(clz|ctz|popcount|parity|ffs|clrsb)(l|ll)?" nm)
         x (if l u64 u32)
         body (case (or op nm)
                "a_ctz_64" (trailing-of u64)
@@ -1507,6 +1544,10 @@
                "clz" (if l (leading-of x) (list '- (leading-of x) 32))
                "popcount" (ones-of x)
                "parity" (list 'bit-and (ones-of x) 1)
+               ;; (the count is 64 for 0 alone: nothing is left of it then)
+               "ffs" (list 'let-bind :i ['?f (trailing-of x)] '(bit-and (+ ?f 1) (- (>> ?f 6) 1)))
+               "clrsb" (let [s (if l '(conv int64 ($i 0)) '(conv int64 (conv int32 ($i 0))))]
+                         (list '- (leading-of (list 'conv 'uint64 (list 'bit-xor s (list '>> s 63)))) (if l 1 33)))
                "__builtin_bswap16" (swapped-of '(conv uint64 (conv uint16 ($i 0))) 2)
                "__builtin_bswap32" (swapped-of u32 4)
                "__builtin_bswap64" (swapped-of u64 8)
@@ -1522,11 +1563,15 @@
   (let [body (when (and (= 'core.call opname) res (= :i rcls) (= [:i] ocls) (= #{:fn} (set (keys as))) (number? (:fn as))
                         *ncall* (not (:bits-step *abi-mutants*)))
                (some-> (get *natives* (lng (:fn as))) bit-body))]
-    (if body
-      (binding [*slow* (atom nil)]
-        ((isa :table-body!) "bits" as body {:as as :in [(slot-of (first args))]} res rcls)
-        (finish-op! op))
-      (with-mem! #(plain-call-op! op opname as res args ocls rcls)))))
+    (cond
+      ;; (an object's: the machine's own instruction, where it has one)
+      (and body (:bits *exe*) ((:bits *exe*) (get *natives* (lng (:fn as))) (slot-of (first args)) (slot-of res))) (binding [*slow* (atom nil)] (finish-op! op))
+      body (binding [*slow* (atom nil)]
+             ((isa :table-body!) "bits" as body {:as as :in [(slot-of (first args))]} res rcls)
+             (finish-op! op))
+      ;; an object's (arbace.kernel.native.obj, knative-1226): a call by the machine's own convention
+      (:call *exe*) (((:around *exe*) opname as) #((:call *exe*) opname as res args ocls rcls))
+      :else (with-mem! #(plain-call-op! op opname as res args ocls rcls)))))
 
 (defn- plain-call-op!
   "A call: a native call (§15) when its callee has a native entry and takes its arguments by call-plan (queue 692: class f
@@ -1725,21 +1770,25 @@
     (let [opts (k/op-opts o) [oc rc] (op-sig opts)] (contains? '#{cmp fcmp lnot ftest} (first (kind-of (k/op-name o) oc rc (or (:attrs opts) {})))))))
 
 (defn- plan-of
-  "The function's register plan: [HELD DEAD FUSED STEADY PLAN], by *regs-mode*; *regs* and *fregs* bound."
+  "The function's register plan: [HELD DEAD FUSED STEADY PLAN WAYS], by *regs-mode*; *regs* and *fregs* bound."
   [rs]
   (let [us (regs/uses rs)
         held (regs/held rs us held-op? (fn [o] (= :i (second (op-sig (k/op-opts o))))))
-        dead (set (for [o (walk-ops rs) :let [[v] (nth o 1)] :when (and v (not (us v)))] v))]
+        dead (set (for [o (walk-ops rs) :let [[v] (nth o 1)] :when (and v (not (us v)))] v))
+        ways (if (:ways *exe*) (regs/ways rs us (fn [o] (= :i (second (op-sig (k/op-opts o)))))) #{})
+        held (into held ways)]
     [held dead (if (:no-fuse *regs-mutants*) #{} (regs/fused rs held fuse-op? (:fuse-far *regs-mutants*)))
      (regs/steady rs held
                   (fn [o] (let [{:keys [reads]} (slots-of o held dead) as (:attrs (k/op-opts o))]
                             (when (and (:slot as) (empty? (nth o 3)) (= 1 (count reads))) (first reads))))
                   (if (:alias *regs-mutants*) (constantly nil) (fn [o] (:writes (slots-of o held dead)))))
      (when (= :loop *regs-mode*)
-       (regs/plan rs (merge {:slots-of #(slots-of % held dead) :away? away? :lng lng :share (:share *regs-mutants*)}
+       (regs/plan rs (merge {:slots-of #(slots-of % held dead) :away? away? :keeps? (:keeps? *exe*) :whole (:whole *exe*) :lng lng :share (:share *regs-mutants*)}
                             (cond-> (isa :regs)
                               *exe* (dissoc :leaf)
-                              (:narrow *regs-mutants*) (-> (update :int #(vec (take 1 %))) (update :float #(vec (take 1 %))))))))]))
+                              (:edges *regs-mutants*) (dissoc :free?)
+                              (:narrow *regs-mutants*) (-> (update :int #(vec (take 1 %))) (update :float #(vec (take 1 %))))))))
+     ways]))
 
 (defn- wjoin
   "The one type of ts, :any (a type not known yet, unit-wrets's) aside; :any when all are; nil when two differ (an
@@ -1997,6 +2046,42 @@
           of (fn [cls p] (sort-by (fn [s] [(count s) s]) (distinct (for [m ms r (vals (cls m))] (spell p r)))))]
       (seq (concat (of :i "x") (of :f "d"))))))
 
+(defn- wide-shared
+  "The wide registers of an executable's function, where two values whose lives are apart have one: [{VALUE NUMBER} COUNT]. rs its regions, wide its wide results' names, late the
+  results that are made where they are asked and not at their operation (a compare whose flags are its result). Numbers go over the operations in pre-order. A value lives from its
+  operation's first number to the last one of the operation of its own block that asks for it, or holds what asks. No jump comes into that stretch but by its first operation, unless a
+  label stands in it: such a value, and one asked where this can't be said, keeps a number of its own (no C is known that makes one: a variable is memory, and a value
+  is asked in the statement that made it)."
+  [rs wide late]
+  (let [n (atom -1) defs (atom {}) uses (atom {}) labels (java.util.TreeSet.)]
+    (letfn [(block! [r up]
+              (let [b (Object.)]
+                (doseq [o (region-ops r)]
+                  (let [s (swap! n inc) here (atom {:s s :b b :up up}) [v] (nth o 1)]
+                    (when (= 'cf.label (k/op-name o)) (.add labels s))
+                    (when v (swap! defs assoc v here))
+                    (doseq [a (nth o 3) :when (or (contains? wide a) (contains? late a))] (swap! uses update a (fnil conj []) [here v]))
+                    (doseq [q (:regions (k/op-opts o))] (block! q here))
+                    (swap! here assoc :e @n)))))]
+      (doseq [r rs] (block! r nil)))
+    (let [mutant (:wide-early *regs-mutants*)
+          end-of (fn end-of [d v] ; (nil: not known)
+                   (reduce (fn [e [u res]]
+                             (let [h (loop [h u] (cond (nil? h) nil (identical? (:b @h) (:b @d)) h :else (recur (:up @h))))
+                                   more (when (and h res (contains? late res)) (end-of d res))]
+                               (if (or (nil? h) (< (long (:s @h)) (long (:s @d))) (and res (contains? late res) (nil? more))) (reduced nil)
+                                   (max (long e) (long (:e @h)) (long (or more 0))))))
+                           (long (:e @d)) (get @uses v)))
+          lives (sort-by first
+                         (for [v wide :let [d (get @defs v) s (long (:s @d)) e (if mutant s (end-of d v))
+                                            in (when e (.higher labels s))]]
+                           (if (or (nil? e) (and in (<= (long in) (long e)))) [-1 Long/MAX_VALUE v] [s (long e) v])))]
+      (loop [ls lives free (sorted-set) held [] made 0 out {}]
+        (if-let [[s e v] (first ls)]
+          (let [{past true still false} (group-by (fn [[e2]] (< (long e2) (long s))) held) free (into free (map second past)) k (or (first free) made)]
+            (recur (rest ls) (disj free k) (conj (vec still) [e k]) (if (= k made) (inc made) made) (assoc out v k)))
+          [out made])))))
+
 (defn emit-code
   "A core.code operation's native function: {:fn :ni :nI :code [...] :body OFF :nentry OFF :NF N :exits [...]} (:code the ISA's
   encoded instructions), or ex-info with :native/op (the refusing operation's name) and :native/kind."
@@ -2025,8 +2110,9 @@
                       {} ops)]
     (doseq [[i o] (map-indexed vector ops)] (.put idx o (int i)))
     (binding [*regs* regs *fregs* fregs]
-    (let [[held dead fused steady rplan] (when (regs?) (plan-of rs))]
-    (binding [*fused* (or fused #{}) *cold* (when (and (regs?) (not *exe*)) (atom {:items [] :from 0}))
+    (let [[held dead fused steady rplan ways] (when (regs?) (plan-of rs))]
+    (let [[wregs nw] (if *exe* (wide-shared rs (set (keys wregs)) (into (set fused) ways)) [wregs @nW])]
+    (binding [*fused* (or fused #{}) *ways* (or ways #{}) *cold* (when (and (regs?) (not *exe*)) (atom {:items [] :from 0}))
               *origins* (when (and (regs?) (not *exe*)) (atom {}))
               *known-ops* (when (and *known-on* (not *exe*)) (known-accesses ops (lng (:frame as 0))))
               *steady* (or steady #{}) *rplan* rplan *rmap* nil *rentries* (atom {}) *dead* (or dead #{}) *cond* nil *held* nil
@@ -2051,10 +2137,10 @@
           (when-let [m (seq (remove defs used))] (refuse "cf.br" nil "a jump to the label " (first m) " not in the unit")))
         (let [[code offs relocs] ((isa :assemble) @*items*)]
           {:pcs (when *pcs* (pc-ranges @*items* code)) :relocs relocs :traps (:traps @*isa-state* 0) :fn (lng (:fn as)) :ni ni :nI @nI :body (offs body) :nentry (if me (offs :nentry) -1) :NF (if me (:NF me) -1)
-           :wstride *wstride* :NW (if me (:NW me) 0)
+           :wstride *wstride* :NW (if me (:NW me) 0) :nw nw
            :code code
            :exits (mapv (fn [x] (assoc x :resume (when (:resume x) (offs (:resume x))))) @*exits*)
-           :mapped (mapped-regs rplan)})))))))
+           :mapped (mapped-regs rplan)}))))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the image (the loader's input): a line a fact
@@ -2299,15 +2385,19 @@
    ;; the review's: a known static's second window (the heap's) untested, or tested with the first's delta, or the first with the
    ;; second's
    "--known-one-data" :known-one-data "--known-delta-skew" :known-delta-skew "--known-delta-skew1" :known-delta-skew1})
-(def ^:private regs-flags
+(def regs-flags
   {"--regs-no-store" :no-store "--regs-no-call-store" :no-call-store "--regs-no-load" :no-load "--regs-no-reload" :no-reload "--regs-share" :share
-   "--regs-edge" :edge "--regs-jump" :jump "--regs-alias" :alias "--regs-cc" :cc
+   "--regs-edge" :edge "--regs-jump" :jump "--regs-alias" :alias "--regs-cc" :cc "--regs-way" :way
    ;; a path's control, not a mutant: no compare joined to its branch
    "--regs-no-fuse" :no-fuse "--regs-no-lend" :no-lend
    "--regs-no-freload" :no-freload "--regs-no-step" :no-step
    "--regs-no-leaf" :no-leaf "--regs-no-leaf-edge" :no-leaf-edge "--regs-retarget-any" :retarget-any "--regs-fuse-far" :fuse-far
    ;; unwind-loops-1224: the mapping's lists cut to their first register each (the premise of a row that needs a loop's registers mapped)
    "--regs-narrow" :narrow
+   ;; an object's (arbace.kernel.native.obj): a register a callee may change taken for one it gives back; a call past the mapping; an address' slot written past it; a body that calls nothing charged for its edges
+   "--regs-kept-any" :kept-any "--regs-call-past" :call-past "--regs-own-past" :own-past "--regs-edges" :edges
+   ;; and a wide register taken for free as soon as it is made (wide-shared)
+   "--regs-wide-early" :wide-early
    ;; native-arm64-ordinary-1225: a frame slot's value nothing reads loaded as before (the loader's twoSlots must refuse it)
    "--regs-dead-loads" :dead-loads})
 (def ^:private emit-values "The flags with a value, the next argument." #{"--isa" "--without" "--refuse" "--store-cut" "--regs" "--known-out" "--regs-mutant-fns"})

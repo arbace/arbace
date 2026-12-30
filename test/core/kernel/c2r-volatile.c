@@ -1,12 +1,11 @@
 /* c-volatile-1222 (doc/core/SPEC.md §12.11, §15.3): a volatile lvalue's accesses printed core::ptr::read_volatile and
-   write_volatile, as many as C makes and no plain one beside them; the kernel's READ_ONCE and WRITE_ONCE are such lvalues by a
-   cast. A program's are printed so as a module's (the kernel profile's) are, and run through rust-front's pack of core
+   write_volatile, as many as C makes and no plain one beside them; a plain object's are such lvalues through a pointer converted
+   to one to volatile. A program's are printed so as a module's (the kernel profile's) are, and run through rust-front's pack of core
    (CS-volatile-6 (b)). No run shows the difference (one thread): each function's counts are pinned (c2r_volatile_pin),
    c2r-volatile: FUNCTION READS WRITES [SPLIT], SPLIT those of a misaligned member of a packed struct, through
    c2r_rt::Unaligned (rustc's debug build stops at the plain one); the controls print every access plain
    (C2R_FAULT=volatile-plain) and every one as an aligned place's (volatile-aligned). Its status: 42. */
-#define READ_ONCE(x) (*(const volatile __typeof__(x) *)&(x))
-#define WRITE_ONCE(x, v) (*(volatile __typeof__(x) *)&(x) = (v))
+typedef volatile int watched;
 struct S { int a; volatile int v; unsigned lo : 3, hi : 5; int r[3]; };
 union U { int i; volatile unsigned char b[4]; };
 static volatile int g = 1;
@@ -28,7 +27,7 @@ static int one = 1;
 static int *volatile qq = &one;
 static int *volatile *volatile pp = &qq;
 /* c2r-volatile: once 2 1 */
-__attribute__((noinline)) static int once(int *p) { int a = READ_ONCE(*p); WRITE_ONCE(p[1], a + 1); return a + READ_ONCE(p[1]); }
+__attribute__((noinline)) static int once(int *p) { watched *after = p + 1; int a = *(watched *)p; *after = a + 1; return a + *after; }
 /* c2r-volatile: whole 2 1 */
 __attribute__((noinline)) static int whole(void) { int a = g; g = a + 1; return ro; }
 /* c2r-volatile: updates 4 4 */

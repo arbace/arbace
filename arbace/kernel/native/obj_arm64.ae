@@ -1,0 +1,409 @@
+(ns arbace.kernel.native.obj-arm64
+  "AArch64's part of a relocatable object (knative-1226; doc/core/KERNEL-NATIVE-SURVEY.md §13, KA-D1 (a)): the table arbace.kernel.native.obj
+  asks as its *side*. The templates are the static executable's (arbace.kernel.native.exe-arm64), whose slots stand at x20, whose frame at x21
+  and whose context at x19: here all three are places over x29 (finish), and any other use of a register a function gives back, of x18, of the
+  stack's pointer or of a vector register refuses the function by name.
+
+  The convention is AAPCS64's: x0 to x7, then the stack from left to right, a word each; the bits past a narrow type's are the reader's to make.
+  The frame: x29 and x30 at its bottom, sp there too but under a call's words, then the slots, then the frame's memory, 16-aligned. A function that calls
+  nothing has no x29 and x30 there, and its places lie over sp."
+  (:require [arbace.asm.arm64.obj :as ao]
+            [arbace.asm.obj :as o]
+            [arbace.kernel.native.asmrun :as ar]
+            [arbace.kernel.native :as n :refer [refuse ins! label! deflabel! slot-ld! slot-st!]]
+            [arbace.kernel.native.exe :as x]
+            [arbace.kernel.native.exe-arm64 :as xa]
+            [arbace.kernel.native.obj :as obj]
+            [arbace.kernel.native.peep-arm64 :as peep]
+            [arbace.repr.asm :as asm]
+            [arbace.string :as str]
+            [arbace.walk :as walk]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:private slots-laid @#'obj/slots-laid)
+(def ^:private frame-words @#'obj/frame-words)
+(def ^:private mutant? @#'obj/mutant?)
+(defn- unit [k] (get obj/*unit* k))
+
+(defn- X [r] (list 'reg (symbol (str "x" r))))
+(defn- W [r] (list 'reg (symbol (str "w" r))))
+(defn- imm [v] (list 'imm v))
+(defn- m ([b] (list 'mem b)) ([b d] (list 'mem b (imm d))))
+(defn- i! [& fs] (doseq [f fs] (ins! f)))
+;; The templates' own names of the places: slots, the frame's memory. SP* and FP* are the convention's own uses of sp and x29 (place), CALLER* the
+;; words the caller left on the stack.
+(def ^:private slots '(reg x20))
+(def ^:private base '(reg x21))
+(def ^:private SP* '(reg SP*))
+(def ^:private FP* '(reg FP*))
+(def ^:private CALLER* '(reg CALLER*))
+(defn- slot-mem [s] (m slots (* 8 (long s))))
+(defn- jump! [mn l & rs] (n/br! l (fn [off] (concat (list mn) rs (list (imm off))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the convention
+
+(defn- extend!
+  "The low bits of xR, a value of the integer type t, as a slot holds it (its whole register the value's)."
+  [t r]
+  (case (str t)
+    ("" "i64" "u64" "p") nil
+    "i32" (i! (list 'sxtw (X r) (W r)))
+    "u32" (i! (list 'mov (W r) (W r)))
+    "i16" (i! (list 'sxth (X r) (W r)))
+    "u16" (i! (list 'uxth (W r) (W r)))
+    "i8" (i! (list 'sxtb (X r) (W r)))
+    ("u8" "b") (i! (list 'uxtb (W r) (W r)))
+    (refuse "core.code" nil "a parameter of the type " t)))
+
+(defn- prologue!
+  "The parameters from the convention's places into the slots; the frame's memory zeroed (KN-D7 (a)); then those whose place is in it. x16 and x17
+  the scratch, x0 to x7 as the caller left them until they are stored."
+  [{:keys [params frame NI]}]
+  (let [frame (long frame) sig (:sig obj/*unit*) stored (volatile! [])]
+    (when-not (= (count sig) (count params)) (refuse "core.code" nil "a signature of " (count sig) " parameters, " (count params) " in the frame"))
+    (doseq [[i [c at w]] (map-indexed vector params)]
+      (let [t (nth sig i) i (long i)
+            slot (case c :i at :s (let [s (+ (long NI) (count @stored))] (vswap! stored conj [s at (:w w)]) s))
+            r (cond (= "x8" t) 8 (< i 8) i :else 16) t (when-not (= "x8" t) t)]
+        (when (= r 16) (i! (list 'ldr (X 16) (m CALLER* (* 8 (- i 8))))))
+        (when-not (mutant? "raw-params") (extend! t r))
+        (i! (list 'str (X r) (slot-mem slot)))))
+    (when (pos? frame)
+      (let [zeros (frame-words (:me obj/*unit*) frame) words (quot (+ frame 7) 8)]
+        (when (seq zeros) (i! (list 'mov (X 16) base)))
+        (if (<= (count zeros) 8)
+          (doseq [i zeros] (i! (list 'str '(reg xzr) (m (X 16) (* 8 (long i))))))
+          (let [l (label!)]
+            (n/mov-imm! 17 words)
+            (deflabel! l)
+            (i! (list 'str '(reg xzr) (m (X 16)) (imm 8)) (list 'subs (X 17) (X 17) (imm 1)))
+            (jump! 'b.ne l))))
+      (doseq [[s off w] @stored]
+        (i! (list 'mov (X 17) base) (list 'ldr (X 16) (slot-mem s)))
+        (i! (list (case (long w) 1 'strb 2 'strh 'str) (if (= 8 (long w)) (X 16) (W 16)) (m (X 17) off)))))))
+
+(defn- return! [_ vslot]
+  (when (vector? vslot) (refuse "core.return" nil "a result that is no integer of 64 bits or fewer"))
+  (when vslot (obj/results! 1) (slot-ld! 0 vslot))
+  (i! '(ret)))
+
+(defn- words!
+  "The arguments, a word each, into their places, and the call: the first eight in registers, the others on the stack, which stays aligned."
+  [call fp args]
+  (let [more (vec (drop 8 args)) room (* 16 (quot (inc (count more)) 2))]
+    (when (seq more) (i! (list 'sub SP* SP* (imm room))))
+    (doseq [[i a] (map-indexed vector more)] (slot-ld! 16 (n/slot-of a)) (i! (list 'str (X 16) (m SP* (* 8 (if (mutant? "stack-turn") (- (count more) 1 (long i)) (long i)))))))
+    (doseq [[r a] (map vector (range 8) args)] (slot-ld! r (n/slot-of a)))
+    (when fp (slot-ld! 16 (n/slot-of fp)))
+    (i! (with-meta call (assoc (meta call) :args (count args) :by (some? fp)))) ; (for peep's effects)
+    (when (seq more) (i! (list 'add SP* SP* (imm room))))))
+
+(defn- convention!
+  "Two words of an aggregate's result: {:return2 true} gives them back in x0 and x1, {:pair true :refs {0 HOLE}} calls the hole's function, or the second
+  argument's pointer, and stores them at the first's address; {:x8 true} gives the call that address in x8, where the result goes."
+  [{:keys [return2 refs x8]} args]
+  (n/spill-all!)
+  (if return2
+    (do (obj/results! 2) (slot-ld! 0 (n/slot-of (first args))) (slot-ld! 1 (n/slot-of (second args))) (i! '(ret)))
+    (let [[cell & args] args [fp args] (if refs [nil args] [(first args) (rest args)])]
+      (when (and x8 (not (mutant? "aggr-hidden"))) (slot-ld! 8 (n/slot-of cell)))
+      (words! (with-meta (if refs (list 'bl ((unit :callee-of) (refs 0))) (list 'blr (X 16))) (when x8 {:also '[x8]})) fp args)
+      (when-not x8 (slot-ld! 16 (n/slot-of cell)))
+      (when-not x8 (i! (list 'str (X 0) (m (X 16))) (list 'str (if (mutant? "aggr-pair") (X 0) (X 1)) (m (X 16) 8)))))))
+
+(defn- asm-reg "A register of an asm statement's, xN; one a function gives back by a name of its own (place, finish)." [r]
+  (list 'reg (symbol (str "x" r (when (<= 19 (long r) 28) "*")))))
+
+(defn- asm!
+  "The statement REC in the place of its call, as arbace.kernel.native.asmrun's asm! has it for x86-64: ARGS' slots its operands, RES the call's
+  result or nil, NAME-OF a hole's symbol. {:register \"args\"} is the address of the words the caller left on the stack, {:register \"sp\"} sp,
+  {:register \"bare\"} its operand, an address to return to, without the signature it may bear."
+  [{:keys [register plan args cells ret refs]} operands res name-of]
+  (cond
+    (= "args" register) (do (i! (list 'add (X 16) CALLER* (imm 0))) (slot-st! 16 (n/slot-of res)))
+    (= "sp" register) (do (i! (list 'mov (X 16) SP*)) (slot-st! 16 (n/slot-of res)))
+    ;; (xpaclri: x30's signature off, a hint where the processor has none)
+    (= "bare" register) (do (n/spill-all!) (slot-ld! 16 (n/slot-of (first operands))) (i! (ar/text-item ["mov x30, x16" "hint #7" "mov x16, x30"] [(X 16)] [] {})) (slot-st! 16 (n/slot-of res)))
+    (nil? plan) (refuse "core.call" nil "the operation of another machine")
+    :else
+    (let [{:keys [template labels own]} plan {:keys [regs widths clobbers names]} own
+          ld! (fn [r i] (let [s (n/slot-of (nth operands i))] (i! (if-let [q (n/mapped s)] (list 'mov (asm-reg r) (X q)) (list 'ldr (asm-reg r) (slot-mem s))))))
+          ret! (fn [r] (let [s (n/slot-of res)] (i! (if-let [q (n/mapped s)] (list 'mov (X q) (asm-reg r)) (list 'str (asm-reg r) (slot-mem s))))))
+          all (distinct (concat (map asm-reg (vals regs)) (map asm-reg clobbers)))
+          outs (set (keep regs (map first cells)))
+          via (when (seq cells) (or (first (remove outs [16 17 9 10 11 12 13 14 15 0 1 2 3 4 5 6 7 8])) (refuse "core.call" nil "an asm statement whose results fill the registers")))
+          store! (fn []
+                   (doseq [[k [op]] (map-indexed vector cells)]
+                     (let [w (long (get widths op 8)) r (regs op)]
+                       (ld! via (+ (count args) (long k)))
+                       (i! (list ({1 'strb 2 'strh} w 'str) (if (= 8 w) (asm-reg r) (list 'reg (symbol (str "w" (subs (name (second (asm-reg r))) 1))))) (m (X via)))))))
+          stubs (mapv (fn [_] (label!)) labels) end (label!)
+          text (ar/text-item (cond-> template (mutant? "asm-drop") (subvec 1)) (if (mutant? "asm-clobber") [] all) stubs
+                             (into (into {} (for [[op h] refs] [(nth names op) (name-of h)]))
+                                   (map-indexed (fn [i l] [(str "l" i "_") (if (mutant? "asm-goto-swap") (peek stubs) l)]) stubs)))
+          left! (fn [k] (when res (n/mov-imm! 16 k) (slot-st! 16 (n/slot-of res))))]
+      (n/spill-all!)
+      (doseq [[i [op how]] (map-indexed vector args)]
+        (ld! (regs op) i)
+        (when (and (= :addr how) (mutant? "asm-mem")) (i! (list 'add (asm-reg (regs op)) (asm-reg (regs op)) (imm 1)))))
+      (i! text)
+      (store!) (if ret (ret! (regs (if (mutant? "asm-ret") (ffirst args) ret))) (left! 0))
+      (when (seq stubs)
+        (jump! 'b end)
+        (doseq [[k l] (map-indexed vector stubs)]
+          (deflabel! l) (when-not (mutant? "asm-goto-out") (store!)) (left! (inc (long k)))
+          (jump! 'b end)))
+      (deflabel! end))))
+
+(defn- address!
+  "The address sym: its page and the 12 bits in it, wherever the unit stands; a weak name's that may be nowhere, which is out of adrp's reach of 0
+  then, from a word of the object's own (KA-D3; finish lays it), under -fPIE and -fPIC from the linker's table of addresses, as gcc has it: a word in
+  .rodata would be written when the program starts. Fault weak-word: from the word there too."
+  [op sym]
+  (let [[res] (nth op 1)
+        far (and (symbol? sym) ((unit :nowhere?) sym) (not (mutant? "weak-near")))
+        into! (fn [r] (case sym
+                        :frame (i! (list 'mov (X r) FP*))
+                        :caller (i! (list 'ldr (X r) (m FP*)))
+                        (cond
+                          (and far (unit :pic) (not (mutant? "weak-word")))
+                          (i! (list 'adrp (X r) (list 'spec 'got sym)) (list 'ldr (X r) (list 'mem (X r) (list 'spec 'got_lo12 sym))))
+                          far
+                          (i! (list 'adrp (X r) (list 'nowhere sym)) (list 'ldr (X r) (list 'mem (X r) (list 'spec 'lo12 (list 'nowhere sym)))))
+                          :else (i! (list 'adrp (X r) sym) (list 'add (X r) (X r) (list 'spec 'lo12 sym))))))]
+    (if (and (contains? n/*pendable* res) (seq @n/*free*) (< (count @n/*pending*) 3))
+      (let [r (n/alloc!)] (into! r) (swap! n/*pending* assoc res {:r r}))
+      (do (into! 16) (slot-st! 16 (n/slot-of res))))))
+
+(def ^:private trap '(brk (imm 1000)))
+
+(def ^:private isa
+  (delay (assoc @xa/isa
+                ;; (neither an arena nor a poll here, so x26 to x28 are a slot's as any other)
+                :arena-ld! (fn [] nil)
+                :regs (-> (:regs @xa/isa) (dissoc :leaf) (assoc :int [22 23 24 25 26 27 28] :kept [22 23 24 25 26 27 28] :free? true))
+                :prologue! prologue! :return! return!
+                :trap! (fn [_] (i! trap))
+                :refused! (fn [] nil) ; n/*steps* has the reason
+                :rt-call! (fn [sym] (swap! (unit :rt) conj sym) (i! (list 'bl (symbol sym))))
+                :igoto! (fn [_ _] (refuse "cf.indirect-br" nil "a computed goto"))
+                :assemble (fn [items] [items (constantly 0) nil]))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; an emitted form, read
+
+(defn- form-of [[kd a f]]
+  (case kd
+    :ins a
+    (:br :rel) (walk/postwalk (fn [y] (if (and (seq? y) (= 'imm (first y)) (= 'T (second y))) (if (= :rel kd) (symbol (str a)) 'T) y)) (doall (f 'T)))
+    nil))
+
+(defn- slot-of-mem "The slot a memory operand is, or nil for one elsewhere." [y]
+  (when (= slots (second y))
+    (let [d (nth y 2 '(imm 0)) v (when (and (seq? d) (= 'imm (first d)) (= (count y) 3)) (second d))]
+      (when-not (and (int? v) (not (neg? (long v))) (zero? (rem (long v) 8))) (refuse "native" nil "an access past the slots: " (pr-str y)))
+      (quot (long v) 8))))
+(defn- mem? [y] (and (seq? y) (= 'mem (first y))))
+(defn- slots-in [form] (into #{} (keep #(when (mem? %) (slot-of-mem %))) (tree-seq coll? seq form)))
+(defn- x-reg? [y] (and (seq? y) (= 'reg (first y)) (re-find #"^x" (name (second y)))))
+(defn- whole-slot "The slot of a form (OP xR SLOT) alone, a word's." [op form]
+  (when (and (= op (first form)) (= 3 (count form)) (x-reg? (second form)) (mem? (nth form 2))) (slot-of-mem (nth form 2))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the frame
+
+;; (x30: an asm statement's, by its name; the frame holds the function's own)
+(def ^:private free-regs (into '#{xzr wzr x30 w30 SP* FP* CALLER*} (for [k "xw" r (range 18)] (symbol (str k r)))))
+(def ^:private kept-regs (into {} (for [r [19 20 21 22 23 24 25 26 27 28] k "xw"] [(symbol (str k r)) (symbol (str "x" r))])))
+(def ^:private asm-kept "An asm statement's register that a function gives back (asm-reg), {NAME [IT ITS-64-BITS]}."
+  (into {} (for [r [19 20 21 22 23 24 25 26 27 28] k "xw"] [(symbol (str k r "*")) [(symbol (str k r)) (symbol (str "x" r))]])))
+
+(defn- offset!
+  "An address over x29 into xD, D a register form."
+  [d off]
+  (let [off (long off)]
+    (cond (<= off 4095) [(list 'add d '(reg x29) (imm off))]
+          (< off (* 4096 4096)) (cond-> [(list 'add d '(reg x29) (imm (quot off 4096)) '(shift lsl (imm 12)))] (pos? (rem off 4096)) (conj (list 'add d d (imm (rem off 4096)))))
+          :else (refuse "core.code" nil "a frame of " off " bytes"))))
+
+(defn- moves-sp "Whether FORM is alloca's `add xN, sp, #0` or `add sp, xN, #0`; the second alone where to? is asked." [form & [to?]]
+  (and (= 'add (first form)) (= '(imm 0) (nth form 3 nil)) (or (= '(reg sp) (second form)) (and (not to?) (= '(reg sp) (nth form 2))))))
+
+(defn- place
+  "A form on the machine's stack, [FORM ...]: AT {:slot (fn [SLOT] OFFSET) :base :wide :size}, offsets over x29."
+  [form {:keys [slot size wide] :as at}]
+  (let [fbase (:base at)
+        reach! (fn [y off] (let [off (long off)] (when-not (<= 0 off 4095) (refuse "native" nil "a place " off " bytes into the frame, past a load's reach")) (m '(reg x29) off)))
+        ;; the wide registers' area, a cell of a program's context; the frame's address
+        moved (cond (and wide (= 'ldr (first form)) (= (nth form 2 nil) (list 'mem '(reg x19) (imm (* 8 (long n/env-wslots)))))) (offset! (second form) wide)
+                    (and (= 'add (first form)) (= CALLER* (nth form 2))) (offset! (second form) size)
+                    (= form (list 'mov (second form) base)) (offset! (second form) fbase)
+                    (and (= 'add (first form)) (= base (nth form 2 nil)) (= 'imm (first (nth form 3)))) (offset! (second form) (+ (long fbase) (long (second (nth form 3))))))]
+    (or moved
+        (let [form (walk/postwalk (fn [y]
+                                    (if-not (mem? y) y
+                                      (cond (slot-of-mem y) (reach! y (slot (slot-of-mem y)))
+                                            (= base (second y)) (reach! y (+ (long fbase) (long (second (nth y 2 '(imm 0))))))
+                                            (= CALLER* (second y)) (let [off (+ (long size) (long (second (nth y 2))))] (when-not (<= off 32760) (refuse "native" nil "a parameter past a load's reach")) (m '(reg x29) off))
+                                            :else y)))
+                                  form)]
+          [(walk/postwalk (fn [y]
+                            (if-not (and (seq? y) (= 'reg (first y))) y
+                              (let [r (second y)]
+                                (cond (= 'SP* r) '(reg sp) (= 'FP* r) '(reg x29) (= '(reg x29) y) y (and (= 'sp r) (moves-sp form)) y (asm-kept r) (list 'reg (first (asm-kept r)))
+                                      (or (free-regs r) (obj/*kept-own* (kept-regs r))) y
+                                      :else (refuse "native" nil "the register " r " in " (pr-str form))))))
+                          form)]))))
+
+(def ^:private inverse '{b.eq b.ne b.ne b.eq b.lt b.ge b.ge b.lt b.le b.gt b.gt b.le b.lo b.hs b.hs b.lo b.ls b.hi b.hi b.ls cbz cbnz cbnz cbz tbz tbnz tbnz tbz})
+
+(defn- sp-by "sp moved by N bytes, op add or sub." [op ^long n]
+  (concat (when (>= n 4096) [(list op '(reg sp) '(reg sp) (imm (quot n 4096)) '(shift lsl (imm 12)))]) (when (pos? (rem n 4096)) [(list op '(reg sp) '(reg sp) (imm (rem n 4096)))])))
+
+(def ^:private call-used "The registers a call may change; x18, a system's, is none of a function's." (mapv #(symbol (str "x" %)) (range 18)))
+(def ^:private call-names (into {} (for [r call-used, w ["x" "w"]] [(symbol (str w (subs (str r) 1))) r])))
+
+(defn- guard-word
+  "What brings the guard word into a register, (fn [REG]) its forms: by a system register and a distance, as a kernel's own for each task, or one word for all."
+  []
+  (let [{:keys [how reg offset symbol]} (obj/guard-of (unit :option-list) "global")]
+    (cond (and (= "global" how) (not reg)) (fn [r] (obj/text-forms (str "adrp " r ", __stack_chk_guard") (str "ldr " r ", [" r ", :lo12:__stack_chk_guard]")))
+          (and (= "sysreg" how) reg offset (nil? symbol) (<= 0 (long offset) 32760) (zero? (rem (long offset) 8))) (fn [r] (obj/text-forms (str "mrs " r ", " reg) (str "ldr " r ", [" r ", #" offset "]")))
+          :else (refuse "unit" nil "the guard word's place " how " " reg " " offset))))
+
+(defn- beside
+  "The items fs with two stores, or two loads, of slots side by side in the frame, one behind the other, as one stp or ldp (--peep's pairs). at a slot's place. Slots alone: no
+  address of one is ever made, so nobody sees how they are written; a declared object of the frame may be a volatile one."
+  [fs at]
+  (let [n (count fs) turned? (mutant? "peep-pair-turned")
+        one (fn [f] (let [[op a y :as form] (:form f)]
+                      (when (and (not (:to f)) (= 3 (count form)) ('#{str ldr} op) (seq? a) (= 'reg (first a)) (str/starts-with? (str (second a)) "x"))
+                        (when-let [s (slot-of-mem y)] [op a y (long (at s))]))))]
+    (loop [i 0 out []]
+      (if (>= i n)
+        out
+        (let [f (nth fs i) [op a y p] (one f) [op1 b z q] (when (and op (< (inc i) n)) (one (nth fs (inc i))))]
+          (if (and q (= op op1) (= 8 (abs (- (long p) (long q)))) (<= (max (long p) (long q)) 504) (or (= 'str op) (not= a b)))
+            (let [[a b y] (if (< (long p) (long q)) [a b y] [b a z]) [a b] (if turned? [b a] [a b])]
+              (recur (+ i 2) (conj out (assoc f :form (list (if (= 'str op) 'stp 'ldp) a b y)))))
+            (recur (inc i) (conj out f))))))))
+
+(defn- finish
+  "obj's finish: a function's items as forms, {:forms [...] :frame BYTES}. frame its memory in bytes, wide where its wide registers' area begins in it, or nil."
+  [nm items frame wide]
+  (let [[fs pl] (slots-laid items) frame (long frame)
+        kept (sort (into #{} (mapcat (fn [f] (keep #(when (and (seq? %) (= 'reg (first %))) (or (second (asm-kept (second %))) (obj/*kept-own* (kept-regs (second %))))) (tree-seq coll? seq (:form f))))) fs))
+        lab (fn [l] (symbol (str ".L" nm "." (name l))))
+        text-of (fn [form] (map first (asm/read-items (ar/filled (second form) lab) ao/gas-dialect)))
+        moved (some #(and (:form %) (moves-sp (:form %) true)) fs)
+        guard (when (obj/guarded? (or wide frame) moved) (guard-word))
+        ;; a function that calls nothing and speaks of no frame, its asm statements neither, has no record of it and signs nothing, as gcc has it (-momit-leaf-frame-pointer, its
+        ;; default beside -fno-omit-frame-pointer; pac-ret is for those that store x30): x29 and x30 stay its caller's, its own memory lies over sp
+        leaf? (and (not guard) (not moved) (not (mutant? "leaf-none")) (not-any? #{"-mno-omit-leaf-frame-pointer"} (unit :option-list))
+                   (not-any? (if (mutant? "leaf-frame") '#{bl blr} '#{bl blr svc hvc smc ret hint xpaclri paciasp autiasp pacibsp autibsp x29 w29 x30 w30 sp wsp SP* FP* CALLER*})
+                             (filter symbol? (mapcat (fn [{:keys [form]}] (cond (= '(ret) form) nil (= 'asm/lines (first form)) (concat (:regs (second form)) (mapcat #(tree-seq coll? seq %) (text-of form)))
+                                                                                :else (tree-seq coll? seq form))) fs))))
+        record (if leaf? 0 16)
+        first-slot (+ record (if (and leaf? (mutant? "leaf-over")) 0 (* 8 (count kept))))
+        kept-at (map-indexed (fn [i q] [(list 'reg q) (m '(reg x29) (+ record (* 8 (long i))))]) kept)
+        up (fn [n] (* 16 (quot (+ (long n) 15) 16)))
+        fbase (up (+ first-slot (* 8 (if (seq pl) (inc (long (reduce max (vals pl)))) 0))))
+        ;; the guard word stands right above the frame's memory: what is above it is the caller's, its way back first
+        guard-at (when guard (m '(reg x29) (+ (long fbase) (* 8 (quot (+ frame 7) 8)))))
+        size (long (up (+ (long fbase) (* 8 (quot (+ frame 7) 8)) (if guard 8 0))))
+        _ (when (> size (long (:frame-max obj/*opts*))) (refuse "core.code" nil "a frame of " size " bytes, past " (:frame-max obj/*opts*)))
+        at {:slot (fn [s] (+ first-slot (* 8 (long (pl s))))) :base fbase :wide (when wide (+ (long fbase) (long wide))) :size size}
+        pairs? (contains? (:peep obj/*opts*) "pairs") fs (if pairs? (beside fs (:slot at)) fs)
+        ;; the registers to give back, saved and given back by twos where their places are near
+        by-two (fn [one two] (mapcat (fn [[[q p] [q1]]] [(if q1 (list two q q1 p) (list one q p))]) (if pairs? (partition-all 2 kept-at) (map vector kept-at))))
+        pac (and (not leaf?) (contains? (unit :options) "-mbranch-protection=pac-ret"))
+        over-sp (fn [forms] (if leaf? (walk/postwalk #(if (= '(reg x29) %) '(reg sp) %) (vec forms)) forms))
+        near (<= size 504) save! (when-not (mutant? "no-save") (by-two 'str 'stp))
+        [_ mfn mk] (re-matches #"branch:(.*):([0-9]+)" (str (:mutant obj/*opts*)))
+        flip (when (= mfn nm) (parse-long mk)) seen (volatile! -1)
+        nowhere? (fn [y] (and (seq? y) (= 'nowhere (first y)))) at-name (fn [sym] (symbol (str ".L" nm ".at." sym)))
+        named (distinct (filter nowhere? (mapcat #(tree-seq coll? seq (:form %)) fs)))
+        failed (symbol (str ".L" nm ".guard"))
+        cleared-at (fn [forms] (if-not (:clear obj/*harden*) forms (mapcat (fn [f] (if (= '(ret) f) ['(clear-here) f] [f])) forms)))
+        clearing-of (fn [forms]
+                      (when (:clear obj/*harden*)
+                        (let [;; a call names x16 and x17: the linker's way to a far callee may change them, as gcc's rule has it
+                              calls (when-not (mutant? "clear-call") (when (some #(and (seq? %) ('#{bl blr} (first %))) forms) '[x16 x17]))
+                              ;; (a routine of the runtime changes x5 as well: runtime below)
+                              calls (if (and (not (mutant? "clear-routine")) (some #(and (seq? %) (= 'bl (first %)) (str/starts-with? (str (second %)) "rt.")) forms)) (conj (vec calls) 'x5) calls)]
+                          (obj/clearing forms (concat (obj/asm-held fs) (obj/passed-on fs '[x0 x1 x2 x3 x4 x5 x6 x7] '[x0]) calls) call-names '[x0 x1] (fn [r] (list 'mov (list 'reg r) '(imm 0)))))))
+        fs (if (empty? named) fs (mapv (fn [f] (update f :form (fn [y] (walk/postwalk #(if (nowhere? %) (at-name (second %)) %) y)))) fs))]
+    (#(assoc % :clearing (clearing-of (:forms %)))
+    {:frame size
+     :forms (vec (cleared-at (concat
+                   (when (seq named)
+                     (concat ['(asm/pushsection .rodata "a" (pct progbits)) '(asm/balign 8)]
+                             (mapcat (fn [[_ sym]] [(list 'asm/label (at-name sym)) (list 'asm/quad sym)]) named) ['(asm/popsection)]))
+                   (when pac ['(paciasp)])
+                   (cond leaf? (sp-by 'sub size) near [(list 'stp '(reg x29) '(reg x30) (list 'wb (m '(reg sp) (- size))))] :else (concat (sp-by 'sub size) ['(stp (reg x29) (reg x30) (mem (reg sp)))]))
+                   (when-not leaf? ['(mov (reg x29) (reg sp))])
+                   (over-sp save!)
+                   (when guard (concat (guard "x16") [(list 'str '(reg x16) guard-at) '(mov (reg x16) (imm 0))]))
+                   (mapcat (fn [{:keys [label form to]}]
+                             (cond label [(list 'asm/label (lab label))]
+                                   (= '(ret) form) (concat (when (and guard (not (mutant? "guard-unread")))
+                                                             (concat [(list 'ldr '(reg x16) guard-at)] (guard "x17") ['(subs (reg x16) (reg x16) (reg x17)) '(mov (reg x17) (imm 0)) (list 'b.ne failed)]))
+                                                           (when-not (mutant? "no-save") (over-sp (by-two 'ldr 'ldp)))
+                                                           (when (and moved (not (mutant? "alloca-left"))) ['(mov (reg sp) (reg x29))])
+                                                           (cond leaf? (sp-by 'add size) near [(list 'ldp '(reg x29) '(reg x30) '(mem (reg sp)) (imm size))] :else (cons '(ldp (reg x29) (reg x30) (mem (reg sp))) (sp-by 'add size)))
+                                                           (when pac ['(autiasp)]) ['(ret)])
+                                   to (let [cc (first form)
+                                            cc (if (and flip (inverse cc) (= flip (vswap! seen inc))) (do ((deref #'obj/planted!)) (inverse cc)) cc)]
+                                        (over-sp (place (map #(if (= 'T %) (lab to) %) (cons cc (rest form))) at)))
+                                   (= 'asm/lines (first form)) (text-of form)
+                                   :else (over-sp (place form at))))
+                           fs)
+                   (when (and guard (not (mutant? "guard-unread"))) [(list 'asm/label failed) '(bl __stack_chk_fail)]))))})))
+
+(defn- runtime
+  "A routine of the runtime the templates call, its items: the executable's, x28, which a function gives back, x5 here."
+  [nm]
+  (binding [x/*target* {:temps [9] :ftemps [] :assemble (fn [items] [items {} nil])} n/*isa* @isa n/*exe* {} n/*poll* false]
+    (update (x/with-emission {} -1 ((or (xa/runtime nm) (refuse "native" nil "no routine " nm))))
+            :code (fn [items]
+                    (let [low (fn [form] (walk/postwalk-replace '{x28 x5 w28 w5} form))]
+                      (mapv (fn [[kd a f :as it]] (case kd :ins [:ins (low a)] (:br :rel) [kd a (fn [t] (low (f t)))] it)) items))))))
+
+(defn- bits!
+  "The builtin NM of the word in the slot A into the slot R by the machine's own instructions: true, or nil where it has none."
+  [nm a r]
+  (let [[_ op l] (re-matches #"__builtin_(clz|ctz|ffs|bswap)(l|ll|16|32|64)?" nm) wide (contains? #{"l" "ll" "64"} l)
+        [d s] (map #(list 'reg (symbol (str (if wide "x" "w") %))) [16 17]) turn (list (if (mutant? "bits-turned") 'mov 'rbit) d s)]
+    (when (and op (not (mutant? "bits-body")))
+      (if (mutant? "bits-frame") (i! (list 'ldr (X 17) (slot-mem a))) (slot-ld! 17 a))
+      (doseq [f (case op
+                  "clz" [(list 'clz d s)]
+                  "ctz" [turn (list 'clz d d)]
+                  "ffs" [turn (list 'clz d d) (list 'cmp s '(imm 0)) (list 'csinc d (if wide '(reg xzr) '(reg wzr)) d 'eq)]
+                  "bswap" (if (= "16" l) ['(rev (reg w16) (reg w17)) '(lsr (reg w16) (reg w16) (imm 16))] [(list 'rev d s)]))]
+        (i! f))
+      (if (mutant? "bits-frame") (i! (list 'str (X 16) (slot-mem r))) (slot-st! 16 r)) true)))
+
+(def side
+  {:own-regs '#{x22 x23 x24 x25 x26 x27 x28} :kept-of long :kept-names (into {} (for [r (range 22 29)] [r (re-pattern (str "(?i)\\b[xw]" r "\\b"))])) :hardens true :quiet (into {} (filter (fn [[_ q]] ('#{x22 x23 x24 x25 x26 x27 x28} q))) kept-regs) :cleared call-used :name "arm64" :dialect ao/gas-dialect :at 'pct :target :aarch64 :isa isa :finish finish :form form-of
+   :exe (fn [] {:own @#'obj/own! :call @#'obj/call! :bits bits! :no-div-trap true :own-stack true :fault (:mutant obj/*opts*)})
+   :runtime runtime
+   :words! words! :convention! convention! :asm! asm! :trap trap :address! address!
+   :call-to (fn [sym] (list 'bl sym)) :call-by (list 'blr (X 16)) :result! (fn [res] (slot-st! 0 (n/slot-of res)))
+   :zero-slot (fn [s] (list 'str '(reg xzr) (slot-mem s)))
+   ;; (a place in the frame's memory by its distance alone, where a load reaches it: past the slots, each a word, and the registers kept)
+   :look (fn [fs] (peep/machine (- 3900 (* 8 (count (into #{} (mapcat (fn [f] (cons (:def f) (:uses f)))) fs))))))
+   :slots-in slots-in :def-of (fn [form] (when (= 'str (first form)) (or (whole-slot 'str form) (when (= '(reg xzr) (second form)) (slot-of-mem (nth form 2))))))
+   :uses-of (constantly #{})
+   :ends? (fn [form] (contains? '#{ret b br brk} (first form)))
+   :src-of (fn [form] (when (not= '(reg xzr) (second form)) (second form)))
+   :dst-of (fn [form] (when (whole-slot 'ldr form) (second form)))
+   :move (fn [dst src] (list 'mov dst src))
+   :callee (fn [f] (when (and (= 'bl (first f)) (symbol? (second f))) (second f)))
+   :taken #"-ffixed-x18"
+   ;; (-mcmodel=tiny is a promise about the program, its code and objects within 1 MB of one another, which asks nothing of the code: the small
+   ;; model's adrp and :lo12: reach them too. -mstrict-align is kept: aligned/fault)
+   :other-code [[#"-mbranch-protection=.*" #"-mbranch-protection=(?!(none|pac-ret)$).*"] [#"-mcmodel=.*" #"-mcmodel=large"]]
+   :assemble (fn [forms] (binding [o/*arch* ao/gas-arch] (o/assemble forms {})))})

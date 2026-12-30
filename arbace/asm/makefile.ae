@@ -1,0 +1,380 @@
+(ns arbace.asm.makefile
+  "Makefiles read and their variables expanded, after GNU make's manual (khost-1226; doc/core/KERNEL-HOST-SURVEY.md §6): assignments, conditionals, define, include, rules and
+  pattern rules, the text functions. Nothing is run and nothing is made: a reader asks a makefile's state for a variable's value or for a file's rule.
+  - What isn't read is refused by name where its value is asked for, not where it stands: a makefile has much a reader never asks. `$(shell ...)` is done by the function given
+    as :shell, else refused; so are the functions not in `functions`.
+  - The state is an atom: {:vars {NAME {:value TEXT :lazy BOOL}} :rules [{:targets :needs :recipe :given}]}. The world is given: :read, a path's text or nil; :files, a wildcard's files."
+  (:require [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn refuse [cls what] (throw (ex-info (str what) {:makefile/refused cls})))
+
+(defn- words [s] (remove str/blank? (str/split (str s) #"\s+")))
+(defn- joined [ws] (str/join " " ws))
+
+(defn- closing
+  "The place of what closes the bracket at I in S."
+  ^long [^String s ^long i]
+  (let [o (.charAt s i) c (if (= o \() \) \})]
+    (loop [j (inc i) n 1]
+      (when (>= j (count s)) (refuse :bracket (str "a bracket nobody closes: " (subs s i (min (count s) (+ i 60))))))
+      (let [x (.charAt s j) n (cond (= x o) (inc n) (= x c) (dec n) :else n)] (if (zero? n) j (recur (inc j) (long n)))))))
+
+(defn- at-top
+  "The first place from I in S, outside every $(...), where one of the texts XS begins: [place text], or nil."
+  [^String s i xs]
+  (loop [j (long i)]
+    (when (< j (count s))
+      (if (and (= \$ (.charAt s j)) (< (inc j) (count s)))
+        (recur (if (#{\( \{} (.charAt s (inc j))) (inc (closing s (inc j))) (+ j 2)))
+        (if-let [x (some #(when (.startsWith s ^String % (int j)) %) xs)] [j x] (recur (inc j)))))))
+
+(defn- arguments
+  "The arguments in S, of N at most (nil: any), split at the commas outside brackets of the kind O, the one the call has itself: the other kind hides none."
+  [^String s n o]
+  (loop [j 0 b 0 acc [] d 0]
+    (if (or (>= j (count s)) (= n (inc (count acc)))) (conj acc (subs s b))
+        (let [x (.charAt s j)]
+          (cond (and (zero? d) (= x \,)) (recur (inc j) (inc j) (conj acc (subs s b j)) 0)
+                (= x o) (recur (inc j) b acc (inc d))
+                (= x (if (= o \() \) \})) (recur (inc j) b acc (dec d))
+                :else (recur (inc j) b acc d))))))
+
+(defn- cut
+  "The pattern P at its `%`: [BEFORE BEHIND], BEHIND nil when it has none. Of the backslashes before a `%` half are left, and an odd one makes it a letter."
+  [^String p]
+  (if (neg? (.indexOf p "\\%")) (let [i (.indexOf p "%")] (if (neg? i) [p nil] [(subs p 0 i) (subs p (inc i))]))
+      (loop [from 0 before ""]
+        (if-let [[_ t bs more] (re-matches #"(?s)([^%]*?)(\\*)%(.*)" (subs p from))]
+          (let [before (str before t (subs bs 0 (quot (count bs) 2)))] (if (odd? (count bs)) (recur (- (count p) (count more)) (str before "%")) [before more]))
+          [(str before (subs p from)) nil]))))
+
+(defn- pattern? [p] (some? (second (cut p))))
+(defn- filled "The pattern P with S where its `%` stands." [p s] (let [[a b] (cut p)] (if b (str a s b) a)))
+
+(defn stem
+  "What `%` of the pattern P stands for in W, nil when W doesn't fit; \"\" when P has none and is W."
+  [^String p ^String w]
+  (let [[a b] (cut p)]
+    (if (nil? b) (when (= a w) "")
+        (when (and (>= (count w) (+ (count a) (count b))) (str/starts-with? w a) (str/ends-with? w b)) (subs w (count a) (- (count w) (count b)))))))
+
+(defn- patsubst [p r w] (if-let [s (stem p w)] (if (pattern? p) (filled r s) r) w))
+
+(def ^:private functions
+  ;; the functions of texts: how many arguments, and what of them
+  {"subst" [3 (fn [a b t] (if (= a "") (str t b) (str/replace t a b)))]
+   "patsubst" [3 (fn [p r t] (joined (map #(patsubst p r %) (words t))))]
+   "strip" [1 #(joined (words %))]
+   "findstring" [2 (fn [a t] (if (str/includes? t a) a ""))]
+   "filter" [2 (fn [ps t] (let [ps (words ps)] (joined (filter (fn [w] (some #(stem % w) ps)) (words t)))))]
+   "filter-out" [2 (fn [ps t] (let [ps (words ps)] (joined (remove (fn [w] (some #(stem % w) ps)) (words t)))))]
+   "sort" [1 #(joined (sort (distinct (words %))))]
+   "word" [2 (fn [n t] (nth (words t) (dec (Long/parseLong (str/trim n))) ""))]
+   "words" [1 #(str (count (words %)))]
+   "wordlist" [3 (fn [a b t] (joined (take (- (Long/parseLong (str/trim b)) (dec (Long/parseLong (str/trim a)))) (drop (dec (Long/parseLong (str/trim a))) (words t)))))]
+   "firstword" [1 #(str (first (words %)))]
+   "lastword" [1 #(str (last (words %)))]
+   "dir" [1 (fn [t] (joined (map #(let [i (.lastIndexOf ^String % "/")] (if (neg? i) "./" (subs % 0 (inc i)))) (words t))))]
+   "notdir" [1 (fn [t] (joined (map #(subs % (inc (.lastIndexOf ^String % "/"))) (words t))))]
+   "suffix" [1 (fn [t] (joined (keep #(re-find #"\.[^./]*$" %) (words t))))]
+   "basename" [1 (fn [t] (joined (map #(str/replace % #"\.[^./]*$" "") (words t))))]
+   "addprefix" [2 (fn [p t] (joined (map #(str p %) (words t))))]
+   "addsuffix" [2 (fn [p t] (joined (map #(str % p) (words t))))]
+   "join" [2 (fn [a b] (let [a (words a) b (words b) n (max (count a) (count b))] (joined (map str (take n (concat a (repeat ""))) (take n (concat b (repeat "")))))))]
+   "info" [1 (constantly "")]
+   "warning" [1 (constantly "")]})
+
+(declare expand run-lines)
+
+(defn- variable "What the state knows of the variable NAME, AUTO's, a rule's and a call's own, first." [m auto nm] (if-let [[_ v] (find auto nm)] {:value v :from "automatic"} (get-in @m [:vars nm])))
+(defn- readable [{:keys [refused] :as v}] (when refused (throw (ex-info (ex-message refused) (ex-data refused)))) v)
+
+(defn- value
+  "The value of the variable NAME, \"\" when nobody set it."
+  [m auto nm]
+  (let [{:keys [value lazy]} (readable (variable m auto nm))]
+    (cond (nil? value) "" (not lazy) value
+          (some #{nm} (::within auto)) (refuse :circle (str "the variable " nm " names itself"))
+          :else (expand m (update auto ::within conj nm) value))))
+
+(defn- whole "The path P from the root, without its . and .. parts." [m ^String p]
+  (let [p (if (str/starts-with? p "/") p (str (or (get-in @m [:vars "CURDIR" :value]) (refuse :function (str "the place of " p ", where CURDIR isn't said"))) "/" p))]
+    (str "/" (str/join "/" (reduce (fn [acc x] (case x ("" ".") acc ".." (if (seq acc) (pop acc) acc) (conj acc x))) [] (str/split p #"/"))))))
+
+(defn- shell-says "What the shell answers to C, a line's end a blank; the ends behind the last line are gone, for `!=` (ONE?) but one." [m c & [one?]]
+  (if-let [sh (:shell @m)] (-> (str (sh c)) (str/replace "\r\n" "\n") (str/replace (if one? #"\n\z" #"\n+\z") "") (str/replace "\n" " ")) (refuse :shell (str "$(shell " c ") asks for a program's output"))))
+
+(def ^:private asking
+  ;; the functions of one text that ask or change the state: of the state, a rule's own variables and the text
+  {"value" (fn [m auto t] (str (:value (readable (variable m auto (str/trim t))))))
+   "origin" (fn [m auto t] (let [{:keys [from given] :as v} (variable m auto (str/trim t))] (cond (nil? v) "undefined" from from given "command line" :else "file")))
+   "flavor" (fn [m auto t] (if-let [v (variable m auto (str/trim t))] (if (:lazy v) "recursive" "simple") "undefined"))
+   "file" (fn [m _ t] (let [[_ p] (or (re-matches #"(?s)\s*<\s*(\S+)\s*" t) (refuse :function (str "$(file " t ") writes")))] (str/replace (str ((:read @m) p)) #"\n$" "")))
+   "abspath" (fn [m _ t] (joined (map #(whole m %) (words t))))
+   "realpath" (fn [m _ t] (joined (filter #((:there? @m) %) (map #(whole m %) (words t)))))
+   "wildcard" (fn [m _ t] (joined (mapcat (:files @m) (words t))))
+   ;; what a call or a foreach around it has set is seen by the lines
+   "eval" (fn [m auto t] (let [was (:scope @m)] (swap! m assoc :scope auto) (try (run-lines m (str/split-lines t)) (finally (swap! m assoc :scope was))) ""))
+   "shell" (fn [m _ t] (shell-says m t))
+   "error" (fn [_ _ t] (refuse :error (str "the makefile ends: " t)))})
+
+(declare called)
+
+(defn- done
+  "The function F done with the arguments AS, `$(call F,...)`'s, which are expanded already: most take them as they are, too many are nobody's; those that expand their own do it again."
+  [m auto o f as]
+  (cond (functions f) (let [[n g] (functions f)] (when (< (count as) (long n)) (refuse :arguments (str f " with " (count as) " arguments"))) (apply g (take n as)))
+        (asking f) ((asking f) m auto (str (first as)))
+        :else (called m auto o f (vec as))))
+
+(defn- called
+  "The function F of the unexpanded texts AS, one that expands them itself."
+  [m auto o f as]
+  (let [ex #(expand m auto %)]
+    (case f
+      "if" (let [[c a b] as] (if (= "" (ex (str/trim (str c)))) (if b (ex b) "") (ex (str a))))
+      "or" (reduce (fn [_ a] (let [v (ex (str/trim a))] (if (= v "") v (reduced v)))) "" as)
+      "and" (reduce (fn [_ a] (let [v (ex (str/trim a))] (if (= v "") (reduced "") v))) "" as)
+      "foreach" (let [[v l t] as v (str/trim (ex (str v)))] (joined (map #(expand m (assoc auto v %) (str t)) (words (ex (str l))))))
+      "call" (let [[n & as] (map ex as) n (str/trim n) given (into {"0" n} (map-indexed (fn [i a] [(str (inc (long i))) a]) as))
+                   own (into (into {} (remove #(and (string? (key %)) (re-matches #"\d+" (key %))) auto)) given)]
+               (if-let [ours (get-in @m [:calls n])] (ours m auto (vec as))
+                       (if (or (functions n) (asking n) (contains? #{"if" "or" "and" "foreach" "call" "intcmp" "guile" "let"} n)) (done m auto o n as)
+                           (let [{v :value :keys [lazy]} (readable (variable m auto n))] (cond (nil? v) "" lazy (expand m own v) :else v)))))
+      "intcmp" (let [[a b lt eq gt] as a (parse-long (str/trim (ex (str a)))) b (parse-long (str/trim (ex (str b))))]
+                 (when-not (and a b) (refuse :arguments (str "intcmp of no numbers: " (str/join "," as))))
+                 (cond (< (long a) (long b)) (if lt (ex lt) "") (= a b) (cond eq (ex eq) lt "" :else (str a)) :else (cond gt (ex gt) eq (ex eq) :else "")))
+      (refuse :function (str "the function " f)))))
+
+(defn- reference
+  "$(BODY) expanded, its bracket O."
+  [m auto o ^String body]
+  (let [[_ f more] (re-matches #"(?s)([a-z-]+)[ \t]+(.*)" body) ex #(expand m auto %)]
+    (cond
+      (and f (functions f)) (done m auto o f (mapv ex (arguments more (first (functions f)) o)))
+      (and f (asking f)) (done m auto o f [(ex more)])
+      (contains? #{"if" "foreach"} f) (called m auto o f (arguments more 3 o))
+      (= f "intcmp") (called m auto o f (arguments more 5 o))
+      (contains? #{"or" "and" "call" "guile" "let"} f) (called m auto o f (arguments more nil o))
+      :else (if-let [[i] (at-top body 0 [":"])]
+              (let [nm (ex (subs body 0 i)) [j] (or (at-top body i ["="]) (refuse :name (str "$(" body ")"))) a (ex (subs body (inc (long i)) j)) b (ex (subs body (inc (long j)))) [a b] (if (pattern? a) [a b] [(str "%" (filled a "")) (str "%" b)])]
+                (joined (map #(patsubst a b %) (words (value m auto nm)))))
+              (value m auto (ex body))))))
+
+(defn expand
+  "The text S with its variables and functions expanded in the state M; AUTO: {NAME VALUE} of a rule's own ($@, $<, $*) and a call's; what stands around an `eval` when none is given."
+  ([m s] (expand m (or (:scope @m) {}) s))
+  ([m auto ^String s]
+   (let [sb (StringBuilder.)]
+     (loop [i 0]
+       (let [j (.indexOf s "$" (int i))]
+         (if (or (neg? j) (= (inc j) (count s))) (do (.append sb (subs s i)) (str sb))
+             (let [c (.charAt s (inc j))]
+               (.append sb (subs s i j))
+               (case c
+                 \$ (do (.append sb "$") (recur (+ j 2)))
+                 (\( \{) (let [e (closing s (inc j))] (.append sb ^String (reference m auto c (subs s (+ j 2) e))) (recur (inc e)))
+                 (do (.append sb ^String (value m auto (str c))) (recur (+ j 2)))))))))))
+
+(defn- logical
+  "The lines of a makefile, those a backslash goes on with joined: a recipe's (behind a tab) as they are, others by one blank."
+  [lines]
+  (loop [[^String l & more] lines acc []]
+    (if (nil? l) acc
+        (if (odd? (count (re-find #"\\*$" l))) ; behind the file's last line stands an empty one
+          (recur (cons (if (str/starts-with? l "\t") (str l "\n" (str (first more))) (str (str/trimr (subs l 0 (dec (count l)))) " " (str/triml (str (first more))))) (rest more)) acc)
+          (recur more (conj acc l))))))
+
+(defn- remark "The place where a remark begins in the line L, outside every $(...), or nil: at a `#` behind no backslash or an even number of them." [^String l]
+  (loop [i 0] (when-let [[j] (at-top l i ["#"])] (if (odd? (count (re-find #"\\*$" (subs l 0 j)))) (recur (inc (long j))) j))))
+
+(defn- uncommented "The line L without its remark; of the backslashes before a `#` half are left." [^String l]
+  (let [i (remark l) l (if i (str l "#") l) end (if i (inc (long i)) (count l))] ; (the remark's own `#` stands to be halved before, then goes)
+    (loop [from 0 sb ""]
+      (if-let [[j] (at-top l from ["#"])]
+        (let [bs (count (re-find #"\\*$" (subs l from j))) sb (str sb (subs l from (- (long j) bs)) (subs l (- (long j) bs) (- (long j) (- bs (quot bs 2)))))]
+          (if (= (inc (long j)) end) (if i sb (str sb "#")) (recur (inc (long j)) (str sb "#"))))
+        (str sb (subs l from))))))
+
+(defn- added "What `+=` makes of OLD and V: a blank stands between them unless one is nothing." [old v] (cond (= "" old) v (= "" v) old :else (str old " " v)))
+
+(defn- valued
+  "What NAME is by the assignment OP V where it was OLD, a variable of the state or nil; one that can't be read is refused where it's asked for."
+  [m old op ^String v]
+  (let [now (fn [lazy f] (try (cond-> {:value (f (expand m v))} lazy (assoc :lazy true)) (catch arbace.lang.ExceptionInfo e (if (:makefile/refused (ex-data e)) {:refused e} (throw e)))))]
+    (case op
+      "=" {:value v :lazy true}
+      (":=" "::=") (now false identity)
+      ":::=" (now true #(str/replace % "$" "$$"))
+      "!=" (now true #(shell-says m % true))
+      "?=" (or old {:value v :lazy true})
+      "+=" (cond (nil? old) {:value v :lazy true} (:refused old) old (:lazy old) (assoc old :value (added (:value old) v))
+                 ;; what is added can't be read: that there is something can still be said
+                 :else (let [n (now false #(added (:value old) %))] (if (and (:refused n) (not (str/blank? (:value old)))) (assoc n :some true) n))))))
+
+(defn- kept? "Whether the variable stays when a line that doesn't say `override` sets it: the command line's, and one an `override` set." [v] (or (:given v) (= "override" (:from v))))
+
+(defn- assign! "NAME OP V done." [m nm op ^String v & [over?]]
+  (let [old (get-in @m [:vars nm])]
+    (when-not (or (and (kept? old) (not over?)) (and old (= op "?="))) (let [new (valued m old op v)] (swap! m assoc-in [:vars nm] (if over? (assoc new :from "override") (dissoc new :from)))))))
+
+(defn- holds? [m kind more]
+  (let [more (str/trim more) ex #(expand m %)
+        ;; of `(A,B)` the blanks before the comma and behind it are nobody's as they are written; what a value holds counts
+        two (fn [] (let [[a b] (if (str/starts-with? more "(") (let [[a b] (arguments (subs more 1 (closing more 0)) 2 \()] [(str/trimr a) (str/triml (str b))]) (map #(or (nth % 1) (nth % 2)) (re-seq #"\"([^\"]*)\"|'([^']*)'" more)))
+                          ;; a variable whose value can't be read isn't "" when a part of it can
+                          some? (fn [t] (when-let [[_ n] (re-matches #"\$[({]([\w.-]+)[)}]" (str/trim t))] (:some (get-in @m [:vars n]))))]
+                      (cond (and (some? a) (= "" (str/trim (ex b)))) false (and (some? b) (= "" (str/trim (ex a)))) false :else (= (ex a) (ex b)))))
+        set? #(let [v (variable m (:scope @m) (str/trim (ex more)))] (or (:some v) (not= "" (str (:value (readable v))))))]
+    (case kind "ifeq" (two) "ifneq" (not (two)) "ifdef" (set?) "ifndef" (not (set?)))))
+
+(declare taken)
+
+(defn- files "The names in S as make takes them in a rule: `./` in front of one says nothing." [s] (map #(str/replace % #"^(?:\./+)+(?=.)" "") (words s)))
+
+(def ^:private word-before "What may stand before an assignment or alone before names." #"^(export|unexport|override|private|undefine)(?:\s+|$)")
+(def ^:private assignments ["!=" ":::=" "::=" ":=" "+=" "?=" "="])
+
+(defn- specific!
+  "A variable of the targets named TARGETS alone, TEXT its assignment: kept for `specific`. What isn't `=` or `+=` is known now: a `?=` counts for a target when nobody has set the variable yet, for all or for it."
+  [m targets text]
+  (let [[before s] (loop [ws #{} s (str/triml text)] (if-let [[a w] (re-find word-before s)] (recur (conj ws w) (subs s (count a))) [ws s])) [i op] (at-top s 0 assignments)
+        nm (str/trim (expand m (subs s 0 i))) v (str/triml (subs s (+ (long i) (count op))))]
+    (doseq [t (files targets) :when (not (and (= op "?=") (or (get-in @m [:vars nm]) (some #(and (= nm (:name %)) (= t (:target %))) (:given @m)))))]
+      (swap! m update :given (fnil conj []) {:target t :name nm :op (if (= op "+=") op "=") :before before :value (if (contains? #{"=" "?=" "+="} op) v (valued m nil op v))}))))
+
+(defn- run
+  "The LINES (`logical`) taken into the state M."
+  [m lines]
+  (loop [[^String l & more] lines open () rule nil] ; OPEN: of each conditional we are in, :yes, :no (none held yet) or :done
+    (when l
+      (let [s (str/trim (if (and rule (str/starts-with? l "\t")) l (uncommented l))) [_ w arg] (re-matches #"(?s)(-?[a-z]+)(?![^\s])\s*(.*)" s) live? (every? #{:yes} open) w (when-not (and w (re-find #"^(?:!|\?|\+|:{1,3})?=" arg)) w)]
+        (cond
+          (#{"ifeq" "ifneq" "ifdef" "ifndef"} w) (recur more (conj open (cond (not live?) :done (holds? m w arg) :yes :else :no)) rule)
+          (and (= w "else") (seq open))
+          (let [[now & outer] open]
+            (recur more (conj outer (cond (not= now :no) :done (= "" arg) :yes (not (every? #{:yes} outer)) :done
+                                          :else (let [[_ k a] (re-matches #"(ifeq|ifneq|ifdef|ifndef)\b\s*(.*)" arg)] (when-not k (refuse :line l)) (if (holds? m k a) :yes :no)))) rule))
+          (and (= w "endif") (seq open)) (recur more (rest open) rule)
+          (= w "define")
+          (let [[_ nm op] (re-matches #"(\S+)\s*([:+?]?=)?" arg) [body tail] (loop [[x & r] more acc [] n 1]
+                                                                                (cond (nil? x) (refuse :define (str "define " arg " without its endef"))
+                                                                                      (re-find #"^\s*endef\b" x) (if (= n 1) [acc r] (recur r (conj acc x) (dec n)))
+                                                                                      :else (recur r (conj acc x) (if (re-find #"^\s*define\s" x) (inc n) n))))]
+            (when live? (assign! m (expand m nm) (or op "=") (str/replace (str/join "\n" body) #"[ \t]*\\\n[ \t]*" " ")))
+            (recur tail open rule))
+          (not live?) (recur more open rule)
+          (and rule (str/starts-with? l "\t")) (do (swap! m update-in [:rules rule :recipe] conj (subs l 1)) (recur more open rule))
+          (= s "") (recur more open rule)
+          (#{"include" "-include" "sinclude"} w)
+          (do (doseq [f (words (expand m arg))]
+                (if-let [t ((:read @m) f)] (taken m f t) (when (= w "include") (refuse :include (str "the makefile " f " isn't there")))))
+              (recur more open nil))
+          :else
+          (let [s (if (str/starts-with? l "\t") s (str/triml (uncommented l)))
+                [before s] (loop [ws #{} s s] (if-let [[a w] (when-not (re-find #"^[a-z]+\s*(?:!|\?|\+|:{1,3})?=" s) (re-find word-before s))] (recur (conj ws w) (subs s (count a))) [ws s])) [i op] (at-top s 0 (conj assignments ":"))
+                raw (when (and op (not= op ":")) (str/trim (subs s 0 i))) more? (and raw (at-top raw 0 [" " "\t"]))] ; more words than one before the `=`
+            (cond
+              (and raw (not (and more? (or (before "export") (before "unexport")))))
+                                     (let [nm (str/trim (expand m raw))]
+                                       (when more? (refuse :line (str "a line that is no assignment, rule or directive: " l))) (when (= nm "") (refuse :name (str "a variable without a name: " l)))
+                                       (assign! m nm op (str/triml (subs s (+ (long i) (count op)))) (before "override")) (when (before "export") (swap! m update :exports (fnil conj #{}) nm)) (recur more open nil))
+              (seq before) (let [ns (words (expand m s))]
+                             (cond (before "unexport") (swap! m update :exports #(reduce disj (or % #{}) ns)) (before "undefine") (swap! m update :vars #(reduce dissoc % (if (before "override") ns (remove (fn [n] (kept? (% n))) ns))))
+                                   (and (before "export") (seq ns)) (swap! m update :exports (fnil into #{}) ns) :else (refuse :line (str "a line that is no assignment, rule or directive: " l)))
+                             (recur more open nil))
+              op (let [r (str/triml (subs s (inc (long i)))) [j x] (at-top r 0 [";" "="]) heads (expand m (subs s 0 i))]
+                   (when (re-find #"&\s*$" heads) (refuse :line (str "targets made together: " l)))
+                   (if (= x "=")
+                     (do (specific! m heads r) (recur more open nil))
+                     (let [needs (expand m (str/replace (if j (subs r 0 j) r) #"^:" "")) [k] (at-top needs 0 [":"]) ; T...: P: NEEDS, a pattern of these targets alone
+                           [now after] (str/split (if k (subs needs (inc (long k))) needs) #"\|" 2) glob (fn [w] (if (str/includes? w "*") (or (seq ((:files @m) w)) [w]) [w]))]
+                       (swap! m update :rules (fnil conj []) (cond-> {:targets (vec (files heads)) :needs (vec (mapcat glob (files now)))
+                                                                              ;; a recipe behind `;` is the shell's: a `#` in it is no remark
+                                                                              :recipe (if j [(str/triml (subs l (inc (long (first (at-top l 0 [";"]))))))] [])}
+                                                                     (str/starts-with? r ":") (assoc :alone true)
+                                                                     k (assoc :static (first (files (subs needs 0 k)))) after (assoc :after (vec (mapcat glob (files after))))))
+                       (recur more open (dec (count (:rules @m)))))))
+              (re-find #"^vpath\b" s) (refuse :line l)
+              :else (do (when-not (str/blank? (expand m s)) (refuse :line (str "a line that is no assignment, rule or directive: " s))) (recur more open nil)))))))))
+
+(defn run-lines "The makefile's LINES taken into the state M." [m lines] (run m (logical lines)))
+
+(defn parsed
+  "What the makefile TEXT is before its variables are known: {:lines ...}, or {:vars ...} when it does nothing but set options (kconfig's auto.conf). A world that reads one text for many
+  states keeps it, as :parsed."
+  [text]
+  (let [ls (logical (str/split-lines text)) own (remove #(or (str/blank? %) (str/starts-with? % "#")) ls)]
+    (if (and (seq own) (every? #(re-matches #"[A-Z]\w*=[^$#\\]*" %) own))
+      {:vars (into {} (for [l own :let [[_ n v] (re-matches #"(\w+)=\s*(.*)" l)]] [n {:value v :lazy true}]))} {:lines ls})))
+
+(defn taken
+  "The makefile F, whose text is TEXT, taken into the state M."
+  [m f text]
+  (let [{:keys [lines vars]} ((:parsed @m parsed) text) given (:vars @m)]
+    (swap! m update-in [:vars "MAKEFILE_LIST"] (fn [v] {:value (str (:value v) " " f)}))
+    (if vars (swap! m update :vars #(into % (remove (fn [[n _]] (kept? (given n)))) vars)) (run m lines))))
+
+(defn state
+  "A new state: VARS, {NAME VALUE} from the command line; WORLD: :read, :files, :there?, :shell."
+  [vars world]
+  (atom (merge {:read (constantly nil) :files (constantly nil) :there? (constantly true) :rules []} world {:vars (into {} (for [[k v] vars] [k {:value v :given true}]))})))
+
+(defn named "{TARGET [rule ...]} of the state's rules that name it, kept as long as there is no new one; under :patterns the pattern rules: a later one of the same targets and needs stands for the first, and without a recipe for none." [m]
+  (let [{:keys [rules named]} @m]
+    (if (identical? rules (first named)) (second named)
+        (let [ix (reduce (fn [ix r] (reduce #(update %1 %2 (fnil conj []) r) ix (distinct (:targets r)))) {} rules) same (juxt :targets :needs)
+              ps (filter #(and (not (:static %)) (some pattern? (:targets %))) rules) twice? (into #{} (keep (fn [[k n]] (when (> (long n) 1) k))) (frequencies (map same ps)))
+              ps (reduce (fn [acc r] (let [acc (if (twice? (same r)) (vec (remove #(= (same r) (same %)) acc)) acc)] (if (seq (:recipe r)) (conj acc r) acc))) [] ps) ix (assoc ix :patterns ps)]
+          (swap! m assoc :named [rules ix]) ix))))
+
+(defn located
+  "Where the file N is: N itself, or its path under one of the directories VPATH names; nil when it is nowhere."
+  [m ^String n]
+  (let [there? (:there? @m)] (if (there? n) n (when-not (str/starts-with? n "/") (some #(let [p (str % "/" n)] (when (there? p) p)) (str/split (value m {} "VPATH") #"[:\s]+"))))))
+
+(defn- implied
+  "The pattern rule for T and what its % is, [RULE STEM]: the shortest stem's whose needs are there or are themselves a rule's to make; failing that, one whose needs another pattern
+  makes, none used twice on the way (USED)."
+  [m t used]
+  (let [ix (named m) fits (sort-by #(count (second %)) (for [r (:patterns ix) :when (not (some #(identical? r %) used)) p (:targets r) :when (pattern? p)
+                                                             :let [s (stem p t)] :when (and s (not= s ""))] [r s])) ; (a stem of nothing is none)
+        needs (fn [[r s]] (map #(filled % s) (:needs r))) known? #(or (ix %) (located m %))]
+    (or (first (filter #(every? known? (needs %)) fits)) (first (filter (fn [[r :as f]] (every? #(or (known? %) (implied m % (conj used r))) (needs f))) fits)))))
+
+(defn autos
+  "A rule's own variables for the target T, STEM its %, made of NEEDS, behind AFTER: what is among both is needed."
+  [t stem needs after]
+  (let [ws (distinct needs) part (fn [f ps] (joined (map f ps))) d #(let [i (.lastIndexOf ^String % "/")] (cond (neg? i) "." (zero? i) "/" :else (subs % 0 i))) f #(subs % (inc (.lastIndexOf ^String % "/")))]
+    (into {} (for [[k v] {"@" [t] "<" (take 1 ws) "*" [stem] "^" ws "?" ws "+" needs "|" (distinct (remove (set ws) after))} [x g] {"" identity "D" d "F" f}] [(str k x) (part g v)]))))
+
+(defn rule
+  "The rule of the state M that says how the file T is made: {:recipe TEXT :lines [LINE...] :needs [...] :after [...] :stem S :auto {$@ $< $* ...}}; an explicit one before a pattern's (`implied`), of two explicit ones with a
+  recipe the last; the needs of one with a recipe come before those of the rules in front of it; nil when none does. :lines nil: only what T needs is said; :also: what
+  a pattern's one recipe makes beside T."
+  [m t]
+  (let [plain (get (named m) t) it (last (filter #(seq (:recipe %)) plain)) [r s] (if it [it (or (last (keep #(when-let [p (:static %)] (stem p t)) plain)) "")] (implied m t []))]
+    (when (and (next plain) (some :alone plain)) (refuse :rules (str "rules of `::`, each for itself, for " t)))
+    (when (or r (seq plain))
+      (let [of (fn [k r s] (map #(if s (filled % s) %) (k r))) own (fn [r] (when-let [p (:static r)] (stem p t)))
+            all (fn [k] (vec (concat (when-not it (when r (of k r s))) (reduce (fn [acc x] (let [ns (of k x (own x))] (if (seq (:recipe x)) (concat ns acc) (concat acc ns)))) nil plain)))) needs (all :needs)]
+        {:needs (vec (distinct needs)) :after (all :after) :stem (or s "") :lines (:recipe r) :also (when (and r (not it)) (disj (set (of :targets r s)) t)) :recipe (str/join "\n" (:recipe r)) :auto (autos t (or s "") needs (all :after))}))))
+
+(defn specific
+  "The state's variables as they stand for the target T, where those of the target it is made for stand as OUTER ({:vars :exports}, nil: the makefile's own): [its own, what the files
+  it needs begin with], the second without the private ones."
+  [m t outer]
+  (let [was (select-keys @m [:vars :exports]) now #(select-keys @m [:vars :exports])
+        fits (sort-by second (for [{p :target :as g} (:given @m) :let [s (stem p t)] :when s] [g (if (pattern? p) (- (count s)) 1)]))]
+    (if (empty? fits) (let [o (or outer was)] [o o])
+        (do (swap! m merge outer)
+            (let [put! (fn [gs] (reduce (fn [over [{:keys [name op before value target]} _]] ; OVER: what an `override` for the same name has set
+                                          (let [old (get-in @m [:vars name]) over? (before "override") k [target name]]
+                                            (when-not (and (or (:given old) (over k)) (not over?))
+                                              (let [new (if (map? value) value (valued m old op value))] (swap! m assoc-in [:vars name] (if over? (assoc new :from "override") (dissoc new :from)))))
+                                            (when (before "export") (swap! m update :exports (fnil conj #{}) name)) (if over? (conj over k) over))) #{} gs))
+                  private? #(contains? (:before (first %)) "private")
+                  _ (put! (remove private? fits)) others (now) _ (swap! m merge (or outer was)) _ (put! fits) own (now)]
+              (swap! m merge was) [own others])))))

@@ -1,0 +1,593 @@
+(in-ns 'go.arbace.x86mdriver) (go/file "kvm_linux_amd64.go" :imports [
+
+
+    ^{:line 4} [bytes "bytes"]
+    ^{:line 5} [binary "encoding/binary"]
+    ^{:line 6} [fmt "fmt"]
+    ^{:line 7} [runtime "runtime"]
+    ^{:line 8} [strings "strings"]
+    ^{:line 9} [syscall "syscall"]
+    ^{:line 10} [unsafe "unsafe"]
+
+    ^{:line 12} [x86i "arbace/x86i"]
+    ^{:line 13} [x86m "arbace/x86m"]])
+
+
+;; The comparison with a processor (KED8, KE5): the same image, the same registers and the same memory given to KVM, which runs it one
+;; instruction at a time beside x86i. KVM has the processor and nothing else, no interrupt controller and no timer: a port, a device's
+;; memory, a model register of the board's and an interrupt are x86m's, handed on. After every step the sixteen registers, RIP and the
+;; flags are compared, after an instruction of the vector or extended state the XMM registers too, and every so often the control
+;; registers, the segments and the whole memory. What the processor may leave as it likes is left out by rule: the flags x86i knows to
+;; be undefined, the instructions whose answer is the world's (time, randomness), and the page tables' accessed bits.
+
+(go/const
+  ^{:line 24} [^{:val 44545} kvmCreateVM 0xAE01]
+  ^{:line 25} [^{:val 44547} kvmCheckExtension 0xAE03]
+  ^{:line 26} [^{:val 44548} kvmGetVcpuMmapSize 0xAE04]
+  ^{:line 27} [^{:val 44609} kvmCreateVCPU 0xAE41]
+  ^{:line 28} [^{:val 1075883590} kvmSetUserMemoryRegion 0x4020AE46]
+  ^{:line 29} [^{:val 44615} kvmSetTSSAddr 0xAE47]
+  ^{:line 30} [^{:val 1074310728} kvmSetIdentityMapAddr 0x4008AE48]
+  ^{:line 31} [^{:val 1080602275} kvmEnableCap 0x4068AEA3]
+  ^{:line 32} [^{:val 1099476678} kvmSetMSRFilter 0x4188AEC6]
+  ^{:line 33} [^{:val 44672} kvmRun 0xAE80]
+  ^{:line 34} [^{:val 2156965505} kvmGetRegs 0x8090AE81]
+  ^{:line 35} [^{:val 1083223682} kvmSetRegs 0x4090AE82]
+  ^{:line 36} [^{:val 2167975555} kvmGetSregs 0x8138AE83]
+  ^{:line 37} [^{:val 1094233732} kvmSetSregs 0x4138AE84]
+  ^{:line 38} [^{:val 1074048646} kvmInterrupt 0x4004AE86]
+  ^{:line 39} [^{:val 2415963812} kvmGetXsave 0x9000AEA4]
+  ^{:line 40} [^{:val 1342221989} kvmSetXsave 0x5000AEA5]
+  ^{:line 41} [^{:val 1099476647} kvmSetXcrs 0x4188AEA7]
+  ^{:line 42} [^{:val 1074310793} kvmSetMSRs 0x4008AE89]
+  ^{:line 43} [^{:val 1074310800} kvmSetCPUID2 0x4008AE90]
+  ^{:line 44} [^{:val 1078505115} kvmSetGuestDebug 0x4048AE9B]
+
+  ^{:line 46} [^{:val 188} capUserSpaceMSR 188]
+
+  ^{:line 48} [^{:val 2} exitIO 2]
+  ^{:line 49} [^{:val 4} exitDebug 4]
+  ^{:line 50} [^{:val 5} exitHLT 5]
+  ^{:line 51} [^{:val 6} exitMMIO 6]
+  ^{:line 52} [^{:val 29} exitRDMSR 29]
+  ^{:line 53} [^{:val 30} exitWRMSR 30])
+
+
+(go/type kvmSeg (struct
+    ^{:line 57 :tag uint64} Base
+    ^{:line 58 :tag uint32} Limit
+    ^{:line 59 :tag uint16} Selector
+    ^{:line 60 :tag uint8} Type ^uint8 Present ^uint8 DPL ^uint8 DB ^uint8 S ^uint8 L ^uint8 G ^uint8 AVL ^uint8 Unusable ^uint8 Pad))
+
+
+(go/type kvmTable (struct
+    ^{:line 64 :tag uint64} Base
+    ^{:line 65 :tag uint16} Limit
+    ^{:line 66 :tag (array 3 uint16)} Pad))
+
+
+(go/type kvmSregs (struct
+    ^{:line 70 :tag kvmSeg} CS ^kvmSeg DS ^kvmSeg ES ^kvmSeg FS ^kvmSeg GS ^kvmSeg SS ^kvmSeg TR ^kvmSeg LDT
+    ^{:line 71 :tag kvmTable} GDT ^kvmTable IDT
+    ^{:line 72 :tag uint64} CR0 ^uint64 CR2 ^uint64 CR3 ^uint64 CR4 ^uint64 CR8 ^uint64 EFER ^uint64 APICBase
+    ^{:line 73 :tag (array 4 uint64)} IntBitmap))
+
+
+
+(go/type kvmRegs "kvmRegs is struct kvm_regs: G in KVM's order (rax rbx rcx rdx rsi rdi rsp rbp r8-r15).\n" (struct
+    ^{:line 78 :tag (array 16 uint64)} G
+    ^{:line 79 :tag uint64} RIP ^uint64 RFLAGS))
+
+
+
+(go/var ^{:doc "x86i numbers the registers as the encoding does.\n"} kvmOrder (lit (array 16 int) 0 3 1 2 6 7 4 5 8 9 10 11 12 13 14 15))
+
+(go/var regName (lit (array 16 string) "rax" "rcx" "rdx" "rbx" "rsp" "rbp" "rsi" "rdi" "r8" "r9" "r10" "r11" "r12" "r13" "r14" "r15"))
+
+(go/type vcpu (struct
+    ^{:line 88 :tag uintptr} fd
+    ^{:line 89 :tag (slice byte)} run
+    ^{:line 90 :tag (slice byte)} mem))
+
+
+^{:go/end 99} (go/func ioctl [^uintptr fd ^uintptr req ^unsafe/Pointer p] :results [uintptr error]
+  (let [(values r _ e) (syscall/Syscall syscall/SYS_IOCTL fd req (conv uintptr p))]
+    (when (!= e 0)
+      (return r e))
+
+    (return r nil)))
+
+
+^{:go/end 107} (go/func number [^uintptr fd ^uintptr req ^uintptr v] :results [uintptr error]
+  (let [(values r _ e) (syscall/Syscall syscall/SYS_IOCTL fd req v)]
+    (when (!= e 0)
+      (return r e))
+
+    (return r nil)))
+
+
+^{:go/end 244} (go/func newVcpu [^{:tag (* x86m/Machine)} m] :results [(* vcpu) error]
+  (let [(values kvm err) (syscall/Open "/dev/kvm" (bit-or syscall/O_RDWR syscall/O_CLOEXEC) 0)]
+    (when (!= err nil)
+      (return nil (fmt/Errorf "/dev/kvm: %v" err)))
+
+    (let [(values vm ^:assign err) (number (conv uintptr kvm) kvmCreateVM 0)]
+      (while (== err syscall/EINTR) ; a signal of Go's own, say
+        (set! (values vm err) (number (conv uintptr kvm) kvmCreateVM 0)))
+
+      (when (!= err nil)
+        (return nil (fmt/Errorf "KVM_CREATE_VM: %v" err)))
+
+      (number vm kvmSetTSSAddr 0xfffbd000)
+      (let [id (conv uint64 0xfffbc000)]
+        (ioctl vm kvmSetIdentityMapAddr (conv unsafe/Pointer (addr id)))
+        (let [v (addr (lit vcpu))]
+          (when [(set! (values (.-mem v) err) (syscall/Mmap -1 0 (len (.-Mem m)) (bit-or syscall/PROT_READ syscall/PROT_WRITE) (bit-or syscall/MAP_PRIVATE syscall/MAP_ANONYMOUS syscall/MAP_NORESERVE)))] (!= err nil)
+            (return nil err))
+
+          (copy (.-mem v) (.-Mem m))
+          (let [reg ^{:go/breaks [2]} (lit (struct
+                  ^{:line 130 :tag uint32} Slot ^uint32 Flags
+                  ^{:line 131 :tag uint64} GPA ^uint64 Size ^uint64 UserAddr)
+                0 0 0 (conv uint64 (len (.-mem v))) (conv uint64 (conv uintptr (conv unsafe/Pointer (addr (aget (.-mem v) 0))))))]
+            (when [(set! (values _ err) (ioctl vm kvmSetUserMemoryRegion (conv unsafe/Pointer (addr reg))))] (!= err nil)
+              (return nil (fmt/Errorf "KVM_SET_USER_MEMORY_REGION: %v" err)))
+
+            ;; the board's model registers come out to us: every one KVM does not know, and by the filter those x86m answers
+            (let [cap ^{:go/breaks [2]} (lit (struct
+                    ^{:line 138 :tag uint32} Cap ^uint32 Flags
+                    ^{:line 139 :tag (array 4 uint64)} Args
+                    ^{:line 140 :tag (array 64 uint8)} Pad)
+                  :Cap capUserSpaceMSR :Args (lit (array 4 uint64) 7))] ; INVAL, UNKNOWN, FILTER
+              (when [(set! (values _ err) (ioctl vm kvmEnableCap (conv unsafe/Pointer (addr cap))))] (!= err nil)
+                (return nil (fmt/Errorf "KVM_CAP_X86_USER_SPACE_MSR: %v" err)))
+
+              (let-type [rng (struct
+                    ^{:line 146 :tag uint32} Flags ^uint32 N ^uint32 Base ^uint32 Pad
+                    ^{:line 147 :tag uint64} Bitmap)]
+
+                (let [^{:tag (array 64 byte)} zero (zero (array 64 byte))
+                    ^{:line 150} filter (lit (struct
+                        ^{:line 151 :tag uint32} Flags ^uint32 Pad
+                        ^{:line 152 :tag (array 16 rng)} R))
+
+                    ^{:line 154} bm (conv uint64 (conv uintptr (conv unsafe/Pointer (addr (aget zero 0)))))]
+                  (range [i r (lit (slice (array 2 uint32)) (lit _ 0x4b564d00 16) (lit _ 0x6e0 8) (lit _ 0x1b 1) (lit _ 0x3b 1) (lit _ 0x48 1) (lit _ 0x8b 1) (lit _ 0x10a 1) (lit _ 0xc0010010 8) (lit _ 0xc0010110 8) (lit _ 0xc0010200 16) (lit _ 0x10 1))]
+                    (aset (.-R filter) i (lit rng :Flags 3 :N (aget r 1) :Base (aget r 0) :Bitmap bm))) ; reads and writes, none allowed
+
+                  (when [(set! (values _ err) (ioctl vm kvmSetMSRFilter (conv unsafe/Pointer (addr filter))))] (!= err nil)
+                    (return nil (fmt/Errorf "KVM_X86_SET_MSR_FILTER: %v" err)))
+
+                  (when [(set! (values (.-fd v) err) (number vm kvmCreateVCPU 0))] (!= err nil)
+                    (return nil (fmt/Errorf "KVM_CREATE_VCPU: %v" err)))
+
+                  (let [(values size ^:assign err) (number (conv uintptr kvm) kvmGetVcpuMmapSize 0)]
+                    (when (!= err nil)
+                      (return nil err))
+
+                    (when [(set! (values (.-run v) err) (syscall/Mmap (conv int (.-fd v)) 0 (conv int size) (bit-or syscall/PROT_READ syscall/PROT_WRITE) syscall/MAP_SHARED))] (!= err nil)
+                      (return nil err))
+
+                    (let [b (make (slice byte) (+ 8 (* 40 (len (.-Cpuid (.-Config m))))))
+                        ^{:line 172} le binary/LittleEndian]
+                      (.PutUint32 le b (conv uint32 (len (.-Cpuid (.-Config m)))))
+                      (range [i r (.-Cpuid (.-Config m))]
+                        (range [k x (lit (slice uint32) (.-Leaf r) (.-Sub r) (.-Flags r) (.-A r) (.-B r) (.-C r) (.-D r))]
+                          (.PutUint32 le (subslice b (+ 8 (* 40 i) (* 4 k))) x)))
+
+
+                      (when [(set! (values _ err) (ioctl (.-fd v) kvmSetCPUID2 (conv unsafe/Pointer (addr (aget b 0)))))] (!= err nil)
+                        (return nil (fmt/Errorf "KVM_SET_CPUID2: %v" err)))
+
+                      (let [^kvmSregs s (zero kvmSregs)]
+                        (when [(set! (values _ err) (ioctl (.-fd v) kvmGetSregs (conv unsafe/Pointer (addr s))))] (!= err nil)
+                          (return nil err))
+
+                        (let [y (.-Sys (.-CPU m))]
+                          (range [i p (lit (slice (* kvmSeg)) (addr (.-ES s)) (addr (.-CS s)) (addr (.-SS s)) (addr (.-DS s)) (addr (.-FS s)) (addr (.-GS s)))]
+                            (set! @p (segTo (aget (.-Seg y) i))))
+
+                          (set! (values (.-Base (.-FS s)) (.-Base (.-GS s))) (values (.-FS (.-CPU m)) (.-GS (.-CPU m))))
+                          (when (!= (bit-and (.-Attr (.-TR y)) 0x80) 0)
+                            (set! (.-TR s) (segTo (.-TR y)))
+                            (set! (.-Type (.-TR s)) bit-or 2)) ; busy, as an entry demands it
+
+                          (set! (values (.-GDT s) (.-IDT s)) (values (lit kvmTable :Base (.-Base (.-GDT y)) :Limit (.-Limit (.-GDT y))) (lit kvmTable :Base (.-Base (.-IDT y)) :Limit (.-Limit (.-IDT y)))))
+                          (set! (values (.-CR0 s) (.-CR2 s) (.-CR3 s) (.-CR4 s) (.-EFER s)) (values (.-CR0 y) (.-CR2 y) (.-CR3 y) (.-CR4 y) (.-EFER y)))
+                          (when [(set! (values _ err) (ioctl (.-fd v) kvmSetSregs (conv unsafe/Pointer (addr s))))] (!= err nil)
+                            (return nil (fmt/Errorf "KVM_SET_SREGS: %v" err)))
+
+                          ;; begun in the middle of a run: the extended state and its model registers
+                          (let [xcrs ^{:go/breaks [2]} (lit (struct
+                                  ^{:line 202 :tag uint32} N ^uint32 Flags
+                                  ^{:line 203 :tag (array 16 (struct ^uint32 N ^uint32 Pad ^uint64 V))} R
+
+
+
+                                  ^{:line 207 :tag (array 16 uint64)} Pad)
+                                :N 1)]
+                            (set! (.-V (aget (.-R xcrs) 0)) (max (.-XCR0 y) 1))
+                            (when (!= (bit-and (.-CR4 y) (<< 1 18)) 0)
+                              (when [(set! (values _ err) (ioctl (.-fd v) kvmSetXcrs (conv unsafe/Pointer (addr xcrs))))] (!= err nil)
+                                (return nil (fmt/Errorf "KVM_SET_XCRS: %v" err))))
+
+
+                            (let-type [entry (struct
+                                  ^{:line 216 :tag uint32} N ^uint32 Pad
+                                  ^{:line 217 :tag uint64} V)]
+
+                              (let [msrs ^{:go/breaks [2]} (lit (struct
+                                      ^{:line 220 :tag uint32} N ^uint32 Pad
+                                      ^{:line 221 :tag (array 8 entry)} E)
+                                    :N 8 :E (lit (array 8 entry) (lit _ 0xc0000102 0 (.-KernelGS y)) (lit _ 0xc0000081 0 (.-STAR y)) (lit _ 0xc0000082 0 (.-LSTAR y)) (lit _ 0xc0000083 0 (.-CSTAR y)) (lit _ 0xc0000084 0 (.-FMASK y))
+                                      (lit _ 0xc0000103 0 (.-TSCAux y)) (lit _ 0x277 0 (.-PAT y)) (lit _ 0xda0 0 (.-XSS y))))]
+                                (when [(values n err) (ioctl (.-fd v) kvmSetMSRs (conv unsafe/Pointer (addr msrs)))] (or (!= err nil) (!= n 8))
+                                  (return nil (fmt/Errorf "KVM_SET_MSRS: %d of 8 (%v)" n err)))
+
+                                (let [^{:tag (array 4096 byte)} x (zero (array 4096 byte))]
+                                  (when [(set! (values _ err) (ioctl (.-fd v) kvmGetXsave (conv unsafe/Pointer (addr x))))] (!= err nil)
+                                    (return nil err))
+
+                                  (let [fx (.FX y)]
+                                    (copy (subslice x _ 24) (subslice fx _ 24))
+                                    (copy (subslice x 32 160) (subslice fx 32 160))
+                                    (.PutUint32 le (subslice x 24) (.-MXCSR (.-CPU m)))
+                                    (for [i 0] (< i 16) (inc! i)
+                                      (.PutUint64 le (subslice x (+ 160 (* 16 i))) (aget (aget (.-X (.-CPU m)) i) 0))
+                                      (.PutUint64 le (subslice x (+ 168 (* 16 i))) (aget (aget (.-X (.-CPU m)) i) 1)))
+
+                                    (set! (aget x 512) bit-or 3)
+                                    (when [(set! (values _ err) (ioctl (.-fd v) kvmSetXsave (conv unsafe/Pointer (addr x))))] (!= err nil)
+                                      (return nil (fmt/Errorf "KVM_SET_XSAVE: %v" err)))
+
+                                    (return v (.set v (.-CPU m)))))))))))))))))))))
+
+
+^{:go/end 250} (go/func segTo ^kvmSeg [^x86i/Segment g]
+  (let [a (.-Attr g)]
+    ^{:go/breaks [16]} (lit kvmSeg :Base (.-Base g) :Limit (.-Limit g) :Selector (.-Sel g) :Type (conv uint8 (bit-and a 15)) :S (conv uint8 (bit-and (>> a 4) 1)) :DPL (conv uint8 (bit-and (>> a 5) 3)) :Present (conv uint8 (bit-and (>> a 7) 1))
+      :AVL (conv uint8 (bit-and (>> a 12) 1)) :L (conv uint8 (bit-and (>> a 13) 1)) :DB (conv uint8 (bit-and (>> a 14) 1)) :G (conv uint8 (bit-and (>> a 15) 1)))))
+
+
+
+^{:go/end 260} (go/method set "set gives KVM x86i's registers.\n" ^error [^{:tag (* vcpu)} v ^{:tag (* x86i/CPU)} c]
+  (let [r (lit kvmRegs :RIP (.-RIP c) :RFLAGS (.Get (.-F c)))]
+    (range [i n kvmOrder]
+      (aset (.-G r) i (aget (.-R c) n)))
+
+    (let [(values _ err) (ioctl (.-fd v) kvmSetRegs (conv unsafe/Pointer (addr r)))]
+      ^{:line 259} err)))
+
+
+^{:go/end 262} (go/func hexdump ^string [^{:tag (slice byte)} b] (fmt/Sprintf "% x" b))
+
+
+^{:go/end 490} (go/func lockstep "lockstep runs m beside KVM: \"\" when they agreed up to m's end, else the first difference.\n" [^{:tag (* x86m/Machine)} m ^lockOpts o] :results [string error]
+  (let [c (.-CPU m)
+      ^{:line 267} y (.-Sys c)
+      ^{:line 268} le binary/LittleEndian]
+    ;; a vCPU belongs to one thread, and its breakpoints are the host processor's
+    (runtime/LockOSThread)
+    (defer (runtime/UnlockOSThread))
+    (let [^uint32 cpu (zero uint32)
+        ^{:line 273 :tag (array 16 uint64)} cpus (zero (array 16 uint64))]
+      (when [(values _ _ e) (syscall/RawSyscall 309 (conv uintptr (conv unsafe/Pointer (addr cpu))) 0 0)] (and (== e 0) (< cpu 1024)) ; getcpu
+        (aset cpus (/ cpu 64) ^uint64 (<< 1 (% cpu 64)))
+        (syscall/RawSyscall syscall/SYS_SCHED_SETAFFINITY 0 (unsafe/Sizeof cpus) (conv uintptr (conv unsafe/Pointer (addr cpus)))))
+
+      (while (and (> (.-from o) 0) (< (.-Steps c) (.-from o)))
+        (when [r (.RunSys c (.-from o))] (!= r x86i/StepOK)
+          (return "" (fmt/Errorf "x86m stopped before the comparison: %s" (.-Why y)))))
+
+
+      (let [(values v err) (newVcpu m)]
+        (when (!= err nil)
+          (return "" err))
+
+        (let [^{:tag (struct ^uint32 n ^uint64 v ^bool w ^int st ^bool seen)} msr (zero (struct
+                ^{:line 288 :tag uint32} n
+                ^{:line 289 :tag uint64} v
+                ^{:line 290 :tag bool} w
+                ^{:line 291 :tag int} st
+                ^{:line 292 :tag bool} seen))
+
+            ^{:line 294} hook (.-OnMSR y)]
+          (set! (.-OnMSR y) ^{:go/end 300} (fn [^uint32 n ^uint64 x ^bool w ^int st]
+              (set! (values (.-n msr) (.-v msr) (.-w msr) (.-st msr) (.-seen msr)) (values n x w st true))
+              (when (!= hook nil)
+                (hook n x w st))))
+
+
+          (let-type [debug (struct
+                ^{:line 302 :tag uint32} Control ^uint32 Pad
+                ^{:line 303 :tag (array 8 uint64)} Reg)]
+
+            (let [world (lit (map string bool) ["rdtsc" true] ["rdtscp" true] ["rdrand" true] ["rdseed" true])
+                ^{:line 306} vector ^{:go/breaks [[4 315]] :go/end 316} (fn ^bool [^{:tag (* x86i/Inst)} in]
+                  (when (or (and (strings/HasPrefix (.-Mnem in) "x") (strings/Contains (.-Mnem in) "rstor")) (strings/HasPrefix (.-Mnem in) "fxrstor"))
+                    (return true))
+
+                  (range [_ p (.-Ops in)]
+                    (when (== (.-K p) x86i/OXMM)
+                      (return true)))
+
+
+                  false)
+
+                ^{:line 317} nextMem (+ (.-Steps c) (.-every o))
+                ^{:line 318 :tag kvmRegs} regs (zero kvmRegs)
+                ^{:line 319} last ^{:go/end 324} (fn [] :results [string error] ; the end: everything once more
+                  (when [diff (append (.control v c) (spread (.memory v m)))] (> (len diff) 0)
+                    (return (+ (fmt/Sprintf "the end, after %d instructions: " (.-Steps c)) (strings/Join diff "; ")) nil))
+
+                  (return "" nil))]
+
+              (while (and (< (.-Steps c) (.-limit o)) (not ((.-stop o))))
+                (let [at (.-RIP c)
+                    (values in _) (.Inst c)
+                    ^{:line 328 :tag (slice byte)} text (zero (slice byte))
+                    ^{:line 329} mnem ""
+                    ^{:line 330} vec false]
+                  (when (!= in nil)
+                    (set! (values mnem vec) (values (.-Mnem in) (vector in)))
+                    (set! (values text _) (.ReadBytes (.-AS c) at (conv int (.-Len in))))
+                    (let [op (bytes/TrimLeft text (byte-string "&.6>defg" 0xf2 0xf3 "@ABCDEFGHIJKLMNO"))] ; the prefixes, REX the letters
+                      (set! vec (or vec (and (> (len op) 0) (== (bit-and (aget op 0) 0xf8) 0xd8))))))
+
+                  (set! (.-seen msr) false)
+                  (let [(values si di) (values (aget (.-R c) 6) (aget (.-R c) 7))
+                      ^{:line 339} r (.SysStep c)
+                      ^{:line 340} where ^{:go/end 342} (fn ^string []
+                        (fmt/Sprintf "instruction %d at %#x (%s; %s), vector %d" (.-Steps c) at mnem (hexdump text) (.-Took y)))]
+
+                    (when (!= r x86i/StepOK)
+                      (when (.-Halted y)
+                        (return (last))) ; the machine's own end: nothing will wake it
+
+                      (return "" (fmt/Errorf "x86m: %s" (.-Why y))))
+
+                    (when (and (== (.-inject o) mnem) (!= mnem ""))
+                      (set! (aget (.-R c) 0) bit-xor 1))
+
+                    (when (and (== mnem "mov") (== (.-K (aget (.-Ops in) 0)) x86i/OSeg) (== (.-Reg (aget (.-Ops in) 0)) 2) (< (.-Took y) 0))
+                      (continue)) ; no trap after a load of ss: the processor's step is this instruction and the next
+
+                    (let [interrupt (and (>= (.-Took y) 0x20) (== (bit-and (.Get (.-F c)) x86i/IF) 0) (!= mnem "int"))
+                        ^{:line 356} d (lit debug :Control (bit-or 1 2)) ; on, a single step
+                        ;; The processor clears its trap flag at a handler's entry, its flags at a system call's two ends, and a repeated string instruction
+                        ;; traps after each round: there a breakpoint on the instruction that follows stops it, an int3 in KVM's memory alone. (A breakpoint
+                        ;; register is passed over when the host's own interrupt falls on the last round, which leaves RF set: twice in 40 million steps.)
+                        ;; The register serves int3 itself, and a string instruction that writes the page of the one that follows, or reads it: a kernel patches its code so, and a wrapper moves its own.
+                        (values brk was) (values (bit-not (conv uint64 0)) (conv byte 0))]
+                      (when (or (>= (.-Took y) 0) (and (!= in nil) (!= (.-Rep in) 0)) (strings/HasPrefix mnem "sys"))
+                        (set! (.-Control d) (bit-or 1 0x20000))
+                        (set! (values (aget (.-Reg d) 0) (aget (.-Reg d) 7)) (values (.-RIP c) 0x402))
+                        (when [a (.phys v c (.-RIP c))] (and (< a (conv uint64 (len (.-mem v)))) (!= mnem "int3") (not (and (!= in nil) (!= (.-Rep in) 0) ^:go/paren (or (.touches v c di (aget (.-R c) 7) a) (.touches v c si (aget (.-R c) 6) a)))))
+                          (set! d (lit debug :Control (bit-or 1 0x10000)))
+                          (set! (values brk was) (values a (aget (.-mem v) a)))
+                          (aset (.-mem v) a 0xcc)))
+
+
+                      (when interrupt
+                        (let [n (conv uint32 (.-Took y))]
+                          (when [(values _ err) (ioctl (.-fd v) kvmInterrupt (conv unsafe/Pointer (addr n)))] (!= err nil)
+                            (return "" (fmt/Errorf "KVM_INTERRUPT %#x: %v" n err)))))
+
+
+                      (when [(values _ err) (ioctl (.-fd v) kvmSetGuestDebug (conv unsafe/Pointer (addr d)))] (!= err nil)
+                        (return "" (fmt/Errorf "KVM_SET_GUEST_DEBUG: %v" err)))
+
+                      (for [done false] (not done) _
+                        (if [(values _ err) (number (.-fd v) kvmRun 0)] (or (== err syscall/EINTR) (== err syscall/EAGAIN)) (do
+                            (when (!= (aget (.-run v) 1) 0) ; the access completed, nothing run after it
+                              (aset (.-run v) 1 0)
+                              (break))
+
+                            (continue))
+                          (when (!= err nil)
+                            (return (+ (where) (fmt/Sprintf ": KVM_RUN: %v" err)) nil)))
+
+                        (let [complete false]
+                          (switch [reason (.Uint32 le (subslice (.-run v) 8))] reason
+                            (case [exitDebug exitHLT]
+                              (set! done true))
+                            (case [exitIO]
+                              (let [(values dir sz off) (values (aget (.-run v) 32) (conv int (aget (.-run v) 33)) (.Uint64 le (subslice (.-run v) 40)))
+                                  ^{:line 396} p (subslice (subslice (.-run v) off) _ sz)
+                                  ^{:line 397 :tag (array 8 byte)} b (zero (array 8 byte))]
+                                (.PutUint64 le (subslice b) (aget (.-R c) 0))
+                                (cond (== dir 0)
+                                  (copy p (subslice b _ sz))
+                                  (not (bytes/Equal p (subslice b _ sz)))
+                                  (return (+ (where) (fmt/Sprintf ": out %s, the processor's %s" (hexdump (subslice b _ sz)) (hexdump p))) nil))
+
+                                (set! complete true)))
+                            (case [exitMMIO]
+                              (when (== (aget (.-run v) (+ 32 20)) 0)
+                                (.PutUint64 le (subslice (.-run v) 40) (.-Last m)))
+
+                              (set! complete true))
+                            (case [exitRDMSR exitWRMSR]
+                              (let [n (.Uint32 le (subslice (.-run v) (+ 32 12)))]
+                                (when (or (not (.-seen msr)) (!= (.-n msr) n) (!= (.-w msr) (== reason exitWRMSR)))
+                                  (return (+ (where) (fmt/Sprintf ": the processor asks for model register %#x, x86i for %#x" n (.-n msr))) nil))
+
+                                (aset (.-run v) 32 0)
+                                (set! complete true)
+                                (cond (!= (.-st msr) x86i/MSROK)
+                                  (set! (values (aget (.-run v) 32) complete) (values 1 false)) ; on to the fault's handler, where the breakpoint is
+                                  (== reason exitRDMSR)
+                                  (.PutUint64 le (subslice (.-run v) (+ 32 16)) (.-v msr))
+                                  (== (>> n 8) 0x4b564d) ; the page the board wrote
+                                  (when [a (bit-and-not (.-v msr) 63)] (<= (+ a 4096) (conv uint64 (len (.-Mem m))))
+                                    (copy (subslice (.-mem v) a (+ a 128)) (subslice (.-Mem m) a (+ a 128)))))))
+
+
+                            (default
+                              (ioctl (.-fd v) kvmGetRegs (conv unsafe/Pointer (addr regs)))
+                              (return (+ (where) (fmt/Sprintf ": KVM's exit %d at %#x" reason (.-RIP regs))) nil)))
+
+                          (when complete
+                            (aset (.-run v) 1 1)))) ; immediate_exit: complete it and come back
+
+
+                      (aset (.-run v) 1 0)
+                      (when (and (< brk (conv uint64 (len (.-mem v)))) (== (aget (.-mem v) brk) 0xcc))
+                        (aset (.-mem v) brk was))
+
+                      (when [(values _ err) (ioctl (.-fd v) kvmGetRegs (conv unsafe/Pointer (addr regs)))] (!= err nil)
+                        (return "" err))
+
+                      (when (and (aget world mnem) (< (.-Took y) 0))
+                        (when [err (.set v c)] (!= err nil)
+                          (return "" err))
+
+                        (ioctl (.-fd v) kvmGetRegs (conv unsafe/Pointer (addr regs))))
+
+                      ;; the trap flag the step put into a pushed word
+                      (cond (>= (.-Took y) 0) (do
+                          (.clearTF v c (+ (aget (.-R c) 4) 16))
+                          (.clearTF v c (+ (aget (.-R c) 4) 24)))
+                        (== mnem "pushfq")
+                        (.clearTF v c (aget (.-R c) 4))
+                        (== mnem "syscall") (do
+                          (set! (aget (.-G regs) 11) bit-and-not x86i/TF)
+                          (ioctl (.-fd v) kvmSetRegs (conv unsafe/Pointer (addr regs)))))
+
+                      (let [^{:tag (slice string)} diff (zero (slice string))]
+                        (range [i n kvmOrder]
+                          (when (!= (aget (.-G regs) i) (aget (.-R c) n))
+                            (set! diff (append diff (fmt/Sprintf "%s %#x, the processor's %#x" (aget regName n) (aget (.-R c) n) (aget (.-G regs) i))))))
+
+
+                        (when (!= (.-RIP regs) (.-RIP c))
+                          (set! diff (append diff (fmt/Sprintf "rip %#x, the processor's %#x" (.-RIP c) (.-RIP regs)))))
+
+                        (let [und (.Undef (.-F c))]
+                          (if [f (.Get (.-F c))] (!= (bit-and-not (bit-xor f (.-RFLAGS regs)) (bit-or und x86i/TF (<< 1 16))) 0)
+                            (set! diff (append diff (fmt/Sprintf "flags %#x, the processor's %#x (undefined %#x)" f (.-RFLAGS regs) und)))
+                            (when (!= (bit-and (bit-xor f (.-RFLAGS regs)) und) 0)
+                              (.Put (.-F c) (.-RFLAGS regs) und)))
+
+                          (when (and vec (== (len diff) 0))
+                            (set! diff (.vectors v c)))
+
+                          (when (and (== (len diff) 0) ^:go/paren (or (>= (.-Took y) 0) (and (strings/HasPrefix mnem "l") (== (len mnem) 4)) ^:go/paren (and (== mnem "mov") (== (.-K (aget (.-Ops in) 0)) x86i/OSeg)) (>= (.-Steps c) nextMem)))
+                            (set! diff (.control v c)))
+
+                          (when (and (== (len diff) 0) (>= (.-Steps c) nextMem))
+                            (set! nextMem + (.-every o))
+                            (set! diff (.memory v m))
+                            (when (!= (.-progress o) nil)
+                              ((.-progress o) (.-Steps c))))
+
+
+                          (when (> (len diff) 0)
+                            (return (+ (where) ": " (strings/Join diff "; ")) nil))))))))
+
+
+              (last))))))))
+
+
+^{:go/end 503} (go/method phys ^uint64 [^{:tag (* vcpu)} v ^{:tag (* x86i/CPU)} c ^uint64 va]
+  (let [b (.Bytes (.-AS c) va)]
+    (when (== b nil)
+      (return (bit-not (conv uint64 0))))
+
+    (range [_ m (lit (slice (slice byte)) (.-Mem (assert (* x86m/Machine) (.-Board (.-Sys c)))))]
+      (when [p (- (conv uintptr (conv unsafe/Pointer (addr (aget b 0)))) (conv uintptr (conv unsafe/Pointer (addr (aget m 0)))))] (< p (conv uintptr (len m)))
+        (return (conv uint64 p))))
+
+
+    (bit-not (conv uint64 0))))
+
+
+
+^{:go/breaks [[5 512]] :go/end 513} (go/method touches "touches is whether the addresses between from and to lie in part on the page of the physical address a.\n" ^bool [^{:tag (* vcpu)} v ^{:tag (* x86i/CPU)} c ^uint64 from ^uint64 to ^uint64 a]
+  (for [p (>> (min from to) 12)] (<= p (>> (max from to) 12)) (inc! p)
+    (when (== (>> (.phys v c (<< p 12)) 12) (>> a 12))
+      (return true)))
+
+
+  false)
+
+
+
+^{:go/end 523} (go/method clearTF "clearTF takes the trap flag out of the flags word at va in KVM's memory, where x86i's has none and they are else equal.\n" [^{:tag (* vcpu)} v ^{:tag (* x86i/CPU)} c ^uint64 va]
+  (let [(values w ok) (.Read (.-AS c) va 8)]
+    (when [p (.phys v c va)] (and ok (!= p (bit-not (conv uint64 0))) (<= (+ p 8) (conv uint64 (len (.-mem v)))))
+      (when [k (.Uint64 binary/LittleEndian (subslice (.-mem v) p))] (== (bit-xor k w) x86i/TF)
+        (.PutUint64 binary/LittleEndian (subslice (.-mem v) p) w)))))
+
+
+
+
+^{:go/end 544} (go/method vectors [^{:tag (* vcpu)} v ^{:tag (* x86i/CPU)} c] :results [^{:tag (slice string)} diff]
+  (let [^{:tag (array 4096 byte)} f (zero (array 4096 byte))] ; the XSAVE area: MXCSR at 24, the XMM registers at 160
+    (when [(values _ err) (ioctl (.-fd v) kvmGetXsave (conv unsafe/Pointer (addr f)))] (!= err nil)
+      (return (lit (slice string) (+ "KVM_GET_XSAVE: " (.Error err)))))
+
+    (let [le binary/LittleEndian]
+      (for [i 0] (< i 16) (inc! i)
+        (when [(values a b) (values (.Uint64 le (subslice f (+ 160 (* 16 i)))) (.Uint64 le (subslice f (+ 168 (* 16 i)))))] (or (!= a (aget (aget (.-X c) i) 0)) (!= b (aget (aget (.-X c) i) 1)))
+          (set! diff (append diff (fmt/Sprintf "xmm%d %016x%016x, the processor's %016x%016x" i (aget (aget (.-X c) i) 1) (aget (aget (.-X c) i) 0) b a)))))
+
+
+      (when [x (.Uint32 le (subslice f 24))] (!= x (.-MXCSR c))
+        (set! diff (append diff (fmt/Sprintf "mxcsr %#x, the processor's %#x" (.-MXCSR c) x))))
+
+      (let [fx (.FX (.-Sys c))]
+        (when (or (not (bytes/Equal (subslice f _ 5) (subslice fx _ 5))) (not (bytes/Equal (subslice f 32 160) (subslice fx 32 160))))
+          (set! diff (append diff (fmt/Sprintf "the x87's control, status and tags %x, the processor's %x; its registers %x, the processor's %x" (subslice fx _ 5) (subslice f _ 5) (subslice fx 32 160) (subslice f 32 160)))))
+
+        ^{:line 543} diff))))
+
+
+^{:go/end 573} (go/method control [^{:tag (* vcpu)} v ^{:tag (* x86i/CPU)} c] :results [^{:tag (slice string)} diff]
+  (let [^kvmSregs s (zero kvmSregs)]
+    (when [(values _ err) (ioctl (.-fd v) kvmGetSregs (conv unsafe/Pointer (addr s)))] (!= err nil)
+      (return (lit (slice string) (+ "KVM_GET_SREGS: " (.Error err)))))
+
+    (let [y (.-Sys c)
+        ^{:line 552} cmp ^{:go/end 556} (fn [^string n ^uint64 a ^uint64 b]
+          (when (!= a b)
+            (set! diff (append diff (fmt/Sprintf "%s %#x, the processor's %#x" n a b)))))]
+
+
+      (cmp "cr0" (.-CR0 y) (.-CR0 s))
+      (cmp "cr2" (.-CR2 y) (.-CR2 s))
+      (cmp "cr3" (.-CR3 y) (.-CR3 s))
+      (cmp "cr4" (.-CR4 y) (.-CR4 s))
+      (cmp "efer" (.-EFER y) (.-EFER s))
+      (cmp "gdt" (.-Base (.-GDT y)) (.-Base (.-GDT s)))
+      (cmp "gdt's limit" (conv uint64 (.-Limit (.-GDT y))) (conv uint64 (.-Limit (.-GDT s))))
+      (cmp "idt" (.-Base (.-IDT y)) (.-Base (.-IDT s)))
+      (cmp "idt's limit" (conv uint64 (.-Limit (.-IDT y))) (conv uint64 (.-Limit (.-IDT s))))
+      (cmp "tr" (conv uint64 (.-Sel (.-TR y))) (conv uint64 (.-Selector (.-TR s))))
+      (cmp "fs's base" (.-FS c) (.-Base (.-FS s)))
+      (cmp "gs's base" (.-GS c) (.-Base (.-GS s)))
+      (range [i p (lit (slice kvmSeg) (.-ES s) (.-CS s) (.-SS s) (.-DS s) (.-FS s) (.-GS s))]
+        (cmp (aget (lit (slice string) "es" "cs" "ss" "ds" "fs" "gs") i) (conv uint64 (.-Sel (aget (.-Seg y) i))) (conv uint64 (.-Selector p))))
+
+      ^{:line 572} diff)))
+
+
+
+^{:go/end 594} (go/method memory "memory compares the whole memory, but the accessed bits of what may be a page table's entry.\n" ^{:tag (slice string)} [^{:tag (* vcpu)} v ^{:tag (* x86m/Machine)} m]
+  (let [le binary/LittleEndian
+      ^{:line 578 :tag (slice string)} diff (zero (slice string))]
+    (for [p 0] (< p (len (.-mem v))) (set! p + 4096)
+      (when (bytes/Equal (subslice (.-mem v) p (+ p 4096)) (subslice (.-Mem m) p (+ p 4096)))
+        (continue))
+
+      (for [q p] (< q (+ p 4096)) (set! q + 8)
+        (let [(values a b) (values (.Uint64 le (subslice (.-Mem m) q)) (.Uint64 le (subslice (.-mem v) q)))]
+          (when (and (!= a b) ^:go/paren (or (!= (bit-xor a b) 0x20) (== (bit-and a 1) 0)))
+            (set! diff (append diff (fmt/Sprintf "memory at %#x: %#x, the processor's %#x" q a b)))
+            (when (== (len diff) 8)
+              (return diff))))))
+
+
+
+
+    ^{:line 593} diff))

@@ -1,0 +1,189 @@
+;; bin/repr-asm objtool-mutants [K/N | NAME...] (korc-1226): the rules of arbace.asm.orc, of arbace.asm.regions and of objtool's --prefix, each replaced by a plausible other one, which
+;; one of this directory's texts must see. A mutant is [NAME OLD NEW]: OLD stands exactly once in its source.
+(ns asm.objtool-mutants
+  (:require [arbace.string :as str] [arbace.asm.objtool]))
+
+(def ^:private mutants
+  {"arbace/asm/orc.ae"
+   [["start offset" ":r {\"RSP\" [:cfa -8]" ":r {\"RSP\" [:cfa -16]"]
+    ["implicit writes forgotten" "(or (clobbers inst)" "(or (when false (clobbers inst))"]
+    ["16-bit push as 8" "(re-find #\"^PUSH(F16|FS16|GS16|16)\" inst) :push16" "(re-find #\"^PUSH(FF16|FS1|GS1|1)$\" inst) :push16"]
+    ["and as an addition of nothing" "(and (= d \"RSP\") (neg? n)) (rebase (set-reg st d [[:al sec at] 0]) false)" "(and (= d \"RSP\") (neg? n)) st"]
+    ["sub adds" "(= op \"SUB\") (rebase (set-reg st d (plus v (- n))) false)" "(= op \"SUB\") (rebase (set-reg st d (plus v n)) false)"]
+    ["freed cells kept" "(if (= r \"RSP\") (update st :m above v) st)" "st"]
+    ["a stack of unknown depth refused" "(if (contains? (:r st) r) (assoc st :assumed true) st)" "(update st :r dissoc r)"]
+    ["saved frame pointer not named" "(assoc :bps a)" "(assoc :bps nil)"]
+    ["last cell of the frame pointer, not the first" "(nil? (:bps st)) (= 2 (:type st))" "(= 2 (:type st))"]
+    ["frame pointer's cell named after its load" "(assoc st :bps nil) st))" "st st))"]
+    ["R13 before R10" "[\"R10\" \"R13\" \"RBP\"" "[\"RDI\" \"R13\" \"RBP\""]
+    ["any mov makes a frame" "(= [:bp 0] (get (:m st) sp))) \"RBP\"" "true) \"RBP\""]
+    ["no frame pointer base" "(cond (and framed known" "(cond (and false framed known"]
+    ["frame base left for the stack pointer" "(= base \"RBP\") (cond (cfa? (r \"RBP\")) \"RBP\"" "(= base \"RBP\") (cond (and (not known) (cfa? (r \"RBP\"))) \"RBP\""]
+    ["iretq pops nothing" "(plus (r \"RSP\") 40)" "(plus (r \"RSP\") 0)"]
+    ["leave as a pop" ":leave (rebase (pop-to (set-reg st \"RSP\" (r \"RBP\")) \"RBP\") false)" ":leave (rebase (pop-to st \"RBP\") false)"]
+    ["another stack's begin" "(assoc-in st [:r b] [[:at sec at] 0])" "st"]
+    ["indirect rows by the stack pointer first" "(when (= v [:cfa 0]) (from c (r \"RBP\")))" "(when (and (= v [:cfa 0]) (not= c (r \"RSP\")) false) (from c (r \"RBP\")))"]
+    ["signal dropped" "[reg off breg boff type (:signal st)]" "[reg off breg boff type 0]"]
+    ["joins not compared" "(when (= (row a) (row b))" "(when true"]
+    ["every named call comes back" "(not (or (no-return nm)" "(not (or false"]
+    ["Rust names not known" "(re-find #\"_4core(9panicking" "(re-find #\"_5core(9panicking"]
+    ["generic assert_failed not known" "_4core9panicking13assert_failed|" "_4core9panicking13assert_failee|"]
+    ["cold parts as functions" "[^String nm] (str/includes? nm \".cold\"))" "[^String nm] false)"]
+    ["exempt functions judged" "((:ignored m) (place f)) (t (place f))" "(t (place f))"]
+    ["functions without a size too" "(number? (:shndx y)) (pos? (long (:size y))) (code?" "(number? (:shndx y)) (code?"]
+    ["a table's first row only" "(recur (+ o 8) (conj out p))" "(conj out p)"]
+    ["no tables by an earlier load" "(= \"JMP64r\" (:inst i))" "false"]
+    ["calls within the object always come back" "(or (nil? g) (:weak i) (returns? m g))" "true"]
+    ["a weak function does not come back" "(:weak i) (returns? m g)" "(returns? m g)"]
+    ["a cold part by its place alone" "(or (named-at [(file-of (:key y)) nm]) (named-at [nil nm]))" "nil"]
+    ["a call by the place's first name" "(or (:sym i) (:name g) \"\")" "(or (:name g) (:sym i) \"\")"]
+    ["a tail call does not come back" "(when (= 0xe9 (u8 d (dec o))) (rs o))" "(rs o)"]
+    ["a tail call read does not come back" "(:jump :branch) (out? (:to i))" "(:jump :branch) false"]
+    ["restored to the first saved" "(range (dec off) (dec from) -1)" "(range from (dec off))"]
+    ["a replacement ends its path" "(go (:sec blk) (:next blk) st nil)" "nil"]
+    ["exception table not followed" "[x (when marked ((:fixups m) place))]" "[x nil]"]
+    ["jump labels not followed" "[xs (when marked ((:labels m) place))]" "[xs nil]"]
+    ["a call within a function pushes nothing" "(rebase (push next nil 8) false)" "next"]
+    ["traps end always" ":dead (when (and notes (notes 8))" ":dead (when false"]
+    ["a call that is annotated ends all the same" "(and notes (notes 8)) (recur end next (or f from))\n                                :else" "false nil\n                                :else"]
+    ["no hypervisor's prefix" "(range (inc off) (+ off 5))))) 5 0)" "(range (inc off) (+ off 5))))) 0 0)"]
+    ["a call changes no register" "(reduce (fn [s d] (set-reg s d nil)) st ds) :kept" "st :kept"]
+    ["nothing kept over a call" "(when (= d \"RSP\") (kept (reg 1)))" "nil"]
+    ["a store through any pointer into a saved cell" "(or (#{\"RSP\" \"RBP\"} b) (not (contains? (:m st) a)))" "true"]
+    ["the cell named after its load" "(#{\"R10\" \"R13\"} d)) (assoc :base d)" "(#{\"R10\" \"R13\"} d)) (assoc :base (:base st))"]
+    ["a register's cell not named" "(assoc (assoc-in st [:m a] v) :base [:at a])" "(assoc-in st [:m a] v)"]
+    ["a marked original followed too" "(notes 6) ((:alts m) place)" "(notes 66) ((:alts m) place)"]
+    ["returns not judged" ":ret (leave next \"a return\")" ":ret nil"]
+    ["tail calls not judged" "(leave next \"a jump out\")) (recur" "nil) (recur"]
+    ["direct tail calls not judged" ":jump (when (= :out (jump (:to i) next)) (leave next \"a jump out\"))" ":jump (jump (:to i) next)"]
+    ["system calls not judged" "(if (and f (= 2 type) (nil? ((:hints m) [sec end])))" "(if false"]
+    ["alternatives' conflicts not judged" "(when (not= old r)" "(when false"]
+    ["replacements' rows not put in" "(or (get t o) (row-at (aget ss o)))]" "nil]"]
+    ["no rows inside the original" "(assoc t o r))" "t)"]
+    ["a replacement's end without a row" "(= d (long (:size a)))" "false"]
+    ["no row where covered code ends" "(and (< end off) (not= last none))" "false"]
+    ["no last row" "(conj [end none])) [n none])" "(conj [end none])) [n [0 0 0 0 1 0]])"]
+    ["equal rows not merged" "(if (= r last) out (conj! out [off r]))" "(if false out (conj! out [off r]))"]
+    ["annotations not read" "(rows \".discard.unwind_hints\" 12)" "(rows \".discard.unwind_hint\" 12)"]
+    ["one name, one function" "(named-at [(file-of (:key y)) nm])" "(some (fn [[k v]] (when (= nm (nth k 1)) v)) named-at)"]
+    ["tables' places not marked" "(aset-byte ^bytes a (nth k 1) 1)" "nil"]
+    ["a done place's other row not judged" "(if (= was (row st)) was (refuse" "(if true was (refuse"]
+    ["what threads throw lost" "(throw (.getValue e))" "nil"]
+    ["a thread's part left out" "(partition-all n xs)" "(rest (partition-all n xs))"]
+    ["annotated functions let go too" "(noted (owner f))" "false"]
+    ["a replacement is no function's" "(or own (not (cold? (:name g))))" "true"]
+    ["the first of two annotations" "(assoc m p h)))" "(if (m p) m (assoc m p h))))"]
+    ["every store of 8 bytes" "\"MOV8\") 1" "\"MOV8\") 8"]
+    ["a store of 32 bits as one" "\"MOV32\") 4" "\"MOV32\") 1"]
+    ["a named call into a function's middle refused" "(nil? (:sym i))" "true"]
+    ["rows of nobody's code not compared" "(or (nil? was) (= was r))" "true"]
+    ["rows of nobody's code left out" "[[[sec off] r] (:aside m)]" "[[[sec off] r] nil]"]
+    ["running on refused" "(not= (owner g) (owner from))" "false"]
+    ["indirect jump out not judged" "(leave next \"an indirect jump\")" "nil"]
+    ;; read-landing-13 of 2026-12-28 put these in, and the texts passed them: orc-answers.txt tells them
+    ["rows can't name RDX or RAX" "\"RDI\" \"RDX\" \"RAX\"])" "\"RDI\"])"]
+    ["RAX and RDX the other way round" "{\"RAX\" 1 \"RDX\" 2" "{\"RAX\" 2 \"RDX\" 1"]
+    ["CDQ leaves RDX" "\"CDQ\" [\"RDX\"] " ""]
+    ["RDTSCP leaves RCX" "\"RDTSCP\" [\"RAX\" \"RCX\" \"RDX\"]" "\"RDTSCP\" [\"RAX\" \"RDX\"]"]
+    ["CPUID leaves RBX" "\"CPUID\" [\"RAX\" \"RBX\" \"RCX\" \"RDX\"]" "\"CPUID\" [\"RAX\" \"RCX\" \"RDX\"]"]
+    ["MUL and DIV leave RDX" "inst) [\"RAX\" \"RDX\"]" "inst) [\"RAX\"]"]
+    ["a write of AH unseen" "[A-D][LH]" "[A-D]L"]
+    ["an annotation's offset without its sign" ":off (s16 d (+ (long o) 4))" ":off (bit-and 0xffff (s16 d (+ (long o) 4)))"]
+    ["an annotation's offset of one byte" ":off (s16 d (+ (long o) 4))" ":off (u8 d (+ (long o) 4))"]
+    ["16-bit pop as 8" "(plus (r \"RSP\") 2)" "(plus (r \"RSP\") 8)"]
+    ["inc and dec the other way round" "\"INC\") 1 -1)" "\"INC\") -1 1)"]
+    ["a section's rows end behind a short replacement" "(recur (inc off) (max end e)" "(recur (inc off) (long e)"]
+    ["push2 the other way round" "(push (push st (get r (reg 0)) 8) (get r (reg 1)) 8)" "(push (push st (get r (reg 1)) 8) (get r (reg 0)) 8)"]
+    ["pop2 the other way round" "(pop-to (pop-to st (reg 0)) (reg 1))" "(pop-to (pop-to st (reg 1)) (reg 0))"]
+    ["xchg as a copy" "(or (held a) (held b)) (rebase (set-reg (set-reg st a (r b)) b (r a)) false)" "(or (held a) (held b)) (rebase (set-reg st a (r b)) false)"]
+    ["panic_smp_self_stop comes back" "\"panic_smp_self_stop\" " ""]
+    ["LODS leaves RAX" "[\"RAX\" \"RSI\" \"RCX\"]" "[\"RSI\" \"RCX\"]"]
+    ["STOS leaves RDI" "inst) [\"RDI\" \"RCX\"]" "inst) [\"RCX\"]"]
+    ["a call leaves R11" "\"R9\" \"R10\" \"R11\"])\n" "\"R9\" \"R10\"])\n"]
+    ["a call leaves R10" "\"R8\" \"R9\" \"R10\" \"R11\"])\n" "\"R8\" \"R9\" \"R11\"])\n"]
+    ["XGETBV not known" "\"XGETBV\" [\"RAX\" \"RDX\"] " ""]
+    ["a system call leaves RCX" " \"SYSCALL\" [\"RCX\" \"R11\"]" ""]
+    ["LOOP leaves RCX" "(re-find #\"^LOOP\" inst) [\"RCX\"]" "(re-find #\"^LOOP\" inst) nil"]
+    ["no register is changed by a system call or a branch" "(:syscall :branch) (let" "(:syscalls :branches) (let"]]
+   "arbace/asm/objtool.ae"
+   [["an entry's place not asked" "(for [[i o] rows :let [fs (at [i (+ (long o) (long n))])]" "(for [[i o] rows :let [fs (or (at [i (+ (long o) (long n))]) (at [i (+ (long o) 8)]))]"]
+    ["the first name" "(last (filter #(= (:size (first fs)) (:size %)) fs))" "(first fs)"]
+    ["the last name" "(last (filter #(= (:size (first fs)) (:size %)) fs))" "(last fs)"]
+    ["in the order of places" "(for [[i o] rows :let" "(for [[i o] (sort rows) :let"]
+    ["one row a function" "(for [[i o] rows :let" "(for [[i o] (distinct rows) :let"]
+    ["all local" ":bind (:bind y) :type elf/STT_FUNC" ":bind 0 :type elf/STT_FUNC"]
+    ["as visible as the function" ":type elf/STT_FUNC :other 0" ":type elf/STT_FUNC :other (:other y)"]
+    ["no size" ":value (- (long (:value y)) (long n)) :size n" ":value (- (long (:value y)) (long n)) :size 0"]
+    ["at the function" ":value (- (long (:value y)) (long n))" ":value (long (:value y))"]
+    ["no rows for the room" "(mapv (fn [[i rs]] [i (padded rs (sort (map :value (ats i))) pad)]) found)" "found"]
+    ["rows for a function without" "(or (nil? row) (zero? (long (nth row 4))))" "(nil? row)"]
+    ["the room's own rows kept" "(recur more (next ats) (if (= row" "(recur (concat within more) (next ats) (if (= row"]
+    ["places not in order" "(sort (map :value (ats i)))" "(map :value (ats i))"]
+    ["equal rows not merged" "(if (= row (second (peek out))) out (conj out [from row]))" "(conj out [from row])"]
+    ["a new local not in its place" "(conj others (nth others gone))" "(into [(nth others gone)] others)"]
+    ["symbols at the end" "(cond (not= elf/STB_LOCAL (:bind y))" "(cond true"]
+    ["debugging relocations lost" "(raw (:index s)) (assoc :rela-bytes (raw (:index s)))" "false (assoc :rela-bytes nil)"]]
+   "arbace/asm/regions.ae"
+   [["a region not opened" "(assoc st :open true))" "st)"]
+    ["a region not closed" "(assoc st :open false))" "st)"]
+    ["direction flag forgotten" "(assoc st :down true))" "st)"]
+    ["what may be called forgotten" "(boolean (or (names nm) (re-matches like nm)))" "(boolean (names nm))"]
+    ["the names in full forgotten" "(boolean (or (names nm) (re-matches like nm)))" "(boolean (re-matches like nm))"]
+    ["fixups on no path" "(doseq [p ((:fixups m) place)] (go" "(doseq [p nil] (go"]
+    ["replacements on no path" "(doseq [a alts :let" "(doseq [a nil :let"]
+    ["a replacement's end is the path's end" "(go (:sec blk) (:next blk) st nil)" "nil"]
+    ["an empty replacement stands for the original" "(if (zero? (long (:size a))) (go sec (:next b) st nil)" "(if (zero? (long (:size a))) nil"]
+    ["labels jump always" "(when (= :jump (:kind i)) (go sec end st nil))" "nil"]
+    ["labels never jump" "(doseq [p ps] (go (nth p 0) (nth p 1) st nil))" "nil"]
+    ["originals followed that an annotation takes out" "(and notes (notes 6))" "false"]
+    ["tables on no path" "(doseq [p t] (go (nth p 0) (nth p 1) st nil))" "nil"]
+    ["a jump out unseen" "(if out? (leaves callee to-sec)" "(if out? nil"]
+    ["code after what doesn't come back" "(orc/comes-back? callee)" "true"]
+    ["a dead end that goes on forgotten" ":dead (when (and notes (notes 8))" ":dead (when false"]
+    ["instrumentation begun once" "(update :begun inc)" "(assoc :begun 1)"]
+    ["the end of instrumentation forgotten" "(update :begun dec)" "(update :begun identity)"]
+    ["quiet sections one" "#{\".noinstr.text\" \".entry.text\" \".cpuidle.text\"}" "#{\".noinstr.text\"}"]
+    ["what restores twice restores the first" "(assoc st :open (first (:saved st)) :saved (rest (:saved st)))" "(assoc st :open (first (:saved st)))"]
+    ["a safe function begins closed" "{:open safe :down false" "{:open false :down false"]
+    ["ignored functions looked at" "((:ignored m) (place f)) (t (place f))" "(t (place f))"]
+    ["a call within its function a call" "(go (nth to 0) (nth to 1) st (same to))
+                          (do" "(leaves callee to-sec)
+                          (do"]
+    ["states not kept apart" "(.add seen [sec off st])" "(.add seen [sec off])"]]
+   "arbace/asm/elf.ae"
+   [["debugging relocations keep their symbols' old numbers" "(aset to (int k) (long v))" "(aset to (int k) (long k))"]]})
+
+(defn- verdict
+  "Whether the texts' checks pass, as [PASSED FIRST-WORDS]: for the source F regions.txt's, for another the recorded objects, the refusals by name, the rules, a joined object."
+  [root f]
+  (let [check (fn [nm & args] (apply @(resolve (symbol "asm.gas-check" nm)) args)) w (java.io.StringWriter.)
+        passed (binding [*out* w *err* w]
+                 (try (boolean (if (= f "arbace/asm/regions.ae") (check "check-regions" root) (and (check "check-dir" root "objtool" "objtool's" "static-call") (check "check-refused" root) (check "check-rules" root) (check "check-answers" root) (check "check-joined"))))
+                      (catch Throwable e (println (str "FAIL: threw " (.getMessage e))) false)))]
+    [passed (or (first (filter #(str/starts-with? % "FAIL") (str/split-lines (str w)))) "")]))
+
+(defn- chosen
+  "The mutants, each [SOURCE NAME OLD NEW], that `args` ask for: all, the K-th of N parts, or those with one of the words in their names or their source's."
+  [args]
+  (let [all (vec (for [f (sort (keys mutants)) m (mutants f)] (into [f] m))) [_ k n] (re-matches #"([0-9]+)/([1-9][0-9]*)" (str (first args)))]
+    (cond (empty? args) all
+          k (vec (keep-indexed (fn [i m] (when (= (rem (long i) (parse-long n)) (rem (parse-long k) (parse-long n))) m)) all))
+          :else (vec (filter (fn [[f nm]] (some #(str/includes? (str f " " nm) %) args)) all)))))
+
+(defn -main [root & args]
+  (load-file (str root "/test/asm/gas_check.ae"))
+  (let [ms (chosen args) src (into {} (for [f (keys mutants)] [f (slurp (str root "/" f))])) [ok words] (some (fn [[ok :as v]] (when-not ok v)) (map #(verdict root %) (distinct (map first ms)))) ok (nil? words) left (volatile! 0)
+        fail (fn [& xs] (vswap! left inc) (println (apply str "FAIL: objtool-mutants: " xs)) (flush))]
+    (when (empty? ms) (fail "no mutant of that name or part"))
+    (if-not ok
+      (fail "the texts fail without a mutant: " words)
+      (doseq [[f nm old new] ms :let [s (src f) i (str/index-of s old)]]
+        (if (or (nil? i) (str/index-of s old (inc (long i))))
+          (fail nm ": what it replaces stands " (if i "more than once" "nowhere") " in " f)
+          (when-let [loaded (try (load-string (str/replace s old new)) true (catch Throwable e (fail nm ": it doesn't load: " (.getMessage e))))]
+            (let [[passed words] (verdict root f)]
+              (if passed (fail nm ": no text sees it") (do (println (str "caught: " nm ": " (subs words 0 (min 110 (count words))))) (flush))))))
+        (load-string s)))
+    (when (and ok (not-every? #(first (verdict root %)) (distinct (map first ms)))) (fail "the texts fail after the last mutant is taken back"))
+    (println (str "repr-asm objtool-mutants: " (count ms) " of " (count (chosen nil)) " taken, " @left " failures"))
+    (flush) (shutdown-agents) (System/exit (if (zero? (long @left)) 0 1))))

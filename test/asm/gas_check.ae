@@ -1,0 +1,467 @@
+(ns asm.gas-check
+  "The object GNU as writes (kasm-1226; bin/repr-asm object --gas): the files of test/asm/gas/, each assembled with the options its
+  `# gas:` line names and held to what the pinned binutils' as 2.45.1 makes of it, recorded in test/asm/gas/objects.edn: the sections in
+  order with their type, flags, entry size, alignment and bytes, the relocations and the symbols in order, and for 64 bits the whole file by its sum. The controls are records
+  altered in each of these, and each must be caught. test/asm/objtool/'s files likewise, each then through the passes its `# objtool:` line
+  names (kobjtool-1226, arbace.asm.objtool), its record what the kernel's own objtool (7.3.11's) makes of the pinned as's object.
+  test/asm/objtool-refused/'s files are refused, by the words of their `# refused:` line, or `# sealed:`, the functions .ibt_endbr_seal then names;
+  each with its rule left out (arbace.asm.objtool/*fault*, the file's name) is not.
+    check ROOT WORK       (bin/repr-asm limits: no host tool)
+    record ROOT WORK AS [OBJTOOL]  (by hand, AS the pinned as: bin/repr-asm gas-record) rewrites gas/objects.edn, or with OBJTOOL, the
+                          kernel's own built from its pinned tree, objtool/objects.edn
+    pad ROOT WORK AS      (by hand: bin/repr-asm gas-pad) rewrites asm/amd64/gas-pad.edn, the bytes as pads code with, every length asked
+    note ROOT WORK AS     (by hand: bin/repr-asm gas-note) rewrites asm/amd64/gas-note.edn, what as notes in .note.gnu.property for each
+                          instruction of asm/amd64/table.edn, an object an instruction, in a 64-bit and a 32-bit object; then
+                          arbace.asm.amd64.obj/insn-note against every measured one"
+  (:require [arbace.string :as str]
+            [arbace.repr.asm :as asm]
+            [arbace.asm.amd64.asm :as x]
+            [arbace.asm.amd64.print :as p]
+            [arbace.asm.amd64.obj :as xobj]
+            [arbace.asm.obj :as o]
+            [arbace.asm.objcopy :as objcopy]
+            [arbace.asm.objtool :as ot] [arbace.asm.regions :as regions]
+            [arbace.asm.orc :as orc]
+            [arbace.asm.elf :as elf]))
+
+(defn- hex
+  "The bytes in hexadecimal, eight or more equal ones as BB*N."
+  [bs]
+  (str/join " " (for [r (partition-by first (map (fn [g] [(>= (count g) 8) g]) (partition-by identity (map #(bit-and (long %) 255) bs))))
+                      s (if (first (first r)) (for [[_ g] r] (format "%02x*%d" (first g) (count g))) [(str/join (for [[_ g] r b g] (format "%02x" b)))])]
+                  s)))
+
+(defn- shape
+  "An object's bytes as {:sections [[NAME TYPE FLAGS ENTSIZE ALIGN SIZE HEX]...] :relocs [[SECTION OFFSET TYPE SYMBOL ADDEND]...]
+  :symbols [[NAME TYPE BIND OTHER SECTION VALUE SIZE]...]}; a group's bytes are its flag and its members' names, a section symbol is <SECTION>, and the
+  first symbol is the null one of an object that has a .symtab."
+  [^bytes b]
+  (let [ob (elf/read-object b) secs (:sections ob)
+        sec-name (fn [n] (case (long n) 0 "UND" 0xfff1 "ABS" 0xfff2 "COM" (:name (nth secs n))))
+        sym-name (fn [y] (if (= 3 (long (:type y))) (str "<" (sec-name (:shndx y)) ">") (:name y)))
+        syms (vec (:symbols ob))
+        members (fn [s] (let [[f & ms] (for [w (partition 4 (:data s))] (reduce (fn [v x] (+ (* 256 (long v)) (bit-and 255 (long x)))) 0 (reverse w)))]
+                          (str/join " " (cons f (map #(:name (nth secs %)) ms)))))]
+    {:sections (vec (for [s secs :when (not (#{0 2 3 4 9} (long (:type s))))]
+                      [(:name s) (:type s) (:flags s) (:entsize s) (:align s) (:size s) (case (long (:type s)) 8 "" 17 (members s) (hex (:data s)))]))
+     :relocs (vec (for [r (:relocs ob)] [(:section r) (:offset r) (:type r) (sym-name (nth syms (:sym r))) (:addend r)]))
+     :symbols (vec (for [y syms]
+                     [(sym-name y) (:type y) (:bind y) (:other y) (sec-name (:shndx y)) (:value y) (:size y)]))}))
+
+(def ^:private dirs ["gas" "objtool"])
+(defn- names [root dir] (sort (for [f (.list (java.io.File. (str root "/test/asm/" dir))) :when (str/ends-with? f ".s")] (subs f 0 (- (count f) 2)))))
+(defn- path [root dir n] (str root "/test/asm/" dir "/" n ".s"))
+(defn- options
+  "The words of the file's `# TOOL:` line."
+  [root dir n tool]
+  (if-let [[_ l] (re-find (re-pattern (str "(?m)^# " tool ": (.*)$")) (slurp (path root dir n)))] (str/split l #" ") []))
+
+(defn- file-sum
+  "The whole file B: SHA-256 of an object of 64 bits, ours laid out as GNU as lays one out (arbace.asm.objcopy/prefix); nil for one of 32."
+  [^bytes b ours?]
+  (when (= 2 (aget b 4))
+    (str/join (map #(format "%02x" %) (.digest (java.security.MessageDigest/getInstance "SHA-256") (if ours? (objcopy/prefix b "") b))))))
+
+(defn- ours [root dir n]
+  (let [[opts includes] (xobj/gas-options (concat (options root dir n "gas") ["-I" (str root "/test/asm/" dir)]))
+        r (binding [o/*include-dirs* includes] (xobj/assemble-file (path root dir n) opts))]
+    (if (:bytes r)
+      (try (if (= dir "objtool") (shape (ot/run (options root dir n "objtool") (:bytes r))) (assoc (shape (:bytes r)) :file [(file-sum (:bytes r) true)]))
+           (catch arbace.lang.ExceptionInfo e (if (:objtool/refused (ex-data e)) {:refused (.getMessage e)} (throw e))))
+      {:refused (str (or (:error r) (:what r)))})))
+
+(defn- differences
+  "What differs between the recorded and the assembled shape, a line each."
+  [want got]
+  (if (:refused got) [(str "refused: " (:refused got))]
+      (vec (for [k [:sections :relocs :symbols :file]
+                 [i a b] (take 3 (for [i (range (max (count (k want)) (count (k got)))) :let [a (get (k want) i) b (get (k got) i)] :when (not= a b)] [i a b]))]
+             (let [cut (fn [v] (let [s (pr-str v)] (subs s 0 (min 300 (count s)))))] (str (name k) " " i ": as " (cut a) ", ours " (cut b)))))))
+
+(def ^:private controls
+  "Each an alteration of a record that the comparison must report."
+  [["the file's sum" #(update-in % [:file 0] str "0")]
+   ["a byte" #(update-in % [:sections 0 6] (fn [h] (str (if (str/starts-with? h "0") "1" "0") (subs h 1))))]
+   ["an alignment" #(update-in % [:sections 0 4] (fn [a] (* 2 (long a))))]
+   ["a section's place" #(update % :sections (fn [s] (vec (concat [(s 1) (s 0)] (subvec s 2)))))]
+   ["a relocation's type" #(update-in % [:relocs 0 2] (fn [t] (if (= 2 (long t)) 4 2)))]
+   ["a relocation's symbol" #(assoc-in % [:relocs 0 3] "<.none>")]
+   ["a relocation's place in the order" #(update % :relocs (fn [s] (vec (concat [(s 1) (s 0)] (subvec s 2)))))]
+   ["a symbol's binding" #(update-in % [:symbols 1 2] (fn [b] (inc (long b))))]
+   ["a symbol left out" #(update % :symbols pop)]])
+
+(defn- check-dir [root dir whose of]
+  (let [rec (:objects (read-string (slurp (str root "/test/asm/" dir "/objects.edn")))) ns (names root dir)
+        got (into {} (for [n ns] [n (ours root dir n)]))
+        bad (vec (for [n (sort (distinct (concat ns (keys rec)))) :let [d (if-let [w (rec n)] (if (got n) (differences w (got n)) ["no file"]) ["not recorded"])] :when (seq d)] [n d]))
+        caught (count (for [[_ f] controls :when (seq (differences (f (rec of)) (got of)))] 1))]
+    (doseq [[n d] bad l d] (println (str "FAIL: limits " dir ": " n ".s: " l)))
+    (when-not (= caught (count controls)) (println (str "FAIL: control limits " dir ": " caught " of " (count controls) " altered records caught")))
+    (println (str "repr-asm limits: " whose " objects: " (- (count ns) (count bad)) " of " (count ns) " files equal; control: " caught " of " (count controls)
+                  " altered records caught"))
+    (and (empty? bad) (seq ns) (= caught (count controls)))))
+
+(def ^:private texts
+  "How many texts each file has, and orc-rules.txt's rules: one that is lost would only be fewer that pass (read-landing-13)."
+  {"orc-refused.txt" 16 "orc-rules.txt" 44 "orc-answers.txt" 23 "regions.txt" 160 "objtool-refused" 13})
+(defn- all-there? [file n]
+  (or (= n (texts file)) (do (println (str "FAIL: limits objtool: " file " has " n " texts, not " (texts file))) false)))
+
+(defn- check-refused
+  "The objects of objtool/orc-refused.txt, each after a line `### WORDS`: --orc refuses each with those words (korc-1226)."
+  [root]
+  (let [parts (for [t (rest (str/split (slurp (str root "/test/asm/objtool/orc-refused.txt")) #"(?m)^### "))] (let [i (str/index-of t "\n")] [(subs t 0 i) (subs t (inc i))]))
+        said (fn [text] (let [r (xobj/assemble (asm/read-items text asm/amd64) (first (xobj/gas-options [])))]
+                          (try (ot/run ["--orc"] (:bytes r)) "nothing: tables were written"
+                               (catch arbace.lang.ExceptionInfo e (if (:objtool/refused (ex-data e)) (.getMessage e) (throw e))))))
+        bad (vec (for [[w t] parts :let [m (said t)] :when (not (str/includes? m w))] [w m]))]
+    (doseq [[w m] bad] (println (str "FAIL: limits objtool: orc-refused.txt: not \"" w "\" but \"" m "\"")))
+    (println (str "repr-asm limits: --orc refuses by name: " (- (count parts) (count bad)) " of " (count parts)))
+    (and (all-there? "orc-refused.txt" (count parts)) (empty? bad))))
+
+(defn- orc-made
+  "What arbace.asm.orc makes of the text of an object: {\"rows\" and \"said\"}, or {\"refused\"}."
+  [text]
+  (let [r (xobj/assemble (asm/read-items text asm/amd64) (first (xobj/gas-options [])))]
+    (when-not (:bytes r) (throw (ex-info (str "a text for --orc: " (or (:error r) (:what r))) {})))
+    (try (let [o (ot/object-of (:bytes r)) rs (orc/rows o)]
+           {"rows" (str/join " " (for [[s ps] rs x (cons (:name (nth (:sections o) s)) (for [[off row] ps] (str (Long/toHexString off) (pr-str row))))] x)) "said" (str/join "; " (:said (meta rs)))})
+         (catch arbace.lang.ExceptionInfo e (if (:objtool/refused (ex-data e)) {"refused" (.getMessage e)} (throw e))))))
+
+(defn- check-rules
+  "The texts of objtool/orc-rules.txt, each after a line `### RULE | refused WORDS`, `| rows SECTION OFFSET[ROW] ...` or `| said WORDS`: what arbace.asm.orc makes of
+  each is so, and is not with its rule left out (arbace.asm.orc/*fault*). No answers of the kernel's tool."
+  [root]
+  (let [[pre & parts] (str/split (slurp (str root "/test/asm/objtool/orc-rules.txt")) #"(?m)^### ") pre (subs pre (str/index-of pre "\n"))
+        made (fn [text] (orc-made (str pre text)))
+        bad (vec (for [t parts
+                       :let [i (str/index-of t "\n") [_ rule kind want] (re-matches #"(\S+) \| (rows|said|refused) (.*)" (subs t 0 i)) text (subs t (inc (long i)))
+                             holds? (fn [] (let [m (made text)] [(= want (get m kind)) m])) [ok m] (holds?)
+                             w (cond (not ok) (str "is " (pr-str m)) (try (first (binding [orc/*fault* rule] (holds?))) (catch NullPointerException _ false)) "holds without its rule")]
+                       :when w]
+                   [rule kind want w]))]
+    (doseq [[rule kind want w] bad] (println (str "FAIL: limits objtool: orc-rules.txt: " rule ": " kind " " want ": " w)))
+    (println (str "repr-asm limits: --orc's rules no object of the kernel shows: " (- (count parts) (count bad)) " of " (count parts) ", each with its rule left out not"))
+    (and (all-there? "orc-rules.txt" (count parts)) (empty? bad))))
+
+(defn- check-answers
+  "The texts of objtool/orc-answers.txt: what arbace.asm.orc makes of each. The wrong rules they tell are mutants.ae's."
+  [root]
+  (let [pre (first (str/split (slurp (str root "/test/asm/objtool/orc-rules.txt")) #"(?m)^### ")) pre (subs pre (str/index-of pre "\n"))
+        parts (rest (str/split (slurp (str root "/test/asm/objtool/orc-answers.txt")) #"(?m)^### "))
+        bad (vec (for [t parts :let [i (str/index-of t "\n") [_ what kind want] (re-matches #"(\S+) \| (rows|refused) (.*)" (subs t 0 i)) m (orc-made (str pre (subs t (inc (long i)))))]
+                       :when (not (and (= want (get m kind)) (= "" (get m "said" ""))))] [what m]))]
+    (doseq [[what m] bad] (println (str "FAIL: limits objtool: orc-answers.txt: " what ": is " (pr-str m))))
+    (println (str "repr-asm limits: --orc's answers that wrong rules would change: " (- (count parts) (count bad)) " of " (count parts)))
+    (and (all-there? "orc-answers.txt" (count parts)) (empty? bad))))
+
+(defn- check-regions
+  "The texts of objtool/regions.txt: --uaccess and --noinstr say of each what the kernel's tool said and what is ours beside it, no more; and each rule of arbace.asm.regions
+  left out changes what is said of one of them."
+  [root]
+  (let [[pre & parts] (str/split (slurp (str root "/test/asm/objtool/regions.txt")) #"(?m)^### ") pre (subs pre (str/index-of pre "\t.macro"))
+        cases (vec (for [t parts :let [i (long (str/index-of t "\n")) [nm & opts] (str/split (subs t 0 i) #" ") said (fn [who] (map second (re-seq (re-pattern (str "(?m)^#" who " (.*)$")) t)))]]
+                     {:name nm :checks (set (keep {"--uaccess" :uaccess "--noinstr" :noinstr} opts)) :tool (said "tool") :ours (said "ours") :trust (said "trust")
+                      :object (delay (let [r (xobj/assemble (asm/read-items (str pre (subs t (inc i))) asm/amd64) (first (xobj/gas-options [])))]
+                                       (ot/object-of (or (:bytes r) (throw (ex-info (str "regions.txt: " nm ": " (or (:error r) (:what r))) {}))))))}))
+        says (fn [c] (try (regions/findings @(:object c) (:checks c)) (catch arbace.lang.ExceptionInfo e (if (:objtool/refused (ex-data e)) [(str "refused: " (.getMessage e))] (throw e)))))
+        ;; #trust, what the check says it did not look at
+        says (fn [c] (let [ws (says c)] (into (vec ws) (map #(str "trust " %) (:said (meta ws))))))
+        wrong? (fn [c] (not= (sort (concat (:tool c) (:ours c) (map #(str "trust " %) (:trust c)))) (sort (says c))))
+        bad (filterv wrong? cases) rules ["safe" "begins" "places" "names" "thunks" "flags" "replaced" "hinted" "within" "returns" "entry" "stays" "nobody's"]
+        missed (vec (remove (fn [rule] (some (fn [c] (try (binding [regions/*fault* rule] (wrong? c)) (catch Exception _ true))) cases)) rules))]
+    (doseq [c bad] (println (str "FAIL: limits objtool: regions.txt: " (:name c) ": " (pr-str (says c)))))
+    (doseq [m missed] (println (str "FAIL: control limits objtool: regions.txt is as before without the rule " m)))
+    (println (str "repr-asm limits: --uaccess and --noinstr: " (- (count cases) (count bad)) " of " (count cases) " texts, " (reduce + (map (comp count :tool) cases)) " words of the kernel's tool and "
+                  (reduce + (map (comp count :ours) cases)) " more; control: " (- (count rules) (count missed)) " of " (count rules) " rules left out caught"))
+    (and (all-there? "regions.txt" (count cases)) (empty? bad) (empty? missed))))
+
+(defn- refusals
+  "The files of objtool-refused/: what each says of itself holds, and does not with its rule left out. A key of two symbols no assembler writes: made here."
+  [root]
+  (let [dir "objtool-refused" line (fn [n tool] (second (re-find (re-pattern (str "(?m)^# " tool ": (.*)$")) (slurp (path root dir n)))))
+        object (fn [dir n] (:bytes (xobj/assemble-file (path root dir n) (first (xobj/gas-options (options root dir n "gas"))))))
+        sealed (fn [b] (let [ob (elf/read-object b) by (fn [r] (let [y (nth (:symbols ob) (:sym r))] [(:shndx y) (+ (long (:value y)) (long (:addend r)))]))]
+                         (str/join " " (sort (for [r (:relocs ob) :when (= ".ibt_endbr_seal" (:section r)) y (:symbols ob) :when (and (= 2 (:type y)) (= (by r) [(:shndx y) (:value y)]))] (:name y))))))
+        said (fn [f] (try (f) (catch arbace.lang.ExceptionInfo e (if (:objtool/refused (ex-data e)) (.getMessage e) (throw e)))))
+        twice (let [ob (ot/object-of (object "objtool" "static-call"))]
+                (ot/bytes-of (update ob :symbols (fn [ys] (vec (mapcat #(if (= "__SCK__a" (:name %)) [% (assoc % :key :other)] [%]) ys))))))
+        cases (concat (for [n (names root dir) :let [b (object dir n) ps (options root dir n "objtool") w (line n "refused")]]
+                        [n (line n "rule") (if w #(str/starts-with? (str (said (fn [] (ot/run ps b) ""))) w) #(= (line n "sealed") (sealed (ot/run ps b))))])
+                      [["a module's call of a static call without its key" "module" #(not (string? (said (fn [] (ot/run (options root "objtool" "module" "objtool") (object "objtool" "module"))))))]
+                       ["the calls' table without the returns'" "skylake" #(str/starts-with? (str (said (fn [] (ot/run ["--hacks=skylake"] (object "objtool" "module")) ""))) "--hacks=skylake without")]
+                       ["a bare return in a program's .init.text" nil #(= "" (said (fn [] (ot/run ["--rethunk" "--refuse-bare"] (object dir "bare-init")) "")))]
+                       ["an option nobody knows" nil #(= "--prefiks=16: not a pass known here" (said (fn [] (ot/run ["--rethunk" "--prefiks=16"] twice) "")))]
+                       ["two keys" "key" #(str/starts-with? (str (said (fn [] (ot/run ["--static-call"] twice) ""))) "several symbols __SCK__a")]])
+        bad (vec (for [[n rule holds] cases :let [w (cond (not (holds)) "does not hold" (and rule (binding [ot/*fault* rule] (holds))) (str "holds without the rule " rule))] :when w] [n w]))]
+    (doseq [[n w] bad] (println (str "FAIL: limits " dir ": " n ": " w)))
+    (println (str "repr-asm limits: objects objtool's passes refuse: " (- (count cases) (count bad)) " of " (count cases) ", each with its rule left out not"))
+    (and (all-there? dir (count cases)) (empty? bad))))
+
+(defn- command-lines
+  "The kernel tool's command line taken in place (ot/tool): what a build asks for, over a file of our own, and what is refused by name, the file as it was."
+  [root]
+  (let [b (:bytes (xobj/assemble-file (path root "objtool" "static-call") (first (xobj/gas-options (options root "objtool" "static-call" "gas")))))
+        want (ot/run ["--static-call"] b) f (java.io.File/createTempFile "objtool" ".o") g (java.io.File/createTempFile "objtool" ".o") p (str f) q (str g)
+        put (fn [^java.io.File f ^bytes b] (with-open [o (java.io.FileOutputStream. f)] (.write o b)))
+        now (fn [^java.io.File f] (let [r (java.nio.file.Files/readAllBytes (.toPath f))] (cond (java.util.Arrays/equals ^bytes r ^bytes want) :made (java.util.Arrays/equals ^bytes r ^bytes b) :as-it-was :else (count r))))
+        both #{"--noabs"} build ["--hacks=jump_label" "--hacks=noinstr" "--static-call" "--uaccess"]
+        cases [[(conj build p) both nil :made] [(conj build "--noabs" p) both nil :made] [["--hacks=jump_label,noinstr" "--static-call" p] #{} nil :made]
+               [["--dry-run" "--noabs" p] both nil :as-it-was] [["--dry-run" "--static-call" p] #{} nil :as-it-was] [["--static-call" "-o" q p] #{} nil :as-it-was :made]
+               [(conj build p) #{} nil :made] [(conj build "--sls" p) both "--sls: a check that writes nothing, not made here" :as-it-was]
+               [["--static-call" "--noinstr" p] both (str p ": --noinstr: only with --link") :as-it-was] [["--static-call" "--noinstr" "--link" p] both nil :made] [["--static-call" "--prefix" p] both "--prefix: with the number" :as-it-was]
+               [["--static-call" "--werror" p] both "--werror: not a pass" :as-it-was] [["--static-call" "--ibt" p] both (str p ": --ibt: only with --link") :as-it-was]
+               [["--static-call" "--hacks" p] both "--hacks: which of" :as-it-was] [["--static-call" p q] both "two files" :as-it-was] [["--static-call"] both "no file" :as-it-was]
+               [["--static-call" "--refuse-bare" p] both "--refuse-bare: no option of the kernel's" :as-it-was]]
+        bad (vec (for [[ws without says left other] cases
+                       :let [_ (do (put f b) (put g b)) r (ot/tool ws {:without without}) l (now f) o (now g)]
+                       :when (not (and (= left l) (= (or other :as-it-was) o) (if says (str/starts-with? (str r) says) (nil? r))))]
+                   [ws r l o]))]
+    (.delete f) (.delete g)
+    (doseq [b bad] (println (str "FAIL: limits objtool's command line: " (pr-str b))))
+    (println (str "repr-asm limits: the kernel tool's command line, in place: " (- (count cases) (count bad)) " of " (count cases)))
+    (empty? bad)))
+
+(defn- check-joined
+  "What only an object joined of many units has, made here: 350 functions with cold parts, each pair after its file's symbol and all of one name, long enough
+  that the code is read in parts and the functions followed several at once (korc-1226). Names and places are in no row, so each function's rows are the
+  first's, moved; the code read in parts is the code read in one piece, also when a part would begin inside an instruction; and a
+  fault in one of the functions is not lost in its thread."
+  []
+  (let [n 350 nop ".byte 0x66,0x66,0x66,0x66,0x66,0x66,0x2e,0x0f,0x1f,0x84,0,0,0,0,0\n"
+        text (str/join (for [i (range n)] (str ".text\n.type f" i ",@function\nf" i ":\npush %rbx\njne f" i ".cold\n" (str/join (repeat 16 nop)) "call g\npop %rbx\nret\n.size f" i ",.-f" i
+                                               "\n.section .text.unlikely,\"ax\",@progbits\n.type f" i ".cold,@function\nf" i ".cold:\npop %rbx\nret\n.size f" i ".cold,.-f" i ".cold\n")))
+        ob (ot/object-of (:bytes (xobj/assemble (asm/read-items text asm/amd64) (first (xobj/gas-options [])))))
+        hot? (fn [y] (re-matches #"f\d+" (:name y))) cold? (fn [y] (re-matches #"f\d+\.cold" (:name y)))
+        fs (filterv hot? (:symbols ob)) cs (filterv cold? (:symbols ob))
+        file (fn [i] {:key [:file i] :name (str i ".c") :bind 0 :type 4 :other 0 :shndx :abs :value 0 :size 0})
+        joined (update ob :symbols (fn [ys] (into (vec (mapcat (fn [i f c] [(file i) (assoc f :name "f") (assoc c :name "f.cold")]) (range) fs cs)) (remove #(or (hot? %) (cold? %)) ys))))
+        ;; (a row like the one before it is not written)
+        rows (into {} (orc/rows joined)) moved? (fn [ys] (let [size (long (:size (first ys))) rs (rows (:shndx (first ys))) of (filterv #(< (long (first %)) size) rs)]
+                                                           (and (> (count of) 1)
+                                                                (= rs (conj (reduce (fn [t [o r]] (if (= r (peek (peek t))) t (conj t [o r]))) [] (for [i (range n) [o r] of] [(+ (* (long i) size) (long o)) r])) (peek rs))))))
+        code (nth (:sections ob) (:shndx (first fs))) starts (map :value fs) one (#'ot/code-of code []) parts (#'ot/code-of code starts)
+        ok [(= n (count fs) (count cs)) (moved? fs) (moved? cs) (= n (quot (count (:branches one)) 2)) (= one parts) (= one (#'ot/code-of code (map inc starts)))
+            ;; and one of them that returns with a frame left is found
+            (let [y (nth fs 201) spoilt (aclone ^bytes (:data code)) _ (aset-byte spoilt (+ (long (:value y)) (long (:size y)) -2) (unchecked-byte 0x90))]
+              (= "a return at f+0x" (try (orc/rows (assoc-in joined [:sections (:shndx y) :data] spoilt)) "" (catch arbace.lang.ExceptionInfo e (second (re-find #"(a return at f\+0x)[0-9a-f]+ with a frame" (.getMessage e)))))))]]
+    (println (str (if (every? true? ok) "repr-asm limits: " "FAIL: limits objtool: ") "a joined object's functions of one name, the code read in parts: " (count (filter true? ok)) " of " (count ok)))
+    (every? true? ok)))
+
+(defn- names-rules
+  "names.s, names32.s and fields.s without a rule of names that other objects may see (kernel-obj-read-1226; the common ones are held for AArch64 too, asm.gas-arm64-check),
+  grow.s without the rule of a jump over an alignment (khost-1226): each differs."
+  [root]
+  (let [rec (:objects (read-string (slurp (str root "/test/asm/gas/objects.edn"))))
+        named ['arbace.asm.obj 'named-number (fn [_ _ _] nil) "a number asked for by its name"] own ['arbace.asm.obj 'own-name? (fn [s] (:temp @s)) "a name of .L that nothing defines"]
+        cases [["names" named] ["names" own] ["names32" named] ["names32" own] ["fields" named] ["fields" ['arbace.asm.amd64.obj 'of-later? (fn [_ _] false) "a call before its name's number"]]
+               ["arguments" ['arbace.asm.obj 'scrubbed (fn [t] t) "a call's blanks as gas's reader leaves them"]] ["filled" ['arbace.asm.obj 'fill-entries! (fn [_ _] nil) "a merged section's last entry filled"]]
+               ["grow" ['arbace.asm.obj '*still-over-aligns* false "a jump over an alignment grows by where its target stood"]]
+               ["code16gcc" ['arbace.asm.amd64.asm '*near-strings* false "a string instruction's 16-bit addresses"]]
+               ["code16gcc" ['arbace.asm.amd64.obj '*sixteen* #{} "a jump through memory left at 16 bits"]]
+               ["code16gcc" ['arbace.asm.amd64.obj 'data32 (fn [_ _ r] r) "data32 before what asks for none"]]]
+        missed (vec (for [[n [nms f by what]] cases
+                          :when (empty? (differences (rec n) (with-redefs-fn {(ns-resolve nms f) by} (fn [] (ours root "gas" n)))))] [n what]))]
+    (doseq [[n w] missed] (println (str "FAIL: control limits gas: " n ".s is as before without " w)))
+    (println (str "repr-asm limits: names other objects may see, jumps over an alignment, 16-bit code: " (- (count cases) (count missed)) " of " (count cases) " left out caught"))
+    (empty? missed)))
+
+(defn check [root]
+  (let [j (check-joined) l (command-lines root) r (refusals root) a (check-dir root "gas" "GNU as's" "symbols") b (check-dir root "objtool" "objtool's" "static-call") c (check-refused root) d (check-rules root) o (check-answers root) n (names-rules root) g (check-regions root)]
+    (and g a b c d o r j l n)))
+
+(defn- run-as
+  "The object the pinned as makes of the file, or nil when it refuses it (its words printed when `say?`)."
+  [as args in out say?]
+  (let [pr (.start (doto (ProcessBuilder. ^java.util.List (vec (concat [as] args ["-o" out in]))) (.redirectErrorStream true)))
+        said (slurp (.getInputStream pr))]
+    (when (and say? (seq said)) (print said))
+    (when (zero? (.waitFor pr)) (java.nio.file.Files/readAllBytes (.toPath (java.io.File. ^String out))))))
+
+(defn- run-objtool
+  "The object after the tool: its bytes; a refusal's words as the record when the tool ends otherwise."
+  [tool args f]
+  (let [pr (.start (doto (ProcessBuilder. ^java.util.List (vec (concat [tool] args [f]))) (.redirectErrorStream true))) said (slurp (.getInputStream pr))]
+    (when (seq said) (print said))
+    (when (zero? (.waitFor pr)) (java.nio.file.Files/readAllBytes (.toPath (java.io.File. ^String f))))))
+
+(defn record [root work as tool]
+  (let [dir (if tool "objtool" "gas")
+        sb (StringBuilder. (str ";; What " (if tool "the kernel's own objtool, 7.3.11's, makes of the objects GNU as 2.45.1 makes" "GNU as 2.45.1 (tools/gcc/gcc-apks.sha256) makes")
+                                " of this directory's files: written by bin/repr-asm gas-record, read by\n;; test/asm/gas_check.ae (its `shape`; eight or more equal bytes are BB*N).\n{:as \"GNU Binutils 2.45.1\"\n :objects {\n"))]
+    (doseq [n (names root dir)]
+      (let [f (str work "/" n ".o") b (run-as as (concat (options root dir n "gas") ["-I" (str root "/test/asm/" dir)]) (path root dir n) f true)
+            _ (when-not b (throw (ex-info (str n ".s: as refuses it") {})))
+            s (if-let [b (if tool (run-objtool tool (options root dir n "objtool") f) b)] (assoc (shape b) :file (when-not tool [(file-sum b false)])) (throw (ex-info (str n ".s: the tool refuses it") {})))]
+        (.append sb (str " " (pr-str n) " {" (when (:file s) (str ":file " (pr-str (:file s)) "\n  "))))
+        (doseq [k [:sections :relocs :symbols]]
+          (.append sb (str (if (= k :sections) "" "  ") k " [" (str/join "\n    " (map pr-str (k s))) "]" (if (= k :symbols) "}\n" "\n"))))))
+    (.append sb " }}\n")
+    (spit (str root "/test/asm/" dir "/objects.edn") (str sb))
+    (println (str "repr-asm gas-record: " (count (names root dir)) " objects recorded in test/asm/" dir))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the property note's facts
+
+(defn- operands
+  "Machine operands for the table's instruction: registers every mode has, (%rax) for memory, 1 for an immediate."
+  [t inst]
+  (let [{:keys [ops ties]} (get (:insns t) inst) ties (into {} ties)
+        pick (fn [^String c i]
+               (cond
+                 (re-find #"^(VR128X?|FR\d+X?)$" c) (str "XMM" (inc (long i)))
+                 (re-find #"^VK\d+" c) (str "K" (inc (mod (long i) 6)))
+                 (= c "RSTi") "ST4"
+                 (= c "GR32orGR64") "EBP"
+                 :else
+                 (let [rs (sort (remove #(re-find #"[89]|[12]\d|3[01]|[A-D]H|RIP|IZ|SP|DIL|SIL|BPL" %) (get (:classes t) (str "reg:" c))))]
+                     (when (seq rs) (nth rs (mod (inc (long i)) (count rs)))))))]
+    (loop [i 0 os ops out []]
+      (if (empty? os)
+        out
+        (let [[_ c n] (first os) n (long n)
+              v (cond (contains? ties i) [(nth out (get ties i))]
+                      (= n 5) [{:reg "RAX"} {:imm 1} {:reg (when-let [[_ k] (re-find #"^v([xyz])" c)] (str (str/upper-case k) "MM3"))} {:imm 0} {:reg nil}]
+                      (pick c i) [{:reg (pick c i)}]
+                      (re-find #"^(src|dst)idx" c) (if (= n 1) [{:reg (if (str/starts-with? c "s") "RSI" "RDI")}] [{:reg "RSI"} {:reg nil}])
+                      (= n 1) [{:imm 1}]
+                      (str/starts-with? c "offset") [{:imm 64} {:reg nil}]
+                      :else (vec (repeat n {:reg nil})))]
+          (recur (+ i n) (rest os) (into out v)))))))
+
+(defn- line-of [t inst]
+  (let [l (try (str/replace (str/trim (first (str/split-lines (p/print-inst inst (operands t inst) #{} 64)))) "\t" " ") (catch Throwable e nil))]
+    (when (seq l)
+      (str (when (and (or (= "EncEVEX" (:enc (get (:insns t) inst))) (re-find #"_EVEX|_NF|_ND" inst)) (not (re-find #"\{evex\}|\{nf\}" l)))
+             (if (re-find #"_NF" inst) "{nf} " "{evex} "))
+           l))))
+
+(defn- note-of
+  "[[ISA-1-USED FEATURE-2-USED] TEXT] of an object's note and its code, or nil."
+  [^bytes b]
+  (when b
+    (let [secs (:sections (elf/read-object b)) sec (fn [n] (first (filter #(= n (:name %)) secs))) ^bytes d (:data (sec ".note.gnu.property"))
+          w (fn [i] (reduce + (for [k (range 4)] (bit-shift-left (bit-and 255 (long (aget d (+ (long i) (long k))))) (* 8 (long k))))))
+          step (if (= 48 (alength d)) 16 12)]
+      [[(w 24) (w (+ 24 step))] (vec (:data (sec ".text")))])))
+
+(defn- measured
+  "What as notes for the line in `mode`: one whose mnemonic's size letter as does not take is asked without it, a conditional compare
+  without its {evex}, one the object's own code has not in the other's (`.code32` in a 64-bit object, `.code64` in a 32-bit one); a conversion also without its x or y, or with one, and :two when the same code is noted in two ways."
+  [work as mode [i line0]]
+  (let [ask (fn [l k] (let [f (str work "/n" i "." k)]
+                        (spit (str f ".s") (str l "\n"))
+                        (let [r (note-of (run-as as [mode] (str f ".s") (str f ".o") false))]
+                          (.delete (java.io.File. (str f ".s"))) (.delete (java.io.File. (str f ".o")))
+                          r)))
+        in-32 (str/replace line0 #"%r([abcd]x|[sd]i|bp)" "%e$1")
+        parts (fn [line] (or (re-matches #"((?:\{\w+\} )?[a-z0-9]*)([a-z0-9])( .*)?" line) ["" line "" ""]))
+        spelled (fn [code line]
+                  (let [[_ m c more] (parts line)]
+                    (when-let [r (or (ask (str code line) 0)
+                                     (when (#{"b" "w" "l" "q"} c) (ask (str code m more) 1))
+                                     (when-let [[_ l] (re-matches #"\{evex\} (c(?:cmp|test).*)" line)] (ask (str code l) 1)))]
+                      [r code line])))
+        [[fact text] code line] (or (if (= mode "--32") (or (spelled "" in-32) (spelled ".code64\n" line0)) (or (spelled "" line0) (spelled ".code32\n" in-32)))
+                                    [nil "" line0])
+        [_ m c more] (parts line)
+        others (when (and fact (re-find #"^(\{\w+\} )?vcvt" line))
+                 (map-indexed (fn [k l] (ask (str code l) (+ 2 (long k)))) (if (#{"x" "y"} c) [(str m more)] [(str m c "x" more) (str m c "y" more)])))]
+    (if (some (fn [[f t]] (and f (= t text) (not= f fact))) others) :two fact)))
+
+(defn- wrapped [ws]
+  (loop [ws ws l "" out []]
+    (cond (empty? ws) (str/join "\n   " (if (seq l) (conj out l) out))
+          (and (seq l) (> (+ (count l) 1 (count (first ws))) 146)) (recur ws "" (conj out l))
+          :else (recur (rest ws) (if (seq l) (str l " " (first ws)) (first ws)) out))))
+
+(defn note [root work as]
+  (binding [x/*t* (x/table) p/*t* (x/table)]
+    (let [t x/*t* insts (sort (keys (:insns t)))
+          ls (vec (keep-indexed (fn [i n] (when-let [l (line-of t n)] [n i l])) insts))
+          ask (fn [mode] (doall (mapcat (fn [part] (doall (pmap (fn [[n i l]] [n (measured work as mode [i l])]) part))) (partition-all 512 ls))))
+          m64 (into {} (ask "--64")) m32 (into {} (ask "--32"))
+          by (reduce (fn [m [n _ _]] (let [v [(m64 n) (m32 n)]] (if (some some? v) (update m (xobj/note-key n) (fnil conj #{}) v) m))) (sorted-map) ls)
+          facts (into (sorted-map) (for [[k fs] by :when (and (= 1 (count fs)) (not-any? #{:two} (first fs)))] [k (first fs)]))
+          two (for [[k fs] by :when (not (facts k))] k)
+          groups (reduce (fn [m [k f]] (update m (pr-str f) (fnil conj []) k)) (sorted-map) facts)
+          measured? (fn [n] (or (m64 n) (m32 n)))
+          wrong (for [[mode m i386?] [["--64" m64 false] ["--32" m32 true]] [n v] m :when (and (vector? v) (facts (xobj/note-key n))) :let [g (xobj/insn-note facts n i386?)] :when (not= g v)]
+                  (str mode " " n ": as " v ", ours " g))]
+      (spit (str root "/asm/amd64/gas-note.edn")
+            (str ";; What GNU as 2.45.1 notes in .note.gnu.property for an instruction: [64-BIT-OBJECT'S 32-BIT-OBJECT'S], each [ISA-1-USED\n"
+                 ";; FEATURE-2-USED] or nil where as takes the instruction in neither code, and the instructions' keys, MNEMONIC[.ENCODING-REGISTERS]\n"
+                 ";; (arbace.asm.amd64.obj/note-key): v VEX, e EVEX, o XOP, then z y x m t s k for a ZMM, YMM, XMM, MMX, tile, x87 or mask register.\n"
+                 ";; Measured by bin/repr-asm gas-note (test/asm/gas_check.ae), an object an instruction of table.edn and mode; one that as\n"
+                 ";; refused, or noted in two ways under one key, is not here and is refused by its name in an object --gas writes. :two those keys.\n"
+                 "{:as \"GNU Binutils 2.45.1\"\n :two \"" (wrapped two) "\"\n :note {\n"
+                 (str/join (for [[f ks] groups] (str "  " f "\n  \"" (wrapped (sort ks)) "\"\n")))
+                 "}}\n"))
+      (doseq [l (take 40 wrong)] (println "FAIL: gas-note:" l))
+      (println (str "repr-asm gas-note: " (count facts) " keys, " (count two) " noted in two ways, " (count (remove measured? insts)) " of " (count insts)
+                    " instructions not measured; insn-note differs from as in " (count wrong) " of " (count (filter vector? (concat (vals m64) (vals m32))))))
+      (empty? wrong))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the padding of code
+
+(def ^:private largest 4095)
+
+(defn- pad-answers
+  "What as pads each length 1 to `largest` with, in the object and code asked for, after an instruction or after a byte of data: a vector
+  of byte arrays, the length's at its index."
+  [work as [object mode] data?]
+  (let [size (inc (long largest)) f (str work "/pad")]
+    (into [nil]
+          (mapcat (fn [ns]
+                    (spit (str f ".s") (str ".text\n.code" mode "\n"
+                                            (str/join (for [n ns] (str ".fill " (- size (long n) 1) ",1,0xcc\n" (if data? ".byte 0xcc" "int3") "\n.balign " size "\n")))))
+                    (let [b (or (run-as as [(str "--" object)] (str f ".s") (str f ".o") true) (throw (ex-info "as refuses the paddings" {})))
+                          ^bytes d (:data (first (filter #(= ".text" (:name %)) (:sections (elf/read-object b)))))]
+                      (doall (map-indexed (fn [i n] (let [to (* size (inc (long i)))] (java.util.Arrays/copyOfRange d (int (- to (long n))) (int to)))) ns))))
+                  (partition-all 256 (range 1 size))))))
+
+(defn- unsigned [^bytes b] (mapv #(bit-and 255 (long %)) b))
+(defn- said-by? [row ^bytes b] (= (xobj/pad-of row (alength b)) (unsigned b)))
+
+(defn- pad-row
+  "The answers as a row of gas-pad.edn, found in them: :fill the answers up to the first length whose next two rounds are the ones before it
+  with it behind; :jump, from the first length the row so far does not say, the opcode and size of a distance that say it and what follows."
+  [answers]
+  (let [n (count answers) at (fn [i] (unsigned (answers i)))
+        longest (first (filter (fn [p] (every? (fn [k] (= (at (+ (long p) (long k))) (into (at k) (at p)))) (range 1 (inc (long p))))) (range 1 64)))]
+    (loop [row {:fill (mapv at (range 1 (inc (long longest)))) :jump []} from 1]
+      (if-let [k (first (filter #(not (said-by? row (answers %))) (range from n)))]
+        (let [b (at k)
+              next-row (first (for [ops [1 2] size [1 2 4] :let [r (update row :jump conj [k (subvec b 0 ops) size])] :when (every? #(said-by? r (answers %)) (range k (min n (+ (long k) 8))))] r))]
+          (recur (or next-row (throw (ex-info (str "a padding of " k " bytes follows no row: " b) {}))) k))
+        row))))
+
+(defn pad [root work as]
+  (let [hex2 (fn [bs] (str/join (map #(format "%02x" %) bs)))
+        cases (for [object [64 32] mode [64 32 16]] [object mode])
+        found (vec (for [c cases]
+                     (let [insn (pad-answers work as c false) data (pad-answers work as c true) row (pad-row insn)
+                           lead (unsigned (data 1))]
+                       (doseq [n (range 2 (count data))]
+                         (when-not (= (unsigned (data n)) (into lead (unsigned (insn (dec (long n))))))
+                           (throw (ex-info (str "after data " c " " n " bytes are not one byte and then code's") {}))))
+                       (println (str "repr-asm gas-pad: a " (first c) "-bit object's " (second c) "-bit code: " (dec (count insn)) " lengths after an instruction, as many after data, as the row says"))
+                       [c lead row])))
+        leads (distinct (map second found)) _ (when (next leads) (throw (ex-info "after data the cases differ" {})))
+        rows (reduce (fn [m [[object mode] _ row]] (update m row (fnil conj []) (str object "/" mode))) {} found)]
+    (spit (str root "/asm/amd64/gas-pad.edn")
+          (str ";; What GNU as 2.45.1 pads code with (.balign N): :pads by OBJECT/CODE, the bits of each: :fill the bytes of each length to the longest\n"
+               ";; that is not a shorter one with another behind it, :jump [FROM OPCODE SIZE]: from that length on a jump of that opcode, its distance of\n"
+               ";; SIZE bytes, over the rest, which is filled (arbace.asm.amd64.obj/pad-of). After data :after-data stands first. Measured and written by\n"
+               ";; bin/repr-asm gas-pad (test/asm/gas_check.ae): every length from 1 to :largest in each case, with no -march and no -mtune.\n"
+               "{:as \"GNU Binutils 2.45.1\"\n :largest " largest "\n :after-data " (pr-str (hex2 (first leads))) "\n :pads {\n"
+               (str/join (for [[row ks] rows] (str "  " (pr-str (str/join " " ks)) "\n  {:fill [" (str/join "\n          " (map #(pr-str (hex2 %)) (:fill row))) "]\n   :jump ["
+                                                   (str/join " " (for [[n op size] (:jump row)] (pr-str [n (hex2 op) size]))) "]}\n")))
+               "}}\n"))
+    true))
+
+(defn -main [cmd root work & [as tool]]
+  (let [ok (case cmd "check" (check root) "record" (do (record root work as (when (seq tool) tool)) true) "note" (note root work as) "pad" (pad root work as))]
+    (shutdown-agents)
+    (System/exit (if ok 0 1))))

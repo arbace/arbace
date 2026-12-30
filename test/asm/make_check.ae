@@ -1,0 +1,86 @@
+(ns asm.make-check
+  "bin/repr-asm make-check (khost-1226; doc/core/KERNEL-HOST-SURVEY.md §6): arbace.asm.makefile's values of a makefile of our own (test/asm/makefile/) and the texts arbace.asm.made makes
+  of its recipes, against what GNU make 4.4.1 and its shell said (want.txt, by --record); what must be refused by name (refused.txt); and changes to the makefile that must be seen. And arbace.asm.kunits' list of a small tree's units (test/asm/kunits/, want.txt by
+  hand), with two of its rules changed."
+  (:require [arbace.string :as str]
+            [arbace.asm.kunits :as kunits]
+            [arbace.asm.makefile :as makefile]
+            [arbace.asm.made :as made]))
+
+(def ^:private answers "What the shell says to the lines part/odd.mk gives it." {"printf ' three\\npots  \\n\\n'" " three\npots  \n\n" "printf '  two\\n pots \\n\\n'" "  two\n pots \n\n" "echo '$(void)$$'" "$(void)$$\n" "echo by the shell" "by the shell\n"})
+
+(defn- state [dir text]
+  (let [f (fn [p] (java.io.File. (str dir "/" p))) read (fn [p] (when (.isFile ^java.io.File (f p)) (slurp (f p))))
+        m (makefile/state {"fixed" "command"} {:read read :there? #(.isFile ^java.io.File (f %)) :shell #(or (answers %) (makefile/refuse :shell %))
+                                                   :files #(if-let [[_ d end] (re-matches #"(\w+/)\*(.*)" %)] (for [n (sort (.list ^java.io.File (f d))) :when (str/ends-with? n end)] (str d n)) (when (.exists ^java.io.File (f %)) [%]))})]
+    (makefile/run-lines m (str/split-lines text)) m))
+
+(defn- said [dir text]
+  (let [m (state dir text) w (fn [v] (remove str/blank? (str/split (makefile/expand m (str "$(" v ")")) #"\s+")))]
+    (str (str/join (for [v (w "show")] (str v "=" (makefile/expand m (str "$(" v ")")) "\n")))
+         (str/join (for [t (w "texts") :let [{:keys [recipe auto]} (makefile/rule m t) m (atom (merge @m (first (makefile/specific m t nil))))]] (str "== " t "\n" (if recipe (made/text (makefile/expand m auto recipe) #(slurp (str dir "/" %))) "no rule\n")))))))
+
+(defn- refusal [f] (try (f) "nothing" (catch arbace.lang.ExceptionInfo e (name (or (:makefile/refused (ex-data e)) (:made/refused (ex-data e)) "?")))))
+
+(def ^:private mutants
+  [["base = three" "base = four"] ["obj-y += d.o" "obj-y := d.o"] ["now := $(base)" "now = $(base)"] ["  ifneq \"$(CONFIG_B)" "  ifeq \"$(CONFIG_B)"] ["ifndef CONFIG_C" "ifdef CONFIG_C"]
+   ["%.c,%.o" "%.h,%.o"] ["out/special-%.h: there/%.txt" "out/special-%.h: there/%.none"] ["$(wrap)" "$(again)"] ["\t\tp; \\\n" ""] ["\\(x*\\)" "(x*)"]])
+
+(def ^:private refusals "How many lines refused.txt has: one that is gone would be missed by nobody." 23)
+
+(def ^:private planted
+  ;; rules of arbace.asm.makefile's own changed, each to one easily taken for it: the rule, its words, what stands in their place
+  [["a word shorter than what stands before and behind `%` fits" "(>= (count w) (+ (count a) (count b)))" "(>= (count w) (max (count a) (count b)))"]
+   ["basename cuts at a dot in the directory" "(str/replace % #\"\\.[^./]*$\" \"\")" "(str/replace % #\"\\.[^.]*$\" \"\")"]
+   ["suffix of a dot in the directory" "(re-find #\"\\.[^./]*$\" %)" "(re-find #\"\\.[^.]*$\" %)"]
+   ["subst of nothing changes nothing" "(if (= a \"\") (str t b)" "(if (= a \"\") t"]
+   ["ifdef holds for a variable set to nothing" "(not= \"\" (str (:value (readable v))))" "(some? v)"]
+   ["a blank at a value's end nobody's in a condition" "(= (ex a) (ex b))" "(= (str/trimr (ex a)) (str/triml (ex b)))"]
+   ["a blank before the comma counts" "[(str/trimr a) (str/triml (str b))]" "[a (str b)]"]
+   ["an override as any other" "(or (:given v) (= \"override\" (:from v)))" "(:given v)"]
+   ["`override x ?=` holds what stands there" "(or (and (kept? old) (not over?)) (and old (= op \"?=\")))" "(and (kept? old) (not over?))"]
+   ["undefine takes every variable away" "(remove (fn [n] (kept? (% n))) ns)" "ns"]
+   ["the first of two recipes" "it (last (filter" "it (first (filter"]
+   ["the needs in the order of the lines" "(if (seq (:recipe x)) (concat ns acc) (concat acc ns))" "(concat acc ns)"]
+   ["the first of two like patterns" "(vec (remove #(= (same r) (same %)) acc))" "acc"]
+   ["a pattern without a recipe takes none away" "ps (filter #(and (not (:static %))" "ps (filter #(and (seq (:recipe %)) (not (:static %))"]
+   ["a stem of nothing" "(and s (not= s \"\"))" "s"]
+   ["a target's `?=` never counts" "(not (and (= op \"?=\") (or" "(not (and (= op \"?=\") (or true"]
+   ["a target's `?=` always counts" "(not (and (= op \"?=\") (or (get-in @m [:vars nm])" "(not (and (= op \"?=\") false (or (get-in @m [:vars nm])"]
+   ["`!=` an assignment of `x !`" "[\"!=\" \":::=\"" "[\":::=\""]
+   ["`:::=` as `:=`" "(now true #(str/replace % \"$\" \"$$\"))" "(now false identity)"]
+   ["`!=` without its last blank" "(if one? #\"\\n\\z\"" "(if false #\"\\n\\z\""]
+   ["a call's arguments cut again" "(done m auto o n as)" "(reference m auto o (str n \" \" (str/join \",\" as)))"]
+   ["foreach's variable not seen by eval" "(swap! m assoc :scope auto)" "nil"]
+   ["origin, value and flavor of the state's variables alone" "(if-let [[_ v] (find auto nm)] {:value v :from \"automatic\"} (get-in @m [:vars nm]))" "(get-in @m [:vars nm] (when-let [[_ v] (find auto nm)] {:value v}))"]
+   ["what the shell says trimmed" "(-> (str (sh c))" "(-> (str/trim (str (sh c)))"]
+   ["blanks of a pattern nobody's" "(patsubst p r %)" "(patsubst (str/trim p) r %)"]
+   ["a backslash before `%` as it stands" "(if (neg? (.indexOf p \"\\\\%\"))" "(if true"]
+   ["any backslash before `#` keeps it" "(if (odd? (count (re-find #\"\\\\*$\" (subs l 0 j))))" "(if (pos? (count (re-find #\"\\\\*$\" (subs l 0 j))))"]
+   ["a `#` in a recipe behind `;` a remark" "(str/triml (subs l (inc (long (first (at-top l 0 [\";\"]))))))" "(str/triml (subs r (inc (long j))))"]
+   ["a keyword before a dash a keyword" "undefine)(?:\\s+|$)" "undefine)\\b\\s*"]
+   ["what is needed among what only stands before" "(distinct (remove (set ws) after))" "after"]
+   ["no names found behind |" "(vec (mapcat glob (files after)))" "(vec (files after))"]
+   ["one target's override another's" "(or (:given old) (over k))" "(kept? old)"]])
+
+(defn -main [root]
+  (let [dir (str root "/test/asm/makefile") text (slurp (str dir "/Makefile")) want (slurp (str dir "/want.txt")) got (said dir text) bad (atom 0)
+        fail (fn [& xs] (swap! bad inc) (println "FAILED" (apply str xs)))]
+    (when (not= want got) (doseq [[a b] (map vector (str/split-lines want) (concat (str/split-lines got) (repeat nil))) :when (and (not= a b) (< (long @bad) 5))] (fail "make: " a "\n       ours: " b)) (when (zero? @bad) (fail "more lines than make's")))
+    (doseq [l (str/split-lines (slurp (str dir "/refused.txt"))) :let [[cls what] (str/split l #"\t") made? (str/starts-with? cls "text ") cls (str/replace cls "text " "")]]
+      (let [r (refusal #(if made? (made/text (makefile/expand (state dir "") what) (fn [f] (slurp (str dir "/" f)))) (makefile/expand (state dir what) "$(x)")))] (when (not= r cls) (fail what ": refused as " r ", not " cls))))
+    (doseq [[a b] mutants] (when-not (str/includes? text a) (fail "no " a)) (when (= want (try (said dir (str/replace-first text a b)) (catch arbace.lang.ExceptionInfo e nil))) (fail "the change of `" a "` to `" b "` isn't seen")))
+    (let [source (slurp (str root "/arbace/asm/makefile.ae")) same? #(= want (try (said dir text) (catch Throwable _ nil)))]
+      (when-not (= refusals (count (str/split-lines (slurp (str dir "/refused.txt"))))) (fail "refused.txt has not its " refusals " lines"))
+      ;; a planted fault is caught only where the rules as they are were right
+      (if-not (same?) (fail "the controls weren't asked")
+              (doseq [[what a b] planted]
+                (if (not= 2 (count (str/split source (re-pattern (java.util.regex.Pattern/quote a)) -1))) (fail "control: " what ": its words don't stand in the source once")
+                    (do (load-string (str/replace source a b)) (when (same?) (fail "control: " what ": not caught")) (load-string source)))))
+      (when-not (same?) (fail "the source loaded again answers otherwise")))
+    (let [tree (str root "/test/asm/kunits") list #(kunits/units (kunits/kernel tree "ours" (slurp (str tree "/auto.conf")))) want (str/split-lines (slurp (str tree "/want.txt"))) got (list)]
+      (when (not= got want) (fail "the units: " (str/join " " got)))
+      (doseq [[what v f] [["paths as they are written" #'kunits/plain (fn [_] identity)] ["no part of a value that can't be read said" #'makefile/holds? (fn [f] (fn [m k more] (if (str/includes? more "FLAGS") true (f m k more))))]]]
+        (when (= want (try (with-redefs-fn {v (f @v)} list) (catch arbace.lang.ExceptionInfo _ nil))) (fail "control: " what ": not caught"))))
+    (println (if (zero? @bad) (str "make-check: ok, " (count (str/split-lines want)) " lines as GNU make's, " (count (str/split-lines (slurp (str dir "/refused.txt")))) " refusals, " (+ 2 (count planted) (count mutants)) " mutants, the units of a small tree") (str "make-check: " @bad " failed")))
+    (flush) (System/exit (if (zero? @bad) 0 1))))

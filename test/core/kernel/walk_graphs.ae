@@ -1,0 +1,166 @@
+(ns core.kernel.walk-graphs
+  "bin/core-kernel c2r-walks [GRAPHS]: the search for a first value (arbace.kernel.c2r.sites, walked and held-once; doc/core/SPEC.md §15.83) on random graphs of questions, the answers that are kept and given again against none kept (C2R_FAULT walk-none): every answer and every memo the same;
+  and that each word of same-again?, and each thing that an answer given again hands on, is seen to matter: without it (FAULTS) some graph differs. A graph: {:tag :any? :stop? :asks [[HOW NODE STEPS] ..]} a node, HOW :on in the walk going on, :marked and :within so too (`answers`), or :held by a walk of its own. No unit is read.
+  Then the same of the readings that known-run keeps by the calls they came by (`ways`, SPEC §15.55), and of both together (`resets`): way-start and way-pass put memos back between two questions, and no kept answer may outlive that. Both once more with bounds so small that all that is kept is dropped again and again.
+  And that every dynamic var of sites, on which an answer may hang and which no memo's key names, is one that a kept answer is asked by, or is said not to be (`states`).
+  Two graphs stand by themselves, `provisional`: an answer is taken from the memo (walk-had) or found (walk-had-first) while the same question is still being asked further out, which writes another one over it later. Of the second kind is about one random graph in a hundred thousand."
+  (:require [arbace.kernel.c2r.sites :as sites]))
+
+(def ^:private faults ["walk-reading" "walk-around" "walk-step" "walk-cut" "walk-met" "walk-begun" "walk-begun-memo" "walk-met-memo" "walk-had" "walk-had-first" "walk-holding" "walk-deep" "walk-low" "walk-cut-said" "walk-met-said" "walk-begun-said"])
+(def ^:private ^:dynamic *most-work* "The nodes gone over in one graph; past it, by either way, the graph is not judged." 40000)
+(def ^:private walked @#'sites/walked)
+(def ^:private held-once @#'sites/held-once)
+(def ^:private walk-store @#'sites/walk-store)
+
+(defn- asker
+  "(GO C N SEEN), what the node N of NODES answers to the reading C, SEEN steps from the start; MOST the bounds of the tags, WORK the count of nodes gone over, SAID what an answer is of the node, C and what it was told.
+  (HOW :marked: by a reading made of this one, of the same memo, with a mark; :within: while something is being asked around it; :over: of the reading that C's function was called from, C itself where there is none.)"
+  [nodes most work said]
+  (fn go [c n seen]
+    (when (> (long (vswap! work inc)) (long *most-work*)) (throw (ex-info "past the bound on nodes" {::much true})))
+    (let [{:keys [any? stop? asks]} (nth nodes n)
+          out (loop [out [] asks asks]
+                (if-let [[how m d] (first asks)]
+                  (let [at (+ (long seen) (long d)) c (if (= how :over) (or (peek (:ups c)) c) c) tag (:tag (nth nodes m))
+                        x (case how
+                            (:on :marked :within :over)
+                            (let [c (if (= how :marked) (assoc c :busy #{m}) c) ask #(walked c tag m at (nth most tag) (fn [] (go c m at)))]
+                              (if (= how :within) (with-bindings {#'sites/*asking* (inc (long @#'sites/*asking*))} (ask)) (ask)))
+                            (held-once c [:held m] (constantly :maybe) #(walked c tag m 0 (nth most tag) (fn [] (go c m 0)))))
+                        out (conj out x)]
+                    (if (and stop? (some? x)) out (recur out (next asks))))
+                  out))]
+      (when-not (and any? (every? nil? out)) (said c n out)))))
+(defn- ask-held "The question of the node N, asked of the reading C by a walk of its own." [go nodes most c n]
+  (let [tag (:tag (nth nodes n))] (held-once c [:held n] (constantly :maybe) #(walked c tag n 0 (nth most tag) (fn [] (go c n 0))))))
+(defmacro ^:private unless-much "BODY's value, nil past *most-work*." [& body]
+  `(try ~@body (catch arbace.lang.ExceptionInfo e# (if (::much (ex-data e#)) nil (throw e#)))))
+
+(defn- answers "[ANSWERS MEMO WORK] of GRAPH asked with the rules OFF left out; nil past *most-work*." [{:keys [nodes most held asks]} off]
+  (let [work (volatile! 0) c {:memo (atom {}) :prog {:off off :walks (walk-store) :most-held held}}
+        ;; (a node's answer has the mark and what is asked around it in it)
+        go (asker nodes most work (fn [c n out] [n (hash [out (:busy c) @#'sites/*asking*])]))]
+    (unless-much (let [a (mapv #(ask-held go nodes most c %) asks)] [a @(:memo c) @work]))))
+
+(defn- graph "A random graph of R. (Every node a long: a java.util.HashMap, walk-store's, tells an Integer from a Long of the same number, and a memo doesn't.)" [^java.util.Random r]
+  (let [below (fn [k] (long (.nextInt r (int k)))) n (+ 2 (long (below 8))) pick (fn [xs] (nth xs (below (count xs)))) p (pick [0.0 0.15 0.3 0.5]) m (pick [2 3 4 5 8 23]) ring? (< (.nextDouble r) 0.4) odd? (< (.nextDouble r) 0.3)]
+    {:nodes (vec (for [i (range n)]
+                   (let [stop (pick [nil nil :stop :any]) asks (vec (repeatedly (pick [0 1 1 2 2 3]) #(vector (if (< (.nextDouble r) (double p)) :held (if (and odd? (zero? (.nextInt r 6))) (pick [:marked :within]) :on)) (below n) (pick [1 1 1 2 0]))))]
+                     {:tag (if (< (.nextDouble r) 0.3) 1 0) :stop? (some? stop) :any? (= :any stop)
+                      :asks (if ring? (let [k (below (inc (count asks)))] (vec (concat (take k asks) [[:on (rem (inc (long i)) n) 1]] (drop k asks)))) asks)})))
+     :most [m (inc (long m))] :held (pick [2 3 6]) :asks (vec (repeatedly 6 #(below n)))}))
+
+(def ^:private provisional "{FAULT GRAPH}: the graphs whose answer is of a question that another answer is written for later."
+  {"walk-had" {:nodes [{:tag 1 :stop? true :any? false :asks [[:on 1 1] [:on 3 1] [:held 3 1]]} {:tag 0 :stop? false :any? false :asks [[:on 1 1] [:on 3 1] [:on 0 1] [:on 2 1]]} {:tag 0 :stop? false :any? false :asks [[:on 3 1] [:on 5 1]]} {:tag 1 :stop? true :any? false :asks [[:on 1 1] [:on 4 1]]} {:tag 1 :stop? false :any? false :asks [[:on 3 0] [:held 4 1] [:on 1 1] [:on 5 1]]} {:tag 0 :stop? false :any? false :asks [[:on 0 1] [:on 1 1]]}]
+   :most [8 9] :held 6 :asks [5 0 4 4 4 4]}
+   "walk-had-first" {:nodes [{:tag 1 :stop? true :any? true :asks [[:on 6 1] [:held 0 1] [:on 1 1] [:held 2 0]]} {:tag 0 :stop? false :any? false :asks [[:on 0 1] [:on 5 1] [:on 2 1]]} {:tag 0 :stop? false :any? false :asks [[:on 1 2] [:held 1 1] [:on 3 1] [:on 2 2]]} {:tag 0 :stop? false :any? false :asks [[:on 2 1] [:on 4 1]]} {:tag 0 :stop? true :any? false :asks [[:on 0 1] [:on 6 2] [:on 5 1]]} {:tag 0 :stop? false :any? false :asks [[:held 2 2] [:on 6 1] [:held 4 1]]} {:tag 1 :stop? true :any? false :asks [[:on 1 1] [:on 0 1] [:on 5 0]]}] :most [8 9] :held 6 :asks [2 4 5 3 5 0]}})
+
+(defn- same-hash? "Whether the hash of what a program keeps of its walks stays what it was when they have kept answers: a question may hold a reading, so its program, so these. (A map keeps its own hash once asked: a new one each time.)" []
+  (let [store (walk-store) of #(hash (if (map? store) (into {} store) store)) h (of) c {:memo (atom {}) :prog {:walks store}}]
+    (held-once c [:held 0] (constantly nil) #(walked c 0 1 0 8 (fn [] (walked c 0 2 1 8 (fn [] (walked c 0 1 2 8 (constantly nil)))))))
+    (and (pos? (aget ^longs (:size (if (map? store) store @store)) 0)) (= h (of)))))
+
+(def ^:private way-faults ["ways-memo" "ways-work" "ways-program" "ways-call" "ways-each"])
+(def ^:private way-start @#'sites/way-start)
+(def ^:private way-pass @#'sites/way-pass)
+(def ^:private set-apart @#'sites/set-apart)
+(defn- ask! "What the reading C answers to K: from its memo, or by its function, its program, its arguments and how much stands in the memo by now, which is one piece of work." [c k]
+  (let [m @(:memo c)] (if-let [e (find m k)] (val e) (let [^longs w (:work (:prog c)) v [k (count m) (:salt (:prog c)) (:name (:f c)) (:env c)]] (aset w 0 (inc (aget w 0))) (swap! (:memo c) assoc k v) v))))
+(defn- asks! "Some questions, by the number SEED, of the reading C and of those that its function was called from." [c seed]
+  (let [r (java.util.Random. (long seed)) all (conj (:ups c) c)] (vec (repeatedly (.nextInt r 4) #(ask! (nth all (.nextInt r (count all))) (.nextInt r 5))))))
+(defn- chains-said "[ANSWERS WORK] of CHAINS, [PROGRAM [[CALL FUNCTION] ..]] each, read one after the other with the rules OFF left out: before each call something is asked of the reading that makes it, by the call alone (as in known-run: call-env, behind and outline ask nothing of the rest of the chain), then the function's is made and gone over." [chains off]
+  (let [prog {:off off :ways (atom {}) :known (atom {}) :work (long-array 1)} progs [(assoc prog :salt 0) (assoc prog :salt 1)]]
+    (with-redefs [sites/pass (fn [c] (asks! c (:seed c)))]
+      ;; (behind the call 1 the rest of the chain is gone over once more with another argument, as known-run's `each` does)
+      (let [down (fn down [c links out]
+                   (if-let [[[id g] & more] (seq links)]
+                     (let [asked (asks! c (+ 1000 (* 31 (long id))))
+                           [c2 p] (way-pass c id g #(hash-map :prog (:prog c) :f {:name g} :memo (atom {}) :env (:env c) :ups (conj (:ups c) c) :seed (+ (long id) (* 10 (count g)) (* 100 (count (:ups c))))))
+                           out (down c2 more (conj out asked p))]
+                       (if (and (= 1 (long id)) (seq more)) (let [c3 (assoc (set-apart c2) :env (inc (long (or (:env c2) 0))))] (down c3 more (conj out (asks! c3 11)))) out))
+                     (conj out (asks! c 5))))
+            said (mapv (fn [[n links]] (down (way-start (nth progs n) {:prog (nth progs n) :f {:name "root"} :memo (atom {}) :ups [] :seed 7}) links [])) chains)]
+        [said (aget ^longs (:work prog) 0)]))))
+(defn- ways "The readings that known-run keeps by the calls they came by (way-start, way-pass), on random chains of calls, some through a pointer that leads to three functions, against none kept (C2R_FAULT ways-none): the answers and the count of work the same, also where few are kept at once; and each fault seen. The number of what failed." [want]
+  (let [cases (for [i (range want)]
+                (let [r (java.util.Random. (* 104729 (inc (long i)))) link (fn [] (let [id (.nextInt r 3)] [id (if (= 2 id) (nth ["f" "gg" "hhh"] (.nextInt r 3)) "f")]))]
+                  (vec (repeatedly (+ 2 (.nextInt r 8)) (fn [] [(if (zero? (.nextInt r 3)) 1 0) (vec (repeatedly (.nextInt r 5) link))])))))
+        wrong (atom 0) few (atom 0) seen (atom {})]
+    (doseq [cs cases :let [want (chains-said cs #{"ways-none"})]]
+      (when-not (= want (chains-said cs #{})) (swap! wrong inc))
+      (when-not (= want (with-redefs [sites/max-ways 3] (chains-said cs #{}))) (swap! few inc))
+      (doseq [f way-faults :when (not= want (chains-said cs #{f}))] (swap! seen update f (fnil inc 0))))
+    (let [ok? (= 0 @wrong @few)]
+      (println (str (if ok? "   ok   " "   FAIL ") want " times some chains of calls: " @wrong " with another answer or count of work, " @few " where three readings are kept at once"))
+      (doseq [f way-faults] (println (str (if (get @seen f) "   ok   " "   FAIL ") "with " f ": " (get @seen f 0) " differ")))
+      (+ (if ok? 0 1) (count (remove #(get @seen %) way-faults))))))
+
+(defn- over "GRAPH with some of its questions asked of the reading that a call comes from." [^java.util.Random r g]
+  (update g :nodes (partial mapv (fn [n] (update n :asks (partial mapv (fn [[how m d]] [(if (and (= :on how) (zero? (.nextInt r 4))) :over how) m d])))))))
+(defn- resets-said
+  "What GRAPH's nodes answer along CHAINS, [PROGRAM [[CALL FUNCTION] ..]] each, with the rules OFF left out, one after the other; nil past *most-work*. Its meta: :work, the nodes gone over, :kept, the readings kept at the end. The readings are way-start's and way-pass's, so between two questions a memo may be put back."
+  [{:keys [nodes most held]} chains off]
+  (let [work (volatile! 0) go (asker nodes most work (fn [c n out] [n (hash [out (:busy c) (:name (:f c)) @#'sites/*asking*])]))
+        prog {:off off :walks (walk-store) :most-held held :ways (atom {}) :known (atom {}) :work (long-array 1)} progs [(assoc prog :salt 0) (assoc prog :salt 1)]
+        ;; (some questions, by the number SEED, of the reading C and of those that its function was called from)
+        some-asked (fn [c seed] (let [r (java.util.Random. (long seed)) all (conj (:ups c) c)]
+                                  (vec (repeatedly (.nextInt r 4) #(let [n (long (.nextInt r (count nodes)))] (ask-held go nodes most (nth all (.nextInt r (count all))) n))))))]
+    (with-redefs [sites/pass (fn [c] (some-asked c (:seed c)))]
+      (unless-much
+        (#(with-meta % {:work @work :kept (:n @(:ways prog) 0)})
+         (vec (mapcat (fn [[n links]]
+                       (loop [c (way-start (nth progs n) {:prog (nth progs n) :f {:name "root"} :memo (atom {}) :ups [] :seed 7}) links links out []]
+                         (if-let [[[id g] & more] (seq links)]
+                           (let [asked (some-asked c (+ 1000 (* 31 (long id))))
+                                 [c2 p] (way-pass c id g #(hash-map :prog (:prog c) :f {:name g} :memo (atom {}) :ups (conj (:ups c) c) :seed (+ (long id) (* 10 (count g)) (* 100 (count (:ups c))))))]
+                             (recur c2 more (into (into out asked) p)))
+                           (into out (some-asked c 5))))) chains)))))))
+(def ^:private few-kept "The leaning answers and the readings that are kept at once where the bounds are tried: `resets` sees that both are reached." [3 4])
+(defn- resets "The kept answers and the kept readings together (resets-said) on WANT random graphs and chains, against neither: every answer the same, also with few-kept; and seen to differ where a kept answer outlives a memo that is put back (C2R_FAULT ways-kept). The number of what failed." [want]
+  (let [n (atom 0) wrong (atom 0) few (atom 0) seen (atom 0) work (atom [0 0]) most-ways (atom 0)]
+    (dotimes [i want]
+      (let [r (java.util.Random. (* 15485863 (inc (long i)))) g (over r (graph r)) link (fn [] (let [id (.nextInt r 3)] [id (if (= 2 id) (nth ["f" "gg" "hhh"] (.nextInt r 3)) "f")]))
+            cs (vec (repeatedly (+ 2 (.nextInt r 6)) (fn [] [(if (zero? (.nextInt r 4)) 1 0) (vec (repeatedly (.nextInt r 4) link))])))]
+        (when-let [said (binding [*most-work* 4000] (resets-said g cs #{"walk-none" "ways-none"}))]
+          (swap! n inc)
+          (let [all (resets-said g cs #{}) less (with-redefs [sites/max-leaning (first few-kept)] (resets-said g cs #{})) both (with-redefs [sites/max-leaning (first few-kept) sites/max-ways (second few-kept)] (resets-said g cs #{}))]
+            (when (not= said all) (swap! wrong inc)) (when-not (= said less both) (swap! few inc))
+            (swap! work (partial mapv + [(or (:work (meta all)) 0) (or (:work (meta less)) 0)])) (swap! most-ways max (or (:kept (meta all)) 0)))
+          (when (and (< (long @seen) 3) (not= said (resets-said g cs #{"ways-kept"}))) (swap! seen inc)))))
+    (let [ok? (and (pos? (long @n)) (= 0 @wrong @few)) [w0 w1] @work reached? (and (< (long w0) (long w1)) (> (long @most-ways) (long (second few-kept))))]
+      (println (str (if ok? "   ok   " "   FAIL ") @n " graphs with memos put back between the questions: " @wrong " with another answer, " @few " where few are kept at once"))
+      (println (str (if (pos? (long @seen)) "   ok   " "   FAIL ") "with ways-kept: " @seen " differ" (if (< (long @seen) 3) "" ", not asked further")))
+      (println (str (if reached? "   ok   " "   FAIL ") "both small bounds are reached: " w0 " nodes gone over, " w1 " with " (first few-kept) " answers kept; " @most-ways " readings kept at most, against " (second few-kept)))
+      (+ (if ok? 0 1) (if (pos? (long @seen)) 0 1) (if reached? 0 1)))))
+
+(def ^:private not-hung-on "{NAME WHY}: the dynamic vars of sites that a kept answer need not be asked by, a reason each."
+  {"*walk*" "what is begun in it is the answer's own :met, :begun and :had, which same-again? asks for one by one"
+   "*holding*" "an answer that asked for a place being held says so (:lent), and is then given only where the same are held"})
+(defn- unsaid-states "The dynamic vars of sites that are neither in under-way, asked with each of them bound to a value of its own, nor in not-hung-on; and those said twice, or in not-hung-on and no more there." []
+  (let [vars (into {} (filter (fn [[_ v]] (.isDynamic ^arbace.lang.Var v))) (ns-interns 'arbace.kernel.c2r.sites))
+        asked? (fn [v] (let [own (Object.)] (boolean (with-bindings {v own} (some #(identical? own %) (@#'sites/under-way))))))]
+    (into (vec (sort (for [[n v] vars :when (= (asked? v) (contains? not-hung-on (str n)))] (str n)))) (sort (remove #(contains? vars (symbol %)) (keys not-hung-on))))))
+(defn- states "The number of what failed: unsaid-states says none, and it says one more that is planted, and one that under-way leaves out." []
+  (let [ok? (fn [ok s] (println (str (if ok "   ok   " "   FAIL ") s)) (if ok 0 1)) none (unsaid-states) under-way @#'sites/under-way
+        planted (try (.setDynamic ^arbace.lang.Var (intern 'arbace.kernel.c2r.sites '*planted* 0)) (unsaid-states) (finally (ns-unmap 'arbace.kernel.c2r.sites '*planted*)))
+        left (with-redefs [sites/under-way (fn [] (vec (rest (under-way))))] (unsaid-states))]
+    (+ (long (ok? (empty? none) (str "the dynamic vars of sites that nothing is said of, kept answers being given: " (if (seq none) (pr-str none) "none"))))
+       (long (ok? (= ["*planted*"] planted) (str "one planted: " (pr-str planted)))) (long (ok? (= 1 (count left)) (str "one left out of under-way: " (pr-str left)))))))
+
+(defn -main [& [graphs]]
+  (let [want (Long/parseLong (or graphs "60000")) seen (atom {}) n (atom 0) skipped (atom 0) wrong (atom 0) saved (long-array 2)
+        judge (fn [g fs] (when-let [[a m w] (answers g #{"walk-none"})]
+                           (let [differs? (fn [off] (let [x (answers g off)] (not (and x (= a (first x)) (= m (second x)))))) [_ _ w2] (answers g #{}) few? (let [x (with-redefs [sites/max-leaning 2] (answers g #{}))] (not (and x (= a (first x)) (= m (second x)))))]
+                             (aset saved 0 (+ (aget saved 0) (long w))) (aset saved 1 (+ (aget saved 1) (long (or w2 0))))
+                             [(or few? (differs? #{})) (filterv #(differs? #{%}) fs)])))
+        bad0 (reduce + (for [[f g] provisional :let [[bad fs] (judge g [f]) ok? (and (false? bad) (= [f] fs))]] (do (println (str (if ok? "   ok   " "   FAIL ") "a provisional answer: kept and none kept alike, and not so without " f)) (if ok? 0 1))))
+        bad0 (let [ok? (same-hash?)] (println (str (if ok? "   ok   " "   FAIL ") "a program's hash is not of what its walks keep")) (if ok? bad0 (inc (long bad0))))
+        bad0 (+ (long bad0) (long (ways (max 200 (quot want 20)))) (long (resets (max 200 (quot want 14)))) (long (states)))]
+    (dotimes [i want]
+      (let [g (graph (java.util.Random. (* 7919 (long i)))) [bad fs] (or (judge g (filterv #(< (long (get @seen % 0)) 3) faults)) [:skip])]
+        (cond (= :skip bad) (swap! skipped inc)
+              :else (do (swap! n inc) (when bad (swap! wrong inc) (when (<= (long @wrong) 3) (println (str "   FAIL graph " i ": " (pr-str g))))) (doseq [f fs] (swap! seen update f (fnil inc 0)))))))
+    (println (str (if (zero? (long @wrong)) "   ok   " "   FAIL ") @n " graphs, " @wrong " with another answer or memo; " (aget saved 0) " nodes gone over with none kept, " (aget saved 1) " so; " @skipped " past the bound"))
+    (doseq [f faults] (println (str (if (or (pos? (long (get @seen f 0))) (contains? provisional f)) "   ok   " "   FAIL ") "without " f ": " (get @seen f 0) " graphs differ" (if (< (long (get @seen f 0)) 3) "" ", not asked further"))))
+    (let [bad (+ bad0 (if (zero? (long @wrong)) 0 1) (count (remove #(or (get @seen %) (contains? provisional %)) faults)))]
+      (println (str "core.kernel c2r-walks: " @n " graphs, " (+ (count faults) (count way-faults) 1) " faults, " bad " failed")) (shutdown-agents) (System/exit (if (zero? bad) 0 1)))))

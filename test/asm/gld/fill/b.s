@@ -1,0 +1,12 @@
+	.section .t1,"ax",@progbits
+	.balign 64
+	.byte 0xc3
+	.section .t2,"ax",@progbits
+	.balign 32
+	.byte 0xc3
+	.section .t3,"ax",@progbits
+	.balign 32
+	.byte 0xc3
+	.section .d1,"aw",@progbits
+	.balign 32
+	.byte 2

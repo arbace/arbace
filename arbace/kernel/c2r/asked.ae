@@ -1,0 +1,137 @@
+(ns arbace.kernel.c2r.asked
+  "The pointers of a unit whose number the unit asks about (doc/core/SPEC.md §15.43; KERNEL-RUST-RULES.md, rule 1): a pointer compared
+  with null or by order, taken for true or false, or converted to an integer. C under -fno-strict-overflow computes `&p->m` as p's number
+  plus m's offset, whatever p is; Rust's `&raw mut (*p).m` tells LLVM that p leads to an object, so that the sum is never null, and a list's
+  loop that ends when its container's member is null never ends. Where the address of a member reaches a question, c2r prints it by
+  wrapping_byte_add, and as the plain place elsewhere.
+
+  A value reaches a question through a conversion between pointers, a step, a local, an assignment used as a value, a conditional, a comma,
+  a statement expression,
+  a parameter of a function of the unit, and what such a function returns: the ways rustc's inliner takes; and through memory, where a load gives
+  whatever pointer to the same type the unit stores anywhere (LLVM gives a load the value of the store before it). Not followed: a pointer stored
+  as one type and read as another, one in a structure copied from another unit's, and one compared by == with another that is no constant.
+
+  The second question (twins, §15.45): two addresses compared by == or != that may be those of two objects defined elsewhere. rustc knows that two objects
+  have two addresses; the linker's script may give two names one (jiffies and jiffies_64, or a table's two ends). gcc compares them."
+  (:require [arbace.string :as str]
+            [arbace.kernel :as k]
+            [arbace.kernel.cfacts :as facts :refer [attrs regions results operands oname un]]))
+
+(defn- conj-in [m k v] (assoc m k (conj (get m k []) v)))
+
+(defn- callee "The name of the function a core.call names, or nil." [op]
+  (let [e (get-in (attrs op) [:c.sub [0] :entry])] (when (= :fn (:kind e)) (:name e))))
+
+(defn- pointee
+  "What a pointer of C type T leads to, by its record or its kind: the class of the places that hold one; nil of no pointer."
+  [t]
+  (let [t (un t)] (when (= :ptr (:k t)) (let [to (un (:to t))] (or (:rec to) (:k to))))))
+
+(defn asked
+  "What the unit of FORMS asks of its pointers: {:asked the values (operations' results) that reach a question, :twins {a comparison's result
+  the number of its operand to hide}}. FAULT: C2R_FAULT's test (asked-memory: no way through memory; asked-store: none through an assignment; asked-place: none through what
+  a statement expression ends in; twins: none)."
+  [forms fault?]
+  (let [w (vec (for [t forms x (facts/walk t)] x))
+        prod (into {} (for [[o] w r (results o)] [r o]))
+        ptr? (fn [t] (contains? #{:ptr :array} (:k (un t))))
+        ;; a constant beside a comparison: a literal through its conversions
+        lit? (fn [v] (loop [o (prod v)] (cond (nil? o) false (= "core.lit" (oname o)) true (= "num.conv" (oname o)) (recur (prod (first (operands o)))) :else false)))
+        fname (fn [o] (un (get (:c.data (attrs o)) 1)))
+        fn-of (fn [ps] (last (filter #(= "unit.defn" (oname %)) ps)))
+        ;; the locals' and parameters' places: the values put into each; a parameter's function and number
+        local (fn [v] (let [o (prod v)] (when (and o (= "place.ref" (oname o)) (seq (operands o))) (first (operands o)))))
+        puts (reduce (fn [m [o]] (case (oname o)
+                                   "place.init" (conj-in m (first (operands o)) (second (operands o)))
+                                   "flat.store" (if-let [l (local (first (operands o)))] (conj-in m l (second (operands o))) m)
+                                   m)) {} w)
+        params (into {} (for [[o] w :when (= "unit.defn" (oname o))
+                              [i q] (map-indexed vector (filter #(= "place.param" (oname %)) (map first (facts/walk o))))] [(first (results q)) [(str (fname o)) i]]))
+        calls (reduce (fn [m [o]] (if-let [f (and (= "core.call" (oname o)) (callee o))] (conj-in m f o) m)) {} w)
+        returns (reduce (fn [m [o ps]] (if (and (= "core.return" (oname o)) (seq (operands o)) (fn-of ps)) (conj-in m (str (fname (fn-of ps))) (first (operands o))) m)) {} w)
+        yields (reduce (fn [m [o ps]] (if (and (= "scf.yield" (oname o)) (seq (operands o)) (seq (results (last ps)))) (conj-in m (first (results (last ps))) (first (operands o))) m)) {} w)
+        ;; the values stored where others read them: in memory that is no local's, or a local's whose address is taken, by what they lead to
+        shared (set (keep (fn [[o]] (when (#{"flat.addr" "flat.decay"} (oname o)) (loop [v (first (operands o))] (or (local v) (when-let [q (prod v)] (when (#{"place.member" "place.index"} (oname q)) (recur (first (operands q))))))))) w))
+        apart? (fn [v] (let [l (local v)] (and l (not (shared l)))))
+        stored (if (fault? "asked-memory") {}
+                 (reduce (fn [m [o]] (let [xs (operands o)
+                                           put (fn [m v] (if-let [k (and v (pointee (:c.type (attrs (or (prod v) o)))))] (conj-in m k v) m))]
+                                       (case (oname o)
+                                         "flat.store" (if (apart? (first xs)) m (put m (second xs)))
+                                         "place.init" (if (shared (first xs)) (put m (second xs)) m)
+                                         ("core.init-list" "place.compound-lit") (reduce put m xs)
+                                         m))) {} w))
+        seeds (mapcat (fn [[o ps]]
+                        (let [xs (operands o)]
+                          (case (oname o)
+                            ("num.not" "scf.and" "scf.or" "scf.elvis") [(first xs)]
+                            "scf.if" [(first xs)]
+                            "scf.yield" (when (and (seq xs) (seq ps) (str/starts-with? (oname (last ps)) "scf.")
+                                                   (or (empty? (results (last ps))) (#{"scf.and" "scf.or"} (oname (last ps))))) [(first xs)])
+                            "num.conv" (when-not (ptr? (:c.type (attrs o))) [(first xs)])
+                            "num.cmp" (if (#{'== '!=} (un (:c.head (attrs o))))
+                                        (let [[a b] xs] (concat (when (lit? b) [a]) (when (lit? a) [b])))
+                                        xs)
+                            nil))) w)
+        ;; the values a value is made of
+        ;; what the place P is read as, a pointer of C type T there
+        read (fn [p t mem?]
+               (let [l (local p)]
+                 (concat (when l (get puts l)) (when-let [[f i] (and l (params l))] (for [c (get calls f) :let [xs (operands c)] :when (< (long i) (count xs))] (nth xs i)))
+                         (when (and mem? (not (apart? p))) (when-let [k (pointee t)] [[:memory k]])))))
+        ;; what the region R of a statement expression ends in: its yield's, or in a declaration's scope, where cstruct yields nothing, the last
+        ;; statement's value (c2r's value-of-region)
+        tail (fn [r] (loop [r r]
+                       (let [y (last (filter k/op? (facts/region-ops r)))]
+                         (case (when y (oname y)) nil nil "scf.scope" (recur (first (regions y))) "scf.yield" (operands y) (results y)))))
+        from (fn [v mem?]
+               (if (vector? v) (get stored (second v))
+               (let [o (prod v)]
+                 (when o
+                   (case (oname o)
+                     ("num.conv" "flat.offset") (operands o)
+                     "flat.load" (read (first (operands o)) (:c.type (attrs o)) mem?)
+                     ;; an assignment's value, `(p = &r->m) != 0`; an update's, its place read again
+                     "flat.store" (when-not (fault? "asked-store") [(second (operands o))])
+                     "flat.update" (when-not (fault? "asked-store") (read (first (operands o)) (:c.type (attrs o)) mem?))
+                     ;; a place that a statement expression ends in, `({ .. p; }) != 0`: nothing loads it (c2r reads it there)
+                     ("place.ref" "place.member" "place.arrow" "place.index" "flat.deref") (when-not (fault? "asked-place") (read v (:c.type (attrs o)) mem?))
+                     "core.call" (get returns (callee o))
+                     "scf.stmt-expr" (if (fault? "asked-place") (get yields v) (tail (last (regions o))))
+                     "scf.elvis" (cons (first (operands o)) (get yields v))
+                     (get yields v))))))
+        reach (fn [vs mem?]
+                (loop [todo (vec (remove nil? vs)) seen #{}]
+                  (if (empty? todo)
+                    seen
+                    (let [v (peek todo) todo (pop todo)]
+                      (if (contains? seen v) (recur todo seen) (recur (into todo (from v mem?)) (conj seen v)))))))
+        ;; the object of another unit's, of a size this one knows, whose address the value V is, or nil
+        own (set (for [[o] w :when (and (= "unit.var" (oname o)) (or (seq (regions o)) (not (:extern (:m (get-in (attrs o) [:c.sub [1]]))))))] (str (fname o))))
+        far (fn [v] (let [o (prod v)]
+                      (when (and o (#{"flat.addr" "flat.decay"} (oname o)))
+                        (loop [q (prod (first (operands o)))]
+                          (case (when q (oname q))
+                            ("place.member" "place.index") (recur (prod (first (operands q))))
+                            "flat.decay" (recur (prod (first (operands q))))
+                            "place.ref" (let [e (get-in (attrs q) [:c.res :entry]) t (un (:t e))]
+                                          (when (and (= :obj (:kind e)) (or (:file-scope e) (:extern (:m e))) (not (own (:name e)))
+                                                     (not (and (= :array (:k t)) (not (and (integer? (:n t)) (pos? (long (:n t))))))))
+                                            (:name e)))
+                            nil)))))
+        fars (reduce (fn [m [o]] (if-let [n (some-> (first (results o)) far)] (conj-in m n (first (results o))) m)) {} w)
+        ;; (forward from the few there are: each value made of one, by the object's name; none or one: no pair)
+        reached (if (or (< (count fars) 2) (fault? "twins")) {}
+                  (let [on (reduce (fn [m [o]] (reduce (fn [m r] (reduce (fn [m v] (conj-in m v r)) m (remove nil? (from r false)))) m (results o))) {} w)]
+                    (reduce (fn [m [n vs]]
+                              (loop [todo (vec vs) seen #{} m m]
+                                (if (empty? todo) m
+                                  (let [v (peek todo) todo (pop todo)]
+                                    (if (seen v) (recur todo seen m) (recur (into todo (get on v)) (conj seen v) (assoc m v (conj (get m v #{}) n))))))))
+                            {} fars)))
+        twins (into {} (for [[o] w :when (and (= "num.cmp" (oname o)) (#{'== '!=} (un (:c.head (attrs o)))))
+                             :let [[a b] (operands o) as (get reached a) bs (get reached b)]
+                             :when (and as bs (> (count (into as bs)) 1))]
+                         ;; (the one that is the address itself: a loop's bound is then hidden once)
+                         [(first (results o)) (if (and (far a) (not (far b))) 0 1)]))]
+    {:asked (reach seeds true) :twins twins}))

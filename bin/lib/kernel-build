@@ -1,0 +1,65 @@
+#!/bin/bash
+# A Linux x86-64 bzImage built without make, by hand (khost-1226; doc/core/KERNEL-HOST-SURVEY.md §6): the commands a first build by make recorded (.NAME.cmd), in the order their needs give,
+# in a new directory (arbace.asm.recorded). Our tools do what they can (arbace.asm.kbuild): archives, links, objcopy, objtool's passes, assembler sources, linker scripts, the image, a C unit whose object
+# is in --objects; the shell does the rest: gcc for C, the programs the kernel builds for itself, its scripts. What make writes itself is ours too: the headers of the configuration, of offsets
+# and of versions, these with KBUILD_BUILD_VERSION, _TIMESTAMP, _USER and _HOST as for make: without them the three that say who built are the recorded build's, and named. OUT/.kernel-build.log says of every file who made it.
+# Usage: bin/lib/kernel-build SRC CONFIG OUT [--record=BUILD | VAR=VALUE...] [--localversion=FILE] [--jobs=N] [--objects=DIR] [--xz=EXE] [--build-id=0x...] [--goal=FILE,...] [--conf=NODES] [--no-debug] [--own-as] [--own-cc [--cc-with=FILE]] [--programs[=DIR]] [--only-ours] [--given[=BUILD]] [--changed=FILE,...] [--seconds=N] [--keep-going] [--resume] [--dry [--each]]
+#   without --record nothing by make came before: which files, by which commands and in which order is read from SRC's makefiles (arbace.asm.kmake) for CONFIG and the variables VAR=VALUE, as make is given
+#   them (CC=..., AWK=...); what the compiler takes is asm/kbuild/answers.edn's to say; --localversion is a file of that name in make's directory; --given=BUILD names a build to copy from
+#   --record=BUILD: the commands a build by make recorded. BUILD must have CONFIG for its .config: another configuration is another list of units, which is make's to say (then: a first build again). OUT must be new or empty.
+#   --objects  bin/lib/kernel-objects' folder; --xz bin/lib/kernel-xz's, else the kernel's script runs the host's xz; --build-id the build's own number, else our digest (KL-D5)
+#   --conf  scripts/kconfig/conf as bin/lib/kernel-hostprog makes it: ci runs it for the configuration's files, which must say what the record's say; else they are the record's
+#   --own-cc  a C unit of 64 bits or of -m16 (its object, or its text that numbers are read off) with no object in --objects is compiled by our own back end (arbace.kernel.native.unit: half a minute to load, then seconds to minutes a unit), or refused by name; with --given a unit that is there as it was is copied all the same, and named: NOT compiled by ours
+#   --cc-with  what our compiler is asked of each unit: lines `FILE TAB OPTIONS`, native-obj's own (--regs body, --known-calls, --absent NAME,...), FILE `*` for all; --alone in them: no two such units at once, for their memory; a copy stays in OUT/.kernel-build.cc-with
+#   --seconds  no file is begun after so many seconds: exit 3 when some are left, and --resume (with other --jobs or --seconds, if need be) goes on
+#   --keep-going  what can't be made ends nothing: all that isn't made of it is made too, and each such file is named with its reason as it comes and at the end (exit 1)
+#   --own-as  of a C unit gcc writes the assembler's text (-S), ours assembles it; --programs  the build's own programs aren't compiled: ci runs DIR/NAME.nodes (bin/lib/kernel-hostprog's)
+#   --programs, no DIR: they are compiled for ci here, each when its turn comes, from the commands the build has for them (into OUT/.kernel-build.programs)
+#   --only-ours  a file that only another's program would make is refused before anything is made, and none but Arbace, ci and --xz is started, no shell either; OUT/.kernel-build.started says how often each was, with its digest. Not with --record or --given
+#   --no-debug  the kernel's links leave the debugging sections out: vmlinux has none, the image is the same; --dry says who would make what, --each of every file
+#   --given  what isn't ours is copied from the record, when all it is made of is as it was there, SRC's files among it (none written after the copy's time; the same ones, when BUILD was made of another tree); else the build's own program runs, and what only gcc or a script makes is refused; with --own-as a C unit that reads something new is gcc's to compile
+#   --changed=FILE,...  these files were put into OUT anew, after a run with the same tools: what is made of them is made again, and what that run hadn't made
+#   --resume  goes on in OUT where a run was cut short, after the files its log names, but for those a file of SRC was written after (by its time; of what our own compiler makes only the unit itself is known, not its headers); refused when a file of our tools, the record's place, CONFIG or another option differs
+# Exit 1 when a command fails, by the file's name; 2 for its arguments; 3 when --seconds are over and files are left.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"; . "$root/bin/lib/tools.bash"
+usage() { sed -n 's|^# Usage: ||p' "$0" >&2; exit 2; }
+[ $# -ge 4 ] || usage
+conf= resume= changed= lv= src=$(cd "$1" && pwd); config=$(realpath "$2"); mkdir -p "$3"; out=$(cd "$3" && pwd); shift 3; from=; ccw= more=() args=()
+for a in "$@"; do case $a in --localversion=*) lv=$(realpath "${a#*=}") ;; --given=*) args+=("--given=$(cd "${a#*=}" && pwd)") ;; [A-Z]*=*) args+=("--make=$a") ;; --resume) resume=1 ;; --changed=*) changed=$a ;; --record=*) from=$(cd "${a#*=}" && pwd) ;; --conf=*) conf=$(realpath "${a#*=}") ;; --objects=* | --xz=* | --programs=*) args+=("${a%%=*}=$(realpath "${a#*=}")") ;; --jobs=* | --seconds=* | --keep-going) more+=("$a") ;; --cc-with=*) ccw=$(realpath "${a#*=}"); [ -f "$ccw" ] || usage ;; --build-id=* | --goal=* | --dry | --each | --no-debug | --own-as | --own-cc | --only-ours | --programs | --given) args+=("$a") ;; *) usage ;; esac; done
+if [ -z "$from" ]; then from=-; [ -z "$conf" ] || usage; case " ${args[*]-} " in *" --given "*) usage ;; esac; else case " ${args[*]-} " in *" --make="* | *" --given="*) usage ;; esac; [ -z "$lv" ] || usage; fi
+for a in ${args[@]+"${args[@]}"}; do case $a in --given=*) [ "$(realpath "${a#*=}/source")" = "$(realpath "$src")" ] || { echo "kernel-build: ${a#*=} isn't a build of $src" >&2; exit 1; } ;; esac; done
+# what a run is made with: our tools' files, the record, the options, the configuration, the version's own file and who builds
+with=$( (cd "$root" && find arbace asm bin/lib/kernel-build test/c/host -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum; echo "$from" "$src" ${args[@]+"${args[@]}"}; sha256sum < "$config"; [ -z "$lv" ] || sha256sum "$lv"; [ -z "$ccw" ] || sha256sum < "$ccw"
+  for v in VERSION TIMESTAMP USER HOST; do v=KBUILD_BUILD_$v; echo "$v=${!v-}"; done) | sha256sum)
+if [ -n "$resume$changed" ]; then
+  [ "$with" = "$(cat "$out/.kernel-build.with" 2>/dev/null)" ] || { echo "kernel-build: $out wasn't begun with these tools, this record, this configuration and these options: begin anew" >&2; exit 1; }
+  # both go on after what the runs before made whole; the names of --changed are kept until what is made of them is taken out of that (arbace.asm.kbuild)
+  [ ! -f "$out/.kernel-build.log" ] || cat "$out/.kernel-build.log" >> "$out/.kernel-build.done"
+  args+=("--resume=$out/.kernel-build.done")
+  [ -z "$changed" ] || args+=("$changed")
+else [ -z "$(ls -A "$out")" ] || { echo "kernel-build: $out isn't empty" >&2; exit 2; }; fi
+[ "$from" = - ] || cmp -s "$config" "$from/.config" || { echo "kernel-build: $config isn't the configuration $from was built with: which units it takes is make's to say, build it once by make, or give no record" >&2; exit 1; }
+export ARBACE_PATH=$root REPR_ASM_TABLE=$root/asm/amd64/table.edn
+cd "$out"; [ -n "$resume$changed" ] || { cp "$config" .config; echo "$with" > .kernel-build.with; [ -z "$lv" ] || cp "$lv" .; [ -z "$ccw" ] || cp "$ccw" .kernel-build.cc-with; }
+[ -z "$ccw" ] || args+=("--cc-with=$out/.kernel-build.cc-with")
+if [ -n "$conf" ] && [ -z "$resume$changed" ]; then
+  # as make calls it (scripts/kconfig/Makefile): the compiler and what else the options ask about are the record's, by its first unit's command and the configuration itself
+  said() { sed -n "s/^CONFIG_$1=\"\\(.*\\)\"/\\1/p" .config; }
+  cc=$(sed -n '1s/^[^=]*:= *\([^ ]*\) .*/\1/p' "$from/init/.main.o.cmd") version=$(sed -n 's/^VERSION = //p;s/^PATCHLEVEL = /./p;s/^SUBLEVEL = /./p;s/^EXTRAVERSION = *//p' "$src/Makefile" | tr -d '\n ')
+  # (the architecture as make was told it, x86 or x86_64, is in the configuration's heading alone)
+  arch=$(sed -n '1,4s/^# Linux\/\([a-z0-9_]*\) .*$/\1/p' .config)
+  (cd "$root" && bin/ci musl have && bin/ci cirun-build --ensure) > /dev/null
+  mkdir -p include/config include/generated
+  env -i PATH="$PATH" srctree="$src" ARCH="$arch" SRCARCH=x86 KERNELVERSION="$version" CC="$cc" HOSTCC=gcc LD=ld NM=nm OBJCOPY=objcopy AR=ar RUSTC=rustc BINDGEN=bindgen PAHOLE=pahole CLANG_FLAGS= \
+    CC_VERSION_TEXT="$(said CC_VERSION_TEXT)" RUSTC_VERSION_TEXT="$(said RUSTC_VERSION_TEXT)" PAHOLE_VERSION="$(sed -n 's/^CONFIG_PAHOLE_VERSION=//p' .config)" KCONFIG_NOSILENTUPDATE= \
+    "$root/.tmp/ci/cirun" --env "$conf" --syncconfig "$src/Kconfig" > .kernel-build.conf
+  for f in .config include/config/auto.conf include/generated/autoconf.h; do
+    cmp -s "$f" "$from/$f" || { echo "kernel-build: $f, as its own program writes it, isn't the recorded build's" >&2; exit 1; }
+  done
+fi
+# (--dry runs nothing, so it makes nothing ready either: neither cirun nor musl's forms are looked after)
+case " ${args[*]-} " in *" --dry "*) ;; *" --programs "*) . "$root/bin/lib/crops/musl-hold.bash"; ci_musl_hold ;; esac
+case " ${args[*]-} " in *" --programs="* | *" --programs "*) case " ${args[*]-} " in *" --dry "*) ;; *) (cd "$root" && bin/ci cirun-build --ensure) > /dev/null ;; esac; args+=("--ci=$root/.tmp/ci/cirun") ;; esac
+{ arbace_tool -m arbace.asm.kbuild "$from" "$out" "$src" ${args[@]+"${args[@]}"} ${more[@]+"${more[@]}"} | tee "$out/.kernel-build.log" | grep -v '^\['; exit "${PIPESTATUS[0]}"; }

@@ -1,0 +1,78 @@
+# The judge of i386's objects (k16-1227; arbace.kernel.native.obj-i386, doc/core/KERNEL-HOST-SURVEY.md §13), sourced by bin/lib/core/native-obj:
+#
+#   bin/core-kernel native-obj-judge --arch i386 [--plain] [ID...]
+#
+# Each fixture test/core/native-obj/i386/ID.c beside its other side ID.main.c is built twice by ours, with its options (`nobj-opts-i386: -m16 ...`) and with
+# -m32 in the place of -m16. The -m32 object and gcc's (the pin, the same options) are linked with the same other side and with rt.c and ../a64/rt.c into two
+# static programs, which the host's processor runs in its 32-bit mode: they print the same, with status 0. The -m16 object's code is the same text under
+# .code16gcc: `as --32 -march=i386`, which knows no later instruction, makes the same sections, bytes, symbols and relocations of it. Both objects of ours
+# define gcc's global symbols, with gcc's sizes. In a fixture's comment: nobj-mutant-i386: NAME, a fault the judge must find;
+# nobj-bytes-i386: FUNCTION N, at most N bytes under -m16; refused-ID.c: nobj-refused: WORDS. The sizes of the functions both have, ours and gcc's, stand
+# in OUT/sizes.tsv, their sum in the last line.
+
+nobj_i386_sizes() { readelf -sW "$1" | awk '$4 == "FUNC" { print $8 "\t" $3 }' | sort; }
+
+# nobj_judge_i386 D C ID: D/m32/ID.o and D/ID.o judged; one line, status 0 when they pass
+nobj_judge_i386() {
+  local d=$1 c=$2 id=$3 o=$1/$3.d w e n opts
+  for e in "$d/m32/$id" "$d/$id"; do [ -f "$e.o" ] || { echo "no object: $(awk -F'\t' -v i="${e#"$d/"}" '$1 == i || $1 ~ "/" i "$" { print $2 ": " $7; exit }' "$d/objects.tsv" "${d%/*}/objects.tsv" 2> /dev/null | cut -c1-300)"; return 1; }; done
+  mkdir -p "$o"; opts="-std=gnu11 -ffreestanding $(nobj_words opts-i386 "$c.c")"
+  "$ARBACE_GCC" $opts -fno-pie -w -c "$c.c" -o "$o/c16.o" && "$ARBACE_GCC" ${opts/-m16/-m32} -fno-pie -w -c "$c.c" -o "$o/c.o" &&
+    "$ARBACE_GCC" -m32 -march=i386 -mregparm=3 -std=gnu11 -ffreestanding -fno-pie -fno-builtin -nostdinc -I "$root/test/core/native-obj/a64" -w -O1 -c "$c.main.c" -o "$o/main.o" || { echo "gcc refuses the fixture"; return 1; }
+  for e in "$d/m32/$id.o" "$d/$id.o"; do
+    w=$(diff <(nobj_globals "$o/c.o"; nobj_sizes "$o/c.o") <(nobj_globals "$e"; nobj_sizes "$e") | grep '^[<>]' | paste -sd' ' -)
+    [ -z "$w" ] || { echo "the symbols or the objects' sizes differ (< gcc's, > ours): $w"; return 1; }
+  done
+  while read -r w; do case $w in memcpy|memmove|memset|memcmp) ;; *) grep -qw -- "$w" "$c.c" || { echo "it asks $w, which its text never names"; return 1; };; esac; done < <(nm -u "$d/$id.o" | awk '{ print $NF }')
+  for e in "$d/m32/$id" "$d/$id"; do
+    as --32 -march=i386 -mx86-used-note=no -o "$o/as.o" "$e.s" 2> "$o/as.err" || { echo "as refuses the text: $(sed -n 2,3p "$o/as.err" | paste -sd' ' -)"; return 1; }
+    w=$(diff <(nobj_contents "$o/as.o") <(nobj_contents "$e.o") | grep '^[<>]' | head -2 | cut -c1-110 | paste -sd' ' -)
+    [ -z "$w" ] || { echo "as makes another object of the text (< as's, > ours): $w"; return 1; }
+  done
+  for e in c our; do
+    w=$o/c.o; [ $e = c ] || w=$d/m32/$id.o
+    ld -m elf_i386 -static -o "$o/$e.exe" "$nobj_i386/rt.o" "$nobj_i386/lib.o" "$o/main.o" "$w" 2> "$o/link.err" || { echo "$e does not link: $(grep -m1 'undefined\|error' "$o/link.err" | cut -c1-200)"; return 1; }
+    (ulimit -c 0; timeout 20 "$o/$e.exe" > "$o/$e.out" 2>&1; echo "status $?" >> "$o/$e.out") 2> /dev/null
+  done
+  grep -qx 'status 0' "$o/c.out" && [ "$(wc -l < "$o/c.out")" -gt 1 ] || { echo "gcc's own fails: $(tail -1 "$o/c.out")"; return 1; }
+  cmp -s "$o/c.out" "$o/our.out" || { echo "the runs differ: $(diff -a "$o/c.out" "$o/our.out" | grep -a '^[<>]' | head -2 | cut -c1-110 | paste -sd' ' -)"; return 1; }
+  while read -r w e; do n=$(nobj_i386_sizes "$d/$id.o" | awk -v n="$w" '$1 == n { print $2 }'); [ "${n:-999999}" -le "$e" ] || { echo "$w has ${n:-no} bytes, more than $e"; return 1; }; done < <(nobj_words bytes-i386 "$c.c")
+  join -t $'\t' <(nobj_i386_sizes "$d/$id.o") <(nobj_i386_sizes "$o/c16.o") | sed "s/^/$id\t/" >> "$d/sizes.tsv"
+  echo "equal: $(nobj_globals "$o/c.o" | wc -l) global symbols, $(wc -c < "$o/c.out") bytes of output, $(nobj_contents "$d/$id.o" | wc -l) sections, symbols and relocations as as's$(
+    join -t $'\t' <(nobj_i386_sizes "$d/$id.o") <(nobj_i386_sizes "$o/c16.o") | awk '{ a += $2; b += $3 } END { if (b) printf ", code %d bytes, gcc'"'"'s %d", a, b }')"
+}
+
+nobj_run_i386() {
+  local plain=$1 out d=$root/test/core/native-obj/i386 ids f i m r o rc=0; shift; ids=("$@")
+  if [ -z "${ARBACE_GCC:-}" ]; then . "$root/bin/lib/repr-c/gcc-pin.bash"; gcc_pin_env; fi
+  for i in "$ARBACE_GCC" as ld nm readelf; do command -v "$i" > /dev/null || { echo "core-kernel native-obj-judge: no $i: the oracle tier's host only" >&2; return 2; }; done
+  out=$work/native-obj/$(date -u +%m%dT%H%M%S).$$; mkdir -p "$out/base" || return 2; echo "   in   $out"; nobj_i386=$out
+  "$ARBACE_GCC" -m32 -march=i386 -mregparm=3 -std=gnu11 -ffreestanding -fno-pie -O1 -w -c "$d/rt.c" -o "$out/rt.o" &&
+    "$ARBACE_GCC" -m32 -march=i386 -mregparm=3 -std=gnu11 -ffreestanding -fno-pie -fno-builtin -nostdinc -DRT_SYS -O1 -w -c "$d/../a64/rt.c" -o "$out/lib.o" || return 2
+  [ ${#ids[@]} -gt 0 ] || for f in "$d"/*.c; do i=${f##*/}; case $i in *.main.c|rt.c) ;; *) ids+=("${i%.c}") ;; esac; done
+  for i in "${ids[@]}"; do
+    o="-std=gnu11 -ffreestanding $(nobj_words opts-i386 "$d/$i.c")"
+    printf '%s\t%s\t%s\t\n' "$i" "$d/$i.c" "$o"; [[ $i == refused-* ]] || printf 'm32/%s\t%s\t%s\t\n' "$i" "$d/$i.c" "${o/-m16/-m32}"
+    [ -n "$plain" ] || nobj_words mutant-i386 "$d/$i.c" | while read -r m; do
+      printf 'mutant-%s/%s\t%s\t%s\t--mutant %s\nmutant-%s/m32/%s\t%s\t%s\t--mutant %s\n' "${m//:/-}" "$i" "$d/$i.c" "$o" "$m" "${m//:/-}" "$i" "$d/$i.c" "${o/-m16/-m32}" "$m"; done
+  done > "$out/list.tsv"
+  native_obj "$out/list.tsv" "$out/base" > "$out/build.log" || true
+  [ -f "$out/base/objects.tsv" ] || { echo "core-kernel native-obj-judge: nothing built: $(tail -3 "$out/build.log" | cut -c1-300)"; return 1; }
+  for i in "${ids[@]}"; do
+    case $i in refused-*)
+      m=$(nobj_words refused "$d/$i.c"); r=$(awk -F'\t' -v i="$i" '$1 == i && $2 == "refused" { print $7 }' "$out/base/objects.tsv")
+      if [ -n "$m" ] && [ ! -f "$out/base/$i.o" ] && grep -qF -- "$m" <<< "$r"; then echo "   ok   $i: ${r:0:160}"; else echo "   FAIL $i: not refused by \`$m\`: ${r:0:200}"; rc=1; fi
+      continue ;; esac
+    if ! r=$(nobj_judge_i386 "$out/base" "$d/$i" "$i"); then echo "   FAIL $i: $r"; rc=1; continue; fi
+    echo "   ok   $i: $r"
+    [ -z "$plain" ] || continue
+    while read -r m; do
+      f=$out/base/mutant-${m//:/-}
+      if [ ! -f "$f/m32/$i.o" ]; then echo "   FAIL mutant $m: $i not built, so not judged"; rc=1
+      elif r=$(nobj_judge_i386 "$f" "$d/$i" "$i"); then echo "   FAIL mutant $m: $i passes"; rc=1; else echo "   ok   mutant $m: $i refused: $r"; fi
+    done < <(nobj_words mutant-i386 "$d/$i.c")
+  done
+  [ ! -s "$out/base/sizes.tsv" ] || awk -F'\t' '{ a += $3; b += $4; n++ } END { printf "   code of the %d functions both have: %d bytes, gcc'"'"'s %d, %.2f times\n", n, a, b, a / b }' "$out/base/sizes.tsv"
+  echo "== native-obj-judge --arch i386: ${#ids[@]} fixtures, status $rc${plain:+; the planted faults not run}"
+  return $rc
+}
