@@ -781,14 +781,35 @@
     (ins! (list (if (= :f32 t) 'ucomiss 'ucomisd) (XM x) (XM x)))
     (jcc! "p" (slow-label!))))
 
+(defn- nan-jump!
+  "To the label nan when x, a float (w32) or a double, is a NaN, for a move of its bits: an unordered compare with itself. In a
+  program that asks for the floating exceptions its bits are compared as integers, for the compare raises FE_INVALID of a signaling
+  NaN, which a move does not (gcc's movss; native-nan-1230). RAX and RCX the scratch; the flags are lost."
+  [w32 x nan]
+  (cond
+    (or (not *asks-flags*) (:f32-look *abi-mutants*))
+    (do (ins! (list (if w32 'ucomiss 'ucomisd) (XM x) (XM x)))
+        (jcc! "p" nan))
+    w32
+    (do (ins! (list 'movq (R 'rcx) (XM x)))
+        (ins! (list 'andl (R32 'rcx) (imm 0x7fffffff)))
+        (ins! (list 'cmpq (R 'rcx) (imm 0x7f800000)))
+        (jcc! "a" nan))
+    :else
+    ;; twice the bits, the sign gone, above twice an infinity's
+    (do (ins! (list 'movq (R 'rcx) (XM x)))
+        (ins! (list 'addq (R 'rcx) (R 'rcx)))
+        (mov-imm! 'rax -0x20000000000000)
+        (ins! (list 'cmpq (R 'rcx) (R 'rax)))
+        (jcc! "a" nan))))
+
 (defn- f32-round!
   "The double in x rounded to a float and back, as crt's F32ToF64 (F64ToF32 x) (ci's Call: a float parameter, a function's
   result of RetF32): cvtsd2ss and cvtss2sd, or for a NaN crt's bits (its sign, the exponent's ones, the payload's top 23 bits,
   the quiet bit when they are 0; signaling kept signaling, which cvtsd2ss would quiet: queue 692's finding, §16.12) in RAX."
   [x]
   (let [nan (label!) done (label!) keep (label!)]
-    (ins! (list 'ucomisd (XM x) (XM x)))
-    (when *f32-nan* (jcc! "p" nan))
+    (when *f32-nan* (nan-jump! false x nan))
     (ins! (list 'cvtsd2ss (XM x) (XM x)))
     (ins! (list 'cvtss2sd (XM x) (XM x)))
     (b! done)
@@ -817,8 +838,7 @@
   signaling, which the instruction would quiet (cr12-x87-1222, §24.6; before it a NaN was the step)."
   [widen d x]
   (let [nan (label!) done (label!)]
-    (ins! (list (if widen 'ucomiss 'ucomisd) (XM x) (XM x)))
-    (when *f32-nan* (jcc! "p" nan))
+    (when *f32-nan* (nan-jump! widen x nan))
     (ins! (list (if widen 'cvtss2sd 'cvtsd2ss) (XM d) (XM x)))
     (b! done)
     (deflabel! nan)

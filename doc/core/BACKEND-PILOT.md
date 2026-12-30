@@ -5021,7 +5021,11 @@ evaluator, for 2.3 s once.
 
 All of them load through `flatrun --native` (`OpenNative` takes either form). Sealed by their drivers now: `llvm-native` (with a runtime and without), `wasm-flat --native` and
 `mlir-flat run LIST native`. Left on text: `native-sample` and `native`, whose small images are judged by the loader's check at first entries and by edits of their text;
-`mlir-flat emit-sample`; every control that edits an image. `mc` (the managed worlds compiled) makes no native image at this base.
+`mlir-flat emit-sample`; every control that edits an image. One kind of `native`'s programs is sealed (native-nan-1230): those that arm an interval timer, whose unit
+holds musl's `setitimer`. A text image's functions are checked at their first entries, in the program's own time: a program's first `printf` enters or looks ahead to about 30,000
+instructions, at 1.7 µs each 50 ms (measured; 34 to 40 with `--native-ahead off`, under 1 sealed, 10 µs the second `printf`), and `test/c/run/alarm-default.c`, whose timer of 50 ms ends it,
+died before its first line. No output was lost: no write had been made. The check is linear and has no one costly part (the decoder 30 %, the instructions' texts 13, the registers' sets 13, the
+collector 15), so it is not made faster here. `mc` (the managed worlds compiled) makes no native image at this base.
 
 ### 35.6 The controls
 
