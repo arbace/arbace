@@ -6164,3 +6164,23 @@ Found by reading, and by random texts, instructions and links held against the p
 - By hand at this commit's code: native-obj-judge whole with its planted faults, x86-64 (357 answers), arm64 (360) and i386; native-exe-sample, 131 of 133 rows and the last two after their cure; c2r-crate-judge with its planted faults; `c2r-diff --seeds 1-60`, 60 programs the same as gcc's; under-aligned by c2r-objects-judge and by its planted faults.
 - By hand before the last joins, whose changes to c2r are none: c2r-objects with every planted fault, c2r-abi-probe, c2r-objects-a64 (137 fixtures, 1,400 answers), and a sixth of c2r-objects-judge, 93 fixtures, red in the one line told above.
 - **Not run at this commit:** the other five sixths of c2r-objects-judge and the whole of c2r-sample at this c2r (nine of 295 programs print otherwise than at the landing: they aren't compiled and run yet); the corpora of C, C++ and Haskell whole; the core's rows on MLIR, Wasm, the JVM, places and managed languages; LLVM's rows of the kernel samples; java-compiled's other parts; what only an arm64 host can run (`c2r-objects-a64 --gcc`, `c2r-abi-probe --a64`). They run by hand after it, what they find in entries of their own
+
+## 2026-12-31 06:20 UTC: C to Rust: a function that calls itself doesn't end the unit; what a unit's text alone says is asked once (dup-key-1231, c2r-speed-1231)
+
+Two changes of arbace/kernel/c2r/sites.ae, which reads what gcc may know of a value or an object's size. The file is in no executable of the bootstrap: the seed and the gate's build stay as they are; the compiled kernel tools
+(`bin/core-kernel kernel-exe build`) hold it and are to be built again.
+
+- **A function that calls itself.** Whether an assertion's condition hangs on an answer of `__builtin_constant_p` is asked of each function it calls beside the one the call stands in. The two names were written out as a set, which takes
+  none twice: "Duplicate key: F", and the whole unit ended with an error, in c2r and in the native back end alike. A `hash-set` takes both. Two sets of a size and its "not known" beside it could have met the same number twice; cured alike,
+  seen in no program. Found with the kernel's net/core/skbuff.c for arm64 as a native object. New fixture test/core/native-obj/boxes.c, a box that asks the box inside it how many eggs it holds, with a planted fault.
+- **Once, not at each reading.** `kept` holds what a function's text alone says; a nil or a false it asked again each time, and these are most answers. They are kept as any answer is, and by the same table whether a value has an effect,
+  hangs on an answer of `__builtin_constant_p`, is a statement, whether a local is stepped, its only write, and whether a function puts something else into a member. Of the eight sizes that one question asks (four types of two builtins) each
+  walked every pointer behind it anew: a table for the question holds what `pointer-size` gave for a reading and a value, once it gave the same twice, and counts the steps saved, so that `max-steps` ends a walk where it did.
+- **The measure:** kernel/events/core, 6 MB of preprocessed text, was a unit whose print for x86-64 didn't end in half an hour by the compiled tools of the commit before. With this it ends in 1,793 s evaluated, on an arm64 host, and nothing of
+  it stays in C. The same file for arm64 took 1,228 s of the processor before and some 800 after.
+- **Compared** on the arm64 host, for the second change: all 655 fixtures of c2r-objects and all 137 of c2r-objects-a64 printed before and after, 4,644 files, and kernel/events/core for arm64, 12 files: texts, tables, messages and rows but for the
+  time, the same bytes. Each kept answer was asked again beside the kept one in 23 kernel units and 108 more: none differs. For the first change boxes stands: such a unit had no print before.
+- **Considered:** to keep an answer of `pointer-size` at its first asking. Not done: the first time may work out values that the reading then has, so only what came out twice alike is kept.
+- **Checked here:** the namespace compiled ahead of time by stage 0's c2j, `bin/core-kernel check`, and boxes as a native object for x86-64 and arm64, equal to gcc's in what it prints, its planted fault caught on both. Still to run: the planted faults of the 41 fixtures whose readings go
+  through the new tables. The whole of c2r-objects isn't run again, as its prints are the same bytes.
+- **Vendored code:** none.

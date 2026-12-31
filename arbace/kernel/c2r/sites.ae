@@ -57,7 +57,7 @@
   operation, an entry or another type passes here: its parts stay as they are."
   [t]
   (let [t (un t)] (if (map? t) t {})))
-(defn- quals "The qualifiers of the type T itself." [t] (set (cs/undatum (:q (plain t)))))
+(defn- quals "The qualifiers of the type T itself." [t] (if-let [q (:q (plain t))] (set (cs/undatum q)) #{}))
 (defn- to-of "What the pointer type T points to." [t] (plain (:to t)))
 (defn- type-of [o] (plain (:c.type (attrs o))))
 (defn builtin "The name of the builtin that O asks, or nil." [o] (when (= "core.builtin" (oname o)) (or (get-in (attrs o) [:c.sub [0] :builtin]) (some-> (un (:c.head (attrs o))) str))))
@@ -181,9 +181,11 @@
                                              :else acc)))]
                              [x h])))}))
 
-(defn- kept "What MAKE gives for the key K, made once for the function F: a kernel unit's readings ask what a local is given tens of thousands of times.
+(def ^:private nothing "What `kept` holds for an answer that is nil." (Object.))
+(defn- kept "What MAKE gives for the key K, made once for the function F, nil and false too: a kernel unit's readings ask what a local is given tens of thousands of times.
   KEPT BY: the function's text alone. Nothing that a reading has (its arguments, a condition's number, a fault but the unit's) may go into MAKE." [f k make]
-  (let [^java.util.HashMap m (:kept f)] (or (.get m k) (let [v (make)] (.put m k v) v))))
+  (let [^java.util.HashMap m (:kept f) x (.get m k)]
+    (cond (identical? nothing x) nil (some? x) x :else (let [v (make)] (.put m k (if (nil? v) nothing v)) v))))
 (defn- made [c v] (.get ^java.util.HashMap (:prod (:f c)) v))
 (defn- used-by [c v] (.get ^java.util.HashMap (:uses (:f c)) v))
 
@@ -320,7 +322,7 @@
     (letfn [(op? [o] (or (cp? o) (some val? (operands o)) (some #(some op? (ops-in %)) (when-not (unrun? o) (regions o)))
                          (and (= "place.local" (oname o)) (some (fn [[k w]] (and (= :value k) (val? w))) (:values (writes c o))))))
             (val? [v] (when (.add seen v) (when-let [o (made c v)] (op? o))))]
-      (boolean (or (asks? c v) (val? v))))))
+      (kept (:f c) [:hangs v] #(boolean (or (asks? c v) (val? v)))))))
 
 ;; (:fixed: one of the values the argument may have, `alts`; :any: the reading that knows nothing of any call)
 (defn- arg-value [e] (or (:fixed e) (value (:c e) (:v e))))
@@ -330,8 +332,9 @@
 (defn- only-write
   "The one value the local or parameter L ever has, or that may be found at AT, as `writes` gives it, or nil."
   [c l & [at]]
-  (when (not-any? #{:volatile :seg-gs :seg-fs} (quals (type-of l)))
-    (let [{:keys [values step? more?]} (if at (writes-at c l at) (writes c l))] (when (and (= 1 (count values)) (or (and (not step?) (not more?)) (off? c "assert-set-written"))) (first values)))))
+  (let [one (fn [] (when (not-any? #{:volatile :seg-gs :seg-fs} (quals (type-of l)))
+                     (let [{:keys [values step? more?]} (if at (writes-at c l at) (writes c l))] (when (and (= 1 (count values)) (or (and (not step?) (not more?)) (off? c "assert-set-written"))) (first values)))))]
+    (if at (one) (kept (:f c) [:only-write (first (results l))] one))))
 
 (defn- stored
   "What a load gives of an object that gets WS besides what the running program writes: known, if ever, as one of those gcc knows. One the
@@ -1259,7 +1262,9 @@
                     "core.call" (known? (get (:fns c) (:name (callee-entry o))))
                     "core.call-indirect" (at? c x n)
                     true))))]
-    (boolean (at? c v 0)))))
+    ;; (once for each reading, the very same one: the calls it is given to ask it again, each function that a pointer may name)
+    (let [k [::known-pointer v] [was r] (get @(:memo c) k)]
+      (if (identical? was c) r (let [r (boolean (at? c v 0))] (swap! (:memo c) assoc k [c r]) r))))))
 
 (defn- call-value [c o & [f]]
   (let [f (or f (get (:fns c) (:name (callee-entry o))))]
@@ -1299,7 +1304,8 @@
                                                   (and (= "place.arrow" (oname o))
                                                        (loop [t (to-of (type-of (made c (first (operands o))))) ns (steps c o)]
                                                          (when-let [m (when (seq ns) (field c t (first ns)))] (let [mt (plain (:t m))] (or (contains? (quals mt) :volatile) (recur (plain (or (:to mt) (:of mt))) (rest ns))))))))) (#{"flat.store" "flat.update" "core.call" "core.call-indirect" "mach.asm"} (oname o)) (some val? (operands o)) (some #(some op? (ops-in %)) (regions o))))
-          (val? [v] (some-> (made c v) op?))]
+          ;; (by the function's text alone, once for each value)
+          (val? [v] (when-let [o (made c v)] (kept (:f c) [(if (:stated c) :effect-stated :effect) v] #(boolean (op? o)))))]
     (boolean (val? v))))
 
 (def ^:private sideless "The builtins that only give a value." #{"__builtin_constant_p" "__builtin_object_size" "__builtin_dynamic_object_size" "__builtin_expect" "__builtin_expect_with_probability" "__builtin_types_compatible_p"
@@ -1476,11 +1482,11 @@
       (os? o) (binding [*sizing* (conj *sizing* [(id-of o) (calls-behind c)])]
               (let [ty (first (:s (value c y))) none (if (contains? #{zero one} ty) unknown zero) known (fn [c] (or (pointee-size c x ty) (when-not (dynamic? o) (whole-behind c x (some-> ty long))))) n (known c) m (known (sure c))]
                 (cond (and (off? c "os-sure") (not= (pointer-size c x) (pointer-size (sure c) x))) (const none)
-                      (not= n m) {:k :may :s #{(biginteger (or n none)) (biginteger (or m none))}}
+                      (not= n m) {:k :may :s (hash-set (biginteger (or n none)) (biginteger (or m none)))}
                       n (const n)
                       ;; (behind the shim: the number that c2r prints, which gcc may have there too, or none. C2R_FAULT os-hidden: not known)
                       (and (:shown (:prog c)) (not (off? c "os-hidden")) (known (under-prog c (:shown (:prog c)) (java.util.IdentityHashMap.))))
-                      {:k :may :s #{(biginteger (known (under-prog c (:shown (:prog c)) (java.util.IdentityHashMap.)))) (biginteger none)}}
+                      {:k :may :s (hash-set (biginteger (known (under-prog c (:shown (:prog c)) (java.util.IdentityHashMap.)))) (biginteger none))}
                       (and (not (effect? c x)) (not= :yes (sided c x)) (lost? c x (dynamic? o) (odd? (long (or ty 0)))))
                       (if-let [ns (when-not (off? c "os-either") (several-sizes c x ty (dynamic? o) #{}))] {:k :may :s (cond-> (into #{} (map biginteger) ns) (not (and (seq ns) (off? c "os-stored-sure"))) (conj (biginteger none)))} may)
                       :else (const none))))
@@ -1718,7 +1724,7 @@
                           (when-not (or (nil? z) (:held c))
                             (if-let [[l p] (last-read c z)] (of-ways c l p) 
                               ;; (a statement expression of several statements, one that declares a number and gives a call's result, say, kept in a pointer: what its last expression gives; in the question itself nothing. C2R_FAULT os-laid: nothing)
-                              (when-not (and (or (not (:laid c)) (off? c "os-laid")) (statement? #(made c %) o)) (pointer-size (update c :deep (fnil inc 0)) z)))))
+                              (when-not (and (or (not (:laid c)) (off? c "os-laid")) (kept (:f c) [:statement (id-of o)] #(statement? (fn [v] (made c v)) o))) (pointer-size (update c :deep (fnil inc 0)) z)))))
         "scf.if" (let [t (made c x) n (when (and t (not (:held c)) (steady? #(made c %) x)) (number (value c x))) arm (fn [i] (some->> (nth (regions o) i nil) yielded (pointer-size (update c :deep (fnil inc 0)))))]
                    (cond n (arm (if (zero? (long n)) 1 0))
                          ;; (one of two by a condition of the running program's: the most of them, as of-ways has two writes of a local. C2R_FAULT os-arms: not known)
@@ -2159,7 +2165,10 @@
   object's, through a pointer where its address is taken, in a list of first values, a local's by any write, an argument's by any call, a function's by any return. No order is asked, no structure and no
   condition: where it says no none was put; where it says yes gcc may know, and c2r doesn't say what. DYN? and PART? as lost?'s. C2R_FAULT os-kept: never; os-kept-behind: nothing is put through a pointer."
   [c o dyn? part?]
-  (let [prog (:prog c) k0 (when-not (off? c "os-kept") (put-key c o)) fns (:fns prog) memo (:kept-sizes prog) key [(:name (:f c)) k0 dyn? part?]
+  (let [prog (:prog c) k0 (when-not (off? c "os-kept") (put-key c o)) memo (:kept-sizes prog) key [(:name (:f c)) k0 dyn? part?]]
+   ;; (what was asked before is there, and nothing of what follows is made)
+   (if (or (nil? k0) (contains? @memo key)) (boolean (and k0 (get @memo key)))
+  (let [fns (:fns prog)
         own (partial plain-reading prog)
         ;; ([:held NS K], what the functions NS put under the key K, stands for itself till it is looked at: once a question)
         held (fn [n k] [[:held (near prog n) k]])
@@ -2194,15 +2203,12 @@
                          "scf.elvis" [false (for [z [x (yielded (last (regions o)))] :when z] [g z])]
                          ("flat.store") [false [[g y]]]
                          [false nil])))))]
-    (boolean
-      (when k0
-        (if (contains? @memo key) (get @memo key)
-            (let [r (loop [seen #{} todo (vec (held (:name (:f c)) k0))]
-                      (if-let [n (peek todo)]
-                        (if (contains? seen n) (recur seen (pop todo))
-                            (let [[known? more] (look n)] (or known? (recur (conj seen n) (into (pop todo) more)))))
-                        false))]
-              (swap! memo assoc key r) r))))))
+    (let [r (loop [seen #{} todo (vec (held (:name (:f c)) k0))]
+              (if-let [n (peek todo)]
+                (if (contains? seen n) (recur seen (pop todo))
+                    (let [[known? more] (look n)] (or known? (recur (conj seen n) (into (pop todo) more)))))
+                false))]
+      (swap! memo assoc key r) (boolean r))))))
 
 (defn- result?
   "Whether V is what a call gives, or the address of a part of what it names, through casts and offsets: a pointer that is there before the size behind it is asked."
@@ -2230,14 +2236,27 @@
             (#{"num.conv" "core.cast"} (oname o)) (recur x (inc i))
             (= "flat.decay" (oname o)) (let [p (made c x)] (when (#{"place.member" "place.arrow"} (some-> p oname)) (let [n (size-of c (type-of p))] (when (and n (pos? (long n)) (not (flexible? c (type-of p)))) n))))
             :else nil))))
+;; What pointer-size gave in one question (size-told's), for each reading, the very same one, and value: of eight sizes, four types of two builtins, each asks for the same pointers again.
+;; Kept once it has given the same twice, for the first time may work out values that the reading then has; and the second's work is counted for each that is not done again (max-steps).
+(defn- sizes-behind [] (java.util.IdentityHashMap.))
+(defn- of-reading "The table that SIZES has for the reading C." ^java.util.HashMap [^java.util.IdentityHashMap sizes c] (or (.get sizes c) (let [m (java.util.HashMap.)] (.put sizes c m) m)))
+(defn- behind-of "pointer-size of C and V by the table SIZES, nil: none." [sizes c v]
+  (let [^longs w (:work (:prog c))]
+    (if (or (nil? sizes) (nil? w)) (pointer-size c v)
+        (let [m (of-reading sizes c) [n p work :as had] (.get m v)]
+          (if (= 2 n) (do (aset w 0 (+ (aget w 0) (long work))) p)
+              (let [begun (aget w 0) q (pointer-size c v)]
+                (.put m v [(if (and had (= p q)) 2 1) q (- (aget w 0) begun)]) q))))))
+(defn- sure-by "The reading C made sure, one for all that ask SIZES." [sizes c]
+  (if (or (nil? sizes) (:sure c)) (sure c) (let [m (of-reading sizes c)] (or (.get m ::sure) (let [s (sure c)] (.put m ::sure s) s)))))
 (defn- pointee-size*
   "The bytes behind V, of __builtin_object_size's type TY: a number, nil not known, or [:param I TY] the size of that type a call gives for the
-  parameter I, [:param I TY D] that one less D, or [:param I 0 D S] the less of that and a part's own S bytes."
-  [c v ty & [arg?]]
+  parameter I, [:param I TY D] that one less D, or [:param I 0 D S] the less of that and a part's own S bytes. SIZES: behind-of's."
+  [c v ty & [arg? sizes]]
   ;; (ARG?, a call's argument: evaluated once, whatever the size asked behind it; of a function's result alone, given-back's)
   (when (and (#{0 1 2 3} (some-> ty long)) (or (and arg? (result? c v)) (and (not (effect? c v)) (not= :yes (sided c v)))))
     ;; (the least of a part, type 3, is the whole object's once the pointer is moved on: gcc 15.2's answer, not its manual's)
-    (let [p (pointer-size c v) ty (long ty) w? (fn [past?] (or (even? ty) (and (= 3 ty) past?)))]
+    (let [p (behind-of sizes c v) ty (long ty) w? (fn [past?] (or (even? ty) (and (= 3 ty) past?)))]
       (cond (and (> ty 1) (map? p) (:most p)) nil
             (and (= 1 ty) (map? p) (:ask p) (nil? (:w p)) (:s p)) (into [:param (first (:ask p)) 0] [(second (:ask p)) (:s p)])
             ;; (`v->text` of a union as large, behind the parameter v: where gcc inlines the function, the bytes of the whole object there, never less than the union's. C2R_FAULT os-rest: not known)
@@ -2394,7 +2413,7 @@
                             false)))
                       (ops f))))))]
     (and (not (off? c "os-stored-other"))
-         (or (in-union? c t m) (writes? (:f c) 0 true)
+         (or (in-union? c t m) (kept (:f c) [:put-otherwise t m] #(writes? (:f c) 0 true))
              (loop [cs (set (keep :c (:env c))) n 0]
                (cond (empty? cs) false (> n 6) true (some #(seq (stored-in % m)) cs) true
                      :else (recur (set (mapcat #(keep :c (:env %)) cs)) (inc n))))))))
@@ -3003,7 +3022,7 @@
                       (if (:always f) (let [c* (called-in c o f)] (some (fn [[_ q]] (and (= "core.call" (oname q)) (late-null? c* q (inc (long n))))) (all-ops [(:op f)])))
                           (null-arm? c o n)))))))
 (defn- steps-of "How the pointer V is moved on from its stem: #{:number :run}, by numbers gcc knows, by the running program's; :update where the local L is stepped anywhere." [c v l]
-  (into (if (and l (some (fn [r] (some (fn [x] (some #(= "flat.update" (oname %)) (used-by c x))) (results r))) (filter #(= "place.ref" (oname %)) (used-by c (first (results l)))))) #{:update} #{})
+  (into (if (and l (kept (:f c) [:stepped (first (results l))] #(boolean (some (fn [r] (some (fn [x] (some (fn [u] (= "flat.update" (oname u))) (used-by c x))) (results r))) (filter (fn [u] (= "place.ref" (oname u))) (used-by c (first (results l)))))))) #{:update} #{})
         (loop [v v ks #{}]
           (let [v (peel c v) o (made c v) [x y] (operands o) p (when (and o (= "flat.addr" (oname o))) (made c x))
                 kind (fn [n] (let [n (number (value c n))] (cond (nil? n) :run (zero? (long n)) nil :else :number))) on (fn [n] (if-let [k (kind n)] (conj ks k) ks))]
@@ -3498,8 +3517,8 @@
   of all that the function's own stores put into it, where nothing else may (otherwise-put?): gcc has the last store's where it sees that the read finds that, and the unknown behind a condition, a call, an asm
   statement or another structure's store. DYN? for __builtin_dynamic_object_size: gcc has the one that it is, so none is taken for the most of several, and a size of the running program's is not told.
   SEEN the reads being asked. C2R_FAULT os-either: nil; os-stored: nil of a member; os-stored-last: the text's last store alone; os-stored-sure: never the unknown."
-  [c v ty dyn? seen]
-  (let [v (peel c v) o (made c v) [x y] (operands o) size (fn [c] (when o (let [n (pointee-size* c v ty true)] (when (number? n) n)))) n (size c) m (size (sure c))
+  [c v ty dyn? seen & [sizes]]
+  (let [v (peel c v) o (made c v) [x y] (operands o) size (fn [c] (when o (let [n (pointee-size* c v ty true sizes)] (when (number? n) n)))) n (size c) m (size (sure-by sizes c))
         all (fn [f vs] (reduce (fn [acc v] (if-let [ns (f v)] (into acc ns) (reduced nil))) #{} vs))]
     (letfn [(local [l p]
               (let [k [(:name (:f c)) (first (results l)) (id-of p) (count (:env c))]]
@@ -3508,18 +3527,18 @@
                       (or (not (#{"place.local" "place.param"} (oname l))) (not (tame? c l)) (contains? (steps-of c (first (results l)) l) :update)) nil
                       :else (let [seen (conj seen k)]
                               (all (fn [w] (if (= :entry w)
-                                             (when (= "place.param" (oname l)) (when-let [e (get (:env c) (get (:param (:f c)) (first (results l))))] (when (:v e) (several-sizes (:c e) (:v e) ty dyn? seen))))
-                                             (some-> (second (operands (by-id (:f c) w))) (as-> z (several-sizes c z ty dyn? seen)))))
+                                             (when (= "place.param" (oname l)) (when-let [e (get (:env c) (get (:param (:f c)) (first (results l))))] (when (:v e) (several-sizes (:c e) (:v e) ty dyn? seen sizes))))
+                                             (some-> (second (operands (by-id (:f c) w))) (as-> z (several-sizes c z ty dyn? seen sizes)))))
                                    (remove #{:none} (get (reach c l) (id-of p))))))))]
     (cond (or (nil? o) (> (count seen) 16)) nil
           (null? c v) #{}
           (and (or n m) (not (and dyn? (#{"flat.load" "flat.store" "flat.offset" "scf.if" "scf.elvis" "scf.stmt-expr" "scf.comma"} (oname o))))) (into #{} (filter some?) [n m])
           :else
           (case (oname o)
-            "scf.if" (all #(several-sizes c % ty dyn? seen) (map yielded (regions o)))
-            "scf.elvis" (all #(several-sizes c % ty dyn? seen) [x (yielded (last (regions o)))])
+            "scf.if" (all #(several-sizes c % ty dyn? seen sizes) (map yielded (regions o)))
+            "scf.elvis" (all #(several-sizes c % ty dyn? seen sizes) [x (yielded (last (regions o)))])
             "flat.offset" (let [d (number (value c y)) e (size-of c (to-of (type-of o)))]
-                            (when (and d e (not= '- (un (:c.head (attrs o)))) (>= (long d) 0)) (when-let [ns (several-sizes c x ty dyn? seen)] (into #{} (map #(max 0 (- (long %) (* (long d) (long e))))) ns))))
+                            (when (and d e (not= '- (un (:c.head (attrs o)))) (>= (long d) 0)) (when-let [ns (several-sizes c x ty dyn? seen sizes)] (into #{} (map #(max 0 (- (long %) (* (long d) (long e))))) ns))))
             "flat.load" (let [p (made c x) l (when (and p (= "place.ref" (oname p))) (some->> (first (operands p)) (made c)))
                               m (when (and p (#{"place.member" "place.arrow"} (oname p))) (member-of p)) k [:member (:name (:f c)) m]]
                           (cond l (local l p)
@@ -3527,10 +3546,10 @@
                                 (or (nil? m) (first-held c p) (every? #(null? c %) (stored-in c m)) (off? c "os-stored") (seq (when (= "place.arrow" (oname p)) (steps c p)))) nil
                                 (contains? seen k) #{}
                                 (let [t (type-of (made c (first (operands p))))] (otherwise-put? c (if (= "place.arrow" (oname p)) (to-of t) t) m)) nil
-                                :else (all #(several-sizes c % ty dyn? (conj seen k)) (cond-> (stored-in c m) (off? c "os-stored-last") (->> (take-last 1))))))
+                                :else (all #(several-sizes c % ty dyn? (conj seen k) sizes) (cond-> (stored-in c m) (off? c "os-stored-last") (->> (take-last 1))))))
             ;; (`({ void *r; if (..) r = f (n); else r = g (n); r; })`)
-            ("scf.stmt-expr" "scf.comma") (when-let [z (some-> (last (regions o)) yielded)] (if-let [[l p] (last-read c z)] (local l p) (several-sizes c z ty dyn? seen)))
-            "flat.store" (several-sizes c y ty dyn? seen)
+            ("scf.stmt-expr" "scf.comma") (when-let [z (some-> (last (regions o)) yielded)] (if-let [[l p] (last-read c z)] (local l p) (several-sizes c z ty dyn? seen sizes)))
+            "flat.store" (several-sizes c y ty dyn? seen sizes)
             (when-not (lost? c v dyn? (odd? (long ty))) #{}))))))
 (defn- running-params
   "{FUNCTION #{[I M] ..}}: the pointer parameters I whose block's bytes (M 0), or closest part's (M 1), a function asks for, itself or through one it hands them to, and of which some call
@@ -3716,7 +3735,7 @@
     (let [sized (sizes-asked (:prog c) (:f c))]
       (some (fn [[i k]] (when (and (= :value k) (contains? sized i)) (let [e (get (:env c) i)] (and e (or (> (count *losing*) 4) (contains? *losing* [(:name (:f (:c e))) (:v e)])))))) asked)))))
 (defn- size-told "arg-size of E as `told` has it, and, where a size is ASKED? for, what else an answer hangs on (value*): whether the running program knows it, or gcc may." [e asked?]
-  (let [z (arg-size e) y (arg-size (update e :c sure)) more (fn [z] (if (or (not asked?) (and (map? z) (:w z))) z [z (of-arg e ::runs (fn [c v] (mapv #(boolean (runs-at? c v %)) [0 1]))) (of-arg e ::lost (fn [c v] (when (= :ptr (some->> v (made c) type-of :k)) (binding [*losing* (conj *losing* [(:name (:f c)) v])] [(when (lost? c v false true) (if (off? c "os-either") true (mapv #(several-sizes c v % false #{}) [0 1 2 3]))) (let [any? (lost? c v true true)] [(and any? (if (off? c "os-either") true (mapv #(several-sizes c v % true #{}) [0 1 2 3]))) (and any? (lost? c v true false)) (lost? c v false false)])]))))]))]
+  (let [z (arg-size e) y (arg-size (update e :c sure)) more (fn [z] (if (or (not asked?) (and (map? z) (:w z))) z [z (of-arg e ::runs (fn [c v] (mapv #(boolean (runs-at? c v %)) [0 1]))) (of-arg e ::lost (fn [c v] (when (= :ptr (some->> v (made c) type-of :k)) (binding [*losing* (conj *losing* [(:name (:f c)) v])] (let [sizes (sizes-behind)] [(when (lost? c v false true) (if (off? c "os-either") true (mapv #(several-sizes c v % false #{} sizes) [0 1 2 3]))) (let [any? (lost? c v true true)] [(and any? (if (off? c "os-either") true (mapv #(several-sizes c v % true #{} sizes) [0 1 2 3]))) (and any? (lost? c v true false)) (lost? c v false false)])])))))]))]
     (cond (map? z) (cond-> (more (dissoc z :ask)) (not= z y) (vector (when (map? y) (dissoc y :ask)))) (vector? z) :param :else (more z))))
 (defn- told
   "What the reading C has for ASKED of its parameters, all that a value made of them can come to: two readings that have the same are one.
@@ -4142,7 +4161,8 @@
     (letfn [(on? [f [v _ {x :switch}]] (cond (= :never v) false (or v x) (val? f (or v x)) :else (asks f #{(:name f)})))
             (op? [f o] (or (here? f o) (contains? (:in-types prog) (:name f)) (some #(val? f %) (operands o)) (some #(some (fn [p] (op? f p)) (ops-in %)) (regions o))
                            (case (oname o)
-                             "core.call" (when-let [g (get (:fns prog) (:name (callee-entry o)))] (asks g #{(:name f) (:name g)}))
+                             ;; (hash-set: F may call itself, and a set written out takes no name twice)
+                             "core.call" (when-let [g (get (:fns prog) (:name (callee-entry o)))] (asks g (hash-set (:name f) (:name g))))
                              "core.call-indirect" (not (:kept-only prog))
                              "place.local" (let [{:keys [values more?]} (writes {:f f} o)] (or (some (fn [[k w]] (and (= :value k) (val? f w))) values) (some #(val? f %) (added f o)) (some #(on? f %) (when-written f o)) (and (or more? (not (scalar? (type-of o)))) (if (:kept-only prog) (kept-in? f (results o)) (asks f #{(:name f)})))))
                              "place.param" (let [i (get (:param f) (first (results o))) {:keys [values more?]} (writes {:f f} o)]
