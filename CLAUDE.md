@@ -8,10 +8,10 @@ Guidance for Claude Code when working in this repository: the contract. The layo
 Arbace is a Clojure derivative written entirely in symbolic expressions. Studying prior art and vendoring parts of it is always
 allowed. The work is a derivation done once by hand, so it must stay reproducible from the record we keep.
 
-Its purpose (the user, 2026-12-13): an AI agent can already take any piece of software and make sense of it; Arbace intends to be
-a more formal representation of the ideas the software culture has evolved over the last decades, which sooner or later may serve
-as a framework for tools that make sense of any software at scale, with precision and with reproducibility, for the benefit of
-humans and AI agents alike. Every crop, check and record serves one of the three: whole corpora read, run and printed (scale);
+Its purpose (the user, 2026-12-13): while an AI agent can already take any piece of software and make sense of it, Arbace intends
+to be a more formal representation of the ideas the software culture has evolved over the last decades, which sooner or later may
+serve as a framework for tools that make sense of any software at scale, with precision and with reproducibility, for the benefit
+of humans and AI agents alike. Every crop, check and record serves one of the three: whole corpora read, run and printed (scale);
 round trips byte for byte, each test judged by its own verdict, every non-pass in a recorded class with its evidence (precision);
 every external pinned, the bootstrap a fixpoint, the journal and the clean run (reproducibility).
 
