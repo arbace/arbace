@@ -69,11 +69,12 @@
                  (for [x (flat f) :when (and (seq? x) (= 'let (first x)))] (un (second x)))))))
 
 (defn- named
-  "The symbols F names, a member's name in `(. X M)` and `offset_of!` left out, and a value's where F binds one of its name."
+  "The symbols F names, a member's name in `(. X M)` and `offset_of!` left out, and a value's where F binds one of its name. `mount_lock.0`, one symbol, names the object
+  too: the unit that defines it aligned has it in a wrapper, and for another it is the plain object. C2R_FAULT share-wrapped: not asked."
   [f]
   (let [b (bound-names f) r (volatile! (transient #{}))]
     ((fn go [x]
-       (cond (symbol? x) (vswap! r conj! x)
+       (cond (symbol? x) (do (vswap! r conj! x) (when-let [[_ o] (when-not (fault? "share-wrapped") (re-matches #"((?:r#)?\w+)\.\d.*" (str x)))] (vswap! r conj! (symbol o))))
              (and (seq? x) (= '. (first x)) (= 3 (count x))) (do (go (second x)) (when-not (symbol? (nth x 2)) (go (nth x 2))))
              (and (seq? x) (= 'core.mem/offset_of! (first x))) (go (second x))
              ;; asm!'s operands, a text of tokens (`sym f`), its templates left out
@@ -190,6 +191,8 @@
 
 (defn- line-text "The forms XS in one line (the writer escapes a string's newlines)." [xs] (str/trim (str/replace (rwr/forms-text xs) "\n" " ")))
 
+(defn- rt-named "The names of c2r_rt's items in X, sorted: symbols of its namespace, and in asm!'s operands, a text." [x]
+  (vec (sort (set (for [y (flat x) n (cond (and (symbol? y) (= "c2r_rt" (namespace y))) [(name y)] (string? y) (map second (re-seq #"c2r_rt::(\w+)" y)))] n)))))
 (defn- brief-lines
   "What the factoring asks of unit U, as lines: its name and its entries' names, each form of the crate's attributes, of c2r_rt, and each item without its forms. An item's
   line is the same text in every unit that has the same item, whatever the unit."
@@ -198,14 +201,14 @@
           (for [f (:top u)] (pr-str [:top (line-text [f])]))
           (for [f (:rt u)] (pr-str [:rt (line-text [f])]))
           (for [i (:items u) :let [i (get (:by u) (:key i))]]
-            (pr-str [:item (:key i) (:kind i) (:same i) (:why i) (vec (filter #(get i %) [:unseen :object :told])) (vec (sort-by str (:refs i))) (:shim i) (mapv #(line-text [%]) (:impls i))]))))
+            (pr-str [:item (:key i) (:kind i) (:same i) (:why i) (vec (filter #(get i %) [:unseen :object :told])) (vec (sort-by str (:refs i))) (:shim i) (mapv #(line-text [%]) (:impls i)) (rt-named (concat (:attrs i) [(:form i)] (:more i) (:impls i)))]))))
 
 (defn- line-value "What one line of brief-lines says." [^String l]
-  (let [[what a b c d e f g h] (first (rwr/read-all l)) one #(first (rwr/read-all %))]
+  (let [[what a b c d e f g h rts] (first (rwr/read-all l)) one #(first (rwr/read-all %))]
     (case what
       :unit [what a b]
       (:top :rt) [what (one a)]
-      :item [what (into {:key a :kind b :same c :why d :refs (set f) :shim g :impls (mapv one h)} (map (fn [k] [k true])) e)])))
+      :item [what (into {:key a :kind b :same c :why d :refs (set f) :shim g :impls (mapv one h) :rts rts} (map (fn [k] [k true])) e)])))
 
 (defn- brief
   "The unit that LINES (brief-lines) tell of: {:id :entries :top :rt :order :by}. SEEN, a map of the lines read so far, gives equal lines one value."
@@ -257,15 +260,15 @@
 (defn factor
   "What the crate holds and what each unit takes from it: {:crate {KEY ITEM} :uses {ID #{KEY}}}. A name with two texts: the one with the fewest types without
   members among all it reaches, of equals the one of the unit that came first (KID-D10 (a): a later unit turns no choice). An item goes to the crate as some
-  unit holds it, all it names being the crate's in that very unit too; a unit whose text is another keeps its own, and all that names it. N units at once. C2R_FAULT
-  share-mixed: what an item names is asked by name alone."
-  [units n]
+  unit holds it, all it names being the crate's in that very unit too; a unit whose text is another keeps its own, and all that names it. The items BARRED stay in their
+  units, with all that names them (`shadowed`). N units at once. C2R_FAULT share-mixed: what an item names is asked by name alone."
+  [units n barred]
   (let [units (vec units) in (fn [at k] (get (:by (nth units at)) k))
         ;; (a structure that a shim's function reaches: one, where both units complete it. C2R_FAULT share-shim-types: not asked)
         types (fn [i c] (or (nil? (:shim i)) (fault? "share-shim-types") (let [a (:types (:shim i)) b (:types (:shim c))] (every? (fn [[n t]] (= t (get b n t))) a))))
         same (fn [i c] (and c (or (and (= (:same i) (:same c)) (types i c)) (and (:unseen i) (= :type (:kind c))) (fault? "share-texts"))))
         ;; {KEY [[ITEM AT] ...]}: the item as each unit AT that may give it holds it, the best first
-        cand (persistent! (reduce (fn [m at] (reduce (fn [m [k i]] (if (:why i) m (assoc! m k (conj (get m k []) [i at])))) m (:by (nth units at)))) (transient {}) (range (count units))))
+        cand (persistent! (reduce (fn [m at] (reduce (fn [m [k i]] (if (or (:why i) (barred k)) m (assoc! m k (conj (get m k []) [i at])))) m (:by (nth units at)))) (transient {}) (range (count units))))
         several (set (for [[k is] cand :when (not (apply = (map (comp :same first) is)))] k))
         open (side-by-side n (fn [u] (unseen-reached (:by u) several)) units)
         cand (reduce (fn [m k] (update m k (fn [is] (vec (sort-by (fn [[i at]] [(if (:unseen i) 1 0) (get (nth open at) k 0) at]) is))))) cand several)
@@ -275,13 +278,14 @@
                 (let [bad (vec (for [k ask :let [[[i at]] (c k)] :when (and i (not-every? (fn [r] (let [[x] (first (c r))] (if (fault? "share-mixed") x (same (in at r) x)))) (:refs i)))] k))]
                   (if (seq bad) (recur (reduce (fn [c k] (if-let [m (next (c k))] (assoc c k m) (dissoc c k))) c bad) (into (set bad) (mapcat by-ref) bad))
                       (into {} (for [[k [[i at]]] c] [k (assoc i :of (:id (nth units at)) :at at)])))))]
-    {:crate crate :pick (into {} (for [[k [[i]]] cand] [k i]))
+    {:crate crate :several (count several) :barred barred :pick (into {} (for [[k [[i]]] cand] [k i]))
      :uses (into {} (side-by-side n (fn [u] [(:id u) (loop [s (set (for [[k i] (:by u) :when (and (nil? (:why i)) (same i (crate k)))] k))]
                                               (let [bad (remove #(every? s (:refs (get (:by u) %))) s)] (if (and (seq bad) (not (fault? "share-names"))) (recur (reduce disj s bad)) s)))]) units))}))
 
-(defn- why [u i {:keys [crate pick uses]}]
+(defn- why [u i {:keys [crate barred pick uses]}]
   (let [k (:key i) p (or (crate k) (pick k)) used (uses (:id u))]
     (or (:why i)
+        (when (barred k) "a local named as an object of the crate")
         (when (and p (not= (:same i) (:same p)) (not (:unseen i))) "another text than the crate's")
         (when-let [r (first (sort-by str (remove used (:refs i))))] (str "names " (second r)))
         (when (and p (:shim i)) "a structure the shim's function reads is another than the crate's")
@@ -312,13 +316,29 @@
 (defn- rt-items "Unit U's items of c2r_rt, [NAME ATTRIBUTES FORM] each." [u]
   (loop [xs (:rt u) at [] r []] (if-let [[f & xs] (seq xs)] (if (= :attr (first f)) (recur xs (conj at f) r) (recur xs [] (conj r [(rt-item-name f) at f]))) r)))
 (defn- rt-all
-  "c2r_rt's items of all units, {NAME [ATTRIBUTES FORM]} and their order; of two texts of one the first."
+  "c2r_rt's items of all units, {NAME [ATTRIBUTES FORM]} and their order, and the names of which there are SEVERAL texts: the one that most units have, of equals the first."
   [units]
-  (reduce (fn [r [n at f]] (if (contains? (:by r) n) r (-> r (update :by assoc n [at f]) (update :order conj n)))) {:by {} :order []} (mapcat rt-items units)))
+  (let [is (mapcat rt-items units) times (frequencies is)
+        r (reduce (fn [r [n at f :as i]] (let [o ((:by r) n)] (cond (nil? o) (-> r (update :by assoc n [at f]) (update :order conj n)) (> (long (times i)) (long (times [n (o 0) (o 1)]))) (update r :by assoc n [at f]) :else r)))
+                  {:by {} :order []} is)]
+    (assoc r :several (vec (sort (for [[n k] (frequencies (map first (keys times))) :when (> (long k) 1)] (str (if (vector? n) (second n) n))))))))
+(defn- rt-odd
+  "The names of those of c2r_rt's items that unit U has with another text than the crate's RT, or that name such a one: a function of the crate that calls udiv_u64 has the crate's."
+  [rt u]
+  (let [is (rt-items u) word (fn [n] (if (vector? n) (when-not (n 2) (str (second n))) (str n)))]
+    (loop [odd (set (for [[n at f] is :when (not= [at f] ((:by rt) n))] n))]
+      (let [ws (set (keep word odd)) more (for [[n at f] is :when (and (not (odd n)) (some #(and (symbol? %) (ws (name %))) (flat f)))] n)]
+        (if (seq more) (recur (into odd more)) odd)))))
+(defn- with-odd
+  "Unit U, whose items that name one of c2r_rt's with another text than the crate's stay in it, whatever their own text is. C2R_FAULT share-rt-odd: they don't."
+  [rt u]
+  (let [ws (set (keep #(if (vector? %) (when-not (% 2) (str (second %))) (str %)) (rt-odd rt u)))]
+    (if (or (empty? ws) (fault? "share-rt-odd")) u
+        (update u :by (fn [by] (into {} (map (fn [[k i]] [k (if-let [n (and (nil? (:why i)) (some ws (:rts i)))] (assoc i :why (str "names c2r_rt's " n ", another text than the crate's")) i)])) by))))))
 (defn- rt-own
   "What of c2r_rt unit U keeps beside the crate's RT: an item with another text than the crate's (C2R_FAULT share-rt: the crate's)."
   [rt u]
-  (seq (mapcat (fn [[n at f]] (when (and (not= [at f] ((:by rt) n)) (not (fault? "share-rt"))) (conj at f))) (rt-items u))))
+  (when-not (fault? "share-rt") (let [odd (rt-odd rt u)] (seq (mapcat (fn [[n at f]] (when (odd n) (conj at f))) (rt-items u))))))
 
 (defn- order [is] (sort-by (fn [i] [(case (:kind i) :type 0 :const 1 2) (bare (second (:key i)))]) is))
 
@@ -365,6 +385,13 @@
     (doseq [i items :when (= :fn (:kind i)) :let [n (first (sort-by str (filter sight (bound-names (:form i)))))] :when n]
       (throw (ex-info (str where ": " (second (:key i)) " names a local " n ", as an object that stands beside it") {}))))
   items)
+
+(defn- shadowed
+  "The keys of those of ITEMS, the crate's, that name a local or a parameter as an object of the CRATE: `set_dma_ops(dev, dma_ops)` beside the static `dma_ops` that another unit reads. Each is
+  right in its own units, which see no such object, and stays there. C2R_FAULT share-bar: none."
+  [crate items]
+  (let [sight (set (for [[[_ n] i] crate :when (:object i)] n))]
+    (set (for [i items :when (and (= :fn (:kind i)) (some sight (bound-names (:form i))) (not (fault? "share-bar")))] (:key i)))))
 
 (defn unit-forms [u rt {:keys [uses crate] :as x}]
   (let [used (uses (:id u)) mine (remove #(used (:key %)) (map #(get (:by u) (:key %)) (:items u))) own (rt-own rt u) asked (asked u x)
@@ -453,8 +480,16 @@
         units (side-by-side n (fn [id] (some->> (kept store "briefs" (keys-of id) #(str/join "\n" (brief-lines (unit (ins id) id)))) str/split-lines (brief seen))) ids)
         _ (when-not (every? some? units) (goes-on "what the units hold" (count (filter some? units)) (count ids)))
         _ (took (str "what the units hold, " (.size seen) " lines that differ"))
-        x (factor units n) rt (rt-all units) _ (took "the factoring")
-        given (or (crate-items x ins n store keys-of) (goes-on "the crate's items" "some" (count ids))) _ (took "the crate's items")
+        rt (rt-all units) units (side-by-side n #(with-odd rt %) units)
+        _ (println (str "c2r-crate: of c2r_rt's " (count (:order rt)) " items " (count (:several rt)) " have more than one text: " (str/join " " (:several rt)) "; "
+                        (count (for [u units i (vals (:by u)) :when (str/starts-with? (str (:why i)) "names c2r_rt's ")] i)) " items of units that name another than the crate's stay there"))
+        ;; (which functions are barred is known by the forms, which the briefs don't hold: asked again until none is)
+        [x given] (loop [barred #{}]
+                    (let [x (factor units n barred) _ (took "the factoring")
+                          given (or (crate-items x ins n store keys-of) (goes-on "the crate's items" "some" (count ids))) _ (took "the crate's items")
+                          more (shadowed (:crate x) given)]
+                      (if (empty? more) [x given]
+                          (do (println "c2r-crate: a local named as an object of the crate, so it stays in its units:" (str/join " " (sort (map second more)))) (recur (into barred more))))))
         cf (crate-forms units rt (unshadowed! "the crate" (set (for [[[_ n] i] (:crate x) :when (:object i)] n)) given)) ct (rust-text cf)
         cs (into {} (map (juxt :key identity)) (:items (items (mapcat (fn [f] (if (and (= 'rs/pub (first f)) (#{'struct 'union} (second f))) [(cons (rs1 (second f)) (drop 2 f))] [f])) cf))))
         _ (took "the crate's text")
@@ -474,6 +509,7 @@
         _ (took "the short texts")]
     (spit (str out "/kernel.rs") ct)
     (doseq [[id t] (shims ins x)] (spit (str out "/kernel." id ".shim.c") t))
+    (println "names of items with more than one text:" (:several x))
     (println "kernel:" (count (:crate x)) "items," (frequencies (map :kind (vals (:crate x)))) (lines ct) "lines")
     (with-open [is (java.io.FileWriter. (str out "/items.tsv")) us (java.io.FileWriter. (str out "/units.tsv")) ks (java.io.FileWriter. (str out "/keys.tsv"))]
       (let [row (fn [& xs] (str (str/join "\t" xs) "\n"))]

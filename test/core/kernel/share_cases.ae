@@ -53,12 +53,23 @@
       (written (str dir "/b") changed)
       {:same (= (all-out (str dir "/a")) (all-out (str dir "/b"))) :moved (not= (get (all-out (str dir "/b")) "two.rs") (slurp (str dir "/../out/two.rs"))) :read (- (read-so-far) n)})))
 
-;; a unit that reads the object and has a local of its name (no text c2r prints: rustc refuses it whole too), and a header's function whose parameter is named as another unit's object
+;; a unit that reads the object and has a local of its name (no text c2r prints: rustc refuses it whole too), and a header's function whose parameter is named as another unit's object, with one that calls it
 (defn- own [n ps & body] ['(rs/attr no_mangle) (list* 'rs/pub 'unsafe 'extern "C" 'fn n ps body)])
 (def ^:private in-unit {"one" (concat till [till-object] (own 'till_first [] '-> 'u8 '(aget (. till coins) 0)) (own 'till_kept '[p (*mut till)] '(let till p) '(drop till)))})
 (def ^:private in-crate
-  {"one" (concat till ['(rs/pub unsafe fn till_shut [till (*mut till)] -> bool (.is_null till))] (own 'till_a '[p (*mut till)] '-> 'bool '(till_shut p)))
+  {"one" (concat till ['(rs/pub unsafe fn till_shut [till (*mut till)] -> bool (.is_null till))] ['(rs/pub unsafe fn till_shut_too [p (*mut till)] -> bool (till_shut p))] (own 'till_a '[p (*mut till)] '-> 'bool '(till_shut_too p)))
    "two" (concat till [till-object] (own 'till_first [] '-> 'u8 '(aget (. till coins) 0)))})
+;; a header's function that reads an object, in the unit that defines it aligned (its text names it `till.0`, one symbol, in the wrapper of c2r_rt) and in another, whose text the crate can hold
+(defn- look [o] (list 'rs/pub 'unsafe 'fn 'till_look [] '-> 'u8 (list 'aget (list '. o 'coins) 0)))
+(def ^:private in-wrapper
+  {"one" (concat [(list* 'rs/mod 'c2r_rt (aligned 16))] till ['(rs/attr no_mangle) '(rs/static mut till (c2r_rt/Align16 till) (c2r_rt/Align16 (till (:braces :coins [1 2 3 4 5 6 7 8])))) (look 'till.0)] (own 'till_a [] '-> 'u8 '(till_look)))
+   "two" (concat till [till-object (look 'till)] (own 'till_b [] '-> 'u8 '(till_look)))})
+;; two of c2r_rt's functions, the second of which calls the first; the unit that comes first has another text of the first. A header's function calls each
+(def ^:private in-rt
+  (let [rt (fn [n] (list 'rs/mod 'c2r_rt (list 'pub 'fn 'half ['a 'u32] '-> 'u32 (list '/ 'a n)) '(pub fn quarter [a u32] -> u32 (/ (half a) 2))))
+        shared ['(rs/pub fn till_half [a u32] -> u32 (c2r_rt/half a)) '(rs/pub fn till_quarter [a u32] -> u32 (c2r_rt/quarter a)) '(rs/pub fn till_most [a u32] -> u32 (till_quarter a))]
+        unit (fn [f n] (concat [(rt n)] till shared (own f '[a u32] '-> 'u32 '(+ (till_half a) (till_most a)))))]
+    {"one" (unit 'till_a 4) "three" (unit 'till_c 2) "two" (unit 'till_b 2)}))
 (defn- refused "What the factoring says that refuses UNITS, or nil." [dir units]
   (try (written dir units) nil (catch arbace.lang.ExceptionInfo e (ex-message e))))
 
@@ -96,9 +107,18 @@
                ["two public types of c2r_rt are two" (and (= 1 (times k "struct Align16<")) (= 1 (times k "struct AlignSync64<")))]
                ["a type whose name an object of the crate has too: the type alone, in a unit that names a parameter so"
                 (let [t (text "two")] (and (str/includes? t "type till = kernel::till;") (not (re-find #"(?m)^\s+till,|\{till" t)) (str/includes? k "static mut till") (not (str/includes? (text "one") "type till"))))]
-               ["a local named as an object in sight is refused by name, in a unit and in the crate"
-                (= ["one: till_kept names a local till, as an object that stands beside it" "the crate: till_shut names a local till, as an object that stands beside it"]
-                   [(refused (str dir "/in-unit") in-unit) (refused (str dir "/in-crate") in-crate)])]
+               ["a local named as an object in sight is refused by name, in a unit" (= "one: till_kept names a local till, as an object that stands beside it" (refused (str dir "/in-unit") in-unit))]
+               ["a function with a local named as an object of the crate stays in its unit, and what names it"
+                (let [said (refused (str dir "/in-crate") in-crate) at (if said {} (into {} (for [[_ _ n at] (rows (str dir "/in-crate/out/items.tsv"))] [n at])))]
+                  (= [nil "unit" "unit" "crate" "crate"] [said (at "till_shut") (at "till_shut_too") (at "till") (when-not said (if (str/includes? (slurp (str dir "/in-crate/out/kernel.rs")) "static mut till") "crate" "-"))]))]
+               ["a function that names an object through its wrapper stays in the unit that has the wrapper"
+                (let [said (refused (str dir "/in-wrapper") in-wrapper) at (if said {} (into {} (for [[u _ n at] (rows (str dir "/in-wrapper/out/items.tsv"))] [[u n] at]))) k (if said "" (slurp (str dir "/in-wrapper/out/kernel.rs")))]
+                  (= [nil "unit" "crate" true false] [said (at ["one" "till_look"]) (at ["two" "till_look"]) (str/includes? k "fn till_look") (str/includes? k "till.0")]))]
+               ["a function that calls one of c2r_rt's stays in the unit that has another text of that one, or of one that it calls; the crate has the text of most units"
+                (let [said (refused (str dir "/in-rt") in-rt) at (if said {} (into {} (for [[u _ n at] (rows (str dir "/in-rt/out/items.tsv"))] [[u n] at]))) text (fn [n] (if said "" (slurp (str dir "/in-rt/out/" n ".rs"))))]
+                  (= [nil {"one" ["unit" "unit" "unit"] "two" ["crate" "crate" "crate"] "three" ["crate" "crate" "crate"]} true false [true true] false]
+                     [said (into {} (for [u ["one" "two" "three"]] [u (mapv #(at [u %]) ["till_half" "till_quarter" "till_most"])])) (str/includes? (text "kernel") "a / 2") (str/includes? (text "kernel") "a / 4")
+                      [(str/includes? (text "one") "a / 4") (str/includes? (text "one") "fn quarter")] (str/includes? (text "two") "fn half")]))]
                ["a declaration of what a unit's own assembly makes stays there" (= ["unit" "unit"] (map #(items [% "rung"]) ["one" "two"]))]
                ["a unit changed, the others' readings kept: the same files as from the start, and that unit alone is read" (= {:same true :moved true :read 1} (stored (str dir "/stored")))]
                ["each unit is put back" (= ["same" "same"] (map peek (rows (str dir "/out/units.tsv"))))]
