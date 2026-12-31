@@ -17,7 +17,7 @@ Two other repositories are built on it:
 | there today | not there |
 |---|---|
 | Eighteen languages, each read, run, compiled and printed (the table below) | Every program of these languages. What is refused, or answers differently, is listed: [doc/core/LIMITS.md](doc/core/LIMITS.md) |
-| One program for Linux, on x86-64 and arm64, that builds itself again from its own sources | A download of that program. You build it, and that takes much memory ("Try it") |
+| One program for Linux, on x86-64 and arm64, that builds itself again from its own sources. For x86-64 it can be [downloaded ready built](https://github.com/arbace/arbace/releases/tag/build-a82a6454) | A download for arm64. There you build it, and that takes much memory ("Try it") |
 | A C compiler, an assembler and a linker of our own for x86-64, arm64 and 32-bit x86. On x86-64 they make a Linux kernel that boots | A replacement for gcc: the code is larger and slower, and only what the kernel and our tests need has been tried |
 | Checks for each language against its own test suites, with every failure in a list with its reason | A stable language or a stable command line. Names and options still change, and there are no numbered releases |
 | Clojure's own test suite, run on Arbace | Java's class files in the main program: Arbace's executable has no JVM. Clojure libraries are used from their sources |
@@ -55,6 +55,8 @@ because they ask for something that Arbace doesn't mean to have, such as the mes
 **A full row does not mean that every program of the language works.** It means that these tests do.
 
 ## Try it
+
+To look at it without building anything, take the [ready-built program](https://github.com/arbace/arbace/releases/tag/build-a82a6454) for Linux on x86-64; that page says what it can do alone. What follows builds it from the sources.
 
 **What you need**
 
