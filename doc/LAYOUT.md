@@ -232,7 +232,7 @@ Direction:
   Arbace's rules. `test/jvm/alliin/`: its ambiguity probes, repros, corpora and recorded results as data. Out of every key (no
   key's roots hold them). The recompiler (javac) and Cloiure (Clojure) are not vendored; their deviations are recorded there.
 - `LICENSE.md` holds all licenses: their full texts and which files each covers. Licenses are
-  stated nowhere else, apart from the notices source files came with, which stay. Extend it when
+  stated nowhere else, apart from the notices source files came with, which stay (the Java forms repr/java makes have none). Extend it when
   vendoring from a new source.
 - `arbace/` holds Arbace's own Clojure code, namespaces `arbace.*`, all `.ae` (Arbace's source
   extension: Clojure plus forms Clojure cannot evaluate; the loaders take `.ae`, then `.clj`, then `.cljc`):

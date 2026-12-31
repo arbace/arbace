@@ -28,7 +28,7 @@ The derivation is done once, by hand, and recorded as it goes ([journal](JOURNAL
 commit is the tree of the tag `arbace-2026-final` of [arbace-2026](https://github.com/arbace/arbace-2026), the repository that
 keeps the whole history (commit `f24b1345a3526401bb435204737429e77f9d41b3`, tree `955ca43229fb95baf7f20da1b4c025ac796c6215`; the same tree object, checkable with
 one shallow fetch of the tag), and its second commit trims the side parts: the box and the UI experiments
-([doc/ARBACE-2026.md](ARBACE-2026.md)). The frozen branches and every tag this README names before
+([doc/ARBACE-2026.md](ARBACE-2026.md)). The frozen branches and every tag this page names before
 `arbace-reaps-18-crops-v1` are arbace-2026's, and a commit SHA cited in a kept document names an arbace-2026 commit
 (`bin/arbace-2026 show SHA:PATH`).
 
@@ -72,7 +72,7 @@ Main builds it from its own seed (next section).
 Since standalone S4 (2026-10-12; the milestone `arbace-seed-is-go-v1`, 2026-10-13) the bootstrap needs no JVM
 ([doc/STANDALONE-NOTES.md](STANDALONE-NOTES.md), [doc/STANDALONE-SURVEY.md](STANDALONE-SURVEY.md)).
 Its seed is Arbace's own Go program as Arbace printed it, `arbace-seed-go.tar.xz` (5.4 MB
-as xz at S4, 47 MB today, pinned by its SHA-256 in `seed/arbace-seed-go.tar.xz.sha256`; since GG1 a release asset,
+as xz at S4, 49 MB today, pinned by its SHA-256 in `seed/arbace-seed-go.tar.xz.sha256`; since GG1 a release asset,
 `seed-<id8>`, fetched by `bin/seed --fetch` from the places `seed/arbace-seed-go.tar.xz.url` lists; the Go toolchain that
 builds it, TamaGo's go1.27.1, pinned by the hash of its sources). Go's toolchain alone builds it into stage 0, an Arbace
 executable; stage 0 runs j2g and repr/go on Arbace's sources and prints and builds the program
