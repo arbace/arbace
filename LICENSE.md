@@ -1664,7 +1664,8 @@ Nothing of these is in the tree; each keeps its own license and notices, as its 
     (`overlay/jdk/java.base/java/util/zip/Deflater.java`, `Inflater.java`), under the zlib License; none of the others is: not the
     public suffix list, SipHash, libutl, GCC's or the Thai dictionary (jdk.localedata). Of the other modules' bundled code and of the notices in
     single files, what they hold is below, "The JDK's other third-party notices (in jdk26u)", which has the W3C's DOM and CUP too
-    (only in javac's tool executable). This product includes software developed by IAIK of Graz University of Technology.
+    (only in javac's tool executable). As that license asks: "This product includes software developed by IAIK of Graz
+    University of Technology."
   - Go: the runtime and the packages of the standard library the program imports (among them `runtime`, `os`, `syscall`, `net`,
     `time`, `compress/zlib`, `hash/crc32`, `crypto/md5`, `crypto/sha1`, `crypto/sha256`, `crypto/sha512`, `crypto/sha3`, `math`,
     `reflect`, `embed`), statically linked from TamaGo's go1.27.1 tree with jrt's overlay of the runtime (`overlay/go/`):
@@ -7573,6 +7574,36 @@ Covers `crypto/internal/fips140/edwards25519` and `crypto/internal/fips140/niste
     NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
     SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
+
+The other form, in `nistec/p256_ordinv.go`:
+
+```
+	 Copyright (c) 2015-2020 the fiat-crypto authors (see the AUTHORS file)
+	 All rights reserved.
+
+	 Redistribution and use in source and binary forms, with or without
+	 modification, are permitted provided that the following conditions are
+	 met:
+
+	 	1. Redistributions of source code must retain the above copyright
+	 	notice, this list of conditions and the following disclaimer.
+
+	 THIS SOFTWARE IS PROVIDED BY the fiat-crypto authors "AS IS"
+	 AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
+	 THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+	 PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL Berkeley Software Design,
+	 Inc. BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+	 EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+	 PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+	 PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+	 LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+	 NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+	 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+### pprof's graph (Google): Apache License 2.0
+Covers `internal/profile`, as `go/arbace/repr/go/internal/gc/std/profile/` holds it: Copyright 2014 Google Inc. All Rights Reserved. The license's text is
+above, "Murmur3 (Guava)".
 
 ### FreeBSD's ELF headers: BSD 2-Clause License
 Covers `debug/elf` and `cmd/link/internal/ld`.
