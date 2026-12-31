@@ -4,7 +4,7 @@
 
 It comes from Clojure. A C file, a Python module or a Java class becomes nested lists, which we call **forms**. A program can be read, changed and checked as forms by the same tools, whatever language it was written in.
 
-The purpose: an AI agent can already take any piece of software and make sense of it. Arbace intends to be a more formal representation of the ideas that the software culture has evolved over the last decades. Sooner or later it may
+The purpose: while an AI agent can already take any piece of software and make sense of it, Arbace intends to be a more formal representation of the ideas that the software culture has evolved over the last decades. Sooner or later it may
 serve as a framework for tools that make sense of any software at scale, with precision and with reproducibility, for the benefit of humans and AI agents alike.
 
 Two other repositories are built on it:
