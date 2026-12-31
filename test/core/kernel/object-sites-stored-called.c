@@ -1,5 +1,5 @@
 /* A call that may write memory between a member's store and its read: gcc 15.2 has no size there, and refuses the unit, which asks for one. c2r has the block's or the unknown, and refuses what hangs on which. The mutant has the block's.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-refused: f: an assertion c2r cannot decide: the call of short_of_room under a condition that asks __builtin_constant_p, where gcc inlines known */
 /* c2r-printed: known */
 /* c2r-gcc-refuses: call to 'short_of_room' declared with attribute error */

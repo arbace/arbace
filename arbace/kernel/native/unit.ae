@@ -6,6 +6,9 @@
             [arbace.kernel.c2r :as c2r]
             [arbace.kernel.native.obj :as nobj]
             [arbace.kernel.passes :as p]
+            [arbace.kernel.store :as store]
+            [arbace.asm.amd64.asm :as aasm]
+            [arbace.build.running :as running]
             [arbace.c.target :as tgt]
             [arbace.repr.c.host :as host]))
 
@@ -35,22 +38,118 @@
 
 (def ^:private i386-host "i386's headers and macros, read once." (delay (host/target-host (home))))
 
+;; ---------------------------------------------------------------------------------------------------------------
+;; The store of objects (doc/core/SPEC.md §39.14), the stage `native-obj` of arbace.kernel.store: off without ARBACE_UNIT_STORE. A unit is compiled from
+;; the very text the key holds, whether there is a store or not, so that nothing of a text can choose its object and stand outside the key: the cut
+;; text without the places it had in the whole one (`placeless`), or the whole.
+
+(def ^:dynamic *cut* "The labels of `parts` left out of the key: the controls' (test/core/object_store.ae)." #{})
+
+(defn- placeless
+  "A cut text without its linemarkers and blank lines, which say how many tokens stood before each item in the whole text (a line each, ppcheck/token-lines). They would move with any
+  declaration a header gains. No object reads them: a text that asks for its place is refused (`asks-place`)."
+  ^String [^String t]
+  (let [sb (StringBuilder.)]
+    (doseq [^String l (str/split-lines t) :when (not (or (str/blank? l) (re-find #"^#[ \t]*[0-9]" l)))] (.append sb l) (.append sb "\n"))
+    (str sb)))
+
+(def ^:private asks-place "The builtins whose value is a place in the source, which a preprocessed text of a line a token doesn't have any more." #"(?m)^__builtin_(LINE|FILE|COLUMN)$")
+
+(def ^:private streams
+  "The dynamic vars a caller may bind that choose no object: where is read and said, the evaluator's own state. Any other that is bound is in the key, or keeps the unit out of the store."
+  #{"arbace.core/*in*" "arbace.core/*out*" "arbace.core/*err*" "arbace.core/*ns*" "arbace.core/*file*" "arbace.core/*source-path*" "arbace.core/*command-line-args*" "arbace.core/*1" "arbace.core/*2" "arbace.core/*3" "arbace.core/*e"
+    "arbace.core/*warn-on-reflection*" "arbace.core/*unchecked-math*" "arbace.core/*compile-path*" "arbace.core/*compile-files*" "arbace.core/*compiler-options*" "arbace.core/*agent*"
+    "arbace.kernel.native.unit/*cut*" "arbace.kernel.native.unit/*objects*" "arbace.kernel.passes/*defs*"}) ; (*defs*: the part `tables`)
+
+(defn- bound
+  "The dynamic vars bound here to another value than their own, by name with the value: the back end's settings (nobj/*opts*), the machine (tgt/*target*), and whatever a caller adds. One that is no data: store/never."
+  []
+  ;; (a machine of the C target's table is that table's row, which the code holds: its name. Another map of facts is told whole, or is no data)
+  ;; (a var of no name is the evaluator's own, no namespace's)
+  (vec (sort-by first (for [[^arbace.lang.Var v x] (get-thread-bindings) :when (.-sym v) :let [n (str (symbol v))] :when (not (or (streams n) (identical? x (.getRawRoot v))))]
+                        [n (try (if (and (map? x) (:name x) (identical? x (get tgt/targets (:name x)))) (str "the machine " (:name x)) (store/text x)) (catch arbace.lang.ExceptionInfo e (if (store/never? e) (store/never n " bound to what is no data") (throw e))))]))))
+
+(def ^:private tables
+  "The digest of the tables read from the checkout while the compiler runs, as they were read: the core's definitions, gcc's options and macros (arbace.repr.c.host). No namespace holds them. (The assembler's are `asm-tables`.)"
+  (delay (store/sha (store/text [@defs @host/gcc-options @host/gcc-macros @host/gxx-macros]))))
+
+(def ^:private host-text "A headers' host's text, one of the few a process has." (memoize (fn [h] (store/sha (store/text h)))))
+
+(defn- asm-tables "The assembler's tables: the files beside the one it reads (arbace.asm.amd64.obj)." []
+  (sort (map str (filter #(str/ends-with? (str %) ".edn") (.listFiles (.getParentFile (.getAbsoluteFile (java.io.File. ^String (aasm/table-path)))))))))
+
+(defn- place [^String f] (@#'running/place (java.io.File. f)))
+
+(defn open-store
+  "The store in DIR, the environment's, or nil, the reason said; OPTS more of store/open's. What the compiler loads when it first needs it is loaded before, for a namespace that comes later ends the writing. The assembler's
+  tables are the key's by their bytes, which are what the process reads only if nobody wrote them since before it began (the stamp's time) and until an object is made (`still!`)."
+  [dir opts]
+  (when dir
+    (doseq [v '[arbace.kernel.native.obj-i386/side arbace.repr.c.ppcheck/token-lines arbace.repr.c.print/asm-str arbace.repr.asm/amd64 arbace.asm.amd64.obj/assemble arbace.asm.elf/read-object]] (requiring-resolve v))
+    (let [no (fn [& why] (binding [*out* *err*] (println (str "units' store (native-obj): not used: " (apply str why)))) nil)
+          fs (asm-tables) was (mapv place fs) stamp (some-> (System/getenv "ARBACE_CODE_STAMP") java.io.File.)
+          late (when (and stamp (.isFile stamp)) (first (keep (fn [[f [t]]] (when-not (and t (< (quot (long t) 1000000) (.lastModified stamp))) f)) (map vector fs was))))
+          moved #(when-not (= was (mapv place fs)) "a table of the assembler's changed since the store was opened")]
+      (cond (not (.isAbsolute (java.io.File. ^String dir))) (no "ARBACE_UNIT_STORE is no absolute path: " dir)
+            late (no late " changed since the program started")
+            :else (when-let [st (store/open "native-obj" (merge {:data fs :dir dir} opts))]
+                    (if-let [why (moved)] (no why) (assoc st :tables-moved moved)))))))
+
+(def ^:private objects "The store, opened for the first unit, or nil." (delay (open-store (store/env-dir) nil)))
+(def ^:dynamic *objects* "A store in place of the environment's, for the controls: a function that gives it." #(deref objects))
+
+(defn- compiled
+  "[WORDS BYTES] of the object, or its text (KIND), of the text T by the options CC: WORDS what the back end says beside it (functions whose sizes gcc may know better), or \"\"; an exception with :refused, and :unread where the text doesn't read or check. OPTS: build-unit's settings."
+  [h ^String t cc ^String kind opts]
+  (when-let [[w] (re-find asks-place t)] (throw (ex-info "refused" {::refused (str w ": the place of a token isn't in the preprocessed text")})))
+  (let [d (.toFile (java.nio.file.Files/createTempDirectory "unit" (make-array java.nio.file.attribute.FileAttribute 0))) f (java.io.File. d "unit.i") o (java.io.File. d kind)]
+    (try
+      (spit f t :encoding "ISO-8859-1")
+      (let [[status :as r] (binding [nobj/*opts* opts] (nobj/build-unit h (str d) "unit" (str f) cc))]
+        (if (= "ok" status) [(str (peek r)) (java.nio.file.Files/readAllBytes (.toPath o))] (throw (ex-info "refused" (merge {::refused (str (peek r))} (meta r))))))
+      (finally (run! #(.delete ^java.io.File %) (reverse (file-seq d)))))))
+
+(defn- parts "What chooses the object beside the code and the switches, a label and its text each." [h part ^String t cc kind own]
+  [["part" part] ["text" t] ["options" (store/text (vec cc))] ["own options" (store/text (vec own))] ["bound" (store/text (bound))] ["kind" kind] ["host" [:sha (host-text h)]] ["tables" [:sha @tables]]])
+
+(defn- kept
+  "[WORDS BYTES KEPT?]: `compiled`'s of T, PART (cut or whole) of the unit NM's text, from the store when it has them, a line of the words and the bytes. A refusal is an exception, and so never kept."
+  [nm h part t cc kind own opts]
+  (let [st (*objects*) made? (volatile! false)
+        make (fn [] (vreset! made? true) (compiled h t cc kind opts))]
+    (if (nil? st) (conj (make) false)
+        (let [ps (try (binding [nobj/*opts* opts] (parts h part t cc kind own)) (catch arbace.lang.ExceptionInfo e (if (store/never? e) e (throw e))))]
+          (if (instance? Throwable ps)
+            (do (swap! (:n st) (fn [n] (-> n (update :made inc) (update-in [:never (ex-message ps)] (fnil inc 0))))) (conj (make) false))
+            (let [v (store/through st [nm part kind] (vec (remove (comp *cut* first) ps))
+                                   (fn [] (let [[said b] (make)]
+                                            (when-let [why ((:tables-moved st))] (compare-and-set! (:stopped st) nil why))
+                                            (str said "\n" (.encodeToString (java.util.Base64/getEncoder) ^bytes b)))))
+                  i (.lastIndexOf ^String v "\n")]
+              [(subs v 0 i) (.decode (java.util.Base64/getDecoder) (subs v (inc i))) (not @made?)]))))))
+
 (defn- made
-  "`object` for the bound machine. The object of the unit of the command's WORDS (those after the compiler) run in DIR, H the C headers' host: {:bytes B} or {:refused WHY}; KIND \"unit.s\", its text for the assembler; OWN, native-obj's options (obj/with-options)."
+  "`object` for the bound machine."
   [h ^String dir words ^String kind own]
   (let [{:keys [src pp cc]} (split words) [t why] (if src (@#'c2r/source-text h pp dir src) [nil "no C file"])]
     (if why
       {:refused why}
-      (let [d (.toFile (java.nio.file.Files/createTempDirectory "unit" (make-array java.nio.file.attribute.FileAttribute 0))) f (java.io.File. d "unit.i") o (java.io.File. d kind)]
-        (try
-          (spit f t :encoding "ISO-8859-1")
-          (let [[status :as r] (binding [p/*defs* @defs nobj/*opts* (assoc (nobj/with-options nobj/*opts* own) :skip-rax-setup (boolean (some #{"-mskip-rax-setup"} words)))]
-                                 (nobj/build-unit h (str d) "unit" (str f) cc))]
-            (if (= "ok" status) {:bytes (java.nio.file.Files/readAllBytes (.toPath o))} {:refused (str (peek r))}))
-          (finally (run! #(.delete ^java.io.File %) (reverse (file-seq d)))))))))
+      (binding [p/*defs* @defs nobj/*opts* (assoc (nobj/with-options nobj/*opts* own) :skip-rax-setup (boolean (some #{"-mskip-rax-setup"} words)) :hides (nobj/hiding t))]
+        (let [opts (assoc nobj/*opts* :whole-text true) ; (cut here, not once more there)
+              go (fn [part t] (let [[said b kept?] (kept src h part t cc kind own opts)]
+                                 (when-not (= "" said) (binding [*out* *err*] (print (str "native-obj: " src ": " said "\n")) (flush))) ; (from the store too: a check that may be looser than gcc's is never made without a word)
+                                 {:bytes b :kept kept?}))
+              refusal (fn [e] (or (::refused (ex-data e)) (throw e)))]
+          (try (if-let [cut (some-> (nobj/cut-text t) placeless)]
+                 (try (go "cut" cut) (catch arbace.lang.ExceptionInfo e (if (:unread (ex-data e)) (go "whole" t) (throw e))))
+                 (go "whole" t))
+               (catch arbace.lang.ExceptionInfo e {:refused (refusal e)})))))))
+
+(defn told "What the store gave, in a line, or nil: there is none, or no unit was asked. An exception: the check (ARBACE_UNIT_STORE_CHECK=1) found a wrong entry." []
+  (when-let [st (when (realized? objects) @objects)] (store/stop-wrong! st) (store/report st)))
 
 (defn object
-  "The object of the unit of the command's WORDS (those after the compiler) run in DIR, H the C headers' host: {:bytes B} or {:refused WHY}; KIND \"unit.s\", its text for the assembler.
+  "The object of the unit of the command's WORDS (those after the compiler) run in DIR, H the C headers' host: {:bytes B :kept whether the store had it} or {:refused WHY}; KIND \"unit.s\", its text for the assembler.
   OWN: words of native-obj's own options for it (--regs body, --known-calls, --absent NAME,...).
   With -m16 or -m32 among the words the unit is i386's (k16-1227), read with that machine's own macros."
   ([h dir words] (object h dir words "unit.o"))

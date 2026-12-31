@@ -1,4 +1,4 @@
-/* object-sites-shim.c's harness. Arbace's own, EPL-1.0. */
+/* object-sites-shim.c's harness. Arbace's own. */
 #include <stdio.h>
 int outer(int), more(int), inner(int), open(void);
 int ask(int n) { return 2 * n; }

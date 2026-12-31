@@ -1,4 +1,4 @@
-/* object-table.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-table.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 #include <string.h>
 int run(int, int), room_left(void), cell(int, int), calls(int); void change(int);

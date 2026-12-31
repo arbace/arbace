@@ -1,4 +1,4 @@
-/* object-sites-most.c's harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-sites-most.c's harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 int ask(void) { return 3; }
 int split(int), picked(int), least9(unsigned long), right(unsigned long);

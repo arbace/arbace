@@ -1,4 +1,4 @@
-/* pack-in-include.c's header (Arbace's own, EPL-1.0): #pragma pack in function bodies of an included file, as CPython's
+/* pack-in-include.c's header (Arbace's own): #pragma pack in function bodies of an included file, as CPython's
    Modules/_ctypes/_ctypes_test_generated.c.h has them, and at its file scope. */
 #pragma pack(push, 1)
 struct H1 { char c; int i; };

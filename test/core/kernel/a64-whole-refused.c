@@ -1,5 +1,5 @@
 /* What a64-whole.c's rule does not take (doc/core/SPEC.md §15.70): a structure or a union in a general register that gcc 15.2.0 takes all the same. Parcels at a counter, each with one
-   thing about it that no integer of its size stands for here, or that another operand may lie in too. Good C for that gcc (compiled, never run). Arbace's own, EPL-1.0. */
+   thing about it that no integer of its size stands for here, or that another operand may lie in too. Good C for that gcc (compiled, never run). Arbace's own. */
 /* c2r-printed: plain sums sum_up */
 /* c2r-refuses: tally c2r-asm: the operand s of constraint =r, its type in no one general register (a structure or union: a _Bool in it) */
 /* c2r-refuses: stamp_only (a structure or union: 2 bytes) */

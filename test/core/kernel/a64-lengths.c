@@ -1,6 +1,6 @@
 /* A length that goes with the answer about its own word (doc/core/SPEC.md §15.56, letters-asked): `panel` has two words, and what gcc knows of one says nothing of the other. The right one is carved if gcc has its first letter, and the brass left over for the left one is reckoned from both their lengths there: of
    `shopfront`'s owner the running program counts the letters, for the call can only hand a 0 that means nothing, while `mill` has two words in quotes. Behind another word's answer the length stays a call, even in `mill`, where gcc has the number: rustc's object may name strlen here.
-   The names say of each word by itself what gcc did: `arcade` holds no `paint_brush`, which proves its right words and nothing of its left ones, for one of those is a crest whose letters gcc knows and c2r doesn't say. A signwriter's. Arbace's own, EPL-1.0. */
+   The names say of each word by itself what gcc did: `arcade` holds no `paint_brush`, which proves its right words and nothing of its left ones, for one of those is a crest whose letters gcc knows and c2r doesn't say. A signwriter's. Arbace's own. */
 /* c2r-flags: -O2 */
 /* c2r-gcc-object: a64-lengths.o */
 /* c2r-text: as *mut u8, false, true, 6) */

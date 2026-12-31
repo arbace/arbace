@@ -1,6 +1,6 @@
 /* A call's arguments on aarch64: gcc evaluates them left to right, on x86-64 right to left; the callee first on both, and a structure by value read at the
    call, after them all (doc/core/SPEC.md §15.69). Judged: this C and its harness by the pinned gcc 15.2.0 on an arm64 host (a64-args.out, its
-   output, at -O0 and -O2). The Rust is judged as a text alone, by the lines below. Arbace's own, EPL-1.0. */
+   output, at -O0 and -O2). The Rust is judged as a text alone, by the lines below. Arbace's own. */
 /* c2r-machine: :args */
 /* c2r-mutant: args-turn */
 /* c2r-mutant: struct-turn */

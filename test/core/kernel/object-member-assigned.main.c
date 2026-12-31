@@ -1,4 +1,4 @@
-/* object-member-assigned.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-member-assigned.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 struct link { struct link *next; };
 struct item { long key; struct link link; };

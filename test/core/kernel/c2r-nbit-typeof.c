@@ -3,7 +3,7 @@
    `t ffffffffffffffff`. An array of the type is not yet, by name: the unit's types hold no such one (c2r-nbit-array.c). A _Bool's update,
    the short form of ?:, a switch and a call's parameter at the field's own width.
    c2r-run: equal
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 struct s { unsigned long long b : 40; long long i : 40; unsigned long long h : 36; };
 static struct s S = {2, -3, 5};

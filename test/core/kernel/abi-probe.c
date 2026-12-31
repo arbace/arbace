@@ -1,6 +1,6 @@
 /* The fixture of bin/core-kernel c2r-abi-probe --judge (doc/core/SPEC.md §15.47): types alone, of the shapes a kernel's have, and no word of how
    they are to be asked: that the probe makes from them. Each control is one planted fault of c2r's that must show in its own part: 1 layout, 2 by
-   value, 3 padding, 4 enums and narrow types. Arbace's own, EPL-1.0. */
+   value, 3 padding, 4 enums and narrow types. Arbace's own. */
 /* c2r-flags: -std=gnu11 -funsigned-char -ffreestanding -fms-extensions -fshort-wchar -fno-strict-overflow -fno-strict-aliasing -fno-delete-null-pointer-checks -fno-common -fstrict-flex-arrays=3 -ftrivial-auto-var-init=zero -fzero-init-padding-bits=all -mno-sse -mno-mmx -mno-sse2 -mno-80387 -mno-fp-ret-in-387 */
 /* abi-refused: 12 functions, those that take or give low: gcc and rustc place them differently (§15.60), 9; and three of tail, whose array begins inside its size (§15.45) */
 /* abi-mutant: bit-pos 1 */

@@ -1,5 +1,5 @@
 /* kernel-random-2-1226 (doc/core/SPEC.md §15.38): functions refused for one structure's layout are all refused in the first printing, so the
-   unit is printed twice, not once more for each of them. Arbace's own, EPL-1.0. */
+   unit is printed twice, not once more for each of them. Arbace's own. */
 /* c2r-switch: C2R_LEAVE */
 /* c2r-refused: an alignment of 16 inside a packed struct */
 /* c2r-rounds: 2 */

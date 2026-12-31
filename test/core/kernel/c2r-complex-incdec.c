@@ -6,7 +6,7 @@
    postfix's value, differed from ci's until ci copied a complex postfix's old value (item 310, queue 887's third round;
    test/c/judge/complex-postfix-run.c): ci printed the new value, "int 1 2 2 1 1" and "int 1 0 0 1".
    c2r-run: equal
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 
 typedef _Complex unsigned char cuc;

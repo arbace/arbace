@@ -2,7 +2,7 @@
    before): parameters `double a[n][m]`, `int (*t)[n + 1]`, their rows, steps, differences and sizes; each size as it was where the
    declaration stood. gcc 15.2's answers.
    c2r-run: equal
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

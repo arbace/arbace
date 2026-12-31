@@ -1,6 +1,6 @@
 /* A call in a `sizeof` whose size is no constant is a call (doc/core/SPEC.md §15.55): `width` measures an array of `need (n)` bytes, so `need` runs there with any number, and gcc keeps its call of `tell`. Before 2026-12-28 the callers of a function were told without that one: every call of `need` handed 1, no run came to `tell`,
    and the Rust's text had it left out. The mutant reads so again: the harness counts none. `still` measures what `need` gives, a constant size: nothing is called there. Without gcc's object a call of a `warning` is left to C where the answer isn't shown to be no: so is `need`, which `width` hands 1 too. `reach` is only ever handed numbers that nobody knows, by `wide` in the `sizeof` and by `near`, which hands none above three: its answer is no at every call, and the Rust makes the call that gcc makes.
-   Written from that idea alone. Arbace's own, EPL-1.0. */
+   Written from that idea alone. Arbace's own. */
 /* c2r-flags: -O2 */
 /* c2r-switch: C2R_LEAVE */
 /* c2r-refused: an assertion c2r cannot decide: the call of tell under a condition that asks __builtin_constant_p */

@@ -224,3 +224,18 @@ small inputs of our own; the rules are from its manual, the ELF documents and th
   cures changes a byte of theirs, and none of the refusals ends one. Two did at first, and were too wide: the kernel's `.got` and `.modinfo` stand behind sections with addresses of their own and nothing in them.
 - **Open.** An oddity of ld's (the reader's 17), which we don't follow and don't meet. The reader's 22: ours ends with an error where ld links; loud, for later. So are two of i386's: a byte with an address below -128, and a distance of 16 bits that fits only when it is read without a sign, which ld takes and ours ends at. A counter that moves in the first pass alone (`.data..percpu`) has no small text, only the kernel's link.
   AArch64: the rules are common, their questions were asked of x86-64's ld alone (whether its table has the name nobody gave, too).
+
+## 12. As built: a program's own needs (2026-12-31)
+
+A kernel has no thread-local storage of the C kind and no lists of constructors with numbers, and its wrapper leaves the loader's tables out. A program of the userland (KERNEL-NATIVE-SURVEY.md §17) has all
+three. Built for x86-64, each held to ld 2.45.1 byte for byte.
+
+- **Thread-local storage**: `.tdata` and `.tbss`, `PT_TLS`, the distances (`R_X86_64_TPOFF32`, `DTPOFF`), and `R_X86_64_GOTTPOFF`, whose read of a word becomes the number itself. The segment's zeros take no
+  room among the sections behind them. Fixtures `thread`, `thread-small`, `thread-zeros`.
+- **`SORT_BY_INIT_PRIORITY`**, and the section types of `.init_array` and `.fini_array`. Fixture `arrays`.
+- **A program that moves itself** (`-pie --no-dynamic-linker` with a script that keeps the loader's tables): each `R_X86_64_64` of a place in the program is a row of `.rela.dyn`, in the order of the places;
+  `.dynamic` says where they are; `.gnu.hash`, `.dynsym` and `.dynstr` hold no name. A number stays as it is, and so does the 0 of a weak name nobody defines. Fixture `moved`.
+  A script that discards the tables gives what it gave before, and an address the loader would have to correct is refused there as before.
+- **An address asked of the linker's table** (`R_X86_64_REX_GOTPCRELX` in a `movq`): no table is made; the instruction becomes `leaq` of the place, or `movq` of the number where the program stands still, or
+  where the name is a number or stands nowhere. Fixtures `reach`, `reach-still`.
+- **Refused by name**: LIMITS.md has the rows.

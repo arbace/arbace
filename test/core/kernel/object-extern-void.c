@@ -1,5 +1,5 @@
 /* kflags-1226 (doc/core/SPEC.md §15.57): an extern object declared of type void, a place another unit or the linker names: its address alone is taken,
-   in a function, in an initializer, compared and subtracted. Refused before (type :void), the function lost. Arbace's own, EPL-1.0. */
+   in a function, in an initializer, compared and subtracted. Refused before (type :void), the function lost. Arbace's own. */
 /* c2r-mutant: opaque-void */
 /* three marks on a river's bank, from the weir down to the mill, and a raft */
 extern const void weir, ford, mill;

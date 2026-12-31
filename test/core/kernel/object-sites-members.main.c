@@ -1,4 +1,4 @@
-/* The harness of object-sites-members.c. Arbace's own, EPL-1.0. */
+/* The harness of object-sites-members.c. Arbace's own. */
 #include <stdio.h>
 unsigned char poured(int k) { return (unsigned char) (k * 37 + 5); }
 int plain(int), some(int), tallest(int), deep(int), beside(int), wiped(int);

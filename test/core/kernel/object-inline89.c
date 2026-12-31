@@ -1,5 +1,5 @@
 /* gnu89's inline in an object (-fgnu89-inline): the word alone decides nothing, the option does (doc/core/SPEC.md §15.37): `extern inline` makes no symbol,
-   `inline` makes one. The second unit is object-inline89.main.c. Arbace's own, EPL-1.0. */
+   `inline` makes one. The second unit is object-inline89.main.c. Arbace's own. */
 /* c2r-flags: -fgnu89-inline */
 /* c2r-same-undef */
 /* c2r-mutant: inline-export */

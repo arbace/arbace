@@ -2,7 +2,7 @@
    array and a va_list, in a definition called directly, through a pointer and as a callback, of a variadic and of a nested
    function: cstruct gives it no operation, and both raisers dropped it from the signature and passed its argument still
    (rustc: E0061, E0308; Go: too many arguments). facts/param-slots keeps its position. Control unnamed-param in both raisers.
-   Arbace's own, EPL-1.0.
+   Arbace's own.
    c2r-run: equal */
 #include <stdio.h>
 #include <stdarg.h>

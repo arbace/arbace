@@ -1,4 +1,4 @@
-# Sections the script names nowhere, of every kind: ld finds each a place behind the section of its kind. Our own, for gld-check (EPL-1.0).
+# Sections the script names nowhere, of every kind: ld finds each a place behind the section of its kind. Our own, for gld-check.
 .globl _start
 .text
 _start: nop

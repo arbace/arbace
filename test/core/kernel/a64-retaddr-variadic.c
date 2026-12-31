@@ -1,6 +1,6 @@
 /* The way back of a function of variable arguments for aarch64 (doc/core/SPEC.md §15.36, §15.69): c2r's entry lays the arguments out, makes the list and hands
    the address on beside it, so both are asked of each function here: the address after the harness's call, to the byte, and every argument, from the registers
-   and from the stack. The options sign an address, which the C's builtin gives without its signature. Arbace's own, EPL-1.0. */
+   and from the stack. The options sign an address, which the C's builtin gives without its signature. Arbace's own. */
 /* c2r-flags: -mbranch-protection=pac-ret */
 /* c2r-text: "str x7, [sp, 104]", "add x16, sp, 112", "str x16, [sp, 16]", "str x16, [sp, 24]", "str x16, [sp, 32]", "mov w16, -48", "str w16, [sp, 40]", "str wzr, [sp, 44]" */
 /* c2r-text: c2r_ra: *mut u8, c2r_va: core::ffi::VaList) */

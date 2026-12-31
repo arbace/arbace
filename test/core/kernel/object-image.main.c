@@ -1,4 +1,4 @@
-/* object-image.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-image.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 typedef unsigned long word;
 struct entry { unsigned short maker, model; unsigned rev:4, rare:1; word extra; };

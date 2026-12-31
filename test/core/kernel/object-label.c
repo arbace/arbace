@@ -1,7 +1,7 @@
 /* A declaration whose asm label is another function's symbol (doc/core/SPEC.md §15.54): a call and an address of it are the symbol's,
    beside an inline function of the symbol's name that checks its argument first and makes no symbol (§15.37). object-label.main.c is
    the unit that defines the symbols. Judged against gcc's object of this file: its symbols defined and undefined, and the run.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-same-undef */
 /* c2r-mutant: asm-label */
 /* c2r-text: #[link_name = "depth"] */

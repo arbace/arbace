@@ -1,5 +1,5 @@
 /* The hosted harness of c2r-tu-hidden.c (queue 828; 817's review, s1b): the TU's objects by their declarations, written
-   through the pointers it exports, linked by symbol. Arbace's own, EPL-1.0. */
+   through the pointers it exports, linked by symbol. Arbace's own. */
 #include <stdio.h>
 extern const int tu_k;
 extern int tu_x;

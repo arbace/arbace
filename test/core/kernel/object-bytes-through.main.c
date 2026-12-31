@@ -1,4 +1,4 @@
-/* The harness of object-bytes-through.c. Arbace's own, EPL-1.0. */
+/* The harness of object-bytes-through.c. Arbace's own. */
 #include <stdio.h>
 #include <stdlib.h>
 struct bars { int many; short tone; unsigned char beats[6], rests[6]; };

@@ -1,6 +1,6 @@
 /* The order of a pointer made of an integer and its index (doc/c/SPEC.md §13.3): gcc adds the two as integers, the index first; a pointer that a call or a
    void * gives keeps its place, and so does one a ?: gives. Each row: the value, the calls in their order, and gcc's (15.2 and 16.2, -O0 to -Os alike).
-   Checks itself. Arbace's own, EPL-1.0. */
+   Checks itself. Arbace's own. */
 int printf (const char *, ...);
 static int ints[16], n, bad; static long one = 1;
 static unsigned long f (int k) { n = n * 10 + 1; return (unsigned long) (ints + k); }

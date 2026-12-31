@@ -2,7 +2,7 @@
    initializer taking its address (doc/core/SPEC.md §15.26). c2r refused them ("a compound literal outside a block"); it prints each
    as the module's static c2r_literal_OBJECT. cgo reads ci's objects. A constant address moved by a constant (`(int[]){..} + 1`,
    `a3 + 1`) is an address constant too (C23 6.6p9): c2r refused it, "not constant". gcc and ci: 2 3 12 6 / 7 41 10 9 / 3 4 1 /
-   21 30 10 2 3 1. Controls literal-shared, literal-zero, caddr-offset (c2r's). Arbace's own, EPL-1.0. */
+   21 30 10 2 3 1. Controls literal-shared, literal-zero, caddr-offset (c2r's). Arbace's own. */
 #include <stdio.h>
 struct s { int a; int *q; };
 static int v = 3;

@@ -1,5 +1,5 @@
 /* The harness of c2r-tu-samename.c (queue 828's fix round): its own internal objects of the TU's names. Expected:
-   `1 2`, then `main-name tu-name 20 1 2`. Arbace's own, EPL-1.0. */
+   `1 2`, then `main-name tu-name 20 1 2`. Arbace's own. */
 #include <stdio.h>
 static int q = 2;
 int *h_pb = &q;

@@ -1,6 +1,6 @@
 /* An assertion whose own condition is false whatever __builtin_constant_p answers (doc/core/SPEC.md §15.55), under others that ask it, more than four together: `sold` and `wrapped`, where
    a macro writes its operand many times, and the last arm of a choice by a size that an arm before it has taken (`weighed`). gcc 15.2 drops each at -O1, -O2 and -Os; the default that is
-   reached is in object-numbers-refused.c. A market stall. Arbace's own, EPL-1.0. */
+   reached is in object-numbers-refused.c. A market stall. Arbace's own. */
 /* c2r-flags: -fno-strict-overflow */
 /* c2r-same-undef */
 /* c2r-no-undef: past */

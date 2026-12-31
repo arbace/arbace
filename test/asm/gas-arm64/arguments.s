@@ -1,5 +1,5 @@
 // What a macro's call gives to each parameter: a comma ends an argument outside a string, in brackets too; a blank does where it stands between
-// two names, and not within ( ) or [ ]; a string at an argument's start is all of it. Arbace's own, EPL-1.0.
+// two names, and not within ( ) or [ ]; a string at an argument's start is all of it. Arbace's own.
 	.macro show one, two, three, four
 	.ascii "<\one|\two|\three|\four>"
 	.endm

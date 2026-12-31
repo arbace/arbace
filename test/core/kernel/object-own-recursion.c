@@ -1,6 +1,6 @@
 /* K3 (doc/core/SPEC.md §15.42): a function that calls itself with a constant argument, in a unit with gcc's builtins on: no builtin's name, a
    recursion. Judged by core-kernel c2r-objects-judge against gcc's object of this file, linked with object-own-recursion.main.c. Arbace's
-   own, EPL-1.0. */
+   own. */
 /* c2r-flags: -fhosted */
 /* c2r-mutant: own-recursion */
 static int depth(const int *tree, int at, int from) { return tree[at] ? 1 + depth(tree, tree[at], 0) + from : from; }

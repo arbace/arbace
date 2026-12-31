@@ -1,5 +1,5 @@
 /* A condition that the calls decide, and gcc doesn't know it. Both callers of drive_out give 3, so whoever looks at the calls says that nothing behind `if (n != 3)` ever runs; but gcc is told not to look (`-fno-ipa-cp`), keeps one copy, answers the question about the number with "not known" and leaves the condition in the code, and with it the row that a second asm statement writes behind it: for engines[3], the same that the arm for a number known by heart would have written. The row is in the object, and it proves nothing. So by gcc 15.2 for aarch64 at `-std=gnu11 -ffreestanding -mgeneral-regs-only -O2 -fno-pie -fno-ipa-cp`; without the last flag there is a clone that knows the number, and the one row is the question's.
-   A fire brigade: an engine gets a tag on the board. Arbace's own, EPL-1.0. */
+   A fire brigade: an engine gets a tag on the board. Arbace's own. */
 /* c2r-flags: -O2 -fno-pie -fno-ipa-cp */
 /* c2r-gcc-object: a64-row-decided.o */
 /* c2r-accepted: drive_out engines+72 rows .engine_tag 1/1 */

@@ -1,7 +1,7 @@
 /* An outlined statement's operand of a type that only the declaration of an object defines, `struct slot { .. } first;` (doc/core/SPEC.md §15.38): the object is the
    Rust's, and the C shim prints the definition in an `extern` of no object, as for what else it holds. A structure, a static object's, a union a pointer's
    declaration defines, one within another's definition, one that holds another such, one read through a pointer.
-   Judged by core-kernel c2r-objects-judge against gcc's object of this file, linked with object-asm-tag.main.c. Arbace's own, EPL-1.0. */
+   Judged by core-kernel c2r-objects-judge against gcc's object of this file, linked with object-asm-tag.main.c. Arbace's own. */
 /* c2r-asm: shim */
 /* c2r-text: c2r_stmt_ */
 /* c2r-mutant: shim-tag-stmt */

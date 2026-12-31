@@ -1,4 +1,4 @@
-/* a64-whole.c's harness, plain C; a64-whole.out is gcc 15.2.0's. Arbace's own, EPL-1.0. */
+/* a64-whole.c's harness, plain C; a64-whole.out is gcc 15.2.0's. Arbace's own. */
 #include <stdio.h>
 #include <string.h>
 typedef unsigned char u8; typedef unsigned short u16; typedef unsigned int u32; typedef unsigned long u64;

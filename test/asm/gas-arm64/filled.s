@@ -1,5 +1,5 @@
 // What fills a place: 0x90 before aligned code is a byte like any other; a section of merged entries ends with a whole one, or the power of two that
-// divides its entries' size, in each of its subsections, and is aligned no more for it. Arbace's own, EPL-1.0.
+// divides its entries' size, in each of its subsections, and is aligned no more for it. Arbace's own.
 	.text
 one:	ret
 	.balign 32, 0x90

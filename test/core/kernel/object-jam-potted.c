@@ -2,7 +2,7 @@
 // is always come to, so the block's bytes are known where the pointer is asked later, also in a static function that it is handed to. An
 // arm that a constant leaves out counts for nothing, unless a `goto` leads into it: then the bytes are those of the way taken. Where the
 // running program decides between a new block and one of the caller's, nothing is known. SPEC: doc/core/SPEC.md §15.83.
-// Arbace's own, EPL-1.0.
+// Arbace's own.
 /* c2r-flags: -O2 -fstrict-flex-arrays=3 */
 /* c2r-gcc-object */
 /* c2r-mutant: run-sure */

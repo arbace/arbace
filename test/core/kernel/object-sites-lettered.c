@@ -1,7 +1,7 @@
 /* A letter that the names in gcc's object prove (doc/core/SPEC.md §15.56, letters-asked) and an object's size asked in the same unit: what c2r keeps of the proven calls and the program it reads a size of behind the shim are two things. While both had one name in c2r the unit fell, with no text.
    `franked` asks gcc for a town's first letter, which it has for a town in quotes: `riga` holds `stamp` and no `weigh_out`, a name that gcc can't know by itself, for it has an underscore. `postage` goes two ways that come to the same, by a town's letter and by its name: `valga` hands it one town in quotes and one of anybody's,
    so its code holds the names of both ways, nobody can say by them which town went which way, and the quoted one's answer is 0 too, though gcc's is 1. `sealed` has an assertion over the size of a box that nobody can say, so many bytes on as a function of the unit says. A post office's parcels, written from that idea alone; judged with
-   object-sites-lettered.main.c. Arbace's own, EPL-1.0. */
+   object-sites-lettered.main.c. Arbace's own. */
 /* c2r-flags: -O2 */
 /* c2r-gcc-object */
 /* c2r-text: franked(sack, c"Riga".as_ptr() as *mut u8, true) */

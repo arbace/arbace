@@ -7,7 +7,7 @@
    coals: 981 1052 1120 1191 1262 1330 1401 1472 [cone 19, the grate bends] 1611 1682 [cone 19, the grate bends] 1821
    door: 0 1 [cone 23, the door is open] 9 -2 25 36 49 64 1600 100
    38 fires, vents: yes, others: 0
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #define _GNU_SOURCE
 #include <setjmp.h>
 #include <signal.h>

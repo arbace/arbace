@@ -1,6 +1,6 @@
 /* A clone of another function in gcc's object that can be no folded copy of this one (doc/core/SPEC.md §15.56): `weigh` and `balance`, `inline` alone, stand nowhere in it, for gcc inlined them; `ring.constprop.0` does, of as many parameters as `weigh` and a number
    given back too. gcc folds two functions only where the types of each parameter are compatible, and `weigh`'s second is a structure where `ring`'s is an int: so nothing of `weigh` is there, and __builtin_constant_p of its count is its call's answer, 1 of
-   `balance (.., 6)`. `chime` has `ring`'s kinds of parameters and stays at 0. Judged with object-inlined-kinds.main.c. Arbace's own, EPL-1.0. */
+   `balance (.., 6)`. `chime` has `ring`'s kinds of parameters and stays at 0. Judged with object-inlined-kinds.main.c. Arbace's own. */
 /* c2r-flags: -O2 */
 /* c2r-gcc-object */
 /* c2r-text: balance(&raw mut pan as *mut u8, w, 6, true) */

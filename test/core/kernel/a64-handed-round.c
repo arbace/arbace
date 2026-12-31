@@ -1,6 +1,6 @@
 /* Four more rounds of a64-handed-ring.c's keepers (doc/core/SPEC.md §15.55), in which no call says where it stands that it hands on something else than it was handed. In `alias`, `pointer` and `back` the can of oil goes round as it came, but there is a lamp more to light the next time: added through a second name of the count, by whoever is
    given its address, and between the call and a `goto` back to it. In `recursion` the keeper calls itself, with a local of its own that is the can less a measure. From some turn on the text would come to the call of `dark`, which gcc, that knows no size there, never makes: each is refused, and the reason names the round. In `same` a `goto` goes
-   back too, and can and count stay as they came: that is printed. a64-handed-round.o is gcc 15.2's object of this very text, its sums beside it. Arbace's own, EPL-1.0. */
+   back too, and can and count stay as they came: that is printed. a64-handed-round.o is gcc 15.2's object of this very text, its sums beside it. Arbace's own. */
 /* c2r-flags: -O2 */
 /* c2r-gcc-object: a64-handed-round.o */
 /* c2r-refuses: keep_alias an assertion c2r cannot decide: the call of dark_alias under a condition that asks __builtin_constant_p, where gcc inlines lasts_alias; the calls come round by keep_alias, hand_alias, which hand on something else than they were handed */

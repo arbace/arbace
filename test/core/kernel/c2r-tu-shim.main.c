@@ -1,5 +1,5 @@
 /* The hosted harness of c2r-tu-shim.c (queue 817's review, H1 and M1): a static sq of its own, holding an asm statement too,
-   and the TU's external functions called through their declarations. Arbace's own, EPL-1.0. */
+   and the TU's external functions called through their declarations. Arbace's own. */
 #include <stdio.h>
 
 static double sq(double v) {

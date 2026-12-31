@@ -1,5 +1,5 @@
 /* Rows in .rodata that no asm wrote. The arm for a number known by heart writes its row into .rodata itself, an element's address and that of the place, with numbers. The arm for a number from the book has no asm: it fills an object of its own with values of the same look, an element's address and that of a label of the C, and hands it to a function somewhere else; in dress that's a const structure, in grind an array. gcc copies such an object from an image of its first values, and it writes the image into .rodata, as a constant without a name in the object: so there it lies, and looks just like the row. Three callers with three numbers, one copy of each function, and gcc takes the arm for a number from the book; the 56 bytes of .rodata are the two images, 32 and 24, and nothing else. (Two words gcc would build in registers, with no image; from three written out on, a 0 included, and none left out, it makes one. Its strings lie in a section of their own, .rodata.str1.8.) So by gcc 15.2 for aarch64 at `-std=gnu11 -ffreestanding -mgeneral-regs-only -O2 -fno-pie`.
-   A windmill: a millstone gets a chalk mark, a sack a tag. Arbace's own, EPL-1.0. */
+   A windmill: a millstone gets a chalk mark, a sack a tag. Arbace's own. */
 /* c2r-flags: -O2 -fno-pie */
 /* c2r-gcc-object: a64-row-constant.o */
 /* c2r-accepted: dress stones+32 rows-unread .rodata 1/0 */

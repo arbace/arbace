@@ -1,5 +1,5 @@
 /* The harness of c2r-attrs-c23.c (item 226): calls the TU's attributed functions by their declarations; the attributes'
-   effects are the object's, judged apart from the run (c2r_attrs_bad). Arbace's own, EPL-1.0. */
+   effects are the object's, judged apart from the run (c2r_attrs_bad). Arbace's own. */
 #include <stdio.h>
 int c23_init(void);
 int c23_run(int x);

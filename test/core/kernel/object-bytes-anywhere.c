@@ -1,6 +1,6 @@
 /* A pointer moved on by a number that nobody knows, `text + skip`: __builtin_object_size, types 0 and 1, has the whole object's bytes there, an allocated block's, a named one's, of an array that is a member the array's own as type 1 alone; none of a
    row, a literal or a member as type 0 (doc/core/SPEC.md §15.56). Before, each was unknown, and a check of a copy that is longer than its whole block was left out, in the function itself without a word. The sizes and the checks as they come are printed by
-   object-bytes-anywhere.main.c. Arbace's own, EPL-1.0. */
+   object-bytes-anywhere.main.c. Arbace's own. */
 /* c2r-flags: -O2 -fstrict-flex-arrays=3 */
 /* c2r-lost: keep named */
 /* c2r-mutant: os-anywhere */

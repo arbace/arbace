@@ -1,5 +1,5 @@
 /* A row in both arms. What is asked decides only which function is called; the address of the table's first element goes to it through an inline function that writes the row and gives the address back, and both arms call that. So the row is there whatever gcc answers and says nothing about the answer. Both answers are here: play has callers with 0, 4 and 4 and stays one copy, the number isn't known, and it calls board_from_the_plan; sit has callers with 7 and 7, gcc makes the copy sit.constprop.0, the number is known, and it calls chair_by_heart. In the object each has one row, against boards+0 and against chairs+0. So by gcc 15.2 for aarch64 at `-std=gnu11 -ffreestanding -mgeneral-regs-only -O2 -fno-pie`.
-   A chess club: pins in the plan of the room. Arbace's own, EPL-1.0. */
+   A chess club: pins in the plan of the room. Arbace's own. */
 /* c2r-flags: -O2 -fno-pie */
 /* c2r-gcc-object: a64-row-fixed-twin.o */
 /* c2r-says: ok, whole */

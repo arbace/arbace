@@ -1,5 +1,5 @@
 /* kernel-random-2-1226 (doc/core/SPEC.md §15.55): a condition of one answer that does something first, as a condition again: what it does
-   stays, whichever arm runs. Arbace's own, EPL-1.0. */
+   stays, whichever arm runs. Arbace's own. */
 /* c2r-mutant: settle-cond */
 extern int note(int);
 extern void out(int);

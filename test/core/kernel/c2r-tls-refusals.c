@@ -3,7 +3,7 @@
    (ci's one thread could not tell; two threads would read each other's writes). c2r refuses by name every function that names
    one: at file scope, internal or external, a member's address taken, a block's static, an extern declared before its
    definition, a compound literal's (doc/core/SPEC.md §15.27, C2R-T-B1). A function naming none stays printed. ci: 2 12 5 6 6 8 42.
-   Control tls-plain (the pins: the refusal removed, each function printed plain). Arbace's own, EPL-1.0.
+   Control tls-plain (the pins: the refusal removed, each function printed plain). Arbace's own.
    c2r-expect: file_static not-yet static: the object of thread storage st: not yet
    c2r-expect: file_extern not-yet static: the object of thread storage gt: not yet
    c2r-expect: member not-yet static: the object of thread storage tp: not yet

@@ -1,7 +1,7 @@
 /* An array of a wide bit-field's own type, and a struct's member of one: not yet, by name, in c2r and cgo (their unit's types hold the
    field's declared type of a value alone; c2r-bits-1224). gcc 15.2 prints `ffffffffff ffffffffff`.
    c2r-refused: c2r-wide
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 struct s { unsigned long long b : 40; };
 static struct s s = {2};

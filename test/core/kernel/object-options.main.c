@@ -1,4 +1,4 @@
-/* object-options.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-options.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 int sum(int n), pick(int v);
 extern int (*through)(int);

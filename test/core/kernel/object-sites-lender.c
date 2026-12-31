@@ -1,7 +1,7 @@
 /* The address of a local that goes on by a way of its own (doc/core/SPEC.md §15.55): a builtin gives it back, an array in a structure holds it, a number does, a statement expression ends in its name. What is written through it gcc knows,
    and it keeps each of these calls (-O1 and -O2). c2r had a list of the uses that hand an address on and took every other for harmless, so the local held its first number alone, and the
    assertions were dropped without a word. Refused by name. `asked` compares the address and reads through it, `lined` leaves it to another unit, `between`
-   measures from one of its bytes to another: they stay decided. Arbace's own, EPL-1.0. */
+   measures from one of its bytes to another: they stay decided. Arbace's own. */
 /* c2r-refused: returned: an assertion c2r cannot decide */
 /* c2r-refused: beside: an assertion c2r cannot decide */
 /* c2r-refused: kept: an assertion c2r cannot decide */

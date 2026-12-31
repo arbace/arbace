@@ -1,6 +1,6 @@
 // Names that other objects may see. A name of .L that .globl or .weak names, or that nothing defines, is in the table as any other. A weak or
 // global name that is assigned a number is a relocation's symbol where it stands before the assignment, alone or with a written number
-// beside it; in any other sum, and in an instruction's immediate, it is its number. Arbace's own, EPL-1.0.
+// beside it; in any other sum, and in an instruction's immediate, it is its number. Arbace's own.
 	.globl .Lunused, .Llate
 	.weak .Lweak, .Lweakdef, plain
 	.hidden .Lhidden, .Lasked

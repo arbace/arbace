@@ -1,5 +1,5 @@
 /* A file's statics that hold what gcc folds of constants by its builtins (doc/core/SPEC.md §15.39, rule 8): a pigeon post keeps its lofts in a table, a loft's mark with its bytes turned about as the ring shows it, how many bits its flock's size has set, how many zeros stand before it;
-   beside it numbers alone, one of them, as a loft's mark, in a `?:` whose other arm has no number (clz of 0). Judged against gcc's object of this file, linked with object-static-folded.main.c. Arbace's own, EPL-1.0. */
+   beside it numbers alone, one of them, as a loft's mark, in a `?:` whose other arm has no number (clz of 0). Judged against gcc's object of this file, linked with object-static-folded.main.c. Arbace's own. */
 /* c2r-mutant: static-folded */
 /* c2r-mutant: static-agreed */
 enum way { NORTH, EAST = 6 };

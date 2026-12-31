@@ -1,4 +1,4 @@
-/* The harness of object-bytes-unsaid.c. Arbace's own, EPL-1.0. */
+/* The harness of object-bytes-unsaid.c. Arbace's own. */
 #include <stdio.h>
 extern int short_of; extern void (*taken)(char *, unsigned, unsigned);
 void ask_open(char *, unsigned, unsigned), ask_far(char *, unsigned), by_open(unsigned), by_taken(unsigned), by_far(unsigned), by_none(char *, unsigned);

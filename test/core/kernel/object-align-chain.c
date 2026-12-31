@@ -1,5 +1,5 @@
 /* An object that wants an alignment of 64 by its type, is declared with 8 and lies 48 past a multiple of 64, stands at the end of a chain of pointers: a member of one structure points to the next, two and three times over, and nothing on the way says how the last one lies. The chain begins at a parameter, at a global and at the result of a call; at its end the object is read, written, added to, by a bit-field, a member of a structure inside, an array element, as a whole, and through a member's address that is handed on. After each the low bits of the address are asked: gcc gives 48, where a compiler that believes the type gives 0. The mirrors, of another type, lie as theirs asks: 0.
-   An observatory: a society has domes, a dome a telescope, and that an eyepiece and a mirror. Judged with object-align-chain.main.c. Arbace's own, EPL-1.0. */
+   An observatory: a society has domes, a dome a telescope, and that an eyepiece and a mirror. Judged with object-align-chain.main.c. Arbace's own. */
 /* c2r-statics: hill_lens sea_lens */
 /* c2r-text: (*(&raw mut (*(*(*(*s).oldest).inside).eye).focus as *mut c2r_rt::Unaligned<i64>)).0 = ( */
 /* c2r-mutant: under-type */

@@ -1,4 +1,4 @@
-/* rows: every kind of line a table has, comments in them, names of here and of elsewhere. EPL-1.0, our own */
+/* rows: every kind of line a table has, comments in them, names of here and of elsewhere. Our own */
 #define near 0x10
 	.section .rodata, "a"
 here:	.byte 1

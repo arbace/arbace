@@ -1,5 +1,5 @@
 /* object-retaddr-once.c's hosted harness (core-kernel c2r-objects-judge): each call written in assembly, so that the address after it has a
-   name. An address is never printed, only what it equals. Arbace's own, EPL-1.0. */
+   name. An address is never printed, only what it equals. Arbace's own. */
 #include <stdio.h>
 #include <string.h>
 typedef void *P;

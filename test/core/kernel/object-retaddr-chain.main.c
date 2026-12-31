@@ -1,4 +1,4 @@
-/* object-retaddr-chain.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-retaddr-chain.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 void *above(void);
 int above_is(void *, int), stands(const void *, const char *), stairs(long);

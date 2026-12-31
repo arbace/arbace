@@ -1,5 +1,5 @@
 // Names that only relocations hold, of a part that goes and of one that stays; room without contents, in a segment of its own far behind the contents.
-// Arbace's own, EPL-1.0.
+// Arbace's own.
 	.text
 	.globl begin, by_going, by_both, by_staying, by_nobody
 begin:	nop

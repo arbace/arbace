@@ -1,6 +1,6 @@
 /* What is left behind a pointer that the running program's steps moved on, where c2r once said only that gcc may know it (doc/core/SPEC.md §15.83): the rest of a row's table and of its object, a part's own bytes in such a row,
    a pointer kept and moved on again, one that an inline function hands back or that memory holds, an array allocated beside another one. A number handed on before the running program's step, a pointer stepped by a
-   number and a pointer that the unit gives an object stay unsaid (`unsaid_*`). Judged with object-bytes-moved.main.c, against gcc 15.2's object. Written from that idea alone. Arbace's own, EPL-1.0. */
+   number and a pointer that the unit gives an object stay unsaid (`unsaid_*`). Judged with object-bytes-moved.main.c, against gcc 15.2's object. Written from that idea alone. Arbace's own. */
 /* c2r-gcc-object */
 /* c2r-lost: unsaid_number unsaid_step unsaid_object */
 /* c2r-flags: -fstrict-flex-arrays=3 */

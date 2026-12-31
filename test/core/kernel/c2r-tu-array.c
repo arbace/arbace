@@ -2,7 +2,7 @@
    module of its harness's crate, c2r-tu-array.main.c (K3-D2 (a)). An extern array of no size (the kernel's `extern struct
    x y[];`, the linker's tables), another unit's, a [T; 0] indexed through its address; an extern object; the TU's external
    functions under their C names. Its typedef'd struct is the harness's too (the names judge: the same C type, the same Rust
-   name in each unit). Arbace's own, EPL-1.0. */
+   name in each unit). Arbace's own. */
 typedef struct { int key; int val; } entry;
 
 extern entry table[];

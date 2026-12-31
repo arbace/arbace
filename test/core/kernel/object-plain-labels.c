@@ -1,7 +1,7 @@
 /* A loop's label only where a jump needs it (doc/core/SPEC.md §15.48, rule 9): a jump out of an inner loop, and one across a labelled block,
    keep it.
    Judged by core-kernel c2r-objects-judge against gcc's object of this file, linked with object-plain-labels.main.c.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-mutant: plain-label */
 /* c2r-text: break; */
 /* c2r-text: continue; */

@@ -1,7 +1,7 @@
 /* The bytes of an object whose structure ends in an array with no bound (doc/core/SPEC.md §15.56): the structure's, or as far as the initializer's elements go;
    gcc 15.2 knows both of an object the unit defines, by its name, a member, a pointer of one write. An extern one's elements are another unit's to give:
    nothing is said. The check beside each write stops the program at the first byte too many, as gcc's object does; c2r took each size for unknown and
-   left the check out without a word. Judged with object-bytes-open.main.c. Arbace's own, EPL-1.0. */
+   left the check out without a word. Judged with object-bytes-open.main.c. Arbace's own. */
 /* c2r-same-undef */
 /* c2r-flags: -fstrict-flex-arrays=3 */
 /* c2r-mutant: os-flexible */

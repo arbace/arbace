@@ -1,7 +1,7 @@
 /* The bytes behind `p->a->b`, one operation of two steps (doc/core/SPEC.md §15.56): where a is a pointer, b stands in another object than p points
    at, of which only the part's own size is known; where a is an array, in the same one. Before, b's offset was taken off the size of what p points
    at, and a check stopped a program that was right, with nothing said. Judged against gcc's object of this file (object-arrow-size.main.c).
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-same-undef */
 /* c2r-flags: -fstrict-flex-arrays=3 */
 /* c2r-mutant: arrow-once */

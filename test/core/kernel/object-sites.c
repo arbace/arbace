@@ -1,7 +1,7 @@
 /* Compile-time assertions of an inline function, judged where it is inlined (doc/core/SPEC.md §15.55): the condition asks
    __builtin_constant_p of a parameter, which is a constant at one call and the running program's value at another. gcc drops each
    call of an `error` function here, and c2r too; the checks beside them that run stay, and the harness sees them stop the program.
-   Judged by core-kernel c2r-objects-judge against gcc's object of this file, linked with object-sites.main.c. Arbace's own, EPL-1.0. */
+   Judged by core-kernel c2r-objects-judge against gcc's object of this file, linked with object-sites.main.c. Arbace's own. */
 /* c2r-same-undef */
 /* c2r-no-undef: too_large */
 /* c2r-no-undef: not_known */

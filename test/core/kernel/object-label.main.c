@@ -1,4 +1,4 @@
-/* object-label.c's second unit and hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-label.c's second unit and hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <setjmp.h>
 #include <stdio.h>
 /* the symbols */

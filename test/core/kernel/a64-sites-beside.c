@@ -1,6 +1,6 @@
 /* The work of a question is counted for its own unit (doc/core/SPEC.md §15.55), however many others are read beside it, each by a thread: under the control's bound of 200 steps this one is decided, by a little,
    and eight copies of it raised at once by four threads have to be decided too, each. A jug is filled by sums that gcc knows and by one of the running program's, and none is more than it holds; gcc drops the
-   assertion (15.2, -O1 and -O2). Arbace's own, EPL-1.0. */
+   assertion (15.2, -O1 and -O2). Arbace's own. */
 /* c2r-beside: sites-tired 8 4 */
 void spilled(void) __attribute__((__error__("more than the jug holds")));
 int pour(int);

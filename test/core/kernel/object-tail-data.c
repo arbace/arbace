@@ -1,6 +1,6 @@
 /* kflex-1226 (doc/core/SPEC.md §15.45): a structure whose flexible array begins inside its size, assigned from what is no object: a conditional, an
    assignment, a statement expression, a local whose address nothing takes. gcc copies the structure's bytes, the array's first ones too; c2r took them for
-   padding and wrote zero there. Of two scalars, of three, with the array in a union, in a member, in a union's member. Arbace's own, EPL-1.0. */
+   padding and wrote zero there. Of two scalars, of three, with the array in a union, in a member, in a union's member. Arbace's own. */
 /* c2r-flags: -fno-strict-overflow -fno-strict-aliasing -fno-delete-null-pointer-checks -ftrivial-auto-var-init=zero -fzero-init-padding-bits=all */
 /* c2r-mutant: tail-data */
 struct two { long a; int n; unsigned char data[]; };

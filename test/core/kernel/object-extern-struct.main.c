@@ -1,4 +1,4 @@
-/* object-extern-struct.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-extern-struct.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 struct shop { int city; };
 struct sale { long price; int pieces; struct shop *where; };

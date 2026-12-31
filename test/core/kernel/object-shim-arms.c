@@ -2,7 +2,7 @@
    answer c2r does not hand on as it does an always_inline one's (moored), c2r answers 0, gcc 1 once it has inlined a constant, so the arm runs in gcc's object and each name in it needs its body, however far; one that keeps something (a static local, a static object) is the Rust's own
    or shared with it, never a second. An arm a real constant leaves out needs none. Judged against gcc's object of this file (object-shim-arms.main.c),
    the unit and its shim compiled at -O1 or more: at -O0 gcc inlines no `takings` and its known arms stay closed.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-switch: C2R_LEAVE */
 /* c2r-refused: __builtin_frame_address */
 /* c2r-mutant: shim-arm */

@@ -1,5 +1,5 @@
 /* A row by a label that's only a number, and beside it one of another table. `furnaces` lies alone in a section of its own. The arm for a number known by heart hands furnaces[0] to its asm and writes a row of it. The other arm's asm writes two rows: one of moulds[4], handed in, and one by the label 3, which it has just set in the furnaces' section, and of the furnaces the statement hands in nothing. Four callers with two numbers, one copy of blow, and gcc answers that the number isn't known and takes the other arm. In the object the rows are against moulds+0x40 and fire_side+0, and `furnaces` begins at 0 of fire_side, for gcc writes the functions before the table. (With -fno-toplevel-reorder the table comes first and the second row stands behind its end, at 0x60.) So there is a row of the first furnace, written by the arm that's taken when the number isn't known, and it proves nothing. So by gcc 15.2 for aarch64 at `-std=gnu11 -ffreestanding -mgeneral-regs-only -O2 -fno-pie`.
-   A glassblower's: bricks are marked, the row's first word says how far away that was done. Arbace's own, EPL-1.0. */
+   A glassblower's: bricks are marked, the row's first word says how far away that was done. Arbace's own. */
 /* c2r-flags: -O2 -fno-pie */
 /* c2r-gcc-object: a64-row-number-beside.o */
 /* c2r-accepted: blow furnaces+0 rows-unread brick_marks 1/0 */

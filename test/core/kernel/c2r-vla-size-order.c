@@ -2,7 +2,7 @@
    one, a sizeof's type, a constant size between them, and in a loop whose goto takes the dispatch tier (c2r-vla-params-1225, a9cec's
    row: they were taken from the outermost). ci's own order: c-order-rest-b-1224.
    c2r-run: equal
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 
 static int g;

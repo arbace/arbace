@@ -1,6 +1,6 @@
 /* A size put into memory by one function and asked for in another, which gcc 15.2 has together once it inlines: by a helper called before, by a caller. It knows that there is too little room and
    refuses the unit; c2r says that it doesn't know (a row `lost` each). A function that gcc keeps apart puts nothing there that it sees. The mutant looks at the function that reads alone, and is
-   silent (doc/core/SPEC.md §15.83). Arbace's own, EPL-1.0. */
+   silent (doc/core/SPEC.md §15.83). Arbace's own. */
 /* c2r-refused: by_helper: an assertion c2r cannot decide: the call of short_of_room under a condition that asks __builtin_constant_p */
 /* c2r-refused: by_caller: an assertion c2r cannot decide: the call of short_of_room under a condition that asks __builtin_constant_p */
 /* c2r-refused: by_both: an assertion c2r cannot decide: the call of short_of_room under a condition that asks __builtin_constant_p */

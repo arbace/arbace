@@ -1,6 +1,6 @@
 /* A compound assignment, ++ or -- of a place reached through an effect: the effect once (C23 6.5.17.3), whatever stands between
    it and the object: an array member, a union, a row, a bit-field, a volatile object, a complex part, a vector's lane, a pointer read
-   from one (doc/core/SPEC.md §15.25). Each line prints the object and how often the effect ran. Control place-fx. Arbace's own, EPL-1.0. */
+   from one (doc/core/SPEC.md §15.25). Each line prints the object and how often the effect ran. Control place-fx. Arbace's own. */
 #include <stdio.h>
 typedef int v4 __attribute__((vector_size(16)));
 struct B { unsigned f : 5, g : 11; int k; };

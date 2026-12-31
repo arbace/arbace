@@ -1,4 +1,4 @@
-# Sections of one kind, some loaded elsewhere than they run. Our own, for gld-check (EPL-1.0).
+# Sections of one kind, some loaded elsewhere than they run. Our own, for gld-check.
 .globl _start
 .section .one,"ax",@progbits
 _start: .byte 1

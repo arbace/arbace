@@ -1,7 +1,7 @@
 /* An assertion of a function that gcc inlines, whose callers come to the call by a condition that hangs on a question of __builtin_constant_p (doc/core/SPEC.md §15.55): the text may answer that one otherwise, and so come to the call where gcc's program doesn't. What the assertion says there hangs on what the text hands the
    function at that call alone. A troupe on the road: `seat` counts the rows left over when the guests sit four to a row, one row kept for latecomers, and asks about that number. In `play` and `replay`, and in `matinee` through one function more, the text hands the unknown, a tent with room for all; in `at_home` exactly the rows
    that are wanted; in `hired` a size that only the running program has, of which the text's answer is 0. So it never comes to `crowds`. In `hang_low` it does come to `falls`, handed what is left of a beam of 8 bytes past the fourth, behind a question that gcc answers 1 and the text 0: that number nobody says from the call alone, and it is
-   no unknown. Nor is it said over five functions (`lodge`, from `winter`). `park` has its address taken and takes no answers of its callers. The task is this file's own. a64-handed.o is gcc 15.2's object of this very text with these options, its sums beside it. Arbace's own, EPL-1.0. */
+   no unknown. Nor is it said over five functions (`lodge`, from `winter`). `park` has its address taken and takes no answers of its callers. The task is this file's own. a64-handed.o is gcc 15.2's object of this very text with these options, its sums beside it. Arbace's own. */
 /* c2r-flags: -O2 */
 /* c2r-gcc-object: a64-handed.o */
 /* c2r-refuses: hang_low an assertion c2r cannot decide: the call of falls under a condition that asks __builtin_constant_p, where gcc inlines hang */

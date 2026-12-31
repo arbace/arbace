@@ -28,6 +28,7 @@ printf '#!/bin/sh\ncase $2 in *arbace.version*) echo "{:commit \\"%s\\" :dirty f
   cut_fn exe_version runtime_c_from_source runtime_clib_from_source exe_lists runtime_from_source
   echo 'runtime_from_source check; echo "$ARBACE_GOI_FROM_SOURCE"'; } > "$t/rfs"
 glue=arbace/pybz2,arbace/pylzma,arbace/pyzstd
+clib=arbace/clib,arbace/clib/xz  # xz's node program is a package that the executable lists too (quick-start-0101): from the checkout with the rest
 decides() {  # WANT PACKAGE...: with PACKAGE... changed in the checkout (sorted lists compared)
   local want=$1 p got; shift
   for p; do echo 2 > "$r/go/arbace/$p/a.ae"; done
@@ -40,11 +41,11 @@ decides ""
 decides arbace/py,arbace/pyctypes,$glue pyctypes
 decides arbace/py,arbace/pyctypes,$glue pybz2
 decides arbace/py,arbace/pyctypes,$glue coreflat
-decides arbace/py,arbace/clib,arbace/pyctypes,$glue clib
+decides arbace/py,$clib,arbace/pyctypes,$glue clib
 decides arbace/py,arbace/pyctypes,$glue py
 decides arbace/py,arbace/libm,arbace/pyctypes,$glue libm
-decides arbace/py,arbace/ci,arbace/clib,arbace/pyctypes,$glue ci
-decides arbace/py,arbace/crt,arbace/ci,arbace/clib,arbace/pyctypes,$glue crt
+decides arbace/py,arbace/ci,$clib,arbace/pyctypes,$glue ci
+decides arbace/py,arbace/crt,arbace/ci,$clib,arbace/pyctypes,$glue crt
 
 # ---- 2. check --aot on programs whose compile ends in a record (no executable is run), their directory holding what a cut-off run left
 { echo 'set -euo pipefail; die() { echo "die: $*" >&2; exit 1; }'; echo "root=$t AOT=$t/aot caller_pwd=$t"

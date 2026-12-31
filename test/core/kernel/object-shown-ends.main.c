@@ -1,4 +1,4 @@
-/* object-shown-ends.c's harness (core-kernel c2r-objects-judge): both ways of the beam. Arbace's own, EPL-1.0. */
+/* object-shown-ends.c's harness (core-kernel c2r-objects-judge): both ways of the beam. Arbace's own. */
 int printf(const char *, ...);
 int uphill(void), downhill(void);
 int step(int n) { return n * 7; }

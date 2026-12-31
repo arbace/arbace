@@ -1,6 +1,6 @@
 /* An assertion that no number its operands can have makes true (doc/core/SPEC.md §15.55): the number is cut, stands under a condition or is a loop's counter, so the call is in an arm
    that never runs. gcc 15.2 drops each at -O1, -O2 and -Os. The shapes where the same reckoning would be wrong are in object-numbers-refused.c. A tram line and its passengers.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-flags: -fno-strict-overflow */
 /* c2r-same-undef */
 /* c2r-no-undef: past */

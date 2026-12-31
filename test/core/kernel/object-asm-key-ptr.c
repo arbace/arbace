@@ -1,5 +1,5 @@
 /* K3 (doc/core/SPEC.md §15.34): a key reached through a pointer, no constant address: gcc's asm takes none ("impossible constraint"), and c2r
-   refuses the call by name, it never guesses one. Arbace's own, EPL-1.0. */
+   refuses the call by name, it never guesses one. Arbace's own. */
 /* c2r-refused: its argument 0 an asm immediate, an address no constant here */
 #define inline_ static inline __attribute__((__always_inline__))
 struct key { int on; int hits; };

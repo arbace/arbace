@@ -1,4 +1,4 @@
-/* object-addr-past.c's second unit and hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-addr-past.c's second unit and hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 struct part { unsigned short lo, hi; };
 struct shelf { int height; struct part p; unsigned char rows[3]; union { long whole; struct part q; }; };

@@ -1,6 +1,6 @@
 /* C names that are Go's words or the package's, and the names their escapes are, side by side as functions, objects, members,
    tags, parameters, locals and labels: func func_, chan chan_, var var_, len len__ (doc/core/SPEC.md §15.24's rule, cgo's go-name).
-   Two functions of the unit were both func_, and Go refused the package. c2r's text of it runs too. Arbace's own, EPL-1.0. */
+   Two functions of the unit were both func_, and Go refused the package. c2r's text of it runs too. Arbace's own. */
 #include <stdio.h>
 static int func(int a) { return a + 1; }
 static int func_(int a) { return a + 2; }

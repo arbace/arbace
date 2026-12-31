@@ -1,4 +1,4 @@
-/* object-sites-again-label.c's harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-sites-again-label.c's harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 extern int large;
 unsigned long jumped(unsigned long);

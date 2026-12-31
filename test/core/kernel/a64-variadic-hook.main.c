@@ -1,4 +1,4 @@
-/* a64-variadic-hook.c's harness, plain C (doc/core/SPEC.md §15.65); a64-variadic-hook.out is gcc 15.2.0's for x86-64: no line of it hangs on the machine. Arbace's own, EPL-1.0. */
+/* a64-variadic-hook.c's harness, plain C (doc/core/SPEC.md §15.65); a64-variadic-hook.out is gcc 15.2.0's for x86-64: no line of it hangs on the machine. Arbace's own. */
 #include <stdarg.h>
 #include <stdio.h>
 struct post { int (*all)(int *, va_list); int (*one)(va_list *, int); };

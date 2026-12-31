@@ -1,6 +1,6 @@
 /* An address an asm statement takes as an immediate and gives back in the parameter that held it (doc/core/SPEC.md §15.34): a harbour's buoys, and `sighted` finds one from where the program itself is, eight bytes off and back again, so it is found too where the program runs elsewhere than it was linked for.
    Each call's argument is another constant address: a buoy, a member of one, an element of a row, an object of another file, a function, and one that has been a number; gcc 15.2 takes it where the function is inlined. That the statement writes the very parameter its immediate names is what is judged here, so that much of the form stands.
-   Judged with object-asm-key-written.main.c. Arbace's own, EPL-1.0. */
+   Judged with object-asm-key-written.main.c. Arbace's own. */
 /* c2r-text: fn c2r_key_ */
 /* c2r-no-text: c2r_imm_ */
 /* c2r-mutant: asm-key-written */

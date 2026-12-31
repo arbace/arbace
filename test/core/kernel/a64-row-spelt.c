@@ -1,5 +1,5 @@
 /* Rows whose section no directive in the text plainly names. The arm for a number known by heart writes its row by .pushsection. The other arm's asm opens a section for waste paper, goes over to the row's section by a directive that only the assembler puts together, writes the same row there and comes back to the code: in make_the_beds .irp hands in "sect" for a name that ends in "ion", in look_for_the_umbrella a macro gets "ction" for its argument, puts it behind ".se", and is purged in the same text. Three callers with three numbers, one copy of each function, and gcc answers that the number isn't known and takes the other arm. So the object holds one row in .room_slip and one in .handle_ticket, for rooms[4] and umbrellas[6], and nothing in .waste_paper, which is there and empty; and the rows prove nothing about the number, for they stand in the arm that's taken when it isn't known. So by gcc 15.2 for aarch64 at `-std=gnu11 -ffreestanding -mgeneral-regs-only -O2 -fno-pie`.
-   A hotel: a room gets a slip in the pigeonhole, a lost umbrella a ticket on the handle. Arbace's own, EPL-1.0. */
+   A hotel: a room gets a slip in the pigeonhole, a lost umbrella a ticket on the handle. Arbace's own. */
 /* c2r-flags: -O2 -fno-pie */
 /* c2r-gcc-object: a64-row-spelt.o */
 /* c2r-accepted: look_for_the_umbrella umbrellas+144 rows-unread .handle_ticket 1/0 */

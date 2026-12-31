@@ -1,4 +1,4 @@
-// Which rows whose view must be 0 are written by their address again, which by an advance? Arbace's own, EPL-1.0.
+// Which rows whose view must be 0 are written by their address again, which by an advance? Arbace's own.
 	.file 1 "own.c"
 	.text
 	.loc 1 1 1 view -0

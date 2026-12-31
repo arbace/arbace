@@ -1,4 +1,4 @@
-/* The harness of object-asm-key-any-reached.c. Arbace's own, EPL-1.0. */
+/* The harness of object-asm-key-any-reached.c. Arbace's own. */
 #include <stdio.h>
 extern struct stone { long turned; int worn; } stones[4];
 int dawn(int), noon(int), midnight(void), nightfall(void);

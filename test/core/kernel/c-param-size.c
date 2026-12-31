@@ -2,7 +2,7 @@
    at the function's entry, in order, the array's own too, though the parameter is a pointer; gcc and ci do. No operation of the body
    holds it, so both raisers lost it in silence. c2r refuses such a function by name; cgo leaves it to the machine tier, which runs
    ci's code. A size with no effect, a constant one and a function type's prototype's (never evaluated) leave the function
-   printed. Control param-size in both raisers. Arbace's own, EPL-1.0.
+   printed. Control param-size in both raisers. Arbace's own.
    c2r-refused: c2r-vla
    c2r-expect: arrow c2r-vla an effect in the array size of parameter a, evaluated at the function's entry: not yet
    c2r-expect: called c2r-vla an effect in the array size of parameter a, evaluated at the function's entry: not yet

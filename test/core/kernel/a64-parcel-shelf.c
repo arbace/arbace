@@ -1,5 +1,5 @@
 /* Calls that stand in the Rust's text and that gcc 15.2's object names nowhere (doc/core/SPEC.md §15.55): each is told of, by whatever way the text comes to it, or doesn't. A parcel office. `hatch` has the answer from `asked`, a way that no reading here follows, and our 0 comes to `lost`; at `belt` the 0 leaves out a `break`, and the next case calls it. `scales` weighs
-   at run time what gcc knows to be light already, and never comes to `heavy`. `strapped`, of a kind of inline function that makes no symbol, does as `scales` for `cart`. `label` has none. The object proves none of this, so the unit is not "whole", and which calls rustc keeps `c2r-objects-told` says. The mutants are silent, or don't find `strapped`. Arbace's own, EPL-1.0. */
+   at run time what gcc knows to be light already, and never comes to `heavy`. `strapped`, of a kind of inline function that makes no symbol, does as `scales` for `cart`. `label` has none. The object proves none of this, so the unit is not "whole", and which calls rustc keeps `c2r-objects-told` says. The mutants are silent, or don't find `strapped`. Arbace's own. */
 /* c2r-flags: -O2 -w */
 /* c2r-gcc-object: a64-parcel-shelf.o */
 /* c2r-accepted: belt lost unnamed 1 0 */

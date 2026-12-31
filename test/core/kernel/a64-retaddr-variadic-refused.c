@@ -1,4 +1,4 @@
-/* The addresses a function of variable arguments isn't given (doc/core/SPEC.md §15.36), each by name. Arbace's own, EPL-1.0. */
+/* The addresses a function of variable arguments isn't given (doc/core/SPEC.md §15.36), each by name. Arbace's own. */
 /* c2r-refuses: framed the frame's address in a variadic function */
 /* c2r-refuses: further __builtin_return_address of a level */
 /* c2r-refuses: crowded its named arguments leave no two registers */

@@ -1,7 +1,7 @@
 /* The return address (doc/core/SPEC.md §15.36) in functions whose assembly is the C shim's: a static one that is never inlined, and
    an inline one, keep their Rust, for the shim would call them from a wrapper of its own and the address be the wrapper's; an external one is the shim's whole, its operand too.
    Judged by core-kernel c2r-objects-judge against gcc's object of this file, linked with object-retaddr-asm.main.c.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-asm: shim */
 /* c2r-mutant: ra-shim */
 extern void note(void *from);

@@ -290,9 +290,12 @@
 (defn- fslots!
   "The float slots of pairs, [N SLOT] ..., loaded (:ld) or stored (:st) in the frame, their base read once."
   [dir pairs]
+  (if-let [f (:fslot *exe*)] ; (an object's float slots are slots of its frame: arbace.kernel.native.obj-arm64)
+  (doseq [[d slot] pairs] (f dir (D d) slot))
+  (do
   (ins! (list 'ldr (X 17) (mem (X 19) (imm (* 8 env-fslots)))))
   (doseq [[d slot] pairs]
-    (ins! (list (if (= dir :ld) 'ldr 'str) (D d) (fmem slot)))))
+    (ins! (list (if (= dir :ld) 'ldr 'str) (D d) (fmem slot)))))))
 
 (defn- fslot! [op r slot]
   (if-let [q (fmapped slot)]
@@ -300,8 +303,11 @@
     (fslot-mem! op r slot)))
 
 (defn- fslot-mem! [op r slot]
+  (if-let [f (:fslot *exe*)]
+  (f (if (= 'ldr op) :ld :st) (D r) slot)
+  (do
   (ins! (list 'ldr (X 17) (mem (X 19) (imm (* 8 env-fslots)))))
-  (ins! (list op (D r) (fmem slot))))
+  (ins! (list op (D r) (fmem slot))))))
 
 
 (defn- freg!
@@ -845,6 +851,21 @@
 
 (defn- fconst! [bits] (let [k (falloc!)] (mov-imm! 16 bits) (ins! (list 'fmov (D k) (X 16))) k))
 
+(defn- machine-f2i
+  "A floating value to an integer in an object whose floating point is the machine's own (:machine-fp), as gcc's code for AArch64 has it: fcvtzs or fcvtzu, by the type's sign, to
+  32 bits or 64, which gives the nearest value the register has where the type can't hold the number, 0 for a NaN; a narrower type's low bits are taken of the 32."
+  [t v]
+  (let [[r own] (freg! v) d (alloc!)]
+    (case t
+      "b" (do (ins! (list 'fcmp (D r) (imm 0))) (ins! (list 'cset (X d) 'ne)))
+      "i64" (ins! (list 'fcvtzs (X d) (D r)))
+      ("u64" "p") (ins! (list (if (= "f2i-signed" (:fault *exe*)) 'fcvtzs 'fcvtzu) (X d) (D r)))
+      ("i32" "i16" "i8") (do (ins! (list 'fcvtzs (Wr d) (D r))) (canon! ({"i32" :i32 "i16" :i16 "i8" :i8} t) d))
+      ("u32" "u16" "u8") (do (ins! (list 'fcvtzu (Wr d) (D r))) (when-not (= "u32" t) (canon! ({"u16" :u16 "u8" :u8} t) d)))
+      (refuse "native" nil "a conversion to " t))
+    (when own (frelease! r))
+    {:r d :t :i64 :own true}))
+
 (defn- gen-f2i
   "ci's F2IConv (x86's cvttsd2si semantics, then Norm): A64's fcvtzs where they agree; out of that range (queue 805) x86's
   integer indefinite value as crt's cvtt64 and cvtt32 give it (a NaN, or a value past the 64- or 32-bit range: MinInt64 or
@@ -852,6 +873,7 @@
   flipped; 2^64 or more, 0). FE_INVALID or'd into crt's FFlags wherever the indefinite value or u64's 0 past 2^64 is given (the
   12-22 sweep's row 5: ci's cvtt64 and cvtt32; A64's fcvtzs is never run there, and FPSR is not crt's word)."
   [t v]
+  (if (:machine-fp *exe*) (machine-f2i t v)
   (let [[r own] (freg! v)
         d (alloc!)
         ind (label!) done (label!) high (label!)
@@ -901,7 +923,7 @@
           (canon! ({"i32" :i32 "i16" :i16 "i8" :i8 "u16" :u16 "u8" :u8} t) d))
       (refuse "native" nil "a conversion to " t))
     (when own (frelease! r))
-    {:r d :t :i64 :own true}))
+    {:r d :t :i64 :own true})))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the wide class w (queue 692, BACKEND-PILOT.md §16). crt's Wide is a Go slice, which native code can neither make nor store
@@ -1492,10 +1514,11 @@
   "crt's FFlags or'd with the bits fl (FE_INVALID 1, FE_INEXACT 32): its address the context's word 27 (CR12-P26 (a)); x16 and
   x17 the scratch."
   [fl]
+  (when-not (:machine-fp *exe*) ; (an object's flags are the machine's own)
   (ins! (list 'ldr (X 17) (ctx env-fflags)))
   (ins! (list 'ldr (X 16) (mem (X 17) (imm 0))))
   (ins! (list 'orr (X 16) (X 16) (imm fl)))
-  (ins! (list 'str (X 16) (mem (X 17) (imm 0)))))
+  (ins! (list 'str (X 16) (mem (X 17) (imm 0))))))
 
 (defn- gen-qcmp
   "crt's CmpOp of the software format t (op eq ne lt le gt ge) over a and b, as 0 or 1: each operand's sign-magnitude key (the
@@ -3153,11 +3176,14 @@
   past an ldr's reach by fmem (x16 its address: the review's F4, a C function of more than 4095 float slots and a double
   conditional, refused before by native.ae's shared check)."
   [a b]
+  (if-let [f (:fslot *exe*)]
+  (let [r (alloc!)] (f :ld (X r) a) (f :st (X r) b) (release! r))
+  (do
   (ins! (list 'ldr (X 17) (ctx env-fslots)))
   (let [r (alloc!)]
     (ins! (list 'ldr (X r) (fmem a)))
     (ins! (list 'str (X r) (fmem b)))
-    (release! r)))
+    (release! r)))))
 
 (defn- copy-w!
   "The wide register at the native area's offset oa copied to ob, its words (its limbs and their count: control of class w's

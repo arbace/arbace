@@ -1,4 +1,4 @@
-/* What stands near object-stack-down-asked.c's shapes and is refused in an object by name (doc/core/SPEC.md §15.71): an operand that isn't always worked out, and one worked out after a call. Arbace's own, EPL-1.0. */
+/* What stands near object-stack-down-asked.c's shapes and is refused in an object by name (doc/core/SPEC.md §15.71): an operand that isn't always worked out, and one worked out after a call. Arbace's own. */
 /* c2r-mutant: down-lift */
 /* c2r-refused: memory of a length known at run time in a condition */
 /* c2r-refused: memory of a length known at run time inside an expression, behind an operand that is no name or number */

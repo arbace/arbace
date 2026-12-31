@@ -3,7 +3,7 @@
    gcc's trap is; and no shim function of a call rustc proves dead, whose operand names a symbol no part of the program has; a call through a pointer that
    may be null no panic of core's either; an alias of an object.
    Judged by core-kernel c2r-objects-judge against gcc's object of this file, linked with object-pic.main.c.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-flags: -fPIC */
 /* c2r-text: asm!("ud2" */
 /* c2r-no-undef: absent */

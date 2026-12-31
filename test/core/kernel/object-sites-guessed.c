@@ -1,6 +1,6 @@
 /* An assertion that would fail if a call through a pointer were the function's (doc/core/SPEC.md §15.55). Two clerks of an office, each with a desk and a paper: `count` counts the letters of a page that its desk is asked for, in rows of ten, and `date` moves the day of a slip. `hand_in` gives a slip of 16 bytes to
    the clerk on duty, through a pointer. c2r takes the call for `count`'s too, by the number of arguments alone, a guess: a slip has no four rows of ten letters. gcc's own object of this file names `torn`, a function of GNU's `warning`, nowhere, so no such call is in it, and the assertion is left out by that
-   object's word. The task is this file's own. Arbace's own, EPL-1.0. */
+   object's word. The task is this file's own. Arbace's own. */
 /* c2r-flags: -O2 */
 /* c2r-gcc-object */
 /* c2r-mutant: accepted-guessed */

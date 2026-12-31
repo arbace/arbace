@@ -1,4 +1,4 @@
-/* object-by-class-avx.c's harness, for its mutant. Arbace's own, EPL-1.0. */
+/* object-by-class-avx.c's harness, for its mutant. Arbace's own. */
 int printf(const char *, ...);
 #define AVX __attribute__((__target__("avx")))
 typedef int eight __attribute__((__vector_size__(32)));

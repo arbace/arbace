@@ -1,5 +1,5 @@
 /* A table with a second name that an asm in another function makes. open_the_old_catalogue has a statement with .globl and .set, which gives `paintings`, its operand, the name `canvases`; C knows that name as an extern array. The arm for a number known by heart names paintings[5] in its row, the other arm's row canvases[5]. Three callers with three numbers, one copy of show, and gcc answers that the number isn't known and takes the other arm. In the object both symbols have one address, and one type and size as well, and the row is against canvases+0x78: the very place of paintings[5], but written by the arm that's taken when the number isn't known, so it proves nothing. So by gcc 15.2 for aarch64 at `-std=gnu11 -ffreestanding -mgeneral-regs-only -O2 -fno-pie`. (In a64-row-set-far.c the table isn't in the unit.)
-   A museum: a painting gets a label by its frame. Arbace's own, EPL-1.0. */
+   A museum: a painting gets a label by its frame. Arbace's own. */
 /* c2r-flags: -O2 -fno-pie */
 /* c2r-gcc-object: a64-row-set.o */
 /* c2r-accepted: show paintings+120 rows-unread .frame_label 1/0 */

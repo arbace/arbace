@@ -1,4 +1,4 @@
-# What ld's own empty sections leave of an output section in a shared object, and program headers with nothing in them. Our own, for gld-check (EPL-1.0).
+# What ld's own empty sections leave of an output section in a shared object, and program headers with nothing in them. Our own, for gld-check.
 	.globl one, two
 	.text
 one:	nop

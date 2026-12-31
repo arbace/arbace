@@ -1,5 +1,5 @@
 /* An address as an operand (GNU C's `p`, doc/core/SPEC.md §15.70), and an operand written as one (`%a`): the sum is made before the statement, in one register, and the text
-   has `[x3]`. A tray of cells is read by it, from its start, its middle, its end back, and a cell ahead is hinted at. Arbace's own, EPL-1.0. */
+   has `[x3]`. A tray of cells is read by it, from its start, its middle, its end back, and a cell ahead is hinted at. Arbace's own. */
 /* c2r-text: "ldr {o0:w}, [{o1:x}]" */
 /* c2r-text: "ldp {o0:w}, {o1:w}, [{o2:x}]" */
 /* c2r-text: "add {o0:x}, {o1:x}, 8" */

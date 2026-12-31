@@ -1,7 +1,7 @@
 /* { dg-do compile } */
 /* { dg-options "-std=gnu23 -w" } */
 /* An array is initialized by a list or a string literal, one of static storage by an array compound literal too: gcc 15.2's errors. ci took
-   `char a[4] = str;` and gave a the bytes of str's address (c-silent-4-1223). Arbace's own, EPL-1.0. */
+   `char a[4] = str;` and gave a the bytes of str's address (c-silent-4-1223). Arbace's own. */
 char str[4] = "abc"; const char cs[4] = "abc"; int ia[2] = {1, 2}; struct S { char s[4]; } gs; struct W { struct S x; int y; } w; typedef int v4 __attribute__((vector_size(16)));
 char *f(void); struct S fs(void);
 void g(int p) {

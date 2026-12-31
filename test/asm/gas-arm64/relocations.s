@@ -1,4 +1,4 @@
-// By what a relocation names its place: a local one by its section, but one in a section of merged pieces by distance, or with something added. Arbace's own, EPL-1.0.
+// By what a relocation names its place: a local one by its section, but one in a section of merged pieces by distance, or with something added. Arbace's own.
 	adr x0, text
 	adrp x0, text
 	add x0, x0, :lo12:text + 1

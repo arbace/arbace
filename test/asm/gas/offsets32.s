@@ -1,4 +1,4 @@
-# The table of offsets' name in a 32-bit object, as gcc's position-independent code asks for it (korc-1226). Our own (EPL-1.0).
+# The table of offsets' name in a 32-bit object, as gcc's position-independent code asks for it (korc-1226). Our own.
 # gas: --32
 	.text
 here:	call	thunk

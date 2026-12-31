@@ -1,7 +1,7 @@
 /* The dead shapes C's macros leave (doc/core/SPEC.md §15.48, rule 3): do { } while (0), constant conditions, an if alone in an else; and
    where they stay: a loop a goto continues, a do { } while (0) something breaks or continues, an operand with an effect beside a constant.
    Judged by core-kernel c2r-objects-judge against gcc's object of this file, linked with object-plain-shapes.main.c.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-mutant: plain-do0 */
 /* c2r-mutant: plain-and */
 /* c2r-no-text: : loop { */

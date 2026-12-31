@@ -3,6 +3,7 @@
  * nobj-mutant: never-first
  * nobj-mutant: parts-unsaid
  * nobj-mutant: said-lost
+ * nobj-mutant: ask-given
  */
 #define LAID static inline __attribute__((always_inline))
 extern int rings(int);

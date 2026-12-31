@@ -1,4 +1,4 @@
-/* object-pair-line.c's harness (core-kernel c2r-objects-judge): the padding of what is handed over, looked at over a stack of old bytes. Arbace's own, EPL-1.0. */
+/* object-pair-line.c's harness (core-kernel c2r-objects-judge): the padding of what is handed over, looked at over a stack of old bytes. Arbace's own. */
 #include <stdio.h>
 #include <string.h>
 struct line { long a; char b; } __attribute__((aligned(64)));

@@ -1,4 +1,4 @@
-# What two files say of x86-64's properties with no bit set: the one any file may have alone goes, the one all must have stays. Our own, for ldr-check (EPL-1.0).
+# What two files say of x86-64's properties with no bit set: the one any file may have alone goes, the one all must have stays. Our own, for ldr-check.
 	.globl naught_a
 naught_a: nop
 	.section .note.gnu.property,"a",@note

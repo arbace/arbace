@@ -1,6 +1,6 @@
 // Fixture of c2r's objects: by which way a pointer comes to the question of its size. A call written in the question gets no answer, what it
 // gave to a variable does; a step by a number that an always_inline function is handed is a number's, by a variable the running program's;
-// the static question has none at an index of the running program's. SPEC: doc/core/SPEC.md §15.83. Arbace's own, EPL-1.0.
+// the static question has none at an index of the running program's. SPEC: doc/core/SPEC.md §15.83. Arbace's own.
 /* c2r-flags: -O2 */
 /* c2r-gcc-object */
 /* c2r-rows: wide icing_asked layer_named spread_by_two */

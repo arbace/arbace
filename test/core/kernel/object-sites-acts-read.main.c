@@ -1,4 +1,4 @@
-/* object-sites-acts-read.c's harness: NULL where gcc's answer 0 keeps the read away, a number below and above the bound; N never 0. Arbace's own, EPL-1.0. */
+/* object-sites-acts-read.c's harness: NULL where gcc's answer 0 keeps the read away, a number below and above the bound; N never 0. Arbace's own. */
 #include <stdio.h>
 struct cell { int used, left; };
 int first(struct cell *), both(struct cell *), turned(struct cell *), part(int, int);

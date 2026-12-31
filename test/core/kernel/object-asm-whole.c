@@ -1,6 +1,6 @@
 /* A structure or a union of 4 or 8 bytes as an operand of an asm statement, whole in one general register (doc/core/SPEC.md §15.70). A beekeeper's rounds: what a statement writes must
    reach every part of the object, and what it reads must be all of its bytes, those that no part has too. What is refused is in object-asm-whole-not.c. Judged against gcc's object of
-   this file, linked with object-asm-whole.main.c. Arbace's own, EPL-1.0. */
+   this file, linked with object-asm-whole.main.c. Arbace's own. */
 /* c2r-text: MaybeUninit<u32> */
 /* c2r-text: MaybeUninit<u64> */
 /* c2r-text: xaddq */

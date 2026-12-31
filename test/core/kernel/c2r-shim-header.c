@@ -4,7 +4,7 @@
    c2r-run: equal
    c2r-shim: return haul(weight);
    c2r-shim: int mend(int holes);
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 #include <stdlib.h>
 

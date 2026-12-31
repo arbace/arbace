@@ -1,5 +1,5 @@
 /* a64-low-bits.c's harness: the street is a buffer that begins at a multiple of 64; every function gets one address in it that's in step and some that aren't. A line a call: the function's name, by how many bytes the address was out of step, what the function gave or wrote, and what the sergeant heard, a report's number and the steps, or silence.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 int printf(const char *, ...);
 void *memcpy(void *, const void *, unsigned long);
 

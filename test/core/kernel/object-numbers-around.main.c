@@ -1,4 +1,4 @@
-/* object-numbers-around.c's harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-numbers-around.c's harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 struct jar { long pits; int plums; };
 extern int serve(struct jar *, int);

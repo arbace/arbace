@@ -1,4 +1,4 @@
-/* object-atomic-aligned.c's harness. Arbace's own, EPL-1.0. */
+/* object-atomic-aligned.c's harness. Arbace's own. */
 int printf(const char *, ...);
 typedef struct { int from, to; } Span;
 typedef struct { short x, y; } Dot;

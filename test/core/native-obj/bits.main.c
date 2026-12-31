@@ -23,6 +23,10 @@ struct bd { u32 a : 12, b : 20; u32 f; };
 struct be { volatile u32 a : 3, b : 9; u8 f; u8 g; };
 struct bf { u8 f; union { u32 a : 4; u8 b : 7; } PK; u8 g; } PK;
 struct bg { u8 f; volatile int a : 24; u8 g; volatile long b : 41; } PK;
+struct bh { volatile u32 a : 4, b : 3; u8 : 0; u8 f : 8, g : 8; };
+struct bi { u32 a : 4, b : 5; u16 : 0; u16 f : 16; };
+struct bj { u8 g; struct { u32 a : 4; volatile u32 b : 12; u8 : 0; u8 f : 8; }; u8 h; };
+struct bk { u32 a : 4, b : 4; u8 : 0; u8 f : 8; } PK;
 static unsigned char *volatile at; static unsigned char mask[64]; static volatile int size; static volatile unsigned steps;
 static void step(int s) { steps++; for (int i = 0; i < size; i++) if (mask[i]) at[i]++; }
 static void run(const char *name, long (*f)(void *, long), unsigned char *p, long v)
@@ -40,7 +44,7 @@ static void run(const char *name, long (*f)(void *, long), unsigned char *p, lon
 	printf("\n");
 }
 #define D(n) long n##_seta(void *, long), n##_setb(void *, long), n##_geta(void *, long), n##_getb(void *, long), n##_adda(void *, long), n##_incb(void *, long), n##_init(void *, long), n##_void(void *, long);
-D(b0) D(b1) D(b2) D(b3) D(b4) D(b5) D(b6) D(b7) D(b8) D(b9) D(ba) D(bb) D(bc) D(bd) D(be) D(bf) D(bg)
+D(b0) D(b1) D(b2) D(b3) D(b4) D(b5) D(b6) D(b7) D(b8) D(b9) D(ba) D(bb) D(bc) D(bd) D(be) D(bf) D(bg) D(bh) D(bi) D(bj) D(bk)
 #define R(n, ...) { struct n x; memset(&x, 0, sizeof x); struct n *q = &x; __VA_ARGS__; size = sizeof x; memcpy(mask, &x, sizeof x); \
 	for (int e = 0; e < 2; e++) for (int i = 0; i < 4; i++) { unsigned char *p = e ? page + 4096 - sizeof x : page; long v = vals[i]; \
 		run(#n " seta", n##_seta, p, v); run(#n " setb", n##_setb, p, v); run(#n " geta", n##_geta, p, v); run(#n " getb", n##_getb, p, v); \
@@ -70,6 +74,10 @@ int main(void)
 	R(be, A(f), A(g))
 	R(bf, A(f), A(g))
 	R(bg, A(f), A(g))
+	R(bh, q->f = q->g = 255)
+	R(bi, q->f = 0xffff)
+	R(bj, A(g), A(h), q->f = 255)
+	R(bk, q->f = 255)
 	for (int i = 0; i < sizeof image; i++) printf("%02x ", ((unsigned char *)image)[i]);
 	for (int i = 0; i < sizeof wide; i++) printf("%02x ", ((unsigned char *)&wide)[i]);
 	printf("%ld %ld\n", of_still(0), of_still(1));

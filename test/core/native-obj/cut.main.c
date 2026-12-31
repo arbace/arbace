@@ -1,4 +1,4 @@
-/* cut.c's hosted harness. Arbace's own, EPL-1.0. */
+/* cut.c's hosted harness. Arbace's own. */
 #include <stdio.h>
 struct inner { int depth; };
 extern int count, first(int), second(int), kept_apart(int), measure(struct inner *);

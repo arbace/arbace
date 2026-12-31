@@ -1,5 +1,5 @@
 /* GNU's __real__ and __imag__ of a real operand: itself, and 0 of its type with the operand evaluated (doc/core/SPEC.md §15.25;
-   gcc 15.2's; a store to one is left out: ci refuses it by name). Control imag-effect. Arbace's own, EPL-1.0. */
+   gcc 15.2's; a store to one is left out: ci refuses it by name). Control imag-effect. Arbace's own. */
 #include <stdio.h>
 static int n;
 static int tick(int x) { n++; return x; }

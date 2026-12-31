@@ -1,6 +1,6 @@
 /* The closest part behind a union's member that is as large as the union, `v->text` of a parameter v: gcc 15.2 says nothing of it in the function itself and, where it inlines the function, all the bytes of the object there, the union's or
    what goes on behind it (doc/core/SPEC.md §15.56). A static function that every call names takes them; before, the copy's check was left out without a word. Of a smaller member, `v->little`, gcc says one or the other, and the row `lost` says so.
-   And an allocation that a macro's statement expression of more than one statement gives, one of two in its last, kept in a local: the block's, 56 bytes of a chest. Judged with object-bytes-rest.main.c. Arbace's own, EPL-1.0. */
+   And an allocation that a macro's statement expression of more than one statement gives, one of two in its last, kept in a local: the block's, 56 bytes of a chest. Judged with object-bytes-rest.main.c. Arbace's own. */
 /* c2r-flags: -O2 -fstrict-flex-arrays=3 */
 /* c2r-lost: little_of */
 /* c2r-mutant: os-rest */

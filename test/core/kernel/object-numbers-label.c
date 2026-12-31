@@ -1,5 +1,5 @@
 /* A label that a jump above it alone comes to (doc/core/SPEC.md §15.55): what the condition at the jump says holds there, the parcel is wider than the door, so __builtin_constant_p of that comparison is 1 for
-   gcc 15.2, which keeps the call (-O1, -O2, -Os). The mutant takes the label for one that the statement above it alone comes to, and leaves the call out without a word. Arbace's own, EPL-1.0. */
+   gcc 15.2, which keeps the call (-O1, -O2, -Os). The mutant takes the label for one that the statement above it alone comes to, and leaves the call out without a word. Arbace's own. */
 /* c2r-flags: -fno-strict-overflow */
 /* c2r-refused: carried: an assertion c2r cannot decide */
 /* c2r-gcc-refuses: call to 'past' declared with attribute error: past the end */

@@ -1,4 +1,4 @@
-/* object-const-p-once.c's harness. Arbace's own, EPL-1.0. */
+/* object-const-p-once.c's harness. Arbace's own. */
 #include <stdio.h>
 int by_hand(long n) { return (int)n + 4; }
 int alike(void), away(void), other(void), running(int), through(void), hidden(void), unsaid(char *), none(char *);

@@ -1,4 +1,4 @@
-/* object-extern-void.c's harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-extern-void.c's harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 /* the river in 24 paces; the ford and the mill are places in it */
 struct { char deep[24]; } river __asm__("weir") = { "aabbccddeeffgghhiijjkkl" };

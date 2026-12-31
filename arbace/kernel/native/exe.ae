@@ -19,7 +19,8 @@
                           stub-skew (the finished file's check), sj-mask, tls-shared, pack-skew, fcv-move, fcmp-quiet, f32-look, farg-near (arm64: a far float
                           argument's bare immediate, which the encoder refuses; llvm-far-args-1224), soft-env; the finished
                           file's: file-refused, short-bss, entry-skew; §31's: atom-nolock, atom-nofence, atom-store, cas-nobarrier (arm64's);
-                          tls-64, stack-any, arena-fixed, map-keep, no-reserve; atom-clobber (with --regs loop)
+                          tls-64, stack-any, arena-fixed, map-keep, no-reserve; atom-clobber (with --regs loop);
+                          vfork's: vfork-fork (a child with a memory of its own), vfork-record, vfork-env
   -main census UNIT ID    the refusals alone, for a table: a row an operation (ID FUNCTION WHY), then a row ID - REACHED REFUSED
   -main census-list FILE  the same for each row ID UNIT (tabs) of FILE; a unit not read or laid out: ID ! WHY
   -main natives NAME,... -  each native's items as emitted (native-forms), a line each: NAME ins FORM, NAME label L, NAME br L FORM
@@ -543,6 +544,26 @@
     (n/mov-imm! 'rdx 0x0101010101010101)
     (i! '(imulq (reg rax) (reg rdx)) '(shrq (reg rax) (imm 56)))))
 
+;; the call's record without the word that is the caller's function, which an executable has no use of
+(def ^:private vfork-kept '[[0 rdx] [1 rdi] [2 r8] [4 r9] [5 r10] [6 r13]])
+(defn- vfork!
+  "musl's vfork: the kernel's (58), whose child runs in the parent's memory while the parent waits for its end or its exec (P89 (b)): what the child
+  stores its parent reads, as `failed` after an exec that failed. The child returns from this call and makes calls of its own, so that its frames and
+  records lie over this call's; the parent's registers are its own, and the record goes back from them, and through it the caller's base, float slots
+  and wide area (return!). The two words of the floating environment too: a process's, not its memory's."
+  []
+  (let [rec #(M 'rsi (- (* 8 (long %)) (* 8 (long record-words)))) env [[env-ff-word 'xmm1] [env-rm-word 'xmm2]] child (label!)]
+    (if (:vfork-fork *mutants*)
+      (i! '(movl (reg eax) (imm 57)) '(syscall))
+      (do (doseq [[w r] vfork-kept] (i! (list 'movq (R r) (rec w))))
+          (doseq [[w x] env] (i! (list 'movsd (R x) (ctx w))))
+          (i! '(movl (reg eax) (imm 58)) '(syscall) '(testq (reg rax) (reg rax)))
+          (jcc! "e" child)
+          (when-not (:vfork-record *mutants*) (doseq [[w r] vfork-kept] (i! (list 'movq (rec w) (R r)))))
+          (when-not (:vfork-env *mutants*) (doseq [[w x] env] (i! (list 'movsd (ctx w) (R x)))))
+          (deflabel! child)))
+    (ret! :rax)))
+
 (def natives
   "ci's natives by name: [PARAMETERS-OF-CLASS-i OR [:f] RESULT-CLASS-OR-nil BODY]."
   (merge
@@ -564,8 +585,7 @@
                                                 (n/mov-imm! 'rcx -0x20000000000000) (i! '(cmpq (reg rax) (reg rcx)) (list cc '(reg al)) '(movzbl (reg eax) (reg al)))
                                                 (ret! :rax))]]))
    {"__clone" [:clone :i clone!] "__unmapself" [2 nil unmapself!]
-    ;; fork's own call: the parent's frames stay the parent's (POSIX lets vfork be fork)
-    "vfork" [0 :i #(do (i! '(movq (reg r15) (reg rsi)) '(movl (reg eax) (imm 57)) '(syscall) '(movq (reg rsi) (reg r15))) (ret! :rax))]
+    "vfork" [0 :i vfork!]
     ;; called by a signal's frame alone, at its own address (sig-stubs)
     "__restore_rt" [0 nil #(trap! :segv)] "__restore" [0 nil #(trap! :segv)]
     "a_cas" [3 :i #(do (arg! 'rdx 0) (arg! 'rax 1) (arg! 'rcx 2) (i! (lk '(cmpxchgl (mem {:base rdx}) (reg ecx)))) (sext!) (ret! :rax))]
@@ -936,7 +956,7 @@
 
 (def atomic-types "An atomic type's name: [BYTES SIGNED]." {"i8" [1 true] "u8" [1 false] "i16" [2 true] "u16" [2 false] "i32" [4 true] "u32" [4 false] "i64" [8 true] "u64" [8 false] "p" [8 false]})
 
-(defn- atomic!
+(defn atomic!
   "An atomic operation of x86-64, its operands in the slots ss, its result in RAX. TSO orders every load and store but a load
   after a store of another place: a sequentially consistent store is xchg, whose lock is implicit, the fence mfence; the
   read-modify-writes are full barriers."
@@ -1398,7 +1418,7 @@
     (when-let [m (first (remove #{:rel-skew :leave-refused :sys-skew :copy-forward :wdiv-abs :sj-floats :flags-crt :round-crt :de-segv
                                    :dead-silent :dead-return :cut-alias :table-end
                                    :no-sse3 :vdso :jump-any :arena-once :no-red-zone :sig-keep :stub-skew :sj-mask :tls-shared :pack-skew :fcv-move :fcmp-quiet :f32-look :farg-near :soft-env
-                                   :file-refused :short-bss :entry-skew :atom-nolock :atom-nofence :atom-store :cas-nobarrier :tls-64 :stack-any :arena-fixed :map-keep :no-reserve :atom-clobber}
+                                   :file-refused :short-bss :entry-skew :atom-nolock :atom-nofence :atom-store :cas-nobarrier :tls-64 :stack-any :arena-fixed :map-keep :no-reserve :atom-clobber :vfork-fork :vfork-record :vfork-env}
                                 (for [[a b] (partition 2 1 more) :when (= "--mutant" a)] (keyword b))))]
       (println (str "arbace.kernel.native.exe: no mutant " (name m)))
       (System/exit 2))

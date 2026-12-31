@@ -1,5 +1,5 @@
 /* kflags-1226 (doc/core/SPEC.md §15.68): object-volatile-made.c in a unit whose options zero nothing: a union's other bytes may hold nothing, so a piece goes as
-   a MaybeUninit. volatile-options: such a unit's stores by their type, as before, two for a structure of two members. Arbace's own, EPL-1.0. */
+   a MaybeUninit. volatile-options: such a unit's stores by their type, as before, two for a structure of two members. Arbace's own. */
 /* c2r-mutant: volatile-options */
 /* c2r-told: ok, whole */
 /* c2r-opt: s */

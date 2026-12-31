@@ -1,5 +1,5 @@
 /* object-align-packed-way.c's harness. The messages lie at odd addresses by this: `leader`, 49 bytes at a multiple of 16, is in their section, and this file is linked first, so they follow it, each a multiple of 8 bytes long and with no alignment of its own; `knot`, 4 bytes, does the same in the section of the two that are read as volatile, so that the members read lie at multiples of 4. Each line has what a function gave and the low bits of the member's address, as the unit says (modulo what the member's type asks for: 2, 4 or 8) and, in brackets, as reckoned here from the message's own address; at the end the messages are read out byte by byte, by offsets counted here.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 #include <string.h>
 struct message; struct burst;

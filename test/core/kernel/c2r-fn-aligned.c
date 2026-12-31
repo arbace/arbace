@@ -3,8 +3,8 @@
    function, and rustc and ci place one at 16. c2r printed each without a word, at an address the program tests (g1 % 256 not 0
    under the c2r route); each is refused by name now. So is g5, aligned by a declaration after its definition (the checker's
    late-aligns!, since c-words-1224's 79d071fad7; under CI_WORDS_MUTANT=alignlate it is lost, and c2r printed g5). One aligned to
-   16 or less, and one of none, are no concern. Refused c2r-symbol (C2R_FAULT fn-align: printed, these pins fail). Arbace's own,
-   EPL-1.0.
+   16 or less, and one of none, are no concern. Refused c2r-symbol (C2R_FAULT fn-align: printed, these pins fail). Arbace's own.
+
    c2r-expect: g1 c2r-symbol the function g1 aligned to 256 bytes: Rust aligns a function to no more than 16
    c2r-expect: g3 c2r-symbol the function g3 aligned to 64 bytes: Rust aligns a function to no more than 16
    c2r-expect: g5 c2r-symbol the function g5 aligned to 128 bytes: Rust aligns a function to no more than 16

@@ -1,4 +1,4 @@
-# The other half of what a.s says. Our own, for gld-check (EPL-1.0).
+# The other half of what a.s says. Our own, for gld-check.
 	.globl shy_then_kept, kept_then_shy, kept_then_open, open_then_kept, inner_then_shy, both_shy
 	.protected shy_then_kept, open_then_kept
 	.hidden kept_then_shy, inner_then_shy, both_shy

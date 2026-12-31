@@ -1,6 +1,6 @@
 /* An assertion over the bytes of a member behind an ordinary function's parameter (doc/core/SPEC.md §15.55, §15.56): nobody says how long the object is, but the member is as long as it is
    declared, and gcc refuses the unit when more letters than that are put into it. Of the object's rest (type 0) nothing is known, so `loose` holds.
-   c2r refuses the caller by name. Arbace's own, EPL-1.0. */
+   c2r refuses the caller by name. Arbace's own. */
 /* c2r-refused: an assertion that fails where gcc inlines engrave: the call of too_long */
 /* c2r-no-undef: too_long */
 /* c2r-mutant: os-piece */

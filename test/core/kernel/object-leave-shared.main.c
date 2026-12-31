@@ -1,5 +1,5 @@
 /* object-leave-shared.c's hosted harness, which defines the two functions that have no symbol there (core-kernel c2r-objects-judge).
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 struct outer { int a; };
 extern struct outer left_out, *seen;

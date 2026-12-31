@@ -1,4 +1,4 @@
-/* object-asm-stack.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-asm-stack.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 unsigned long now(void);
 int within(unsigned long, unsigned long);

@@ -1,4 +1,4 @@
-# Whether an empty section at the end of a loaded segment belongs to it, by default program headers. Our own, for gld-check (EPL-1.0).
+# Whether an empty section at the end of a loaded segment belongs to it, by default program headers. Our own, for gld-check.
 	.globl _start
 	.text
 _start:	ret

@@ -1,5 +1,5 @@
 /* A va_list copied in one state of a function whose labels are jumped to forward and backward, and read in the next ones (doc/core/SPEC.md §15.3's variadics): rustc sees each state alone, so the VaList has a value from its declaration on, a clone that the copy replaces.
-   `tally` is handed the list, `sums` is variadic itself. Judged with object-va-states.main.c. Arbace's own, EPL-1.0. */
+   `tally` is handed the list, `sums` is variadic itself. Judged with object-va-states.main.c. Arbace's own. */
 /* c2r-printed: sums tally take twice_over */
 /* c2r-mutant: va-state */
 typedef __builtin_va_list list;

@@ -1,5 +1,5 @@
 /* A row in both arms, but not of the same element. What is asked decides which of two functions is called, and in both arms the address goes to it through one inline function that writes the row and gives the address back: that of boats[0] in the arm for a known number, that of boats[3] in the other. All three callers hand in 6, gcc makes a copy for it, row_out.constprop.0, answers there that the number is known, and calls boat_by_heart. In the object there is one row, against boats+0, and none against boats+0x48. So the row of boats[0] is there because the number is known, and is right to be. (At -O1 no copy is made, the number isn't known, and it's the other way round: one row, against boats+0x48. With -fno-toplevel-reorder nothing changes.) So by gcc 15.2 for aarch64 at `-std=gnu11 -ffreestanding -mgeneral-regs-only -O2 -fno-pie`.
-   A lake with boats for hire: a knot is tied for a boat. Arbace's own, EPL-1.0. */
+   A lake with boats for hire: a knot is tied for a boat. Arbace's own. */
 /* c2r-flags: -O2 -fno-pie */
 /* c2r-gcc-object: a64-row-other-arm.o */
 /* c2r-left: row_out_for_an_hour a call of row_out, its argument 0 asked whether it is a constant and taken for none: gcc's object has a row of boats in row_out */

@@ -1,5 +1,5 @@
 /* A row that a question's 0 hides is lost, though the other arm has the same statement, where the hidden arm has it more often: gcc 15.2 knows the number that was just stored and writes two rows, the Rust one (doc/core/SPEC.md §15.34, the twin). So `pour` and `refill`, whose second one stands in a `do { } while (0)`,
-   stay in C, and `rinse`, with one on each side, doesn't. In `steep` a row's second number is an operand too: it is an `int`, which holds no cup's address, so it is no reason that one of the two rows may be the Rust's after all. A tea room. Arbace's own, EPL-1.0. */
+   stay in C, and `rinse`, with one on each side, doesn't. In `steep` a row's second number is an operand too: it is an `int`, which holds no cup's address, so it is no reason that one of the two rows may be the Rust's after all. A tea room. Arbace's own. */
 /* c2r-switch: C2R_LEAVE */
 /* c2r-refused: a question of its own whether something is a constant, answered 0 here */
 /* c2r-flags: -O2 -fno-pie */

@@ -1,4 +1,4 @@
-/* object-plain-late.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-plain-late.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 int plain(int), branch(int), looped(int), address(int), inner(int), own(int), over(int), whole(int), dated(int); struct pair { int a, b; }; int member(struct pair *), asks(struct pair *);
 int main(void) {

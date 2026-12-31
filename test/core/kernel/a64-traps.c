@@ -1,6 +1,6 @@
 /* Where the call of an assertion is left out and its place is in the text, one trapping instruction stands (doc/core/SPEC.md §15.55): in `whole` and `within` of the unit, whose callers hand them the answer. `least` has a caller whose number gcc 15.2
    counts out of a loop and c2r doesn't: gcc's object says that nobody makes the call, and the text's own condition comes to its place all the same. Nothing hangs on it but the call, so its place is `empty`: a trap would stop a run that
-   is right. Each is a line of the unit's table. Arbace's own, EPL-1.0. */
+   is right. Each is a line of the unit's table. Arbace's own. */
 /* c2r-flags: -O2 */
 /* c2r-gcc-object: a64-traps.o */
 /* c2r-accepted: least past left counted - */

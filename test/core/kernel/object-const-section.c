@@ -1,6 +1,6 @@
 /* kread-1226 (doc/core/SPEC.md §15.46): C's `const` objects stand in read-only memory: tables of functions, pointers, arrays, an address
    as an integer, one aligned over its type, a block's, a literal's; one volatile, one in a named section, and one that is not const beside
-   them. Before, each that is external or holds a pointer was a `static mut`, in .data. Arbace's own, EPL-1.0. */
+   them. Before, each that is external or holds a pointer was a `static mut`, in .data. Arbace's own. */
 /* c2r-mutant: const-section */
 /* c2r-mutant: const-block */
 struct ops { int (*get)(int); const char *name; int flags; const struct ops *next; };

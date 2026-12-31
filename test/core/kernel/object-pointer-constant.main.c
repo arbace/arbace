@@ -1,5 +1,5 @@
 #include <stdio.h>
-/* the hosted harness of object-pointer-constant.c (doc/core/SPEC.md §15.39). Arbace's own, EPL-1.0. */
+/* the hosted harness of object-pointer-constant.c (doc/core/SPEC.md §15.39). Arbace's own. */
 struct link { struct link *next, *prev; long n; };
 extern unsigned long word;
 extern _Bool set;

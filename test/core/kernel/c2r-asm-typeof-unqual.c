@@ -6,7 +6,7 @@
    (ci's checker refuses that shim: run=refused). Now it is refused by name, as c2r-asm-refusals.c's typed is. ci prints
    `3.000`. Expected: refused c2r-asm, typed_u's reason pinned.
    c2r-expect: typed_u c2r-asm the asm operand r of a type naming the object g: not yet outlined
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 
 static double g = 2.0;

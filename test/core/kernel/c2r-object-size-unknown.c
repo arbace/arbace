@@ -6,7 +6,7 @@
    printed -1 for every type (C2R_FAULT dyn-unknown: -1 again, its run differs). An operand with a side effect (`(k++, ga)`,
    `&ga[k++]`, `({ k++; ga; })`, `ga + (k = 2)`) is the unknown and nothing evaluated, gcc 15.2's answers (main, 2026-12-24) and
    ci's since c-words-1224's 90c31e87da; c2r called each not yet before (C2R_FAULT objsize-effect: again). C2R_FAULT
-   objsize-narrow: the narrower refusal again, not yet, the run pin fails. Checks itself. Arbace's own, EPL-1.0.
+   objsize-narrow: the narrower refusal again, not yet, the run pin fails. Checks itself. Arbace's own.
    c2r-run: equal */
 #include <stdio.h>
 struct s { char a[8]; int b; } g, *sp = &g;

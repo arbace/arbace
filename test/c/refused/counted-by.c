@@ -1,6 +1,6 @@
 /* GNU's counted_by and gcc 15's __builtin_counted_by_ref: what gcc 15.2 refuses (c-attribs.cc's handle_counted_by_attribute, c-decl.cc's
    verify_counted_by_attribute, c-parser.cc's RID_BUILTIN_COUNTED_BY_REF; its gcc.dg/flex-array-counted-by*.c and
-   builtin-counted-by-ref.c ask the same). Arbace's own, EPL-1.0. */
+   builtin-counted-by-ref.c ask the same). Arbace's own. */
 /* { dg-do compile } */
 /* { dg-options "-std=gnu11" } */
 struct no_array { int n; int f __attribute__((counted_by (n))); }; /* { dg-error "attribute is not allowed for a non-array field" } */

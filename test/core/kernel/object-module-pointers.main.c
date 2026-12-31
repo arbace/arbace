@@ -1,4 +1,4 @@
-/* object-module-pointers.c's hosted harness (core-kernel c2r-objects-judge): each function by the name its callers know. Arbace's own, EPL-1.0. */
+/* object-module-pointers.c's hosted harness (core-kernel c2r-objects-judge): each function by the name its callers know. Arbace's own. */
 #include <stdio.h>
 struct hopper { int grain, husks; };
 extern int turns;

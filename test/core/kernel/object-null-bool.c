@@ -1,5 +1,5 @@
 /* A _Bool of a static's initializer from a null pointer cast twice (doc/core/SPEC.md §62), in an object: `(struct s *)(void *)0` was 1.
-   Judged by core-kernel c2r-objects-judge against gcc's object of this file, linked with object-null-bool.main.c. Arbace's own, EPL-1.0. */
+   Judged by core-kernel c2r-objects-judge against gcc's object of this file, linked with object-null-bool.main.c. Arbace's own. */
 /* c2r-mutant: null-bool */
 struct s { int n; };
 struct flags { _Bool a, b, c, d, e; };

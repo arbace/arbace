@@ -1,6 +1,6 @@
 /* An array given by its name to a function of an asm immediate that is left to the C shim (C2R_LEAVE=1, doc/core/SPEC.md §15.20 and §15.38): the call the shim
    writes for it named the array's whole address, `&keys`, a pointer of another type, which gcc 14 and later refuse. Judged against gcc's object of
-   this file (object-imm-array.main.c). Arbace's own, EPL-1.0. */
+   this file (object-imm-array.main.c). Arbace's own. */
 /* c2r-switch: C2R_LEAVE */
 /* c2r-refused: __builtin_frame_address */
 /* c2r-mutant: imm-array */

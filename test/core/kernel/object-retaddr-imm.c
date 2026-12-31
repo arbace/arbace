@@ -1,7 +1,7 @@
 /* The return address (doc/core/SPEC.md §15.36) of an inline function a parameter of which is an asm immediate, a const generic of the
    Rust's (§15.34), through another of its kind: the address goes beside the generics.
    Judged by core-kernel c2r-objects-judge against gcc's object of this file, linked with object-retaddr-imm.main.c.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-mutant: imm-generic-value */
 extern void note(void *from);
 

@@ -1,4 +1,4 @@
-/* object-goto-into.c's harness. Arbace's own, EPL-1.0. */
+/* object-goto-into.c's harness. Arbace's own. */
 int printf(const char *, ...);
 int piles[5] = { 12, 31, 26, 84, 6 }, looks;
 int weigh(int coins) { looks++; return coins - coins / 10; }

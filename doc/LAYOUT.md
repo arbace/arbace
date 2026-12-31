@@ -20,6 +20,8 @@ Direction:
   (not freezes: no branch): on amd64 with /dev/kvm (tag `arbace-box-amd64-v1`, 2026-10-12) and
   on arm64 (tag `arbace-box-arm64-v1`, 2026-10-12): KVM/arm64, checked in an emulated aarch64
   VM, and Hypervisor.framework on an M2 Max (the bundle of arbace-2026's `bin/box-mac-bundle`, 42 of 42).
+  `tools/mac-first/` is a program of its own beside it: two small guests on Hypervisor.framework, built and judged on Linux
+  (`tools/mac-first/build.sh`), run by hand on a Mac.
 - The standalone Arbace (doc/STANDALONE-SURVEY.md, D1-D13 decided), S1-S9 done, two milestones
   on main (tags, not freezes): the Go-hosted bootstrap (S1-S4): the seed is Arbace's Go program
   as Arbace printed it, the Go executable rebuilds itself, and the JVM stays only as the oracle's
@@ -373,7 +375,7 @@ Direction:
     `arbace/repr/cpp/{ncheck,tcheck}.ae` and `arbace/repr/llvm/{mutate,expect}.ae`, W-P4 (a); the Go forms `go/arbace/{oicapi,expat,
     pyexpat,hs,coreworlds,coreunits,corecheck,x86i,x86m,a64m,twin,emu,mliri,rv64i,js,jsi,a64i,wai,cix86,corewasm,coreocaml,corepy,corehs,hscompiled}`, pyi's lazy modules `go/arbace/{pyssl,pysqlite3}` (`go/arbace/{pybz2,pylzma,pyzstd}` listed in goi's table since py-speed-1126,
     out of `arbace_runtime_key` alone by `arbace_runtime_not`), OCaml's
-    `jdk/ocaml/`, the crops' script libraries `bin/lib/{oi,repr-cpp,cppi,rsi,hsi,si,pyi,repr-haskell,repr-rust,repr-ocaml,repr-scheme,repr-python,repr-llvm,crops,repr-mlir,mliri,rv64i,rv64i-torture,repr-js,jsi,core,repr-wasm,wai}`), is left out by `gate_key`,
+    `jdk/ocaml/`, `bin/lib/kernel-*`, the crops' script libraries `bin/lib/{attach,oi,repr-cpp,cppi,rsi,hsi,si,pyi,repr-haskell,repr-rust,repr-ocaml,repr-scheme,repr-python,repr-llvm,crops,repr-mlir,mliri,rv64i,rv64i-torture,repr-js,jsi,core,repr-wasm,wai}`), is left out by `gate_key`,
     `gate_rest_key`, `arbace_runtime_key`, `arbace_embedded_sources`, `arbace_javac_key` and `arbace_javac_rest_key`, and the audit's
     hosts take it (`test/gate/audit.ae`'s `crop-rules`; `test/gate/gate-key-crops-test.bash`): a crop's commit under it moves none of
     the keys.

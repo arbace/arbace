@@ -6,7 +6,7 @@
    hit and miss; test-and-set and clear on a _Bool and on a char; a pointer's fetch_add by bytes (gcc's: unscaled) against an
    element step; arguments with effects evaluated once, left to right; fences. And a call's arguments in ci's order (right to
    left, CS31 (a)) wherever an effect meets another argument: an effect last with a read of its object before it, an effect
-   in the middle, two effects, x++ with a read of x on each side, an atomic's effect beside a read, a call through a pointer; __builtin_expect's second argument's effect. Arbace's own, EPL-1.0. */
+   in the middle, two effects, x++ with a read of x on each side, an atomic's effect beside a read, a call through a pointer; __builtin_expect's second argument's effect. Arbace's own. */
 #include <stdio.h>
 #include <stdint.h>
 #include <stdbool.h>

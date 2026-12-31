@@ -1,6 +1,6 @@
 /* kabi-1226 (doc/core/SPEC.md §15.47): a union GNU's `packed` leaves under its members' alignment, alone, in a structure at an odd place, in an array,
    with a structure among its members, and one aligned to less than its widest member: a `#[repr(C, packed(N))] union`. Before, its unit was refused.
-   Its members are read, written and bound where no `*mut T` of theirs may point. Arbace's own, EPL-1.0. */
+   Its members are read, written and bound where no `*mut T` of theirs may point. Arbace's own. */
 /* c2r-mutant: packed-union */
 typedef unsigned __int128 u128;
 union __attribute__((packed)) tag { unsigned short index; unsigned short group; };

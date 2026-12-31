@@ -1,4 +1,4 @@
-/* The harness of object-sites-quiet.c. Arbace's own, EPL-1.0. */
+/* The harness of object-sites-quiet.c. Arbace's own. */
 #include <stdio.h>
 unsigned long read_one(int k) { printf("read %d\n", k); return k * 9ul; }
 unsigned long small(int), pairs(int), placed(int);

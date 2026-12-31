@@ -1,5 +1,5 @@
 /* An address is used first and asked about afterwards. By C's rules an access through a `long *` happens only at a multiple of eight, and a compiler may conclude from it that a later question about the lowest three bits can only be answered with no. gcc doesn't conclude that, and a program that's compiled by it may count on the answer. Here every function is handed addresses that are no such multiples, which this machine reads and writes like all others, and has to say so. The question comes in five ways behind the access: with the number taken before it, behind a loop that somebody else ends, behind a volatile read, in an inline function that gives the bits back, and about five bits, because the type says it's aligned to 32. Only strike_up asks first and writes afterwards.
-   A parade: the drummers march eight abreast, and who's out of step is reported to the sergeant. Arbace's own, EPL-1.0. */
+   A parade: the drummers march eight abreast, and who's out of step is reported to the sergeant. Arbace's own. */
 /* c2r-flags: -O2 -fno-strict-aliasing -fno-pie */
 /* c2r-under: mask-proved */
 /* c2r-without: infer-alignment count_the_beats count_the_wheels hand_out_the_sticks listen_to_the_row set_the_pace */

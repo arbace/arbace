@@ -1,6 +1,6 @@
 /* K3 (doc/core/SPEC.md §15.20): names the unit declares weak and doesn't define, used by their addresses, each in two: the first of a pair another unit defines,
    the second nobody does, whose address is 0. The unit's text is one for both: it is the linker that knows. Judged by core-kernel c2r-objects-judge against
-   gcc's object of this file, linked with object-weakref.main.c. The refusals: object-weakref-refused.c. Arbace's own, EPL-1.0. */
+   gcc's object of this file, linked with object-weakref.main.c. The refusals: object-weakref-refused.c. Arbace's own. */
 /* c2r-text: ".weak lacking" */
 /* c2r-statics: at at_none */
 /* c2r-opt: 2 */

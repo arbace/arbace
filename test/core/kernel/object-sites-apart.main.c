@@ -1,4 +1,4 @@
-/* object-sites-apart.c's harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-sites-apart.c's harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 typedef unsigned long size;
 size outside(size), once(void), pointed(void), two(void), external(void), right(size);

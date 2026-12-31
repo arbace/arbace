@@ -1,6 +1,6 @@
 // Fixture of c2r's objects: the bytes left behind an element of an array member, asked by a function gcc makes part of its caller. Nobody
 // knows the whole structure, a parameter's: the member's own bytes give the size, and an element's number under 0 or past the end gives 0.
-// SPEC: doc/core/SPEC.md §15.83. Arbace's own, EPL-1.0.
+// SPEC: doc/core/SPEC.md §15.83. Arbace's own.
 /* c2r-flags: -O2 -fstrict-flex-arrays=3 */
 /* c2r-gcc-object */
 /* c2r-mutant: run-part-alone */

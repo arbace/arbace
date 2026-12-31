@@ -1,4 +1,4 @@
-/* object-literal-compare.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-literal-compare.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 long hay(long, int), oats(long), straw(long), cloth(long, long);
 int lengths(int), order(int), given(const char *);

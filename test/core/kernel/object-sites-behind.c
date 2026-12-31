@@ -1,6 +1,6 @@
 /* What a function left to C hands an always_inline one of the Rust (doc/core/SPEC.md §15.55, §15.56): `outer` stays in the shim for its attribute, and there `three` and `cell` are only declared, so gcc answers the questions about what they give
    with 0 and with no size, where c2r, which sees their bodies, says 1 and 8. The assertions of `checked` and `sized` are never made, by gcc's own reading of the whole unit, but the Rust's text comes to their places from `outer`: a trap there would stop a run that is right, so none
-   stands there. `early` does something else where the answer is 0, the call left out: it is left to C by its own name, and `three` with it, for gcc has to see its body there or it would keep the call. `inner` hands a number that stands in the call itself. Judged with object-sites-behind.main.c. Arbace's own, EPL-1.0. */
+   stands there. `early` does something else where the answer is 0, the call left out: it is left to C by its own name, and `three` with it, for gcc has to see its body there or it would keep the call. `inner` hands a number that stands in the call itself. Judged with object-sites-behind.main.c. Arbace's own. */
 /* c2r-switch: C2R_LEAVE */
 /* c2r-refused: its attribute zero_call_used_regs */
 /* c2r-flags: -O2 */

@@ -1,4 +1,4 @@
-/* object-asm-key-bool.c's harness. Arbace's own, EPL-1.0. */
+/* object-asm-key-bool.c's harness. Arbace's own. */
 int printf(const char *, ...);
 extern int truths(void), wide(void), bytes(void), passed(void);
 int main(void)

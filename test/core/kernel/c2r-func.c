@@ -2,7 +2,7 @@
    static array of char, `static const char __func__[] = "name";` as if declared at the opening brace; gcc's __FUNCTION__
    is the same name. The kernel's pr_* and WARN sites pass it as a string (%s), take its size, index it, compare it and keep
    it in a structure; a nested block, a loop and a statement expression still see the enclosing function's name, a static
-   function's too, and two functions' names are two objects. Arbace's own, EPL-1.0. */
+   function's too, and two functions' names are two objects. Arbace's own. */
 #include <stdio.h>
 #include <string.h>
 

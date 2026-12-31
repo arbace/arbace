@@ -1,7 +1,7 @@
 /* __builtin_constant_p of a function's own locals and constants, in ordinary code: 0, by the user's ruling of 2026-12-22 (K3-D27, doc/core/SPEC.md: 1 inside
    a compile-time assertion's condition only, K3-D4 (a) elsewhere), where gcc -O1 and up says 1. The arms here do the same, as such a question's have to, so
    the runs agree; the text shows which arm is printed. The same local handed to an always_inline function is a constant of that call, told as every
-   other (§15.56): there both say 1. Judged with object-const-p-local.main.c. Arbace's own, EPL-1.0. */
+   other (§15.56): there both say 1. Judged with object-const-p-local.main.c. Arbace's own. */
 /* c2r-flags: -O2 */
 /* c2r-text: by_hand(k) */
 /* c2r-text: by_hand(m) */

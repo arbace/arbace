@@ -1,4 +1,4 @@
-/* object-literal-address.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-literal-address.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 const char *bell_name(int i);
 int bell_note(int i, int k), bell_cwt(int i), change(int row, int place);

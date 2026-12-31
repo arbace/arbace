@@ -1,5 +1,5 @@
 /* A row with a second number beside the address (doc/core/SPEC.md §15.34). In the first seven functions the number asked for was stored just before, so gcc 15.2 knows it and writes the row behind the question, and then the same row once more in plain sight: two in its object. The Rust follows no store and has the second alone. That one is missing can only be seen if each of the Rust's rows is told, and its second number can't be the address of anything: in four functions it's in the statement itself, a long number, a size, an enumerator and a number below nought, in three it's the `long` parameter of an inline function that's handed a number too large for a signed byte, one below nought and such a size. All seven stay in C, and with them `tie_a_cord`, which nobody else calls. `on_an_ordinary_day` asks nothing, has one row, and is printed.
-   A lake: cords round the stakes on its shore say how high the water stood. Arbace's own, EPL-1.0. */
+   A lake: cords round the stakes on its shore say how high the water stood. Arbace's own. */
 /* c2r-flags: -O2 -fno-pie */
 /* c2r-gcc-object: a64-row-told.o */
 /* c2r-left: after_the_thaw a question of its own whether something is a constant, answered 0 here: gcc's object has a row of stakes there */

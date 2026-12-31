@@ -1,5 +1,5 @@
 /* A member that the caller asked about, asked about again in the function called (doc/core/SPEC.md §15.55): nothing is written between the two, so __builtin_constant_p of the comparison is 1 for gcc 15.2, which
-   keeps the call (-O1, -O2, -Os). The mutant takes the member for another number in the function called and leaves the call out without a word. Arbace's own, EPL-1.0. */
+   keeps the call (-O1, -O2, -Os). The mutant takes the member for another number in the function called and leaves the call out without a word. Arbace's own. */
 /* c2r-flags: -fno-strict-overflow */
 /* c2r-refused: crack: an assertion c2r cannot decide */
 /* c2r-gcc-refuses: call to 'past' declared with attribute error: past the end */

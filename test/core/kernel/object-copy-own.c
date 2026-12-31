@@ -1,6 +1,6 @@
 /* a unit that defines memcpy with copies of constant lengths in them (doc/core/SPEC.md §15.42): each such copy a load and a
    store, no call of the function it stands in, which would never end. Judged against gcc's object of this file, linked with
-   object-copy-own.main.c. Arbace's own, EPL-1.0. */
+   object-copy-own.main.c. Arbace's own. */
 /* c2r-opt: s */
 /* c2r-relocs: memcpy */
 /* c2r-relocs: memmove */

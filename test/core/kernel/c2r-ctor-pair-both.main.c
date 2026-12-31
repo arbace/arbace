@@ -1,4 +1,4 @@
-/* c2r-ctor-pair-both.c's harness, with a constructor of its own. Arbace's own, EPL-1.0. */
+/* c2r-ctor-pair-both.c's harness, with a constructor of its own. Arbace's own. */
 #include <stdio.h>
 extern int level;
 int get (void);

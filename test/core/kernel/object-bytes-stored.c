@@ -1,7 +1,7 @@
 /* The bytes that the running program alone knows (object-bytes-run.c) behind a pointer that a member was given just before it is read there: gcc 15.2 has them where nothing between the two may have
    written the member, no call, no other pointer's store, no store into bytes it shares; stores into other members through the same pointer and tests are no matter. Behind an address that is moved on
    by a number in memory as well, and behind a local that was null first, where a question says that it isn't. Elsewhere nothing is known, and c2r says so where gcc might
-   (doc/core/SPEC.md §15.83). Judged with object-bytes-stored.main.c, against gcc's object. Arbace's own, EPL-1.0. */
+   (doc/core/SPEC.md §15.83). Judged with object-bytes-stored.main.c, against gcc's object. Arbace's own. */
 /* c2r-lost: after_call other_jar through_other overlaid */
 /* c2r-mutant: run-given */
 /* c2r-mutant: run-given-since */

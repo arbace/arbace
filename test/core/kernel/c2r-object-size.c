@@ -5,7 +5,7 @@
    c2r's fold to follow ci's builder's once it settles. A pointer loaded from a variable stays the unknown on every road
    (c2r-constant-p.c). A constexpr object is a constant to ci (int-value), so a known pointer moved by one is folded (kc1, kc2,
    kc3: gcc 14, 5 and 13), and c2r printed the unknown there since b17bc6f64e (abf570): not yet again (C2R_FAULT objsize-const:
-   a constexpr's load varying, these pins fail). C2R_FAULT objsize: the unknown printed, these pins fail. Arbace's own, EPL-1.0.
+   a constexpr's load varying, these pins fail). C2R_FAULT objsize: the unknown printed, these pins fail. Arbace's own.
    c2r-expect: main not-yet builtin: __builtin_object_size of an operand whose object ci may know
    c2r-expect: whole not-yet builtin: __builtin_dynamic_object_size of an operand whose object ci may know
    c2r-expect: kc1 not-yet builtin: __builtin_object_size of an operand whose object ci may know

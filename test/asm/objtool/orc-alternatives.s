@@ -1,6 +1,6 @@
 # Code that may be replaced while the kernel starts (doc/asm/KERNEL-OBJTOOL-SURVEY.md §6.1): the unwinder's rows must be true of the original and of each replacement, whose own
 # rows stand at their distance from the original's start. Each function asks one thing; the tables stand at the end, a line an alternative. What lies between two functions is padding,
-# with a row of nothing. Arbace's own, EPL-1.0.
+# with a row of nothing. Arbace's own.
 # objtool: --orc
 
 # OTHER OLD NEW: a row of .altinstructions, 14 bytes: what stands from OLD to OLD_ may become what stands from NEW to NEW_, on a processor with the feature 1.

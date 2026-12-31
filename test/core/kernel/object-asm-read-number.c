@@ -1,7 +1,7 @@
 /* An output without `&` beside an input that gcc may have as a number (doc/core/SPEC.md §15.32; c2r-constraints-1230). The inline functions are handed constants:
    gcc writes the number into the text, and an output written before the input is read harms nothing. Ours has the input in a register, so the output is `out`
    there; `lateout` where the input is read first, or can be no number (behind: a program's fault, which nothing here runs). Judged against gcc's object of
-   this file, linked with object-asm-read-number.main.c. Arbace's own, EPL-1.0. */
+   this file, linked with object-asm-read-number.main.c. Arbace's own. */
 /* c2r-text: asm!("movq $1, {o0:r}", "addq {o1:r}, {o0:r}", o0 = out(reg) */
 /* c2r-text: asm!("movq $2, {o0:r}", "addq {o1:r}, {o0:r}", o0 = out(reg) */
 /* c2r-text: asm!("movq $3, {o0:r}", "addq {o1:r}, {o0:r}", o0 = out(reg) */

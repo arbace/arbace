@@ -8,7 +8,7 @@
    c2r-expect: param c2r-asm asm, no C shim: it calls tick, the unit's, not shimmed; not outlined: the asm operand v of constraint i, not a constant ci evaluates
    c2r-expect: object c2r-asm asm, no C shim: it calls tick, the unit's, not shimmed; not outlined: the asm operand (addr obj) of constraint i, an address constant
    c2r-expect: func c2r-asm asm, no C shim: it names the function tick by address; not outlined: the asm operand tick of constraint i, an address constant
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 
 static int calls, obj;

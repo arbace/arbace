@@ -1,4 +1,4 @@
-# Debugging information that names a place in a group's section by its own names, in the object whose copy stays. Our own, for gld-check (EPL-1.0).
+# Debugging information that names a place in a group's section by its own names, in the object whose copy stays. Our own, for gld-check.
 	.globl _start
 	.text
 _start:	ret

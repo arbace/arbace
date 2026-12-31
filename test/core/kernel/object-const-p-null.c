@@ -1,7 +1,7 @@
 /* __builtin_constant_p of an address asked for null where -fno-delete-null-pointer-checks says that an object may lie at address 0: gcc's front end is sure of one only that has its initializer already
    (doc/core/SPEC.md §15.3; `!&staked` isn't asked here: gcc says 1 the first time and 0 from then on); and of a choice by two addresses compared, whose arm is what counts;
    and of a part of an object seen through another type. A gardener's list of plots: which are dug, which only staked out, and how long the labels are that hang on the
-   answer. Judged against gcc's object with object-const-p-null.main.c. Arbace's own, EPL-1.0. */
+   answer. Judged against gcc's object with object-const-p-null.main.c. Arbace's own. */
 /* c2r-flags: -fno-delete-null-pointer-checks */
 /* c2r-mutant: const-p-null */
 /* c2r-mutant: const-p-arm */

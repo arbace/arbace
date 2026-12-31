@@ -1,4 +1,4 @@
-/* object-bytes-member.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-bytes-member.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 struct menu { int prices[6]; } guests_own = { { 2, 4, 6, 8, 10, 12 } };
 struct inn { short rooms; struct menu menu; int keys[3]; long owner; };

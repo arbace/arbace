@@ -1,5 +1,5 @@
 /* A struct with a flexible array member by value (cpp-abi-flex-1224): gcc's C has it in registers, as rustc has [T; 0]; g++ and clang
-   have it in memory. One with an array of size 0 is in registers for each. Arbace's own, EPL-1.0. */
+   have it in memory. One with an array of size 0 is in registers for each. Arbace's own. */
 struct T { int n; int d[]; };
 struct S { double n; double d[]; };
 struct N { struct T t; };

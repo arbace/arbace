@@ -1,5 +1,5 @@
 /* object-retaddr-packed-refused.c's harness: the refused level's call too, for the mutant that prints it; written in assembly, so that the address after it
-   has a name. Arbace's own, EPL-1.0. */
+   has a name. Arbace's own. */
 int printf(const char *, ...);
 struct __attribute__((packed)) step { short a, b; };
 struct __attribute__((packed, aligned(16))) shelf { long a; };

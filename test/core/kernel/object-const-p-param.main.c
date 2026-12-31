@@ -1,4 +1,4 @@
-/* object-const-p-param.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-const-p-param.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 typedef unsigned long size;
 struct seal { char mark[24]; int kind; };

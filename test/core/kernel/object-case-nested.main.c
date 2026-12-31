@@ -1,4 +1,4 @@
-/* object-case-nested.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-case-nested.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 int in_if(int, int), in_loop(int), in_switch(int, int);
 int main(void)

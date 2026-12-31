@@ -1,4 +1,4 @@
-/* A size that tells what was asked for (doc/core/SPEC.md §15.55): a cooper orders a barrel of so many staves from a yard whose declaration says that what it gives is as large as asked, `alloc_size`. A condition on the size of the barrel is then one on the staves: gcc 15.2 keeps the call in `cooper` (-O1, -O2, -Os). `wheeler` orders where nothing is said, and tells the barrel from none: the call goes. The mutant takes whatever a function of another unit gave for something that hangs on nothing. Arbace's own, EPL-1.0. */
+/* A size that tells what was asked for (doc/core/SPEC.md §15.55): a cooper orders a barrel of so many staves from a yard whose declaration says that what it gives is as large as asked, `alloc_size`. A condition on the size of the barrel is then one on the staves: gcc 15.2 keeps the call in `cooper` (-O1, -O2, -Os). `wheeler` orders where nothing is said, and tells the barrel from none: the call goes. The mutant takes whatever a function of another unit gave for something that hangs on nothing. Arbace's own. */
 /* c2r-flags: -O2 -fno-strict-overflow */
 /* c2r-refused: cooper: an assertion c2r cannot decide */
 /* c2r-printed: wheeler */

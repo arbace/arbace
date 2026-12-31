@@ -3,7 +3,7 @@
    the earlier, the rest zero: 20050613-1, pr98366); compound literals (C23 6.5.2.5) read as values (a struct returned or
    assigned: 20020206-1, pr22141-2, pr82524) and as objects of the enclosing block (an address kept, an array decayed, a member
    written: pr98366); a struct ending in a flexible or a zero-length array member (20050613-1, zerolen-1); a declaration
-   defining its struct for several declarators (980506-2). Arbace's own, EPL-1.0. */
+   defining its struct for several declarators (980506-2). Arbace's own. */
 #include <stdio.h>
 #include <string.h>
 

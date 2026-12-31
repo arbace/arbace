@@ -1,4 +1,4 @@
-/* a64-vararg-cleared.c's harness. `ring_up` calls a function with numbers of the harness's in x0 to x7 and x16, and four more on the stack, and reads x0 to x7 and x16 back; the functions that read a list leave a number in each of x1 to x7 and x16, so what's 0 afterwards was cleared by the unit. Each line has the result, whether the way back is the place behind the call, and the registers that are asked: from the first that neither a named argument nor the result takes. a64-vararg-cleared.out is gcc 15.2's. Arbace's own, EPL-1.0. */
+/* a64-vararg-cleared.c's harness. `ring_up` calls a function with numbers of the harness's in x0 to x7 and x16, and four more on the stack, and reads x0 to x7 and x16 back; the functions that read a list leave a number in each of x1 to x7 and x16, so what's 0 afterwards was cleared by the unit. Each line has the result, whether the way back is the place behind the call, and the registers that are asked: from the first that neither a named argument nor the result takes. a64-vararg-cleared.out is gcc 15.2's. Arbace's own. */
 #include <stdarg.h>
 #include <stdio.h>
 typedef unsigned long word;

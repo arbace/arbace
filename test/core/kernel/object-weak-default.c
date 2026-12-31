@@ -1,5 +1,5 @@
 /* Weak definitions of objects (doc/core/SPEC.md §15.79): a default another unit replaces, for the uses here too; a const one stands in read-only memory.
-   (gcc folds a const one of an initializer that it can read, though another may replace it: none replaced here has one.) Judged against gcc's object of this file, linked with object-weak-default.main.c, which replaces some. Arbace's own, EPL-1.0. */
+   (gcc folds a const one of an initializer that it can read, though another may replace it: none replaced here has one.) Judged against gcc's object of this file, linked with object-weak-default.main.c, which replaces some. Arbace's own. */
 /* c2r-text: pub static c2r_weak_idle */
 /* c2r-text: pub static c2r_weak_limit */
 /* c2r-text: ".set idle, idle.c2r_weak" */

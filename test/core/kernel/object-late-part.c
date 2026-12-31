@@ -1,6 +1,6 @@
 // Fixture of c2r's objects: a member's address handed to a static function that isn't always_inline: gcc asks after it has forgotten the member,
 // and has all that is left of a named object, or of a block where the address was moved by a number. A block's member handed as it stands
-// keeps its own bytes, and so does what an always_inline function asks. SPEC: doc/core/SPEC.md §15.83. Arbace's own, EPL-1.0.
+// keeps its own bytes, and so does what an always_inline function asks. SPEC: doc/core/SPEC.md §15.83. Arbace's own.
 /* c2r-flags: -O2 */
 /* c2r-gcc-object */
 /* c2r-mutant: os-late */

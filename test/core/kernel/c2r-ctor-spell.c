@@ -1,7 +1,7 @@
 /* Item 226 (doc/core/SPEC.md §15.22): constructors and destructors spelled as C23 writes them (`[[gnu::constructor]]`) and inside a
    declarator, after its `*` or its `(` (test/c/run/ctor-places.c's places, gcc 15.2's c/c-decl.cc:7235): each the
    declaration's, which the old reading of c2r's (C2R_FAULT attr-places) did not see and the checker's list does. Each adds
-   its digit once, before main; the destructor checks main ran. Arbace's own, EPL-1.0.
+   its digit once, before main; the destructor checks main ran. Arbace's own.
    c2r-run: equal */
 #include <stdio.h>
 #include <stdlib.h>

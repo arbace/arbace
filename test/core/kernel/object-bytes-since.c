@@ -1,5 +1,5 @@
 /* The bytes of a structure's array handed to a function that gcc folds in late, where the pointer to the structure came from memory, a call or a parameter, or was moved: the member is taken after all that, so gcc 15.2 has its bytes at -O2 (doc/core/SPEC.md §15.83), not
-   the unknown. Only a pointer kept in the array itself and moved there by a number has lost it. Boxes on a cart, each with a label. Written from that idea alone, judged with object-bytes-since.main.c, against gcc 15.2's object. Arbace's own, EPL-1.0. */
+   the unknown. Only a pointer kept in the array itself and moved there by a number has lost it. Boxes on a cart, each with a label. Written from that idea alone, judged with object-bytes-since.main.c, against gcc 15.2's object. Arbace's own. */
 /* c2r-flags: -O2 -fstrict-flex-arrays=3 */
 /* c2r-gcc-object */
 /* c2r-rows: wide kept_on label */

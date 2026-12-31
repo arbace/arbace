@@ -1,7 +1,7 @@
 /* cgo's own names beside C's (doc/core/SPEC.md §15.24's rule, cgo's own-name): a block's statics, f's a_b and f_a's b, both the
    package's f_a_b once, a static `x$`, printed raw, two `n` of one function, a nested function's; C's names in cgo's prefix; a
    struct's helpers (S_load) beside C's S_load; C's labels spelled as the ones cgo makes when it opens a block (done, top, brk, skip,
-   case0). Go refused each. Controls static-join, static-raw and own-labels. Arbace's own, EPL-1.0. */
+   case0). Go refused each. Controls static-join, static-raw and own-labels. Arbace's own. */
 #include <stdio.h>
 static int f(void) { static int a_b = 0; a_b++; return a_b; }
 static int f_a(void) { static int b = 9; b++; return b; }

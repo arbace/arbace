@@ -1,4 +1,4 @@
-/* object-sites-first-round.c's harness. Arbace's own, EPL-1.0. */
+/* object-sites-first-round.c's harness. Arbace's own. */
 #include <stdio.h>
 int sum(const char *from, unsigned long n) { int all = 0; while (n--) all = all * 2 + from[n]; return all; }
 int from_low(int), from_top(int);

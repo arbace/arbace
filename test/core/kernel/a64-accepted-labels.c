@@ -1,5 +1,5 @@
 /* gcc's object names a function by its symbol, which an asm label tells apart from C's name (doc/core/SPEC.md §15.55, §15.56): every question of the object is asked by the symbol. (An assertion's function by its label: `a64-read-warned.c`.) `held` is `kept` there, a body of its own: no proof that gcc inlined it, so its question is 0 in the text; `sunk`, `gone`, stands nowhere
-   and takes the answer. `past` has the symbol of `halt`, which `stops` calls as anyone may: that says nothing against gcc's acceptance. `sm\u00e5`'s name is UTF-8 there. Arbace's own, EPL-1.0. */
+   and takes the answer. `past` has the symbol of `halt`, which `stops` calls as anyone may: that says nothing against gcc's acceptance. `sm\u00e5`'s name is UTF-8 there. Arbace's own. */
 /* c2r-flags: -O2 */
 /* c2r-gcc-object: a64-accepted-labels.o */
 /* c2r-text: sunk(n: i32, c2r_ck0: bool) */

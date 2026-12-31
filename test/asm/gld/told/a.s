@@ -1,4 +1,4 @@
-# What several objects say of one name's type and size. Our own, for gld-check (EPL-1.0).
+# What several objects say of one name's type and size. Our own, for gld-check.
 	.globl _start
 	.text
 _start:	ret

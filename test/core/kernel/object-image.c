@@ -1,6 +1,6 @@
 /* An address held as an integer in a part of a static object (doc/core/SPEC.md §15.80): a table's member that is a number to all who read it, `{ .extra = (word)&x }`.
    Rust's constants cast no pointer to an integer; the table is begun by a twin of its type and read by its own. Judged against gcc's object of this file, linked
-   with object-image.main.c. Arbace's own, EPL-1.0. */
+   with object-image.main.c. Arbace's own. */
 /* c2r-text: struct c2r_ptrs_entry { */
 /* c2r-text: static matches: c2r_rt::Image<[c2r_ptrs_entry; 6], [entry; 6]> */
 /* c2r-text: pub static table: c2r_rt::Image< */

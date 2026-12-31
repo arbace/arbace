@@ -9,7 +9,7 @@
    c2r-expect: k c2r-asm the asm operand r of a type its function declares, real: not yet outlined
    c2r-expect: s c2r-asm the asm operand w of a type its function declares, (struct wrap [x]): not yet outlined
    c2r-expect: u c2r-asm the asm operand b of a type its function declares, (struct [x]): not yet outlined
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 
 static double gain = 2.0;

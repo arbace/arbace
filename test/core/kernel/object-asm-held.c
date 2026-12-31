@@ -1,6 +1,6 @@
 /* Asm statements the C shim holds, whole in their function or alone, whose text names an internal object the C itself never names (doc/core/SPEC.md
    §15.34): the shim's, the Rust reading it through its alias; held by the Rust its symbol would be no name of the C's.
-   Judged against gcc's object of this file, linked with object-asm-held.main.c. Arbace's own, EPL-1.0. */
+   Judged against gcc's object of this file, linked with object-asm-held.main.c. Arbace's own. */
 /* c2r-text: c2r_stmt_ */
 /* c2r-mutant: asm-text-held */
 static int whole __attribute__((__used__)) = 1;

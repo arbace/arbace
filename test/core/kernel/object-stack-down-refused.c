@@ -1,4 +1,4 @@
-/* Where memory of a length known only at run time is refused in an object, by name (doc/core/SPEC.md §15.71): the rest of the function can't be cut off there. Arbace's own, EPL-1.0. */
+/* Where memory of a length known only at run time is refused in an object, by name (doc/core/SPEC.md §15.71): the rest of the function can't be cut off there. Arbace's own. */
 /* c2r-refused: memory of a length known at run time in a loop, whose next pass would find the stack lower */
 /* c2r-refused: memory of a length known at run time in an arm of a switch */
 /* c2r-refused: memory of a length known at run time in both arms of an if */

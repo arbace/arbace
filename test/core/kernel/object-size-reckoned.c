@@ -1,6 +1,6 @@
 /* A size that the running program reckons and that comes out as 2^64 - 1, the number that stands for an unknown one: gcc 15.2 has no constant there and takes the other arm, where c2r's text, which has the number alone, took the constant's
    (doc/core/SPEC.md §15.56). The size is asked where the block is, and where it was handed on as a parameter. A size that c2r lost takes the constant's arm all the same: the row `arm` says so. A bell tower: a peal of an unmeasured rope
-   is rung by ear, one of a measured rope by count. Written from that idea alone; judged with object-size-reckoned.main.c, against gcc 15.2's object. Arbace's own, EPL-1.0. */
+   is rung by ear, one of a measured rope by count. Written from that idea alone; judged with object-size-reckoned.main.c, against gcc 15.2's object. Arbace's own. */
 /* c2r-flags: -O2 */
 /* c2r-gcc-object */
 /* c2r-lost: borrowed */

@@ -1,4 +1,4 @@
-/* object-tail-data.c's harness: every byte of the three objects after each function. Arbace's own, EPL-1.0. */
+/* object-tail-data.c's harness: every byte of the three objects after each function. Arbace's own. */
 int printf(const char *, ...);
 int steps;
 static unsigned char to[96] __attribute__((aligned(16))), from[96] __attribute__((aligned(16))), other[96] __attribute__((aligned(16)));

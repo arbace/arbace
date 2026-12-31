@@ -1,4 +1,4 @@
-/* object-hook-asked.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-hook-asked.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 typedef int (*bell)(int);
 struct tower { bell noon, night, alarm; int height; };

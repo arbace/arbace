@@ -1,13 +1,13 @@
 # One C unit as a relocatable object by Arbace's own native back end (knative-1226; arbace.kernel.native.obj, doc/core/KERNEL-NATIVE-SURVEY.md),
 # sourced by bin/core-kernel after $root, $work and the tools are set:
 #
-#   bin/core-kernel native-obj LIST OUT [--frame-max N] [--skip-rax-setup] [--passes LIST] [--peep LIST] [--regs off|block|loop|body] [--threads N] [--whole-text] [--place|--place-always] [--known-calls] [--small-frames] [--absent NAME,...] [--mutant NAME]
+#   bin/core-kernel native-obj LIST OUT [--frame-max N] [--skip-rax-setup] [--passes LIST] [--peep LIST] [--regs off|block|loop|body] [--threads N] [--whole-text] [--place|--place-always|--place-small[=N]] [--known-calls] [--small-frames] [--sizes-sure] [--walk-always] [--absent NAME,...] [--hosted] [--mutant NAME]
 #                                               each unit of LIST (ID PATH OPTS and, if any, MORE, this command's options for the unit alone, tab-separated, as c2r-objects') compiled into OUT/ID.o, its
 #                                               text OUT/ID.s, a line of OUT/objects.tsv; exit 1 when a unit is refused. No host toolchain. --absent: functions no object of
 #                                               the link defines, named in code gcc finds never runs: a call of one is a trap.
 #                                               What is on without an option: the passes over the flat dialect fold, truth, forward, dead, promote (`--passes none`: none), for a kernel's
 #                                               objects alone, everywhere else they are off; and `--peep LIST`, the last look at the instructions, all its rules (copies constants widths addresses pairs
-#                                               jumps exits lives rounds; `--peep none`: none; i386's part has none of them). Off: the register allocator (`--regs`), `--place`, `--place-always` (static functions that C says are always_inline stand in their callers, whatever their size, and no others), `--known-calls` (a call of a static function that does nothing and returns a constant is that constant, its arguments' effects kept; a parameter to which each call of a static function that only calls reach hands the same constant has it), `--small-frames`. The look merges, drops and moves no access to memory
+#                                               jumps exits lives rounds; `--peep none`: none; i386's part has none of them). Off: the register allocator (`--regs`), `--place`, `--place-always` (static functions that C says are always_inline stand in their callers, whatever their size, and no others), `--place-small[=N]` (those, and static functions of at most N operations, 7 N / 12 with a call in them, but for what gcc or a kernel's checks would see another way in the caller: KERNEL-NATIVE-SURVEY.md §18), `--known-calls` (a call of a static function that does nothing and returns a constant is that constant, its arguments' effects kept; a parameter to which each call of a static function that only calls reach hands the same constant has it), `--small-frames`, `--sizes-sure` (a unit with a function that asks a size gcc may know better is refused by its name, not named in the line's last field: KERNEL-NATIVE-SURVEY.md §20). The look merges, drops and moves no access to memory
 #                                               outside the frame's slots, a volatile's or not: asked of every function, or the unit is refused. NATIVE_OBJ_TOUCHES=1 prints the numbers.
 #                                               LIST `-`: the lines are read as they come and each unit is begun as soon as a thread is free, its line printed when its object is there: one warm
 #                                               process for whoever has units one after another (its start, half a minute, once).
@@ -18,7 +18,7 @@
 #                                               same with status 0, both objects define the same global symbols, ours holds no SSE or x87
 #                                               instruction and no access below RSP, and the host's as makes the same sections, bytes,
 #                                               symbols and relocations of its text. In a fixture's comment: `nobj-regs: MODE`, judged with --regs MODE too; `nobj-mutant: NAME`, built with --mutant
-#                                               NAME the judge must refuse it; `nobj-section: NAME FLAGS`, `nobj-section-amd64` on x86-64 alone; `nobj-no-undef: NAME`; `nobj-hidden: NAME`, undefined and hidden; `nobj-absent: WORD`, in no symbol's name; `nobj-symbol: NAME`, one of its symbols; `nobj-bytes: NAME N`, a function of at most N bytes on x86-64, `nobj-bytes-arm64` on AArch64; `nobj-no-line: REGEX`, `nobj-no-line-arm64`: in no line of its text; `nobj-no-call: SECTION SECTION2`, no code of the first calls into the second; `nobj-with: OPTIONS`, this command's for the unit; `nobj-whole: same`, the object of the text read whole (--whole-text) is the same file; `nobj-opts: OPTIONS`, both compilers'; `nobj-ours: OPTIONS`, ours alone (clang does not know them); `nobj-fn-align: N`, each function of ours at a multiple of N in a section aligned to it.
+#                                               NAME the judge must refuse it; `nobj-section: NAME FLAGS`, `nobj-section-amd64` on x86-64 alone; `nobj-no-undef: NAME`; `nobj-hidden: NAME`, undefined and hidden; `nobj-shown: ...`, each global name with gcc's visibility; `nobj-absent: WORD`, in no symbol's name; `nobj-symbol: NAME`, one of its symbols; `nobj-bytes: NAME N`, a function of at most N bytes on x86-64, `nobj-bytes-arm64` on AArch64; `nobj-no-line: REGEX`, `nobj-no-line-arm64`: in no line of its text; `nobj-no-call: SECTION SECTION2`, no code of the first calls into the second; `nobj-with: OPTIONS`, this command's for the unit; `nobj-whole: same`, the object of the text read whole (--whole-text) is the same file; `nobj-opts: OPTIONS`, both compilers'; `nobj-ours: OPTIONS`, ours alone (clang does not know them); `nobj-fn-align: N`, each function of ours at a multiple of N in a section aligned to it; `nobj-differs: LINES`, on x86-64 the lines in which the two programs' outputs differ, as diff has them, `<` gcc's, and no others; `nobj-ways-bare: NAMES`, of a fixture with -fcf-protection=branch (nobj_guarded): functions with a bare branch.
 #                                               refused-ID.c: `nobj-refused: WORDS`, refused by a reason with those words; a planted fault of its own gives it an object; `nobj-without: OPTION`, one of the judge's own options it is built without.
 #   bin/core-kernel native-obj-judge --plain [ID...]   without the planted faults, said in the last line: all fixtures in one process
 #   bin/core-kernel native-obj-judge [--plain|--c2r] --regs MODE [ID...]   the same with the register allocator (off without it)
@@ -28,6 +28,8 @@
 #                                               clang, both programs are linked by the pinned lld with test/core/native-obj/a64/rt.c and run on a64i, Arbace's own
 #                                               processor; llvm-mc is the other assembler (sections' bytes, global symbols, relocations and what they name).
 #                                               test/core/native-obj/a64/ids names the fixtures; `nobj-opts-arm64: OPTIONS`; `nobj-says: MNEMONIC`, in the code.
+#                                               A program's object (`nobj-with: --hosted`; a64/ids-hosted) is judged beside gcc's at its pin, both programs run by the
+#                                               machine itself: on an arm64 host alone. Its planted faults are the `nobj-mutant-arm64` lines, no others.
 #   bin/core-kernel native-obj-judge --arch i386 [--plain] [ID...]    the fixtures of test/core/native-obj/i386 for -m16 -march=i386 (bin/lib/core/native-obj-i386)
 # NATIVE_OBJ_COUNTED=1, with --place: a line `counted ID NAME` for each function made anew for a constant that keeps its frame since it is counted on the way to a return address.
 # NOBJ_WITH="OPTIONS": native-obj's options for every unit the judge builds, beside a fixture's own.
@@ -46,7 +48,7 @@ native_obj() {
 
 run_native_obj() {
   local l=${1:-} o=${2:-}
-  { [ -f "$l" ] || [ "$l" = - ]; } && [ -n "$o" ] || { echo "core-kernel native-obj: LIST|- OUT [--frame-max N] [--skip-rax-setup] [--passes LIST] [--peep LIST] [--regs off|block|loop|body] [--threads N] [--whole-text] [--place|--place-always] [--known-calls] [--small-frames] [--absent NAME,...] [--mutant NAME]" >&2; return 2; }
+  { [ -f "$l" ] || [ "$l" = - ]; } && [ -n "$o" ] || { echo "core-kernel native-obj: LIST|- OUT [--frame-max N] [--skip-rax-setup] [--passes LIST] [--peep LIST] [--regs off|block|loop|body] [--threads N] [--whole-text] [--place|--place-always|--place-small[=N]] [--known-calls] [--small-frames] [--sizes-sure] [--walk-always] [--absent NAME,...] [--hosted] [--mutant NAME]" >&2; return 2; }
   shift 2; mkdir -p "$o"
   [ "$l" = - ] || l=$(cd "$(dirname "$l")" && pwd)/$(basename "$l")
   native_obj "$l" "$(cd "$o" && pwd)" "$@"
@@ -82,10 +84,17 @@ run_native_obj_order() {
 nobj_arm64=
 # nobj_words KEY FILE: the values of a fixture's `nobj-KEY: VALUE` lines (c2r's fixtures name their options `c2r-flags`)
 nobj_words() { sed -n "s|^.*nobj-$1: ||p; $([ "$1" != opts ] || echo 's|^.*c2r-flags: ||p')" "$2" | sed 's| *\*/ *$||; s| *$||'; }
+# nobj_quad FILE: whether the machine in work is AArch64 and the fixture a program's (--hosted)
+nobj_quad() { [ -n "$nobj_arm64" ] && [[ " $(nobj_words with "$1" | paste -sd' ' -) " == *" --hosted "* ]]; }
+# nobj_base FILE OPTS: the judge's own options for the fixture; a program's may use every register
+nobj_base() { if nobj_quad "$1"; then echo "${2/ -mgeneral-regs-only/}"; else echo "$2"; fi; }
 # nobj_asks regs|mutant FILE: the variants the fixture asks of the machine in work: for AArch64 those of `mutant-arm64` in place of the same ones
-nobj_asks() { if [ -z "$nobj_arm64" ] || [ "$1" = regs ]; then nobj_words "$1" "$2"; else { echo pic-absolute; echo table-ro; nobj_words mutant-arm64 "$2" | sed 's/:nowhere$//'; } | grep -vxFf - <(nobj_words mutant "$2"); nobj_words mutant-arm64 "$2"; fi; }
+nobj_asks() { if [ "$1" = mutant ] && nobj_quad "$2"; then nobj_words mutant-arm64 "$2"; elif [ -z "$nobj_arm64" ] || [ "$1" = regs ]; then nobj_words "$1" "$2"; else { echo pic-absolute; echo table-ro; nobj_words mutant-arm64 "$2" | sed 's/:nowhere$//'; } | grep -vxFf - <(nobj_words mutant "$2"); nobj_words mutant-arm64 "$2"; fi; }
 nobj_globals() { nm "$1" | awk 'NF == 3 && $2 ~ /[A-Z]/ { print $2, $3 }' | sort; }
+# nobj_wants A B: the undefined names of both objects that one calls weak and the other doesn't: NAME A'S B'S, nm's letters
+nobj_wants() { join <(nm -u "$1" | awk '{ print $NF, $(NF - 1) }' | LC_ALL=C sort) <(nm -u "$2" | awk '{ print $NF, $(NF - 1) }' | LC_ALL=C sort) | awk '$2 != $3'; }
 nobj_sizes() { readelf -sW "$1" | awk '$4 == "OBJECT" && $5 != "LOCAL" && $7 != "UND" { print $8, $3 }' | sort; }
+nobj_shown() { readelf -sW "$1" | awk '$1 ~ /^[0-9]+:$/ && $5 != "LOCAL" { print $8, $6, ($7 == "UND" ? "undefined" : "defined") }' | sort; }
 # nobj_flags O NAME: the flags of the object's section NAME, as readelf's letters
 nobj_flags() { readelf -SW "$1" | awk -v s="$2" '{ sub(/^ *\[ *[0-9]+\] /, "") } $1 == s { print $7; exit }'; }
 # nobj_calls_from O SECTION: the sections that hold what SECTION's code names (its relocations' symbols)
@@ -169,27 +178,40 @@ nobj_ways_out() {
   echo "walked: $(tail -1 <<< "$w"); $s"; return $rc
 }
 
+# nobj_guarded D C ID: D/ID.o against gcc's object by what the four options of thunks.c ask (thunks.py; `nobj-ways-bare: NAMES`, functions whose own word is against the options), then through
+# our own objtool, which refuses a return or a call by a register that goes through no thunk
+nobj_guarded() {
+  local w; w=$(python3 "$root/test/core/native-obj/thunks.py" "$1/$3.d/c.o" "$1/$3.o" $(nobj_words ways-bare "$2.c") 2>&1) || { tail -1 <<< "$w"; return 1; }
+  "$root/bin/repr-asm" objtool --retpoline --rethunk --refuse-bare "$1/$3.o" "$1/$3.d/tables.o" > "$1/$3.d/objtool.log" 2>&1 || { echo "objtool: $(tail -1 "$1/$3.d/objtool.log")"; return 1; }
+  echo "$w; objtool finds nothing bare"
+}
+
 # nobj_judge D C ID: D/ID.o judged against gcc's object of C.c under C.main.c; one line, status 0 when it passes
 nobj_judge() {
   local d=$1 c=$2 id=$3 o=$1/$3.d w st said
   [ -f "$d/$id.o" ] || { echo "no object: $(awk -F'\t' -v i="$id" '$1 == i { print $2 ": " $7 }' "$d/objects.tsv" | cut -c1-300)"; return 1; }
   mkdir -p "$o"
-  if [ -n "$nobj_arm64" ]; then
+  if nobj_quad "$c.c"; then
+    [ "$(uname -m)" = aarch64 ] || { echo "a program's object for arm64: judged on an arm64 host"; return 1; }
+    "$ARBACE_GCC" -std=gnu11 -ffreestanding $(nobj_words opts-arm64 "$c.c") -fno-pie -O1 -w -Wno-psabi -c "$c.c" -o "$o/c.o" && "$ARBACE_GCC" -std=gnu11 -fno-pie -fno-builtin -fpermissive -w -Wno-psabi -O1 -c "$c.main.c" -o "$o/main.o" || { echo "gcc refuses the fixture"; return 1; }
+  elif [ -n "$nobj_arm64" ]; then
     "${nobj_cc[@]}" -ffreestanding $(nobj_words opts-arm64 "$c.c") -c "$c.c" -o "$o/c.o" 2> "$o/cc.err" && "${nobj_cc[@]}" -fno-builtin -nostdinc -I "$root/test/core/native-obj/a64" -c "$c.main.c" -o "$o/main.o" 2>> "$o/cc.err" ||
       { echo "clang refuses the fixture: $(grep -m1 error "$o/cc.err" | cut -c1-200)"; return 1; }
   else
-  "$ARBACE_GCC" -std=gnu11 -funsigned-char -ffreestanding $(nobj_words opts "$c.c") ${NOBJ_OPTS:-} -fno-pie -O1 -w -c "$c.c" -o "$o/c.o" && "$ARBACE_GCC" -std=gnu11 -fno-pie -fno-builtin -fpermissive -w -O1 -c "$c.main.c" -o "$o/main.o" || { echo "gcc refuses the fixture"; return 1; }
+  "$ARBACE_GCC" -std=gnu11 -funsigned-char -ffreestanding -O1 $(nobj_words opts "$c.c") ${NOBJ_OPTS:-} -fno-pie -w -c "$c.c" -o "$o/c.o" && "$ARBACE_GCC" -std=gnu11 -fno-pie -fno-builtin -fpermissive -w -O1 -c "$c.main.c" -o "$o/main.o" || { echo "gcc refuses the fixture"; return 1; }
   fi
   [ -n "$(nobj_globals "$o/c.o")" ] || { echo "nm names no global of gcc's object: nothing compared"; return 1; }
   w=$(diff <(nobj_globals "$o/c.o") <(nobj_globals "$d/$id.o") | grep '^[<>]' | paste -sd' ' -)
   [ -z "$w" ] || { echo "the symbols differ (< gcc's, > ours): $w"; return 1; }
   w=$(diff <(nobj_sizes "$o/c.o") <(nobj_sizes "$d/$id.o") | grep '^[<>]' | paste -sd' ' -)
   [ -z "$w" ] || { echo "the objects' sizes differ (< gcc's, > ours): $w"; return 1; }
+  # (clang keeps a name global that a block's own declaration alone makes weak; gcc makes it weak on either machine)
+  if [ -z "$nobj_arm64" ] || nobj_quad "$c.c"; then w=$(nobj_wants "$o/c.o" "$d/$id.o" | paste -sd' ' -); [ -z "$w" ] || { echo "undefined names, gcc's letter and ours: $w"; return 1; }; fi
   # (what a tool says is taken whole before it is searched, here and below: under pipefail grep -q's early exit could kill the tool, and `!` would call that "not there")
   said=$(nm -u "$d/$id.o") || { echo "nm doesn't read our object"; return 1; }
   while read -r w; do ! grep -qw -- "$w" <<< "$said" || { echo "it leaves $w undefined"; return 1; }; done < <(nobj_words no-undef "$c.c")
-  # (a name that the text never says is a call made up here: nobody defines it, and in a kernel's link nobody has it)
-  while read -r w; do case $w in memcpy|memmove|memset|memcmp) ;; *) grep -qw -- "$w" "$c.c" || { echo "it asks $w, which its text never names"; return 1; };; esac; done < <(nm -u "$d/$id.o" | awk '{ print $NF }')
+  # (a name that the text never says is a call made up here: nobody defines it, and in a kernel's link nobody has it; the linker's table is as's own word, beside a @gottpoff)
+  while read -r w; do case $w in memcpy|memmove|memset|memcmp|_GLOBAL_OFFSET_TABLE_) ;; __*tf[23i]|__fixtf*|__fixunstf*|__float*tf|__extend*tf2|__trunctf*2) nobj_quad "$c.c" || { echo "it asks $w, arithmetic no kernel has"; return 1; } ;; *) grep -qw -e "$w" -e "__builtin_$w" "$c.c" || { echo "it asks $w, which its text never names"; return 1; };; esac; done < <(nm -u "$d/$id.o" | awk '{ print $NF }')
   while read -r w st; do [ "$(nobj_flags "$d/$id.o" "$w")" = "$st" ] || { echo "the section $w: flags $(nobj_flags "$d/$id.o" "$w"), not $st"; return 1; }; done < <(nobj_words section "$c.c"; [ -n "$nobj_arm64" ] || nobj_words section-amd64 "$c.c")
   while read -r w st; do said=$(nobj_calls_from "$d/$id.o" "$w") || { echo "the calls from $w aren't read"; return 1; }; ! grep -qx -- "$st" <<< "$said" || { echo "a call from $w into $st"; return 1; }; done < <(nobj_words no-call "$c.c")
   while read -r w; do nm "$d/$id.o" | awk -v w="$w" '$NF == w { f = 1 } END { exit !f }' || { echo "it has no symbol $w"; return 1; }; done < <(nobj_words symbol "$c.c")
@@ -199,22 +221,32 @@ nobj_judge() {
   while read -r w st; do o=$(readelf -sW "$d/$id.o" | awk -v n="$w" '$4 == "FUNC" && $8 == n { print $3 }'); [ "${o:-999999}" -le "$st" ] || { echo "$w has ${o:-no} bytes, more than $st"; return 1; }; done < <(nobj_words "bytes${nobj_arm64:+-arm64}" "$c.c"); o=$1/$3.d
   while read -r w; do readelf -rW "$d/$id.o" | awk -v w="$w" '/^Relocation section/ { t = /\.rela\.text/ } t && $3 == w { f = 1 } END { exit f }' || { echo "its code has a relocation $w"; return 1; }; done < <(nobj_words no-reloc "$c.c")
   while read -r w; do nobj_stands "$d/$id.o" "$w" || return 1; done < <(nobj_words fn-align "$c.c")
+  if [ -n "$(nobj_words shown "$c.c")" ]; then w=$o/c.o
+    # (clang shows a function whose own body hides names and gcc hides it, on either machine: gcc's word holds)
+    [ -z "$nobj_arm64" ] || { w=$o/shown.o; "$ARBACE_GCC" -std=gnu11 -ffreestanding -O1 -fno-pie -w -c "$c.c" -o "$w" || { echo "gcc refuses the fixture"; return 1; }; }
+    said=$(diff <(nobj_shown "$w") <(nobj_shown "$d/$id.o")) || { echo "a name isn't shown as gcc shows it: $(sed -n 2p <<< "$said")"; return 1; }; fi
   while read -r w; do readelf -sW "$d/$id.o" | awk -v n="$w" '$8 == n && $6 == "HIDDEN" && $7 == "UND" { f = 1 } END { exit !f }' || { echo "$w is no hidden undefined name"; return 1; }; done < <(nobj_words hidden "$c.c")
   if [ -n "$nobj_arm64" ]; then nobj_judge_arm64; return; fi
   objdump -d --no-show-raw-insn "$d/$id.o" > "$o/dis"
   grep -qw ret "$o/dis" || { said=$(nobj_globals "$o/c.o") && ! grep -q '^[TW] ' <<< "$said"; } || { echo "objdump shows no code"; return 1; }
-  w=$(grep -m1 -E '%([xyz]?mm|st)|-0x[0-9a-f]+\(%rsp' "$o/dis"); [ -z "$w" ] || { echo "a register or a place the kernel has not: $w"; return 1; }
+  # (a program's object, --hosted, has the vector registers and the x87; a place under the stack's pointer it has not either)
+  st='%([xyz]?mm|st)|-0x[0-9a-f]+\(%rsp'; [[ " $(nobj_words with "$c.c") " != *" --hosted "* ]] || st='-0x[0-9a-f]+\(%rsp'
+  w=$(grep -m1 -E -- "$st" "$o/dis"); [ -z "$w" ] || { echo "a register or a place the kernel has not: $w"; return 1; }
   as --64 -mx86-used-note=no -o "$o/as.o" "$d/$id.s" 2> "$o/as.err" || { echo "as refuses the text: $(head -2 "$o/as.err" | paste -sd' ' -)"; return 1; }
   "$ARBACE_GCC" -no-pie "$o/main.o" "$o/c.o" -o "$o/c.exe" 2> "$o/link.err" || { echo "gcc's does not link: $(grep -m1 undefined "$o/link.err")"; return 1; }
   "$ARBACE_GCC" -no-pie "$o/main.o" "$d/$id.o" -o "$o/our.exe" 2> "$o/link.err" || { echo "ours does not link: $(grep -m1 'undefined\|error' "$o/link.err" | cut -c1-200)"; return 1; }
   (ulimit -c 0; timeout 20 "$o/c.exe" > "$o/c.out" 2>&1; echo "status $?" >> "$o/c.out") 2> /dev/null
   grep -qx 'status 0' "$o/c.out" || { echo "gcc's own fails: $(tail -1 "$o/c.out")"; return 1; }
   (ulimit -c 0; timeout 20 "$o/our.exe" > "$o/our.out" 2>&1; echo "status $?" >> "$o/our.out") 2> /dev/null
-  cmp -s "$o/c.out" "$o/our.out" || { echo "the runs differ: $(diff -a "$o/c.out" "$o/our.out" | grep -a '^[<>]' | head -2 | cut -c1-90 | paste -sd' ' -)"; return 1; }
+  # (what a fixture says of its difference is held to the letter: `nobj-differs`)
+  w=$(diff -a "$o/c.out" "$o/our.out" | grep -a '^[<>]' | paste -sd' ' -)
+  if [ -n "$(nobj_words differs "$c.c")" ]; then [ "$w" = "$(nobj_words differs "$c.c")" ] || { echo "the runs differ otherwise than said: ${w:-not at all}"; return 1; }
+  else cmp -s "$o/c.out" "$o/our.out" || { echo "the runs differ: $(diff -a "$o/c.out" "$o/our.out" | grep -a '^[<>]' | head -2 | cut -c1-90 | paste -sd' ' -)"; return 1; }; fi
   w=$(diff <(nobj_contents "$o/as.o") <(nobj_contents "$d/$id.o") | grep '^[<>]' | head -2 | cut -c1-110 | paste -sd' ' -)
   [ -z "$w" ] || { echo "as makes another object of the text (< as's, > ours): $w"; return 1; }
   w=$(nobj_tables "$o/c.o" "$d/$id.o" | paste -sd';' -); [ -z "$w" ] || { echo "a table's section: $w"; return 1; }
   w=; if nobj_unwinds "$(nobj_words opts "$c.c") ${NOBJ_OPTS:-}"; then w=$(nobj_ways_out "$d" "$id" "$o") || { echo "the ways out: $w"; return 1; }; w="; the ways out, $w"; fi
+  if [[ " $(nobj_words opts "$c.c") " == *" -mindirect-branch=thunk-extern "* ]]; then st=$(nobj_guarded "$d" "$c" "$id") || { echo "the guards: $st"; return 1; }; w="$w; $st"; fi
   echo "equal: $(nobj_globals "$o/c.o" | wc -l) global symbols, $(wc -c < "$o/c.out") bytes of output, $(nobj_contents "$d/$id.o" | wc -l) sections, symbols and relocations as as's$w"
 }
 
@@ -223,15 +255,24 @@ nobj_judge_arm64() {
   local w e said
   "$nobj_llvm/llvm-objdump" -d --no-show-raw-insn "$d/$id.o" > "$o/dis"
   grep -qw ret "$o/dis" || { said=$(nobj_globals "$o/c.o") && ! grep -q '^[TW] ' <<< "$said"; } || { echo "objdump shows no code"; return 1; }
-  w=$(grep -m1 -E '\b[vqdsh][0-9]+(\.[0-9]*[bhsdq])?\b|\b[xw]18\b|\[sp, #-[0-9]+\]([^!]|$)' <(sed -n 's/^ *[0-9a-f]*:[ \t]*//p' "$o/dis" | grep -v '^b\|^adrp\|^cb\|^tb')); [ -z "$w" ] || { echo "a register or a place the kernel has not: $w"; return 1; }
+  # (a program's object has the vector registers, but those a function gives back: nothing here saves them)
+  e='\b[vqdsh][0-9]+(\.[0-9]*[bhsdq])?\b'; ! nobj_quad "$c.c" || e='\b[vqdsh]([89]|1[0-5])(\.[0-9]*[bhsdq])?\b'
+  w=$(grep -m1 -E "$e"'|\b[xw]18\b|\[sp, #-[0-9]+\]([^!]|$)' <(sed -n 's/^ *[0-9a-f]*:[ \t]*//p' "$o/dis" | grep -v '^b\|^adrp\|^cb\|^tb')); [ -z "$w" ] || { echo "a register or a place the kernel has not: $w"; return 1; }
   while read -r w; do grep -qw -- "$w" "$o/dis" || { echo "the code has no $w"; return 1; }; done < <(nobj_words says "$c.c")
   "$nobj_llvm/llvm-mc" -triple=aarch64-linux-gnu -mattr=+v8.5a -filetype=obj -o "$o/as.o" "$d/$id.s" 2> "$o/as.err" || { echo "llvm-mc refuses the text: $(head -2 "$o/as.err" | paste -sd' ' -)"; return 1; }
+  if nobj_quad "$c.c"; then
+    for e in c our; do
+      w=$o/c.o; [ $e = c ] || w=$d/$id.o
+      "$ARBACE_GCC" -no-pie "$o/main.o" "$w" -o "$o/$e.exe" 2> "$o/link.err" || { echo "$e does not link: $(grep -m1 'undefined\|error' "$o/link.err" | cut -c1-200)"; return 1; }
+      mkdir -p "$o/run-$e"; (cd "$o/run-$e" && ulimit -c 0 && ulimit -v 4000000 && timeout 20 "../$e.exe" > "$o/$e.out" 2>&1; echo "status $?" >> "$o/$e.out") 2>> "$o/link.err"
+    done
+  else
   for e in c our; do
     w=$o/c.o; [ $e = c ] || w=$d/$id.o
     "$nobj_llvm/ld.lld" -static "$o/main.o" "$nobj_arm64" "$w" -o "$o/$e.exe" 2> "$o/link.err" || { echo "$e does not link: $(grep -m1 error "$o/link.err" | cut -c1-200)"; return 1; }
     timeout 60 "$nobj_a64i" run "$o/$e.exe" > "$o/$e.out" 2>&1; echo "status $?" >> "$o/$e.out"
-  done
-  grep -qx 'status 0' "$o/c.out" || { echo "clang's own fails: $(tail -1 "$o/c.out")"; return 1; }
+  done; fi
+  grep -qx 'status 0' "$o/c.out" || { echo "the other compiler's own fails: $(tail -1 "$o/c.out")"; return 1; }
   cmp -s "$o/c.out" "$o/our.out" || { echo "the runs differ: $(diff -a "$o/c.out" "$o/our.out" | grep -a '^[<>]' | head -2 | cut -c1-90 | paste -sd' ' -)"; return 1; }
   w=$(diff <(nobj_places "$o/as.o") <(nobj_places "$d/$id.o") | grep '^[<>]' | head -2 | cut -c1-110 | paste -sd' ' -)
   [ -z "$w" ] || { echo "llvm-mc makes another object of the text (< llvm-mc's, > ours): $w"; return 1; }
@@ -275,21 +316,22 @@ run_native_obj_judge() {
         # label-refused: gcc expands one of two calls of a strlen whose label names a function that counts otherwise;
         # retaddr-inplace, retaddr-once: a function that says inline alone, or that one call names, stands by itself here, its return address its own)
         { [ "$i" = asm-stack ] && [ "$r" = "the runs differ: < pick: 7 1 7 > pick: 7 0 7" ]; } || { [ "$i" = label-refused ] && [ "$r" = "the runs differ: < 6 3 108 > 6 3 208" ]; } ||
-          { [ "$i" = retaddr-inplace ] && [ "$r" = "the runs differ: < direct 1 > direct 0" ]; } || { [ "$i" = retaddr-once ] && [ "$r" = "the runs differ: < asks 1 1 < colder 1 1" ]; }; then other=$((other + 1)); echo "   --   $i: $r"; else rc=1; echo "   FAIL $i: $r"; fi
+          { [ "$i" = retaddr-inplace ] && [ "$r" = "the runs differ: < direct 1 > direct 0" ]; } || { [ "$i" = retaddr-once ] && [ "$r" = "the runs differ: < asks 1 1 < colder 1 1" ]; } ||
+          { [ "$i" = bytes-product ] && [ "$r" = "the runs differ: < roll 7, 72: 6 threaded > 72: 6 threaded" ]; } || { [ "$i" = bytes-stowed ] && [ "$r" = "the runs differ: < 1 24 0 > 1 -1 0" ]; }; then other=$((other + 1)); echo "   --   $i: $r"; else rc=1; echo "   FAIL $i: $r"; fi
     done 2> /dev/null
     echo "== native-obj-judge --c2r: $ok equal, $no with no object, $other not linked or not gcc's, of ${#ids[@]}"; return $rc
   fi
-  [ ${#ids[@]} -gt 0 ] || [ $arch = amd64 ] || mapfile -t ids < <(grep -v '^#' "$d/a64/ids")
+  [ ${#ids[@]} -gt 0 ] || [ $arch = amd64 ] || { mapfile -t ids < <(grep -v '^#' "$d/a64/ids"); if [ "$(uname -m)" = aarch64 ]; then mapfile -t -O ${#ids[@]} ids < <(grep -v '^#' "$d/a64/ids-hosted"); else echo "   --   a64/ids-hosted: judged on an arm64 host"; fi; }
   [ ${#ids[@]} -gt 0 ] || for f in "$d"/*.c; do i=${f##*/}; case $i in *.main.c) ;; *) ids+=("${i%.c}") ;; esac; done
-  for i in "${ids[@]}"; do printf '%s\t%s\t%s\t%s\n' "$i" "$d/$i.c" "$opts $(nobj_words $key "$d/$i.c") $NOBJ_OPTS $(nobj_words ours "$d/$i.c")" "$(nobj_words with "$d/$i.c") ${NOBJ_WITH:-}"; done > "$out/list.tsv"
+  for i in "${ids[@]}"; do printf '%s\t%s\t%s\t%s\n' "$i" "$d/$i.c" "$(nobj_base "$d/$i.c" "$opts") $(nobj_words $key "$d/$i.c") $NOBJ_OPTS $(nobj_words ours "$d/$i.c")" "$(nobj_words with "$d/$i.c") ${NOBJ_WITH:-}"; done > "$out/list.tsv"
   # (every variant a fixture asks, a mode of the register allocator or a planted fault, a row of the same run: loading the emitter is most of one)
   for i in "${ids[@]}"; do
-    nobj_asks regs "$d/$i.c" | while read -r m; do printf 'regs-%s/%s\t%s\t%s\t--regs %s %s\n' "$m" "$i" "$d/$i.c" "$opts $(nobj_words $key "$d/$i.c") $NOBJ_OPTS $(nobj_words ours "$d/$i.c")" "$m" "$(nobj_words with "$d/$i.c") ${NOBJ_WITH:-}"; done
-    nobj_words whole "$d/$i.c" | while read -r m; do printf 'whole/%s\t%s\t%s\t--whole-text %s\n' "$i" "$d/$i.c" "$opts $(nobj_words $key "$d/$i.c") $NOBJ_OPTS $(nobj_words ours "$d/$i.c")" "${NOBJ_WITH:-}"; done
+    nobj_asks regs "$d/$i.c" | while read -r m; do printf 'regs-%s/%s\t%s\t%s\t--regs %s %s\n' "$m" "$i" "$d/$i.c" "$(nobj_base "$d/$i.c" "$opts") $(nobj_words $key "$d/$i.c") $NOBJ_OPTS $(nobj_words ours "$d/$i.c")" "$m" "$(nobj_words with "$d/$i.c") ${NOBJ_WITH:-}"; done
+    nobj_words whole "$d/$i.c" | while read -r m; do printf 'whole/%s\t%s\t%s\t--whole-text %s\n' "$i" "$d/$i.c" "$(nobj_base "$d/$i.c" "$opts") $(nobj_words $key "$d/$i.c") $NOBJ_OPTS $(nobj_words ours "$d/$i.c")" "${NOBJ_WITH:-}"; done
     [ -n "$plain" ] || nobj_asks mutant "$d/$i.c" | while read -r m; do
       # (with the register allocator where the fixture asks it: its faults need it)
       on=; [ -z "$(nobj_asks regs "$d/$i.c")" ] || on='--regs loop '
-      printf 'mutant-%s/%s\t%s\t%s\t%s--mutant %s\n' "${m//:/-}" "$i" "$d/$i.c" "$opts $(nobj_words $key "$d/$i.c") $NOBJ_OPTS $(nobj_words ours "$d/$i.c")" "$on$(nobj_words with "$d/$i.c") ${NOBJ_WITH:-} " "$(sed 's/:\(nowhere\|found\)$//' <<< "$m")"; done
+      printf 'mutant-%s/%s\t%s\t%s\t%s--mutant %s\n' "${m//:/-}" "$i" "$d/$i.c" "$(nobj_base "$d/$i.c" "$opts") $(nobj_words $key "$d/$i.c") $NOBJ_OPTS $(nobj_words ours "$d/$i.c")" "$on$(nobj_words with "$d/$i.c") ${NOBJ_WITH:-} " "$(sed 's/:\(nowhere\|found\)$//' <<< "$m")"; done
   done >> "$out/list.tsv"
   # (an option of the judge's own that a refused unit does without: its look is behind the one that option asks for)
   for i in "${ids[@]}"; do nobj_words without "$d/$i.c" | while read -r m; do
@@ -325,9 +367,9 @@ run_native_obj_judge() {
       # (of the register allocator's: it changes nothing of the object, so the fixture that catches it is owed the day it does)
       elif [[ $m == *:nowhere ]] && [ -f "$f/$i.o" ] && cmp -s "$f/$i.o" "$out/base/$([ -z "$(nobj_asks regs "$d/$i.c")" ] || echo regs-loop/)$i.o"; then echo "   ok   mutant $m: the same object, it has no place"
       elif [[ $m == *:nowhere ]]; then echo "   FAIL mutant $m: $i built, or refused for another reason"; rc=1
-      # (found: the builder's own check of the accesses finds the fault, and there is no object)
+      # (found: the builder's own check, of the accesses or of what it knows of a function's names, finds the fault, and there is no object)
       elif [[ $m == *:found ]]; then
-        if [ ! -f "$f/$i.o" ] && grep -q 'the accesses to memory differ' <<< "$(awk -F'\t' -v i="mutant-${m//:/-}/$i" '$1 == i' "$out/base/objects.tsv")"; then echo "   ok   mutant $m: refused, the accesses differ"
+        if [ ! -f "$f/$i.o" ] && r=$(awk -F'\t' -v i="mutant-${m//:/-}/$i" '$1 == i' "$out/base/objects.tsv") && grep -q 'the accesses to memory differ\|the walk of a function: \|which its declaration makes an error' <<< "$r"; then echo "   ok   mutant $m: refused by the builder's own check"
         else echo "   FAIL mutant $m: $i built, or refused for another reason"; rc=1; fi
       elif [ ! -f "$f/$i.o" ]; then echo "   FAIL mutant $m: $i not built, so not judged"; rc=1
       elif r=$(nobj_judge "$f" "$d/$i" "$i"); then echo "   FAIL mutant $m: $i passes"; rc=1; else echo "   ok   mutant $m: $i refused: $r"; fi

@@ -1,5 +1,5 @@
 /* kernel-survey-1-1226: floating objects that stand in memory alone under -mno-sse and -mno-80387: a constant for a value, an address, a
-   size, an asm's memory operand (the template is empty: ci runs none). Each one's bytes. Arbace's own, EPL-1.0. */
+   size, an asm's memory operand (the template is empty: ci runs none). Each one's bytes. Arbace's own. */
 extern int printf (const char *, ...);
 static double big = 1234567.0, small = -0.375, third = 1.0 / 3, none;
 static float narrow = 0.1f;

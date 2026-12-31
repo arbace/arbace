@@ -1,6 +1,6 @@
 /* Labels c2r does not follow (doc/core/SPEC.md §15.54), each function refused by name: a label that is the symbol of a function of the
    unit's own, whose Rust symbol is another; a name whose builtin the unit calls, since gcc sends the builtin's calls to the label
-   too. Arbace's own, EPL-1.0. */
+   too. Arbace's own. */
 /* c2r-refused: of the asm label inner, another symbol's name */
 /* c2r-mutant: asm-label */
 static __attribute__((__used__, __noinline__)) int inner(int a) { return a + 5; }

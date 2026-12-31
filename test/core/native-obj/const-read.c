@@ -1,7 +1,7 @@
 /* A const object's value read where the unit defines it (khost-1226): an assertion that asks it goes, as gcc -O2 has it; a volatile one is read (so is a weak one, which another
    definition may replace; gcc 15.2 -O2 takes its value from here all the same, so none is in this file).
    nobj-mutant: const-read
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 static const _Bool conditional = 1;
 static const unsigned char small = 300 & 0xff;
 extern const int shared;

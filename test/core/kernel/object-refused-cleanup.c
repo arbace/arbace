@@ -1,4 +1,4 @@
-/* What c2r refuses by name of objects with a cleanup, of gotos and of a switch, a line a reason: each stays met (doc/core/SPEC.md §15.63). Arbace's own, EPL-1.0. */
+/* What c2r refuses by name of objects with a cleanup, of gotos and of a switch, a line a reason: each stays met (doc/core/SPEC.md §15.63). Arbace's own. */
 /* c2r-refused: a goto to in into the scope of an object with a cleanup */
 /* c2r-refused: a goto past the declaration of an object with a cleanup, into its scope */
 /* c2r-refused: statements before a switch's first label */

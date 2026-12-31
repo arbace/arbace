@@ -1,6 +1,6 @@
 /* Whether an object's size is a constant, asked beside whether it is the unknown one (doc/core/SPEC.md §15.56). A train is a row of wagons' numbers with a 0 behind the last, and `shunt` moves one along a track. Of two places that gcc 15.2 can tell nothing of, both sizes are the constant -1, and `head_first` moves the train, the first wagon first.
    The 0 that c2r answered went to `turned`, for a track of so many places that nobody has them. gcc's object names `head_first`, which nothing else here calls: that is the proof. `slow_train` asks one place alone and has no proof, for `whistle` calls `slowly` too: its
-   question keeps the 0, and the row `zero` says so. A track whose length is known, or that the running program reckons, has its places filled, the last wagon first. Judged with object-size-asked.main.c. Arbace's own, EPL-1.0. */
+   question keeps the 0, and the row `zero` says so. A track whose length is known, or that the running program reckons, has its places filled, the last wagon first. Judged with object-size-asked.main.c. Arbace's own. */
 /* c2r-flags: -O2 */
 /* c2r-gcc-object */
 /* c2r-zero: slow_train */

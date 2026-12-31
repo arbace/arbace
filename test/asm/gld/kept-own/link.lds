@@ -1,4 +1,4 @@
-/* A shared object of one piece without frames, whose script keeps them. Our own, for gld-check (EPL-1.0). */
+/* A shared object of one piece without frames, whose script keeps them. Our own, for gld-check. */
 PHDRS
 {
   whole PT_LOAD FILEHDR PHDRS FLAGS(5);

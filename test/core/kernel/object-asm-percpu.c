@@ -1,6 +1,6 @@
 /* Statements that reach an object's other copy through a segment (doc/core/SPEC.md §15.32): each names areas[0], and `%gs:` before the operand, whose base the
    harness sets to one area's size, makes it areas[1]. Two rooms and what is counted in each. The operand is a symbol, a symbol and a distance, or what a register holds.
-   Judged against gcc's object of this file, linked with object-asm-percpu.main.c. Arbace's own, EPL-1.0. */
+   Judged against gcc's object of this file, linked with object-asm-percpu.main.c. Arbace's own. */
 /* c2r-text: %gs:({ */
 /* c2r-text: %gs:{ */
 /* c2r-text: +8(%rip) */

@@ -1,5 +1,5 @@
 /* Rows of a type that wants an alignment of 64, declared with 8 and lying 48 past a multiple of 64, are reached through pointers to arrays: to a row of four, to two ranks of three, to a row whose length is a parameter, through a pointer to a pointer, and by the odd form with the index before the bracket. Each time an element is read and written, and the low bits of its address are asked: gcc gives 48, where a compiler that believes the type gives 0. The bells, of another type, lie as theirs asks: 0.
-   An organ: flutes in one row, reeds in two ranks, a chime of bells. Judged with object-align-rows.main.c. Arbace's own, EPL-1.0. */
+   An organ: flutes in one row, reeds in two ranks, a chime of bells. Judged with object-align-rows.main.c. Arbace's own. */
 /* c2r-statics: flutes humming reeds */
 /* c2r-text: (*(&raw mut (*row)[i as usize].pitch as *mut c2r_rt::Unaligned<i16>)).0 = ( */
 /* c2r-mutant: under-type */

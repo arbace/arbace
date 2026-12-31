@@ -1,4 +1,4 @@
-/* What c2r refuses by name of long doubles, the types Rust has none for, and floating values, a line a reason: each stays met (doc/core/SPEC.md §15.63). Arbace's own, EPL-1.0. */
+/* What c2r refuses by name of long doubles, the types Rust has none for, and floating values, a line a reason: each stays met (doc/core/SPEC.md §15.63). Arbace's own. */
 /* c2r-refused: a long double or complex value to or from the C function sinl */
 /* c2r-refused: the address of the C function sinl, of long double or complex values */
 /* c2r-refused: a complex value through a C function's ... */

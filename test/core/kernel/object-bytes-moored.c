@@ -1,5 +1,5 @@
 /* A pointer of the file's own that is given a block and asked for its bytes right after: the store stands for it as for a local's, for gcc 15.2 has the block's size there until something else may write it (doc/core/SPEC.md §15.83). So it has where the
-   block comes out of a statement expression by a local's last value. A harbour whose boats are found by one pointer, written from that idea alone; judged with object-bytes-moored.main.c, against gcc 15.2's object. Arbace's own, EPL-1.0. */
+   block comes out of a statement expression by a local's last value. A harbour whose boats are found by one pointer, written from that idea alone; judged with object-bytes-moored.main.c, against gcc 15.2's object. Arbace's own. */
 /* c2r-flags: -O2 */
 /* c2r-gcc-object */
 /* c2r-rows: run launch launch_by_hand launch_tested */

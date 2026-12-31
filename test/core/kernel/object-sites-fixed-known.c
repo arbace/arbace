@@ -1,5 +1,5 @@
 /* An assertion on a length that is a local's constant, called under a condition that compares that very local: `int n = 8; if (n == sizeof (t->key)) .. cut_in (t->key, n)`. The condition fixes nothing, for the
-   number is there without it: gcc 15.2 has the question of `cut_in` answered and calls no `past`; so has c2r, by its reading alone. Judged with object-sites-fixed-known.main.c. Arbace's own, EPL-1.0. */
+   number is there without it: gcc 15.2 has the question of `cut_in` answered and calls no `past`; so has c2r, by its reading alone. Judged with object-sites-fixed-known.main.c. Arbace's own. */
 /* c2r-flags: -O2 -fstrict-flex-arrays=3 */
 /* c2r-told: ok, whole; 1 assertion that c2r reads gcc doesn't know the number of: no object says so; 1 trap where a call of assertions would stand */
 /* c2r-mutant: sites-fixed-known */

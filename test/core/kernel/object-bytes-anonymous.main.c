@@ -1,4 +1,4 @@
-/* object-bytes-anonymous.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-bytes-anonymous.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 struct note; struct card; struct pack; struct pair; union form;
 void sizes(long *, struct note *, struct card *, struct pack *, struct pair *, union form *);

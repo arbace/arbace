@@ -1,5 +1,5 @@
 /* A shared object that is one piece of memory, read and run and never written: its code first, then what unwinds it, what it says of itself, its data, and
-   the linker's tables last. Our own, for gld-check (EPL-1.0). */
+   the linker's tables last. Our own, for gld-check. */
 PHDRS
 {
   piece PT_LOAD FILEHDR PHDRS FLAGS(5);

@@ -1,4 +1,4 @@
-# The second of the two. Our own, for ldr-check (EPL-1.0).
+# The second of the two. Our own, for ldr-check.
 	.globl naught_b
 naught_b: nop
 	.section .note.gnu.property,"a",@note

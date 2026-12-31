@@ -1,6 +1,6 @@
 /* A static address an asm immediate holds, its place a sum (doc/core/SPEC.md §15.34): an element at an enumerator (`&lamps[SHELF]`, the kernel's table of keys), at a sum of
    constants, and a pointer stepped, up, down and in a chain, beside a second number in the same statement; and an address and a number that go through a local.
-   Every place is an element of its own or a byte in one, so a wrong one shows. Arbace's own, EPL-1.0. */
+   Every place is an element of its own or a byte in one, so a wrong one shows. Arbace's own. */
 /* c2r-mutant: num-sum */
 /* c2r-mutant-refused: an address no constant here */
 struct lamp { int lit, hours; };

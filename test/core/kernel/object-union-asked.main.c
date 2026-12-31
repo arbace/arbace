@@ -1,4 +1,4 @@
-/* object-union-asked.c's second unit and hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-union-asked.c's second unit and hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 union word { int whole; char part[8]; struct { short low, high; } half; };
 extern union word shared;

@@ -1,4 +1,4 @@
-/* object-by-class.c's harness, for its mutant. Arbace's own, EPL-1.0. */
+/* object-by-class.c's harness, for its mutant. Arbace's own. */
 int printf(const char *, ...);
 typedef int four __attribute__((__vector_size__(16)));
 typedef int two __attribute__((__vector_size__(8)));

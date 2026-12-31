@@ -3,7 +3,7 @@
    is `#[unsafe(no_mangle)]`, so c2r_rt's release of alloca's blocks, which frees them by the symbol free, would reach this one
    where ci's alloca frees nothing. A reserved identifier of the library (C17 7.1.3) in a hosted program; refused by name:
    c2r-expect: tu/(free) c2r-reserved free defined, a function of external linkage
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 int tu_frees;
 
 void free(void *p) { tu_frees++; }

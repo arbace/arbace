@@ -1,6 +1,6 @@
 // Fixture of c2r's objects: the low bits of an address, asked after memory was read or written through it. gcc makes each test; rustc
 // takes the access for a promise that the address is a multiple of the type's alignment. A named object's bits gcc knows: they are 0.
-// SPEC: doc/core/SPEC.md §15.91. Arbace's own, EPL-1.0.
+// SPEC: doc/core/SPEC.md §15.91. Arbace's own.
 /* c2r-flags: -O2 */
 /* c2r-mutant: mask-proved */
 /* c2r-mutant: mask-kept */

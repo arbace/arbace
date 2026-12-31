@@ -1,6 +1,6 @@
 /* __builtin_inf, __builtin_huge_val and __builtin_nan are double, their f-suffixed kin float (queue 864: c2r took any name
    ending in f for float, so `__builtin_inf ()` printed f32's infinity beside an f64, rust-front's E0308; the mirror's
-   ieee/inf-2). Control inf-f32: the old reading, refused by the types judge. Arbace's own, EPL-1.0. */
+   ieee/inf-2). Control inf-f32: the old reading, refused by the types judge. Arbace's own. */
 #include <stdio.h>
 
 static int cmp(double f, double i) {

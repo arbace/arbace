@@ -1,4 +1,4 @@
-/* object-shim-names.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-shim-names.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 struct box { int carry; };
 int swept(int), others(int), digest(long), plain(struct box *, int), add_more(int), added(int), room_of(int), laid(int), warmer(void);

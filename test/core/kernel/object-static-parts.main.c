@@ -1,4 +1,4 @@
-/* object-static-parts.c's harness. Arbace's own, EPL-1.0. */
+/* object-static-parts.c's harness. Arbace's own. */
 #include <stdio.h>
 struct berth { char mark; short depth[3]; };
 struct harbour { int number; int tides[6]; struct berth berths[2]; union { int fee; char stamp[8]; }; };

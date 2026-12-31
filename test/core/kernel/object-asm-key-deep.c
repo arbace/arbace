@@ -1,5 +1,5 @@
 /* K3 (doc/core/SPEC.md §15.34): a function that calls itself with the next address, an asm immediate: a copy for each would have no last. c2r
-   refuses it by name. Arbace's own, EPL-1.0. */
+   refuses it by name. Arbace's own. */
 /* c2r-refused: a new one at each of 64 levels of calls */
 struct key { int on; int hits; };
 static struct key keys[8];

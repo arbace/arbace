@@ -1,4 +1,4 @@
-/* The harness of c2r-tu-shim-attr.c (the review of c2r-line-1222). Arbace's own, EPL-1.0. */
+/* The harness of c2r-tu-shim-attr.c (the review of c2r-line-1222). Arbace's own. */
 #include <stdio.h>
 double tu_ral(void);
 double tu_ok(void);

@@ -1,7 +1,7 @@
 /* K3 (doc/core/SPEC.md §15.34): asm goto without outputs as Rust's own asm! with a `label` block for each label, no C shim: a jump or a
    no-op the harness turns into the other by the entry beside it, two labels by number and by name, a label before the statement and one
    after it, in a loop, in a switch, in a function whose gotos only the dispatch tier prints, one label named twice, both ways of a condition leaving
-   the function. Arbace's own, EPL-1.0. */
+   the function. Arbace's own. */
 /* c2r-text: label { */
 /* c2r-no-text: c2r_stmt_ */
 /* c2r-mutant: asm-goto-swap */

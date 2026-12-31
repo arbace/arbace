@@ -1,4 +1,4 @@
-/* object-retaddr-operand.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-retaddr-operand.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 extern char asks_at[];
 __asm__(".text\n.globl at_asks\nat_asks: sub $8, %rsp\n call asks\n.globl asks_at\nasks_at: add $8, %rsp\n ret\n");

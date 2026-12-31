@@ -1,6 +1,6 @@
 /* Signed types and pointers that wrap, as the kernel's flags have them: gcc regroups a signed difference as an unsigned one, and calls in the order it
-   then has (doc/c/SPEC.md §13.3). A conversion between the two minus signs keeps the text's. Judged with object-order-wraps.main.c. Arbace's own,
-   EPL-1.0. */
+   then has (doc/c/SPEC.md §13.3). A conversion between the two minus signs keeps the text's. Judged with object-order-wraps.main.c. Arbace's own.
+   */
 /* c2r-flags: -fno-strict-overflow */
 /* c2r-mutant: order-model */
 extern int s (int k);

@@ -1,6 +1,6 @@
 /* An internal function with an external alias, which another unit's C calls (doc/core/SPEC.md §15.60): its values are asked for as an external function's are.
    A vector and a packed structure, which gcc and rustc pass in different places, were read from registers nobody wrote, with nothing said. Judged against
-   gcc's object of this file, its harness calling each by its alias (object-by-alias.main.c). Arbace's own, EPL-1.0. */
+   gcc's object of this file, its harness calling each by its alias (object-by-alias.main.c). Arbace's own. */
 /* c2r-switch: C2R_LEAVE */
 /* c2r-refused: the function own_vector, a vector by value */
 /* c2r-refused: the function own_weak, a vector by value */

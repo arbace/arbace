@@ -1,4 +1,4 @@
-/* object-inline89.c's second unit and hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-inline89.c's second unit and hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 int outside(int a) { return a + 1000; }
 int outside_called(int), inside(int), inside_called(int), again(int);

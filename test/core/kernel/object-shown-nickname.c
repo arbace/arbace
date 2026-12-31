@@ -1,4 +1,4 @@
-/* A function called by another name (doc/core/SPEC.md §15.55): a cobbler is known in the next street by a second name, which is an `alias` of the first, and `sunday` calls them by it, for a pair of boots. gcc 15.2 follows the name, inlines the call, knows the two and keeps the call (-O1, -O2, -Os). Every name of a function leads to its callers. `monday` calls by the first name for any number: that one goes. The mutant has nobody call by the second. Arbace's own, EPL-1.0. */
+/* A function called by another name (doc/core/SPEC.md §15.55): a cobbler is known in the next street by a second name, which is an `alias` of the first, and `sunday` calls them by it, for a pair of boots. gcc 15.2 follows the name, inlines the call, knows the two and keeps the call (-O1, -O2, -Os). Every name of a function leads to its callers. `monday` calls by the first name for any number: that one goes. The mutant has nobody call by the second. Arbace's own. */
 /* c2r-flags: -O2 -fno-strict-overflow */
 /* c2r-refused: mend: an assertion c2r cannot decide */
 /* c2r-printed: monday sunday */

@@ -1,4 +1,4 @@
-/* kpp-1226: a program whose types, macros and a function come by -include alone. Arbace's own, EPL-1.0. */
+/* kpp-1226: a program whose types, macros and a function come by -include alone. Arbace's own. */
 int printf(const char *, ...);
 int count = 4;
 int main(void)

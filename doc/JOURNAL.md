@@ -6184,3 +6184,90 @@ Two changes of arbace/kernel/c2r/sites.ae, which reads what gcc may know of a va
 - **Checked here:** the namespace compiled ahead of time by stage 0's c2j, `bin/core-kernel check`, and boxes as a native object for x86-64 and arm64, equal to gcc's in what it prints, its planted fault caught on both. Still to run: the planted faults of the 41 fixtures whose readings go
   through the new tables. The whole of c2r-objects isn't run again, as its prints are the same bytes.
 - **Vendored code:** none.
+
+## 2026-12-31 17:57 UTC: Ordinary C programs by the back end that builds our kernels, wrong values without a word cured in it, and the lines about the licence out of our own test files (next-build-0101)
+
+What the build of the night to 2027-01-01 holds, as one commit on f0c4f66406. Four commits below it belong to the final Rust print of Alpine's x86-64 configuration. b0cd468ad0 and 6bfa4c360f are the c2r that made it: 2,229 of 2,229 units, 2,224 by b0cd468ad0 and five by 6bfa4c360f, no function left in C. 24 other units printed by 6bfa4c360f have the same bytes. The other two are of the crate that all units share, and no print's key holds their files:
+
+- **5a8622ecb5, the crate's builder.** The crate of all 2,229 units showed three gaps that those of a few units had not. A function whose local has the name of an object that stands beside it in the crate, and one that names an object through a wrapper that only its unit has, stay in their units now; rustc had refused both. Two helpers of c2r's own runtime, udiv_u64 and urem_u32, exist in two texts, and the crate took the first it saw; now it takes the one most units have, and what names the other stays in its unit. rustc can't see the third; the comparison of the objects did, in 27 units.
+- **f0c4f66406, the comparison of the objects** (test/core/kernel/share). It took renumbered labels for other code in 171 units, named a pointer to an array's end by what stands behind it, and compared, of several sections with one name, the constants of the last alone. The last was a blind spot; with it cured the 2,229 pairs of before show no unit more. With both, all 2,229 units are the same over the crate as whole: 101,856 functions, none otherwise.
+
+### Programs by the kernels' back end
+
+- `native-obj --hosted` and `native-link` make ordinary programs, for x86-64 and arm64: floating values, variadic functions, setjmp and vfork, constructors, C's atomics, __int128, asm operands of floats; on x86-64 thread-local objects and programs that move themselves (--pie) too, and vectors of 16 bytes and fewer by value. arm64 refuses these three by name. Before, a program went by the node programs, about seven times slower in a shell's loops.
+- `bin/core-kernel native-build` compiles and links a C program by one command. This road is the standard for it since this commit (`native_road=objects`; the user, 2026-12-31). What it refuses by name is built by the node programs, and the command says so; any other fault ends the build.
+- `goto *` and tables of labels, on both machines. vfork on amd64 is the kernel's own, for busybox's mount reads what its child wrote; on arm64 it is a fork (the user, 2026-12-31).
+- `--place-small` puts small static functions in the place of their calls. It is off everywhere.
+
+### Kernels
+
+- Four hardening options of Alpine's kernel and two units it refused; `__builtin_dynamic_object_size`, sizes that only the running program knows, as gcc 15.2 gives them.
+- A kernel's build can keep each unit's object by the text it was compiled from. Off unless ARBACE_UNIT_STORE names a folder.
+- The back end does less work for the same bytes.
+
+### Wrong without a word, found while joining, and cured
+
+A reader who had written none of it ran small programs beside gcc 15.2. All but the last two are in the back end for objects or in what it alone asks.
+
+1. **What the compiler knows at a place of a function** (arbace/c/build.ae; in main since 5efdb20dd0, 2026-12-27). It remembered what a local holds and forgot it only at the writes it knew of. It missed a global or extern integer that a call, a store behind a pointer or an asm statement writes; what a type in a declaration writes; what a for's head, a condition or a statement expression writes; an initializer worked out again after its names were written. It also took an unsigned guard behind a signed conversion for a signed one, kept bits across a conversion to a signed type, compared literals past a NUL, and read `__real__ k = n` as a write of nothing. The result was a test left out, `g = 0; f (); if (g) ...` for one.
+   - **Tried first:** to add each missed write as it was found. After the third round there was a fourth, so the rule is turned round: what a statement writes is forgotten before it and again behind it, a form that nobody knows counts as writing all its names, a value is kept only as the finished number fixed at the write, and the walk checks itself in every object.
+   - It is asked only of functions that need it: where a call that a declaration makes an error is still alive, or `__builtin_constant_p` asks about a written name that a call gives. For all others the object has the same bytes with nonsense in the walk's place; the fixture flow-unasked holds that.
+   - **What was made with the old one:** our own kernel of 2026-12-29, 773 units: a search for the shapes named 52 places; 50 were tried with the compiler telling where the old answer and the right one part, two were read, none was wrong. In the first busybox made by this road two functions of 576 objects were wrong, init's wait after a stop and the shell's way out of a read at ^C. The Rust print never asks this walk. The kernel is made again with this compiler, and its objects are compared.
+2. Facts kept by a local's name, so that an inner local of the same name took the outer one's answer: how many bits a value has, and which constant pointer holds a vfork. The first is in main.
+3. `break NAME` and `continue NAME` (C2Y) left the innermost loop whatever the name was. They are refused by name on every road now.
+4. An object declared again after its initializer lost its value: `int a = 4; int a;`.
+5. Under -fcf-protection=branch a static constructor had no landing mark, nor had the place behind a call by a pointer that is setjmp's.
+6. Where `&` joins two widened operands, an order of evaluation taken in this build gave 0 for gcc's 1. Never in main.
+7. A static double initialized from a whole number past 2^24 was rounded through float in a program's object (in main since caacfe8307, 2026-12-26). musl's table for tgamma has such numbers.
+
+### C, on every road
+
+- Two initializers of one key, the common type of a conditional, orders of evaluation and lost initializers, each with a fixture beside gcc 15.2 and a planted fault.
+- C to Rust: random programs with a generator of their own; the printer asks less for the same text.
+
+### The rest
+
+- c2j lost a method's loop where a `recur` lay behind a form that it lifts; the two broken classes told in the entry of 2026-12-31 05:35 came from it. A build stops now at a class of ours that the verifier refuses. The first real build stopped at arbace.lang.XMLHandler, which is left out by design, for java.xml isn't in the world: the check had run over stand-ins alone. That class is let through by its name and that reason.
+- A program of Arbace's defines a package's classes at their first use, and its first collection comes at 256 MiB, so that a small program starts sooner.
+- The gate trims a Go cache outside the checkout only where `git config arbace.trimUserGoCache` is true. Three steps have a Go cache of their own, keys are narrower, and light builds run beside the checks.
+- tools/mac-first is a first test on a Mac: Arbace built there from the seed, a small program under Hypervisor.framework. On macOS 26.7.1, arm64, it passed whole on 2026-12-31.
+- samples/AsyncRerun alone may take 2.5 GiB of address space (the user, 2026-12-31).
+- As built, confirmed by the user on 2026-12-31: rustc's `-Zcrate-attr=recursion_limit="4096"` and `-Cmetadata=NAME` for the kernel's crates; vfork as told above; the trimming's switch; an undefined name refused by the link.
+
+### The licence line
+
+- The line "Arbace's own, EPL ..." is gone from the heads of our own test files, 1,841 files (the user, 2026-12-31): LICENSE.md alone states the project's licence. Notices that came with other people's files stay. Records that hold a digest of such a file were made again by their tools; 85 sums of test/core/kernel/a64-*.o.sums, which need gcc on arm64, were made on an arm64 host: only their `text` lines moved, 181 answers, none failed.
+
+### Test files that followed a source too closely
+
+- A reader who wrote none of them read test files beside the kernel's sources. Two functions new in this build followed kernel functions; they never reached main, and were written afresh by somebody who had seen neither the old ones nor the kernel's. In test/asm/x86m-pair, in main since before, parts of two.s and order.s follow too closely; a number of two.s is ours now, the rest is written afresh for the next build.
+
+### Known and left as it is
+
+- C to Rust looks up what an asm statement's operand names by name, among the function's parameters first: a block's own local with a parameter's name would be taken for the parameter's object. No unit of the final print meets it: all 2,229 texts were searched. Six functions name such an inner local as an operand of another kind, and their Rust, read one by one, has the inner local in each.
+- `__builtin_memset (a, -3.0, 8)`: a negative floating value as the byte, with a small constant size, fills with 0 on arm64, where C makes it an int first and gcc fills with 253. Wrong without a word, found on the day of this build; x86-64's code for it is right (read in the object, not run). A long double past 32767 as that byte, `70000.0L`, fills with 0 on x86-64 for gcc's 112, natively and in Rust, for x87 converts to 16 bits there (read, not run). The kernel has neither. The cures are in the next one.
+- Where the walk is asked, `__builtin_constant_p` of a local behind a parameter may be 0 where gcc -O2 says 1. Both are C's; a call that must not be there is then refused aloud.
+- Two of the final print's units make fewer run-time checks than the print before (kernel/cgroup/cgroup-v1, ipv4/fib_semantics), and acpi/processor_driver has a debug record more. The demo's pages name them.
+
+### Checked
+
+- arm64, by hand on an arm64 host: 17,995 generated functions with the walk asked of every one, and 6,052 with shadowed names and inlined helpers, with and without it: none wrong; the whole list of object fixtures, 525 answers, none failed.
+- x86-64, beside gcc 15.2: 23,499 generated functions with the walk asked of every one (constants known at a place 549, edges of blocks 7,117, guards 6,743, values held 9,090), none wrong, none refused; 2,800 random functions on few bits and shadowed locals, none wrong; 36 random programs, 30 as gcc and six in two units that are refused by name.
+- By hand, interpreted: the core's check (114 samples, 52 controls); the object fixtures on x86-64 in parts, on arm64 whole (139, beside clang) and i386 (13); the flow fixtures with all their planted faults; native-link-check, native-build-check, unit-stores and the light repository checks: no failure left. 47 changed namespaces compiled, none failed.
+- In 20 kernel units the walk was asked 40 times, 35 of them for an assertion still alive; all 20 objects were made.
+- On the build: the executables' key is a06bebed1e20a59ec56f, made in 2 h 3 min from the tree that this commit has but for the crate's two commits, this entry and the agenda, which the key leaves out. The essential gate runs at this commit, and its result has an entry of its own.
+- **Not run at this commit:** gate-reads-test and cgo-sample whole; judge_test.ae whole (its rows for this work ran); repr-c's checks (aarch64 has twelve more standard macros); the seeds 1 to 60 of native-diff and c2r-diff; c2r-objects with its planted faults; the samples of LLVM, Haskell and Scheme; run-check with AsyncRerun's new limit; arm64's fixtures hosted-vector, thunks, satchel, sizes-run, sizes-told and sizes-loud, which wait for a later branch. test/core/k2/c2r-tools.tsv doesn't hold the longest fixture's new counts, for only a whole run records it.
+
+## 2026-12-31 21:20 UTC: The gate over the build of the night: five red steps, four of them records that this build's own changes outdated
+
+The essential gate at the build's first commit had five red steps, none of them a fault of the build. Cured in the same commit, before it reached main; no file of the executables' key moved.
+
+- **core-kernel-cstruct-sample.** A bit-field's store writes the bytes that hold the field and no others now (test/c/run/bit-beside.c), so the sample's one such store is of a byte ("u8") where it was of four ("u32"): c-sample.nodes made again by `bin/ci nodes`,
+  c-sample.core by the raising, the one word in the two Go texts, c-sample.prog.go and c-sample-signal.prog.go, and in the units' text, c-sample-units.core (`bin/core-kernel units split`), which the third pass found. The unit that shows a refusal of the C printer (cstruct-unprinted.c) was printed: `cup cup, saucer;` is written as one declaration now. It has an attribute on the later declarator, which is refused as before.
+- **gate-tests-light, pyi-parts-test.** The executable lists xz's node program as a package of its own (arbace/clib/xz); the test's lists of what comes from the checkout have it too.
+- **reap.** Two new programs of C's run corpus, bit-beside.c and f128-tiny.c, had their record as interpreted but none compiled ahead of time: `bin/ci check --aot --corpus ci-run --record`, both pass. The matrix and the scores written again: C's eval 2,652 passes, its AOT 2,655, two more each.
+- **rv64i-go-essential, control go-11.** The planted fault (the restart check reads a7 after the call) must end the program by a hang or by status 2; this time it ended with status 4. That is Go's runtime faulting again while it prints the first fault
+  (runtime/panic.go, startpanic_m: "stack trace unavailable", exit 4), so the control did fail as it must. Status 4 is among its stated outcomes now. Nothing of rv64i changed in this build.
+- **core-native-template-meaning**, red in the second pass (the first had left it out): the templates of arm64 that turn a floating value into an integer in an object, new in this build, were in no list of what the check's cases don't reach. test/core/templates/arm64.edn names them,
+  with the run that does judge them (test/core/native-obj/a64/hosted-quads.c).
+- **Deferred, not failed:** 32 steps that the gate left out because less than its 25 GiB of the disk were free while java-compiled and diffcheck ran (16 and 24 GiB of their own). diffcheck was stopped by hand when 0.7 GiB were left. The second pass runs them, diffcheck alone at its end.

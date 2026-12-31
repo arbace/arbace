@@ -1,7 +1,7 @@
 /* An assertion whose own condition does something behind an object's size (doc/core/SPEC.md §15.55). `outer` stays in the shim for its attribute, and there `cell` is only declared: gcc knows no size and hands the Rust none, where in the whole unit it says 8, as c2r
    does. `sized` would then store in `v` where gcc's program never does: it is left to C by name whatever c2r reads of the size, and
    `cell` beside it, for in the shim gcc would store there too without it. `bounded` only reckons behind it and is printed, for `outer` too. Under the mutant `text-size` both are, and under `shim-acts` `cell` is, and the shim's `sized` stores. Judged with
-   object-sites-acts-size.main.c. Arbace's own, EPL-1.0. */
+   object-sites-acts-size.main.c. Arbace's own. */
 /* c2r-switch: C2R_LEAVE */
 /* c2r-refused: outer: its attribute zero_call_used_regs */
 /* c2r-refused: sized: an assertion c2r cannot decide: the condition of the call of past does something by an answer of __builtin_constant_p or an object's size */

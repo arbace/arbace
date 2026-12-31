@@ -18,7 +18,7 @@
    c2r-shim: __attribute__((alias("gbar")));
    c2r-shim: __attribute__((alias("grw")));
    c2r-shim: __attribute__((alias("gsz")));
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 
 static int gobj = 7;

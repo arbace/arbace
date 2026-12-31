@@ -1,4 +1,4 @@
-// Guarded functions that read the guard behind sp_el0. Our own, for guard-check (EPL-1.0).
+// Guarded functions that read the guard behind sp_el0. Our own, for guard-check.
 	.text
 	.globl one
 	.type one, %function

@@ -35,7 +35,7 @@
 (defmacro ^:private with-types [& body]
   `(binding [chk/*cx* (merge {:ldouble-size 16} *cfg*)] ~@body))
 
-(declare answered-here? never-arm? condition-here decided-here type-class place* build-nested goto-marks cparts cmake complex? seq-node temp-i frame-temp new-slot! var-size? vmem-of dyn-member dyn-copy ex-neg vec-type? vec-binary vec-unary held vec-build lane-node vec-shape open-array? object-va-arg object-va-start object-return object-params object-convention object-few)
+(declare hosted? object-fault? answered-here? never-arm? condition-here decided-here type-class place* build-nested goto-marks cparts cmake complex? seq-node temp-i frame-temp new-slot! var-size? vmem-of dyn-member dyn-copy ex-neg vec-type? vec-binary vec-unary held vec-build lane-node vec-shape open-array? object-va-arg object-va-start object-return float-return object-params object-convention object-few)
 
 (defn- refuse [cls & msg]
   (throw (ex-info (apply str msg) {:ci/refused cls})))
@@ -117,11 +117,13 @@
                       :else (str (if (:u t) "u" "s") n)))
       "i64")))
 
+(defn- quad-long? "Whether long double is _Float128's format on the machine (AArch64's), not the x87's." [] (= :binary128 (tgt/target :long-double)))
+
 (defn wty [t]
   (let [t (under t)]
     (case (:k t)
       :llong "s64" :ullong "u64" ; (where a word has 4 bytes: wide?)
-      :int128 "s128" :uint128 "u128" :float128 "q128" (:ldouble :float64x) "q80" :dec32 "d32" :dec64 "d64" (:dec128 :dec64x) "d128"
+      :int128 "s128" :uint128 "u128" :float128 "q128" (:ldouble :float64x) (if (quad-long?) "q128" "q80") :dec32 "d32" :dec64 "d64" (:dec128 :dec64x) "d128"
       :bitint (str (if (:u t) "u" "s") (:n t)))))
 
 (defn- f32? [t] (#{:float :float32} (:k (under t))))
@@ -573,7 +575,7 @@
   "A _Float128 (or long double: x87, when t is) constant's bits as wty q128's (q80's) hex text: its exact value (the checker's
   :ld, a BigDecimal), else v, rounded once."
   ^String [v ld & [t]]
-  (if (and t (#{:ldouble :float64x} (:k (under t))))
+  (if (and t (#{:ldouble :float64x} (:k (under t))) (not (quad-long?)))
     (let [^String h (q128-hex* v ld 64)]
       (str "0x" (.toString (x87-of (BigInteger. (subs h 2) 16)) 16)))
     (q128-hex* v ld 113)))
@@ -777,6 +779,65 @@
   [n]
   (let [[h a] n] (case h (f r32 r16 i2f w2f fbin) false fneg (may-signal? a) true)))
 
+(declare frame-alloc! native-call)
+(defn- wide-integer "The integer N, of no more than 128 bits, as an x87 value's 80 bits, or, QUAD, binary128's, in hexadecimal: to the nearest, a tie to the even one." [^BigInteger n quad]
+  (let [p (if quad 113 64) m (.abs n) k (.bitLength m) by (- k p)
+        ^BigInteger q (if (<= by 0) (.shiftLeft m (int (- by)))
+                          (let [q (.shiftRight m (int by)) c (.compareTo (.subtract m (.shiftLeft q (int by))) (.shiftLeft BigInteger/ONE (int (dec by))))] (if (or (pos? c) (and (zero? c) (.testBit q 0))) (.add q BigInteger/ONE) q)))
+        [q k] (if (= (inc p) (.bitLength q)) [(.shiftRight q 1) (inc k)] [q k]) top (.shiftLeft (BigInteger/valueOf (+ 16382 (long k) (if (neg? (.signum n)) 32768 0))) (if quad 112 64))]
+    (str "0x" (if (zero? k) "0" (.toString (.or top (if quad (.clearBit ^BigInteger q 112) ^BigInteger q)) 16)))))
+(defn- object-wide-conv
+  "__int128 to and from a double, a float and an x87 value in a program's object, where gcc calls libgcc: in place, for a program linked of our objects has no libgcc. nil: another
+  pair. To a double or a float: the number's upper 63 or 64 bits, the lowest set where a bit below was, are converted, rounded once by the machine, and scaled by a power of two
+  (fault wide-sticky: without that bit). To an x87 value: the halves, each exact, added. From one: by the machine where 64 bits hold it, else its digits moved; a number out of
+  range is undefined and gets some value. A constant is folded, one of binary128 too, which is libgcc's otherwise. Not ruled."
+  [x ft t]
+  (let [wide-float? (fn [t] (and (= :w (kind t)) (contains? #{"q80" "q128"} (wty t)))) i128 #{"s128" "u128"} [h _ digits] (:n x) known (when (and (= 'w h) (string? digits) (= :w (kind ft)) (i128 (wty ft))) (BigInteger. ^String digits)) u128? (fn [t] (and (= :w (kind t)) (= "u128" (wty t))))]
+    (when (and (hosted?) (or (and (= :w (kind ft)) (i128 (wty ft)) (or (and (= :f (kind t)) (not (f16? t))) (wide-float? t)))
+                             (and (= :w (kind t)) (i128 (wty t)) (or (and (= :f (kind ft)) (not (f16? ft))) (wide-float? ft)))))
+      (if-let [c (when (and (= :w (kind t)) (i128 (wty t))) (static-fix x t))] {:k :w :t t :n (list 'w (wty t) (str c))}
+      (if known ; (a constant)
+        (if (= :w (kind t)) {:k :w :t t :n (list 'w (wty t) (wide-integer known (= "q128" (wty t))))} {:k :f :t t :n (list 'f (fbits (if (f32? t) (double (.floatValue ^BigInteger known)) (.doubleValue ^BigInteger known))))})
+      (when-not (some #(and (= :w (kind %)) (= "q128" (wty %))) [ft t])
+      (let [off (frame-alloc! 16 16) m (list 'fp off) m8 (list 'fp (+ (long off) 8)) slot (fn [e] (let [s (temp-i)] [(list 'ei (list 'is s e)) (list 'il s)]))
+            b (fn [op a c] (list 'bin op "u64" a c)) i (fn [n] (list 'i n)) u (if (or (u128? ft) (u128? t)) "u64" "i64")]
+        (cond
+          (and (= :w (kind ft)) (i128 (wty ft)) (= :w (kind t)))
+          {:k :w :t t :n (list 'wseq [(list 'ew (list 'wst (wty ft) m (:n x)))]
+                               (list 'wbin "add" "q80" (list 'wbin "mul" "q80" (list 'i2w "q80" u (list 'ld u m8)) (list 'f2w "q80" (list 'f (fbits 1.8446744073709551616E19)))) (list 'i2w "q80" "u64" (list 'ld "u64" m))))}
+          (i128 (when (= :w (kind ft)) (wty ft)))
+          (let [lo (list 'ld "u64" m) hi (list 'ld u m8) signed? (= u "i64") turned (if signed? (b "xor" hi (list 'bin "shr" "i64" hi (i 63))) hi)
+                [s1 top] (slot turned)
+                ;; the places to go down: the number's own bits above its lower 64, and the sign's
+                [s2 down] (slot (list 'bin "add" "i64" (list 'if (list 'cmp "eq" "u64" top (i 0)) (i 0) (list 'bin "sub" "i64" (i 64) (:n (native-call "__builtin_clzll" [(list 'ai top)] chk/t-int)))) (i (if signed? 1 0))))
+                left (b "sub" (i 64) down)
+                [s3 w] (slot (list 'bin "or" "u64" (b "or" (b "shl" hi left) (b "shr" (b "shr" lo (b "sub" down (i 1))) (i 1)))
+                                   (if (object-fault? "wide-sticky") (i 0) (list 'cv "u64" (list 'cmp "ne" "u64" (b "shl" lo left) (i 0))))))
+                f32 (if (f32? t) 1 0) [mo scale] [(list 'ei (list 'st "u64" m (b "shl" (b "add" down (i 1023)) (i 52)))) (list 'fld "f64" m)]
+                fits (if signed? (list 'cmp "eq" "u64" hi (list 'bin "shr" "i64" lo (i 63))) (list 'cmp "eq" "u64" hi (i 0)))
+                scaled (list 'fseq [s1 s2 s3 mo] (list 'fbin "mul" 0 (list 'i2f u f32 w) scale))]
+            {:k :f :t t :n (list 'fseq [(list 'ew (list 'wst (wty ft) m (:n x)))] (list 'fif fits (list 'i2f u f32 lo) (if (f32? t) (list 'r32 scaled) scaled)))})
+          :else
+          (let [x87? (= :w (kind ft)) [bias digits] (if x87? [16383 63] [1023 52])
+                store (if x87? (list 'ew (list 'wst "q80" m (:n x))) (list 'ef (list 'fst "f64" m (snan-quieted (:n x)))))
+                raw (list 'ld "u64" m) sign-word (if x87? (list 'ld "u16" m8) (b "shr" raw (i 48)))
+                [s1 man] (slot (if x87? raw (b "or" (b "and" raw (i 0xfffffffffffff)) (i 0x10000000000000))))
+                [s2 neg] (slot (list 'cv "i64" (list 'cmp "ne" "u64" (b "and" sign-word (i 0x8000)) (i 0))))
+                [s3 power] (slot (list 'bin "sub" "i64" (if x87? (b "and" sign-word (i 0x7fff)) (b "and" (b "shr" sign-word (i 4)) (i 0x7ff))) (i (+ (long bias) (long digits)))))
+                [s4 lo] (slot (i 0)) [s5 hi] (slot (i 0)) set-to (fn [l e] (list 'ei (list 'is (second l) e)))
+                near (list 'cmp "lt" "i64" power (i (- 63 (long digits)))) far (list 'cmp "ge" "i64" power (i 64))
+                lo1 (if x87? (list 'w2i "i64" "q80" (list 'wld "q80" m)) (list 'f2i "i64" (list 'fld "f64" m)))]
+            {:k :w :t t
+             :n (list 'wseq [store s1 s2 s3
+                             (list 'ei (list 'if near
+                                             (list 'seq [(set-to lo lo1) (set-to hi (list 'bin "shr" "i64" lo (i 63)))] (i 0))
+                                             (list 'seq [(set-to lo (list 'if far (i 0) (b "shl" man power)))
+                                                         (set-to hi (list 'if far (b "shl" man (b "sub" power (i 64))) (b "shr" (b "shr" man (i 1)) (b "sub" (i 63) power))))
+                                                         (list 'ei (list 'if neg (list 'seq [(set-to hi (b "sub" (b "sub" (i 0) hi) (list 'cv "u64" (list 'cmp "ne" "u64" lo (i 0))))) (set-to lo (b "sub" (i 0) lo))] (i 0)) (i 0)))]
+                                                   (i 0))))
+                             (list 'ei (list 'st "u64" m lo)) (list 'ei (list 'st "u64" m8 hi))]
+                      (list 'wld (wty t) m))})))))))))
+
 (defn conv
   "The node x converted to type t."
   [x t]
@@ -812,10 +873,10 @@
                                      :else n)}
         [:i :w] {:k :w :t t :n (list 'i2w (wty t) (ity ft) n)}
         [:w :i] (if-some [c (static-fix x t)] {:k :i :t t :n (int-const c t)} {:k :i :t t :n (list 'w2i (ity t) (wty ft) n)})
-        [:w :w] {:k :w :t t :n (if (= (wty t) (wty ft)) n (list 'w2w (wty t) (wty ft) n))}
+        [:w :w] (or (object-wide-conv x ft t) {:k :w :t t :n (if (= (wty t) (wty ft)) n (list 'w2w (wty t) (wty ft) n))})
         ;; rounded once (queue 522): mode 0 double, 1 float, 2 _Float16
-        [:w :f] {:k :f :t t :n (list 'w2f (wty ft) (cond (f32? t) 1 (f16? t) 2 :else 0) n)}
-        [:f :w] {:k :w :t t :n (list 'f2w (wty t) (snan-quieted n))}
+        [:w :f] (or (object-wide-conv x ft t) {:k :f :t t :n (list 'w2f (wty ft) (cond (f32? t) 1 (f16? t) 2 :else 0) n)})
+        [:f :w] (or (object-wide-conv x ft t) {:k :w :t t :n (list 'f2w (wty t) (snan-quieted n))})
         ;; a vector cast to a vector or a scalar of its size, or a scalar to a vector: its bits (GNU's rule)
         [:m :m] (assoc x :t t)
         [:m :i] (if (vec-type? ft)
@@ -1222,7 +1283,7 @@
   [{:keys [k n]}]
   (case k :i (list 'ei n) :f (list 'ef n) :w (list 'ew n) :m (list 'ei (or (volatile-stored n) n)) :v n))
 
-(declare ex place frame-temp names-volatile? volatile-copy asm-copy)
+(declare ex place frame-temp names-volatile? volatile-copy asm-copy size-stored)
 
 (defn- whole-mode
   "How gcc 15.2 for x86-64 reads a whole object of type t, its machine mode as far as unread-volatile asks: :blk by none (its
@@ -1432,7 +1493,7 @@
   [e t init]
   (static-idx [:local (:id e)] (+ (size-of t) (flex-extra t init)) (obj-align e t (static-kind e))
               (let [c (contains? (chk/quals t) :const)]
-                (if (and (:thread_local (:m e)) (not c)) :tls c))
+                (if (and (:thread_local (:m e)) (or *object* (not c))) :tls c)) ; (an object's constant one too: another unit reaches it as a thread's)
               ;; a labelled one its label's, whichever function names it first
               (or (chk/asm-label (:m e)) (second (anon-static :local (:name e))))
               ;; an object's back end writes any name (krev-1226: `static int seen S(".data..percpu")` stood in .bss)
@@ -1817,9 +1878,13 @@
     (when (or bits (not= :i (kind t))) (refuse :by-design "an object of the type " (chk/tstr t) (when bits ", a bit-field,") " read or written whole in a segment"))
     (subs (name g) 4)))
 
+(def ^:private null-bytes? "The planted fault null-bytes." (= "null-bytes" (System/getenv "CI_FAULT")))
 (defn- place-load [{:keys [mode k a t bits bitoff unit] :as pl}]
   (cond
     (:cv pl) {:k :i :t t :n (const-node (:cv pl) t)}
+    ;; C23's nullptr_t has one value, whatever bytes the object holds (a union's, memset's): read for its effect. null-bytes (CI_FAULT): the bytes
+    (and (= :nullptr (:k (under t))) (not null-bytes?))
+    {:k :i :t t :n (list 'seq [(list 'ei (:n (place-load (assoc pl :t (reduce chk/qual (chk/ptr chk/t-void) (chk/quals t))))))] '(i 0))}
     (segment pl)
     {:k :i :t t :n (list 'call (machine-call {:segment (segment pl) :load (ity t)}) [(list 'ai a)])}
     (:pieces pl) {:k :i :t t :n (pieces-load pl (volatile-place? pl))}
@@ -2276,7 +2341,7 @@
                                   (when (and (nil? (:id e)) (= :n (:linkage e)))
                                     (some-> (get (:param-names @*f*) nm) local-of))))]
             (cond
-              (and *object* (:thread_local (:m e))) (refuse :by-design "the thread-local object " nm " in an object") ; (its symbol was read as a plain address)
+              (and *object* (:thread_local (:m e)) (or (aapcs?) (not (:hosted @*object*)))) (refuse :by-design "the thread-local object " nm " in an object") ; (its symbol was read as a plain address)
               loc (case (:loc loc)
                     :slot-i {:mode :slot-i :k (:k loc) :t t}
                     :slot-f {:mode :slot-f :k (:k loc) :t t}
@@ -2285,6 +2350,8 @@
                     :vla {:mode :mem :a (list 'il (:slot loc)) :t t})
               (and *object* (:register (:m e)) (:c/asm-label (:m e))) {:mode :register :t t :e e}
               (#{:x :i} (:linkage e)) (do (sym-attr! e)
+                                          ;; (the back end reaches one by the thread's pointer, another unit's too)
+                                          (when (and *object* (:thread_local (:m e))) (swap! *object* update :tls (fnil conj #{}) (global-key e)))
                                           {:mode :mem :t t
                                            ;; the symbol an asm label gives a block's static object of the unit: that object
                                            :a (list 'g (if-let [[_ nm init] (get-in *u* [:syms :block (sym-name e)])]
@@ -2333,15 +2400,19 @@
       (string? f) {:mode :mem :t t :a (:n (ex f))}
       :else (refuse :forms "not a place: " (pr-str f)))))
 
-;; A bit-field's access in an object (*object*, knative-1226). C's memory location (6.2.6.1, 3.17) is the run of adjacent bit-fields, not the
+;; A bit-field's access (an object's, knative-1226; a program's of ci's too, small-c-1231: an executable's threads lost stores beside a field). C's memory location (6.2.6.1, 3.17) is the run of adjacent bit-fields, not the
 ;; declared type's unit: `struct { u32 a : 5, b : 3; u8 f; }`, a store of `a` read and wrote f too, which another processor may be storing, and
 ;; in a packed structure the unit went past the object (krev-1226). So an access lies in its run's own bytes: the declared unit where all of
 ;; it is the run's, else the narrowest window of 1, 2, 4 or 8 bytes over the field, else (a field of 24 bits before a byte) several.
+;; A program keeps the declared unit over the run's padding too, so that only a unit with another member in it, or past the object, changes.
 
+
+(defn- behind-fault? "The planted fault behind-zero: the padding of a run of bit-fields ends at the next member that is none, past a `:0` and the fields behind it."
+  [] (if *object* (object-fault? "behind-zero") (= "behind-zero" (System/getenv "CI_WORDS_MUTANT"))))
 
 (defn- bit-run
   "The bytes [LO HI] of the run of bit-fields the member mm of the record type rt stands in, from mm's :off, and the byte where its padding ends
-  (the next member, or the record's end); a union's field is a run of its own. nil: not found, no record."
+  (the next member of another run or none, or the record's end); a union's field is a run of its own. nil: not found, no record."
   [rt mm]
   (let [at (+ (* 8 (long (:off mm))) (long (or (:bitoff mm) 0)))
         start (fn [m] (+ (* 8 (long (:off m))) (long (or (:bitoff m) 0))))]
@@ -2353,10 +2424,12 @@
                             end (fn [m] (+ (long (start m)) (long (:bits m))))
                             [a z] (if (= :union (:k t)) [i i]
                                       [(loop [j (long i)] (if (field? (dec j)) (recur (dec j)) j)) (loop [j (long i)] (if (field? (inc j)) (recur (inc j)) j))])
-                            next-m (when-not (= :union (:k t)) (first (remove :bits (subvec ms (inc (long z))))))
+                            ;; (a `:0` ends the run, and what stands behind it is a location of its own, a bit-field too: C11 3.14)
+                            next-m (when-not (= :union (:k t))
+                                     (first (remove (if (behind-fault?) :bits #(and (:bits %) (zero? (long (:bits %))))) (subvec ms (inc (long z))))))
                             o (- off (long (:off mm)))]
                         [(+ o (quot (long (start (nth ms a))) 8)) (+ o (quot (+ (long (end (nth ms z))) 7) 8))
-                         (if next-m (+ o (long (:off next-m))) (- size (long (:off mm))))]))
+                         (if next-m (+ o (quot (long (start next-m)) 8)) (- size (long (:off mm))))]))
                     (some (fn [m] (when (and (nil? (:name m)) (nil? (:bits m)) (number? (:off m)) (#{:struct :union} (:k (under (:t m)))))
                                     (in (:t m) (+ off (long (:off m))))))
                           ms))))]
@@ -2369,7 +2442,7 @@
   (let [bit (long bit) bits (long bits) usize (long usize) lo (quot bit 8) hi (quot (+ bit bits 7) 8)
         [rlo rhi pad] (or run [lo hi hi]) rlo (long rlo) rhi (long (if volatile (max (long rhi) (long pad)) rhi))
         in? (fn [^long a ^long n] (and (<= rlo a lo) (<= hi (+ a n) rhi)))]
-    (or (when (or (in? 0 usize) (object-fault? "whole-unit")) [[0 usize]])
+    (or (when (or (in? 0 usize) (if *object* (object-fault? "whole-unit") (= "bitunit" (System/getenv "CI_WORDS_MUTANT")))) [[0 usize]])
         (first (for [aligned [true false] n (if (word32?) [1 2 4] [1 2 4 8]) a (range lo (- lo (long n)) -1) :when (and (in? a n) (or (not aligned) (zero? (mod (long a) (long n)))))] [[a n]]))
         (loop [a lo out []]
           (if (= a hi) out
@@ -2382,7 +2455,7 @@
   the piece's place in the field's value."
   [pl mm usize run]
   (let [bit (long (or (:bitoff mm) 0)) bits (long (:bits mm)) at (fn [a by] (if (zero? (long by)) a (list 'adds a '(i 1) (long by))))
-        ws (bit-windows bit bits usize run (contains? (chk/quals (:t pl)) :volatile))]
+        ws (bit-windows bit bits usize run (or (nil? *object*) (contains? (chk/quals (:t pl)) :volatile)))]
     (if (= 1 (count ws))
       (let [[a n] (first ws)] (assoc pl :a (at (:a pl) a) :bitoff (- bit (* 8 (long a))) :unit (window-units n)))
       (assoc pl :pieces (vec (for [[a n] ws :let [w0 (* 8 (long a)) from (max bit w0) to (min (+ bit bits) (+ w0 (* 8 (long n))))]]
@@ -2429,7 +2502,7 @@
         (let [pl {:mode :mem :a a2 :t (if (contains? (chk/quals t) :volatile) (chk/qual (:t mm) :volatile) (:t mm)) :bits (:bits mm) :bitoff boff2
                   :unit (case (long unit-size) 1 "u8" 2 "u16" 4 "u32" "u64")}]
           ;; (a static object's image is written before any program runs, by bytes: obj.ae's run-init!; a wide type's bits are read by bytes too)
-          (if (and *object* (not *static-init*) (number? (:off mm)) (not= :w (kind (:t pl)))) (bit-pieces pl mm usize (bit-run rt mm)) pl)))
+          (if (and (not *static-init*) (number? (:off mm)) (not= :w (kind (:t pl)))) (bit-pieces pl mm usize (bit-run rt mm)) pl)))
       {:mode :mem :a a :t t})))
 
 ;; arrow paths: (-> p a b) is p->a then .b
@@ -3564,7 +3637,12 @@
                     (:v :m) (let [k (when (= :m (kind t)) (:v (or (lit-res c) (ex-res c))))]
                               ;; (one of a constant is the arm it chooses: a call reads that object itself, held-late)
                               (if (and (number? k) (not (effects? c)) (not (answered-here? c))) (conv (ex (if (zero? k) b a)) t) (if-node cv (conv (ex a) t) (conv (ex b) t) t)))
-                    (if-node cv (conv (ex-as a :i) t) (conv (ex-as b :i) t) t)))
+                    ;; (an object's, decided by what is known here with one part of the condition still to do: that part, then the way that is taken alone, as a statement's
+                    ;; are; the other may call what is defined nowhere)
+                    (if (and (map? v) (>= 1 (count (:parts v))) (not (object-fault? "value-dead")))
+                      (let [taken (fn [] (conv (ex-as (if (= 0 (:v v)) b a) :i) t))]
+                        (if-let [p (first (:parts v))] (let [first-of (for-effect p)] (seq-node [first-of] (taken))) (taken)))
+                      (if-node cv (conv (ex-as a :i) t) (conv (ex-as b :i) t) t))))
                 (let [[a b] args
                       x (ex a)]
                   (if (and (= :i (:k x)) (= :i (kind t)))
@@ -3573,7 +3651,7 @@
                     (let [[es v] (held x)]
                       (seq-node es (if-node (truth v) (conv v t) (conv (ex b) t) t))))))
             comma (let [es (mapv for-effect (butlast args))] (seq-node es (ex (last args))))
-            set! (assign f)
+            set! (size-stored f (assign f))
             aset (let [[a i v] args
                        ra (res-of a) ri (res-of i)
                        ta (chk/decay (unq (:t ra))) ti (chk/decay (unq (:t ri)))
@@ -3581,9 +3659,9 @@
                        etq (cond (vec-type? ta) (unq (:of ta)) (vec-type? ti) (unq (:of ti)) :else (:to (if (ptr? ta) ta ti)))
                        et (unq etq)
                        o (assign-order (list 'aget a i) etq v)]
-                   (assoc (if o
-                            (store-split o #(aget-place a i etq) nil etq v)
-                            (let [pl (aget-place a i etq)] (place-store pl (conv (ex v) et)))) :t et))
+                   (size-stored f (assoc (if o
+                                           (store-split o #(aget-place a i etq) nil etq v)
+                                           (let [pl (aget-place a i etq)] (place-store pl (conv (ex v) et)))) :t et)))
             (inc! dec! pre-inc! pre-dec!) (incdec f)
             aget (let [pl (place f)
                        x (place-load pl)]
@@ -3781,6 +3859,12 @@
   functions a kernel has. Any other __builtin_X keeps its name there: its body is written in its place, or the back end refuses it by that name;
   a call of X would ask a function that nobody defines (__builtin_ffs)."
   #{"memcpy" "memmove" "memset" "memcmp" "strlen" "strcmp" "strncmp" "strcpy" "strncpy" "strcat" "strchr" "strrchr" "strstr" "strnlen"})
+
+(def hosted-calls
+  "What a program's object (:hosted) calls by its library's name for a __builtin_X beside object-calls: gcc 15.2's builtins of functions that C's library has (gcc/builtins.def)
+  and that are no more than a call here. What gcc writes in place (fabs, isnan) isn't among them: bits-call."
+  (into (set (str/split "abort calloc exit _exit free malloc realloc printf fprintf sprintf snprintf vprintf vfprintf vsprintf vsnprintf scanf fscanf sscanf puts putchar fputs fputc fwrite memchr stpcpy stpncpy strcasecmp strcspn strdup strncasecmp strncat strndup strpbrk strspn mempcpy isalnum isalpha isblank iscntrl isgraph islower isprint ispunct isspace isupper isxdigit tolower toupper" #" "))
+        (for [n (str/split "acos acosh asin asinh atan atan2 atanh cbrt ceil cos cosh erf erfc exp exp10 exp2 expm1 fdim floor fma fmax fmin fmod frexp hypot ilogb ldexp lgamma llrint llround log log10 log1p log2 logb lrint lround modf nearbyint nextafter nexttoward pow remainder remquo rint round scalbln scalbn sin sincos sinh sqrt tan tanh tgamma trunc cabs cexp clog conj cpow creal csqrt cimag carg" #" ") x ["" "f" "l"]] (str n x))))
 
 (def builtin-natives
   ;; builtins whose meaning is the machine's: natives of tools' natives table (go/arbace/ci/builtins.ae)
@@ -4343,39 +4427,210 @@
         (when (and v (not (and param (#{0 1} ty))))
           (max 0 (long v)))))))
 
-(declare expect-fate left-first?)
+(declare expect-fate left-first? object-fault?)
 
 (def ^:dynamic *asm-env* "The constants a copy of an inline function has for its parameters (object-asm), {ENTRY-ID CONSTANT}, and the bytes behind its
   pointers, {[:os I TYPE] BYTES}." nil)
 
+(defn- size-table "What the table K of *object*'s :sizes, an analysis of the whole unit (arbace.kernel.c2r.sites, SPEC.md §15.56, §15.83; native/obj.ae's sizes-of), has for the form F." [k f]
+  (when-let [m (k (:sizes (some-> *object* deref)))] (.get ^java.util.IdentityHashMap m f)))
 (defn- size-answer
-  "What *object*'s :sizes, an analysis of the whole unit (arbace.kernel.c2r.sites, SPEC.md §15.56), says of the call F: of __builtin_object_size's a
-  number, or [I TYPE], the bytes behind the parameter I of the function it stands in, or [I TYPE D], those D bytes further on; of a call of a function that asks its parameters', {[I TYPE] ANSWER}."
-  [f] (when-let [m (:sizes (some-> *object* deref))] (.get ^java.util.IdentityHashMap m f)))
-(defn- unknown-size "gcc's answer for an object nobody knows, by __builtin_object_size's type." [ty] (if (#{0 1} (long ty)) -1 0))
-(defn- said-size "The number of the answer A here: its own, or what the copy being built knows of its parameter; nil where there is no answer." [a]
+  "What the analysis says of the call F: of __builtin_object_size's a number, or [I TYPE], the bytes behind the parameter I of the function it stands in, or [I TYPE D], those D bytes further on,
+  or [I TYPE D S], of a part of S bytes there, or [:run E], known only when the program runs (run-size); of a call of a function that asks its parameters', {[I TYPE] ANSWER}. The types 4 and 5 are
+  0's and 1's of a pointer whose size the running program knows, all the bytes of its block or part, 8 and 9 how many of them stand before the pointer."
+  [f] (size-table :answers f))
+(defn- unknown-size "The answer for an object nobody knows, by its type: gcc's for __builtin_object_size's, and that none stand before the pointer." [ty] (if (#{0 1 4 5} (long ty)) -1 0))
+
+;; A size that the running program alone knows (SPEC.md §15.83; c2r.ae's left-e and size-notes are the same formulas as Rust): beside a pointer that is asked about stand two values in slots of
+;; the function, its block's bytes and where the block begins, written after each store into it; the answer is the block's bytes less the way from there to the address asked about. Nodes of u64.
+(def ^:private no-size '(i -1))
+(defn- size-op [op a b] (list 'bin op "u64" a b))
+(defn- size-let "F of a node that has N's value, read as often as it likes." [n f]
+  (if (contains? '#{i il} (first n)) (f n) (let [s (temp-i)] (list 'seq [(list 'ei (list 'is s n))] (f (list 'il s))))))
+(defn- size-less "A less B, 0 where that is less than none." [a b] (if (= b '(i 0)) a (size-let a (fn [a] (size-let b (fn [b] (list 'if (list 'cmp "lt" "u64" a b) '(i 0) (size-op "sub" a b))))))))
+(defn- size-min [a b] (size-let a (fn [a] (size-let b (fn [b] (list 'if (list 'cmp "lt" "u64" a b) a b))))))
+(defn- no-size? [n] (list 'cmp "eq" "u64" n no-size))
+(defn- before? "Whether the way N goes back." [n] (list 'cmp "lt" "i64" n '(i 0)))
+(defn- pair-slot "The slot of the bytes (W) or the start (B) of the pair K's block, one of the function's." [which k]
+  (or (get-in @*f* [:size-pairs k ({:w 0 :b 1} which)]) (refuse :builder "a size kept beside a pointer of another function")))
+(defn- pair-at [which k] (list 'il (pair-slot which k)))
+(defn- once-more
+  "The value V of the analysis reckoned again where the program stands: the node of its form, or what C does to one without a word (a load, an array's decay, a conversion)."
+  [v]
+  (let [[how x t] ((:value (:sizes @*object*)) v)
+        plain (fn [n] (if (= :array (:k (unq (:t n)))) (assoc n :k :i :t (chk/decay (unq (:t n)))) n))]
+    (case how
+      (:value :place) (plain (ex x))
+      :load (once-more x)
+      :conv (conv (once-more x) t)
+      (refuse :by-design "a size only the running program knows, of an address that this back end does not reckon again"))))
+(defn- address-again "The address V, or the place V, as a word." [v]
+  (let [[how x] ((:value (:sizes @*object*)) v)]
+    (if (= :place how)
+      (let [pl (place x)] (if (and (= :mem (:mode pl)) (:a pl) (not (:bits pl)) (not (segment pl))) (:a pl) (refuse :by-design "a size only the running program knows, of a place with no address")))
+      (let [{:keys [k n]} (once-more v)] (if (contains? #{:i :m} k) n (refuse :by-design "a size only the running program knows, of no address"))))))
+(defn- way "The bytes from the address Y to the address V." [y v] (size-op "sub" (address-again v) (address-again y)))
+(defn- left-at "What is left at the address AT of a block of W bytes from B on; PART?: of a part, before whose start nothing is known." [w b at part?]
+  (if (object-fault? "size-offset") w
+      (size-let w (fn [w] (size-let (size-op "sub" at b) (fn [d] (list 'if (if (and part? (not (object-fault? "size-front"))) (list 'or (no-size? w) (before? d)) (no-size? w)) no-size (size-less w d))))))))
+(defn- counted-size
+  "The bytes of the array at the address AT by its counter (sites' counter), read where it stands: none of a negative one."
+  [{:keys [at from kind each bits]} a]
+  (when bits (refuse :by-design "a size only the running program knows, by a counter that is a bit-field"))
+  (let [[n sg] (if (vector? kind) kind [8 false]) off (- (long from) (long at)) x (list 'ld (str (if sg "i" "u") n) (if (zero? off) a (list 'adds a (list 'i off) 1)))]
+    (size-op "mul" (if sg (size-let x (fn [x] (list 'if (before? x) '(i 0) x))) x) (list 'i (if (object-fault? "size-counted") (inc (long each)) each)))))
+(defn- os-param "What the function's parameter I has of the type TY, by the copy being built: a number, or the node of the parameter more that hands it." [i ty]
+  (let [n (get *asm-env* [:os i ty] (unknown-size ty))] (if (= :run n) (list 'il (or (get-in @*f* [:size-params [i ty]]) (refuse :builder "a size handed to another function"))) n)))
+(defn- size-node [n] (if (integer? n) (list 'i n) n))
+(defn- run-size
+  "The node of what the running program knows of a pointer's size, E of the analysis: [:left K V _ M] what is left at V of the pair K's block, [:less N Y V BACK M] N less BACK and the bytes from Y to V, M 1 and 2 those of a part or a block
+  before whose start nothing is known, 4 one where nothing is left there; [:counted COUNTER Y V M]; [:lack N Y V K] a part of N bytes from Y on whose block, the pair K's, may end in it: as many bytes in front of it are in it as the block lacks;
+  [:least A B], [:if X A B], [:known K A B] A where the pair K has a block, [:or-none E] 0 for the unknown; [:size E] all the bytes of E's block or part and [:back E] how many of them stand before its address, what a call hands on."
+  [e]
+  (let [[h a b c d m] e part? (contains? #{1 2} (case h :left d :counted d m)) num (fn [n] (list 'i n))
+        less (fn [n y v back part?] (cond (= y v) (size-less n (num back)) part? (left-at n (address-again y) (address-again v) true) :else (left-at n (if (zero? (long back)) (address-again y) (size-op "sub" (address-again y) (num back))) (address-again v) false)))
+        back-of (fn [[h _ y v back :as a]]
+                  (case h :left (size-op "sub" (address-again y) (pair-at :b (nth a 1)))
+                        :less (if (= y v) (num back) (size-op "add" (way y v) (num back)))
+                        :counted (if (= y v) (num 0) (way y v))))
+        ;; (an address the running program's step led to in front of a part: nothing is left there and nothing stands before it)
+        none? (fn [[h _ y v :as a]] (and (= 4 (nth a (case h :less 5 4) nil)) (not (and (not= :left h) (= y v))) (not (object-fault? "size-ahead"))))
+        ahead (fn [a n] (if (none? a) (size-let n (fn [n] (list 'if (list 'and (list 'lnot (no-size? n)) (before? (back-of a))) '(i 0) n))) n))
+        either (fn [f] (let [[h x p q] a] (run-size [h x [f p] [f q]])))]
+    (case h
+      :left (if c (refuse :by-design "a size read late") (left-at (pair-at :w a) (pair-at :b a) (address-again b) part?))
+      :less (less (num a) b c d part?)
+      :counted (less (counted-size a (address-again b)) b c 0 part?)
+      :lack (size-less (num a) (size-op "add" (way b c) (size-op "sub" (num a) (size-min (left-at (pair-at :w d) (pair-at :b d) (address-again b) false) (num a)))))
+      :if (list 'if (truth (once-more a)) (run-size b) (run-size c))
+      :known (list 'if (no-size? (pair-at :w a)) (run-size c) (run-size b))
+      :least (if (object-fault? "size-least") (run-size b) (size-min (run-size a) (run-size b)))
+      :or-none (size-let (run-size a) (fn [n] (list 'if (no-size? n) '(i 0) n)))
+      :size (case (first a)
+              (:if :known) (either :size)
+              :left (ahead a (pair-at :w (nth a 1))) :less (ahead a (num (nth a 1))) :counted (ahead a (counted-size (nth a 1) (address-again (nth a 2))))
+              (run-size a))
+      :back (case (if (object-fault? "size-back") nil (first a))
+              (:if :known) (either :back)
+              (:left :less :counted) (if (none? a) (size-let (back-of a) (fn [n] (list 'if (before? n) '(i 0) n))) (back-of a))
+              '(i 0)))))
+(defn- running-size [e] (when (word32?) (refuse :by-design "a size only the running program knows, where a word has 32 bits")) (run-size e))
+(defn- said-size
+  "The answer A here: a number, the analysis's own or by what the copy being built knows of its parameter, or the node of one that the running program alone knows; nil where there is no answer." [a]
   (cond (integer? a) (let [n (biginteger a)] (long (if (>= n 9223372036854775808) (- n 18446744073709551616) n)))
-        (vector? a) (let [[i ty at] a u (unknown-size ty) n (get *asm-env* [:os i ty] u)]
-                      ;; (unsigned, as gcc's: the unknown stays it)
-                      (if (or (nil? at) (= n u)) n (max 0 (- (long n) (long at)))))))
+        (and (vector? a) (= :run (first a))) (running-size (second a))
+        (vector? a) (let [[i ty at cap] a u (unknown-size ty) n (os-param i ty)
+                          cap (when-not (object-fault? "sizes-whole") cap)]
+                      ;; (of a part of CAP bytes there no more than those, and those where the rest isn't known: c2r's os-arg)
+                      (if (integer? n)
+                        (let [rest (if (or (nil? at) (= n u)) n (max 0 (- (long n) (long at))))] ; (unsigned, as gcc's: the unknown stays it)
+                          (cond (nil? cap) rest (= -1 (long rest)) (long cap) :else (min (long rest) (long cap))))
+                        (let [rest (if (nil? at) n (size-less n (list 'i at)))]
+                          (cond cap (list 'if (no-size? n) (list 'i cap) (size-min rest (list 'i cap)))
+                                (or (nil? at) (zero? (long u))) rest
+                                :else (list 'if (no-size? n) n rest)))))))
 (defn- asked-size
   "__builtin_object_size's value where the analysis of the unit says it; nil for the builder's own answer."
   [f nm t]
   (when (contains? #{"__builtin_object_size" "__builtin_dynamic_object_size"} nm)
-    (when-let [n (said-size (size-answer f))] {:k :i :t t :n (list 'i n)})))
+    (when-let [n (said-size (size-answer f))] {:k :i :t t :n (size-node n)})))
+
+(defn- size-notes
+  "The effects after a store that keep the sizes beside the pointer stored, NOTES of the analysis ([K NOTE] each, sites' notes-of); SELF the node of the pointer, read back."
+  [notes self]
+  (when (word32?) (refuse :by-design "a size only the running program knows, where a word has 32 bits"))
+  (let [keep (fn [which k n] (list 'ei (list 'is (pair-slot which k) n))) num (fn [n] (list 'i n))
+        within (fn [[_ n j y]] (size-min (left-at (pair-at :w j) (pair-at :b j) (if y (address-again y) (self)) false) (num n)))
+        cap (fn [j] (let [[s done?] (get-in @*f* [:size-caps j])] (if done? (list 'il s) (refuse :builder "a size of a call's argument that was not kept"))))
+        sum (fn sum [e] (cond (number? e) (num e)
+                              (= :sum (first e)) (reduce #(size-op "add" %1 %2) (map (fn [p] (reduce #(size-op "mul" %1 %2) (map sum p))) (rest e)))
+                              :else (cap (second e))))
+        note (fn note [[k [h a b c]]]
+               (case h
+                 :copy [(keep :w k (pair-at :w a)) (keep :b k (pair-at :b a))]
+                 :none [(keep :w k no-size)]
+                 :if [(list 'ei (list 'if (truth (once-more a)) (list 'seq (note [k b]) '(i 0)) (list 'seq (note [k c]) '(i 0))))]
+                 :set (let [short? (and (= :part (first a)) (nth a 4 nil)) back (long (last b)) at (if (= :self (first b)) (self) (address-again (second b)))]
+                        [(keep :w k (case (first a)
+                                      :n (num (second a))
+                                      (:caps :caps-told) (let [n (reduce #(size-op "mul" %1 %2) (map sum (rest a)))] (if (= :caps-told (first a)) (size-let n (fn [n] (list 'if (no-size? n) '(i -2) n))) n))
+                                      ;; (one that may end behind its block is all of the part, that begins as many bytes earlier as the block lacks)
+                                      :part (if short? (num (second a)) (within a))
+                                      :counted (counted-size (nth a 1) (address-again (nth a 2)))
+                                      ;; (one of the members at the places OFF of what Y points to, N bytes each, by how far the pointer stored is from Y; a null pointer is none of them)
+                                      :members (let [[_ y parts] a] (size-let (size-op "sub" (self) (address-again y)) (fn [off] (reduce (fn [e [o n]] (list 'if (list 'cmp "eq" "u64" off (num o)) (num n) e)) no-size (reverse parts)))))
+                                      :counted-by (counted-size (nth a 1) (self))))
+                         (keep :b k (cond short? (size-op "sub" at (size-op "sub" (num (second a)) (within a))) (zero? back) at :else (size-op "sub" at (num back))))])))]
+    (when-not (object-fault? "size-stale") (vec (mapcat note notes)))))
+(defn- size-stored "The store X that the form F asks, with the sizes kept beside the pointer it stores." [f x]
+  (if-let [[p notes] (size-table :notes f)]
+    (let [s (temp-i)] (when-not (= :i (:k x)) (refuse :builder "sizes beside no pointer"))
+      (assoc x :n (list 'seq (into [(list 'ei (list 'is s (:n x)))] (size-notes notes #(:n (once-more p)))) (list 'il s))))
+    x))
+(defn- size-caught "The nodes ARGNS of the call F's arguments, of the types TS, those that say its block's size kept as they are given." [f argns ts]
+  (reduce (fn [argns [i j]]
+            (let [[h n] (nth argns i) s (temp-i)]
+              (when-not (= 'ai h) (refuse :builder "a size that is no word"))
+              (swap! *f* assoc-in [:size-caps j 1] true)
+              (assoc argns i (list 'ai (list 'seq [(list 'ei (list 'is s n)) (list 'ei (list 'is (get-in @*f* [:size-caps j 0]) (:n (conv {:k :i :t (nth ts i) :n (list 'il s)} chk/t-ulong))))] (list 'il s))))))
+          argns (size-table :caps f)))
+(defn- size-heads
+  "The first effects of the function E with the parameters PS, which keeps sizes beside its pointers: the pairs' slots with nothing known, a parameter's own pair what its call hands."
+  [e ps]
+  (when-let [{:keys [pairs caps]} (when *object* (get (:heads (:sizes @*object*)) (:name e)))]
+    (when (word32?) (refuse :by-design "a size only the running program knows, where a word has 32 bits"))
+    (swap! *f* assoc :size-pairs (vec (repeatedly (count pairs) #(vector (temp-i) (temp-i)))) :size-caps (vec (repeatedly caps #(vector (temp-i) false))))
+    (vec (mapcat (fn [k [_ _ i ty :as h]]
+                   (let [self (when h (let [loc (local-of (ex-res (nth ps i)))] (case (:loc loc) :slot-i (list 'il (:k loc)) :mem (list 'ld "u64" (mem-loc-addr loc)) (refuse :builder "a parameter's place"))))]
+                     [(list 'ei (list 'is (pair-slot :w k) (if h (size-node (os-param i ty)) no-size)))
+                      (list 'ei (list 'is (pair-slot :b k) (if h (size-op "sub" self (size-node (os-param i (+ 4 (long ty))))) '(i 0))))]))
+                 (range) pairs))))
+
+(defn- bits-call
+  "The builtins of a float's or a double's bits in a program's object, in place as gcc has them: the sign's and the classes'; nil: none of them, or of another type. The operand is
+  read as an integer of its own size, so nothing is raised for a signaling NaN and a float's smallest numbers are what they are as a float. Fault bits-double: they aren't."
+  [nm args t]
+  (when-let [[_ w sf] (and (hosted?) (re-matches #"__builtin_(isnan|isinf|isinf_sign|isfinite|finite|isnormal|signbit|fpclassify|fabs|copysign)(f|l|f32|f64|f32x|f16)?" nm))]
+    (let [fpc? (= w "fpclassify") sign? (contains? #{"fabs" "copysign"} w)]
+      (when (= (count args) (cond fpc? 6 (= w "copysign") 2 :else 1))
+        (let [at (unq (:t (res-of (last args)))) ft (cond sign? (unq t) (= sf "f") chk/t-float :else at) ft (if (and (= :f (kind ft)) (object-fault? "bits-double")) chk/t-double ft)]
+          (when (and (= :f (kind ft)) (or sign? (= :f (kind at))))
+            (let [[it n mant] (cond (f16? ft) ["u16" 2 10] (f32? ft) ["u32" 4 23] :else ["u64" 8 52])
+                  put (fn [x] (let [m (list 'fp (frame-alloc! 8 8))] [m (list 'ef (list 'fst (fty ft) m (:n (conv (ex x) ft))))]))
+                  [m st] (put (first (if fpc? [(last args)] args)))
+                  top (.shiftLeft BigInteger/ONE (int (dec (* 8 (long n))))) low (.subtract top BigInteger/ONE)
+                  k (fn [^BigInteger v] (list 'i (.longValue v))) one (.shiftLeft BigInteger/ONE (int mant)) inf (.subtract top one)
+                  b (list 'ld it m) mag (list 'bin "and" it b (k low))
+                  is (fn [op v] (list 'cmp op it mag (k v)))
+                  sg (list 'bin "shr" it b (list 'i (dec (* 8 (long n)))))
+                  int-of (fn [x] {:k :i :t chk/t-int :n (list 'seq [st] x)})]
+              (case w
+                "fabs" {:k :f :t t :n (list 'fseq [st (list 'ei (list 'st it m mag))] (list 'fld (fty ft) m))}
+                "copysign" (let [[m2 st2] (put (second args))]
+                             {:k :f :t t :n (list 'fseq [st st2 (list 'ei (list 'st it m (list 'bin "or" it mag (list 'bin "and" it (list 'ld it m2) (k top)))))] (list 'fld (fty ft) m))})
+                "isnan" (int-of (is "gt" inf))
+                "isinf" (int-of (is "eq" inf))
+                "isinf_sign" (int-of (list 'if (is "eq" inf) (list 'if sg '(i -1) '(i 1)) '(i 0)))
+                ("isfinite" "finite") (int-of (is "lt" inf))
+                "isnormal" (int-of (list 'and (is "ge" one) (is "lt" inf)))
+                "signbit" (int-of sg)
+                (let [[c-nan c-inf c-normal c-sub c-zero] (mapv #(:n (conv (ex %) chk/t-int)) (butlast args))]
+                  (int-of (list 'if (is "gt" inf) c-nan (list 'if (is "eq" inf) c-inf (list 'if (is "ge" one) c-normal (list 'if (is "ne" BigInteger/ZERO) c-sub c-zero))))))))))))))
 
 (declare laid-frame)
 (defn- builtin-call
   "A call of a builtin by name, or nil when it is an ordinary call."
   [^String nm args r]
   (let [t (:t r)]
-    (if-let [wt (and (= (count args) (if (= nm "__builtin_copysignf128") 2 1)) (wide-sign-builtins nm))]
+    (or (bits-call nm args t)
+    (if-let [wt (and (= (count args) (if (str/starts-with? nm "__builtin_copysign") 2 1))
+                     (or (wide-sign-builtins nm) (when (and (hosted?) (#{"__builtin_copysignl" "__builtin_fabsl" "__builtin_signbitl"} nm)) {:k :ldouble})))]
       ;; queue 854 (after-tag 151): signbitd32/64/128 read the sign bit, copysignf128 sets x's from y's
       (let [[es n sb] (held-sign-byte (conv (ex (first args)) wt))]
         (cond
           (str/starts-with? nm "__builtin_fabs")
           {:k :w :t wt :n (list 'wseq (conj (vec es) (list 'ei (list 'st "u8" sb (list 'bin "and" "u8" (list 'ld "u8" sb) (list 'i 0x7f))))) n)}
-          (= nm "__builtin_copysignf128")
+          (str/starts-with? nm "__builtin_copysign")
           (let [[es2 _ sb2] (held-sign-byte (conv (ex (second args)) wt))]
             {:k :w :t wt :n (list 'wseq (conj (vec (concat es es2))
                                               (list 'ei (list 'st "u8" sb (list 'bin "or" "u8" (list 'bin "and" "u8" (list 'ld "u8" sb) (list 'i 0x7f))
@@ -4578,7 +4833,7 @@
                               "__builtin_isgreater" (c "gt") "__builtin_isgreaterequal" (c "ge")
                               "__builtin_isless" (c "lt") "__builtin_islessequal" (c "le")
                               (c "ne")))))}))))
-      nil)))))))
+      nil))))))))
 
 (defn type-class
   "gcc 15.2's __builtin_classify_type of an operand of type t, promoted as an argument of ... is: a _Bool or an enum an
@@ -5007,13 +5262,18 @@
         it (fn [t] (when (and t (= :i (kind t)) (not (ptr? t))) (let [s (ity t)] (when (or (narrow-itys s) (#{"i64" "u64"} s) *object*) s))))]
     [(it (:ret ft)) (into (if (by-address? (:ret ft)) [nil] []) (map it) (:params ft))]))
 
+(defn- convention-params
+  "The types a definition's parameters are given by: an old-style one's (KR) float is a double, whose width AArch64's convention has for its register."
+  [ft kr]
+  (cond->> (:params ft) (and kr (aapcs?) (not (object-fault? "float-old"))) (map #(if (and (= :f (kind %)) (f32? %)) chk/t-double %))))
+
 (defn- object-sig
-  "The integer widths of a definition of an object as its code has its parameters: fn-sig's, or a word each by object-convention."
-  [ft]
+  "The integer widths of a definition of an object (KR: an old-style one) as its code has its parameters: fn-sig's, or a word each by object-convention."
+  [ft & [kr]]
   (let [ft (under ft) sg (fn-sig ft)]
-    (if-let [cv (object-convention (:ret ft) (:params ft) (:variadic ft))]
+    (if-let [cv (object-convention (:ret ft) (convention-params ft kr) (:variadic ft))]
       [(first sg) (reduce (fn [v [t at]] (if (= :i (kind t)) (assoc v (first at) (first (second (fn-sig {:k :fn :ret chk/t-void :params [t]})))) v))
-                          (vec (concat (repeat (:size cv) nil) (when (:x8 cv) ["x8"]))) (map vector (:params ft) (drop (long (:hidden cv)) (:at cv))))]
+                          (vec (concat (repeat (+ (long (:size cv)) (if (aapcs?) 0 (long (:xs cv 0)))) nil) (when (aapcs?) (map #(str "v" %) (concat (:vecs cv) (repeat (- (long (:xs cv 0)) (count (:vecs cv))) 16)))) (when (:x8 cv) ["x8"]))) (map vector (:params ft) (drop (long (:hidden cv)) (:at cv))))]
       sg)))
 
 (defn call-width
@@ -5273,6 +5533,14 @@
 
 (defn- object-fault? "Whether the planted fault m is asked (*object*'s :fault)." [m] (= m (:fault @*object*)))
 
+(defn- type-unsaid? "The planted fault type-unsaid (*object*'s, else CI_FAULT or C2R_FAULT)." [] (if *object* (object-fault? "type-unsaid") (some #(= "type-unsaid" (System/getenv %)) ["CI_FAULT" "C2R_FAULT"])))
+(defn said-type
+  "The form of the type that the declarator X has, which stands in the name's metadata, or nil: `int v[(k = n) + 1]` writes k in v's. The planted fault type-unsaid: nil."
+  [x]
+  (when (symbol? x) (let [t (:tag (meta x))] (when (and (coll? t) (not (type-unsaid?))) t))))
+(defn form-nodes "The forms in X, X first, with those of the types its declarators have (said-type)." [x]
+  (tree-seq #(or (coll? %) (said-type %)) #(if (symbol? %) (list (said-type %)) (seq %)) x))
+
 (defn- gcc-leaves
   "leaves-of as gcc 15.2's classify_argument asks an aggregate's parts (asked of it, knative-1226): a bit-field with no name counts, and of an
   array the first element's alignment alone is looked at."
@@ -5284,13 +5552,35 @@
                                                     (zero? (long (:bits m))) nil
                                                     :else (let [b (+ (* 8 o) (long (or (:bitoff m) 0)))] [[:i (quot b 8) 0] [:i (quot (+ b (dec (long (:bits m)))) 8) 0]]))))
                                     (.get ^HashMap (:rec t) :members)))
-      :array (let [sz (long (size-of (:of t))) n (quot (if (open-array? t) 0 (long (size-of t))) (max 1 sz)) ls (when (pos? n) (gcc-leaves (:of t) off))]
+      :array (let [sz (long (size-of (:of t))) n (quot (if (open-array? t) 0 (long (size-of t))) (max 1 sz))
+                   ;; (one of no elements has what the first of them would have in the word it stands in, unless that word begins there)
+                   ls (cond (pos? n) (gcc-leaves (:of t) off)
+                            (or (open-array? t) (zero? (rem off 8)) (object-fault? "no-elements")) nil
+                            ;; (and one that would reach past two words brings the whole into memory)
+                            (and (> (+ (rem off 8) sz) 16) (not (object-fault? "no-elements-far"))) [[:m off 0]]
+                            :else (filter (fn [[_ o]] (= (quot (long o) 8) (quot off 8))) (gcc-leaves (:of t) off)))]
                (vec (concat ls (for [i (range 1 n) [k o] ls] [k (+ (long o) (* (long i) sz)) 0]))))
+      ;; a program's: eight bytes go as a floating value whatever the lanes, fewer as an integer but for _Float16's; one lane alone, a float or a double, in memory (asked of gcc)
+      :vector (let [n (long (size-of t)) l (:of t)]
+                (cond (not (and *object* (:hosted @*object*) (<= n 8))) (leaves-of t off)
+                      (f16? l) [[:f off n]]
+                      (and (= :f (kind l)) (= n (long (size-of l)))) [[:m off n]]
+                      :else [[(if (= n 8) :f :i) off n]]))
+      ;; (a __float128 as a vector of 16 bytes)
+      :float128 (if (and *object* (:hosted @*object*)) [[:x off 16]] (leaves-of t off))
       (leaves-of t off))))
 
 (defn- two-words? "Whether t is an __int128, or where a word has 4 bytes a long long, which a call passes as two words of their own." [t]
   (or (contains? #{:int128 :uint128} (:k (under t))) (and (word32?) (contains? #{:llong :ullong} (:k (under t))))))
-(defn- by-words? "Whether a value of type t is passed by its words from memory (object-convention)." [t] (or (= :m (kind t)) (two-words? t)))
+;; A program's object (:hosted, native-obj --hosted): floating values too, by System V's convention of x86-64. A float's class is SSE, its place the K-th
+;; vector register, written -1 - K where an integer's is K; a vector's second eight bytes lie in the upper half of the register its first took, -101 - K. Its bits, a float's in the low half, stand in a double's slot on the way. An x87 value goes by the stack and comes back in st(0).
+(defn- hosted? "Whether the object in work is a program's, whose functions may hold floating values." [] (boolean (and *object* (:hosted @*object*))))
+(defn- x87-type? "Whether t is an x87 value, where an object may hold one." [t] (and (hosted?) (not (quad-long?)) (contains? #{:ldouble :float64x} (:k (under t)))))
+(defn- quad-type? "Whether t is a value of binary128 that a program's object for AArch64 passes in a vector register." [t] (and (hosted?) (aapcs?) (q128? t)))
+(defn- x87-pair? "Whether t is a complex value of two x87 ones, given back in st(0) and st(1); as a parameter it is any aggregate. Fault x87-hidden: never." [t]
+  (and (hosted?) (= :complex (:k (under t))) (x87-type? (:of (under t))) (not (object-fault? "x87-hidden"))))
+(defn- floating? "Whether t is a floating value an object's vector registers pass." [t] (and (hosted?) (= :f (kind t))))
+(defn- by-words? "Whether a value of type t is passed by its words from memory (object-convention)." [t] (or (= :m (kind t)) (two-words? t) (x87-type? t) (quad-type? t)))
 
 ;; AArch64's (AAPCS64, §13; :by-value of the bound machine): eight registers, and none after an argument that went to the stack; an aggregate past 16
 ;; bytes by the address of a copy; one aligned to 16 from an even register on; the place of a result past 16 bytes in x8, no argument's register.
@@ -5313,38 +5603,77 @@
   homogeneous aggregates, as gcc's aapcs_vfp_sub_candidate counts them: a union's the most of a member's, a complex value two)."
   [t]
   (let [t (under t)
-        whole (fn [[e n :as r]] (when (and r (or (nil? e) (= (long (size-of t)) (* (long n) (long (second e)))))) r))
+        whole (fn [[e n :as r]] (when (and r (or (nil? e) (and (= :array (:k t)) (open-array? t)) (= (long (size-of t)) (* (long n) (long (second e)))))) r))
         joined (fn [f rs] (when (every? some? rs) (let [es (distinct (keep first rs))] (when (<= (count es) 1) (whole [(first es) (reduce f 0 (map second rs))])))))]
     (case (:k t)
       (:struct :union) (joined (if (= :union (:k t)) max +) (for [m (.get ^HashMap (:rec t) :members) :when (not= 0 (:bits m))] (when-not (:bits m) (vector-words (:t m)))))
-      :array (when-let [[e n] (vector-words (:of t))] (let [sz (long (size-of (:of t)))] (whole [e (if (or (open-array? t) (zero? sz)) 0 (* (long n) (quot (long (size-of t)) sz)))])))
+      ;; (an array of no elements, or a flexible one, is none of it whatever its elements are, asked of gcc 15.2; an empty structure and a bit-field of no width are nothing. Fault aggr-none)
+      :array (when-let [[e n] (when (or (object-fault? "aggr-none") (not (or (open-array? t) (= 0 (:n t))))) (vector-words (:of t)))] (let [sz (long (size-of (:of t)))] (whole [e (if (or (open-array? t) (zero? sz)) 0 (* (long n) (quot (long (size-of t)) sz)))])))
       :vector (when (contains? #{8 16} (size-of t)) [[:v (size-of t)] 1])
       :complex (when-let [[e n] (vector-words (:of t))] [e (* 2 (long n))])
       (when (or (= :f (kind t)) (and (= :w (kind t)) (not (two-words? t)))) [[:f (size-of t)] 1]))))
 
+(defn- one-complex
+  "The complex floating value that is the whole of the structure t, by itself or in structures and arrays of one, whatever of no size stands beside it; nil of another. gcc gives such a
+  structure the value's own mode and passes it as one, an array of no elements in it or not; a union or a flexible array has no such mode (asked of gcc 15.2)."
+  [t]
+  (let [t (under t)]
+    (case (:k t)
+      :complex (when (vector-words t) t)
+      :struct (let [ms (.get ^HashMap (:rec t) :members)]
+                (when-not (some (fn [m] (and (:t m) (= :array (:k (under (:t m)))) (open-array? (under (:t m))))) ms)
+                  (when-let [m (first (filter (fn [m] (and (not (:bits m)) (= (size-of (:t m)) (size-of t)))) ms))] (one-complex (:t m)))))
+      :array (when-not (or (open-array? t) (not= (size-of t) (size-of (:of t)))) (one-complex (:of t)))
+      nil)))
+
+(defn- passed-words "vector-words of a whole aggregate, as it is passed. Fault aggr-complex: what gcc does with one complex value beside nothing is forgotten." [t]
+  (or (vector-words t) (when-not (object-fault? "aggr-complex") (when-let [c (one-complex t)] (vector-words c)))))
+
 (defn- in-vectors?
   "Whether AAPCS64 passes the aggregate t in the vector registers, one to four of them, whatever its size. Fault aggr-floats: never."
   [t]
-  (let [[e n] (vector-words t)] (and (some? e) (<= 1 (long n) 4) (not (object-fault? "aggr-floats")))))
+  (let [[e n] (passed-words t)] (and (some? e) (<= 1 (long n) 4) (not (object-fault? "aggr-floats")))))
 
-(defn- aapcs-words "object-words for AAPCS64: {:n WORDS :regs [WORDS a register holds] :even :copy (the word is the address of a copy)}." [t]
+(defn- odd-float? "Whether t is, or has as a member, a floating or vector value no rule of an object passes yet: _Float16, a decimal one, a short vector." [t]
+  (let [t (under t)]
+    (case (:k t)
+      (:struct :union) (boolean (some (fn [m] (odd-float? (:t m))) (.get ^HashMap (:rec t) :members)))
+      (:array :complex) (odd-float? (:of t))
+      :vector true
+      (or (f16? t) (dec? t) (contains? #{:bf16 :float128x} (:k t))))))
+
+(defn- vector-word
+  "The words of a value of N floating elements of E bytes each (a float, a double, a binary128 value, an aggregate of such alone), in a program's object: :v and :e, a vector
+  register for each element, or, where so many aren't left, its bytes on the stack, from an even word where an element has 16 or a member is aligned so (AAPCS64's natural alignment, C.4).
+  Fault vec-even: the member's own alignment says nothing."
+  [n e t]
+  {:v n :e e :n (quot (+ (long (size-of t)) 7) 8) :even (if (= 16 (long e)) (not (object-fault? "aggr-even")) (and (even-aligned? t) (not (object-fault? "vec-even"))))})
+
+(defn- aapcs-words "object-words for AAPCS64: {:n WORDS :regs [WORDS a register holds] :even :copy (the word is the address of a copy)}; a program's floating ones as vector-word has them." [t]
   (case (if (var-size? t) :var (kind t))
     :i {:n 1 :regs [0]}
+    :f (if (and (hosted?) (not (f16? t))) (vector-word 1 (size-of t) t) (refuse :by-design "a value of the type " (chk/tstr t) " passed beside an aggregate or to a variadic definition in an object"))
     :m (let [n (long (size-of t)) words (quot (+ n 7) 8)]
-         (cond (in-vectors? t) (refuse :by-design "an aggregate of floating or vector members alone passed by value in an object")
+         (cond (and (hosted?) (odd-float? t)) (refuse :by-design "an aggregate of _Float16, decimal or vector members passed by value in an object")
+               (and (hosted?) (in-vectors? t)) (let [[[_ e] n] (passed-words t)] (vector-word n e t))
+               (in-vectors? t) (refuse :by-design "an aggregate of floating or vector members alone passed by value in an object")
                (> n 16) {:n 1 :regs [0] :copy true}
                :else {:n words :regs (vec (range words)) :even (and (pos? n) (even-aligned? t) (not (object-fault? "aggr-even")))}))
-    :w (if (two-words? t) {:n 2 :regs [0 1] :even (not (object-fault? "aggr-even"))} (refuse :by-design "a value of the type " (chk/tstr t) " passed or given back in an object"))
+    :w (cond (two-words? t) {:n 2 :regs [0 1] :even (not (object-fault? "aggr-even"))}
+             (quad-type? t) (vector-word 1 16 t)
+             :else (refuse :by-design "a value of the type " (chk/tstr t) " passed or given back in an object"))
     (refuse :by-design "a value of the type " (chk/tstr t) " passed beside an aggregate or to a variadic definition in an object")))
 
-(defn- aapcs-places "object-places for AAPCS64." [ws]
-  (loop [ws ws r 0 s 0 at []]
-    (if-let [{:keys [n even]} (first ws)]
-      (let [n (long n) r2 (if (and even (odd? r)) (inc r) r)]
-        (cond (zero? n) (recur (rest ws) r s (conj at []))
-              (<= (+ r2 n) (if (object-fault? "aggr-split") (inc 8) 8)) (recur (rest ws) (+ r2 n) s (conj at (mapv #(+ r2 (long %)) (range n))))
-              :else (let [b (if (and even (odd? s)) (inc s) s)] (recur (rest ws) (if (object-fault? "aggr-late") r 8) (+ b n) (conj at (mapv #(+ 8 b (long %)) (range n)))))))
-      {:at at :r r :s s})))
+(defn- aapcs-places "object-places for AAPCS64: an element in the vector register K has the place -1 - K. Faults: vec-seven (the eighth register passed over), vec-late (a register left over is taken by a later one)." [ws]
+  (loop [ws ws r 0 x 0 s 0 at []]
+    (if-let [{:keys [n even v]} (first ws)]
+      (let [n (long n) v (long (or v 0)) r2 (if (and even (odd? r)) (inc r) r) b (if (and even (odd? s)) (inc s) s) stack (mapv #(+ 8 b (long %)) (range n))]
+        (cond (zero? n) (recur (rest ws) r x s (conj at []))
+              (and (pos? v) (<= (+ x v) (if (object-fault? "vec-seven") 7 8))) (recur (rest ws) r (+ x v) s (conj at (mapv #(- -1 (+ x (long %))) (range v))))
+              (pos? v) (recur (rest ws) r (if (object-fault? "vec-late") x 8) (+ b n) (conj at stack))
+              (<= (+ r2 n) (if (object-fault? "aggr-split") (inc 8) 8)) (recur (rest ws) (+ r2 n) x s (conj at (mapv #(+ r2 (long %)) (range n))))
+              :else (recur (rest ws) (if (object-fault? "aggr-late") r 8) x (+ b n) (conj at stack))))
+      {:at at :r r :x x :s s})))
 
 (defn- object-words
   "The words a value of type t takes in a call: {:n WORDS :regs [those of them a register holds: one of padding alone has none] :mem (on the
@@ -5356,12 +5685,18 @@
     :m (let [n (long (size-of t)) al (long (align-of t)) words (quot (+ n 7) 8)
              ls (when (<= n 16) (gcc-leaves t 0))
              mem (or (> n 16) (boolean (some (fn [[k o sz]] (or (= :m k) (and (pos? (long sz)) (not (zero? (rem (long o) (min 16 (long sz)))))))) ls)))
-             regs (vec (when-not mem (filter (fn [b] (some (fn [[k o]] (or (= :i2 k) (= b (quot (long o) 8)))) ls)) (range words))))]
-         (cond (and (not mem) (some #(#{:f :e :x} (first %)) ls)) (refuse :by-design "an aggregate of a floating or vector member passed by value in an object")
+             regs (vec (when-not mem (filter (fn [b] (some (fn [[k o]] (or (= :i2 k) (and (= :x k) (hosted?)) (= b (quot (long o) 8)))) ls)) (range words))))
+             ;; a word that holds floating members alone goes in a vector register
+             floats? (and (hosted?) (not (object-fault? "aggr-integer")) (some #(#{:f :e :x} (first %)) ls))
+             ;; (its classes: :f a register's low half, :v and :u the halves of one register, a vector's of 16 bytes; what another member puts beside the second half takes it apart)
+             cls (when floats? (mapv (fn [b] (let [ks (set (keep (fn [[k o]] (cond (= b (quot (long o) 8)) (if (= :x k) :v k) (and (= :x k) (= 1 b)) :u)) ls))] (cond (= #{:u} ks) :u (every? #{:f :e :v :u} ks) :f :else :i))) regs))
+             cls (cond (= [:f :u] cls) (if (object-fault? "vector-apart") [:f :f] [:v :u]) (= :u (peek cls)) (conj (pop cls) :f) :else cls)]
+         (cond (and (not mem) (not (hosted?)) (some #(#{:f :e :x} (first %)) ls)) (refuse :by-design "an aggregate of a floating or vector member passed by value in an object")
                (and mem (> al 16)) (refuse :by-design "an aggregate aligned to " al " bytes passed by value in an object")
                (and (not mem) (pos? words) (empty? regs)) (refuse :by-design "an aggregate of padding alone passed by value in an object")
-               :else {:n words :regs regs :mem mem :even (= 16 al)}))
-    :w (if (two-words? t) {:n 2 :regs [0 1] :mem false :even true} (refuse :by-design "a value of the type " (chk/tstr t) " passed or given back in an object"))
+               :else (cond-> {:n words :regs regs :mem mem :even (= 16 al)} (some #{:f :v} cls) (assoc :cls cls))))
+    :f (if (and (hosted?) (not (f16? t))) {:n 1 :regs [0] :cls [:f]} (refuse :by-design "a value of the type " (chk/tstr t) " passed beside an aggregate or to a variadic definition in an object"))
+    :w (if (x87-type? t) {:n 2 :regs [] :mem true :even true} (if (two-words? t) {:n 2 :regs [0 1] :mem false :even true} (refuse :by-design "a value of the type " (chk/tstr t) " passed or given back in an object")))
     (refuse :by-design "a value of the type " (chk/tstr t) " passed beside an aggregate or to a variadic definition in an object"))))
 
 (defn- object-places
@@ -5369,13 +5704,15 @@
   the stack's word K - 6; nil for a word of padding no register holds."
   [ws]
   (if (aapcs?) (aapcs-places ws)
-  (loop [ws ws r 0 s 0 at []]
-    (if-let [{:keys [n regs mem even]} (first ws)]
-      (cond (zero? (long n)) (recur (rest ws) r s (conj at []))
-            (and (not mem) (<= (+ r (if (object-fault? "aggr-split") 1 (count regs))) 6))
-            (recur (rest ws) (+ r (count regs)) s (conj at (reduce (fn [v [j w]] (assoc v w (+ r (long j)))) (vec (repeat n nil)) (map-indexed vector regs))))
-            :else (let [b (if (and even (odd? s) (not (object-fault? "aggr-even"))) (inc s) s)] (recur (rest ws) r (+ b (long n)) (conj at (mapv #(+ 6 b (long %)) (range n))))))
-      {:at at :r r :s s}))))
+  (loop [ws ws r 0 x 0 s 0 at []]
+    (if-let [{:keys [n regs mem even cls]} (first ws)]
+      (let [nf (count (filter #{:f :v} cls)) ni (- (count regs) (count (filter #{:f :v :u} cls)))]
+      (cond (zero? (long n)) (recur (rest ws) r x s (conj at []))
+            (and (not mem) (<= (+ r (if (object-fault? "aggr-split") (min 1 ni) ni)) 6) (<= (+ x nf) 8))
+            (recur (rest ws) (+ r ni) (+ x nf) s
+                   (conj at (first (reduce (fn [[v r x] [j w]] (case (get cls j) (:f :v) [(assoc v w (- -1 (long x))) r (inc (long x))] :u [(assoc v w (- -100 (long x))) r x] [(assoc v w r) (inc (long r)) x])) [(vec (repeat n nil)) r x] (map-indexed vector regs)))))
+            :else (let [b (if (and even (odd? s) (not (object-fault? "aggr-even"))) (inc s) s)] (recur (rest ws) r x (+ b (long n)) (conj at (mapv #(+ 6 b (long %)) (range n)))))))
+      {:at at :r r :x x :s s}))))
 
 (defn- object-convention
   "The convention of a function type ft of an object where the back end's own does not do (an aggregate, a variadic definition), else nil:
@@ -5384,11 +5721,16 @@
   [rt pts variadic]
   (when (and *object* (= :regparm (tgt/target :by-value)) (some #(= :m (kind %)) (cons rt pts)))
     (refuse :by-design "an aggregate by value in an object for " (name (tgt/target :name))))
-  (when (and *object* (not= :regparm (tgt/target :by-value)) (or variadic (by-words? rt) (some by-words? pts)))
-    (let [w (when (by-words? rt) (object-words rt)) x8 (boolean (:copy w)) mem (and w (:mem w)) regs (arg-regs)
+  (when (and *object* (not= :regparm (tgt/target :by-value)) (or variadic (by-words? rt) (some by-words? pts) (some floating? (cons rt pts))))
+    (when (and (hosted?) (not (aapcs?)) (= :m (kind rt)) (not (var-size? rt)) (<= (long (size-of rt)) 16) (some #(and (= :m (first %)) (= 16 (nth % 2))) (gcc-leaves rt 0))) (refuse :by-design "an aggregate of a long double given back in an object"))
+    (let [x87 (or (x87-type? rt) (x87-pair? rt)) w (when (and (by-words? rt) (not x87)) (object-words rt)) x8 (boolean (:copy w)) mem (and w (:mem w)) regs (arg-regs)
           ws (vec (concat (when mem [{:n 1 :regs [0]}]) (map object-words pts)))
-          {:keys [r s] :as pl} (object-places ws)]
-      (assoc pl :words ws :hidden (if mem 1 0) :x8 x8 :ret (cond (or mem x8) :mem w (:regs w)) :size (cond (pos? (long s)) (+ regs (long s)) variadic regs :else r)))))
+          {:keys [r s] :as pl} (object-places ws)
+          vecs (vec (when (aapcs?) (mapcat (fn [{:keys [e]} at] (for [k at :when (neg? (long k))] e)) ws (:at pl))))]
+      ;; (:vecs, AArch64's: the bytes of the element in each vector register; a result in them is :ret {:v N :e BYTES})
+      (assoc pl :words ws :vecs vecs :hidden (if mem 1 0) :x8 x8 :ret (cond x87 :st0 (or mem x8) :mem (:v w) (select-keys w [:v :e]) w (:regs w)) :rcls (:cls w) :xs (cond (not (aapcs?)) (long (:x pl 0)) (and variadic (hosted?)) 8 :else (count vecs)) :size (cond (pos? (long s)) (+ regs (long s)) variadic regs :else r)))))
+
+(defn- upper? "Whether the place K is a vector register's upper half." [k] (< (long k) -100))
 
 (defn- piece-list "The accesses that cover n bytes of a word, [TYPE OFFSET] each." [^long n]
   (loop [o 0 left (min n (word-size)) out []]
@@ -5423,38 +5765,87 @@
 
 (defn- object-params
   "The parameters of a definition by the convention cv: [SPECS MOVES] from the specs as param-spec gives them and their types; a variadic
-  one's remaining registers go to its save area (:va of the function's state)."
-  [cv sret specs ts variadic]
+  one's remaining registers go to its save area (:va of the function's state). KR: an old-style one, which a float reaches as a double (fault float-old: as itself)."
+  [cv sret specs ts variadic & [kr]]
   (let [size (long (:size cv)) slots (vec (repeatedly size #(new-slot! :i)))
-        out (volatile! (cond-> (mapv #(list 'pi %) slots) (:x8 cv) (conj (list 'pi sret)))) moves (volatile! [])
+        fslots (vec (repeatedly (if (aapcs?) 0 (:xs cv 0)) #(new-slot! :f))) ; the vector registers' places, behind the integers'; AArch64's each go where home! says
+        out (volatile! (cond-> (into (mapv #(list 'pi %) slots) (if (aapcs?) (repeat (:xs cv 0) nil) (map #(list 'pf % 0) fslots))) (:x8 cv) (conj (list 'pi sret)))) moves (volatile! [])
+        eff (fn [n] (vswap! moves conj (list 'x n))) xmm (fn [k] (list 'fl (fslots (- -1 (long k)))))
+        ;; AArch64's: the element in the vector register of the place K, E bytes, stands at OFF of the frame from the entry on
+        home! (fn [k off e] (vswap! out assoc (+ size (- -1 (long k))) (list 'pm off (case (long e) 4 "f32" 8 "f64" 16 "") e)))
+        ups (vec (filter #(and % (upper? %)) (apply concat (:at cv)))) up-at (when (seq ups) (frame-alloc! (* 8 (count ups)) 8))
+        ;; the eight bytes that came at the place K, in memory
+        raw! (fn [k] (if (upper? k) (word-at (list 'fp up-at) (.indexOf ^java.util.List ups k)) (let [m (list 'fp (frame-alloc! 8 8))] (eff (if (neg? (long k)) (list 'ef (list 'fst "f64" m (xmm k))) (list 'ei (list 'st "u64" m (list 'il (slots k)))))) m)))
         given (vec (concat (when (and (= :mem (:ret cv)) (not (:x8 cv))) [[(list 'pi sret) nil]]) (map vector specs ts)))]
     (doseq [[[spec t] at w] (map vector given (:at cv) (:words cv)) :when (seq at)]
       (cond
         (:copy w) (vswap! moves conj (list 'x (list 'ei (list 'copy (list 'fp (second spec)) (list 'il (slots (first at))) (size-of t)))))
+        (and (:v w) (neg? (long (first at))))
+        (let [[h to] spec e (long (:e w))]
+          (cond (and kr (floating? t) (f32? t) (not (object-fault? "float-old"))) ; (it came as a double)
+                (let [o (frame-alloc! 8 8) m (list 'fp o) x (list 'fld "f64" m)]
+                  (home! (first at) o 8)
+                  (if (= 'pf h) (do (eff (list 'ef (list 'fst "f32" m x))) (eff (list 'ef (list 'fs to (list 'fld "f32" m))))) (eff (list 'ef (list 'fst "f32" (list 'fp to) x)))))
+                (not= 'pf h) (dotimes [i (count at)] (home! (nth at i) (+ (long to) (* e i)) e))
+                (f32? t) (let [o (frame-alloc! 4 4)] (home! (first at) o 4) (eff (list 'ef (list 'fs to (list 'fld "f32" (list 'fp o))))))
+                :else (vswap! out assoc (+ size (- -1 (long (first at)))) (list 'pf to 0))))
         (and t (by-words? t))
         (let [a (list 'fp (second spec))]
-          (doseq [[i k] (map-indexed vector at) :when k] (vswap! moves into (map #(list 'x %) (word-store (word-at a i) (list 'il (slots k)) (word-bytes t i))))))
+          (doseq [[i k] (map-indexed vector at) :when k :let [v (if (neg? (long k)) (list 'ld "u64" (raw! k)) (list 'il (slots k)))]] (vswap! moves into (map #(list 'x %) (word-store (word-at a i) v (word-bytes t i))))))
+        (and t (floating? t))
+        (let [k (first at) [h to] spec]
+          (cond (and kr (f32? t) (not (object-fault? "float-old")))
+                (let [m (list 'fp (frame-alloc! 8 8)) x (if (neg? (long k)) (xmm k) (list 'fld "f64" (raw! k)))]
+                  (if (= 'pf h) (do (eff (list 'ef (list 'fst "f32" m x))) (eff (list 'ef (list 'fs to (list 'fld "f32" m))))) (eff (list 'ef (list 'fst "f32" (list 'fp to) x)))))
+                (and (= 'pf h) (neg? (long k)) (not (f32? t))) (vswap! out assoc (+ size (- -1 (long k))) (list 'pf to 0))
+                (= 'pf h) (let [m (raw! k)] (eff (list 'ef (list 'fs to (list 'fld (if (object-fault? "float-as-double") "f64" (fty t)) m)))))
+                :else (let [m (raw! k)] (run! eff (word-store (list 'fp to) (list 'ld "u64" m) (size-of t))))))
         :else (vswap! out assoc (first at) spec)))
     (when variadic
-      (when-not (:no-sse @*object*) (refuse :by-design "a variadic definition of an object whose callers may pass floating arguments in registers (no -mno-sse)"))
-      (let [regs (arg-regs) save (frame-alloc! (if (= 8 regs) 64 56) 8)] ; (an aggregate whose second word is padding is read whole from the last register's place)
-        (swap! *f* assoc :va {:save save :r (:r cv) :s (:s cv)})
+      (when-not (or (hosted?) (:no-sse @*object*)) (refuse :by-design "a variadic definition of an object whose callers may pass floating arguments in registers (no -mno-sse)"))
+      (let [regs (arg-regs) save (if (hosted?) (frame-alloc! (if (= 8 regs) 192 176) 16) (frame-alloc! (if (= 8 regs) 64 56) 8))] ; (an aggregate whose second word is padding is read whole from the last register's place)
+        (swap! *f* assoc :va {:save save :r (:r cv) :s (:s cv) :x (:x cv 0)})
+        ;; (AArch64's: the vector registers left, all of each, behind the eight words of the others)
+        (if (aapcs?) (when (hosted?) (doseq [j (range (count (:vecs cv)) 8)] (if (object-fault? "va-floats") (home! (- -1 (long j)) (frame-alloc! 16 16) 16) (home! (- -1 (long j)) (+ (long save) 64 (* 16 (long j))) 16))))
+        ;; (whatever the caller says in AL: a register it left alone is saved as it is, and va_arg asks for none it was not told of)
+        ;; Whole, for a __float128 or a vector may be in one; and before anything else of the body, while they hold them (obj.ae's convention! looks)
+        (when (and (hosted?) (< (long (:x cv 0)) 8) (not (object-fault? "va-floats")))
+          (vswap! moves #(into [(list 'x (list 'ecall (machine-call {:save-floats (long (:x cv 0))}) [(list 'ai (word-at (list 'fp save) 6))]))] %))))
         (doseq [i (range (:r cv) (if (object-fault? "va-save") (dec regs) regs))] (vswap! moves conj (list 'x (list 'ei (list 'st "u64" (word-at (list 'fp save) i) (list 'il (slots i)))))))))
+    (when (seq ups) (vswap! moves #(into [(list 'x (list 'ecall (machine-call {:save-ups (mapv (fn [k] (- -101 (long k))) ups)}) [(list 'ai (list 'fp up-at))]))] %)))
     [@out @moves]))
+
+(defn- word-float!
+  "The n bytes at a as a double's node, its bits: read whole where there are eight, else by a word of their own that an effect among PRE writes."
+  [pre a n]
+  (if (= 8 (long n)) (list 'fld "f64" a)
+    (let [m (list 'fp (frame-alloc! 8 8))] (vswap! pre conj (list 'ei (list 'st "u64" m (word-load a n)))) (list 'fld "f64" m))))
+
+(defn- float-return
+  "The return of the floating value N of the type T: a program's object gives a float back as its own bits, which the back end moves as a double's."
+  [n t]
+  (if (and (hosted?) (f32? t))
+    (let [m (list 'fp (frame-alloc! 8 8))] (list 'do [(list 'x (list 'ef (list 'fst "f32" m n))) (list 'ret (list 'retf (list 'fld "f64" m)))]))
+    (list 'ret (list 'retf n))))
 
 (defn- object-call
   "A call by the convention cv: direct or through the pointer callee, the arguments' nodes argns of the types ts, the result of type t."
   [cv direct callee argns ts t]
   (let [pre (volatile! []) keep! (fn [n] (let [s (temp-i)] (vswap! pre conj (list 'ei (list 'is s n))) (list 'il s)))
         fp (when-not direct (keep! callee))
-        _ (when-let [a (first (remove #(#{'ai 'am 'aw} (first %)) argns))] (refuse :by-design "an argument of the kind " (first a) " beside an aggregate by value in an object"))
+        keep-f! (fn [n] (let [s (new-slot! :f)] (vswap! pre conj (list 'ef (list 'fs s n))) (list 'fl s)))
+        _ (when-let [a (first (remove #((if (hosted?) #{'ai 'am 'aw 'af} #{'ai 'am 'aw}) (first %)) argns))] (refuse :by-design "an argument of the kind " (first a) " beside an aggregate by value in an object"))
         ;; (a wide value stands in memory first, its address held)
-        in-place! (fn [n ty] (let [a (frame-temp ty)] (when-not (two-words? ty) (refuse :by-design "an argument of the type " (chk/tstr ty) " in an object")) (vswap! pre conj (list 'ew (list 'wst (wty ty) a n))) a))
-        hold (fn [[k n] ty] (if (= 'aw k) (in-place! n ty) (keep! n)))
+        in-place! (fn [n ty] (let [a (frame-temp ty)] (when-not (or (two-words? ty) (x87-type? ty) (quad-type? ty)) (refuse :by-design "an argument of the type " (chk/tstr ty) " in an object")) (vswap! pre conj (list 'ew (list 'wst (wty ty) a n))) a))
+        hold (fn [[k n] ty] (case k aw (in-place! n ty) af (keep-f! n) (keep! n)))
         held (if (left-first?) (mapv hold argns ts) (vec (rseq (mapv hold (rseq argns) (rseq (vec ts)))))) ; (as gcc evaluates them)
         two? (and (vector? (:ret cv)) (= 2 (count (:ret cv))))
-        tmp (when (:ret cv) (frame-alloc! (* 8 (max 1 (quot (+ (long (size-of t)) 7) 8))) (max 8 (long (align-of t)))))
-        out (volatile! (vec (repeat (:size cv) '(ai (i 0)))))
+        ;; AArch64's: a result in vector registers, and a call with a binary128 value in one, are the back end's whole (its convention!)
+        vres (when (map? (:ret cv)) [(:v (:ret cv)) (:e (:ret cv))]) quads? (boolean (some #{16} (:vecs cv)))
+        tmp (when (or (:ret cv) quads?) (frame-alloc! (* 8 (max 1 (if (= :v (kind t)) 1 (quot (+ (long (size-of t)) 7) 8)))) (if (= :v (kind t)) 8 (max 8 (long (align-of t))))))
+        ups (volatile! []) ; (the upper halves, [REGISTER VALUE], behind all the others)
+        size (long (:size cv)) out (volatile! (vec (repeat (+ size (if (aapcs?) (count (:vecs cv)) (long (:x cv 0)))) '(ai (i 0))))) ; (the vector registers' behind the integers')
+        put! (fn [k n] (vswap! out assoc (if (neg? (long k)) (+ size (- -1 (long k))) k) n))
         given (concat (when (and (= :mem (:ret cv)) (not (:x8 cv))) [[(list 'fp tmp) nil]]) (map vector held ts))
         _ (doseq [[[v ty] at w] (map vector given (:at cv) (:words cv)) :when (seq at)]
             (cond
@@ -5462,29 +5853,59 @@
               (:copy w) (let [c (list 'fp (frame-alloc! (size-of ty) (max 8 (long (align-of ty)))))]
                           (when-not (object-fault? "aggr-shared") (vswap! pre conj (list 'ei (list 'copy c v (size-of ty)))))
                           (vswap! out assoc (first at) (list 'ai (if (object-fault? "aggr-shared") v c))))
+              ;; the elements that vector registers take: a binary128 value by its address, any other by its bits
+              (and (:v w) (neg? (long (first at))) (not (floating? ty)))
+              (doseq [[i k] (map-indexed vector at) :let [e (long (:e w)) a (if (zero? (long i)) v (list 'adds v (list 'i (* e (long i))) 1))]]
+                (put! k (if (= 16 e) (list 'ai a) (list 'af (word-float! pre a e)))))
               (and ty (by-words? ty))
-              (doseq [[i k] (map-indexed vector at) :when k] (vswap! out assoc k (list 'ai (word-load (word-at v i) (word-bytes ty i)))))
+              (doseq [[i k] (map-indexed vector at) :when k]
+                (cond (upper? k) (vswap! ups conj [(- -101 (long k)) (list 'af (word-float! pre (word-at v i) (word-bytes ty i)))]) (neg? (long k)) (put! k (list 'af (word-float! pre (word-at v i) (word-bytes ty i)))) :else (put! k (list 'ai (word-load (word-at v i) (word-bytes ty i))))))
+              (and ty (floating? ty))
+              (let [k (first at)]
+                (if (and (neg? (long k)) (not (f32? ty))) (put! k (list 'af v))
+                  (let [m (list 'fp (frame-alloc! 8 8))]
+                    (vswap! pre conj (list 'ef (list 'fst (if (object-fault? "float-as-double") "f64" (fty ty)) m v)))
+                    (put! k (if (neg? (long k)) (list 'af (list 'fld "f64" m)) (list 'ai (list 'ld "u64" m)))))))
               :else (vswap! out assoc (first at) (list 'ai v))))
         ;; two words come back in RAX and RDX: the call written by the back end whole, its result's place the first argument
-        whole? (or two? (:x8 cv))
-        to (if whole? (machine-call (merge (if (:x8 cv) {:x8 true} {:pair true}) (when direct {:refs {0 (second direct)}}))) (or direct fp))
-        args (if whole? (into (cond-> [(list 'ai (list 'fp tmp))] (not direct) (conj (list 'ai fp))) @out) @out)]
+        st0? (= :st0 (:ret cv)) floats? (some #{:f :v} (:rcls cv))
+        to-tmp? (or two? st0? (:x8 cv) vres quads?) whole? (or to-tmp? (seq @ups)) ; (whether the back end leaves the result at the first argument's address)
+        ;; (:gives, of a call that is whole for its arguments' sake: the class of the one result, left at the first argument's address)
+        to (if whole? (machine-call (merge (cond (:x8 cv) {:x8 true} to-tmp? {:pair true}) (when (seq @ups) {:ups (mapv first @ups)}) (when st0? {:st0 (if (x87-pair? t) 2 1)}) (when floats? {:cls (:rcls cv)}) (when vres {:vres vres}) (when quads? {:vecs (:vecs cv)})
+                                           (when (and quads? (nil? vres) (not two?) (not (:x8 cv))) {:gives (cond (:ret cv) :i (= :f (kind t)) :f (= :v (kind t)) :none :else :i)})
+                                           (when direct {:refs {0 (second direct)}}))) (or direct fp))
+        args (if whole? (-> (if to-tmp? [(list 'ai (list 'fp tmp))] []) (cond-> (not direct) (conj (list 'ai fp))) (into @out) (into (map second) @ups)) @out)]
     (cond
+      (and to-tmp? (nil? (:ret cv))) (case (kind t)
+                                      :i {:k :i :t t :n (list 'seq (conj @pre (list 'ecall to args)) (list 'ld (let [w (ity t)] (case w "b" "u8" w)) (list 'fp tmp)))}
+                                      :f {:k :f :t t :n (list 'fseq (conj @pre (list 'ecall to args)) (list 'fld (fty t) (list 'fp tmp)))}
+                                      :v {:k :v :t t :n (list 'ei (list 'seq (conj @pre (list 'ecall to args)) '(i 0)))})
       (nil? (:ret cv)) (case (kind t)
                          :i {:k :i :t t :n (list 'seq @pre (list 'cv (let [w (ity t)] (case w "b" "u8" ("p") "u64" w)) (list 'call to args)))}
                          :v {:k :v :t t :n (list 'ei (list 'seq (conj @pre (list 'ecall to args)) '(i 0)))}
+                         :f (if (f32? t)
+                              (let [m (list 'fp (frame-alloc! 8 8))] {:k :f :t t :n (list 'fseq (conj @pre (list 'ef (list 'fst "f64" m (list 'fcall to args)))) (list 'fld (if (object-fault? "float-as-double") "f64" "f32") m))})
+                              {:k :f :t t :n (list 'fseq @pre (list 'fcall to args))})
                          (refuse :by-design "a result of the type " (chk/tstr t) " beside an aggregate by value in an object"))
-      (and (vector? (:ret cv)) (= 1 (count (:ret cv)))) {:k :m :t t :n (list 'seq (conj @pre (list 'ei (list 'st "u64" (word-at (list 'fp tmp) (first (:ret cv))) (list 'call to args)))) (list 'fp tmp))}
-      (two-words? t) {:k :w :t t :n (list 'wseq (conj @pre (list 'ecall to args)) (list 'wld (wty t) (list 'fp tmp)))}
+      (and (vector? (:ret cv)) (= 1 (count (:ret cv))) floats? (not to-tmp?)) {:k :m :t t :n (list 'seq (conj @pre (list 'ef (list 'fst "f64" (word-at (list 'fp tmp) (first (:ret cv))) (list 'fcall to args)))) (list 'fp tmp))}
+      (and (not to-tmp?) (vector? (:ret cv)) (= 1 (count (:ret cv)))) {:k :m :t t :n (list 'seq (conj @pre (list 'ei (list 'st "u64" (word-at (list 'fp tmp) (first (:ret cv))) (list 'call to args)))) (list 'fp tmp))}
+      (and to-tmp? (vector? (:ret cv)) (= 1 (count (:ret cv)))) {:k :m :t t :n (list 'seq (conj @pre (list 'ecall to args)) (list 'fp tmp))}
+      (or (x87-type? t) (two-words? t) (quad-type? t)) {:k :w :t t :n (list 'wseq (conj @pre (list 'ecall to args)) (list 'wld (wty t) (list 'fp tmp)))}
       :else {:k :m :t t :n (list 'seq (conj @pre (list 'ecall to args)) (list 'fp tmp))})))
 
 (defn- object-return
   "The return of the aggregate at a, of type t: at the hidden parameter's address, which is the result, or in RAX and RDX."
   [a t]
-  (let [{:keys [regs mem copy]} (object-words t) mem (or mem copy) n (count regs)
-        s (temp-i) h (list 'x (list 'ei (list 'is s a))) v (list 'il s)
-        w (fn [j] (word-load (word-at v (regs j)) (word-bytes t (regs j))))]
-    (cond mem (let [to (list 'il (:sret @*f*))] (list 'do [h (list 'x (list 'ei (list 'copy to v (size-of t)))) (list 'ret (list 'reti (if (object-fault? "aggr-hidden") '(i 0) to)))]))
+  (let [{:keys [regs mem copy cls] vn :v ve :e} (object-words t) mem (or mem copy) n (count regs)
+        s (temp-i) h (list 'x (list 'ei (list 'is s a))) v (list 'il s) pre (volatile! [])
+        w (fn [j] (word-load (word-at v (regs j)) (word-bytes t (regs j))))
+        wf (fn [j] (if (= :f (get cls j)) (list 'af (word-float! pre (word-at v (regs j)) (word-bytes t (regs j)))) (list 'ai (w j))))]
+    (cond vn (list 'do [h (list 'x (list 'ecall (machine-call {:return2 true :vres [vn ve]}) [(list 'ai v)])) '(ret (reti (i 0)))])
+          (or (x87-type? t) (x87-pair? t)) (list 'do [h (list 'x (list 'ecall (machine-call {:return2 true :st0 (if (x87-pair? t) 2 1)}) [(list 'ai v)])) '(ret (reti (i 0)))])
+          (and (= 1 n) (some #{:f} cls)) (let [[_ x] (wf 0)] (list 'do (-> [h] (into (map #(list 'x %)) @pre) (conj (list 'ret (list 'retf x))))))
+          (= [:v :u] cls) (list 'do [h (list 'x (list 'ecall (machine-call {:return2 true :cls cls}) [(list 'ai v)])) '(ret (reti (i 0)))])
+          (some #{:f} cls) (let [ws [(wf 0) (wf 1)]] (list 'do (-> [h] (into (map #(list 'x %)) @pre) (conj (list 'x (list 'ecall (machine-call {:return2 true :cls cls}) ws)) '(ret (reti (i 0)))))))
+          mem (let [to (list 'il (:sret @*f*))] (list 'do [h (list 'x (list 'ei (list 'copy to v (size-of t)))) (list 'ret (list 'reti (if (object-fault? "aggr-hidden") '(i 0) to)))]))
           (= 0 n) (list 'do [h '(ret)])
           (= 1 n) (list 'do [h (list 'ret (list 'reti (w 0)))])
           :else (list 'do [h (list 'x (list 'ecall (machine-call {:return2 true}) [(list 'ai (w 0)) (list 'ai (w 1))])) '(ret (reti (i 0)))]))))
@@ -5493,15 +5914,15 @@
   (if (word32?)
     ;; i386's list is a pointer to the next word the caller left: past the named ones
     [(list 'ei (list 'st "u32" a (list 'call (machine-call {:register "args"}) [])))]
-  (let [{:keys [save r s]} (or (:va @*f*) (refuse :by-design "__builtin_va_start outside a variadic definition of an object"))
+  (let [{:keys [save r s x]} (or (:va @*f*) (refuse :by-design "__builtin_va_start outside a variadic definition of an object"))
         st (fn [o v] (list 'ei (list 'st "u64" (word-at a o) v)))]
     (if (aapcs?)
       ;; __stack, __gr_top, __vr_top, and in one word __gr_offs, below 0 while a register's word is left, and __vr_offs, 0
       [(st 0 (list 'adds (list 'call (machine-call {:register "args"}) []) (list 'i (+ (if (object-fault? "va-stack") 8 0) (* 8 (long s)))) 1))
-       (st 1 (list 'adds (list 'fp save) '(i 64) 1)) (st 2 (list 'adds (list 'fp save) '(i 64) 1))
-       (st 3 (list 'i (bit-and 0xffffffff (* -8 (- 8 (long (if (object-fault? "va-first") 0 r)))))))]
-    ;; gp_offset past the named registers, fp_offset at its area's end: the unit has no floating register (native-obj refuses one that may)
-    [(st 0 (list 'i (bit-or (* 8 (long (if (object-fault? "va-first") 0 r))) (bit-shift-left 176 32))))
+       (st 1 (list 'adds (list 'fp save) '(i 64) 1)) (st 2 (list 'adds (list 'fp save) (list 'i (if (hosted?) 192 64)) 1))
+       (st 3 (list 'i (bit-or (bit-and 0xffffffff (* -8 (- 8 (long (if (object-fault? "va-first") 0 r))))) (if (hosted?) (bit-shift-left (* -16 (- 8 (long (if (object-fault? "va-first-vec") 0 x)))) 32) 0))))]
+    ;; gp_offset past the named registers, fp_offset past the named vector registers; at its area's end where the unit has no floating register (native-obj refuses one that may)
+    [(st 0 (list 'i (bit-or (* 8 (long (if (object-fault? "va-first") 0 r))) (bit-shift-left (if (hosted?) (+ 48 (* 16 (long (if (object-fault? "va-first") 0 x)))) 176) 32))))
      (st 1 (list 'adds (list 'call (machine-call {:register "rbp"}) []) (list 'i (+ (if (object-fault? "va-stack") 8 16) (* 8 (long s)))) 1))
      (st 2 (list 'fp save))]))))
 
@@ -5510,17 +5931,28 @@
   is asked whether the registers held it, so one that went to the stack leaves none to the next (gcc 15.2's and clang 23.1.5's callees, asked over
   every state of the list). Fault va-skip: moved only where the rounded offset is below 0."
   [a t]
-  (let [{:keys [n even copy]} (aapcs-words t) n (* 8 (long n)) s (temp-i) p (temp-i) o (temp-i) tag (list 'il s) at (list 'il p) off (list 'il o)
+  (let [{:keys [n even copy v e]} (aapcs-words t) n (* 8 (long n)) s (temp-i) p (temp-i) o (temp-i) tag (list 'il s) at (list 'il p) off (list 'il o)
         set-to (fn [k x] (list 'ei (list 'is k x))) up (fn [x] (list 'bin "and" "i64" (list 'bin "add" "i64" x '(i 15)) '(i -16)))
         stack (list 'seq [(set-to p (let [x (list 'ld "u64" tag)] (if even (up x) x))) (list 'ei (list 'st "u64" tag (list 'adds at (list 'i n) 1)))] at)
-        offs (list 'adds tag '(i 24) 1)
+        offs (list 'adds tag (if v '(i 28) '(i 24)) 1)
         skip? (object-fault? "va-skip") raw (list 'ld "i32" offs)
         where (list 'seq [(set-to s a) (set-to o (if (and even skip?) (up raw) raw))]
                     (list 'if (list 'cmp "ge" "i64" off '(i 0)) stack
                           (list 'seq (cond->> [(list 'ei (list 'st "i32" offs (list 'bin "add" "i32" off (list 'i n))))] (and even (not skip?)) (into [(set-to o (up off))]))
                                 (list 'if (list 'cmp "gt" "i64" (list 'bin "add" "i64" off (list 'i n)) '(i 0)) stack
                                       (list 'adds (list 'ld "u64" (word-at tag 1)) off 1)))))]
-    (cond (zero? n) (list 'seq [(set-to s a)] (list 'ld "u64" tag)) copy (list 'ld "u64" where) :else where)))
+    (cond (zero? n) (list 'seq [(set-to s a)] (list 'ld "u64" tag))
+          ;; a vector register's place is 16 bytes wide whatever it holds: smaller elements, more than one, are put together
+          v (let [v (long v) e (long e) size (* v (long (if (object-fault? "va-float-step") 8 16))) at (fn [x o] (if (zero? (long o)) x (list 'adds x (list 'i o) 1)))
+                  area (list 'adds (list 'ld "u64" (word-at tag 2)) off 1)]
+              (list 'seq [(set-to s a) (set-to o raw)]
+                    (list 'if (list 'cmp "ge" "i64" off '(i 0)) stack
+                          (list 'seq [(list 'ei (list 'st "i32" offs (list 'bin "add" "i32" off (list 'i size))))]
+                                (list 'if (list 'cmp "gt" "i64" (list 'bin "add" "i64" off (list 'i size)) '(i 0)) stack
+                                      (if (or (= 1 v) (= 16 e)) area
+                                        (let [m (list 'fp (frame-alloc! (* v e) 8)) w (if (= 4 e) "u32" "u64")]
+                                          (list 'seq (into [(set-to p area)] (map (fn [i] (list 'ei (list 'st w (at m (* e (long i))) (list 'ld w (at (list 'il p) (* 16 (long i)))))))) (range v)) m))))))))
+          copy (list 'ld "u64" where) :else where)))
 
 (defn- object-va-arg "The address of the next argument, of type t, of the va_list at the address a." [a t]
   (cond
@@ -5529,17 +5961,32 @@
                 (when (= :m (kind t)) (refuse :by-design "va_arg of an aggregate in an object for i386"))
                 (list 'seq [(list 'ei (list 'is s a)) (list 'ei (list 'is p (list 'ld "u32" (list 'il s)))) (list 'ei (list 'st "u32" (list 'il s) (list 'adds (list 'il p) (list 'i n) 1)))] (list 'il p)))
     :else
-  (let [{:keys [n regs mem even]} (object-words t) n (long n) k (* 8 (count regs))
+  (let [{:keys [n regs mem even cls]} (object-words t) n (long n) nf (count (filter #{:f :v} cls)) k (* 8 (- (count regs) (count (filter #{:f :v :u} cls))))
         s (temp-i) p (temp-i) tag (list 'il s) at (list 'il p)
         set-p (fn [x] (list 'ei (list 'is p x)))
         over (fn [] (list 'seq (cond-> [(set-p (list 'ld "u64" (word-at tag 1)))]
                                  even (conj (set-p (list 'bin "and" "u64" (list 'adds at '(i 15) 1) '(i -16))))
                                  true (conj (list 'ei (list 'st "u64" (word-at tag 1) (list 'adds at (list 'i (* 8 n)) 1)))))
                           at))
-        gp (list 'ld "u32" tag)]
+        gp (list 'ld "u32" tag) fpa (list 'adds tag '(i 4) 1) fpo (list 'ld "u32" fpa) saved (list 'ld "u64" (word-at tag 2))
+        fp? (list 'cmp "le" "u32" fpo (list 'i (- 176 (* 16 nf)))) up (fn [a x n] (list 'ei (list 'st "u32" a (list 'adds x (list 'i n) 1))))]
     (list 'seq [(list 'ei (list 'is s a))]
-          (if (or mem (zero? k))
+          (cond
+            (or mem (empty? regs))
             (over)
+            (and (= 1 nf) (zero? k))
+            (list 'if fp? (list 'seq [(set-p (list 'adds saved fpo 1)) (up fpa fpo (if (object-fault? "va-float-step") 8 16))] at) (over))
+            ;; an aggregate that lies in both areas, or in two registers 16 bytes apart, is put together
+            (pos? nf)
+            (let [m (list 'fp (frame-alloc! 16 16))]
+              (list 'if (if (zero? k) fp? (list 'and fp? (list 'cmp "le" "u32" gp (list 'i (- 48 k)))))
+                    (list 'seq (-> (vec (for [[w c] (map vector regs cls)
+                                              e [(list 'ei (list 'st "u64" (word-at m w) (list 'ld "u64" (list 'adds saved (if (= :f c) fpo gp) 1))))
+                                                 (if (= :f c) (up fpa fpo 16) (up tag gp 8))]]
+                                          e)))
+                          m)
+                    (over)))
+            :else
             (list 'if (list 'cmp "le" "u32" gp (list 'i (- 48 k)))
                   (list 'seq [(set-p (list 'adds (list 'ld "u64" (word-at tag 2)) gp 1)) (list 'ei (list 'st "u32" tag (list 'adds gp (list 'i k) 1)))] at)
                   (over)))))))
@@ -5565,7 +6012,26 @@
         (when-let [[v items] (when (next h) (split-last (vec (rest h))))] (when-let [n (name-of v)] [n items]))
         (when-let [n (when (not= 'c/id (first h)) (name-of h))] [n nil])))))
 
+(declare twice-name?)
+(def ^:private held-cache (java.util.Collections/synchronizedMap (java.util.WeakHashMap.)))
+(defn- vfork-held
+  "The callee H of a call in an object: the name vfork itself where H is an object of static storage that begins as vfork and is const (gcc calls it directly, and knows that it returns
+  twice). One that isn't const is refused: what it holds at the call isn't known, and gcc knows no more. Fault twice-held: H."
+  [h]
+  (let [bare (fn bare [x] (if (and (seq? x) (= 2 (count x)) ('#{arbace.core/deref deref c/deref addr c/addr} (first x))) (recur (second x)) x)) x (bare h) fs (:forms *u*)
+        held (when (and fs (symbol? x))
+               (or (.get ^java.util.Map held-cache fs)
+                   (let [m (into {} (for [d (tree-seq coll? seq fs) :when (and (seq? d) (= 'c/var (first d)) (= 3 (count d)) (symbol? (second d)))
+                                          :let [i (bare (nth d 2))] :when (and (symbol? i) (str/ends-with? (str (sym-of (name i))) "vfork") (twice-name? (sym-of (name i))))] [(let [r (ex-res (second d))] (:id (or (:entry r) r))) [i (name (second d))]]))]
+                     (.put ^java.util.Map held-cache fs m) m)))
+        ;; (by the object itself: another of its name, a block's own, holds what it holds)
+        e (when (seq held) (:entry (ex-res x))) [i] (when (:id e) (or (get held (:id e)) (when (object-fault? "held-names") (first (filter #(= (:name e) (peek %)) (vals held))))))]
+    (cond (or (nil? i) (= :fn (:kind e)) (object-fault? "twice-held")) h
+          (:const (chk/quals (:t e))) i
+          :else (refuse :by-design "a call through the pointer " (:name e) ", which begins as vfork and may hold another function: whether it returns twice isn't known"))))
+
 (defn call-node [f h args r]
+ (let [h (if (hosted?) (vfork-held h) h)]
   (if-let [[n items] (named-callee h)]
     (let [split *split-call* v (call-node f n args r)]
       (if (empty? items) v
@@ -5576,7 +6042,7 @@
       (if (and (nil? split) (volatile-late? args))
         ;; its callee and arguments held, as store-split holds them, the volatile ones their address alone
         (let [k (volatile! nil) v (call-node* f h args r k)] (seq-node @k v))
-        (call-node* f h args r split))))))
+        (call-node* f h args r split)))))))
 
 (defn- call-node* [f h args r split]
   (let [hn (when (or (symbol? h) (and (seq? h) (= 'c/id (first h)))) (if (symbol? h) (name h) (second h)))
@@ -5589,7 +6055,8 @@
         nm (cond inplace (str "__builtin_" hn)
                  :else (or (:builtin hr) (when (and (nil? e) hn) hn) (when (and e (= :fn (:kind e))) (:name e))))
         [nm args chk-ps] (or (checked-call nm args) [nm args nil])
-        b (when (and nm (or (nil? e) (str/starts-with? nm "__builtin_") (= nm "alloca"))) (or (asked-size f nm t) (builtin-call nm args r)))
+        b (or (when (and nm e (hosted?) (in-place-builtin? e)) (bits-call (str "__builtin_" (:name e)) args t)) ; (gcc's own in the library function's place)
+              (when (and nm (or (nil? e) (str/starts-with? nm "__builtin_") (= nm "alloca"))) (or (asked-size f nm t) (builtin-call nm args r))))
         ;; x87-inf-1224: a classification native given a wide operand by the unit's own declaration of its symbol
         b (or b (when (and e (= :fn (:kind e)) (not= :i (:linkage e)) (not (contains? (:own-bodies *u*) (:name e))))
                   (native-wide-call (sym-name e) args (or (callee-type hr) {:k :fn :ret t :params [] :proto false}) t)))]
@@ -5666,8 +6133,9 @@
                  (and lib (builtin-renames lib)) (builtin-renames lib)
                  (and lib (builtin-natives nm)) nm
                  :else nm)
+            handed (volatile! nil) ; (the sizes that the copy called takes behind its arguments)
             direct (when (and nm (or (nil? e) (= :fn (:kind e)) lib))
-                     (cond (and e (= :fn (:kind e)) (not lib)) (list 'fnref (do (sym-attr! e) (or (asm-copy e args f) (called-ref e))))
+                     (cond (and e (= :fn (:kind e)) (not lib)) (list 'fnref (do (sym-attr! e) (if-let [[id sizes] (asm-copy e args f)] (do (vreset! handed sizes) id) (called-ref e))))
                            (map? bc) (list 'fnref (do (sym-attr! bc) (fn-ref bc)))
                            ;; a builtin's library function by the symbol the unit's asm label gives it (gcc's set_builtin_user_assembler_name)
                            :else (list 'fnref (let [s (if (in-place-builtins nm) nm (sym-of nm))] (fn-id s s)))))
@@ -5732,7 +6200,17 @@
             callee (if direct callee (site-of callee ft))
             _ (when (and *object* (contains? (or (:cconv ft) #{}) "ms_abi")) (refuse :by-design "a call by the calling convention ms_abi in an object"))
             _ (when (and *object* (contains? (or (:cconv ft) #{}) "no_callee_saved_registers")) (refuse :by-design "a call of a function that saves no register (no_callee_saved_registers) in an object"))
-            ts (when *object* (vec (map-indexed (fn [i a] (if (and (:proto ft) (< i np)) (nth ps i) (let [ra (res-of a) at (chk/decay (unq (:t ra)))] (if (and (= :i (kind at)) (not (ptr? at))) (with-types (chk/promote at (:bits ra))) at)))) args)))
+            ts (when *object* (vec (map-indexed (fn [i a] (if (and (:proto ft) (< i np)) (nth ps i) (let [ra (res-of a) at (chk/decay (unq (:t ra)))] (cond (and (= :i (kind at)) (not (ptr? at))) (with-types (chk/promote at (:bits ra))) (and (hosted?) (= :float (:k (under at)))) chk/t-double :else at)))) args)))
+            argns (if (and *object* (size-table :caps f)) (size-caught f argns ts) argns)
+            sizes @handed
+            _ (when (and (seq sizes) (or nf (:variadic ft) (not (:proto ft)))) (refuse :by-design "a size only the running program knows, handed to a function without a prototype or with variable arguments"))
+            ;; (read behind every effect of the arguments, gcc's order kept among these)
+            [argns size-pre] (if (and (seq sizes) (some effects? args))
+                               (let [ks (vec (repeatedly (count argns) temp-i)) at (cond-> (range (count argns)) (not (left-first?)) reverse)]
+                                 (when-let [a (first (remove #(= 'ai (first %)) argns))] (refuse :by-design "a size only the running program knows, handed beside an argument of the kind " (first a) " with an effect"))
+                                 [(mapv #(list 'ai (list 'il %)) ks) (mapv #(list 'ei (list 'is (ks %) (second (nth argns %)))) at)])
+                               [argns nil])
+            argns (into (vec argns) (map #(list 'ai %)) sizes) ts (if (seq sizes) (into (vec ts) (repeat (count sizes) chk/t-ulong)) ts)
             cv (when *object* (object-convention t ts false))
             ;; (i386's registers take no argument of a variadic function: the back end asks which are, by their numbers)
             _ (when (and *object* (word32?) (:variadic ft)) (if direct (swap! *object* update :variadic-fns (fnil conj #{}) (str (second direct))) (refuse :by-design "a call of a variadic function through a pointer in an object for i386")))
@@ -5740,14 +6218,14 @@
             _ (when (and *object* direct e (some #(= "error" (first %)) (chk/decl-attr-items (:m e)))) (swap! *object* update :errors (fnil conj #{}) (sym-name e)))
             _ (when (and cv (or nf (some #{'(apack)} argns))) (refuse :by-design "an aggregate by value in a call of a nested function, or beside __builtin_va_arg_pack, in an object"))
             ;; from left to right (left-first?), the callee before them: each up to the last that has an effect held in its turn, the back end's order its own
-            last-fx (when (and (left-first?) (not split) (not cv)) (last (keep-indexed (fn [i a] (when (effects? a) i)) args)))
+            last-fx (when (and (left-first?) (not split) (not cv) (empty? sizes)) (last (keep-indexed (fn [i a] (when (effects? a) i)) args)))
             [callee argns holds]
             (if (or (nil? last-fx) (and direct (= 1 (count args)))) [callee argns nil]
               (let [out (volatile! []) hold (fn [n] (let [s (temp-i)] (vswap! out conj (list 'ei (list 'is s n))) (list 'il s)))
                     callee (if direct callee (hold callee)) off (- (count argns) (count args))
                     argns (vec (map-indexed (fn [i a] (if (and (<= off i (+ off (long last-fx))) (= 'ai (first a)) (not= 'i (first (second a)))) (list 'ai (hold (second a))) a)) argns))]
                 [callee argns @out]))]
-        ((if holds #(seq-node holds %) identity)
+        ((cond holds #(seq-node holds %) size-pre #(seq-node size-pre %) :else identity)
         (if cv (object-call cv direct callee argns ts t)
         (case rk
           ;; LLS21 (a), abi-punning: a call through a function pointer reads the result at the pointer's return type, as the
@@ -5861,6 +6339,59 @@
                       [(list 'ei (list 'if cv (arm x) (arm z)))]))))]
       (when (lit? y) (into-place y)))))
 
+(defn- constant-int "The integer the node v is, a constant or one converted, else nil." [v]
+  (when (seq? v)
+    (cond (and (= 'i (first v)) (= 2 (count v)) (instance? Long (second v))) (second v)
+          (and (= 'cv (first v)) (= 3 (count v)))
+          (when-let [x (constant-int (nth v 2))]
+            (let [x (long x)]
+              (case (second v) "i8" (long (unchecked-byte x)) "u8" (bit-and x 0xff) "i16" (long (unchecked-short x)) "u16" (bit-and x 0xffff) "i32" (long (unchecked-int x)) "u32" (bit-and x 0xffffffff)
+                    ("i64" "u64") x "b" (when (<= 0 x 1) x) nil))))))
+
+(defn- constant-store
+  "[OFFSET WIDTH BITS] of a static initializer's store of a constant integer or double at a constant distance from the object's address node a, else nil."
+  [a e]
+  (let [x (when (and (seq? e) (= 2 (count e)) ('#{ei ef} (first e))) (second e))]
+    (when (and (seq? x) (= 4 (count x)) ('#{st fst} (first x)))
+      (let [[h ty at v] x
+            w ({"b" 1 "i8" 1 "u8" 1 "i16" 2 "u16" 2 "i32" 4 "u32" 4 "i64" 8 "u64" 8 "f64" 8} ty)
+            off (loop [at at off 0]
+                  (cond (= at a) off
+                        (and (seq? at) (= 'adds (first at)) (= 4 (count at)) (= 'i (first (nth at 2))) (integer? (second (nth at 2))))
+                        (recur (second at) (+ off (* (long (second (nth at 2))) (long (nth at 3)))))))]
+        (when (and w off (nat-int? off) (= (= "f64" ty) (= 'fst h)))
+          (when-let [v (if (= 'st h) (constant-int v) (when (and (seq? v) (= 'f (first v)) (instance? Long (second v))) (second v)))] [off w v]))))))
+
+(defn- init-end
+  "The end of what the initializer has written once the effect e is done, HI before it: for a store at a constant distance from a, an address in a table of them; nil where it isn't known."
+  [a e hi]
+  (let [x (when (and hi (seq? e) (= 2 (count e))) (second e))]
+    (when (and (seq? x) (contains? '#{st fst wst copy zero bst} (first x)))
+      (let [at (if ('#{copy zero} (first x)) (second x) (nth x 2 nil))
+            n (case (first x) (st fst) ({"b" 1 "i8" 1 "u8" 1 "i16" 2 "u16" 2 "i32" 4 "u32" 4 "f32" 4 "i64" 8 "u64" 8 "p" 8 "f64" 8} (second x)) wst 16 copy (nth x 3 nil) zero (nth x 2 nil) nil)
+            [off] (when (and at (integer? n)) (constant-store a (list 'ei (list 'st "u8" at '(i 0)))))]
+        (when off (max (long hi) (+ (long off) (long n))))))))
+
+(def constant-run "What stands for a function's name in the literal of a run (string-static): no string of the source's, and no object of the unit's once it is copied." "run of constants")
+(def ^:private run-least "How many constant stores in a row make a literal of their bytes." 32)
+(defn- constant-runs
+  "An object's static initializer's stores with each long run of constants, place after place, made one copy of a literal of their bytes, as a string's is: a table of ten thousand numbers
+  is no program of fifty thousand operations. What lies between two of a run, 64 bytes at the most, is zero, so a run holds only what stands behind all that was written before it.
+  Fault run-short: the last number left out."
+  [a stores]
+  (loop [xs (seq stores) hi 0 out [] run [] end 0] ; hi: the end of what is known to be written, nil: not known; run: the stores of the run in work, from its first
+    (let [flush (fn []
+                  (if (< (count run) (long run-least)) (into out (map peek) run)
+                    (let [run (if (object-fault? "run-short") (pop run) run) from (long (first (first run))) [l w] (peek run) bs (byte-array (- (+ (long l) (long w)) from))]
+                      (doseq [[off w v] run] (dotimes [i w] (aset bs (+ (- (long off) from) i) (unchecked-byte (bit-shift-right (long v) (* 8 i))))))
+                      (conj out (list 'ei (list 'copy (addr+ a from) (list 'g (string-static bs 1 constant-run)) (alength bs)))))))]
+      (if-not xs (flush)
+        (let [e (first xs) [off w v] (when hi (constant-store a e))]
+          (cond (and off (seq run) (<= (long end) (long off) (+ (long end) 64))) (recur (next xs) hi out (conj run [off w v e]) (+ (long off) (long w)))
+                (and off (>= (long off) (long (if (seq run) end hi)))) (recur (next xs) (if (seq run) end hi) (flush) [[off w v e]] (+ (long off) (long w)))
+                ;; (one that goes back, or is no constant, whose end isn't known here)
+                :else (recur (next xs) (if off (max (long hi) (long end) (+ (long off) (long w))) (init-end a e (if (seq run) end hi))) (conj (flush) e) [] 0)))))))
+
 (defn build-init-stores
   "The effects that initialize the object of type t at the address node a from the initializer form
   init; zero: the object zeroed first (an automatic one; static storage is zero already). The stores are the events of the
@@ -5917,9 +6448,8 @@
                                   :embed (refuse :embed "#embed in an initializer (CS75)"))))
                             evs))
         stores (if (and zero (= :m (kind t))) (into [(list 'ei (list 'zero a (size-of t)))] stores) (vec stores))]
-    (if vol?
-      (mapv (fn [[h x :as e]] (if (and (seq? x) ('#{st fst wst bst wbst copy zero} (first x))) (list h (list 'vol x)) (if (:pieces (meta x)) (list h (volatile-pieces x)) e))) stores)
-      stores)))
+    (if-not vol? (if (and *object* *static-init* (<= (long run-least) (count stores))) (constant-runs a stores) stores)
+      (mapv (fn [[h x :as e]] (if (and (seq? x) ('#{st fst wst bst wbst copy zero} (first x))) (list h (list 'vol x)) (if (:pieces (meta x)) (list h (volatile-pieces x)) e))) stores))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Statements (§7.2, §7.3)
@@ -6102,7 +6632,8 @@
               :else
               (let [loc (bind-local! e t (first more))]
                 ;; its bytes are all written where its declaration is reached, by its initializer or by the zeros: none is asked at the entry
-                (when (and *object* (:zero-init @*object*) (= :mem (:loc loc)) (not (:align-up loc)))
+                ;; (a program's without an initializer is what C says, nothing in particular: a `strtod` with 8 KiB of digits clears none of them)
+                (when (and *object* (or (:zero-init @*object*) (hosted?)) (= :mem (:loc loc)) (not (:align-up loc)))
                   (swap! *f* update :rooms (fnil conj []) [(:off loc) (size-of t)]))
                 ;; its value, for the initializers of the function's static objects (constexpr-static)
                 (when (and (:constexpr (:m e)) (seq more) (not= :static (:loc loc)))
@@ -6149,6 +6680,9 @@
                                                                       (conv (ex x) t))))]
                                  (when (and vmt auto?) (set-rtt! e (rtt-of x)))
                                  [st])))
+                        ;; (the sizes kept beside the pointer it is given)
+                        [_ notes] (when *object* (size-table :notes nm))
+                        ss (if notes (into (vec ss) (map #(list 'x %)) (size-notes notes #(if (= :slot-i (:loc loc)) (list 'il (:k loc)) (list 'ld "u64" (mem-loc-addr loc))))) ss)
                         r (into es ss)]
                     ;; an initializer that calls setjmp (`int r = setjmp(b);`, signal-sync.c's sigsetjmp; queue 814, review 805's
                     ;; P1): the declaration is its own setjmp statement, so a longjmp resumes here, the block's earlier
@@ -6330,6 +6864,8 @@
         (catch arbace.lang.ExceptionInfo x
           (if (::asm (ex-data x)) nil (throw x)))))))
 
+(def ^:dynamic *x87-calls* "Whether fsqrt and fpatan of an asm statement become calls of the library's functions: not in a program's object, which has the instructions themselves." true)
+
 (defn- asm-operands
   "An asm statement's text parsed: {:outputs [{:c constraint :name n :ts tokens}] :inputs [...]} when its template is
   empty and it is no asm goto, else nil."
@@ -6371,7 +6907,7 @@
                 (and o i (every? #(= "\"\"" %) tmpl)) {:outputs o :inputs i}
                 ;; queue 522: an x87 instruction of glibc's old inline math on the register stack's top ("=t", "0", "u"),
                 ;; its meaning on ci's long double (x87's extended in software): fsqrt, fpatan
-                (and o i (#{"fsqrt" "fpatan"} (str/trim (str/replace t #"\\[nt]" " "))))
+                (and o i *x87-calls* (#{"fsqrt" "fpatan"} (str/trim (str/replace t #"\\[nt]" " "))))
                 {:outputs o :inputs i :x87 (str/trim (str/replace t #"\\[nt]" " "))}))))))))
 
 (defn- asm-goto-lowered
@@ -6646,6 +7182,32 @@
 
 (def ^:private setjmp-names #{"setjmp" "_setjmp" "sigsetjmp" "__sigsetjmp" "__builtin_setjmp"})
 
+(defn twice-name?
+  "Whether gcc takes a function of the name n for one that returns twice, whatever its declaration says (calls.cc's special_function_p: _, __ and __x before it are nothing)."
+  [n]
+  (contains? #{"setjmp" "sigsetjmp" "savectx" "vfork" "getcontext"} (str/replace-first (str n) #"^(__x|__|_)" "")))
+
+(def ^:private twice-cache (java.util.Collections/synchronizedMap (java.util.WeakHashMap.)))
+
+(defn- twice-told
+  "The functions a declaration of the unit, at file scope or in a block, gives the attribute returns_twice, by their names in C (cached by the unit's forms). Fault twice-untold: none."
+  []
+  (let [fs (:forms *u*)]
+    (if (or (nil? fs) (object-fault? "twice-untold")) #{}
+      (or (.get ^java.util.Map twice-cache fs)
+          (let [s (set (for [d (tree-seq coll? seq fs)
+                             :when (and (seq? d) ('#{c/declare c/var c/defn} (first d)) (symbol? (second d)))
+                             :when (some (fn [[a]] (contains? #{"returns_twice" "__returns_twice__"} (str a))) (chk/decl-attr-items (chk/decl-meta d)))]
+                         (name (second d))))]
+            (.put ^java.util.Map twice-cache fs s)
+            s)))))
+
+(defn- captured-name?
+  "Whether a call of the function n of C is a capture: setjmp's names, and in an object every other that returns twice but vfork, whose child runs in the same frame."
+  [n]
+  (boolean (or (setjmp-names (sym-of n))
+               (and *object* (or (contains? (twice-told) n) (and (twice-name? (sym-of n)) (not (str/ends-with? (sym-of n) "vfork"))))))))
+
 ;; c-rows (2026-11-21): setjmp called through a pointer (mir's new/setjmp2.c: `static int (*setjmp2) (jmp_buf) = setjmp;`, then
 ;; `if (setjmp2 (env))`). On the target setjmp is a function like any other, its caller's frame the one a longjmp returns to, so
 ;; the call works whatever names the callee; ci's setjmp is a statement of its function (SjStmt, SjBody), found by name: an
@@ -6661,8 +7223,8 @@
     (if (nil? fs)
       #{}
       (or (.get ^java.util.Map sj-alias-cache fs)
-          (let [sj? (fn [i] (or (and (symbol? i) (setjmp-names (name i)))
-                                (and (seq? i) ('#{addr c/addr} (first i)) (symbol? (second i)) (setjmp-names (name (second i))))))
+          (let [sj? (fn [i] (or (and (symbol? i) (captured-name? (name i)))
+                                (and (seq? i) ('#{addr c/addr} (first i)) (symbol? (second i)) (captured-name? (name (second i))))))
                 s (set (for [d (tree-seq coll? seq fs)
                              :when (and (seq? d) (= 'c/var (first d)) (= 3 (count d)) (symbol? (second d)) (sj? (nth d 2)))]
                          (name (second d))))]
@@ -6674,7 +7236,7 @@
   `(&setjmp)(b)`, `(*sj)(b)`: the same call in C; ci-setjmp-plain-1223)."
   [x]
   (cond
-    (symbol? x) (boolean (or (setjmp-names (sym-of (name x))) (contains? (setjmp-aliases) (name x))))
+    (symbol? x) (boolean (or (captured-name? (name x)) (contains? (setjmp-aliases) (name x))))
     (and (seq? x) (= 2 (count x)) ('#{arbace.core/deref deref c/deref addr c/addr} (first x))) (recur (second x))
     :else false))
 
@@ -6718,8 +7280,8 @@
     (case (kind rt)
       :v (out (effect x) '(ret))
       :i (let [k (new-slot! :i)] (out (list 'ei (list 'is k (:n (conv x rt)))) (list 'ret (list 'reti (list 'il k)))))
-      :f (let [k (new-slot! :f)] (out (list 'ef (list 'fs k (:n (conv x rt)))) (list 'ret (list 'retf (list 'fl k)))))
-      :w (let [a (frame-temp rt)] (out (list 'ew (list 'wst (wty rt) a (:n (conv x rt)))) (if (and *object* (two-words? rt)) (object-return a rt) (list 'ret (list 'retw (list 'wld (wty rt) a))))))
+      :f (let [k (new-slot! :f)] (out (list 'ef (list 'fs k (:n (conv x rt)))) (float-return (list 'fl k) rt)))
+      :w (let [a (frame-temp rt)] (out (list 'ew (list 'wst (wty rt) a (:n (conv x rt)))) (if (and *object* (by-words? rt)) (object-return a rt) (list 'ret (list 'retw (list 'wld (wty rt) a))))))
       :m (if (var-size? rt) (out (return-sized v x) '(ret (retm (il 0) 0 0))) (let [a (frame-temp rt)]
            (out (list 'ei (list 'copy a (:n (if (complex? rt) (conv x rt) x)) (size-of rt))) (if *object* (object-return a rt) (list 'ret (list 'retm a 0 (size-of rt))))))))))
 
@@ -6899,19 +7461,21 @@
         (fn-ref e)
         (let [a (:a (place x))] (if (and (seq? a) (= 'g (first a))) (second a) (refuse :by-design "an asm statement's symbol that is no object's: " (pr-str x))))))))
 
+(defn- run-sizes "The sizes of a copy's constants ENV that its calls hand it, a parameter more each, in their order." [env] (sort (for [[p v] env :when (= :run v)] p)))
+(defn- with-run-sizes "The function type FT with the parameters more of a copy of the constants ENV." [ft env] (let [n (count (run-sizes env))] (if (zero? n) ft (assoc (under ft) :params (into (vec (:params (under ft))) (repeat n chk/t-ulong))))))
 (defn- asm-copy
   "The function a call of e with args takes in an object where e's asm statements ask constants of its parameters: a copy of its own for
   them ({KEY [DEFINITION ENV]}, *object*'s :copies, built after the unit's functions); nil where they ask none. So for the bytes behind a
   pointer the call F gives, where e asks them of its parameter (asked-size): {[:os I TYPE] BYTES} in the copy's constants.
   A function that calls itself, by others too, with a constant that changes (`ride (line, fare + 5)`) would have a copy for each value there is: behind 8 copies of it, each
   made in the one before, a further one has only the constants that are as in the last, and none left it is the function itself, which takes them as it takes any
-  value. Not so where an asm statement demands them."
+  value. Not so where an asm statement demands them. [ID SIZES], SIZES the nodes of the sizes that only the running program knows, which the copy takes behind its arguments (run-sizes)."
   [e args call]
   (when-let [f (when *object* (get (:defns @*object*) (:name e)))]
     (let [{:keys [defns memo asm-constants]} @*object* defn-of (fn [e] (get defns (:name e)))
           env (when (:defn @*f*) (asm-constants f (vec args) (:defn @*f*) defn-of known-res *asm-env* object-ref memo))
-          sizes (into {} (for [[[_ ty :as p] a] (size-answer call) :let [n (said-size a)] :when (and n (not= n (unknown-size ty)))] [(into [:os] p) n]))
-          env (if (or (= :open env) (empty? sizes)) env (merge env sizes))
+          said (into {} (for [[[_ ty :as p] a] (size-answer call) :let [n (said-size a)] :when (and n (not= n (unknown-size ty)))] [(into [:os] p) n]))
+          env (if (or (= :open env) (empty? said)) env (merge env (into {} (for [[p n] said] [p (if (integer? n) n :run)]))))
           before (when (and *copy-key* (map? env) (seq env)) ; (the envs of its copies this one is made in, the last first)
                    (keep (fn [k] (let [[g e2] (get (:copy-of @*object*) k)] (when (= g (:name e)) e2))) (take-while some? (iterate #(get (:copy-in @*object*) %) *copy-key*))))
           env (if (and (seq (drop 7 before)) (not= "copies-on" (:fault @*object*)) (not ((:asm-demands @*object*) f defn-of known-res memo)))
@@ -6924,7 +7488,7 @@
                                  (swap! *object* #(-> % (assoc-in [:copy-ids [(:name e) env]] k) (update :copies (fnil conj []) [k f env])
                                                       (assoc-in [:copy-of k] [(:name e) env]) (assoc-in [:copy-in k] *copy-key*)))
                                  k))]
-                    (fn-id id (second id)))))))
+                    [(fn-id id (second id)) (mapv said (run-sizes env))])))))
 
 (defn- laid-frame
   "The address of the frame of e, a function of an object: its own (the back end's name `__arbace_frame`, where the caller's frame pointer is saved, the
@@ -6951,26 +7515,94 @@
         n (long (level e #{})) at (fn [nm] (list 'fa (fn-id nm nm)))]
     (if (zero? n) (at "__arbace_frame") (nth (iterate #(list 'ld (word-i) %) (at "__arbace_caller_frame")) (dec n)))))
 
-(declare dead-forms)
+(declare dead-forms flow-now!)
+(defn- label-in?
+  "Whether the form X holds a label, a case or a default. SEEN, or nil: {FORM ANSWER}, by identity: it is asked of a statement and again of every statement around it."
+  [^IdentityHashMap seen x]
+  (if-not (coll? x) false
+    (let [v (when seen (.get seen x))]
+      (if (some? v) v
+        (let [r (or (and (seq? x) (contains? '#{label c/label case default} (first x))) (reduce (fn [_ y] (if (label-in? seen y) (reduced true) false)) false (seq x)))]
+          (when seen (.put seen x r))
+          r)))))
 (defn- labelled? "Whether the arm that a condition's answer V, one with parts, leaves out, of the branches SS, has a label: it stays, and so does the condition." [v ss]
-  (and (map? v) (some #(and (seq? %) (contains? '#{label c/label case default} (first %))) (tree-seq coll? seq (if (= 0 (:v v)) (first ss) (rest ss))))))
+  (and (map? v) (label-in? nil (if (= 0 (:v v)) (first ss) (rest ss)))))
 (def ^:private ^:dynamic *asked* "An object's: what dead-run asks of a condition or a switch's index that doesn't fold, and of its branches (decided)." nil)
 
 (def ^:private ^:dynamic *flow*
   "An object's, while dead-run goes through a function: what is known where it stands of the locals whose address nobody has, {:map {ID [NAME INTEGER]}
   :value (fn [EXPR]) :writes (fn [FORM]) the names it writes :local (fn [SYMBOL]) its entry where it is such a local, else nil
-  :said (IdentityHashMap) {CONDITION its INTEGER or, with parts, decided's map, or :none} :given what :map holds at the function's start}; nil: nothing is asked." nil)
+  :said (IdentityHashMap) {CONDITION its INTEGER or, with parts, decided's map, or :none} :given what :map holds at the function's start
+  :clock [N] a count of what the walk has gone through :wrote (HashMap) {NAME the count at which an expression that writes it was last gone through}}; nil: nothing is asked.
+  An entry of :map is [NAME INTEGER COUNT], the count at which it was put there (flow-watch!)." nil)
+
+(defn- flow-fault? "Whether the planted fault M of the walk is asked, for the object's own judge, or M-seen, for the walk's own (flow-watch!)." [m] (or (object-fault? m) (object-fault? (str m "-seen"))))
+
+(def ^:private flow-readers
+  "The heads of forms that write no name themselves: the statements', and of the expressions those beside pure-heads. What a head beside these, a member's and a call's has
+  in it counts as written, all of it (flow-names)."
+  '#{do let when if cond switch case default while do-while for label c/label goto goto* break continue return c/var c/call c/id
+     sizeof sizeof-type alignof alignof-type offsetof types-compatible? classify-type generic compound-lit init at aset stmt-expr label-addr lit byte-string code-units deref
+     va-arg bit-cast convertvector typeof typeof-unqual __builtin_choose_expr c/pragma c/local-labels c/attr-decl})
+
+(defn- flow-names
+  "The names the form X may write, for the walk: every name a store, a step or an address has for its place, but in what computes a place in memory; every one among an asm
+  statement's outputs, in a nested function and in a form of a head nobody here knows. SEEN: {FORM ITS NAMES}, by identity; SKIP?: whether a form is left out, or nil."
+  [x ^IdentityHashMap seen skip?]
+  (letfn [(all [x] (into #{} (keep #(cond (symbol? %) (name %) (and (seq? %) (= 'c/id (first %)) (string? (second %))) (second %))) (form-nodes x)))
+          (memory? [p] (and (seq? p) (symbol? (first p)) (or ('#{aget -> deref arbace.core/deref} (first p)))))
+          (own [x]
+            (when (and (seq? x) (seq x))
+              (let [[h a] x]
+                (cond (not (symbol? h)) nil
+                      ('#{set! inc! dec! pre-inc! pre-dec! addr} h) (when-not (memory? a) (all a))
+                      (= 'c/asm h) (all (:outputs (apply hash-map (drop 2 x))))
+                      (= 'c/defn h) (all x)
+                      (or (contains? flow-readers h) (contains? pure-heads h) (str/starts-with? (name h) ".-") (str/starts-with? (name h) "__") (:entry (known-res h))) nil
+                      :else (all x)))))
+          (walk [x]
+            (cond (symbol? x) (if-let [t (said-type x)] (walk t) #{})
+                  (or (not (coll? x)) (and skip? (skip? x))) #{}
+                  :else (or (.get seen x) (let [ns (reduce (fn [ns y] (let [m (walk y)] (cond (empty? m) ns (empty? ns) m :else (into ns m)))) (into #{} (own x)) (seq x))] (.put seen x ns) ns))))]
+    (walk x)))
+
+(defn- flow-wrote! "The expression X has been gone through: what it writes is written now." [x]
+  (when-let [{:keys [^HashMap wrote names]} *flow*] (let [ns (names x nil)] (when (seq ns) (let [t (flow-now!)] (doseq [n ns] (.put wrote n t)))))))
+
+(defn- flow-unwatched? "Whether a fault is planted that the object's own judge is to find, not the walk." [] (some object-fault? ["flow-outside" "flow-type" "flow-head" "flow-lent" "flow-ends" "way-back" "way-label"]))
+
+(defn- flow-enter! "The walk's check of itself, where it comes to the expression or the loop X: nothing that X writes is known." [x]
+  (let [{:keys [^HashMap map names]} *flow*]
+    (when-not (or (.isEmpty map) (flow-unwatched?))
+      (let [ns (names x nil)]
+        (doseq [[n v] (when (seq ns) (.values map)) :when (contains? ns n)]
+          (throw (Error. (str "the walk of a function: " n " is known to be " v " in an expression or a loop that writes it"))))))))
+
+(defn- flow-watch!
+  "The walk's check of itself, where it leaves the statement S that it came to at the count SINCE: of a name that S writes only what was put there within S, after the last
+  write gone through, may be known. A form that no run gets to (LOST?) writes nothing. An error, not a refusal: the walk is wrong."
+  [s since lost?]
+  (let [{:keys [^HashMap map ^HashMap wrote names]} *flow*]
+    (when-not (or (.isEmpty map) (flow-unwatched?))
+      (let [ns (names s nil)]
+        (when (seq ns)
+          (doseq [[n v t] (.values map) :when (contains? ns n)]
+            (when (or (< (long t) (long (.getOrDefault wrote n 0))) (and (<= (long t) (long since)) (contains? (names s lost?) n)))
+              (throw (Error. (str "the walk of a function: " n " is known to be " v " behind a " (first s) " that writes it"))))))))))
 
 (defn- known-entry "The entry of the local the symbol Y names, by the checker's result, or {}." [y] (let [r (known-res y)] (or (:entry r) r {})))
 
 (defn- flow-drop! "What is known of the names the form X writes is known no longer; of none where X has a label, which may be entered from elsewhere." [x]
-  (when-let [{:keys [^HashMap map writes]} *flow*]
-    (if (some #(and (seq? %) (contains? '#{label c/label case default} (first %))) (tree-seq coll? seq (if (and (seq? x) (= 'switch (first x))) (drop 1 x) x)))
+  (when-let [{:keys [^HashMap map writes labels]} *flow*]
+    (if (and (not (object-fault? "way-back")) (or (label-in? labels x) (and (seq? x) (= 'switch (first x)) (contains? '#{label c/label case default} (second x)))))
       (.clear map)
       (when-not (.isEmpty map) (let [ns (writes x)] (when (seq ns) (.removeIf (.values map) (reify java.util.function.Predicate (test [_ v] (contains? ns (first v)))))))))))
 
-(defn- flow-put! "The local the symbol Y names holds the integer V from here on." [y v]
-  (when-let [{:keys [^HashMap map local]} *flow*] (when-let [e (when (and v (symbol? y)) (local y))] (.put map (:id e) [(name y) v]))))
+(defn- flow-now! "The next count of the walk." [] (let [^longs c (:clock *flow*)] (aset c 0 (inc (aget c 0))) (aget c 0)))
+
+(defn- flow-put! "The local the symbol Y names holds the integer V from here on; nothing is known of it where V is nil." [y v]
+  (when-let [{:keys [^HashMap map local]} *flow*]
+    (when-let [e (when (symbol? y) (local y))] (if v (.put map (:id e) [(name y) (if (integer? v) (chk/wrap v (unq (:t e))) v) (flow-now!)]) (.remove map (:id e))))))
 
 (defn- flow-guard! "What the condition C, which holds from here on, says of a local it doesn't write: `n > 0`, that it is 1 or more." [c]
   (when-let [{:keys [^HashMap map local writes]} *flow*]
@@ -6979,8 +7611,18 @@
                 (when (seq? c)
                   (let [[h y k] c e (when (and (= 3 (count c)) (contains? '#{> >=} h) (symbol? y) (integer? k) (<= 0 k 1000000) (not (contains? ns (name y)))) (local y))]
                     (cond (= 'and h) (run! says (rest c))
-                          (and e (nil? (.get map (:id e)))) (.put map (:id e) [(name y) (list 'c/at-least (if (= '> h) (inc (long k)) k))])))))]
+                          (and e (nil? (.get map (:id e)))) (.put map (:id e) [(name y) (list 'c/at-least (if (= '> h) (inc (long k)) k)) (flow-now!)])))))]
         (says c)))))
+
+(defn- flow-intricate?
+  "Whether the condition or the head C has more than reading in it: a write, a statement expression, an asm, a label, a type that is worked out, a form of a head nobody here knows. All that
+  the statement writes is forgotten behind it then, whichever arm was taken."
+  [c]
+  (when-let [{:keys [writes labels]} *flow*]
+    (or (seq (writes c)) (label-in? labels c) (some #(and (seq? %) ('#{stmt-expr c/asm} (first %))) (form-nodes c)))))
+
+(defn- flow-state "What is known here, for flow-back!." [] (when-let [{:keys [^HashMap map]} *flow*] (HashMap. map)))
+(defn- flow-back! "What is known is what WAS." [was] (when-let [{:keys [^HashMap map]} *flow*] (.clear map) (.putAll map was)))
 
 (defn- flow-value "The integer the expression X gives here, which writes nothing, or nil; SURE one that no other answer to __builtin_constant_p changes." [x sure]
   (when-let [{:keys [value writes]} *flow*] (when (empty? (writes x)) (value x sure))))
@@ -7005,9 +7647,9 @@
 (defn- flow-through
   "flow-keep of a condition's statement X, but where its condition is decided, and no label stands in it, what is known behind it is what the arm taken leaves."
   [x thunk]
-  (if-let [{:keys [^HashMap map]} *flow*]
+  (if-let [{:keys [^HashMap map labels]} *flow*]
     (let [was (HashMap. map) w (volatile! false)
-          open? (and (not (object-fault? "way-label")) (some #(and (seq? %) (contains? '#{label c/label case default} (first %))) (tree-seq coll? seq x)))
+          open? (and (not (flow-fault? "way-label")) (label-in? labels x))
           r (binding [*one-way* (when-not open? w)] (thunk))]
       (when-not @w (.clear map) (.putAll map was) (flow-drop! x)) r)
     (thunk)))
@@ -7034,43 +7676,107 @@
   __builtin_constant_p of what a copy's call gives, then the code's own, which has 0 there. It is kept for the code made of c (flow-say!), one with parts too: what is
   dead behind c is so by this answer, and the builder's own, which has a parameter written later for unknown, would leave c's arm out as well (kadv-1227)."
   [c ss]
-  (if (object-fault? "dead-asked")
-    (or (flow-value c false) (*asked* c ss))
+  (cond
+    ;; (nonsense in place of what the walk finds: an object of a function that doesn't ask for it is the same)
+    (and *flow* (some object-fault? ["walk-nonsense" "walk-unasked"])) (flow-say! c 0)
+    (object-fault? "dead-asked") (or (flow-value c false) (*asked* c ss))
+    :else
     (let [v (*asked* c ss)]
       (cond (labelled? v ss) (flow-say! c nil)
             (map? v) (do (flow-say! c (when-not (object-fault? "parts-unsaid") v)) v)
             :else (flow-say! c (or v (flow-value c false)))))))
 
+(defn- declared-names "The symbols that the declarations in the body BODY name, a nested function's left out." [body]
+  (let [acc (java.util.ArrayList.)]
+    (letfn [(names [bv] (loop [bs (seq bv)] (when bs (let [b (first bs)] (cond (symbol? b) (do (.add acc b) (recur (nnext bs))) (and (seq? b) (= 'c/var (first b)) (symbol? (second b))) (do (.add acc (second b)) (recur (next bs))) :else (recur (next bs)))))))
+            (walk [x] (when (and (coll? x) (not (and (seq? x) (= 'c/defn (first x)))))
+                        (when (and (seq? x) ('#{let for} (first x)) (vector? (second x))) (names (second x)))
+                        (run! walk x)))]
+      (walk body))
+    (seq acc)))
+
+(defn- walk-asked
+  "Why the walk through the function F with the body BODY is asked (*flow*), or nil: it isn't. DEAD what is dead without it, STEADY what is known without it. \"error\": a call is
+  still alive that its declaration makes an error or a warning, which gcc has proved away. \"given\": __builtin_constant_p asks of something made of what the call being copied
+  gives, of a name that is written, so that without the walk nobody knows it. A call of a name that merely nobody defines is no reason: that is the link's to say."
+  [f body ^IdentityHashMap dead steady]
+  (let [entry (fn [y] (let [r (known-res y)] (or (:entry r) r))) id (fn [y] (when (symbol? y) (:id (entry y)))) nodes (fn [x] (tree-seq coll? seq x))
+        barred? (fn [x] (when (seq? x)
+                          (let [h (if (= 'c/call (first x)) (second x) (first x)) e (when (symbol? h) (entry h))]
+                            (and (= :fn (:kind e)) (some #(#{"error" "warning"} (first %)) (chk/decl-attr-items (:m e)))))))
+        alive? (fn alive? [x] (and (coll? x) (not (and dead (.containsKey dead x))) (or (barred? x) (some alive? x))))]
+    (or (when (and (not (object-fault? "ask-error")) (some alive? body)) "error")
+        (when-not (object-fault? "ask-given")
+          (let [given (into #{} (for [p (nth f 2) :let [i (id p)] :when (and i (:v (get *asm-env* i)))] i))]
+            (when (seq given)
+              (let [forms (filter seq? (nodes body)) asks (filter #(= '__builtin_constant_p (first %)) forms)]
+                (when (seq asks)
+                  (let [;; [NAME'S ID, WHAT GOES INTO IT], of each declaration and store
+                        into-names (concat (for [x forms :when (and ('#{let for} (first x)) (vector? (second x)))
+                                                 [y v] (loop [bs (seq (second x)) acc []]
+                                                         (cond (nil? bs) acc (symbol? (first bs)) (recur (nnext bs) (conj acc [(first bs) (second bs)])) :else (recur (next bs) acc)))]
+                                             [(id y) v])
+                                           (for [x forms :when (and ('#{c/var set!} (first x)) (symbol? (second x)))] [(id (second x)) (drop 2 x)]))
+                        of? (fn [made x] (some #(contains? made (id %)) (filter symbol? (nodes x))))
+                        made (loop [made given] (let [more (into made (for [[i v] into-names :when (and i (not (contains? made i)) (of? made v))] i))] (if (= (count more) (count made)) made (recur more))))]
+                    (when (some (fn [a] (some #(and (symbol? %) (contains? made (id %)) (nil? (steady %))) (nodes (rest a)))) asks) "given"))))))))))
+
 (defn- dead-here
   "dead-forms of the function form F with the body BODY; an object's with the branches its conditions never take by what is worked out here (decided), and
   a local's writes in what never runs left out of what is known of it, which may decide more."
   [f body ^IdentityHashMap steadies]
-  (let [{:keys [asm-decided asm-steady defns]} (when *object* @*object*)]
+  (let [{:keys [asm-decided asm-steady asm-writes defns]} (when *object* @*object*) labels (IdentityHashMap.) written (IdentityHashMap.) named (IdentityHashMap.)]
     (if-not (and asm-decided (not (object-fault? "dead-unasked")))
       (dead-forms body)
       (binding [*asked* (fn [c ss] (asm-decided c ss f known-res *asm-env* steadies (fn [e] (get defns (:name e)))))]
-        (let [m (HashMap.) said (IdentityHashMap.) entry (fn [y] (let [r (known-res y)] (or (:entry r) r))) taken (set (addressed-names body))
+        (let [m (HashMap.) said (IdentityHashMap.) entry (fn [y] (let [r (known-res y)] (or (:entry r) r)))
+              ;; (whose address somebody has, what a nested function names, what an asm statement gives; and only the function's own: a nested one's outer names are its parent's)
+              taken (into (set (addressed-names body))
+                          (when-not (object-fault? "flow-lent")
+                            (concat (nested-names body)
+                                    (for [x (form-nodes body) :when (and (seq? x) (= 'c/asm (first x))) y (form-nodes (:outputs (apply hash-map (drop 2 x)))) :when (symbol? y)] (name y)))))
+              own (set (for [y (concat (nth f 2) (declared-names body))] (:id (entry y))))
               local (fn [y] (let [e (entry y) t (or (:t e) {})]
-                              (when (and (:id e) (not (:static (:m e))) (not (contains? taken (name y))) (chk/int-type? (unq t)) (not (contains? (chk/quals t) :volatile))) e)))
-              steady! (fn [d] (let [s (asm-steady f known-res d)] (.put steadies f (fn [y] (or (when-not (.isEmpty m) (second (.get m (:id (entry y))))) (s y))))))
-              dead-forms (fn [body] (binding [*flow* (when-not (object-fault? "dead-flow")
-                                                       {:map m :said said :gives (IdentityHashMap.) :writes (:asm-writes @*object*) :local local
+                              (when (and (:id e) (or (contains? own (:id e)) (object-fault? "flow-outside") (object-fault? "flow-lent")) (or (not (#{:x :i} (:linkage e))) (object-fault? "flow-outside")) ; (any function may write a name of linkage)
+                                         (not (:static (:m e))) (not (contains? taken (name y))) (chk/int-type? (unq t)) (not (contains? (chk/quals t) :volatile))) e)))
+              steady! (fn [d]
+                        (let [s (asm-steady f known-res d) alone (doto (IdentityHashMap.) (.put f s)) ^IdentityHashMap done (IdentityHashMap.)
+                              ;; an initializer is what it was where it stood. One that reads a name written anywhere isn't worked out again with what is known of that name
+                              ;; later: it is the integer it has without, or nothing
+                              worth (fn [x]
+                                      (if (or (not (coll? x)) (object-fault? "init-again")
+                                              (not-any? #(and (symbol? %) (nil? (s %)) (let [e (entry %)] (and (:id e) (not (#{:x :i} (:linkage e)))))) (tree-seq coll? seq x)))
+                                        x
+                                        (if (.containsKey done x) (.get done x)
+                                          (let [v ((:asm-value @*object*) x f known-res *asm-env* alone (fn [e] (get defns (:name e))) true)] (.put done x v) v))))]
+                          (.put steadies f (fn [y] (or (when-not (.isEmpty m) (second (.get m (:id (entry y))))) (let [x (s y)] (if (symbol? x) (when (or (s x) (object-fault? "init-again")) x) (worth x))))))))
+              walking (volatile! false)
+              dead-forms (fn [body] (binding [*flow* (when (and @walking (not (object-fault? "dead-flow")))
+                                                       {:map m :said said :gives (IdentityHashMap.) :labels labels :writes (fn [x] (into (asm-writes x written) (flow-names x named nil))) :local local :clock (long-array 1) :wrote (HashMap.)
+                                                        :names (fn [x lost?] (flow-names x (if lost? (IdentityHashMap.) named) lost?))
                                                         ;; (what the copy's call gives its parameters, until they are written)
                                                         :given (when-not (object-fault? "call-answer")
-                                                                 (into {} (for [p (nth f 2) :let [e (when (symbol? p) (local p)) v (when e (:v (get *asm-env* (:id e))))] :when v] [(:id e) [(name p) v]])))
+                                                                 (into {} (for [p (nth f 2) :let [e (when (symbol? p) (local p)) v (when e (:v (get *asm-env* (:id e))))] :when v] [(:id e) [(name p) v 0]])))
                                                         :value (fn [x sure] ((:asm-value @*object*) x f known-res *asm-env* steadies (fn [e] (get defns (:name e))) sure))})]
                                       (.clear m) (try (dead-forms body) (finally (.clear m)))))
-              _ (steady! (IdentityHashMap.))]
-        (loop [d (dead-forms body) n 0]
-          ;; (what the last pass said goes to the builder whichever way this ends)
-          (let [done (fn [] (doseq [[c v] said] (when-not (= :none v) (.put steadies c v))) d)]
-            (if (or (nil? d) (= n 4))
-              (if (object-fault? "said-lost") d (done))
-              (do (steady! d)
-                  (let [e (dead-forms body)]
-                    (if (= (.size ^IdentityHashMap d) (if e (.size ^IdentityHashMap e) 0))
-                      (done)
-                      (recur e (inc n)))))))))))))
+              settled (fn []
+                        (steady! (IdentityHashMap.))
+                        (loop [d (dead-forms body) n 0]
+                          ;; (what the last pass said goes to the builder whichever way this ends)
+                          (let [done (fn [] (doseq [[c v] said] (when-not (= :none v) (.put steadies c v))) d)]
+                            (if (or (nil? d) (= n 4))
+                              (if (object-fault? "said-lost") d (done))
+                              (do (steady! d)
+                                  (let [e (dead-forms body)]
+                                    (if (= (.size ^IdentityHashMap d) (if e (.size ^IdentityHashMap e) 0))
+                                      (done)
+                                      (recur e (inc n)))))))))
+              ;; first without the walk; with it only a function that needs what it finds (walk-asked)
+              d (settled)]
+          (if-let [why (cond (object-fault? "walk-unasked") "unasked" (:walk-always @*object*) "always" :else (walk-asked f body d (.get steadies f)))]
+            (do (when (System/getenv "NATIVE_OBJ_WALKED") (binding [*out* *err*] (println "walked:" (second f) why)))
+                (vreset! walking true) (settled))
+            d))))))
 
 (def ^:private ^:dynamic *steadies* "What is known of the locals of the function being built, an object's: {FORM STEADY}, by identity." nil)
 
@@ -7108,19 +7814,24 @@
   call of the function [:asm N], which is none, on them and on a cell of the frame for each result, the results stored into their places, the
   labels' jumps by the number the call gives. The record N of *object*'s :asms: {:plan PLAN :args [[OP HOW] ...] :cells [[OP] ...] :ret OP :refs {OP HOLE}}, OP of :ret the result the call gives."
   [s]
-  (let [plan ((:asm-plan @*object*) s (:defn @*f*) known-res *asm-env*)
+  (let [{:keys [moves left] s' :form why :why} (when (hosted?) ((:asm-floats @*object*) s (fn [x] (:k (unq (:t (known-res x))))) (fn [x] (when (symbol? x) (let [m (:m (:entry (known-res x)))] (when (:register m) (chk/asm-label (dissoc m :register))))))))
+        plan (if why {:why why} ((:asm-plan @*object*) (or s' s) (:defn @*f*) known-res *asm-env*))
         _ (when-let [[c w] (:why plan)] (refuse :by-design "inline assembly (" (name c) "): " w))
         out (volatile! []) emit (fn [x] (vswap! out conj x)) x-of (fn [n] (list 'x (list 'ei n)))
         hold (fn [n] (let [k (new-slot! :i)] (emit (x-of (list 'is k n))) (list 'il k)))
         kind-t (fn [k] (when (and k (not= :ptr k)) {:k k}))
+        ;; a structure's or a union's place as the integer of its size that the register holds (SPEC §15.70)
+        whole (fn [pl kind] (when-not (and (= :mem (:mode pl)) (not (:bits pl))) (refuse :by-design "an asm statement's structure in no memory")) (assoc pl :t {:k (if (object-fault? "asm-half") :uint kind)}))
         ;; an output's place, its address computed once, before the statement
-        outs (into {} (for [{:keys [op x]} (:results plan)]
-                        (let [pl (place x)] [op (if (= :mem (:mode pl)) (if (#{'fp 'g} (first (:a pl))) pl (assoc pl :a (hold (:a pl)))) pl)])))
-        args (vec (for [{:keys [op how x kind]} (:raise plan) :when (not (#{:sym :str} how))]
+        steady (fn [x] (let [pl (place x)] (if (= :mem (:mode pl)) (if (#{'fp 'g} (first (:a pl))) pl (assoc pl :a (hold (:a pl)))) pl)))
+        outs (into {} (for [{:keys [op x]} (:results plan)] [op (steady x)]))
+        moves (mapv #(if (:out %) (assoc % :pl (steady (:out %))) %) moves)
+        args (vec (for [{:keys [op how x kind] of-whole :whole} (:raise plan) :when (not (#{:sym :str} how))]
                     (let [kt (kind-t kind)
                           v (case how
                               :addr (let [pl (place x)] (when-not (and (= :mem (:mode pl)) (not (:bits pl))) (refuse :by-design "an asm statement's memory operand in no memory: " (pr-str x))) {:n (:a pl)})
-                              :before (let [v (place-load (outs op))] (if kt (conv v kt) v))
+                              :whole (place-load (whole (place x) kind))
+                              :before (let [v (place-load (cond-> (outs op) of-whole (whole kind)))] (if kt (conv v kt) v))
                               :value (let [v (ex x)] (if kt (conv v kt) v)))]
                       [op how (hold (:n v))])))
         refs (into {} (for [{:keys [op how x]} (:raise plan) :when (#{:sym :str} how)]
@@ -7129,17 +7840,24 @@
         one (let [[{:keys [op]} :as rs] (:results plan)]
               (when (and (= 1 (count rs)) (empty? (:labels plan)) (not= :i386 (:machine @*object*)) (not (contains? (:flags (:own plan)) op))) (new-slot! :i)))
         cells (binding [*asm-cell* true] (vec (for [{:keys [op]} (if one [] (:results plan))] [op (frame-alloc! 8 8)])))
-        nodes (vec (concat (for [[_ _ v] args] (list 'ai v)) (for [[_ off] cells] (list 'ai (list 'fp off)))))
-        callee (machine-call {:plan (dissoc plan :raise :results :args) :args (mapv #(subvec % 0 2) args) :cells (mapv #(subvec % 0 1) cells) :ret (when one (:op (first (:results plan)))) :refs refs})
+        ;; the operands in the registers of floats, each through a cell of its own, [REGISTER TYPE IN? CELL PLACE]
+        moves (vec (mapcat (fn [{:keys [to in rw pl]}]
+                             (let [cell! (fn [t] (list 'fp (frame-alloc! 16 16))) tyof (fn [t] (if (x87-type? t) "q80" (fty t)))
+                                   put (fn [v] (let [t (unq (:t v)) c (cell! t)] (emit (list 'x (if (= :w (:k v)) (list 'ew (list 'wst (wty t) c (:n v))) (list 'ef (list 'fst (fty t) c (:n v)))))) [to (tyof t) true c nil]))]
+                               (cond-> [] in (conj (put (ex in))) rw (conj (put (place-load pl))) pl (conj [to (tyof (unq (:t pl))) false (cell! nil) pl])))) moves))
+        nodes (vec (concat (for [[_ _ v] args] (list 'ai v)) (for [[_ off] cells] (list 'ai (list 'fp off))) (for [[_ _ _ c] moves] (list 'ai c))))
+        callee (machine-call {:plan (dissoc plan :raise :results :args) :args (mapv #(subvec % 0 2) args) :cells (mapv #(subvec % 0 1) cells) :ret (when one (:op (first (:results plan)))) :refs refs :moves (mapv #(subvec % 0 3) moves) :left left})
         way (when (seq (:labels plan)) (new-slot! :i))]
     (emit (if (or way one) (x-of (list 'is (or way one) (list 'call callee nodes))) (list 'x (list 'ecall callee nodes))))
     (when one
-      (let [{:keys [op kind low]} (first (:results plan)) pl (outs op) t (or (kind-t kind) (unq (:t pl))) i ({"b" "u8"} (ity t) (ity t))
+      (let [{:keys [op kind low] of-whole :whole} (first (:results plan)) pl (cond-> (outs op) of-whole (whole kind)) t (or (kind-t kind) (unq (:t pl))) i ({"b" "u8"} (ity t) (ity t))
             v {:k :i :t t :n (if (and (#{"i64" "u64" "p"} i) (not low)) (list 'il one) (list 'cv (if low "u8" i) (list 'il one)))}]
         (emit (list 'x (effect (place-store pl (conv (if low (conv v {:k :uchar}) v) (:t pl))))))))
-    (doseq [[{:keys [op kind low]} [_ off]] (map vector (:results plan) cells)]
-      (let [pl (outs op) t (or (kind-t kind) (unq (:t pl))) v {:k :i :t t :n (list 'ld (ity t) (list 'fp off))}]
+    (doseq [[{:keys [op kind low] of-whole :whole} [_ off]] (map vector (:results plan) cells)]
+      (let [pl (cond-> (outs op) of-whole (whole kind)) t (or (kind-t kind) (unq (:t pl))) v {:k :i :t t :n (list 'ld (ity t) (list 'fp off))}]
         (emit (list 'x (effect (place-store pl (conv (if low (conv v {:k :uchar}) v) (:t pl))))))))
+    (doseq [[_ ty in? c pl] moves :when (not in?) :let [t (unq (:t pl))]]
+      (emit (list 'x (effect (place-store pl (if (= ty "q80") {:k :w :t t :n (list 'wld (wty t) c)} {:k :f :t t :n (list 'fld ty c)}))))))
     (doseq [[i l] (map-indexed vector (:labels plan))]
       (let [l (keyword l) j (list 'jmp (label-code! l)) g (goto-leave l j)]
         (when-not (= g j) (refuse :by-design "an asm goto out of the scope of an object with a cleanup"))
@@ -7290,8 +8008,8 @@
                    (case (kind rt)
                      :v (list 'do [(list 'x (effect x)) '(ret)])
                      :i (list 'ret (list 'reti (:n (conv x rt))))
-                     :f (list 'ret (list 'retf (:n (conv x rt))))
-                     :w (if (and *object* (two-words? rt))
+                     :f (float-return (:n (conv x rt)) rt)
+                     :w (if (and *object* (by-words? rt))
                           (let [a (frame-temp rt)] (list 'do [(list 'x (list 'ew (list 'wst (wty rt) a (:n (conv x rt))))) (object-return a rt)]))
                           (list 'ret (list 'retw (:n (conv x rt)))))
                      ;; a complex result converted to the function's complex type (queue 598: musl's csqrtl returns csqrt's
@@ -7378,6 +8096,8 @@
                                    (walk-base (peek o)))))
                              (doseq [x f] (walk x)))
                 (vector? f) (doseq [x f] (walk x))
+                ;; a declarator's type: `int v[set (&k, n) + 1]` (form-nodes)
+                (and (symbol? f) (coll? (:tag (meta f))) (not (type-unsaid?))) (walk (:tag (meta f)))
                 :else nil))
             (walk-base [a]
               (cond (symbol? a) (.add acc (name a))
@@ -8339,7 +9059,13 @@
             (dead! [x] (when (cl? x) (.put D x true)))
             (live! [x] (vswap! cnt inc) (when (cl? x) (.put L x true)))
             (mark [x l] (if l (live! x) (dead! x)))
-            (leaf [x l] (if l (do (live! x) (xw x)) (dead! x)) l)
+            ;; an expression, whatever its order inside: what it writes is known neither while it is gone through (a statement expression in it asks) nor behind it
+            (leaf [x l]
+              (let [x' (when *flow* (list 'do x)) drop! #(when-not (and (symbol? x) (flow-fault? "flow-type")) (flow-drop! x'))] ; (a symbol: a declarator, whose type may write)
+                (when (and *flow* (not (flow-fault? "flow-head"))) (drop!))
+                (when (and *flow* l) (flow-enter! x'))
+                (if l (do (live! x) (xw x)) (dead! x))
+                (when *flow* (drop!) (when l (flow-wrote! x')))) l)
             ;; a condition that folds (f) and has no side effect: gcc's front end replaces it by the constant, and what it names
             ;; goes (queue 885: gcc's answers y07, y15, 884's x05: `!und`, `!&gs.b`, `!&eg`); one with an effect stays
             ;; (`side () * 0`, `vn * 0`: y08, y19), its excluded arm dead all the same
@@ -8384,25 +9110,35 @@
                 ;; one gcc drops: dead wherever it stands, control goes on (queue 884, e253)
                 (do (dead! s) l)
                 (let [n0 @cnt
+                      since (when *flow* (aget ^longs (:clock *flow*) 0))
+                      ;; what a statement does to what is known, by its kind, for the kinds the walk knows, each in the order it is evaluated:
                       out (if (and *flow* (seq? s))
                             (case (first s)
-                              do (st* s l)
-                              let (st* s l)
-                              set! (let [[_ y & more] s
-                                         v (when (and l (symbol? y)) (case (count more) 1 (flow-value (first more) true) 2 (when (and (= 'bit-and (first more)) (= 0 (flow-value (second more) true))) 0) nil))]
-                                     ;; (what the value writes itself is known no longer where it stands; the place is written after it)
-                                     (let [v (or v (when (and l (symbol? y) (= 1 (count more))) (flow-least (first more) (:t (known-entry y)))))]
-                                       (flow-drop! (cons 'do more)) (let [r (st* s l) v (or v (when (and l (symbol? y) (= 1 (count more))) (flow-given (first more))))] (flow-drop! s) (flow-put! y v) r)))
-                              (when if cond) (flow-through s #(st* s l))
-                              (while do-while for switch) (flow-keep s #(st* s l))
+                              ;; the statements one after the other; the declarators before them, each its type, its initializer, then its name
+                              (do let) (st* s l)
+                              ;; the value, then the place
+                              set! (let [[_ y & more] s one? (and l (symbol? y) (= 1 (count more)))
+                                         v (when (and l (symbol? y)) (case (count more) 1 (flow-value (first more) true) 2 (when (and (= 'bit-and (first more)) (= 0 (flow-value (second more) true))) 0) nil))
+                                         v (or v (when one? (flow-least (first more) (:t (known-entry y)))))
+                                         ;; (a name for the place: it is written when the value is there, which may ask about it, `n = ASK (n)`)
+                                         r (if (and l (symbol? y) (not (flow-fault? "flow-head"))) (do (live! s) (doseq [x more] (leaf x l)) (flow-wrote! s) l) (st* s l)) v (or v (when one? (flow-given (first more))))]
+                                     (flow-drop! s) (flow-put! y v) r)
+                              ;; the condition, then the arm it takes, a chain's next condition where it doesn't hold; with more than reading in a condition nothing
+                              ;; that the statement writes is known behind it (in the condition itself what an arm writes still is: a copy asks there about its own parameter, `written`)
+                              (when if cond) (let [hard (and (not (flow-fault? "flow-head")) (some flow-intricate? (if (= 'cond (first s)) (take-nth 2 (rest s)) [(second s)])))]
+                                               (let [r (flow-through s #(st* s l))] (when hard (flow-drop! s)) r))
+                              ;; every part after every other: nothing that any part writes is known at any
+                              (while do-while for switch) (do (when-not (flow-fault? "flow-head") (flow-drop! s)) (when l (flow-enter! s)) (flow-keep s #(st* s l)))
+                              ;; an expression, a return, a jump, a label, an asm and whatever else there is
                               (do (flow-drop! s) (let [r (st* s l)] (flow-drop! s) r)))
                             (st* s l))]
                   (cond l (live! s)
                         (= n0 @cnt) (dead! s)
                         :else (.remove D s))
+                  (when (and *flow* l (seq? s)) (flow-watch! s since #(and (.containsKey D %) (not (.containsKey L %)))))
                   out)))
             (loop-st [c step body l do?]
-              (let [_ (flow-drop! [c step body])
+              (let [_ (flow-drop! [c step body]) base (flow-state)
                     f (if (true? c) true (fold c))
                     ob @brk oc @cont b (volatile! false) k (volatile! false)
                     _ (do (vreset! brk b) (vreset! cont k))
@@ -8410,12 +9146,16 @@
                     _ (when-not do? (flow-guard! c))
                     bo (blk body entry)
                     ;; the condition reached from the body's end or a continue: once more, live, when the first pass was not
-                    bo (if (and (or bo @k) (not entry) (not (false? f))) (do (flow-drop! [c step body]) (when-not do? (flow-guard! c)) (blk body true)) bo)
+                    bo (if (and (or bo @k) (not entry) (not (false? f))) (do (flow-back! base) (when-not do? (flow-guard! c)) (blk body true)) bo)
                     back (or bo @k)
                     reached (if do? back (or l back))]
                 (vreset! brk ob) (vreset! cont oc)
+                ;; (a step comes from a continue too, and the condition from outside: what holds at the body's end, or by the condition itself, holds not there)
+                (when-not (flow-fault? "flow-ends") (flow-back! base))
                 (when step (leaf step back))
+                (when-not (flow-fault? "flow-ends") (flow-back! base))
                 (when-not (true? c) (cleaf c reached f))
+                (when-not (flow-fault? "flow-ends") (flow-back! base))
                 (or (and reached (not (true? f))) @b)))
             (st* [s l]
               (if-not (seq? s)
@@ -8427,11 +9167,10 @@
                           (if *flow*
                             (loop [bs (seq bv)]
                               (when bs
-                                (let [b (first bs) [y x] (cond (symbol? b) [b (second bs)] (and (seq? b) (= 'c/var (first b)) (= 3 (count b))) (rest b))
+                                (let [b (first bs) [y x] (cond (symbol? b) [b (second bs)] (and (seq? b) (= 'c/var (first b)) (= 3 (count b))) (rest b) (seq? b) [(second b) nil])
                                       v (when (and l y) (or (flow-value x true) (when (symbol? y) (flow-least x (:t (known-entry y))))))]
-                                  (flow-drop! (if (symbol? b) (second bs) b))
                                   (leaf b l) (when (symbol? b) (leaf (second bs) l))
-                                  (let [v (or v (when (and l (symbol? y)) (flow-given x)))] (flow-drop! (if (symbol? b) (second bs) b)) (flow-put! y v))
+                                  (flow-put! y (or v (when (and l (symbol? y)) (flow-given x))))
                                   (recur (if (symbol? b) (nnext bs) (next bs))))))
                             (doseq [b bv] (leaf b l)))
                           (blk body l))
@@ -8595,6 +9334,7 @@
         body* body
         e (or (ex-res nm) (refuse :checker "no entry for the function " nm))
         ft (unq (:t e))
+        ft (if *copy-key* (with-run-sizes ft *asm-env*) ft)
         rt (:ret ft)
         id (cond nf (fn-id (:key nf) (:name nf)) *copy-key* (fn-id *copy-key* (second *copy-key*)) :else (defined-ref e))
         kr (:c/kr (meta ps))
@@ -8654,10 +9394,12 @@
                                             (and (not kr) (< i (count pts))) (param-spec {:id (Object.)} (nth pts i))
                                             :else nil)))
                                       (remove #{'& 'void} ps)))
+            ;; (a copy's sizes that its calls hand it, behind its own)
+            pspecs (into pspecs (when *copy-key* (vec (for [p (run-sizes *asm-env*)] (let [pe {:id (Object.)} spec (param-spec pe chk/t-ulong)] (swap! *f* assoc-in [:size-params (subvec p 1)] (:k (local-of pe))) spec)))))
             ;; an object's, by the machine's convention (object-convention)
-            ocv (when *object* (object-convention rt (:params ft) (:variadic ft)))
-            _ (when (and ocv (or kr nf (not= (count pspecs) (count (:params ft))))) (refuse :by-design "an aggregate by value or further arguments in an old-style or nested definition of an object"))
-            [pspecs omoves] (if ocv (object-params ocv sret pspecs (:params ft) (:variadic ft)) [pspecs nil])
+            ocv (when *object* (object-convention rt (convention-params ft kr) (:variadic ft)))
+            _ (when (and ocv (or (and kr (not (hosted?))) nf (not= (count pspecs) (count (:params ft))))) (refuse :by-design "an aggregate by value or further arguments in an old-style or nested definition of an object"))
+            [pspecs omoves] (if ocv (object-params ocv sret pspecs (:params ft) (:variadic ft) kr) [pspecs nil])
             ;; a copy's parameters whose constant its key says (asm-copy) hold it from the start, so that the passes fold what they decide
             omoves (if-not (and *object* *copy-key*) omoves
                      (into (vec omoves) (for [p ps :let [pe (ex-res p) v (:v (get *asm-env* (:id pe))) loc (when v (local-of pe))] :when (and v (= :slot-i (:loc loc)))] (list 'x (list 'ei (list 'is (:k loc) (list 'i v)))))))
@@ -8686,6 +9428,7 @@
                                         (when (and named (vm? (:t pe))) (set-rtt! pe rt))
                                         es))))
                                 (remove #{'& 'void} ps))))
+            size-pro (when-not nf (mapv #(list 'x %) (size-heads e ps)))
             b (stmts body)
             b (if (= "main" (:name e)) (conj b '(ret (reti (i 0)))) b)
             ;; queue 522c: the apply block filled at entry, after the K&R conversions
@@ -8695,9 +9438,9 @@
             ;; (memory of its own alone, asm results' cells or none: gcc has no guard word in it, there being no array and no local whose address is taken)
             _ (when (and *object* (not (:memory st))) (swap! *object* update :own-memory (fnil conj #{}) (or *copy-key* (body-key e))))
             _ (when *frames* (swap! *frames* assoc (or (:uname st) (:fn-name st)) {:frame (frame-size st) :locals (:locals st)}))]
-        (list 'code id (:ni st) (:nf st) (frame-size st) (if (and (:variadic ft) (not ocv)) 1 0) (if (f32? rt) 1 0)
+        (list 'code id (:ni st) (:nf st) (frame-size st) (if (and (:variadic ft) (not ocv)) 1 0) (if (and (f32? rt) (not (hosted?))) 1 0)
               (vec (concat (when (and sret (not ocv)) [(list 'pi sret)]) chain-spec pspecs))
-              (let [body (list 'do (-> (vec omoves) (into (:param-moves st)) (into nl-pro) (into kr-convs) (into apply-pro) (into pvla) (into b)))]
+              (let [body (list 'do (-> (vec omoves) (into (:param-moves st)) (into nl-pro) (into kr-convs) (into apply-pro) (into pvla) (into size-pro) (into b)))]
                 (if (or (calls-setjmp? body*) (seq nl)) (list 'sjbody body) body)))))
       (catch arbace.lang.ExceptionInfo x
         (throw (ex-info (str (:name e) ": " (.getMessage x)) (ex-data x)))))))))
@@ -8835,6 +9578,26 @@
                             :else nil))]
       (doseq [d ds :when (= 'c/defn (first d)) x (drop 3 d)] (walk x)))
     (vec acc)))
+
+(defn- shown-names
+  "The visibility each name of external linkage in the unit's forms has: {KEY WORD}. The first word said of a name holds, that of an attribute on a declaration, in a block
+  too, or of the #pragma GCC visibility push that is on where one without an attribute stands (gcc's c_determine_visibility and merge_decls), push(default)'s as well."
+  [forms]
+  (let [on (volatile! ()) out (volatile! {})
+        pragma! (fn [x] (let [t (str/join " " (map str (rest x)))]
+                          (cond (re-find #"\bGCC\s+visibility\s+pop\b" t) (vswap! on rest)
+                                :else (when-let [[_ w] (re-find #"\bGCC\s+visibility\s+push\s*\(\s*(\w+)\s*\)" t)] (vswap! on conj w)))))
+        told! (fn [d] (let [e (ex-res (second d))]
+                        (when (and (map? e) (= :x (:linkage e)))
+                          (when-let [w (or (some (fn [[a [v]]] (when (= "visibility" a) (str v))) (chk/decl-attr-items (chk/decl-meta d))) (first @on))]
+                            (let [k (global-key e)] (when-not (contains? @out k) (vswap! out assoc k w)))))))
+        walk (fn walk [x] (when (or (seq? x) (vector? x))
+                            (case (when (seq? x) (first x))
+                              c/pragma (pragma! x)
+                              (c/declare c/var) (do (told! x) (run! walk (nnext x)))
+                              c/defn (do (run! walk (nnext x)) (told! x)) ; (gcc's finish_function: what is on at the body's end)
+                              (run! walk x))))]
+    (run! walk forms) @out))
 
 (defn- static-lazy
   "The keys (global-key's) of the static functions a unit defines that gcc -O0 emits only when something it keeps reaches them
@@ -9169,7 +9932,7 @@
     (when (seq twice) (refuse :link-multiple "the link: multiple definition of " (str/join ", " twice)))
     (when (seq tls) (refuse :link-multiple "the link: a thread-local definition beside a plain one of " (str/join ", " tls)))))
 
-(defn- unit-object
+(defn unit-object
   "One unit's definition of an object among its declarations' candidates `cs` (in order): the initialized one, else a tentative
   one, of these one whose type is complete (C23 6.9.3: the composite type)."
   [cs]
@@ -9369,7 +10132,7 @@
   nothing reaches reference, when there are any (queue 869; kept-refs reads both)."
   [u]
   (unsupported! u)
-  (binding [*p* (new-frag)]
+  (binding [*p* (new-frag) chk/*no-vm* (java.util.IdentityHashMap.)]
     (let [u (assoc u :idx :self :forms (unit-forms (:rd u)))
           u (assoc u :syms (binding [*u* u] (asm-names (:forms u))))
           _ (when-let [n (foreign-convention (:forms u) (cond-> foreign-conventions *object* (disj "ms_abi")))] (refuse :by-design "the calling convention " n " (SPEC §14)"))
@@ -9394,11 +10157,22 @@
                   ;; (gcc drops weak from a declaration that says inline)
                   :let [a (if (and (= "weak" a) (:inline (chk/decl-meta d))) "weak-inline" a)]]
             (swap! *object* update-in [:decls (global-key e)] #(if (contains? % a) % (assoc % a (vec args)))))
-          (swap! *object* assoc :memo (HashMap.) :all (vec (decls))
+          ;; (a declaration in a block weakens the name too, and may be its only one)
+          (when-not (object-fault? "block-weak")
+            (doseq [n (:weak (unit-names)) :let [k (sym-of n)] :when (not-any? #(contains? (get-in @*object* [:decls k]) %) ["weak" "weak-inline"])]
+              (swap! *object* assoc-in [:decls k "weak"] [])))
+          (when-not (object-fault? "pragma-none")
+            (doseq [[k v] (shown-names (:forms u))] (swap! *object* assoc-in [:decls k "visibility"] [v])))
+          (swap! *object* assoc :twice (set (map sym-of (twice-told)))
+                 :internal (set (for [d (decls) :let [e (ex-res (second d))] :when (and (map? e) (= :fn (:kind e)) (= :i (:linkage e)))] (sym-of (:name e)))) :memo (HashMap.) :all (vec (decls))
                  ;; the functions of external linkage that do nothing, whose definition no other may replace
                  :empties (into {} (for [d (decls) :when (and (= 'c/defn (first d)) (empty? (drop 3 d)) (not (:pic @*object*))) :let [e (ex-res (second d))]
                                          :when (and (map? e) (= :x (:linkage e)) (not (contains? (:weak (unit-names)) (:name e))) (not (:inline (chk/decl-meta d))))] [(:name e) d]))
-                 :defns (into {} (for [d (decls) :let [e (ex-res (second d))] :when (and (map? e) (= 'c/defn (first d)) (or (:inline (chk/decl-meta d)) (= :i (:linkage e))))] [(:name e) d])))))
+                 :defns (into {} (for [d (decls) :let [e (ex-res (second d))] :when (and (map? e) (= 'c/defn (first d))
+                                                                                              (or (:inline (chk/decl-meta d)) (= :i (:linkage e))
+                                                                                                  ;; (gcc lays one into its callers that says no more than always_inline)
+                                                                                                  (and (not (object-fault? "size-loud")) (not-any? #(contains? (get-in @*object* [:decls (global-key e)]) %) ["weak" "noinline" "noipa"])
+                                                                                                       (contains? (get-in @*object* [:decls (global-key e)]) "always_inline"))))] [(:name e) d])))))
       (let [u (assoc u :own-bodies (binding [*u* u] (own-bodies (inline-only (decls) (:std u)) (decls))))
             objs (binding [*u* u *cfg* ucfg]
                    (vec (for [[f e] (file-objects (:forms u))
@@ -9412,7 +10186,7 @@
                                 sz (try {:size (if open (max 1 (size-of (:of (under t)))) (max (if *object* 0 1) (+ (size-of t) (flex-extra t (when has-init (nth f 2))))))
                                          :align (obj-align e t (static-kind e))
                                          :ro (let [c (boolean (and (contains? (chk/quals t) :const) (or has-init *object*)))]
-                                               (if (and (:thread_local (meta (second f))) (not c)) :tls c))}
+                                               (if (and (:thread_local (meta (second f))) (or *object* (not c))) :tls c))}
                                         (catch Exception x {:ex (ex-of x)}))]
                             (cond-> (merge (assoc sz :k k :init has-init :def def)
                                            (into {} (filter val (link-attrs e (chk/decl-meta f) (not has-init)))))
@@ -9441,7 +10215,7 @@
                                                   (not fn?) (into (zipmap [:size :align :err] (obj-size x)))))]
                                 {:k (global-key e) :weak (weak-entry? e) :alias alias :fn fn? :e (ent e) :te (when te (ent te))})
                               (let [k (body-key e) item (frag-item #(located (build-fn d) d)) un (:unreached (meta item))]
-                                (cond-> {:k k :weak (weak-entry? e) :sig (when (= :fn (:kind e)) ((if *object* object-sig fn-sig) (:t e)))}
+                                (cond-> {:k k :weak (weak-entry? e) :sig (when (= :fn (:kind e)) (if *object* (object-sig (:t e) (:c/kr (meta (nth d 2)))) (fn-sig (:t e))))}
                                   (when (= :fn (:kind e)) (abi-of (:t e))) (assoc :abi (abi-of (:t e)))
                                   (> (long (or (:dalign e) 0)) 16) (assoc :align (:dalign e))
                                   (decl-section e (chk/decl-meta d)) (assoc :section (decl-section e (chk/decl-meta d)))
@@ -9454,7 +10228,7 @@
                        (loop [out fcands i 0]
                          (if-let [[k d env] (get (:copies @*object*) i)]
                            (do (when (> i 20000) (refuse :by-design "an inline function whose asm statements ask ever more constants: " (second k)))
-                               (recur (conj out {:k k :inline true :sig (object-sig (:t (ex-res (second d)))) :item (binding [*copy-key* k *asm-env* env] (frag-item #(located (build-fn d) d)))}) (inc i)))
+                               (recur (conj out {:k k :inline true :sig (object-sig (with-run-sizes (:t (ex-res (second d))) env) (:c/kr (meta (nth d 2)))) :item (binding [*copy-key* k *asm-env* env] (frag-item #(located (build-fn d) d)))}) (inc i)))
                            out))))
             ;; queue 522c: the functions of the unit's file-scope asm, after its C ones
             acands (binding [*u* u *cfg* ucfg]

@@ -5,7 +5,7 @@
    nested function's operand named as another function of its tree's object is refused by name. ci prints
    `9.000 4.000 1`. Expected: refused c2r-asm, inner's reason pinned.
    c2r-expect: inner c2r-asm the asm operand g in a nested function, a name another function of its tree declares (an enclosing function's object): not yet outlined
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 
 static int calls;

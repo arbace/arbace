@@ -1,7 +1,7 @@
 /* kflags-1226 (doc/core/SPEC.md §15.43; doc/core/KERNEL-RUST-RULES.md, T1): the address of a member of an object at a pointer that may be null, asked
    for its number. Under -fno-strict-overflow `&p->link` is p plus an offset, and an item that begins as many bytes below null has a member at null; Rust's
    `&raw mut (*p).link` is never null for LLVM, so that a loop down to it has no end.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-flags: -fno-strict-overflow -fno-strict-aliasing -fno-delete-null-pointer-checks -ftrivial-auto-var-init=zero -fzero-init-padding-bits=all */
 /* c2r-text: *to = &raw mut (*p).deep */
 /* c2r-mutant: member-asked */

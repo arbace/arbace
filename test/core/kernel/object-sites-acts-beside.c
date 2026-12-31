@@ -1,6 +1,6 @@
 /* An assertion on a number of fruit that is priced, twice in one sum, the number asked whether it is known and then whether it is odd, for a stall sells pairs (doc/core/SPEC.md §15.55). In `rounds` the stall read depends, turn by turn, on the sum made before, in whose expression the two assertions stand; but what they ask changes no value beside them, so the read stands behind its own
    question alone. `told` hands the sum to a function first, whatever any question says of it. In `sensed` the number is a statement expression whose last statement calls a function with an asm statement: gcc 15.2's front end answers that question 0 at once, and so does the text, whatever the function does. The task is this file's own. Judged with object-sites-acts-beside.main.c.
-   (The number priced in `rounds` is made even first: within a loop c2r shows no number open, and would leave the function to C.) Arbace's own, EPL-1.0. */
+   (The number priced in `rounds` is made even first: within a loop c2r shows no number open, and would leave the function to C.) Arbace's own. */
 /* c2r-printed: raw rounds sensed told */
 /* c2r-mutant: text-beside */
 /* c2r-mutant: sites-sided-last */

@@ -1,5 +1,5 @@
 /* kflex-1226 (doc/core/SPEC.md §15.45): a structure whose flexible array begins inside its size, where a Rust value would carry it without the array's
-   bytes, which gcc hands on: refused by name, each stays met. Arbace's own, EPL-1.0. */
+   bytes, which gcc hands on: refused by name, each stays met. Arbace's own. */
 /* c2r-flags: -ftrivial-auto-var-init=zero -fzero-init-padding-bits=all */
 /* c2r-refused: a value passed or returned of a structure whose flexible array begins inside its size */
 /* c2r-refused: a value from no memory of a structure whose flexible array begins inside its size */

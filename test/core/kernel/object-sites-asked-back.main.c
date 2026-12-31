@@ -1,4 +1,4 @@
-/* object-sites-asked-back.c's harness (gcc refuses the unit). Arbace's own, EPL-1.0. */
+/* object-sites-asked-back.c's harness (gcc refuses the unit). Arbace's own. */
 struct gauge { int mark; volatile int now; };
 int tide(const struct gauge *), berth(int);
 void moor(int), unsaid(void);

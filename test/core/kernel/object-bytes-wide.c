@@ -1,6 +1,6 @@
 /* Where the running program has only the whole object's rest for a part that gcc 15.2 may know the bytes of: a part's address handed on and moved there, a row's that a number of the running program's chose, a union's first member (doc/core/SPEC.md
    §15.83). The number is never less than gcc's, so no check stops what gcc's lets by, and one may let by what gcc's stops: each such question has a row `wide` in the unit's record, not `run`, or `lost` where the running program has nothing. Judged with object-bytes-wide.main.c.
-   A baker's trays, written from that idea alone. Arbace's own, EPL-1.0. */
+   A baker's trays, written from that idea alone. Arbace's own. */
 /* c2r-gcc-object */
 /* c2r-rows: wide behind_mark leaned two_moved */
 /* c2r-lost: filled row */

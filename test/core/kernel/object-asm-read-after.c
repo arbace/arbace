@@ -3,7 +3,7 @@
    has the address in a register, so the output is `out` where the template may read an input after the first statement that writes one. Each statement
    puts the decoy's address into its output first: if that were the input's register, the read would find the decoy's number. By a line, by a `;`, by a
    jump back to a line above, by a macro, by a register the template names itself. The helpers first and alone read before they write, and stay `lateout`.
-   Judged against gcc's object of this file, linked with object-asm-read-after.main.c. Arbace's own, EPL-1.0. */
+   Judged against gcc's object of this file, linked with object-asm-read-after.main.c. Arbace's own. */
 /* c2r-text: "incq {o0:r}", o0 = lateout(reg) */
 /* c2r-text: asm!("movq ({o1}), {o0:r}", o0 = lateout(reg) */
 /* c2r-no-text: c2r_asm_ */

@@ -1,6 +1,6 @@
 /* An asm statement the C shim holds alone, whose text names the stack pointer: the shim's frame, not its function's, in silence (doc/core/SPEC.md
    §15.18). Refused by name, and so is an always_inline function with one, which gcc puts into its caller. The distance is 0 in gcc's object of this
-   file, linked with object-asm-frame.main.c. Arbace's own, EPL-1.0. */
+   file, linked with object-asm-frame.main.c. Arbace's own. */
 /* c2r-refused: frame_gap: asm, no C shim: a parameter of an aggregate type by value (the route's extern ABI, 817's M6); not outlined: the asm statement's text names %rsp, its function's frame */
 /* c2r-refused: here: asm, no C shim: an always_inline function an asm statement of which names its frame; not outlined: the asm statement's text names %rsp, its function's frame */
 /* c2r-printed: here_gap */

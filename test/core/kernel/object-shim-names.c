@@ -1,6 +1,6 @@
 /* What the C shim of a function left to it must declare though no operation names it (C2R_LEAVE=1, doc/core/SPEC.md §15.38): gcc reads the text whole.
    Functions and an object in a branch a constant leaves out; the function a declaration's typeof names; a type defined in the declaration of an object that is the
-   Rust's, by its tag and by an enumerator. Judged against gcc's object of this file (object-shim-names.main.c). Arbace's own, EPL-1.0. */
+   Rust's, by its tag and by an enumerator. Judged against gcc's object of this file (object-shim-names.main.c). Arbace's own. */
 /* c2r-switch: C2R_LEAVE */
 /* c2r-refused: __builtin_frame_address */
 /* c2r-mutant: shim-dead-names */

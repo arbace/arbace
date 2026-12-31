@@ -1,7 +1,7 @@
 /* A question of __builtin_constant_p whose 0 would call what gcc's object names nowhere (doc/core/SPEC.md §15.56): a rye loaf goes into the oven at 40 grams and no other weight, by a bound in `rye` and another in `shaped`, so gcc knows the weight there by its ranges, and c2r does not reckon them. But the scale is asked, `__tray (..)`, exactly
    where the answer is 0, and gcc's object of this file has no `__tray`: it was 1 wherever it was asked, and the call is left out here too. So is `__tray_by_night`, whose call hangs on an asm goto besides that gives nothing and only chooses a way. `__tray_of_rolls` stands in the object, for the rolls of another weight: its question stays the
    call's own. And where the condition counts beside, `__tray_counted`, gcc answers 0 and drops the call for the condition's own 0: the question stays 0 and the count is made.
-   Judged with object-inlined-silent.main.c. Arbace's own, EPL-1.0. */
+   Judged with object-inlined-silent.main.c. Arbace's own. */
 /* c2r-flags: -O2 */
 /* c2r-gcc-object */
 /* c2r-no-text: __tray( */

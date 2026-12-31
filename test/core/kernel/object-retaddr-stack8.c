@@ -2,7 +2,7 @@
    override-stack-alignment): the wrapper of the return address calls the body at 8, not less, whatever its caller's stack, and an object of 16 in the body aligns
    its own frame. The kernel's users of _RET_IP_ and __builtin_return_address(0) whose arguments take all six registers.
    Judged by core-kernel c2r-objects-judge against gcc's object of this file, linked with object-retaddr-stack8.main.c.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-flags: -mpreferred-stack-boundary=3 */
 /* c2r-mutant: ra-skew */
 /* c2r-mutant: ra-reg */

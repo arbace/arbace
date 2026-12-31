@@ -1,4 +1,4 @@
-/* object-asm-percpu.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-asm-percpu.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 #include <unistd.h>
 struct area {

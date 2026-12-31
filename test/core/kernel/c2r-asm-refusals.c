@@ -11,7 +11,7 @@
    alone refused. This program never runs, so by_value's outlined statement is run in c2r-asm-outline-by-value.c.
    Expected: refused c2r-asm.
    c2r-expect: typed c2r-asm the asm operand r of a type naming the object g: not yet outlined
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdarg.h>
 #include <stdio.h>
 

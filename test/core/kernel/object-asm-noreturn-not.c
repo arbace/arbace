@@ -1,7 +1,7 @@
 /* What stands between an asm statement and `__builtin_unreachable()` and keeps the statement's end one that is reached (doc/core/SPEC.md §15.32): a
    cleanup its block runs, a loop that goes round again, a statement; each leaves the program here, so that a noreturn would lose it. And a
    statement with an output or a clobbered register, for which Rust has no noreturn. Judged against gcc's object of this file
-   (object-asm-noreturn-not.main.c). Arbace's own, EPL-1.0. */
+   (object-asm-noreturn-not.main.c). Arbace's own. */
 /* c2r-mutant: asm-noreturn-any */
 extern int work(int);
 extern void leave(int);

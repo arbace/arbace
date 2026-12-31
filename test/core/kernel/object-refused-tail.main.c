@@ -1,4 +1,4 @@
-/* object-refused-tail.c's harness (core-kernel c2r-objects-judge): gcc takes the fixture, c2r refuses it. Arbace's own, EPL-1.0. */
+/* object-refused-tail.c's harness (core-kernel c2r-objects-judge): gcc takes the fixture, c2r refuses it. Arbace's own. */
 #include <stdio.h>
 struct two { long a; int n; char data[]; };
 struct three { long a, b; int n; char data[]; };

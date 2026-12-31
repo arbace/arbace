@@ -1,5 +1,5 @@
 #include <stdio.h>
-/* the hosted harness of object-array-of-none.c (doc/core/SPEC.md §15.39). Arbace's own, EPL-1.0. */
+/* the hosted harness of object-array-of-none.c (doc/core/SPEC.md §15.39). Arbace's own. */
 struct table { const void *rules; unsigned long n; };
 extern struct table all;
 extern long tallies[];

@@ -1,4 +1,4 @@
-/* A small i386 image from address 0 on. Our own, for gld-check (EPL-1.0). */
+/* A small i386 image from address 0 on. Our own, for gld-check. */
 OUTPUT_FORMAT("elf32-i386")
 OUTPUT_ARCH(i386)
 ENTRY(_start)

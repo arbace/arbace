@@ -1,4 +1,4 @@
-/* #pragma weak: the function was an extern one that must be there, never null (c2r-noted-order.c). Arbace's own, EPL-1.0.
+/* #pragma weak: the function was an extern one that must be there, never null (c2r-noted-order.c). Arbace's own.
    c2r-expect: (unit) c2r-symbol #pragma weak, which c2r does not print
    c2r-refused: c2r-symbol */
 #include <stdio.h>

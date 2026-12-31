@@ -1,6 +1,6 @@
 /* Immediates that are parameters: each function is inlined, and only there is its parameter the constant that `i` asks for. A shift count, a
    number to add, the number of a jar, from which C also makes an address, and a pointer.
-   doc/core/SPEC.md §15.34. Arbace's own, EPL-1.0. */
+   doc/core/SPEC.md §15.34. Arbace's own. */
 /* c2r-text: <const */
 /* c2r-text: c2r_key_ */
 /* c2r-no-text: c2r_imm_ */

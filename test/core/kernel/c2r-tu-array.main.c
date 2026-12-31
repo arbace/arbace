@@ -1,6 +1,6 @@
 /* The hosted harness of c2r-tu-array.c (queue 817, K3-D2 (a)): main, the objects the TU declares extern, its calls of the TU's
    functions through their declarations. A struct before the shared typedef, so the checker's keys differ between the units.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 
 struct other { long a; };

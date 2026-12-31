@@ -1,4 +1,4 @@
-/* object-plain-fn.c's caller. Arbace's own, EPL-1.0. */
+/* object-plain-fn.c's caller. Arbace's own. */
 int printf(const char *, ...);
 int given(int x) { return x - 7; }
 int grown(unsigned); int settled(int); long crossed(long, long); int *place(unsigned); int through(int);

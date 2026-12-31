@@ -8,7 +8,7 @@
    c2r-line-1222, F1: it read "...; an empty asm template"), pinned to its end.
    c2r-expect: outer c2r-unraised census M: unraised)
    c2r-expect: inner c2r-asm asm, no C shim: it calls tick, the unit's, not shimmed; not outlined: the asm goto's label out not the function's own (it escapes the function)
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 
 static int ticks;

@@ -1,5 +1,5 @@
 /* object-asm-key-any.c's question where its answer doesn't keep the statement out: a copy without a number would come to it, so the call stays refused by name and its function is C's
-   (doc/core/SPEC.md §15.34, item 8), while the function's copies for numbers are printed. A mill's stones. Arbace's own, EPL-1.0. */
+   (doc/core/SPEC.md §15.34, item 8), while the function's copies for numbers are printed. A mill's stones. Arbace's own. */
 /* c2r-switch: C2R_LEAVE */
 /* c2r-refused: an index of an asm's address, not a constant here */
 /* c2r-left: noon rest midnight dusk */

@@ -1,4 +1,4 @@
-/* object-sites-acts.c's harness: what each function asks and gives, with `ask` small and large; a pointer that must not be read is NULL. Arbace's own, EPL-1.0. */
+/* object-sites-acts.c's harness: what each function asks and gives, with `ask` small and large; a pointer that must not be read is NULL. Arbace's own. */
 #include <stdio.h>
 struct cell { int used; };
 static int answer;

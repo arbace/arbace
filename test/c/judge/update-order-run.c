@@ -1,7 +1,7 @@
 /* The order of the operands where one is a compound assignment (doc/c/SPEC.md §13.3; small-check-1230): gcc's parser keeps the value of `sold += buy (1)` first where it has an
    effect, and takes it out in front of the whole operation: buy is called, then the other operand is evaluated, a variable read or a call, then the place and the store in their
    turn (`ask` tells what sold is by then). The last rows begin with no such evaluation: `=`, `++`, a value of no effect. A volatile variable's go by the rule of one operation
-   (arbace.c.build's hoisted-form?). Each row: the value, the calls in their order, sold after it, and gcc's (15.2, -O0 and -O2 alike). Checks itself. Arbace's own, EPL-1.0. */
+   (arbace.c.build's hoisted-form?). Each row: the value, the calls in their order, sold after it, and gcc's (15.2, -O0 and -O2 alike). Checks itself. Arbace's own. */
 int printf (const char *, ...);
 static int till, sold, row[4], hall[60], *seat, *stand, spare, n, bad;
 static long safe; static double part, half; static _Complex double wave; static volatile int bell; static struct { int pad; int n : 9; } desk;

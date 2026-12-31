@@ -1,4 +1,4 @@
-/* object-retaddr-options.c's hosted harness (core-kernel c2r-objects-judge): its own code is compiled without the options. Arbace's own, EPL-1.0. */
+/* object-retaddr-options.c's hosted harness (core-kernel c2r-objects-judge): its own code is compiled without the options. Arbace's own. */
 #include <stdio.h>
 #include <string.h>
 void *caller(int a);

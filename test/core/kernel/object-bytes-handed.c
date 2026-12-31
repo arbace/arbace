@@ -1,6 +1,6 @@
 /* Sizes that the running program alone knows, handed on (doc/core/SPEC.md §15.83): to an inline function that asks for the bytes behind its parameter, to one that hands it on, to a plain static
    one; a pointer that a function gives back, made there with GNU's alloc_size or null. An always_inline function's own alloc_size is lost where gcc inlines it: its body tells.
-   Judged with object-bytes-handed.main.c, against gcc's object. Arbace's own, EPL-1.0. */
+   Judged with object-bytes-handed.main.c, against gcc's object. Arbace's own. */
 /* c2r-mutant: run-came */
 /* c2r-mutant: run-params */
 /* c2r-mutant: run-static */

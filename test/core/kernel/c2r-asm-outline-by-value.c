@@ -6,7 +6,7 @@
    read in the shim; the program translates and runs as ci runs it (`5.000 13.000`).
    c2r-run: equal
    c2r-shim: (*c2r_p1).x * (*c2r_p1).x + (*c2r_p1).y * (*c2r_p1).y
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 
 struct pt { double x, y; };

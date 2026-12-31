@@ -1,0 +1,74 @@
+;; aa_gc.ae's settings, seen from outside: the test's own executable started again with the runtime's trace of collections
+(in-ns 'go.arbace.jrt)
+
+(go/file "gc_test.go"
+  :imports [[os "os"] [exec "os/exec"] [runtime "runtime"] [debug "runtime/debug"] [strings "strings"] [testing "testing"] [time "time"]])
+
+(go/var ^{:tag (slice (slice byte))} gcHeld)
+
+(go/func TestGCChild "TestGCChild is TestFirstCollection's child: what ARBACE_GC_CHILD names, answered on the standard output.\n"
+  [^{:tag (* testing/T)} t]
+  (switch (os/Getenv "ARBACE_GC_CHILD")
+    (case [""] (.Skip t "run by TestFirstCollection"))
+    (case ["start"]
+      (let [^runtime/MemStats m (zero runtime/MemStats)]
+        (runtime/ReadMemStats (addr m))
+        (print "collections " (.-NumGC m) " pending " (firstPending) " ballast " (>> (len minHeap) 20) "\n")))
+    (case ["later" "paused"]
+      ;; the setting made meanwhile holds after the first collection, not before it
+      (print "was " (SetGCPercent 150) "\n")
+      (let [paused (== (os/Getenv "ARBACE_GC_CHILD") "paused")
+            old 0]
+        ;; a program that sets GOGC itself over a collection and then gives back what it found
+        (when paused
+          (set! old (debug/SetGCPercent -1)))
+        (runtime/GC)
+        (time/Sleep (* 50 time/Millisecond))
+        (when paused
+          (print "paused " (debug/SetGCPercent old) "\n")
+          (runtime/GC))
+        (for [i 0] (and (< i 200) (firstPending)) (inc! i)
+          (time/Sleep (* 10 time/Millisecond)))
+        (print "now " (SetGCPercent 150) "\n")))))
+
+(go/func firstPending ^bool [] (.Lock firstGCMu) (defer (.Unlock firstGCMu)) gcFirst)
+
+(go/func TestStartFirst "startGC runs before the package makes its classes: few of the objects there are at the test were made before it.\n"
+  [^{:tag (* testing/T)} t]
+  (when (and (== (os/Getenv "GOGC") "") (> gcObjects 1000))
+    (.Errorf t "%d objects before startGC" gcObjects)))
+
+(go/func TestFirstCollection
+  "no collection while the program's packages are initialized, unless GOGC or a minimum heap of 0 is given; no ballast under a
+small memory limit; after the first collection the setting is the program's.\n"
+  [^{:tag (* testing/T)} t]
+  (let [run (fn ^string [^string child & ^{:tag (slice string)} env]
+              (let [cmd (exec/Command (aget os/Args 0) "-test.run=^TestGCChild$")]
+                (range [_ e (os/Environ)]
+                  (when (not (or (strings/HasPrefix e "GOGC=") (strings/HasPrefix e "GOMEMLIMIT=") (strings/HasPrefix e "ARBACE_MIN_HEAP_MB=")))
+                    (set! (.-Env cmd) (append (.-Env cmd) e))))
+                (set! (.-Env cmd) (append (.-Env cmd) (+ "ARBACE_GC_CHILD=" child)))
+                (set! (.-Env cmd) (append (.-Env cmd) (spread env)))
+                (let [(values out err) (.CombinedOutput cmd)]
+                  (when (!= err nil)
+                    ;; the arm64 tests run under qemu-user, which cannot start the test binary as a child
+                    (when (strings/Contains (.Error err) "exec format error")
+                      (.Skipf t "no second process: %v" err))
+                    (.Fatalf t "%v: %s" err out))
+                  (conv string out))))]
+    (range [_ c (lit (slice (struct ^string env ^string want))
+                     (lit _ "" "collections 0 pending true ballast 64\n")
+                     (lit _ "GOMEMLIMIT=512MiB" "collections 0 pending true ballast 64\n")
+                     (lit _ "GOMEMLIMIT=511MiB" "collections 0 pending true ballast 0\n")
+                     (lit _ "ARBACE_MIN_HEAP_MB=128" "collections 0 pending true ballast 128\n")
+                     (lit _ "ARBACE_MIN_HEAP_MB=0" " pending false ballast 0\n")
+                     (lit _ "GOGC=200" " pending false ballast 64\n"))]
+      (let [out (run "start" (.-env c))]
+        (when (not (strings/Contains out (.-want c)))
+          (.Errorf t "%q: %s, not %s" (.-env c) out (.-want c)))))
+    (let [out (run "later")]
+      (when (not (strings/HasPrefix out "was 200\nnow 150\n"))
+        (.Errorf t "the setting after the first collection: %s" out)))
+    (let [out (run "paused")]
+      (when (not (strings/HasPrefix out "was 200\npaused -1\nnow 150\n"))
+        (.Errorf t "the setting beside a program's own: %s" out)))))

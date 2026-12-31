@@ -1,5 +1,5 @@
 /* seg-gs-1225 (doc/core/SPEC.md §15.35): what gcc moves in pieces of its own choice through a segment, a whole structure, a bit-field
-   or 16 bytes, c2r refuses by name; such an object's address and its other members are no such access. Arbace's own, EPL-1.0. */
+   or 16 bytes, c2r refuses by name; such an object's address and its other members are no such access. Arbace's own. */
 /* c2r-refused: in a named address space */
 /* c2r-mutant: seg-plain */
 struct trio { int a, b, c; };

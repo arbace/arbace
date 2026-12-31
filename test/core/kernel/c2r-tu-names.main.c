@@ -1,4 +1,4 @@
-/* c2r-tu-names.c's harness. Arbace's own, EPL-1.0. */
+/* c2r-tu-names.c's harness. Arbace's own. */
 #include <stdio.h>
 extern int self, self_;
 int crate(int), crate_(int), read_it(int *), hook(int), __c2r_weak_hook(int), hooked(int), h$(int);

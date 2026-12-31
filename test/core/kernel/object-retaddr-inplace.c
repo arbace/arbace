@@ -1,7 +1,7 @@
 /* The return address (doc/core/SPEC.md §15.36) beside assembly that is printed in its function (§15.32): as an operand, of an inline function,
    an external one and a static one that is never inlined; and of an inline function that a statement's text calls, whose address is its own.
    Judged by core-kernel c2r-objects-judge against gcc's object of this file, linked with object-retaddr-inplace.main.c.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-text: asm!("mov */
 /* c2r-mutant: ra-own */
 extern void note(void *from);

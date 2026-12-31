@@ -6,7 +6,7 @@
    c2r-tu-shim-attr.main.c. ci prints `6.000 4.000`.
    c2r-shim: c2r_stmt_
    c2r-run: equal
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 double tu_al __attribute__((nocommon)) = 36.0;
 double tu_plain = 16.0;
 double tu_ral(void) { double r; __asm__("fsqrt" : "=t"(r) : "0"(tu_al)); return r; }

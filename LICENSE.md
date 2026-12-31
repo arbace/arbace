@@ -64,7 +64,7 @@ Everything not listed elsewhere in this section is Arbace's own, Copyright (c) t
   Of objtool's source (GPL-2.0) the names of functions, the order of its steps and 158 lines were read, and no line was taken; the details are in doc/asm/KERNEL-OBJTOOL-SURVEY.md. `MODULE_LICENSE("GPL")` and
   `EXPORT_SYMBOL_GPL` in `test/core/kernel-host/` are data for a check of modules, no license of ours. `tools/kernel-link/xz.c` is ours and is built with liblzma (public domain, pinned with Python's libraries:
   `tools/pyi/clib/xz/lib.conf`). After musl (MIT, text below, "musl") in `test/core/kernel/`: `mach-longjmp.c` with the `mach-{amd64,arm64,riscv64}-longjmp*.s` made from it, and
-  `rungs/{c/r7_string.c,go/r7_string/main.go,rust/r7_string.rs}`.
+  `rungs/{c/r7_string.c,go/r7_string/main.go,rust/r7_string.rs}`; in `test/core/native-obj/`, setjmp and longjmp of `hosted-again.main.c` and `hosted-leaves.main.c`.
 - `test/asm/corpora/a64-box/board/boot_arm64.s` and `test/asm/corpora/a64-box/guest/cmd/bare/bare_arm64.s`: two of the box's
   arm64 assembly files, kept as the assembly crop's corpus `:a64-box` (`test/asm/corpora.edn`) when the box left at the fresh
   repository's trim (GG4; the box is arbace-2026's, `box/go/arbace/box/board/` and `guest/cmd/bare/`). `boot_arm64.s` vendored from
@@ -4337,7 +4337,7 @@ package, `memcpy` and `memset` there musl's own assembly (`src/string/aarch64`, 
 `test/core/kernel/mach-longjmp.c`, whose setjmp, longjmp and sigsetjmp are musl 1.2.6's by their instructions (`src/setjmp/ISA/`, `src/signal/ISA/sigsetjmp.s`,
 `src/signal/sigsetjmp_tail.c`), and the 39 files `test/core/kernel/mach-{amd64,arm64,riscv64}-longjmp*.s` that `bin/lib/core/mach-longjmp-rows` makes from it; and
 `test/core/kernel/rungs/c/r7_string.c` with its Go and Rust, `rungs/go/r7_string/main.go` and `rungs/rust/r7_string.rs`, whose function that reads a number is
-written after `src/stdlib/atoi.c`:
+written after `src/stdlib/atoi.c`; and `test/core/native-obj/hosted-again.main.c` and `hosted-leaves.main.c`, whose setjmp and longjmp are musl's by their instructions (`src/setjmp/ISA/`):
 
 ```
 musl as a whole is licensed under the following standard MIT license:

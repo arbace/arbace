@@ -1,6 +1,6 @@
 /* An assertion over the bytes of a member behind an address that a function gives back (doc/core/SPEC.md §15.55, §15.56). Whether gcc inlines that function nobody says before it does, so what
    it would then know of the object decides nothing here; the member is as long as it is declared either way, and gcc refuses the unit when more letters than that are put into it.
-   c2r refuses each caller by name. Arbace's own, EPL-1.0. */
+   c2r refuses each caller by name. Arbace's own. */
 /* c2r-refused: spill_own: an assertion that fails for every answer of __builtin_constant_p: the call of too_long_own */
 /* c2r-refused: spill_known: an assertion that fails for every answer of __builtin_constant_p: the call of too_long_known */
 /* c2r-refused: stencil: an assertion c2r cannot decide: its condition depends on __builtin_constant_p's answer */

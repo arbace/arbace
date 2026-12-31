@@ -1,5 +1,5 @@
 /* A file-scope asm that defines an assembler macro, and with it the macro's name may write a row anywhere in the unit. In mix_powder there is one copy for three callers with three numbers, gcc knows no number and calls the arm for a jar that's looked up; the row of jar 4, which the other arm would have written by itself, is in the object all the same, and from the same function: the macro is called in the arm that's taken. pour_syrup beside it is plain: one question, one number for all callers, a clone with its row, and it would prove its number in a unit without that asm. So by gcc 15.2 for aarch64 at `-std=gnu11 -ffreestanding -mgeneral-regs-only -O2 -fno-pie`: mix_powder with a row in .powder_label, pour_syrup.constprop.0 with one in .syrup_label.
-   A pharmacy: jars and bottles get a label on the cupboard's door. Arbace's own, EPL-1.0. */
+   A pharmacy: jars and bottles get a label on the cupboard's door. Arbace's own. */
 /* c2r-flags: -O2 -fno-pie */
 /* c2r-gcc-object: a64-row-macro.o */
 /* c2r-accepted: mix_powder powder+64 rows-unread .powder_label 1/0 */

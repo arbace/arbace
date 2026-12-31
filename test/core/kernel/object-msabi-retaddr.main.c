@@ -1,4 +1,4 @@
-/* object-msabi-retaddr.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-msabi-retaddr.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 __attribute__((ms_abi)) unsigned long whence(unsigned long, unsigned long, void **);
 void *plain(int);

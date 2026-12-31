@@ -2915,7 +2915,8 @@ first, so these sit on the reconciled NaN model (qprop, qnanconv).
   float, _Float16): a result below the smallest normal that rounds, with the exponent unbounded, to the smallest normal is not
   tiny, FE_INEXACT alone (Intel's SDM vol. 1, §4.9.1.5's x87 behaviour, gcc's bytes). crt's x87 fast path (xround) already did
   this at nearest; the slow path (directed modes, denormal operands) and the narrowings raised FE_UNDERFLOW too. binary128's
-  `fpack` is unchanged (soft-fp's tininess as before).
+  `fpack` is unchanged (soft-fp's tininess as before). (Since small-c-1231 binary128's results and narrowings too are tiny after rounding: libgcc's
+  soft-fp has it so on x86, gcc 15.2's flags in test/c/run/f128-tiny.c.)
 - **CR12-P73 (was x87u-2; main: stays as built)**: x87's narrowing to _Float16 takes the same tininess after rounding (fbits serves the
   three formats; gcc's bytes answer double and float only). Recommended: as built, the x87 source's rule; the alternative,
   _Float16 before rounding, would need fbits told the target apart.
@@ -3664,7 +3665,7 @@ and the natives; then a static corpus census to order them.
   compiles anything, with the list. `--dead-calls trap` instead makes each a body that writes `arbace: NAME, which nothing defines, is called; ...`
   and faults (`ud2`, SIGILL): a wrong mark stops the program and never gives it a value. A result wider than a register stays refused.
 
-> **CR12-P128. A function only dead code names** (not ruled). (a) Refused, with the list (as built, the default); (b) a trap that names itself
+> **CR12-P128. A function only dead code names** (ruled (a), with the trap by option, the user, 2026-12-31). (a) Refused, with the list (as built, the default); (b) a trap that names itself
 > (`--dead-calls trap`); (c) the dead branches folded away before the walk, a second judge of what is dead. Recommended: (b) as the default.
 
 **What nothing reaches.** The reach was taken after the whole node program had been raised, read and checked. It is taken first on the commands (`reached-commands`), and what
@@ -3676,6 +3677,20 @@ compiled and run at each start. One with an address, a string, a bit-field, a do
 
 **Checked by** `bin/core-kernel native-exe-sample --missing` (`bin/lib/core/native-exe-missing`, in the whole sample too): test/core/exe/missing's
 programs, each with a planted fault.
+
+### 27.11 A program of hundreds of files (lm-ash-1231), as built
+
+`bin/ci nodes` held every file's checked forms until the link, which a program of a hundred files does not fit in 2 GiB. `--units=DIR` reads, checks and
+builds one file at a time, writes what the link asks of it (its fragment, the names it defines, refers to and makes weak: `arbace.c.runtime/unit-record`)
+to DIR and drops its forms; the program's text is the one made at once. A record serves again while all of these stand: its key (the fragments' own key,
+so the builder, the checker, the reader and the target's headers; the options; the file's path and text), the digest of every header read, and the files
+that stand where a header read may be looked for, so that a header put before another counts. A file whose text or headers ask which files there are
+(`__has_include`, `__has_embed`) is built each time, its record not kept; so is one that takes a file in by `#embed`, whose bytes no digest holds
+(small-c2-1231: the old bytes came back). A record cut short is said and built again. The question of a name nothing
+defines is asked as before. `CI_PREBUILT=0` and `CI_LINK_CHECK`, which build from the forms, are refused with it.
+
+Checked by the rows of `test/core/exe/missing/units` in `bin/core-kernel native-exe-sample --missing`: each of the text, the options, a header and
+the search changed, against the program made at once; the faults (`CI_UNITS_MUTANT=key`, `headers`, `search`, `embed`), each a question not asked.
 
 ## 28. The emission made fast (cr12-emit-1222), as built
 
@@ -3817,8 +3832,13 @@ integers stands a jump to its entry `sig.F`, at `__restore_rt`'s the `rt_sigretu
 `__clone` is a native: it maps 64 MiB or more (`MAP_NORESERVE`, §31.4) for the thread, its context, its copy of the thread-locals, its arena;
 the stack is musl's own. The child finds its function among those the program takes the address of, as a call through a pointer
 does. `__unmapself` and the thread's exit unmap it. A thread-local's address is the context's word 29 plus its place: ci's
-addresses for them are the main thread's alone, so they are laid out on a page after the statics. `fork` is the system call; `vfork` is `fork`,
-which POSIX allows, since the parent's frames are in the shared arena; `posix_spawn` runs as musl wrote it.
+addresses for them are the main thread's alone, so they are laid out on a page after the statics. `fork` is the system call; `posix_spawn` runs as musl wrote it.
+
+`vfork` (lm-ash-1231) is the kernel's on amd64: the child runs in the parent's memory while the parent waits. It was `fork`, which POSIX allows; but
+programs learn why an exec failed by a variable the child sets, and with `fork` they read the parent's own (busybox's `mount` ended with 111 where it
+ends with 255). The child returns from the call and calls on, over the call's record; so the parent keeps the record in registers, which are its own, and
+puts it back, and the environment's two floating-point words with it. arm64's is `fork` as before: a64i has no processes to try the other with.
+`test/core/exe/vfork.c`; the mutants vfork-fork, vfork-record and vfork-env.
 
 **Refused by name:**
 
@@ -3949,7 +3969,8 @@ differed, so P65 (a) stands; CR12-P48, SSE3 is checked once, for an executable b
 >
 > **CR12-P88. The thread-locals' addresses.** (a) On a page of their own, a thread's by its context (as built); (b) ci's. Recommended: (a).
 >
-> **CR12-P89. vfork.** (a) fork (as built); (b) a child on the parent's memory. Recommended: (a).
+> **CR12-P89. vfork.** (a) fork (as built); (b) a child on the parent's memory. Recommended: (a). Built as (b) on amd64
+> (lm-ash-1231), (a) on arm64; ruled so, the user, 2026-12-31: a program of others counts on it.
 >
 > **CR12-P90. A thread's arena.** (a) 64 MiB reserved (as built); (b) by the stack size asked. Recommended: (a). Built as (b) after the review: §31.4.
 >

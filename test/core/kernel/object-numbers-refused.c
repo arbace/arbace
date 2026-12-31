@@ -1,6 +1,6 @@
 /* Assertions on numbers that gcc 15.2 keeps at -O2 and -Os, each a neighbour of one that it drops in object-numbers-range.c, -runs.c, -nearest.c and -proved.c (doc/core/SPEC.md §15.55):
    a reckoning a little too bold would leave them out without a word. Refused by name. Those where a condition over the call says the assertion's own answer stand in
-   object-numbers-above-refused.c. The same tram, loaves and coats, each a step off. Arbace's own, EPL-1.0. */
+   object-numbers-above-refused.c. The same tram, loaves and coats, each a step off. Arbace's own. */
 /* c2r-flags: -fno-strict-overflow */
 /* c2r-refused: crowded: an assertion c2r cannot decide */
 /* c2r-refused: queued: an assertion c2r cannot decide */

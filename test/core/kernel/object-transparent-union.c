@@ -1,7 +1,7 @@
 /* GNU's transparent union (doc/core/SPEC.md §15.39): an argument of a member's type, a null, a void pointer and a string given for a
    parameter of the union's, directly, through a pointer and to a function of another unit; and GNU's cast to a union, of an
    integer, a float and a pointer. Judged against gcc's object of this file, linked with object-transparent-union.main.c. Arbace's
-   own, EPL-1.0. */
+   own. */
 /* c2r-mutant: transparent-union */
 /* c2r-mutant: union-null */
 typedef union { int *one; long *other; const char *text; } either __attribute__((transparent_union));

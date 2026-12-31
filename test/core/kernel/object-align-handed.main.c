@@ -1,5 +1,5 @@
 /* object-align-handed.c's harness. The hives of the hedge stand 40 paces past a post by this: `stile`, 40 bytes at a multiple of 256, is in their section, and this file is linked first, so they all follow it, each a whole number of 256 bytes long and at a multiple of 8. Each line has the hive's honey and frames, read here through the address the unit gave as a number; the paces past a post as this file reckons them from that number; and the two answers the unit noted, which are the same if nobody assumed anything.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 struct hive { long honey; short queens; int frames; unsigned char label[5]; } __attribute__((__aligned__(256)));
 struct note { unsigned long reached, named; };

@@ -1,7 +1,7 @@
 /* What a body may hold that does nothing at run time, each in a function of its own: none sends its function to the machine rung
    (c2r-vla-params-1225; `static_assert` did). gcc 15.2's answers.
    c2r-run: equal
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 
 static int asserts (int a) {

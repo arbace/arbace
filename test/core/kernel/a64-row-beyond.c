@@ -1,5 +1,5 @@
 /* A row that names an element of one table, written from an address of the other. `white` and `coloured` are static, of one size, and gcc lays them one right behind the other, `white` the lower: so the asm in the arm that's taken has for its operand `&coloured[2] - 5`, five tubs of 24 bytes back, which is outside of `coloured` and inside of `white`, and its text writes the operand as it is. That step is undefined in C and stands here on purpose: only the object is looked at, and the file is never run (with -Wall add `-Wno-array-bounds`, or gcc warns of it). The assembler names both by their section only: .data+0x30, which is white[2], the very tub that the arm for a number known by heart would have named. Three callers with three numbers, one copy of wash_whites, the arm for a number from the wall. So by gcc 15.2 for aarch64 at `-std=gnu11 -ffreestanding -mgeneral-regs-only -O2 -fno-pie`; where another compiler lays the tables otherwise, the row names something else.
-   A laundry: a tub gets a peg on the board. Arbace's own, EPL-1.0. */
+   A laundry: a tub gets a peg on the board. Arbace's own. */
 /* c2r-flags: -O2 -fno-pie */
 /* c2r-gcc-object: a64-row-beyond.o */
 /* c2r-accepted: wash_whites white+48 rows .peg_board 1/1 */

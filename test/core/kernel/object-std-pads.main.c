@@ -1,4 +1,4 @@
-/* object-std-pads.c's harness: every function asked on a stack whose old bytes are ones. Arbace's own, EPL-1.0. */
+/* object-std-pads.c's harness: every function asked on a stack whose old bytes are ones. Arbace's own. */
 int printf(const char *, ...);
 int left_out(void), one_left(void), empty(void), empty_inside(void), nested(void), literal(void), array(int), written_over(void), array_over(int), in_union(void), again(int);
 __attribute__((noipa)) int holes(const void *object, unsigned long from, unsigned long to)

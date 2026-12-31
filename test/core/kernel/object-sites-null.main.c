@@ -1,4 +1,4 @@
-/* object-sites-null.c's harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-sites-null.c's harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 typedef unsigned long size;
 struct stage { struct stage *on; void (*work)(struct stage *, const char *, size); size done; };

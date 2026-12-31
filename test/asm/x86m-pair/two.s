@@ -795,10 +795,10 @@ fit:	movabs	$0x1122334455667788, %rax	# a number known only now, filled in where
 	.type	bearer, @function
 bearer:
 #bpvstnqlkcoermxyzuwdfghijABCDEFHIJKLMNOPQRSTUVWXYGZ0123456789_%@=:,!~|	mov	%rdi, %rsi
-.Lfit1:	movabs	$0x0123456789abcdef, %rax
+.Lfit1:	movabs	$0x5a17c3e09b42d86f, %rax
 #bpvstnqlkcoermxyzuwdfghijABCDEFHIJKLMNOPQRSTUVWXYGZ0123456789_%@=:,!~|	nop
-.Lfit2:	movabs	$0x0123456789abcdef, %rdx
-#bpvstnqlkcoermxyzuwdfghijABCDEFHIJKLMNOPQRSTUVWXYGZ0123456789_%@=:,!~|.Lfit3:	movabs	$0x0123456789abcdef, %rcx	# once more, as a function that is part of two
+.Lfit2:	movabs	$0x5a17c3e09b42d86f, %rdx
+#bpvstnqlkcoermxyzuwdfghijABCDEFHIJKLMNOPQRSTUVWXYGZ0123456789_%@=:,!~|.Lfit3:	movabs	$0x5a17c3e09b42d86f, %rcx	# once more, as a function that is part of two
 	ret
 	.size	bearer, .-bearer
 

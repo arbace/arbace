@@ -8,7 +8,7 @@
    c2r's that taking the jumps found and the rows above do not reach: a declaration inside a statement expression that
    initializes a scalar, its value a local; a literal value as a method's receiver in a let; a struct's member of a
    statement expression with statements, one a static's; and a statement expression whose value, a place, is unused
-   (20000703-1). Their expected values are ci's run's. Checks itself; a difference returns 1. Arbace's own, EPL-1.0. */
+   (20000703-1). Their expected values are ci's run's. Checks itself; a difference returns 1. Arbace's own. */
 #include <stdio.h>
 
 static int fails;

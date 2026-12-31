@@ -1,4 +1,4 @@
-/* object-va-states.c's harness. Arbace's own, EPL-1.0. */
+/* object-va-states.c's harness. Arbace's own. */
 #include <stdio.h>
 #include <stdarg.h>
 int tally(int, va_list), twice_over(int);

@@ -1,6 +1,6 @@
 /* A member that gcc places under its type's alignment while the structure's own alignment is higher (doc/core/SPEC.md §15.84): `packed` beside `aligned`, one packed
    member among others. Rust has no repr(packed) with align(N): the structure is repr(C, align(N)), such a member a c2r_rt::Low<T>. Read, written, copied, initialized,
-   its address taken, volatile, inside another structure. Arbace's own, EPL-1.0. */
+   its address taken, volatile, inside another structure. Arbace's own. */
 /* c2r-text: c2r_rt::Low< */
 /* c2r-mutant: low-member */
 /* c2r-mutant-refused: the checker's 1 */

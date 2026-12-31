@@ -1,5 +1,5 @@
 // How many elements a vector has, written without a pattern: all of them, once. A sum over a table, a predicate's own walk, and each form
-// of the counts, in x and in w. Arbace's own, EPL-1.0.
+// of the counts, in x and in w. Arbace's own.
 	.arch armv8-a+sve
 	.text
 // x0 the table of bytes, x1 its length: how many full vectors, and what is left

@@ -188,11 +188,29 @@
                 :when (not= q (nm/pkg-name pkg))]
             (keyword q)))))
 
+(defn literals-at-init
+  "The literals of the pool (Lit_n, before the merge Lit?..._n) that Go forms of a compiled namespace's package read while Go
+  initializes it, outside a function literal: in a variable's value or in init. They have no value then (strings-forms)."
+  [forms]
+  (let [in (fn in [x] (cond (symbol? x) (when (re-matches #"Lit(\?\w+)?_\d+" (str x)) [x])
+                            (and (seq? x) (= 'fn (first x))) nil
+                            (coll? x) (mapcat in x)))]
+    (distinct (mapcat #(when (seq? %)
+                         (case (first %)
+                           go/var (if (vector? (second %)) (mapcat (fn [b] (in (drop 1 b))) (rest %)) (in (drop 2 %)))
+                           go/func (when (= 'init (second %)) (in (drop 2 %)))
+                           nil))
+                      forms))))
+
 (defn file-text
   "The text of a Go forms file of package pkg named go-name holding forms (a long one's forms
   without lines written in parallel first, unlined-texts)."
   [pkg go-name forms & [header]]
   (let [forms (vec forms)
+        _ (when (and (nm/compiled-pkg? pkg) (not (#{"j2g_code.go" "j2g_strings.go"} go-name)))
+            (when-let [ls (seq (literals-at-init forms))]
+              (throw (ex-info (str "j2g: " (name pkg) "/" go-name ": " (str/join ", " (take 5 ls))
+                                   " read at Go's initialization, before the package's literals have a value") {}))))
         pre (unlined-texts forms)
         quals (used-qualifiers forms)
         compiled (set (vals @nm/compiled-packages))
@@ -248,30 +266,42 @@
 ;; ---------------------------------------------------------------------------------------
 ;; generated package files
 
-(defn- lone-surrogate?
-  "Does string s hold a surrogate that is not half of a pair?"
-  [^String s]
-  (let [n (.length s)]
-    (loop [i 0]
-      (if (< i n)
-        (let [ch (.charAt s i)]
-          (cond
-            (Character/isHighSurrogate ch)
-            (if (and (< (inc i) n) (Character/isLowSurrogate (.charAt s (inc i)))) (recur (+ i 2)) true)
-            (Character/isLowSurrogate ch) true
-            :else (recur (inc i))))
-        false))))
-
 (defn strings-forms
-  "The literal pool (§7.5): Lit_n vars interned at package initialization."
+  "The literal pool (§7.5): Lit_n vars interned at package initialization; a compiled namespace's package's without a value,
+  interned with its code classes at the package's first use (code-package-forms), but those jrt/LitDecl has no text for (a lone
+  surrogate, no Go string's)."
   [pkg lits]
   (for [[s sym] (sort-by (comp #(Long/parseLong (subs (name %) 4)) val) lits)]
-    (let [units (map int s)
-          lone? (lone-surrogate? s)]
-      (list 'go/var (tag sym (list '* (m/jrt-sym pkg "String")))
-            (if lone?
-              (list (m/jrt-sym pkg "InternUTF16") (apply list 'lit '(slice uint16) units))
-              (list (m/jrt-sym pkg "Intern") s))))))
+    (let [v (tag sym (list '* (m/jrt-sym pkg "String")))]
+      (if (and (nm/compiled-pkg? pkg) (not (c/lone-surrogate? s)))
+        (list 'go/var v)
+        (list 'go/var v (c/interned pkg s))))))
+
+(declare java-name)
+
+(defn code-package-forms
+  "The forms of j2g_code.go of a compiled namespace's package pkg (J2G-SPEC §5.11, \"A compiled package's code and literals\"):
+  its literals (the pool lits, strings-forms' variables) and its jrt/CodePackage as static data, announced at init and defined at
+  the package's first use. table?: j2gCode is defined then too, not at init (main/registration-forms); deps: the packages its Go
+  files import (keywords); classes: the names of all its classes."
+  [pkg lits table? deps classes]
+  (let [j #(m/jrt-sym pkg %)
+        ps (sort (map nm/pkg-name (filter nm/compiled-pkg? (disj (set deps) pkg))))]
+    [(list 'go/var (tag 'j2gLits (list 'slice (j "LitDecl")))
+           (apply list 'lit (list 'slice (j "LitDecl"))
+                  (for [[s sym] (sort-by (comp #(Long/parseLong (subs (name %) 4)) val) lits) :when (not (c/lone-surrogate? s))]
+                    (list 'lit (j "LitDecl") :Out (list 'addr sym) :Text s))))
+     (list 'go/var (with-meta 'J2gPackage {:tag (j "CodePackage")
+                                           :doc "J2gPackage is the package's code classes and literals, defined at its first use (jrt.CodePackage).\n"})
+           (apply list 'lit (j "CodePackage")
+                  (concat (when table? [:Code 'j2gCode])
+                          [:Lits 'j2gLits]
+                          (when (seq ps)
+                            [:Deps (apply list 'lit (list 'slice (list '* (j "CodePackage")))
+                                          (map #(list 'addr (symbol % "J2gPackage")) ps))])
+                          [:Tops (apply list 'lit '(slice string)
+                                        (sort (distinct (map #(first (str/split (java-name %) #"\$" 2)) classes))))])))
+     (list 'go/func 'init [] (list (j "RegisterCode") '(addr J2gPackage)))]))
 
 (defn ups-forms
   "The nil-preserving conversions Up_From_To (§5.6) the package's code needs."

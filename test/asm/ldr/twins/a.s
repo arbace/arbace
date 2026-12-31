@@ -1,4 +1,4 @@
-# Debugging information that names a place in a group's section by its own names, in the object whose copy stays. Our own, for ldr-check (EPL-1.0).
+# Debugging information that names a place in a group's section by its own names, in the object whose copy stays. Our own, for ldr-check.
 	.globl _start
 	.text
 _start:	ret

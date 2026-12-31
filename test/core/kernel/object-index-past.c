@@ -1,5 +1,5 @@
 /* A store whose element is past the array's end by the time its value's call would come back, which it does not: C computes the address alone, one past the last
-   (doc/core/SPEC.md §15.67). The index is bound before the call and used after it. Arbace's own, EPL-1.0. */
+   (doc/core/SPEC.md §15.67). The index is bound before the call and used after it. Arbace's own. */
 /* c2r-mutant: place-early */
 int room[3], wide[2][3];
 extern int leave(int);

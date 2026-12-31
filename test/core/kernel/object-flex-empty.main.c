@@ -1,4 +1,4 @@
-/* object-flex-empty.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-flex-empty.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 extern const char __start_rails[], __stop_rails[];
 int stops(int), ride(int), ring_at(int);

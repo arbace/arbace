@@ -2,7 +2,7 @@
    one item a name (rustc's E0618). A rename would translate it, so it is "not yet", until c2r renames it, and never c2r-nested,
    the class of the shapes that can't be translated. Expected (gcc, ci): "12", status 0.
    c2r-expect: g not-yet shape: the nested function g's name defined twice
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 
 static int f(void) {

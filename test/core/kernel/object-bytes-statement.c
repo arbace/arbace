@@ -1,7 +1,7 @@
 /* The bytes behind an operand that holds a statement expression of more than one expression, or reads a volatile object (doc/core/SPEC.md §15.56): to gcc
    it has an effect, so the size is unknown, and a check beside a write is not made. A macro that finds a structure by one of its members
    is written so. c2r saw stores and calls alone and said the part's size, a check that could stop a program gcc's object lets run. A statement
-   expression of one expression is that expression. Judged with object-bytes-statement.main.c. Arbace's own, EPL-1.0. */
+   expression of one expression is that expression. Judged with object-bytes-statement.main.c. Arbace's own. */
 /* c2r-same-undef */
 /* c2r-mutant: os-statement */
 #define PART(p) ((long)__builtin_object_size(p, 1))

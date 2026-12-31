@@ -1,4 +1,4 @@
-/* object-asm-early.c's harness. Arbace's own, EPL-1.0. */
+/* object-asm-early.c's harness. Arbace's own. */
 #include <stdio.h>
 long after(long), before(long), fixed(long), both(long), none(long);
 long given(long a) { return a * 3 + 1; }

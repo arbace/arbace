@@ -6,7 +6,7 @@
    `3 5 2`. Expected: refused c2r-asm, each reason pinned.
    c2r-expect: f c2r-asm the asm operand a a parameter written as an array or a function (C adjusts it to a pointer): not yet outlined
    c2r-expect: h c2r-asm the asm operand m a parameter written as an array or a function (C adjusts it to a pointer): not yet outlined
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 
 typedef int mask_t[2];

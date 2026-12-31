@@ -1,0 +1,84 @@
+;; jrt: the collector's settings while the program starts (doc/go/SPEED-NOTES.md, "The first collection"). This is the
+;; package's first file by name, and every variable startGC names is here: Go initializes a package's variables in the order of
+;; its files but for one that depends on a later one, which waits for it (minHeap in tuning.go made startGC the last of all), so
+;; gcStarted's runs before the package makes its classes and literals (TestStartFirst).
+(in-ns 'go.arbace.jrt)
+
+(go/file "aa_gc.go"
+  :imports [[os "os"] [runtime "runtime"] [debug "runtime/debug"] [metrics "runtime/metrics"] [strconv "strconv"] [sync "sync"]])
+
+(go/const ^{:tag int :val 4
+            :doc "firstHeap is the heap of the first collection, in minimum heaps: 256 MiB of heap, the ballast's 64 in it. What the
+program's initialization and start allocate stays, so a collection of it frees nothing (5 of 170 MB, 2026-12-31); before this
+the first heap that was collected with garbage in it was of 294 MB.\n"} firstHeap 4)
+
+(go/var ^{:tag bool :doc "gcStarted: startGC has run, before every other variable of the package.\n"} gcStarted (startGC))
+
+(go/var ^{:tag (slice byte)
+          :doc "minHeap is the ballast that raises the collector's goal to the minimum heap: never
+written, without pointers, so neither scanned nor resident (the pages stay untouched).\n"}
+  minHeap)
+
+(go/var ^{:tag uint64 :doc "gcObjects is the objects allocated before startGC (TestStartFirst).\n"} gcObjects)
+(go/var ^{:tag sync/Mutex} firstGCMu)
+(go/var ^{:tag bool :doc "gcFirst: the first collection is still to come, at gcRaised (under firstGCMu).\n"} gcFirst)
+(go/var ^{:tag int :doc "gcRaised is the GOGC that puts the first collection at firstHeap.\n"} gcRaised)
+(go/var ^{:tag int :doc "gcPercent is the GOGC from the first collection on (under firstGCMu).\n"} gcPercent)
+
+(go/func startGC
+  "startGC sets Go's collector for the program: GOGC is DefaultGOGC unless the environment sets GOGC, the minimum heap
+DefaultMinHeapMB MiB unless ARBACE_MIN_HEAP_MB sets it (0: none), and the first collection comes when the heap is of
+firstHeap minimum heaps, unless GOGC is set or there is no minimum heap. A memory limit (GOMEMLIMIT) holds as always, the
+first collection too; beside one below two such heaps there is no ballast, which would count against it.\n"
+  ^bool []
+  (let [mb DefaultMinHeapMB]
+    (let [(values n err) (strconv/Atoi (os/Getenv "ARBACE_MIN_HEAP_MB"))]
+      (when (== err nil)
+        (set! mb n)))
+    (when (== (os/Getenv "GOGC") "")
+      ;; before a collection the goal is proportional to GOGC, 100 here (the runtime's
+      ;; gcControllerState.commit: nothing is marked), and 4 MiB at least but for a memory limit's
+      (let [s (lit (slice metrics/Sample) (lit _ :Name "/gc/heap/goal:bytes") (lit _ :Name "/gc/heap/allocs:objects"))]
+        (metrics/Read s)
+        (set! gcObjects (.Uint64 (.-Value (aget s 1))))
+        (set! gcRaised (conv int (/ (* (<< (conv uint64 (max (* firstHeap mb) 0)) 20) 100) (max (.Uint64 (.-Value (aget s 0))) (<< 4 20)))))
+        (set! gcPercent DefaultGOGC)
+        (set! gcFirst (> gcRaised DefaultGOGC))
+        (debug/SetGCPercent (max gcRaised DefaultGOGC))
+        (when gcFirst
+          (awaitGC))))
+    ;; after GOGC: an allocation of that size asks whether a collection is due
+    (when (and (> mb 0) (>= (debug/SetMemoryLimit -1) (<< (conv int64 (* 2 firstHeap mb)) 20)))
+      (set! minHeap (make (slice byte) (<< mb 20))))
+    true))
+
+(go/type gcEnd "gcEnd is an object nothing holds: its cleanup runs after the next collection.\n" (struct ^{:tag (array 32 byte)} _))
+
+(go/func awaitGC "awaitGC has afterGC called after the next collection.\n" []
+  (runtime/AddCleanup (new gcEnd) afterGC 0))
+
+(go/func afterGC
+  "afterGC ends the first collection's setting: GOGC is gcPercent from now on. A program that has set GOGC itself (Go's
+runtime/debug) and may give back what it found is waited for, a collection at a time.\n"
+  [^int _]
+  (.Lock firstGCMu)
+  (defer (.Unlock firstGCMu))
+  (let [s (lit (slice metrics/Sample) (lit _ :Name "/gc/gogc:percent"))]
+    (metrics/Read s)
+    (when (!= (.Uint64 (.-Value (aget s 0))) (conv uint64 gcRaised))
+      (awaitGC)
+      (return)))
+  (set! gcFirst false)
+  (debug/SetGCPercent gcPercent))
+
+(go/func SetGCPercent
+  "SetGCPercent is debug.SetGCPercent for the program's own settings (the main package's, while arbace.main is loaded):
+before the first collection p is only what holds after it.\n"
+  ^int [^int p]
+  (.Lock firstGCMu)
+  (defer (.Unlock firstGCMu))
+  (when gcFirst
+    (let [old gcPercent]
+      (set! gcPercent p)
+      (return old)))
+  (debug/SetGCPercent p))

@@ -1,4 +1,4 @@
-/* object-refused-rust.c's harness. Arbace's own, EPL-1.0. */
+/* object-refused-rust.c's harness. Arbace's own. */
 int printf(const char *, ...);
 struct link { struct link *next; long weight; };
 struct item { int id; struct { char tag; struct link at; } in; };

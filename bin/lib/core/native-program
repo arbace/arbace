@@ -1,0 +1,204 @@
+# A whole static program for x86-64 or arm64 Linux of objects (lm-objroad-1231; doc/core/KERNEL-NATIVE-SURVEY.md §17). Sourced by bin/core-kernel after $root is set.
+#
+#   bin/core-kernel native-link OUT FILE...     the executable OUT, by Arbace's own linker (arbace.asm.gld) under bin/lib/core/static-MACHINE.lds, the machine the objects' own (archives' too; of .s files alone: --arch amd64|arm64, else refused; two machines are refused): each FILE an object (native-obj --hosted's),
+#                                               an archive, whose members come in as they are asked for, or an assembler file .s, which Arbace's own assembler makes an object
+#                                               of beside OUT (OUT.d/). The order is ld's: the start file first, an archive behind what asks for it. OUT is written whole or not at all.
+#
+#   bin/core-kernel native-link --pie OUT FILE...   a program that runs wherever the kernel puts it, under bin/lib/core/static-pie-amd64.lds: its objects are made with -fPIE, and its start code
+#                                               corrects the addresses in its data by the rows of .rela.dyn (musl's rcrt1).
+#
+# No tool of the host's takes part.
+#
+#   bin/core-kernel native-link --arch amd64|arm64 OUT FILE...   the same, a machine the objects must be of.
+#
+#   bin/core-kernel native-link-check           test/core/native-link/'s program, of our own writing, built by native-obj --hosted for this host's machine, linked with that one's start and run: its output the recorded
+#                                               one; for x86-64 threads.c beside it, with thread-local objects, and moved.c, position-independent, with a start that corrects its data. Controls: a link whose first segment leaves the headers out, a name that nobody defines, a list of constructors nothing would call (.ctors), a file that is none of the three kinds.
+#
+#   bin/core-kernel native-build [--road objects|nodes] OUT [OPTION...] FILE.c...   an ordinary C program, OPTIONs ci's, as the static executable OUT for x86-64, by one road whole:
+#      objects   each file, and each unit of musl it comes to need (arbace.kernel.native.program), an object as the kernel's are (native-obj --hosted), then native-link. What the
+#                road refuses (a nested function, say; LIMITS.md) is named, and the program is made by the other road.
+#      nodes     bin/ci nodes and native-exe: one node program, musl's C among it.
+#      The last line says which: `native-build: OUT by ROAD`. musl's objects are kept in $work/native-program/musl-KEY, KEY the compiler's sources, musl's and the options.
+#      The road without --road: NATIVE_ROAD, else native_road below.
+#   bin/core-kernel native-build-check          test/core/native-build/'s programs by it, run against their recorded output: one by objects, one with a thread-local too, one with
+#                                               a nested function, which falls back by name. Controls: a road that isn't one, a file that isn't C, musl left out.
+
+# The user's ruling of 2026-12-31: an ordinary program is compiled the way our kernel is, `objects`. What a review of that day found wrong without a word by it (a function that
+# returns twice known by its attribute or called by a pointer, `_Complex long double` given back, a va_list of ours read for a __float128, an array of no elements beside a float) is
+# cured or refused by name (hosted-twice, hosted-again, hosted-words). `nodes`: --road nodes, or NATIVE_ROAD=nodes.
+native_road=objects
+
+# native_link_machine FILE: amd64, arm64 or other by the ELF header of an object, or of an archive's first member that is one; nothing where there is none
+native_link_machine() {
+  local at=0 w n
+  while :; do
+    w=$(od -An -v -tx1 -j $at -N 20 "$1" | tr -d ' \n')
+    case $w in
+      7f454c46*3e00) echo amd64; return ;; 7f454c46*b700) echo arm64; return ;; 7f454c46*) echo other; return ;;
+      213c617263683e0a*) [ $at = 0 ] || return 0; at=8 ;; # (an archive: a header of 60 bytes, the size's digits at 48, then the member, at an even place)
+      ??????????????*) [ $at != 0 ] || return 0
+        n=$(od -An -v -c -j $((at + 48)) -N 10 "$1" | tr -d ' \n'); [[ $n =~ ^[0-9]+$ ]] || return 0
+        w=$(od -An -v -tx1 -j $((at + 60)) -N 4 "$1" | tr -d ' \n'); if [ "$w" = 7f454c46 ]; then at=$((at + 60)); else at=$((at + 60 + n + n % 2)); fi ;;
+      *) return 0 ;;
+    esac
+  done
+}
+
+run_native_link() {
+  local arch= m lds= how=(-static) kind=static
+  [ "${1:-}" != --pie ] || { shift; kind=static-pie; how=(-pie --no-dynamic-linker -z noexecstack); }
+  [ "${1:-}" != --arch ] || { arch=${2:-}; case $arch in amd64|arm64) ;; *) echo "core-kernel native-link: no machine $arch" >&2; return 2 ;; esac; shift 2; }
+  local out=${1:-} f o i=0 files=()
+  [ -n "$out" ] && [ $# -gt 1 ] || { echo "core-kernel native-link [--pie] OUT FILE..." >&2; return 2; }
+  # (nothing but a new file or a regular one is written over: never a device)
+  [ ! -e "$out" ] || [ -f "$out" ] || { echo "core-kernel native-link: $out is no regular file" >&2; return 2; }
+  shift; mkdir -p "$(dirname "$out")" || return 2; out=$(cd "$(dirname "$out")" && pwd)/$(basename "$out")
+  # the machine is what the objects say, every one the same; a .s says nothing
+  for f in "$@"; do
+    [ -f "$f" ] || { echo "core-kernel native-link: no file $f" >&2; return 2; }
+    case $f in *.o|*.a) ;; *.s) continue ;; *) echo "core-kernel native-link: $f: no object, archive or .s" >&2; return 2 ;; esac
+    m=$(native_link_machine "$f"); [ -n "$m" ] || continue
+    [ "$m" != other ] || { echo "core-kernel native-link: $f is for neither amd64 nor arm64" >&2; return 1; }
+    [ -z "$arch" ] || [ "$arch" = "$m" ] || { echo "core-kernel native-link: $f is for $m, what stands before it for $arch" >&2; return 1; }
+    arch=$m
+  done
+  [ -n "$arch" ] || { echo "core-kernel native-link: no object says for which machine: --arch amd64|arm64" >&2; return 2; }
+  for f in "$@"; do
+    case $f in
+      *.o|*.a) files+=("$(cd "$(dirname "$f")" && pwd)/$(basename "$f")") ;;
+      *.s) mkdir -p "$out.d" || return 2; i=$((i + 1)); o=$out.d/$i-$(basename "$f" .s).o; "$root/bin/repr-asm" --arch $arch object "$f" "$o" || { echo "core-kernel native-link: $f isn't assembled" >&2; return 1; }; files+=("$o") ;;
+    esac
+  done
+  # (a program header of the threads' template, only where some object has one: musl takes an empty one for a template of its own)
+  [ $kind = static ] || [ $arch = amd64 ] || { echo "core-kernel native-link: --pie, for $arch: a program that moves itself is built for amd64 alone" >&2; return 1; }
+  lds=${native_link_script:-$root/bin/lib/core/$kind-$arch.lds}
+  if ! grep -qa '\.tdata\|\.tbss' "${files[@]}"; then mkdir -p "$out.d" || return 2; sed '/^  threads PT_TLS/d; s/ :threads$//' "$lds" > "$out.d/plain.lds" || return 2; lds=$out.d/plain.lds; fi
+  "$root/bin/repr-asm" gld "${how[@]}" $([ $arch != arm64 ] || echo -maarch64elf) -T "$lds" -o "$out.new" "${files[@]}" || { echo "core-kernel native-link: $out isn't linked" >&2; return 1; }
+  chmod +x "$out.new" && mv "$out.new" "$out" && echo "native-link: $out for $arch, ${#files[@]} files, $(stat -c %s "$out") bytes"
+}
+
+run_native_link_check() {
+  local d=$root/test/core/native-link o=${work:?}/native-link rc=0 w arch=amd64 other=arm64 target= start; mkdir -p "$o" || return 2
+  [ "$(uname -m)" != aarch64 ] || { arch=arm64 other=amd64 target='--target=aarch64-linux-gnu '; }
+  start=$d/start$([ $arch = amd64 ] || echo -arm64).s
+  . "$root/bin/lib/core/native-obj"
+  printf 'program\t%s\t%s-std=gnu11 -ffreestanding\t--hosted --regs body --place-always\n' "$d/program.c" "$target" > "$o/list"
+  [ $arch != amd64 ] || printf 'threads\t%s\t-std=gnu11 -ffreestanding\t--hosted --regs body --place-always\n' "$d/threads.c" >> "$o/list"
+  [ $arch != amd64 ] || printf 'moved\t%s\t-std=gnu11 -ffreestanding -fPIE\t--hosted --regs body --place-always\n' "$d/moved.c" >> "$o/list"
+  native_obj "$o/list" "$o" > "$o/build.log" && [ -f "$o/program.o" ] && { [ $arch != amd64 ] || { [ -f "$o/threads.o" ] && [ -f "$o/moved.o" ]; }; } || { echo "   FAIL native-link-check: no object: $(grep -P '\t(refused|error)\t' "$o/build.log" | cut -c1-300)"; return 1; }
+  said() { (ulimit -c 0; timeout 20 "$1" 2>&1; echo "status $?") 2> /dev/null; }
+  run_native_link "$o/program.exe" "$start" "$o/program.o" > "$o/link.log" 2>&1 || { echo "   FAIL native-link-check: $(tail -2 "$o/link.log" | cut -c1-300)"; return 1; }
+  w=$(diff "$d/program.out" <(said "$o/program.exe")) && echo "   ok   the program says what is recorded" || { rc=1; echo "   FAIL the program says something else: $(head -4 <<< "$w" | paste -sd' ' -)"; }
+  if [ $arch != amd64 ]; then : # (no thread-local object in an object for arm64)
+  elif run_native_link "$o/threads.exe" "$d/start.s" "$d/threads.s" "$o/threads.o" > "$o/threads.log" 2>&1 && w=$(diff "$d/threads.out" <(said "$o/threads.exe")); then echo "   ok   the program with thread-local objects too"
+  else rc=1; echo "   FAIL the program with thread-local objects: $(tail -1 "$o/threads.log" | cut -c1-200) $(head -4 <<< "$w" | paste -sd' ' -)"; fi
+  if [ $arch = amd64 ]; then
+    sed 's/_start/begin/g' "$d/start.s" > "$o/begin.s"
+    if run_native_link --pie "$o/moved.exe" "$d/moves.s" "$o/begin.s" "$o/moved.o" > "$o/moved.log" 2>&1 && w=$(diff "$d/moved.out" <(said "$o/moved.exe")); then echo "   ok   the position-independent program too"
+    else rc=1; echo "   FAIL the position-independent program: $(tail -1 "$o/moved.log" | cut -c1-200) $(head -4 <<< "$w" | paste -sd' ' -)"; fi
+    if run_native_link --pie "$o/still.exe" "$d/start.s" "$o/moved.o" > "$o/still.log" 2>&1 && ! diff -q "$d/moved.out" <(said "$o/still.exe") > /dev/null; then echo "   ok   control: a start that corrects nothing: $(said "$o/still.exe" | tail -1)"
+    else rc=1; echo "   FAIL control: a start that corrects nothing changes nothing, or no link: $(tail -1 "$o/still.log" | cut -c1-200)"; fi
+    if run_native_link --pie "$o/bound.exe" "$d/start.s" "$o/program.o" > "$o/bound.log" 2>&1 || ! grep -q 'of a program that moves itself' "$o/bound.log"; then rc=1; echo "   FAIL control: an object made without -fPIE: $(tail -1 "$o/bound.log" | cut -c1-200)"; else echo "   ok   control: an object made without -fPIE is refused"; fi
+  elif run_native_link --pie "$o/pie.exe" "$start" "$o/program.o" > "$o/pie.log" 2>&1 || ! grep -q 'built for amd64 alone' "$o/pie.log"; then rc=1; echo "   FAIL control: a program that moves itself, for $arch: $(tail -1 "$o/pie.log" | cut -c1-200)"
+  else echo "   ok   control: $(tail -1 "$o/pie.log" | sed 's|/.*/||')"; fi
+  sed 's/ FILEHDR PHDRS//' "$root/bin/lib/core/static-$arch.lds" > "$o/bare.lds"
+  if native_link_script=$o/bare.lds run_native_link "$o/bare.exe" "$start" "$o/program.o" > "$o/bare.log" 2>&1 && w=$(said "$o/bare.exe") && ! diff -q "$d/program.out" - <<< "$w" > /dev/null; then echo "   ok   control: without the headers in a segment it says: $(paste -sd' ' - <<< "$w" | cut -c1-120)"
+  else rc=1; echo "   FAIL control: without the headers in a segment nothing changes, or no link: $(tail -1 "$o/bare.log" | cut -c1-200)"; fi
+  if run_native_link "$o/none.exe" "$o/program.o" > "$o/none.log" 2>&1 || [ -e "$o/none.exe" ] || ! grep -q 'undefined symbol: put' "$o/none.log"; then rc=1; echo "   FAIL control: linked without \`put\`: $(tail -1 "$o/none.log" | cut -c1-200)"; else echo "   ok   control: a name nobody defines is said, and no program written"; fi
+  printf '.section .ctors,"aw"\n.quad _start\n.section .note.GNU-stack,"",@progbits\n' > "$o/ctors.s"
+  if run_native_link "$o/ctors.exe" "$start" "$o/program.o" "$o/ctors.s" > "$o/ctors.log" 2>&1 || ! grep -q 'constructors in .ctors' "$o/ctors.log"; then rc=1; echo "   FAIL control: a constructor in .ctors: $(tail -1 "$o/ctors.log" | cut -c1-200)"; else echo "   ok   control: a constructor in .ctors is refused"; fi
+  if run_native_link "$o/kind.exe" "$d/program.c" > "$o/kind.log" 2>&1 || ! grep -q 'no object, archive or .s' "$o/kind.log"; then rc=1; echo "   FAIL control: a .c taken, or refused as something else"; else echo "   ok   control: $(tail -1 "$o/kind.log" | sed 's|/.*/||')"; fi
+  if run_native_link --arch $other "$o/mixed.exe" "$start" "$o/program.o" > "$o/mixed.log" 2>&1 || [ -e "$o/mixed.exe" ] || ! grep -q "program.o is for $arch, " "$o/mixed.log"; then rc=1; echo "   FAIL control: an object of $arch for $other: $(tail -1 "$o/mixed.log" | cut -c1-200)"; else echo "   ok   control: an object of $arch isn't linked for $other"; fi
+  if run_native_link "$o/nobody.exe" "$start" > "$o/nobody.log" 2>&1 || ! grep -q 'no object says for which machine' "$o/nobody.log"; then rc=1; echo "   FAIL control: no machine named, and a link"; else echo "   ok   control: where no object says the machine it is asked"; fi
+  echo "== native-link-check, $arch: $([ $rc = 0 ] && echo ok || echo FAILED)"; return $rc
+}
+
+native_musl_opts() { # the options musl's own Makefile gives its units, on ci's prepared tree
+  local m=$root/.tmp/ci-musl/musl-1.2.6 d; printf '%s ' -std=c99 -nostdinc -ffreestanding -D_XOPEN_SOURCE=700
+  for d in arch/x86_64 arch/generic obj/src/internal src/include src/internal obj/include include; do printf '%s ' "-I$m/$d"; done
+}
+
+# by_objects W OUT OPTIONS FILE...: status 0 made, 3 refused by name (said), 1 a fault
+by_objects() {
+  local w=$1 out=$2 opts=$3 f id kd m=$root/.tmp/ci-musl/musl-1.2.6 mo key store objs=() list= i=0 need new; shift 3
+  local -A has=(); local how=(--hosted --regs body --place-always --threads "${NATIVE_THREADS:-4}")
+  "$root/bin/lib/ci/musl" have > "$w/musl.log" 2>&1 || { echo "core-kernel native-build: $(tail -1 "$w/musl.log")" >&2; return 1; }
+  mo=$(native_musl_opts)
+  key=$( (cd "$root" && { find arbace/c arbace/repr/c arbace/repr/c.ae arbace/asm arbace/kernel -name '*.ae' -type f | LC_ALL=C sort | xargs sha256sum; "$root/bin/lib/ci/musl" key; echo "${how[*]:0:4} ${mo//$root/}"; } | sha256sum | cut -c1-16) )
+  store=${work:?}/native-program/musl-$key; mkdir -p "$store" "$w/own" "$w/mu"
+  # refused_in DIR: what the units of its list were refused for, a line each
+  refused_in() { awk -F'\t' -v p="native-build: refused: " '$2 != "ok" { print p $1 ": " $NF; b = 1 } END { exit !b }' "$1/objects.tsv" | cut -c1-300; }
+  for f in "$@"; do i=$((i + 1)); id=$i-$(basename "$f" .c); printf '%s\t%s\t%s\n' "$id" "$(realpath "$f")" "$opts"; objs+=("$w/own/$id.o"); done > "$w/own.list"
+  native_obj "$w/own.list" "$w/own" "${how[@]}" > "$w/own.log" || true
+  [ -s "$w/own/objects.tsv" ] || { tail -3 "$w/own.log" >&2; return 1; }
+  if grep -qP '^[^\t]*\terror\t' "$w/own/objects.tsv"; then grep -P '^[^\t]*\terror\t' "$w/own/objects.tsv" | cut -c1-300 >&2; return 1; fi
+  if refused_in "$w/own"; then return 3; fi
+  new=$(printf 'C\tcrt1\t%s\n' "$m/crt/crt1.c")
+  while [ -n "$new" ]; do
+    list=; while IFS=$'\t' read -r kd id f; do
+      has[$id]=1; objs+=("$store/$id.o"); [ ! -s "$store/$id.o" ] || continue
+      if [ "$kd" = S ]; then "$root/bin/repr-asm" object "$f" "$w/mu/$id.o" > "$w/mu/$id.log" 2>&1 && mv "$w/mu/$id.o" "$store/$id.o" || { echo "core-kernel native-build: $f isn't assembled" >&2; return 1; }
+      else list+="$id"$'\t'"$f"$'\t'"$mo"$'\n'; fi
+    done <<< "$new"
+    if [ -n "$list" ]; then
+      printf %s "$list" > "$w/mu.list"; native_obj "$w/mu.list" "$w/mu" "${how[@]}" > "$w/mu.log" || true
+      [ -s "$w/mu/objects.tsv" ] || { tail -3 "$w/mu.log" >&2; return 1; }
+      while IFS=$'\t' read -r id kd _; do [ "$kd" != ok ] || mv "$w/mu/$id.o" "$store/$id.o"; done < "$w/mu/objects.tsv"
+      if grep -qP '^[^\t]*\terror\t' "$w/mu/objects.tsv"; then grep -P '^[^\t]*\terror\t' "$w/mu/objects.tsv" | cut -c1-300 >&2; return 1; fi
+      if refused_in "$w/mu"; then return 3; fi
+    fi
+    [ -z "${NATIVE_BUILD_NO_MUSL:-}" ] || break
+    need=$(arbace_tool -m arbace.kernel.native.program needs "$root" "${objs[@]}" 2> "$w/needs.err") || { tail -3 "$w/needs.err" >&2; return 1; }
+    new=; while IFS=$'\t' read -r kd id f; do [ -z "$id" ] || [ -n "${has[$id]:-}" ] || new+="$kd"$'\t'"$id"$'\t'"$f"$'\n'; done <<< "$need"; new=${new%$'\n'}
+  done
+  run_native_link "$out" "$m/crt/x86_64/crti.s" "${objs[@]}" "$m/crt/x86_64/crtn.s" > "$w/link.log" 2>&1 || { grep -v 'recur arg\|^Reflection\|^Auto-boxing' "$w/link.log" | tail -3 | cut -c1-400 >&2; return 1; }
+}
+
+run_native_build() {
+  local road=${NATIVE_ROAD:-$native_road} out w rc a all files=() opts=
+  [ "${1:-}" != --road ] || { road=${2:-}; shift 2; }
+  case $road in objects | nodes) ;; *) echo "core-kernel native-build: no road $road (objects, nodes)" >&2; return 2 ;; esac
+  out=${1:-}; [ -n "$out" ] && [ $# -gt 1 ] || { echo "core-kernel native-build: [--road objects|nodes] OUT [OPTION...] FILE.c..." >&2; return 2; }
+  [ ! -e "$out" ] || [ -f "$out" ] || { echo "core-kernel native-build: $out is no regular file" >&2; return 2; }
+  shift; all=("$@"); mkdir -p "$(dirname "$out")" || return 2; out=$(cd "$(dirname "$out")" && pwd)/$(basename "$out")
+  while [ $# -gt 0 ]; do
+    a=$1; shift
+    case $a in
+      -include | -I | -isystem | -iquote | -idirafter | -D | -U) a="$a ${1:-}"; shift || true ;;
+      -*) case $a in *[[:space:]]*) [ "$road" = nodes ] || echo "native-build: refused: an option with a space in it: $a"; road=nodes ;; esac ;;
+      *.c) [ -f "$a" ] || { echo "core-kernel native-build: no file $a" >&2; return 2; }; files+=("$a"); continue ;;
+      *) echo "core-kernel native-build: $a: no C file and no option" >&2; return 2 ;;
+    esac
+    opts+="$a "
+  done
+  [ ${#files[@]} -gt 0 ] || { echo "core-kernel native-build: no C file" >&2; return 2; }
+  mkdir -p "${work:?}/native-program"; w=$(mktemp -d "$work/native-program/build.XXXXXX") || return 1
+  if [ "$road" = objects ]; then
+    rc=0; by_objects "$w" "$out" "$opts" "${files[@]}" || rc=$?
+    case $rc in 0) ;; 3) road=nodes ;; *) echo "core-kernel native-build: $out isn't made; the logs: $w" >&2; return 1 ;; esac
+  fi
+  if [ "$road" = nodes ]; then
+    { "$root/bin/ci" nodes "${all[@]}" -o "$w/program.nodes" && "$root/bin/core-kernel" native-exe build "$w/program.nodes" "$out.new"; } > "$w/nodes.log" 2>&1 ||
+      { grep -v 'recur arg\|^Reflection\|^Auto-boxing' "$w/nodes.log" | tail -3 | cut -c1-400 >&2; echo "core-kernel native-build: $out isn't made; the logs: $w" >&2; return 1; }
+    chmod +x "$out.new" && mv "$out.new" "$out" || return 1
+  fi
+  rm -rf "${w:?}"; echo "native-build: $out by $road, $(stat -c %s "$out") bytes"
+}
+
+run_native_build_check() {
+  local d=$root/test/core/native-build o=${work:?}/native-build rc=0 p; mkdir -p "$o" || return 2
+  . "$root/bin/lib/core/native-obj"
+  said() { (ulimit -c 0; echo "3 1.5 -2e3 x" | timeout 20 "$1" one two 2>&1; echo "status $?") 2> /dev/null; }
+  made() { rm -f "$o/$1.exe"; run_native_build --road objects "$o/$1.exe" -std=gnu17 "$d/$1.c" > "$o/$1.log" 2>&1; }
+  ok() { echo "   ok   $1"; }; bad() { rc=1; echo "   FAIL $1: $(grep -v 'recur arg\|^Reflection\|^Auto-boxing' "$2" | tail -2 | paste -sd' ' - | cut -c1-300)"; }
+  if made ordinary && grep -q '^native-build: .* by objects, ' "$o/ordinary.log" && said "$o/ordinary.exe" > "$o/ordinary.said" && cmp -s "$o/ordinary.said" "$d/ordinary.out"; then ok "ordinary.c by objects, its output the recorded one"
+  else bad "ordinary.c by objects" "$o/ordinary.log"; fi
+  if made local && grep -q '^native-build: .* by objects, ' "$o/local.log" && said "$o/local.exe" > "$o/local.said" && cmp -s "$o/local.said" "$d/local.out"; then ok "local.c, with a thread-local, by objects too"
+  else bad "local.c by objects" "$o/local.log"; fi
+  if made nested && grep -q '^native-build: refused: 1-nested: .*nested function' "$o/nested.log" && grep -q '^native-build: .* by nodes, ' "$o/nested.log" && said "$o/nested.exe" > "$o/nested.said" && cmp -s "$o/nested.said" "$d/nested.out"; then ok "nested.c: $(grep -m1 refused "$o/nested.log" | cut -c1-160), by nodes, its output the recorded one"
+  else bad "nested.c, which falls back" "$o/nested.log"; fi
+  if run_native_build --road neither "$o/none.exe" "$d/ordinary.c" > "$o/road.log" 2>&1; then bad "control: a road that isn't one is taken" "$o/road.log"; else ok "control: $(tail -1 "$o/road.log")"; fi
+  if run_native_build --road objects "$o/none.exe" "$d/ordinary.out" > "$o/kind.log" 2>&1; then bad "control: a file that isn't C is taken" "$o/kind.log"; else ok "control: $(tail -1 "$o/kind.log" | sed 's|/[^ ]*/||')"; fi
+  if NATIVE_BUILD_NO_MUSL=1 run_native_build --road objects "$o/none.exe" -std=gnu17 "$d/ordinary.c" > "$o/bare.log" 2>&1 || ! grep -q 'undefined symbol: ' "$o/bare.log"; then bad "control: without musl it is linked, or fails otherwise" "$o/bare.log"; else ok "control: without musl: $(grep -m1 -o 'undefined symbol: [^ ]*' "$o/bare.log")"; fi
+  echo "== native-build-check: $([ $rc = 0 ] && echo ok || echo FAILED)"; return $rc
+}

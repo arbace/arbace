@@ -1,6 +1,6 @@
 /* The order of the operands where gcc's fold rewrites a sign, a complement, a mask or a conditional (doc/c/SPEC.md §13.3): a complement beside `^`, a sign
    that goes into a difference, the sign of a sum of two differences, `x & -b`, a _Bool beside a _Bool, a conditional whose arm has the other operand, a comparison's too, two masks
-   compared; and where it stays. Each row: the value, the calls in their order, and gcc's (15.2 and 16.2, -O0 and -O2 alike). Checks itself. Arbace's own, EPL-1.0. */
+   compared; and where it stays. Each row: the value, the calls in their order, and gcc's (15.2 and 16.2, -O0 and -O2 alike). Checks itself. Arbace's own. */
 int printf (const char *, ...);
 static int i, m[40], *p, *q, n, bad;
 static unsigned u; static short h; static unsigned long w; static _Bool t;

@@ -1,5 +1,5 @@
 /* An object that doesn't define what the unit does (doc/core/SPEC.md §15.55): a64-accepted-names.o is gcc 15.2's of this text with `counted` under the name `tallied`, its sums written as if it were this one's. The unit is refused by the
-   name that is missing. Under the mutant it is taken. Arbace's own, EPL-1.0. */
+   name that is missing. Under the mutant it is taken. Arbace's own. */
 /* c2r-flags: -O2 */
 /* c2r-gcc-object: a64-accepted-names.o */
 /* c2r-gcc-made-of: int counted/int tallied */

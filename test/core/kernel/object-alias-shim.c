@@ -1,6 +1,6 @@
 /* K3 (doc/core/SPEC.md §15.52): aliases in a unit with a C shim: made once, by the Rust, where their targets stand; the shim, which holds
    the function of x87 asm, knows the names alone. Judged by core-kernel c2r-objects-judge against gcc's object of this file, linked with
-   object-alias-shim.main.c. Arbace's own, EPL-1.0. */
+   object-alias-shim.main.c. Arbace's own. */
 /* c2r-mutant: shim-alias */
 #define A(...) __attribute__((__VA_ARGS__))
 extern int plus_four(int);

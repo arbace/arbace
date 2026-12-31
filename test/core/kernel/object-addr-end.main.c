@@ -1,4 +1,4 @@
-/* object-addr-end.c's second unit and hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-addr-end.c's second unit and hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 long member(void), rows(void), cells(void), kept(void);
 int main(void)

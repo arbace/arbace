@@ -1,4 +1,4 @@
-/* object-sites-lost.c's harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-sites-lost.c's harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 struct note { int on; };
 int ask(void) { return 3; }

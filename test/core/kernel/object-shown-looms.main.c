@@ -1,4 +1,4 @@
-/* object-shown-looms.c's harness (core-kernel c2r-objects-judge): gcc and c2r refuse the fixture, so it says who calls and never runs. Arbace's own, EPL-1.0. */
+/* object-shown-looms.c's harness (core-kernel c2r-objects-judge): gcc and c2r refuse the fixture, so it says who calls and never runs. Arbace's own. */
 struct loom { long weft, warp; };
 extern int weave(struct loom *, struct loom *), mend(struct loom *);
 int tread(int n) { return n; }

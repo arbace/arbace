@@ -1,3 +1,3 @@
-# One name whose length with its nought is odd, for the table of names. Our own, for ldr-check (EPL-1.0).
+# One name whose length with its nought is odd, for the table of names. Our own, for ldr-check.
 	.globl ab
 ab:	nop

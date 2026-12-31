@@ -2,7 +2,7 @@
    u128, and gcc's overflow builtins storing into one: the exact result of operands of 64 bits or less in i128 (u128 for two
    unsigned 64-bit factors), its overflow a negative value into unsigned __int128, a value above __int128's maximum into
    __int128, none in its own type (pr84169's shape: an unsigned char times -16 into unsigned __int128); their arithmetic,
-   shifts, division and conversions beside them. Arbace's own, EPL-1.0. */
+   shifts, division and conversions beside them. Arbace's own. */
 #include <stdio.h>
 
 typedef unsigned __int128 u128;

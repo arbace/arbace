@@ -1,4 +1,4 @@
-/* object-float-family.c's harness: a line a value, its sorts and its comparisons with every other. Arbace's own, EPL-1.0. */
+/* object-float-family.c's harness: a line a value, its sorts and its comparisons with every other. Arbace's own. */
 int printf(const char *, ...);
 int sorts_f(float), sorts_d(double), sorts_l(const long double *), named_f(double), named_l(double), named_d(const long double *), pair_f(float, float), pair_fd(float, double);
 int pair_fi(float, int), pair_id(long, double), pair_l(const long double *, const long double *), pair_ld(const long double *, double), pair_il(long, const long double *);

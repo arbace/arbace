@@ -1,5 +1,5 @@
 #include <stdio.h>
-/* the harness of object-const-section.c: every object read from outside, in read-only memory or not. Arbace's own, EPL-1.0. */
+/* the harness of object-const-section.c: every object read from outside, in read-only memory or not. Arbace's own. */
 struct ops { int (*get)(int); const char *name; int flags; const struct ops *next; };
 struct pair { long a, b; };
 struct holder { const struct pair *p; const struct ops *o; };

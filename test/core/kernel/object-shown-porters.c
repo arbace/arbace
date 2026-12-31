@@ -1,6 +1,6 @@
 /* A call through a pointer goes to more than one function (doc/core/SPEC.md §15.55): `quay` hands a load and a rope to one of two porters. `left` looks at the rope, which is anybody's: nobody knows how long it is, and his call goes. `right` looks at the load. On every day but one that never comes it is `right` who is on duty, and the load is a crate of two planks:
    gcc 15.2 knows both and keeps his call, while c2r knows neither, takes the call for either porter's, and its rules for sizes say the unknown; so both refuse the unit.
-   The mutant keeps one reading for both porters, for the call that leads to them is one: it finds no size in it that `right` asked, and leaves his call out without a word. Arbace's own, EPL-1.0. */
+   The mutant keeps one reading for both porters, for the call that leads to them is one: it finds no size in it that `right` asked, and leaves his call out without a word. Arbace's own. */
 /* c2r-flags: -O2 -fno-strict-overflow */
 /* c2r-refused: right: an assertion c2r cannot decide: the call of short_load under a condition that asks an object's size */
 /* c2r-printed: left quay night */

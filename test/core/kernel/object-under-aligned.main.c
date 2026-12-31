@@ -1,5 +1,5 @@
 /* object-under-aligned.c's harness. No barge lies at the head of a berth, by this: `steps`, 96 bytes at a multiple of 512, is in the barges' section, and this file is linked first, so all barges stand behind it, each a whole number of 512 bytes long and at a multiple of 32, and lie 96 past a multiple of 512 in whatever order. `hemp`, the barge defined here, is kept behind `steps` by `no_reorder` at both, for gcc may otherwise put a file's objects in another order than they are written. The count of them says whether it was so.
-   No address is printed. Arbace's own, EPL-1.0. */
+   No address is printed. Arbace's own. */
 #include <stdio.h>
 struct barge { long tons; short crew; unsigned char hatches[6]; } __attribute__((__aligned__(512)));
 unsigned long load_rye(int), load_salt(int), berth_of_coal(void), load_hemp(int), past_hemp(int *), unload_malt(int), load_flax(int), bow(int);

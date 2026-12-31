@@ -3,7 +3,7 @@
    139 and no fault line (crt's raise ends the run as an exit). The run judge takes a fault by its status and the program's
    standard output, a runner's fault line on ci's side alone no difference: both-fault.
    c2r-run: both-fault
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 
 static void (*hook)(void);

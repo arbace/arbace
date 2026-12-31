@@ -1,6 +1,6 @@
 /* A pointer made of an integer and an index beside it, each with an effect: gcc adds the two as integers, the index first; a pointer that a call or a
    void * gives keeps its place, and so does one a ?: gives. By arbace.c.order (doc/c/SPEC.md §13.3), as ci has it (test/c/judge/cast-sum-run.c). Judged
-   with object-order-cast.main.c. Arbace's own, EPL-1.0. */
+   with object-order-cast.main.c. Arbace's own. */
 /* c2r-mutant: order-model */
 typedef struct { int a, b; } two;
 extern unsigned long f (int); extern long g (int); extern int i (int); extern int *h (int); extern void *v (int); extern long one;

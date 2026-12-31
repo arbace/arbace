@@ -1,5 +1,5 @@
 /* A structure that holds, by value, one that wants an alignment of 64, wants 64 itself; objects of it are declared with 8 and lie 48 past a multiple of 64, and each points to the next of its kind. Somebody who walks two or three steps along them reads and writes both the members of the one inside and the holder's own, and has nothing but the type to go by. After each the low bits of the last address are asked, and in count_salt, which walks all the way, those of all four camels in all: gcc gives 48, and there 192, where a compiler that believes the type gives 0. The wells, of another type and linked in the same way, lie as theirs asks: 0.
-   A caravan: every camel carries a chest and is tied to the one behind it. Judged with object-align-holder.main.c. Arbace's own, EPL-1.0. */
+   A caravan: every camel carries a chest and is tied to the one behind it. Judged with object-align-holder.main.c. Arbace's own. */
 /* c2r-statics: first fourth second third */
 /* c2r-text: (*(&raw mut (*c).name as *mut c2r_rt::Unaligned<i32>)).0 = ( */
 /* c2r-mutant: under-type */

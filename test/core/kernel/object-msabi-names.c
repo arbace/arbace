@@ -1,6 +1,6 @@
 /* K3 (doc/core/SPEC.md §15.50): GNU's ms_abi after a `*` in a type name, before the declarator's parenthesis: the function's the name leads
    to, in _Generic, a compound literal and __builtin_types_compatible_p as in a cast and a declaration. Judged by core-kernel
-   c2r-objects-judge against gcc's object of this file, linked with object-msabi-names.main.c. Arbace's own, EPL-1.0. */
+   c2r-objects-judge against gcc's object of this file, linked with object-msabi-names.main.c. Arbace's own. */
 /* c2r-mutant: abi-c */
 #define MS __attribute__((ms_abi))
 extern int *MS far_on(int *, int);

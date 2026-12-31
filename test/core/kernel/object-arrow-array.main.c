@@ -1,4 +1,4 @@
-/* object-arrow-array.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-arrow-array.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 #include <string.h>
 struct tally { unsigned n; long *at; long own[3]; };

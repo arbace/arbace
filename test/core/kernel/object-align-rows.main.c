@@ -1,5 +1,5 @@
 /* object-align-rows.c's harness. The pipes stand 48 past a multiple of 64 by this: `bench`, 48 bytes at a multiple of 64, is in their section, and this file is linked first, so they follow it, each 64 bytes long and every row at a multiple of 8. (48 is a multiple of 16, which gcc on x86-64 wants where it copies a whole object of such a type.) Each line has what a function gave, the low bits of the element's address as the unit says and, in brackets, as reckoned here; at the end every pipe and bell is read out.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 struct pipe { long length; int air; short pitch, dents; unsigned char stop[12]; } __attribute__((__aligned__(64)));
 struct bell { int weight, strokes; short crack; } __attribute__((__aligned__(64)));

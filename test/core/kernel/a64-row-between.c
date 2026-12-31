@@ -1,5 +1,5 @@
 /* A row that an asm statement writes only where gcc knows a number, in an inner `static inline` function that gcc takes into an outer one, and of the outer gcc keeps one clone for the number its callers hand on: the row's code stands in the clone, though the text has it in a function of which the object knows nothing. 1: the outer alone calls the inner; 2: a function that has the number from its own caller calls the inner too, and gets the inner's work without a row; 3: another function calls the inner with a number of its own in the text, and has a row for that one in its own code. So by gcc 15.2 for aarch64 at `-std=gnu11 -ffreestanding -mgeneral-regs-only -O2 -fno-pie`: watch_from_tower.constprop.0 with a row for `tower[3]`, ride_out.constprop.0 with one for `vessel[2]`, sweep_channel.constprop.0 with one for `buoy[2]`, buoy_off_the_bar with one for `buoy[5]`, and none of light_tower, light_vessel and lay_buoy, as itself or as a clone.
-   Lights along a coast: one whose number is known beforehand is marked on the chart when it is lit. Arbace's own, EPL-1.0. */
+   Lights along a coast: one whose number is known beforehand is marked on the chart when it is lit. Arbace's own. */
 /* c2r-flags: -O2 -fno-pie */
 /* c2r-gcc-object: a64-row-between.o */
 /* c2r-left: vessel_in_a_gale gcc's object has a row of vessel in ride_out */

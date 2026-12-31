@@ -1,5 +1,5 @@
 /* kspeed-1226 (doc/core/SPEC.md §15.40): an object's text read without what the object cannot hold (arbace.kernel.c2r.reach): 23 of its 33
-   items, each kept for a reason of its own, each left out by one too. Its harness prints what the kept ones do. Arbace's own, EPL-1.0. */
+   items, each kept for a reason of its own, each left out by one too. Its harness prints what the kept ones do. Arbace's own. */
 /* c2r-reached: 23 */
 /* c2r-mutant: reach-tags */
 /* c2r-mutant: reach-assert */

@@ -1,4 +1,4 @@
-/* object-sites-poured-refused.c's caller: ways of a right run. Arbace's own, EPL-1.0. */
+/* object-sites-poured-refused.c's caller: ways of a right run. Arbace's own. */
 #include <stdio.h>
 unsigned long fill(int, unsigned long);
 long settle(long, long *);

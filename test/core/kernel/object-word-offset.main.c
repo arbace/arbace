@@ -1,5 +1,5 @@
 #include <stdio.h>
-/* the hosted harness of object-word-offset.c (doc/core/SPEC.md §15.39). Arbace's own, EPL-1.0. */
+/* the hosted harness of object-word-offset.c (doc/core/SPEC.md §15.39). Arbace's own. */
 int outside(void) { return 1; }
 long at(int);
 void move(void);

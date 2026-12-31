@@ -1,6 +1,6 @@
 /* A statement the C shim holds alone, written by a macro of the unit's own file: the shim's copy stands at the file's end with names of its own, so it is
    printed from the expansion, never as the invocation (doc/core/SPEC.md §15.18). The macros are redefined after their use.
-   Judged against gcc's object of this file, linked with object-asm-macro.main.c. Arbace's own, EPL-1.0. */
+   Judged against gcc's object of this file, linked with object-asm-macro.main.c. Arbace's own. */
 /* c2r-text: c2r_stmt_ */
 /* c2r-mutant: macro-text */
 #define THROUGH(from, to) __asm__("movd %1, %%xmm0\n\tmovd %%xmm0, %0" : "=m"(to) : "m"(from) : "xmm0")

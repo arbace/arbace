@@ -1,6 +1,6 @@
 /* A number with more than one value, one of which makes the assertion (doc/core/SPEC.md §15.55): gcc makes a path of its own for the known 9 in `split` and
    `picked` and stops the build, though the number may be the running program's too (gcc 16.2, -O1 and -O2); in `least9` it does not. c2r cannot say which, and
-   refuses each by name. The mutant judges the running program's value alone. Arbace's own, EPL-1.0. */
+   refuses each by name. The mutant judges the running program's value alone. Arbace's own. */
 /* c2r-refused: split: an assertion c2r cannot decide: the call of past under a condition that asks __builtin_constant_p, where gcc inlines bound */
 /* c2r-refused: picked: an assertion c2r cannot decide: the call of past under a condition that asks __builtin_constant_p, where gcc inlines bound */
 /* c2r-refused: least9: an assertion c2r cannot decide: the call of past under a condition that asks __builtin_constant_p, where gcc inlines bound */

@@ -1,4 +1,4 @@
-/* What c2r refuses by name of variable length arrays and types, a line a reason: each stays met (doc/core/SPEC.md §15.63). Arbace's own, EPL-1.0. */
+/* What c2r refuses by name of variable length arrays and types, a line a reason: each stays met (doc/core/SPEC.md §15.63). Arbace's own. */
 /* c2r-refused: a step or the size of a pointer to a variable length array whose sizes are not at hand */
 /* c2r-refused: a type of variable size defined in a block, its sizes evaluated there */
 /* c2r-refused: a variable length array as a type */

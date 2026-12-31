@@ -5,7 +5,7 @@
  *                               its own (the other classes from directory DEPS) and initialized: ok, VerifyError,
  *                               ClassFormatError or another error's name, one a line
  *   run DIR CLASS METHOD [INT]  the static method's result (its one int argument, if any), the classes from DIR
- * Copyright (c) the Arbace authors; Eclipse Public License 1.0.
+ * Copyright (c) the Arbace authors.
  */
 import java.io.File;
 import java.lang.reflect.Method;

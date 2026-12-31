@@ -1,7 +1,7 @@
 /* Two arguments that are two numbers in one call and one number in the next (doc/core/SPEC.md §15.55): neither n nor m is known, so each argument alone is the same in both
    calls, and still gcc knows `a - b` of the second (15.2, -O1 and -O2) and makes the assertion's call; c2r took the two calls for one and dropped it without a
    word, asked in the function (`far`) and of what another gives (`gap`). Refused by name.
-   `u3` is refused too: gcc 15.2 has no number there either, but without its object c2r has to show that ("0 only where it is shown"), and does not for two numbers of which one was handed to the function before. Arbace's own, EPL-1.0. */
+   `u3` is refused too: gcc 15.2 has no number there either, but without its object c2r has to show that ("0 only where it is shown"), and does not for two numbers of which one was handed to the function before. Arbace's own. */
 /* c2r-refused: u1: an assertion c2r cannot decide: the call of past under a condition that asks __builtin_constant_p, where gcc inlines far */
 /* c2r-refused: u2: an assertion c2r cannot decide: the call of past under a condition that asks __builtin_constant_p, where gcc inlines none */
 /* c2r-refused: u3: an assertion c2r cannot decide */

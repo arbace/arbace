@@ -1,6 +1,6 @@
 /* A counter that its loop's own first part declares (doc/core/SPEC.md §15.55): that part runs once, before any turn, so what a turn writes, `j++`, comes round to the condition, and the loop ends.
    c2r counted the declaration as the loop's inside, took j for its first number at each turn, and so what follows the loop for a place nobody comes to: an assertion there was dropped without
-   a word, and one over `was`, which a turn hands on to the next. gcc keeps each of these calls (-O1 and -O2). Refused by name. Arbace's own, EPL-1.0. */
+   a word, and one over `was`, which a turn hands on to the next. gcc keeps each of these calls (-O1 and -O2). Refused by name. Arbace's own. */
 /* c2r-refused: behind: an assertion c2r cannot decide */
 /* c2r-refused: falling: an assertion c2r cannot decide */
 /* c2r-refused: pair: an assertion c2r cannot decide */

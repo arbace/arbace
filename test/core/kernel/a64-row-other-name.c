@@ -1,5 +1,5 @@
 /* A row whose writer isn't called by its own name. The arm for a number known by heart writes its row itself; the arm for a number from the list has it written by a static function that's declared as an alias of a second, and it's the second that has the asm. Three callers with three numbers, one copy of run_the_press, and gcc takes the arm for a number from the list, but it sees through the alias and takes the writer in: the place in the row lies within run_the_press itself, though no text there says so. Of the writer and its other name nothing is left in the object, neither code nor a symbol. So by gcc 15.2 for aarch64 at `-std=gnu11 -ffreestanding -mgeneral-regs-only -O2 -fno-pie`. (a64-row-by-table.c has a writer that's called by its address in a table.)
-   A printing house: a press gets a label. Arbace's own, EPL-1.0. */
+   A printing house: a press gets a label. Arbace's own. */
 /* c2r-flags: -O2 -fno-pie */
 /* c2r-gcc-object: a64-row-other-name.o */
 /* c2r-accepted: run_the_press presses+72 rows-unread .press_label 1/0 */

@@ -1,7 +1,7 @@
 /* statements a user's program cannot run, printed as Rust's asm! (doc/core/SPEC.md §15.32): ports, device memory, control, model specific and
    segment registers, descriptor tables, the interrupt flag, string instructions on fixed registers. The harness runs those it may (device memory,
    strings, a segment read, the flags read); of the rest the judge compares the instructions gcc's object and rustc's hold.
-   Judged against gcc's object of this file, linked with object-asm-system.main.c. Arbace's own, EPL-1.0. */
+   Judged against gcc's object of this file, linked with object-asm-system.main.c. Arbace's own. */
 /* c2r-insns: outb|inw|insb|rdmsr|wrmsr|cli|sti|hlt|lidt|ltr|invlpg|rdtsc|swapgs|movs[bq]|stosb|%cr[034]|%ds|pushfq? */
 /* c2r-no-text: c2r_asm_ */
 /* c2r-no-text: c2r_stmt_ */

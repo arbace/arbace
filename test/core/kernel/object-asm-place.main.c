@@ -1,4 +1,4 @@
-/* object-asm-place.c's harness. Arbace's own, EPL-1.0. */
+/* object-asm-place.c's harness. Arbace's own. */
 #include <stdio.h>
 struct row { long at[9]; };
 unsigned long quiet(struct row b);

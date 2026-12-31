@@ -1,7 +1,7 @@
 // Fixture of c2r's objects: an array that is a member of a union and shorter than it, asked in a static function that isn't declared inline.
 // Where each call hands a whole named object, the bytes left in the member (type 1) are the array's own. Where a call hands a member of
 // something larger, or a pointer kept in a local, c2r knows nothing (`lost`), so no number is printed there. SPEC: doc/core/SPEC.md §15.83.
-// Arbace's own, EPL-1.0.
+// Arbace's own.
 /* c2r-flags: -O2 -fstrict-flex-arrays=3 */
 /* c2r-gcc-object */
 /* c2r-rows: lost parcel_read letter_read */

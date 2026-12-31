@@ -1,6 +1,6 @@
 /* An assertion that stands unless gcc finds a number to be no less than 0 (doc/core/SPEC.md §15.55), whose call is made where gcc does not know it or knows the contrary. A condition over
    it, a type, a mask or a counter says so, and nothing writes the number between. gcc 15.2 drops each call at -O1, -O2 and -Os; where something does, or the condition says less, it keeps
-   the call: object-numbers-refused.c. A theatre's cloakroom. Arbace's own, EPL-1.0. */
+   the call: object-numbers-refused.c. A theatre's cloakroom. Arbace's own. */
 /* c2r-flags: -fno-strict-overflow */
 /* The rule for these is not written yet (P: what stands unless gcc finds a number to be no less than 0): until it is, c2r leaves these functions in C by name, where gcc drops the call; then every one is printed. */
 /* c2r-refused: handed_out: an assertion c2r cannot decide */

@@ -1,5 +1,5 @@
 /* An element of a row, in a table of rows, by a number of the running program's for the row, the place in it or both: the closest part is that row to gcc 15.2, with -fstrict-flex-arrays=3 and without it (doc/core/SPEC.md §15.83), where the row alone,
-   moved on, is in the whole table. A table of rows that stands last is the same, but one of no rows without the option. An egg box, written from that idea alone; judged with object-bytes-eggs.main.c, against gcc 15.2's object. Arbace's own, EPL-1.0. */
+   moved on, is in the whole table. A table of rows that stands last is the same, but one of no rows without the option. An egg box, written from that idea alone; judged with object-bytes-eggs.main.c, against gcc 15.2's object. Arbace's own. */
 /* c2r-flags: -O2 */
 /* c2r-gcc-object */
 /* c2r-mutant: run-row-part */

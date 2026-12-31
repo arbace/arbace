@@ -1,7 +1,7 @@
 /* The return address (doc/core/SPEC.md §15.36) of a function that only passes a call on: gcc inlines it from -O2 on wherever its own unit calls it,
    though it has a symbol and other units call that one. There the address is the caller's; through the symbol it is the function's own. A library's
    desk, which notes who asked for a book. Beside it a function of external linkage that does more, which gcc calls. Judged by core-kernel
-   c2r-objects-judge against gcc's object of this file, linked with object-retaddr-forward.main.c. Arbace's own, EPL-1.0. */
+   c2r-objects-judge against gcc's object of this file, linked with object-retaddr-forward.main.c. Arbace's own. */
 /* c2r-flags: -O2 */
 /* c2r-mutant: ra-forward */
 enum desk { FRONT = 1, BACK = 4 };

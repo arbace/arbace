@@ -1,5 +1,5 @@
 /* kernel-survey-2-1226 (doc/core/SPEC.md §15.60, 5): a structure by value that gcc passes in registers and rustc on the stack, or in another number of
-   registers. A C caller and a Rust callee would read different places, so each road to another unit is refused by name. Arbace's own, EPL-1.0. */
+   registers. A C caller and a Rust callee would read different places, so each road to another unit is refused by name. Arbace's own. */
 /* c2r-refused: the function given, a struct by value that gcc passes in registers of int, rustc on the stack */
 /* c2r-refused: the function pair, a struct by value that gcc passes in registers of int, rustc on the stack */
 /* c2r-refused: the function wide, a struct by value that gcc passes in registers of int and none, rustc in registers of int and int */

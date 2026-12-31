@@ -1,6 +1,6 @@
 /* What the C shim of an object left to it must declare though nothing asks for it: gcc reads an initializer whole, the arm a constant leaves out too
    (doc/core/SPEC.md §15.39). Functions and an object of the unit's in such an arm, in the object's type, in the type of a declaration the shim keeps, in an operand of a
-   statement it holds. Judged against gcc's object of this file (object-shim-init.main.c). Arbace's own, EPL-1.0. */
+   statement it holds. Judged against gcc's object of this file (object-shim-init.main.c). Arbace's own. */
 /* c2r-statics: levels limit spread wide */
 /* c2r-asm: shim */
 /* c2r-no-undef: stamps_far */

@@ -1,5 +1,5 @@
 /* A file's statics that hold the address of a part, or how far two parts of one object lie from each other, reached through a pointer that is itself a constant (doc/core/SPEC.md §15.39, rule 8): a harbour's board of berths, `(&harbour)->berths`, a part of another file's object, of a null
-   pointer (an offset kept as a pointer), of a number, and numbers made of such. Judged against gcc's object of this file, linked with object-static-parts.main.c. Arbace's own, EPL-1.0. */
+   pointer (an offset kept as a pointer), of a number, and numbers made of such. Judged against gcc's object of this file, linked with object-static-parts.main.c. Arbace's own. */
 /* c2r-text: static mut apart: i64 = 16; */
 /* c2r-mutant: static-parts */
 /* c2r-mutant: static-where */

@@ -1,4 +1,4 @@
-# Which sections -S takes for debugging information by their names, and which it keeps. Our own, for gld-check (EPL-1.0).
+# Which sections -S takes for debugging information by their names, and which it keeps. Our own, for gld-check.
 	.globl _start
 	.text
 _start:	ret

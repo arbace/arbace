@@ -1,5 +1,5 @@
 /* A condition of twenty questions, each in the first operand of the next one's `?:` (doc/core/SPEC.md §15.55). The walk that looks for what the condition does by an answer goes over an operation once for the questions before it, and says that it can't tell past a
-   bound of its steps: here it is far below, and the function is printed. gcc 15.2 leaves the call out. Under the mutant the bound is eight steps, and the function is left to C by name. A condition that does nothing at all isn't walked, so this one stores first, before any question. Judged with object-sites-acts-steps.main.c. Arbace's own, EPL-1.0. */
+   bound of its steps: here it is far below, and the function is printed. gcc 15.2 leaves the call out. Under the mutant the bound is eight steps, and the function is left to C by name. A condition that does nothing at all isn't walked, so this one stores first, before any question. Judged with object-sites-acts-steps.main.c. Arbace's own. */
 /* c2r-printed: steps */
 /* c2r-mutant: text-steps */
 /* c2r-mutant-refused: is asked by more ways than c2r follows */

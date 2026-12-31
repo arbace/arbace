@@ -1,4 +1,4 @@
-/* The harness of c2r-tu-attrs-sfx.c (queue 831's fix round). Arbace's own, EPL-1.0. */
+/* The harness of c2r-tu-attrs-sfx.c (queue 831's fix round). Arbace's own. */
 #include <stdio.h>
 int tu_bump2(void);
 int tu_bump3(void);

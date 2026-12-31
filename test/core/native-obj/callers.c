@@ -4,7 +4,7 @@
    nobj-no-call: .data .init.text
    nobj-mutant: sections-alone
    nobj-mutant: sections-static
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #define INIT __attribute__((section(".init.text"), cold))
 int INIT started(int x) { return x * 3; }
 static inline __attribute__((always_inline)) int deeper(int x) { return started(x) + 1; }

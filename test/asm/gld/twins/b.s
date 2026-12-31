@@ -1,4 +1,4 @@
-# The same group from another source: its sections stand the other way round under other names, the size of one is another. Our own, for gld-check (EPL-1.0).
+# The same group from another source: its sections stand the other way round under other names, the size of one is another. Our own, for gld-check.
 	.text
 	nop
 	.section .rodata.renamed,"aG",@progbits,pair,comdat

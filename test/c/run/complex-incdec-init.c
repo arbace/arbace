@@ -5,7 +5,7 @@
    gcc 15.2's at -O0 and -O2 (that fixture's head, the main host 2026-12-21: "int 0 2 2 1 1", "int 2 0 0 1"; GNU C's ++ of a
    complex steps its real part), prefix and postfix, int and unsigned char parts, as initializers and as plain values. The
    program checks itself (abort on a difference) and prints its lines, owed to the oracle tier (bin/ci record-ref --corpus
-   ci-run --only complex-incdec-init.c). Arbace's own, EPL-1.0. */
+   ci-run --only complex-incdec-init.c). Arbace's own. */
 #include <stdio.h>
 #include <stdlib.h>
 

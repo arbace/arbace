@@ -1,5 +1,5 @@
 /* The frame of a function's caller (doc/core/SPEC.md §15.36): the word its own frame begins with, where every function keeps a frame pointer. Judged against gcc's
-   object of this file, linked with object-retaddr-chain.main.c. Arbace's own, EPL-1.0. */
+   object of this file, linked with object-retaddr-chain.main.c. Arbace's own. */
 /* c2r-flags: -fno-omit-frame-pointer */
 /* c2r-text: (c2r_fa as *mut *mut u8).read() */
 /* c2r-mutant: frame-chain */

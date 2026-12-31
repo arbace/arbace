@@ -1,5 +1,5 @@
 /* The bytes behind a pointer that is one of two by a condition of the running program's, `k ? p : q` or two writes, a member beside an array among them (doc/core/SPEC.md §15.83): to
-   __builtin_object_size the most of both, to __builtin_dynamic_object_size those of the one it is. Judged with object-bytes-arms.main.c. Arbace's own, EPL-1.0. */
+   __builtin_object_size the most of both, to __builtin_dynamic_object_size those of the one it is. Judged with object-bytes-arms.main.c. Arbace's own. */
 /* c2r-mutant: os-arms */
 /* c2r-mutant: run-arms */
 typedef unsigned long size;

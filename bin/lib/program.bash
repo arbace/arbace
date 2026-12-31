@@ -221,6 +221,39 @@ program_j2g() {
   (cd "$root" && J2G_GO_EXE=$exe REPR_GO_EXE=$exe ${program_heavy:-} bin/j2g --program "$@" --out "$out") > "$log" 2>&1
 }
 
+# program_refused EXE REPORT AOT...: the classes of ours that j2g refused (REPORT, its OUT/report.edn), one a line with the reason,
+# read by EXE; status 1 when there is one, 2 when they cannot be told. Ours are the classes c2j wrote (each AOT's packages.edn: the
+# namespaces' and the Java forms compiler's) and the runtime's (arbace/lang/). j2g ends well with a refused class: its uses throw
+# UnsupportedOperationException when they run, a fn's where it is made (c2j-recur-1231). A program's own Java classes and the JDK's
+# may be refused (GH6 (iv): a type outside the world; the report's :refused), and a method alone (j2g-method-refuse-1201: it names
+# such a class); those are said on stderr, a method of ours by name, and stop nothing. One class of ours is refused in every build and
+# is let through by its name and that reason alone: arbace.lang.XMLHandler, for java.xml is not in the world (clojure.xml's reader)
+program_refused() {
+  local exe=$1 report=$2 out st=0; shift 2
+  [ -f "$report" ] || { echo "arbace-go: no report of j2g's: $report" >&2; return 2; }
+  out=$(env -u ARBACE_NO_AOT PROGRAM_REFUSED_REPORT="$report" PROGRAM_REFUSED_AOT="$(printf '%s\n' "$@")" "$exe" -e '
+(let [r (read-string (slurp (System/getenv "PROGRAM_REFUSED_REPORT")))
+      ours (set (mapcat (fn [d] (keys (read-string (slurp (str d "/packages.edn"))))) (remove empty? (.split (System/getenv "PROGRAM_REFUSED_AOT") "\n"))))
+      ours? (fn [^String n] (or (.startsWith n "arbace/lang/") (ours n)
+                                (some (fn [i] (and (= \$ (.charAt n i)) (ours (subs n 0 i)))) (range (count n)))))
+      known {"arbace/lang/XMLHandler" "superclass org/xml/sax/helpers/DefaultHandler unavailable"}
+      failed (into (sorted-map) (map (fn [[n why]] [n why]) (concat (:analysis-failures r) (:stubbed (:refused r)) (:dropped (:refused r)))))
+      line (fn [n why] (str "class " (.replace ^String n "/" ".") ": " (.replaceAll (str why) "\\s+" " ")))
+      [left failed] ((juxt filter remove) (fn [[n why]] (= why (known n))) failed)
+      [bad others] ((juxt filter remove) (comp ours? key) failed)]
+  (when-not (and (map? r) (contains? r :analysis-failures)) (println "no :analysis-failures in" (System/getenv "PROGRAM_REFUSED_REPORT")) (System/exit 2))
+  (doseq [[n why] left] (binding [*out* *err*] (println (str "   left out as known: " (line n why)))))
+  (when (or (seq others) (seq (:refused-methods r)))
+    (binding [*out* *err*]
+      (println (str "   j2g refused " (count others) " classes not of ours and " (count (:refused-methods r)) " methods alone (their uses throw; " (System/getenv "PROGRAM_REFUSED_REPORT") ")"))
+      (doseq [[n mn md why] (:refused-methods r) :when (ours? n)] (println (str "   a method of ours refused alone: " (.replace ^String n "/" ".") "." mn md ": " (.replaceAll (str why) "\\s+" " "))))))
+  (doseq [[n why] bad] (println (line n why)))
+  (System/exit (if (seq bad) 1 0)))') || st=$?
+  [ -z "$out" ] || printf '%s\n' "$out"
+  [ "$st" = 0 ] || [ -n "$out" ] || st=2
+  return $st
+}
+
 # program_dwarf_flags: bin/arbace-go --build-program's go flags beside program_build_go's (the user's decision of
 # 2026-12-02: DWARF off in program builds only; J2G-SPEC §4.2, "As built: the program's packages"): no DWARF for the
 # packages j2g makes for the program (jrt, lang, a split program's arbace/jp and arbace/jpdyn...), a quarter of their

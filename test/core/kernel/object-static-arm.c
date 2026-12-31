@@ -1,5 +1,5 @@
 /* A block-scope static whose initializer holds a `?:` of a constant condition over addresses (doc/core/SPEC.md §15.55's __builtin_constant_p of a string among them, 1 as gcc's): the arm it chooses is the constant, in a
-   structure's member and in an array's too, a condition within the chosen arm chosen in its turn, and the other arm isn't read. Judged with object-static-arm.main.c. Arbace's own, EPL-1.0. */
+   structure's member and in an array's too, a condition within the chosen arm chosen in its turn, and the other arm isn't read. Judged with object-static-arm.main.c. Arbace's own. */
 /* c2r-printed: fifth first fourth second third */
 /* c2r-mutant: static-arm-string */
 /* c2r-mutant-refused: a block-scope static's initializer not constant */

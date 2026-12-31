@@ -1,4 +1,4 @@
-/* object-const-p-local.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-const-p-local.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 int by_hand(int n) { return n + 2; }
 extern int own(void), sum(void), hands(int);

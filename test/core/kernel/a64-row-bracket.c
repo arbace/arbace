@@ -1,5 +1,5 @@
 /* A row that's written because a type has to be known. The arm for a number known by heart writes its row itself. The other arm calls look_at_the_string, which declares a pointer and does nothing with it; but its type is `__typeof__(int[tie_a_tag()])`, an array as long as a function says, so the function is run where the pointer is declared, and it writes the same row. Three callers with three numbers, one copy of mend, and gcc answers that the number isn't known and takes the other arm. The row in .saddle_tag is tie_a_tag's; it names bicycles[6], and its place lies within mend, for gcc has taken both functions in and nothing of them is left by name. It proves nothing, for it's written in the arm that's taken when the number isn't known. For contrast lend, whose callers all give 2: one clone, lend.constprop.0, in which the number is known, and the row for pumps[2] is the question's own and right. So by gcc 15.2 for aarch64 at `-std=gnu11 -ffreestanding -mgeneral-regs-only -O2 -fno-pie`.
-   A bicycle shop: a bicycle gets a tag on its saddle, a pump one on its hose. Arbace's own, EPL-1.0. */
+   A bicycle shop: a bicycle gets a tag on its saddle, a pump one on its hose. Arbace's own. */
 /* c2r-flags: -O2 -fno-pie */
 /* c2r-gcc-object: a64-row-bracket.o */
 /* c2r-accepted: mend bicycles+144 rows-unread .saddle_tag 1/0 */

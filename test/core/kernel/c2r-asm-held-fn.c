@@ -5,7 +5,7 @@
    address"), now an asm operand's too; the outline path then reads helper, no object of the function or the unit, and
    refuses it by name. ci prints `1`. Expected: refused c2r-asm, pick's reason pinned.
    c2r-expect: pick c2r-asm the asm operand helper not an object of the function or the unit: not yet outlined
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 
 static int helper(int x) { return x + 1; }

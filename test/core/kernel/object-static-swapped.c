@@ -1,5 +1,5 @@
 /* A block's static whose initializer turns a constant's bytes about, of two, four and eight (doc/core/SPEC.md §15.3): a sundial's hours are kept in a file's order, the high byte first. gcc folds the turn of a number, of a sum and of another `static const`; beside them stands a static that points into the file's own bytes through another type,
-   and one made so that the function writes, which is there for as long as the program runs. Judged with object-static-swapped.main.c. Arbace's own, EPL-1.0. */
+   and one made so that the function writes, which is there for as long as the program runs. Judged with object-static-swapped.main.c. Arbace's own. */
 /* c2r-printed: noon shadow struck */
 /* c2r-mutant: static-swapped */
 /* c2r-mutant-refused: a block-scope static's initializer not constant */

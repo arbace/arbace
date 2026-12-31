@@ -1,6 +1,6 @@
 // Fixture of c2r's objects: a pointer that is one of two members of a named object, and a row at an index that an always_inline function is
 // handed as a number. Of the first gcc has the longer member's bytes for both, and c2r all that is left of the object, a row `wide`; of the
-// row both have forgotten the array, and say what is left of the object. SPEC: doc/core/SPEC.md §15.83. Arbace's own, EPL-1.0.
+// row both have forgotten the array, and say what is left of the object. SPEC: doc/core/SPEC.md §15.83. Arbace's own.
 /* c2r-flags: -O2 */
 /* c2r-gcc-object */
 /* c2r-rows: wide label_turned label_picked */

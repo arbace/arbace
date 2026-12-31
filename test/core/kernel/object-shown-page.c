@@ -1,4 +1,4 @@
-/* A function that says how large what it is handed is (doc/core/SPEC.md §15.55): a clerk marks a page of so many letters. `mark` has GNU's `access`, `rule` an array whose length is its other parameter; once that is four, gcc 15.2 has the page's size, and keeps the call in both (-O1, -O2, -Os). `leaf` says nothing of its page: the call goes. The mutant doesn't ask what a function says of its own parameters. Arbace's own, EPL-1.0. */
+/* A function that says how large what it is handed is (doc/core/SPEC.md §15.55): a clerk marks a page of so many letters. `mark` has GNU's `access`, `rule` an array whose length is its other parameter; once that is four, gcc 15.2 has the page's size, and keeps the call in both (-O1, -O2, -Os). `leaf` says nothing of its page: the call goes. The mutant doesn't ask what a function says of its own parameters. Arbace's own. */
 /* c2r-flags: -O2 -fno-strict-overflow */
 /* c2r-refused: mark: an assertion c2r cannot decide */
 /* c2r-refused: rule: an assertion c2r cannot decide */

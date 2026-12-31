@@ -1,5 +1,5 @@
 /* The hosted harness of c2r-tu-addr.c (queue 828; 817's review, t4): the TU's function called through its declaration, its
-   objects read and written through theirs, linked by symbol. Arbace's own, EPL-1.0. */
+   objects read and written through theirs, linked by symbol. Arbace's own. */
 #include <stdio.h>
 extern int tu_x;
 extern int *tu_px;

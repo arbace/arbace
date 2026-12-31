@@ -1,7 +1,7 @@
 /* The padding C has zero in an automatic object's initializer with no option asking for more (gcc's -fzero-init-padding-bits=standard, the default): of
    each member and element left out, as a static's would be (C11 6.7.9p10, p19), and of the whole of an empty initializer's object (C23 6.7.11p11). The
    padding beside a member that is written has any value, and is not asked here (doc/core/SPEC.md §15.73).
-   Judged against gcc's object of this file, linked with object-std-pads.main.c. Arbace's own, EPL-1.0. */
+   Judged against gcc's object of this file, linked with object-std-pads.main.c. Arbace's own. */
 /* c2r-flags: -std=gnu23 */
 /* c2r-mutant: std-pad */
 /* c2r-mutant: std-pad-over */

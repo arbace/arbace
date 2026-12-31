@@ -1,4 +1,4 @@
-/* object-sites-branch.c's harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-sites-branch.c's harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 struct note { int n; };
 int ask(void) { return 3; }

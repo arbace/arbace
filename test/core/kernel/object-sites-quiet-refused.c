@@ -1,5 +1,5 @@
 /* A local that a function of the unit writes through its address (doc/core/SPEC.md §15.55), beside object-sites-quiet.c: itself (`set`), by one it hands the pointer to (`pass`), through a
-   copy of the pointer (`copy`), or by giving it back (`same`). gcc sees the 40 in each and makes the call (15.2, -O1 and -O2). Refused by name. Arbace's own, EPL-1.0. */
+   copy of the pointer (`copy`), or by giving it back (`same`). gcc sees the 40 in each and makes the call (15.2, -O1 and -O2). Refused by name. Arbace's own. */
 /* c2r-refused: m1: an assertion c2r cannot decide */
 /* c2r-refused: m2: an assertion c2r cannot decide */
 /* c2r-refused: m3: an assertion c2r cannot decide */

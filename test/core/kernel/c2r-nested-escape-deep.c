@@ -3,7 +3,7 @@
    GNU C, as c2r-nested-escape.c). Each of escapes' passes follows one such hop backwards, so the old cap of 8 passes missed the
    store and printed the program. escapes now runs until nothing changes (fault `escapes-cap`: the old cap).
    c2r-refused: c2r-escape
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 typedef int (*fn_t)(void);
 static fn_t kept;

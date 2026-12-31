@@ -2,7 +2,7 @@
    layer's cx$pthread_create (arbace.cpp.lower's runtime-renames), which c2r's judge's layer lacked: the Rust program ended 139,
    "cirun: fault: undefined function", where ci answers. Each worker adds under the mutex and tells whether it runs on a thread of
    its own; both are joined before anything is printed, so no race decides the line. gcc 15 -pthread and ci: 25150 200 400 1 1.
-   Control driver-thread (the layer's routine called on the calling thread). Arbace's own, EPL-1.0. */
+   Control driver-thread (the layer's routine called on the calling thread). Arbace's own. */
 #include <pthread.h>
 #include <stdio.h>
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;

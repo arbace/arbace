@@ -1,6 +1,6 @@
 /* The fixture of bin/core-kernel c2r-abi-probe --a64 (doc/core/SPEC.md §15.47): types alone, by what AAPCS64 asks of a structure at a call: its bytes (up to
    8, up to 16, more), its alignment and what gives it, bit-fields, unions, members of no size. The probe makes from them how they are asked. A control is one
-   planted fault of c2r's that must show in its own part. Arbace's own, EPL-1.0. */
+   planted fault of c2r's that must show in its own part. Arbace's own. */
 /* c2r-flags: --target=aarch64-linux-gnu -std=gnu11 -funsigned-char -ffreestanding -mgeneral-regs-only -fms-extensions -fshort-wchar -fno-strict-overflow -fno-strict-aliasing -fno-delete-null-pointer-checks -fno-common -fstrict-flex-arrays=3 -ftrivial-auto-var-init=zero -fzero-init-padding-bits=all */
 /* abi-mutant: by-value 2 struct by_member,struct by_member_one */
 #define BYTES(n) struct b##n { unsigned char v[n]; };

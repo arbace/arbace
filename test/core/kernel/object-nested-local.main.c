@@ -1,4 +1,4 @@
-/* object-nested-local.c's harness, with functions of the nested ones' names. Arbace's own, EPL-1.0. */
+/* object-nested-local.c's harness, with functions of the nested ones' names. Arbace's own. */
 int printf(const char *, ...);
 int sum(int), taken(int);
 int add(int x) { return 1000 * x; }

@@ -1,4 +1,4 @@
-/* object-alias-typeof.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-alias-typeof.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 long border(int w, short h) { return 2L * (w + h); }
 long area(int, short), area_plain(int, short), surface(int, short), room(int);

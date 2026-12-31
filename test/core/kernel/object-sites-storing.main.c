@@ -1,4 +1,4 @@
-/* object-sites-storing.c's harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-sites-storing.c's harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 typedef unsigned long size;
 struct rule { size (*by)(size), (*before)(size); int times; };

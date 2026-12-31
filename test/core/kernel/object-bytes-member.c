@@ -1,6 +1,6 @@
 /* The bytes of a member of what an inline function's parameter points to (doc/core/SPEC.md §15.56), where how much of it is read is known only when the program runs: a bill adds up as many prices of a menu as there is room for, and says how many dishes were left. gcc inlines the function and knows the caller's object: what is left of it
    behind the member, and no more of the member than that. c2r asked the caller for the pointer itself, not for a member behind it: of a whole object it said nothing, so the check was left out, and of a part the member's own bytes, however short the caller's object, so it came too late. Now the caller is asked for what stands behind the
-   pointer. An unknown caller's object stays unknown, its member as large as it is. Judged with object-bytes-member.main.c. Arbace's own, EPL-1.0. */
+   pointer. An unknown caller's object stays unknown, its member as large as it is. Judged with object-bytes-member.main.c. Arbace's own. */
 /* c2r-mutant: os-caller */
 #define ALWAYS static inline __attribute__((__always_inline__))
 struct menu { int prices[6]; };

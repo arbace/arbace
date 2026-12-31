@@ -1,5 +1,5 @@
 /* kernel-random-2-1226 (doc/core/SPEC.md §15.38): a function that only names a pointer to a structure whose layout Rust cannot give: the
-   unit is printed under C2R_LEAVE, and was lost for the type (opaque-none). Arbace's own, EPL-1.0. */
+   unit is printed under C2R_LEAVE, and was lost for the type (opaque-none). Arbace's own. */
 /* c2r-switch: C2R_LEAVE */
 /* c2r-refused: an alignment of 16 inside a packed struct */
 /* c2r-left: read */

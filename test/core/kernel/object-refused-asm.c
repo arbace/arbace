@@ -1,4 +1,4 @@
-/* What c2r refuses by name of asm statements, register variables and file-scope asm, a line a reason: each stays met (doc/core/SPEC.md §15.63). Arbace's own, EPL-1.0. */
+/* What c2r refuses by name of asm statements, register variables and file-scope asm, a line a reason: each stays met (doc/core/SPEC.md §15.63). Arbace's own. */
 /* c2r-refused: the global register variable sp of a type that is not the register's width */
 /* c2r-refused: the global register variable held of the register r15, which rustc allocates */
 /* c2r-refused: the global register variable held in another use than its value read */

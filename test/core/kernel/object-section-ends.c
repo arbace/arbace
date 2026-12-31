@@ -1,6 +1,6 @@
 /* the ends of a section, which the linker names, in an object (doc/core/SPEC.md §15.39): the unit fills the section with the entries of
    two objects and walks it from its start to its stop; the harness's file adds a third. Judged against gcc's object of this file, linked
-   with object-section-ends.main.c. Arbace's own, EPL-1.0. */
+   with object-section-ends.main.c. Arbace's own. */
 /* c2r-text: __start_notes */
 /* c2r-mutant: section-bound-object */
 struct note { int id, weight; };

@@ -3,7 +3,7 @@
    decl-attr-items): c2r read only `__attribute__` on the declaration's own keys, and printed these without their sections,
    bindings and hints, without a word. The attributes judge (c2r_attrs_bad) holds each one's fact from the C alone; C2R_FAULT
    attr-places (the old reading) must fail it. A constructor spelled so: c2r-ctor-spell.c. Its harness: c2r-attrs-c23.main.c.
-   Arbace's own, EPL-1.0.
+   Arbace's own.
    c2r-run: equal */
 [[gnu::section(".init.data")]] int c23_level = 3;
 static int *(__attribute__((used)) c23_keep) = &c23_level;

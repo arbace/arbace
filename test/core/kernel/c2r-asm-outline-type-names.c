@@ -13,7 +13,7 @@
    c2r-expect: typed_param c2r-asm the asm operand t of a type naming the object v: not yet outlined
    c2r-expect: names_fs c2r-asm the asm operand gs of a type naming the object gk: not yet outlined
    c2r-expect: param_typed c2r-asm the asm operand m of a type naming a parameter: not yet outlined
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 
 static long gk[3];

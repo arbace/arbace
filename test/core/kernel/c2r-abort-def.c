@@ -3,7 +3,7 @@
    program's abort to every call of abort, __builtin_abort's among them (ci's run prints x and returns 0), where c2r's Rust
    ends the program by c2r_rt's stop, `-> !`, which calls abort by its symbol. Refused by name (c2r-sample reads this line):
    c2r-expect: (abort) c2r-reserved abort defined, a function of external linkage
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 int puts(const char *);
 
 void abort(void) { puts("x"); }

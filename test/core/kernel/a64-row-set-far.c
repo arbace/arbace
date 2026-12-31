@@ -1,5 +1,5 @@
 /* A second name for a table that lies in another unit. `logs` is only declared here, and greet_the_raftsmen has a statement with .globl and .set, which gives it the name `trunks`; C knows that name as an extern array. The arm for a number known by heart names logs[7] in its row, the other arm's row trunks[7]. Three callers with three numbers, one copy of saw, and gcc answers that the number isn't known and takes the other arm. As `logs` isn't defined here, the assembler puts it in wherever `trunks` is named: the row in the object is against logs+0xa8, letter for letter what the arm for a known number would have written, and `trunks` isn't among the symbols. But it's written by the arm that's taken when the number isn't known, so it proves nothing. So by gcc 15.2 for aarch64 at `-std=gnu11 -ffreestanding -mgeneral-regs-only -O2 -fno-pie`. (In a64-row-set.c the table is in the unit, and the row keeps the second name.)
-   A sawmill: a log gets a brand on its end. Arbace's own, EPL-1.0. */
+   A sawmill: a log gets a brand on its end. Arbace's own. */
 /* c2r-flags: -O2 -fno-pie */
 /* c2r-gcc-object: a64-row-set-far.o */
 /* c2r-proof: none */

@@ -3,7 +3,7 @@
    for it and arguments that take all six, on the stack too, a structure returned in memory, a section, a va_list, an inline function called by its address, an inline function that
    holds assembly, a function of the unit's own that is never inlined.
    Judged by core-kernel c2r-objects-judge against gcc's object of this file, linked with object-retaddr.main.c.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-mutant: ra-own */
 /* c2r-mutant: ra-reg */
 typedef __builtin_va_list args;

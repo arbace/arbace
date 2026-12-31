@@ -1,5 +1,5 @@
 /* object-asm-key-written.c's statement at a call whose pointer is no constant, the buoy that a ship steers for: gcc's "impossible constraint", and c2r refuses the call by name. The call beside it is one that c2r takes, and what a function writes to its own parameter before such a call is no constant either
-   (doc/core/SPEC.md §15.34). Arbace's own, EPL-1.0. */
+   (doc/core/SPEC.md §15.34). Arbace's own. */
 /* c2r-refused: its argument 0 an asm immediate, an address no constant here */
 struct buoy { short depth[3]; char light; long passed; };
 struct ship { long tons; const struct buoy *ahead; };

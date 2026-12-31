@@ -1,4 +1,4 @@
-/* object-sites-guessed.c's harness. Arbace's own, EPL-1.0. */
+/* object-sites-guessed.c's harness. Arbace's own. */
 #include <stdio.h>
 struct page { int used; char text[40]; int found; };
 struct clerk { int wage; int (*work)(void *desk, void *paper); };

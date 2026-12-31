@@ -2,7 +2,7 @@
    access (gcc refuses this unit at any -O). c2r refuses it by name. Its mutant: assert-undecided, where the call is printed and bad
    left undefined. (assert-fold-volatile, where the local is taken as a constant, no longer prints this unit: a local set once has a
    number only by the proof of gcc's own object, §15.56, and there is none of a unit gcc refuses. Its control is
-   object-assert-pointer's.) Arbace's own, EPL-1.0. */
+   object-assert-pointer's.) Arbace's own. */
 /* c2r-refused: an assertion that fails */
 /* c2r-no-undef: bad */
 /* c2r-mutant: assert-undecided */

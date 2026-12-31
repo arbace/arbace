@@ -1,7 +1,7 @@
 /* A truth value converted once, and the null pointer asked by name (doc/core/SPEC.md §15.48, rule 4); and where it stays: `!` of an order of
    floating values (a NaN's), a pointer against an address that is not null, a value of 2 as an int and as a _Bool.
    Judged by core-kernel c2r-objects-judge against gcc's object of this file, linked with object-plain-truth.main.c.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-mutant: plain-order */
 /* c2r-mutant: null-any */
 /* c2r-text: .is_null() */

@@ -1,4 +1,4 @@
-/* object-asm-typeof-record.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-asm-typeof-record.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 typedef struct { unsigned long number; } ticket;
 typedef union { unsigned int all; int sign; } stub;

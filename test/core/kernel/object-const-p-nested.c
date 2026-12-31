@@ -1,7 +1,7 @@
 /* A question of __builtin_constant_p of what hangs on another one (doc/core/SPEC.md §15.56): gcc 15.2 and 16.2 answer the inner one late at
    -O2 and -Os, so `known (n) ? 3 : 4` of an unknown n is no constant to the outer one, though both arms are (at -O1 it is); of a known n it is
    one. c2r took the inner answer, 0, for a number, and the call under `!known` was lost. The mutant does so again.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-flags: -O2 */
 /* c2r-mutant: cp-nested */
 #define ALWAYS static inline __attribute__((always_inline))

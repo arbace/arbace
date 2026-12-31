@@ -1,7 +1,7 @@
 /* An always_inline function that is left to C, here for its attribute, and asks the size of an object its caller knows (doc/core/SPEC.md §15.56). gcc
    inlines it and answers with the caller's object; compiled alone, in the C beside the Rust, it knows none, so a check in it never stopped anything, with
    nothing said. The caller is refused by name, or goes to C with it, and so does whoever hands that caller an object. Where nobody knows the
-   size, a parameter's or behind a function pointer, the call stays. Judged with object-bytes-left.main.c. Arbace's own, EPL-1.0. */
+   size, a parameter's or behind a function pointer, the call stays. Judged with object-bytes-left.main.c. Arbace's own. */
 /* c2r-switch: C2R_LEAVE */
 /* c2r-refused: its attribute zero_call_used_regs */
 /* c2r-left: room twice eight nine on_shelf */

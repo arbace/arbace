@@ -1,5 +1,5 @@
 /* C23's enumeration over bool (enum-bool-1224) where c2r refuses the construct by name: _Atomic, nullptr, a bit-field assignment's value; and a NaN (the fault enum-byte: refused).
-   nullptr as a value is here too: cgo left each function that names one to cf2g's tier ("a literal nil"). Arbace's own, EPL-1.0. */
+   nullptr as a value is here too: cgo left each function that names one to cf2g's tier ("a literal nil"). Arbace's own. */
 #include <stdio.h>
 enum eb : _Bool { F, T };
 typedef enum eb eb;

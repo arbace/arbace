@@ -1,6 +1,6 @@
 /* Two operands behind which gcc has no size, or the object's rest, where c2r said the part's own (doc/core/SPEC.md §15.56). `a ?: b` keeps a in a temporary, an effect to
    gcc's size builtins, unless a is a constant or an object's own address; and the row of a table in a structure, `*t->cells`, is to gcc a place behind a pointer,
-   whose last array may go on, not the element of an array. Judged with object-bytes-none.main.c. Arbace's own, EPL-1.0. */
+   whose last array may go on, not the element of an array. Judged with object-bytes-none.main.c. Arbace's own. */
 /* c2r-same-undef */
 /* c2r-mutant: os-statement */
 /* c2r-mutant: os-indexed */

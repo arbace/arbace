@@ -1,5 +1,5 @@
 /* An assertion that a type's size alone rules out, inside a value thrown away, `(void) ({ .. switch (sizeof x) { .. default: unknown (); } .. });`, in a loop whose condition asks __builtin_constant_p (doc/core/SPEC.md §15.55): no run comes to the call, whatever the answer is, so the function is printed. Under the mutant the
-   reading of a function's runs passes over what is thrown away and says nothing of the call: `posted` is refused, an assertion that cannot be decided. `handed` has the same under an `if`. Arbace's own, EPL-1.0. */
+   reading of a function's runs passes over what is thrown away and says nothing of the call: `posted` is refused, an assertion that cannot be decided. `handed` has the same under an `if`. Arbace's own. */
 /* c2r-flags: -O2 */
 /* c2r-no-text: unknown */
 /* c2r-mutant: sites-range-void */

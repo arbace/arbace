@@ -2,7 +2,7 @@
    _Noreturn, by C23's and by GNU's attribute; an argument, an object, a static's table, a comparison, called. And a static function
    pointer whose initializer is C23's nullptr or a null `void *`, refused before (c2r-vla-params-1225). gcc 15.2's answers.
    c2r-run: equal
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 #include <stdlib.h>
 

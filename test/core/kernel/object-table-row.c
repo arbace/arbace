@@ -1,5 +1,5 @@
 /* The address of a row of a table of the unit's own, at an index that the running program chose: gcc 15.2 has the rest of the table from there, reckoned as the program runs, where the size is asked or an inline function asks it
-   (doc/core/SPEC.md §15.83). A ferry's tide table, written from that idea alone; judged with object-table-row.main.c, against gcc 15.2's object. Arbace's own, EPL-1.0. */
+   (doc/core/SPEC.md §15.83). A ferry's tide table, written from that idea alone; judged with object-table-row.main.c, against gcc 15.2's object. Arbace's own. */
 /* c2r-flags: -O2 */
 /* c2r-gcc-object */
 /* c2r-mutant: run-offset */

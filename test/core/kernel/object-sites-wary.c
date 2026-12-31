@@ -1,7 +1,7 @@
 /* A function of GNU's attribute `warning` that this unit defines, called where gcc knows a number by its optimizer alone (doc/core/SPEC.md §15.55): the unit builds,
    gcc says so and calls it, and c2r, whose own answer of __builtin_constant_p is no, would leave the call out without a word. So of such a function c2r takes no no of
    its own: each caller below, and each inline function on the way, is refused by name and left to C, and the bell rings as often as gcc's. Where the question decides
-   nothing, or the number is the text's own, the function stays Rust. Judged with object-sites-wary.main.c. Arbace's own, EPL-1.0. */
+   nothing, or the number is the text's own, the function stays Rust. Judged with object-sites-wary.main.c. Arbace's own. */
 /* c2r-switch: C2R_LEAVE */
 /* c2r-refused: an assertion c2r cannot decide: the call of ring under a condition that asks __builtin_constant_p */
 /* c2r-statics: bells */

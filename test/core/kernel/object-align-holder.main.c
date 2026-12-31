@@ -1,5 +1,5 @@
 /* object-align-holder.c's harness. The camels stand 48 past a multiple of 64 by this: `tent_pole`, 48 bytes at a multiple of 64, is in their section, and this file is linked first, so they follow it, each three times 64 bytes long and at a multiple of 8. (48 is a multiple of 16, which gcc on x86-64 wants where it copies a whole object of such a type.) Each line has what a function gave, the low bits of the last address as the unit says and, in brackets, as reckoned here; at the end every camel and well is read out.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 struct chest { long salt; int dates, silk[3]; short lock, nails; } __attribute__((__aligned__(64)));
 struct camel { int name; short bells, humps; struct camel *behind; struct chest load; long thirst; };

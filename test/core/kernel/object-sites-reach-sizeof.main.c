@@ -1,4 +1,4 @@
-/* object-sites-reach-sizeof.c's harness: gcc says no size at -O0, so the sizes are told as they are at -O2 alone. Arbace's own, EPL-1.0. */
+/* object-sites-reach-sizeof.c's harness: gcc says no size at -O0, so the sizes are told as they are at -O2 alone. Arbace's own. */
 #include <stdio.h>
 unsigned long put(char *at, unsigned long room) { return at[0] + room; }
 unsigned long moved(int), stays(int);

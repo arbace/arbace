@@ -1,5 +1,5 @@
 /* A row that an asm statement writes only where gcc knows a number, in `static inline` functions of which gcc keeps clones. 1: the calls hand on two numbers, and there are two clones of the one function, each with its own row at its own element; 2: all calls hand on one number, there is one clone, and its row names the element two after the one in the `"i"` operand, for the asm text itself adds 48 to it. In both the operand is a local pointer, made of the number before it is asked about. So by gcc 15.2 for aarch64 at `-std=gnu11 -ffreestanding -mgeneral-regs-only -O2 -fno-pie -fipa-cp-clone`; without the last flag it takes the function of 1 into its four callers and keeps the clone of 2.
-   A bakery: an oven whose number is known beforehand is put on the board by the door. Arbace's own, EPL-1.0. */
+   A bakery: an oven whose number is known beforehand is put on the board by the door. Arbace's own. */
 /* c2r-flags: -O2 -fno-pie -fipa-cp-clone */
 /* c2r-gcc-object: a64-row-clones.o */
 /* c2r-left: bread_for_the_shop gcc's object has a row of bread in bake_bread */

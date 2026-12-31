@@ -1,6 +1,6 @@
 /* A number an asm statement only reads is still the call's constant (doc/core/SPEC.md §15.55): an input that hands over a value, in a register, as a constant, or
    in an output's register, is not modified (GCC's manual, "Extended Asm", InputOperands), and gcc 15.2 answers __builtin_constant_p 1 after each, at -O1 and -O2.
-   c2r took each name of the statement for a write and refused `known`. The mutant takes them so again. Arbace's own, EPL-1.0. */
+   c2r took each name of the statement for a write and refused `known`. The mutant takes them so again. Arbace's own. */
 /* c2r-mutant: asm-written */
 /* c2r-mutant-refused: an assertion c2r cannot decide */
 void unknown(void) __attribute__((__error__("a number the build knows")));

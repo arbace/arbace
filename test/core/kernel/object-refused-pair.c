@@ -1,5 +1,5 @@
 /* kabi-1226 (doc/core/SPEC.md §15.45): a structure of two scalars over 16 bytes, given by value through memory: rustc copies the two and leaves its padding,
-   so C would read there what the stack had: refused by name. Two that fill it, three scalars and one of 16 bytes stay. Arbace's own, EPL-1.0. */
+   so C would read there what the stack had: refused by name. Two that fill it, three scalars and one of 16 bytes stay. Arbace's own. */
 /* c2r-flags: -ftrivial-auto-var-init=zero -fzero-init-padding-bits=all */
 /* c2r-refused: a structure of 32 bytes by value, two scalars to rustc, whose padding is not copied */
 /* c2r-mutant: pair-wide */

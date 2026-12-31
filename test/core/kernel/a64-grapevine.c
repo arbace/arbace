@@ -1,5 +1,5 @@
 /* The ways by which an answer comes to a call (doc/core/SPEC.md §15.55), where gcc's object names each `warning`. A wine merchant's news of a vintage: `cellar` hears it under its other name, `vault`; `carter` as an entry of a list of men, which `send` goes through; `cooper` by an asm statement, which alone says whom `ask_cooper` calls; `press` and `vat` hand it to
-   each other until it runs out, and `vat` has the call; `taster` asks for itself, and goes back up to the glass, once it is known. gcc 15.2 makes each call, and no way is followed: whoever has the call has the line, `cork` too, who is told by nobody. The mutant: no line. Arbace's own, EPL-1.0. */
+   each other until it runs out, and `vat` has the call; `taster` asks for itself, and goes back up to the glass, once it is known. gcc 15.2 makes each call, and no way is followed: whoever has the call has the line, `cork` too, who is told by nobody. The mutant: no line. Arbace's own. */
 /* c2r-flags: -O2 -w */
 /* c2r-gcc-object: a64-grapevine.o */
 /* c2r-accepted: carter spilt told 1 1 */

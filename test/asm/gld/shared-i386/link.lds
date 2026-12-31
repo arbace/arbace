@@ -1,4 +1,4 @@
-/* An i386 object of one piece of memory, of two versions. Our own, for gld-check (EPL-1.0). */
+/* An i386 object of one piece of memory, of two versions. Our own, for gld-check. */
 OUTPUT_FORMAT("elf32-i386")
 OUTPUT_ARCH(i386)
 ENTRY(last)

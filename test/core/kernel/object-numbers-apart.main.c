@@ -1,4 +1,4 @@
-/* object-numbers-apart.c's harness (core-kernel c2r-objects-judge): each function's answer, printed by gcc's object and by c2r's. Arbace's own, EPL-1.0. */
+/* object-numbers-apart.c's harness (core-kernel c2r-objects-judge): each function's answer, printed by gcc's object and by c2r's. Arbace's own. */
 int printf(const char *, ...);
 struct jar { int beans, lids; };
 extern int *beans_of(struct jar *), lent(struct jar *, int *), found(struct jar *, int *);

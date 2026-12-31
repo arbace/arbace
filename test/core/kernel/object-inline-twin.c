@@ -1,6 +1,6 @@
 /* A function with two bodies, a header's first, `extern inline` of GNU's attribute gnu_inline, and the file's own after it (doc/core/SPEC.md §15.55): gcc 15.2 takes the file's for every call, the one that stands before it too, and always_inline goes with the body it stood at. c2r marked both definitions by the one name with the later one's
    answers, so that the text had the file's function twice, and as `cast` asks for the address it returns to, the two entries were one name too, which rustc refused. The header's body here would hand the pattern itself back and shout where the pattern is too small: nobody comes to it.
-   Judged with object-inline-twin.main.c. Arbace's own, EPL-1.0. */
+   Judged with object-inline-twin.main.c. Arbace's own. */
 /* c2r-flags: -O2 */
 /* c2r-gcc-object */
 /* c2r-mutant: inline-marked */

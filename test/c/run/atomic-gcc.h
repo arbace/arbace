@@ -1,4 +1,4 @@
-/* atomic-gcc.c's header (Arbace's own, EPL-1.0): static inline wrappers over gcc's __atomic builtins in the shapes of
+/* atomic-gcc.c's header (Arbace's own): static inline wrappers over gcc's __atomic builtins in the shapes of
    CPython 3.14's Include/cpython/pyatomic_gcc.h (a const-qualified pointer for the loads, the generic __atomic_load and
    __atomic_store for float and double, compare-exchange through the expected value's address, pointer-sized objects) */
 static inline int add_int(int *obj, int value) { return __atomic_fetch_add(obj, value, __ATOMIC_SEQ_CST); }

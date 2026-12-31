@@ -988,6 +988,12 @@ between them is exact and keeps aliasing (a slice keeps its array, a pointer its
 | interfaces | `R`: the content (§5.3) | `any`, or the compiled interface type | by the content: `nil`, a Java object itself, a Go scalar or string converted as its type, else a Go value | `nil`; a Java object as itself; Arbace's `Long`, `Double`, `Boolean`, `String`, `Character` as Go's `int`, `float64`, `bool`, `string`, `rune` for `any` (G10); for another interface, a value implementing it |
 | `unsafe.Pointer` | `R` | the type | a Go value | a Go value |
 
+Bytes that are not text don't pass through `string` (quick-start-0101, 2026-12-31): a Go string holds bytes, a Java String UTF-16
+code units, and the conversion decodes, so a result `(conv string (lit (slice byte) 0xff))` reaches Arbace as U+FFFD, and `"\u00ff"`
+given to a `string` parameter is two bytes, 0xc3 and 0xbf. A function that gives or takes bytes says `(slice byte)`: the result is a
+seq of 0 to 255 (`(vec (B))` is `[255]`) and `(byte-array (B))` a Java `byte[]`, which a `(slice byte)` parameter takes as it is
+(S34); `(String. (byte-array (B)) "ISO-8859-1")` is one char a byte.
+
 "A Go value" is the value itself handed to Arbace as an `any` that is not a Java object, which
 jrt gives the class `arbace.lang.GoValue` (§5.5). Go values keep their identity in Arbace and go
 back to Go unchanged.

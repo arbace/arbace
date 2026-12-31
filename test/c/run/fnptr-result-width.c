@@ -1,7 +1,7 @@
 /* ci-run verdict: exit 0. A call through a function pointer reads the result at the pointer's return type (LLS21 (a), abi-punning): a function
    that returns unsigned called as int (*)(), as qsort's comparator is, is read as the same register, so -1 stays -1 and
    sorts first; likewise a long returned and read as int, and an int read as unsigned char. gcc -O0 reads eax. Checks itself: a
-   value other than C's on this ABI returns 1. Arbace's own, EPL-1.0. */
+   value other than C's on this ABI returns 1. Arbace's own. */
 #include <stdio.h>
 #include <stdlib.h>
 static unsigned cmp_u(const void *a, const void *b) { int x = *(const int *)a, y = *(const int *)b; return (unsigned)(x < y ? -1 : x > y); }

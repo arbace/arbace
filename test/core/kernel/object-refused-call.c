@@ -1,4 +1,4 @@
-/* What c2r refuses by name of calls, function pointers and builtins, a line a reason: each stays met (doc/core/SPEC.md §15.63). Arbace's own, EPL-1.0. */
+/* What c2r refuses by name of calls, function pointers and builtins, a line a reason: each stays met (doc/core/SPEC.md §15.63). Arbace's own. */
 /* c2r-refused: a call through a pointer with another number of arguments */
 /* c2r-refused: main called */
 /* c2r-refused: a structure assigned at a computed place, a held call's argument */

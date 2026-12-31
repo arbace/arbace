@@ -1,7 +1,7 @@
 /* A statement expression with a label of its own that stands inside a block, an if's, an else's, two deep, jumped to from beside it (doc/core/SPEC.md
    §15.75): the block is brought out, the jump leaves a labelled block. No dispatch loop reaches a statement expression: refused before. The task is this
    file's own, the counting of a purse: coins are rolled, weighed, sorted into heaps, and a bent or an odd one goes on in the middle of a block. Judged
-   against gcc's object of this file, linked with object-goto-into.main.c. Arbace's own, EPL-1.0. */
+   against gcc's object of this file, linked with object-goto-into.main.c. Arbace's own. */
 /* c2r-text: 'go_bent: { */
 /* c2r-no-text: loop { */
 /* c2r-mutant: label-into */

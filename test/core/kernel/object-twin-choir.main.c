@@ -1,4 +1,4 @@
-// object-twin-choir.c's harness, with the other unit's choir_lent. Arbace's own, EPL-1.0.
+// object-twin-choir.c's harness, with the other unit's choir_lent. Arbace's own.
 #include <stdio.h>
 struct choir { long hall; int voice[]; };
 static _Alignas(16) char stage[512];

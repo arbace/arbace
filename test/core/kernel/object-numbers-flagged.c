@@ -1,5 +1,5 @@
 /* A condition kept in a flag and asked further down (doc/core/SPEC.md §15.55): where the flag is set the basket holds 9 at most, less than the 12 that go in, so __builtin_constant_p of the comparison is 1 for
-   gcc 15.2, which keeps the call (-O1, -O2, -Os). The mutant does not look at what the flag was made from and leaves the call out without a word. Arbace's own, EPL-1.0. */
+   gcc 15.2, which keeps the call (-O1, -O2, -Os). The mutant does not look at what the flag was made from and leaves the call out without a word. Arbace's own. */
 /* c2r-flags: -fno-strict-overflow */
 /* c2r-refused: packed: an assertion c2r cannot decide */
 /* c2r-gcc-refuses: call to 'past' declared with attribute error: past the end */

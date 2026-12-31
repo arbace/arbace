@@ -1,6 +1,6 @@
 /* The bytes behind an address that a function gives back (doc/core/SPEC.md §15.56): those behind the address it was given, whether gcc inlines the function, and so knows them, or not; of two
    that it may give, the more. c2r had none, so a check of a length known only when the program runs was not made.
-   Judged with object-bytes-given.main.c. Arbace's own, EPL-1.0. */
+   Judged with object-bytes-given.main.c. Arbace's own. */
 /* c2r-mutant: os-given */
 #define ALWAYS static inline __attribute__((__always_inline__))
 struct parcel { int weight; char label[12]; char owner[6]; int stamp; };

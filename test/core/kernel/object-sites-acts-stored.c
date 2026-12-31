@@ -1,5 +1,5 @@
 /* object-sites-acts-never.c's control (doc/core/SPEC.md §15.55): the arm that the text never comes to calls a function that counts, writes or asks another unit, and gcc comes there where it knows the number: in `tallied` it does (15.2, -O2), and `tally` is another. The call of `past` is made by neither, but
-   what the condition does is another run: each is left to C by name. Arbace's own, EPL-1.0. */
+   what the condition does is another run: each is left to C by name. Arbace's own. */
 /* c2r-refused: tallied: an assertion c2r cannot decide: the condition of the call of past does something by an answer of __builtin_constant_p */
 /* c2r-refused: written: an assertion c2r cannot decide: the condition of the call of past does something by an answer of __builtin_constant_p */
 /* c2r-refused: asked: an assertion c2r cannot decide: the condition of the call of past does something by an answer of __builtin_constant_p */

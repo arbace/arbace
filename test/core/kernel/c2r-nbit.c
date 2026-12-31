@@ -2,7 +2,7 @@
    width, so an operation of one and a narrower operand, or of two, is computed at the greater width. Every line is gcc 15.2's.
    An operation on the result of another where its type shows, `(s.b - 3) * 2`, `~s.b`, one after a comma, in a statement expression
    or in an arm of ?:, `case -1` of an unsigned field: c2r-nbit-nested.c. The last lines are repr/rust's: a cast at the right end of the left operand of < and <<, which rustc reads as
-   the start of generic arguments. Control nbit-wide. Arbace's own, EPL-1.0.
+   the start of generic arguments. Control nbit-wide. Arbace's own.
    c2r-run: equal */
 #include <stdio.h>
 typedef unsigned long long U; typedef long long S;

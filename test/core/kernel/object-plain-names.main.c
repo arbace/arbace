@@ -1,4 +1,4 @@
-/* object-plain-names.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-plain-names.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 int state(int), run(int), hooked(int), turn(int), kept(int), alone(int), lent(int); void set_hook(int);
 int main(void) {

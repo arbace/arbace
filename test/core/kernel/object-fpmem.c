@@ -1,7 +1,7 @@
 /* kernel-survey-1-1226 (doc/c/SPEC.md §9.1; doc/core/SPEC.md §15.59): floating objects that only memory holds in a unit without SSE's and x87's registers, as
    the kernel's options have it: gcc computes nothing with them, and refuses one alone where a register would hold it. Static ones with a
    constant for a value, an extern one, their address, their size, and the memory operands of asm statements that use the x87 by themselves.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-flags: -mno-sse -mno-mmx -mno-sse2 -mno-3dnow -mno-avx -mno-sse4a -mno-80387 */
 /* c2r-mutant: fp-place */
 typedef unsigned long u64;

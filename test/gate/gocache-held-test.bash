@@ -5,7 +5,7 @@
 #      process runs, a build's trim and the gate's prune both leave it alone; once the build ended both would trim it;
 #   2. a bin/seed --build is seen by caches_go_busy, whatever its checkout;
 #   3. a fresh clone's first command removes nothing from a cache outside the checkout, and says so when the disk is short; one
-#      inside it is trimmed; the gate's rule still holds the user's.
+#      inside it is trimmed; the gate's rule holds the user's only where git config arbace.trimUserGoCache says so.
 # On made-up checkouts, a stub for go and made-up caches under TMPDIR (some MB, left there), never Go's own; ARBACE_GOCACHE_TRIM_DRY=1
 # and the prune's --dry-run throughout: nothing is removed even by a tree that fails.
 # Usage: test/gate/gocache-held-test.bash   (seconds)
@@ -63,8 +63,13 @@ beside -e 1; beside --build; beside --build-tests; beside --build-java; beside -
 trim "$own" > "$t/trim.after"; prune "$own" > "$t/prune.after"
 grep -q 'would remove 4 entries' "$t/trim.after" && ok "no build: a build's trim takes the 4 over the cap" || bad "no build, a build's trim: $(cat "$t/trim.after")"
 grep -q 'would remove 4 entries' "$t/prune.after" && ok "no build: the gate's prune does too" || bad "no build, the gate's prune: $(cat "$t/prune.after")"
-prune "$user" > "$t/prune.user"
-grep -q 'would remove 4 entries' "$t/prune.user" && ok "the gate's rule holds the user's cache as before" || bad "the gate's prune of the user's cache: $(cat "$t/prune.user")"
+# (prune asks git config of $here: the made-up clone's is asked here)
+prune_at() { GOCACHE=$1 GATE_CACHES=$t/table.edn bash -c 'root=$1 logs=$2; . "$3/bin/lib/gate-cache.bash"; . "$3/bin/lib/gate-run.bash"; caches_prune --dry-run cheap' x "$r" "$t" "$r" 2>&1; }
+prune_at "$user" > "$t/prune.user"
+! grep -q 'would remove [1-9]' "$t/prune.user" && grep -qF "$user left alone: not Arbace's own" "$t/prune.user" && ok "a clone's gate removes nothing from the user's cache" || bad "the gate's prune of the user's cache: $(cat "$t/prune.user")"
+git -C "$r" config arbace.trimUserGoCache true
+prune_at "$user" > "$t/prune.user"
+grep -q 'would remove 4 entries' "$t/prune.user" && ok "... and trims it where git config arbace.trimUserGoCache says so" || bad "the gate's prune, asked for: $(cat "$t/prune.user")"
 
 # ---- 2. bin/seed by its name
 unset GATE_CACHES_GO_BUSY

@@ -1,6 +1,6 @@
 /* A member of a local structure that a function of the unit fills with a number gcc knows (doc/core/SPEC.md §15.55), beside object-sites-members.c. gcc sees the 40 and makes the call of
    too_high (15.2, -O1 and -O2) where the member is written through a pointer to it (`into`) or by a cast that takes const away (`forced`), and where of two callers one has it
-   so (`both`). Stores that c2r cannot follow are in object-sites-part-lent.c. Refused by name. Arbace's own, EPL-1.0. */
+   so (`both`). Stores that c2r cannot follow are in object-sites-part-lent.c. Refused by name. Arbace's own. */
 /* c2r-refused: into: an assertion c2r cannot decide */
 /* c2r-refused: forced: an assertion c2r cannot decide */
 /* c2r-refused: level: an assertion c2r cannot decide */

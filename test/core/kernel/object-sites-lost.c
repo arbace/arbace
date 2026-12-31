@@ -1,6 +1,6 @@
 /* A number that gcc knows beside one the running program writes (doc/core/SPEC.md §15.55): the running one may be anything, so a condition that reads it is not
    decided by the known one. gcc 16.2 makes each call here, at -O1 and -O2; c2r took the known number for the only one and dropped them without a word.
-   Refused by name. The mutant takes it so again. Arbace's own, EPL-1.0. */
+   Refused by name. The mutant takes it so again. Arbace's own. */
 /* c2r-refused: one: an assertion c2r cannot decide: the call of past under a condition that asks __builtin_constant_p, where gcc inlines strict */
 /* c2r-refused: two: an assertion c2r cannot decide: the call of past under a condition that asks __builtin_constant_p, where gcc inlines few */
 /* c2r-refused: twice: an assertion c2r cannot decide */

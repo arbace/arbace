@@ -30,6 +30,7 @@
 ;; The context
 
 (def ^:dynamic *cx* nil)
+(def ^:dynamic *no-vm* "nil, or {RECORD DEPTH}, one unit's: the records vm-type? found not variably modified, and from which depth it looked." nil)
 (def ^:dynamic *line* 0)
 ;; queue 838's fix round: the name the declarator being parsed declares (an object's, a member's, a typedef's, a
 ;; parameter's, a function's), for grokdeclarator's messages that name it (gcc 15.2's c-decl.cc:7339-7344); nil in a
@@ -307,7 +308,7 @@
   "long double's bytes: the reading's own word, which says 16 for every caller, but for a machine that has it smaller."
   [] (let [n (long (tgt/target :ldouble-size))] (if (= 16 n) (long (or (cx :ldouble-size) 16)) n)))
 
-(declare size-of align-of complete-record! vla? var-size? vm-type? pv-of vm-recover)
+(declare size-of align-of complete-record! vla? var-size? vm-type? some-vm! pv-of vm-recover)
 
 (defn- bitint-size [n] (cond (<= n 8) 1 (<= n 16) 2 (<= n 32) 4 (<= n 64) 8 :else (let [l (long (tgt/target :bitint-limb))] (* (quot l 8) (quot (+ (long n) (dec l)) l)))))
 
@@ -642,6 +643,7 @@
           (or (vm-type? a) (vm-type? b)) (reduce qual (unq b) (quals a))
           ;; its layout is a's: a member's composite has the member's size and alignment
           :else (let [n (HashMap. ra) made (cons [ra rb n] made)]
+                  (some-vm!)
                   (.put n :members (mapv (fn [x y] (assoc x :t (merge-types (:t x) (:t y) made))) (.get ra :members) (.get rb :members)))
                   (assoc a :rec n))))
       ;; an enumeration's integer type and it
@@ -908,6 +910,8 @@
 ;; ---------------------------------------------------------------------------------------------
 ;; Attributes: GNU's packed and aligned, C23's gnu::
 
+(defn- bare-name "An attribute's name without the underscores before and behind it." [^String n] (if (str/includes? n "__") (str/replace n #"^__|__$" "") n))
+
 (defn- attr-items-raw
   "The attributes of a metadata vector as written, each [name args parens ns gnu] (GNU's (__attribute__ a ...) spread): `parens`
   when the attribute is written with an argument list (even an empty one), `ns` its prefix, `gnu` for the GNU spelling. Every
@@ -915,16 +919,18 @@
   is attr-items'."
   ([v] (attr-items-raw v false))
   ([v gnu]
+   ;; (most declarations have none: nothing is gone through for them)
+   (if (empty? v) ()
    (mapcat (fn [a]
              (cond
                (and (seq? a) (= '__attribute__ (first a))) (attr-items-raw (rest a) true)
                ;; another vendor's attribute's arguments are balanced tokens, not expressions
-               (vector? a) [[(let [n (first a)] (if (symbol? n) (str/replace (name n) #"^__|__$" "") (str n)))
+               (vector? a) [[(let [n (first a)] (if (symbol? n) (bare-name (name n)) (str n)))
                              (let [n (first a)] (if (and (symbol? n) (namespace n) (not (#{"gnu" "__gnu__"} (namespace n)))) [] (vec (rest a))))
                              true (let [n (first a)] (when (symbol? n) (namespace n))) gnu (meta a)]]
-               (symbol? a) [[(str/replace (name a) #"^__|__$" "") [] false (namespace a) gnu nil]]
+               (symbol? a) [[(bare-name (name a)) [] false (namespace a) gnu nil]]
                :else []))
-           v)))
+           v))))
 
 (def ^:private std-attr-names
   "C23's own attributes (6.7.13.1), written without a prefix (each also as __name__, its name read without the underscores)"
@@ -940,12 +946,13 @@
   mode and the rest."
   ([v] (attr-items v false))
   ([v gnu]
+   (if (empty? v) ()
    (keep (fn [[n _ _ ns g :as it]]
            (cond g it
                  (#{"gnu" "__gnu__"} ns) (assoc it 3 "gnu")
                  (and (nil? ns) (contains? std-attr-names n)) it
                  :else nil))
-         (attr-items-raw v gnu))))
+         (attr-items-raw v gnu)))))
 
 ;; queue 873: an attribute after a declarator's `(` (:c/paren-attrs on the type's form there, a function's on its name too) is the
 ;; type's in that place (gcc's manual, "Attribute Syntax": the attribute specifier list is put on the type the nested declarator is
@@ -1010,13 +1017,14 @@
                   out)
                 out)))))
 
-(defn- attrs-of [m & ks]
-  (mapcat #(if (= % :c/attrs)
-             (concat (attr-items (:c/attrs m))
-                     (when (or (:c/paren-attrs m) (:tag m) (:c/ret-type m))
-                       (remove (fn [a] (contains? paren-type-attrs (first a))) (attr-items (paren-decl-attrs m)))))
-             (attr-items (get m %)))
-          ks))
+(defn- attrs-of "The attributes (attr-items) of the metadata M under each of KS." [m & ks]
+  (or (seq (reduce (fn [out k]
+                     (let [xs (get m k) out (if xs (into out (attr-items xs)) out)]
+                       (if (and (= k :c/attrs) (or (:c/paren-attrs m) (:tag m) (:c/ret-type m)))
+                         (into out (remove (fn [a] (contains? paren-type-attrs (first a)))) (attr-items (paren-decl-attrs m)))
+                         out)))
+                   [] ks))
+      ()))
 
 (def ^:private all-attr-keys [:c/attrs :c/decl-attrs :c/after-attrs :c/list-attrs :c/decl-end-attrs :c/def-attrs :c/end-attrs :c/gnu-attrs])
 
@@ -1477,6 +1485,12 @@
     (close!)
     [@off @al]))
 
+(defn- some-vm!
+  "What vm-type? found of the unit's records is asked again: one of them is variably modified now, or has other members. Nothing else makes a record so that wasn't: when its members
+  are known they are looked at."
+  []
+  (when-let [^IdentityHashMap none *no-vm*] (.clear none)))
+
 (defn- layout!
   "Lays out the record `r`'s members [{:name :t :bits :align :packed}] as gcc 15.2 does on the unit's machine (arbace.c.target). On
   aarch64 an unnamed bit-field aligns its record too: one of a width by its type as a named one, packed and under #pragma pack alike;
@@ -1589,7 +1603,7 @@
     ;; GNU's structures of variable size (CS106): a member of variable size makes the record's size the run time's;
     ;; the builder lays it out again at run time with the members' alignments (member-align: packed, #pragma pack)
     (.put r :var-size (boolean (some #(var-size? (:t %)) members)))
-    (when (some #(vm-type? (:t %)) members) (.put r :vm true))
+    (when (some #(vm-type? (:t %)) members) (.put r :vm true) (some-vm!))
     (.put r :packed packed)
     (.put r :max-align max-align)
     (.put r :complete true)))
@@ -2474,9 +2488,13 @@
      :array (boolean (or (:vla t) (vm-type? (:of t) depth)))
      :ptr (vm-type? (:to t) depth)
      :fn (vm-type? (:ret t) depth) ; a function returning a variably modified type (gcc's variably_modified_type_p)
-     (:struct :union) (or (boolean (.get ^HashMap (:rec t) :vm))
-                          (and (< (long depth) 3)
-                           (boolean (some #(vm-type? (:t %) (inc (long depth))) (.get ^HashMap (:rec t) :members)))))
+     (:struct :union) (let [^HashMap r (:rec t) ^IdentityHashMap none *no-vm* d (when none (.get none r))]
+                        (cond
+                          (.get r :vm) true
+                          ;; (looked at before, as far down or farther)
+                          (or (>= (long depth) 3) (and d (<= (long d) (long depth)))) false
+                          (some #(vm-type? (:t %) (inc (long depth))) (.get r :members)) true
+                          :else (do (when none (.put none r depth)) false)))
      false)))
 
 (defn- vm-recover
@@ -2612,6 +2630,10 @@
 ;; enum-consts, a planted fault (CI_FAULT ci's, CGO_FAULT and C2R_FAULT the core's roads'): before C23 an enumeration's constants that int
 ;; holds stay int beside one it does not (kread-1226)
 (def ^:private enum-consts-fault? (boolean (some #(= "enum-consts" (System/getenv %)) ["CI_FAULT" "CGO_FAULT" "C2R_FAULT"])))
+
+(def ^:dynamic *alone-kept*
+  "alone-kept, a planted fault (CI_FAULT, CGO_FAULT, C2R_FAULT; native-obj's --mutant): a constant `a ?: b` keeps the value a has at its own type (common-type-1231)."
+  (boolean (some #(= "alone-kept" (System/getenv %)) ["CI_FAULT" "CGO_FAULT" "C2R_FAULT"])))
 
 (defn- enum-type-of
   "gcc's compatible type of an enumerated type from its values (§12.3). Wider than int: gcc 15.2's c-decl.cc finish_enum
@@ -6894,9 +6916,10 @@
                 (let [a (scalar-wanted! (ex (first args))) b (ex (second args)) av (const-truth a)
                       t (cond-type a b)
                       ch (when (some? av) (if av a b))]
-                  (emit! (if (and ch (or (:ld ch) (wide-formats (:k (unq t)))))
-                           (let [[v ld] (conv-res ch t)] (res t :v v :ld ld))
-                           (res t :v (when ch (:v ch)))))))
+                  ;; (the chosen operand's value at the type of both, as with three operands: `(-5) ?: 4u` is 4294967291)
+                  (emit! (if (and *alone-kept* (not (and ch (or (:ld ch) (wide-formats (:k (unq t)))))))
+                           (res t :v (when ch (:v ch)))
+                           (let [[v ld] (when ch (conv-res ch (eval-type t)))] (res t :v v :ld ld))))))
             comma (let [rs (mapv ex args) l (peek rs) _ (run! undefined-value! (pop rs))
                         all (every? #(some? (:v %)) rs)]
                     ;; cc gives a comma the value of its last operand when that is constant (:av); item 383's fix-up (decision
@@ -8857,6 +8880,8 @@
           (continue break) (do (cond (= h 'continue) (when-not *in-loop* (err! "continue statement not within a loop"))
                                      (not (or *in-loop* *in-switch*)) (err! "break statement not within loop or switch"))
                                (when (seq args)
+                                 ;; (what is made of the unit leaves the innermost loop or switch, whatever the name)
+                                 (unsupported! (str "`" (name h) " " (name (first args)) "`, a loop left by its name"))
                                  (pedwarn-c2y! (str "ISO C does not support '" (name h) "' statement with an identifier operand before C2Y")))
                                nil)
           label (do (when-let [^HashMap ls (cx :labels)] (.put ls (first args) [*vm-scope* *sx-scope*])) nil)
@@ -9031,7 +9056,7 @@
                  :places (:places rd) :line-map (:line-map rd) :file-name (second (:file-form rd))
                  :results (when results (IdentityHashMap.)))
         items (ArrayList.)]
-    (binding [*cx* c]
+    (binding [*cx* c *no-vm* (IdentityHashMap.)]
       (when *rec-order* (.clear *rec-order*))
       (when *enums* (.clear *enums*))
       (push-scope!)

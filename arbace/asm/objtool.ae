@@ -19,7 +19,8 @@
 
 ;; ARBACE_OBJTOOL_FAULT, a rule left out by its name (a file of test/asm/objtool-refused/ each): lost, a branch no instruction decoded is; by-place, a
 ;; branch to a local thunk no relocation names; key, a static call's key of two symbols; prefix, a static call with a prefix; unread, a function
-;; named in bytes that are no instruction; module, a module's static call without its key; skylake, the calls' table alone; bare, a branch that goes through no thunk
+;; named in bytes that are no instruction; module, a module's static call without its key; skylake, the calls' table alone; bare, a branch that goes through no thunk; unmarked, a pointer to a
+;; place without endbr64; unmarked-own, one that a lea has by the assembler's distance alone
 (def ^:dynamic *fault* (System/getenv "ARBACE_OBJTOOL_FAULT"))
 
 (def ^:private SHN_XINDEX 0xffff)
@@ -113,16 +114,16 @@
                  (let [r (rs (- to 4)) d (:imm (first (:mi i)))]
                    (conj! out {:at off :size n :jump (= kind :jump) :cond (str/starts-with? inst "JCC") :sym (:sym r)
                                :to (if r [(:sym r) (+ 4 (long (:addend r)))] [nil (+ to (long (if (number? d) d 0)))])})))
-               (reduce (fn [refs r] (conj! (if (and (< (- off bad) 16) (PC-relative (:type r)) (not= *fault* "unread")) (conj! refs [(:sym r) (+ 4 (long (:addend r)))]) refs) [(:sym r) (+ (long (:addend r)) (if (PC-relative (:type r)) (- to (long (:offset r))) 0))])) refs named)
-               (if (#{"RIP" "EIP"} (:reg base)) (conj! own (+ to (long (:imm disp)))) own)
+               (reduce (fn [refs r] (conj! (if (and (< (- off bad) 16) (PC-relative (:type r)) (not= *fault* "unread")) (conj! refs [(:sym r) (+ 4 (long (:addend r)))]) refs) [(:sym r) (+ (long (:addend r)) (if (PC-relative (:type r)) (- to (long (:offset r))) 0)) off])) refs named)
+               (if (#{"RIP" "EIP"} (:reg base)) (conj! own [(+ to (long (:imm disp))) off]) own)
                (if-let [k (bare-kinds inst)] (conj! bare [off k]) bare)
                bad)))))
 
 (defn- code-of
   "What the passes ask of the section of code `s`, decoded from its start to its end: {:branches [{:at OFFSET :size N :jump BOOLEAN
-  :cond BOOLEAN :sym KEY-OR-NIL :to [KEY-OR-NIL PLACE]}] :refs [[KEY PLACE]] :own [PLACE] :lost [RELOCATION]}: the direct branches, :sym their
+  :cond BOOLEAN :sym KEY-OR-NIL :to [KEY-OR-NIL PLACE]}] :refs [[KEY PLACE AT]] :own [[PLACE AT]] :lost [RELOCATION]}: the direct branches, :sym their
   relocation's symbol, :to where they go, from it or in the section; the places other instructions than calls and jumps name, from the symbol (after bytes that
-  are no instruction both places they can mean); the relocations that stand as a call's or a jump's and are in none decoded; and those in the section itself a 64-bit lea names without a relocation (the assembler knew
+  are no instruction both places they can mean), AT the instruction's own place (none of the other of those two); the relocations that stand as a call's or a jump's and are in none decoded; and those in the section itself a 64-bit lea names without a relocation (the assembler knew
   the distance; the tool takes no other such instruction's). :bare [[OFFSET OPTION]]: the branches of bare-kinds. A long section is read in parts at once, cut at places of `starts` (its functions', in order), and from its start to
   its end again unless each part ends where the next begins, and in instructions."
   [s starts]
@@ -141,7 +142,7 @@
 (def ^:private called "What the tables of single branches and noinstr ask for." #"__SCT__|__x86_indirect_|__x86_return_thunk|__sanitizer_cov_")
 
 (defn- decoded
-  "The object's sections of code as code-of reads them: {:branches [...] :refs [...] :own [[SECTION PLACE]] :bare [[SECTION PLACE OPTION]]}, in order, each branch with
+  "The object's sections of code as code-of reads them: {:branches [...] :refs [[KEY PLACE SECTION AT]] :own [[SECTION PLACE AT]] :bare [[SECTION PLACE OPTION]]}, in order, each branch with
   its :section and its symbol's :name (\"\" for none). Unless `whole?`, a section no relocation of which names one of `called` is left out. Refused: a branch to one of
   `called` that is in no instruction decoded, or that names a local one by its place alone; it would be in no table."
   [obj whole?]
@@ -159,8 +160,8 @@
       (doseq [[i c] cs b (:branches c) :when (= "" (or (names (:sym b)) "")) :let [n (near (where i (:to b)))] :when n]
         (refuse :by-place (str "a branch to the local " n " at " (named i (:at b)) ", which no relocation names"))))
     {:branches (vec (for [[i c] cs b (:branches c)] (assoc b :section i :name (or (names (:sym b)) ""))))
-     :refs (vec (mapcat (comp :refs second) cs))
-     :own (vec (for [[i c] cs o (:own c)] [i o]))
+     :refs (vec (for [[i c] cs [k place at] (:refs c)] [k place i at]))
+     :own (vec (for [[i c] cs [o at] (:own c)] [i o at]))
      :bare (vec (for [[i c] cs [at k] (:bare c)] [i at k]))}))
 
 (defn- has-section? [obj nm] (some #(= nm (:name %)) (:sections obj)))
@@ -257,24 +258,50 @@
 
 (def ^:private not-taken
   "The sections whose places are not addresses taken of a function."
-  #{".altinstructions" "__jump_table" "__bug_table" "__ex_table" "__patchable_function_entries" "__tracepoints" "_kprobe_blacklist" "__mcount_loc"
+  #{".altinstructions" "__jump_table" "__bug_table" "__ex_table" "__patchable_function_entries" "__tracepoints" "_kprobe_blacklist" "_error_injection_whitelist" "__mcount_loc"
     ".orc_unwind_ip" ".retpoline_sites" ".return_sites" ".call_sites" ".kcfi_traps" ".llvm.call-graph-profile" ".static_call_sites" ".ibt_endbr_seal"})
+
+(defn- data-refs
+  "The places in code that the object's data names, but for the sections of not-taken: [[KEY PLACE SECTION AT]], SECTION and AT the word's own."
+  [obj]
+  (for [[i s] (map-indexed vector (:sections obj)) :let [^String n (:name s)]
+        :when (not (or (code? s) (not-taken n) (str/starts-with? n ".debug") (and (str/starts-with? n ".discard") (not= n ".discard.ibt_endbr_noseal"))))
+        r (:relocs s)] [(:sym r) (:addend r) i (:offset r)]))
+
+(defn- endbr-at? "Whether endbr64 stands at the place `o` of the section `i`." [obj i ^long o]
+  (let [s (nth (:sections obj) i) ^bytes d (:data s)]
+    (and (code? s) (<= (+ o 4) (count d)) (= [-13 15 30 -6] (map #(long (aget d (+ o (long %)))) (range 4))))))
 
 (defn ibt-seal
   "`.ibt_endbr_seal`: the places of the functions that begin with endbr64, have a size (the tool leaves the others alone) and whose address nothing in
   the object takes: the object is a whole program's."
   [obj {:keys [refs own]}]
   (let [ys (into {} (map (juxt :key identity)) (:symbols obj))
-        data-refs (for [s (:sections obj) :let [^String n (:name s)]
-                        :when (not (or (code? s) (not-taken n) (str/starts-with? n ".debug") (and (str/starts-with? n ".discard") (not= n ".discard.ibt_endbr_noseal"))))
-                        r (:relocs s)] [(:sym r) (:addend r)])
-        taken (into (set own) (for [[k a] (concat refs data-refs) :let [y (ys k)]] [(:shndx y) (+ (long (:value y)) (long a))]))
-        endbr? (fn [y] (let [i (:shndx y) o (long (:value y))]
-                         (when (number? i)
-                           (let [s (nth (:sections obj) i) ^bytes d (:data s)]
-                             (and (code? s) (<= (+ o 4) (count d)) (= [-13 15 30 -6] (map #(long (aget d (+ o (long %)))) (range 4))))))))
-        at (into (sorted-set) (for [y (:symbols obj) :when (and (= elf/STT_FUNC (:type y)) (pos? (long (:size y))) (endbr? y))] [(:shndx y) (:value y)]))]
+        taken (into (into #{} (map pop) own) (for [[k a] (concat refs (data-refs obj)) :let [y (ys k)]] [(:shndx y) (+ (long (:value y)) (long a))]))
+        at (into (sorted-set) (for [y (:symbols obj) :when (and (= elf/STT_FUNC (:type y)) (pos? (long (:size y))) (number? (:shndx y)) (endbr-at? obj (:shndx y) (:value y)))] [(:shndx y) (:value y)]))]
     (sites-table obj ".ibt_endbr_seal" (for [[i o] at :when (not (taken [i o]))] {:section i :at o}))))
+
+(defn- unmarked
+  "Refuses an object that takes the address of a place in its code where no endbr64 stands: a call by it would stop the program where marks are asked. Not one marked as having none (1), nor
+  one a function has of itself, its .cold part among it, nor one within an instruction (guard-ways-1231; the kernel's tool, asked, says the same and warns)."
+  [obj {:keys [refs own]}]
+  (let [ys (into {} (map (juxt :key identity)) (:symbols obj)) without (annotated obj 1)
+        whole (fn [^String n] (let [i (.indexOf n ".cold")] (if (neg? i) n (subs n 0 i))))
+        fns (into {} (for [[i fs] (group-by :shndx (filter #(and (= elf/STT_FUNC (:type %)) (number? (:shndx %)) (pos? (long (:size %)))) (:symbols obj)))] [i (into (sorted-map) (map (juxt :value identity)) fs)]))
+        in (fn [i o] (when-let [[at y] (when-let [m (fns i)] (first (rsubseq m <= o)))] (when (< (long o) (+ (long at) (long (:size y)))) (whole (:name y)))))
+        ;; (a table may name the number within an instruction, for the kernel to write another there: runtime_ptr_NAME)
+        begins? (fn [i o] (let [from (long (or (when-let [m (fns i)] (first (first (rsubseq m <= o)))) 0)) ^bytes d (:data (nth (:sections obj) i)) to (- (long o) from)
+                                bs (mapv #(bit-and 255 (long (aget d (int %)))) (range from (min (alength d) (+ (long o) 16))))]
+                            (binding [x/*t* (x/table)] (loop [at 0] (if (< at to) (recur (+ at (max 1 (long (:size (d/decode bs at 64)))))) (= at to))))))
+        named (fn [i o] (str (:name (nth (:sections obj) i)) "+" o))
+        places (concat (for [[k a i at] refs :let [y (ys k)] :when at] [(:shndx y) (+ (long (:value y)) (long a)) i at])
+                       (when-not (= *fault* "unmarked-own") (for [[i o at] own] [i o i at]))
+                       (for [[k a i at] (data-refs obj) :let [y (ys k)]] [(:shndx y) (+ (long (:value y)) (long a)) i at]))]
+    (when-let [[i o j at] (first (filter (fn [[i o j at]]
+                                           (and (number? i) (let [s (nth (:sections obj) i)] (and (code? s) (< -1 (long o) (long (:size s))))) (not (endbr-at? obj i o)) (not (without [i o]))
+                                                (let [f (in i o)] (not (and f (= f (in j at))))) (begins? i o)))
+                                         places))]
+      (refuse :unmarked (str "the address of " (named i o) ", where no endbr64 stands, is taken at " (named j at))))))
 
 (defn- noinstr
   "Refuses an object with a call a coverage compiler put into it: the tool makes no-ops of those in code that must not be instrumented."
@@ -398,7 +425,7 @@
 
 (defn run
   "The bytes of the object `b` after the passes the options `names` ask for; `b` itself when they add nothing. \"--module\" among them says it is a module's, \"--link\" that it is all of a
-  program or a module, \"--refuse-bare\" that --retpoline and --rethunk refuse a branch that goes through no thunk. What is written is read again, and refused when anything that was there is not
+  program or a module, \"--refuse-bare\" that --retpoline and --rethunk refuse a branch that goes through no thunk, and --ibt an address taken of a place without endbr64. What is written is read again, and refused when anything that was there is not
   as it was."
   ^bytes [names ^bytes b]
   (let [was (object-of b) asked (set names) pad (some pad-of names)
@@ -413,6 +440,7 @@
         pads (when pad (pads-of jumped pad)) code (assoc code :pads pads :pad pad)
         now (binding [*module* (boolean (asked "--module"))]
               (when (and (asked "--refuse-bare") (not= *fault* "bare")) (bare jumped code asked))
+              (when (and (asked "--refuse-bare") (asked "--ibt") (not= *fault* "unmarked")) (unmarked jumped code))
               (reduce (fn [o [n f]] (if (asked n) (f o code) o)) jumped passes))
         now (if (seq pads) (prefix now pads pad) now)]
     (if (identical? was now)

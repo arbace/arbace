@@ -1,4 +1,4 @@
-/* The harness of object-asm-goto.c: every way taken, the keys' branches turned by their entries. Arbace's own, EPL-1.0. */
+/* The harness of object-asm-goto.c: every way taken, the keys' branches turned by their entries. Arbace's own. */
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>

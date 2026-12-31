@@ -5,7 +5,7 @@
    declaration, linked by symbol. The kernel's static asm helpers read file-scope statics so. Its harness:
    c2r-tu-shim-static.main.c. ci prints `3.000 7.000 9.000 7.000 3`.
    c2r-run: equal
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 static double tu_cal = 9.0;
 static int tu_root_calls;
 static double tu_table[2] __attribute__((aligned(16))) = { 4.0, 25.0 };

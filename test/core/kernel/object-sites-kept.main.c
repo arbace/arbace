@@ -1,4 +1,4 @@
-/* object-sites-kept.c's harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-sites-kept.c's harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 int either(int), least(unsigned long), asked(int);
 int ask(void) { return 11; }

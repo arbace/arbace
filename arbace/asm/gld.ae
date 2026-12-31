@@ -14,7 +14,7 @@
   A loaded section no statement names, an orphan, goes behind the usual one of its kind (with-orphans). i386's objects are linked too, static and shared (korc-1226).
 
   What it doesn't know ends the link by name (ex-info, :gld/refused), with no output: an option, an orphan where the script has no usual section of its kind,
-  common symbols, thread-local storage, a relocation outside the machine's plain ones."
+  common symbols, thread-local storage but in an x86-64 program by a script with a PT_TLS (its references by local-exec or initial-exec alone), a relocation outside the machine's plain ones."
   (:require [arbace.asm.ar :as ar]
             [arbace.asm.dyn :as dyn]
             [arbace.asm.elf :as elf]
@@ -29,11 +29,13 @@
 (defn hex [v] (str "0x" (Long/toHexString (long v))))
 
 (def ^:private SHT_NOTE 7)
+(def ^:private SHT_INIT_ARRAY 14)
+(def ^:private SHT_FINI_ARRAY 15)
 (def ^:private SHF_LINK_ORDER 0x80) (def ^:private SHF_COMPRESSED 0x800) (def ^:private SHF_EXCLUDE 0x80000000)
 (def ^:private MS (bit-or elf/SHF_MERGE elf/SHF_STRINGS))
 (def ^:private SHT_HASH 5) (def ^:private SHT_DYNAMIC 6) (def ^:private SHT_DYNSYM 11)
 (def ^:private SHT_GNU_HASH 0x6ffffff6) (def ^:private SHT_GNU_verdef 0x6ffffffd) (def ^:private SHT_GNU_versym 0x6fffffff)
-(def ^:private PT_LOAD 1) (def ^:private PT_NOTE 4) (def ^:private PT_GNU_STACK 0x6474e551)
+(def ^:private PT_TLS 7) (def ^:private PT_LOAD 1) (def ^:private PT_NOTE 4) (def ^:private PT_GNU_STACK 0x6474e551)
 
 (defn u "The number of N bytes at AT." ^long [^bytes b ^long at ^long n] (loop [i (dec n) v 0] (if (neg? i) v (recur (dec i) (bit-or (bit-shift-left v 8) (bit-and (long (aget b (+ at i))) 0xff))))))
 (defn on? [^long flags ^long bit] (not (zero? (bit-and flags bit))))
@@ -50,7 +52,7 @@
 
 ;; the machines: the relocations' sizes, and those relative to their own place
 (def ^:private machines
-  {:x86-64 {:class 64 :em 62 :format "elf64-x86-64" :name "an x86-64 ELF64 object" :sizes {1 8, 2 4, 4 4, 10 4, 11 4, 24 8} :pc #{2 4 24} :names elf/reloc-names}
+  {:x86-64 {:class 64 :em 62 :format "elf64-x86-64" :name "an x86-64 ELF64 object" :sizes {1 8, 2 4, 4 4, 10 4, 11 4, 17 8, 18 8, 21 4, 22 4, 23 4, 24 8, 42 4} :pc #{2 4 24 42} :names elf/reloc-names}
    :i386 {:class 32 :em 3 :format "elf32-i386" :name "an i386 ELF32 object" :sizes {1 4, 2 4, 4 4, 9 4, 10 4, 20 2, 21 2, 22 1, 23 1} :pc #{2 4 10 21 23} :names elf/reloc-names-386}
    ;; (what is AArch64's own is asked of arbace.asm.gld-arm64)
    :aarch64 (assoc arm/machine :sizes (into {} (map (fn [[t r]] [t (:size r)])) arm/relocations) :names (into {} (map (fn [[t r]] [t (:name r)])) arm/relocations))})
@@ -161,8 +163,8 @@
 
 (defn- section-inputs
   "Each file's sections that a script can name, in the files' and the sections' order: [{:id :file :sec :name :size :align :flags :type
-  :entsize :data :relocs}]; a build ID's note stands last among the first file's."
-  [files build-id-size strip-debug]
+  :entsize :data :relocs}]; THREADS: thread-local ones too; a build ID's note stands last among the first file's."
+  [files build-id-size strip-debug threads]
   (let [out (java.util.ArrayList.)
         add! (fn [m] (.add out (assoc m :id (.size out))))]
     (doseq [f files]
@@ -171,8 +173,8 @@
               :when (not (or (and (= ".note.GNU-stack" (:name s)) (zero? (long (:size s)))) ; what it says, it says by being there
                          (contains? #{elf/SHT_NULL elf/SHT_SYMTAB elf/SHT_STRTAB elf/SHT_RELA elf/SHT_REL} t) (on? fl SHF_EXCLUDE)
                          (and strip-debug (debug-section? (:name s)) (not (on? fl elf/SHF_ALLOC)))))]
-        (when-not (contains? #{elf/SHT_PROGBITS elf/SHT_NOBITS SHT_NOTE} t) (refuse :section-type (str at ": the section type " t)))
-        (when (on? fl elf/SHF_TLS) (refuse :tls (str at ": thread-local storage")))
+        (when-not (contains? #{elf/SHT_PROGBITS elf/SHT_NOBITS SHT_NOTE SHT_INIT_ARRAY SHT_FINI_ARRAY} t) (refuse :section-type (str at ": the section type " t)))
+        (when (and (on? fl elf/SHF_TLS) (not threads)) (refuse :tls (str at ": thread-local storage")))
         (add! {:file (:idx f) :sec (:index s) :name (:name s) :size (long (:size s)) :align (max 1 (long (:align s))) :flags fl :type t
                :entsize (long (:entsize s)) :data (:data s) :relocs (get (:relocs f) (:index s))}))
       (when (and build-id-size (zero? (long (:idx f))))
@@ -198,6 +200,9 @@
   (and (some? (:made s)) (zero? (long (:size s)))))
 
 (defn- kept-too "The input sections a pattern SP under KEEP keeps, by PICK: those another statement had taken before it, too, or has thrown away (asked of ld)." [pick sp] (pick sp true))
+
+(defn- priority "The number a section of constructors or destructors has at the end of its name NM, by which SORT_BY_INIT_PRIORITY puts it in order (asked of ld)." [nm]
+  (let [[_ _ n] (re-matches #"\.(init_array|fini_array)\.([0-9]{1,9})" nm)] (if n (parse-long n) (refuse :sort (str "SORT_BY_INIT_PRIORITY of " nm ", which ends in no number of a constructor's")))))
 
 (defn- typed-name? "Whether ld says the type of an output section by its name NM, whatever stands in it (asked of it)." [nm]
   (boolean (re-matches #"\.(gnu\.(version|version_[dr]|hash|conflict|liblist)|rela?\..*|relr\.dyn|(pre)?init_array(\..*)?|fini_array(\..*)?|hash|dynsym|dynstr|dynamic|symtab|strtab|shstrtab|stabstr)" nm)))
@@ -227,7 +232,28 @@
 
 (def ^:private got-name "What i386 calls the table of offsets." "_GLOBAL_OFFSET_TABLE_")
 
-(defn- own-way? "Whether the symbol S is one a reference reaches in a way of its own: thread-local, or a function chosen at the start (GNU's STT_GNU_IFUNC, 10)." [s] (contains? #{elf/STT_TLS 10} (:type s)))
+(defn- own-way? "Whether the symbol S is one a reference reaches in a way of its own that isn't built: a function chosen at the start (GNU's STT_GNU_IFUNC, 10), or thread-local but in an output that has
+  them (THREADS)." [s threads] (or (= 10 (:type s)) (and (not threads) (= elf/STT_TLS (:type s)))))
+
+(defn- thread? "Whether FLAGS are of a section of the threads' template." [flags] (on? flags elf/SHF_TLS))
+(defn- thread-zeros? "Whether the attributes A are of an output section each thread has as zeros: it takes no address from what follows it, and a loaded segment nothing for it (asked of ld)." [a]
+  (and (thread? (:flags a)) (= elf/SHT_NOBITS (:type a))))
+(defn- threads-aligned
+  "The attributes ATTRS of the output sections with the first thread-local one aligned as the most aligned of them, for a thread's block is copied and aligned as a whole (asked of ld)."
+  [attrs]
+  (let [is (keep-indexed (fn [i a] (when (thread? (:flags a)) i)) attrs)]
+    (if (empty? is) attrs (assoc-in attrs [(first is) :align] (reduce max 1 (map #(:align (nth attrs %)) is))))))
+(defn- thread-block "The bytes from a thread's pointer back to its block's start, of SIZE bytes aligned to AL: a multiple of that (System V's variant II; asked of ld)." ^long [size al] (long (ls/align-up size al)))
+(defn- thread-reach!
+  "What stands before the word at AT of the file B, a word of the linker's table for the distance of a thread-local from the thread's pointer (R_X86_64_GOTTPOFF), made an instruction with the
+  distance in it, as a program's own object is reached: movq WORD(%rip), %r -> movq $DISTANCE, %r; addq WORD(%rip), %r -> leaq DISTANCE(%r), %r, of rsp and r12 addq $DISTANCE, %r. What the word's place has added to it is dropped (asked of ld)."
+  [^bytes b ^long at what]
+  (let [rex (if (< at 3) 0 (u b (- at 3) 1)) op (if (< at 2) 0 (u b (- at 2) 1)) modrm (u b (dec at) 1) r (bit-and (bit-shift-right modrm 3) 7) far (= rex 0x4c)
+        put (fn [x o m] (put! b (- at 3) x 1) (put! b (- at 2) o 1) (put! b (dec at) m 1))]
+    (when-not (and (contains? #{0x48 0x4c} rex) (contains? #{0x8b 0x03} op) (= 5 (bit-and modrm 0xc7))) (refuse :relocation (str what ": R_X86_64_GOTTPOFF in another instruction than movq or addq")))
+    (cond (= op 0x8b) (put (if far 0x49 0x48) 0xc7 (bit-or 0xc0 r))
+          (= r 4) (put (if far 0x49 0x48) 0x81 (bit-or 0xc0 r))
+          :else (put (if far 0x4d 0x48) 0x8d (bit-or 0x80 (bit-shift-left r 3) r)))))
 
 (defn- joined-type
   "The type of a global symbol that had OLD (0: none) when an object says NEW of it, in a definition that is TAKEN, or in one that isn't or a reference (STATE)."
@@ -241,15 +267,15 @@
 
 (defn resolve-globals
   "NAME -> {:name :state :undef|:defined :weak :file :sym :vis}, in the order first seen."
-  ^java.util.LinkedHashMap [files]
+  ^java.util.LinkedHashMap [files threads]
   (let [t (java.util.LinkedHashMap.)]
     ;; (a local one too: a call of a function chosen at the start goes through a table)
-    (doseq [f files s (rest (:symbols (:o f))) :when (and (= elf/STB_LOCAL (:bind s)) (own-way? s))] (refuse :symbol-type (str (:label f) ": " (:name s) ": the symbol type " (:type s))))
+    (doseq [f files s (rest (:symbols (:o f))) :when (and (= elf/STB_LOCAL (:bind s)) (own-way? s threads))] (refuse :symbol-type (str (:label f) ": " (:name s) ": the symbol type " (:type s))))
     (doseq [f files s (rest (:symbols (:o f))) :when (not= elf/STB_LOCAL (:bind s))]
       (let [n (:name s) at (str (:label f) ": " n)
             _ (when-not (#{elf/STB_GLOBAL elf/STB_WEAK} (:bind s)) (refuse :symbol-binding (str at ": the binding " (:bind s))))
             _ (when (= elf/SHN_COMMON (:shndx s)) (refuse :common (str at ": a common symbol")))
-            _ (when (own-way? s) (refuse :symbol-type (str at ": the symbol type " (:type s))))
+            _ (when (own-way? s threads) (refuse :symbol-type (str at ": the symbol type " (:type s))))
             old (.get t n) weak (= elf/STB_WEAK (:bind s)) v (bit-and (long (:other s)) 3)
             vis (visible (long (:vis old 0)) v)
             state (if (= elf/SHN_UNDEF (:shndx s)) :undef :defined) more (bit-and (long (:other s)) (bit-not 3))
@@ -403,6 +429,7 @@
                                            [:name] (sort-by #(:name (nth isecs %)) ids)
                                            [:align] (sort-by #(- (long (:align (nth isecs %)))) ids)
                                            [:none] ids
+                                           [:init] (let [by (into {} (map (fn [i] (let [nm (:name (nth isecs i))] [i [(priority nm) nm]]))) ids)] (sort-by by ids)) ; (one alone is asked too)
                                            (refuse :sort (str "the sorting " (:sort (first specs)) " of " (:glob (first specs))))))))]
                   (when-let [xs (when-not (every? #(ghost? (nth isecs %)) (filter #(loader-tables (:made (nth isecs %))) ids)) (next (filter loader-tables (distinct (map #(:made (nth isecs %)) ids)))))] (refuse :own-sections (str "one pattern for several of the link's own sections, " (str/join ", " xs) " and another: their order isn't known")))
                   (when-let [s (when (and keep (not= -1 n)) (first (filter #(and (ghost? %) (not (contains? #{".eh_frame" ".got"} (:name %)))) (map #(nth isecs %) ids))))] (refuse :own-sections (str "KEEP of " (:name s) ", which only the link itself has, with nothing in it")))
@@ -550,7 +577,7 @@
 (def RETAIN "SHF_GNU_RETAIN: a section that --gc-sections keeps." 0x200000)
 
 (defn- strange-flags? "Whether FLAGS has one that isn't known here: beyond the gABI's of contents, groups and links, and RETAIN." [flags]
-  (not (zero? (bit-and-not (long flags) (bit-or 7 (long MS) 0x40 (long elf/SHF_GROUP) 0x400 (long SHF_COMPRESSED) (long RETAIN))))))
+  (not (zero? (bit-and-not (long flags) (bit-or 7 (long elf/SHF_TLS) (long MS) 0x40 (long elf/SHF_GROUP) 0x400 (long SHF_COMPRESSED) (long RETAIN))))))
 
 (defn handed-on
   "The flags an output section takes from its inputs IS besides what they all are: RETAIN when the first has it, empty or not; for an INFO one, what the inputs are but for being in memory.
@@ -566,18 +593,21 @@
         {:type (if data? elf/SHT_PROGBITS t) :flags (bit-or (if info 0 (long f)) (if (= :data (first (first (remove #(and (= :in (first %)) (empty? (second %))) (:items m))))) 0 (long elf/SHF_WRITE)) (if (and data? (not info)) (long elf/SHF_ALLOC) 0)) :entsize 0 :align 1
          :hollow (not (or info data?))})
       (let [ts (set (map :type is))
-            keep-bits (bit-or (long elf/SHF_WRITE) (long elf/SHF_ALLOC) (long elf/SHF_EXECINSTR))
+            keep-bits (bit-or (long elf/SHF_WRITE) (long elf/SHF_ALLOC) (long elf/SHF_EXECINSTR) (long elf/SHF_TLS))
             f (long (reduce (fn [a s] (bit-or (long a) (bit-and (long (:flags s)) keep-bits))) 0 is))
+            _ (when (and (some #(thread? (:flags %)) is) (not-every? #(thread? (:flags %)) is)) (refuse :tls (str (:name m) ": thread-local and other sections in one")))
             one? (= 1 (count (set (map (fn [s] [(bit-and (long (:flags s)) (long MS)) (:entsize s)]) is))))
             f0 (first is)]
         {:loaded (boolean (some #(and (on? (:flags %) elf/SHF_ALLOC) (not= elf/SHT_NOBITS (:type %))) is))
          :type (cond (and (= 1 (count ts)) (not (#{elf/SHT_PROGBITS elf/SHT_NOBITS SHT_NOTE} (first ts)))) (first ts)
                      (= ts #{elf/SHT_NOBITS}) (if (or data? info) elf/SHT_PROGBITS elf/SHT_NOBITS)
                      (= ts #{SHT_NOTE}) SHT_NOTE
+                     (some #{SHT_INIT_ARRAY SHT_FINI_ARRAY} ts) (refuse :section-type (str (:name m) ": a list of functions and other contents in one section"))
                      (contains? ts SHT_NOTE) (refuse :mixed-notes (str (:name m) ": notes and other contents in one section"))
                      :else elf/SHT_PROGBITS)
          :flags (bit-or (if info 0 f) (if (and one? (or handed? (not info))) (bit-and (long (:flags f0)) (long MS)) 0) (if handed? (long (handed-on is info f)) 0))
-         :entsize (cond (some #(and (= ".got.plt" (:made %)) (pos? (long (:size %)))) is) 4 one? (entry-size f0) :else 0) ; (i386's words for the loader are told among others: asked of ld)
+         :entsize (cond (some #{SHT_INIT_ARRAY SHT_FINI_ARRAY} ts) (if handed? 8 4) ; (a pointer's, whatever the inputs say; i386 alone hands no flags on)
+                        (some #(and (= ".got.plt" (:made %)) (pos? (long (:size %)))) is) 4 one? (entry-size f0) :else 0) ; (i386's words for the loader are told among others: asked of ld)
          :align (reduce max 1 (map :align is))}))))
 
 (defn- written-flags "The FLAGS of the output section NAME: .text is never to be written, whatever is put into it (asked of ld)." [name flags]
@@ -707,6 +737,7 @@
           (vreset! cur nil)
           (aset-long size i (unchecked-subtract (long @dot) start))
           (aset-boolean done i true)
+          (when (thread-zeros? at) (vreset! dot start))
           (let [astray (and @elsewhere (:addr m) (reads-counter? (:addr m) @drifted)) solid (or (kept i) (aget grown i)) there (or solid @real) memory (if (= :info (:type m)) (boolean (:loaded at)) (or (aget grown i) (and (not (:hollow at)) (on? (:flags at) elf/SHF_ALLOC))))]
             ;; the load address: the script's; the address, when no input is in memory, or when the section has something in it and lies before the last one; else as far from the address
             ;; as that one's, whether the script gives the address or not, and aligned as the address is. The last one is one with an input in memory, or grown, no INFO one; an empty one that
@@ -730,7 +761,7 @@
                   (when memory (vreset! base @dot) (vreset! lost false) (vreset! elsewhere false))
                   (when (and (kept i) (if (= :info (:type m)) (and loaded-in (not (:loaded at))) memory)) (vreset! moved false) (vswap! run inc)) ; (an INFO one only of sections without contents: asked of ld)
                   (when @ending (vreset! ended (min (long @ended) (long @run))) (vreset! ending false)) ; (one assigned in the section: for what stands behind it)
-                  (vreset! last-out i)))))))
+                  (when-not (thread? (:flags at)) (vreset! last-out i))))))))
     {:sources (vec sources) :unsure @unsure :syms (into {} (map (fn [[k v]] [k (if (= :near (first v)) (update v 3 #(boolean (and % (< (long %) (long @ended))))) v)])) syms) :vma vma :lma lma :size size :grown grown :aligns aligns :offs offs :gaps gaps :data data :failed (vec failed) :undefined (vec undefined)}))
 
 (defn- size-kept "The size of a name the script assigns, G what the objects say of it: a definition's, else none (asked of ld)." [g] (if (= :defined (:state g)) (:size (:sym g)) 0))
@@ -852,8 +883,13 @@
     (mapv (fn [p]
             (when (not= (:filehdr p) (:phdrs p)) (refuse :headers-loaded (str "the program header " (:name p) ": FILEHDR or PHDRS without the other")))
             (when (:at p) (refuse :phdr-at (str "the program header " (:name p) ": AT")))
-            (let [t (:type p) t (if (number? t) t (case (second t) "PT_LOAD" PT_LOAD "PT_NOTE" PT_NOTE "PT_DYNAMIC" 2 (refuse :phdr-type (str "the program header type " (second t))))) _ (unlike-others! t)]
-              (assoc p :pt t :secs (get in (:name p) []))))
+            (let [t (:type p) t (if (number? t) t (case (second t) "PT_LOAD" PT_LOAD "PT_NOTE" PT_NOTE "PT_DYNAMIC" 2 "PT_TLS" PT_TLS (refuse :phdr-type (str "the program header type " (second t))))) _ (when (number? (:type p)) (unlike-others! t))
+                  is (get in (:name p) []) thread (filterv #(thread? (:flags (nth attrs %))) is)]
+              (when (and (= t PT_TLS) (or (empty? is) (not= is thread) (not= is (filterv #(thread? (:flags (nth attrs %))) (sort (distinct (mapcat val in))))) (not= is (vec (range (first is) (inc (long (peek is))))))))
+                (refuse :tls (str "the program header " (:name p) ": not of the thread-local sections, all of them, one behind the other, and no other")))
+              (when-let [i (when-not (contains? #{PT_LOAD PT_TLS} t) (first thread))] (refuse :tls (str "the program header " (:name p) ": " (:name (nth outs i)) ", thread-local")))
+              ;; (a loaded segment has nothing of the zeros each thread has of its own)
+              (assoc p :pt t :secs (if (= t PT_LOAD) (filterv #(not (thread-zeros? (nth attrs %))) is) is) :zeros (when (= t PT_LOAD) (filterv #(thread-zeros? (nth attrs %)) is)))))
           phdrs)))
 
 (defn- placed-alignment "The alignment written for a section of the alignment AL at the address AT: no more than the address has (asked of ld)." [al at] (if (= 0 at) al (min (long al) (Long/lowestOneBit (long at)))))
@@ -905,6 +941,19 @@
       (refuse :hollow-load (str (nm (first l)) ", empty, begins a loaded segment, and the script has no PHDRS")))
     (vec (concat (for [l loads] {:name "LOAD" :pt PT_LOAD :secs l}) (for [n notes] {:name "NOTE" :pt PT_NOTE :secs n})
                  [{:name "GNU_STACK" :pt PT_GNU_STACK :secs [] :flags 6 :align 16}]))))
+
+(defn- table-reach!
+  "What stands before the word at AT of the file B, movq SYM@GOTPCREL(%rip), %r, a word of the linker's table for an address (R_X86_64_REX_GOTPCRELX), made an instruction that needs no table:
+  a NUMBER movq $NUMBER, %r, a place leaq SYM(%rip), %r."
+  [^bytes b ^long at number what]
+  (let [rex (if (< at 3) 0 (u b (- at 3) 1)) op (if (< at 2) 0 (u b (- at 2) 1)) modrm (u b (dec at) 1) r (bit-and (bit-shift-right modrm 3) 7)]
+    (when-not (and (contains? #{0x48 0x4c} rex) (= 0x8b op) (= 5 (bit-and modrm 0xc7))) (refuse :relocation (str what ": R_X86_64_REX_GOTPCRELX in another instruction than movq")))
+    (if number
+      (do (put! b (- at 3) (if (= rex 0x4c) 0x49 0x48) 1) (put! b (- at 2) 0xc7 1) (put! b (dec at) (bit-or 0xc0 r) 1))
+      (put! b (- at 2) 0x8d 1))))
+(defn- by-place "The rows [PLACE ADDRESS] of .rela.dyn as ld has them, by the place." [rows] (sort-by first rows))
+(defn- a-place? "Whether the symbol Y stands in a section, and so moves with the program: a number doesn't." [y]
+  (let [x (long (:shndx y))] (and (not= x (long elf/SHN_ABS)) (not= x (long elf/SHN_UNDEF)))))
 
 (defn- script-assigned "The symbols a SCRIPT gives a value whether or not anybody asks for them, in their order." [script]
   (for [[k a b c] (mapcat (fn [[k m :as s]] (if (= k :output) (:body m) [s])) (mapcat (fn [[k a :as s]] (if (= k :sections) a [s])) script)) :when (and (= k :assign) (not= a ".") (not (:provide c)))] a))
@@ -1173,14 +1222,19 @@
 
 (defn link
   "The executable's bytes. OPTS: :inputs [{:input [LABEL BYTES]} or {:library [[LABEL BYTES]...]}...], :script (read-script's), :max-page, :build-id (nil,
-  :sha1 or bytes), :machine (:x86-64, :i386), :pie, :emit-relocs, :strip-debug, :discard-none, :noexec-stack; :shared, a shared object, :soname its name, :symbolic (its
+  :sha1 or bytes), :machine (:x86-64, :i386), :pie (with the loader's tables where the script keeps them, a program that moves itself), :emit-relocs, :strip-debug, :discard-none, :noexec-stack; :shared, a shared object, :soname its name, :symbolic (its
   own references to what it exports are its own), :arm64 what AArch64's words ask for, :hash-style (:both), :eh-hdr the frames' table; :orphan-handling, :warn or :error for a loaded section no statement names; :note, a function given a line about what is worth saying and ends nothing; :tell, a function given what each run of bytes of
   the output's sections came from, [OUTPUT-SECTION OFFSET-IN-THE-FILE SIZE LABEL INPUT-SECTION LOAD-ADDRESS]: LABEL
   the object's, nil for what the link makes, no address where nothing is loaded."
-  ^bytes [{:keys [inputs script max-page build-id machine pie emit-relocs strip-debug discard-none noexec-stack shared soname symbolic hash-style eh-hdr tell note asked arm64 orphan-handling] :or {machine :x86-64}}]
+  ^bytes [{:keys [inputs script max-page build-id machine pie emit-relocs strip-debug discard-none noexec-stack shared soname symbolic hash-style eh-hdr tell note asked arm64 orphan-handling static] :or {machine :x86-64}}]
   (let [;; AArch64's output is an image that relocates itself (arbace.asm.gld-arm64), a shared object to ld alone: none of what is made for x86-64's is in it; or, with a -soname, a shared
         ;; object for programs (the vDSO), made as x86-64's is, with AArch64's own relocations and tables of addresses
-        a64 (= machine :aarch64) image (and a64 (not soname))
+        ;; or, with -static and no -shared, a program at a place of its own, made as x86-64's static one is
+        a64 (= machine :aarch64) program (and a64 static (not shared) (not soname)) image (and a64 (not soname) (not program))
+        _ (when program
+            (when-let [w (first (keep (fn [[on w]] (when on w)) [[symbolic "with -Bsymbolic"] [pie "with -pie"] [emit-relocs "with --emit-relocs"] [eh-hdr "with --eh-frame-hdr"] [hash-style "with --hash-style"]
+                                                                 [discard-none "with --discard-none"] [(seq arm64) "with a word of the kernel image's own"]]))]
+              (refuse :option (str "a static AArch64 program " w))))
         _ (when image
             (when-let [w (or (first (keep (fn [[on w]] (when on w)) [[(not shared) "without -shared"] [(not symbolic) "without -Bsymbolic"] [pie "with -pie"] [emit-relocs "with --emit-relocs"] [eh-hdr "with --eh-frame-hdr"]
                                                                      [hash-style "with --hash-style"] [discard-none "with --discard-none"] [(:no-pages arm64) "with -n"]]))
@@ -1199,11 +1253,23 @@
         _ (when (and pie c32) (refuse :pie "a position-independent i386 output"))
         files (on-demand inputs (partial read-input machine (or strip-debug (when-not emit-relocs :late))) asked)
         _ (when (empty? files) (wrong "no input files"))
+        threads (and (= machine :x86-64) (not shared) (not emit-relocs) (boolean (some (fn [[k ps]] (and (= k :phdrs) (some #(= "PT_TLS" (second (:type %))) (filter #(vector? (:type %)) ps)))) script)))
         files (one-of-each files)
         gone-frame? (fn [s r] (let [f (nth files (:file s)) y (nth (:symbols (:o f)) (:sym r))] (and (= elf/STB_LOCAL (:bind y)) (contains? (:gone f) (:shndx y)))))
+        ;; a position-independent program whose script keeps the loader's tables moves itself by them (a static one's own start code does); one that leaves them all out isn't moved
+        loaders-own [".dynamic" ".dynsym" ".dynstr" ".hash" ".gnu.hash"]
+        moved (when (and pie (not a64)) ; (none for AArch64: refused below, by what the script keeps)
+                (let [discarded (set (for [[_ ss] (filter #(= :sections (first %)) script) [k m] ss :when (and (= k :output) (= "/DISCARD/" (:name m))) [op a] (:body m) :when (and (= op :in) (= "*" (:file a))) g (:specs a)] (:glob g)))]
+                  (not-any? discarded loaders-own)))
+        _ (when moved
+            (when emit-relocs (refuse :dynamic "a position-independent program that moves itself, with --emit-relocs"))
+            (when hash-style (refuse :hash-style "--hash-style with -pie"))
+            (let [named (set (for [[_ ss] (filter #(= :sections (first %)) script) [k m] ss :when (= k :output) [op a] (:body m) :when (= op :in) g (:specs a)] (:glob g)))]
+              (when-let [xs (seq (remove named [".gnu.hash" ".dynsym" ".dynstr" ".rela.dyn" ".dynamic"]))]
+                (refuse :dynamic (str "a position-independent program that moves itself, whose script names no " (str/join " " xs))))))
         id-size (cond (nil? build-id) nil (= :sha1 build-id) 20 :else (alength ^bytes build-id))
-        isecs0 ((if a64 arm-property-note #(one-property-note %1 %2 (if c32 12 16))) files (section-inputs files id-size strip-debug))
-        globals (resolve-globals files)
+        isecs0 ((if a64 arm-property-note #(one-property-note %1 %2 (if c32 12 16))) files (section-inputs files id-size strip-debug threads))
+        globals (resolve-globals files threads)
         commands (group-by first script)
         ;; (a name asked for that nobody defines ld writes down as undefined; one the script defines may or may not bring in a library's member)
         constant (fn [c] (case c "MAXPAGESIZE" max-page "COMMONPAGESIZE" 4096 (refuse :constant (str "CONSTANT(" c ")"))))
@@ -1243,11 +1309,16 @@
                                                                [".dynbss" 1 rw] [".data.rel.ro" 1 rw] [".gnu.version_r" 4 elf/SHF_ALLOC] [".eh_frame" 4 elf/SHF_ALLOC]] got (remove #(= ".got.plt" (first %))))]
                                       [nm 0 al fl (own-type nm) 0]))
                                   (when (and shared a64) (remove #(contains? #{".relr.dyn" ".gnu.version" ".gnu.version_d"} (first %)) arm/made))
-                                  (when (and shared (not c32) (not a64))
+                                  ;; (the lengths of the two that hang on what the script keeps are written later)
+                                  (when moved
+                                    [[".gnu.hash" 28 8 elf/SHF_ALLOC SHT_GNU_HASH 0] [".dynsym" 24 8 elf/SHF_ALLOC SHT_DYNSYM 24] [".dynstr" 1 1 elf/SHF_ALLOC elf/SHT_STRTAB 0]
+                                     [".rela.dyn" 0 8 elf/SHF_ALLOC elf/SHT_RELA 24] [".dynamic" 16 8 rw SHT_DYNAMIC 16]])
+                                  (when (and (or shared moved) (not c32) (not a64))
                                     (for [[nm al fl] [[".got" 8 rw] [".got.plt" 8 rw] [".plt" 16 rx] [".plt.got" 8 rx] [".rela.plt" 8 elf/SHF_ALLOC] [".rela.got" 8 elf/SHF_ALLOC]
-                                                      [".rela.ifunc" 8 elf/SHF_ALLOC] [".dynbss" 1 rw] [".data.rel.ro" 1 rw] [".gnu.version_r" 8 elf/SHF_ALLOC] [".eh_frame" 8 elf/SHF_ALLOC]]]
+                                                      [".rela.ifunc" 8 elf/SHF_ALLOC] [".dynbss" 1 rw] [".data.rel.ro" 1 rw] [".gnu.version_r" 8 elf/SHF_ALLOC] [".eh_frame" 8 elf/SHF_ALLOC]]
+                                          :when (not (and moved (str/starts-with? nm ".rela")))]
                                       [nm 0 al fl (own-type nm) 0]))
-                                  (when (and shared (not versions)) [[".gnu.version" 0 2 elf/SHF_ALLOC elf/SHT_PROGBITS 0] [".gnu.version_d" 0 wa elf/SHF_ALLOC elf/SHT_PROGBITS 0]])
+                                  (when (and (or shared moved) (not versions)) [[".gnu.version" 0 2 elf/SHF_ALLOC elf/SHT_PROGBITS 0] [".gnu.version_d" 0 wa elf/SHF_ALLOC elf/SHT_PROGBITS 0]])
                                   (when image arm/made)
                                   (when versions
                                     [[".gnu.version" (* 2 (inc n-dyn)) 2 elf/SHF_ALLOC SHT_GNU_versym 2] [".gnu.version_d" (* 28 (inc (count versions))) wa elf/SHF_ALLOC SHT_GNU_verdef 0]]))]
@@ -1259,9 +1330,9 @@
         _ (doseq [a (map second (:output-arch commands)) :when (not= a ({:x86-64 "i386:x86-64" :i386 "i386" :aarch64 "aarch64"} machine))] (refuse :machine (str "OUTPUT_ARCH(" a ")")))
         ;; the statements in the script's order: those of SECTIONS where it stands
         statements (vec (mapcat (fn [[k a :as s]] (case k :sections a (:assign :assert :entry) [s] nil)) script))
-        _ (when (or pie image)
+        _ (when (or (and pie (not moved)) image)
             (let [discarded (set (for [[k m] statements :when (and (= k :output) (= "/DISCARD/" (:name m))) [op a] (:body m) :when (and (= op :in) (= "*" (:file a))) g (:specs a)] (:glob g)))]
-              (when-let [xs (seq (remove discarded [".dynamic" ".dynsym" ".dynstr" ".hash" ".gnu.hash"]))]
+              (when-let [xs (seq (remove discarded loaders-own))]
                 (refuse :dynamic (str "a position-independent output whose script keeps " (str/join " " xs))))))
         script-phdrs (seq (second (first (:phdrs commands))))
         entry (second (last (filter #(= :entry (first %)) statements)))
@@ -1279,13 +1350,30 @@
         _ (when-let [nm (once-and-grouped files (map :name (remove #(= -1 (:out %)) isecs)))] (refuse :comdat (str "the section " nm " and a group of its signature, of which ld keeps one")))
         _ (when (and (not image) (one-files-property files isecs (if c32 12 16))) (refuse :properties "a note .note.gnu.property of one object, whose properties ld joins with what the others say"))
         _ (when (next (filter #(and (not= -1 (:out %)) (= ".note.gnu.property" (:name %))) isecs)) (refuse :properties "the notes .note.gnu.property of several objects, which ld makes one"))
+        ;; what a program that moves itself has the loader's tables say: a place that holds an address, [SECTION RELOCATION], each a row of .rela.dyn; and .dynamic's rows
+        moves (when moved
+                (let [in-script (set (for [[k a] (concat statements (mapcat :items outs)) :when (= k :assign)] a))]
+                  (vec (for [s isecs :when (and (not= -1 (:out s)) (on? (:flags s) elf/SHF_ALLOC)) :let [syms (:symbols (:o (nth files (:file s))))]
+                             r (:relocs s) :when (= 1 (:type r)) :let [y (nth syms (:sym r)) nm (:name y) g (when (not= elf/STB_LOCAL (:bind y)) (.get globals nm))]
+                             :when (cond (nil? g) (a-place? y) (or (contains? in-script nm) (= nm "_DYNAMIC")) true (= :defined (:state g)) (a-place? (:sym g)) :else false)]
+                         (do (when-not (on? (:flags s) elf/SHF_WRITE) (refuse :dynamic-relocation (str (:label (nth files (:file s))) ": " (:name s) "+" (hex (:offset r)) ": an address in a section nobody may write, of a program that moves itself")))
+                             [s r])))))
+        moved-tags (when moved
+                     (let [out (fn [nm] (first (filter #(and (= nm (:name %)) (some (fn [[op ids]] (and (= op :in) (seq ids))) (:items %))) outs)))]
+                       (concat (for [[t nm] [[12 "_init"] [13 "_fini"]] :when (= :defined (:state (.get globals nm)))] [t [:name nm]])
+                               (mapcat (fn [[a n nm]] (when-let [m (out nm)] [[a [:address (:n m)]] [n [:size (:n m)]]])) [[32 33 ".preinit_array"] [25 27 ".init_array"] [26 28 ".fini_array"]])
+                               [[0x6ffffef5 [:made ".gnu.hash"]] [5 [:made ".dynstr"]] [6 [:made ".dynsym"]] [10 1] [11 24] [21 0]]
+                               (when (seq moves) [[7 [:made ".rela.dyn"]] [8 (* 24 (count moves))] [9 24]])
+                               [[0x6ffffffb 0x8000000]] (when (seq moves) [[0x6ffffff9 (count moves)]]))))
+        isecs (if-not moved isecs
+                (mapv (fn [s] (if-let [n (get {".rela.dyn" (* 24 (count moves)) ".dynamic" (* 16 (+ 5 (count moved-tags)))} (:made s))] (assoc s :size n :data (byte-array n)) s)) isecs))
         {mmaps :maps mdata :data mfrom :from} (merge-sections isecs where)
         sizes (long-array (map (fn [s] (if-let [m (mmaps (:id s))] (if (= (:lead m) (:id s)) (alength ^bytes (mdata (:id s))) 0) (:size s))) isecs))
         isecs (mapv (fn [s] (if-let [m (mmaps (:id s))] (assoc s :merged-away (not= (:lead m) (:id s))) s)) isecs)
         id-of (into {} (map (fn [s] [[(:file s) (:sec s)] (:id s)]) isecs))
         table-kind (fn [m isecs filled?] (when a64 (arm/table-kind (for [[op ids] (:items m) :when (= op :in) id ids] (nth isecs id)) filled?)))
         attributes-of (fn [m isecs] (merge (update (attributes m isecs (not= machine :i386)) :flags (partial written-flags (:name m))) (table-kind m isecs (constantly false))))
-        attrs (mapv #(attributes-of % isecs) outs)
+        attrs (threads-aligned (mapv #(attributes-of % isecs) outs))
         zeros (set (for [[k a b] statements :when (and (= k :assign) (= b 0))] a))
         kept-by (fn [^longs sizes] (into #{} (for [m outs :when (some (fn [[op x y]] (case op :in (holds-it? y x sizes) :data true :assign (and (= x ".") (makes-section? y zeros)) false)) (:items m))] (:n m))))
         kept (kept-by sizes)
@@ -1354,7 +1442,7 @@
             (refuse :stack "default program headers without -z noexecstack, for objects that don't say the stack isn't code"))
         ;; two sections at one address, in memory or as they are loaded: ld ends the link
         _ (doseq [[what ^longs at ok] [["address" vma (constantly true)] ["load address" lma (complement nobits?)]]]
-            (when-let [[[x a] [y b]] (overlapping (for [m outs :let [i (:n m)] :when (and (kept i) (alloc? i) (ok i))] [(:name m) (aget at (int i)) (aget osize (int i))]))]
+            (when-let [[[x a] [y b]] (overlapping (for [m outs :let [i (:n m)] :when (and (kept i) (alloc? i) (ok i) (not (thread-zeros? (nth attrs i))))] [(:name m) (aget at (int i)) (aget osize (int i))]))]
               (wrong (str "the section " y " at the " what " " (hex b) " overlaps " x " at " (hex a)))))
         _ (when (and (:no-pages arm64) (not= 1 (count (filter #(= PT_LOAD (:pt %)) (when script-phdrs (segments script-phdrs outs attrs kept))))))
             (refuse :no-pages "-n with other than one loaded segment, of the script's PHDRS"))
@@ -1397,6 +1485,12 @@
                                   :else [off behind])))
                         [@end false] (:secs p)))
               (when (:filehdr p) (vreset! headed @end))))
+        ;; the zeros of the threads: their place in the file is as far from the segment's first section as in memory
+        _ (doseq [p segs i (:zeros p) :let [f (first (:secs p))]]
+            (when (or (nil? f) (aget placed (int i))) (refuse :tls (str (:name (nth outs i)) ": zeros of the threads in a loaded segment of their own, or in two")))
+            (aset-long file-off i (+ (aget file-off f) (unchecked-subtract (aget lma i) (aget lma f)))) (aset-boolean placed i true))
+        [thread-at thread-size thread-align] (when-let [is (seq (:secs (first (filter #(= PT_TLS (:pt %)) segs))))]
+                                               [(aget vma (int (first is))) (- (+ (aget vma (int (last is))) (aget osize (int (last is)))) (aget vma (int (first is)))) (reduce max 1 (map #(:align (nth attrs %)) is))])
         ;; the rest: the empty ones, and what isn't loaded
         _ (doseq [m outs :let [i (:n m)] :when (and (kept i) (not (aget placed i)))]
             (let [o (ls/align-up @end (:align (nth attrs i)))]
@@ -1410,6 +1504,7 @@
         shndx (into {} (keep-indexed (fn [k [w i]] (when (= w :out) [i (inc (long k))])) table))
         index-of (fn [i ^long v] (if (kept i) (shndx i) (if-let [j (neighbour outs attrs kept vma i v)] (shndx j) elf/SHN_ABS)))
         address (fn [[id v]] (if (nil? id) v (unchecked-add (unchecked-add (aget vma (:out (nth isecs id))) (aget offs id)) (long v))))
+        in-block (fn [s v] (if (and thread-at (= elf/STT_TLS (:type s))) (- (long v) (long thread-at)) v)) ; (a thread-local's value is its place in the threads' template)
         unwritten? (fn [[id _]] (and id (not (kept (:out (nth isecs id)))))) ; (a local symbol of an output section that isn't written isn't either: asked of ld)
         gone? (fn [[id _]] (or (= :none id) (and id (= -1 (:out (nth isecs id))))))
         file-order (files-order files (for [m outs :when (and (kept (:n m)) (not (nobits? (:n m)))) [op ids] (:items m) :when (= op :in) id ids] (:file (nth isecs id))))
@@ -1421,7 +1516,7 @@
                                          (when (or file? (not (or (gone? p) (unwritten? p) (not= late? (if image (not (arm/keeps-local? (:name s) (:drop-own arm64) false)) (boolean (and (first p) (not discard-none) (str/starts-with? (:name s) ".L") (on? (:flags (nth isecs (first p))) elf/SHF_MERGE))))))))
                                            (if file?
                                              (when-not late? [(:name s) 0 (:type s) (:other s) elf/SHN_ABS 0 0])
-                                             (let [v (address p)] ^{:from [fi sk]} [(:name s) 0 (:type s) (:other s) (if (first p) (index-of (:out (nth isecs (first p))) v) elf/SHN_ABS) v (:size s)])))))
+                                             (let [v (address p)] ^{:from [fi sk]} [(:name s) 0 (:type s) (:other s) (if (first p) (index-of (:out (nth isecs (first p))) v) elf/SHN_ABS) (in-block s v) (:size s)])))))
                                  plain? (fn [sk] (let [s (nth syms sk)] (and (pos? (long sk)) (= elf/STB_LOCAL (:bind s)) (not= elf/STT_SECTION (:type s)))))]]
                        (vec (concat (keep #(row % false) (filter plain? (range (count syms))))
                                     (when emit-relocs
@@ -1445,19 +1540,19 @@
                           (for [g (vals globals) :let [nm (:name g) s (:sym g)]
                                 row (cond
                                       (contains? script-syms nm) [(script-row nm)]
-                                      (= :undef (:state g)) (cond (or (not (@used nm)) (and got (= nm got-name))) nil
+                                      (= :undef (:state g)) (cond (or (not (@used nm)) (and got (= nm got-name)) (and moved (= nm "_DYNAMIC"))) nil
                                                                   (:weak g) (when emit-relocs [[nm elf/STB_WEAK (:type s) (:vis g) elf/SHN_UNDEF 0 0]]) ; a weak symbol nobody defines is 0, and isn't written, unless a relocation kept names it
                                                                   :else (wrong (str "undefined symbol: " nm " (" (:label (nth files (:file g))) ")")))
                                       :else (let [p (at-sym (:file g) s)]
                                               (when-not (gone? p)
-                                                (let [v (address p)] [[nm (:bind s) (:type s) (other-of g) (if (first p) (index-of (:out (nth isecs (first p))) v) elf/SHN_ABS) v (:size s)]]))))]
+                                                (let [v (address p)] [[nm (:bind s) (:type s) (other-of g) (if (first p) (index-of (:out (nth isecs (first p))) v) elf/SHN_ABS) (in-block s v) (:size s)]]))))]
                             row)
                           (for [nm (sort (keys script-syms)) :when (not (.containsKey globals nm))] (script-row nm))
                           (for [nm version-names] [nm elf/STB_GLOBAL elf/STT_OBJECT 0 elf/SHN_ABS 0 0])
                           (for [[sec nm t] (cond-> [[".dynamic" "_DYNAMIC" elf/STT_OBJECT] [".eh_frame_hdr" "__GNU_EH_FRAME_HDR" elf/STT_NOTYPE]] got (conj [".got.plt" got-name elf/STT_OBJECT]))
                                 :let [s (first (filter #(= sec (:made %)) isecs)) i (:out s)] :when (and s (not= -1 i))]
                             [nm elf/STB_GLOBAL t 2 (cond-> (shndx i) a64 arm/own-section) (+ (aget vma i) (aget offs (:id s))) 0])
-                          (when a64 (let [s (first (filter #(= ".got" (:made %)) isecs)) i (long (:out s))] [[arm/table-name elf/STB_GLOBAL elf/STT_OBJECT 2 elf/SHN_ABS (+ (aget vma i) (aget offs (:id s))) 0]]))))
+                          (when (and a64 (not program)) (let [s (first (filter #(= ".got" (:made %)) isecs)) i (long (:out s))] [[arm/table-name elf/STB_GLOBAL elf/STT_OBJECT 2 elf/SHN_ABS (+ (aget vma i) (aget offs (:id s))) 0]]))))
         ;; the symbols HIDDEN makes are local ones: after the files', under a file without a name; so is, in a position-independent
         ;; output, each hidden one that a call by the linkage table names (R_X86_64_PLT32; the call goes straight to it)
         called (delay (into #{} (for [f files [_ rs] (:relocs f) r rs :when (= 4 (:type r)) :let [y (nth (:symbols (:o f)) (:sym r))] :when (not= elf/STB_LOCAL (:bind y))] (:name y))))
@@ -1499,7 +1594,7 @@
         got-at (when got (made-at ".got.plt"))
         ;; the header fields by which the loader's sections name each other: [LINK INFO]
         link-of (let [at (fn [nm] (some-> (numbers nm) shndx)) s (at ".dynstr") y (at ".dynsym")
-                      m (when shared (into {} (for [[nm l] {".dynsym" [s 1] ".hash" [y 0] ".gnu.hash" [y 0] ".gnu.version" [y 0] ".gnu.version_d" [s (inc (count versions))] ".dynamic" [s 0]}
+                      m (when (or shared moved) (into {} (for [[nm l] {".dynsym" [s 1] ".rela.dyn" [y 0] ".hash" [y 0] ".gnu.hash" [y 0] ".gnu.version" [y 0] ".gnu.version_d" [s (inc (count versions))] ".dynamic" [s 0]}
                                                     :when (numbers nm)] [(numbers nm) l])))]
                   (fn [i k] (or (nth (get m i) k nil) 0)))]
     ;; the contents and their gaps
@@ -1542,32 +1637,51 @@
                 pc (if a64 (arm/from-its-place? t) (contains? pc-relative t)) from-got (and c32 (= t 9))
                 _ (when (and c32 (contains? #{9 10} t) (nil? got-at)) (refuse :relocation (str (where r) ": " (get reloc-names t t) " outside a shared object")))
                 _ (when (and shared (not symbolic) (exported? nm) (not= elf/STB_LOCAL (:bind sy))) (refuse :preemptible (str (where r) ": a reference to " nm ", which another object may define, without -Bsymbolic")))
-                _ (when (and a64 (arm/entry? t)) (refuse :relocation (str (where r) ": " (get reloc-names t) ", an entry of .got, in a shared object with -soname")))
-                _ (when (and (or pie shared) (not pc) (not from-got) (on? (:flags s) elf/SHF_ALLOC)) (refuse :dynamic-relocation (str (where r) ": " (get reloc-names t) " in a position-independent output")))
+                _ (when (and a64 (arm/entry? t)) (refuse :relocation (str (where r) ": " (get reloc-names t) ", an entry of .got, in " (if program "a static program" "a shared object with -soname"))))
+                _ (when (and (or pie shared) (not pc) (not from-got) (on? (:flags s) elf/SHF_ALLOC) (not (and moved (contains? #{1 18 23} t)))) (refuse :dynamic-relocation (str (where r) ": " (get reloc-names t) " in a position-independent output")))
+                ;; an address by a word of the linker's table, which no such word is made for: a number where the program stands still, and where the name is one or stands nowhere
+                tabled (and (= machine :x86-64) (= t 42))
+                _ (when (and tabled (or shared emit-relocs)) (refuse :relocation (str (where r) ": " (get reloc-names t t) (if shared " in a shared object" " with --emit-relocs"))))
+                g (when (and tabled (not= elf/STB_LOCAL (:bind sy))) (.get globals nm))
+                number (and tabled (or (not pie) (if-let [v (get script-syms nm)] (= :abs (first v)) (cond (= nm "_DYNAMIC") false g (not (and (= :defined (:state g)) (a-place? (:sym g)))) :else (not (a-place? sy))))))
+                pc (and pc (not number))
                 stand-in (when debugs (twin-place (:file s) sy))
+                ;; a thread-local is reached by the thread's pointer and nothing else is
+                apart (and (= machine :x86-64) (contains? #{17 18 21 22 23} t))
+                _ (when (or apart thread-at)
+                    (let [[f y] (if (= elf/STB_LOCAL (:bind sy)) [(:file s) sy] (let [g (.get globals nm)] (when (= :defined (:state g)) [(:file g) (:sym g)]))) p (when y (at-sym f y))
+                          there (and p (first p) (not= :none (first p)) (thread? (:flags (nth isecs (first p)))))]
+                      (when (not= (boolean there) (boolean apart)) (wrong (str (where r) ": " (get reloc-names t t) " of " nm (if apart ", which is not thread-local" ", which is thread-local"))))
+                      (when (and (contains? #{17 21} t) (on? (:flags s) elf/SHF_ALLOC)) (refuse :relocation (str (where r) ": " (get reloc-names t t) " in memory, for a loader's __tls_get_addr")))))
                 sa (long (if (= elf/STB_LOCAL (:bind sy))
                            (if stand-in (unchecked-add (long (address stand-in)) add) (if (= elf/STT_SECTION (:type sy))
                              ;; a section's symbol and an offset name a place in the section: in a merged one, that place's new one
                              (let [id (id-of [(:file s) (:shndx sy)]) m (when id (mmaps id))]
-                               (cond m (do (when pc (refuse :merge-pc (str (where r) ": a relative reference to a merged section by its section symbol")))
+                               (cond m (do (when (and pc (not program)) (refuse :merge-pc (str (where r) ": a relative reference to a merged section by its section symbol")))
                                            (address [(:lead m) (merged-place m (+ (long (:value sy)) add) (where r))]))
                                      (or (nil? id) (gone? [id 0])) (wrong (str (where r) ": refers to a section left out"))
                                      :else (unchecked-add (long (address [id (:value sy)])) add)))
                              (let [p (at-sym (:file s) sy)]
                                (when (gone? p) (wrong (str (where r) ": refers to " nm " in a section left out")))
                                (unchecked-add (long (address p)) add))))
-                           (unchecked-add add (long (or (script-value nm) (when (and got-at (= nm got-name)) got-at)
+                           (unchecked-add add (long (or (script-value nm) (when (and got-at (= nm got-name)) got-at) (when (and moved (= nm "_DYNAMIC")) (made-at ".dynamic"))
                                                         (let [g (.get globals nm)]
                                                           (if (= :undef (:state g))
-                                                            (if (:weak g) (if (and shared (contains? #{0 3} (:vis g))) (refuse :preemptible (str (where r) ": a reference to " nm ", weak, which nobody here defines and another object may")) 0) (wrong (str (where r) ": undefined symbol " nm)))
+                                                            (if (:weak g) (if (and moved pc (on? (:flags s) elf/SHF_ALLOC) (not (and (= t 4) (= 2 (long (:vis g)))))) (refuse :dynamic-relocation (str (where r) ": the distance to " nm ", weak, which nobody defines, in a program that moves itself")) (if (and shared (contains? #{0 3} (:vis g))) (refuse :preemptible (str (where r) ": a reference to " nm ", weak, which nobody here defines and another object may")) 0)) (wrong (str (where r) ": undefined symbol " nm)))
                                                             (let [p (at-sym (:file g) (:sym g))]
                                                               (when (gone? p) (wrong (str (where r) ": refers to " nm " in a section left out")))
                                                               (address p)))))))))
-                v (cond pc (unchecked-subtract sa (unchecked-add base (long (:offset r)))) from-got (unchecked-subtract sa (long got-at)) :else sa)]
+                ;; (a program's weak name that nobody defines: AArch64's own rule, what is about its place as if it stood there)
+                nobody? (and program (not= elf/STB_LOCAL (:bind sy)) (nil? (script-value nm)) (= :undef (:state (.get globals nm))))
+                _ (when (and moved (= t 1) (not= elf/STB_LOCAL (:bind sy)) (= :abs (first (get script-syms nm))) (on? (:flags s) elf/SHF_ALLOC)) (refuse :dynamic-relocation (str (where r) ": " nm ", to which the script gives a number, in a program that moves itself")))
+                v (cond (contains? #{17 21} (if apart t 0)) (- sa (long thread-at)) apart (- sa (long thread-at) (thread-block thread-size thread-align) (if (= t 22) add 0)) number (unchecked-subtract sa add) pc (unchecked-subtract sa (unchecked-add base (long (:offset r)))) from-got (unchecked-subtract sa (long got-at)) :else sa)]
             (when-not (or a64 (holds? c32 pc t n v))
               (wrong (str (where r) ": " (get reloc-names t) " doesn't hold " (hex v) " (" nm ")")))
             (when (past-end? s r n) (wrong (str (where r) ": past the section's end")))
-            (if a64 (arm/relocate! b (+ foff (long (:offset r))) t sa (unchecked-add base (long (:offset r))) (where r)) (put! b (+ foff (long (:offset r))) v n))
+            (when tabled (when (< (long (:offset r)) 3) (refuse :relocation (str (where r) ": R_X86_64_REX_GOTPCRELX at the section's start"))) (table-reach! b (+ foff (long (:offset r))) number (reify Object (toString [_] (where r)))))
+            (when (and apart (= t 22)) (when (< (long (:offset r)) 3) (refuse :relocation (str (where r) ": R_X86_64_GOTTPOFF at the section's start"))) (thread-reach! b (+ foff (long (:offset r))) (reify Object (toString [_] (where r)))))
+            (if a64 (if nobody? (arm/relocate-absent! b (+ foff (long (:offset r))) t add true false (unchecked-add base (long (:offset r))) (where r))
+                      (arm/relocate! b (+ foff (long (:offset r))) t sa (unchecked-add base (long (:offset r))) (where r))) (put! b (+ foff (long (:offset r))) v n))
             (when emit-relocs
               (let [at (long (.get rel-at i))
                     k (long (or (get @row-of (cond (not= elf/STB_LOCAL (:bind sy)) nm
@@ -1592,6 +1706,16 @@
               i (or (numbers ".eh_frame") (refuse :eh-frame "a table of the frames without .eh_frame"))]
           (doseq [[k v] (map-indexed vector (concat [0x3b031b01 (- (aget vma (int i)) base 4) (count fs)] (mapcat (fn [[pc a]] [(- (long pc) base) (- (long a) base)]) (sort-by first fs))))]
             (put! b (+ at (* 4 (long k))) v 4)))))
+    ;; what a program that moves itself reads: its rows, by the place, and where they are
+    (when moved
+      (let [made (into {} (for [s isecs :when (:made s)] [(:made s) s])) at (fn [s] (+ (aget vma (:out s)) (aget offs (:id s)))) there (fn [s] (+ (aget file-off (:out s)) (aget offs (:id s))))
+            _ (doseq [nm [".gnu.hash" ".dynsym" ".dynstr" ".rela.dyn" ".dynamic"] :when (= -1 (:out (made nm)))] (refuse :dynamic (str "a position-independent program whose script leaves out " nm)))
+            write (fn [nm words] (reduce (fn [o v] (put! b o v 8) (+ (long o) 8)) (there (made nm)) words))
+            rows (by-place (for [[s r] moves :let [o (long (:offset r))]] [(+ (long (at s)) o) (u b (+ (long (there s)) o) 8)]))]
+        (write ".gnu.hash" [0x100000001 1]) ; (the table of no name: one bucket, one word of filter)
+        (write ".rela.dyn" (mapcat (fn [[p v]] [p 8 v]) rows))
+        (write ".dynamic" (mapcat (fn [[t v]] [t (if-not (vector? v) v (let [[k a] v] (case k :made (at (made a)) :address (aget vma (int a)) :size (aget osize (int a))
+                                                                                        :name (or (script-value a) (address (object-sym a))))))]) moved-tags))))
     ;; what the loader reads
     (when shared
       (let [made (into {} (for [s isecs :when (:made s)] [(:made s) s]))
@@ -1642,7 +1766,7 @@
                        (aget file-off f))
                    0)
             nowhere (if (= PT_LOAD (:pt p)) (long (.get nowhere (:name p))) 0)
-            _ (when-not (contains? #{PT_LOAD PT_NOTE} (:pt p))
+            _ (when-not (contains? #{PT_LOAD PT_NOTE PT_TLS} (:pt p))
                 (when-let [[a b] (first (filter (fn [[a b]] (apart? (aget lma a) (aget osize a) (aget lma b))) (partition 2 1 is)))]
                   (refuse :header-gap (str "the program header " (:name p) ": a gap between " (:name (nth outs a)) " and " (:name (nth outs b)) ", which ld doesn't count in its length in memory"))))
             filesz (if ld (unchecked-subtract (unchecked-add (aget lma ld) (aget osize ld)) (aget lma f)) 0)
@@ -1708,7 +1832,8 @@
             (= a "--no-whole-archive") (recur (rest as) (assoc m :whole false))
             (= a "--start-group") (if (:before m) (refuse :option "a group within a group") (recur (rest as) (assoc m :before (:inputs m) :inputs [])))
             (= a "--end-group") (if-let [is (:before m)] (recur (rest as) (assoc (dissoc m :before) :inputs (conj is {:group (:inputs m)}))) (refuse :option "--end-group without --start-group"))
-            (#{"--no-warn-rwx-segments" "-static"} a) (recur (rest as) m)
+            (= a "-static") (recur (rest as) (assoc m :static true))
+            (= a "--no-warn-rwx-segments") (recur (rest as) m)
             (#{"--orphan-handling=warn" "--orphan-handling=error"} a) (recur (rest as) (assoc m :orphan-handling (keyword (subs a 18))))
             (= a "-u") (recur more (update m :asked (fnil conj []) b))
             (= a "-pie") (recur (rest as) (assoc m :pie true))

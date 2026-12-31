@@ -4,7 +4,7 @@
    Checks itself: the values printed, in order, against those gcc's manual defines for each builtin (the fetch_ forms
    the old value, the _fetch forms the new, nand ~(a & b), compare-exchange's result and expected value, test_and_set
    the old state) worked out by hand from the initial values, and fmod's (C's: the remainder with the dividend's sign);
-   a difference returns 1. Arbace's own, EPL-1.0. */
+   a difference returns 1. Arbace's own. */
 #include <stdio.h>
 #include <math.h>
 static long long seen[64]; static int nseen;

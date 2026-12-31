@@ -1,5 +1,5 @@
 /* One place under the names of two structures (doc/core/SPEC.md §15.55): the function handed a bare pointer writes 7 into one structure's member, and it is read as the other's at the same distance; gcc 15.2 knows
-   the 7 with -fno-strict-aliasing and keeps the call (-O1, -O2, -Os). The mutant takes a store by one member's name to say nothing of another's and leaves the call out without a word. Arbace's own, EPL-1.0. */
+   the 7 with -fno-strict-aliasing and keeps the call (-O1, -O2, -Os). The mutant takes a store by one member's name to say nothing of another's and leaves the call out without a word. Arbace's own. */
 /* c2r-flags: -fno-strict-overflow -fno-strict-aliasing */
 /* c2r-refused: counted: an assertion c2r cannot decide */
 /* c2r-gcc-refuses: call to 'past' declared with attribute error: past the end */

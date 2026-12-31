@@ -2,7 +2,7 @@
    at its address from the segment's base, and so does each part of it and all a pointer into it reaches; each processor's own copy
    of a variable is kept so. Rust has no such pointer: an access is one asm! of its size. The harness lays two copies of the unit's
    section elsewhere and points gs at one, then at the other: an access that loses the space reads the first contents, which no copy
-   holds. Arbace's own, EPL-1.0. */
+   holds. Arbace's own. */
 /* c2r-text: gs:[{p}] */
 /* c2r-text: options(pure, readonly, nostack, preserves_flags) */
 /* c2r-text: options(readonly, nostack, preserves_flags) */

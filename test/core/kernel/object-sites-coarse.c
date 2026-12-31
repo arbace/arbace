@@ -1,7 +1,7 @@
 /* A question that has nothing to do with the many numbers fixed over it (doc/core/SPEC.md §15.55): each step fixes another member of the one board in two of its three arms, and `last` asks of all of
    them whether they are known, but the call hangs on the weight it is given, 8 (behind a label, where the numbers of a run are any). A reading for each set of the members is 2187 of them, past what c2r tells apart; it asks once more by the
    arguments alone. gcc drops the assertion (15.2, -O1 and -O2). The mutant gives up at once and refuses by name.
-   The weight goes down with the board through all seven, inline, so that no walk over the callers sees it before the readings do. Arbace's own, EPL-1.0. */
+   The weight goes down with the board through all seven, inline, so that no walk over the callers sees it before the readings do. Arbace's own. */
 /* c2r-same-undef */
 /* c2r-no-undef: heavy */
 /* c2r-mutant: sites-coarse */

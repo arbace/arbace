@@ -1,7 +1,7 @@
 /* Functions printed as Rust that ask the size of what their caller's pointer names, or whether an argument is a constant, called by functions that are left to C,
    here for an attribute (doc/core/SPEC.md §15.56). The Rust one takes a parameter more for each such question. The C calls it by an always_inline function of the source's
    own parameters, which asks gcc where the call stands and hands the answer on, so the C says what it always did. Before, it called the Rust one with the source's
-   arguments alone, and that one read whatever lay in the other places. Judged with object-bytes-entry.main.c. Arbace's own, EPL-1.0. */
+   arguments alone, and that one read whatever lay in the other places. Judged with object-bytes-entry.main.c. Arbace's own. */
 /* c2r-switch: C2R_LEAVE */
 /* c2r-refused: its attribute zero_call_used_regs */
 /* c2r-left: from_c least_c const_c back_c who_c table_c low middle high once_c */

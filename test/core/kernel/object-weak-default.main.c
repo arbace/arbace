@@ -1,4 +1,4 @@
-/* object-weak-default.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-weak-default.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 struct hooks { int (*run)(int); long tag; };
 static int triple(int v) { return v * 3; }

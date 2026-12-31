@@ -1,5 +1,5 @@
 /* A second name that never leaves the compiler. `chimneys` is only declared here; `#pragma redefine_extname flues chimneys` says that what C calls `flues` from there on is `chimneys` to the assembler, and C declares it as an extern array of the same type. The arm for a number known by heart names chimneys[6] in its row, the other arm's row flues[6]. Three callers with three numbers, one copy of sweep, and gcc answers that the number isn't known and takes the other arm. gcc itself writes chimneys+144 into that arm's text: the row in the object is against chimneys+0x90, just what the arm for a known number would have written, and `flues` isn't among the symbols. But it's written by the arm that's taken when the number isn't known, so it proves nothing. So by gcc 15.2 for aarch64 at `-std=gnu11 -ffreestanding -mgeneral-regs-only -O2 -fno-pie`.
-   A chimney sweep's round: a chimney gets a cross in chalk by the door. Arbace's own, EPL-1.0. */
+   A chimney sweep's round: a chimney gets a cross in chalk by the door. Arbace's own. */
 /* c2r-flags: -O2 -fno-pie */
 /* c2r-gcc-object: a64-row-renamed.o */
 /* c2r-printed: sweep sweep_the_school sweep_the_bakehouse sweep_the_castle */

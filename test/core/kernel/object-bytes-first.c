@@ -1,6 +1,6 @@
 /* The bytes of a block that is so many times a number, where the number is the first of the two, `rows_of (7, n)` (doc/core/SPEC.md §15.83): what c2r keeps beside the pointer is that product, and rustc
    takes no method of a number that doesn't say its type (E0689), so the whole unit was refused. Beside it the same with the number second, twice a number, a sizeof, an enum, and other methods of a number: less, moved, turned.
-   Judged with object-bytes-first.main.c. Arbace's own, EPL-1.0. */
+   Judged with object-bytes-first.main.c. Arbace's own. */
 /* c2r-flags: -O2 */
 /* c2r-text: 7u64.wrapping_mul( */
 /* c2r-mutant: run-bare */

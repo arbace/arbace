@@ -1,5 +1,5 @@
 #include <stdio.h>
-/* the hosted harness of object-copy-own.c (doc/core/SPEC.md §15.42), the unit's memcpy by its address. Arbace's own, EPL-1.0. */
+/* the hosted harness of object-copy-own.c (doc/core/SPEC.md §15.42), the unit's memcpy by its address. Arbace's own. */
 void *memcpy(void *, const void *, unsigned long);
 int main(void)
 {

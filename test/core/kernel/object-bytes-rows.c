@@ -1,6 +1,6 @@
 /* The bytes of a block whose size an always_inline function reckons from its parameters, rows times seats, with the word of __builtin_mul_overflow on it or without (doc/core/SPEC.md §15.83): gcc 15.2 has the
    number at -O1 and -O2, a constant one for __builtin_object_size too, the running program's for __builtin_dynamic_object_size. A row of
-   what a pointer goes over, `hall[i]`, is no closest part to gcc: it has all that is left of the block. `inspect`, no inline function, asks in its own copy, where neither knows a size. Arbace's own, EPL-1.0. */
+   what a pointer goes over, `hall[i]`, is no closest part to gcc: it has all that is left of the block. `inspect`, no inline function, asks in its own copy, where neither knows a size. Arbace's own. */
 /* c2r-told: ok, whole */
 /* c2r-mutant: run-product */
 /* c2r-mutant: sites-overflow */

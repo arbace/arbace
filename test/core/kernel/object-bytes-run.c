@@ -1,6 +1,6 @@
 /* The bytes that the running program alone knows (doc/core/SPEC.md §15.83): of a block whose size was the argument of a call, GNU's alloc_size, asked for by __builtin_dynamic_object_size.
    gcc takes the argument as it was at the call, one or the product of two in 64 bits, and takes off every step made since, those of a loop too; a member
-   has no more than its own bytes. Each function asks and answers -1 where nothing is known. Judged with object-bytes-run.main.c, against gcc's object. Arbace's own, EPL-1.0. */
+   has no more than its own bytes. Each function asks and answers -1 where nothing is known. Judged with object-bytes-run.main.c, against gcc's object. Arbace's own. */
 /* c2r-mutant: run-alloc */
 /* c2r-mutant: run-late */
 /* c2r-mutant: run-offset */

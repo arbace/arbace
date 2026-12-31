@@ -1,4 +1,4 @@
-/* Our own, for gld-check (EPL-1.0). */
+/* Our own, for gld-check. */
 PHDRS { one PT_LOAD FLAGS(5); two PT_LOAD FLAGS(6); }
 SECTIONS
 {

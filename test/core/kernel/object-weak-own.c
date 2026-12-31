@@ -1,7 +1,7 @@
 /* Objects the unit defines weak (doc/core/SPEC.md §15.79): each may be another unit's at the link, so the unit's own code reads and writes the symbol, never the body it
    gives. Of each shape two: one the harness replaces, one it leaves. A pointer to a function with no value, a number, a structure with a text's
    address, a text and a table that are const, one aligned, one of a section; the address of one in another's initializer.
-   object-weak-own.main.c has the strong ones. The mutant binds them strong: the link refuses two of a name. Arbace's own, EPL-1.0. */
+   object-weak-own.main.c has the strong ones. The mutant binds them strong: the link refuses two of a name. Arbace's own. */
 /* c2r-mutant: weak-strong */
 #define WEAK __attribute__((__weak__))
 int WEAK (*ring)(int);

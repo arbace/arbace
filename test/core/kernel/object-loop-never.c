@@ -1,5 +1,5 @@
 /* asm2-1226 (doc/core/SPEC.md §15.55): a loop's condition that an && or || decides by its first operand, the rest never evaluated: `0 && x`
-   ends the loop, `1 || x` never does. With the test taken for none, each loop here would run for ever. Arbace's own, EPL-1.0. */
+   ends the loop, `1 || x` never does. With the test taken for none, each loop here would run for ever. Arbace's own. */
 /* c2r-mutant: loop-false-form */
 extern int asked(int);
 extern void step(int);

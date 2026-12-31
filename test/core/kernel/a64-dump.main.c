@@ -1,5 +1,5 @@
 /* a64-dump.c's harness, plain C (doc/core/SPEC.md §15.69). What it prints is the statements' alone, whatever compiler laid them;
-   a64-dump.out is gcc 15.2.0's. Arbace's own, EPL-1.0. */
+   a64-dump.out is gcc 15.2.0's. Arbace's own. */
 #include <stdio.h>
 /* what a slot holds before: another in each, so that no register the compiler left a blank in looks like one not stored */
 #define BLANK(i) (0x7171717171717171ul * ((i) + 1))

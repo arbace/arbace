@@ -14,10 +14,15 @@
 
 ;; order-model, the control (cgo_faults and c2r_faults, CI_FAULT ci's): nothing rewritten
 (def ^:private fault? (boolean (some #(= "order-model" (System/getenv %)) ["CI_FAULT" "CGO_FAULT" "C2R_FAULT"])))
+;; order-cut, another: a conditional's arm that goes into a temporary loses the order the conversion of its value gave it
+;; volatile-order, another: a volatile operand is no variable of the model's, and leaves its operation in the text's order
+(def ^:private volatile-fault? (boolean (some #(= "volatile-order" (System/getenv %)) ["CI_FAULT" "CGO_FAULT" "C2R_FAULT"])))
 
 (def ^:dynamic ^:private *res* nil)       ; the checker's results
 (def ^:dynamic ^:private *addressed* nil) ; the function's names whose address is taken
 (def ^:dynamic ^:private *info* nil)      ; a leaf's id -> {:f FORM :fx EFFECT? :rd READS? :t TYPE}, a conditional's -> {:f :fx :rd :arms [REGION REGION]}
+(def ^:dynamic ^:private *unmarked* nil)  ; a delay of the results without the marks of narrower types (chk/narrow-key)
+(def ^:dynamic ^:private *hoisted* false) ; whether the region is a conditional's arm that goes into a temporary of the conditional's own type
 (def ^:dynamic ^:private *names* nil)     ; the number of temporaries made
 
 (def ^:private operations '{+ + - - * * / / % % bit-and bit-and bit-or bit-or bit-xor bit-xor << << >> >> < < > > <= <= >= >= == == != !=})
@@ -114,12 +119,13 @@
   [^ArrayList ids f value?]
   (let [[fx rd] (build/form-sight *res* *addressed* f) id (count @*info*) r (result f) t (if value? (form-class f) order/t-int)
         variable? (and value? (not (array? (:t r))) (build/variable-form? *res* f))
-        ;; a volatile or an _Atomic object is no variable of the model's: today's order for the operation it is in (:out)
-        out? (boolean (and value? (seq (filter #{:atomic :volatile} (chk/quals (:t r))))))]
+        ;; an _Atomic object is no variable of the model's: today's order for the operation it is in (:out); a volatile one's read is
+        ;; a variable's to gcc's folds, but never the same value as another read
+        quals (when value? (set (chk/quals (:t r)))) kept? (and (contains? quals :volatile) (not volatile-fault?)) out? (or (contains? quals :atomic) (and volatile-fault? (contains? quals :volatile)))]
     (vswap! *info* assoc id {:out out? :f f :fx (boolean fx) :rd (boolean rd) :t t :value? value?})
     (.add ids id)
-    [(cond (and variable? (not out?) (not fx)) :v fx :c :else :m) t
-     (cond (and variable? (:entry r)) [(:id (:entry r)) (str f)] (and value? (not variable?) (not fx) (not out?) (build/constant-form? *res* f)) (order/address f) :else f) #{id}]))
+    [(cond (and variable? (not out?) (or kept? (not fx))) :v fx :c :else :m) t
+     (cond kept? [:kept id] (and variable? (:entry r)) [(:id (:entry r)) (str f)] (and value? (not variable?) (not fx) (not out?) (build/constant-form? *res* f)) (order/address f) :else f) #{id}]))
 
 (declare region)
 
@@ -216,10 +222,12 @@
   (when-not (or skip (nil? node) (some #(:out (@*info* %)) ids))
   (let [sets (mapv #(if (set? %) % #{(% 2)}) node-leaves)
         seqd (vec (mapcat sort sets)) lost (vec (remove (set seqd) ids))
-        [fx rd] (sights sets) [fx0 rd0] (sights (map hash-set (today (.iterator ^Iterable ids) f)))]
+        [fx rd] (sights sets) plain #(sights (map hash-set (today (.iterator ^Iterable ids) f))) [fx0 rd0 :as now] (plain)
+        ;; behind a temporary nothing is converted to the narrower type any more: today's order must be the same without the marks
+        same? (or (not *hoisted*) (empty? fx) (= now (binding [*res* @*unmarked*] (plain))))]
     (when-not (and (= (count seqd) (count (distinct seqd))) (every? (set ids) seqd) (not-any? #(:fx (@*info* %)) lost))
       (throw (ex-info (str "the model of gcc's order lost or repeated an operand of " (pr-str f)) {})))
-    (when-not (and (= fx fx0) (every? (fn [[i n]] (= n (rd0 i))) rd) (<= (count (distinct (keep rd0 lost))) 1))
+    (when-not (and same? (= fx fx0) (every? (fn [[i n]] (= n (rd0 i))) rd) (<= (count (distinct (keep rd0 lost))) 1))
       (into lost seqd)))))
 
 (def ^:private type-names
@@ -276,7 +284,9 @@
                           value (let [x (nth f 1) y (walk x false) f (if (identical? x y) f (with-kid f 1 y))] (if names (with-kid f 3 (names value)) f))
                           (not arms) (walk f (not operation?))
                           :else
-                          (let [q (node i) [_ c a b] f xs [(if (and names condition) (names condition) (walk c false)) (rewrite (arms 0) (if q (q 4) (folded (arms 0)))) (rewrite (arms 1) (if q (q 5) (folded (arms 1))))]]
+                          (let [q (node i) [_ c a b] f hoisted? (boolean (or *hoisted* (and names (not order/cut-fault?))))
+                                arm (fn [k] (binding [*hoisted* hoisted?] (rewrite (arms k) (if q (q (+ 4 k)) (folded (arms k))))))
+                                xs [(if (and names condition) (names condition) (walk c false)) (arm 0) (arm 1)]]
                             (if (every? true? (map identical? xs [c a b])) f (with-meta (apply list '? xs) (meta f)))))))]
     (if-let [order (ordered-leaves rg n ls)]
       (let [names (into {} (for [i ids] [i (symbol (str "ci_o" (vswap! *names* inc)))]))
@@ -314,7 +324,7 @@
           to (when t (let [c (class-of t bits)] (if (and c bits) (assoc c 0 (or (first (filter #(<= (long (c 0)) (long %)) [8 16 32 64])) (c 0))) c)))]
       ;; (a conversion the walk did not follow to here reaches the operation: today's rule has its mark)
       (rewrite (assoc rg :skip (and (nil? t) (some #(second (.get ^IdentityHashMap % x)) (some-> (.get ^IdentityHashMap *res* chk/narrow-key) list))))
-               (let [n (folded rg)] (if (and n to) (order/narrowed to n true) n))))
+               (let [n (folded rg)] (if (and n to) (order/narrowed to n true :whole) n))))
     (and (seq? x) (place? x))
     (let [f (with-meta (list 'addr x) {::place true}) rg (region f) y (rewrite rg (folded rg))]
       (cond (identical? y f) x
@@ -347,7 +357,7 @@
   [rd res unsigned-char? wraps]
   (if fault?
     rd
-    (binding [*res* res chk/*cx* {:ldouble-size 16 :unsigned-char unsigned-char?} order/*signed-wraps* (boolean (first wraps)) order/*pointers-wrap* (boolean (second wraps))]
+    (binding [*res* res *unmarked* (delay (doto (IdentityHashMap. ^IdentityHashMap res) (.remove chk/narrow-key))) chk/*cx* {:ldouble-size 16 :unsigned-char unsigned-char?} order/*signed-wraps* (boolean (first wraps)) order/*pointers-wrap* (boolean (second wraps))]
       (let [fs (forms (:forms rd)) us (when-let [us (:units rd)] (into {} (for [[k u] us :let [x (forms (:forms u))] :when (not (identical? x (:forms u)))] [k (assoc u :forms x)])))]
         (cond-> rd
           (not (identical? fs (:forms rd))) (assoc :forms fs)

@@ -1,5 +1,5 @@
 """The judge of the shared crate (doc/core/KERNEL-IDIOM-SURVEY.md §11; bin/core-kernel c2r-crate-judge for its fixture, the kernel demo's ladder for the kernel's units).
-Arbace's own, EPL-1.0.
+Arbace's own.
     judge.py code [--dead] [-jN] DIR A B [UNIT FUNCTION...]
         each unit's objects DIR/ID.A.o and DIR/ID.B.o: the global names, the undefined ones; code function by function; every other section entry by entry; each relocation by what stands
         where it points (FUNCTION+OFFSET, a string, a constant's own bytes); of each section that a program loads and that both have, by its name, its type, flags, entry size and alignment; and

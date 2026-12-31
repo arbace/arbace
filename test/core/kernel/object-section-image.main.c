@@ -1,4 +1,4 @@
-/* The harness of object-section-image.c: both sections walked, each entry's number, and how many there are. Arbace's own, EPL-1.0. */
+/* The harness of object-section-image.c: both sections walked, each entry's number, and how many there are. Arbace's own. */
 extern int printf(const char *, ...);
 extern int ids(void), *numbers(void);
 struct mark { unsigned long at; int id; };

@@ -4,7 +4,7 @@
  * the class its base names (NAMES: BASE<tab>internal name), the other classes from DEPS, then initialized (-Xverify:all):
  * a line each, PATH<tab>ok, or the Throwable's simple name and message (link ... when linking threw).
  *   java -Xverify:all HotSpotFormat MUTANTS DEPS NAMES
- * Copyright (c) the Arbace authors; Eclipse Public License 1.0.
+ * Copyright (c) the Arbace authors.
  */
 import java.io.File;
 import java.net.URL;

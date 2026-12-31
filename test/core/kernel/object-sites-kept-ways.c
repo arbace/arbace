@@ -1,7 +1,7 @@
 /* A pointer with a size behind it that a function puts into memory in other ways than `p->m = v`, and reads back: in a structure's first value, copied, a literal, by memcpy, in an object of the
    file, an array's element, a block's static, a union, a local whose address goes on later. gcc 15.2 has the size, too little room each time, and refuses the unit. c2r doesn't read those ways: it
    says that it doesn't know (a row `lost` each) and refuses what hangs on it. Where no size is put there, or the member is volatile, there is none to know, and nothing is said. The mutant is silent
-   (doc/core/SPEC.md §15.83). Arbace's own, EPL-1.0. */
+   (doc/core/SPEC.md §15.83). Arbace's own. */
 /* c2r-refused: by_value: an assertion c2r cannot decide: the call of short_of_room under a condition that asks __builtin_constant_p */
 /* c2r-refused: by_copy: an assertion c2r cannot decide: the call of short_of_room under a condition that asks __builtin_constant_p */
 /* c2r-refused: by_literal: an assertion c2r cannot decide: the call of short_of_room under a condition that asks __builtin_constant_p */

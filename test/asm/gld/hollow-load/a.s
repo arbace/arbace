@@ -1,4 +1,4 @@
-# How far from its address a section is loaded behind one the script loads elsewhere, when sections with nothing in them stand between, before or behind it. Our own, for gld-check (EPL-1.0).
+# How far from its address a section is loaded behind one the script loads elsewhere, when sections with nothing in them stand between, before or behind it. Our own, for gld-check.
 	.globl _start
 	.text
 _start:	ret

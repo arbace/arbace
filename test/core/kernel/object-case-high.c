@@ -1,5 +1,5 @@
 /* A switch on a constant with a case of 2^63 or more, `case -1` of an unsigned long (doc/core/SPEC.md §15.84): the cases are numbers of any size while the arms that cannot
-   run are left out. Arbace's own, EPL-1.0. */
+   run are left out. Arbace's own. */
 /* c2r-mutant: settle-long */
 typedef unsigned long u64;
 int low(int y) { switch (1ul) { case 1 ... 3: return y; case -1: return y + 3; } return 9; }

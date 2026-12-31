@@ -1,6 +1,6 @@
 /* K3 (doc/core/SPEC.md §15.52): an alias of a function declared by a type's name alone, `extern __typeof (f) g`: in form an object's
    declaration, and a function's alias. Judged by core-kernel c2r-objects-judge against gcc's object of this file, linked with
-   object-alias-typeof.main.c. Arbace's own, EPL-1.0. */
+   object-alias-typeof.main.c. Arbace's own. */
 /* c2r-mutant: alias-typeof */
 /* a prototype before it; one the harness has its own of; an alias of an alias */
 long area(int, short);

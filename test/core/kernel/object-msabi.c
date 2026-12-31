@@ -1,7 +1,7 @@
 /* K3 (doc/core/SPEC.md §15.50): functions of GNU's ms_abi, the convention UEFI's services are called by: a table of pointers, calls with
    arguments in registers and on the stack, numbers and structures, functions of this unit given out, a typedef, a cast, a variadic one,
    beside functions of the unit's own convention; and three functions whose attributes change nothing here. Judged by core-kernel c2r-objects-judge against gcc's object of this file, linked with
-   object-msabi.main.c, whose assembly takes and gives the registers by their names. Arbace's own, EPL-1.0. */
+   object-msabi.main.c, whose assembly takes and gives the registers by their names. Arbace's own. */
 /* c2r-mutant: abi-c */
 /* c2r-mutant: abi-loose */
 #define MS __attribute__((ms_abi))

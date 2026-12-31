@@ -2,7 +2,7 @@
    writes through an address, an array of no elements in front of a member. gcc follows the
    bytes, knows the number and keeps each of these calls (-O1 and -O2). c2r asked only for stores to a member of the same name, took the place for the running program's, and dropped the
    assertions without a word. Refused by name. `apart` and `other` write another member, or behind another pointer: they stay decided. (`counted` gives its local a number first: with the builtin's alone c2r has it, §15.83.)
-   Decided means here that no constant is found: gcc 15.2 has no number there either, but without its object c2r has to show that ("0 only where it is shown"), and does not for a member read after a store, so `apart` and `other` are left to C as well. `before` asks where nobody has written the member: shown, and printed. Arbace's own, EPL-1.0. */
+   Decided means here that no constant is found: gcc 15.2 has no number there either, but without its object c2r has to show that ("0 only where it is shown"), and does not for a member read after a store, so `apart` and `other` are left to C as well. `before` asks where nobody has written the member: shown, and printed. Arbace's own. */
 /* c2r-refused: halves: an assertion c2r cannot decide */
 /* c2r-refused: bytes: an assertion c2r cannot decide */
 /* c2r-refused: calls: an assertion c2r cannot decide: the call of past under a condition that asks __builtin_constant_p, where gcc inlines behind */

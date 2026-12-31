@@ -1,5 +1,5 @@
 /* Where the forward reading says nothing, gcc's object may (doc/core/SPEC.md §15.55): two functions of GNU's attribute `warning`, each asked for in an always_inline function. A log keeps the wind of the hour. `gale` launches a second kite only where the wind is above the limit, so gcc 15.2 knows the answer to what `launch` asks and keeps the call: the
-   object names `too_windy`. The line is `launch`'s, whose text has the call: none of the object's places lies in it, for gcc took it into `gale`, and one is there in all. Nobody makes the call of `becalmed`: the object doesn't name it: a trap in `reel`, and no line. The mutant gives `launch` the number of all. Arbace's own, EPL-1.0. */
+   object names `too_windy`. The line is `launch`'s, whose text has the call: none of the object's places lies in it, for gcc took it into `gale`, and one is there in all. Nobody makes the call of `becalmed`: the object doesn't name it: a trap in `reel`, and no line. The mutant gives `launch` the number of all. Arbace's own. */
 /* c2r-flags: -O2 -fno-strict-overflow -w */
 /* c2r-gcc-object: a64-forecast.o */
 /* c2r-accepted: launch too_windy told 0 1 */

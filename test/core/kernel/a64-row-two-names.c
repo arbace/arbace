@@ -1,5 +1,5 @@
 /* One table under two names. In keep_order the arm for a number known by heart names desks[4], and the arm for a number from the plan names places[4]; `places` is only declared before the function, and that it's an alias of `desks` is said behind it. So both arms name one place, and gcc doesn't bring the names together: it writes places+96 into the row, the assembler keeps the name, and the relocation is against the symbol `places`, +0x60, which has the same address and size in the object as `desks`. do_sums has the other way to a second name: `tablets` is declared with the assembler's name `slates`; there the relocation is against `slates`, +0x10, as it would be from the other arm, and of `tablets` nothing is in the object. Three callers with three numbers, one copy of each function, and gcc takes the arm for a number from the plan. So by gcc 15.2 for aarch64 at `-std=gnu11 -ffreestanding -mgeneral-regs-only -O2 -fno-pie`.
-   A village school: a desk gets a carving under its lid, a slate a letter on its frame. Arbace's own, EPL-1.0. */
+   A village school: a desk gets a carving under its lid, a slate a letter on its frame. Arbace's own. */
 /* c2r-flags: -O2 -fno-pie */
 /* c2r-gcc-object: a64-row-two-names.o */
 /* c2r-accepted: do_sums slates+16 rows-unread .slate_frame 1/0 */

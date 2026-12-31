@@ -1,4 +1,4 @@
-/* object-extern-void-word.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-extern-void-word.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 extern const int shelf[4];
 __asm__(".globl shelf_from, shelf_to\n.set shelf_from, shelf\n.set shelf_to, shelf + 16\n");

@@ -1,4 +1,4 @@
-/* a64-key-left.c's harness, plain C; a64-key-left.out is gcc 15.2.0's. Arbace's own, EPL-1.0. */
+/* a64-key-left.c's harness, plain C; a64-key-left.out is gcc 15.2.0's. Arbace's own. */
 #include <stdio.h>
 struct gate { int bars, drops; };
 extern struct gate upper, lower; extern struct gate *__start_keeper[], *__stop_keeper[];

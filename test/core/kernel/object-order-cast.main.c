@@ -1,4 +1,4 @@
-/* object-order-cast.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-order-cast.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 static int ints[16]; static char log_[8]; static int n; long one = 1;
 unsigned long f (int k) { log_[n++] = 'f'; return (unsigned long) (ints + k); }

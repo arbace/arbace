@@ -155,7 +155,8 @@ by ArrayClass (array classes, on demand) and for the primitive types (Prim_int .
           ^{:tag bool :doc "the class was defined from bytes by loader (nil: the boot loader)\n"} loaderDefined))
 
 (go/var ^{:tag sync/RWMutex} registryMu)
-(go/var ^{:tag (map string (* Class))} registry (make (map string (* Class))))
+(go/var ^{:tag (map string (* Class)) :doc "registry is made with room for the classes defined at Go's initialization (10,700, 2026-12-31).\n"}
+  registry (make (map string (* Class)) 12000))
 
 (go/func Define
   "Define registers a class of the closed world under its binary name and returns its Class
@@ -205,6 +206,62 @@ other classes of the package) at its init.\n"
         (aset is j (deref p)))
       (set! (.-Interfaces info) is))))
 
+;; A compiled namespace's package registered at its first use (quick-start-0101; J2G-SPEC §5.11, "A compiled package's code and
+;; literals"): its table of code classes and its literals were defined and interned at every start of the program, for each of its
+;; 258 packages, of which `arbace -e nil` loads eleven: 77 of a start's 256 ms.
+
+(go/type LitDecl "LitDecl is a string literal of a compiled package: its variable and its text.\n"
+  (struct ^{:tag (* (* String))} Out ^string Text))
+
+(go/type CodePackage
+  "CodePackage is what j2g writes of a compiled namespace's package as static data: its fns' code classes (Code; nil when an
+other class of the package names one, whose table DefineCode then takes at the package's initialization as before), its string
+literals (Lits), the compiled packages its Go code imports (Deps), and the top-level names of all its classes, the names up to
+their first $ (Tops). RegisterCode announces it at the package's init; defineNow defines the classes and interns the literals,
+once, before any code of the package runs: that code is reached by a class of the package, which the lookup by name gives
+(ForName; Compiler$AOT finds a namespace's __init class so), or by a call from a package that imports it, of whose Deps it
+is one.\n"
+  (struct ^{:tag (slice CodeDecl)} Code ^{:tag (slice LitDecl)} Lits ^{:tag (slice (* CodePackage))} Deps
+          ^{:tag (slice string)} Tops
+          ^{:tag (func []) :doc "defines the package once; a definition that panics panics so at every later call (sync.OnceFunc)\n"} define
+          ^{:tag atomic/Bool} done))
+
+(go/var ^{:tag (map string (slice (* CodePackage)))
+          :doc "codeTops: the registered CodePackages by their Tops; written at Go's package initialization alone, read without a lock.\n"}
+  codeTops (make (map string (slice (* CodePackage)))))
+
+(go/var ^{:tag atomic/Int64 :doc "codePending: the code classes announced and not yet defined (memory.ae's class count).\n"} codePending)
+
+(go/func RegisterCode "RegisterCode announces the compiled package p (at its Go initialization, so after the packages it imports).\n"
+  [^{:tag (* CodePackage)} p]
+  (range [_ n (.-Tops p)]
+    (aset codeTops n (append (aget codeTops n) p)))
+  (.Add codePending (conv int64 (len (.-Code p))))
+  (set! (.-define p) (sync/OnceFunc (.-defineCode p))))
+
+(go/method defineNow "defineNow defines p's classes and interns its literals, its Deps' first, once.\n"
+  [^{:tag (* CodePackage)} p]
+  (when (not (.Load (.-done p)))
+    ((.-define p))))
+
+(go/method defineCode [^{:tag (* CodePackage)} p]
+  (range [_ d (.-Deps p)] (.defineNow d))
+  (internLits (.-Lits p))
+  (DefineCode (.-Code p))
+  (LinkCode (.-Code p))
+  (.Add codePending (- (conv int64 (len (.-Code p)))))
+  (.Store (.-done p) true))
+
+(go/func needCode
+  "needCode defines the compiled packages that have a class of name's top-level class, before name is looked up in the registry
+(not under registryMu).\n"
+  [^string name]
+  (let [i (strings/IndexByte name \$)]
+    (when (>= i 0)
+      (set! name (subslice name _ i))))
+  (range [_ p (aget codeTops name)]
+    (.defineNow p)))
+
 (go/var ^{:tag (map string (* Class))
           :doc "compiledByGo: the compiled namespaces' classes by their Go names (under registryMu).\n"}
   compiledByGo (make (map string (* Class))))
@@ -223,6 +280,7 @@ no such class (V9).\n"
       (when (or (== c nil) (!= rest ""))
         (return nil))
       (return c)))
+  (needCode name)
   (.RLock registryMu)
   (let [c (aget registry name)]
     (when (== c nil)

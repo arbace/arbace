@@ -1,4 +1,4 @@
-/* object-stack-down-asked.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-stack-down-asked.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 int dived(int, int); long asked_first(int, int); int kept(int), by_day(int), last_word(int), three(int, int); _Bool moored(int *, long);
 unsigned int depth_of_day; static unsigned long shore, last; static int high = 3, quiet;

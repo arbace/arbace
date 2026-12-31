@@ -1,4 +1,4 @@
-/* object-asm-key-written.c's harness: another file's buoy, and the chart. Arbace's own, EPL-1.0. */
+/* object-asm-key-written.c's harness: another file's buoy, and the chart. Arbace's own. */
 #include <stdio.h>
 struct buoy { short depth[3]; char light; long passed; } pier = { { 1, 1, 2 }, 'w', 40 };
 const char chart[] = "the harbour";

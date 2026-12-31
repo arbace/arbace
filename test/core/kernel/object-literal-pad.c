@@ -1,7 +1,7 @@
 /* kflags-1226 (doc/core/SPEC.md §15.43; doc/core/KERNEL-RUST-RULES.md, T3): a compound literal stored through a pointer writes the whole object, its padding zero
    (-fzero-init-padding-bits=all), where Rust's store writes the members and leaves the padding as it was: a key compared or hashed by its bytes, or a structure
    copied to a user. The kernel's macros that store one: spin_lock_init and its kin (`*(l) = __SPIN_LOCK_UNLOCKED(l)`), INIT_WORK's data, `*p = (struct s){ .. }`.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-flags: -fno-strict-overflow -fno-strict-aliasing -fno-delete-null-pointer-checks -ftrivial-auto-var-init=zero -fzero-init-padding-bits=all */
 /* c2r-mutant: literal-pad */
 struct key { char c; int i; short s; };

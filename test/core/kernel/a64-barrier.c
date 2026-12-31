@@ -1,5 +1,5 @@
 /* GNU's __sync_ operations (doc/core/SPEC.md §15.69): each a full barrier, on aarch64 by an instruction after the exchange (`dmb ish`), a failed one too; the lock's two are an
-   acquire and a release alone, and __atomic_'s say their order. Tickets drawn at a counter. Judged by its values and, for the barrier, by its text. Arbace's own, EPL-1.0. */
+   acquire and a release alone, and __atomic_'s say their order. Tickets drawn at a counter. Judged by its values and, for the barrier, by its text. Arbace's own. */
 /* c2r-text: core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst) */
 /* c2r-mutant: sync-barrier */
 /* c2r-machine: :sync-barrier */

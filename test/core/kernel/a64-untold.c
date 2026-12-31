@@ -1,7 +1,7 @@
 /* Of whose calls gcc tells, and of whose it doesn't (doc/core/SPEC.md §15.55). gcc says a word of the attributes `error` and `warning` where it writes a call. A crowd of 4 comes into the hall, a number that gcc finds and the text's own answer, 0, doesn't, or a sum is asked that gcc's front end alone knows: each of these arms is live, and gcc 15.2
    takes the unit all the same. `crowd`, `jam`, `shove` and `squeeze` have a body here, inline, plain, behind an alias, of `gnu_inline`; `memmove` and `memcpy` are builtins and become stores (of a hosted unit); `stub`, `slip` and `twin` are const, by a declaration in another function, by the type's own `const`, by a copied attribute: the call goes and `h->taken++`
    stays. So the unit's being taken settles none of these calls, and nobody may leave one out: each such function is refused by name. `full` is declared alone, as the kernel's are: it is settled by gcc's acceptance as ever. `part` hands 4, and no answer makes 4 more than 9; but `crowd` has a body, of which the object says nothing, so nobody reads that: `at_part` goes to C as well
-   (and so would the four whose assertion has a body without the mutant `accepted-body`'s rule, for another reason). Arbace's own, EPL-1.0. */
+   (and so would the four whose assertion has a body without the mutant `accepted-body`'s rule, for another reason). Arbace's own. */
 /* c2r-flags: -O2 -fhosted */
 /* c2r-gcc-object: a64-untold.o */
 /* c2r-accepted: at_full full open - - */

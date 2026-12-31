@@ -1,6 +1,6 @@
 /* Item 226's fix round (F2, the review's rv-c2rc-names4.c): a function pointer named as c2r's array of the default priority's
    entries, C2R_INIT, which main calls beside a constructor: the C's is C2R_C_C2R_INIT (c2r-names-upper.c). ci prints 101.
-   Arbace's own, EPL-1.0.
+   Arbace's own.
    c2r-run: equal */
 #include <stdio.h>
 static int n;

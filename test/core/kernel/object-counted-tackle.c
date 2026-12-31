@@ -1,7 +1,7 @@
 // Fixture of c2r's objects: an angler's tackle, in arrays that each have their count (`counted_by`). What a count leaves of its array is
 // known where a pointer in memory leads to the structure, one step deep or two, and is reckoned anew once the count or the pointer has
 // changed. It is known of a pointer that was moved on, kept and asked later. Of a kept pointer that a later step takes back, here or in an
-// inline function, c2r knows nothing (`lost`), so no number is printed there. SPEC: doc/core/SPEC.md §15.83. Arbace's own, EPL-1.0.
+// inline function, c2r knows nothing (`lost`), so no number is printed there. SPEC: doc/core/SPEC.md §15.83. Arbace's own.
 /* c2r-flags: -O2 -fstrict-flex-arrays=3 */
 /* c2r-gcc-object */
 /* c2r-rows: lost knot_missed fly_before */

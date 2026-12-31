@@ -1,4 +1,4 @@
-/* object-alias-local.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-alias-local.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 struct port { unsigned char kind, proto; unsigned short wide; };
 extern struct driver { const struct port *at; int count; } driver;

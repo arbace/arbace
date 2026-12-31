@@ -1,4 +1,4 @@
-/* object-sites-pieces.c's harness (core-kernel c2r-objects-judge): the fixture is refused by gcc and by c2r, so it says who calls and never runs. Arbace's own, EPL-1.0. */
+/* object-sites-pieces.c's harness (core-kernel c2r-objects-judge): the fixture is refused by gcc and by c2r, so it says who calls and never runs. Arbace's own. */
 #include <stdio.h>
 void shown(char *s) { printf("%c\n", *s); }
 struct face { char name[6]; char year[5]; int dents; };

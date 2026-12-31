@@ -1,6 +1,6 @@
 /* Calls of `past` that gcc 15.2 never makes, for it knows the number, while the Rust's own __builtin_constant_p of a local is 0 (K3-D4 (a)) and comes to their place (doc/core/SPEC.md §15.55): without the call it would give 12,
    without a word. The judge's 1 (K3-D27) is for the condition of the call's own `if` alone. `straight`, `either`, `chosen` and `broken` have the question before the call, `slow` where it is called: each is left to C by name.
-   `own`, where nothing but the call hangs on the question, and `known`, a literal's, are printed. Under the mutant all are. Arbace's own, EPL-1.0. */
+   `own`, where nothing but the call hangs on the question, and `known`, a literal's, are printed. Under the mutant all are. Arbace's own. */
 /* c2r-refused: straight: an assertion c2r cannot decide: the call of past, which the Rust comes to by its own answer of __builtin_constant_p */
 /* c2r-refused: either: an assertion c2r cannot decide: the call of past, which the Rust comes to by its own answer of __builtin_constant_p */
 /* c2r-refused: chosen: an assertion c2r cannot decide: the call of past, which the Rust comes to by its own answer of __builtin_constant_p */

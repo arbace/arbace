@@ -1,7 +1,7 @@
 /* The bytes of a parameter's own object, `&n`, of a scalar, a pointer, a structure or a union and its members, and of a string moved on
    (doc/core/SPEC.md §15.56): gcc 15.2 knows each at -O2. c2r took each for unknown and left the check out without a word. Of a structure that ends in
    an array with no bound gcc says nothing where it is a parameter, nor does c2r. Each check stops the program at the first byte too many.
-   Judged with object-bytes-arg.main.c. Arbace's own, EPL-1.0. */
+   Judged with object-bytes-arg.main.c. Arbace's own. */
 /* c2r-same-undef */
 /* c2r-mutant: os-arg */
 /* c2r-mutant: os-past */

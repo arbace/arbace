@@ -2,7 +2,7 @@
    statement expression, a loop in a switch, ranges, cases of a narrow, a wide and an unsigned type, names hidden block in block, arms that end
    in a call that never returns, conditions of one answer that do something first, a string as a truth.
    Written to find a fault, none found (krev-1226). Judged against gcc's object of this file,
-   linked with object-flow-shapes.main.c. Arbace's own, EPL-1.0. */
+   linked with object-flow-shapes.main.c. Arbace's own. */
 typedef unsigned char u8; typedef unsigned int u32;
 extern int tick(int); extern void die(int) __attribute__((noreturn));
 int a1f(int k) { switch (k) { case 1: return 10; if (0) { case 2: k += 5; } k += 100; break; default: k = -1; } return k; }

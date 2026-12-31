@@ -2,7 +2,7 @@
    can come from nothing but the answer: in `plain`, and in `barrier`, whose asm statement stands in no loop. In the others something of the text could end or bend a way too, and the 0 stays: `flood` by what is never reached, `drought` by what is promised, `fire` and `flight` by a call that never comes back, of a function with a body here and of whomever a
    pointer names; `sluice`, `pause`, `wheel` and `echo` by an asm statement or a fence on a cycle: a loop, a jump back, a function that calls itself; `brew` by a call that gcc may leave out; `ledger` by a path that only a number closes, `gossip` by one that another such question closes, `rounds` because its question stands in a loop. `hired` stands in a list that the program may change, so that nobody knows who is called by it, and has its proof; `lodger` is one of two that
    a pointer may name, where gcc may put a copy of its own. A mutant for each condition.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-flags: -O2 -w */
 /* c2r-gcc-object: a64-once-owes.o */
 /* c2r-text: dust.wrapping_sub(50) */

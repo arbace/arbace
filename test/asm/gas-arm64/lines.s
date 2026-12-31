@@ -1,5 +1,5 @@
 // gas: --gdwarf-4
-// The line table counts instructions; data has no line, .inst has one. What the assembler makes itself comes in an order of its own. Arbace's own, EPL-1.0.
+// The line table counts instructions; data has no line, .inst has one. What the assembler makes itself comes in an order of its own. Arbace's own.
 	nop
 	nop
 	.inst 0xd503201f

@@ -1,5 +1,5 @@
 /* A union's bytes past the member its value is made from, read by another: C's are zero for empty braces, a member left out and a static; Rust's were undefined,
-   whose read LLVM makes a trap at opt-level 2 (gcc's pr19687; doc/core/SPEC.md §15.3, §15.67). Arbace's own, EPL-1.0. */
+   whose read LLVM makes a trap at opt-level 2 (gcc's pr19687; doc/core/SPEC.md §15.3, §15.67). Arbace's own. */
 /* c2r-mutant: union-rest */
 union wide { char c; int all[4]; };
 struct box { int before; union wide w; };

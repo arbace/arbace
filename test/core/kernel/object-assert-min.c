@@ -2,7 +2,7 @@
    `far`, which no rule decides: the answer is the set {0, 1}, and SPAN of an 8-byte number is 4 or 5. The product is 0 for no
    member, so the assertion holds whatever gcc folds and is folded away. Before, the function was refused by name ("a local
    written besides its initializer"). object-assert-either.c is the same question of 4-byte numbers, whose answer depends on the
-   member. Arbace's own, EPL-1.0. */
+   member. Arbace's own. */
 /* c2r-no-undef: too_short */
 /* c2r-no-text: too_short() */
 void too_short(void) __attribute__((__error__("a span of no length")));

@@ -5,7 +5,7 @@
    and a local a1 that c2r's argument binding named a1 captured (f(a1, g()) printed { let a1 = g(); f(a1, a1) }).
    And two names of C that one escape made one (rust-name's `_` after self: self and self_ were both self_, and Rust's
    shadowing is legal, so the loss was silent: 4 4 for gcc's 2 3, and f(1) 1 for 4): the word's whole family now gets one more.
-   Control names-suffix. Arbace's own, EPL-1.0. */
+   Control names-suffix. Arbace's own. */
 #include <stdio.h>
 
 int g = 1;

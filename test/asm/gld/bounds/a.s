@@ -1,4 +1,4 @@
-# The two ends ld gives a section whose name is an identifier of C's, to whom asks for them. Our own, for gld-check (EPL-1.0).
+# The two ends ld gives a section whose name is an identifier of C's, to whom asks for them. Our own, for gld-check.
 	.globl _start
 	.weak __start_hooks, __stop_hooks, __stop_tail, __start_nothing, __start_unasked, __stop_dotted
 	.hidden __stop_hooks

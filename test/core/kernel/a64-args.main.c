@@ -1,4 +1,4 @@
-/* a64-args.c's harness (core-kernel c2r-objects-a64 --gcc). Arbace's own, EPL-1.0. */
+/* a64-args.c's harness (core-kernel c2r-objects-a64 --gcc). Arbace's own. */
 #include <stdarg.h>
 #include <stdio.h>
 void note (int k) { putchar (k < 10 ? '0' + k : k); }

@@ -1,4 +1,4 @@
-# An i386 shared object: what says where it is, once for all the objects that ask, places told from the table of offsets, a signal's frame. Our own, for gld-check (EPL-1.0).
+# An i386 shared object: what says where it is, once for all the objects that ask, places told from the table of offsets, a signal's frame. Our own, for gld-check.
 	.text
 	.globl count
 	.type count, @function

@@ -1,4 +1,4 @@
-/* A `warning` where gcc's object isn't at hand (doc/core/SPEC.md §15.55): a lifeguard hoists a flag where the sea is known to be high, and gcc 15.2 keeps the call in `noon` (-O1, -O2, -Os), with a warning and no error. Without the object c2r judges the call as that of an `error`: what isn't shown to go is left to C. `dawn` asks before anything was said of the sea: the call goes. The mutant says a line, `read`, and leaves the call out. Arbace's own, EPL-1.0. */
+/* A `warning` where gcc's object isn't at hand (doc/core/SPEC.md §15.55): a lifeguard hoists a flag where the sea is known to be high, and gcc 15.2 keeps the call in `noon` (-O1, -O2, -Os), with a warning and no error. Without the object c2r judges the call as that of an `error`: what isn't shown to go is left to C. `dawn` asks before anything was said of the sea: the call goes. The mutant says a line, `read`, and leaves the call out. Arbace's own. */
 /* c2r-flags: -O2 -fno-strict-overflow */
 /* c2r-refused: noon: an assertion c2r cannot decide */
 /* c2r-printed: dawn */

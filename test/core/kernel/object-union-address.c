@@ -2,7 +2,7 @@
    the pointer moved by bytes, which names no member, so the function is safe and the check of the members a safe function reads
    doesn't count it. A packet's words are read as they come, or as a letter's or a
    parcel's parts, a parcel's behind its stamp. Judged against gcc's object of this
-   file (object-union-address.main.c). Arbace's own, EPL-1.0. */
+   file (object-union-address.main.c). Arbace's own. */
 /* c2r-mutant: union-address */
 /* c2r-mutant-refused: in the safe fn */
 struct packet {

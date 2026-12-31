@@ -1,4 +1,4 @@
-/* object-asm-whole-not.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-asm-whole-not.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 typedef unsigned short u16;
 typedef unsigned int u32;

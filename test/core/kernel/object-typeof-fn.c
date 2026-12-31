@@ -1,7 +1,7 @@
 /* functions declared without a parameter list, by a typeof or a typedef's name (doc/core/SPEC.md §15.38): the C shim holds the declaration as
    written where a function of its own names one, and the function that declaration's type names; and a function the Rust holds that a type at
    file scope names, an array's size by one the constant's branch never calls. Judged against gcc's object of this file,
-   linked with object-typeof-fn.main.c. Arbace's own, EPL-1.0. */
+   linked with object-typeof-fn.main.c. Arbace's own. */
 /* c2r-text: by_rust */
 /* c2r-mutant: shim-typeof-fn */
 /* c2r-mutant: shim-type-fn */

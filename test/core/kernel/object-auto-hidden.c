@@ -1,5 +1,5 @@
 /* kernel-random-1226 (doc/core/SPEC.md §15.66): a statement expression in an __auto_type object's initializer declares the object's
-   name for itself, as a macro used in its own argument does. Arbace's own, EPL-1.0. */
+   name for itself, as a macro used in its own argument does. Arbace's own. */
 /* c2r-mutant: auto-hidden */
 #define CARRIED(x) ({ __auto_type sum_ = (x); sum_ + (sum_ >> 3); })
 int once(int n) { return CARRIED(CARRIED(n * 5)); }

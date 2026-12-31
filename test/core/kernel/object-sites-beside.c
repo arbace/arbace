@@ -1,6 +1,6 @@
 /* As object-sites-each.c, where only one caller makes the call for certain (doc/core/SPEC.md §15.55): a miller asks for a sack's weight only where nobody knows it. `full` hands a hundred over; `half` hands on what it is given, behind a condition that says it is fifty; `third` goes through a function between, that adds one
    to two. gcc 15.2 knows the number in all three and refuses the unit by three errors; at `any` it knows none. c2r leaves the three to C, `full` and `third` as they fail or may, `half` because its condition may say the number. The mutant leaves the first to C and prints the others with the call gone.
-   `any` is left to C too: gcc 15.2 has no number there either, but without its object c2r has to show that ("0 only where it is shown"), and does not for a number that `heavier` was handed just before. Arbace's own, EPL-1.0. */
+   `any` is left to C too: gcc 15.2 has no number there either, but without its object c2r has to show that ("0 only where it is shown"), and does not for a number that `heavier` was handed just before. Arbace's own. */
 /* c2r-flags: -O2 */
 /* c2r-refused: full: an assertion that fails where gcc inlines weigh: the call of known_weight */
 /* c2r-refused: half: an assertion c2r cannot decide: the call of known_weight */

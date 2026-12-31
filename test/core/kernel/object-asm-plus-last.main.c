@@ -1,4 +1,4 @@
-/* object-asm-plus-last.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-asm-plus-last.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 extern int total;
 int called(void), block(int), through(int *), pair(int, int), placed(int *, int);

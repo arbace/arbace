@@ -1,6 +1,6 @@
 /* An internal function printed in Rust that a function left to the C shim calls (C2R_LEAVE=1, doc/core/SPEC.md §15.38), of long double by value: gcc
    passes it on the stack and takes it back in st0, a Rust function takes it in registers, so such a one is left to the C too, however the unit names it.
-   musl's erfl gave nan for it (musl-objects-1). Judged against gcc's object of this file (object-left-callee.main.c). Arbace's own, EPL-1.0. */
+   musl's erfl gave nan for it (musl-objects-1). Judged against gcc's object of this file (object-left-callee.main.c). Arbace's own. */
 /* c2r-switch: C2R_LEAVE */
 /* c2r-refused: a long double by value */
 /* c2r-mutant: left-callee */

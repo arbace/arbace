@@ -1,5 +1,5 @@
 /* An assertion that fails where gcc inlines its function (doc/core/SPEC.md §15.55): gcc refuses the unit, and c2r refuses it by name,
-   the function that holds the call named. Neither halves's own body nor its other two calls show it. Arbace's own, EPL-1.0. */
+   the function that holds the call named. Neither halves's own body nor its other two calls show it. Arbace's own. */
 /* c2r-refused: an assertion that fails where gcc inlines halves: the call of odd */
 /* c2r-no-undef: odd */
 /* c2r-mutant: sites-drop */

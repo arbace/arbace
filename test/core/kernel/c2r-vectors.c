@@ -4,8 +4,8 @@
    unary -), a scalar operand broadcast to every lane, a comparison's lanes 0 or -1 in the signed integer of the lane's size;
    a lane read and written as a place (v[i], v[i] += 1, through a pointer); a cast between vectors or to a scalar of the same
    size its bits; initializers with the elided lanes zero; vectors in a struct, a union and a static, passed and returned;
-   __builtin_shuffle, __builtin_shufflevector, SSE2's cmp*pd and movmskp[ds]. Arbace's own,
-   EPL-1.0. */
+   __builtin_shuffle, __builtin_shufflevector, SSE2's cmp*pd and movmskp[ds]. Arbace's own.
+   */
 #include <stdio.h>
 
 typedef signed char v16qi __attribute__((vector_size(16)));

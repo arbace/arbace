@@ -1,6 +1,6 @@
 /* An arm that ends the build, under an answer of __builtin_constant_p a local holds (doc/core/SPEC.md §15.55): object-sites-chosen.c's, the
    first condition written `if (known)`. Without the call the text would give 0 for 5; c2r refuses the function by name. The mutant
-   looks for the question in the condition alone. Arbace's own, EPL-1.0. */
+   looks for the question in the condition alone. Arbace's own. */
 /* c2r-refused: an assertion c2r cannot decide */
 /* c2r-no-undef: too_late */
 /* c2r-mutant: sites-near */

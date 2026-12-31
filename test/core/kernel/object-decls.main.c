@@ -1,4 +1,4 @@
-/* object-decls.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-decls.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdarg.h>
 #include <stdio.h>
 struct nolock {};

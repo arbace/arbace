@@ -131,6 +131,9 @@ arbace_crop_paths=(
   # adapters, which load the kernel and the crops' readers; no executable embeds them (a crop's compiled server program copies
   # them, keyed by arbace.attach/source-key), loaded from the checkout as the kernel is
   arbace/attach.ae 'arbace/attach/*'
+  # and its scripts, and those that build a kernel with the core's back end (gate-speed-1231): run by hand and by the attach checks,
+  # which declare theirs; the clean run's audit saw no build read one
+  'bin/lib/attach/*' 'bin/lib/kernel-*'
 )
 # W-P3 (a) (doc/W-WINDOW.md, PYS30 (a)'s reason): the embedded crops' Go forms, which c2j's compilation of the namespaces never
 # depends on (it analyzes the runtime's classes, not their Go natives), stay out of arbace_runtime_key alone

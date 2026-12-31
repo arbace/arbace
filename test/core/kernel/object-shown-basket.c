@@ -1,4 +1,4 @@
-/* What the type of a function says (doc/core/SPEC.md §15.55): `weave` is a name for functions that give as many bytes as they are asked for, and `basket` is declared by that name, with no word of its own. gcc 15.2 has the size of what it gives, nine, and keeps the call in `carry` (-O1, -O2, -Os). `sack` is declared by itself and says nothing: in `drag` the call goes. The mutant asks for a declaration's own words alone. Arbace's own, EPL-1.0. */
+/* What the type of a function says (doc/core/SPEC.md §15.55): `weave` is a name for functions that give as many bytes as they are asked for, and `basket` is declared by that name, with no word of its own. gcc 15.2 has the size of what it gives, nine, and keeps the call in `carry` (-O1, -O2, -Os). `sack` is declared by itself and says nothing: in `drag` the call goes. The mutant asks for a declaration's own words alone. Arbace's own. */
 /* c2r-flags: -O2 -fno-strict-overflow */
 /* c2r-refused: carry: an assertion c2r cannot decide */
 /* c2r-printed: drag */

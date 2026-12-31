@@ -354,3 +354,111 @@ the JVM's verifier does (JVMS 4.10.1.2; java-new4-1210, t08767), and nothing els
       (.Error t "Object[] for String[]: a class, not an interface"))
     (when (typedVerifierRef Comparable_class (Object_New))
       (.Error t "an Object for Comparable: not an array (the interpreter's analysis casts it)"))))
+
+;; the compiled packages registered at their first use (class.ae's CodePackage, quick-start-0101), as j2g's j2g_code.go and
+;; j2g_classes.go write them: qsb imports qsa; qsc is asked for by nobody but the class count and a class made at run time
+
+(go/var [qsa_class (Define (addr (lit ClassInfo :Name "qs.a" :Kind KindClass :Super Object_class :Go "arbace/aot_qs_a.A")))]
+        [qsb_class (Define (addr (lit ClassInfo :Name "qs.b" :Kind KindClass :Super Object_class :Go "arbace/aot_qs_b.B")))]
+        [qsc_class (Define (addr (lit ClassInfo :Name "qs.c" :Kind KindClass :Super Object_class :Go "arbace/aot_qs_c.C")))])
+(go/var [^{:tag (* Class)} qsaF_class] [^{:tag (* Class)} qsaG_class] [^{:tag (* Class)} qsbF_class] [^{:tag (* Class)} qscF_class])
+(go/var [^{:tag (* String)} qsaLit] [^{:tag (* String)} qsbLit])
+(go/var qsaPackage
+  (lit CodePackage
+    :Code (lit (slice CodeDecl)
+               (lit CodeDecl :Out (addr qsaF_class) :Name "qs.a$f" :Modifiers 25 :Simple "f" :Go "arbace/aot_qs_a.F" :Source "a.ae"
+                    :Declaring (addr qsa_class) :Interfaces (lit (slice (* (* Class))) (addr Comparable_class)))
+               (lit CodeDecl :Out (addr qsaG_class) :Name "qs.a$f$g" :Modifiers 25 :Simple "g" :Go "arbace/aot_qs_a.G" :Source "a.ae"
+                    :Declaring (addr qsaF_class)))
+    :Lits (lit (slice LitDecl) (lit LitDecl :Out (addr qsaLit) :Text "qs é a"))
+    :Tops (lit (slice string) "qs.a")))
+(go/var qsbPackage
+  (lit CodePackage
+    :Code (lit (slice CodeDecl)
+               (lit CodeDecl :Out (addr qsbF_class) :Name "qs.b$f" :Simple "f" :Go "arbace/aot_qs_b.F" :Source "b.ae" :Declaring (addr qsb_class)))
+    :Lits (lit (slice LitDecl) (lit LitDecl :Out (addr qsbLit) :Text "qs é a"))
+    :Deps (lit (slice (* CodePackage)) (addr qsaPackage))
+    :Tops (lit (slice string) "qs.b")))
+(go/var qscPackage
+  (lit CodePackage
+    :Code (lit (slice CodeDecl)
+               (lit CodeDecl :Out (addr qscF_class) :Name "qs.c$f" :Simple "f" :Go "arbace/aot_qs_c.F" :Source "c.ae" :Declaring (addr qsc_class)))
+    :Tops (lit (slice string) "qs.c")))
+
+(go/func TestCodePackages [^{:tag (* testing/T)} t]
+  (let [n0 (HostManagement_ClassCount0__J_native)]
+    (RegisterCode (addr qsaPackage))
+    (RegisterCode (addr qsbPackage))
+    (RegisterCode (addr qscPackage))
+    (when (!= (- (HostManagement_ClassCount0__J_native) n0) 4)
+      (.Errorf t "the class count: %d more, not 4" (- (HostManagement_ClassCount0__J_native) n0)))
+    ;; nothing of them is asked for by another class's name
+    (when (or (!= (ForName "qs.none$f") nil) (!= (ForName "java.lang.String") String_class) (!= qsaF_class nil) (!= qsbF_class nil) (!= qsaLit nil))
+      (.Error t "a package defined before its use"))
+    ;; the first use, from many goroutines: its class by name and its imports' code
+    (let [^sync/WaitGroup wg (zero sync/WaitGroup)
+          bad (lit atomic/Int32)]
+      (for [i 0] (< i 16) (inc! i)
+        (.Add wg 1)
+        (go ((fn []
+               (defer (.Done wg))
+               (when (or (!= (ForName "qs.b") qsb_class) (== qsbF_class nil) (== qsaF_class nil) (== qsaLit nil) (!= qsaLit qsbLit))
+                 (.Add bad 1))))))
+      (.Wait wg)
+      (when (!= (.Load bad) 0)
+        (.Errorf t "%d of 16 readers saw a package not defined" (.Load bad))))
+    (when (or (!= qsaLit (Intern "qs é a")) (!= (ForName "qs.a$f") qsaF_class) (!= (ForName "[Lqs.a$f$g;") (.ArrayClass qsaG_class))
+              (!= (ForName "qs.a$h") nil))
+      (.Error t "the literals and the classes by name"))
+    (when (or (!= (.-Declaring (.-info qsaF_class)) qsa_class) (!= (.-Declaring (.-info qsaG_class)) qsaF_class)
+              (!= (len (.-Interfaces (.-info qsaF_class))) 1) (!= (aget (.-Interfaces (.-info qsaF_class)) 0) Comparable_class)
+              (!= (classOfGo "arbace/aot_qs_a.F") qsaF_class))
+      (.Error t "the declaring classes, the interfaces, the class of a Go name"))
+    ;; a class made at run time takes the name of one not defined yet: that one is replaced, as when it was defined at the start
+    (when (!= qscF_class nil)
+      (.Error t "qs.c defined before its use"))
+    (let [u0 (HostManagement_UnloadedClassCount0__J_native)
+          c (DefineDynamic (addr (lit ClassInfo :Name "qs.c$f" :Kind KindClass :Super Object_class)))]
+      (when (or (== qscF_class nil) (== qscF_class c) (!= (ForName "qs.c$f") c) (!= (- (HostManagement_UnloadedClassCount0__J_native) u0) 1))
+        (.Error t "a class made at run time over a compiled one's name")))
+    (when (!= (- (HostManagement_ClassCount0__J_native) n0) 5)
+      (.Errorf t "the class count after: %d more, not 5" (- (HostManagement_ClassCount0__J_native) n0))))
+  ;; the sites of a class's serializable lambdas, asked for by its name in a stream
+  (let [^{:tag (* String)} l nil ran false]
+    (RegisterCode (addr (lit CodePackage :Tops (lit (slice string) "qs.s") :Lits (lit (slice LitDecl) (lit _ :Out (addr l) :Text "site")))))
+    (RegisterSerialSites "qs.s$x" (fn [] (set! ran (!= l nil))))
+    (when (or (not (SerialLambdas_RegisterSites0_String__Z_native (Str "qs.s$x"))) (not ran))
+      (.Error t "a class's lambda sites ran before its package's literals had a value")))
+  ;; a definition that panics (a second class of a name) panics so each time: no half of a package
+  (let [^{:tag (* Class)} f nil ^{:tag (* Class)} g nil
+        attempt (fn ^{:tag any} []
+              (let [^{:tag any} r nil]
+                ((fn []
+                   (defer ((fn [] (set! r (recover)))))
+                   (.defineNow (aget (aget codeTops "qs.p") 0))))
+                r))]
+    (RegisterCode (addr (lit CodePackage :Tops (lit (slice string) "qs.p")
+                             :Code (lit (slice CodeDecl) (lit _ :Out (addr f) :Name "qs.p$f" :Simple "f") (lit _ :Out (addr g) :Name "qs.a" :Simple "a")))))
+    (let [r1 (attempt) r2 (attempt)]
+      (when (or (== r1 nil) (!= r1 r2))
+        (.Errorf t "a definition that panics: %v, then %v" r1 r2)))
+    (.Add codePending -2))
+  ;; the packages of a pending package's classes are seen as the defined ones'
+  (RegisterCode (addr (lit CodePackage :Tops (lit (slice string) "qspkg.one"))))
+  (let [listed false]
+    (range [_ p (.-A (Package_GetPackages__Package1))]
+      (when (== (.String (.GetName__String (assert (* Package) p))) "qspkg") (set! listed true)))
+    (when (or (not listed) (not (registeredPackage "qspkg")) (registeredPackage "qspk"))
+      (.Errorf t "a pending class's package: listed %v, registered %v" listed (registeredPackage "qspkg"))))
+  ;; the member classes and the nest members of a class nobody looked up by name
+  (range [i holder (lit (slice string) "qs.d" "qs.e")]
+    (let [h (Define (addr (lit ClassInfo :Name holder :Kind KindClass :Super Object_class)))
+          ^{:tag (* Class)} f nil
+          p (addr (lit CodePackage :Tops (lit (slice string) holder)
+                       :Code (lit (slice CodeDecl)
+                                  (lit CodeDecl :Out (addr f) :Name (+ holder "$f") :Simple "f" :Declaring (addr h)))))]
+      (RegisterCode p)
+      (let [n 0]
+        (if (== i 0) (set! n (len (.-A (.GetDeclaredClasses__Class1 h)))) (set! n (- (len (.-A (.GetNestMembers__Class1 h))) 1)))
+        (when (or (!= n 1) (== f nil))
+          (.Errorf t "%s: %d member classes, not 1" holder n))))))

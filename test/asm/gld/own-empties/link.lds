@@ -1,4 +1,4 @@
-/* One pattern for several of them, one of them before the data without contents, and headers no section names. Our own, for gld-check (EPL-1.0). */
+/* One pattern for several of them, one of them before the data without contents, and headers no section names. Our own, for gld-check. */
 PHDRS
 {
   whole PT_LOAD FILEHDR PHDRS FLAGS(7);

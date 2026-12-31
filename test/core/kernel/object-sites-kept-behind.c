@@ -1,5 +1,5 @@
 /* A size put into memory through a pointer to the place, `*at = v`, and read by the place's name, and the other way round: gcc 15.2 has it, too little room, and refuses the unit. c2r says that it
-   doesn't know (a row `lost` each). The mutant looks at the places' names alone and is silent (doc/core/SPEC.md §15.83). Arbace's own, EPL-1.0. */
+   doesn't know (a row `lost` each). The mutant looks at the places' names alone and is silent (doc/core/SPEC.md §15.83). Arbace's own. */
 /* c2r-refused: by_address: an assertion c2r cannot decide: the call of short_of_room under a condition that asks __builtin_constant_p */
 /* c2r-refused: at_address: an assertion c2r cannot decide: the call of short_of_room under a condition that asks __builtin_constant_p */
 /* c2r-printed: put not_lent */

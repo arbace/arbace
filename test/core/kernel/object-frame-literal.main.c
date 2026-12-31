@@ -1,4 +1,4 @@
-/* object-frame-literal.c's harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-frame-literal.c's harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 #include <string.h>
 struct van { short driver; void *shelf[28]; int road; char full; };

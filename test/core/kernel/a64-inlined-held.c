@@ -1,6 +1,6 @@
 /* A question that an assertion hangs on, in functions that are `inline` alone (doc/core/SPEC.md §15.56). gcc 15.2's object of this text holds none of them but `rinsed`, so each call of the others was inlined, and not `half_turned` either, so what it stands for held in every copy: the answer of `soak`'s questions is the
    call's own, 1 for `brief`, 0 for `long_one`. `dyed`'s hangs on a warning's, `unusual`, which the object doesn't name
-   either: 1 (one that it names leaves who comes to it in C: a64-ringers.c). `rinsed`'s stays 0, though gcc says 1, for the object holds a copy of it: which calls were inlined, `plain`'s here, is then not to be told by the names. A dyer's vats. Arbace's own, EPL-1.0. */
+   either: 1 (one that it names leaves who comes to it in C: a64-ringers.c). `rinsed`'s stays 0, though gcc says 1, for the object holds a copy of it: which calls were inlined, `plain`'s here, is then not to be told by the names. A dyer's vats. Arbace's own. */
 /* c2r-flags: -Os */
 /* c2r-gcc-object: a64-inlined-held.o */
 /* c2r-text: soak(vat, 6, true) */

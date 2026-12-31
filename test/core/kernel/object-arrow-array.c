@@ -1,6 +1,6 @@
 /* `p->a->b` where a is an array (doc/core/SPEC.md §15.3): its first element's member, C's conversion on the way, for a read, a write, an update whose
    value is a call's, an address. One of a single element is C's way to an object that is named as a pointer is. Was refused by name, "an array value".
-   Judged against gcc's object of this file (object-arrow-array.main.c). Arbace's own, EPL-1.0. */
+   Judged against gcc's object of this file (object-arrow-array.main.c). Arbace's own. */
 /* c2r-mutant: arrow-array */
 struct tally { unsigned n; long *at; long own[3]; };
 struct layer { int k; struct tally one[1], two[2]; const struct tally *fixed; volatile struct tally live[1]; };

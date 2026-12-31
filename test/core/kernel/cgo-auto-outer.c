@@ -1,5 +1,5 @@
 /* kernel-random-1226: object-auto-outer.c's functions, a program: cgo and ci on the outer object of an __auto_type object's name
-   (doc/core/SPEC.md §15.66). Arbace's own, EPL-1.0. */
+   (doc/core/SPEC.md §15.66). Arbace's own. */
 #include <stdio.h>
 static void out(long v) { printf(" %ld", v); }
 int kept = 40; static long moves = 9; struct pt { int x; long y; }; static struct pt here = { 3, 4 };

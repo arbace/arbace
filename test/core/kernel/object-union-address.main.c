@@ -1,4 +1,4 @@
-/* The harness of object-union-address.c. Arbace's own, EPL-1.0. */
+/* The harness of object-union-address.c. Arbace's own. */
 #include <stdio.h>
 struct packet {
 	struct packet *behind;

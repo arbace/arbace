@@ -1,6 +1,6 @@
 /* A union's bytes past the member its value is made from (c2r-union-empty-1226, SPEC §15.3): C's are zero for empty braces (C23 6.7.11), for a member
    an initializer leaves out and for a static, unspecified for a member named; Rust's were uninitialized, their read undefined, which LLVM
-   makes a trap at opt-level 2 (gcc's pr19687). Printed zero for each. Arbace's own, EPL-1.0.
+   makes a trap at opt-level 2 (gcc's pr19687). Printed zero for each. Arbace's own.
    c2r-run: equal
    c2r-text: let t: wide = wide { all: [0; 4] };
    c2r-text: c2r_u.c = v as i8;

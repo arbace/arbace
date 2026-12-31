@@ -1,4 +1,4 @@
-/* object-asm-tag.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-asm-tag.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 extern struct slot { unsigned long v; } first;
 unsigned int turned(unsigned int), low(void), held(void);

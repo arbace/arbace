@@ -46,6 +46,10 @@
           (let [d (.digest (java.security.MessageDigest/getInstance "SHA-256") (.getBytes ^String (pr-str f) "UTF-8"))]
             (apply str (map #(format "%02x" (bit-and (long %) 0xff)) d))))))
 
+(def ^:dynamic *natives*
+  "Whether ci's own natives may take the place of a library's text (patch-fmt-fp, patch-feupdateenv): not in a program's object, which no runtime of ours stands beside (native-obj --hosted)."
+  true)
+
 (defn patch-fmt-fp
   "The forms with musl's fmt_fp given its double path (__ci_fmt_fp declared before it); other forms are kept identical."
   [forms]
@@ -95,9 +99,10 @@
   -fwrapv and -fno-strict-overflow: ftrapv-1224)."
   [h fc rd]
   (let [;; the empty asm templates' operands as C forms (arbace.c.build/lower-asms), checked and built as the program's own
+        lowered (fn [forms] (binding [build/*x87-calls* *natives*] (build/lower-asms forms)))
         rd (-> rd
-               (update :forms (comp chk/scope-labels patch-fmt-fp patch-feupdateenv build/lower-asms))
-               (update :units (fn [us] (when us (into (empty us) (for [[k u] us] [k (update u :forms (comp chk/scope-labels build/lower-asms))]))))))
+               (update :forms (comp chk/scope-labels (if *natives* (comp patch-fmt-fp patch-feupdateenv) identity) lowered))
+               (update :units (fn [us] (when us (into (empty us) (for [[k u] us] [k (update u :forms (comp chk/scope-labels lowered))]))))))
         uc (host/unsigned-char? (:args fc))
         ;; c-options-1223: -fgnu89-inline or -fno-gnu89-inline, the last given (file-config's :args); nil, the standard's default
         g89 (cond (some #{"-fgnu89-inline"} (:args fc)) true (some #{"-fno-gnu89-inline"} (:args fc)) false)
@@ -187,7 +192,7 @@
   (try
     {:status :ok :text (if *musl*
                          ((resolve 'arbace.c.runtime/link-text) *musl* units)
-                         (let [frs (mapv build/unit-fragment units)]
+                         (let [frs (mapv #(or (:frag (:kept %)) (build/unit-fragment %)) units)]
                            ((requiring-resolve 'arbace.c.runtime/check-unresolved) nil units frs (build/link-text frs :own (constantly true)))))}
     (catch arbace.lang.ExceptionInfo e
       (if-let [c (:ci/refused (ex-data e))]
@@ -549,11 +554,12 @@
       (System/exit (if (seq failing) 1 0)))))
 
 (defn -main
-  "bin/ci nodes HOST-DIR [--std S] [OPTION...] -o OUT FILE...: FILE... (one program) read, checked, built
+  "bin/ci nodes HOST-DIR [--std S] [--units=DIR] [OPTION...] -o OUT FILE...: FILE... (one program) read, checked, built
   into the node program OUT; the exit status 0, else 1 with the reason on the standard error. A function or an object
   its code names and nothing defines is refused, by name and with who names it, as C's link does (nodes-missing-1230);
   one that only code no run reaches names (`if (0) f();`, which gcc drops) is told on the standard error and in OUT's last lines
-  (idle-lines). --host-natives: a program whose host gives it functions of its own at run time (another crop's C library): neither."
+  (idle-lines). --units=DIR: each file read and built alone, its record kept in DIR for the next link (arbace.c.runtime/unit-record), so that a program
+  of hundreds of files is linked in the memory of its largest. --host-natives: a program whose host gives it functions of its own at run time (another crop's C library): neither."
   [host-dir verb & args]
   (case verb
     "nodes"
@@ -566,11 +572,23 @@
           ;; clib-names-1225: --by-name: a program its host calls by name (go/arbace/clib), its function aliases' names in it too
           by-name (boolean (some #{"--by-name"} args))
           told (when-not (or link-id (some #{"--host-natives"} args)) (atom nil))
-          args (remove #(or (#{"--by-name" "--host-natives"} %) (str/starts-with? % "--link-id=")) args)
+          units-dir (some #(when (str/starts-with? % "--units=") (subs % 8)) args)
+          args (remove #(or (#{"--by-name" "--host-natives"} %) (str/starts-with? % "--link-id=") (str/starts-with? % "--units=")) args)
           [opts files] (host/split-options args) ; (-include FILE and the like: two words)
           opts (into opts (filter #(.startsWith ^String % "-") files)) files (remove #(.startsWith ^String % "-") files)
           opts (vec (map #(if (str/starts-with? % "--std=") (str "-std=" (subs % 6)) %) opts))
-          us (mapv #(assoc (read-unit h opts "." %) :path %) files)
+          one #(assoc (read-unit h opts "." %) :path %)
+          us (if-not units-dir
+               (mapv one files)
+               (binding [build/*by-name* by-name]
+                 (let [n (atom {}) c (host/config h (host/file-config opts "gnu23") ".")
+                       dirs (vec (distinct (map str (concat ["."] (:iquote c) (:include c) (:sys c)))))
+                       rec (requiring-resolve 'arbace.c.runtime/unit-record)
+                       us (reduce (fn [us f] (let [u (rec (System/getProperty "user.dir") units-dir opts dirs f #(one f) (fn [k] (swap! n update k (fnil inc 0))))]
+                                               (if (= :ok (:status u)) (conj us u) (reduced [u]))))
+                                  [] files)]
+                   (binding [*out* *err*] (println (str "units: " (:made @n 0) " made, " (:kept @n 0) " kept")))
+                   us)))
           bad (first (remove #(= :ok (:status %)) us))]
       (if bad
         (do (binding [*out* *err*] (println (str (name (:status bad)) ": " (:message bad)))) (System/exit 1))

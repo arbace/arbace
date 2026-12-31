@@ -1,4 +1,4 @@
-/* object-const-p-left.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-const-p-left.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 int a_number(void), a_sum(void), a_place(void), inside(void), a_chain(void), either(int), a_local(void), running(int), not_come_to(void), its_own(void), by_pointer(void);
 int main(void)

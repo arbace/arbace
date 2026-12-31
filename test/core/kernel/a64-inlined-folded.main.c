@@ -1,4 +1,4 @@
-/* a64-inlined-folded.c's harness: each function's calls of `checked` and what it gives. Arbace's own, EPL-1.0. */
+/* a64-inlined-folded.c's harness: each function's calls of `checked` and what it gives. Arbace's own. */
 #include <stdio.h>
 static int seen; static long sum;
 void checked(int n) { seen++; sum += n; }

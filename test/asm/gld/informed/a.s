@@ -1,4 +1,4 @@
-# An INFO section with inputs that are loaded, and sections whose bytes the script alone gives: what stands behind, and the flags. Our own, for gld-check (EPL-1.0).
+# An INFO section with inputs that are loaded, and sections whose bytes the script alone gives: what stands behind, and the flags. Our own, for gld-check.
 	.globl _start
 	.text
 _start:	ret

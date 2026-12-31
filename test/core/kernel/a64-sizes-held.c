@@ -1,6 +1,6 @@
 /* The objects of the static storage held against gcc's own by their bytes (doc/core/SPEC.md §15.55): a list of programmes whose songs are an array of no size, ended by an entry of nothing, two blocks' statics of one name, two more of which gcc keeps one, one under
    an asm label, one aligned past its type, one that only its declaration's elements make long. Printed a song
-   short (the control), `spring` is refused for its size, and the C shim holds it. Arbace's own, EPL-1.0. */
+   short (the control), `spring` is refused for its size, and the C shim holds it. Arbace's own. */
 /* c2r-gcc-object: a64-sizes-held.o */
 /* c2r-flags: -O2 */
 /* c2r-mutant-shim: flex-empty c2r-statics: spring */

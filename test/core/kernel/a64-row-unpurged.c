@@ -1,5 +1,5 @@
 /* A macro of the assembler's that an asm statement inside a function defines, uses for one instruction and doesn't take back: from there to the end of the unit its name means something to every asm text, and whoever reads the texts can't be sure of any. Beside it stands one bare question with its row, and all callers give one number; gcc has one clone, cut_a_coat.constprop.0, in which it knows the number, and the row is for bolts[7]. (There must be one copy only: a second one would define the macro again, and the assembler refuses that.) So by gcc 15.2 for aarch64 at `-std=gnu11 -ffreestanding -mgeneral-regs-only -O2 -fno-pie`. (a64-row-purged.c has one that is taken back.)
-   A tailor: a bolt of cloth gets a slip in the drawer. Arbace's own, EPL-1.0. */
+   A tailor: a bolt of cloth gets a slip in the drawer. Arbace's own. */
 /* c2r-flags: -O2 -fno-pie */
 /* c2r-gcc-object: a64-row-unpurged.o */
 /* c2r-left: coat_for_the_teacher gcc's object has a row of bolts in cut_a_coat */

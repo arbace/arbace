@@ -1,4 +1,4 @@
-/* object-bytes-parts.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-bytes-parts.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 typedef unsigned long bytes;
 struct tile { short edge[2], glaze; };

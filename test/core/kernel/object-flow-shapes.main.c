@@ -1,4 +1,4 @@
-/* object-flow-shapes.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-flow-shapes.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

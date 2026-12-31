@@ -1,5 +1,5 @@
 /* The statics that c2r writes no Rust for, one of each reason, named in the unit's line with it (doc/core/SPEC.md §15.39; more of them on x86-64: object-alias-static.c, -section-flags.c, -table-left.c, -left-rounds.c): a harbour's lamps. A letter of a string, a function at a number in an object aligned over its type (another is Rust's, §15.80), a list whose ending a section's walk would see, one in such a section
-   that Rust's alignment makes longer; and, where the control prints a list an entry short, one of another size than gcc's (`tides`, §15.55). Arbace's own, EPL-1.0. */
+   that Rust's alignment makes longer; and, where the control prints a list an entry short, one of another size than gcc's (`tides`, §15.55). Arbace's own. */
 /* c2r-gcc-object: a64-statics-told.o */
 /* c2r-flags: -O2 */
 /* c2r-says: ok, all functions in Rust; in C: the static absent: a static's function pointer that is a number, no function of Rust's constants, the static letter: its initializer not constant, the static loose: its size, an array of no size given elements, in a section that may be walked, the static wick: 12 bytes aligned to 16 in the section lamps: Rust's is longer, and the section may be walked */

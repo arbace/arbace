@@ -1,4 +1,4 @@
-// Names for registers. Arbace's own, EPL-1.0.
+// Names for registers. Arbace's own.
 	.arch_extension mops
 to	.req x3
 from	.req x4

@@ -1,6 +1,6 @@
 /* An arm that ends the build where its number is no constant (doc/core/SPEC.md §15.55): gcc knows it at each call, takes the other arm and
    drops the call of too_late. The text's answer is 0, so the arm of the call is the one it would take, and without the call it would give 0
-   for 5. c2r refuses the function by name. Arbace's own, EPL-1.0. */
+   for 5. c2r refuses the function by name. Arbace's own. */
 /* c2r-refused: an assertion c2r cannot decide: the call of too_late */
 /* c2r-no-undef: too_late */
 /* c2r-mutant: sites-drop */

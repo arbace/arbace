@@ -1,6 +1,6 @@
 // Fixture of c2r's objects: a step back by the running program's number from a row at a fixed index of a member with two dimensions: the part is
 // the whole member, so the rows before are reached and nothing in front of the first; with three dimensions it is the row of rows alone.
-// SPEC: doc/core/SPEC.md §15.83. Arbace's own, EPL-1.0.
+// SPEC: doc/core/SPEC.md §15.83. Arbace's own.
 /* c2r-flags: -O2 */
 /* c2r-gcc-object */
 /* c2r-mutant: run-row-at */

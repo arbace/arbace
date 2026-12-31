@@ -1,7 +1,7 @@
 /* What the C shim and the Rust of one object share, by symbols and declarations (C2R_LEAVE=1, doc/core/SPEC.md §15.38): the length of an
    array the shim only declares, an object whose declaration defines its type, several of one such declaration, a function declared by a
    typedef's name, an inline definition that has no symbol, and names that no other file of this file's name makes. Judged against gcc's
-   object of this file: its symbols and the harness's run (object-leave-shared.main.c). Arbace's own, EPL-1.0. */
+   object of this file: its symbols and the harness's run (object-leave-shared.main.c). Arbace's own. */
 /* c2r-switch: C2R_LEAVE */
 /* c2r-statics: places */
 /* c2r-refused: __builtin_frame_address of a level that is not the constant 0: no caller's frame is known */

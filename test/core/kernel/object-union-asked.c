@@ -1,7 +1,7 @@
 /* A member of a union that is only asked about (doc/core/SPEC.md §15.67): __builtin_constant_p and __builtin_object_size read nothing, and
    their answer stands in the text without the member. c2r took the C side's reading of it for a read in a safe function, and stopped at the
    whole unit. Judged by core-kernel c2r-objects-judge against gcc's object of this file, linked with object-union-asked.main.c. Arbace's
-   own, EPL-1.0. */
+   own. */
 /* c2r-mutant: union-asked */
 union word { int whole; char part[8]; struct { short low, high; } half; };
 union word shared;

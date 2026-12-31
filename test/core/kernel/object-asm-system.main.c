@@ -1,4 +1,4 @@
-/* object-asm-system.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-asm-system.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 unsigned device_read(const volatile void *);
 void device_write(unsigned char, volatile void *);

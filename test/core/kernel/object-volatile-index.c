@@ -1,7 +1,7 @@
 /* K3 (doc/core/SPEC.md §12.11): an assignment to an element by its index, `p[i] = v`, through a pointer to volatile, as a driver writes a
    ring in memory another reads: a volatile store as `*p = v` is. The element's type is the pointer's, for the operation carries none.
-   Judged by core-kernel c2r-objects-judge against gcc's object of this file, linked with object-volatile-index.main.c. Arbace's own,
-   EPL-1.0. */
+   Judged by core-kernel c2r-objects-judge against gcc's object of this file, linked with object-volatile-index.main.c. Arbace's own.
+   */
 /* c2r-mutant: index-type */
 /* c2r-text: write_volatile(ring, 1) */
 /* c2r-text: write_volatile(ring.wrapping_add(at as usize), 2) */

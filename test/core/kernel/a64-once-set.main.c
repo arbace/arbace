@@ -1,4 +1,4 @@
-/* a64-once-set.c's harness: what each function gives, how often the keeper was woken and with what. Arbace's own, EPL-1.0. */
+/* a64-once-set.c's harness: what each function gives, how often the keeper was woken and with what. Arbace's own. */
 #include <stdio.h>
 struct lamp { int worn, oil; };
 int evening(int), alone(struct lamp *, int), trim(struct lamp *), midnight(struct lamp *, int), dawn(struct lamp *, int);

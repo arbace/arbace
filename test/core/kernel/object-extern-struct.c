@@ -1,7 +1,7 @@
 /* A structure that nothing but a declared function's type names (doc/core/SPEC.md §15.3): a function is given to another one, whose parameter is a
    pointer to a function of that structure's address. No object of it, no member read: its definition is printed all the same, and that of one its
    members lead to. A shop's price rules. Judged by core-kernel c2r-objects-judge against gcc's object of this file, linked with
-   object-extern-struct.main.c. Arbace's own, EPL-1.0. */
+   object-extern-struct.main.c. Arbace's own. */
 /* c2r-mutant: extern-struct */
 struct shop { int city; };
 struct sale { long price; int pieces; struct shop *where; };

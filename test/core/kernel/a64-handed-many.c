@@ -1,5 +1,5 @@
 /* Knitted caps, whose pattern must go round without a seam: `motifs` says how often it repeats, and the assertion in it holds that the repeat is a number known here that divides the stitches of a round. It is called 301 times, in two kinds: 300 caps hand it
-   the same two numbers, and `cap_to_measure` stands apart, for its stitches hang on a question of its own about the head it is for, which nobody knows here: 96, where the other answer's 100 would leave a seam; and it is given up before that call where there is no wool, a number that a third question chose. No call comes to the assertion, and only the answers tell. Arbace's own, EPL-1.0. */
+   the same two numbers, and `cap_to_measure` stands apart, for its stitches hang on a question of its own about the head it is for, which nobody knows here: 96, where the other answer's 100 would leave a seam; and it is given up before that call where there is no wool, a number that a third question chose. No call comes to the assertion, and only the answers tell. Arbace's own. */
 /* c2r-flags: -O2 */
 /* c2r-gcc-object: a64-handed-many.o */
 /* c2r-mutant-refused: text-each 45 calls of motifs, or of what calls it, not asked: past c2r's bound */

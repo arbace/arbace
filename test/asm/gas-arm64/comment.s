@@ -1,4 +1,4 @@
-// Where does the symbol of the section stand that .ident makes? And what are uxtw and wrffr? Arbace's own, EPL-1.0.
+// Where does the symbol of the section stand that .ident makes? And what are uxtw and wrffr? Arbace's own.
 	.text
 	.ident "own"
 start:	uxtw	x3, w9

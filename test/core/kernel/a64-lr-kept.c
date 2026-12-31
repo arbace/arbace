@@ -1,7 +1,7 @@
 /* A statement that copies x30 into another register, runs `bl` to the next instruction a few times and copies x30 back (doc/core/SPEC.md §15.70): when it ends x30 is as it
    was, so neither compiler is told of it, and a function that calls nothing need not have saved it. The register it is kept in is told: as an output that nothing reads, or as a clobber by
    name. A ferry's day. `fares` and `tide` call nothing: each must find its way back by what the statement put back, and its numbers must be the same after it. `post` calls before and after, so it has
-   saved x30 anyway: it asks only for another spelling. For aarch64; what is refused is in a64-lr-kept-refused.c. Arbace's own, EPL-1.0. */
+   saved x30 anyway: it asks only for another spelling. For aarch64; what is refused is in a64-lr-kept-refused.c. Arbace's own. */
 /* c2r-text: "mov {landing:x}, lr" */
 /* c2r-text: "mov lr, {landing:x}" */
 /* c2r-text: "mov x11, x30; .rept 2; */

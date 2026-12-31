@@ -1,4 +1,4 @@
-/* The harness of object-sites-fixed-known.c. Arbace's own, EPL-1.0. */
+/* The harness of object-sites-fixed-known.c. Arbace's own. */
 #include <stdio.h>
 struct card { short room; char kind, key[8], rest[]; };
 struct deck { int n; struct card *top; };

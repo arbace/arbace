@@ -1,6 +1,6 @@
 /* statics whose initializers choose by a constant condition (doc/core/SPEC.md §15.39): an object's address or null, a function's or
    null, one conditional in another, a number, in an array; the arm not chosen names an object nothing defines. Judged against gcc's object of
-   this file, linked with object-static-conditional.main.c. Arbace's own, EPL-1.0. */
+   this file, linked with object-static-conditional.main.c. Arbace's own. */
 /* c2r-no-undef: nowhere */
 /* c2r-mutant: static-arm */
 struct ops { int kind; int (*run)(void); };

@@ -1,4 +1,4 @@
-/* object-sites-each.c's harness (core-kernel c2r-objects-judge): the kernel has such a function in another file, as here. Arbace's own, EPL-1.0. */
+/* object-sites-each.c's harness (core-kernel c2r-objects-judge): the kernel has such a function in another file, as here. Arbace's own. */
 extern int printf(const char *, ...);
 extern int noon(int), dusk(int), ring(int, int);
 static int casts;

@@ -1,4 +1,4 @@
-/* object-weak-table.c's hosted harness (core-kernel c2r-objects-judge): it defines wind and turn, and neither rain nor tap. Arbace's own, EPL-1.0. */
+/* object-weak-table.c's hosted harness (core-kernel c2r-objects-judge): it defines wind and turn, and neither rain nor tap. Arbace's own. */
 #include <stdio.h>
 struct face { int marks; const char *unit; };
 struct dial { struct face face; int reads; };

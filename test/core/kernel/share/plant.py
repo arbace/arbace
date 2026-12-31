@@ -1,5 +1,5 @@
 """A fault planted in what the shared crate is made of, or in the crate, so that its judges can be asked whether they see it (bin/core-kernel c2r-crate-judge --mutants; the kernel demo's
-ladder, --crate-plant). Arbace's own, EPL-1.0. It prints what it changed; status 1 where it finds no place.
+ladder, --crate-plant). Arbace's own. It prints what it changed; status 1 where it finds no place.
   field KERNEL.rs          two neighbouring members of one size in a structure of the crate's change places, its assertion as it was: rustc must refuse the crate
   told KERNEL.rs           the same, and the assertion says so too, as if the forms had lied to both: the code of the units that read them must differ
   helper FORMS.ae ITEMS.tsv UNIT   one operator of a header's function, in the forms of UNIT alone (ITEMS: what the crate holds): it is another text than the crate's now, so

@@ -3,7 +3,7 @@
    cone that has melted into eax, the place of a word into rdx, and stops the program; the harness reads both where it stopped. Alone in a `do { } while (0)`, with an
    operand in a register and a number written into a section, with empty statements before the unreachable, in a switch. A bell, which rings and lets the program go on, is no noreturn. A statement with
    an output or a clobbered register, one whose block runs a cleanup after it, and one with a statement between
-   stay as they are (object-asm-noreturn-not.c). Judged against gcc's object of this file (object-asm-noreturn.main.c). Arbace's own, EPL-1.0. */
+   stay as they are (object-asm-noreturn-not.c). Judged against gcc's object of this file (object-asm-noreturn.main.c). Arbace's own. */
 /* c2r-insns: int3|hlt|callq? */
 /* c2r-mutant: asm-noreturn */
 /* c2r-mutant: asm-noreturn-barrier */

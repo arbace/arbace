@@ -1,6 +1,6 @@
 /* What a condition on a number's arithmetic says of the number itself (doc/core/SPEC.md §15.55): gcc 15.2 reckons back from the bits of a small number, and from two numbers told equal of
    which one is found later. It knows n to be 9 behind each, keeps the call of `past` and refuses the unit. The Rust's own __builtin_constant_p is 0 there. So each is left to C by its name.
-   `apart` says of n only that its low bit is set: nobody knows n, the call is never made. The mutant takes a number for unknown wherever the condition isn't on the number alone. Arbace's own, EPL-1.0. */
+   `apart` says of n only that its low bit is set: nobody knows n, the call is never made. The mutant takes a number for unknown wherever the condition isn't on the number alone. Arbace's own. */
 /* c2r-refused: low: an assertion */
 /* c2r-refused: tied: an assertion */
 /* c2r-printed: no_nine two apart */

@@ -1,4 +1,4 @@
-/* object-static-arms.c's harness. Arbace's own, EPL-1.0. */
+/* object-static-arms.c's harness. Arbace's own. */
 #include <stdio.h>
 extern struct hall { int rows; short seats[4]; } hall; int gong(int), lent(int), ring(int, int);
 extern struct evening { int (*first)(int); const void *any; short *seat; long price; } evenings[2];

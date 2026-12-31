@@ -1,7 +1,7 @@
 /* gcc's classifications and quiet comparisons, each at the type it is asked in: a subnormal float is no normal number though its double is one,
    two long doubles one bit apart are not equal though their doubles are, an integer beside a float is a float first, and a name that says a
    type (isinff, finite) converts its operand to it (doc/core/SPEC.md §15.3).
-   Judged against gcc's object of this file, linked with object-float-family.main.c. Arbace's own, EPL-1.0. */
+   Judged against gcc's object of this file, linked with object-float-family.main.c. Arbace's own. */
 /* c2r-mutant: sort-wide */
 /* c2r-mutant: quiet-double */
 /* c2r-mutant: class-own */

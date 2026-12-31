@@ -1,4 +1,4 @@
-/* object-shown-atlas.c's harness (core-kernel c2r-objects-judge): gcc and c2r refuse the fixture, so it says who calls and never runs. Arbace's own, EPL-1.0. */
+/* object-shown-atlas.c's harness (core-kernel c2r-objects-judge): gcc and c2r refuse the fixture, so it says who calls and never runs. Arbace's own. */
 struct book { int leaves, year; };
 extern int lend(const struct book *), shelve(const struct book *), take_back(const struct book *);
 int desk(int n) { return n; }

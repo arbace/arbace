@@ -1,4 +1,4 @@
-/* object-numbers-thrown-size.c's harness. Arbace's own, EPL-1.0. */
+/* object-numbers-thrown-size.c's harness. Arbace's own. */
 #include <stdio.h>
 struct letter { short sheet[3]; }; struct parcel { int side[3]; char tape; };
 static int spent;

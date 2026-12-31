@@ -1,5 +1,5 @@
 /* object-retaddr-stack.c's hosted harness (core-kernel c2r-objects-judge): each call written in assembly, which copies the N words of its
-   own stack arguments below the call, so that the address after it has a name. No address is printed. Arbace's own, EPL-1.0. */
+   own stack arguments below the call, so that the address after it has a name. No address is printed. Arbace's own. */
 #include <stdio.h>
 typedef void *P;
 struct three { char c[3]; };

@@ -1,7 +1,7 @@
 /* Statements that write rows of a table while the program is assembled, each row in a section of its own that a handler, or a patcher, reads
    when the program runs: where an instruction traps and why, where a read may fail and which register is told, where a second version of some
    instructions stands, which bytes hold a constant. Every place is held as its distance from the field that holds it.
-   doc/core/SPEC.md §15.34. Arbace's own, EPL-1.0. */
+   doc/core/SPEC.md §15.34. Arbace's own. */
 /* c2r-text: core::arch::asm! */
 /* c2r-text: fn noted( */
 /* c2r-no-text: c2r_stmt_ */

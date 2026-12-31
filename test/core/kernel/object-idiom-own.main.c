@@ -1,5 +1,5 @@
 #include <stdio.h>
-/* the hosted harness of object-idiom-own.c (doc/core/SPEC.md §15.42), the unit's functions by their addresses. Arbace's own, EPL-1.0. */
+/* the hosted harness of object-idiom-own.c (doc/core/SPEC.md §15.42), the unit's functions by their addresses. Arbace's own. */
 typedef unsigned long size;
 void *memset(void *, int, size), *memcpy(void *, const void *, size), *memmove(void *, const void *, size);
 int memcmp(const void *, const void *, size);

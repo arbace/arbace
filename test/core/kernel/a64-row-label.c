@@ -1,5 +1,5 @@
 /* A table with a label before it. `tanks` lies alone in a section of its own; an asm at file scope opens that section before the table comes and puts a global label there, `basins`, and C declares it as an array of the same type. The arm for a number known by heart names tanks[3] in its row, the other arm's row basins[3]. Three callers with three numbers, one copy of feed, and gcc answers that the number isn't known and takes the other arm. In the object both symbols have the address 0 in .behind_glass, `basins` without a type or a size, and the row is against basins+0x48: the very place of tanks[3], but written by the arm that's taken when the number isn't known, so it proves nothing. So by gcc 15.2 for aarch64 at `-std=gnu11 -ffreestanding -mgeneral-regs-only -O2 -fno-pie`.
-   An aquarium: a tank gets a plate below its glass. Arbace's own, EPL-1.0. */
+   An aquarium: a tank gets a plate below its glass. Arbace's own. */
 /* c2r-flags: -O2 -fno-pie */
 /* c2r-gcc-object: a64-row-label.o */
 /* c2r-accepted: feed tanks+72 rows-unread .glass_plate 1/0 */

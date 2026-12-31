@@ -1,6 +1,6 @@
 /* A local whose last write before the read is not the one every run comes from (doc/core/SPEC.md §15.55): the known 9 is the last (`known`), one of two (`either`), in the
    other way to a label (`joined`) or a case (`fallen`), known by a sum (`added`), or a loop's turn before (`counted`). gcc 15.2 makes the call in `known` and `added` at -O1 and
-   -O2; c2r refuses all by name: which of the others gcc follows is its optimizer's. Arbace's own, EPL-1.0. */
+   -O2; c2r refuses all by name: which of the others gcc follows is its optimizer's. Arbace's own. */
 /* c2r-refused: known: an assertion c2r cannot decide */
 /* c2r-refused: e2: an assertion c2r cannot decide: the call of past under a condition that asks __builtin_constant_p, where gcc inlines either */
 /* c2r-refused: e3: an assertion c2r cannot decide: the call of past under a condition that asks __builtin_constant_p, where gcc inlines joined */

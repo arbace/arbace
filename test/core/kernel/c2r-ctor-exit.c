@@ -1,7 +1,7 @@
 /* Item 226 (doc/core/SPEC.md §15.22): exit called by a constructor: main never runs and neither do the constructors after it;
    the destructors do, all of them, after the atexit functions (musl 1.2.6's exit.c: __funcs_on_exit, then __libc_exit_fini,
    then stdio's flush; gcc 15.2's extend.texi: a destructor runs "after main () completes or exit () is called"). Each step
-   printed, the last destructor's status 5 when the order was gcc's (test/c/run/ctor-exit.c's rules). Arbace's own, EPL-1.0.
+   printed, the last destructor's status 5 when the order was gcc's (test/c/run/ctor-exit.c's rules). Arbace's own.
    Linked dynamically the same C ends with 0: musl's loader (ldso/dynlink.c's __libc_exit_fini) passes over a program whose
    constructors have not all returned, so neither destructor runs; gcc 15.2's two programs say so, and rustc's link is dynamic.
    c2r-rustc: dynamic

@@ -1,5 +1,5 @@
 /* Rows that can't both be written, or never are (doc/core/SPEC.md §15.34, the twin). In the first three functions the number is a parameter that nobody hands one, so gcc 15.2 doesn't know it and has the same arm as the Rust; the question stands in a loop of three rounds that gcc writes out, so its object has three rows for that one statement, more than a count by statements allows. In the arm that nobody has, the statement stands twice, and yet it could never be written more than once. In `to_the_mill` the two are the two ways of a second question, of which only one is taken. In `to_the_ford` the second is the operand of a `sizeof`, which is measured and not run. In `to_the_chapel` the second stands behind an `if` and `else` that have both returned. So the three are printed. In `through_the_wood` the number was stored just before, gcc knows it and has the other arm, and there a condition of the running program decides between two of the statement: both are written, the Rust would have one, and it stays in C.
-   A walk: arrows on the signposts. Arbace's own, EPL-1.0. */
+   A walk: arrows on the signposts. Arbace's own. */
 /* c2r-flags: -O2 -fno-pie */
 /* c2r-gcc-object: a64-row-ways.o */
 /* c2r-left: through_the_wood a question of its own whether something is a constant, answered 0 here: gcc's object has a row of posts there */

@@ -1,5 +1,5 @@
 /* object-frame-address.c's hosted harness (core-kernel c2r-objects-judge): each call written in assembly, with a known word in rbp, which
-   notes its stack pointer before the call, so that the callee's frame is known: two words below, and the place the call comes back to. No address is printed. Arbace's own, EPL-1.0. */
+   notes its stack pointer before the call, so that the callee's frame is known: two words below, and the place the call comes back to. No address is printed. Arbace's own. */
 #include <stdio.h>
 unsigned long noted;
 char *called;

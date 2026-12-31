@@ -1,6 +1,6 @@
 /* A register variable under a letter that names another register (doc/core/SPEC.md §15.32; c2r-constraints-1230): gcc has the operand in the letter's
    register and copies; the text here names that register itself. Refused by name, so these are the C shim's; under a letter that has the variable's
-   register they are Rust's. Judged against gcc's object of this file, linked with object-asm-letter.main.c. Arbace's own, EPL-1.0. */
+   register they are Rust's. Judged against gcc's object of this file, linked with object-asm-letter.main.c. Arbace's own. */
 /* c2r-shim: written register */
 /* c2r-shim: given register */
 /* c2r-shim: high register */

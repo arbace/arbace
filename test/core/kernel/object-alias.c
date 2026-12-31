@@ -1,6 +1,6 @@
 /* K3 (doc/core/SPEC.md §15.52): a second symbol for a function or an object of the unit's, internal or external, as a driver's table of
    devices has one: its value, binding, type and size the target's, and used in the unit itself the target. Judged by core-kernel
-   c2r-objects-judge against gcc's object of this file, linked with object-alias.main.c. Arbace's own, EPL-1.0. */
+   c2r-objects-judge against gcc's object of this file, linked with object-alias.main.c. Arbace's own. */
 /* c2r-mutant: alias-object */
 /* c2r-mutant: alias-const */
 /* c2r-text: static steps: [step; 4] */

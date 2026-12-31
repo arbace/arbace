@@ -1,5 +1,5 @@
 /* A static pointer that nothing but dead code writes: gcc 15.2 has what it holds from the start, too little room, and refuses the unit. c2r can't say that a write is dead, so it doesn't know the
-   size, says so (a row `lost`) and refuses what hangs on it. The mutant is silent. (doc/core/SPEC.md §15.83) Arbace's own, EPL-1.0. */
+   size, says so (a row `lost`) and refuses what hangs on it. The mutant is silent. (doc/core/SPEC.md §15.83) Arbace's own. */
 /* c2r-refused: f: an assertion c2r cannot decide: the call of short_of_room under a condition that asks __builtin_constant_p */
 /* c2r-refused: g: an assertion c2r cannot decide: the call of short_of_room under a condition that asks __builtin_constant_p */
 /* c2r-printed: put turned off */

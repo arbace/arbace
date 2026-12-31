@@ -1,4 +1,4 @@
-/* object-copy-type.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-copy-type.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 struct record;
 int size_of(const struct record *);

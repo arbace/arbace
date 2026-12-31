@@ -34,7 +34,7 @@ It is developed on one host with Alpine Linux, and arm64 on a second one. Other 
 | Clojure 1.13 | Clojure's own test suite, and the answers of an older Arbace on the JVM | 909 | 21,124 (5 left out) | 834 (4 left out) | 1,031 |
 | Java 26 | the JDK's tests | 7,906 | 3,291 (65 left out) | 3,306 (50 left out) | 3,356 |
 | Go 1.27.1 | the tests of Go's distribution | 12,295 (67 left out) | 1,818 (20 left out) | 1,697 (141 left out) | 2,593 (129 left out) |
-| C (C23) | gcc 15.2's tests and the C library musl | 5,507, **11 not** (8 left out) | 2,650, **18 not** (4 left out) | 2,653, **18 not** (1 left out) | 4,851, **3 not** (2 left out) |
+| C (C23) | gcc 15.2's tests and the C library musl | 5,507, **11 not** (8 left out) | 2,652, **18 not** (4 left out) | 2,655, **18 not** (1 left out) | 4,851, **3 not** (2 left out) |
 | C++ (C++23) | g++ 15.2's tests; of the programs that run, every 25th | 6,266 (265 left out) | 81 (1 left out) | 81 (1 left out) | 3,883, **7 not** |
 | Scheme (R6RS, R7RS) | the tests of Chez and Chibi | 1,371 | 2,878 (5 left out) | 2,556 (3 left out) | 1,364 |
 | OCaml 5.5.0 | OCaml's tests | 3,162 | 607 (69 left out) | 607 (69 left out) | 3,082 |

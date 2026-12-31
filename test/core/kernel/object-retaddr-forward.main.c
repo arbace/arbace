@@ -1,5 +1,5 @@
 /* object-retaddr-forward.c's hosted harness (core-kernel c2r-objects-judge): each call written in assembly, so that the address after it has a
-   name. An address is never printed, only what it equals. Arbace's own, EPL-1.0. */
+   name. An address is never printed, only what it equals. Arbace's own. */
 #include <stdio.h>
 typedef void *P;
 #define CALL(f) __asm__(".text\n.globl at_" #f "\nat_" #f ": sub $8, %rsp\n call " #f "\n.globl " #f "_at\n" #f "_at: add $8, %rsp\n ret\n"); extern char f##_at[]; P at_##f(long, long)

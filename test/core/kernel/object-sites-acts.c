@@ -1,7 +1,7 @@
 /* An assertion whose own condition does something or not by an answer of __builtin_constant_p (doc/core/SPEC.md §15.55). gcc 15.2 knows the number in each function, so the right side of `&&` never runs, or the other arm; the Rust's text may answer 0 and
    would store, call or read through a pointer that may be NULL. The call of `past` is made by neither, but what the condition does is another run: each is left to C by name. `mixed` reads where
    one answer is 1 and the other 0, which gcc never has. `before` calls whatever the answer is, `plain` and
-   `inside` only reckon, `handed` is told the answer: they are printed. Arbace's own, EPL-1.0. */
+   `inside` only reckon, `handed` is told the answer: they are printed. Arbace's own. */
 /* c2r-refused: stores: an assertion c2r cannot decide: the condition of the call of past does something by an answer of __builtin_constant_p */
 /* c2r-refused: calls: an assertion c2r cannot decide: the condition of the call of past does something by an answer of __builtin_constant_p */
 /* c2r-refused: adds: an assertion c2r cannot decide: the condition of the call of past does something by an answer of __builtin_constant_p */

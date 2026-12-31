@@ -1,4 +1,4 @@
-/* object-row-one-for-one.c's harness: each cup poured once, and how many stains the table has against it. Arbace's own, EPL-1.0. */
+/* object-row-one-for-one.c's harness: each cup poured once, and how many stains the table has against it. Arbace's own. */
 #include <stdio.h>
 struct cup { long sips; int leaves, lumps; };
 struct stain { const struct cup *cup; long much, where; };

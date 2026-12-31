@@ -1,7 +1,7 @@
 /* The bytes of a member reached through a cast written at an object of a fixed address, a global or a static one (doc/core/SPEC.md §15.56). gcc 15.2 takes
    such a place for the object's own part moved on by the member's offset, so what is left of the part is its answer, not the member's bytes;
    on the stack, or through a pointer local, it is the member's. c2r said the member's everywhere, a check too late. Judged with
-   object-bytes-fixed.main.c. Arbace's own, EPL-1.0. */
+   object-bytes-fixed.main.c. Arbace's own. */
 /* c2r-same-undef */
 /* c2r-mutant: os-fixed */
 #define ALWAYS static inline __attribute__((__always_inline__))

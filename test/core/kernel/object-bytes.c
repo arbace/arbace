@@ -1,7 +1,7 @@
 /* The bytes behind a pointer, __builtin_object_size's and the dynamic one's answer (doc/core/SPEC.md §15.56): of an object the operand
    names, and in an always_inline function those of the pointer its call gives it, handed on by one parameter more. Each check beside
    an access that runs past the object's end stops the program, as gcc's object does; a pointer nobody knows stops nothing.
-   Judged by core-kernel c2r-objects-judge against gcc's object of this file, linked with object-bytes.main.c. Arbace's own, EPL-1.0. */
+   Judged by core-kernel c2r-objects-judge against gcc's object of this file, linked with object-bytes.main.c. Arbace's own. */
 /* c2r-flags: -fstrict-flex-arrays=3 */
 /* c2r-mutant: os-unknown */
 /* c2r-mutant: os-params */

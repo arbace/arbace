@@ -353,6 +353,9 @@
 (def ^:dynamic *op-of*
   "Bound to an IdentityHashMap, raise notes in it the operation's id of each call it raises, by the call's checked form: what an analysis of the
   raised unit says of a call is then the builder's to read, who walks the same forms (arbace.kernel.native.obj)." nil)
+(def ^:dynamic *form-of*
+  "Bound to a HashMap, raise notes in it the checked form of each value it names, {VALUE [FORM KIND]}, KIND :place or :value, and by *op-of* the store of each assignment and,
+  by its declarator, of each initializer: what an analysis says to reckon again of a value is then the builder's to build (arbace.kernel.native.obj's sizes-of)." nil)
 (defn- noted! "F, the last operation raised its own." [f]
   (when *op-of* (.put ^IdentityHashMap *op-of* f (:id (k/op-opts (.get ^ArrayList *ops* (dec (.size ^ArrayList *ops*))))))))
 
@@ -716,12 +719,17 @@
 (defn raise-e
   "An expression form's operations: [VALUE KIND TYPE], KIND :place (an lvalue) or :value; nil when it gives no value."
   [f]
-  (if (and *hold* (identical? f *hold*))
-    (let [r (binding [*hold* nil] (raise-e* f)) ^ArrayList ops *ops* i (dec (.size ops))]
-      ;; its operation is the last one raised (store!)
-      (.set ops i (with-attr (.get ops i) :c.hold true))
-      r)
-    (raise-e* f)))
+  (let [r (if (and *hold* (identical? f *hold*))
+            (let [r (binding [*hold* nil] (raise-e* f)) ^ArrayList ops *ops* i (dec (.size ops))]
+              ;; its operation is the last one raised (store!)
+              (.set ops i (with-attr (.get ops i) :c.hold true))
+              r)
+            (raise-e* f))]
+    (when *form-of*
+      ;; (the innermost form that has the value: an arm chosen, not the choice)
+      (when r (.putIfAbsent ^HashMap *form-of* (first r) [f (second r)]))
+      (when (and (seq? f) ('#{set! aset} (first f))) (noted! f)))
+    r))
 
 (defn- raise-e*
   [f]
@@ -1004,14 +1012,24 @@
 
 (defn- written-names
   "The names the form F assigns, steps, takes the address of or gives an asm statement as an output, whatever their scope; of a place that
-  __builtin_choose_expr or _Generic gives, every name in it."
-  [f]
-  (let [names (fn [y] (cond (symbol? y) [(name y)]
-                            (and (seq? y) ('#{__builtin_choose_expr generic c/expr} (first y))) (map name (filter symbol? (tree-seq coll? seq y)))))]
-    (into #{} (mapcat (fn [x]
-                        (cond (seq? x) (when (#{'set! 'inc! 'dec! 'pre-inc! 'pre-dec! 'addr} (first x)) (names (second x)))
-                              (vector? x) (when (some #(and (string? %) (re-find #"^[=+]" %)) x) (names (peek x))))))
-          (tree-seq coll? seq f))))
+  is neither a name nor in memory (_Generic's, `__real__ k`), every name in it. What a declarator's type evaluates is F's too, `int v[(k = n) + 1]` (build/said-type). SEEN, or nil: {FORM ITS NAMES}, by identity, kept by whoever asks of a statement and of those around it."
+  ([f] (written-names f nil))
+  ([f ^java.util.IdentityHashMap seen]
+   (let [;; (a place in memory names what it is reckoned from; any other form, `__real__ k`, is taken to write each name in it)
+         memory? (fn [y] (let [h (first y)] (and (symbol? h) (or ('#{aget -> deref arbace.core/deref} h) (str/starts-with? (name h) ".-")))))
+         names (fn [y] (cond (symbol? y) [(name y)]
+                             (and (seq? y) (seq y) (or (= 'c/id (first y)) (not (memory? y))) (not (and build/*object* (= "written-real" (:fault @build/*object*))))) (keep #(cond (symbol? %) (name %) (string? %) %) (tree-seq coll? seq y))))
+         own (fn [x]
+               (cond (seq? x) (when ('#{set! inc! dec! pre-inc! pre-dec! addr} (first x)) (names (second x)))
+                     (vector? x) (when (some #(and (string? %) (or (str/starts-with? % "=") (str/starts-with? % "+"))) x) (names (peek x)))))
+         join (fn [a b] (cond (empty? b) a (empty? a) b (< (count a) (count b)) (into b a) :else (into a b)))
+         walk (fn walk [x]
+                (if-not (coll? x) #{}
+                  (or (when seen (.get seen x))
+                      (let [ns (reduce (fn [ns y] (if-let [y (if (coll? y) y (build/said-type y))] (join ns (walk y)) ns)) (into #{} (own x)) (seq x))]
+                        (when seen (.put seen x ns))
+                        ns))))]
+     (walk f))))
 
 (defn- local!
   "A block's object: place.local for its declarator (a pair's symbol, or a c/var's), its initializer stored after it. A
@@ -1031,7 +1049,8 @@
     (when (and *steady* has-init (:id e) (not (:cleanup r)) (not (:static (:m e))) (not (contains? (chk/quals (:t e)) :volatile)))
       (vswap! (:inits *steady*) assoc (:id e) [init]))
     (when has-init
-      (emit! 'place.init [p (first (init-value (:t (raw-of sym)) init))] {} nil))
+      (emit! 'place.init [p (first (init-value (:t (raw-of sym)) init))] {} nil)
+      (when *form-of* (noted! sym)))
     (when-let [c (:cleanup r)]
       (emit! 'scf.cleanup [] {} nil #(vector (region (fn [] (raise-e c))))))
     p))
@@ -1268,8 +1287,8 @@
           label (do (emit! 'cf.label [] (leaf-attrs s) nil) nil)
           goto (do (emit! 'cf.br [] (leaf-attrs s) nil) nil)
           goto* (let [x (value-of (nth s 1))] (emit! 'cf.indirect-br [(first x)] (form-attrs s [1]) nil) nil)
-          break (do (emit! 'scf.break [] (leaf-attrs s) nil) nil)
-          continue (do (emit! 'scf.continue [] (leaf-attrs s) nil) nil)
+          break (do (when (next s) (refuse "`break " (name (second s)) "`, a loop left by its name")) (emit! 'scf.break [] (leaf-attrs s) nil) nil)
+          continue (do (when (next s) (refuse "`continue " (name (second s)) "`, a loop left by its name")) (emit! 'scf.continue [] (leaf-attrs s) nil) nil)
           return (if (= 1 n)
                    (do (emit! 'core.return [] (leaf-attrs s) nil) nil)
                    (let [r (raise-e (nth s 1))]

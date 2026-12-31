@@ -4,7 +4,7 @@
    the statement as nothing and ci's operations after it as any others. Each kind: a basic asm(""), a memory clobber, a
    read-write register operand, an input of an address, an output tied to a wider input (20030222-1's form), an output
    place with an effect (990130-1's form: the call that gives it is evaluated once), barriers in a loop and in a statement expression. A non-empty template
-   stays refused, c2r-asm. Arbace's own, EPL-1.0. */
+   stays refused, c2r-asm. Arbace's own. */
 #include <stdio.h>
 
 static int calls;

@@ -257,7 +257,7 @@
       da)))
 
 ;; places-1230: marks the converter puts for the checker which a print must keep in its text, or refuse by name: :c/place (typedef-attrs),
-;; :c/signed (signed-str), :c/grouped (grouped-hidden!)
+;; :c/signed (signed-str), :c/grouped (declaration-lines)
 
 (defn- aligned-attr
   "nil for an attribute with no `aligned` gcc knows; else 1 for GNU's spelling, 0 for C23's [[gnu::aligned]]."
@@ -901,21 +901,41 @@
     (set (keep #(when (symbol? %) (name %))
                (tree-seq coll? seq (if (and (seq? b) ('#{struct union enum} (first b))) nil b))))))
 
-(defn- grouped-hidden!
-  "The declaration forms `fs` of a block, each declarator printed as a declaration of its own: a later declarator of one declaration
-  (:c/grouped) whose specifiers hold a name an earlier one of it declared is refused. `tag tag, more;` is two objects of the type tag;
-  `tag tag; tag more;` is not C (C23 6.2.1p7: the specifiers stand before every declarator's name)."
+(defn- hidden-name
+  "The name that an earlier declarator of the one declaration FS, forms, declares and a later one's specifiers hold, or nil. `tag tag, more;` is two
+  objects of the type tag; `tag tag; tag more;` is not C (C23 6.2.1p7: the specifiers stand before every declarator's name)."
   [fs]
-  (reduce (fn [hid f]
-            (if (or (not (and (seq? f) ('#{c/var c/declare c/typedef} (first f)))) (:c/macro-stmt (meta f)) (:c/macro-part (meta f)))
-              hid
-              (let [x (second f) m (meta x) hid (if (:c/grouped m) hid #{})
-                    t (case (first f) c/typedef (nth f 2 nil) c/declare (or (:tag m) (:tag (meta (nth f 2 nil)))) (:tag m))]
-                (when-let [n (and (seq hid) (some hid (spec-names t)))]
-                  (refuse (str "a declarator after one of the same declaration that hides the name " n " in their type (:c/grouped)") f))
-                (conj hid (name (if (seq? x) (second x) x))))))
-          #{} fs)
-  fs)
+  (loop [fs (seq fs) hid #{}]
+    (when fs
+      (let [f (first fs) x (second f) m (meta x)
+            t (case (first f) c/typedef (nth f 2 nil) c/declare (or (:tag m) (:tag (meta (nth f 2 nil)))) (:tag m))]
+        (or (when (seq hid) (some hid (spec-names t)))
+            (recur (next fs) (conj hid (name (if (seq? x) (second x) x)))))))))
+
+(defn- joined-str
+  "The declaration forms FS, the declarators of one declaration, as that one declaration: the specifiers once, which each must have alike. N: the
+  name that keeps them together (hidden-name)."
+  ^String [fs n]
+  (let [parts (map #(var-str % nil) fs) s (first (first parts))]
+    (when-not (and (every? #(= s (first %)) parts) (not-any? #(:c/decl-end-attrs (meta %)) (butlast fs)))
+      (refuse (str "a declarator after one of the same declaration that hides the name " n " in their type (:c/grouped), with specifiers of its own") (last fs)))
+    (str (join-sp s (str/join ", " (map second parts))) (end-attrs (meta (last fs))) ";")))
+
+(defn- declaration-lines
+  "What a block's declaration forms FS are printed as, in order: a form, each declarator a declaration of its own, or a text, the declarators of one
+  declaration (:c/grouped) that a hidden name keeps together (hidden-name; print-hidden-1231: refused until then). Such a one with a macro's
+  invocation or a directive between its declarators is refused by name."
+  [fs]
+  (let [decl? (fn [f] (and (seq? f) ('#{c/var c/declare c/typedef} (first f)) (not (:c/macro-stmt (meta f))) (not (:c/macro-part (meta f)))))]
+    (loop [fs (seq fs) out []]
+      (if-not fs
+        out
+        (let [[f & more] fs
+              later (when (decl? f) (take-while #(or (not (decl? %)) (:c/grouped (meta (second %)))) more))
+              one (cons f (take-while decl? later)) all (cons f (filter decl? later)) n (when (next all) (hidden-name all))]
+          (cond (nil? n) (recur (seq (drop (count one) fs)) (into out one))
+                (= (count one) (count all)) (recur (seq (drop (count one) fs)) (conj out (joined-str one n)))
+                :else (refuse (str "a declarator after one of the same declaration that hides the name " n " in their type (:c/grouped)") (last all))))))))
 
 (defn- for-init ^String [v]
   (cond
@@ -954,8 +974,8 @@
                   ;; CS194 (a): the block a C2y selection statement's declaration made, printed as that statement
                   ;; (`if (int i = 42; i > 10)`), which the read makes the same block again
                   (stmt! b (vary-meta sel assoc ::sel-init (for-init v)) nxt)
-                  (do (doseq [f (grouped-hidden! (binding-forms v))]
-                        (if (directive? f) (stmt! b f nil) (line b (decl-str f))))
+                  (do (doseq [f (declaration-lines (binding-forms v))]
+                        (cond (string? f) (line b f) (directive? f) (stmt! b f nil) :else (line b (decl-str f))))
                       (stmts-str b body))))
           when (do (line b (str "if (" (sel-init m) (expr-str (first args) 16 m 1) ")")) (block! b (rest args) (:c/bare m)))
           if (do (line b (str "if (" (sel-init m) (expr-str (first args) 16 m 1) ")"))

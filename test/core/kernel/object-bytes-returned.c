@@ -1,6 +1,6 @@
 /* A pointer that one step led out in front of its part and another moves on: gcc 15.2 reckons the second's bytes of the first's, which were none, `q = &rung[i]; q[-3]` has 3 of them wherever `i` led in front (doc/core/SPEC.md §15.83). c2r knows the place
    alone, so where a step may go back among several it says the unknown there, with a row `wide`; a single one, the sum of one expression and steps that only go forward have gcc's own number. A ladder climbed up and down, written from that idea alone; judged
-   with object-bytes-returned.main.c, against gcc 15.2's object. Arbace's own, EPL-1.0. */
+   with object-bytes-returned.main.c, against gcc 15.2's object. Arbace's own. */
 /* c2r-flags: -O2 -fstrict-flex-arrays=3 */
 /* c2r-gcc-object */
 /* c2r-rows: wide by_rung down_again on_the_way perhaps */

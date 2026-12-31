@@ -1,4 +1,4 @@
-/* object-msabi-names.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-msabi-names.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 __attribute__((ms_abi)) int *far_on(int *a, int n) { return a + n; }
 int *near_on(int *a, int n) { return a - n; }

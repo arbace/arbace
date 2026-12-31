@@ -1,6 +1,6 @@
 // Fixture of c2r's objects: a whole block's bytes after two steps of the running program's. Back in front of it and forward again gcc keeps
 // the first step's nothing, and c2r has the bytes that are there; back twice by a loop c2r says the unknown. Either is no less than gcc's:
-// a row `wide`. SPEC: doc/core/SPEC.md §15.83. Arbace's own, EPL-1.0.
+// a row `wide`. SPEC: doc/core/SPEC.md §15.83. Arbace's own.
 /* c2r-flags: -O2 */
 /* c2r-gcc-object */
 /* c2r-rows: wide climbed held lowered */

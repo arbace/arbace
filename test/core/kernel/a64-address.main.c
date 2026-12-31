@@ -1,4 +1,4 @@
-/* a64-address.c's harness, plain C. a64-address.out is gcc 15.2.0's. Arbace's own, EPL-1.0. */
+/* a64-address.c's harness, plain C. a64-address.out is gcc 15.2.0's. Arbace's own. */
 #include <stdio.h>
 typedef unsigned int cell;
 struct tray { long name; cell cells[8]; };

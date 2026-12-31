@@ -1,5 +1,5 @@
 /* The functions that gcc may know behind a pointer are those that the unit's code comes to by name (doc/core/SPEC.md §15.55): said by a body, by a table that a body says, or by the
-   table that another name is an alias of. An assertion in one, reached through a const table under its other name, is refused by name. Arbace's own, EPL-1.0. */
+   table that another name is an alias of. An assertion in one, reached through a const table under its other name, is refused by name. Arbace's own. */
 /* c2r-refused: an assertion that may fail where gcc inlines cut, halved through a pointer: the call of too_long */
 /* c2r-no-undef: too_long */
 /* c2r-gcc-refuses: call to 'too_long' declared with attribute error: longer than the board */

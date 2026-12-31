@@ -1,4 +1,4 @@
-/* object-bytes-given.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-bytes-given.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 void all(long *, void *);
 int spell(int), address(void *, int);

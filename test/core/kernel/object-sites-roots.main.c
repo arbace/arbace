@@ -1,4 +1,4 @@
-/* object-sites-roots.c's harness. Arbace's own, EPL-1.0. */
+/* object-sites-roots.c's harness. Arbace's own. */
 int printf(const char *, ...);
 int ask(void) { return 1; }
 int near(int *), known(int *), far(int *, int);

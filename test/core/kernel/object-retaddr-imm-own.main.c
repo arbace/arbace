@@ -1,4 +1,4 @@
-/* object-retaddr-imm-own.c's harness. Arbace's own, EPL-1.0. */
+/* object-retaddr-imm-own.c's harness. Arbace's own. */
 int printf(const char *, ...);
 void note(void *from) { }
 void *seven(long *);

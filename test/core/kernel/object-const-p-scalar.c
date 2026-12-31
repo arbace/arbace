@@ -1,7 +1,7 @@
 /* __builtin_constant_p of a const scalar (doc/core/SPEC.md §15.3): in code gcc optimizes its front end says yes in a function of the name of one
    whose initializer is a constant, so an array's size, a case label, an enumerator and __builtin_choose_expr's choice hang on it; no of a volatile
    one, of one without an initializer, of a member and an element. At file scope a comparison and a condition read the constant, the name alone does
-   not. Judged by core-kernel c2r-objects-judge against gcc's object of this file, linked with object-const-p-scalar.main.c. Arbace's own, EPL-1.0. */
+   not. Judged by core-kernel c2r-objects-judge against gcc's object of this file, linked with object-const-p-scalar.main.c. Arbace's own. */
 /* c2r-statics: chained */
 /* c2r-mutant: const-p-scalar */
 /* c2r-mutant: const-p-member */

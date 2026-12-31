@@ -1,4 +1,4 @@
-/* object-func-compare.c's harness. Arbace's own, EPL-1.0. */
+/* object-func-compare.c's harness. Arbace's own. */
 int printf(const char *, ...);
 const char *kept;
 int own(void), held(void), differ(int), apart(void);

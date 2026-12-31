@@ -1,4 +1,4 @@
-/* object-arms.c's second unit and hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-arms.c's second unit and hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 long added(long, long), twice(long), picked(int, char, short), inner(int);
 const char *mode(void);

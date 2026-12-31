@@ -1,4 +1,4 @@
-/* object-arrow-size.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-arrow-size.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <setjmp.h>
 #include <stdio.h>
 typedef unsigned long size;

@@ -1,4 +1,4 @@
-/* The harness of object-const-p-apart.c: every answer, the sizes that hang on them, and one round through the shelves. Arbace's own, EPL-1.0. */
+/* The harness of object-const-p-apart.c: every answer, the sizes that hang on them, and one round through the shelves. Arbace's own. */
 #include <stdio.h>
 extern int open_pairs[10], told_pairs[13], moved[6], rows[5], sizes[9], own, after;
 int asked(int n), chosen(void), found(int n);

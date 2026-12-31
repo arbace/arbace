@@ -1,7 +1,7 @@
 /* The places a size comes from, each asked once for too many letters and once for as many as there are (doc/core/SPEC.md §15.55, §15.56): a global array, a local one, a local
    structure's member, one behind a parameter, a member of a member, an element by a number, a compound literal, a row of a structure's array, and a member behind a parameter that is
    read, not written. gcc refuses each `over_`, and so does c2r, by name; each `just_` is printed, and `unsaid`, over an object's rest behind a parameter, of which nobody knows.
-   Each place has a checker of its own, since c2r names one failing call of a function. Whatever learns something new of sizes runs against them all. Arbace's own, EPL-1.0. */
+   Each place has a checker of its own, since c2r names one failing call of a function. Whatever learns something new of sizes runs against them all. Arbace's own. */
 /* c2r-refused: over_global: an assertion that fails where gcc inlines letters_global: the call of no_room */
 /* c2r-refused: over_local: an assertion that fails where gcc inlines letters_local: the call of no_room */
 /* c2r-refused: over_own: an assertion that fails where gcc inlines letters_own: the call of no_room */

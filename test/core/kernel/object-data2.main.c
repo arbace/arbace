@@ -1,4 +1,4 @@
-/* object-data2.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-data2.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 int sum_modes(void), empty(void), limited(void), which(unsigned), kinds(int, unsigned, char *, long), in_register(int, long), slot_sum(void);
 void *taken(unsigned long); int second_of(void); extern char pool[]; extern unsigned long pool_top;

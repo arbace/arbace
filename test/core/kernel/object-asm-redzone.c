@@ -1,5 +1,5 @@
 /* The clobber "redzone" (gcc 15): the statement writes below the stack pointer though its text, a macro's name, does not show it, so rustc may not be
-   told `nostack` (doc/core/SPEC.md §15.32, 9). Judged against gcc's object of this file, linked with object-asm-redzone.main.c. Arbace's own, EPL-1.0. */
+   told `nostack` (doc/core/SPEC.md §15.32, 9). Judged against gcc's object of this file, linked with object-asm-redzone.main.c. Arbace's own. */
 /* c2r-text: , options(att_syntax)) */
 /* c2r-no-text: nostack */
 /* c2r-mutant: asm-redzone */

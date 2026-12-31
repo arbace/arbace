@@ -1,5 +1,5 @@
 /* A computed goto that leaves the scope of an object with a cleanup: gcc runs no handler on that way, whose target it does not know, where a `goto`
-   runs it; a Rust guard's drop would run it. Refused by name (doc/core/SPEC.md §15.63). Arbace's own, EPL-1.0. */
+   runs it; a Rust guard's drop would run it. Refused by name (doc/core/SPEC.md §15.63). Arbace's own. */
 /* c2r-refused: a computed goto in the scope of an object with a cleanup, whose handler gcc does not run on that way */
 /* c2r-mutant: computed-exit */
 void let_go(int *h);

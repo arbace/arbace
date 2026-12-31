@@ -1,4 +1,4 @@
-/* kpp-1226: read by -include before forced-include.c; it enters forced-include-in.h itself. Arbace's own, EPL-1.0. */
+/* kpp-1226: read by -include before forced-include.c; it enters forced-include-in.h itself. Arbace's own. */
 #include "forced-include-in.h"
 #ifdef FORCED_TWICE
 #undef SCALE

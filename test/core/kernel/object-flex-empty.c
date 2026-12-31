@@ -1,6 +1,6 @@
 /* Empty braces among the elements an initializer gives an array of no size (GNU's; doc/core/SPEC.md §15.82): they are elements as any other, zero ones, and the object is as long as
    gcc's; at a table's end they are its end mark. No leaf of the list tells of them (`flex-empty`: only the elements with a value counted, the table one short). Judged against gcc's
-   object of this file, linked with object-flex-empty.main.c, which asks the length of the section the lines stand in too. Arbace's own, EPL-1.0. */
+   object of this file, linked with object-flex-empty.main.c, which asks the length of the section the lines stand in too. Arbace's own. */
 /* c2r-text: stops: [stop; 2] */
 /* c2r-text: stops: [stop; 4] */
 /* c2r-text: stops: [stop; 1] */

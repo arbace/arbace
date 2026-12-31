@@ -1,6 +1,6 @@
 /* An assertion in the operand of a sizeof (doc/core/SPEC.md §15.55): C never evaluates it where the type has a size of its own, so gcc makes no code of it and it is no assertion of the unit's. `quiet` has one in what is
    left of a report that is configured off, `nested` one inside another assertion's condition, `beside` both: each is printed, without a call of `unlike` or `torn`. The mutant takes the unevaluated one for the unit's and leaves the function to C.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-no-undef: unlike */
 /* c2r-no-undef: torn */
 /* c2r-mutant: assert-unrun */

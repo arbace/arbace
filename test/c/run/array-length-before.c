@@ -1,7 +1,7 @@
 /* An array defined without a length after a declaration that gave it one: the length is the declaration's, the elements the list doesn't give are zero, one
    past the length is excess (gcc's duplicate_decls merges the two before the list is read; C23 6.2.7). ci counted the list and refused the two as
-   "conflicting types" (c-array-length-1227; the kernel's net/ethtool/rings.c has the shape). A block's extern gives the file scope no length. Arbace's own,
-   EPL-1.0. */
+   "conflicting types" (c-array-length-1227; the kernel's net/ethtool/rings.c has the shape). A block's extern gives the file scope no length. Arbace's own.
+   */
 extern int printf (const char *, ...);
 struct berth { const char *ship; int feet; };
 

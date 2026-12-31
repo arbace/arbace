@@ -1,5 +1,5 @@
 /* A declaration's initializer that reads its own object, for aarch64 (doc/core/SPEC.md §15.90): the zeroes, then a store a member, in the members' order; a head
-   that names itself keeps its literal. Arbace's own, EPL-1.0. */
+   that names itself keeps its literal. Arbace's own. */
 /* c2r-flags: -ftrivial-auto-var-init=zero */
 /* c2r-mutant: own-init */
 /* c2r-text: p.base = n */

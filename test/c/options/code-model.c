@@ -1,4 +1,4 @@
-/* kernel-1226: -mcmodel='s macros. Arbace's own, EPL-1.0. */
+/* kernel-1226: -mcmodel='s macros. Arbace's own. */
 #include <stdio.h>
 #ifdef __code_model_small__
 #define S 1

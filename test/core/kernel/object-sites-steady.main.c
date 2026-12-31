@@ -1,4 +1,4 @@
-/* The harness of object-sites-steady.c. Arbace's own, EPL-1.0. */
+/* The harness of object-sites-steady.c. Arbace's own. */
 #include <stdio.h>
 int extern_read(int n) { printf("read %d\n", n); return n; }
 int boxes(int), doors(int), wheels(int), covers(int), gauged(int), levels(int), own(int), gates(int), inner(int);

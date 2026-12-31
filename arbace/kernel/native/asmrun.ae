@@ -145,6 +145,13 @@
         (and (seq? x) (= 2 (count x)) (symbol? (first x)) (str/starts-with? (name (first x)) ".-"))
         (when-let [p (const-part (second x) res-of)] (when-let [m (chk/init-member p (subs (name (first x)) 2))] (when-not (contains? (chk/quals (:t m)) :volatile) m)))))
 
+(defn- bits-in
+  "Of a value that is 0 or more and has N bits at the most, how many its conversion to the type T has: all it has in one wider, no more than T has, and nil where a sign may come of it."
+  [n t]
+  (let [t (chk/unq (or t {})) t (if (= :enum (:k t)) (chk/unq (chk/enum-under t)) t)]
+    (when (and n (chk/int-type? t))
+      (let [[w signed] (chk/int-bits t)] (cond (or (= :bool (:k t)) (fault? "bits-sign")) n (< (long n) (long w)) n signed nil :else w)))))
+
 (defn- const-of
   "The integer the expression X is where env gives the parameters', or nil: it is none, or nothing here knows. What it knows has no effect.
   KNOWN what this question has found of the locals' values, by their forms: one read twice is worked out once, or a chain of locals of which each reads the one before twice
@@ -212,15 +219,17 @@
         (when (and (= 3 (count x)) (contains? #{"<" ">" "<=" ">=" "==" "!="} h) ints?)
           (let [least (fn least [y] (cond (symbol? y) (let [s (steady y)] (cond (or (nil? s) (= :param s)) nil (and (seq? s) (= 'c/at-least (first s))) (second s)
                                                                                 (= (:k (type-of y)) (:k (type-of s))) (least s)))
-                                          (and (seq? y) (= 'conv (first y)) (chk/int-type? (type-of y)) (chk/int-type? (type-of (last y))) (<= (long (chk/size-of (type-of (last y)))) (long (chk/size-of (type-of y)))))
+                                          (and (seq? y) (= 'conv (first y)) (chk/int-type? (type-of y)) (chk/int-type? (type-of (last y))) (not= :bool (:k (type-of y)))
+                                               ;; (as many bits hold it where no sign comes of the topmost)
+                                               ((if (and (second (chk/int-bits (type-of y))) (not (second (chk/int-bits (type-of (last y))))) (not (fault? "least-sign"))) < <=) (long (chk/size-of (type-of (last y)))) (long (chk/size-of (type-of y)))))
                                           (least (last y))))
                 right? (nil? (least (second x))) [y z] (if right? [(nth x 2) (second x)] (rest x)) h (if right? (get {"<" ">" ">" "<" "<=" ">=" ">=" "<="} h h) h)
                 n (least y) v (when n (go z)) v (if (and v one) (operand/wrap-int v one) v)]
             (when (and v (or one (<= 0 v))) (case h ">=" (when (<= v n) 1) ">" (when (< v n) 1) "<" (when (<= v n) 0) "<=" (when (< v n) 0) "==" (when (< v n) 0) "!=" (when (< v n) 1)))))
         ;; a value of so many bits at the most (bits-of) beside an integer
         (when (and (= 3 (count x)) (contains? #{"<" ">" "<=" ">="} h) (not (fault? "asm-bits")))
-          (let [bits (fn bits [y] (cond (symbol? y) (let [s (steady y)] (cond (nil? s) nil (= :param s) (:bits (get env (:id (:entry (res-of y))))) :else (bits s)))
-                                        (and (seq? y) (= 'conv (first y)) (chk/int-type? (type-of y))) (bits (last y))))
+          (let [bits (fn bits [y] (cond (symbol? y) (let [s (steady y)] (bits-in (cond (nil? s) nil (= :param s) (:bits (get env (:id (:entry (res-of y))))) :else (bits s)) (:t (res-of y))))
+                                        (and (seq? y) (= 'conv (first y)) (chk/int-type? (type-of y))) (bits-in (bits (last y)) (type-of y))))
                 n (bits (second x)) v (when n (go (nth x 2)))]
             (when (and v (<= 0 v)) (let [top (dec (bit-shift-left 1 (long n)))] (case h ">" (when (<= top v) 0) ">=" (when (< top v) 0) "<" (when (< top v) 1) "<=" (when (<= top v) 1))))))
         ;; (a sum or a product may have several operands: the reader's)
@@ -266,7 +275,8 @@
 
 (defn- literal-compare "The sign a __builtin_strcmp of two literals gives, or nil." [x]
   (when (and (seq? x) (= "__builtin_strcmp" (str (first (call-of x)))) (every? string? (rest (call-of x))) (= 3 (count (call-of x))))
-    (Integer/signum (compare (second (call-of x)) (nth (call-of x) 2)))))
+    ;; (a string ends at its first NUL)
+    (let [[a b] (map #(if (fault? "compare-whole") % (first (str/split % #"\u0000" 2))) (rest (call-of x)))] (Integer/signum (compare a b)))))
 
 (defn decided
   "The integer the condition C of the statement S of the function form F is, where a branch of S calls what its declaration makes an error or no run gets to (an assertion of
@@ -329,7 +339,7 @@
 (defn never-here? "never? of the form X of the function form F, in a copy too: not where the call answers what its condition asks." [x f res-of env steadies]
   (and (never? x res-of) (not (answered? (second x) f res-of env steadies))))
 
-(defn writes "The names the form X writes (cstruct's written-names)." [x] (written-names x))
+(defn writes "The names the form X writes (cstruct's written-names); SEEN: those of the forms gone through before." [x seen] (written-names x seen))
 
 (defn- facts
   "operand/facts of X with env's constants in it: an immediate over parameters its integer, an address over them its object's."
@@ -365,10 +375,68 @@
     (if open {:why [:imm-param (str "the operand " (pr-str (:x open)) ", a parameter that is no constant at the call")]} p)))
 
 ;; ---------------------------------------------------------------------------------------------------------------
-;; the copies of an inline function whose statements ask constants of its parameters
+;; operands in the registers of floats (a program's object): x's and v's in a vector register, t's and u's on top of the x87 stack
 
-(defn- names-in "The entries' ids of the names the form X reads." [x res-of]
-  (set (keep #(when (symbol? %) (:id (:entry (res-of %)))) (tree-seq coll? seq x))))
+(defn- float-class "The register class a constraint asks for the floating kind K: :x, :t or :u; nil: none of these." [c k]
+  (let [ls (set (:letters (gasm/constraint c)))]
+    (cond (and (or (ls \x) (ls \v)) (#{:float :double} k)) :x (and (ls \t) (#{:float :double :ldouble} k)) :t (and (ls \u) (#{:float :double :ldouble} k)) :u)))
+
+(defn float-operands
+  "The asm statement S without its operands in the registers of floats, or nil where it has none: {:form S' :moves [{:to xmmN|:t|:u :in EXPR :out EXPR} ...] :left K}. An output that is read
+  too has :rw. Their registers stand in the text of S' by their names; K: how many values the statement leaves on the x87 stack beside its outputs, inputs it neither says it changed
+  (what it pops) nor ties to an output (gcc's manual, x86 floating-point asm operands). {:why ..} for one that isn't built. KIND-OF an expression's kind; REG-OF the register the
+  declaration of the variable it is names (`register double z __asm__ (\"xmm3\")`), which is the operand's then and no other's."
+  [s kind-of reg-of]
+  (let [ops (gasm/operands s) m (gasm/parts s) cls (mapv #(float-class (:c %) (kind-of (:x %))) ops)
+        tie-of (fn [o] (when-let [t (:tie (gasm/constraint (:c o)))] (if (re-matches #"[0-9]+" t) (parse-long t) (:i (first (filter #(= t (:name %)) ops))))))]
+    (when (some some? cls)
+      (let [no (fn [& w] {:why [:fpu (apply str "a statement with an operand in a register of floats: " w)]})
+            tied (into {} (for [o ops :let [t (tie-of o)] :when (and t (get cls t))] [(:i o) t]))
+            text (second s) clob (set (map #(str/replace (str %) #"^%+" "") (:clobbers m)))
+            taken (into (set (map second (re-seq #"%?%(xmm[0-9]+)" (str text)))) (filter #(str/starts-with? % "xmm") clob))
+            named (into {} (for [o ops :let [q (some-> (reg-of (:x o)) str (str/replace #"^%+" "") (str/replace "st(0)" "st"))] :when (and q (or (get cls (:i o)) (tied (:i o))))] [(:i o) (get {"st" :t "st(1)" :u} q q)]))
+            xs (filter #(= :x (cls %)) (range (count ops)))
+            named (if (fault? "float-named") {} named) own (select-keys named xs)
+            free (remove (into taken (vals named)) (map #(str "xmm" %) (range 8))) others (remove own xs)
+            to (merge (zipmap others free) own (into {} (for [[i c] (map-indexed vector cls) :when (#{:t :u} c)] [i c])))
+            mine? (fn [i] (or (get cls i) (tied i)))
+            outs (filter #(and (:out %) (get cls (:i %))) ops) ins (filter #(and (not (:out %)) (mine? (:i %))) ops)
+            at (fn [o] (to (get tied (:i o) (:i o))))
+            rw? (fn [o] (:rw (gasm/constraint (:c o))))
+            pushed (concat (keep #(when (rw? %) (at %)) outs) (map at ins)) stored (set (map at outs))
+            index (into {} (map-indexed (fn [k o] [(:i o) k]) (remove #(mine? (:i %)) ops)))
+            place (fn [i] (let [r (to (get tied i i))] (str "%%" (case r :t "st" :u "st(1)" r))))
+            bad (volatile! nil)
+            text' (str/replace (str text) #"%%|%([a-zA-Z]?)(?:([0-9]+)|\[([^\]]+)\])"
+                    (fn [[all md n nm]]
+                      (if (= all "%%") all
+                        (let [i (if n (parse-long n) (:i (first (filter #(= nm (:name %)) ops))))]
+                          (cond (nil? i) all
+                                (not (mine? i)) (if n (str "%" md (index i)) all)
+                                (seq md) (do (vreset! bad (str "`" all "`")) all)
+                                :else (place i))))))
+            x87 (fn [c] (case c ("st" "st(0)") :t "st(1)" :u nil))
+            popped (set (keep x87 clob))
+            keep-ops (fn [k from] (vec (keep-indexed (fn [i o] (when-not (mine? (+ (long from) (long i))) (if (and (= k :inputs) (string? (first o)) (re-matches #"[%]?[0-9]+" (first o)))
+                                                                                                             (assoc (vec o) 0 (str (index (parse-long (str/replace (first o) "%" ""))))) o))) (get m k))))]
+        (cond (seq (:goto m)) (no "with labels")
+              @bad (no "the operand " @bad " of its text")
+              (some (fn [[i q]] (or (not (or (keyword? q) (re-matches #"xmm([0-9]|1[0-5])" q))) (clob q) (not= q (to (get tied i i))))) named)
+              (no "one whose variable is declared in a register that isn't its constraint's, or that the statement changes")
+              (> (count others) (count free)) (no "more than there are")
+              (some #(and (= :x (cls (tied (:i %)))) (not= (kind-of (:x %)) (kind-of (:x (nth ops (tied (:i %))))))) (filter #(tied (:i %)) ins)) (no "one tied to another type's")
+              (some #(not (#{:float :double :ldouble} (kind-of (:x %)))) ins) (no "one that is no floating value")
+              (not (apply distinct? nil pushed)) (no "two in one register")
+              (not (apply distinct? nil (map at outs))) (no "two in one register")
+              (or (and (some #{:u} pushed) (not-any? #{:t} pushed)) (and (stored :u) (not (stored :t)))) (no "st(1) without st")
+              :else
+              {:form (with-meta (list (first s) text' :outputs (keep-ops :outputs 0) :inputs (keep-ops :inputs (count (:outputs m)))
+                                      :clobbers (vec (remove #(re-matches #"%*(st(\([0-7]\))?|[xy]?mm[0-9]+|mm[0-7])" (str %)) (:clobbers m)))) (meta s))
+               :moves (vec (concat (for [o outs] (cond-> {:to (at o) :out (:x o)} (rw? o) (assoc :rw true))) (for [o ins] {:to (at o) :in (:x o)})))
+               :left (count (filter #(and (#{:t :u} %) (not (popped %)) (not (stored %))) (distinct pushed)))})))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the copies of an inline function whose statements ask constants of its parameters
 
 (defn- immediate? [c]
   (boolean (if (= :aarch64 (tgt/target :asm-text)) (and (re-find #"[inIJKLMNZS]" c) (not (re-find #"[rQmo]" c))) (and (re-find #"[inseIJKLMNOZ]" c) (not (re-find #"[rqQRabcdSDmogVX]" c))))))
@@ -456,18 +524,22 @@
                   v (when (<= 0 v) (let [n (.bitLength (biginteger v))] (when (<= n 30) n)))
                   (= :bool (:k (chk/unq (or (:t (res-of x)) {})))) 1
                   (symbol? x) (let [s (steady x) e (:entry (res-of x)) i (when (:id e) (.get ^HashMap @starts (:id e)))]
+                                (bits-in
                                 (cond (= :param s) (:bits (get env (:id e)))
                                       s (held s seen)
-                                      (contains? seen (name x)) 0
+                                      (nil? (:id e)) nil
+                                      ;; (met again while its own values are gone through, `k = k | j`: the same local, not another of its name)
+                                      (contains? seen (if (fault? "bits-names") (name x) (:id e))) 0
                                       (and i (not (contains? @names (name x))))
-                                      (joined (cons (bits i (conj seen (name x)))
+                                      (joined (cons (bits i (conj seen (if (fault? "bits-names") (name x) (:id e))))
                                                     (for [y (tree-seq coll? seq f) :when (and (seq? y) (= 'set! (first y)) (= (name x) (when (symbol? (second y)) (name (second y)))))]
                                                       (case (count y)
-                                                        3 (bits (nth y 2) (conj seen (name x)))
-                                                        4 (case (str (nth y 2)) ("bit-or" "bit-xor") (bits (nth y 3) (conj seen (name x))) "bit-and" 0 nil)
-                                                        nil))))))
+                                                        3 (bits (nth y 2) (conj seen (if (fault? "bits-names") (name x) (:id e))))
+                                                        4 (case (str (nth y 2)) ("bit-or" "bit-xor") (bits (nth y 3) (conj seen (if (fault? "bits-names") (name x) (:id e)))) "bit-and" 0 nil)
+                                                        nil)))))
+                                 (:t (res-of x))))
                   (nil? h) nil
-                  (= "conv" h) (when (chk/int-type? (chk/unq (or (:t (res-of x)) {}))) (bits (last x) seen))
+                  (= "conv" h) (when (chk/int-type? (chk/unq (or (:t (res-of x)) {}))) (bits-in (bits (last x) seen) (:t (res-of x))))
                   (and (= "?" h) (= 4 (count x))) (joined [(bits (nth x 2) seen) (bits (nth x 3) seen)])
                   (contains? #{"bit-or" "bit-xor"} h) (joined (map #(bits % seen) (rest x)))
                   (contains? #{"==" "!=" "<" ">" "<=" ">=" "not" "and" "or"} h) 1)))]
@@ -539,9 +611,20 @@
                                     (refuse "flat.store" nil "a store in a segment of the type " store))] '[rax rdx] [] {}))))
     (when res (ins! (list 'movq (slot res) '(reg rax))))))
 
+(defn- float-moves!
+  "The operands MOVES in the registers of floats (float-operands), [REGISTER TYPE IN?] each, loaded from their cells, or stored: the address of the K-th's in the place (CELL K). The deeper of
+  the x87 stack is loaded first and stored last. Faults: asm-swapped, asm-left (the x87 stack isn't emptied)."
+  [moves in? cell]
+  (let [order {:x 0 :u 1 :t 2} rank (fn [[_ [to]]] (order (if (string? to) :x to)))
+        ms (sort-by (if in? rank (comp - rank)) (filter (fn [[_ [_ _ i]]] (= in? i)) (map-indexed vector moves)))]
+    (doseq [[k [to ty]] (if (and in? (fault? "asm-swapped")) (reverse ms) ms) :let [at '(mem {:base r11})]]
+      (ins! (list 'movq '(reg r11) (cell k)))
+      (ins! (if (string? to) (let [op (if (= ty "f32") 'movss 'movsd) x (list 'reg (symbol to))] (if in? (list op x at) (list op at x)))
+              (list (case [ty in?] ["f32" true] 'flds ["f64" true] 'fldl ["q80" true] 'fldt ["f32" false] 'fstps ["f64" false] 'fstpl ["q80" false] 'fstpt) at))))))
+
 (defn asm!
   "The statement REC in the place of its call: ARGS' slots its operands, RES the call's result or nil. NAME-OF a hole's symbol."
-  [{:keys [plan args cells ret refs] :as rec} operands res name-of]
+  [{:keys [plan args cells ret refs moves left] :as rec} operands res name-of]
   (if-not plan
     (one-instruction! rec operands res)
   (let [{:keys [template labels own]} plan {:keys [regs widths flags clobbers names]} own
@@ -562,6 +645,7 @@
         text (text-item (cond-> template (fault? "asm-drop") (subvec 1)) all stubs (into syms (map-indexed (fn [i l] [(str "l" i "_") (if (fault? "asm-goto-swap") (peek stubs) l)]) stubs)))
         left! (fn [k] (when res (ins! (list 'movq (slot-mem (n/slot-of res)) (list 'imm k)))))]
     (n/spill-all!)
+    (float-moves! moves true (fn [k] (slot (+ (count args) (count cells) (long k)))))
     (doseq [[i [op how]] (map-indexed vector args)]
       (ins! (list 'movq (list 'reg (reg (regs op))) (slot i)))
       (when (and (= :addr how) (fault? "asm-mem")) (ins! (list 'addq (list 'reg (reg (regs op))) '(imm 1)))))
@@ -572,4 +656,6 @@
       (doseq [[k l] (map-indexed vector stubs)]
         (n/deflabel! l) (when-not (fault? "asm-goto-out") (store!)) (left! (inc (long k)))
         (n/br! end (fn [l] (list 'jmp (list 'mem {:disp l})))))
-      (n/deflabel! end)))))
+      (n/deflabel! end))
+    (float-moves! moves false (fn [k] (slot (+ (count args) (count cells) (long k)))))
+    (when-not (fault? "asm-left") (dotimes [_ (or left 0)] (ins! '(fstp (reg st))))))))

@@ -1,4 +1,4 @@
-/* object-bytes-constant.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-bytes-constant.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 struct stamp;
 void kept(long *, struct stamp *, int), constant(long *);

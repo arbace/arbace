@@ -1,4 +1,4 @@
-/* const-read.c's hosted harness. Arbace's own, EPL-1.0. */
+/* const-read.c's hosted harness. Arbace's own. */
 #include <stdio.h>
 extern int guarded(int), volatile_one(void);
 extern const int *where(void);

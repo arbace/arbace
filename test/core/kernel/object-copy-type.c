@@ -1,6 +1,6 @@
 /* GNU's `copy` on a type (doc/core/SPEC.md §15.53): the other type's `packed` and `aligned` come with it, which the checker does not read:
    refused by name. Printed, the structure has the plain layout. Judged by core-kernel c2r-objects-judge against gcc's object of this
-   file, linked with object-copy-type.main.c. Arbace's own, EPL-1.0. */
+   file, linked with object-copy-type.main.c. Arbace's own. */
 /* c2r-refused: the attribute copy on a type or an object, which c2r does not print */
 /* c2r-mutant: noted */
 struct __attribute__((packed)) tight { char tag; int size; };

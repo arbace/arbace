@@ -499,8 +499,12 @@
          ;; lang makes the class's slot map of both when a proxy of C is first defined (dynSubSlots)
          (list 'go/var (tag (symbol (str "dynExtras_" g)) '(slice string))
                (apply list 'lit '(slice string) (for [[nme desc] (drop (count dyn-keys) ks)] (str nme desc))))
-         (list 'go/var (tag slots '(map string int32))
-               (apply list 'lit '(map string int32) (map-indexed (fn [i [nme desc]] [(str nme desc) i]) ks))))
+         ;; C's own methods alone, as a split program's: the map of dynSlots and these is made when a proxy of C is first
+         ;; defined (quick-start-0101: 207 literals of 4,400 entries each, one a class, were filled at every start of the
+         ;; program, 33 ms and 45 MB of them; doc/go/EXEC-NOTES.md, "Where the start goes")
+         (list 'go/var (tag slots 'dynExtraSlots)
+               (list 'lit 'dynExtraSlots
+                     :Extras (apply list 'lit '(slice string) (for [[nme desc] (drop (count dyn-keys) ks)] (str nme desc))))))
        (list 'go/var (tag (symbol (str "dynOwn_" g)) '(map string string))
              (apply list 'lit '(map string string) (for [[nme desc :as k] (sort (keys own)) :when (proxied? (own k))] [(str nme desc) nme])))
        (list 'go/method 'Ref (with-meta [(tag 't recv)] {:tag 'any}) '(when (== t nil) (return nil)) 't)
@@ -1101,7 +1105,7 @@ again as an Iface.super.m() passes them); nil when the world has neither.\n"
          (apply list 'switch 'c
                 (for [p (proxy-classes T)]
                   (list 'case [(m/class-sym *pkg* p "_class")]
-                        (list 'return (symbol (str "dynSlots_" (sub-name p))) (symbol (str "dynCtors_" (sub-name p)))
+                        (list 'return (list '.All (list 'addr (symbol (str "dynSlots_" (sub-name p))))) (symbol (str "dynCtors_" (sub-name p)))
                               (symbol (str "dynOwn_" (sub-name p)))))))
          '(return nil nil nil))
    (list 'go/func (symbol (native-name "defineProxyClass" "(Ljava/lang/String;Ljava/lang/Class;[Ljava/lang/Class;)Ljava/lang/Class;"))
@@ -1502,6 +1506,25 @@ slots).\n"
                                            :Ctors (symbol (str "dynCtors_" g))
                                            (second (get cfs n)))))))])))))
 
+(def ^:private extra-slots-forms
+  "lang's type of a proxied class's slot table (dynSlots_DynSub_C), in a program that is not split: DynSubEntry's Extras
+  and dynSubSlots' map, without the registry."
+  ['(go/type dynExtraSlots
+      "dynExtraSlots is the slot table of the proxies of a class C (DynSub_C): C's own methods the interfaces lack
+(Extras), their slots after dynSlots', and the map of both, made when a proxy of C is first defined.\n"
+      (struct ^{:tag (slice string)} Extras ^{:tag (map string int32)} all))
+   '(go/method All
+      "All is the slot of each method, by its name and descriptor: dynSlots, then the Extras; made once.\n"
+      ^{:tag (map string int32)} [^{:tag (* dynExtraSlots)} t]
+      (.Lock dynMu)
+      (defer (.Unlock dynMu))
+      (when (== (.-all t) nil)
+        (let [m (make (map string int32) (+ (len dynSlots) (len (.-Extras t))))]
+          (range [k v dynSlots] (aset m k v))
+          (range [i k (.-Extras t)] (aset m k (conv int32 (+ (len dynSlots) i))))
+          (set! (.-all t) m)))
+      (.-all t))])
+
 (declare forms*)
 
 (defn forms
@@ -1526,5 +1549,6 @@ slots).\n"
       (iface-default-forms ifaces ks)
       ;; the natives of Compiler$Dyn
       (native-forms n)
+      extra-slots-forms
       (proxy-forms T)
       (mapcat #(sub-forms % ifaces ks) (proxy-classes T)))))

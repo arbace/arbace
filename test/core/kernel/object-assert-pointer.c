@@ -1,7 +1,7 @@
 /* kernel-survey-2-1226 (doc/core/SPEC.md §15.60): a compile-time assertion, a call of a function gcc's `error` attribute names under a condition that asks
    __builtin_constant_p, that reads a local whose type names a structure: a pointer to one, one qualified, a pointer to a union. c2r decoded the
    type to see whether the local is volatile, met the structure's record and stopped at the whole unit, in an exception of its own.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-mutant: assert-fold-volatile */
 /* c2r-same-undef */
 struct node { struct node *next; int v; };

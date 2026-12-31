@@ -1,4 +1,4 @@
-/* object-asm-read-number.c's harness. Arbace's own, EPL-1.0. */
+/* object-asm-read-number.c's harness. Arbace's own. */
 #include <stdio.h>
 long any_41(void), wide_7(void), general_9(void), other_11(void), first_13(void), first_of(long);
 int main(void)

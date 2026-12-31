@@ -1,4 +1,4 @@
-/* object-bytes-left.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-bytes-left.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 typedef unsigned long size;
 size eight(size), nine(size), on_shelf(size), stranger(const char *, size), by_pointer(size);

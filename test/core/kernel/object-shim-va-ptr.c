@@ -1,6 +1,6 @@
 /* A `va_list *` given to a function left to the C shim (C2R_LEAVE=1, doc/core/SPEC.md §15.38): the Rust's extern block declares it a pointer to its
    VaList, as the calls give it; it said the C's array of a structure, and rustc refused the unit. Judged against gcc's object of this
-   file (object-shim-va-ptr.main.c). Arbace's own, EPL-1.0. */
+   file (object-shim-va-ptr.main.c). Arbace's own. */
 /* c2r-switch: C2R_LEAVE */
 /* c2r-refused: __builtin_frame_address */
 /* c2r-mutant: shim-va-ptr */

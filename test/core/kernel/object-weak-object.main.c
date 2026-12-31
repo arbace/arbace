@@ -1,4 +1,4 @@
-/* object-weak-object.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-weak-object.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 struct limits { int low, high; } bounds = { 100, 102 };
 const char *const greeting = "hello";

@@ -1,5 +1,5 @@
 /* The harness of object-asm-section.c: it catches the traps and the failed read by the unit's own tables, writes the second versions and another
-   toll over the first, and prints what it saw. Arbace's own, EPL-1.0. */
+   toll over the first, and prints what it saw. Arbace's own. */
 #define _GNU_SOURCE
 #include <signal.h>
 #include <stdio.h>

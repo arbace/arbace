@@ -4,7 +4,7 @@
    kernel's units are, its stack kept at a multiple of 8 only: `level` answers as in gcc's object where the caller saved an odd number of
    registers. So first, six and eight keep one value across the call, their a, and what else they reckon goes into `got` before it, in two
    steps, for which the other registers suffice.
-   Judged by core-kernel c2r-objects-judge against gcc's object of this file, linked with object-frame-address.main.c. Arbace's own, EPL-1.0. */
+   Judged by core-kernel c2r-objects-judge against gcc's object of this file, linked with object-frame-address.main.c. Arbace's own. */
 /* c2r-mutant: fa-place */
 /* c2r-mutant: ra-own */
 /* c2r-mutant: ra-pad */

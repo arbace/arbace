@@ -1,4 +1,4 @@
-/* object-arm-kept.c's caller: what each function wrote into the harbour's log, and gave. Arbace's own, EPL-1.0. */
+/* object-arm-kept.c's caller: what each function wrote into the harbour's log, and gave. Arbace's own. */
 #include <stdio.h>
 int lock(long, long *), quay(long), buoy(long), depth(long), chart(long), ebb(long), tow(long, int), row(long, int), reef(long), mast(long), keel(long), crew(long, unsigned);
 int log_of(int line) { printf(" %d", line); return 100 + line; }

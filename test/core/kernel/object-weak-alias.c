@@ -1,6 +1,6 @@
 /* K3 (doc/core/SPEC.md §15.51): an alias that is weak too is `.weak` in the object, so that another unit's strong definition of its name
    replaces it for every use, this unit's own as well. Judged by core-kernel c2r-objects-judge against gcc's object of this file, linked
-   with object-weak-alias.main.c, which defines `over` and `limit`. Arbace's own, EPL-1.0. */
+   with object-weak-alias.main.c, which defines `over` and `limit`. Arbace's own. */
 /* c2r-mutant: alias-weak */
 int base(void) { return 1; }
 int over(void) __attribute__((weak, alias("base")));	/* the harness's own wins */

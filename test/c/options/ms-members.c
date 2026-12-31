@@ -1,6 +1,6 @@
 /* kernel-1226: -fms-extensions: a member of a structure or union type alone, tagged or by a typedef's name, is an unnamed member; of any
    other type it declares nothing, as without the option.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 #include <stddef.h>
 struct in { int a, b; };

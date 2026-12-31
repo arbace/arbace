@@ -1,4 +1,4 @@
-/* object-wide-pointer.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-wide-pointer.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 int through(long double (*half)(int), int n);
 static long double half(int n) { return n / 2.0L; }

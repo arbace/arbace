@@ -1,4 +1,4 @@
-# A section the script gives only its name to stands at the end of the output's of that name. Our own, for gld-check (EPL-1.0).
+# A section the script gives only its name to stands at the end of the output's of that name. Our own, for gld-check.
 .globl _start
 .text
 _start: nop

@@ -1,6 +1,6 @@
 /* Statements that read, change and write an object at once (doc/core/SPEC.md §15.32), one a function: memory read and written, results in a flag and in
    registers of 1, 4 and 8 bytes, fixed registers, rbx among them, and 16 bytes in one go.
-   Judged against gcc's object of this file, linked with object-asm-atomic.main.c. Arbace's own, EPL-1.0. */
+   Judged against gcc's object of this file, linked with object-asm-atomic.main.c. Arbace's own. */
 /* c2r-text: lock cmpxchg16b */
 /* c2r-text: sete  */
 /* c2r-text: xchgq % */

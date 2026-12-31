@@ -1,7 +1,7 @@
 /* Comparisons of string literals (doc/core/SPEC.md §15.85): gcc's front end folds __builtin_strcmp, _strncmp, _memcmp and _strlen of literals at every level,
    and an arm that such a comparison closes, of an if or of ?:, leaves no call in the object. Here a month and a ruler are told by their names, and no_such_month,
    no_such_ruler and no_such_length are defined nowhere: an object that asks for one does not link. Judged against gcc's object of this file, linked with object-literal-compare.main.c.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-mutant: literal-fold */
 int no_such_month(void);
 void no_such_ruler(void);

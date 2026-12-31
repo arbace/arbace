@@ -2,7 +2,7 @@
    __builtin_constant_p give a sum of 32 members, past the cap of 16, so it is any. The assertion is refused by name (more than four questions), though
    gcc's members (all 0) keep it false; no member times 8 is 100, but 100 lies between the least and the greatest, so `span` can't say.
    The mutant assert-undecided, which prints it, is no control here: rustc's optimizer removes the call as gcc's does and the two
-   objects are equal (the landing's judge, 2026-12-22); the refusal is the careful side. Arbace's own, EPL-1.0. */
+   objects are equal (the landing's judge, 2026-12-22); the refusal is the careful side. Arbace's own. */
 /* c2r-refused: an assertion c2r cannot decide */
 /* c2r-no-undef: bad */
 void bad(void) __attribute__((__error__("bad")));

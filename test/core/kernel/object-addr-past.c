@@ -1,7 +1,7 @@
 /* The address of what lies behind an index that may be past its array (doc/core/SPEC.md §15.43): C as gcc compiles it reads nothing at
    `&shelf[n].part.hi`, it adds; so n may be the length, an end pointer's, or a number before the first. c2r printed Rust's checked index under the
    address, and the end pointer panicked. A place read or written keeps its check. A library's shelves. Judged by core-kernel c2r-objects-judge
-   against gcc's object of this file, linked with object-addr-past.main.c. Arbace's own, EPL-1.0. */
+   against gcc's object of this file, linked with object-addr-past.main.c. Arbace's own. */
 /* c2r-mutant: addr-check */
 typedef unsigned char u8; typedef unsigned short u16;
 struct part { u16 lo, hi; };

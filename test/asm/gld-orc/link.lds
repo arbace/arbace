@@ -1,4 +1,4 @@
-/* The link of a.s: its text at the address sorttable.txt speaks of, then the tables, each with the bounds the kernel's sorttable looks up by name. Arbace's own, EPL-1.0. */
+/* The link of a.s: its text at the address sorttable.txt speaks of, then the tables, each with the bounds the kernel's sorttable looks up by name. Arbace's own. */
 ENTRY(_start)
 PHDRS { whole PT_LOAD; }
 SECTIONS

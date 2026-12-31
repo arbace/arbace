@@ -1,5 +1,5 @@
 /* A statement that names an object by its symbol, the object declared `extern` in the block that asks (doc/core/SPEC.md §15.34): it is the file's of its name, whole, an
-   element or a member of it, the index a number once gcc has inlined. For x86-64; aarch64's is a64-key-block.c. Arbace's own, EPL-1.0. */
+   element or a member of it, the index a number once gcc has inlined. For x86-64; aarch64's is a64-key-block.c. Arbace's own. */
 /* c2r-text: fn c2r_key_lit__row__24( */
 /* c2r-text: fn c2r_key_nth__3( */
 /* c2r-no-text: c2r_imm_ */

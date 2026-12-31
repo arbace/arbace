@@ -1,5 +1,5 @@
 /* a call of the builtin memcmp of a constant length in memcmp itself (doc/core/SPEC.md §15.42): gcc may expand it; as a call it would be the
-   function's own, without an end: refused by name. Arbace's own, EPL-1.0. */
+   function's own, without an end: refused by name. Arbace's own. */
 /* c2r-refused: a call of the builtin memcmp in memcmp itself */
 /* c2r-relocs: memcmp */
 /* c2r-mutant: copy-own */

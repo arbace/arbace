@@ -1,4 +1,4 @@
-/* object-by-alias.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-by-alias.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 typedef int four __attribute__((__vector_size__(16)));
 struct bits { unsigned int low : 5, high : 7; };

@@ -1,6 +1,6 @@
 /* bin/core-kernel c2r-judge (doc/core/SPEC.md §15.55): calls of `past` that c2r leaves out as made by nobody, though the text it prints, whose __builtin_constant_p of a local is 0, comes to their place. gcc 15.2 takes the unit: the
    number is known, `straight` gives 11 there. Without the call the Rust would give 12. Each line below is one: function, callee, the asking function; `stored` is one whose own condition stores by the answer. No line: `flagged`, whose call c2r prints (it hangs on a local, no question), so the link says it, `plain` and `own`, where nothing hangs on
-   the call but its own condition, `known`, whose question the text answers 1, and `passed`, which hands a bool on. Arbace's own, EPL-1.0. */
+   the call but its own condition, `known`, whose question the text answers 1, and `passed`, which hands a bool on. Arbace's own. */
 /* c2r-finds: straight past straight */
 /* c2r-finds: either past either */
 /* c2r-finds: chosen past chosen */

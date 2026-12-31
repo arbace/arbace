@@ -1,7 +1,7 @@
 /* An always_inline function that is left to C, here for its attribute, and asks __builtin_constant_p of what its caller hands it (doc/core/SPEC.md §15.56).
    gcc inlines it and says 1 of a constant; compiled alone, in the C beside the Rust, it says 0, so an `if` went the other way with nothing said. The
    caller is refused by name, or goes to C with it, and so does whoever hands that caller a constant. Where what is handed over is the running
-   program's, the question is never come to, or the callee's answer is its own, the call stays. Judged with object-const-p-left.main.c. Arbace's own, EPL-1.0. */
+   program's, the question is never come to, or the callee's answer is its own, the call stays. Judged with object-const-p-left.main.c. Arbace's own. */
 /* c2r-switch: C2R_LEAVE */
 /* c2r-refused: its attribute zero_call_used_regs */
 /* c2r-left: which narrow pointed outer own through a_number a_sum a_place inside a_chain either a_local */

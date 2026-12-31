@@ -1,5 +1,5 @@
 // groups' signatures: a name nothing defines or uses is the object's own symbol in the group's section, with what a directive said of it; one a
-// relocation names is another object's. Arbace's own, EPL-1.0.
+// relocation names is another object's. Arbace's own.
 	.section .rodata.sized, "aG", @progbits, only_a_name, comdat
 	.quad 4
 	.section .rodata.again, "aG", @progbits, only_a_name, comdat

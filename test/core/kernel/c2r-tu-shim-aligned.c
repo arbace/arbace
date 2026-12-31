@@ -7,7 +7,7 @@
    older gap the review named). Its harness: c2r-tu-shim-aligned.main.c. ci prints `6.000 4.000`. Item 480 pinned it
    not yet (aligned-bar); K3-D21 (SPEC §15.20) prints tu_al in its AlignN wrapper, its alignment kept.
    c2r-run: equal
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 double tu_al __attribute__((aligned(64))) = 36.0;
 double tu_plain = 16.0;
 double tu_ral(void) { double r; __asm__("fsqrt" : "=t"(r) : "0"(tu_al)); return r; }

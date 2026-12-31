@@ -1,6 +1,6 @@
 /* An object whose own `aligned` is smaller than its type's: C lets it lie at any multiple of 32, though the type asks for 512, and a compiler that writes or reads it as a value of the type may take its address for a multiple of 512 and answer a question about the address's low bits wrongly.
    Barges along a quay, whose berths begin every 512 metres while a barge may be made fast at any bollard, one every 32; an address is a metre of the quay. Seven barges are this file's, each with functions of its own; the eighth, `hemp`, is defined in another file and only declared here, with the smaller `aligned` too. The section and the harness's own object, which stands in it first, see to it that no barge lies at the head of a berth.
-   Judged with object-under-aligned.main.c. Arbace's own, EPL-1.0. */
+   Judged with object-under-aligned.main.c. Arbace's own. */
 /* c2r-statics: coal flax malt oats rye salt wine */
 /* c2r-text: ).0.wrapping_add(tons as i64) */
 /* c2r-text: *(&raw const hemp.crew as *const c2r_rt::Unaligned<i16>) */

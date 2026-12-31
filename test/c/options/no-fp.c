@@ -1,5 +1,5 @@
 /* kernel-1226: -mno-sse, -mno-sse2, -mno-80387 and -mno-fp-ret-in-387: their macros; a unit of integers alone is as without them.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 int printf (const char *, ...);
 #ifdef __SSE__
 #define A 1

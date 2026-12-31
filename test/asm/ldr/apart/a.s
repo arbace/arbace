@@ -1,4 +1,4 @@
-# Two groups of one signature that aren't marked COMDAT, both of which stay, and entries to be merged whose sizes differ from file to file. Our own, for ldr-check (EPL-1.0).
+# Two groups of one signature that aren't marked COMDAT, both of which stay, and entries to be merged whose sizes differ from file to file. Our own, for ldr-check.
 	.section .text.both,"axG",@progbits,band
 	nop
 	.section .rodata.few,"aM",@progbits,4

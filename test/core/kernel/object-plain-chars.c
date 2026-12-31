@@ -1,7 +1,7 @@
 /* A character where C wrote one (doc/core/SPEC.md §15.48, rule 11): a byte compared with it or with a number of a byte, as bytes, a label of a
    switch over a byte; and where not: C's own number, a number no byte holds, an int's comparison, a signed char's.
    Judged by core-kernel c2r-objects-judge against gcc's object of this file, linked with object-plain-chars.main.c.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-mutant: char-any */
 /* c2r-text: == b'a' */
 /* c2r-text: >= b'0' */

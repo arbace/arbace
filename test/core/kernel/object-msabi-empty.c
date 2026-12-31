@@ -1,7 +1,7 @@
 /* K3 (doc/core/SPEC.md §15.50): structures of no bytes, with a member and with none, to and from functions of ms_abi. gcc gives a
    parameter's address in its register, so the arguments behind it stand one register on, and nothing for a result; rustc's
    win64 does the same: printed. The mutant's own convention passes nothing for one. Judged by core-kernel
-   c2r-objects-judge. Arbace's own, EPL-1.0. */
+   c2r-objects-judge. Arbace's own. */
 /* c2r-text: extern "win64" */
 /* c2r-mutant: abi-c */
 #define MS __attribute__((ms_abi))

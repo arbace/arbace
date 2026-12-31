@@ -4,7 +4,7 @@
    have effects; an asm operand that is a constant under a register's constraint; an object aligned over its type; an inline function whose
    asm takes a parameter as an immediate, which no wrapper of it can call. Judged by
    core-kernel c2r-objects-judge against gcc's object of this file, linked with object-path.main.c.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-asm: shim */
 /* c2r-mutant: cleanup */
 /* c2r-mutant: cleanup-scope */

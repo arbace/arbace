@@ -1,5 +1,5 @@
 /* object-align-roundabout.c's harness. The trunks squeezed in stand 24 spans past a pillar by this: `umbrellas`, 24 bytes at a multiple of 256, is in their section, and this file is linked first, so they all follow it, each a whole number of 256 bytes long and at a multiple of 8. Each line has the trunk's coins, read here through the address the unit gave of the trunk by its name; how far from there the trunk was found by the roundabout way, which is 0; and how far past a pillar, as the unit says and, in brackets, as this file reckons it from the number.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 struct trunk { long coins; int gloves; short hats; unsigned char tag[6]; } __attribute__((__aligned__(256)));
 struct slip { unsigned long found, past_pillar; };

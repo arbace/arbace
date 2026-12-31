@@ -1,6 +1,6 @@
 /* One number twice (doc/core/SPEC.md §15.55): `y - z`, `y == z` and `y ^ z` of `h (n, n)` are known to gcc without n, by the arguments and not by the names, so it makes the
    assertion's call (15.2, -O1 and -O2); c2r took their __builtin_constant_p for 0 there and dropped it without a word. Refused by name. Through a local written
-   once (`copied`) and a function between (`passed`). In `apart` the numbers are two. Arbace's own, EPL-1.0. */
+   once (`copied`) and a function between (`passed`). In `apart` the numbers are two. Arbace's own. */
 /* c2r-refused: e1: an assertion c2r cannot decide: the call of past under a condition that asks __builtin_constant_p, where gcc inlines minus */
 /* c2r-refused: e2: an assertion c2r cannot decide: the call of past under a condition that asks __builtin_constant_p, where gcc inlines equal */
 /* c2r-refused: e3: an assertion c2r cannot decide: the call of past under a condition that asks __builtin_constant_p, where gcc inlines xor */

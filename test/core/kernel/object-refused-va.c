@@ -1,4 +1,4 @@
-/* What c2r refuses by name of va_list values (doc/core/SPEC.md §15.3's variadics), a line a reason: each stays met (doc/core/SPEC.md §15.63). Arbace's own, EPL-1.0. */
+/* What c2r refuses by name of va_list values (doc/core/SPEC.md §15.3's variadics), a line a reason: each stays met (doc/core/SPEC.md §15.63). Arbace's own. */
 /* c2r-refused: a va_list as a condition */
 /* c2r-refused: a va_list converted */
 /* c2r-refused: a va_list stored behind a pointer outside a variadic definition */

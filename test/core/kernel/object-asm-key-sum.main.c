@@ -1,4 +1,4 @@
-/* object-asm-key-sum.c's harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-asm-key-sum.c's harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 struct lamp { int lit, hours; };
 extern struct lamp lamps[8];

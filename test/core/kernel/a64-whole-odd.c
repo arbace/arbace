@@ -1,5 +1,5 @@
 /* A structure of 4 bytes that gcc 15.2.0 takes in no register, since a member of it has a size of 3 (doc/core/SPEC.md §15.70): c2r refuses its functions by that member, however deep it
-   lies. A stamp's three letters. (gcc says it of the first function alone; asked for `deeper` by itself it says the same.) Arbace's own, EPL-1.0. */
+   lies. A stamp's three letters. (gcc says it of the first function alone; asked for `deeper` by itself it says the same.) Arbace's own. */
 /* c2r-gcc-refuses: 1 impossible constraint in 'asm' */
 /* c2r-printed: whole bell chime */
 /* c2r-refuses: count c2r-asm: the operand m of constraint =r, its type in no one general register (a structure or union: a member of 3 bytes) */

@@ -1,4 +1,4 @@
-/* object-own-recursion.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-own-recursion.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 int depth_of(const int *);
 unsigned long power(unsigned long, unsigned);

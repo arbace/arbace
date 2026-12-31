@@ -1,7 +1,7 @@
 /* Bit-fields of 57 to 64 bits that begin off their unit's edge (packed, #pragma pack), stored to beside zeros and beside ones, from a static's initializer
    too: each road (the evaluator, cgo, c2r, native) prints the record's bytes against ci's run (c-silent-3-1223: a field of 64 bits cleared
    its lower neighbour's, unseen, the rows storing into zeros alone). The records have no
-   padding bits, which cgo's copy by members leaves out. Arbace's own, EPL-1.0. */
+   padding bits, which cgo's copy by members leaves out. Arbace's own. */
 #include <stdio.h>
 #include <string.h>
 

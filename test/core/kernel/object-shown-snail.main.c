@@ -1,5 +1,5 @@
 /* object-shown-snail.c's harness: it defines the function with the warning, which counts its calls, has one snail picked up, lets the snail crawl up three walls and prints what each gave, and the count last.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 int printf(const char *, ...);
 int pick_it_up(int bucket);
 int crawl(int wall, int climbs, int slips);

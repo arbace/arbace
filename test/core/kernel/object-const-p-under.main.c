@@ -1,4 +1,4 @@
-/* object-const-p-under.c's harness: each function on its condition's path and off it. Arbace's own, EPL-1.0. */
+/* object-const-p-under.c's harness: each function on its condition's path and off it. Arbace's own. */
 #include <stdio.h>
 int copied(int), by_case(int), early(int), outward(int), other(int, int), written(int), unsaid(int);
 int ask(void) { return 4; }

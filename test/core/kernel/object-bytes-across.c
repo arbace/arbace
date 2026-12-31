@@ -1,5 +1,5 @@
 /* Letters painted on a shop's board that run on over the next member on purpose and stay in the structure, their place handed through a function that gives it back (doc/core/SPEC.md §15.56): they are painted, whether gcc inlines the function or is told not to; a letter past the
-   structure is left out where the size is known. How many ran past the member alone is answered. Judged with object-bytes-across.main.c. Arbace's own, EPL-1.0. */
+   structure is left out where the size is known. How many ran past the member alone is answered. Judged with object-bytes-across.main.c. Arbace's own. */
 /* c2r-mutant: os-given */
 struct front { char shop[10], street[6]; short number; };
 static struct front corner[1];

@@ -2,7 +2,7 @@
    its alloca, refused c2r-vla by name in the function using one, never an error. A one-dimensional VLA parameter (tu_param)
    needs none. Its harness: c2r-tu-heap.main.c. Expected: refused c2r-vla.
    c2r-refused: c2r-vla
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 int tu_vla(int n) {
   int a[n];
   for (int i = 0; i < n; i++) a[i] = i;

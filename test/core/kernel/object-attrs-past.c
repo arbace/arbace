@@ -1,6 +1,6 @@
 /* K3 (doc/core/SPEC.md §15.53): attributes that give a function's code, its symbol or its convention another shape than its C alone
    says: each refused by name, where they were read past. The mutant prints them, and the harness sees each. Judged by core-kernel
-   c2r-objects-judge. Arbace's own, EPL-1.0. */
+   c2r-objects-judge. Arbace's own. */
 /* c2r-refused: copied: the function copied: its attribute copy */
 /* c2r-refused: ask_copied: other_way, of attribute copy */
 /* c2r-refused: trapping: the function trapping: its attribute optimize("trapv") */

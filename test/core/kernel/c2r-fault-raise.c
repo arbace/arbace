@@ -4,7 +4,7 @@
    through the null static and faults on the load, cirun's fault line on the Rust's side alone: the run judge must say
    differs, since only the Rust's side may lack the line (c2r_same).
    c2r-run: both-fault
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 #include <signal.h>
 

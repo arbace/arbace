@@ -1,5 +1,5 @@
 #include <stdio.h>
-/* the hosted harness of object-unsized-element.c (doc/core/SPEC.md §15.39). Arbace's own, EPL-1.0. */
+/* the hosted harness of object-unsized-element.c (doc/core/SPEC.md §15.39). Arbace's own. */
 struct pair { int a, b; };
 const int limits[] = { 1, 2, 3, 4 };
 struct pair pairs[] = { { 1, 2 }, { 3, 4 }, { 5, 6 } };

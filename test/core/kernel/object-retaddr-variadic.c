@@ -1,7 +1,7 @@
 /* The return address of a function of variable arguments (doc/core/SPEC.md §15.36): c2r's entry lays the arguments out, makes the list and hands the address on
    beside it, so both are asked of each function here: the address after the harness's call, and every argument, from the integer registers, the floating
    ones and the stack. Judged by core-kernel c2r-objects-judge against gcc's object of this file, linked with object-retaddr-variadic.main.c.
-   The refusals: object-retaddr-variadic-refused.c. Arbace's own, EPL-1.0. */
+   The refusals: object-retaddr-variadic-refused.c. Arbace's own. */
 /* c2r-text: extern "C" fn tally(_: i64, _: *mut u8, _: ...) -> i64 */
 /* c2r-text: c2r_ra: *mut u8, c2r_va: core::ffi::VaList) */
 /* c2r-text: "test al, al", "je 3f", "movups xmmword ptr [rsp + 80], xmm0" */

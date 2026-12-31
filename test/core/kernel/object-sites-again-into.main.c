@@ -1,4 +1,4 @@
-/* object-sites-again-into.c's harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-sites-again-into.c's harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 extern int large;
 unsigned long entered(unsigned long);

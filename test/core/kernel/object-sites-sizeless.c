@@ -1,7 +1,7 @@
 /* A size that c2r does not know and gcc may (doc/core/SPEC.md §15.83), compared by an assertion: refused by name, never taken for the unknown, which would drop it without a word. gcc 15.2
    keeps the call in the five refused, at -O1 and -O2. Where gcc knows nothing either (`handed`, `read`, `any`), or either answer says the same (`within`), it is dropped. One of two whose sizes are known has the larger (`of-ways`), so here a step makes it lost.
    The mutant takes what is lost for the unknown.
-   `f5` is refused too: a pointer that a condition chose has a size that is open where gcc's object says nothing. Arbace's own, EPL-1.0. */
+   `f5` is refused too: a pointer that a condition chose has a size that is open where gcc's object says nothing. Arbace's own. */
 /* c2r-refused: e2: an assertion c2r cannot decide: the call of past under a condition that asks __builtin_constant_p, where gcc inlines moved */
 /* c2r-refused: e3: an assertion c2r cannot decide: the call of past under a condition that asks __builtin_constant_p, where gcc inlines chosen */
 /* c2r-refused: e4: an assertion c2r cannot decide: the call of past under a condition that asks __builtin_constant_p, where gcc inlines later */

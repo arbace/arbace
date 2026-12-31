@@ -1,7 +1,7 @@
 /* The stack pointer by a register variable of the whole file, for aarch64 (doc/core/SPEC.md §15.70). A statement with an operand that stands
    at the stack pointer says it reads memory: gcc may make one of two such statements side by side, never across a call, a barrier or an
    atomic access. Here a clock hand is read by an instruction gcc is told nothing of, and moved by the harness, by a store in another
-   statement, by an atomic access: a reading kept from before shows an older hour. And the pointer's value as a number. Arbace's own, EPL-1.0. */
+   statement, by an atomic access: a reading kept from before shows an older hour. And the pointer's value as a number. Arbace's own. */
 /* c2r-text: options(nostack) */
 /* c2r-text: [sp] */
 /* c2r-text: mov {}, sp */

@@ -1,6 +1,6 @@
 /* __builtin_constant_p where gcc's front end must answer, asked of a comma and, at file scope, of a const object (doc/core/SPEC.md §15.3): what keeps a comma is no constant; a comparison of a const object's
    value is one within an initializer, and none in an array's length, a member's or an enumerator, whichever the operator. A bell tower: how often each bell is rung, and which of its numbers are settled
-   beforehand. Judged against gcc's object with object-const-p-front.main.c. Arbace's own, EPL-1.0. */
+   beforehand. Judged against gcc's object with object-const-p-front.main.c. Arbace's own. */
 /* c2r-mutant: const-p-comma */
 /* c2r-mutant: const-p-length */
 #define SETTLED(x) __builtin_constant_p (x)

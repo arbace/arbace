@@ -1,7 +1,7 @@
 /* A number that a loop's own condition gives (doc/core/SPEC.md §15.55): in each turn of `while (p->left == 5)` gcc has 5 for p->left until the body writes it, in the third part of a for too,
    and past `while (p->left != 5)` that nothing leaves. It makes the assertion's call in the first four (15.2, -O1 and -O2); c2r had no number there and dropped it without a word.
    Not once the turn has written it (`after`), nor past a break (`broken`), nor in a do's body, which runs first (`first`).
-   These three are refused too: gcc 15.2 has no number there either, but without its object c2r has to show that ("0 only where it is shown"), and does not within a loop, nor past one. `ahead` asks before its loop, of any number that another unit left there: shown, and printed. Arbace's own, EPL-1.0. */
+   These three are refused too: gcc 15.2 has no number there either, but without its object c2r has to show that ("0 only where it is shown"), and does not within a loop, nor past one. `ahead` asks before its loop, of any number that another unit left there: shown, and printed. Arbace's own. */
 /* c2r-refused: body: an assertion c2r cannot decide */
 /* c2r-refused: third: an assertion c2r cannot decide */
 /* c2r-refused: past_it: an assertion c2r cannot decide */

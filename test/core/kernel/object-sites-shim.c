@@ -1,6 +1,6 @@
 /* Assertions of functions that the C shim holds (doc/core/SPEC.md §15.55). `outer` and `more` stay there for their attribute. In the whole unit gcc 15.2 knows what `three` and `part` give, and what `deep` gives through `below`; in the shim the Rust's functions are
    only declared, so it would keep the calls of `past`. What gives them their numbers is left to C beside them, by name, `part` for `more` alone, and `below` for `deep`; `ask_of`, inline, is copied there as before, and `lean` for `open`, which c2r leaves to C because it can't say the number, and gcc can; and `apart`, which no assertion asks, stays in Rust.
-   Under the mutant only those two are left, and gcc refuses the shim. Judged with object-sites-shim.main.c. Arbace's own, EPL-1.0. */
+   Under the mutant only those two are left, and gcc refuses the shim. Judged with object-sites-shim.main.c. Arbace's own. */
 /* c2r-switch: C2R_LEAVE */
 /* c2r-refused: its attribute zero_call_used_regs */
 /* c2r-flags: -O2 */

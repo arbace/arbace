@@ -1,5 +1,5 @@
 /* Memory of a length known only at run time, on the stack itself (doc/core/SPEC.md §15.71): what is called after it stands as much deeper, its bytes hold, and every way out of the function is right.
-   A theatre with a trap room: a scene is played as deep below the stage as somebody says. Written from that idea alone, judged with object-stack-down.main.c, against gcc 15.2's object. Arbace's own, EPL-1.0. */
+   A theatre with a trap room: a scene is played as deep below the stage as somebody says. Written from that idea alone, judged with object-stack-down.main.c, against gcc 15.2's object. Arbace's own. */
 /* c2r-mutant: down-still */
 /* c2r-mutant: down-align */
 /* c2r-mutant: down-flag */

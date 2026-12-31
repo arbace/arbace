@@ -8,7 +8,7 @@
    Expected: refused c2r-asm, each reason pinned.
    c2r-expect: f c2r-asm the asm operand k a register variable of eax: its register cannot pass by address: not yet outlined
    c2r-expect: g c2r-asm the asm operand current_stack_pointer a register variable of rsp: its register cannot pass by address: not yet outlined
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 
 register unsigned long current_stack_pointer asm("rsp");

@@ -1,4 +1,4 @@
-/* The hosted harness of c2r-tu-heap.c (queue 817's review, M3). Arbace's own, EPL-1.0. */
+/* The hosted harness of c2r-tu-heap.c (queue 817's review, M3). Arbace's own. */
 #include <stdio.h>
 
 int tu_vla(int n);

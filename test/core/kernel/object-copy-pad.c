@@ -1,7 +1,7 @@
 /* kflags-1226 (doc/core/SPEC.md §15.45; doc/core/KERNEL-RUST-RULES.md, T6): a structure of two scalars with padding, assigned. gcc copies its bytes, rustc the two
    scalars, and the padding of the copy holds what stood there: old memory given to a user, a key whose bytes are hashed or compared. The kernel's
    places: a structure cleared by memset and assigned before copy_to_user, nla_put or a hash over sizeof (jhash, rhashtable's keys); memcmp of a copy.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-flags: -fno-strict-overflow -fno-strict-aliasing -fno-delete-null-pointer-checks -ftrivial-auto-var-init=zero -fzero-init-padding-bits=all */
 /* c2r-text: *a = *c */
 /* c2r-mutant: copy-pad */

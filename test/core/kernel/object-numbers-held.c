@@ -1,6 +1,6 @@
 /* What an operation holds may run, whichever it is (doc/core/SPEC.md §15.55). The size of an array of variable length writes `n` in `row`, that of a type that a block defines in `kind`, that of a parameter's array `m` in `by`, and that of a pointer's type in a cast `n` in `cast`. `kind` and `by` stay in C, each for its type, and `rows` and `kinds`, since 2026-12-28, for a question of a number that another function had before; what they give is asked where
    the Rust stands. gcc keeps the calls of `tell`, and the program makes them. Before 2026-12-28 no reading of a function's runs saw these writes: n was 1, m what was handed, and the four calls were left out of the Rust's text. Each mutant reads so again, and the harness counts fewer calls: sites-range-held the array's, sites-range-void the cast's, sites-typedef-size the other two.
-   Written from that idea alone. Arbace's own, EPL-1.0. */
+   Written from that idea alone. Arbace's own. */
 /* c2r-flags: -O2 */
 /* c2r-switch: C2R_LEAVE */
 /* c2r-refused: a type of variable size defined in a block, its sizes evaluated there */

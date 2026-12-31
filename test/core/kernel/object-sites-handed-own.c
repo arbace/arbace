@@ -1,7 +1,7 @@
 /* A size that c2r alone reads, by what an object holds from the start, by a store just before, or of an array from an index the running program has, handed to a function with an assertion
    (doc/core/SPEC.md §15.55, §15.83): the number by which the assertion is judged is the one that the text hands. In `stow_first` and `stow_given` it is no less than is asked for, so the text comes to the
    call at neither; in `stow_turn` it is what is left of the array when the program runs, no constant to the text, which gcc 15.2 sees to be never too little. Judged beside gcc's own object of this file.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-lost: stow_given */
 /* c2r-flags: -O2 */
 /* c2r-gcc-object */

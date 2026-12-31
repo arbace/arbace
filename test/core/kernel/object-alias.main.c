@@ -1,4 +1,4 @@
-/* object-alias.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-alias.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 struct id { unsigned vendor, product; const char *name; };
 struct step { unsigned short at; unsigned char by; };

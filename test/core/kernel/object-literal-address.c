@@ -1,5 +1,5 @@
 /* The address of a string literal, `&"tenor"`: a pointer to its array, the literal's own (doc/core/SPEC.md §15.80), in a function and in a static's table, where a member may hold it as an integer. A ring of
-   church bells. Judged against gcc's object of this file, linked with object-literal-address.main.c. Arbace's own, EPL-1.0. */
+   church bells. Judged against gcc's object of this file, linked with object-literal-address.main.c. Arbace's own. */
 /* c2r-mutant: literal-address */
 /* c2r-mutant: word-arm */
 typedef unsigned long u64;

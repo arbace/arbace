@@ -1,7 +1,7 @@
 /* a static's pointer made of a constant integer (doc/core/SPEC.md §15.39): cast, moved by a constant, cast to another pointer, back to
    an integer and to a _Bool; a negative one; in an array and in a structure; two compared, a
    constant; a block's static. Judged against gcc's object of this
-   file, linked with object-pointer-constant.main.c. Arbace's own, EPL-1.0. */
+   file, linked with object-pointer-constant.main.c. Arbace's own. */
 /* c2r-mutant: static-cptr */
 /* c2r-mutant: cptr-cmp */
 struct link { struct link *next, *prev; long n; };

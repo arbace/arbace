@@ -1,6 +1,6 @@
 /* The compressor of the kernel image's payload (klink-1226; doc/core/KERNEL-LINK-SURVEY.md, KL3): standard input to standard output as
    `xz --check=crc32 --threads=1 --x86 --lzma2=dict=128MiB` writes it, on XZ Utils' liblzma (public domain; tools/pyi/clib/xz/lib.conf's pin),
-   compiled and linked by Arbace alone (bin/ci nodes, bin/core-kernel native-exe). */
+   compiled and linked by Arbace alone (bin/core-kernel native-build). */
 #include <stdio.h>
 #include <stdint.h>
 #include "lzma.h"

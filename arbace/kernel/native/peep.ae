@@ -33,8 +33,9 @@
   a jump past other code dropped, a label dropped whose address something has, two ends taken for one, a value put where another is, any word of memory taken for a slot (built by the first name;
   by the second refused, as `kept-order` finds it), a jump on a constant made the wrong way, two slots stored as one in each other's places (arm64),
   what is asked of an answer's opposite asked of the answer, a shift to the right taken to ask no more of its value than is asked of it, the second register a
-  function gives back forgotten, the registers an asm statement holds taken from its text alone."
-  #{"peep-slot-old" "peep-call-kept" "peep-copy-live" "peep-width" "peep-distance" "peep-jump-far" "peep-label" "peep-ends" "peep-life-over" "peep-any-memory" "peep-any-memory-found" "peep-told" "peep-pair-turned" "peep-truth-turned" "peep-asked-shift" "peep-one-result" "peep-asm-names"})
+  function gives back forgotten, the registers an asm statement holds taken from its text alone, a statement taken to read
+  no register (*asm-reads*)."
+  #{"peep-slot-old" "peep-call-kept" "peep-copy-live" "peep-width" "peep-distance" "peep-jump-far" "peep-label" "peep-ends" "peep-life-over" "peep-any-memory" "peep-any-memory-found" "peep-told" "peep-pair-turned" "peep-truth-turned" "peep-asked-shift" "peep-one-result" "peep-asm-names" "peep-asm-reads"})
 (def ^:dynamic *mutant* nil)
 (defn mutant? [m] (= m *mutant*))
 (defn any-memory? [] (contains? #{"peep-any-memory" "peep-any-memory-found"} *mutant*))
@@ -141,20 +142,30 @@
   "nil, or {FORM [TO? EFFECTS]} of one look, by the form itself: what an instruction does hangs on it, on whether it is a jump of the function's own, and on what stays as it is while a
   function is looked at (*machine*, *results*, *mutant*)." nil)
 
+(def ^:dynamic *asm-reads*
+  "Whether an asm statement reads what it holds alone (held-by) and not every register and the flags. What it writes stays unknown, so what is asked behind it stays asked before it.
+  On with `--place-small`, whose lodgers bring such statements behind a test each (`if (!ok) hlt`): the test was made a number there, and that tested again." false)
+(declare held-by)
+
 (defn effects "What an item does: {:r READS :w WRITES}, :d the one register it is written for, :fixed those it takes unnamed, :all when it isn't known."
   [f]
   (if (:label f) {:r 0 :w 0}
     (let [form (:form f) to? (boolean (:to f)) m *effects* q (when m (.get m form))]
       (if (and q (= to? (nth q 0))) (nth q 1)
-        (let [e ((:effects *machine*) form to?)] (when m (.put m form [to? e])) e)))))
+        (let [e ((:effects *machine*) form to?)
+              e (if (and *asm-reads* (:all e) (= 'asm/lines (first form)))
+                  (assoc e :r (bit-or (long (:own *machine*)) (long (if (mutant? "peep-asm-reads") 0 (first (held-by form)))))) e)] (when m (.put m form [to? e])) e)))))
 
 (defn- all-effects
   "The items' effects; a byte set by a flag and widened by the next instruction leaves nothing of what its register held."
   [fs]
-  (mapv (fn [f g]
-          (let [e (effects f) [op a] (:form f) [op1 _ b1] (:form g)]
-            (if (and (:d e) (setcc? op) (= 'movzbl op1) (= a b1) (= (:d e) (first (reg (second (:form g)))))) (assoc e :r F) e)))
-        fs (concat (rest fs) [nil])))
+  (let [n (count fs)]
+    (loop [i 0 es (transient [])]
+      (if (= i n) (persistent! es)
+          (let [f (nth fs i) e (effects f) op (first (:form f)) i1 (inc i)]
+            (recur i1 (conj! es (if (and (:d e) (setcc? op) (< i1 n))
+                                  (let [a (second (:form f)) [op1 a1 b1] (:form (nth fs i1))] (if (and (= 'movzbl op1) (= a b1) (= (:d e) (first (reg a1)))) (assoc e :r F) e))
+                                  e))))))))
 
 (defn- quiet?
   "Whether an instruction does nothing but write its register and the flags: no store, and no load but a slot's (another may be a volatile's)."
@@ -168,20 +179,25 @@
   "For each item the registers and flags live after it, and before it: [OUT IN], arrays of bits."
   [fs es]
   (let [n (count fs) at (places-of fs) in (long-array (inc n)) out (long-array n)
-        fs (object-array fs) rs (long-array (map :r es)) ws (long-array (map :w es))]
+        rs (long-array n) ws (long-array n) go (object-array n) ends (boolean-array n)
+        ;; (without a jump back one way through them is all)
+        back? (loop [i 0 back? false]
+                (if (= i n) back?
+                    (let [f (nth fs i) e (nth es i) to (:to f) tos (:tos f) ts (if (or to (seq tos)) (int-array (map at (if to (cons to tos) tos))) nil)]
+                      (aset rs i (long (:r e))) (aset ws i (long (:w e))) (aset go i ts) (aset ends i (boolean (:end f)))
+                      (recur (inc i) (or back? (boolean (when ts (some (fn [t] (<= (long t) i)) ts))))))))]
     (loop []
-      (let [changed (volatile! false)]
-        (loop [i (dec n)]
-          (when-not (neg? i)
-            (let [f (aget fs i)
-                  o (if (:end f) 0 (aget in (inc i)))
-                  o (if-let [t (:to f)] (bit-or o (aget in (int (at t)))) o)
-                  o (reduce (fn [o t] (bit-or (long o) (aget in (int (at t))))) o (:tos f))
-                  b (bit-or (bit-and (long o) (bit-not (aget ws i))) (aget rs i))]
-              (aset out i (long o))
-              (when-not (= b (aget in i)) (aset in i b) (vreset! changed true)))
-            (recur (dec i))))
-        (when @changed (recur))))
+      (let [changed (loop [i (dec n) ch false]
+                      (if (neg? i) ch
+                        (let [^ints ts (aget go i)
+                              o (if (aget ends i) 0 (aget in (inc i)))
+                              o (if (nil? ts) o (let [k (alength ts)] (loop [j 0 o o] (if (= j k) o (recur (inc j) (bit-or o (aget in (aget ts j))))))))
+                              b (bit-or (bit-and o (bit-not (aget ws i))) (aget rs i))
+                              same (= b (aget in i))]
+                          (aset out i o)
+                          (when-not same (aset in i b))
+                          (recur (dec i) (or ch (not same))))))]
+        (when (and back? changed) (recur))))
     [out in]))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -316,9 +332,11 @@
                   sv (when (and k (= 'movq op)) (cond (reg b) (value (first (reg b))) (immediate b) (const (immediate b)) :else (fresh)))]
               ;; -- what holds after it
               (when-not drop?
-                (dotimes [r 16]
-                  (when (and (has? (:w e) r) (not (and (:call e) (mutant? "peep-call-kept") (= r 8))))
-                    (vswap! st (fn [s] (-> s (assoc-in [:regs r] (when (= r dst) v)) (assoc-in [:since r] i)))))))
+                (when-not (zero? (bit-and (long (:w e)) 65535))
+                  (let [s @st w (long (:w e)) skip (if (and (:call e) (mutant? "peep-call-kept")) 8 -1)]
+                    (loop [r 0 regs (:regs s) since (:since s)]
+                      (if (= r 16) (vreset! st (assoc s :regs regs :since since))
+                          (if (and (has? w r) (not (= r skip))) (recur (inc r) (assoc regs r (when (= r dst) v)) (assoc since r i)) (recur (inc r) regs since)))))))
               (when (and k (not (mutant? "peep-slot-old"))) (vswap! st assoc-in [:slots k] (or sv (fresh))))
               (recur (inc i) (when-not (:end f) @st)
                      (cond drop? res (= form (:form f)) (conj res f) :else (conj res (fact form)))))))))))
@@ -586,6 +604,8 @@
         ;; the registers' names in a form's operands: (reg NAME), an address's base and index
         in (fn [x] (mapcat (fn [y] (cond (and (seq? y) (= 'reg (first y))) [(second y)] (map? y) (remove nil? [(:base y) (:index y)]) :else nil)) (tree-seq coll? seq x)))
         all (fn [ys] (reduce (fn [m y] (if-let [r (of y)] (bit-or (long m) (long (bits r))) (if (contains? '#{rsi rip rsp xzr wzr RSP* CTX*} y) m (reduced everything-held)))) 0 ys))
+        ;; (a program's vector and x87 registers, and the cell its x87 values pass through, are none of those: nothing is held, and above all nothing written, by their names)
+        in (if (or (= 'asm/lines (first form)) (mutant? "held-xmm")) in (fn [x] (remove (fn [y] (re-matches #"xmm[0-9]+|st|X87\*|[vqdshb][0-9]+" (str y))) (in x))))
         [op a & more] form]
     (cond
       (= 'asm/lines op) [(bit-or (long (all (remove #{'reg} (filter symbol? (tree-seq coll? seq (when-not (mutant? "peep-asm-names") (:regs a))))))) (long (text (str/join "\n" (:lines a))))) 0]
@@ -634,8 +654,8 @@
 (def amd64
   {;; the instructions that take RBX and don't name it, and the names of a register's second byte
    :unnamed '#{cpuid cmpxchg8b cmpxchg16b xlat xlatb enclu encls enclv getsec pconfig mwaitx} :halves '{ah 0 ch 1 dh 2 bh 3}
-   ;; from or to a slot, or the register that holds it, the statement's register being unknown here
-   :given (fn [[op a b & more]] (let [ok? (fn [x] (or (and (seq? x) (= 'reg (first x))) (true-slot x)))] (and (= 'movq op) (nil? more) (ok? a) (or (ok? b) (immediate b)))))
+   ;; from or to a slot, or the register that holds it, the statement's register being unknown here (movsd: a program's float slot)
+   :given (fn [[op a b & more]] (let [ok? (fn [x] (or (and (seq? x) (= 'reg (first x))) (true-slot x)))] (and ('#{movq movsd} op) (nil? more) (ok? a) (or (ok? b) (immediate b)))))
    :access (fn [form] (when (and (not= 'leaq (first form)) (some #(and (mem %) (not (true-slot %))) (rest form))) (width-of (first form))))
    :names regs-by-name :scratch [0 2 1 6 7 8 9 10 11] :effects effects* :own own :flags F :kept (bits 3 12 13 14 15) :renamed renamed
    :copy (fn [form] (when (= 'movq (first form)) (first (reg (nth form 2)))))
@@ -681,20 +701,27 @@
           ;; (before the account of what the items do: what no way comes to does nothing)
           fs (if (rule? "jumps") (vec (reach (told fs))) fs)
           was (touches fs)
+          ;; [EFFECTS OUT IN] of the items as they are: asked again of the very same ones, most rounds changing nothing (joined, which changes OUT, leaves fewer items then)
+          seen (volatile! nil)
+          same? (fn [fs gs] (let [n (count fs)] (and (= n (count gs)) (loop [i 0] (or (= i n) (and (identical? (nth fs i) (nth gs i)) (recur (inc i))))))))
+          now (fn [fs] (let [[gs r] @seen]
+                         (if (and r (same? fs gs)) r
+                           (let [es (of fs) [out in] (live fs es) r [es out in]] (vreset! seen [fs r]) r))))
           step (fn [fs]
-                 (let [es (of fs) [out] (live fs es)
+                 (let [[es out] (now fs)
                        fs (forward fs es out fact)
-                       es (of fs) [out in] (live fs es)
+                       [es out in] (now fs)
                        fs (if (rule? "copies") (swept fs es out in) fs)
                        fs (if (and narrowed (rule? "widths")) (narrowed fs (of fs) fact) fs)
-                       es (of fs) [out in] (live fs es)
+                       [es out in] (now fs)
                        fs (if (rule? "copies") (joined fs es out in fact) fs)
-                       es (of fs) [out] (live fs es)
+                       [es out] (now fs)
                        fs (if (rule? "pairs") (paired fs es out fact) fs)]
                    (sweep fs)))
           ways (fn [fs] (if (rule? "jumps") (vec (reach (threaded (vec (reach (threaded fs)))))) fs))
-          fs (loop [fs (ways fs) k 0] (let [q (step fs)] (if (or (= q fs) (= k 5)) q (recur q (inc k)))))
-          fs (if (rule? "lives") (step (fewer fs fact)) fs)
+          [fs still?] (loop [fs (ways fs) k 0] (let [q (step fs) still? (= q fs)] (if (or still? (= k 5)) [q still?] (recur q (inc k)))))
+          ;; (a step that changed nothing changes nothing of the same items)
+          fs (if (rule? "lives") (let [gs (fewer fs fact)] (if (and still? (same? gs fs)) fs (step gs))) fs)
           fs (kept-order was fs)
           ;; (an end shared is the same instructions, written once: what runs on each way stays)
           fs (if (rule? "exits") (ways (shared-ends (shared-ends fs 1) 2)) fs)
@@ -702,5 +729,5 @@
           _ (when (System/getenv "NATIVE_OBJ_TOUCHES")
               (let [of (fn [ts] (mapv (fn [k] (count (filter #(= k (if (vector? %) (first %) :other)) ts))) [:r :w :other])) a (of was) b (of (touches fs))]
                 (println (str "touches\t" (str/join "\t" (concat a (map - a b)))))))
-          es (of fs) [out] (live fs es)]
+          [es out] (now fs)]
       (if (rule? "constants") (tidied fs es out fact) fs)))))

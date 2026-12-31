@@ -1,6 +1,6 @@
 /* A static whose initializer gives a function pointer a number (doc/core/SPEC.md §15.80): a mark that no function has, never called. rustc takes no such value in a
    constant (E0080), so such a static is begun with pointers of no object in the functions' places and named by its own type. One that is aligned over its type has no such form:
-   its C is the shim's (§15.39), its number a plain word. The keys of an organ and what each sounds. Arbace's own, EPL-1.0. */
+   its C is the shim's (§15.39), its number a plain word. The keys of an organ and what each sounds. Arbace's own. */
 /* c2r-statics: gilded */
 /* c2r-text: static silent_stop */
 /* c2r-text: static mut spare: c2r_rt::Image<*mut u8, Option< */

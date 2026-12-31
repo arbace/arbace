@@ -3,7 +3,7 @@
    the low bits of its stack pointer at its first instruction, 8 when its caller's stack is aligned. Aligned to 16, a hosted program's
    (c2r-stack): the kernel's stack of 8 is object-retaddr-stack8.c's.
    Judged by core-kernel c2r-objects-judge against gcc's object of this file, linked with object-retaddr-stack.main.c.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-stack: 16 */
 /* c2r-mutant: ra-pad */
 /* c2r-mutant: ra-reg */

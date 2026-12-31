@@ -1,7 +1,7 @@
 /* C names of characters Rust does not take as C does (doc/core/SPEC.md §15.24): GNU's `$`, C23's letters, one of them written
    as a universal character name too, a letter and cgo's own escape of `$` (U+A7A9). rust-name writes them in ASCII, one-to-one;
    cgo's go-name keeps the letters. A record named by a member `pos$`. Controls names-suffix@chars
-   and part-raw. Arbace's own, EPL-1.0.
+   and part-raw. Arbace's own.
    c2r-run: equal */
 #include <stdio.h>
 static int a$b = 1, a_b = 2, $ = 3;

@@ -1,4 +1,4 @@
-/* object-msabi-wide.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-msabi-wide.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 __attribute__((ms_abi)) long wide(__int128 a, long b);
 int main(void)

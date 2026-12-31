@@ -390,6 +390,18 @@ if [ $st = 0 ] && grep -q 'the essential memory lane: 76 GiB free' "$t/view-free
    && grep -q 'at most 76 GiB at once' "$t/view-free.txt"; then
   ok "the view in the free lane (g1 beside j1, wall 0:41; the big steps one at a time 0:49)"
 else no "the free view: status $st: $(cat "$t/view-free.txt")"; fi
+# the ordinary gate's light build beside the essential checks (gate-speed-1231): b2 (8 GiB, 600 s, needs nothing) from the heavy
+# build's end (160 s, 0:02) to 760 s, e2 beside it, e3 that needs it after it (to 860 s, 0:14); under a title (--concurrent) not
+mkdir -p "$t/view-b"
+{ head -2 "$v/plan.tsv"; row b2 build build b2 - - 8; row e2 run essential e2 - - 2
+  row e3 run essential e3 - - 2 | awk 'BEGIN {FS = OFS = "\t"} {$6 = "b2"} 1'; } > "$t/view-b/plan.tsv"
+echo '{:tag "v" :date "2026-11-04T00:00:00Z" :steps [{:step "pre1" :wall-s 60} {:step "b1" :wall-s 100} {:step "b2" :wall-s 600} {:step "e2" :wall-s 100} {:step "e3" :wall-s 100}]}' > "$t/view-b/rec.edn"
+GATE_LANE_MODE=free lanes view "$t/view-b" - 60 16 "$t/view-b/rec.edn" > "$t/view-b.txt" 2>&1
+GATE_LANE_MODE=free GATE_LANES_TITLE=x lanes view "$t/view-b" - 60 16 "$t/view-b/rec.edn" > "$t/view-b2.txt" 2>&1
+if grep -q 'simulated wall 0:14 (the pre steps and builds 0:02)' "$t/view-b.txt" && grep -qE '^ +0:02 +0:04 +2 +2 +e2 ' "$t/view-b.txt" \
+   && grep -qE '^ +0:12 +0:14 +2 +2 +e3 ' "$t/view-b.txt" && grep -q 'the pre steps and builds 0:12' "$t/view-b2.txt"; then
+  ok "the view in the free lane: a light build beside the checks, the check that needs it after it"
+else no "the view with a light build: $(cat "$t/view-b.txt" "$t/view-b2.txt")"; fi
 # bin/gate: the essential lane is the ordinary gate's (GATE_LANES=free), GATE_MEM_LANE=0 none, --concurrent GTS227 (a)'s
 if grep -q 'mem_lane=1; export GATE_LANES=free' "$here/bin/gate" && grep -q '"${GATE_MEM_LANE:-1}" != 0' "$here/bin/gate"; then
   ok "bin/gate: the essential memory lane on by default without --concurrent (GATE_MEM_LANE=0 off)"

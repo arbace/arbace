@@ -1,4 +1,4 @@
-/* a64-weakref.c's harness: it defines the first of each pair of names and not the second. a64-weakref.out is gcc 15.2.0's. Arbace's own, EPL-1.0. */
+/* a64-weakref.c's harness: it defines the first of each pair of names and not the second. a64-weakref.out is gcc 15.2.0's. Arbace's own. */
 #include <stdio.h>
 struct step { int code; int (*act)(int); };
 static int twice(int v) { return v * 2; }

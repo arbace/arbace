@@ -1,4 +1,4 @@
-/* a64-inlined-written.c's harness: 41 and 70 + k come of the constant's arm, the rest of far_off. Arbace's own, EPL-1.0. */
+/* a64-inlined-written.c's harness: 41 and 70 + k come of the constant's arm, the rest of far_off. Arbace's own. */
 #include <stdio.h>
 int far_off(int n) { return n * 5 - 2; }
 int one(void), two(int); unsigned long three(int), four(unsigned long);

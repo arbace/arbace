@@ -1,7 +1,7 @@
 /* a64-key-any-object.c's question of an array that no other unit sees, whose place the assembler writes as its section's and a distance, and of two functions of the same code, which gcc 15.2 folds
    into one, the other a jump to it: the row stands in the one alone, and counts for both (doc/core/SPEC.md §15.34, item 8). A harbour's berths: the harbour master's tug lies at 4, storm or
    none; a ship may come to any. A function that no call gives a number c2r knows has no copy at all, and is asked about at each call all the same, and so is a function's question of a local of its own. A function on
-   the way there that isn't inline goes to C with its caller, for in the Rust it would know the number no better. For aarch64; Arbace's own, EPL-1.0. */
+   the way there that isn't inline goes to C with its caller, for in the Rust it would know the number no better. For aarch64; Arbace's own. */
 /* c2r-flags: -O2 -fno-pie */
 /* c2r-gcc-object: a64-key-any-own.o */
 /* c2r-left: tug_out gcc's object has a row of berths there */

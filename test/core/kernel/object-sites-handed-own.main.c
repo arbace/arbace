@@ -1,4 +1,4 @@
-/* The harness of object-sites-handed-own.c: the sizes handed to `carry`, what `look` counts and the bytes of the array. Arbace's own, EPL-1.0. */
+/* The harness of object-sites-handed-own.c: the sizes handed to `carry`, what `look` counts and the bytes of the array. Arbace's own. */
 #include <stdio.h>
 #include <string.h>
 struct barn { unsigned doors; int hands; };

@@ -1,4 +1,4 @@
-/* What c2r refuses by name of symbols, sections and the threads' objects, a line a reason: each stays met (doc/core/SPEC.md §15.63). Arbace's own, EPL-1.0. */
+/* What c2r refuses by name of symbols, sections and the threads' objects, a line a reason: each stays met (doc/core/SPEC.md §15.63). Arbace's own. */
 /* c2r-refused: the function far aligned to 64 bytes */
 /* c2r-refused: , whose name the assembler reads as more than a name */
 /* c2r-refused: a weak reference to maybe, which the unit does not define */

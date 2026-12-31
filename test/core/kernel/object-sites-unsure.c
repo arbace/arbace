@@ -1,6 +1,6 @@
 /* An argument c2r cannot say gcc knows or not (doc/core/SPEC.md §15.55): a local written after its initializer, whose value gcc
    follows into the inlined assertion: 12, and it refuses the unit. c2r refuses the assertion's function by name, as in a function's own
-   body (§15.22, F10). Arbace's own, EPL-1.0. */
+   body (§15.22, F10). Arbace's own. */
 /* c2r-refused: an assertion c2r cannot decide */
 /* c2r-no-undef: too_large */
 /* c2r-mutant: sites-drop */

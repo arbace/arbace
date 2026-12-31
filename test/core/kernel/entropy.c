@@ -1,6 +1,6 @@
 /* The objects C marks `latent_entropy`, which begin with bytes of the build's file (doc/core/SPEC.md §15.89), here a pack of cards: bin/core-kernel c2r-entropy-check prints this
    unit, its ID `lib-cards`, with a file of the bytes 0 to 63. Each line `drawn` is one of the Rust text's (spaces aside), its numbers computed by Python's hashlib from the
-   SPEC's rule, not taken from a print; each line `row` one of the unit's table. PLAIN: the same C with nothing marked. Arbace's own, EPL-1.0. */
+   SPEC's rule, not taken from a print; each line `row` one of the unit's table. PLAIN: the same C with nothing marked. Arbace's own. */
 /* drawn: pub static mut shuffle: u64 = 13112703419962309051; */
 /* drawn: static mut dealt: [u8; 41] = [39, 110, 240, 11, 26, 104, 25, 208, 166, 36, 54, 207, 7, 78, 28, 163, 170, 156, 28, 128, 127, 66, 252, 102, 213, 227, 168, 68, 107, 15, 105, 201, 219, 94, 175, 60, 248, 231, 84, 167, 163]; */
 /* drawn: static mut fans: [[u8; 2]; 4] = [[167, 138], [87, 202], [195, 107], [213, 200]]; */

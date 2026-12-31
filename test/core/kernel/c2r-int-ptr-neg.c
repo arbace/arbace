@@ -1,6 +1,6 @@
 /* A negative integer constant converted to a pointer (queue 864: c2r printed `-1 as usize`, which rustc and rust-front type
    as a usize literal, E0600: the mirror's loop-2f and loop-2g, `p != (char *)-1`); the constant now carries its type,
-   `-1i32 as usize`. Control ptr-neg-lit: the bare literal, refused by the types judge. Arbace's own, EPL-1.0. */
+   `-1i32 as usize`. Control ptr-neg-lit: the bare literal, refused by the types judge. Arbace's own. */
 #include <stdio.h>
 #include <stdint.h>
 

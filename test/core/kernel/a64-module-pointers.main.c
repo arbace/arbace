@@ -1,4 +1,4 @@
-/* a64-module-pointers.c's harness: the ropes by the names the ringers know. Arbace's own, EPL-1.0. */
+/* a64-module-pointers.c's harness: the ropes by the names the ringers know. Arbace's own. */
 #include <stdio.h>
 struct bell { long struck; int tone; };
 int tower_peal(struct bell *, int), tower_toll(struct bell *, int);

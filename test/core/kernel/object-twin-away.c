@@ -1,7 +1,7 @@
 // Fixture of c2r's objects (doc/core/SPEC.md §15.56): a function that gcc folds into one that the unit gives a body and leaves to another unit. `roast` is C99's `inline` alone,
 // so its body here is for inlining only and its name stands undefined in the object; `bake`, static, has the same body, so gcc 15.2 at -Os calls roast for it, and no word of bake is left. Its name alone would say that each
 // call of it was inlined, and n a constant there. It isn't: the call goes to the other unit's roast, which knows no n. The same with `boil` and `stew`, whose
-// question chooses between two calls: the object names by_the_book alone, which was enough to say 0 before. A bakery's ovens. Arbace's own, EPL-1.0.
+// question chooses between two calls: the object names by_the_book alone, which was enough to say 0 before. A bakery's ovens. Arbace's own.
 /* c2r-flags: -Os */
 /* c2r-gcc-object */
 /* c2r-mutant: ck-away */

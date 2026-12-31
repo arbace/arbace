@@ -1,4 +1,4 @@
-/* object-ptr-chain.c's second unit and hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-ptr-chain.c's second unit and hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 struct rec { int n; short s[3]; };
 char room[32];

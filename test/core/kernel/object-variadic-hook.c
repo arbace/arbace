@@ -1,5 +1,5 @@
 /* A function that takes a va_list, by a pointer (doc/core/SPEC.md §15.65): its address in a structure, an array and a call, called through each with a list begun here, one handed on, a copy, one used in part before.
-   A town crier hands a proclamation to whoever proclaims that day. Written from that idea alone, judged with object-variadic-hook.main.c, against gcc 15.2's object. Arbace's own, EPL-1.0. */
+   A town crier hands a proclamation to whoever proclaims that day. Written from that idea alone, judged with object-variadic-hook.main.c, against gcc 15.2's object. Arbace's own. */
 /* c2r-mutant: fnp-va */
 typedef __builtin_va_list va_list;
 typedef int (*proclaim)(void *square, const char *text, va_list words);

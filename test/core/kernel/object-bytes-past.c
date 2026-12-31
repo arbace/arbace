@@ -1,7 +1,7 @@
 /* The bytes behind a pointer that is moved on, by a constant, from the place it was given (doc/core/SPEC.md §15.56): the whole object's and its closest
    part's, each less the bytes passed; and the same of a parameter that one always_inline function hands to the next moved on, or by a local copy. gcc 15.2
    knows them at -O2. c2r took each for unknown and left the check out without a word. Each check beside a write stops the program at the first byte
-   too many; behind a pointer nobody knows it stops nothing. Judged with object-bytes-past.main.c. Arbace's own, EPL-1.0. */
+   too many; behind a pointer nobody knows it stops nothing. Judged with object-bytes-past.main.c. Arbace's own. */
 /* c2r-same-undef */
 /* c2r-mutant: os-past */
 /* c2r-mutant: os-params */

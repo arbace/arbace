@@ -1,6 +1,6 @@
 /* Initializers c2r refuses by name (doc/core/SPEC.md §15.7): a string literal for a flexible array member, whose bytes stand past
    the object's type (it was printed as an empty array, and read as "", in silence); a designator into a static object's compound literal,
-   which gcc takes for its list. gcc 15 and ci: abc 3, then 0 3 2 0. Arbace's own, EPL-1.0.
+   which gcc takes for its list. gcc 15 and ci: abc 3, then 0 3 2 0. Arbace's own.
    c2r-expect: tail not-yet shape: a flexible array member initialized by a string literal
    c2r-expect: into not-yet aggregate: a designator into a value */
 #include <stdio.h>

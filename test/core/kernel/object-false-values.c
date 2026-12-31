@@ -1,5 +1,5 @@
 /* kernel-type-meta-1226 (doc/core/SPEC.md §15.60): a condition an && or || decides by its first operand, whose Rust form is `false` or `true`,
-   everywhere but in a loop's test (object-loop-never.c): `false` is a value there as any, not none. A call after each. Arbace's own, EPL-1.0. */
+   everywhere but in a loop's test (object-loop-never.c): `false` is a value there as any, not none. A call after each. Arbace's own. */
 /* c2r-mutant: loop-false-form */
 extern int asked(int);
 extern void step(int);

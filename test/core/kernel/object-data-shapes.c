@@ -2,7 +2,7 @@
    strings of every width, a union's first member and another, a flexible array, addresses), compound literals in a loop, bit-fields (signed,
    past a zero-width one), volatile structures and unions of 3 to 24 bytes, packed and at an odd address, const and volatile given by a typedef.
    Written to find a fault, none found (krev-1226). Judged against gcc's object of this file,
-   linked with object-data-shapes.main.c. Arbace's own, EPL-1.0. */
+   linked with object-data-shapes.main.c. Arbace's own. */
 /* c2r-flags: -ftrivial-auto-var-init=zero -fzero-init-padding-bits=all */
 typedef unsigned char u8; typedef unsigned short u16; typedef unsigned int u32; typedef unsigned long u64;
 extern int tick(int);

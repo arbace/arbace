@@ -1,4 +1,4 @@
-/* object-static-folded.c's harness. Arbace's own, EPL-1.0. */
+/* object-static-folded.c's harness. Arbace's own. */
 #include <stdio.h>
 extern unsigned seal; extern long ounces[2]; extern _Bool full, over; extern unsigned char low;
 unsigned long mark_of(unsigned), sum_of(unsigned);

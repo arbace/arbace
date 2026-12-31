@@ -1,6 +1,6 @@
 /* A section walked from its start to its end, entries of which hold an address as a number (doc/core/SPEC.md §15.80): each is an Image in the Rust, of its
    type's size and alignment, among the plain ones. Judged against gcc's object of this file, linked with object-section-image.main.c.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-text: static mut second: c2r_rt::Image<c2r_ptrs_mark, mark> */
 /* c2r-text: static mut noted: c2r_rt::Image<c2r_ptrs_mark, mark> */
 /* c2r-text: static mut fourth: c2r_rt::Image< */

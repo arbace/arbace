@@ -3,7 +3,7 @@
    string literal and the original's line (never the shim's), each kept as written in the shim's statement; and a string
    literal. ci prints `1 2`. At 37575845e refused, `not a name`.
    c2r-run: equal
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 
 static int calls;

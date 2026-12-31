@@ -1,6 +1,6 @@
 /* A void place assigned to: what gcc 15.2 refuses (c-typeck.cc's build_modify_expr, whose require_complete_type asks the left operand before
    it asks an lvalue), and what of a dereferenced void * it takes under gnu11 (6.5.3.2: a void expression). Its mutant: CI_WORDS_MUTANT=void-place.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* { dg-do compile } */
 /* { dg-options "-std=gnu11 -w" } */
 extern void put (int);

@@ -1,7 +1,7 @@
 /* gcc's small builtins that Rust has no word for: a float sorted by its own type's limits (a subnormal float is no normal number though its
    double is one), the bit counts, the type-generic ones by their operand's type and a bit-field's own width, a complex number of two
    parts, the file's name, and a lock asked of a constant size (doc/core/SPEC.md §15.3).
-   Judged against gcc's object of this file, linked with object-small-builtins.main.c. Arbace's own, EPL-1.0. */
+   Judged against gcc's object of this file, linked with object-small-builtins.main.c. Arbace's own. */
 /* c2r-mutant: sort-wide */
 /* c2r-mutant: bits-width */
 int sort_f(float x) { return __builtin_fpclassify(10, 20, 30, 40, 50, x) + __builtin_isinf_sign(x) + 100 * !!__builtin_isnormal(x); }

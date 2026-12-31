@@ -1,4 +1,4 @@
-/* object-sites-static-refused.c's harness (core-kernel c2r-objects-judge): the fixture is refused by gcc and by c2r, so it says who calls and never runs. Arbace's own, EPL-1.0. */
+/* object-sites-static-refused.c's harness (core-kernel c2r-objects-judge): the fixture is refused by gcc and by c2r, so it says who calls and never runs. Arbace's own. */
 #include <stdio.h>
 void limit(int), other(int);
 int never(int), here(int), through(int);

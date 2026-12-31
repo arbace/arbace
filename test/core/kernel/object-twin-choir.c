@@ -1,6 +1,6 @@
 // Fixture of c2r's objects (doc/core/SPEC.md §15.83): a function that isn't static, whose calls gcc sends to another of the same body that the unit leaves to another unit, C99's `inline`
 // alone (`choir_lent`). choir_made stands in the object and no call names it, as if each had been inlined; but the block's bytes are known to no caller, for the call goes to
-// the other unit's choir_lent. See object-twin-away.c. Arbace's own, EPL-1.0.
+// the other unit's choir_lent. See object-twin-away.c. Arbace's own.
 /* c2r-flags: -Os -fstrict-flex-arrays=3 */
 /* c2r-gcc-object */
 /* c2r-mutant: ck-away */

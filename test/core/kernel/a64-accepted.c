@@ -1,7 +1,7 @@
 /* A unit that gcc has compiled holds no live call of a function of GNU's attribute `error`, or gcc had refused it (doc/core/SPEC.md §15.55). a64-accepted.o is gcc 15.2's object of this very text with these options, its sums
    beside it (bin/lib/kernel-gcc-objects); with it c2r leaves out the calls that it cannot decide (`counted`, `spare`, `below`'s in `filled` and `stored`) and says each in a table, of `spare` also that gcc's object holds no such function; the one that its own reading leaves out too (`asked`) is counted alone. Not in `quick` and
    in `slow`: gcc knows the number there and never comes to the call, the Rust's own __builtin_constant_p is 0 and comes to it, so with the call left out `quick` would give 0 for 8, and `slow` whatever it gives, without a word. `odd` is of
-   the attribute `warning`: gcc makes such a call and takes the unit, so the table has no line of it. Arbace's own, EPL-1.0. */
+   the attribute `warning`: gcc makes such a call and takes the unit, so the table has no line of it. Arbace's own. */
 /* c2r-flags: -O2 */
 /* c2r-gcc-object: a64-accepted.o */
 /* c2r-accepted: counted past open - - */

@@ -819,7 +819,8 @@ calls members by name must root the members it may call (§10.6; amendment P2, a
   an interface nothing; the controls: the literals are `:class-lit` nodes of the entry's code, and a class kept only as a
   field's type reaches nothing; on 040903ebe two of its checks fail).
 - **Refusals, stubbed or dropped** (GH6 (iv), item A7 of the G1 plan). A program class j2g refuses (its header,
-  members or analysis fail: a type outside the world and the edge, such as java.desktop's) never fails the build:
+  members or analysis fail: a type outside the world and the edge, such as java.desktop's) never fails j2g, nor the build unless it is
+  a class of ours (one c2j wrote, or arbace/lang's: doc/go/BUILD.md, `program_refused`, since c2j-recur-1231):
   as before (JCS69 (b)) it is not translated and its uses are operation-level stubs, and since A7 the stub's
   message names the refusal, `class p.C was refused by j2g: CAUSE` (`code/class-missing`), and the report's
   `:refused` sorts the refused and unavailable classes: `:stubbed [[class cause [method ...]]]`, a translated
@@ -1936,6 +1937,28 @@ an `init` function's references do not. So nothing given to `Define` may refer t
 of the program: `C_InstanceOf`, if it were given there, must not refer to `C_class`. jrt does
 the same for its own classes and its stand-ins (§4.3).
 
+**A compiled package's code and literals** (quick-start-0101, 2026-12-31). What a compiled namespace's package (`aot_...`) has
+most of is not defined at Go's initialization but at the package's first use: the program has 258 of these packages, with 45,060 code
+classes and 71,619 literals, and a start that loads eleven namespaces defined them all (77 of 256 ms). `j2g_code.go` holds them as
+static data, `J2gPackage`, a `jrt.CodePackage`: `Code`, the table of SA159's code classes; `Lits`, each literal's variable and text (the
+variables in `j2g_strings.go` have no value; a literal with a lone surrogate keeps its own); `Deps`, the `J2gPackage` of each
+compiled package its Go files import; `Tops`, the names of its classes up to the first `$`. Its `init` announces it
+(`jrt.RegisterCode`). The other classes of the package are defined at Go's initialization as before.
+
+- **When**: a lookup by name (`ForName`, `DefineDynamic`, a class's member classes and nest members) of a class whose top-level
+  name is among a package's `Tops` defines that package first, once, its `Deps` before it.
+- **Why no code runs before that**: code of a package is reached through one of its classes, which the lookup by name gives
+  (`Compiler$AOT` finds a namespace's `__init` class so), or by a Go call from a package that imports it, whose `Deps` name it. `jrt`,
+  `arbace/lang`, a program's own packages and `main` call none (Go has no such import; `main`'s are blank, and an `--entry` in a compiled
+  package is refused).
+- **What a program sees** is the same: the names, the class count, the packages (`Package.getPackages`), a class made at run time
+  over a compiled one's name.
+- **The exception**: a package whose other class names a code class (the declaring class of a `reify` in a fn: 8 packages) keeps
+  `DefineCode` and `LinkCode` at Go's initialization, since `Define` takes the class's value; its literals wait all the same.
+- **What Go's initialization itself reads** can't be one of these literals: a constant `static final String` of such a package interns
+  its own text (`var C_NAME = jrt.Intern("text")`), and `file-text` refuses a package-level variable or an `init` that names a `Lit_`.
+- **A definition that panics** (two classes of a name) does so again, with the same value, for each later lookup (`sync.OnceFunc`).
+
 | field | content | used by |
 |---|---|---|
 | `Name` | the binary name, `"arbace.lang.PersistentVector$Node"` | `getName`, `forName`, printing |
@@ -2271,7 +2294,9 @@ proxy behaviour, a proxy of a runtime or JDK class implementing a program interf
   methods lang's lack, sorted; lang's `dynSlots` holds them all (a string needs no import), so `DynClass.Slots` and the
   evaluator's `setMethod` are as before. A proxy class's own methods the interfaces lack follow, numbered from
   `len(dynSlots)`: each DynSub type writes them as a slice (`dynExtras_DynSub_C`) and lang makes its slot map once, when a
-  proxy of C is first defined (`dynSubSlots`), instead of 183 map literals of every slot (the survey's a5).
+  proxy of C is first defined (`dynSubSlots`), instead of 183 map literals of every slot (the survey's a5). (Since
+  quick-start-0101 a program that is not split does the same: `dynSlots_DynSub_C` is a `dynExtraSlots`, those methods and the map
+  `All` makes of them.)
 - **lang** keeps `Dyn` and `dynCore` with lang's and the JDK's interfaces' slots and markers (their fallbacks lang's
   interfaces' defaults; their AbstractMethodError text the world's, `*text-ifaces*`), and no DynSub type. `DynClass` gains
   `PNew`; `newDyn` answers `PNew(dc, f)` when set: `dynDefine` (defineClass's and dyncf's) marks a class implementing a
@@ -3053,6 +3078,13 @@ thread that obtains a reference to it, even through a race. Go makes no such pro
 publication (and arm64 reorders stores). Arbace publishes shared objects through atoms, refs,
 vars and agents (atomic operations, which publish everything written before them in Go too), so
 this only matters for racy publication, which the race detector also finds.
+
+**A compiled package's literals and code classes** (quick-start-0101; by theory, not met) are written once, at the package's
+first use (§5.11), no longer before `main`. The thread that looks a class of the package up by name sees them, and so does each
+thread that gets a class, a fn or any object of it with an order between the two: a var, an atom, a volatile field, a lock, a
+thread's start, `Class.forName`. Promised is that and no more: a thread that gets such an object through a data race may, on
+arm64, find a literal still nil, as it may the object's final fields. (A read made safe would cost each use of a literal an
+atomic load or a check; not taken. A decision, not ruled.)
 
 ### 8.4 Threads and thread identity
 
@@ -4500,7 +4532,9 @@ never written and without pointers, so neither scanned nor resident, raising the
 goal as a JVM's initial heap does (Go has no minimum-heap setting; `GOMEMLIMIT` only lowers the
 goal). **The start's collector** (amendment U4, accepted 2026-10-09, EXEC-NOTES.md): while the
 program starts, until `Main.main` has loaded `arbace.main`, the main package runs the collector
-at `GOGC=400` unless `GOGC` is set, then restores jrt's setting. Arrays of references and
+at `GOGC=400` unless `GOGC` is set, then restores jrt's setting. **The first
+collection** (quick-start-0101, a decision, not ruled) comes only at 256 MiB of heap, the ballast's 64 in it, and those settings hold
+from its end; a `GOGC` in the environment holds from the start (SPEED-NOTES.md, "The first collection"). Arrays of references and
 strings are one allocation (O2, §5.9, §7.5); the 16-byte slots stay (§13.2's thin pointers not
 taken). `bin/j2g-perf`'s workloads went from 3.7-49 times the JVM's time to 2.3-32 times.
 

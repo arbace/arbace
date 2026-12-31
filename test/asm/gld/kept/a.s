@@ -1,4 +1,4 @@
-# KEEP of sections with nothing in them: the output section stands, moves the counter as its alignment asks, and has the names in it. Our own, for gld-check (EPL-1.0).
+# KEEP of sections with nothing in them: the output section stands, moves the counter as its alignment asks, and has the names in it. Our own, for gld-check.
 	.globl _start
 	.text
 _start:	ret

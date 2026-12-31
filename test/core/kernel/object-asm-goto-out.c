@@ -1,6 +1,6 @@
 /* K3 (doc/core/SPEC.md §15.34): asm goto that gives values in registers or as a flag, or that takes rbx: Rust's asm! has no output beside a
    `label`, so every way out stores the values itself, the end and a stub for each label. The values are read on the label's way too, as gcc
-   gives them there. One row of a table names a stub: the harness's handler of a division by nothing goes there. Arbace's own, EPL-1.0. */
+   gives them there. One row of a table names a stub: the harness's handler of a division by nothing goes there. Arbace's own. */
 /* c2r-text: label { */
 /* c2r-text: &raw mut c2r_o */
 /* c2r-no-text: c2r_stmt_ */

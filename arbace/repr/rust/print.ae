@@ -364,10 +364,13 @@
 
 (defn- has-label? [xs] (let [x (lv (nth xs 1 nil))] (and (seq? x) (= 'quote (first x)))))
 
+(defn- complete-kind? "complete? of a form of the kind k" [k]
+  (contains? #{:if :match :block :while :loop :for :try-block :const-block} k))
+
 (defn- complete?
   "classify::expr_is_complete"
   [x]
-  (contains? #{:if :match :block :while :loop :for :try-block :const-block} (expr-kind x)))
+  (complete-kind? (expr-kind x)))
 
 (defn requires-semi?
   "classify::expr_requires_semi_to_be_stmt"
@@ -460,10 +463,11 @@
       (if (= 1 (count rest-xs)) (first rest-xs) (apply list 'do rest-xs)))))
 
 (defn- prec-of
-  "Expr::precedence of a form; attrs?: it has outer attributes"
-  [x attrs?]
+  "Expr::precedence of a form, of the kind k; attrs?: it has outer attributes"
+  ([x attrs?] (prec-of x (expr-kind x) attrs?))
+  ([x k attrs?]
   (stk/ensure-sufficient-stack
-  (let [v (lv x) k (expr-kind v)
+  (let [v (lv x)
         pa (if attrs? P-PREFIX P-UNAMBIGUOUS)]
     (case k
       :closure (if (closure-has-ret? v) pa P-JUMP)
@@ -476,10 +480,11 @@
       :assign P-ASSIGN
       (:addr :let :move :unary) P-PREFIX
       :noparen (prec-of (second v) attrs?)
-      pa))))
+      pa)))))
 
 (defn- shape
-  "rust-lisp's Shape of an expression form"
+  "rust-lisp's Shape of an expression form; what walks down its operands (its exterior struct literal, leading labeled loop, trailing brace) is asked of
+  it when a rule asks (edge?), not of every expression printed"
   [x attrs?]
   (stk/ensure-sufficient-stack
   (let [v (strip-attrs (lv x)) k (expr-kind v)]
@@ -494,13 +499,20 @@
                        :named-field :other)
                :struct :struct :paren :paren
                (if (and (= :jump k) false) :yield :other))
-       :prec (prec-of v attrs?)
-       :complete (complete? v)
-       :requires-semi (requires-semi? v)
-       :ext-struct (exterior-struct-lit? v)
-       :labeled (leading-labeled-loop? v)
-       :trailing-brace (trailing-brace? v)
+       :prec (prec-of v k attrs?)
+       :complete (complete-kind? k)
+       :requires-semi (if (= :mac k) (requires-semi? v) (not (complete-kind? k)))
+       :form v :memo *memo*
        :attr-paren (and attrs? (contains? #{:binary :cast :assign :range :range-no-start} k))}))))
+
+(defn- edge?
+  "Whether the form of the shape s has an exterior struct literal (:ext-struct), a leading labeled loop (:labeled) or a trailing brace (:trailing-brace)"
+  [s what]
+  (binding [*memo* (:memo s)]
+    (case what
+      :ext-struct (exterior-struct-lit? (:form s))
+      :labeled (leading-labeled-loop? (:form s))
+      :trailing-brace (trailing-brace? (:form s)))))
 
 (defn- yieldish? [s] (contains? #{:jump :yield} (:kind s)))
 
@@ -518,7 +530,7 @@
 (defn- needs-par-as-let-scrutinee? [prec] (<= prec P-LAND))
 
 (defn- cond-needs-par? [s _]
-  (or (contains? #{:jump :closure} (:kind s)) (:ext-struct s)))
+  (or (contains? #{:jump :closure} (:kind s)) (edge? s :ext-struct)))
 
 ;;; Printing: paths, names, lifetimes
 
@@ -844,16 +856,18 @@
 (defn- print-expr*
   ([p x fx attrs? at rule]
    (let [v (lv x)
-         [parent idx] at]
+         [parent idx] at
+         ;; (with no rule, no attribute and no place that asks, no shape is asked for: the most of a file's expressions)
+         asks? (or rule attrs? (has? fx F-LSTMT) (has? fx F-LARM))]
      (if (and (list-head? v :paren) (= 2 (count v)))
        (let [inner (second v)
-             s (binding [*memo* (:memo p)] (shape inner attrs?))]
-         (when (or (and rule (rule s fx)) (self-needs-par? fx s))
+             s (when asks? (binding [*memo* (:memo p)] (shape inner attrs?)))]
+         (when (and asks? (or (and rule (rule s fx)) (self-needs-par? fx s)))
            (log-decision! parent idx :implicit))
          (emit! p "(" (line-of x) false true)
          (print-expr p inner fx-default false [v 1])
          (emit! p ")" nil true false))
-       (let [s (if (list-head? v :noparen) nil (binding [*memo* (:memo p)] (shape x attrs?)))]
+       (let [s (if (or (not asks?) (list-head? v :noparen)) nil (binding [*memo* (:memo p)] (shape x attrs?)))]
          (if (and s (or (and rule (rule s fx)) (self-needs-par? fx s)))
            (do (log-decision! parent idx :noparen)
                (emit! p "(" (mget x :rs/paren) false true)
@@ -986,7 +1000,7 @@
               els (second more)]
           (doseq [a as] (print-attr p a))
           (print-expr p init fx-default (seq as) [(lv x) (- (count (lv x)) (count more))]
-                      (when els (fn [s _] (:trailing-brace s))))
+                      (when els (fn [s _] (edge? s :trailing-brace))))
           (when els
             (let [ev (lv els)]
               (emit! p "else" (line-of els))
@@ -1251,7 +1265,7 @@
           (print-pat p pt :top)
           (emit! p "=")
           (print-expr p e fx-default false [v 2]
-                      (fn [s _] (or (and (has? fx F-STRUCT) (:ext-struct s))
+                      (fn [s _] (or (and (has? fx F-STRUCT) (edge? s :ext-struct))
                                     (needs-par-as-let-scrutinee? (fx-prec fx s))))))
         :if (print-if p x)
         :while (let [xs (vec v) lb? (lifetime? (nth xs 1))]
@@ -1383,7 +1397,7 @@
                 (when lb? (print-lifetime p (nth xs 1)))
                 (when (some? val)
                   (print-expr p val (fx-rightmost fx-default) false [v (if lb? 2 1)]
-                              (when (and (= "break" w) (not lb?)) (fn [s _] (:labeled s))))))
+                              (when (and (= "break" w) (not lb?)) (fn [s _] (edge? s :labeled))))))
         :continue (do (emit! p "continue" l) (when-let [lb (second v)] (print-lifetime p lb)))
         :become (do (emit! p "become" l) (print-expr p (second v) (fx-rightmost fx-default) false [v 1]))
         :yeet (do (emit! p "do" l) (emit! p "yeet")

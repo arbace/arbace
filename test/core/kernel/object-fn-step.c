@@ -1,5 +1,5 @@
 /* A function pointer moved by an integer (GNU C, doc/core/SPEC.md §15.78): a step is one byte, sizeof of a function 1; the difference of two, their order, ++ and
-   compound assignment with it. Judged against gcc's object of this file, linked with object-fn-step.main.c. Arbace's own, EPL-1.0. */
+   compound assignment with it. Judged against gcc's object of this file, linked with object-fn-step.main.c. Arbace's own. */
 /* c2r-statics: inside past */
 /* c2r-mutant: fn-step */
 typedef long (*Task)(long);

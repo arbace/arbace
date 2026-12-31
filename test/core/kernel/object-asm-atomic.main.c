@@ -1,4 +1,4 @@
-/* object-asm-atomic.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-asm-atomic.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 struct count { int value; };
 struct pair { unsigned long lo, hi; } __attribute__((aligned(16)));

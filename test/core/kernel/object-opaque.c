@@ -1,5 +1,5 @@
 /* kernel-random-2-1226 (doc/core/SPEC.md §15.38): a structure whose layout Rust cannot give, under C2R_LEAVE: the Rust holds it as bytes of
-   its size and alignment and only points to it; each function that needs more of it is the C's. Arbace's own, EPL-1.0. */
+   its size and alignment and only points to it; each function that needs more of it is the C's. Arbace's own. */
 /* c2r-switch: C2R_LEAVE */
 /* c2r-refused: an alignment of 16 inside a packed struct */
 /* c2r-text: c2r_opaque: [u8; */

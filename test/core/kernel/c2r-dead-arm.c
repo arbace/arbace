@@ -3,7 +3,7 @@
    program's own type-generic macro (c-ordinary-1224; refused c2r-wide before, the whole program). The operand of the arm taken is
    evaluated as C has it. gcc 15.2's answers.
    c2r-run: equal
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <math.h>
 #include <stdio.h>
 

@@ -1,4 +1,4 @@
-/* The harness of object-weakref-refused.c, which defines none of its names. Arbace's own, EPL-1.0. */
+/* The harness of object-weakref-refused.c, which defines none of its names. Arbace's own. */
 #include <stdio.h>
 int tells(int), other(int), fine(void);
 void ends(int);

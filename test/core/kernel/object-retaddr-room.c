@@ -3,7 +3,7 @@
 // neither the bytes, the row nor the clearing to a function that is asm alone, so c2r's entry of each says them itself: what the entry wrote is
 // cleared, but not a result's registers. The last one, whose array has the length of its argument, is a function of rustc's own, whose
 // bytes are an option of rustc's: only the helper beside it is c2r's, in the same section, and seen in the text alone.
-// SPEC: doc/core/SPEC.md §15.36. Arbace's own, EPL-1.0.
+// SPEC: doc/core/SPEC.md §15.36. Arbace's own.
 /* c2r-flags: -falign-functions=16 -fpatchable-function-entry=16,16 -fzero-call-used-regs=used-gpr -fcf-protection=none -mfunction-return=thunk-extern */
 /* c2r-text: ".balign 16", "771:", ".skip 16, 0x90" */
 /* c2r-text: ".pushsection .text.hold, */

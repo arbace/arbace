@@ -1,4 +1,4 @@
-/* object-variadic-words.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-variadic-words.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 struct half { double d; };
 int twice(int n, ...);

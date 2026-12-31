@@ -1,5 +1,5 @@
 /* kabi-1226 (doc/core/SPEC.md §15.45): two scalars in a structure aligned otherwise than they are: no pair to rustc, which copies its memory whole, so it is
-   given by value where object-refused-pair.c's is refused. Arbace's own, EPL-1.0. */
+   given by value where object-refused-pair.c's is refused. Arbace's own. */
 /* c2r-flags: -ftrivial-auto-var-init=zero -fzero-init-padding-bits=all */
 /* c2r-mutant: pair-line */
 /* c2r-mutant-refused: two scalars to rustc, whose padding is not copied */

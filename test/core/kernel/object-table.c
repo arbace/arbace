@@ -2,7 +2,7 @@
    and the tables that stay written out: no such element, elements that differ in a bit no comparison of numbers sees (-0.0), in their
    last member alone, a short row, an automatic array.
    Judged by core-kernel c2r-objects-judge against gcc's object of this file, linked with object-table.main.c.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-mutant: table-near */
 /* c2r-mutant: table-last */
 /* c2r-text: let mut c2r_a: [entry; 200] = [ */

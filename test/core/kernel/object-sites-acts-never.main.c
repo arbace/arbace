@@ -1,4 +1,4 @@
-/* The harness of object-sites-acts-never.c: a division by 0 that nobody comes to, and nothing is counted. Arbace's own, EPL-1.0. */
+/* The harness of object-sites-acts-never.c: a division by 0 that nobody comes to, and nothing is counted. Arbace's own. */
 struct bin { long year; unsigned sacks; };
 extern int printf(const char *, ...);
 int tally;

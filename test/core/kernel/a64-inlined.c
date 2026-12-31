@@ -1,6 +1,6 @@
 /* What a call hands a function that is `inline` alone (doc/core/SPEC.md §15.56). a64-inlined.o is gcc 15.2's object of this very text: it holds neither `twofold` nor `further`, so gcc inlined every call of them, and the answer of `look`'s question is
    the call's own: c2r_ckI hands it down, 1 from `fixed` and `deeper`, 0 from `varied`. 0 stays the answer of `apart`, noinline, of `named`, whose address `table` holds, and of `outward`, no `inline`, whatever gcc makes of them, so the harness calls none of these with a constant (nor `inside`).
-   Eggs, four to a nest: on the questions of `nested` and `halves` an assertion hangs, `past`'s, which the object doesn't hold: it held in every copy, so their answer is the call's own too, and that of `rows`, whose result `nested` stands behind in `laid` and which has its question after it. Arbace's own, EPL-1.0. */
+   Eggs, four to a nest: on the questions of `nested` and `halves` an assertion hangs, `past`'s, which the object doesn't hold: it held in every copy, so their answer is the call's own too, and that of `rows`, whose result `nested` stands behind in `laid` and which has its question after it. Arbace's own. */
 /* c2r-flags: -O2 */
 /* c2r-gcc-object: a64-inlined.o */
 /* c2r-text: twofold(a, 4, true) */

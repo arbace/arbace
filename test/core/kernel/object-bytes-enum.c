@@ -1,6 +1,6 @@
 /* The bytes of an object of an enum's type (doc/core/SPEC.md §15.56): those of the integer type under it, which the enum's values and its attribute choose; an array of enums that many times.
    c2r had none for them, so a check of a length known only when the program runs was not made.
-   Judged with object-bytes-enum.main.c. Arbace's own, EPL-1.0. */
+   Judged with object-bytes-enum.main.c. Arbace's own. */
 /* c2r-mutant: os-enum */
 #define PART(p) ((long)__builtin_object_size(p, 1))
 #define REST(p) ((long)__builtin_object_size(p, 0))

@@ -1,4 +1,4 @@
-# What several objects say of one name's type and size. Our own, for ldr-check (EPL-1.0).
+# What several objects say of one name's type and size. Our own, for ldr-check.
 	.globl _start
 	.text
 _start:	ret

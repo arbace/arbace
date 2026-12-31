@@ -1,4 +1,4 @@
-/* object-by-value-apart.c's harness, for its mutant. Arbace's own, EPL-1.0. */
+/* object-by-value-apart.c's harness, for its mutant. Arbace's own. */
 int printf(const char *, ...);
 struct bits { unsigned int low : 5, high : 7; };
 struct __attribute__((packed)) entry { unsigned char tag; struct bits in; };

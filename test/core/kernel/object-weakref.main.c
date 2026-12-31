@@ -1,4 +1,4 @@
-/* The harness of object-weakref.c: it defines the first of each pair of names and not the second. Arbace's own, EPL-1.0. */
+/* The harness of object-weakref.c: it defines the first of each pair of names and not the second. Arbace's own. */
 #include <stdio.h>
 struct step { int code; int (*act)(int); };
 static int twice(int v) { return v * 2; }

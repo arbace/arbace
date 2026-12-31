@@ -1,5 +1,5 @@
 /* A const local whose initializer is a choice under a condition no value of which is known (doc/core/SPEC.md §15.84): the checker tries values of what it reads, and asks the
-   class of a part it has no value for once, not at each value: 60 values five deep never ended. Arbace's own, EPL-1.0. */
+   class of a part it has no value for once, not at each value: 60 values five deep never ended. Arbace's own. */
 /* c2r-mutant: classes-again */
 /* c2r-mutant-refused: a constant expression of more parts than the checker tries values of */
 typedef unsigned char u8; typedef unsigned long u64;

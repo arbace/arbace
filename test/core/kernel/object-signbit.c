@@ -1,6 +1,6 @@
 /* The sign of a float's bits, a NaN's too (doc/core/SPEC.md §15.23, item (d)): read from the float itself. Widened to double first, a negative
    NaN constant's sign was lost where rustc folded the conversion (its -O, opt-level 3), which no run of rust-front's shows: so the text is
-   held too. Judged against gcc's object of this file, linked with object-signbit.main.c. Arbace's own, EPL-1.0. */
+   held too. Judged against gcc's object of this file, linked with object-signbit.main.c. Arbace's own. */
 /* c2r-opt: 3 */
 /* c2r-text: c2r_x1.to_bits() >> 31u32 != 0u32 */
 /* c2r-text: c2r_x2.to_bits() >> 31u32 != 0u32 */

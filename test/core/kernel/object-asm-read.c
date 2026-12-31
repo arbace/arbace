@@ -4,7 +4,7 @@
    empty template's operands, evaluated before the barrier; the stack pointer an output, a call the text need not show; a _Bool in a register
    named wider, or by its high half: its low byte alone is the value; a register variable's `%` before its register's name; an asm goto in the
    scope of an object with a cleanup, by a label of that scope.
-   Judged against gcc's object of this file, linked with object-asm-read.main.c. Arbace's own, EPL-1.0. */
+   Judged against gcc's object of this file, linked with object-asm-read.main.c. Arbace's own. */
 /* c2r-mutant: asm-digit */
 /* c2r-mutant: asm-unnamed */
 /* c2r-mutant: asm-place-names */

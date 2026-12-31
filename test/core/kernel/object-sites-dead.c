@@ -1,6 +1,6 @@
 /* An assertion in a function whose every call stands where gcc never comes (doc/core/SPEC.md §15.55): `blank` of a known, short row clears it itself, so gcc makes
    no call of `fits`, whose answer for 8 would be too large. In the Rust, whose __builtin_constant_p is 0, the other arm runs, and `fits` asks the
-   same question there: 0. So the assertion is made nowhere. The mutant doesn't know it and refuses `fits`. Arbace's own, EPL-1.0. */
+   same question there: 0. So the assertion is made nowhere. The mutant doesn't know it and refuses `fits`. Arbace's own. */
 /* c2r-no-undef: too_large */
 /* c2r-mutant: sites-dead */
 typedef unsigned long size;

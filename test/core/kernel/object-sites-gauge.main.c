@@ -1,4 +1,4 @@
-/* The harness of object-sites-gauge.c. Arbace's own, EPL-1.0. */
+/* The harness of object-sites-gauge.c. Arbace's own. */
 #include <stdio.h>
 struct dial { int marks; volatile unsigned char at; };
 unsigned slower(unsigned marks) { printf("slower %u\n", marks); return marks + 1; }

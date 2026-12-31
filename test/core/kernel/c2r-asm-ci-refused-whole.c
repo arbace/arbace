@@ -3,7 +3,7 @@
    the C is refused, "inline assembly": since K3-S6 that exception escaped the row, an error ("not raised"). The run has no
    verdict: the row is classed c2r-asm, ci's reason named. gcc prints `1`. Expected: refused c2r-asm, g's reason pinned.
    c2r-expect: g c2r-asm ci runs no such asm statement, its run no verdict: g: inline assembly
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 
 static int g(int v) {

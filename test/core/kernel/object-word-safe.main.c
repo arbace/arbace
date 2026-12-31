@@ -1,4 +1,4 @@
-/* The harness of object-word-safe.c. Arbace's own, EPL-1.0. */
+/* The harness of object-word-safe.c. Arbace's own. */
 #include <stdio.h>
 struct state { int safe; unsigned char *raw; };
 int member(struct state *), given(int, _Bool), local(int), count(void), safe(int), called(int), jumps(int);

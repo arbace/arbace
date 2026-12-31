@@ -2,7 +2,7 @@
    two names one address, or a table no element between its ends; gcc compares them, rustc knows that two objects have two addresses. The kernel's: jiffies and
    jiffies_64, const_current_task and current_task, one symbol under two names in vmlinux.lds.S; a table's ends declared as single objects. Its
    __start_x[] and __stop_x[], arrays of no length, rustc compares as gcc does. The harness makes first and same one, and none and none_end.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-flags: -fno-strict-overflow -fno-strict-aliasing -fno-delete-null-pointer-checks -ftrivial-auto-var-init=zero -fzero-init-padding-bits=all */
 /* c2r-text: arr_first as *mut thing as usize == &raw mut arr_end as *mut thing as usize */
 /* c2r-mutant: twins */

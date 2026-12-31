@@ -4,7 +4,7 @@
    the switch's do-while); a computed goto through label addresses in a static array, and one kept in a local and compared
    (20040302-1); a return, a break, a continue and a goto out of a statement expression in D functions, and out of one
    alone (printed structured), each taken at run time and not taken (ci takes them since queue 680), and in an inner loop's
-   condition; labels whose regions cross. Arbace's own, EPL-1.0. */
+   condition; labels whose regions cross. Arbace's own. */
 #include <stdio.h>
 
 static void bump(int *p) { *p += 3; }

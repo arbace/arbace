@@ -1,6 +1,6 @@
 /* A C name that is Rust's word before `fn`, `extern` and `static` alone, `safe` (doc/core/SPEC.md §15.24): written as it is everywhere, since the text
    read back holds no `r#` of it. A member, a parameter, a local, a static, a function, a label and an asm operand's name. Judged against
-   gcc's object of this file (object-word-safe.main.c). Arbace's own, EPL-1.0. */
+   gcc's object of this file (object-word-safe.main.c). Arbace's own. */
 /* c2r-mutant: names-safe */
 struct state { int safe; unsigned char *raw; };
 extern int seen(int);

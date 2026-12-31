@@ -1,6 +1,6 @@
 /* a unit that defines memset, memcpy, memmove, memcmp and strlen where its options leave them builtins (doc/core/SPEC.md §15.42): a loop
    of theirs, in a function of the unit's inlined into them too, and a builtin of a constant length in them never become a call of the
-   function itself. Judged against gcc's object of this file, linked with object-idiom-own.main.c. Arbace's own, EPL-1.0. */
+   function itself. Judged against gcc's object of this file, linked with object-idiom-own.main.c. Arbace's own. */
 /* c2r-flags: -fbuiltin */
 /* c2r-mutant: own-idiom */
 /* c2r-opt: s */

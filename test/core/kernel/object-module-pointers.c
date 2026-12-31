@@ -1,7 +1,7 @@
 /* Names of static functions that somebody outside the unit knows, and what holds them (doc/core/SPEC.md §15.53): each name is an alias that takes the function's attributes by GNU's `copy`, and a static object with the names'
    addresses, which nothing here reads, is kept by `used` in a section of its own. `board` is one with three such names among numbers, of functions of three types; it is the Rust's, as the functions and their names are, and goes back to the C shim whole under the mutant copy-body. A name whose `copy` may say how it is called stays refused, its pointer the C shim's: of another function than its own,
    of two, of one that is const, and of one of another convention. The task is this file's own, a mill whose levers hang on a board in the hall. The lines c2r-kept hold
-   the holders of both objects to each other. A call by such a name: object-copy-called.c. Judged against gcc's object of this file, linked with object-module-pointers.main.c. Arbace's own, EPL-1.0. */
+   the holders of both objects to each other. A call by such a name: object-copy-called.c. Judged against gcc's object of this file, linked with object-module-pointers.main.c. Arbace's own. */
 /* c2r-kept: board */
 /* c2r-kept: keep_plain */
 /* c2r-kept: keep_brake */

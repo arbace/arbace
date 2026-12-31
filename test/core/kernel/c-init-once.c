@@ -1,7 +1,7 @@
 /* An initializer list's values, each evaluated once (doc/core/SPEC.md §15.7), a fixture of cgo and c2r: a range's value stands in several
    elements, and is read once, before another element's effect (cgo and c2r read it again at each: 1 5 5 for 1 5 1); a variable that only
    a value written over names is no unused variable to Go. The values, and the calls' order, are gcc 15's. Fault: range-reread.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 struct p { int x, y; }; struct arr { int a[3]; int z; };
 static int f(int n) { printf("<%d>", n); return n; }

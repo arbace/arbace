@@ -1,4 +1,4 @@
-/* object-left-callee.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-left-callee.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 long double whole(long double), halves(long double);
 int counted(int);

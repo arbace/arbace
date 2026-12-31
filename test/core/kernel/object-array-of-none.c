@@ -1,6 +1,6 @@
 /* arrays of 0 elements (GNU C), an object's (doc/core/SPEC.md §15.39): one whose initializer list is empty, one of 0 by its bound,
    aligned over its type, one of pointers, a structure's member, a table an initializer names; each an object of size 0 with an
-   address. Judged against gcc's object of this file, linked with object-array-of-none.main.c. Arbace's own, EPL-1.0. */
+   address. Judged against gcc's object of this file, linked with object-array-of-none.main.c. Arbace's own. */
 /* c2r-text: ; 0] */
 /* c2r-mutant: array-of-none */
 #define SLOTS 0

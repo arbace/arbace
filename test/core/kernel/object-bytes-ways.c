@@ -1,6 +1,6 @@
 /* The bytes behind a pointer that more than one write may have given: the most of what these give, where all are known; null, or a pointer of which nothing is known, among them: unknown
    (doc/core/SPEC.md §15.83). A bookshelf that is one of two, of one length or of two, and how many books of a breadth that only the running program has stand on it; one book more is told, in both.
-   Judged with object-bytes-ways.main.c. Arbace's own, EPL-1.0. */
+   Judged with object-bytes-ways.main.c. Arbace's own. */
 /* c2r-mutant: os-ways */
 typedef unsigned long size;
 #define ALWAYS static inline __attribute__((__always_inline__))

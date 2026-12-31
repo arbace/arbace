@@ -1,7 +1,7 @@
 /* A static's function pointer asked whether it is there, inside a statement that is one unsafe block: the store into another static, the arguments of
    a call, a value given back. `S.f.is_some()` borrows S, which rustc refuses for a static mut (static_mut_refs), so the pointer is copied out first
    (doc/core/SPEC.md §15.6.7). Members, elements, a whole static, an aligned one, one of another unit. Judged against gcc's object of this file, linked with
-   object-hook-asked.main.c. Arbace's own, EPL-1.0. */
+   object-hook-asked.main.c. Arbace's own. */
 /* c2r-mutant: tidy-ask */
 /* c2r-text: }.is_some() as u8 */
 /* c2r-text: }.is_none() */

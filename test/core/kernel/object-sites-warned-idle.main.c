@@ -1,4 +1,4 @@
-/* object-sites-warned-idle.c's harness: what each gives, and what was counted. gcc makes the calls at -O2 alone. Arbace's own, EPL-1.0. */
+/* object-sites-warned-idle.c's harness: what each gives, and what was counted. gcc makes the calls at -O2 alone. Arbace's own. */
 #include <stdio.h>
 extern int counted;
 static int turns;

@@ -27,7 +27,7 @@
    c2r-shim: _names_calc_0(
    c2r-shim: _names_tls_0(
    c2r-shim: _names_ptr_0(
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 #include <stdlib.h>
 

@@ -3,7 +3,7 @@
 // where the size was first kept in a local. A null pointer that a condition on the parameter gives leaves the size unknown to gcc and to
 // c2r, though the caller tests for it (`lost`), but not in a function that is always inlined. Of one that never is, nothing is known. Where
 // the local is changed after that, c2r knows nothing (`lost`), so no number is printed there. SPEC: doc/core/SPEC.md §15.83.
-// Arbace's own, EPL-1.0.
+// Arbace's own.
 /* c2r-flags: -O2 -fstrict-flex-arrays=3 */
 /* c2r-gcc-object */
 /* c2r-rows: lost choir_sung guests_sung */

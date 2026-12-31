@@ -2,7 +2,7 @@
    unit: an automatic object declared without an initializer is zero each time its declaration is reached, the bytes an initializer
    leaves (a structure's padding, a union's past the member it names) are zero. The harness fills the stack with other bytes before each
    call; look gives the nonzero bytes of an object it is handed the address of.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-flags: -ftrivial-auto-var-init=zero -fzero-init-padding-bits=all */
 /* c2r-mutant: zero-init */
 /* c2r-mutant: zero-pad */

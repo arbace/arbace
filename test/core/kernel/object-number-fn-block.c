@@ -1,5 +1,5 @@
 /* A block's static with a number for a function (doc/core/SPEC.md §15.39, rule 2): it cannot go to the C alone, so its function is refused by name, or left to the C whole.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-switch: C2R_LEAVE */
 /* c2r-refused: a static's function pointer that is a number */
 /* c2r-mutant: fn-number */

@@ -1,5 +1,5 @@
 /* A function that a header gave an inline body of GNU's gnu_inline first and the file defines then: gcc 15.2 inlines neither body at any call, so of what it gives back a caller knows what the declarations say, its alloc_size or nothing, and never what
-   the file's body does (doc/core/SPEC.md §15.83). A boat's rope store, written from that idea alone; judged with object-twin-apart.main.c, against gcc 15.2's object. Arbace's own, EPL-1.0. */
+   the file's body does (doc/core/SPEC.md §15.83). A boat's rope store, written from that idea alone; judged with object-twin-apart.main.c, against gcc 15.2's object. Arbace's own. */
 /* c2r-gcc-object */
 /* c2r-mutant: inline-apart */
 typedef unsigned long size;

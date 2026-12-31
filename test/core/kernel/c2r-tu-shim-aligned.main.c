@@ -1,4 +1,4 @@
-/* The harness of c2r-tu-shim-aligned.c (queue 831's fix round). Arbace's own, EPL-1.0. */
+/* The harness of c2r-tu-shim-aligned.c (queue 831's fix round). Arbace's own. */
 #include <stdio.h>
 double tu_ral(void);
 double tu_ok(void);

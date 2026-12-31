@@ -956,7 +956,9 @@ the shared type:
 
 Storage classes shared by the declarators are on each declarator's name; metadata on the group's type
 form is the specifiers'. Other multi-declarator declarations (`int a, *b;`) are one form per declarator,
-the later ones `^:c/grouped` (N3: the `:lines` print splits them, `:full` joins them again).
+the later ones `^:c/grouped` (N3: the `:lines` print splits them, `:full` joins them again). Where a later one's specifiers hold a name
+that an earlier one declares, `:lines` prints that one declaration joined too, for split it would be no C (`tag tag, more;`;
+print-hidden-1231); one whose specifiers differ from the first's beside such a name is refused by name.
 The checker reads a grouped declarator's type with the names as they were before the group: `tag tag, more;` declares two
 objects of the typedef `tag`, `typeof (x) *x, y;` gives y the outer x's type (C23 6.2.1p7; `*group-hid*`,
 test/c/run/typedef-group.c). An initializer, an array's bound and the
@@ -1237,7 +1239,7 @@ width is §13's.
 | `a == b`, `a != b`, `a < b`, `a <= b`, `a > b`, `a >= b` | `(== a b)`, `(!= a b)`, `(< a b)`, `(<= a b)`, `(> a b)`, `(>= a b)` | binary only, `int` result |
 | `-x`, `+x`, `~x`, `!x` | `(- x)`, `(+ x)`, `(bit-not x)`, `(not x)` | unary |
 | `&x`, `*p` | `(addr x)`, `@p` | unary |
-| `c ? a : b`, `a ?: b` (GNU) | `(? c a b)`, `(? a b)` | ternary; the two-operand form evaluates `a` once |
+| `c ? a : b`, `a ?: b` (GNU) | `(? c a b)`, `(? a b)` | ternary; the two-operand form evaluates `a` once, and a constant `a` is taken at the type of both: `(-5) ?: 4u` is 4294967291 (native-obj's fixture spares) |
 | `a, b, c` | `(comma a b c)` | n-ary, left to right, sequenced |
 
 - **Names.** `^` is the reader's metadata character and `~`, `|` are not usable, so the bit operators
@@ -2287,6 +2289,9 @@ character, `\N{...}`, is refused by name.
 | `nullptr` | `nil` | `nullptr_t` |
 | `NULL` | `(conv (* void) 0)` (musl's `((void*)0)`) with the macro recorded | |
 | `__func__` | `__func__` | the implicit `static const char __func__[]` (6.4.2.2): an object of its own in each function, never a literal's array (c-cures-3-1226, test/c/run/func-object.c) |
+
+An object of type `nullptr_t` is null whatever bytes it holds (a union's other member, `memset`'s), as in gcc 15.2: every road reads it
+for its effect alone and goes on with a null pointer (small-c2-1231; test/core/kernel/c2r-nullptr.c, the fault null-bytes).
 
 From C23 on the three are keywords to the reader too (queue 874), so they mean the same out of the program's own macros
 (`#define N nullptr`, `f(n, N)`), `#ifdef true` is false and `#undef true` does nothing; `#define true 5` replaces the keyword, as any.
@@ -4016,8 +4021,8 @@ arbace/repr/c/host.ae's row of `-ftrapv` says this since c-options-1224 (it had 
   conversions that change none of its bits: `(long) g` and `(unsigned) g` are g, `(short) g` is a value of its own, read first.
   Measured beside gcc 15.2 at -O0 and -O2, alike: 24,206 forms (an operator, a variable's type, a function's, a target's), and
   random forms up to four conversions and operations deep; order-narrow.c has a row of each kind.
-  The fault narrow-marks reads no mark: since the order model below, it shows only where nothing is rewritten, as with a volatile
-  variable. It and the model's fault stand in the front that ci, cgo and c2r share, so gcc's output judges them
+  The fault narrow-marks reads no mark: since the order model below, it shows only where nothing is rewritten, as in an expression of more than 256 operands
+  (a volatile variable's too, until c-order-mask-1231). It and the model's fault stand in the front that ci, cgo and c2r share, so gcc's output judges them
   (test/core/kernel/c-gcc-order.c and its .gcc).
 
   | the variable is read last where its width is | |
@@ -4047,6 +4052,7 @@ arbace/repr/c/host.ae's row of `-ftrapv` says this since c-options-1224 (it had 
   |---|---|
   | constants and variables brought together, where the type wraps or one variable is left | `gu + 1 + fu ()` |
   | a difference taken apart, a negation or a complement moved; but no term taken out of a difference whose sign is changed around it | `gu - (fu () - hu ())`, `-gu + fu ()`, `~g ^ f ()`, `~(g - f ())`; `-(x + f () * 12)` is `f () * -12 - x`; `(unsigned) (f () - g) + g` stays |
+  | a mask by a constant and a comparison made wider: a value of the wider type, computed there | `g ^ (long) (f () & 15)`, `(long) g \| (f () == 3)` read g first; `g ^ (long) (f () \| 1)` calls f |
   | a common factor, term or operand taken out, both reads made one | `a * f () + a * g ()`, `(a & x) ^ (a & y)`, `(a - x) - (a - y)` |
   | the address of a static object a constant beside the variables | `((unsigned long) a - fl ()) + gul` is `(gul - fl ()) + a` |
   | a constant factor taken out, a power of two of two products or a product's of a constant beside it too | `(gu * 2) * fu ()`; `(f () * 12 + g * 4)`; `(f () * 2 - 6) * g` |
@@ -4091,11 +4097,11 @@ arbace/repr/c/host.ae's row of `-ftrapv` says this since c-options-1224 (it had 
 
   Only an operation (`+ - * / & | ^ ~`, a sign, a comparison, `<<`, a pointer's sum or difference, `__real__`, `__imag__`) of integers,
   floating, complex or pointer operands whose new order can be SEEN is rewritten: another sequence of effects, or a read of what an effect
-  may change on another side of one. Every other form stays as it was read, and so does one with a volatile or an _Atomic operand (the
+  may change on another side of one. Every other form stays as it was read, and so does one with an _Atomic operand (the
   rules above order it), and one of more than 256 leaves, those of its conditionals' arms counted: the model's time grows with their
   square. To gcc a comma, and so moved alike, is also a compound assignment of a value with an effect: its value alone, then the place and the store in the assignment's
   turn (`g - (a[1] += f ())` calls f, then reads g; `h () - (a += f ())` calls f, then h, which finds the old a; `h (3) - (b[h (2)] += f ())` calls f, h (3), h (2)). reorder.ae's `:update` keeps the value a leaf of its own;
-  build.ae's `hoisted-form?` has it for a volatile variable, whose operations are not rewritten (small-check-1230: only commutative operations read g last before; gcc 15.2 for arm64 at -O0 and -O2, 270 forms by hand and 3,000 random rows, none in another
+  build.ae's `hoisted-form?` has it where nothing is rewritten, as with a volatile variable until c-order-mask-1231 (small-check-1230: only commutative operations read g last before; gcc 15.2 for arm64 at -O0 and -O2, 270 forms by hand and 3,000 random rows, none in another
   order, 243 of the 3,000 before; test/c/judge/update-order-run.c, the fault hoist-update). `++x`, `a = f ()` and `a += 1` begin with nothing. Not taken over: a volatile variable beside a place with an
   effect, `v - (b[h ()] += f ())`, where v is read first, and an operand of `__builtin_abs`, `g - __builtin_abs (a += f ())`, where gcc takes f out of the call. So is an assignment of a constant that is converted (`h () < (sh[L ()] = 5)`: L first), and an operation on any of them (`(f (), x)
   % 3`). A variable array's length in its declarator is ordered like any expression; one in a function's parameter is not. Measured beside gcc 15.2, -O0 and -O2
@@ -4114,6 +4120,14 @@ arbace/repr/c/host.ae's row of `-ftrapv` says this since c-options-1224 (it had 
   **A complement beside a constant**, `~(z + c)`, unsigned or where signed types wrap: gcc puts the complement into z where z takes it (`x ^ 9`, a `-` by its left operand) and the constant after, else it is `~c - z`, z whole; `~((f () ^ (9 + h ())) - g ())` calls f, h, g.
   Measured by gcc 15.2's own dump of the folded tree and by 1,270 random rows of `~ - + ^ & | *` in int, unsigned and long, each with and without the option: about 4 in 1,000 still in another order, each so before too.
   **A pointer made of an integer** is added to index first; one made of an integer that holds a pointer whole, `(int *) (unsigned long) p ()`, is that pointer and keeps its place (object-order-cast.c).
+  **A mask or a shift by a constant under a conversion, and a volatile operand** (c-order-mask-1231): gcc moves the mask out of the conversion before it orders the operands, so
+  `(g & 3) != (f () & 3)`, g signed and f () unsigned, calls f and then reads g; a volatile variable's read is a variable's to its folds, `(v & 28) == (f () & 28)` and `-v + f ()`
+  read v last, but never the same value as another read of it. test/c/judge/mask-order-run.c, the faults mask-order and volatile-order.
+  **A value an assignment cuts to a narrower type** (small-c2-1231): behind a comma that evaluates something, a product or a shift is not computed in the narrower type,
+  so `short v = (f (), us * f ())`, us an unsigned short, reads us first, where `short v = us * f ()` and a cast, `(short) (f (), us * f ())`, read it last. A complement goes into a difference
+  or a sum with a constant, also beside `^`, and into the arms of a `?:` there: `short v = ~l ^ (us - f ())` is `((f () - us) - 1) ^ l`, f called before us is read; to an
+  unsigned type only the arms take it, a cast does not do it, and where signed types wrap a type narrower than int keeps the complement in front. An arm that goes into a temporary keeps the order of
+  the narrower type. And the y that `(x | y) & y` absorbs is read where the kept one is: `(s | t) & (f (), s)` is s after f. test/c/judge/cut-order-run.c, also with `-fno-strict-overflow`; the fault order-cut.
   The fault order-model (CI_FAULT, CGO_FAULT, C2R_FAULT; test/c/run/order-rest.c) rewrites nothing.
 - **A nested function and the sizes around it** (c-cures-3-1226, test/c/run/nested-sized.c): the slots that hold the sizes of a variably modified type are
   written to the frame's memory too in a function that has nested ones (`elab`, `:mirrors`), and a nested function reads them there through its static
@@ -4162,6 +4176,7 @@ CS3 (a): what the reader reads and the printer prints, but ci and cf2g refuse by
 | `__declspec`, address spaces (`__seg_fs`), `_Nonnull` | other targets' and other compilers'; a unit of an address space is checked (§5.7) and refused by name since queue 870 (it read plain memory) |
 | ~~the `constructor`, `destructor` attributes~~ | in since queue 870 ("Constructors and destructors", above): ci ignored them without a word |
 | ~~the `cleanup` attribute~~ | in since queue 870 ("The cleanup attribute", above): ci ignored it without a word |
+| C2Y's `break NAME;` and `continue NAME;` | read and printed; a unit with one is refused by name since 2026-12-31 (flow-1231), on every road: each left the innermost loop or switch, whatever the name, without a word |
 | `#pragma` other than §9.2's | the layer's only; a unit of `#pragma weak`, `redefine_extname` or `scalar_storage_order` (but `default` and, since after-tag 461, `little-endian`), whose effects gcc's program depends on, is refused by name since queue 870 |
 | the `scalar_storage_order` attribute | a structure's scalars in the other byte order: ci laid them out in the target's without a word; refused by name on a structure's or union's definition and on a typedef of one since the user's ruling of 2026-12-22 (after-tag 419, §7.9), its own class `scalar-storage-order` (deferred: building it after the tag); `"little-endian"`, x86-64's own order, built since after-tag 429 (the user, 2026-12-22 07:26 UTC) |
 | the `weakref` and `ifunc` attributes | another symbol's, or none's: a reference to the name is refused by name since queue 870 (a call faulted, "undefined function") |

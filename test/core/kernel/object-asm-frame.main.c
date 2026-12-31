@@ -1,4 +1,4 @@
-/* object-asm-frame.c's harness. Arbace's own, EPL-1.0. */
+/* object-asm-frame.c's harness. Arbace's own. */
 #include <stdio.h>
 struct row { long at[9]; };
 long frame_gap(struct row b);

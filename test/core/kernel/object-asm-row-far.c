@@ -1,5 +1,5 @@
 /* A number that no signed long holds, added to a pointer, and the sum handed to an inline function whose asm writes a row (doc/core/SPEC.md §15.34): how far into an object that is can't be told, and c2r once ended on the number instead of saying so.
-   A lighthouse's log: a lamp nobody lit has a mark far outside every address. Written from that idea alone; judged with object-asm-row-far.main.c, against gcc 15.2's object. Arbace's own, EPL-1.0. */
+   A lighthouse's log: a lamp nobody lit has a mark far outside every address. Written from that idea alone; judged with object-asm-row-far.main.c, against gcc 15.2's object. Arbace's own. */
 /* c2r-flags: -O2 -fno-pie */
 /* c2r-gcc-object */
 struct lamp { int turns; const void *lit_by; };

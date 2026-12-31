@@ -16,12 +16,17 @@
 #                 by the least recently used, only when no Go build runs and only when it holds more than its cap: no age-based
 #                 wipe while there is disk to spare. Only a cache of Arbace's own, one inside the checkout or its main checkout
 #                 (GATE_CACHES_MAIN): the user's (~/.cache/go-build) is every Go program's on the host, and a build removes nothing there
-#                 (2026-12-30; one line when the disk is short); the gate's rule, caches_prune, holds it. By gocache_held; prints one line.
+#                 (2026-12-30; one line when the disk is short), and the gate's rule, caches_prune, only where `git config arbace.trimUserGoCache` is true. By gocache_held; prints one line.
 #                 ARBACE_GOCACHE_MAX_GIB (40), ARBACE_GOCACHE_FREE_GIB (35), ARBACE_GOCACHE_MIN_GIB (8): the rule's numbers;
 #                 GATE_CACHES_FREE_KIB: the free disk instead of df's (the tests); ARBACE_GOCACHE_TRIM_DRY=1: lists, removes nothing.
 #                 ARBACE_GOCACHE_KEEP_MIN (default 90; the gate's 7200, Go's own five days) keeps its meaning as a bound: no entry
 #                 used within that many minutes is removed, even over the cap. Until 2026-11-19 every entry unused for that long
 #                 was removed whatever the disk (it cut the cache from 10.5 to 6.4 GiB on 2026-11-19, the next build cold).
+#   gocache_apart DIR CMD ARG...: CMD, the build of a check's own program, with a cache of its own, DIR: Go's build cache as it is (its
+#                 outputs hard links, its index files, which Go rewrites in place, copies), removed when CMD ends. So what the shared cache
+#                 has is found, what only this program needs never enters it (2026-12-31: 5.8 GiB before the gate's three programs,
+#                 14 after, and no trim while a build ran), and a trim beside the build takes nothing from it. Where it
+#                 can't be made (another file system), CMD runs on the shared cache as before, and a line says so
 . "${BASH_SOURCE[0]%/*}/root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 gocache_cap_kib() {
   awk -v s="${1:-0}" -v f="${2:-0}" -v c="$3" -v fr="${4:--}" -v mn="${5:-0}" 'BEGIN {
@@ -74,6 +79,30 @@ gocache_held() {
   [ -z "$gocache_fd" ] || exec {gocache_fd}>&-
   gocache_fd=
   return $st
+}
+gocache_linked() { # gocache_linked FROM TO: TO made from FROM's entries, FROM's lock held shared meanwhile
+  local err=$2.err
+  rm -rf "${2:?}"; mkdir -p "$2" && err=$(readlink -f "$2").err || return 1
+  (
+    cd "$1" || exit 1
+    exec 9>> "$gocache_lock" && flock -s 9 || exit 1
+    find . -mindepth 1 -type d -print0 | (cd "$2" && xargs -0 -r mkdir -p) || exit 1
+    find . -mindepth 2 -type f ! -name '*-a' -print0 | xargs -0 -r cp -l --parents -t "$2" || exit 1
+    find . -type f \( -name '*-a' -o -path './*' ! -path './*/*' ! -name "$gocache_lock" \) -print0 | xargs -0 -r cp -p --parents -t "$2"
+  ) 2>"$err" && rm -f "$err"
+}
+gocache_apart() {
+  local d=$1 from st=0; shift
+  from=$(gocache_dir "${ARBACE_GOROOT:-/root/tamago-go}/bin/go")
+  if [ -n "$from" ] && [ -d "$from" ]; then
+    if gocache_linked "$from" "$d"; then
+      GOCACHE=$(readlink -f "$d") "$@" || st=$?
+      rm -rf "${d:?}"; return $st
+    fi
+    echo "   no cache apart from Go's $from: $(head -1 "$d.err" 2>&1)" >&2
+    rm -rf "${d:?}" "$d.err"
+  fi
+  "$@"
 }
 gocache_trim() {
   local go=${1:-go} gocache keep=${ARBACE_GOCACHE_KEEP_MIN:-90} discard=${TMPDIR:-$root/.tmp/tmp}/gocache.discard

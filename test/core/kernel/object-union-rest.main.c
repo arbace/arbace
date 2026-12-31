@@ -1,4 +1,4 @@
-/* object-union-rest.c's harness. Arbace's own, EPL-1.0. */
+/* object-union-rest.c's harness. Arbace's own. */
 int printf(const char *, ...);
 int empty(void), named(int), inside(int), statics(void);
 int main(void)

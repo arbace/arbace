@@ -1,7 +1,7 @@
 /* a copy of a constant 1 to 32 bytes, a move of 1 to 16, a memset of 1 to 64 (doc/core/SPEC.md §15.42), loads and stores, as gcc expands its builtin: a number read and
    written at any address by __builtin_memcpy, two at once into a local of two members, in a packed structure, with an effect in an address, its value used, a move of
    bytes that overlap, a float's bits, a pointer; and a copy of no constant length and a move of 12, calls on both sides. A shop's book, its sums where the last word ended: the tasks are this file's own.
-   Judged against gcc's object of this file, linked with object-copy.main.c. Arbace's own, EPL-1.0. */
+   Judged against gcc's object of this file, linked with object-copy.main.c. Arbace's own. */
 /* c2r-opt: s */
 /* c2r-relocs: memcpy */
 /* c2r-relocs: memmove */

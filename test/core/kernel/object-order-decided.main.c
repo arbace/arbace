@@ -1,4 +1,4 @@
-/* object-order-decided.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-order-decided.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 int g; static int n;
 int s (int k) { n = n * 10 + k; g += k; return k; }

@@ -1,0 +1,130 @@
+(ns core.object-store
+  "The store of objects judged (arbace.kernel.native.unit; doc/core/SPEC.md §39.14), for bin/core-kernel unit-stores obj: check ROOT WORK, or once ROOT WORK, one unit through the
+  environment's store, for the rows only a new program can show (bin/lib/core/unit-stores).
+
+  A unit's object with a store, cold and warm, is the one without. Two requests that differ in one part of the key alone have two objects, each its own (or the second is refused, as it is
+  without a store); with that part left out of the key, the fault, the second gets the first one's, and the check that makes each kept unit again refuses it by name. What must not
+  void an entry doesn't. A wrong entry: torn, another's under this name, and one forged whole, which the check alone can see."
+  (:require [arbace.string :as str]
+            [arbace.java.io :as io]
+            [arbace.kernel.native.obj :as nobj]
+            [arbace.kernel.native.unit :as u]
+            [arbace.kernel.store :as store]
+            [arbace.repr.c.host :as host]))
+
+(def ^:private rows (atom []))
+(defn- say! [ok n d] (swap! rows conj (boolean ok)) (println (str "   " (if ok "ok  " "FAIL") " " n ": " d)) (flush))
+
+(def ^:private h (delay (host/load-host "./test/c/host")))
+(def ^:private std ["-std=gnu11" "-ffreestanding" "-mno-sse"])
+(def ^:private base
+  "extern int far(int);\nstatic inline int unused(int a) { return far(a) + 41; }\nint tally(char c, int n)\n{\n\tint s = 0;\n\twhile (n--)\n\t\ts += c < 0 ? far(n) : 7;\n\treturn s;\n}\n")
+
+(defn- ask
+  "The unit TEXT's object by the options OPTS and native-obj's own OWN through the store ST (nil: none): its bytes as a text, or [:refused WHY]."
+  [work st {:keys [text opts own kind host] :or {text base kind "unit.o"}}]
+  (spit (str work "/w.c") text)
+  (binding [u/*objects* (constantly st)]
+    (let [r (u/object (or host @h) work (-> std (into opts) (into ["-c" "-o" "w.o" "w.c"])) kind own)]
+      (if-let [b (:bytes r)] (String. ^bytes b "ISO-8859-1") [:refused (:refused r)]))))
+
+(defn- counts "What the store took and what was made; and what it never keeps, where there is any." [st] (let [n @(:n st)] (cond-> (select-keys n [:kept :made]) (seq (:never n)) (assoc :never (:never n)))))
+
+(def ^:private one-part
+  "Two requests that differ in one part of the key alone: [LABEL A B WHAT]. (What is bound: values-rows. A pragma that hides names gives the same object wherever the cut text keeps
+  it, since each declaration's own place says what is hidden, bb2de8b863.)"
+  [["text" {} {:text (str/replace base ": 7" ": 8")} "a constant of a function kept"]
+   ["options" {} {:opts ["-funsigned-char"]} "an option of C's"]
+   ;; (the mutant is *opts*' too, the part `bound`: left out together)
+   ["own options" {} {:own ["--mutant" "branch:tally:0"]} "a planted fault"]
+   ["kind" {} {:kind "unit.s"} "the text for the assembler asked"]])
+
+(defn- part-rows [work]
+  (doseq [[label a b what] one-part]
+    (let [dir (str work "/part-" (str/replace label " " "-")) st (u/open-store dir {:check false}) a0 (ask work nil a) b0 (ask work nil b)
+          a1 (ask work st a) b1 (ask work st b) n (counts st) a2 (ask work st a) b2 (ask work st b)
+          cut (if (= "own options" label) #{"own options" "bound"} #{label}) dir2 (str dir "-cut")
+          ;; the fault: the key without it
+          f (u/open-store dir2 {:check false}) _ (binding [u/*cut* cut] (ask work f a)) bf (binding [u/*cut* cut] (ask work f b))
+          ck (u/open-store dir2 {:check true}) seen (try (binding [u/*cut* cut] (ask work ck b)) (catch arbace.lang.ExceptionInfo e (if (store/wrong? e) :wrong (throw e))))]
+      (say! (and (string? a0) (not= a0 b0) (= a0 a1 a2) (= b0 b1 b2) (= {:kept 0 :made (count (filter string? [a0 b0]))} n) (= (:made n) (:kept (counts st)))) (str "part " label)
+            (str what ": " (if (= [a0 b0] [a1 b1] [a2 b2]) "each the storeless answer, twice" "NOT the storeless answers") (when (vector? b0) (str " (the second refused: " (second b0) ")")) "; " (store/report st)))
+      (say! (and (= bf a0) (or (= :wrong seen) (= seen b0))) (str "fault " label)
+            (str "left out of the key: " (if (= bf a0) "the second gets the first one's" "NOT planted") ", and the check " (cond (= :wrong seen) "refuses the entry by name" (= seen b0) "refuses the unit" :else "does NOT see it"))))))
+
+(defn- values-rows
+  "The parts that are values this process read: another host, another definition of the core's tables. Another key is all that is asked."
+  [work]
+  (let [st (u/open-store (str work "/values") {:check false})]
+    (ask work st {})
+    (ask work st {:host (assoc-in @h [:has ["__has_builtin" "__builtin_nobody"]] 1)})
+    (say! (= {:kept 0 :made 2} (counts st)) "part host" (store/report st))
+    (with-redefs [u/tables (delay "another")] (ask work st {}))
+    (say! (= {:kept 0 :made 3} (counts st)) "part tables" (store/report st))
+    (binding [store/*mutant* :none] (ask work st {}))
+    (say! (= {:kept 0 :made 4} (counts st)) "part bound" (str "a dynamic var of another namespace: " (store/report st)))
+    (binding [store/*mutant* (Object.)] (ask work st {}))
+    (say! (= ["arbace.kernel.store/*mutant* bound to what is no data"] (keys (:never @(:n st)))) "bound to no data" (store/report st))
+    (ask work st {})
+    (say! (= {:kept 1 :made 5} (dissoc (counts st) :never)) "the first again" (store/report st))))
+
+(defn- machine-rows "i386's units, of the kernel's first steps: another machine is bound, and is in the key as what it is." [work]
+  (let [q {:opts ["-m16" "-march=i386" "-mregparm=3"]} st (u/open-store (str work "/machine") {:check false}) a (ask work nil q) b (ask work st q) c (ask work st q)]
+    (say! (and (string? a) (= a b c) (= {:kept 1 :made 1} (counts st))) "i386" (str (if (string? a) "its object, twice; " (str a "; ")) (store/report st)))
+    (ask work st {})
+    (say! (= {:kept 1 :made 2} (counts st)) "i386's is not x86-64's" (store/report st))))
+
+(defn- hit-rows "What says nothing to the object voids nothing." [work]
+  (let [st (u/open-store (str work "/hits") {:check true}) a (ask work st {})
+        t (fn [what text] (let [b (ask work st {:text text})] (say! (= a b) (str "kept: " what) (store/report st))))]
+    (t "a comment and blank lines" (str "/* a word */\n\n\n" base))
+    (t "a declaration nothing kept names, and a header function more" (str "struct s { int a; };\nextern int other(struct s *);\nstatic inline int more(struct s *p) { return p->a; }\n" base))
+    (ask work st {:opts ["-Wall" "-O2"]})
+    (say! (= {:kept 3 :made 1} (counts st)) "kept: gcc's words that say nothing here" (store/report st))))
+
+(defn- whole-rows "A cut text that doesn't check: the whole one gives the object, and stands under its own key." [work]
+  (let [st (u/open-store (str work "/whole") {:check false}) a (ask work nil {}) text base]
+    (with-redefs [nobj/cut-text (fn [t] (str/replace t "far\n(\nint\n)\n;" "near\n(\nint\n)\n;"))]
+      (let [b (ask work st {:text text}) n (counts st) c (ask work st {:text text})]
+        (say! (and (= a b c) (= {:kept 0 :made 1} n) (= {:kept 1 :made 1} (counts st))) "whole" (str "the cut text calls what it doesn't declare: " (store/report st)))))
+    (ask work st {:text text})
+    (say! (= {:kept 1 :made 2} (counts st)) "whole, not under the cut text's key" (store/report st))))
+
+(defn- entries [dir] (sort (for [^java.io.File f (file-seq (io/file dir "native-obj")) :when (re-matches #"[0-9a-f]{64}" (.getName f)) :when (= 2 (count (.getName (.getParentFile f))))] (str f))))
+
+(defn- wrong-rows "Wrong entries, each planted under the first unit's key." [work]
+  (let [dir (str work "/wrong") other {:text (str/replace base ": 7" ": 9")} st (u/open-store dir {:check false})
+        a (ask work st {}) [^String f] (entries dir) b (ask work st other) [g] (remove #{f} (entries dir)) mine (slurp f) theirs (slurp g)
+        again (fn [opts] (let [s (u/open-store dir opts)] [(try (ask work s {}) (catch arbace.lang.ExceptionInfo e (if (store/wrong? e) [:wrong (ex-message e)] (throw e)))) s]))
+        broken (fn [what text] (spit f text) (let [[r s] (again {:check false})]
+                                               (say! (and (= r a) (= 1 (:broken @(:n s))) (= mine (slurp f))) (str "wrong entry, " what) (str (if (= r a) "refused, the unit made again" "TAKEN") ": " (store/report s)))))
+        end (fn [^String s] (.indexOf s "\n"))
+        ;; the other's object with this one's key and a sum that is right: what a key that misses something would leave
+        body (str (subs mine (inc (end mine)) (.indexOf mine "\n\n")) (subs theirs (.indexOf theirs "\n\n")))
+        forged (str "arbace-unit 1 native-obj " (.getName (io/file f)) " " (store/sha body) "\n" body)]
+    (broken "one character of the object another" (let [i (- (count mine) 40)] (str (subs mine 0 i) (if (= \A (.charAt mine i)) "B" "A") (subs mine (inc i)))))
+    (broken "cut short" (subs mine 0 (quot (count mine) 2)))
+    (broken "another unit's, whole, under this one's name" theirs)
+    (spit f forged)
+    (let [[r] (again {:check false})] (say! (= r b) "wrong entry, forged whole" (if (= r b) "planted: a run that doesn't check takes it" "NOT planted")))
+    (let [[r s] (again {:check true}) ended (try (store/stop-wrong! s) nil (catch arbace.lang.ExceptionInfo e :ended))]
+      (say! (and (vector? r) (= :wrong (first r)) (= :ended ended) (not (.exists (io/file f)))) "wrong entry, forged whole, under the check"
+            (if (vector? r) (str "refused by name, removed, the run ended: " (subs (second r) 0 (min 90 (count (second r))))) "NOT seen")))
+    (let [[r] (again {:check false})] (say! (= r a) "after it" (if (= r a) "the unit's own object" "NOT its own")))))
+
+(defn- refused-rows [work]
+  (let [st (u/open-store (str work "/refused") {:check false}) q {:text "int line(void) { return __builtin_LINE(); }\n"} r (ask work st q) r2 (ask work st q)]
+    (say! (and (= r r2 [:refused "__builtin_LINE: the place of a token isn't in the preprocessed text"]) (empty? (entries (str work "/refused")))) "a refusal is never kept" (str r))))
+
+(defn -main [& [cmd root work]]
+  (when-not (#{"check" "once"} cmd) (println "core.object-store: check|once ROOT WORK") (System/exit 2))
+  (.mkdirs (io/file work))
+  (when (= cmd "once")
+    (spit (str work "/w.c") base)
+    (let [r (u/object @h work (into std ["-c" "-o" "w.o" "w.c"]) "unit.o" nil)]
+      (println (str (if-let [b (:bytes r)] (store/sha-bytes b) (:refused r)) " " (or (u/told) "no store")))
+      (some->> @(deref #'u/objects) :made deref (run! (fn [[_ why]] (println (str "made: " (str/join ", " why))))))
+      (flush) (shutdown-agents) (System/exit 0)))
+  (part-rows work) (values-rows work) (machine-rows work) (hit-rows work) (whole-rows work) (wrong-rows work) (refused-rows work)
+  (println (str "core.kernel object store: " (count @rows) " judged, " (count (remove identity @rows)) " failed"))
+  (flush) (shutdown-agents) (System/exit (if (every? identity @rows) 0 1)))

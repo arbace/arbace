@@ -1,6 +1,6 @@
 /* kernel-survey-1-1226 (doc/c/SPEC.md §5.8): gcc 15's __builtin_counted_by_ref: the address of a flexible array member's counter, of the
    counter's own type, or a null void pointer where the array has none, whose argument is not evaluated.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-mutant: counted-null */
 typedef __SIZE_TYPE__ size_t;
 struct counted { short tag; unsigned nr; long v[] __attribute__((__counted_by__(nr))); };

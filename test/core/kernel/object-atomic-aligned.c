@@ -1,7 +1,7 @@
 /* An _Atomic structure, union or complex number of 2, 4, 8 or 16 bytes is aligned to its size, over its members' alignment, so that one instruction may
    move it (doc/core/SPEC.md §15.76): a file's object, an array's elements, a block's static, a local, a parameter; a structure of three bytes
    is not. Moved here by the builtins alone, whose place that is. Judged against gcc's object of this file, linked with
-   object-atomic-aligned.main.c. Arbace's own, EPL-1.0. */
+   object-atomic-aligned.main.c. Arbace's own. */
 /* c2r-text: Align8<Span> */
 /* c2r-text: Align4<Dot> */
 /* c2r-text: let mut one: c2r_rt::Align8<Span> = c2r_rt::Align8(one); */

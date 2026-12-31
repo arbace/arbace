@@ -5,7 +5,7 @@
    c2r-run: equal
    c2r-shim: enum { HK = 3 };
    c2r-shim: return held_enum(v);
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 
 static int held_enum(int v) {

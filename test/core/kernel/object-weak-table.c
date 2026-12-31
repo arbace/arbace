@@ -1,6 +1,6 @@
 /* The address of a name that is weak and that this unit does not define, in a static's initializer (doc/core/SPEC.md §15.20): 0 where no unit defines it, which the linker alone knows. A table that is not
    const is Rust's, a `static mut` that something else may write, `#[used]`; a const one, whose value rustc would know, and a compound literal are the C shim's. The dials of a weather hut, some of them not
-   put up. Judged against gcc's object of this file, linked with object-weak-table.main.c. Arbace's own, EPL-1.0. */
+   put up. Judged against gcc's object of this file, linked with object-weak-table.main.c. Arbace's own. */
 /* c2r-text: core::arch::global_asm!(".weak rain"); */
 /* c2r-text: core::arch::global_asm!(".weak wind"); */
 /* c2r-text: core::arch::global_asm!(".weak tap"); */

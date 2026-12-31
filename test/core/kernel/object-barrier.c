@@ -2,7 +2,7 @@
    interrupt or a device sees the order of the accesses about it, so rustc, which optimizes, must keep it. Each function's accesses
    through its first argument are counted in gcc's assembly and in rustc's; the same without the statement is the control. A wait on a
    plain word ends only when the barrier in its loop has the word read again (the harness's handler writes it).
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-many-access: post */
 /* c2r-many-access: again */
 /* c2r-many-access: held */

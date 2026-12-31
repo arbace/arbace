@@ -5,7 +5,7 @@
    register's bare name; an output the template does not name; arrays; a value
    hidden by an empty template; the second word of an object in memory; a function that holds
    one statement a rule covers and one that none does.
-   Judged against gcc's object of this file, linked with object-asm-operands.main.c. Arbace's own, EPL-1.0. */
+   Judged against gcc's object of this file, linked with object-asm-operands.main.c. Arbace's own. */
 /* c2r-text: sym */
 /* c2r-text: o0 = out(reg) */
 /* c2r-text: asm!("# {o0}", o0 = inout(reg) */

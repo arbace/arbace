@@ -1,5 +1,5 @@
 /* Memory of a length known only at run time, on the stack itself, for aarch64 (doc/core/SPEC.md §15.71): the entry that moves the stack makes a frame record, signs the address in it where the unit's options ask, takes the length off
-   the stack pointer, aligns it to 16 and goes back by the record. Its harness prints how deep a call stands and what the memory holds. Arbace's own, EPL-1.0. */
+   the stack pointer, aligns it to 16 and goes back by the record. Its harness prints how deep a call stands and what the memory holds. Arbace's own. */
 /* c2r-flags: -mbranch-protection=standard */
 /* c2r-text: "hint 25", "stp x29, x30, [sp, -16]!", "mov x29, sp", "sub x9, sp, x0", "and sp, x9, -16", "mov x0, sp", "bl {on}" */
 /* c2r-text: "bl {on}", "mov sp, x29", "ldp x29, x30, [sp], 16", "hint 29", "ret" */

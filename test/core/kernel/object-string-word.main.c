@@ -1,4 +1,4 @@
-/* object-string-word.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-string-word.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 #include <string.h>
 long call(long a, long b, long c) { return a * 100 + strlen((const char *)b) * 10 + strlen((const char *)c); }

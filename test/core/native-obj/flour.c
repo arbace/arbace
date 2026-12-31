@@ -1,6 +1,7 @@
 /* What a guard says of a local, asked in other ways than guards.c asks it: against a bound below 0, the bound on the left, of a copy that is written again later, and in the value
    that is assigned to the local itself. Without the rule the unit is refused, spilt reached. Our own writing: a miller's sacks.
    nobj-no-undef: spilt
+   nobj-with: --walk-always
    nobj-mutant: guard-wide */
 extern void spilt(void) __attribute__((error("a sack with less than nothing in it")));
 extern int weigh(int);

@@ -1,4 +1,4 @@
-/* object-retaddr-refs.c's hosted harness (core-kernel c2r-objects-judge). No address is printed. Arbace's own, EPL-1.0. */
+/* object-retaddr-refs.c's hosted harness (core-kernel c2r-objects-judge). No address is printed. Arbace's own. */
 #include <stdio.h>
 extern char __start_userpart[], __stop_userpart[];
 int user(void);

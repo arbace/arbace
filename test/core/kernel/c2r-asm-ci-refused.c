@@ -5,7 +5,7 @@
    had refused f c2r-asm. The run has no verdict: the row is classed c2r-asm, ci's reason named. gcc prints `1 1`.
    Expected: refused c2r-asm, f's reason pinned.
    c2r-expect: f c2r-asm ci runs no such asm statement, its run no verdict: f: inline assembly
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 
 static int hits;

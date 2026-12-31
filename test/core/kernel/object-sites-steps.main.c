@@ -1,4 +1,4 @@
-/* The harness of object-sites-steps.c: next counts 1 2 3 4 5 1 .., so some steps fix their number and some do not. Arbace's own, EPL-1.0. */
+/* The harness of object-sites-steps.c: next counts 1 2 3 4 5 1 .., so some steps fix their number and some do not. Arbace's own. */
 #include <stdio.h>
 struct tray { int count, sum; };
 static int turn;

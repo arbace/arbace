@@ -1,6 +1,6 @@
 /* kernel-random-2-1226 (doc/core/SPEC.md §15.3): a structure Rust cannot lay out as C does (a member aligned to 16 in one that is
    packed) refuses each function that reads it, one whose first form is refused and whose second (D, §15.2) is tried too: the unit is
-   printed without it. Arbace's own, EPL-1.0. */
+   printed without it. Arbace's own. */
 /* c2r-switch: C2R_LEAVE */
 /* c2r-refused: an alignment of 16 inside a packed struct */
 /* c2r-left: twice again */

@@ -1,5 +1,5 @@
 /* The harness of object-section-place.c: the section walked, whether each entry's neighbours are gcc's, whichever way it is written.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 extern int printf(const char *, ...);
 extern int ids(void);
 typedef unsigned long pair __attribute__((vector_size(16)));

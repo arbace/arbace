@@ -1,4 +1,4 @@
-/* The header of three units (depot.c, clerk.c, tally.c), for the shared crate (doc/core/KERNEL-IDIOM-SURVEY.md §10). Arbace's own, EPL-1.0. */
+/* The header of three units (depot.c, clerk.c, tally.c), for the shared crate (doc/core/KERNEL-IDIOM-SURVEY.md §10). Arbace's own. */
 #ifndef SHELF_H
 #define SHELF_H
 #ifndef LANES

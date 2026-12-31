@@ -1,7 +1,7 @@
 /* K3 (doc/core/SPEC.md §15.34): the names in a file-scope asm's text. An internal function or object of the unit is named by its Rust
    symbol; a word that only looks like one is no name: a mnemonic after a prefix, a type after `@`, a macro's
    argument, a comment's word. Each such word here is an internal function's or object's name too. Its harness walks the section and
-   calls the routine. Arbace's own, EPL-1.0. */
+   calls the routine. Arbace's own. */
 /* c2r-mutant: fasm-words */
 /* c2r-text: sym */
 static __attribute__((used)) int movsb(int v) { return v + 1; }

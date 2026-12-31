@@ -1,4 +1,4 @@
-/* object-variadic-hook.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-variadic-hook.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdarg.h>
 #include <stdio.h>
 typedef int (*proclaim)(void *, const char *, va_list);

@@ -1,4 +1,4 @@
-/* object-vec-convert.c's harness. Arbace's own, EPL-1.0. */
+/* object-vec-convert.c's harness. Arbace's own. */
 int printf(const char *, ...);
 #define V(t, n) __attribute__((__vector_size__((n) * sizeof(t)))) t
 typedef V(int, 4) ints;

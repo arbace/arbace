@@ -1,6 +1,6 @@
 /* calls from a statement printed as Rust's asm! (doc/core/SPEC.md §15.32): a routine that keeps its registers, one of a family by an operand's
    size, one with a result in each of two fixed registers, a function through a pointer in memory.
-   Judged against gcc's object of this file, linked with object-asm-call.main.c. Arbace's own, EPL-1.0. */
+   Judged against gcc's object of this file, linked with object-asm-call.main.c. Arbace's own. */
 /* c2r-text: call twice_4 */
 /* c2r-text: out("r11") _ */
 /* c2r-no-text: c2r_asm_ */

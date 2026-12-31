@@ -241,7 +241,7 @@ each with its rule left out as the control, `ARBACE_ORC_FAULT`). Each of these g
 | the cell of the caller's frame pointer popped into another register, freed or written over | named no more; refused where the pointer is in no register either |
 | a register that kept the stack pointer, changed by `vmcall`, `rdpkru`, `int`, `movabs` | not believed |
 | code of no function that two functions come to with other registers | both followed |
-| a jump through a table of label addresses in `.data.rel.ro.c_jump_table`, where the kernel puts a C unit's own (`goto *`; `orc-labels.s`, gcc's text of our C); it was refused, as a jump out with a frame on the stack | followed |
+| a jump through a table of label addresses in `.data.rel.ro.c_jump_table`, where the kernel puts a C unit's own (`goto *`; `orc-labels.s`, gcc's text of our C); it was refused, as a jump out with a frame on the stack | followed; other constants' addresses between the table's and the jump, a string's, are gone past, as the kernel's tool does (lm-goto-1231) |
 | code of a function no path comes to (warning 2): behind a jump table of distances, a `.cold` part without its function | said on stderr, a sentence an object |
 
 What the tool answers to 66 such texts (2026-12-26): 23 as ours. Where ours refuses, the tool stops with an error for 15 and warns for 15; the other 5 it takes. It does not follow `xbegin`'s target, and says so as code no path reaches. None of our rules was
@@ -365,7 +365,7 @@ tables, exception tables, annotations) with what is known of the stack; "the wal
 | `--uaccess` (made, section 7a) | a call, or a return, while the processor may touch user memory (between `stac` and `clac`) | all | the walk with one more bit of state, set and cleared by two instructions and by the alternatives that hold them; the list of functions that may be called so, which stands in the tool's code alone and would have to be asked of it by name, as the 44 names of section 6.1 were |
 | `--retpoline` | an indirect call or jump that goes through no thunk | Alpine | no walk: each indirect branch of the code but the annotated ones. The least of all |
 | `--rethunk` | a bare `ret` | Alpine | the same for `ret` |
-| `--ibt` | an address taken of a place that is no `endbr64` | Alpine | the places whose address is taken are known (`ibt-seal`'s second half); the exceptions to be asked |
+| `--ibt` | an address taken of a place that is no `endbr64` | Alpine | built with `--refuse-bare` (below); the places whose address is taken are `ibt-seal`'s, the exceptions were asked |
 | `--orc`, `--stackval` | other stacks at a join, a return with a frame, code nothing reaches, a function that runs into the next | `--orc`: Alpine, B3, B4 | with `--orc` most are made: ours refuses the object by name (section 6.1). Not said: an instruction nothing reaches. Frame pointers (`--stackval`): one rule at each call |
 | `--noabs` | an absolute address in the code that runs before the kernel has its place | all, on two objects | no walk: the types of the relocations in those objects |
 | `--noinstr` (made, section 7a) | a call out of code that must not be instrumented into code that may be | none | the walk with a depth counted by two annotations; the sections' names; what it says of a call through a pointer, to be asked |
@@ -379,3 +379,9 @@ nobody else reports; `--uaccess` and `--noinstr` were made since, for the Rust u
 **Built, off until that is ruled:** `--refuse-bare` (`bin/repr-asm objtool`; `ARBACE_OBJTOOL_REFUSE_BARE=1` in the tool's place). With `--retpoline` an object is refused by the place of the first indirect call or jump that goes through no thunk, with `--rethunk` by that of the first bare
 return. The tool was asked which it means: near returns, near indirect calls and jumps, a far call, in any section of code, but not a far jump or return; not one annotated as safe (2); none in `.init*`, unless of a module. It warns and goes on; ours refuses. `test/asm/objtool-refused/bare-call.s`,
 `bare-return.s`, `bare-init.s`, each taken without the rule. Alpine's 2,284 units of `vmlinux`, each alone: none refused, as the build's log has no such warning. 13 minutes, 2.07 GB at most.
+
+**With `--ibt --link --refuse-bare`** (guard-ways-1231, 2026-12-31) an object is refused by the first address it takes of a place in its code where no `endbr64` stands, by an instruction or by its data: a call by it stops the
+machine on a processor that checks the marks, and none here does. Asked of the tool, some 90 places in texts of our own: it says nothing of a call or jump itself, of a call through memory, of a place annotated as having no
+mark (1), of a function's own places and those of its `.cold` part, of a place that is no instruction's beginning (`runtime_ptr_NAME` names the number within one) or behind the last, and of the tables `not-taken` lists and
+`.debug*`, `.discard*`. It warns once a function; ours names the first. `test/asm/objtool-refused/unmarked.s`, `unmarked-code.s`, `unmarked-own.s`. 14 objects of Alpine's build by gcc, among them `fork`, `slub`, `verifier`, `entry_64`: none
+refused, and none warned of. Not run over the others nor over `vmlinux.o`. The same questions showed that the tool seals a function that only `_error_injection_whitelist` names, where ours left it unsealed: cured (`injected.s`).

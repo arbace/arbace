@@ -3,7 +3,7 @@
    in another, through an inline function, in a function whose address alone is taken; the frame's address likewise. Not so, and gcc's object agrees:
    one of 300 bytes of objects, one called twice that is too large to inline twice, one never inlined, one whose caller is inlined in two places.
    Judged by core-kernel c2r-objects-judge against gcc's object of this file, linked with object-retaddr-once.main.c.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-mutant: ra-once */
 extern void note(void *from);
 extern long work(long);

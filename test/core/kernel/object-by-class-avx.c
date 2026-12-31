@@ -1,5 +1,5 @@
 /* A vector of 32 bytes where a function of the unit is given AVX: gcc passes it in a ymm register, rustc c2r's structure of it on the stack; without AVX both on the
-   stack (object-by-class-same.c; doc/core/SPEC.md §15.67). Arbace's own, EPL-1.0. */
+   stack (object-by-class-same.c; doc/core/SPEC.md §15.67). Arbace's own. */
 /* c2r-refused: the function wide, a vector by value that gcc passes in registers of sse and sseup and sseup and sseup, rustc on the stack */
 /* c2r-refused: the function held, a struct by value that gcc passes in registers of sse and sseup */
 /* c2r-refused: the function made, a vector by value */

@@ -1,6 +1,6 @@
 /* kernel-survey-1-1226 (doc/core/SPEC.md §15.58): what follows a labelled block that ends in a break out of itself is reached: a switch
    whose arms fall into each other and whose last one does nothing, as the last statement of a way back and of a state.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-mutant: ends-label */
 extern int step(int what);
 /* the switch holds the way back, and code follows it */

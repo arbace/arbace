@@ -1,7 +1,7 @@
 /* A table whose size the text says only further down: declared with `[]`, used, then defined with its elements. The type in sight has no size, and what the unit asks of the object, whether it is aligned less than its type, goes by the elements'.
    The peals of a bell tower: a change is a bell and its beats; the ringer asks for one by its number, for the first or for the end of the peal. Each table is used before its definition and after it, in functions and in other
    objects' initializers, and in a sizeof after it. Beside the peal: a table that is only read, one that functions write, one aligned over its elements, one that other units see, a structure with an array of no size at its end, and pointers to an array of no size and to one of three, given the
-   whole table's address on both sides of its definition: returned, handed on, compared and in an initializer. Before the definition that address has the type in sight, so the text casts it (late-address). Judged with a64-unsized-own.main.c. Arbace's own, EPL-1.0. */
+   whole table's address on both sides of its definition: returned, handed on, compared and in an initializer. Before the definition that address has the type in sight, so the text casts it (late-address). Judged with a64-unsized-own.main.c. Arbace's own. */
 /* c2r-flags: -O2 */
 /* c2r-text: static mut peal: [change; 3] = [ */
 /* c2r-text: (&raw mut peal as *mut change).wrapping_add(n as usize) */

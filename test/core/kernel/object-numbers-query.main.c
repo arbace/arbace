@@ -1,4 +1,4 @@
-/* object-numbers-query.c's harness: what each gives, and what it told. Arbace's own, EPL-1.0. */
+/* object-numbers-query.c's harness: what each gives, and what it told. Arbace's own. */
 #include <stdio.h>
 static int told;
 void tell(int n) { told += n; }

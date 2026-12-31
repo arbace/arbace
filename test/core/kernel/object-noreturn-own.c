@@ -1,7 +1,7 @@
 /* A noreturn function that ends in a call of one of the unit's own: `-> !` too, as of an extern one, wherever the other stands (doc/core/SPEC.md,
    831-D6). Not one that ends in a call of a function whose own end is reached, nor in a `do { } while (0)`, nor two that end in each other:
    without `-> !`, as before.
-   Judged against gcc's object of this file (object-noreturn-own.main.c). Arbace's own, EPL-1.0. */
+   Judged against gcc's object of this file (object-noreturn-own.main.c). Arbace's own. */
 /* c2r-text: fn last(mut a: i32) -> ! */
 /* c2r-text: fn over(a: i32) -> ! */
 /* c2r-text: fn ways(a: i32, b: i32) -> ! */

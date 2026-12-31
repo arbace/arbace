@@ -1,7 +1,7 @@
 /* A scalar local declared where it gets its first value (doc/core/SPEC.md §15.48, rule 5); and where the declaration stays: read or written in
    a branch or a loop before, its address taken, its own value in the first one, a name of an inner block, a goto over it, a structure.
    Judged by core-kernel c2r-objects-judge against gcc's object of this file, linked with object-plain-late.main.c.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-mutant: plain-late */
 /* c2r-mutant: plain-asm */
 /* c2r-text: let total: i32 = */

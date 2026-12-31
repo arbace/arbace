@@ -245,7 +245,7 @@ func cf2(t *ci.Thread, args []ci.Arg) ci.Arg {
 	M.Fill(uint64(t1), 0, 16)
 	t2 = int64(int32(i1))
 	M.Store32(uint64(base+0), uint32(t2))
-	_ = ci.BitStore(M, "u32", uint64(base+0+ci.K(1)*4), int64(uint32(ci.K(5))), 0, 3, false)
+	_ = ci.BitStore(M, "u8", uint64(base+0+ci.K(1)*4), int64(uint32(ci.K(5))), 0, 3, false)
 	u4 = float64(crt.FDiv(float64(i1), math.Float64frombits(4616189618054758400)))
 	M.StoreF64(uint64(base+0+ci.K(1)*8), u4)
 	t5 = base + 0

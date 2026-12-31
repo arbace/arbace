@@ -1,5 +1,5 @@
 /* GNU's union of no member, which Rust has not (a structure of no field), and its array of no element never written, read past its end
-   by a loop that does not run: no `&raw mut` of a static that is not mut (doc/core/SPEC.md §15.67). Arbace's own, EPL-1.0. */
+   by a loop that does not run: no `&raw mut` of a static that is not mut (doc/core/SPEC.md §15.67). Arbace's own. */
 /* c2r-mutant: union-none */
 union none { };
 struct holds { union none n; int a; };

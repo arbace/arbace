@@ -6,7 +6,7 @@
    an array of unsigned long long, 8-aligned by its type, where it was a char array `aligned(16)`: since K3-S7 a static aligned
    over its type was not yet at item 480 (K3-D21 prints it since), and the bump allocator needs no more than 8 here.
    c2r-run: equal
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 #include <stddef.h>
 static unsigned long long pool[512];

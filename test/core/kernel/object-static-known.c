@@ -1,5 +1,5 @@
 /* A block's static made of the numbers of others that nobody writes, `static const`, which gcc takes for constants (doc/core/SPEC.md §15.3): through arithmetic, a conversion and a third one; one that is read and written is as long as
-   the program runs. Judged with object-static-known.main.c. Arbace's own, EPL-1.0. */
+   the program runs. Judged with object-static-known.main.c. Arbace's own. */
 /* c2r-printed: tiles rounds narrow */
 /* c2r-mutant: static-known */
 /* c2r-mutant-refused: a block-scope static's initializer not constant */

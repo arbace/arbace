@@ -1,6 +1,6 @@
 /* An inline function that asks whether its number is a constant and only then gives a statement the address the number chooses (doc/core/SPEC.md §15.34, item 8). A call whose number is no
    constant has a copy of its own, in which the question's answer is 0 and what stands behind it is no code; the copies of the calls with a number are as they were. A bakery whose ovens
-   count their loaves; the ledger has a row for each statement that names an oven. Arbace's own, EPL-1.0. */
+   count their loaves; the ledger has a row for each statement that names an oven. Arbace's own. */
 /* c2r-text: fn c2r_key_batch__2( */
 /* c2r-text: fn c2r_key_batch__any( */
 /* c2r-text: fn c2r_key_bake__any( */

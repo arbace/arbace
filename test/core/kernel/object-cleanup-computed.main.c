@@ -1,4 +1,4 @@
-/* object-cleanup-computed.c's harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-cleanup-computed.c's harness (core-kernel c2r-objects-judge). Arbace's own. */
 extern int printf(const char *, ...);
 int calls;
 int way(int x);

@@ -1,4 +1,4 @@
-/* object-sites-text.c's harness: which way each function goes. Arbace's own, EPL-1.0. */
+/* object-sites-text.c's harness: which way each function goes. Arbace's own. */
 #include <stdio.h>
 int straight(void), either(int), chosen(int), broken(int), by_way(void), own(void), known(void);
 int main(void)

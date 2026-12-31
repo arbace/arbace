@@ -2,7 +2,7 @@
    `grams` counts, a letter's weight by its sheets: the text comes nowhere that gcc doesn't come by the question, so gcc's acceptance settles the call. `ask_of` is `static inline`: by its own body the call of `past` in `need` would be made, but gcc 15.2 has inlined
    it into `asks`, where the number is known, and the object holds no body of it. `slip` has no such ground: the text answers 0 of a number that gcc counts out of a loop and would come to its place, past the return, so it stays refused. `lid` stands under a condition with an
    assertion of its own in it, whose question changes nothing of the condition's value. `bits` asks of what a builtin counts of a number.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-flags: -O2 */
 /* c2r-gcc-object: a64-accepted-alike.o */
 /* c2r-accepted: postage past left letter - */

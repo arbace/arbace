@@ -1,4 +1,4 @@
-/* object-signbit.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-signbit.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 int of_constants(void), of_value(float), of_local(void);
 int main(void)

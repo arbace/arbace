@@ -1,4 +1,4 @@
-/* The harness of object-reach.c. Arbace's own, EPL-1.0. */
+/* The harness of object-reach.c. Arbace's own. */
 #include <stdio.h>
 extern int total, calls;
 int apply(int, int), three(void), reach_entry(int), plain(int), other_plain(int);

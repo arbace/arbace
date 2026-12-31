@@ -1,5 +1,5 @@
 /* The harness of c2r-tu-fnptr.c (queue 828's fix round): defines what the TU's initializers name, reads the TU's objects.
-   Expected: `110 5 5 5`, then `112 102`. Arbace's own, EPL-1.0. */
+   Expected: `110 5 5 5`, then `112 102`. Arbace's own. */
 #include <stdio.h>
 int h_val = 5;
 int h_fn(int x) { return x + 100; }

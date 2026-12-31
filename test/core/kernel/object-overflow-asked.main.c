@@ -1,4 +1,4 @@
-/* object-overflow-asked.c's harness. Arbace's own, EPL-1.0. */
+/* object-overflow-asked.c's harness. Arbace's own. */
 int printf(const char *, ...);
 int asks;
 int fits_byte(long, int), fits_word(unsigned long, unsigned long), fits_parts(long, long), fits_wide(long, unsigned long), asked(int), named(long, long);

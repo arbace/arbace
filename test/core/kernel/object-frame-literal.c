@@ -1,7 +1,7 @@
 /* kstack-1227 (doc/core/SPEC.md §15.88): a literal of constants with an array in it, of null pointers, of structures or of a number that is not
    zero, is a constant of the Rust: rustc at opt-level s makes such an array in memory of its own by a loop and copies it, so the frame would hold it
    twice. The bounds below are the object's size with a little; what is no constant (an argument, an address) stays outside. A post's vans, sheds and
-   seals. Arbace's own, EPL-1.0. */
+   seals. Arbace's own. */
 /* c2r-flags: -ftrivial-auto-var-init=zero -fzero-init-padding-bits=all */
 /* c2r-text: #![no_builtins] */
 /* c2r-opt: s */

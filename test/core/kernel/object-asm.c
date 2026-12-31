@@ -5,7 +5,7 @@
    with attribute error) beside a statement; an operand declared by typeof of another; a macro's local within its own expansion; a
    statement expression ending in another; GNU's __typeof_unqual__ before C23; a
    count by its operand's size, its other cases dead. Judged against gcc's object of this file, linked with object-asm.main.c.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-asm: shim */
 /* c2r-text: c2r_stmt_ */
 /* c2r-text: _bits(v) */

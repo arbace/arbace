@@ -2,7 +2,7 @@
    open for c2r, `two` decides it. In each of the others the conditions around the call leave one number, 9, by a range or by bits: gcc 15.2 knows it at -O1, -O2 and -Os, keeps the call of
    `past` there and refuses the unit, "inlined from" each of the six by name (asked). c2r's own __builtin_constant_p of such a number is 0. So each is left to C by its name, never printed without
    the call and without a word: a printed one is what this fixture is to catch. The mutant names none, neither the one that
-   leaves it open nor those that gcc may come by. Arbace's own, EPL-1.0. */
+   leaves it open nor those that gcc may come by. Arbace's own. */
 /* c2r-refused: stored: an assertion */
 /* c2r-refused: band: an assertion */
 /* c2r-refused: between: an assertion */

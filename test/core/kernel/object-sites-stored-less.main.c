@@ -1,4 +1,4 @@
-/* Beside object-sites-stored-less.c. Arbace's own, EPL-1.0. */
+/* Beside object-sites-stored-less.c. Arbace's own. */
 typedef unsigned long size;
 int printf(const char *, ...);
 struct lamp { int nights; char *oil, *wick; };

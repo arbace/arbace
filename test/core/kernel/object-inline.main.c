@@ -1,4 +1,4 @@
-/* object-inline.c's second unit and hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-inline.c's second unit and hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 /* the definitions of what the other unit defines only inline */
 unsigned long flags_now(void) { return 77; }

@@ -1,6 +1,6 @@
 /* What the C shim holds of a unit whose functions are all in Rust (doc/core/SPEC.md §15.38): asm statements that no rule covers, here for a structure in the register `a` names, and a static whose section Rust would name otherwise.
    The unit isn't whole, and its line and its table name them: many of one reason by their number and four names. A post office's scales. Judged against gcc's object of this
-   file, linked with object-statements-told.main.c. Arbace's own, EPL-1.0. */
+   file, linked with object-statements-told.main.c. Arbace's own. */
 /* c2r-told: ok, all functions in Rust; in C: the static drawer: the section "own,\"aw\",@progbits #", whose name the assembler reads as more than a name, 6 statements in light, heavy, tall, wide and 1 more: the operand p of constraint a, its type in no general register (a structure or union: under another letter than r) */
 /* c2r-in-c: static drawer, statement light, statement heavy, statement tall, statement wide, statement both, statement both */
 /* c2r-statics: drawer */

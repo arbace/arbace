@@ -1,4 +1,4 @@
-/* object-sites-given.c's harness. Arbace's own, EPL-1.0. */
+/* object-sites-given.c's harness. Arbace's own. */
 int printf(const char *, ...);
 /* the crate is told its mass first, and then what stands on it */
 struct crate { int mass; char mark[16]; char port[6]; int seal; };

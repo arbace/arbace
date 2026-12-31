@@ -1,4 +1,4 @@
-// Guarded functions as LLVM writes them for AArch64, the two halves of a read apart. Our own, for guard-check (EPL-1.0).
+// Guarded functions as LLVM writes them for AArch64, the two halves of a read apart. Our own, for guard-check.
 	.text
 	.globl one
 	.type one, %function

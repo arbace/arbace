@@ -3,7 +3,7 @@
    `$1` was a flattened statement's own state too, two arms of one `match` (it looped for ever). Then what the dispatch tier
    hoists: a second `match` was `r#match_1`, the identifier of C's match_1 (686 for 1844), a second `x` the function x_1; its state
    against a file-scope `st`, and main's parameters against a file-scope `_argc`. A vector helper's `a` and `i` against two objects.
-   Controls part-prefix, own-label, own-suffix. Arbace's own, EPL-1.0.
+   Controls part-prefix, own-label, own-suffix. Arbace's own.
    c2r-run: equal */
 #include <stdio.h>
 

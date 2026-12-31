@@ -1,4 +1,4 @@
-/* GNU's nested functions: of no external linkage, as gcc's, so two units may each have an `add` (doc/core/SPEC.md §15.67). Arbace's own, EPL-1.0. */
+/* GNU's nested functions: of no external linkage, as gcc's, so two units may each have an `add` (doc/core/SPEC.md §15.67). Arbace's own. */
 /* c2r-mutant: nested-global */
 /* c2r-text: extern "C" fn twice */
 int sum(int x)

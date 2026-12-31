@@ -1,6 +1,6 @@
 /* What C evaluates in a type's name: the sizes of a cast's, a compound literal's and a va_arg's variably modified type, each time and before the
    operation, and a _Float32 through `...`, which no promotion makes a double (doc/core/SPEC.md §15.72).
-   Judged against gcc's object of this file, linked with object-type-sizes.main.c. Arbace's own, EPL-1.0. */
+   Judged against gcc's object of this file, linked with object-type-sizes.main.c. Arbace's own. */
 /* c2r-mutant: type-sizes */
 /* c2r-mutant: va-float32 */
 typedef __builtin_va_list list;

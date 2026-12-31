@@ -1,6 +1,6 @@
 /* An address that a local holds, as an asm statement's operand, where gcc's object is asked for the statement's row (doc/core/SPEC.md §15.34, item 8): the row is of the object the local's address is made of. A library's shelves:
    a stamp for a book lent, which names a slot of its shelf. The desk isn't inline and each call gives it the same shelf: gcc 15.2 makes a clone for that, with the row, and the calls and the desk stay in C. `count` lends of any
-   shelf; the object has no row of it, so it is Rust's. For aarch64; Arbace's own, EPL-1.0. */
+   shelf; the object has no row of it, so it is Rust's. For aarch64; Arbace's own. */
 /* c2r-flags: -O2 -fno-pie */
 /* c2r-gcc-object: a64-key-held.o */
 /* c2r-left: morning gcc's object has a row of shelves in desk, which may be this call's */

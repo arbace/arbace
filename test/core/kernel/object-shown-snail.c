@@ -1,5 +1,5 @@
 /* A snail puts out two horns if the compiler knows how far away the finger is, and else one: the horns are counted as the size of an array type whose length hangs on `__builtin_constant_p`. The finger in pick_it_up is a constant, so once horns is taken in there are two, and the function with the attribute `warning` is called; gcc says its text while compiling and has the call in the object, at -O1, -O2 and -Os. crawl has nothing to do with it.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-flags: -O2 -fno-strict-overflow */
 /* c2r-switch: C2R_LEAVE */
 /* c2r-refused: horns: an array's length that hangs on __builtin_constant_p where C's front end has no answer */

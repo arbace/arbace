@@ -1,4 +1,4 @@
-/* a64-lr-kept.c's harness, plain C; a64-lr-kept.out is gcc 15.2.0's. Arbace's own, EPL-1.0. */
+/* a64-lr-kept.c's harness, plain C; a64-lr-kept.out is gcc 15.2.0's. Arbace's own. */
 #include <stdio.h>
 unsigned long fares(const unsigned long *, unsigned long), post(unsigned long); void tide(unsigned long *);
 int main(void)

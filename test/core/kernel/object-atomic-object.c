@@ -1,6 +1,6 @@
 /* c-volatile-1222 (doc/core/SPEC.md §12.11, §15.77): each access of an _Atomic object is one sequentially consistent operation (C23
    6.2.6.1, 6.5.17.3); it was printed as a plain access at first, then refused by name. The atomic builtins on such an object are the same
-   operations. Arbace's own, EPL-1.0. */
+   operations. Arbace's own. */
 /* c2r-mutant: atomic-plain */
 /* c2r-text: atomic::AtomicI32 */
 /* c2r-text: atomic::AtomicI64 */

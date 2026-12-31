@@ -1,5 +1,5 @@
 /* Carriage returns in an asm text (doc/core/SPEC.md §15.32): beside a line's end they are nothing, to gas and to LLVM's assembler. One within a line is a blank to the first alone, and stays the C shim's, as
-   every other control character does, in a comment too. So does a text with a directive that gas alone knows, `.sect`. A clerk's typewriter. Judged against gcc's object of this file, linked with object-asm-return.main.c. Arbace's own, EPL-1.0. */
+   every other control character does, in a comment too. So does a text with a directive that gas alone knows, `.sect`. A clerk's typewriter. Judged against gcc's object of this file, linked with object-asm-return.main.c. Arbace's own. */
 /* c2r-text: core::arch::asm!("incq typed(%rip)", options( */
 /* c2r-text: "shlq $3, {o0:r}", "addq $5, {o0:r}" */
 /* c2r-in-c: function split, function carriage, function bell, function wide, function ribbon */

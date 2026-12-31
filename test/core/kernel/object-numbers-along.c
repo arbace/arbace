@@ -1,5 +1,5 @@
 /* What the condition above a call says goes into the function called (doc/core/SPEC.md §15.55): the jug is above the cup at the one call there is, so __builtin_constant_p of that comparison is 1 for gcc 15.2,
-   which keeps the call (-O1, -O2, -Os). The mutant hands over the numbers without the condition and leaves the call out without a word. Arbace's own, EPL-1.0. */
+   which keeps the call (-O1, -O2, -Os). The mutant hands over the numbers without the condition and leaves the call out without a word. Arbace's own. */
 /* c2r-flags: -fno-strict-overflow */
 /* c2r-refused: spill: an assertion c2r cannot decide */
 /* c2r-gcc-refuses: call to 'past' declared with attribute error: past the end */

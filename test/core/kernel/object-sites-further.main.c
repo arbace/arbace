@@ -1,4 +1,4 @@
-/* object-sites-further.c's harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-sites-further.c's harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 struct locker { long number; short hooks[6]; char note[28]; };
 struct corridor { int doors; const struct locker *at[3]; };

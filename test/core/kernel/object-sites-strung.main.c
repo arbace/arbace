@@ -1,4 +1,4 @@
-/* object-sites-strung.c's harness (core-kernel c2r-objects-judge): the fixture is refused by gcc and by c2r, so it says who calls and never runs. Arbace's own, EPL-1.0. */
+/* object-sites-strung.c's harness (core-kernel c2r-objects-judge): the fixture is refused by gcc and by c2r, so it says who calls and never runs. Arbace's own. */
 #include <stdio.h>
 struct shelf { int id, room; };
 char *step(char *a, const char *b, int n) { return n % 2 ? a : (char *)b; }

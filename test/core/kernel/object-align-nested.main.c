@@ -1,5 +1,5 @@
 /* object-align-nested.c's harness. The clocks of the long shelf stand 48 marks past a bracket by this: `bookend`, 48 bytes at a multiple of 64, is in their section, and this file is linked first, so they all follow it, each three times 64 bytes long and at a multiple of 8. (48 and no odder number, for gcc on x86-64 copies a whole object of such a type by instructions that stop at an address which is no multiple of 16.)
-   Each line has, for the clock that was used and for the one it was copied to, how many bytes of its members differ from what this file says they must be, and how far past a bracket it stands, as the unit says and, in brackets, as reckoned here. Arbace's own, EPL-1.0. */
+   Each line has, for the clock that was used and for the one it was copied to, how many bytes of its members differ from what this file says they must be, and how far past a bracket it stands, as the unit says and, in brackets, as reckoned here. Arbace's own. */
 #include <stdio.h>
 struct movement { long ticks; int teeth; unsigned char engraved[20]; } __attribute__((__aligned__(64)));
 struct clock { short hour, minute; int chimes; struct movement works; unsigned char maker[10]; };

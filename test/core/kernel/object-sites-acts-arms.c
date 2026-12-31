@@ -1,5 +1,5 @@
 /* A question in the middle of three conditions, and in the one before the last of `||` (doc/core/SPEC.md §15.55): what stands behind it, a store, hangs on its answer as if it came second. gcc 15.2 knows the number, so it never stores; the Rust, whose answer
-   may be 0, would. Both are left to C by name. Under the mutant, which looks at the first condition alone, both are printed. Arbace's own, EPL-1.0. */
+   may be 0, would. Both are left to C by name. Under the mutant, which looks at the first condition alone, both are printed. Arbace's own. */
 /* c2r-refused: middle: an assertion c2r cannot decide: the condition of the call of past does something by an answer of __builtin_constant_p or an object's size */
 /* c2r-refused: either: an assertion c2r cannot decide: the condition of the call of past does something by an answer of __builtin_constant_p or an object's size */
 /* c2r-mutant: text-arms */

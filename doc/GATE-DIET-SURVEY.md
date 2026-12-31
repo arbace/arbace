@@ -1646,3 +1646,53 @@ evidence; no test changed:
 After: rotation-controls, lanes, costs, crops, rotation, chain-needs, subsume, weekly and plan-logic tests pass; `bin/gate-subsets
 --check` "the subsets of all are the rule's"; crops-score `--judge --strict` 0 problems; claude-md; `bin/gate --plan` (58 steps)
 and `--nightly --plan` (554 checks, 10 covered).
+
+## As built: builds beside the checks, parts of the tools left out (branch `gate-speed`, from `next-build-0101` `1f1bdb7c7a`, 2026-12-31)
+
+**What was seen.** On 2026-12-31 the ordinary gate ran two builds one after the other for 27 minutes (cpp-ppref 16m33, pyi-aot-runtime
+10m40) before any check, with 50 GiB of memory idle and 98 checks waiting. Two causes, each cured by itself:
+
+1. bin/gate ran every light build in the foreground and planned a second time after the last. Builds that need nothing and whose hosts no
+   check's key waits for now run beside the essential checks (`bgb`), each on a runner of its own, first in the memory lane; a check
+   that needs one waits for it alone (`:needs`, `need_wait`), and a failed one fails what needs it and the gate, not the other checks.
+   The clean run stays serial.
+2. The admission took 1.1 x the largest peak of all time: diffcheck, java-compiled and suite-aot-essential ran at 55.5, 57.5 and 49 GiB by
+   peaks of November, from before j2g's limit of 36 GiB (2026-12-10); since then they reached 39.9, 36.5 and 31.0. So each waited for an
+   empty host, and what stood behind it waited too. The planner now passes over the peaks dated before the step's change in
+   test/gate/mem-since.edn, as the check of the declarations did already; a peak after it still counts. suite-aot-essential declares
+   41 GiB (32 before), so that j2g keeps the 36 GiB that it runs with today.
+
+The planner's simulation of that day's gate, 57.5 GiB free, no step's declaration ever above what is free: 2:16 before, 1:59 with (1), 1:35 with both.
+
+**Parts of `:tools` left out.** `:tools` is all of arbace/, so a line in arbace/jvm/ ran 29 essential checks again that never load it. The
+groups `:less-attach`, `:less-js`, `:less-jvm`, `:less-kernel` and `:less-wasm`, written after `:tools`, take one part out of a step's
+key; what the step declares itself stays. test/gate/left_out.ae guards them at every plan, whose result is a refusal (exit 1, nothing
+run) when the step's audited run read a file of the part, when the code of anything that run read names it (through every file named
+in turn, declared or not; comments and docstrings don't count, strings do), or when a script or a test in the step's key says it. So
+the declaration can't grow stale in silence: the `require` that would make it wrong refuses the plan. It costs a plan about 7 seconds.
+A plan with no table of audited runs (some of the gate's own tests) leaves nothing out.
+The clean run's audit judges the reads as before.
+
+**The executables' key** leaves out `bin/lib/attach/*` and `bin/lib/kernel-*` (bin/lib/version.bash, `arbace_crop_paths`): scripts run by
+hand and by the attach checks, which declare them. 76,685 reads of the clean run's build named none of them.
+
+**Shown.** test/gate/left-out-test.bash (each reason to refuse planted, and what is no reason), a case each in admit-test, needs-wait-test,
+lanes-test and gate-key-crops-test. The audit (test/gate/audit.ae) asked of the 29 steps, by the paths that the clean run of `3c9a9ea710`
+recorded: the same verdicts with the old and the new declarations; with a read of arbace/jvm/b2j.ae planted in each, all 29 are told as undeclared.
+
+**Not ruled** (DECISIONS taken here, open to the user): a failed build beside the checks lets the other checks finish (GSP1); the guard refuses the
+plan rather than widening the key by itself (GSP2); suite-aot-essential's 41 GiB (GSP3).
+
+**Left.** arbace/c/repl.ae names arbace.attach, which alone keeps all five parts in the keys of oi, hsi, rust-front, ocaml-read, pyi-aot, python-read and
+llvm. About 28 essential steps, most of them the core's samples, have no audited run in test/gate/loads.edn and so key all of `:tools`: the next clean run's
+evidence would let them narrow. A crop's own fragment is a file of its steps' keys although the key holds the step's own text: one
+edited step runs its neighbours again.
+
+**The disk** (the same day: the gate's steps waited 16 minutes for GD4's 25 GiB). Go's build cache grew from 5.8 to 14 GiB while the
+gate built its three programs, suite-aot-essential's, diffcheck's and java-compiled's, and is never trimmed under a running build. Each now
+builds with a cache of its own (bin/lib/gocache.bash, `gocache_apart`): the shared one's outputs as hard links and its index files as
+copies, removed when the build ends. What the shared cache has is found; what only that program needs never enters it, at the price
+that a program built again compiles its own packages again. diffcheck removes the module trees that its program was made from, as the other two did.
+
+**arbace/c/repl.ae** keeps its name of the attach layer: it is resolved only when a header is read already, and the guard must see it. Without it
+seven essential steps could leave out the five parts, but of their passes in the store one rerun, of 4 minutes, had changed nothing else.

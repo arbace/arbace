@@ -1,5 +1,5 @@
 /* A row that no question wrote, in the very section and of the very look: two words, the address of a slot and a place in the code. The arm for a number known by heart would write it by asm; but the three callers have three numbers, gcc keeps one copy of sort_letters and takes the arm for a number from the wall. The one row that's in .sorting_frame is a static array of the function's own C, put there by its attributes, with a slot's address and that of a label, `&&stamped`. (gcc makes no clone and no second copy of a function whose label's address stands in a static object; if all callers gave one number, it would know it all the same.) So by gcc 15.2 for aarch64 at `-std=gnu11 -ffreestanding -mgeneral-regs-only -O2 -fno-pie`.
-   A post office: letters are sorted into slots, and a pair on the frame says which slot and where. Arbace's own, EPL-1.0. */
+   A post office: letters are sorted into slots, and a pair on the frame says which slot and where. Arbace's own. */
 /* c2r-flags: -O2 -fno-pie */
 /* c2r-gcc-object: a64-row-table.o */
 /* c2r-accepted: sort_letters slots+72 rows-unread .sorting_frame 1/0 */

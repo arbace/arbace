@@ -1,4 +1,4 @@
-/* object-inline-twin.c's harness. Arbace's own, EPL-1.0. */
+/* object-inline-twin.c's harness. Arbace's own. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

@@ -1,4 +1,4 @@
-/* What c2r refuses by name of _Atomic objects and the atomic builtins, a line a reason: each stays met (doc/core/SPEC.md §15.63, §15.77). Arbace's own, EPL-1.0. */
+/* What c2r refuses by name of _Atomic objects and the atomic builtins, a line a reason: each stays met (doc/core/SPEC.md §15.63, §15.77). Arbace's own. */
 /* c2r-refused: of 12 bytes, for which gcc calls libatomic */
 /* c2r-refused: of 16 bytes, for which gcc calls libatomic */
 /* c2r-refused: an access of an _Atomic object of type pad */

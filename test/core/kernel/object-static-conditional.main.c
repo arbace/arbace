@@ -1,5 +1,5 @@
 #include <stdio.h>
-/* the hosted harness of object-static-conditional.c (doc/core/SPEC.md §15.39). Arbace's own, EPL-1.0. */
+/* the hosted harness of object-static-conditional.c (doc/core/SPEC.md §15.39). Arbace's own. */
 struct space { long id; const void *ops; };
 extern struct space none, some;
 const void *ops_of(int);

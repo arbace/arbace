@@ -749,18 +749,23 @@
 (defn- fslots!
   "The float slots of pairs, [XMM SLOT] ..., loaded or stored in the frame, their base read once."
   [dir pairs]
+  (if-let [f (:fslot *exe*)] ; (an object's float slots are slots of its frame: arbace.kernel.native.obj)
+  (doseq [[x slot] pairs] (f dir x slot))
+  (do
   (ins! (list 'movq (R 'rdx) (ctx env-fslots)))
   (doseq [[x slot] pairs]
-    (ins! (if (= dir :ld) (list 'movsd (XM x) (M 'rdx (* 8 slot))) (list 'movsd (M 'rdx (* 8 slot)) (XM x))))))
+    (ins! (if (= dir :ld) (list 'movsd (XM x) (M 'rdx (* 8 slot))) (list 'movsd (M 'rdx (* 8 slot)) (XM x))))))))
 
 (defn- fslot! [dir x slot]
   (if-let [q (fmapped slot)]
   (if (= dir :ld) (fmov-rr! x q) (fmov-rr! q x))
+  (if-let [f (:fslot *exe*)]
+  (f dir x slot)
   (do
   (ins! (list 'movq (R 'rdx) (ctx env-fslots)))
   (if (= dir :ld)
     (ins! (list 'movsd (XM x) (M 'rdx (* 8 slot))))
-    (ins! (list 'movsd (M 'rdx (* 8 slot)) (XM x)))))))
+    (ins! (list 'movsd (M 'rdx (* 8 slot)) (XM x))))))))
 
 (defn- fdone! [v] (when (and (:d v) (:own v)) (frelease! (:d v))))
 
@@ -959,11 +964,11 @@
 ;; Long double is the hardware's x87 (CR12-A13 (c), CR12-P45): each template loads its operands (fldt), runs one operation and
 ;; stores its result, the x87 stack empty and Go's control word in force on every way out (check_x86.go's x87Check: the order of
 ;; the control word's stores and loads, and no other store by RBX into its place). The
-;; context's words 15 and 16 are the templates' memory (x87-cw, x87-data): Go writes them before each entry and the prologue
+;; context's words 15 and 16 are the templates' memory (x87-cw, x87-word): Go writes them before each entry and the prologue
 ;; reads them once, so between they are the code's own (CR12-P46).
 
 (def ^:private x87-cw "The context's offset of the control word as Go keeps it (fnstcw's); the operation's own is 2 bytes after." 120)
-(def ^:private x87-data "The context's offset of the 8 bytes an x87 value passes through to or from a register." 128)
+(def ^:private x87-word "The context's word an x87 value passes through to or from a register: 8 bytes, a place of the frame in a program's object." 16)
 
 (defn- wt [x e]
   (if (and (flat/hole? x) (= '$wt (first x)))
@@ -1316,18 +1321,23 @@
     (release! hp) (release! b)))
 
 (defn- raise-rax!
-  "crt's FFlags or'd with RAX (its address the context's word 27, CR12-P26 (a)); RDX the scratch."
+  "crt's FFlags or'd with RAX (its address the context's word 27, CR12-P26 (a)); RDX the scratch. Nothing in an object, whose flags are the
+  machine's own (:machine-fp)."
   []
+  (when-not (:machine-fp *exe*)
   (ins! (list 'movq (R 'rdx) (ctx env-fflags)))
-  (ins! (list 'orq (M 'rdx 0) (R 'rax))))
+  (ins! (list 'orq (M 'rdx 0) (R 'rax)))))
 
 (defn- x87-round-op!
   "One x87 operation that rounds, (op!) its form, its operands loaded by (load!), under crt's RoundMode: x87's RC field is crt's
   numbering (0 to nearest, 1 down, 2 up, 3 toward zero), so the control word wanted is 0x37f (64 bits, every exception
   masked: Linux's and Go's) with RoundMode at bits 10 and 11. The control word in force being that one, the operation runs
   as it is; else (another mode, or a control word not Linux's) the operation's is set for it and the former put back. The
-  flags cleared before, so that x87-flags! reads this operation's own. trunc, a control: always toward zero."
+  flags cleared before, so that x87-flags! reads this operation's own. trunc, a control: always toward zero. An object's control
+  word is the machine's (:machine-fp): the operation alone."
   [load! op! trunc]
+  (if (:machine-fp *exe*)
+  (do (load!) (op!))
   (let [same (label!) over (label!)]
     (if (or trunc (not *x87-mode*))
       (ins! (list 'movl (R32 'rax) (imm (if trunc 0xf7f 0x37f))))
@@ -1349,7 +1359,7 @@
     (b! over)
     (deflabel! same)
     (op!)
-    (deflabel! over)))
+    (deflabel! over))))
 
 (defn- x87-tiny-before!
   "emit --x87-tiny-before, a control (CR12-P47): FE_UNDERFLOW or'd into RAX, the status word, when a result was rounded up to its
@@ -1421,8 +1431,8 @@
     (when (= h 'crt/WFromUint64)
       (ins! (list 'testq (R r) (R r)))
       (jcc! "s" big))
-    (ins! (list 'movq (M 'rbx x87-data) (R r)))
-    (ins! (list 'fildq (M 'rbx x87-data)))
+    (ins! (list 'movq (ctx x87-word) (R r)))
+    (ins! (list 'fildq (ctx x87-word)))
     (ins! (list 'movq (M b (+ od 8)) (imm 0)))
     (ins! (list 'fstpt (M b od)))
     (b! done)
@@ -1440,8 +1450,8 @@
   flag, read on a NaN alone)."
   [t v kd]
   (let [[x own] (freg! v) b (area!) od (wslot-off kd) nan (label!) done (label!)]
-    (ins! (list 'movsd (M 'rbx x87-data) (XM x)))
-    (ins! (list 'fldl (M 'rbx x87-data)))
+    (ins! (list 'movsd (ctx x87-word) (XM x)))
+    (ins! (list 'fldl (ctx x87-word)))
     (ins! (list 'movq (M b (+ od 8)) (imm 0)))
     (ins! (list 'fstpt (M b od)))
     (wcount! b t kd)
@@ -1451,7 +1461,7 @@
     (deflabel! nan)
     (when-not (:ldext-nan-quiet *abi-mutants*)
       (ins! '(fnclex))
-      (ins! (list 'fldl (M 'rbx x87-data)))
+      (ins! (list 'fldl (ctx x87-word)))
       (ins! '(fstp (reg st)))
       (ins! '(fnstsw (reg ax)))
       (ins! (list 'andl (R32 'rax) (imm 1)))
@@ -1468,20 +1478,20 @@
     (refuse "native" nil "a conversion of " (:name t) " to a " (if (= h '.Float64) "double" "float") " (crt's rounding)"))
   (let [b (area!) oa (wslot-off ka) f64 (= h '.Float64) d (falloc!)]
     (x87-round-op! (fn [] (ins! (list 'fldt (M b oa))))
-                   (fn [] (ins! (if f64 (list 'fstpl (M 'rbx x87-data)) (list 'fstps (M 'rbx x87-data)))))
+                   (fn [] (ins! (if f64 (list 'fstpl (ctx x87-word)) (list 'fstps (ctx x87-word)))))
                    (:ldcvt-trunc *abi-mutants*))
     (ins! '(fnstsw (reg ax)))
     ;; the control's: the smallest normal number of the format, either sign
     (x87-tiny-before!
       (fn [no]
         (if f64
-          (do (ins! (list 'movq (R 'rcx) (M 'rbx x87-data))) (ins! (list 'addq (R 'rcx) (R 'rcx))) (ins! (list 'btcq (R 'rcx) (imm 53)))
+          (do (ins! (list 'movq (R 'rcx) (ctx x87-word))) (ins! (list 'addq (R 'rcx) (R 'rcx))) (ins! (list 'btcq (R 'rcx) (imm 53)))
               (ins! (list 'testq (R 'rcx) (R 'rcx))))
-          (do (ins! (list 'movl (R32 'rcx) (M 'rbx x87-data))) (ins! (list 'addq (R 'rcx) (R 'rcx))) (ins! (list 'btcq (R 'rcx) (imm 24)))
+          (do (ins! (list 'movl (R32 'rcx) (ctx x87-word))) (ins! (list 'addq (R 'rcx) (R 'rcx))) (ins! (list 'btcq (R 'rcx) (imm 24)))
               (ins! (list 'testl (R32 'rcx) (R32 'rcx)))))
         (jcc! "ne" no)))
     (x87-raise! (not (:ldcvt-no-inexact *abi-mutants*)))
-    (ins! (list (if f64 'movsd 'movss) (XM d) (M 'rbx x87-data)))
+    (ins! (list (if f64 'movsd 'movss) (XM d) (ctx x87-word)))
     (release! b)
     ;; :qnan: a NaN made here is quiet, so the float's conversion to a double needs no NaN step
     {:d d :t (if f64 :f64 :f32) :own true :qnan true}))
@@ -1500,11 +1510,11 @@
     (ins! '(fnclex))
     (ins! (list 'fldt (M b oa)))
     (case (long w)
-      64 (do (ins! (list 'fisttpll (M 'rbx x87-data))) (ins! (list 'movq (R d) (M 'rbx x87-data)))
+      64 (do (ins! (list 'fisttpll (ctx x87-word))) (ins! (list 'movq (R d) (ctx x87-word)))
              (mov-imm! 'rax Long/MIN_VALUE) (ins! (list 'cmpq (R d) (R 'rax))))
-      32 (do (ins! (list 'fisttpl (M 'rbx x87-data))) (ins! (list 'movslq (R d) (M 'rbx x87-data)))
+      32 (do (ins! (list 'fisttpl (ctx x87-word))) (ins! (list 'movslq (R d) (ctx x87-word)))
              (ins! (list 'cmpq (R d) (imm -2147483648))))
-      16 (do (ins! (list 'fisttps (M 'rbx x87-data))) (ins! (list 'movswq (R d) (M 'rbx x87-data)))
+      16 (do (ins! (list 'fisttps (ctx x87-word))) (ins! (list 'movswq (R d) (ctx x87-word)))
              (ins! (list 'cmpq (R d) (imm -32768)))))
     (jcc! "ne" done)
     (when (#{"u64" "p"} ty)
@@ -2519,9 +2529,12 @@
     (if *exe* (n/trap! :segv) (exit! (new-exit! :ret op nil)))))
 
 (defn- copy-f! [a b]
+  (if-let [f (:fslot *exe*)]
+  (do (f :ld 'xmm14 a) (f :st 'xmm14 b)) ; (no template's: a value may stand in the others)
+  (do
   (ins! (list 'movq (R 'rdx) (ctx env-fslots)))
   (ins! (list 'movq (R 'rax) (M 'rdx (* 8 a))))
-  (ins! (list 'movq (M 'rdx (* 8 b)) (R 'rax))))
+  (ins! (list 'movq (M 'rdx (* 8 b)) (R 'rax))))))
 
 (defn- copy-w! [oa ob]
   (ins! (list 'movq (R 'rdx) (ctx env-wslots)))
@@ -2769,7 +2782,7 @@
   "amd64's half of the enumeration (arbace.kernel.native.templates/*spec*)."
   {:ctors '#{R R32 R16 R8 XM imm M MX MS ctx wreg ld-dst st-mn ld-mn bin-mn fbin-mn x87-ops symbol jmp-form jcc-form csp
             xchg-mn xadd-mn cmpxchg-mn logic-mn fcmp-mn locked}
-   :sym {'x87-cw [x87-cw] 'x87-data [x87-data]}
+   :sym {'x87-cw [x87-cw] 'x87-word [x87-word]}
    :width-heads '#{st-mn ld-mn wreg ld-dst xchg-mn xadd-mn cmpxchg-mn} :widths tpl-widths :ctl-syms '#{*controls*} :ev tpl-ev :imm-ok? tpl-imm-ok?})
 
 (defn templates

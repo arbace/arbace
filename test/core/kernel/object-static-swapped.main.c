@@ -1,4 +1,4 @@
-/* object-static-swapped.c's harness. Arbace's own, EPL-1.0. */
+/* object-static-swapped.c's harness. Arbace's own. */
 #include <stdio.h>
 int noon(unsigned); unsigned long shadow(unsigned long, int); long struck(int);
 int main(void) {

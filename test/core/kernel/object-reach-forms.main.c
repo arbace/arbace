@@ -1,4 +1,4 @@
-/* object-reach-forms.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-reach-forms.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 extern struct pair { int a, b; } first_pair;
 extern enum side { LEFT = 3, RIGHT } side_now;

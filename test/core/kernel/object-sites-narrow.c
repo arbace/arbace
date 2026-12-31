@@ -1,6 +1,6 @@
 /* An argument that can be fewer numbers in one call than in the one before (doc/core/SPEC.md §15.55): nobody knows n, so to c2r the two calls were one, and still gcc knows `n < 8`
    of the second (15.2, -O1 and -O2) and makes the assertion's call. Refused by name; the first mutant tells no such calls apart and drops it without a word, the second has no
-   number spans. Arbace's own, EPL-1.0. */
+   number spans. Arbace's own. */
 /* c2r-refused: two: an assertion c2r cannot decide: the call of past under a condition that asks __builtin_constant_p, where gcc inlines few */
 /* c2r-printed: few most bytes */
 /* c2r-gcc-refuses: call to 'past' declared with attribute error: past the end */

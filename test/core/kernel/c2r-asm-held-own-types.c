@@ -12,7 +12,7 @@
    c2r-shim: static long gr = 1;
    c2r-shim: static short gq = 7;
    c2r-shim: _names_calc_0(
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 
 static int gz = 5;

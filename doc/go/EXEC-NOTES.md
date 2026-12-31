@@ -193,6 +193,30 @@ Before this step's decoding was made direct (field offsets, cached method tables
 cached per class) it took 580 ms; with `ObjExpr.src` and the clearing paths encoded the image
 was 5.1 MB and 380,000 objects for the start.
 
+## Where the start goes, December 2026
+
+`arbace -e nil` of the executable of 2026-12-30 (985 MB, 258 compiled namespaces), measured on 2026-12-31 (quick-start-0101) by sampling
+its processor time with stacks, once a millisecond over 30 runs, the page cache warm (perf_event_open's cpu-clock, the
+functions named by the executable's own table, since `ARBACE_CPUPROFILE` begins only with `main`): **256 ms of processor time a
+start**, 87 of them in the kernel, most of those the first touch of 220 MB of new heap (55,000 page faults). 144 ms pass before
+`main`, in the Go packages' initialization:
+
+| share | ms | what |
+|---|---:|---|
+| the compiled packages' code classes | 43 | `DefineCode` of 45,060 classes, of all 258 packages |
+| the collector | 46 | two cycles, on other threads: it marks what the rows beside it allocate |
+| the compiled packages' literals | 34 | `Intern` of 71,619 strings |
+| the proxies' slot tables | 33 | 207 map literals of 4,400 entries each, the same but for a class's own few |
+| `main`: core's and ten more namespaces' load | 45 | 14 of them `refer` and `ns-publics` |
+| `jrt`'s and `arbace/lang`'s classes and literals | 21 | 9,000 classes, 28,600 literals |
+| Go's runtime and the other packages | 34 | the tables of itabs and modules, threads; `encoding/gob`, gc's opcode tables, CPython's types |
+
+The first, third and fourth are work for what the start doesn't use. Since quick-start-0101 a compiled package's code classes and
+literals are defined at its first use (J2G-SPEC §5.11) and a proxied class's slot map when a proxy of it is first defined (§5.12):
+104 of the 110 ms are for packages and classes `-e nil` doesn't touch. The collector waits for 256 MiB of heap
+(SPEED-NOTES.md, "The first collection"). `tools/startcost/startcost.py BEFORE AFTER` measures two executables beside each other. Not measured on an executable built with it yet. By the clock,
+the same executable takes 0.26 s (the median of 20, the least 0.23) at a load of 13.
+
 ## The REPL as a user process
 
 `bin/arbace-go --smoke` (each of `ARBACE_GO_ARCHES`; arm64 under `qemu-aarch64`) checks, besides

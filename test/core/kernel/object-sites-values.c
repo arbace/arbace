@@ -2,7 +2,7 @@
    knows, `n = n < 7 ? n : 7`. Each value is judged alone, one gcc knows with __builtin_constant_p 1 and 0, and none makes the call. And one that is false
    whatever the calls give (`enter`: two ways chosen by a flag, each with a question of its own), in a ring of calls and where the calls are more than c2r
    reads (`climb`: a new number each time). Judged against gcc's object with object-sites-values.main.c.
-   Eight are left to C: gcc 15.2 has no number there either, but without its object c2r has to show that ("0 only where it is shown"), and does not for a number that several ways give (`narrow`, `through`, `stated`, `since_some`), one an asm statement put out (`since_asm`), one written since (`between`), or within a loop (`turns`, `turned`). The rest is printed: `number`, `either`, `again` and `statement` keep the first rule, `since` and `two_calls` the last, `climbed` and `rung` the one between. Arbace's own, EPL-1.0. */
+   Eight are left to C: gcc 15.2 has no number there either, but without its object c2r has to show that ("0 only where it is shown"), and does not for a number that several ways give (`narrow`, `through`, `stated`, `since_some`), one an asm statement put out (`since_asm`), one written since (`between`), or within a loop (`turns`, `turned`). The rest is printed: `number`, `either`, `again` and `statement` keep the first rule, `since` and `two_calls` the last, `climbed` and `rung` the one between. Arbace's own. */
 /* c2r-switch: C2R_LEAVE */
 /* c2r-refused: an assertion c2r cannot decide */
 /* c2r-left: between narrow since_asm since_some stated through turned turns */

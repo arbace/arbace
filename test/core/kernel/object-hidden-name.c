@@ -2,7 +2,7 @@
    again after it: its scope ends with the expression, wherever that stands. Before, Rust's `let` hid the outer one to its block's end, silently.
    A function hidden so has its own way, the local's other name: a jump's local stands at the head of its loop, over every call in it.
    (wrapped, named and hoisted are c2r-stmt-scope-1226's.)
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-mutant: stmt-scope */
 /* c2r-mutant: shadow-fn */
 extern void put(int);

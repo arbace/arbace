@@ -1,5 +1,5 @@
 /* The return address (doc/core/SPEC.md §15.36) an inline function's assembly names in an operand, the statement the C
-   shim's: it would be the wrapper's, and no operation of the C's holds it (object-retaddr-inplace.c prints it as asm!); refused by name. Arbace's own, EPL-1.0. */
+   shim's: it would be the wrapper's, and no operation of the C's holds it (object-retaddr-inplace.c prints it as asm!); refused by name. Arbace's own. */
 /* c2r-refused: below: asm, no C shim: it asks for __builtin_return_address in an asm statement's operand */
 /* c2r-asm: shim */
 /* c2r-mutant: ra-shim */

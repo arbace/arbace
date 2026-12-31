@@ -1,7 +1,7 @@
 /* What a caller knows of a number that the function called reads anew (doc/core/SPEC.md §15.55): a ferry's seats and its hour stand in a structure, and each function of the quay asks whether gcc knows something of them that only its caller's condition says, or the caller's hand. `full`: as many wait as there are
    seats, so their difference is known. `late`: it leaves after fifty and the clock is before twenty. `room`: there is a seat for every one, beside a constant handed over. `sure`: the seats themselves are handed over and compared with the ferry's. `alone`: a comparison and a product with one of a size, which is
    none, so both are 0. gcc 15.2 keeps the call in these five (-O1, -O2, -Os). `wait` says nothing of the clock, and there gcc leaves the call out. c2r reads a call by an outline first, without what is in memory and without sizes: a number reckoned of those is open there, not the running program's, so the
-   function is read in full and refused by name. The mutant takes it for the running program's and leaves all five calls out without a word. Arbace's own, EPL-1.0. */
+   function is read in full and refused by name. The mutant takes it for the running program's and leaves all five calls out without a word. Arbace's own. */
 /* c2r-flags: -O2 -fno-strict-overflow */
 /* c2r-refused: full: an assertion c2r cannot decide: the call of none_over */
 /* c2r-refused: late: an assertion c2r cannot decide: the call of gone */

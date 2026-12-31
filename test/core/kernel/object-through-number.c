@@ -2,7 +2,7 @@
 // gcc knows its bytes as if nothing had been done: a new block's, with a step before or after; a member's; those of the one that `?:`
 // chose; those of one kept in a member and handed on. Of a number that was reckoned with, or that went through 32 bits, nothing is known.
 // Of one that was kept in a local first c2r says nothing, though gcc knows, so no number is printed there.
-// SPEC: doc/core/SPEC.md §15.83. Arbace's own, EPL-1.0.
+// SPEC: doc/core/SPEC.md §15.83. Arbace's own.
 /* c2r-flags: -O2 -fstrict-flex-arrays=3 */
 /* c2r-gcc-object */
 /* c2r-rows: unknown box_opened beads_moved beads_noted */

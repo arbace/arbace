@@ -1,4 +1,4 @@
-/* object-label-refused.c's second unit and hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-label-refused.c's second unit and hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 int my_abs(int a) { return a < 0 ? -a : a; }
 unsigned long my_strlen(const char *s) { unsigned long n = 0; while (s[n]) n++; return n + 100; }

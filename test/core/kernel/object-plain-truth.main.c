@@ -1,4 +1,4 @@
-/* object-plain-truth.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-plain-truth.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 int find(int), gone(int), orders(double, double), twice(int, int), two(int); unsigned long held(void *, char *);
 struct chain { struct chain *next; void *held; int (*rows)[4]; char **names; }; int casts(struct chain *); struct chain *next_of(struct chain *);

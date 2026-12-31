@@ -1,7 +1,7 @@
 /* gcc 15's __builtin_counted_by_ref (doc/c/SPEC.md §5.8): the address of the member that counts a flexible array member's elements
    (GNU's counted_by), of that member's own type; a null pointer constant of type void * for any other array, its argument not
    evaluated. Checks itself; the values by hand from extend.texi and gcc-15.2.0's c-parser.cc and c-typeck.cc.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 typedef __SIZE_TYPE__ size_t;
 #define REF(a) __builtin_counted_by_ref(a)
 /* the counter written by the function its type chooses: none where there is no counter */

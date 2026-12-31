@@ -1,4 +1,4 @@
-/* object-shim-va-ptr.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-shim-va-ptr.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdarg.h>
 #include <stdio.h>
 double total(const char *, ...), first(char, va_list);

@@ -1,4 +1,4 @@
-/* object-weak-own.c's harness (core-kernel c2r-objects-judge): the strong definitions of half its objects. Arbace's own, EPL-1.0. */
+/* object-weak-own.c's harness (core-kernel c2r-objects-judge): the strong definitions of half its objects. Arbace's own. */
 #include <stdio.h>
 struct crew { short size; long pay[2]; const char *name; };
 static int twice(int n) { return n * 2; }

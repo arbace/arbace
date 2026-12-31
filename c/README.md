@@ -41,7 +41,7 @@ target"; doc/CROPS-SCORE.md, the independence of the C crop). Before it, the rea
   `-dM -E` output and `has.tsv` equal to its answers (2026-11-07).
 
 - `target-aarch64/`: the description of the machine aarch64, for a unit read, checked and printed by c2r alone (doc/c/SPEC.md §11.3): the
-  predefined macros of gnu11 and `has.tsv`, both gcc 15.2.0's answers (`-dM -E`, `probes.tsv`'s names), and Arbace's headers. The native back end makes kernel objects for it too (doc/core/KERNEL-NATIVE-SURVEY.md §13).
+  predefined macros of the thirteen standards and `has.tsv`, both gcc 15.2.0's answers (`-dM -E`, `probes.tsv`'s names), and Arbace's headers. The native back end makes kernel objects for it too (doc/core/KERNEL-NATIVE-SURVEY.md §13).
 - `target-i386/`: the same for i386, whose units the native back end compiles: a kernel's 16-bit setup part (doc/core/KERNEL-HOST-SURVEY.md §13).
 
 `bin/lib/repr-c/sysroot.bash` assembles the sysroot (`.tmp/c-target/KEY`, `ARBACE_C_SYSROOT`) and names the description

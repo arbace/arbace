@@ -1,5 +1,5 @@
 /* Twenty calls that hand a quay with room enough and one that hands a ring with too little (doc/core/SPEC.md §15.55): what is found of the first says nothing of the last, and `weighs` stays refused.
-   a64-handed-alike.o is gcc 15.2's object of this very text, its sums beside it. Arbace's own, EPL-1.0. */
+   a64-handed-alike.o is gcc 15.2's object of this very text, its sums beside it. Arbace's own. */
 /* c2r-flags: -O2 */
 /* c2r-gcc-object: a64-handed-alike.o */
 /* c2r-refuses: weighs an assertion c2r cannot decide: the call of drags, which the Rust comes to by its own answer of __builtin_constant_p: that gcc accepted the unit says nothing of it */

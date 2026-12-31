@@ -5,7 +5,7 @@
    vsnprintf (its clone; ci passes the tag's address since after-tag 276, and musl's v* functions read a va_copy of it, so the
    caller's list is unmoved there, item 423); the program's own variadic definitions called
    with arguments C promotes (char, unsigned char, short, unsigned short, _Bool, float: the casts rustc requires, E0617);
-   va_arg in a call's arguments, read in ci's order. Arbace's own, EPL-1.0.
+   va_arg in a call's arguments, read in ci's order. Arbace's own.
    Item 423: every function translated and run as ci runs it, pinned (c2r-sample refused none of it silently):
    c2r-run: equal */
 #include <stdarg.h>

@@ -1,5 +1,5 @@
 /* Division as aarch64 does it (doc/core/SPEC.md §15.69): no trap by zero, the quotient 0 and the remainder the dividend, and the least value by -1 itself; of 128 bits
-   libgcc's. A division whose zero stands in the C is gcc's trap at -O2. Shares of a load among so many hands. Arbace's own, EPL-1.0. */
+   libgcc's. A division whose zero stands in the C is gcc's trap at -O2. Shares of a load among so many hands. Arbace's own. */
 /* c2r-flags: -O2 */
 /* c2r-text: a.wrapping_div(b) */
 /* c2r-text: a.wrapping_rem(b) */

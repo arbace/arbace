@@ -1,5 +1,5 @@
 /* a64-handed.c's second control, without gcc's object (doc/core/SPEC.md §15.55): one function that gcc inlines, called with a size that is enough and with one that is not, each past a condition that hangs on a question of its own. gcc 15.2 makes the second's call at -O1, -O2 and -Os and refuses the unit:
-   that the first's is false says nothing of it, and it is refused by name. Arbace's own, EPL-1.0. */
+   that the first's is false says nothing of it, and it is refused by name. Arbace's own. */
 /* c2r-refused: stow_few: an assertion that fails where gcc inlines weigh: the call of spills (GNU's attribute error) kept */
 /* c2r-refused: weigh: an assertion c2r cannot decide: its condition depends on __builtin_constant_p's answer */
 /* c2r-printed: stow_enough */

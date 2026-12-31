@@ -1,6 +1,6 @@
 /* A number whose bytes another function of the unit has just written, set all alike or copied from an object that the text gives (doc/core/SPEC.md §15.55): gcc 15.2 reads that function's body in this one's place, knows
    that a byte of 1 four times is more than 1000 and that the copy is 7, and keeps both calls (-O1, -O2, -Os). The mutant takes the byte for the whole number, and what is copied for the running
-   program's, and leaves the calls out without a word. Arbace's own, EPL-1.0. */
+   program's, and leaves the calls out without a word. Arbace's own. */
 /* c2r-flags: -fno-strict-overflow */
 /* c2r-refused: striped: an assertion c2r cannot decide */
 /* c2r-refused: copied: an assertion c2r cannot decide */

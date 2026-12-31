@@ -1,6 +1,6 @@
 /* An object aligned less than its type (GNU's `aligned` on the variable): gcc 15.2 takes the variable's own number, of several the largest; a Rust static is never aligned less than its type, and the
    section it stands in would be aligned more than C's. Such an object is the C shim's (doc/core/SPEC.md §15.20), but a structure without an initializer: bytes of its own alignment. Each access is an unaligned one, wherever the object is, and so is each through any pointer to its type, so what hands its address on, a function or a table, is the Rust's. One of the type's number, of a larger one, or of none is the Rust's. Judged against
-   gcc's object with object-align-less.main.c. Arbace's own, EPL-1.0. */
+   gcc's object with object-align-less.main.c. Arbace's own. */
 /* c2r-statics: apart lows odd word */
 /* c2r-text: pub static mut yard: c2r_rt::Align4096<[u8; 16384]> = c2r_rt::Align4096([0; 16384]); */
 /* c2r-text: static mut inner: c2r_rt::Align16<[u8; 64]> */

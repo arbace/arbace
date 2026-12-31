@@ -1,4 +1,4 @@
-/* object-alias-shim.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-alias-shim.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 int plus_four(int), four_more(int), five_more(int), negated(double), sum(int), *where(void), *place(void);
 extern int number_too;

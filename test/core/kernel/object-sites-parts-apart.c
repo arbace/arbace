@@ -1,6 +1,6 @@
 /* A local set again in a part of the function that need not have run when the other is read (doc/core/SPEC.md §15.55): the right side of `n ?: (x = 5)`, a for's
    third part, an operand never evaluated, a block a label enters. (Two checks refuse each of them, so sites-parts alone lets none through; object-sites-parts.c has those it does.) gcc
-   keeps every one of these calls (15.2, -O1 and -O2), as the local may still hold what was asked for. Refused by name: two parts whose conditions c2r does not read are two parts. Arbace's own, EPL-1.0. */
+   keeps every one of these calls (15.2, -O1 and -O2), as the local may still hold what was asked for. Refused by name: two parts whose conditions c2r does not read are two parts. Arbace's own. */
 /* c2r-refused: answered: an assertion c2r cannot decide */
 /* c2r-refused: stepped: an assertion c2r cannot decide */
 /* c2r-refused: unrun: an assertion c2r cannot decide */

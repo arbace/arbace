@@ -1,6 +1,6 @@
 /* Calls and names of functions of GNU's attribute `error` or `warning` in the Rust's text wherever it has them, whatever c2r calls the place or the function there, beside gcc 15.2's object, which names none but `applaud` (doc/core/SPEC.md §15.55). A theatre, where nobody but the actors speaks. The body of the weak `prologue`, `pull`, printed once a rope,
    `light`, a const generic, `bar`, nested in `interval`, and `super`, which Rust can't call so, and `whisper`, whose symbol is `hush`; and, in no function's text, the initializers of `acts`, `last`, `word` and the static `cues` of `entrance`. `self` and `bra$vo` have other names in the Rust. No call: the member `hush` of a script, and the parameter of `speak`. The address of `applaud` lies in the data of both, `claque`, which is no call and no line; `gallery`'s call of it is the Rust's alone.
-   The mutants pass over c2r's own names, over what is no function, or over a function that has another name; take `applaud`'s name in the object for calls enough; or its address there for a call, and the object for another unit's. Arbace's own, EPL-1.0. */
+   The mutants pass over c2r's own names, over what is no function, or over a function that has another name; take `applaud`'s name in the object for calls enough; or its address there for a call, and the object for another unit's. Arbace's own. */
 /* c2r-flags: -O2 -w */
 /* c2r-gcc-object: a64-prompter.o */
 /* c2r-accepted: acts hush unnamed 2 0 */

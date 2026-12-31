@@ -1,6 +1,6 @@
 /* A member of a local structure that a function of the unit fills by a way c2r does not follow (doc/core/SPEC.md §15.55): from the structure around another member's address (`around`), by a
    structure assigned whole (`whole`), through a pointer that another structure holds (`kept`). gcc sees the 40 in each and makes the call of too_high (15.2, -O1 and -O2). c2r took the
-   member for what its own function had stored there, the running program's number, and left the call out without a word. Refused by name. Arbace's own, EPL-1.0. */
+   member for what its own function had stored there, the running program's number, and left the call out without a word. Refused by name. Arbace's own. */
 /* c2r-refused: around: an assertion c2r cannot decide */
 /* c2r-refused: whole: an assertion c2r cannot decide */
 /* c2r-refused: kept: an assertion c2r cannot decide */

@@ -1,4 +1,4 @@
-/* A function that takes more than it names, `...`, called through a pointer (doc/core/SPEC.md §15.55): a host rings a bell where the number of glasses is known. `feast` calls whoever is to do it with two arguments, after it asked that it is `toast`, which names one: gcc 15.2 puts it there and keeps the call (-O2, -Os). The mutant takes for the function called only one with as many parameters as there are arguments. Arbace's own, EPL-1.0. */
+/* A function that takes more than it names, `...`, called through a pointer (doc/core/SPEC.md §15.55): a host rings a bell where the number of glasses is known. `feast` calls whoever is to do it with two arguments, after it asked that it is `toast`, which names one: gcc 15.2 puts it there and keeps the call (-O2, -Os). The mutant takes for the function called only one with as many parameters as there are arguments. Arbace's own. */
 /* c2r-flags: -O2 -fno-strict-overflow */
 /* c2r-refused: toast: an assertion c2r cannot decide */
 /* c2r-printed: feast supper */

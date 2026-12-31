@@ -1,5 +1,5 @@
 /* kernel-1226: -fshort-wchar: wchar_t is unsigned short: its macros, L constants and strings (UTF-16), in #if too.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 typedef __WCHAR_TYPE__ wide; /* (musl's wchar_t is int whatever the option) */
 #if L'\xffff' < 0 || L'\xffff' - 65536 >= 0

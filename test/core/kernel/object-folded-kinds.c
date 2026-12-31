@@ -1,6 +1,6 @@
 /* What gcc 15.2 folds into one function (doc/core/SPEC.md §15.56, "Which clone can be the other's"): two of one body whose parameters are of the same kinds, `num` and `num_too`, `at` and `at_too`, whose pointers name different things; never two with a parameter of another kind, a pointer against
    an integer, a structure against a pointer, two widths, two signs, one that nothing reads as well. c2r takes a function's own name and every clone that could be its folded copy missing from gcc's object for the proof that gcc inlined it, so a gcc that folds more has to fail here:
-   the object gcc makes of this file is asked, by the two lines below. Judged with object-folded-kinds.main.c. Arbace's own, EPL-1.0. */
+   the object gcc makes of this file is asked, by the two lines below. Judged with object-folded-kinds.main.c. Arbace's own. */
 /* c2r-flags: -O2 */
 /* c2r-gcc-folds: num num_too, at at_too */
 /* c2r-gcc-apart: ptr_a int_a, rec_b ptr_b, wide_c thin_c, sign_d plain_d, unread_e unread_too_e */

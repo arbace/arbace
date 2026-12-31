@@ -1,4 +1,4 @@
-/* object-weak-alias.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-weak-alias.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 int over(void) { return 7; }
 int limit = 8;

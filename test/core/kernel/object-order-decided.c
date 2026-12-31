@@ -1,5 +1,5 @@
 /* An operand that a constant decides after an effect, beside another effect: gcc's order, by arbace.c.reorder (doc/c/SPEC.md §13.3), as ci has it
-   (test/c/judge/decided-operand-run.c). Judged with object-order-decided.main.c. Arbace's own, EPL-1.0. */
+   (test/c/judge/decided-operand-run.c). Judged with object-order-decided.main.c. Arbace's own. */
 /* c2r-mutant: order-model */
 extern int s (int k);
 extern int g;

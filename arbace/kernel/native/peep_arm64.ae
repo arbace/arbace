@@ -25,6 +25,8 @@
 
 (defn- reg [x] (when (and (seq? x) (= 'reg (first x))) (names (second x))))
 (defn- xzr? "The register that reads as zero." [x] (and (seq? x) (= 'reg (first x)) (contains? zero-names (second x))))
+(def ^:private vectors "A program's vector registers, by their bytes." (into {} (for [n (range 32) [k w] [["q" 16] ["d" 8] ["s" 4] ["h" 2] ["b" 1]]] [(symbol (str k n)) w])))
+(defn- vec? "The bytes of a vector register's name." [x] (when (and (seq? x) (= 'reg (first x))) (vectors (second x))))
 (defn- mem [x] (when (and (seq? x) (= 'mem (first x))) x))
 (defn- immediate [x] (when (and (seq? x) (= 'imm (first x)) (integer? (second x))) (long (second x))))
 (defn- R [n w] (list 'reg (name-of [n w])))
@@ -43,7 +45,7 @@
 (defn- known-mem? [x] (or (near-mem x) (index-mem x)))
 
 (defn- named "The registers a form's part names, as bits; nil when it names one that is unknown here." [x]
-  (reduce (fn [a y] (if-not (and (seq? y) (= 'reg (first y))) a (cond (reg y) (bit-or (long a) (long (bits (first (reg y))))) (xzr? y) a :else (reduced nil))))
+  (reduce (fn [a y] (if-not (and (seq? y) (= 'reg (first y))) a (cond (reg y) (bit-or (long a) (long (bits (first (reg y))))) (or (xzr? y) (vec? y)) a :else (reduced nil))))
           0 (tree-seq coll? seq x)))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -62,6 +64,8 @@
 (def ^:private flagged '#{adds subs ands negs bics})
 (def ^:private asks "Those that read the flags besides." '#{adc sbc ngc cset csetm csel csinc csinv csneg cneg cinc cinv})
 (def ^:private both '#{adcs sbcs ngcs})
+(def ^:private floating "A program's instructions on floating values, which write their first operand and, but for the comparisons, nothing else."
+  '#{fmov fadd fsub fmul fdiv fnmul fmadd fmsub fnmadd fnmsub fneg fabs fsqrt fcvt scvtf ucvtf fcvtzs fcvtzu ins})
 (def ^:private jumps '#{b.eq b.ne b.lt b.ge b.le b.gt b.lo b.hs b.ls b.hi b.mi b.pl b.vs b.vc})
 
 (defn- effects*
@@ -82,6 +86,11 @@
       (both op) (one (bit-or (long (or rest-of 0)) (long F)) F)
       (and ('#{cmp cmn tst} op) all-of) {:r all-of :w F}
       (and (contains? loads op) (= n 3) ra (known-mem? b)) {:r rest-of :w (bits ra) :d ra :move true}
+      ;; (a vector register is none of those looked at: what is written there alone, :w 0, is never dropped)
+      (and ('#{ldr str ldur stur} op) (= n 3) (vec? a) (known-mem? b)) (if ('#{str stur} op) {:r all-of :w 0 :store true} {:r all-of :w 0})
+      (and ('#{fcmp fcmpe} op) all-of) {:r all-of :w F}
+      (and (floating op) (vec? a) (or (not= 'ins op) (= n 3)) all-of) {:r all-of :w 0}
+      (and (floating op) ra rest-of) {:r rest-of :w (bits ra) :d ra}
       (and (stores op) (= n 3) (or ra (xzr? a)) (known-mem? b)) {:r all-of :w 0 :store true}
       (and (= 'stp op) (= n 4) all-of (near-mem (nth form 3))) {:r all-of :w 0 :store true}
       (and (= 'bl op) (= n 2)) {:r args :w call-writes :fixed (bit-or args (long call-writes)) :call true}
@@ -139,11 +148,11 @@
                   mem* (fn [x size] (cond (slot-key x) x
                                           (near-mem x) (let [[r d] (near-mem x)] (or (far r d size) (if (= 3 (count x)) (list 'mem (src (second x)) (nth x 2)) (list 'mem (src (second x))))))
                                           :else (apply list 'mem (src (second x)) (src (nth x 2)) (drop 3 x))))
-                  size (or (sizes op) (second (reg a)) (when (xzr? a) (if (= 'wzr (second a)) 4 8)))
+                  size (or (sizes op) (second (reg a)) (vec? a) (when (xzr? a) (if (= 'wzr (second a)) 4 8)))
                   form1 (cond
                           (:call e) form
                           (contains? loads op) (if-let [h (when (and (= 'ldr op) (= 8 size) (slot-key b) (rule? "copies")) (first-of (kept st (slot-key b))))]
-                                                 (list 'mov a (R h 8))
+                                                 (list (if (vec? a) 'fmov 'mov) a (R h 8))
                                                  (if (str/starts-with? (name op) "ldu") form (list op a (mem* b size))))
                           (stores op) (let [q (cond (xzr? a) a (= 0 (cof a)) '(reg xzr) :else (src a))]
                                         (if (str/starts-with? (name op) "stu") form (list op q (mem* b size))))
@@ -329,12 +338,12 @@
             (and ins (rule? "addresses") (= 'add op) (= 8 w) (<= 4 k 5) (reg b) (reg c) (= 8 (second (reg c))) (not (contains? '#{SP* sp CALLER* FP*} (second b))) (not (has? own (first (reg b))))
                  (or (contains? loads op1) (stores op1)) (not (str/starts-with? (name op1) "ldu")) (not (str/starts-with? (name op1) "stu")) (= k1 3) (near-mem b1) (= r (first (near-mem b1))) (= 0 (second (near-mem b1)))
                  (if (stores op1) (and (not= r r1) (not (has? (aget out i1) r))) (gone? r))
-                 (or (= k 4) (and (= 'shift (first d)) (= 'lsl (second d)) (= (immediate (nth d 2)) ({1 0 2 1 4 2 8 3} (or (sizes op1) (second (reg a1)) (if (= '(reg wzr) a1) 4 8)))))))
+                 (or (= k 4) (and (= 'shift (first d)) (= 'lsl (second d)) (= (immediate (nth d 2)) ({1 0 2 1 4 2 8 3} (or (sizes op1) (second (reg a1)) (vec? a1) (if (= '(reg wzr) a1) 4 8)))))))
             (recur (+ i 2) (conj res (fact (list op1 a1 (apply list 'mem b c (when (and (= k 5) (not= 0 (immediate (nth d 2)))) [d]))))))
             :else (recur i1 (conj res f))))))))
 
 (defn- width-of "How many bytes of memory an access' instruction reads or writes." [[op a]]
-  (let [o (name op) w (if (or (= 'wzr (second a)) (= 4 (second (reg a)))) 4 8)]
+  (let [o (name op) w (cond (vec? a) (vec? a) (or (= 'wzr (second a)) (= 4 (second (reg a)))) 4 :else 8)]
     (cond (= 'stp op) (* 2 w) (str/ends-with? o "sw") 4 (str/ends-with? o "b") 1 (str/ends-with? o "h") 2 :else w)))
 
 (defn machine "What peep/look takes; reach is how far into the frame's memory an access may name a place." [reach]

@@ -1,4 +1,4 @@
-/* object-sites-text-away.c's harness. In `wound_twice` gcc lets nothing out and the Rust 0 bytes, so an empty letting out isn't told. Arbace's own, EPL-1.0. */
+/* object-sites-text-away.c's harness. In `wound_twice` gcc lets nothing out and the Rust 0 bytes, so an empty letting out isn't told. Arbace's own. */
 #include <stdio.h>
 int wound(int, char *), wound_twice(char *), cuckoo(void);
 void let_out(unsigned long much, char *spring) { if (much) printf("let out %lu\n", much); while (much) spring[--much] = '~'; }

@@ -1,4 +1,4 @@
-// Constant operands: 64 bits, `>>` without a sign; what is negative is taken from instead of added to. Arbace's own, EPL-1.0.
+// Constant operands: 64 bits, `>>` without a sign; what is negative is taken from instead of added to. Arbace's own.
 	cmp x0, #-16
 	cmn w1, -1
 	add x0, x1, #-4096

@@ -1,6 +1,6 @@
 /* Names an assembler's macro builds that no C can have (doc/core/SPEC.md §15.40): a local label, `.Lrow_\n`, defined and jumped to, and in
    macros that nobody calls the registers of another machine, `v\n\().16b` and what its `str` stores. The text is cut all the same, and what the
-   macro's call names as it stands is kept. Arbace's own, EPL-1.0. */
+   macro's call names as it stands is kept. Arbace's own. */
 /* c2r-reached: 5 */
 /* c2r-mutant: reach-dotted */
 /* c2r-mutant: reach-moved */

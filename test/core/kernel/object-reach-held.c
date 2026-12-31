@@ -1,6 +1,6 @@
 /* What a cut on tokens alone can lose (doc/core/SPEC.md §15.40; arbace.kernel.c2r.reach): names in parentheses, objects declared like
    functions, names an asm string spells in C's way, a pragma inside a declaration nothing names, an assertion whose message has a
-   dropped name. Its harness prints what the kept ones do. Arbace's own, EPL-1.0. */
+   dropped name. Its harness prints what the kept ones do. Arbace's own. */
 /* c2r-reached: 25 */
 /* c2r-mutant: reach-static */
 /* c2r-mutant: reach-prototype */

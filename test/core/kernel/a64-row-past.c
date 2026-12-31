@@ -1,5 +1,5 @@
 /* Two tables, and one place that both can name. `fiddles` and `flutes` are static, and gcc lays them one right behind the other, `fiddles` the lower: at .data+0 with 120 bytes, and `flutes` at .data+0x78. The arm for a number known by heart names the place one past the end of the fiddles, `&fiddles[5]`, which C allows; the arm for a number from the catalogue names the first flute, `&flutes[0]`. The assembler names both by their section only, .data+0x78, and with the same number beside it one row looks like the other. Three callers with three numbers, one copy of sell_a_fiddle, the arm for a number from the catalogue: the row in the object is that of the first flute. So by gcc 15.2 for aarch64 at `-std=gnu11 -ffreestanding -mgeneral-regs-only -O2 -fno-pie`; where another compiler lays the tables otherwise, the two rows differ.
-   A violin maker's shop: a card tells where the wall of fiddles ends. Arbace's own, EPL-1.0. */
+   A violin maker's shop: a card tells where the wall of fiddles ends. Arbace's own. */
 /* c2r-flags: -O2 -fno-pie */
 /* c2r-gcc-object: a64-row-past.o */
 /* c2r-accepted: sell_a_fiddle fiddles+120 rows .wall_card 1/1 */

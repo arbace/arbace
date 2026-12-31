@@ -1,4 +1,4 @@
-/* object-static-arm.c's harness. Arbace's own, EPL-1.0. */
+/* object-static-arm.c's harness. Arbace's own. */
 #include <stdio.h>
 struct sign { const char *text; int *to; int n; };
 const struct sign *first(void); int second(int); const char *third(void); int fourth(int); int fifth(int);

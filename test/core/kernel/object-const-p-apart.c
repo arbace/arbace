@@ -1,6 +1,6 @@
 /* __builtin_constant_p of two addresses compared, and of a table's row compared, where gcc's front end must answer (doc/core/SPEC.md §15.3). Two objects are told apart there when both are already defined with
    an initializer, a function and an object always, two functions never; a row of a const table is a constant under a comparison within an initializer, a function's static one too. Lost property: umbrellas
-   and hats on their shelves, who tells which from which, and how large the labels are that hang on the answer. Judged against gcc's object with object-const-p-apart.main.c. Arbace's own, EPL-1.0. */
+   and hats on their shelves, who tells which from which, and how large the labels are that hang on the answer. Judged against gcc's object with object-const-p-apart.main.c. Arbace's own. */
 /* c2r-mutant: const-p-apart */
 /* c2r-mutant: const-p-number */
 /* c2r-mutant: const-p-static */

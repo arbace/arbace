@@ -1,4 +1,4 @@
-/* The harness of object-sites-acts-stored.c, which is never printed whole. Arbace's own, EPL-1.0. */
+/* The harness of object-sites-acts-stored.c, which is never printed whole. Arbace's own. */
 #include <stdio.h>
 int tally;
 int ask(int n) { return n; }

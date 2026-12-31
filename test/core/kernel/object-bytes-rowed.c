@@ -1,6 +1,6 @@
 /* The rest of a table behind the address of one of its rows, by a number that the running program has: gcc 15.2 keeps that address as it is written and knows the table whatever moves the pointer on, though it sees
    the object that the table is in (doc/core/SPEC.md §15.83). A pointer moved on from the table's start is another matter: there it has the object alone (`from_second` stays unsaid). Judged with
-   object-bytes-rowed.main.c, against gcc 15.2's object. A tram line of stops, written from that idea alone. Arbace's own, EPL-1.0. */
+   object-bytes-rowed.main.c, against gcc 15.2's object. A tram line of stops, written from that idea alone. Arbace's own. */
 /* c2r-gcc-object */
 /* c2r-lost: from_second */
 /* c2r-flags: -fstrict-flex-arrays=3 */

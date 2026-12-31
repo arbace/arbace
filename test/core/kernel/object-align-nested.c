@@ -1,6 +1,6 @@
 /* A structure that wants a large alignment (64) only because it holds, by value, another that does; objects of it are declared with a smaller `aligned` (8), and lie 48 past a multiple of 64. A pointer to the inner structure, made by numbers from an ordinary member's address, is written through; and whole objects are copied through pointers, out of such an object, into one, and out of one as a function's value. Each time the low bits of the address that was used are asked: gcc gives them as they are, 48, where a compiler that believes the type gives 0; the last three functions do the same with objects aligned as the type asks: 0.
    Clocks at a clockmaker's, each with its movement inside, on a long shelf with a bracket every 64 marks; a clock is wound, and copied piece by piece. Each function has clocks of its own, so that each is judged alone.
-   Judged with object-align-nested.main.c. Arbace's own, EPL-1.0. */
+   Judged with object-align-nested.main.c. Arbace's own. */
 /* c2r-statics: hall mantel porch tower */
 /* c2r-text: (*(&raw mut (*m).ticks as *mut c2r_rt::Unaligned<i64>)).0 = ( */
 /* c2r-mutant: under-type */

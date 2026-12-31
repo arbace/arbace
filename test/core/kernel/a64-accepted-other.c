@@ -1,5 +1,5 @@
 /* gcc's object of a sibling text (doc/core/SPEC.md §15.55): a64-accepted-other.o is gcc 15.2's of this text but for one bound, `k > 0` where this has `k > 1`, and defines the same functions. What gcc accepted there says nothing of
-   this unit: refused, by the sums written beside the object. Under the mutant it is taken, and the call left out on another text's word. Arbace's own, EPL-1.0. */
+   this unit: refused, by the sums written beside the object. Under the mutant it is taken, and the call left out on another text's word. Arbace's own. */
 /* c2r-flags: -O2 */
 /* c2r-gcc-object: a64-accepted-other.o */
 /* c2r-gcc-made-of: k > 1/k > 0 */

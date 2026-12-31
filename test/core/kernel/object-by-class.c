@@ -1,6 +1,6 @@
 /* Values that gcc passes in x87's or a vector's registers and rustc, given c2r's Rust type of them, in general ones or in memory: a long double, a
    vector, a structure of one. Each road to another unit is refused by name, as object-by-value-apart.c's are by the same rule (passed-apart, doc/core/SPEC.md
-   §15.67); a static function called by its name is printed. Arbace's own, EPL-1.0. */
+   §15.67); a static function called by its name is printed. Arbace's own. */
 /* c2r-refused: the function whole, a long double by value that gcc passes as x87's */
 /* c2r-refused: the function gives, a long double by value */
 /* c2r-refused: the function turned, a complex value by value that gcc passes as x87's */

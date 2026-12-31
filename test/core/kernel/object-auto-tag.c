@@ -1,5 +1,5 @@
 /* c-auto-tag-1227 (doc/core/SPEC.md §15.66): a structure, a union or an enumeration defined in an __auto_type object's initializer, as a macro has it that asserts inside sizeof
-   while it computes; gcc takes them in any -std, C23's auto does not. Arbace's own, EPL-1.0. */
+   while it computes; gcc takes them in any -std, C23's auto does not. Arbace's own. */
 /* c2r-mutant: auto-tag */
 /* the bytes of a crate: a lid, then jars of two bytes each; the crate's own definition says how heavy its lid may be */
 #define CRATE(lid, jars) sizeof (struct { lid top; short jar[jars]; _Static_assert (_Alignof (lid) <= 8, "a lid too heavy"); })

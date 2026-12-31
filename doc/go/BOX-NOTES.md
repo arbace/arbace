@@ -3581,3 +3581,12 @@ directories and the C toolchain (`gcc`, `cc`, `clang`, `ld`, `as`, `readelf`, `o
 tamago/goroot converted in the box on Hypervisor.framework, its two reads at once, against the
 digests of `bin/box-convert`'s host step); doc/go/GO-PARSER-SURVEY.md, "Mac bundle: the
 conversion (2026-10-24)".
+
+## What `tools/mac-first/` takes from the box (2026-12-31)
+
+The first test for a Mac (`tools/mac-first/`, built by its `build.sh`, run once by hand) imports nothing of the box. It uses facts that the box's
+binding settled on an M2 Max: the names, argument orders and numbers of Hypervisor.framework's functions, the exit record's layout, the registers'
+numbers (arbace-2026 `f24b1345a3526401bb435204737429e77f9d41b3`, `box/go/arbace/box/hv/hvf_darwin.ae` and `regs_arm64.ae`; study only, the code is new).
+Unlike the box it needs no purego: `dlopen`, `dlsym` and `dlerror` are bound by `//go:cgo_import_dynamic`, as Go's `crypto/x509/internal/macos`
+binds CoreFoundation, and called through `syscall.syscall6X`. Its signature with the entitlement is written on Linux (`sign/`), after the format that
+Go's `cmd/internal/codesign` shows; the special slots and the DER form of the entitlements are written from memory of the format and wait for a Mac's word.

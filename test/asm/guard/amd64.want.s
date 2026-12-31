@@ -1,4 +1,4 @@
-# A guarded function as gcc reads the guard, a byte of nothing behind each: movq into two registers, cmpq and subq by it; a function without; one whose section has its guard at its very end. Our own, for guard-check (EPL-1.0).
+# A guarded function as gcc reads the guard, a byte of nothing behind each: movq into two registers, cmpq and subq by it; a function without; one whose section has its guard at its very end. Our own, for guard-check.
 	.text
 	.globl one
 	.type one, @function

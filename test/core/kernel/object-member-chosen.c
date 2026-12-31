@@ -2,7 +2,7 @@
 // for a kind it doesn't know. Once the caller has tested that pointer, the bytes left in the member (type 1) are those of the array it came
 // by, also after it was moved on. The block of a parameter or of an allocation may end sooner, so the rows say `wide` there, with gcc's
 // numbers. Two rails lie at one place with different lengths: c2r says the longer one's bytes for both, so no number is printed there.
-// SPEC: doc/core/SPEC.md §15.83. Arbace's own, EPL-1.0.
+// SPEC: doc/core/SPEC.md §15.83. Arbace's own.
 /* c2r-flags: -O2 -fstrict-flex-arrays=3 */
 /* c2r-gcc-object */
 /* c2r-rows: wide compartment_filled wardrobe_built coat_hung */

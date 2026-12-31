@@ -1,5 +1,5 @@
 /* An assertion that fails where gcc inlines its function through a pointer it knows (doc/core/SPEC.md §15.55): `(*f) (9)`, `(&f) (9)`, a
-   local's of one write. gcc refuses the unit, and c2r by name. The mutant reads the calls that name the function alone. Arbace's own, EPL-1.0. */
+   local's of one write. gcc refuses the unit, and c2r by name. The mutant reads the calls that name the function alone. Arbace's own. */
 /* c2r-refused: an assertion that fails where gcc inlines fits: the call of too_large */
 /* c2r-no-undef: too_large */
 /* c2r-mutant: sites-named */

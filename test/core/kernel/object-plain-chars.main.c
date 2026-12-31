@@ -1,4 +1,4 @@
-/* object-plain-chars.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-plain-chars.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 int kind(const char *), wider(const char *), label(char), whole(int), marks(const unsigned char *, signed char);
 int main(void) {

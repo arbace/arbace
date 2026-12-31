@@ -3,7 +3,7 @@
    a block's closing brace, and pack at the header's file scope. gcc's pragmas are tokens (extend.texi, "Structure-Layout
    Pragmas": #pragma pack(push, n) and pop set the maximum member alignment for the definitions after them), whichever file
    brings them. The program checks itself against the layouts gcc 15.2 gives on x86-64 (the report's measurement) and
-   aborts on a difference. Arbace's own, EPL-1.0. */
+   aborts on a difference. Arbace's own. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <stddef.h>

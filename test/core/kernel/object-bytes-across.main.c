@@ -1,4 +1,4 @@
-/* object-bytes-across.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-bytes-across.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 extern int left_out;
 int new_front(int), high_front(int), at_corner(int), at_theirs(void *, int), at_next(void *, int);

@@ -1,6 +1,6 @@
 /* A program's own definition of a function musl's members call (doc/core/SPEC.md §15.25): the linker gives musl's alarm, an archive
    member, the program's setitimer, as gcc -static and ci do (`7 1`); a private Rust item left it musl's (`0 0`). It is printed under its
-   symbol. a64l is musl's too, but no member the program reaches uses it: private. Control libc-private. Arbace's own, EPL-1.0.
+   symbol. a64l is musl's too, but no member the program reaches uses it: private. Control libc-private. Arbace's own.
    c2r-run: equal */
 #include <sys/time.h>
 #include <unistd.h>

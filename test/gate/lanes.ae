@@ -17,7 +17,8 @@
   -main view LOGS STORE BUDGET BIG RECORD...
       the plan of LOGS/plan.tsv in the lanes: each step's lane (1: :mem-gib at least BIG; 2: the rest) and a schedule
       simulated by bin/gate-lane's rule (decide, below) with the gate's order of work (the pre steps and the builds one
-      after another, then the essential chains at once, then the full ones, each chain's :start-after), the durations
+      after another, but the ordinary gate's builds that need nothing and are no :heavy ones beside the essential checks, those
+      that need one after it, the lane's first; then the essential chains at once, then the full ones, each chain's :start-after), the durations
       the median of STORE's passes, else the newest RECORD's wall (a part of a step the record ran whole: its share),
       else none (counted 0, listed); GATE_LANES_PREFER=clean takes the records' first. An estimate: the clean run's
       audit and cold caches are not in the store's medians."
@@ -93,12 +94,6 @@
 (defn- table [root]
   (:steps (read-file (or (System/getenv "GATE_STEPS") (str root "/test/gate/steps.edn")))))
 
-(def since-file "test/gate/mem-since.edn")
-
-(defn- read-since [root]
-  (let [f (or (System/getenv "GATE_MEM_SINCE") (when-not (System/getenv "GATE_STEPS") (str root "/" since-file)))]
-    (if (and f (or (System/getenv "GATE_MEM_SINCE") (.isFile (File. ^String f)))) (read-file f) {})))
-
 (defn- since-problem
   "why a mem-since entry is refused (DECLARED its step's or part's GiB), or nil"
   [declared {:keys [since commit peak why]}]
@@ -129,7 +124,7 @@
                            e (:steps r) :when (map? e)]
                        {:name (:step e) :kib (peak-of e) :date (:date r) :src (.getName (File. ^String f))})
         ;; (a peak with no date is judged)
-        since (read-since root)
+        since (plan/read-since root)
         old? (fn [{:keys [name date]}] (when-let [d (:since (get since (str name)))] (and (string? date) (string? d) (neg? (compare date d)))))
         known (filter #(number? (declared (:name %))) (concat from-store from-records))
         samples (remove old? known)
@@ -145,7 +140,7 @@
                      (count steps) (count samples) (count (filter #(str/starts-with? (:src %) "the store") samples))
                      (count (remove #(str/starts-with? (:src %) "the store") samples)) (count records)))
     (when (seq superseded)
-      (println (str "   " (count superseded) " peaks passed over, measured before the step's command changed (" since-file "): "
+      (println (str "   " (count superseded) " peaks passed over, measured before the step's command changed (" plan/since-file "): "
                     (str/join ", " (sort (distinct (map :name superseded)))))))
     (doseq [m missing] (println (str "   NO :mem-gib  " m)))
     (doseq [b bad-since] (println (str "   SINCE  " b)))
@@ -203,8 +198,8 @@
 (defn- hm [s] (format "%d:%02d" (quot (long s) 3600) (quot (mod (long s) 3600) 60)))
 
 (defn simulate
-  "STEPS [{:name :ix :phase :chain :after :mem :dur :runs?}] in the plan's order: each step's {:start :end}, the
-  pre steps and builds one after another, then each phase's chains at once under decide"
+  "STEPS [{:name :ix :phase :chain :after :builds :mem :dur :runs?}] in the plan's order: each step's {:start :end}
+  (:builds: the builds beside the checks it needs, waited for), the pre steps and builds one after another, then each phase's chains at once under decide"
   ([steps budget big] (simulate steps budget big admit))
   ([steps budget big rule]
   (let [serial (filter #(or (= :pre (:phase %)) (= "build" (:kind %))) steps)
@@ -230,7 +225,7 @@
                                                [(assoc qs c q) out])
                                              [(assoc qs c q) out])))
                                        [qs out] chains)
-                      ready? (fn [h] (let [a (:after h)] (or (nil? a) (when-let [e (out a)] (<= (:end e) t)))))
+                      ready? (fn [h] (every? (fn [a] (when-let [e (out a)] (<= (:end e) t))) (cond->> (:builds h) (:after h) (cons (:after h)))))
                       waiters (->> chains
                                    (keep (fn [c] (let [h (first (qs c))] (when (and h (not (running c)) (ready? h)) (assoc h :c c)))))
                                    (sort-by :ix))
@@ -243,7 +238,7 @@
                   (if (empty? running)
                     (if (some seq (vals qs))
                       ;; a head that waits for a :start-after that never ends here: started now
-                      (recur t (into {} (for [[c q] qs] [c (if (and (seq q) (not (ready? (first q)))) (assoc-in q [0 :after] nil) q)])) running out peak)
+                      (recur t (into {} (for [[c q] qs] [c (if (and (seq q) (not (ready? (first q)))) (update q 0 dissoc :after :builds) q)])) running out peak)
                       [t out peak])
                     (let [tn (reduce min (map :end (vals running)))
                           done (for [[c r] running :when (= tn (:end r))] c)]
@@ -253,10 +248,18 @@
 
 (defn view [logs store budget big records]
   (let [rows (for [l (str/split-lines (slurp (str logs "/plan.tsv")))
-                   :let [[n d _ p c _ a hv mg] (str/split l #"\t")]]
-               {:name n :dec d :phase (keyword p) :chain c :after (when (not= a "-") a) :heavy hv
+                   :let [[n d _ p c ne a hv mg] (str/split l #"\t")]]
+               {:needs (when (not= ne "-") (set (str/split ne #",")))
+                :name n :dec d :phase (keyword p) :chain c :after (when (not= a "-") a) :heavy hv
                 :mem (if (= mg "-") 1 (Double/parseDouble mg))
                 :kind (case d "build" "build" "always" "always" nil)})
+        ;; the ordinary gate's builds beside the checks (bin/gate's bgb; --concurrent, titled, has a schedule of its own)
+        beside? (fn [r] (and (free?) (str/blank? (System/getenv "GATE_LANES_TITLE"))
+                             (= "build" (:kind r)) (nil? (:needs r)) (not= "yes" (:heavy r))))
+        bs (set (map :name (filter beside? rows)))
+        rows (vec (for [r rows]
+                    (if (bs (:name r)) (assoc r :phase :essential :chain (str "build." (:name r)) :kind nil)
+                        (assoc r :builds (seq (filter bs (:needs r)))))))
         names (map :name rows)
         durs (durations names store records logs)
         ;; GATE_LANES_FULL_SERIAL "serial CHAIN...": --full run serially (bin/gate without GATE_FULL_PARALLEL), the full
@@ -267,7 +270,7 @@
                (for [r rows] (if (and (= :full (:phase r)) (not (beside (:chain r)))) (assoc r :chain "full-serial" :after nil) r))
                rows)
         steps (vec (map-indexed (fn [i r] (let [[s src] (durs (:name r))]
-                                            (assoc r :ix i :dur s :src src
+                                            (assoc r :ix (if (bs (:name r)) -1 i) :dur s :src src
                                                    :runs? (contains? #{"run" "after" "build" "always"} (:dec r)))))
                                 rows))
         {:keys [wall at peak serial-end]} (simulate steps budget big)

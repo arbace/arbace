@@ -1,6 +1,6 @@
 /* A function whose statement holds an address it is given (doc/core/SPEC.md §15.34, item 8) has no place of its own in the Rust: it is copied for each address a printed
    function gives it. Where the only functions that call it are left in C (C2R_LEAVE=1, §15.38), here for a type as long as the day asks, no address reaches it: it stays in C with them, and its reason names
-   them, for nothing of its own is in the way. One that a printed function calls too is printed for that one's address. A canal's locks. For aarch64; Arbace's own, EPL-1.0. */
+   them, for nothing of its own is in the way. One that a printed function calls too is printed for that one's address. A canal's locks. For aarch64; Arbace's own. */
 /* c2r-left: pass_convoy a type of variable size defined in a block */
 /* c2r-left: gate_shut a function no printed call gives an address (called by pass_convoy, not printed) */
 /* c2r-text: fn c2r_key_gate_leaks__lower( */

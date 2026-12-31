@@ -1,6 +1,6 @@
 /* K3 (doc/core/SPEC.md §15.3): a unit that defines what a C library's own does, malloc, free, raise and abort. An object's Rust calls none of
    them by itself (its helpers trap, and it has no heap), so nothing meets them but the unit's own calls. Judged by core-kernel
-   c2r-objects-judge against gcc's object of this file, linked with object-reserved.main.c. Arbace's own, EPL-1.0. */
+   c2r-objects-judge against gcc's object of this file, linked with object-reserved.main.c. Arbace's own. */
 /* c2r-mutant: reserved-object */
 typedef __SIZE_TYPE__ size_t;
 int raised, freed;

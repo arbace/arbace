@@ -1,4 +1,4 @@
-# A compiler's own names for its strings, and a name nobody defines, where the relocations are kept. Our own, for gld-check (EPL-1.0).
+# A compiler's own names for its strings, and a name nobody defines, where the relocations are kept. Our own, for gld-check.
 .globl _start
 .weak nobody
 .text

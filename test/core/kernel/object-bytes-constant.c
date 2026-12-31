@@ -1,7 +1,7 @@
 /* The bytes of a part behind a const pointer to an object at a fixed address (doc/core/SPEC.md §15.56). gcc's front end puts the address in the pointer's place, so the
    part is what is left of the array the address is of, as if it were written there; c2r took the pointer for one kept in a local, whose element's member ends where
    it ends, a check that stops a program that is right. A pointer that is not const, or volatile, or to the stack, or in an array, or given by a parameter,
-   is one kept still. Judged with object-bytes-constant.main.c. Arbace's own, EPL-1.0. */
+   is one kept still. Judged with object-bytes-constant.main.c. Arbace's own. */
 /* c2r-mutant: os-constant */
 #define ALWAYS static inline __attribute__((__always_inline__))
 #define PART(p) ((long)__builtin_object_size(p, 1))

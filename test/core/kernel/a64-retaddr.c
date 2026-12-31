@@ -1,6 +1,6 @@
 /* The way back and the frame for aarch64 (doc/core/SPEC.md §15.36, §15.69): the address a function returns to, which c2r's wrapper takes from x30 before the
    body stands, wherever the arguments end: in a register, past x7, after a gap of an odd one, behind a structure that did not fit. The harness calls
-   each by assembly of its own, which knows the address exactly. Arbace's own, EPL-1.0. */
+   each by assembly of its own, which knows the address exactly. Arbace's own. */
 /* c2r-text: "mov x0, x30", "b {body}" */
 /* c2r-text: "stp x29, x30, [sp, -16]!" */
 /* c2r-mutant: ra-reg */

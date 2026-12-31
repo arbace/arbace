@@ -1,7 +1,7 @@
 /* A store to a union's member (doc/core/SPEC.md §15.25): safe in Rust where the place is members alone and nothing is read (the
    Reference, "Unions"), so it needs no unsafe block, nor does its address, and a function that only writes one is safe; an array
    member's element, a value that reads one, a bit-field and a union behind a pointer keep theirs. Control union-block, by the words
-   below (rustc's unused_unsafe counts it too). Arbace's own, EPL-1.0.
+   below (rustc's unused_unsafe counts it too). Arbace's own.
    c2r-text: x.i = 5;
    c2r-text: let q: *mut i32 = &raw mut a.i;
    c2r-text: fn only(v: i32) -> i32 {

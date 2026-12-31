@@ -1,4 +1,4 @@
-// An object whose names all get a word before them, whose loaded sections do, and which loses its note. Arbace's own, EPL-1.0.
+// An object whose names all get a word before them, whose loaded sections do, and which loses its note. Arbace's own.
 	.file	"early.c"
 	.section .note.gnu.property, "a", %note
 	.balign	8

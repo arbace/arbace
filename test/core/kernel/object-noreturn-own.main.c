@@ -1,4 +1,4 @@
-/* The harness of object-noreturn-own.c: where each of them ends. Arbace's own, EPL-1.0. */
+/* The harness of object-noreturn-own.c: where each of them ends. Arbace's own. */
 #include <stdio.h>
 #include <sys/wait.h>
 #include <unistd.h>

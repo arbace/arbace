@@ -1,7 +1,7 @@
 /* A local written again before it is read (doc/core/SPEC.md §15.55): of `size = 9; size = ask (); fits (size);` gcc reads the last write alone, and so does c2r now; it took every
    write for one the local may hold, and refused `fits` for the first. In a loop's body (`topped`: a jug under two taps by turns), past branches that leave the turn, in a do loop left by a break (`handed_round`), in an arm of the write's own. Judged with
    object-sites-last.main.c; what must still be refused is in object-sites-last-refused.c.
-   `topped` and `handed_round` are left to C since: gcc 15.2 has no number there either, but without its object c2r has to show that ("0 only where it is shown"), and does not within a loop; in `again`, `armed`, `later` and `twice` it does, and they are printed. Arbace's own, EPL-1.0. */
+   `topped` and `handed_round` are left to C since: gcc 15.2 has no number there either, but without its object c2r has to show that ("0 only where it is shown"), and does not within a loop; in `again`, `armed`, `later` and `twice` it does, and they are printed. Arbace's own. */
 /* c2r-switch: C2R_LEAVE */
 /* c2r-refused: an assertion c2r cannot decide */
 /* c2r-left: handed_round topped */

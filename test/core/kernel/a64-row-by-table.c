@@ -1,5 +1,5 @@
 /* A row whose writer is called by its address in a const table. The arm for a number known by heart writes its row itself; the arm for a number from the list has it written by whoever is the second in `writers`, and that's a static function with an asm of its own. Three callers with three numbers, one copy of draw_on_the_stone, and gcc takes the arm for a number from the list, but it reads the table and takes the writer in: the place in the row lies within draw_on_the_stone itself, though no text there says so. Of the table and the functions in it nothing is left in the object, neither code nor a symbol. So by gcc 15.2 for aarch64 at `-std=gnu11 -ffreestanding -mgeneral-regs-only -O2 -fno-pie`. (a64-row-other-name.c has a writer that's called by another name.)
-   A lithographer's shop: a stone gets a label. Arbace's own, EPL-1.0. */
+   A lithographer's shop: a stone gets a label. Arbace's own. */
 /* c2r-flags: -O2 -fno-pie */
 /* c2r-gcc-object: a64-row-by-table.o */
 /* c2r-accepted: draw_on_the_stone stones+80 rows-unread .stone_label 1/0 */

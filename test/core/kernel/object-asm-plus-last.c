@@ -1,7 +1,7 @@
 /* the value a `+` output of an asm statement has before it is read after the inputs, whose effects may be on it, as gcc 15.2 reads it
    (doc/core/SPEC.md §15.32): of an object a called function writes, of a local a statement expression writes, through a pointer, of two
    outputs, of one in a register of its own; the output's place is still found before the inputs.
-   Judged against gcc's object of this file, linked with object-asm-plus-last.main.c. Arbace's own, EPL-1.0. */
+   Judged against gcc's object of this file, linked with object-asm-plus-last.main.c. Arbace's own. */
 /* c2r-no-text: c2r_stmt_ */
 /* c2r-mutant: asm-plus-first */
 int total;

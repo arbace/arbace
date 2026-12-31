@@ -1,6 +1,6 @@
 /* An asm statement the C shim holds alone stands in its function's section, with what keeps gcc from adding to it (doc/core/SPEC.md §15.18): a
    kernel's uninstrumented code calls nothing outside its section. Each statement gives its own address; the harness asks which section it lies in.
-   Judged against gcc's object of this file, linked with object-asm-place.main.c. Arbace's own, EPL-1.0. */
+   Judged against gcc's object of this file, linked with object-asm-place.main.c. Arbace's own. */
 /* c2r-text: c2r_stmt_ */
 /* c2r-mutant: asm-outline-section */
 struct row { long at[9]; };

@@ -1,5 +1,5 @@
 /* object-retaddr-stack8.c's hosted harness (core-kernel c2r-objects-judge): each function called twice by assembly, with the stack aligned to 16 and
-   to 8 alone, its stack words copied below the call. Arbace's own, EPL-1.0. */
+   to 8 alone, its stack words copied below the call. Arbace's own. */
 #include <stdio.h>
 typedef void *P;
 #define CALL(f, k, n, pad) __asm__(".text\n.globl at_" #f #k "\nat_" #f #k ": sub $" #pad ", %rsp\n .rept " #n "\n push 8*" #n "+" #pad "(%rsp)\n .endr\n call " #f "\n.globl " #f #k "_at\n" #f #k "_at: add $8*" #n "+" #pad ", %rsp\n ret\n"); \

@@ -1,0 +1,113 @@
+;; The parts of arbace/ that a step leaves out of what :tools gives it (test/gate/steps.edn's groups :less-NAME, written after :tools in
+;; its :inputs; gate-speed-1231), held at every plan to what the step can load. :tools is every tool namespace of the checkout, so one
+;; line of the JVM's crop reran five hours of checks that load none of it. A step may leave a part out while nothing says it uses it:
+;;   1. its audited run (test/gate/loads.edn, the step's :reads) read no file of the part;
+;;   2. no source it read names one in its code, nor a source that one names, and so on, through files the step does not declare too
+;;      (comments and docstrings do not count: a file that says "as arbace.kernel.store does" loads nothing);
+;;   3. no script or test of its key names one (a path or a namespace; a script's comment lines do not count).
+;; A file of the part that the step declares itself (its own groups, beside :tools) is in its key, and counts in none of the three.
+;; Any of them makes the plan refuse, naming the file and the name: a require added today is told before anything is skipped by it.
+;; The audit tells what no text can: a read of a part left out is undeclared (test/gate/audit.ae).
+;; Not looked at: bin/lib/version.bash, which every script sources (its lists name every part, and its hashes are of the executables' keys).
+(ns gate.left-out
+  (:require [arbace.string :as str]))
+
+(defn- comments-and-strings
+  "the comments and strings of TEXT, Arbace's, up to LAST: [[start end its first character] ...]. Found by indexOf from mark to mark:
+  a regular expression over the checkout's forty megabytes took minutes, at every plan"
+  [^String text ^long last]
+  (let [n (count text) nxt (fn [^String m ^long i] (let [k (.indexOf text m i)] (if (neg? k) n k)))]
+    (loop [i 0 q (nxt "\"" 0) s (nxt ";" 0) b (nxt "\\" 0) out (transient [])]
+      (let [q (long (if (< q i) (nxt "\"" i) q)) s (long (if (< s i) (nxt ";" i) s)) b (long (if (< b i) (nxt "\\" i) b)) k (min q s b)]
+        (cond (or (>= k n) (> k last)) (persistent! out)
+              ;; (a character, \" and \; among them)
+              (= k b) (recur (+ k 2) q s b out)
+              (= k s) (let [e (long (nxt "\n" k))] (recur e q s b (conj! out [k e \;])))
+              :else (let [e (long (loop [j (inc k)]
+                                    (let [e (long (nxt "\"" j)) x (long (nxt "\\" j))]
+                                      (if (< x e) (recur (+ x 2)) (min n (inc e))))))]
+                      (recur e q s b (conj! out [k e \"]))))))))
+
+(defn- docstring?
+  "is the string of TEXT from START to END the one after the name of (ns NAME ...) or (def... NAME ...), with something after it"
+  [^String text start end]
+  (and (boolean (re-find #"\((?:ns|def[^\s()]*)\s+(?:\^(?:\{[^}]*\}|[^\s\"]+)\s+)*[^\s()\"]+\s+$" (subs text (max 0 (- start 400)) start)))
+       (not (re-find #"^\s*\)" (subs text end (min (count text) (+ end 80)))))))
+
+(defn said
+  "the names under arbace that TEXT, the file F's, says in its code: each with the three characters before it (go/arbace/js is another's).
+  Comments and docstrings are no code; of a shell script or a list, the lines that begin with #"
+  [^String f ^String text]
+  (let [at (loop [i (.indexOf text "arbace") out []] (if (neg? i) out (recur (.indexOf text "arbace" (+ i 6)) (conj out i))))
+        cs (when (and (seq at) (str/ends-with? f ".ae")) (comments-and-strings text (peek at)))]
+    (loop [at (seq at) cs (seq cs) out []]
+      (if-not at
+        out
+        (let [i (long (first at)) [a e kind :as c] (first cs)]
+          (if (and c (>= i (long e)))
+            (recur at (next cs) out)
+            (let [none? (if (str/ends-with? f ".ae")
+                          (and c (>= i (long a)) (or (= kind \;) (docstring? text a e)))
+                          (str/starts-with? (str/triml (subs text (inc (.lastIndexOf text "\n" i)) i)) "#"))]
+              (recur (next at) cs
+                     (if none? out (conj out (str (subs text (max 0 (- i 3)) i) (re-find #"^[A-Za-z0-9_./-]+" (subs text i (min (count text) (+ i 200))))))))))))))) 
+
+(defn- text-of [root f] (try (slurp (str root "/" f)) (catch Throwable _ "")))
+
+(defn- file-names
+  "{:said F's names (said), :files the sources of FILES that F names: arbace.A.B, and each (load \"PATH\") relative to F's directory}"
+  [root files memo ^String f]
+  (or (get @memo f)
+      (let [text (text-of root f) ss (vec (distinct (said f text)))
+            dir (let [i (.lastIndexOf f "/")] (if (pos? i) (subs f 0 i) ""))
+            v {:said ss
+               :files (set (filter #(contains? files %)
+                                   (concat (for [s ss :let [[_ n] (re-find #"(?:^|[^A-Za-z0-9_./-])(arbace(?:\.[A-Za-z0-9_-]+)+)" s)] :when n]
+                                             (str (-> n (str/replace "." "/") (str/replace "-" "_")) ".ae"))
+                                           (when (str/includes? text "(load \"")
+                                             (for [[_ l] (re-seq #"\(load \"([^\"]+)\"" text)]
+                                               (str (if (str/starts-with? l "/") (subs l 1) (str dir "/" l)) ".ae"))))))}]
+        (swap! memo assoc f v)
+        v)))
+
+(defn- names [root files memo f] (:files (file-names root files memo f)))
+
+(defn- reach
+  "{file the file that names it, or nil} for READS and all they name, transitively"
+  [root files memo reads]
+  (loop [seen (into {} (for [r reads :when (contains? files r)] [r nil])) todo (vec (keys seen))]
+    (if-let [f (peek todo)]
+      (let [new (remove #(contains? seen %) (names root files memo f))]
+        (recur (into seen (for [n new] [n f])) (into (pop todo) new)))
+      seen)))
+
+(defn- mention
+  "the pattern of a name of the part whose files are PATHS' (arbace/repr/js, arbace/js: a path, or a namespace; go/arbace/js is another)"
+  [paths]
+  (re-pattern (str "(?:^|[^A-Za-z0-9_.-])(?<!go/)(?:" (str/join "|" (map #(str/replace % "/" "[./]") paths)) ")(?![A-Za-z0-9_-])")))
+
+(defn part
+  "a group [\"!arbace/js/\" \"!arbace/repr/js.ae\" ...] as {:in? is this file of the part, :named the pattern of its names}"
+  [group]
+  (let [pats (map #(subs % 1) group)]
+    {:in? (fn [^String f] (boolean (some #(if (str/ends-with? % "/") (str/starts-with? f %) (= f %)) pats)))
+     :named (mention (distinct (map #(str/replace % #"(?:\.ae|/)$" "") pats)))}))
+
+(defn why
+  "why the step may not leave PART out, or nil: READS its audited reads, OWN is this file declared by the step itself, SCRIPTS the
+  scripts and tests of its key. MEMO: what a file names, across the steps"
+  [root files memo {:keys [in? named]} reads own scripts]
+  (let [part? (fn [f] (and (in? f) (not (own f))))
+        from (reach root files memo reads)
+        says (fn [f] (some #(when (re-find named %) %) (:said (file-names root files memo f))))
+        ;; (a name of the part that is no file, arbace.js.NAME made up at run time: the prefix stands in the text)
+        open? (fn [f] (and (not (in? f)) (says f) (not-any? in? (names root files memo f))))]
+    (or (when-let [f (first (sort (filter part? reads)))] (str "its audited run read " f))
+        (when-let [f (first (sort (filter part? (keys from))))] (str (from f) " names " f))
+        (when-let [f (first (sort (concat (filter open? (keys from)) (filter says scripts))))] (str f " says " (says f))))))
+
+(defn script?
+  "is the file F of a step's key a script or a test that may name what to load"
+  [^String f]
+  (and (boolean (re-find #"^(?:bin|test)/" f)) (boolean (re-find #"(?:\.bash|\.sh|\.ae|\.txt|/[^./]+)$" f))
+       (not (str/starts-with? f "test/gate/")) (not= f "bin/lib/version.bash")))

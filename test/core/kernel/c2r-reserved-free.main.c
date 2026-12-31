@@ -1,5 +1,5 @@
 /* The hosted harness of c2r-reserved-free.c (queue 887): an alloca released at its function's exit, c2r_rt's release (a
-   free of each block). Arbace's own, EPL-1.0. */
+   free of each block). Arbace's own. */
 #include <stdio.h>
 
 extern int tu_frees;

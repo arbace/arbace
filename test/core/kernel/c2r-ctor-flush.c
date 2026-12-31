@@ -1,6 +1,6 @@
 /* Item 226 (doc/core/SPEC.md §15.22): what a destructor prints after main returns reaches the output (musl's exit flushes stdio
    after .fini_array), and _exit runs none: the second destructor ends the run with main's count. A constructor's work is seen by
-   main. Arbace's own, EPL-1.0.
+   main. Arbace's own.
    c2r-run: equal */
 #include <stdio.h>
 #include <unistd.h>

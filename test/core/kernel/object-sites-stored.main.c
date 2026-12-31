@@ -1,4 +1,4 @@
-/* Beside object-sites-stored.c. Arbace's own, EPL-1.0. */
+/* Beside object-sites-stored.c. Arbace's own. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

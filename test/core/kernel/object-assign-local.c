@@ -1,5 +1,5 @@
 /* An assignment whose value changes a local that its place reads (doc/c/SPEC.md §13.3): gcc takes the value first, a block, a comma, a choice or a call's
-   arguments, then the place, so the thing goes on the new shelf. C leaves the order open. Arbace's own, EPL-1.0. */
+   arguments, then the place, so the thing goes on the new shelf. C leaves the order open. Arbace's own. */
 /* c2r-mutant: store-mark */
 struct box { int size, count[6]; };
 extern int shelf[8]; extern struct box boxes[4]; extern int weigh(int);

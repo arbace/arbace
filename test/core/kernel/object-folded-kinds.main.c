@@ -1,4 +1,4 @@
-/* object-folded-kinds.c's harness. Arbace's own, EPL-1.0. */
+/* object-folded-kinds.c's harness. Arbace's own. */
 #include <stdio.h>
 struct pair { long a, b; };
 int same(void *, long, struct pair *), others(void *, long, struct pair *);

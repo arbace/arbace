@@ -1,4 +1,4 @@
-/* object-asm-key-block.c's harness, plain C: which lamps are lit, and what the statements noted, each place once. Arbace's own, EPL-1.0. */
+/* object-asm-key-block.c's harness, plain C: which lamps are lit, and what the statements noted, each place once. Arbace's own. */
 #include <stdio.h>
 struct lamp { int on; int watts; struct { int on; } spare; };
 extern struct lamp hall;

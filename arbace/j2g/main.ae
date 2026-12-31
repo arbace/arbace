@@ -1142,21 +1142,36 @@
   [rs ps]
   (reduce (fn [renames r] (merge-apart! r ps renames)) {} rs))
 
+(defn- code-decl? [f] (and (seq? f) (= 'j2g/code-decl (first f))))
+
+(defn- code-at-init?
+  "Is package pkg's table of code classes (registrations rs) defined at Go's initialization: is one of them named by another
+  class's registration (the declaring class of a reify in a fn), whose Define takes it then, or is pkg no compiled namespace's?"
+  [pkg rs]
+  (let [forms (mapcat :forms rs)
+        ;; [:Out (addr C_class) ...]
+        codes (into #{} (for [f forms :when (code-decl? f)
+                              :let [[_ [_ _ & kvs]] f]]
+                          (second (:Out (apply hash-map kvs)))))]
+    (or (not (nm/compiled-pkg? pkg))
+        (boolean (some codes (tree-seq coll? seq (remove #(or (code-decl? %) (and (seq? %) (= 'go/var (first %)) (= 2 (count %)) (codes (second %))))
+                                                         forms)))))))
+
 (defn- registration-forms
   "The forms of j2g_classes.go of package pkg from its classes' registrations rs."
   [pkg rs]
   (let [forms (mapcat :forms rs)
-        code? #(and (seq? %) (= 'j2g/code-decl (first %)))
-        decls (map second (filter code? forms))
+        decls (map second (filter code-decl? forms))
         cd (m/jrt-sym pkg "CodeDecl")]
     (vec (concat
-          ;; the compiled fns' code classes (SA159): one table of static data, defined
-          ;; first (the package's other classes may name them), linked at init
+          ;; the compiled fns' code classes (SA159): one table of static data, defined at the package's first use
+          ;; (out/code-package-forms), or first at Go's initialization when another class of the package names one
           (when (seq decls)
-            [(list 'go/var (with-meta 'j2gCode {:tag (list 'slice cd)}) (apply list 'lit (list 'slice cd) decls))
-             (list 'go/var (with-meta 'j2gCodeDefined {:tag 'bool}) (list (m/jrt-sym pkg "DefineCode") 'j2gCode))
-             (list 'go/func 'init [] (list (m/jrt-sym pkg "LinkCode") 'j2gCode))])
-          (remove code? forms)))))
+            (cons (list 'go/var (with-meta 'j2gCode {:tag (list 'slice cd)}) (apply list 'lit (list 'slice cd) decls))
+                  (when (code-at-init? pkg rs)
+                    [(list 'go/var (with-meta 'j2gCodeDefined {:tag 'bool}) (list (m/jrt-sym pkg "DefineCode") 'j2gCode))
+                     (list 'go/func 'init [] (list (m/jrt-sym pkg "LinkCode") 'j2gCode))])))
+          (remove code-decl? forms)))))
 
 (defn registrations
   "The forms of j2g_classes.go of each package pkg of pkg-classes ([pkg classes], in order;
@@ -1916,6 +1931,8 @@
             gen-dir (str (:out opts) "/gen")
             prog-dir (str (:out opts) "/prog")
             cuts (atom #{})
+            ;; the compiled packages whose code classes are defined at their first use (not code-at-init?)
+            code-tables (volatile! #{})
             ;; the Go packages: jrt, lang, and the compiled namespaces' (S6, SA142)
             T-by-pkg (group-by m/pkg T)
             pkgs (vec (concat [:jrt :lang] (sort (filter nm/compiled-pkg? (keys T-by-pkg)))
@@ -1923,7 +1940,8 @@
                               (sort-by name @nm/program-pkgs)))
             shards (binding [m/*w* wst] (when (and (nm/split?) (dyn/enabled?)) (dyn/shards T)))
             ;; a split program: each generated file's imports, for the import cycle check
-            imports (when (nm/split?) (atom {}))
+            ;; and a compiled package's, for the packages it is defined after (out/code-package-forms)
+            imports (when (or (nm/split?) (some nm/compiled-pkg? pkgs)) (atom {}))
             pkgstates (into {} (for [p pkgs] [p {:lits (atom {}) :ups (atom #{}) :lambdas (atom #{}) :cuts cuts
                                                  :frames (atom [])}]))
             files (atom {})   ; [pkg go-file] -> forms
@@ -2009,7 +2027,8 @@
                                       [pkg classes]))]
             (doseq [[pkg forms rs] regs]
               (swap! lit-renames merge (merge-registrations! rs (get pkgstates pkg)))
-              (swap! files assoc [pkg "j2g_classes.go"] forms)))
+              (swap! files assoc [pkg "j2g_classes.go"] forms)
+              (when (and (some code-decl? (mapcat :forms rs)) (not (code-at-init? pkg rs))) (vswap! code-tables conj pkg))))
           (lap :registrations)
           (mem! "registrations")
           (doseq [pkg pkgs
@@ -2068,6 +2087,14 @@
                                  (for [n eager] (list (symbol (str (m/go-name n) "_Init")))))]))))
             (swap! files assoc [pkg "j2g_strings.go"] (vec (out/strings-forms pkg @(:lits ps))))
             (swap! files assoc [pkg "j2g_up.go"] (vec (out/ups-forms pkg @(:ups ps)))))
+          ;; the compiled namespaces' packages: their code classes and literals defined at the first use (J2G-SPEC §5.11)
+          (let [by-pkg (group-by ffirst @files)]
+            (doseq [pkg (filter nm/compiled-pkg? pkgs)]
+              (swap! files assoc [pkg "j2g_code.go"]
+                     (out/code-package-forms pkg @(:lits (get pkgstates pkg)) (contains? @code-tables pkg)
+                                             (into (set (keys (get @imports pkg)))
+                                                   (mapcat (fn [[_ forms]] (out/file-imports pkg forms)) (get by-pkg pkg)))
+                                             (get T-by-pkg pkg)))))
           (lap :packages)
           (mem! "packages")
           (let [t-trans (secs t2)
@@ -2079,12 +2106,12 @@
                     (println (str "j2g: error: Go name " (:name c) " declared more than once in package " (name (:pkg c)) ": " (str/join ", " (:sources c)))))
                 ;; a split program: every package of it written (main.go imports them all), and no import cycle among the
                 ;; packages (J2G-SPEC §4.2)
-                _ (when imports
+                _ (when (nm/split?)
                     (let [have (into (set (map first (keys @files))) (map first @streamed))]
                       (doseq [p (sort-by name @nm/program-pkgs) :when (not (contains? have p))]
                         (swap! errors conj [(str "package " (name p)) "a split program's package with no file"])
                         (println (str "j2g: error: the split program's package " (nm/pkg-path p) " has no file")))))
-                _ (when imports
+                _ (when (nm/split?)
                     (doseq [[[pkg fname] forms] @files]
                       (swap! imports (fn [m] (reduce #(update-in %1 [pkg %2] (fnil conj []) fname) m (out/file-imports pkg forms)))))
                     (doseq [cyc (chk/import-cycles @imports)

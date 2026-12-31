@@ -1,5 +1,5 @@
 /* A pointer less a number less another value, without parentheses (doc/core/SPEC.md §62), in an object: `p - 1 - q` was p + 1 - q.
-   Judged by core-kernel c2r-objects-judge against gcc's object of this file, linked with object-ptr-chain.main.c. Arbace's own, EPL-1.0. */
+   Judged by core-kernel c2r-objects-judge against gcc's object of this file, linked with object-ptr-chain.main.c. Arbace's own. */
 /* c2r-mutant: ptr-chain */
 struct rec { int n; short s[3]; };
 extern char room[];

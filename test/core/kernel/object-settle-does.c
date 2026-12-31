@@ -1,5 +1,5 @@
 /* asm2-1226 (doc/core/SPEC.md §15.55): a condition of one answer that writes: __builtin_add_overflow, _sub_ and _mul_ of two known numbers have one,
-   and what they store stays, whichever arm runs. Arbace's own, EPL-1.0. */
+   and what they store stays, whichever arm runs. Arbace's own. */
 /* c2r-mutant: settle-does */
 typedef unsigned long ul; typedef unsigned char u8;
 extern int note(int);

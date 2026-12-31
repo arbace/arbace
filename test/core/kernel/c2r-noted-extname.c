@@ -1,4 +1,4 @@
-/* #pragma redefine_extname: the call went to the old name (c2r-noted-order.c). Arbace's own, EPL-1.0.
+/* #pragma redefine_extname: the call went to the old name (c2r-noted-order.c). Arbace's own.
    c2r-expect: (unit) c2r-symbol #pragma redefine_extname, which c2r does not print
    c2r-refused: c2r-symbol */
 #pragma redefine_extname shown puts

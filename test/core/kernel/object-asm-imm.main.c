@@ -1,4 +1,4 @@
-/* The harness of object-asm-imm.c. Arbace's own, EPL-1.0. */
+/* The harness of object-asm-imm.c. Arbace's own. */
 #include <stdio.h>
 #include <stdlib.h>
 

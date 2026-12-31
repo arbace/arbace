@@ -1,6 +1,6 @@
 /* The address of an object that was declared with a smaller `aligned` (8) than its type's (256), and lies so, goes a roundabout way before it is used as an address of the type: through a local inside a statement expression, a slot written or read as volatile, a slot of the atomic builtins, an empty asm, a pointer to the pointer. At the end the object is written through a pointer of its type and the address's low bits are asked: gcc gives them as they are, 24 for each such object, where a compiler that believes the type gives 0. The two last, `silver` and `gold`, go the same ways and are aligned as the type asks: 0.
    Trunks left in a theatre's cloakroom, with a pillar every 256 spans; the ticket for a trunk passes from hand to hand, and who holds it at last puts coins into the trunk and writes on a slip where it was found. Each way has a trunk and a slot of its own, so that each is judged alone.
-   Judged with object-align-roundabout.main.c. Arbace's own, EPL-1.0. */
+   Judged with object-align-roundabout.main.c. Arbace's own. */
 /* c2r-statics: amber black blue brown green grey ivory olive red white */
 /* c2r-text: (*(&raw mut *c2r_q1 as *mut c2r_rt::Unaligned<i64>)).0 = ( */
 /* c2r-mutant: under-type */

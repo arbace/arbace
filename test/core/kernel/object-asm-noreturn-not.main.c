@@ -1,4 +1,4 @@
-/* The harness of object-asm-noreturn-not.c: how each function leaves. Arbace's own, EPL-1.0. */
+/* The harness of object-asm-noreturn-not.c: how each function leaves. Arbace's own. */
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>

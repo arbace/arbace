@@ -1,4 +1,4 @@
-/* object-asm-redzone.c's harness. Arbace's own, EPL-1.0. */
+/* object-asm-redzone.c's harness. Arbace's own. */
 #include <stdio.h>
 long leaf(long a, long i);
 int main(void)

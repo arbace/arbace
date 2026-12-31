@@ -1,6 +1,6 @@
 /* A size that a constant gives two calls up, of a block that the function asked moves on in by steps of the running program: `bars_on (staff, ..)` writes a line of music by a table of beats, `digits (tag, ..)` writes behind a pointer of its own that a loop moves on.
    gcc 15.2 has what is left of the block at each question (type 0 and 1), for it inlines the calls between; so has the Rust, whose functions are handed the block's bytes. `asked_kept` asks it of a block that no text here gives a size: the unknown, in both. Judged with object-bytes-through.main.c, against gcc's object.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-flags: -O2 -fstrict-flex-arrays=3 */
 /* c2r-told: ok, whole */
 /* c2r-mutant: run-through */

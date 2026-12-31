@@ -1,4 +1,4 @@
-/* object-sites-acts-once.c's harness: `ask` below and above the bound, `port` too. Arbace's own, EPL-1.0. */
+/* object-sites-acts-once.c's harness: `ask` below and above the bound, `port` too. Arbace's own. */
 #include <stdio.h>
 volatile int port;
 int ask(int n) { printf("ask %d\n", n); return 2 * n; }

@@ -1,6 +1,6 @@
 /* krev-1226 (doc/core/SPEC.md §15.43): the address of a member asked for its number where it is an assignment's value, `(p = &r->link) != 0`,
    or what a statement expression ends in, a place read there. As the plain place its test is gone and the loop never ends.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-flags: -fno-strict-overflow -fno-strict-aliasing -fno-delete-null-pointer-checks -ftrivial-auto-var-init=zero -fzero-init-padding-bits=all */
 /* c2r-mutant: asked-store */
 /* c2r-mutant: asked-place */

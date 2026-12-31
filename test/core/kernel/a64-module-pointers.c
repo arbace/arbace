@@ -1,5 +1,5 @@
 /* As object-module-pointers.c for aarch64 (doc/core/SPEC.md §15.53): static functions with a name that takes their attributes over by GNU's `copy`, and what holds those names and is read by nothing here: a table of two rows and, in another section, a structure with one name between numbers. The Rust's, both, and under the
-   mutant the C shim's. A bell tower, whose ropes are listed for the ringers. The task is this file's own. Judged with a64-module-pointers.main.c. Arbace's own, EPL-1.0. */
+   mutant the C shim's. A bell tower, whose ropes are listed for the ringers. The task is this file's own. Judged with a64-module-pointers.main.c. Arbace's own. */
 /* c2r-text: static mut ropes: [rope; 2] = [ */
 /* c2r-text: rope { length: 31, pull: Some(tower_peal) }, */
 /* c2r-text: rope { length: 18, pull: Some(tower_toll) } */

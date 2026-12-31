@@ -2,7 +2,7 @@
    << 6 >> n` (test/core/kernel/rungs/c/r6_matrix.c), has no type in Rust until something gives it one, and a method's receiver or
    a `let` of no type does not: rustc's E0689, or i32 where C's type is another (a long's bits lost, a float computed as a double).
    Every place c2r prints a receiver, a cast, a comparison, a switch's value or a binding of one. Controls lit-ops (conditionals
-   alone, the rule before) and lit-bare. Arbace's own, EPL-1.0.
+   alone, the rule before) and lit-bare. Arbace's own.
    c2r-run: equal */
 #include <stdio.h>
 #include <math.h>
@@ -10,6 +10,7 @@
 volatile int v1 = 1, v0 = 0; int n6 = 6;
 typedef unsigned long ul; typedef unsigned u; typedef unsigned char uc;
 static long side(long x) { return x + 1; }
+static void ld(long double x) { ul m; unsigned short e; __builtin_memcpy(&m, &x, 8); __builtin_memcpy(&e, (char *)&x + 8, 2); printf("ld %lx %x\n", m, e); }
 int main(void)
 {
   int c = v1, d = v0;
@@ -45,6 +46,8 @@ int main(void)
   printf("cmps %d\n", ((c ? 3 : 1) > (d ? 2 : 5)) + 1);
   printf("dvl %ld\n", ((c ? 3l : 1l) << 33) / (d ? 1l : 5l));
   printf("flong %.17g\n", (double)((c ? 3ul : 1ul) << 62));
+  ld(c ? 18446744073709551615ul : 9223372036854775809ul); ld(1 ? 18446744073709551615ul : 3ul);
+  ld(d ? 1l : -9007199254740993l); ld(c ? 4294967295u : 1u);
   int *p = &n6; printf("ptr %d\n", *(p + (((c ? 3 : 1) << 1) - 6)));
   switch ((c ? 3ul : 1ul) << 40) { case 3ul << 40: puts("sw"); break; default: puts("swd"); }
   printf("cond %d\n", ((c ? 3ul : 1ul) << 40) ? 4 : 5);

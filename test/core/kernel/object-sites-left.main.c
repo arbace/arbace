@@ -1,4 +1,4 @@
-/* object-sites-left.c's harness. Arbace's own, EPL-1.0. */
+/* object-sites-left.c's harness. Arbace's own. */
 int printf(const char *, ...);
 int ask(int n) { return n; }
 int small(void);

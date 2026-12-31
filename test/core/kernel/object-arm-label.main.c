@@ -1,4 +1,4 @@
-/* object-arm-label.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-arm-label.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 static long seen;
 int tick(int k) { seen = seen * 13 + k; return k; }

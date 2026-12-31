@@ -1,6 +1,6 @@
 /* What a condition above says of two numbers through a third (doc/core/SPEC.md §15.55): the least wanted is above the shelf, the shelf no lower than the room, so the least is above the room, whatever the three
    are, and __builtin_constant_p of that comparison is 1 for gcc 15.2, which keeps the call (-O1, -O2, -Os). The mutant takes no condition for an answer and leaves the call out without a word.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-flags: -fno-strict-overflow */
 /* c2r-refused: wanted: an assertion c2r cannot decide */
 /* c2r-gcc-refuses: call to 'past' declared with attribute error: past the end */

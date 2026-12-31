@@ -1,4 +1,4 @@
-/* Our own, for gld-check (EPL-1.0). */
+/* Our own, for gld-check. */
 SECTIONS
 {
   . = 0x200000;

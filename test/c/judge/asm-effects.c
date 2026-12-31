@@ -2,7 +2,7 @@
    asm is a barrier only when its outputs have no effect, since gcc evaluates each operand once. Every call expression is an
    effect, whatever its callee's spelling; operands asm-operands cannot parse are one too. An input's effect is evaluated by
    the C line's asm-refs! (the user's ruling, 2026-12-21: "inputs as gcc, outputs refused"). One asm a function, in the order
-   judge_test.ae's asm-effects lists them. Arbace's own, EPL-1.0. */
+   judge_test.ae's asm-effects lists them. Arbace's own. */
 typedef int (*fn_t)(void);
 struct s { fn_t fp; };
 static int calls, u;

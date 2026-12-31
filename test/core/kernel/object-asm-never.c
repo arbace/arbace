@@ -1,6 +1,6 @@
 /* A function that never returns as an asm statement's symbol (doc/core/SPEC.md §15.32): in Rust its address is had through a local, and the
    statement names the function, never that local. One of the unit's own, one of another's, one cast. Judged against gcc's object of this
-   file, linked with object-asm-never.main.c. Arbace's own, EPL-1.0. */
+   file, linked with object-asm-never.main.c. Arbace's own. */
 /* c2r-flags: -fno-pie */
 /* c2r-text: sym stop_there */
 /* c2r-text: sym stop_here */

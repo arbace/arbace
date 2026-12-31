@@ -69,3 +69,41 @@ if miss_nodes tables -; then
   exe_tool build "$b.nodes" "$b-end" --mutant table-end > "$b-end.log"; exe_run "$b-end" "$b.out"; st=$?
   if [ -e "$b-end" ] && [ $st -ge 1 ] && [ $st -le 16 ]; then row ok "mutant table-end: caught at part $st"; else row bad "mutant table-end: status $st"; fi
 else row bad "nodes tables.c: $(tail -1 "$w/missing/tables.log")"; fi
+# units/: bin/ci nodes --units=DIR (lm-ash-1231), each unit's record kept and its forms dropped: the program is the one made at once, and a record serves
+# only while its text, options, headers and the search for them stand. The faults, one a question: a record taken whatever changed
+u=$w/missing/units; rm -rf "${u:?}"; mkdir -p "$u/near"; cp -r "$root/$mr/units/." "$u/"
+# units_nodes OUT FAULT OPTION...: the program's text into $u/OUT, what was made and kept into $u/OUT.log
+units_nodes() {
+  local o=$u/$1 fault=${2#-}; shift 2; rm -f "$o"
+  (cd "$root" && CI_UNITS_MUTANT=$fault CI_NO_MUSL=1 bin/ci nodes "$@" "-I$u/near" "-I$u/far" -o "$o" "$u/a.c" "$u/b.c") > "$o.log" 2>&1
+}
+# units_row WHAT MADE KEPT AS: the last run (units_nodes' OUT is now) made and kept so many, and its text is that of the program AS made at once
+units_row() {
+  if grep -q "^units: $2 made, $3 kept$" "$u/now.log" && [ -s "$u/now" ] && cmp -s "$u/now" "$u/$4"; then row ok "nodes --units, $1: $2 made, $3 kept, the text of the program made at once"
+  else row bad "nodes --units, $1: $(grep -v 'recur arg' "$u/now.log" | tail -1 | cut -c1-200)"; fi
+}
+# units_fault FAULT OLD OPTION...: with the question not asked the old program, OLD, comes back
+units_fault() {
+  local f=$1 old=$2; shift 2; units_nodes stale "$f" "--units=$u/kept" "$@"
+  if [ -s "$u/stale" ] && cmp -s "$u/stale" "$u/$old"; then row ok "fault $f: the old program comes back, which its row does not allow"; else row bad "fault $f: not the old program, $(tail -1 "$u/stale.log" | cut -c1-160)"; fi
+}
+k=--units=$u/kept
+units_nodes one -; units_nodes now - "$k"; units_row "the first time" 2 0 one
+units_nodes now - "$k"; units_row "again" 0 2 one
+for f in "$u"/kept/*.unit; do head -c 400 "$f" > "$f.cut"; mv "$f.cut" "$f"; done
+units_nodes now - "$k"; units_row "both records cut short" 2 0 one
+units_nodes more - -DMORE=2; units_fault key one -DMORE=2
+units_nodes now - "$k" -DMORE=2; units_row "another option" 2 0 more
+units_nodes now - "$k"; echo '#define ROWS 7' > "$u/far/size.h"; units_nodes seven -
+units_fault headers one; units_nodes now - "$k"; units_row "a header changed" 1 1 seven
+echo '#define ROWS 9' > "$u/near/size.h"; units_nodes nine -
+units_fault search seven; units_nodes now - "$k"; units_row "a header put before another" 1 1 nine
+# (a record the fault makes is kept, so the records go before the row: the bytes #embed takes in are in no digest)
+printf 'int weight(int n) { static const unsigned char x[] = {\n #  embed "weights.bin"\n}; return n * x[0]; }\n' >> "$u/b.c"
+printf 2 > "$u/weights.bin"; units_nodes two -; units_nodes now embed "$k"; printf 3 > "$u/weights.bin"; units_nodes three -
+units_fault embed two; rm -rf "${u:?}/kept"; units_nodes now - "$k"; printf 2 > "$u/weights.bin"; units_nodes now - "$k"; units_row "a file taken in by #embed changed" 1 1 two
+if cmp -s "$u/two" "$u/three"; then row bad "units: another file taken in, the same text"; fi
+if cmp -s "$u/one" "$u/more" || cmp -s "$u/one" "$u/seven" || cmp -s "$u/seven" "$u/nine"; then row bad "units: two of its four programs are the same text"; fi
+sed -i 's/ROWS + MORE/ROWS + gone()/; s/^int rows/int gone(void); int rows/' "$u/b.c"; units_nodes now - "$k"; st=$?
+if [ $st = 1 ] && [ ! -e "$u/now" ] && grep -q "^refused (link-unresolved): .*(gone, named by rows in $u/b.c)" "$u/now.log"; then row ok "nodes --units: a name nothing defines refused, with who names it"
+else row bad "nodes --units, a missing name: status $st, $(tail -1 "$u/now.log" | cut -c1-200)"; fi

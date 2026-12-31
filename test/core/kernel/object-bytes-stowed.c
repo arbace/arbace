@@ -1,7 +1,7 @@
 /* The bytes of a block that a function of the unit allocates by a sum, of a counted array that an inline function gives back, and of what stands in front of a block (doc/core/SPEC.md §15.83), as gcc 15.2 has them at -O2. A static function that gcc's object
    shows inlined at each of its calls gives its block's bytes there, `sizeof *s + n * 4`, though it isn't always_inline. An array with GNU's counted_by has the counter's bytes too where an inline function gives its address. In front of a whole block one step leaves nothing, and a second one is
    reckoned of that nothing: c2r says the unknown there, with the row `wide`, and what is left of the whole block, not of a part in it, where the pointer is still inside. So of a part
-   of an element that the running program chose, where the pointer was kept a step before. A shed's sacks, written from that idea alone; judged with object-bytes-stowed.main.c. Arbace's own, EPL-1.0. */
+   of an element that the running program chose, where the pointer was kept a step before. A shed's sacks, written from that idea alone; judged with object-bytes-stowed.main.c. Arbace's own. */
 /* c2r-flags: -O2 -fstrict-flex-arrays=3 */
 /* c2r-gcc-object */
 /* c2r-rows: wide dragged_back dragged_out turned */

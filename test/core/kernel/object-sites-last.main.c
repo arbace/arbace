@@ -1,4 +1,4 @@
-/* The harness of object-sites-last.c. Arbace's own, EPL-1.0. */
+/* The harness of object-sites-last.c. Arbace's own. */
 #include <stdio.h>
 int ask(int n) { static int turn; printf("ask %d\n", n); return ++turn % 5 == 4 ? -n : n / 2; }
 int again(int), topped(int), handed_round(int), armed(int), later(int), twice(int);

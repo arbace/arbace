@@ -18,7 +18,7 @@
    c2r-expect: param_ptr c2r-asm the asm operand lp of a type a function's definition declares, struct P: not yet outlined
    c2r-expect: other_fn c2r-asm the asm operand r of a type a function's definition declares, struct R: not yet outlined
    c2r-expect: typedefd c2r-asm the asm operand r of a type a function's definition declares, struct R (by RT): not yet outlined
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 
 struct F { int x; };

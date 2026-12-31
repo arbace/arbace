@@ -1,4 +1,4 @@
-/* object-sites-later.c's harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-sites-later.c's harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 int lamp(int, unsigned char), level(unsigned char), turns(const unsigned char *, int);
 int main(void)

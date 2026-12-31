@@ -1,4 +1,4 @@
-/* where the lines aren't a table's, or are one the text takes once more, or not at all. EPL-1.0, our own
+/* where the lines aren't a table's, or are one the text takes once more, or not at all. Our own
 	.byte 1
 	.byte 2 */
 	.data

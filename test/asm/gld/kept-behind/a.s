@@ -1,4 +1,4 @@
-# Empty sections that a statement takes and another, behind it, says to keep. Our own, for gld-check (EPL-1.0).
+# Empty sections that a statement takes and another, behind it, says to keep. Our own, for gld-check.
 	.globl _start
 	.text
 _start:	ret

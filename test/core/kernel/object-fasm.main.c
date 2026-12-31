@@ -1,4 +1,4 @@
-/* The harness of object-fasm.c: the section's entries called in order. Arbace's own, EPL-1.0. */
+/* The harness of object-fasm.c: the section's entries called in order. Arbace's own. */
 #include <stdio.h>
 struct step { int (*f)(int); const long *w; };
 extern const struct step __start_step_list[], __stop_step_list[];

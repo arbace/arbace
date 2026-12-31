@@ -1,4 +1,4 @@
-/* object-numbers-afloat.c's harness (core-kernel c2r-objects-judge): gcc and c2r refuse the fixture, so it says who calls and never runs. Arbace's own, EPL-1.0. */
+/* object-numbers-afloat.c's harness (core-kernel c2r-objects-judge): gcc and c2r refuse the fixture, so it says who calls and never runs. Arbace's own. */
 struct ferry { char name[8]; long seats, leaves; };
 extern int full(const struct ferry *, long), late(const struct ferry *, long), room(const struct ferry *, long), sure(const struct ferry *), alone(long, long), wait(const struct ferry *, long);
 int cast_off(long left, const char *name) { return (int)left + name[0]; }

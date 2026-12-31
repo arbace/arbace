@@ -1,4 +1,4 @@
-/* object-asm.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-asm.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 struct cell { long pad; int count; };
 int bits_of(unsigned);

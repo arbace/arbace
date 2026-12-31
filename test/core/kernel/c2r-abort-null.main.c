@@ -1,5 +1,5 @@
-/* The hosted harness of c2r-abort-null.c (queue 883): a call through a null function pointer, c2r_rt's null_call. Arbace's own,
-   EPL-1.0. */
+/* The hosted harness of c2r-abort-null.c (queue 883): a call through a null function pointer, c2r_rt's null_call. Arbace's own.
+   */
 #include <stdio.h>
 
 extern int tu_aborts;

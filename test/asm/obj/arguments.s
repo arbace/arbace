@@ -1,5 +1,5 @@
 # a macro's arguments as LLVM parts them: a comma ends one, in [ ] and { } too, not in ( ); a blank does outside ( ), but beside an operator (`5 -2` is
-# one), a dot that stands alone counted with them. Arbace's own, EPL-1.0.
+# one), a dot that stands alone counted with them. Arbace's own.
 	.macro show one, two, three, four
 	.ascii "<\one|\two|\three|\four>"
 	.endm

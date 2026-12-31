@@ -1,4 +1,4 @@
-/* object-msabi.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-msabi.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 #define MS __attribute__((ms_abi))
 typedef unsigned long u64;

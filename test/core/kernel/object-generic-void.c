@@ -1,6 +1,6 @@
 /* kernel-survey-2-1226 (doc/core/SPEC.md §15.61): a _Generic whose chosen association is of type void: a statement, a cast's operand, a
    comma's, a conditional's arm, what a void function returns, a statement expression with declarations; the others leave nothing.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-mutant: generic-choice */
 /* c2r-same-undef */
 extern void put(int), put_long(long), put_text(const char *);

@@ -1,6 +1,6 @@
 /* An early clobber written after its letter, `"=r&"`, which gcc takes wherever it stands (doc/core/SPEC.md §15.32; c2r-constraints-1230). Dropped, the output
    may have the input's register: here the input is a call's result, in rax, where the function's own result goes too. Judged against gcc's object of this
-   file, linked with object-asm-early.main.c. Arbace's own, EPL-1.0. */
+   file, linked with object-asm-early.main.c. Arbace's own. */
 /* c2r-text: movq $1, {o0:r}", "addq {o1:r}, {o0:r}", o0 = out(reg) */
 /* c2r-text: out("rcx") */
 /* c2r-text: {o0:r}", o0 = lateout(reg) */

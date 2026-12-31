@@ -1,4 +1,4 @@
-/* object-sites-acts-beside.c's harness: a few stalls, each named by the sum before. Arbace's own, EPL-1.0. */
+/* object-sites-acts-beside.c's harness: a few stalls, each named by the sum before. Arbace's own. */
 #include <stdio.h>
 struct stall { unsigned char pears; unsigned short plums; };
 static struct stall stalls[7] = { { 4, 10 }, { 1, 33 }, { 0, 2 }, { 250, 60000 }, { 12, 7 }, { 9, 0 }, { 2, 91 } };

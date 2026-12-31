@@ -1,4 +1,4 @@
-# Sections with nothing in them, between and beside others: which address each has, what it moves, and which section the names in it belong to. Our own, for gld-check (EPL-1.0).
+# Sections with nothing in them, between and beside others: which address each has, what it moves, and which section the names in it belong to. Our own, for gld-check.
 	.globl _start, in_bare, in_wide, in_far, in_info
 	.text
 _start:	ret

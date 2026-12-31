@@ -1,5 +1,5 @@
 /* The hosted harness of c2r-tu-listhead.c (queue 828): the counter the TU declares extern, the TU's list, its ops table and an
-   object only this unit names, each by its declaration, linked by symbol. Arbace's own, EPL-1.0. */
+   object only this unit names, each by its declaration, linked by symbol. Arbace's own. */
 #include <stdio.h>
 struct list_head { struct list_head *next, *prev; };
 struct ops { int (*open)(int); int (*close)(int); const char *name; };

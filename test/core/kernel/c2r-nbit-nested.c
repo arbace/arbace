@@ -3,7 +3,7 @@
    conditional's, and a switch's constants are converted to it. gcc 15.2's output, -O0 and -O2, is c2r-nbit-nested.out; ci's and
    that of c2r's Rust by rustc, debug and -O, are the same. A variable of the type itself: c2r-nbit-typeof.c.
    c2r-run: equal
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 typedef unsigned long long U; typedef long long S;
 struct s { U a : 2; U b : 40; U c : 22; S i : 40; U u33 : 33; };

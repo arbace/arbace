@@ -6,7 +6,7 @@
    and one a structure holds, a variadic function's address in a static, a pointer to an array of no size, a
    conditional constant in a static. Judged by core-kernel
    c2r-objects-judge against gcc's object of this file, linked with object-decls.main.c.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-text: #[used] */
 /* c2r-text: link_section = "listing" */
 /* c2r-no-undef: isdigit */

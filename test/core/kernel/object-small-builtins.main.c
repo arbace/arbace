@@ -1,4 +1,4 @@
-/* object-small-builtins.c's harness. Arbace's own, EPL-1.0. */
+/* object-small-builtins.c's harness. Arbace's own. */
 int printf(const char *, ...);
 char *strrchr(const char *, int);
 struct pieces { unsigned few : 5; int some : 7; unsigned long many : 40; };

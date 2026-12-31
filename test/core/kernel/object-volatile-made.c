@@ -1,6 +1,6 @@
 /* kflags-1226 (doc/core/SPEC.md §15.68): a structure or union of 2, 4 or 8 bytes stored whole through a pointer to volatile, its value as it came, read from
    another object, or made of its parts: one store in the machine code at every level, as gcc's; of 6 or 12 bytes in two pieces. rustc stores a scalar at once and
-   copies what lies in memory, which LLVM may split at opt-level 2: volatile-wrapped, a piece moved as the packed structure it was read as, 12 bytes in three. Arbace's own, EPL-1.0. */
+   copies what lies in memory, which LLVM may split at opt-level 2: volatile-wrapped, a piece moved as the packed structure it was read as, 12 bytes in three. Arbace's own. */
 /* c2r-flags: -ftrivial-auto-var-init=zero -fzero-init-padding-bits=all */
 /* c2r-mutant: volatile-wrapped */
 /* c2r-mutant: volatile-whole */

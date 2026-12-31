@@ -31,7 +31,8 @@
   (:require [arbace.datafile :as df]
             [arbace.string :as str]
             [arbace.java.io :as io]
-            [gate.sourced])
+            [gate.sourced]
+            [gate.left-out])
   (:import (java.io File PushbackReader)
            (java.security MessageDigest)))
 
@@ -369,6 +370,26 @@
             (swap! cache update ::missing (fnil into (sorted-map)) (for [m ms] [m (str (:name step))])))
           ;; (a missing one is the step's input too: its line says so, and its appearing moves the key)
           (recur more (reduce (fn [t q] (if (keyed-by-epoch q) t (conj! t q))) paths (concat ps (map peek ms)))))))))
+
+(defn- less? [r] (and (keyword? r) (str/starts-with? (name r) "less-")))
+
+(defn left-out-problems
+  "the steps that leave out a part of :tools (a group :less-NAME of their :inputs) which something says they use: gate.left-out's
+  three questions, a line a step and part; and a step that has no audited run to ask, or runs a part of its cases (another's reads)"
+  [root groups steps files loads cache]
+  (let [memo (atom {})]
+    (vec (for [s steps
+               :let [ls (filter less? (:inputs s))] :when (seq ls)
+               :let [rules (expand groups (:inputs s))
+                     own (delay (matching cache (keys files) (expand (assoc groups :tools []) (:inputs s))))
+                     scripts (delay (filter gate.left-out/script? (into (set (matching cache (keys files) rules)) (sourced s rules cache))))
+                     reads (:reads (loads-entry loads (str (:name s))))]
+               g ls
+               :let [w (cond (empty? reads) "it has no audited run in test/gate/loads.edn"
+                             (or (:spread s) (:rotate s)) "its runs take a part of its cases, the audited one another's"
+                             :else (gate.left-out/why root files memo (gate.left-out/part (get groups g)) reads @own @scripts))]
+               :when w]
+           (str (:name s) " leaves out " g ", but " w)))))
 
 (defn- material
   "the lines a step's key is the hash of (but its :uses lines, use-lines'); a host whose identity is
@@ -1111,6 +1132,21 @@
 
 (defn- ceil-half [x] (/ (Math/ceil (* 2.0 x)) 2.0))
 
+(def since-file "test/gate/mem-since.edn")
+
+(defn read-since
+  "test/gate/mem-since.edn, the steps whose command changed so that the peaks before say nothing of it: GATE_MEM_SINCE's file, none for
+  another table (GATE_STEPS) unless it names one"
+  [root]
+  (let [f (or (System/getenv "GATE_MEM_SINCE") (when-not (System/getenv "GATE_STEPS") (str root "/" since-file)))]
+    (if (and f (or (System/getenv "GATE_MEM_SINCE") (.isFile (File. ^String f)))) (read-file f) {})))
+
+(defn since-change
+  "the passes PS of the step NM but those dated before its command's change (SINCE, read-since's); one with no date is kept"
+  [since nm ps]
+  (let [d (:since (get since nm))]
+    (if (string? d) (remove #(and (string? (:date %)) (neg? (compare (:date %) d))) ps) ps)))
+
 (defn admission
   "GDS13 (a): what the runner admits a step by, {:gib G :declared D :recorded R :under N}: the larger of its declared
   :mem-gib and 1.1 x the largest peak of its passes (rounded up to half a GiB); :under the count of passes whose peak is
@@ -1196,6 +1232,13 @@
         ;; is judged on the files its key holds
         memo (atom {})
         loads (read-loads root)
+        since (read-since root)
+        ;; no table of audited runs at all (the gate's own tests): nothing to hold a part left out against, so none is left out
+        groups (if loads groups (into {} (for [[g rs] groups] [g (if (less? g) [] rs)])))
+        _ (when-let [ps (seq (when loads (left-out-problems root groups steps files loads cache)))]
+            (println (str "gate plan: REFUSED: " (count ps) " part(s) of :tools left out of a step that may load them (test/gate/left_out.ae): take the group out of the step's :inputs"))
+            (doseq [p ps] (println (str "   REFUSED  " p)))
+            (System/exit 1))
         steps (map #(cond-> (with-loads root files memo loads %)
                       (:also-changed %) (update :also-changed (fn [a] (expand groups a)))
                       ;; the crops tier: the crop's rules, expanded (in every mode: they are the key's file lines)
@@ -1335,7 +1378,7 @@
                                                 (str "changed since the pass at " (subs (str (:key p)) 0 12) " (" (:date p) "): "
                                                      (short-list (changes lines then)))
                                                 (str "no pass at this key (the latest " (subs (str (:key p)) 0 12) ")")))))})
-                     d (merge {:step s :name nm :kind kind :budget bud :admit (admission (:mem-gib s) ps)} d)
+                     d (merge {:step s :name nm :kind kind :budget bud :admit (admission (:mem-gib s) (since-change since nm ps))} d)
                      d (if spread (update d :why #(str "slice " slice "/" spread " (" slice-why "); " %)) d)
                      ;; its run noted by the runner (rotation_note), the slice as its list; a slice that is not to run is not
                      _ (when spread

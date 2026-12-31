@@ -1,6 +1,6 @@
 /* A list of variable arguments for aarch64, a structure of 32 bytes there and no array (doc/core/SPEC.md §15.69): made, read, copied, handed on by value
    to C and taken from it, shared by its address, held in a structure. More arguments than registers, so that a list goes from the one place to
-   the other. The harness's own functions are gcc's, on the other side of each call. Arbace's own, EPL-1.0. */
+   the other. The harness's own functions are gcc's, on the other side of each call. Arbace's own. */
 /* c2r-text: core::ffi::VaList */
 /* c2r-text: next_arg::<i32>() */
 /* c2r-mutant: va-ptr-copy */

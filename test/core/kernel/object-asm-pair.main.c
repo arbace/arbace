@@ -1,4 +1,4 @@
-/* object-asm-pair.c's harness. Arbace's own, EPL-1.0. */
+/* object-asm-pair.c's harness. Arbace's own. */
 #include <stdio.h>
 long general(long a);
 long letters(long a);

@@ -1,7 +1,7 @@
 /* A number that stands in an object no program may write (doc/core/SPEC.md §15.55): gcc takes `lids` and `open` for 3 and 1 wherever they are read (15.2, -O1 and -O2), so what
    only another number would run is gone, with the call that ends the build in it, and an assertion asked of one is decided. One that is volatile (`gauge`), or that the unit
    may write (`level`), is read when the program runs; a parameter of the same name is another. Before, c2r left the calls to rustc's optimizer and refused `lid`.
-   Judged with object-sites-steady.main.c. Arbace's own, EPL-1.0. */
+   Judged with object-sites-steady.main.c. Arbace's own. */
 /* c2r-same-undef */
 /* c2r-no-undef: past */
 /* c2r-no-text: past() */

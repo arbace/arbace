@@ -1,6 +1,6 @@
 # Which code the unwinder's rows speak of, and with which stack (doc/asm/KERNEL-OBJTOOL-SURVEY.md §6.1): every path from a function's first instruction, by branches, tables and
 # calls that come back or don't. Each function asks one thing, said above it; what other sections say of the code stands at the end. What lies between two
-# functions is padding, with a row of nothing. Arbace's own, EPL-1.0.
+# functions is padding, with a row of nothing. Arbace's own.
 # objtool: --orc
 
 	.text

@@ -1,5 +1,5 @@
 /* Memory of a length known only at run time, asked within the condition of an `if` or within another expression, and with a length masked by a bitwise and, which is no address of the local (doc/core/SPEC.md §15.71): in the condition it is asked once, before
-   either arm, and stands until the function returns. A diver who asks for the depth of the day before saying whether to dive. Written from that idea alone, judged with object-stack-down-asked.main.c, against gcc 15.2's object. Arbace's own, EPL-1.0. */
+   either arm, and stands until the function returns. A diver who asks for the depth of the day before saying whether to dive. Written from that idea alone, judged with object-stack-down-asked.main.c, against gcc 15.2's object. Arbace's own. */
 /* c2r-mutant: down-and */
 typedef unsigned long size;
 extern void sank(int who); extern int tide(int); extern void told(const char *, long);

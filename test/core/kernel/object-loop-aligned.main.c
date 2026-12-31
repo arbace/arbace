@@ -1,4 +1,4 @@
-/* object-loop-aligned.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-loop-aligned.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 int buckets(int well);
 int rungs(int top);

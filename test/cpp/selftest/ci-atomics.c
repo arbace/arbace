@@ -7,8 +7,8 @@
    The review's round (MEDIUM 1): each order 0 to 5 (relaxed, consume, acquire, release, acq_rel, seq_cst) and the weak flag, as the
    lowering writes them (rsi's std: `__atomic_compare_exchange_n(p, e, d, 1, 4, 2)`, `__atomic_load_n(p, 2)`) and C's own; an
    order an operation does not take (a load's release, a store's acquire, a failure's release) is seq_cst, as gcc's: the .ops
-   lines hold each node's order, so a builder that drops one fails. A value other than the one wanted returns 1. Arbace's own,
-   EPL-1.0. */
+   lines hold each node's order, so a builder that drops one fails. A value other than the one wanted returns 1. Arbace's own.
+   */
 #include <stdio.h>
 
 int f_load_n(int *p) { return __atomic_load_n(p, 5); }

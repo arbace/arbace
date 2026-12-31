@@ -1,4 +1,4 @@
-# The second of the two. Our own, for ldr-check (EPL-1.0).
+# The second of the two. Our own, for ldr-check.
 	.section .text.both,"axG",@progbits,band
 	ret
 	nop

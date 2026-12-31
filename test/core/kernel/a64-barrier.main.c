@@ -1,4 +1,4 @@
-/* a64-barrier.c's harness, plain C: a64-barrier.out is gcc 15.2.0's. Arbace's own, EPL-1.0. */
+/* a64-barrier.c's harness, plain C: a64-barrier.out is gcc 15.2.0's. Arbace's own. */
 #include <stdio.h>
 long draw(long *, long); unsigned short give_back(unsigned short *, unsigned short); unsigned int mark(unsigned int *, unsigned int); unsigned char turned(unsigned char *, unsigned char);
 _Bool taken(int *, int), pointed(char **, char *, char *), lit(_Bool *), was(_Bool *, _Bool); int sitter(int *, int, int); char *step(char **, long);

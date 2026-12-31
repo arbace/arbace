@@ -19,7 +19,7 @@
    c2r-shim: return held(v);
    c2r-shim: __attribute__((alias("gt")));
    c2r-shim: __attribute__((alias("gu")));
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 
 static int gt = 5;

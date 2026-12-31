@@ -1,4 +1,4 @@
-/* What c2r refuses by name of layouts: bit-fields, packed and aligned members, flexible ones, a line a reason: each stays met (doc/core/SPEC.md §15.63). Arbace's own, EPL-1.0. */
+/* What c2r refuses by name of layouts: bit-fields, packed and aligned members, flexible ones, a line a reason: each stays met (doc/core/SPEC.md §15.63). Arbace's own. */
 /* c2r-refused: a union's bit-field */
 /* c2r-refused: a bit-field of 70 bits in i128 */
 /* c2r-refused: a bit-field initialized by an empty list */

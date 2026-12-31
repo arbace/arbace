@@ -1,5 +1,5 @@
 // Which argument a macro's parameter gets, and where a text ends: a bracket is closed by its own sign alone; the sign `=` gives a value to a name
-// where nothing but the name stands before it; an empty value is the default. Arbace's own, EPL-1.0.
+// where nothing but the name stands before it; an empty value is the default. Arbace's own.
 	.macro loom warp, weft=twill, edge = [3 ends] selvage, dye:vararg = plain
 	.ascii "{\warp/\weft/\edge/\dye}"
 	.endm

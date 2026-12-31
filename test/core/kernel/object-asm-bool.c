@@ -1,6 +1,6 @@
 /* An asm statement given a truth value: a comparison, `!`, `&&` and `||` are C's int, which a register takes; Rust's bool is one no register does. The texts are
    empty, each value tied to the output's register, so that any machine's gcc gives the same answers. Judged against gcc's object of this file, linked with
-   object-asm-bool.main.c (doc/core/SPEC.md §15.18). Arbace's own, EPL-1.0. */
+   object-asm-bool.main.c (doc/core/SPEC.md §15.18). Arbace's own. */
 /* c2r-no-text: : bool = */
 /* c2r-mutant: asm-bool */
 int below(int a, int b) { int r; __asm__ ("" : "=r" (r) : "0" (a < b)); return r; }

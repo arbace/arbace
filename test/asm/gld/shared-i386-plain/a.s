@@ -1,4 +1,4 @@
-# An i386 shared object that asks for nothing of where it is. Our own, for gld-check (EPL-1.0).
+# An i386 shared object that asks for nothing of where it is. Our own, for gld-check.
 	.text
 	.globl twice
 	.type twice, @function

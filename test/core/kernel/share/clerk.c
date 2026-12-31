@@ -1,4 +1,4 @@
-/* Arbace's own, EPL-1.0. */
+/* Arbace's own. */
 #include "shelf.h"
 #include "cellar.c"
 struct room { struct count people; struct rail shelves; struct lanes lanes; const char *name; };

@@ -1,6 +1,6 @@
 /* An array another unit defines, declared here with its length in one place and without it in another (doc/core/SPEC.md §15.57): it is one object, and Rust's one static
    has one type, so it is of no length wherever it is named, and indexed through its address. By the last declaration's length alone an index is out of bounds, a
-   constant one refused by rustc, another a panic. Arbace's own, EPL-1.0. */
+   constant one refused by rustc, another a panic. Arbace's own. */
 /* c2r-text: static mut shelf: [jar; 0] */
 /* c2r-text: static mut bins: [i32; 5] */
 /* c2r-mutant: extern-sizes */

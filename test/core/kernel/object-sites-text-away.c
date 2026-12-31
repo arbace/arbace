@@ -1,6 +1,6 @@
 /* What brings the Rust's text to a call says nothing of the assertion in the function called (doc/core/SPEC.md §15.55). A clock's spring takes a pull of twenty, and `wound` lets out what the turns have pulled beyond that: gcc 15.2, which inlines it into `wound_twice` and knows the six there, never comes to the letting out, while the Rust,
    whose own __builtin_constant_p of the pull is 0, does, with nothing to let out. But how much that is the running program says, no question of it is answered 1, and `one_drum` asks for a known one first: the text comes to `snaps` by no call of `one_drum`. `cuckoo` calls it by no such question, with room enough. All are printed.
-   Under the mutant nobody asks what is handed there, and `one_drum` is left to C with its callers. Arbace's own, EPL-1.0. */
+   Under the mutant nobody asks what is handed there, and `one_drum` is left to C with its callers. Arbace's own. */
 /* c2r-flags: -O2 */
 /* c2r-mutant: text-handed */
 /* c2r-mutant-refused: the call of snaps, which the Rust comes to by its own answer of __builtin_constant_p in wound */

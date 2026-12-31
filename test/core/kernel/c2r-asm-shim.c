@@ -3,7 +3,7 @@
    called through its external wrapper c2r_asm_NAME: counted as the C share (rung C, class c2r-asm), never a refusal. Its
    own asm (angle: x87's fpatan, two operands, so a wrapper passing them crossed is seen), a header's inline asm
    (c2r-asm-shim.h's shim_sqrt), callers in Rust (hyp, polar, main), a shimmed function calling another (norm: angle, in C within the shim). ci runs the
-   asm by lower-asm's x87 rule; the judge links the shim with the Rust's lowered program. Arbace's own, EPL-1.0. */
+   asm by lower-asm's x87 rule; the judge links the shim with the Rust's lowered program. Arbace's own. */
 #include <stdio.h>
 #include "c2r-asm-shim.h"
 

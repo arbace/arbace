@@ -1,6 +1,6 @@
 /* K3's c2r, the TU shape (queue 817, K3-S1): an initcall-like table, an external array of function pointers the harness walks
    (the kernel's initcall levels), static functions reached only through it, a static of a function pointer, and a counter of
-   the TU's own. Its harness: c2r-tu-initcall.main.c (K3-D2 (a)). Arbace's own, EPL-1.0. */
+   the TU's own. Its harness: c2r-tu-initcall.main.c (K3-D2 (a)). Arbace's own. */
 typedef int (*initcall_t)(void);
 
 static int count;

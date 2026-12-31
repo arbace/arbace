@@ -1,6 +1,6 @@
 /* c-cures-1226: an operand that __builtin_choose_expr (c...) or _Generic (g...) chose is read when the operand alone is (p...): a variable after
    the call that changes it, where gcc's fold swaps the two; and either form is a place. gcc's lines, -O0 and -O2, owed: .tmp/for-main/c-cures.
-   Checks itself: the g and c lines against the p one, whose rows are operand-order.c's and order-rest.c's. Arbace's own, EPL-1.0. */
+   Checks itself: the g and c lines against the p one, whose rows are operand-order.c's and order-rest.c's. Arbace's own. */
 int printf(const char *, ...);
 static int f(int *p) { return *p += 10; }
 static unsigned uf(unsigned *p) { return *p += 10; }

@@ -1,5 +1,5 @@
 /* The addresses of labels of several functions: no two are one (doc/core/SPEC.md §15.3). gcc 15.2 has the places of the code, c2r numbers of its own.
-   Two mazes, whose doors a visitor writes down. Written from that idea alone, judged with object-labels-apart.main.c. Arbace's own, EPL-1.0. */
+   Two mazes, whose doors a visitor writes down. Written from that idea alone, judged with object-labels-apart.main.c. Arbace's own. */
 /* c2r-mutant: label-alike */
 extern void note(int);
 /* each writes its doors down when asked, else walks through one */

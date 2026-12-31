@@ -1,6 +1,6 @@
 /* A question of __builtin_constant_p of two parameters of which no call hands both a constant (doc/core/SPEC.md §15.56): it is no at every call, so
    the function takes no bool for either, and no call may hand one. c2r handed the known one's all the same, an argument the printed function did not
-   have (E0061 to rustc: the unit was lost, loudly). The mutant does so again. Judged with object-const-p-two.main.c. Arbace's own, EPL-1.0. */
+   have (E0061 to rustc: the unit was lost, loudly). The mutant does so again. Judged with object-const-p-two.main.c. Arbace's own. */
 /* c2r-flags: -O2 */
 /* c2r-mutant: cp-idle */
 #define ALWAYS static inline __attribute__((always_inline))

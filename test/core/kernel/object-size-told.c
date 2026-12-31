@@ -1,6 +1,6 @@
 /* An object's size handed on as a number, and its constancy asked in the function that it came to (doc/core/SPEC.md §15.56). A size that c2r lost is told to be the constant one of an unknown object there, where gcc 15.2 knows it and takes the other arm:
    the row `arm` names who hands it. One whose question c2r answers 0, for the function has a symbol or may not be inlined, has the row `zero` in the function that asks. A size that no call gives, of a pointer that is moved on by one function and asked by
-   the next, is `lost` and not `run`. A pier's planks, written from that idea alone; judged with object-size-told.main.c. Arbace's own, EPL-1.0. */
+   the next, is `lost` and not `run`. A pier's planks, written from that idea alone; judged with object-size-told.main.c. Arbace's own. */
 /* c2r-flags: -O2 */
 /* c2r-gcc-object */
 /* c2r-lost: carried weathered */

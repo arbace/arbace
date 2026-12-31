@@ -1,4 +1,4 @@
-// What stands where, code or data, as GNU as marks it for AArch64: $x and $d. Arbace's own, EPL-1.0.
+// What stands where, code or data, as GNU as marks it for AArch64: $x and $d. Arbace's own.
 	.byte 1
 odd:	nop				// code behind data is aligned, and the padding is told apart
 	.long 2

@@ -2,7 +2,7 @@
    the local is written after the assertion, which K3-D27's "never written" excludes (gcc -O1 folds it: the read comes before
    the write). In stored, the answer is stored and the error function is declared inside the then-block, which is not the
    assertion's shape. Without the refusal, the object would leave bad and bad2 undefined (the mutant assert-undecided).
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-refused: an assertion c2r cannot decide */
 /* c2r-no-undef: bad */
 /* c2r-no-undef: bad2 */

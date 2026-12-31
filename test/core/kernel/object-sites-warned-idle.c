@@ -1,5 +1,5 @@
 /* A call of a function of GNU's attribute `warning` that the unit defines with nothing in it (doc/core/SPEC.md §15.55): whether gcc knows the number and makes the call, or the Rust's text, whose __builtin_constant_p is 0, doesn't, no run can tell. So it is a call as any other, and no reason to leave `half`, `cut` and `three` in C.
-   `count` does something: gcc makes its call in `nine`, the text wouldn't, and `tally`, which asks, stays in C with it; so does what hands the idle one a number that a call gives, `each`. Before 2026-12-28 all of them stayed; the mutant judges so again. Written from that idea alone. Arbace's own, EPL-1.0. */
+   `count` does something: gcc makes its call in `nine`, the text wouldn't, and `tally`, which asks, stays in C with it; so does what hands the idle one a number that a call gives, `each`. Before 2026-12-28 all of them stayed; the mutant judges so again. Written from that idea alone. Arbace's own. */
 /* c2r-flags: -O2 */
 /* c2r-switch: C2R_LEAVE */
 /* c2r-refused: the call of count */

@@ -1,4 +1,4 @@
-/* object-volatile-pair.c's hosted harness (core-kernel c2r-objects-judge): how many bytes of the padding are the old ones, which is neither compiler's to leave. Arbace's own, EPL-1.0. */
+/* object-volatile-pair.c's hosted harness (core-kernel c2r-objects-judge): how many bytes of the padding are the old ones, which is neither compiler's to leave. Arbace's own. */
 #include <stdio.h>
 #include <string.h>
 struct reading { unsigned char kind; int value; };

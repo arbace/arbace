@@ -5,7 +5,7 @@
    of no effect); no template ci runs shows an immediate's value (the shim's text does; gcc's, .tmp/for-main). ci prints
    `1 1 3`. At 37575845e refused, `the asm operand 4 not a name` (the review's r14).
    c2r-run: equal
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 
 static int calls;

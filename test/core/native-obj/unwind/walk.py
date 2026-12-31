@@ -141,6 +141,7 @@ def width(op, args):
     if re.fullmatch(r'[re]\w\w|r\d+d?|[a-d][lhx]|[sd]il?|[sb]pl?|r\d+[wb]', r) and op != 'movnti':
         return 8 if r in KEPT or re.fullmatch(r'r\w\w|r\d', r) and not re.fullmatch(r'r\d+[dwb]', r) else 4
     if op in ('stmxcsr', 'fnstcw', 'fstcw'): return 4
+    if r.startswith('xmm') and op in ('movss', 'movd', 'movsd', 'movq'): return 4 if op in ('movss', 'movd') else 8  # (the others 16, or taken for it)
     return {'b': 1, 'w': 2, 'l': 4, 'q': 8}.get(op[-1], 16) if op.startswith(('mov', 'add', 'sub', 'and', 'or', 'xor', 'inc', 'dec', 'neg', 'not', 'sh', 'sa')) and not r.startswith('xmm') else 16
 
 

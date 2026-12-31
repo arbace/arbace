@@ -4,7 +4,7 @@
    nobj-section: .text.apart AX
    nobj-hidden: elsewhere
    nobj-mutant: cut-bare
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 typedef unsigned long size;
 struct never { int a, b; };
 struct pair { int a; struct inner *in; };

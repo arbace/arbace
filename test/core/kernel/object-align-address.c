@@ -1,5 +1,5 @@
 /* The address of an element of an object whose alignment C raises, taken by an index the array may not hold (doc/core/SPEC.md §15.43): in Rust the array is the field `.0` of a wrapper, and rustc has the raw address of a static mut safe but not that of its field (E0133).
-   A theatre has stalls and a balcony, both aligned, and standing places, which are not and whose address needs no block. Judged against gcc's object of this file, linked with object-align-address.main.c. Arbace's own, EPL-1.0. */
+   A theatre has stalls and a balcony, both aligned, and standing places, which are not and whose address needs no block. Judged against gcc's object of this file, linked with object-align-address.main.c. Arbace's own. */
 /* c2r-mutant: align-bare */
 struct seat { short row, place; long price; };
 struct balcony { char lamps; struct seat seats[5]; };

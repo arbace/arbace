@@ -2,7 +2,7 @@
    that it ends, and unions again; where that is the whole way to the object, the array may go on as far as the object does, the old way
    to write a trailing array beside other shapes. Else the array's own bytes are all. c2r looked for the member's name among the outer
    structure's own, found none, and gave a trailing array its written length, a check that stops a sound program. Judged with
-   object-bytes-anonymous.main.c. Arbace's own, EPL-1.0. */
+   object-bytes-anonymous.main.c. Arbace's own. */
 /* c2r-mutant: os-anonymous */
 #define PART(p) ((long)__builtin_object_size(p, 1))
 struct note { int kind; union { char text[4]; int code; }; };

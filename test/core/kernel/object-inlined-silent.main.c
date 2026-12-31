@@ -1,4 +1,4 @@
-/* object-inlined-silent.c's harness: a baker, two kinds of dough. Arbace's own, EPL-1.0. */
+/* object-inlined-silent.c's harness: a baker, two kinds of dough. Arbace's own. */
 #include <stdio.h>
 #include <string.h>
 typedef unsigned long grams;

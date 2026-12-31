@@ -1,6 +1,6 @@
 /* Beside object-numbers-refused.c: a condition over the call that says the assertion's own answer, or leaves its number a range that does (doc/core/SPEC.md §15.55): the two operands compared,
    by a flag, of loads, of a number made twice, through a third number or a constant between, the other way round after a return; and a store that a function of the unit makes just
-   before. __builtin_constant_p is 1 there for gcc 15.2, which keeps each call (-O1, -O2, -Os), whatever the numbers are. Two posts and a rope between them. Arbace's own, EPL-1.0. */
+   before. __builtin_constant_p is 1 there for gcc 15.2, which keeps each call (-O1, -O2, -Os), whatever the numbers are. Two posts and a rope between them. Arbace's own. */
 /* c2r-flags: -fno-strict-overflow */
 /* c2r-refused: swapped: an assertion c2r cannot decide */
 /* c2r-refused: flagged: an assertion c2r cannot decide */

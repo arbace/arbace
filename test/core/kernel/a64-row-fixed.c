@@ -1,5 +1,5 @@
 /* A row in the arm for a known number that has nothing of the number in it: `if (known) row of trees[0]`. All three callers hand in 5, gcc makes a copy for it, pick.constprop.0, answers there that the number is known, and has the row. A second statement in the same function writes a row of trees[8] and asks nothing. In the object there are two rows, against trees+0 and trees+0xc0. The first is there because the number is known, and is right to be; the second is there whatever the answer (at -O1, where no copy is made and the number isn't known, it's the only one). So by gcc 15.2 for aarch64 at `-std=gnu11 -ffreestanding -mgeneral-regs-only -O2 -fno-pie`.
-   An orchard: a ribbon is tied to a tree. Arbace's own, EPL-1.0. */
+   An orchard: a ribbon is tied to a tree. Arbace's own. */
 /* c2r-flags: -O2 -fno-pie */
 /* c2r-gcc-object: a64-row-fixed.o */
 /* c2r-left: pick_for_the_market a call of pick, its argument 0 asked whether it is a constant and taken for none: gcc's object has a row of trees in pick */

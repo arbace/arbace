@@ -1,4 +1,4 @@
-/* A program at address 0 that nothing loads by its tables: they are left out, though -pie makes the linker produce them. Our own, for gld-check (EPL-1.0). */
+/* A program at address 0 that nothing loads by its tables: they are left out, though -pie makes the linker produce them. Our own, for gld-check. */
 ENTRY(_start)
 
 SECTIONS

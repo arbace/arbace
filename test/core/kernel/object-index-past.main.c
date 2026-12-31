@@ -1,4 +1,4 @@
-/* object-index-past.c's harness: the call at the index past the end ends the program. Arbace's own, EPL-1.0. */
+/* object-index-past.c's harness: the call at the index past the end ends the program. Arbace's own. */
 int printf(const char *, ...);
 void exit(int);
 extern int room[3];

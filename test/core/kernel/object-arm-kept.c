@@ -1,7 +1,7 @@
 /* An answer of __builtin_constant_p kept for a later statement, and the call it would bring the Rust to in an arm of a switch, beside gcc's object that names `aground` nowhere (doc/core/SPEC.md §15.55).
    Where no run comes to the arm, whatever the answer, the function is Rust: `lock`, `quay`, `buoy`, `depth`, `chart`. Where the arm only looks so it stays in C, by the reason that names the call:
    it is run on into (`ebb`), a label in it is jumped to (`tow`), a case stands in a loop around it (`row`), the case is a range's (`reef`), the label is no number of the type before its promotion (`mast`)
-   or of the narrower one (`keel`), the number is known to no more than a range (`crew`). A harbour's pilots. Written from that idea alone; judged with object-arm-kept.main.c. Arbace's own, EPL-1.0. */
+   or of the narrower one (`keel`), the number is known to no more than a range (`crew`). A harbour's pilots. Written from that idea alone; judged with object-arm-kept.main.c. Arbace's own. */
 /* c2r-flags: -O2 -w -fno-pie */
 /* c2r-gcc-object */
 /* c2r-switch: C2R_LEAVE */

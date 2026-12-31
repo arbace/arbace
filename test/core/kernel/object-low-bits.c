@@ -1,5 +1,5 @@
 /* The low bits of an address, asked for after the address has been used. C says that an access through a `long *` needs an address that is a multiple of eight, so a compiler may take the access for a proof that the low bits are nought and drop every question that comes after it; gcc keeps the question. This program hands its functions crooked addresses, and the machine does the access all the same, so each of them must find that out: from an integer made of the address before the access, past a condition and what is done in it, after an access through a volatile pointer, in an inline function of its own, and for a structure with a larger alignment than its members need. In sweep_a_corner the question comes before the access, and nobody may drop it.
-   A mosaic is laid: every stone has its place on the chalk lines, eight steps apart, and the foreman wants to know which ones lie beside them. Arbace's own, EPL-1.0. */
+   A mosaic is laid: every stone has its place on the chalk lines, eight steps apart, and the foreman wants to know which ones lie beside them. Arbace's own. */
 /* c2r-flags: -O2 -fno-strict-aliasing -fno-pie */
 /* c2r-opt: 2 */
 /* c2r-under: mask-proved */

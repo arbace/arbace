@@ -1,5 +1,5 @@
 /* The question is asked in one function and its answer used in another. knows_by_heart is inline, and does nothing but ask whether its number is known and give the answer back; sole calls it, and only where it says yes a statement writes a row of lasts[0], which has nothing of the number in it. All three callers hand in 8, gcc makes a copy for it, sole.constprop.0, answers there that the number is known, and calls last_by_heart. A second statement in sole writes a row of lasts[6] and asks nothing. In the object there are two rows, against lasts+0 and lasts+0x90, and nothing is left of knows_by_heart. The first is there because the number is known, and is right to be; the second is there whatever the answer. (At -O1 no copy is made, the number isn't known, and the row against lasts+0x90 is the only one. With -fno-toplevel-reorder nothing changes.) So by gcc 15.2 for aarch64 at `-std=gnu11 -ffreestanding -mgeneral-regs-only -O2 -fno-pie`.
-   A cobbler's: notches in the wooden lasts. Arbace's own, EPL-1.0. */
+   A cobbler's: notches in the wooden lasts. Arbace's own. */
 /* c2r-flags: -O2 -fno-pie */
 /* c2r-gcc-object: a64-row-by-answer.o */
 /* c2r-left: sole_for_the_postman a call of sole, its argument 0 asked whether it is a constant and taken for none: gcc's object has a row of lasts in sole */

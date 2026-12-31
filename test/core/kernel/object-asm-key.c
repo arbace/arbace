@@ -1,6 +1,6 @@
 /* Immediates that are an address a parameter holds: a statement of a function that is inlined names a key by its symbol, in one expression with a
    number, in a row of the table forks, so that whoever switches the key finds every instruction to turn into a jump.
-   doc/core/SPEC.md §15.34. Arbace's own, EPL-1.0. */
+   doc/core/SPEC.md §15.34. Arbace's own. */
 /* c2r-text: fn c2r_key_ */
 /* c2r-no-text: c2r_imm_ */
 /* c2r-no-text: c2r_stmt_ */

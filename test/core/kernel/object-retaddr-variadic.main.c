@@ -1,5 +1,5 @@
 /* object-retaddr-variadic.c's hosted harness (core-kernel c2r-objects-judge): `via` calls F with six integer registers, eight floating ones, how many of these
-   hold an argument in `al`, and N words of the stack, and leaves in `came` the address after its call. No address is printed. Arbace's own, EPL-1.0. */
+   hold an argument in `al`, and N words of the stack, and leaves in `came` the address after its call. No address is printed. Arbace's own. */
 #include <stdarg.h>
 #include <stdio.h>
 typedef unsigned long word;

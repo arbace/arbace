@@ -1,4 +1,4 @@
-/* object-section-flags.c's harness (core-kernel c2r-objects-judge): the section own holds the object. Arbace's own, EPL-1.0. */
+/* object-section-flags.c's harness (core-kernel c2r-objects-judge): the section own holds the object. Arbace's own. */
 extern int printf(const char *, ...);
 extern int __start_own[], __stop_own[], first;
 int read_first(void);

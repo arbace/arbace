@@ -1,4 +1,4 @@
-/* object-sites-sizeless.c's harness. Arbace's own, EPL-1.0. */
+/* object-sites-sizeless.c's harness. Arbace's own. */
 typedef unsigned long size;
 int printf(const char *, ...);
 static char yard[32];

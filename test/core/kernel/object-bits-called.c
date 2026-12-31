@@ -1,6 +1,6 @@
 /* Bit-fields' accessors, printed only where the unit's text calls them (doc/core/SPEC.md §15.86): of every other field, and of a structure only
    pointed to or copied, the Rust has the bytes and no function. Judged against gcc's object of this file, linked with object-bits-called.main.c.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-text: fn c2r_get_flags__read( */
 /* c2r-text: fn c2r_set_flags__written( */
 /* c2r-text: fn c2r_get_flags__both( */

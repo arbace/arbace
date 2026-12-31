@@ -1,4 +1,4 @@
-/* object-null-bool.c's second unit and hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-null-bool.c's second unit and hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 struct s { int n; } one;
 struct flags { _Bool a, b, c, d, e; };

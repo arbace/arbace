@@ -1,0 +1,41 @@
+(ns arbace.kernel.native.program
+  "What an ordinary C program by the object road (bin/lib/core/native-program's native-build) still needs of the libc: its objects read, the names they
+  want and none defines, and the units of musl that define those, as an archive's members would come in. The libc is musl's own sources, each unit by the
+  object road too: a unit x86-64 has in assembler is that file, any other the generic C one (its C ones for x86-64 hold x87 operands of asm statements,
+  which the road refuses; the generic ones say the same).
+
+  -main needs ROOT OBJECT...   a line a unit to be added: `C ID PATH` or `S ID PATH`, by tabs; nothing when no name is wanted any more. A name that musl
+                               doesn't define either is the linker's to refuse."
+  (:require [arbace.asm.elf :as elf] [arbace.c.musl :as musl] [arbace.string :as str])
+  (:import (java.io File)))
+
+(defn- assembled
+  "The units x86-64 has in assembler: {GENERIC-STEM [PATH NAMES]}, NAMES what the file says is global, weak or hidden there."
+  [^String root]
+  (let [m (musl/musl-root root)]
+    (into {} (for [^File d (.listFiles (File. (str m "/src"))) :let [a (File. d "x86_64")] :when (.isDirectory a)
+                   ^File f (sort (.listFiles a)) :let [n (.getName f)] :when (.endsWith n ".s")]
+               [(str "src/" (.getName d) "/" (subs n 0 (- (count n) 2)))
+                [(str "src/" (.getName d) "/x86_64/" n) (set (map second (re-seq #"(?m)^\s*\.(?:global|globl|weak)\s+([\w.$]+)" (slurp f))))]]))))
+
+(defn providers
+  "{NAME [KIND PATH]} of the libc at ROOT: a strong definition before a weak one, the assembler's file for the generic one it stands for."
+  [^String root]
+  (let [asms (assembled root)
+        stem (fn [^String p] (subs p 0 (- (count p) 2)))
+        cs (for [[p {:keys [defs]}] (musl/index root) :when (not (asms (stem p))) [n d] defs] [n (boolean (:weak d)) ["C" p]])
+        ss (for [[_ [p names]] asms n names] [n false ["S" p]])]
+    (reduce (fn [m [n weak u]] (if (and weak (m n)) m (assoc m n u))) {} (sort-by (fn [[n weak [_ p]]] [(if weak 1 0) p n]) (concat cs ss)))))
+
+(defn needs
+  "The units of PROVIDERS that the objects at PATHS want: of each name a strong reference wants and no object defines."
+  [providers paths]
+  (let [globals (for [p paths s (rest (:symbols (elf/read-file p))) :when (not= elf/STB_LOCAL (:bind s))] s)
+        there? (fn [s] (not= elf/SHN_UNDEF (:shndx s)))
+        defined (into #{} (comp (filter there?) (map :name)) globals)]
+    (sort (distinct (keep providers (for [s globals :when (and (not (there? s)) (not= elf/STB_WEAK (:bind s)) (not (defined (:name s))))] (:name s)))))))
+
+(defn -main [& [verb root & paths]]
+  (when-not (and (= "needs" verb) root (seq paths)) (println "native.program: needs ROOT OBJECT...") (System/exit 2))
+  (doseq [[kd p] (needs (providers root) paths)]
+    (println (str kd "\t" (str/replace (subs p 4 (- (count p) 2)) "/" "_") "\t" (musl/musl-root root) "/" p))))

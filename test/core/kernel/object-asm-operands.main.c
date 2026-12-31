@@ -1,4 +1,4 @@
-/* object-asm-operands.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-asm-operands.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 struct node { struct node *to; long n; };
 struct wide { long a[4]; };

@@ -1,4 +1,4 @@
-/* A type that says what a function does (doc/core/SPEC.md §15.55): a minter strikes a coin by a rule, a function of a `const` type, GNU's old way to say that it hangs on its arguments alone. gcc 15.2 has the two coins alike and keeps the call in `mint` (-O1, -O2, -Os). What a function gives is free only where nothing at all is said of it. `forge` calls one of a plain type: the call goes. The mutant doesn't look at the type. Arbace's own, EPL-1.0. */
+/* A type that says what a function does (doc/core/SPEC.md §15.55): a minter strikes a coin by a rule, a function of a `const` type, GNU's old way to say that it hangs on its arguments alone. gcc 15.2 has the two coins alike and keeps the call in `mint` (-O1, -O2, -Os). What a function gives is free only where nothing at all is said of it. `forge` calls one of a plain type: the call goes. The mutant doesn't look at the type. Arbace's own. */
 /* c2r-flags: -O2 -fno-strict-overflow */
 /* c2r-refused: mint: an assertion c2r cannot decide */
 /* c2r-printed: forge */

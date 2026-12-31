@@ -1,4 +1,4 @@
-/* A pointer kept in memory and followed at once, `cart->on->straw` (doc/core/SPEC.md §15.55): a carter puts a lent bale or the farm's own on the cart, and past the late hour it was the farm's. gcc 15.2 knows which one it was and how large, and keeps the call in `load` (-O1, -O2, -Os). `pass` finds the cart as it stands, loaded by who knows whom: the call goes. The mutant takes what stands behind the second arrow for something from outside. Arbace's own, EPL-1.0. */
+/* A pointer kept in memory and followed at once, `cart->on->straw` (doc/core/SPEC.md §15.55): a carter puts a lent bale or the farm's own on the cart, and past the late hour it was the farm's. gcc 15.2 knows which one it was and how large, and keeps the call in `load` (-O1, -O2, -Os). `pass` finds the cart as it stands, loaded by who knows whom: the call goes. The mutant takes what stands behind the second arrow for something from outside. Arbace's own. */
 /* c2r-flags: -O2 -fno-strict-overflow */
 /* c2r-refused: load: an assertion c2r cannot decide */
 /* c2r-printed: pass */

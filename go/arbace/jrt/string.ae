@@ -91,6 +91,15 @@ Go's size classes), longer ones as a header and a slice.\n"
 
 (go/func Str "Str is a new String of Go's UTF-8 text s (invalid bytes become U+FFFD).\n"
   ^{:tag (* String)} [^string s]
+  (let [i 0]
+    (while (and (< i (len s)) (< (aget s i) utf8/RuneSelf)) (inc! i))
+    ;; ASCII: header and units in one allocation
+    (when (== i (len s))
+      (let [t (allocString (len s))
+            v (subslice (.-value t) _ (len s))]
+        (for [k 0] (< k (len s)) (inc! k)
+          (aset v k (conv uint16 (aget s k))))
+        (return t))))
   (newString (appendUTF8 (make (slice uint16) 0 (len s)) s)))
 
 (go/method String
@@ -138,7 +147,8 @@ fmt.Stringer.\n"
 ;; Interning (§7.5): one table for literals and String.intern
 
 (go/var ^{:tag sync/RWMutex} internMu)
-(go/var ^{:tag (map string (* String))} internTable (make (map string (* String))))
+(go/var ^{:tag (map string (* String))
+          :doc "internTable is made with room for the literals of jrt and arbace/lang (28,600, 2026-12-31).\n"} internTable (make (map string (* String)) 30000))
 
 (go/func internKey
   "internKey: the text as UTF-8 when the code units are valid UTF-16, else the raw code units
@@ -171,6 +181,18 @@ behind a 0xFF byte (which UTF-8 never contains).\n"
 String.intern share one table, so equal literals are one object.\n"
   ^{:tag (* String)} [^string s]
   (internAt s (fn ^{:tag (* String)} [] (Str s))))
+
+(go/func internLits "internLits interns a compiled package's literals, each as Intern does.\n"
+  [^{:tag (slice LitDecl)} ls]
+  (.Lock internMu)
+  (range [i _ ls]
+    (let [l (addr (aget ls i))
+          (values s ok) (aget internTable (.-Text l))]
+      (when (not ok)
+        (set! s (Str (.-Text l)))
+        (aset internTable (.-Text l) s))
+      (set! (deref (.-Out l)) s)))
+  (.Unlock internMu))
 
 (go/func InternUTF16
   "InternUTF16 is the interned String of the code units v (literals with unpaired surrogates,

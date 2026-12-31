@@ -1,6 +1,6 @@
 /* An assertion whose function is reached through a constant table with numbers that fit, and through a pointer nobody knows, or a static not const, with any
    (doc/core/SPEC.md §15.55): none of these calls is kept. Apart from object-sites.c, since a call through a pointer names core's panic.
-   `most` is left to C: gcc 15.2 has no number there either, but without its object c2r has to show that ("0 only where it is shown"), and does not for a number that has chosen the row of the table as well. `tabled` and `unfollowed` are printed and call it. Arbace's own, EPL-1.0. */
+   `most` is left to C: gcc 15.2 has no number there either, but without its object c2r has to show that ("0 only where it is shown"), and does not for a number that has chosen the row of the table as well. `tabled` and `unfollowed` are printed and call it. Arbace's own. */
 /* c2r-switch: C2R_LEAVE */
 /* c2r-refused: an assertion c2r cannot decide */
 /* c2r-left: most */

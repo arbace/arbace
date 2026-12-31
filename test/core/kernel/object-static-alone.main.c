@@ -1,5 +1,5 @@
 #include <stdio.h>
-/* the hosted harness of object-static-alone.c (doc/core/SPEC.md §15.39). Arbace's own, EPL-1.0. */
+/* the hosted harness of object-static-alone.c (doc/core/SPEC.md §15.39). Arbace's own. */
 extern int plain;
 extern int (*handler)(void);
 int read_inner(void), call(void), own_inner(void), place_ok(int), visible(void);

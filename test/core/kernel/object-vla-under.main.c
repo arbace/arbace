@@ -1,4 +1,4 @@
-/* object-vla-under.c's calls. Arbace's own, EPL-1.0. */
+/* object-vla-under.c's calls. Arbace's own. */
 #include <stdio.h>
 int say(int k) { printf(" says %d", k); return k; }
 int twice(int), fixed(int), listed(int), given(int), typed(int), cast(int), bytes(int), turns(int), plain(int), unasked(int);

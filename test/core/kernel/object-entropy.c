@@ -1,6 +1,6 @@
 /* What the kernel's plugin latent_entropy_plugin.so would have done to a unit, and c2r does not (doc/core/SPEC.md §15.64): it fills an object marked `latent_entropy` with
    random numbers and mixes one in at the end of each function marked so. c2r prints the objects as written, zeros, the functions without the mixing, and says
-   so in a line. Judged as by a gcc without the plugin, to which the attribute is an unknown word. Arbace's own, EPL-1.0. */
+   so in a line. Judged as by a gcc without the plugin, to which the attribute is an unknown word. Arbace's own. */
 /* c2r-only: -fplugin=./scripts/gcc-plugins/latent_entropy_plugin.so */
 /* c2r-options: -fplugin=./scripts/gcc-plugins/latent_entropy_plugin.so latent_entropy=zero */
 /* c2r-told: not in the Rust: latent_entropy: 2 functions, 3 objects (drawn pool seeds) */

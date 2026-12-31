@@ -1,5 +1,5 @@
 # What the code says of its stack where nobody could follow it (doc/asm/KERNEL-OBJTOOL-SURVEY.md §6.1): each case in a section named after what it asks, a label at each place
-# that is spoken of, and all that is said of them at the end, a line a place. Arbace's own, EPL-1.0.
+# that is spoken of, and all that is said of them at the end, a line a place. Arbace's own.
 # objtool: --orc
 
 # STACK PLACE KIND BASE AWAY SIGNAL: a row of .discard.unwind_hints: at PLACE the stack is of KIND, counted from the register BASE plus AWAY, SIGNAL 1 when an

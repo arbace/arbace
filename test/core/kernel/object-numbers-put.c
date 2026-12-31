@@ -1,5 +1,5 @@
 /* A number that a function of the unit has just put where it is loaded from (doc/core/SPEC.md §15.55): gcc 15.2 reads that function's body in this one's place, knows the 7 there, and keeps the call (-O1, -O2,
-   -Os). The mutant takes what is loaded for the running program's and leaves the call out without a word. Arbace's own, EPL-1.0. */
+   -Os). The mutant takes what is loaded for the running program's and leaves the call out without a word. Arbace's own. */
 /* c2r-flags: -fno-strict-overflow */
 /* c2r-refused: posted: an assertion c2r cannot decide */
 /* c2r-gcc-refuses: call to 'past' declared with attribute error: past the end */

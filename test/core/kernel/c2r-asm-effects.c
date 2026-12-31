@@ -5,7 +5,7 @@
    user's ruling of 2026-12-21 ("inputs as gcc, outputs refused"): the C line's asm-refs! evaluates the inputs in order.
    Expected: refused c2r-asm, main's reason pinned (865's fix round, the review's F12):
    c2r-expect: main c2r-asm asm, no C shim: main holds it; not outlined: the asm operand (aget a (inc! i)) not a name
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 
 static int n;

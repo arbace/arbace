@@ -54,6 +54,8 @@
    "store-sole" "a value known, but reckoned beside something done, is no constant to a slot's reads"
    "loop-other" "a variable a loop writes with constants keeps its value whichever they are"
    "choice-left" "a condition's left side not known says nothing of `c && 0`"
+   "may-one" "a place given one of several constants is taken to hold the first of them"
+   "may-kept" "what a place may hold outlives the next store into it"
    "frame-null" "an address of the frame taken for null"
    "frame-call" "what the frame's bytes hold kept over a call"
    "drop-store" "an unused memory store dropped as a pure value is"
@@ -197,9 +199,19 @@
     (let [^java.util.concurrent.ConcurrentHashMap m (nth resolved-ever (if asked? 1 0))] (when (> (.size m) (long resolved-most)) (.clear m)) m)
     (HashMap.)))
 
+(def ^:dynamic ^IdentityHashMap *near* "nil, or what `resolved` gave for the attributes themselves (one map each operation, kept when its operands change), beside its kind." nil)
+
+(declare resolved-far)
 (defn- resolved
   "[BODY FACTS] of a table operation: its kind's body with its attributes' choices taken, a divisor's hole its value."
   [[kd] as]
+  (if-let [^IdentityHashMap near *near*]
+    (let [was (.get near as)]
+      (if (and was (= kd (nth was 0))) (nth was 1)
+        (let [r (resolved-far kd as)] (.put near as [kd r]) r)))
+    (resolved-far kd as)))
+
+(defn- resolved-far [kd as]
   (let [^java.util.Map m *resolved* key [kd as]]
     (or (.get m key)
         (let [b (flat/resolve-statics (flat/expand (get flat/*bodies* kd)) #(attr-value as %))
@@ -219,15 +231,20 @@
   '{core.return {:slot [:rd :i]}})
 
 (def ^:dynamic ^IdentityHashMap *facts* nil) ; a tree -> its deep facts
+(def ^:dynamic ^IdentityHashMap *own* nil) ; a tree -> its own-facts, nil: not kept
 
 ;; a tree: {:name :attrs :in [TREE ...] :rcls :rt (its result's class and type, nil: none) :row (the table's) :regions
 ;; [REGION-or-nil ...] :id :from :loc}; a region {:id :from :args :roots [TREE ...] :yield TREE-or-nil :yid :yfrom}
 
 (defn- body? [{:keys [row]}] (and row (contains? flat/*bodies* (first row))))
 
-(defn- own-facts
-  "What a tree's own operation may do (its operands and regions left out)."
-  [{:keys [row attrs regions] :as t}]
+(declare own-facts-of)
+(defn- own-facts "What a tree's own operation may do (its operands and regions left out)." [t]
+  (if-let [^IdentityHashMap m *own*]
+    (or (.get m t) (let [fs (own-facts-of t)] (.put m t fs) fs))
+    (own-facts-of t)))
+
+(defn- own-facts-of [{:keys [row attrs regions] :as t}]
   (cond
     (and (mutant? "atomic-weak") (re-find #"^flat\.(atomic-|fence)" (str (:name t)))) (if (= 'flat.fence (:name t)) #{} #{:rd-mem})
     (body? t)
@@ -315,13 +332,14 @@
   (let [st (ArrayList.) ; [NAME TREE], NAME nil an operation with no result
         yielded (volatile! nil)
         take! (fn [op]
-                (let [vs (nth op 3) n (count vs) sz (.size st)
-                      ord (vec (eval-order (k/op-name op) n))]
-                  (when-not (and (<= n sz) (= (map #(nth vs %) ord) (map first (.subList st (- sz n) sz))))
-                    (refuse (k/op-name op) " (id " (:id (k/op-opts op)) "): its operands are not the last values pending in its block, in ci's order"))
-                  (let [by (into {} (map (fn [i [_ t]] [i t]) ord (vec (.subList st (- sz n) sz))))]
-                    (.clear (.subList st (- sz n) sz))
-                    (mapv by (range n)))))]
+                (let [vs (nth op 3) n (count vs) at (- (.size st) n)]
+                  (if (zero? n) []
+                    (let [ord (vec (eval-order (k/op-name op) n)) by (object-array n)]
+                      (when-not (and (<= 0 at)
+                                     (loop [j 0] (or (= j n) (let [i (int (ord j)) e (.get st (+ at j))] (when (= (nth vs i) (nth e 0)) (aset by i (nth e 1)) (recur (inc j)))))))
+                        (refuse (k/op-name op) " (id " (:id (k/op-opts op)) "): its operands are not the last values pending in its block, in ci's order"))
+                      (.clear (.subList st at (+ at n)))
+                      (vec by)))))]
     (doseq [op (k/block-ops b)]
       (let [{:keys [regions attrs type loc id from]} (k/op-opts op)
             nm (k/op-name op)
@@ -417,13 +435,13 @@
         _ (doseq [i (eval-order name (count in))] (.put ns i (emit-tree out (in i))))
         rs (mapv #(if % (list 'region (emit-block %)) (list 'region)) regions)
         r (when rt (let [i (long @*n*)] (vreset! *n* (inc i)) (symbol (str "%" i))))]
-    (.add out (apply list (concat ['op (if r [r] []) name (mapv #(.get ns %) (range (count in)))]
-                                  (when (seq rs) [:regions rs])
-                                  (when (seq attrs) [:attrs attrs])
-                                  (when (or (seq in) rt) [:type (list 'fn (mapv :rt in) (if rt [rt] []))])
-                                  (when loc [:loc loc])
-                                  [:id id]
-                                  (when (seq from) [:from from]))))
+    ;; (written from its end)
+    (.add out (conj (cond-> (conj (if (seq from) (list :from from) ()) id :id)
+                      loc (conj loc :loc)
+                      (or (seq in) rt) (conj (list 'fn (mapv :rt in) (if rt [rt] [])) :type)
+                      (seq attrs) (conj attrs :attrs)
+                      (seq rs) (conj rs :regions))
+                    (mapv #(.get ns %) (range (count in))) name (if r [r] []) 'op))
     r))
 
 (defn- emit-block [{:keys [id from args roots yield yid yfrom]}]
@@ -436,18 +454,33 @@
 
 ;; walking
 
-(defn- map-regions [f t] (if (seq (:regions t)) (assoc t :regions (mapv #(when % (f %)) (:regions t))) t))
+;; A tree a pass has nothing to say of stays the tree it was, not a copy: what is known of it (*facts*, *own*) is known by it.
+
+(defn- same? "Whether the vectors XS and YS hold the very same things." [xs ys]
+  (or (identical? xs ys) (let [n (count xs)] (and (= n (count ys)) (loop [i 0] (or (= i n) (and (identical? (nth xs i) (nth ys i)) (recur (inc i)))))))))
+(defn- put "The map M with the vector XS under K, M itself where that holds the same." [m k xs] (if (same? (get m k) xs) m (assoc m k xs)))
+(defn- put-yield [r y] (if (identical? y (:yield r)) r (assoc r :yield y)))
+
+(defn- map-regions [f t] (if (seq (:regions t)) (put t :regions (mapv #(when % (f %)) (:regions t))) t))
 
 (defn- post
-  "The tree with f applied to every tree of it, the operands and the regions first."
-  [f t]
-  (let [g #(post f %)]
-    (f (cond-> (if (seq (:in t)) (assoc t :in (mapv g (:in t))) t)
-         (seq (:regions t)) (assoc :regions (mapv (fn [r] (when r (cond-> (assoc r :roots (mapv g (:roots r))) (:yield r) (update :yield g))))
-                                                  (:regions t)))))))
+  "The tree with f applied to every tree of it, the operands and the regions first. LEFT, or nil: the trees with no region that f left as they were, which it isn't asked again
+  (an f that looks at the tree alone)."
+  ([f t] (post f nil t))
+  ([f ^IdentityHashMap left t]
+   (if (and left (.containsKey left t)) t
+     (let [g #(post f left %) in (:in t) rs (:regions t)
+           u (f (cond-> (if (seq in) (put t :in (mapv g in)) t)
+                  (seq rs) (put :regions (mapv (fn [r] (when r (cond-> (put r :roots (mapv g (:roots r))) (:yield r) (put-yield (g (:yield r)))))) rs))))]
+       (when (and left (identical? u t) (empty? rs) (every? #(.containsKey left %) in)) (.put left t t))
+       u))))
 
-(defn- nodes [t] (cons t (concat (mapcat nodes (:in t)) (mapcat #(mapcat nodes (region-trees %)) (:regions t)))))
-(defn- region-nodes [r] (mapcat nodes (region-trees r)))
+(defn- nodes! [^ArrayList out t]
+  (.add out t)
+  (run! #(nodes! out %) (:in t))
+  (run! (fn [r] (when r (run! #(nodes! out %) (:roots r)) (when-let [y (:yield r)] (nodes! out y)))) (:regions t)))
+(defn- nodes "The trees of a tree, itself first." [t] (let [out (ArrayList.)] (nodes! out t) (vec (.toArray out))))
+(defn- region-nodes [r] (let [out (ArrayList.)] (run! #(nodes! out %) (region-trees r)) (vec (.toArray out))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the operations the passes know by their bodies' shape
@@ -741,7 +774,7 @@
   "Whether a jump outside the tree t may enter it at a label inside. A goto * may go to any label of its function: where its
   address comes from (a static's table, which another command of the unit writes, memory, an argument) is not asked."
   [t]
-  (let [ns (nodes t) labels (for [n ns :when (:join (own-facts n))] (lng (:label (:attrs n) -1)))]
+  (let [ns (when (:join (facts t)) (nodes t)) labels (for [n ns :when (:join (own-facts n))] (lng (:label (:attrs n) -1)))]
     (and (seq labels)
          (not (mutant? "closed-region"))
          (or (:computed *refs*) (let [in (label-refs ns)] (some #(not= (get in %) (get (:all *refs*) %)) labels))))))
@@ -790,8 +823,8 @@
   [t]
   (let [vals-of (fn [xs] (when (and (every? some? xs) (<= (reduce + (map count xs)) (long max-choices))) (vec (distinct (apply concat xs)))))
         yields (fn [t] (map #(some-> % :yield possible) (:regions t))) truths (fn [vs] (when vs (mapv #(if (zero? (long %)) 0 1) vs)))]
-    (if-some [v (known t)]
-      [v]
+    (if-some [v (or (some-> (known t) vector) (:may t))] ; (:may: a read of a place that holds one of these, forward's)
+      v
       (when (= :i (:rcls t))
         (case (:name t)
           scf.if (let [ys (yields t)] (when (= 2 (count ys)) (vals-of (if (mutant? "choice-arm") (take 1 ys) ys))))
@@ -828,18 +861,20 @@
 (defn- each-region
   "A command's region with f applied to every region of it, the inner first."
   [f r]
-  (letfn [(tr [t] (let [t (if (seq (:in t)) (assoc t :in (mapv tr (:in t))) t)] (map-regions rg t)))
-          (rg [r] (f (cond-> (assoc r :roots (mapv tr (:roots r))) (:yield r) (update :yield tr))))]
+  (letfn [(tr [t] (let [t (if (seq (:in t)) (put t :in (mapv tr (:in t))) t)] (map-regions rg t)))
+          (rg [r] (f (cond-> (put r :roots (mapv tr (:roots r))) (:yield r) (put-yield (tr (:yield r))))))]
     (rg r)))
 
 (defn- function-refs "What *refs* holds of a command's trees ns." [ns]
   {:all (label-refs ns) :computed (and (some #(= 'cf.indirect-br (:name %)) ns) (not (mutant? "direct-only")))})
 
+(def ^:dynamic *left* "nil, or {PASS an IdentityHashMap}: the trees with no region a pass of the step (fold, truth) left as they were (post)." nil)
+(defn- post-region "The region r with each of its trees gone through by f, the pass NAME's (post)." [f nm r]
+  (let [left (get *left* nm)] (cond-> (put r :roots (mapv #(post f left %) (:roots r))) (:yield r) (put-yield (post f left (:yield r))))))
+
 (defn- fold-pass [cmd]
   (binding [*refs* (function-refs (region-nodes (:region cmd)))]
-    (update cmd :region
-            (fn [r] (each-region #(assoc % :roots (fold-roots (:roots %)))
-                                 (cond-> (assoc r :roots (mapv #(post fold-tree %) (:roots r))) (:yield r) (update :yield #(post fold-tree %))))))))
+    (update cmd :region (fn [r] (each-region #(put % :roots (fold-roots (:roots %))) (post-region fold-tree :fold r))))))
 
 ;; a truth asked whether it is 0 (`(a < b) != 0`, `!(a < b)`): the truth itself, or its compare the other way round
 
@@ -861,7 +896,7 @@
         t)))
 
 (defn- truth-pass [cmd]
-  (update cmd :region (fn [r] (cond-> (assoc r :roots (mapv #(post truth-tree %) (:roots r))) (:yield r) (update :yield #(post truth-tree %))))))
+  (update cmd :region (fn [r] (post-region truth-tree :truth r))))
 
 ;; dead values and dead places
 
@@ -934,27 +969,28 @@
         clean (fn clean [owner r]
                 (when r
                   (let [tr (fn tr [t]
-                             (let [t (if (seq (:in t)) (assoc t :in (mapv tr (:in t))) t)]
-                               (tidy (if (seq (:regions t)) (assoc t :regions (mapv #(clean (:name t) %) (:regions t))) t))))
+                             (let [t (if (seq (:in t)) (put t :in (mapv tr (:in t))) t)]
+                               (tidy (if (seq (:regions t)) (put t :regions (mapv #(clean (:name t) %) (:regions t))) t))))
                         roots (mapv tr (:roots r))
-                        r (cond-> r (:yield r) (update :yield tr))
+                        r (cond-> r (:yield r) (put-yield (tr (:yield r))))
                         [s] roots]
                     ;; a region of one scope keeps it (its shape needs one statement), its list cleaned already
                     (if (and (not= 'scf.scope owner) (= 1 (count roots)) (= 'scf.scope (:name s)))
                       (let [inner (:roots (first (:regions s)))]
-                        (assoc r :roots (if (= 1 (count inner)) inner roots)))
-                      (assoc r :roots (clean-roots (not (#{'scf.seq 'scf.loop} owner)) reentry? roots))))))
+                        (put r :roots (if (= 1 (count inner)) inner roots)))
+                      (put r :roots (clean-roots (not (#{'scf.seq 'scf.loop} owner)) reentry? roots))))))
         r (:region cmd)
-        r (assoc r :roots (mapv #(post places %) (:roots r)))]
+        r (put r :roots (mapv #(post places %) (:roots r)))]
     (assoc cmd :region (clean nil r))))
 
-;; a slot's known value forwarded to its reads. The state: a map from a slot [C N] to {:const [V CLS]} or {:copy SLOT}, nil
+;; a slot's known value forwarded to its reads. The state: a map from a slot [C N] to {:const [V CLS]}, {:copy SLOT} or {:among VALUES} (one of several constants: a read of
+;; it keeps them as :may, for the conditions fold decides), nil
 ;; where no control comes (after a jump)
 
 (defn- kill [env slots]
-  (when env
+  (if (or (empty? env) (empty? slots)) env
     (let [ss (set slots)]
-      (reduce-kv (fn [m s v] (if (or (ss s) (and (:copy v) (ss (:copy v)) (not (mutant? "stale-copy")))) (dissoc m s) m)) env env))))
+      (reduce-kv (fn [m s v] (if (or (and (ss s) (not (and (:among v) (mutant? "may-kept")))) (and (:copy v) (ss (:copy v)) (not (mutant? "stale-copy")))) (dissoc m s) m)) env env))))
 (defn- written [fs] (for [f fs :when (and (vector? f) (= :wr (first f)))] (subvec f 1)))
 (defn- meet [a b] (cond (nil? a) b (nil? b) a :else (into {} (filter (fn [[s v]] (= v (get b s))) a))))
 
@@ -976,8 +1012,8 @@
   (or
     (when (and pre env) (pre t env))
     (let [n (count (:in t))
-          [in env] (reduce (fn [[in env] i] (let [[x e] (flow m (in i) env)] [(assoc in i x) e])) [(:in t) env] (eval-order (:name t) n))
-          t (if (pos? n) (assoc t :in in) t)
+          [in env] (reduce (fn [[in env] i] (let [[x e] (flow m (in i) env)] [(if (identical? x (in i)) in (assoc in i x)) e])) [(:in t) env] (eval-order (:name t) n))
+          t (if (pos? n) (put t :in in) t)
           rs (:regions t)
           both (fn [a b] (cond (nil? a) b (nil? b) a :else ((:meet m) a b)))
           base (fn [env] (cond (mutant? "loop-kill") env (entered-from-outside? t) top env ((or (:keep m) (fn [_ e _] e)) env (kill env (facts t)) t)))]
@@ -989,32 +1025,32 @@
                 :else [t nil]))
         (after m
           (case (:name t)
-            (scf.and scf.or scf.elvis) (let [[r e] (flow-region m (rs 0) env)] [(assoc t :regions [r]) (both env e)])
+            (scf.and scf.or scf.elvis) (let [[r e] (flow-region m (rs 0) env)] [(put t :regions [r]) (both env e)])
             scf.if (let [[a ea] (flow-region m (rs 0) env)
                          [b eb] (if (get rs 1) (flow-region m (rs 1) env) [nil env])]
-                     [(assoc t :regions (if (= 1 (count rs)) [a] [a b]))
+                     [(put t :regions (if (= 1 (count rs)) [a] [a b]))
                         ;; the arm a constant leaves out says nothing of what holds after (nothing may enter it at a label)
                         (let [kn (known (first in)) out (when kn (get rs (if (zero? (long kn)) 0 1)))]
                           (cond (or (nil? kn) (and out (entered? out))) (both ea eb) (zero? (long kn)) eb :else ea))])
-            (scf.scope scf.seq) (let [[r e] (flow-region m (rs 0) env)] [(assoc t :regions [r]) e])
+            (scf.scope scf.seq) (let [[r e] (flow-region m (rs 0) env)] [(put t :regions [r]) e])
             ;; a jump inside a statement expression ends its statement alone (ci's IStmt): what follows starts from the entry's facts
             scf.stmt-expr (if (:control (facts t))
                             (let [e0 (base env)
                                   [r _] (flow-region m (assoc (rs 0) :yield nil) env)
                                   [y e] (flow m (:yield (rs 0)) e0)]
-                              [(assoc t :regions [(assoc r :yield y)]) e])
-                            (let [[r e] (flow-region m (rs 0) env)] [(assoc t :regions [r]) e]))
+                              [(put t :regions [(assoc r :yield y)]) e])
+                            (let [[r e] (flow-region m (rs 0) env)] [(put t :regions [r]) e]))
             ;; one whose condition is asked after its body and is the constant 0 has one turn: its body starts from the entry's facts, and what it leaves holds after it
             ;; where nothing in it jumps
             scf.loop (if (one-turn? t)
                        (let [[body eb] (flow-region m (rs 2) (if (entered-from-outside? t) top env))]
-                         [(assoc t :regions (assoc (vec rs) 2 body)) (if (:control (facts t)) (base env) eb)])
+                         [(put t :regions (assoc (vec rs) 2 body)) (if (:control (facts t)) (base env) eb)])
                        (let [e0 (base env)
                              [cnd ec] (if (rs 0) (flow-region m (rs 0) e0) [nil e0])
                              [step _] (if (rs 1) (flow-region m (rs 1) e0) [nil e0])
                              [body _] (flow-region m (rs 2) (if (zero? (lng (:post (:attrs t)))) ec e0))]
-                         [(assoc t :regions [cnd step body]) e0]))
-            scf.switch (let [e0 (base env) [r _] (flow-region m (rs 0) e0)] [(assoc t :regions [r]) e0])
+                         [(put t :regions [cnd step body]) e0]))
+            scf.switch (let [e0 (base env) [r _] (flow-region m (rs 0) e0)] [(put t :regions [r]) e0])
             ;; an operation with regions this walk does not know: flow-command refuses its command
             [t top]))))))
 
@@ -1023,7 +1059,7 @@
 (defn- flow-region [m r env]
   (let [[roots env] (reduce (fn [[out env] t] (let [[x e] (flow m t env)] [(conj out x) e])) [[] env] (:roots r))
         [y env] (if (:yield r) (flow m (:yield r) env) [nil env])]
-    [(assoc r :roots roots :yield y) env]))
+    [(cond-> (put r :roots roots) (not (identical? y (:yield r))) (assoc :yield y)) env]))
 
 (defn- flow-command
   "A command's region walked by m from the state env; nil (counted: the pass leaves the command) when an operation in it has
@@ -1111,6 +1147,7 @@
          (if-let [s (slot-load t)]
            (let [v (get env s)]
              (cond (nil? v) [t env]
+                   (:among v) [(if (= (:may t) (:among v)) t (assoc t :may (:among v))) env]
                    (:copy v) (do (did! :forwarded) [(mk-load (:copy v) (superseded [t])) env])
                    (:frame v) (do (did! :forwarded) [(mk-frame (:frame v) (superseded [t])) env])
                    :else (let [[x cls] (:const v)] (did! :forwarded) [((if (= :i cls) const-i const-f) x (superseded [t])) env])))
@@ -1120,6 +1157,7 @@
                         (const-of x) (assoc e s {:const [(if (= :i (:rcls x)) (lng (:value (:attrs x))) (lng (:bits (:attrs x)))) (:rcls x)]})
                         (frame-op x) (assoc e s {:frame (frame-op x)})
                         (and (slot-load x) (not= s (slot-load x))) (assoc e s {:copy (slot-load x)})
+                        (= :i (:rcls x)) (let [vs (possible x)] (if (next vs) (assoc e s {:among (if (mutant? "may-one") [(first vs)] vs)}) e))
                         :else e)])
              (let [a (access t) o (when (and a (not (:write a)) (not (:volatile (:attrs t)))) (frame-address (:address a)))]
                (if-let [v (when o (frame-word env o a))]
@@ -1516,23 +1554,25 @@
       (some #(= :w (:rcls %)) ns) "a wide value"
       (some #(and (= 'core.return (:name %)) (seq (:attrs %))) ns) "an aggregate's return"
       (some #(not= :slot (first %)) (:params attrs)) "a parameter in memory"
-      (some #(or (= 'cf.indirect-br (:name %)) (and (body? %) (contains? (:attrs %) :label))) ns) "a label's address"
+      (and (not (mutant? "once-label")) (some #(or (= 'cf.indirect-br (:name %)) (and (body? %) (contains? (:attrs %) :label))) ns)) "a label's address"
       ;; what it takes on the stack is given back when it returns
-      (some '#{flat.stack-alloc flat.vla-mark flat.vla-alloc flat.vla-restore dc.capture dc.prompt core.va-start core.va-arg} (map :name ns)) "storage on the stack")))
+      (and (not (mutant? "once-stack")) (some '#{flat.stack-alloc flat.vla-mark flat.vla-alloc flat.vla-restore dc.capture dc.prompt core.va-start core.va-arg} (map :name ns))) "storage on the stack")))
 
 (defn- top-label "The highest code of a label in trees, 15 with none (a function's own begin at 16)." ^long [ns]
   (reduce max 15 (concat (keep #(when (= 'cf.label (:name %)) (lng (:label (:attrs %)))) ns) (keys (label-refs ns)))))
 
 (defn- jumped
-  "A body's statement list with each return a jump to the label CODE after it, the value kept in the function's slot K: {:before ROOTS :value TREE-or-nil}."
-  [roots k code]
+  "A body's statement list with each return a jump to the label CODE after it, the value kept in a slot of its own class behind those of ATTRS: {:before ROOTS :value
+  TREE-or-nil :attrs ATTRS, that slot counted}. The slots of integers and of floats are numbered apart: once-float, a fault, numbers and counts both by :ni."
+  [roots attrs code]
   (let [cls (some #(when (= 'core.return (:name %)) (:rcls (first (:in %)))) (mapcat nodes roots))
+        n (if (and (= :f cls) (not (mutant? "once-float"))) :nf :ni) k (lng (n attrs 0))
         br? #(and (= 'cf.br (:name %)) (= code (lng (:label (:attrs %)))))
         out (fn [rs] (vec (mapcat (fn [t] (if-not (= 'core.return (:name t)) [t]
                                             (concat (for [v (:in t)] (if (:rcls v) (mk-store [cls k] v nil) v)) [(mk 'cf.br {:label code} [] nil)]))) rs)))
         rs (out (mapv (fn [t] (post (fn [t] (map-regions #(update % :roots out) t)) t)) roots))
         rs (if (and (seq rs) (br? (peek rs))) (pop rs) rs)]
-    {:before (if (some br? (mapcat nodes rs)) (conj rs (mk 'cf.label {:label code} [] nil)) rs) :value (when cls (mk-load [cls k] nil))}))
+    {:before (if (some br? (mapcat nodes rs)) (conj rs (mk 'cf.label {:label code} [] nil)) rs) :value (when cls (mk-load [cls k] nil)) :attrs (assoc attrs n (inc k))}))
 
 (defn- read-first
   "The slots [CLASS N] of a body (its trees in order) that may be read before the body has written them, so that they must begin as zero."
@@ -1596,8 +1636,8 @@
                                 (contains? *once* (lng fid))
                                 (if-let [why (why-not-once cmd)]
                                   {:refused why}
-                                  (let [roots (flat-roots (:roots (:region cmd))) v (to-value roots) k (lng (:ni (:attrs cmd))) code (inc (top-label (mapcat nodes roots)))]
-                                    (assoc (if (:refused v) (jumped roots k code) v) :attrs (update (:attrs cmd) :ni #(inc (lng %))) :needs [] :label code)))
+                                  (let [roots (flat-roots (:roots (:region cmd))) v (to-value roots) code (inc (top-label (mapcat nodes roots)))]
+                                    (assoc (if (:refused v) (jumped roots (:attrs cmd) code) (assoc v :attrs (:attrs cmd))) :needs [] :label code)))
                                 :else (if-let [why (why-not-leaf cmd)]
                                         {:refused why}
                                         (assoc (to-value (flat-roots (:roots (:region cmd)))) :attrs (:attrs cmd) :needs (discharges cmd))))]
@@ -1626,6 +1666,8 @@
                                                                (:needs p)))))
                               "it may trap: the fault's line would lose its name"
                               (and (:label p) (let [own (lng (:frame (:attrs p) 0))] (and (pos? own) (> (+ (long (@frames (if *one-place* [:own cmd] cmd))) own) (long *once-frame*))))) "the two frames' memory together"
+                              ;; (an object's initializer, a program's command: it has slots and no memory of its own)
+                              (and (:label p) (vector? cmd) (pos? (lng (:frame (:attrs p) 0)))) "a frame's memory in an initializer"
                               (not= cls (map :rcls (:in t))) "arguments of another count or class"
                               (and (:rcls t) (not= (:rcls t) (:rcls (:value p)))) "a result of another class"
                               (and (not root?) (nil? (:rcls t))) "a call with no value inside an expression"
@@ -1695,7 +1737,7 @@
                 (let [r (binding [*in-loop* nil] (region key nil (:region cmd))) [a b] (@nslots [:max key])]
                   (cond-> (assoc cmd :region r)
                     a (update :attrs assoc :ni (max ni (long a)) :nf (max nf (long b)))
-                    (seq *once*) (update :attrs assoc :frame (@frames key))))))]
+                    (and (seq *once*) (:fn cmd)) (update :attrs assoc :frame (@frames key))))))]
       (do
         (mapv (fn [cmd] (if (:fn cmd) (or (passed (:fn cmd)) cmd) (go cmd))) cs)))))
 
@@ -1727,6 +1769,14 @@
                   t))]
     (update cmd :region (fn [r] (cond-> (assoc r :roots (mapv #(post one %) (:roots r))) (:yield r) (update :yield #(post one %)))))))
 
+(defn calls-in
+  "What tell-calls and answer-calls see of the operation op, which is read alone, not passed: {:told what *told* is given, :asked the functions' numbers *answers* is asked for, one by one in their order}.
+  Where none of :asked has an answer, answer-calls leaves op as it is."
+  [op]
+  (let [cmd {:region (tree-region (first (:regions (k/op-opts op))))} told (atom {}) asked (volatile! [])]
+    (binding [*told* told *answers* (fn [i] (vswap! asked conj i) nil)] (tell-calls cmd) (answer-calls cmd))
+    {:told @told :asked @asked}))
+
 (def ^:dynamic *known* "{PARAMETER-INDEX VALUE}: what every call of the one function gives its parameters (known-params), as a call hands it over." nil)
 
 (defn- known-params
@@ -1746,7 +1796,7 @@
      "inline-untraced" {:version 4 :key :content :run (fn [cs funcs] (binding [*untraced* true] (inline-pass-unit cs funcs)))}
      "promote" {:version 2 :key :name :run (each promote-pass)}
      "cse" {:version 1 :key :name :run (each cse-pass)}
-     "forward" {:version 7 :key :name :run (each forward-pass)}
+     "forward" {:version 8 :key :name :run (each forward-pass)}
      "sink" {:version 1 :key :name :run (each sink-pass)}
      "fold" {:version 4 :key :name :run (each fold-pass)}
      "truth" {:version 1 :key :name :run (each truth-pass)}
@@ -1816,7 +1866,8 @@
         ps (mapv #(or (passes %) (refuse "no pass " % ": " (str/join ", " (sort (keys passes))))) names)
         funcs (into {} (for [f forms :when (= 'core.func (k/op-name f)) :let [a (:attrs (k/op-opts f))]] [(lng (:fn a)) a]))]
     (binding [flat/*fp-flags* (flat/asks-flags? forms) *next* (volatile! (:next-id header)) *first* (:next-id header) *facts* (IdentityHashMap.)
-              *resolved* (resolved-map (flat/asks-flags? forms)) *stats* (volatile! {})
+              *resolved* (resolved-map (flat/asks-flags? forms)) *stats* (volatile! {}) *own* (IdentityHashMap.) *near* (IdentityHashMap.)
+              *left* {:fold (IdentityHashMap.) :truth (IdentityHashMap.)}
               *entries* (not-empty (set (for [f forms :when (= 'unit.entry (k/op-name f))] (lng (:fn (:attrs (k/op-opts f)))))))]
       (let [cs (vec (keep-indexed
                       (fn [i f]
@@ -1858,9 +1909,10 @@
         (try (c/lower new) nil (catch arbace.lang.ExceptionInfo e [(str "lower: " (.getMessage e))])))))
 
 (defn passed "The unit the passes names give of u, refused when it breaks the contract: run-passes' without its counts." [u names]
-  (let [[w] (step u names)]
-    (when-let [ps (problems u w)] (refuse "the passes " (str/join "," names) " broke the dialect's contract: " (first ps)))
-    w))
+  (binding [k/*op-opts* (IdentityHashMap.)] ; (the step reads the operations of u, the contract those of both)
+    (let [[w] (step u names)]
+      (when-let [ps (problems u w)] (refuse "the passes " (str/join "," names) " broke the dialect's contract: " (first ps)))
+      w)))
 
 (defn run-passes
   "The passes names over a unit: [UNIT {:before OPS :after OPS :stats {...}}], refused when the unit breaks the contract. each?

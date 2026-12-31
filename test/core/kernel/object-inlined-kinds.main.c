@@ -1,4 +1,4 @@
-/* object-inlined-kinds.c's harness. Arbace's own, EPL-1.0. */
+/* object-inlined-kinds.c's harness. Arbace's own. */
 #include <stdio.h>
 struct weights { int left, right; };
 int market(void *, struct weights, int), fair(void *, struct weights, int), noon(void *, int);

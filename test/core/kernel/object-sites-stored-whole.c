@@ -1,5 +1,5 @@
 /* A structure copied over a member's store: gcc 15.2 has the size that the copy brings, and refuses the unit; c2r refuses the function by name. The mutant has the member's own store alone.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-refused: f: an assertion c2r cannot decide: the call of short_of_room under a condition that asks __builtin_constant_p, where gcc inlines put */
 /* c2r-printed: put */
 /* c2r-gcc-refuses: call to 'short_of_room' declared with attribute error */

@@ -1,5 +1,5 @@
 /* a64-retaddr-variadic.c's harness (doc/core/SPEC.md §15.36): `via` calls F with eight registers, N words of the stack and x8, and leaves in `came` the address
-   after its call. a64-retaddr-variadic.out is gcc 15.2.0's. Arbace's own, EPL-1.0. */
+   after its call. a64-retaddr-variadic.out is gcc 15.2.0's. Arbace's own. */
 #include <stdarg.h>
 #include <stdio.h>
 typedef unsigned long word;

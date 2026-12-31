@@ -1,5 +1,5 @@
 /* The hosted harness of c2r-reserved-raise.c (queue 887): a call through a null function pointer, c2r_rt's null_call.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 
 static void (*hook)(void);

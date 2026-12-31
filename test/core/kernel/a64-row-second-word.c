@@ -1,5 +1,5 @@
 /* Two rows from one operand, the second of them into another table. `red` and `white` are static, of one size, 168 bytes, and gcc lays them one right behind the other, `red` the lower. The asm in the arm for a number from the list has one operand, &white[5]; it writes a row with the operand as it is, and then a second row with the operand less 168, and only the asm's text says that. The assembler names both by their section: .data+0x120, which is white[5], and .data+0x78, which is red[5], the very cask that the arm for a number known by heart would have named. Three callers with three numbers, one copy of tap_the_red, the arm for a number from the list. So by gcc 15.2 for aarch64 at `-std=gnu11 -ffreestanding -mgeneral-regs-only -O2 -fno-pie`; where another compiler lays the tables otherwise, the second row names something else.
-   A wine cellar: a cask gets a chalk line. Arbace's own, EPL-1.0. */
+   A wine cellar: a cask gets a chalk line. Arbace's own. */
 /* c2r-flags: -O2 -fno-pie */
 /* c2r-gcc-object: a64-row-second-word.o */
 /* c2r-accepted: tap_the_red red+120 rows-unread .chalk_line 1/0 */

@@ -5,7 +5,7 @@
    goto of an empty template or one `jmp` to its label (arbace.c.build's asm-goto-lowered). ci prints
    `36 -29 2 12 6 6 9`.
    c2r-run: equal
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 
 static int hits;

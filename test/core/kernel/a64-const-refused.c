@@ -1,7 +1,7 @@
 /* What is no constant where gcc inlines, for aarch64 (doc/core/SPEC.md §15.55 and §15.70), each beside the constant one of a64-const.c: refused by name at the call or at
    the statement, never another number. gcc 15.2 answers __builtin_constant_p 0 after each statement of the first part but `placed` and `near`, 1 after those
    two, which c2r refuses all the same. gcc refuses this unit, for
-   the six calls and `odd_out`'s. Arbace's own, EPL-1.0. */
+   the six calls and `odd_out`'s. Arbace's own. */
 /* c2r-refuses: after_plus an assertion c2r cannot decide */
 /* c2r-refuses: after_out an assertion c2r cannot decide */
 /* c2r-refuses: after_both an assertion c2r cannot decide */

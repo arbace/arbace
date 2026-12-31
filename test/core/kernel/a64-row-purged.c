@@ -1,5 +1,5 @@
 /* A macro of the assembler's that is defined, used for one instruction and taken back by .purgem, all in the text of one asm statement: nothing of it is left for any other statement, and no row can come from it. Beside it in the same function stands one bare question with its row; all callers give one number, and there is one clone, forge.constprop.0, in which gcc knows it: the row for anvils[2] is there because of the question and proves the number. So by gcc 15.2 for aarch64 at `-std=gnu11 -ffreestanding -mgeneral-regs-only -O2 -fno-pie`. (a64-row-unpurged.c has one that isn't taken back.)
-   A smithy: an anvil gets a mark on the beam. Arbace's own, EPL-1.0. */
+   A smithy: an anvil gets a mark on the beam. Arbace's own. */
 /* c2r-flags: -O2 -fno-pie */
 /* c2r-gcc-object: a64-row-purged.o */
 /* c2r-proof: shoes_for_the_grey forge 0 row anvils */

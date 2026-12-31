@@ -1,4 +1,4 @@
-/* a64-va.c's harness, plain C (doc/core/SPEC.md §15.69); a64-va.out is gcc 15.2.0's. Arbace's own, EPL-1.0. */
+/* a64-va.c's harness, plain C (doc/core/SPEC.md §15.69); a64-va.out is gcc 15.2.0's. Arbace's own. */
 #include <stdarg.h>
 #include <stdio.h>
 struct order { const char *kinds; va_list *rest; };

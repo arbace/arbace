@@ -3892,6 +3892,7 @@
              ["#pragma weak w\nextern int w (void); int main (void) { return w ? 1 : 0; }" "#pragma weak"]
              ["#pragma redefine_extname w y\nextern int w (void); int main (void) { return 0; }" "#pragma redefine_extname"]
              ["#pragma scalar_storage_order big-endian\nstruct s { int i; }; int main (void) { return 0; }" "#pragma scalar_storage_order"]
+             ["int main (void) { int r = 0; o: for (;;) { for (;;) { if (r++ > 2) break o; } } return r; }" "`break o`, a loop left by its name"]
              ["int main (void) { int __seg_fs *p = 0; return *p; }" "the address space __seg_fs"]
              ["int main (void) { return *(int __seg_gs *) 40; }" "the address space __seg_gs"]]]
       (is (= (s14 what) (link text)) text))
@@ -3906,6 +3907,13 @@
              (said #((b 'unit-fragment) (first ((core 'arbace.kernel.cstruct/lower) ((core 'arbace.kernel/read-unit) ((core 'arbace.kernel/print-unit) u))))))
              (said #((core 'arbace.kernel.cgo/plain-only) tu))))
       (is (= "c2r-space" (first (get (:why ((core 'arbace.kernel.c2r/translate-program) u "t" false false nil {:path "t.c"})) "main")))))
+    ;; C2Y's named loops on every road (flow-1231): each left the innermost one in silence, whatever the name. The checker notes it, so ci, an object and c2r refuse the unit;
+    ;; the core, so cgo, where the statement is raised
+    (put-files w {"t.c" "int main (void) { int r = 0; o: do { for (;;) { r += 3; continue o; } r += 100; } while (r < 9); return r; }"})
+    (let [core #(deref (requiring-resolve %)) tu ((core 'arbace.kernel.cstruct/read-tu) h ["-std=gnu2y"] w "t.c") what "`continue o`, a loop left by its name"]
+      (is (= :ok (:status tu)) (:message tu))
+      (is (= what ((core 'arbace.kernel.c2r/unit-note) tu)))
+      (is (= what (try ((core 'arbace.kernel.cstruct/raise) [tu] "t") (catch arbace.lang.ExceptionInfo x (.getMessage x))))))
     (doseq [text ["static int w (void) __attribute__ ((weakref (\"y\"))); int main (void) { return 0; }"
                   "#pragma scalar_storage_order default\n#pragma pack (1)\n#pragma STDC FENV_ACCESS ON\nint main (void) { return 0; }"
                   ;; after-tag 461 (the user, 2026-12-22 09:08 UTC): little-endian, x86-64's own order, built as the attribute's (429)
@@ -4722,6 +4730,40 @@
   (is (= 0 (sh-status {} "bin/ci" "run" "test/c/judge/fold-order-run.c")))
   (is (= 0 (sh-status {} "bin/ci" "run" "-fno-strict-overflow" "test/c/judge/fold-order-run.c")))
   (is (= 1 (sh-status {"CI_FAULT" "order-model"} "bin/ci" "run" "test/c/judge/fold-order-run.c"))))
+
+(deftest mask-order
+  ;; c-order-mask-1231: a mask by a constant goes out of a conversion, and a volatile operand is folded as another, before the operands are ordered (doc/c/SPEC.md §13.3)
+  (is (= 0 (sh-status {} "bin/ci" "run" "test/c/judge/mask-order-run.c")))
+  (is (= 0 (sh-status {} "bin/ci" "run" "-fno-strict-overflow" "test/c/judge/mask-order-run.c")))
+  (is (= 1 (sh-status {"CI_FAULT" "mask-order"} "bin/ci" "run" "test/c/judge/mask-order-run.c")))
+  (is (= 1 (sh-status {"CI_FAULT" "volatile-order"} "bin/ci" "run" "test/c/judge/mask-order-run.c"))))
+
+;; the bytes each function store_N of bits-behind-zero.c stores, [N K BYTES], by its comment, and by the program's nodes (bin/ci nodes, env added)
+(defn- commented-stores [^String text] (set (map (fn [[_ n k b]] [n k b]) (re-seq #"store_(\d+) \(.*? /\* at (\d+), (\d+) \*/" text))))
+(defn- noded-stores [env]
+  (let [out ".tmp/bits-behind-zero.nodes" st (sh-status env "bin/ci" "nodes" "-o" out "test/c/judge/bits-behind-zero.c") text (slurp out)
+        names (into {} (map (fn [[_ i n]] [i n]) (re-seq #"\(fn (\d+) \"store_(\d+)\"\)" text)))]
+    (is (= 0 st))
+    (set (for [line (.split ^String text "\n") :let [n (names (second (re-find #"^\(code (\d+) " line)))] :when n
+               [_ bits k0 k1 k2] (re-seq #"\(bst \"u(\d+)\" \(adds (?:\(il 0\) \(i 1\) (\d+)\)|\(adds \(il 0\) \(i 1\) (\d+)\) \(i 1\) (\d+)\))" line)]
+           [n (str (reduce + (map #(Long/parseLong %) (remove nil? [k0 k1 k2])))) (str (quot (Long/parseLong bits) 8))]))))
+(deftest bits-behind-zero
+  ;; small-c2-1231: the padding a bit-field's access may take ends at a `:0`, where the next bit-field is a memory location of its own
+  (let [want (commented-stores (slurp "test/c/judge/bits-behind-zero.c"))]
+    (is (= 12 (count want)))
+    (is (= want (noded-stores {})))
+    (is (not= want (noded-stores {"CI_WORDS_MUTANT" "behind-zero"})))))
+
+(deftest cut-order
+  ;; small-c2-1231: an assignment to a narrower type cuts no product behind a comma, and takes a complement into a difference and into a conditional's arms (doc/c/SPEC.md §13.3)
+  (is (= 0 (sh-status {} "bin/ci" "run" "test/c/judge/cut-order-run.c")))
+  (is (= 0 (sh-status {} "bin/ci" "run" "-fno-strict-overflow" "-DWRAPS" "test/c/judge/cut-order-run.c")))
+  (is (= 1 (sh-status {"CI_FAULT" "order-cut"} "bin/ci" "run" "test/c/judge/cut-order-run.c"))))
+
+(deftest size-address
+  ;; small-c2-1231: what a declarator's type evaluates is the function's: an address taken in an array's size (arbace.c.build/form-nodes)
+  (is (= 0 (sh-status {} "bin/ci" "run" "test/c/judge/size-address-run.c")))
+  (is (not= 0 (sh-status {"CI_FAULT" "type-unsaid"} "bin/ci" "run" "test/c/judge/size-address-run.c"))))
 
 (deftest cast-sum-order
   ;; c2r-const-param-1226: a pointer made of an integer is added to as one, the index first, `(int *) f () + g ()` (doc/c/SPEC.md §13.3)
@@ -5554,7 +5596,24 @@
       (is (re-find #":c/place" (refused "int n = _Alignof(__attribute__((aligned(8))) const __attribute__((aligned(4))) int);\n")))
       (is (not (re-find #":c/place" (refused "int n = _Alignof(__attribute__((aligned(8))) const int);\n")))))
     (testing ":c/grouped: a name an earlier declarator hides from the specifiers"
-      (is (re-find #"hides the name tag .*:c/grouped" (refused "typedef int tag;\nvoid f(void) { tag tag, more; }\n")))
-      (is (re-find #"hides the name x .*:c/grouped" (refused "int x;\nvoid f(void) { typeof(x) *x, y; }\n")))
+      ;; (print-hidden-1231: such a declaration is printed joined; it was refused)
+      (doseq [[src joined] [["typedef int tag;\nvoid f(void) { static const tag a, tag = 3, *more = &a, row[2]; }\n" "static const tag a, tag = 3, *more = &a, row[2];"]
+                            ["int x;\nvoid f(void) { typeof(x) *x, y; }\n" "*x, y;"]
+                            ["typedef int *ref;\nstruct s { ref ref, two; };\nint f(struct s *s) { ref ref = s->ref, next = s->two; return *ref + *next; }\n" "ref ref = s->ref, next = s->two;"]
+                            ["typedef int tag;\nvoid f(void) { __attribute__((aligned(8))) tag tag __attribute__((unused)), more; }\n" ", more;"]]]
+        (let [[same t] (again src)]
+          (is same t)
+          (is (str/includes? t joined) t)
+          (is (empty? (errors t)) t)))
+      ;; (split in two it isn't C, and the reader says so: a print that splits it can't pass the lines above)
+      (doseq [src ["typedef int tag;\nvoid f(void) { tag tag; tag more; }\n" "typedef int *ref;\nvoid f(void) { ref ref; ref next; }\n"]]
+        (is (re-find #"expected ';'" (str (:error (rd "c.c" src ["-std=gnu23"])))) src))
+      (let [[same t] (again (slurp "test/c/run/typedef-group.c") "-w")]
+        (is same t)
+        (is (str/includes? t "tag tag, more = 200, *at = &more, row[3];") t)
+        ;; (a member hides nothing, and what no name keeps together is a line each)
+        (is (str/includes? t "    tag tag;\n    pair pair;\n") t)
+        (is (str/includes? t "    pair one = {1, 2};\n    pair two = one;\n") t))
+      (is (re-find #"hides the name tag .*specifiers of its own" (refused "typedef int tag;\nvoid f(void) { tag tag, __attribute__((aligned(16))) more; }\n")))
       (is (str/includes? (refused "typedef int tag;\nvoid f(void) { tag a, b; tag tag; }\n") "tag tag;"))
       (is (str/includes? (refused "typedef int tag;\nvoid f(void) { tag n, m[sizeof n]; }\n") "sizeof")))))

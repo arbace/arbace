@@ -1,4 +1,4 @@
-/* The harness of object-sites-coarse.c. Arbace's own, EPL-1.0. */
+/* The harness of object-sites-coarse.c. Arbace's own. */
 #include <stdio.h>
 struct board { int a, b, c, d, e, f, g, h, i, j, k, l; };
 int first(struct board *);

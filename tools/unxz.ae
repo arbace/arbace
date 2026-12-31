@@ -1,0 +1,52 @@
+(ns unxz
+  "An .xz file unpacked by any Arbace executable, stage 0 too, with no xz on the host: liblzma 5.2.5's node program (go/arbace/clib/xz,
+  the one of pyi's _lzma) run by ci:
+
+    arbace tools/unxz.ae FILE.xz OUT
+
+  An executable built before quick-start-0101 (stage 0 until the next re-seed) holds the node program without listing it: with
+  ARBACE_PATH=CHECKOUT it is read from there, 1.6 s. 0.4 MB of text a second (2026-12-31): for a single file, not for a corpus.
+  test/bin/unxz-test.bash."
+  (:require [arbace.java.io :as io]
+            [go.arbace.clib :as clib]
+            [go.arbace.clib.xz :as xz]))
+
+(defn unxz
+  "Copies the xz data of the InputStream in to the OutputStream out, unpacked (concatenated streams as xz -d); throws an
+  IOException when it is no xz data, damaged or cut short."
+  [^java.io.InputStream in ^java.io.OutputStream out]
+  (let [lib (clib/Open "xz" @xz/Nodes)
+        n 65536
+        ;; lzma_stream (lzma/base.h): next_in 0, avail_in 8, next_out 24, avail_out 32; 136 bytes, zeros first
+        strm (.Malloc lib 136), ib (.Malloc lib n), ob (.Malloc lib n)
+        fail #(throw (java.io.IOException. (str "xz: " ({5 "no memory", 6 "memory limit", 7 "not xz data", 8 "unsupported options",
+                                                          9 "damaged data", 10 "cut short"} % (str "liblzma's error " %)))))
+        code (fn [r] (if (#{0 1} r) r (fail r)))]
+    (.Write lib strm (byte-array 136))
+    (try
+      (code (.Call lib "lzma_stream_decoder" strm -1 8))
+      (let [buf (byte-array n)]
+        (loop [end? false]
+          (let [end? (or end?
+                         (and (zero? (.Load64 lib (+ strm 8)))
+                              (let [k (.read in buf)]
+                                (if (neg? k)
+                                  true
+                                  (do (.Write lib ib (if (= k n) buf (java.util.Arrays/copyOf buf k)))
+                                      (.Store64 lib strm ib) (.Store64 lib (+ strm 8) k) false)))))]
+            (.Store64 lib (+ strm 24) ob) (.Store64 lib (+ strm 32) n)
+            (let [r (code (.Call lib "lzma_code" strm (if end? 3 0)))
+                  k (- n (.Load64 lib (+ strm 32)))]
+              (.write out (byte-array (.Read lib ob k)))
+              (when-not (= 1 r) (recur end?))))))
+      (finally
+        (.Call lib "lzma_end" strm)
+        (doseq [p [strm ib ob]] (.Free lib p))))))
+
+(let [[f o & more] *command-line-args*]
+  (when (or (nil? o) more) (binding [*out* *err*] (println "usage: unxz.ae FILE.xz OUT")) (System/exit 2))
+  (System/exit
+   (try (with-open [i (io/input-stream f) w (io/output-stream o)] (unxz i w))
+        0
+        ;; (System/exit and not the script's end: the reading of the forms leaves a pool's threads, which hold the process a minute)
+        (catch java.io.IOException e (binding [*out* *err*] (println (.getMessage e))) 1))))

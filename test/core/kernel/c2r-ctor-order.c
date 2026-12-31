@@ -4,7 +4,7 @@
    list, its symbol table nodes': made by the definition, or by a first declaration that gives a priority). The rules and
    their sources as test/c/run/ctor-dtor-order.c gives them (gcc 15.2's extend.texi, varasm.cc, cgraphunit.cc, c-decl.cc;
    musl 1.2.6's __libc_start_main.c and exit.c). The trace is printed by the destructor that runs last, its status 0 when
-   it is gcc's, which ci's run gives. Arbace's own, EPL-1.0.
+   it is gcc's, which ci's run gives. Arbace's own.
    c2r-run: equal */
 #include <stdio.h>
 #include <stdlib.h>

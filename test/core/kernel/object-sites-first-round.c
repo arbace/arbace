@@ -1,6 +1,6 @@
 /* A pointer's first value that is asked for in finding itself (doc/core/SPEC.md §15.83). `climb` goes round a small tree, from a node to one below it and to that one's `up`: what `n->up` holds from the start hangs on which node `slot[at]` is, so on the number `at`; the call that gives `at` is handed `in`, and what is
    known of a call's argument is also the size behind it; `in` is `n->up`. Before 2026-12-28 each round began a search of its own, and the unit was not printed at all: java.lang.StackOverflowError. Now the inner question says that nobody knows, so the size asked in `climb` is one that gcc may know and c2r doesn't.
-   Written from that idea alone. Under first-none the inner question says that there is no first value, and nothing is said to be lost. Arbace's own, EPL-1.0. */
+   Written from that idea alone. Under first-none the inner question says that there is no first value, and nothing is said to be lost. Arbace's own. */
 /* c2r-flags: -O2 */
 /* c2r-lost: climb */
 /* c2r-mutant: first-none */

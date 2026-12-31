@@ -2,7 +2,7 @@
    caller's code are the proof: `napkin`, `corner` and `kerchief` hold `stencil` and no `by_hand`, `guest` the other way round. `pair` and `trousseau` hold both: which of their names was cut isn't said, and all stay 0. `either` hands one of two names, a letter that the
    running program has. `sampler` holds a `stencil` of its own, so the name proves nothing. `initial` has an assertion on the way of 1, for a W takes more thread than there is: such a question stays 0 whatever is handed, though `cushion` holds no `by_hand`. 
    So it is where the other name's letter is one that gcc knows and c2r doesn't say, the crest's in `heirloom`, or one asked for before, in `godchild`. 
-   `ribbon` needs thread for its first letter, which is the fancier the later it stands in the alphabet, and for the length of its motto: with a motto in quotes gcc has both numbers, so the call hands the length, and rustc's object of this text must name no `strlen`, as gcc's doesn't. An embroiderer's shop. Arbace's own, EPL-1.0. */
+   `ribbon` needs thread for its first letter, which is the fancier the later it stands in the alphabet, and for the length of its motto: with a motto in quotes gcc has both numbers, so the call hands the length, and rustc's object of this text must name no `strlen`, as gcc's doesn't. An embroiderer's shop. Arbace's own. */
 /* c2r-flags: -O2 */
 /* c2r-gcc-object: a64-letters.o */
 /* c2r-accepted: initial too_long left cushion - */

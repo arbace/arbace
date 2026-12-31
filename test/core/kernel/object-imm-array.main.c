@@ -1,4 +1,4 @@
-/* object-imm-array.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-imm-array.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 int first(int), single(int), hits(void);
 int main(void) {

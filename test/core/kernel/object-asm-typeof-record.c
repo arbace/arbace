@@ -1,7 +1,7 @@
 /* An outlined statement's operand declared by the type of another object, where that is a structure or a union (doc/core/SPEC.md §15.19, K3-D11): the
    C shim names it by its tag, or by the name a typedef gives one that has no tag, both of file scope; a volatile one, a pointer to one, one whose
    tag stands inside another's definition, one that a second typedef names const.
-   Judged by core-kernel c2r-objects-judge against gcc's object of this file, linked with object-asm-typeof-record.main.c. Arbace's own, EPL-1.0. */
+   Judged by core-kernel c2r-objects-judge against gcc's object of this file, linked with object-asm-typeof-record.main.c. Arbace's own. */
 /* c2r-asm: shim */
 /* c2r-shim-text: ticket *c2r_p0 */
 /* c2r-shim-text: volatile ticket *c2r_p0 */

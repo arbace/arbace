@@ -1,5 +1,5 @@
 /* A loop's test, and its step, name an object that a local of the body hides, and the objects are aligned past their type, so that the Rust
-   has each in a wrapper and names its field (doc/core/SPEC.md §65). Without the body's own braces the inner one was read. Arbace's own, EPL-1.0. */
+   has each in a wrapper and names its field (doc/core/SPEC.md §65). Without the body's own braces the inner one was read. Arbace's own. */
 /* c2r-mutant: loop-scope-wrapped */
 #define WIDE __attribute__((aligned(64)))
 int buckets(int well)

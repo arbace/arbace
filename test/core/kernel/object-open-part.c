@@ -1,6 +1,6 @@
 // Fixture of c2r's objects: a step back by the running program's number in front of a structure's last array, in a block of a size that the
 // running program alone knows. gcc takes no part there: the rest of the block goes on in front of the array, type 1 as type 0. In front of
-// an array in the middle there is nothing, nor in front of the last one of a named object. SPEC: doc/core/SPEC.md §15.83. Arbace's own, EPL-1.0.
+// an array in the middle there is nothing, nor in front of the last one of a named object. SPEC: doc/core/SPEC.md §15.83. Arbace's own.
 /* c2r-flags: -O2 */
 /* c2r-gcc-object */
 /* c2r-mutant: run-open */

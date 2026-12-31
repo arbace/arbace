@@ -1,4 +1,4 @@
-/* object-sites-pointer.c's harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-sites-pointer.c's harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 typedef unsigned long size;
 struct ops { int kind; size (*check)(size); };

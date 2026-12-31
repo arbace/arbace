@@ -1,4 +1,4 @@
-/* object-sites-wary.c's harness: each function where its number is the one gcc knows and where it is not, and the bell after each. Arbace's own, EPL-1.0. */
+/* object-sites-wary.c's harness: each function where its number is the one gcc knows and where it is not, and the bell after each. Arbace's own. */
 #include <stdio.h>
 extern int rung;
 struct pair { int first, rest[2]; };

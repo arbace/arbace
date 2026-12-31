@@ -1,5 +1,5 @@
 // gas: --gdwarf-5
-// Frames counted in instructions, and the mark within the first CIE. Arbace's own, EPL-1.0.
+// Frames counted in instructions, and the mark within the first CIE. Arbace's own.
 f:	.cfi_startproc
 	stp x29, x30, [sp, #-32]!
 	.cfi_def_cfa_offset 32

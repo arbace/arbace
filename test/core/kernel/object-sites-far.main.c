@@ -1,4 +1,4 @@
-/* The harness of object-sites-far.c: each function's number, and each check that runs seen to stop the program. Arbace's own, EPL-1.0. */
+/* The harness of object-sites-far.c: each function's number, and each check that runs seen to stop the program. Arbace's own. */
 #include <stdio.h>
 #include <setjmp.h>
 typedef unsigned long size;

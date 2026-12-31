@@ -284,6 +284,83 @@
         defined? (fn [i] (loop [i i n 0] (cond (contains? defd i) true (and (al i) (< n 64)) (recur (al i) (inc n)) :else false)))]
     [(set (for [[i n] names :when (not (defined? i))] n)) (set (for [[i n] names :when (defined? i)] n))]))
 
+;; bin/ci nodes --units DIR (lm-ash-1231; doc/core/BACKEND-PILOT.md §27.11): a program's units each read, checked and built alone, its record kept in DIR
+;; and its forms dropped: what the link asks of a unit is in the record (:kept), and the forms of a hundred units at once are gigabytes.
+
+(defn- file-hex "The digest of the file at `path` (under the sysroot when it is one of its own), \"-\" when there is none." ^String [^String path]
+  (let [sys (System/getenv "ARBACE_C_SYSROOT")
+        f (first (filter #(.isFile ^File %) [(File. (str sys path)) (File. path)]))]
+    (if f (sha256-hex (java.nio.file.Files/readAllBytes (.toPath ^File f))) "-")))
+
+(defn- shadows
+  "Of the headers a unit read, the files that stand where the preprocessor may look for one of them: every tail of a header's path (c.h, b/c.h, ...)
+  under every directory of the search and under its own: a header put before another changes the set, though no file read has changed."
+  [dirs headers]
+  (vec (sort (set (for [^String h headers
+                        :let [parts (vec (remove str/blank? (str/split h #"/")))]
+                        ^String d (conj dirs (subs h 0 (max 0 (.lastIndexOf h "/"))))
+                        k (range 1 (inc (min 4 (count parts))))
+                        :let [f (str d "/" (str/join "/" (subvec parts (- (count parts) k))))]
+                        :when (or (.isFile (File. (str (System/getenv "ARBACE_C_SYSROOT") f))) (.isFile (File. f)))]
+                    f)))))
+
+(def ^:private key-of-runtime (memoize (fn [^String root] (runtime-key root (musl-key root)))))
+
+(defn unit-key
+  "The key of a unit's record: the fragments' (runtime-key: the builder, the checker, the reader and the target's headers), the options, the unit's path
+  and directory, and its text."
+  ^String [^String root opts ^String path]
+  (sha256-hex (.getBytes (str "ci-unit 1\n" (key-of-runtime root) "\n" (pr-str (vec opts)) "\n" (System/getProperty "user.dir") "\n" path "\n"
+                              (System/getenv "CI_WORDS_MUTANT") "\n" build/*by-name* "\n" (file-hex path))
+                         "UTF-8")))
+
+(defn- asks-of-files?
+  "Whether a file read asks which files there are (__has_include, __has_embed), or takes one in by #embed, whose bytes no header's digest holds: the answer isn't in the
+  record, which is then not kept. A line that says embed anywhere behind its # counts. The planted fault embed: only the questions."
+  [paths]
+  (some (fn [^String p] (let [f (File. (str (System/getenv "ARBACE_C_SYSROOT") p)) f (if (.isFile f) f (File. p))]
+                          (and (.isFile f) (re-find (if (= "embed" (System/getenv "CI_UNITS_MUTANT")) #"__has_(include|embed)" #"__has_(include|embed)|(#|%:|\?\?=)([\s\\]*|[^\n]*)\bembed\b") (String. (java.nio.file.Files/readAllBytes (.toPath f)) "ISO-8859-1")))))
+        paths))
+
+(declare unit-names)
+
+(defn unit-record
+  "The program's file `path` as a unit whose forms are dropped, {:status :ok :path :kept {...}}, from `dir` when a record stands there whose key, headers
+  and search still hold, else by `read-it` (a function of no argument: arbace.c.run/read-unit's unit) and written there; a unit of another status as it
+  is. `dirs`: the directories the preprocessor searches. `told`: called with :made or :kept."
+  [^String root ^String dir opts dirs ^String path read-it told]
+  (let [key (unit-key root opts path)
+        nm (subs (sha256-hex (.getBytes (str (System/getProperty "user.dir") "\n" path) "UTF-8")) 0 24)
+        f (File. (str dir "/" nm ".unit"))
+        fault (System/getenv "CI_UNITS_MUTANT")
+        old (when (.exists f) (read-fragment (.getPath f) nm))
+        holds? (and old
+                    (or (= fault "key") (= key (:key old)))
+                    (or (= fault "headers") (every? (fn [[p x]] (= x (file-hex p))) (:headers old)))
+                    (or (= fault "search") (= (:shadows old) (shadows dirs (map first (:headers old))))))]
+    (if holds?
+      (do (told :kept) {:status :ok :path path :trapv (:trapv old) :kept (dissoc old :key :headers :shadows)})
+      (let [^java.util.Set opened @(requiring-resolve 'arbace.repr.c.pp/opened)
+            _ (.clear opened)
+            u (read-it)]
+        (if (not= :ok (:status u))
+          u
+          ;; (the builtins' declarations, a text of the checker's own read once a process, are in the key: runtime-sources)
+          (let [headers (vec (sort (remove #(.contains ^String % "/ci-builtin/") (map str opened))))
+                fr (build/unit-fragment u)
+                r {:key key :headers (vec (for [p headers] [p (file-hex p)])) :shadows (shadows dirs headers) :trapv (boolean (:trapv u))
+                   :frag fr :defs (vec (unit-names u)) :refs (vec (musl/refs (concat (:forms (:rd u)) (mapcat :forms (vals (:units (:rd u)))))))
+                   :weak-names (build/weak-names u) :undef-weak (build/undefined-weak-names u fr)}]
+            (when-not (asks-of-files? headers) (write-atomic f (fragment-text nm r)))
+            (told :made)
+            {:status :ok :path path :trapv (:trapv r) :kept (dissoc r :key :headers :shadows)}))))))
+
+;; what the link asks of a unit, from its record when its forms are dropped
+(defn- frag-of [u] (if-let [k (:kept u)] (:frag k) (build/unit-fragment u)))
+(defn- weak-of [u] (if-let [k (:kept u)] (:weak-names k) (build/weak-names u)))
+(defn- undef-weak-of [u fr] (if-let [k (:kept u)] (:undef-weak k) (build/undefined-weak-names u fr)))
+(defn- refs-of [u] (if-let [k (:kept u)] (:refs k) (musl/refs (concat (:forms (:rd u)) (mapcat :forms (vals (:units (:rd u))))))))
+
 (def ^:private linker-objects
   "The objects the static link defines (GNU ld's PROVIDE_HIDDEN of the arrays' bounds), which ci's link makes of the program's
   constructors and destructors (arbace.c.build's cdtor-arrays!), both at address 0 when there are none: an empty array, as ld's.
@@ -326,7 +403,7 @@
           [undef defd] (text-names text)
           ;; a function its unit makes weak is no undefined one, its address taken or only called: its address is 0
           ;; (arbace.c.build/fn-addr), a call by its name faults by it (gcc's link takes both)
-          refs (set (for [[u fr] own :let [ks (build/kept-refs fr) weak (if (or (seq (:weak-fns fr)) (some undef ks)) (build/weak-names u) #{})]
+          refs (set (for [[u fr] own :let [ks (build/kept-refs fr) weak (if (or (seq (:weak-fns fr)) (some undef ks)) (weak-of u) #{})]
                           k ks :when (not (weak k))]
                       k))
           ;; a name the program does not spell (a __builtin_X's X) is defined when the text defines it
@@ -336,7 +413,7 @@
           oraw (vec (sort (set (for [[u fr] own
                                      :let [ks (filter oundef (build/kept-obj-refs fr))]
                                      :when (seq ks)
-                                     :let [weak (build/weak-names u)]
+                                     :let [weak (weak-of u)]
                                      k ks :when (not (weak k))]
                                  k))))
           rows (if *link-id* (link-rows (:root lib)) {})
@@ -366,7 +443,7 @@
       (when (and *told* (not= "missing-unasked" fault))
         (let [idle (vec (concat (for [n (sort undef) :when (not (or (some #{n} raw) (contains? build/ci-natives n) (own-of-exe n) (str/starts-with? n "__builtin_")))] [:f n])
                                 (for [n (sort oundef) :when (not (some #{n} oraw))] [:o n])))
-              weak (if (seq idle) (reduce into #{} (map (comp build/weak-names first) own)) #{})]
+              weak (if (seq idle) (reduce into #{} (map (comp weak-of first) own)) #{})]
           (reset! *told* (vec (for [[e n] idle :let [b (by e n false)] :when (and (seq b) (not (weak n)))] [e n b])))))
       text)))
 
@@ -374,7 +451,7 @@
   "The symbols a unit of the program defines for the link: not those it has inline alone (arbace.c.build/inline-names), which gcc
   -O0 asks of the library."
   [u]
-  (remove (build/inline-names u) (keys (musl/unit-defs (:forms (:rd u))))))
+  (if-let [k (:kept u)] (:defs k) (remove (build/inline-names u) (keys (musl/unit-defs (:forms (:rd u)))))))
 
 (defn- own-units
   "Whether the link's Nth unit is one of the program's own (arbace.c.build/link-text's :own): not a layer's (:link-layer), nor one
@@ -387,10 +464,10 @@
   delay): which are the program's own, which of musl's a static link takes from its archive (asked only where a name of the
   program's is musl's too), and the names the program refers to weakly alone."
   [units pfrags lfrags]
-  (let [weak (delay (mapv build/undefined-weak-names units @pfrags))]
+  (let [weak (delay (mapv undef-weak-of units @pfrags))]
     [:libc-start true :own (own-units units)
      :pulled (delay (build/pulled (into @pfrags @lfrags) (count units) @weak))
-     :weak (when (some seq (map build/weak-names units)) (apply disj (reduce into #{} @weak) (mapcat #(map :k (concat (:objs %) (:fcands %))) @pfrags)))]))
+     :weak (when (some seq (map weak-of units)) (apply disj (reduce into #{} @weak) (mapcat #(map :k (concat (:objs %) (:fcands %))) @pfrags)))]))
 
 (defn link-text
   "The node program's text of the program's units linked with what they need of musl: the program's units built into
@@ -399,20 +476,22 @@
   program references and nothing defines (check-unresolved)."
   ^String [lib units]
   (let [pdefs (set (mapcat unit-names units))
-        prefs (set (mapcat #(musl/refs (concat (:forms (:rd %)) (mapcat :forms (vals (:units (:rd %)))))) units))
+        prefs (set (mapcat refs-of units))
         ;; a builtin's library function (__builtin_memset is memset's call)
         prefs (into prefs (keep #(when (str/starts-with? % "__builtin_") (build/builtin-lib %)) prefs))
         ;; -ftrapv's abort (ftrapv-1224: arbace.c.build/trapv-node calls it by its symbol, no form of the unit names it)
         prefs (cond-> prefs (some :trapv units) (conj "abort"))
         srcs (musl/closure lib pdefs prefs)
         _ (when (System/getenv "CI_TRACE") (binding [*out* *err*] (println "musl: linked" (count srcs) srcs)))
-        pfrags (delay (mapv build/unit-fragment units))
+        pfrags (delay (mapv frag-of units))
         lfrags (delay (mapv (fn [s] (lib-fragment lib s)) srcs))
         opts (link-opts units pfrags lfrags)
         direct #(check-unresolved lib units @pfrags
                                   (build/program-text (apply build/build-program-direct (into (vec units) (map (fn [s] (musl/checked-unit lib s)) srcs)) opts)))
         linked #(check-unresolved lib units @pfrags
                                   (apply build/link-text (into @pfrags @lfrags) opts))]
+    (when (and (some :kept units) (or (= "0" (System/getenv "CI_PREBUILT")) (System/getenv "CI_LINK_CHECK")))
+      (throw (ex-info "bin/ci nodes --units keeps no unit's forms, which CI_PREBUILT=0 and CI_LINK_CHECK build from" {:ci/refused :units})))
     (cond
       (= "0" (System/getenv "CI_PREBUILT")) (direct)
       (System/getenv "CI_LINK_CHECK")

@@ -1,4 +1,4 @@
-/* object-by-class-same.c's harness: both ways. Arbace's own, EPL-1.0. */
+/* object-by-class-same.c's harness: both ways. Arbace's own. */
 int printf(const char *, ...);
 typedef int four __attribute__((__vector_size__(16)));
 typedef int eight __attribute__((__vector_size__(32)));

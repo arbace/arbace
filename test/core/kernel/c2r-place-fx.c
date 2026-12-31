@@ -3,7 +3,7 @@
    answers; `dec 2` then an index out of bounds), and dropped an unused element with its call. Rows: an update's outer index stepped,
    by a call, by a pointer, through a member, in three dimensions, of a vector's lane and a bit-field; a value and an address of such
    an element; one unused, a returned structure's too. No `v[nx()][1] += 10` of a vector's lane: gcc 15.2 itself calls nx twice there
-   (-O0 and -O2), ci and the Rust once. Control place-fx. Arbace's own, EPL-1.0.
+   (-O0 and -O2), ci and the Rust once. Control place-fx. Arbace's own.
    c2r-run: equal */
 #include <stdio.h>
 

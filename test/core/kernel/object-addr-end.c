@@ -1,6 +1,6 @@
 /* The address behind a constant index one past the array, `&shelf[4].part.hi` (doc/core/SPEC.md §15.43): an end, in a function and as a static's
    initializer. Under Rust's index rustc refused the unit. Judged by core-kernel c2r-objects-judge against gcc's object of this file, linked with
-   object-addr-end.main.c. Arbace's own, EPL-1.0. */
+   object-addr-end.main.c. Arbace's own. */
 /* c2r-mutant: addr-check */
 struct part { unsigned short lo, hi; };
 struct shelf { int height; struct part p; unsigned char rows[3]; };

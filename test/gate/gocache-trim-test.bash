@@ -8,7 +8,8 @@
 #   3. under its cap nothing is removed, however old (no age-based wipe while there is disk to spare);
 #   4. over its cap the least recently used are removed down to it, an entry used within ARBACE_GOCACHE_KEEP_MIN minutes never;
 #   (the scratch is Arbace's own by GATE_CACHES_MAIN; another cache: gocache-held-test.bash)
-#   5. a Go build running: nothing removed; ARBACE_GOCACHE_TRIM_DRY=1: nothing removed.
+#   5. a Go build running: nothing removed; ARBACE_GOCACHE_TRIM_DRY=1: nothing removed;
+#   6. gocache_apart: a build with a cache of its own finds the shared one's entries and changes none of them.
 # Usage: test/gate/gocache-trim-test.bash
 set -uo pipefail
 here=$(cd "$(dirname "$0")/../.." && pwd)
@@ -65,5 +66,29 @@ mk; trim env GATE_CACHES_GO_BUSY=1
 mk; trim env GATE_CACHES_GO_BUSY=0 ARBACE_GOCACHE_TRIM_DRY=1
 [ "$(left)" = 12 ] && grep -q 'would remove 4 entries' "$T/out" && ok "ARBACE_GOCACHE_TRIM_DRY=1: 4 listed, nothing removed" || bad "dry: $(left) left, $(cat "$T/out")"
 
+# 6. gocache_apart (gate-speed-1231): the command has the cache's entries, and nothing it does there is in the shared one: a new
+# entry, an index file rewritten in place, an output unlinked; its status is the command's, and its cache goes
+apart() { GATE_CACHES_GOCACHE=$T/c PATH=$1:$PATH bash -c 'root=$1; . "$1/bin/lib/gocache.bash"; shift; gocache_apart "$@"' x "$here" "$T/own" "${@:2}" > "$T/out" 2>&1; }
+layout() { rm -rf "$T/c"; mkdir -p "$T/c/01" "$T/c/02/x-d"; echo one > "$T/c/01/o-d"; echo index > "$T/c/01/i-a"; echo tool > "$T/c/02/x-d/asm"; echo 7 > "$T/c/trim.txt"; }
+sums() { (cd "$T/c" && find . -type f ! -name arbace-build.lock | LC_ALL=C sort | xargs sha256sum); }
+cat > "$T/build" <<'EOF'
+#!/bin/bash
+cd "$GOCACHE" || exit 9
+cat 01/o-d 01/i-a 02/x-d/asm trim.txt; [ 01/o-d -ef "$1/01/o-d" ] && echo linked
+echo new > 01/n-d; echo changed > 01/i-a; echo 8 > trim.txt; rm 02/x-d/asm
+exit 3
+EOF
+chmod +x "$T/build"; mkdir -p "$T/none" "$T/busy" "$T/nolink"
+command -v busybox > "$T/bb" && ln -sf "$(cat "$T/bb")" "$T/busy/cp"
+for d in none busy; do
+  layout; s0=$(sums); apart "$T/$d" "$T/build" "$T/c"; st=$?
+  [ $st = 3 ] && [ "$(tr '\n' ' ' < "$T/out")" = "one index tool 7 linked " ] && [ "$(sums)" = "$s0" ] && [ ! -e "$T/own" ] \
+    && ok "a cache apart ($d): what the shared one has, the shared one untouched, the status kept, removed" || bad "apart ($d): status $st, $(cat "$T/out"), $(sums | diff <(echo "$s0") -)"
+done
+# where no link can be made: the shared cache, said so
+printf '#!/bin/bash\necho "cp: no link here" >&2; exit 1\n' > "$T/nolink/cp"; chmod +x "$T/nolink/cp"
+layout; apart "$T/nolink" bash -c 'echo "at ${GOCACHE:-the shared one}"'; st=$?
+[ $st = 0 ] && grep -q 'at the shared one' "$T/out" && grep -q 'no cache apart .*cp: no link here' "$T/out" && [ ! -e "$T/own" ] \
+  && ok "no links: the build runs on the shared cache, and says so" || bad "no links: status $st, $(cat "$T/out")"
 [ $fail = 0 ] && rm -rf "$T"
 exit $fail

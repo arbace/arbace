@@ -1,4 +1,4 @@
-/* object-by-value.c's harness. Arbace's own, EPL-1.0. */
+/* object-by-value.c's harness. Arbace's own. */
 int printf(const char *, ...);
 struct mixed { unsigned char a; unsigned int b : 9; unsigned long c; };
 struct inner { unsigned int low : 5, high : 7; };

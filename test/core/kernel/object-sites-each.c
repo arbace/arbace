@@ -1,5 +1,5 @@
 /* Several callers that each make an assertion's call (doc/core/SPEC.md §15.55): a tower's bell is rung by the hour, and a peal of a number known beforehand is to be cast, not rung. `noon` and `dusk` ring twelve and six, so gcc 15.2 inlines `peal` into both, warns twice and keeps both calls; `ring` hands on what it is
-   given, and there the call is left out. c2r leaves `noon` and `dusk` to C, each by its own name. The mutant names the first caller found and prints the other, which then rings the bell where gcc's program calls `cast`. Arbace's own, EPL-1.0. */
+   given, and there the call is left out. c2r leaves `noon` and `dusk` to C, each by its own name. The mutant names the first caller found and prints the other, which then rings the bell where gcc's program calls `cast`. Arbace's own. */
 /* c2r-switch: C2R_LEAVE */
 /* c2r-refused: an assertion that fails where gcc inlines peal: the call of cast */
 /* c2r-left: dusk noon */

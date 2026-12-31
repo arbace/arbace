@@ -1,4 +1,4 @@
-/* a64-divide.c's harness, plain C: a64-divide.out is gcc 15.2.0's. Arbace's own, EPL-1.0. */
+/* a64-divide.c's harness, plain C: a64-divide.out is gcc 15.2.0's. Arbace's own. */
 #include <setjmp.h>
 #include <signal.h>
 #include <stdio.h>

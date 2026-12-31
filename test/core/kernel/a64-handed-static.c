@@ -1,6 +1,6 @@
 /* A size that the text hands to a function gcc keeps a body of (doc/core/SPEC.md §15.55). Numbers in rows of three are added up: in `add_up`'s own body gcc knows nothing of what `cells` points to, and the count it reckons for that, 2^62 - 1, is one of
    whole rows, so `last_row` finds nothing wrong there, and gcc 15.2 takes the text. c2r's Rust would hand `add_up` the 8 bytes of `pair`'s array, two numbers and no whole row: `ragged` would be come to, where a sum of two numbers is a run that is right. So no trap may stand there, and gcc's object, which has a body of
-   `add_up` and names `ragged` nowhere, says nothing of it: refused by name. The task is this file's own. a64-handed-static.o is gcc's object of this very text, its sums beside it. Arbace's own, EPL-1.0. */
+   `add_up` and names `ragged` nowhere, says nothing of it: refused by name. The task is this file's own. a64-handed-static.o is gcc's object of this very text, its sums beside it. Arbace's own. */
 /* c2r-flags: -O2 */
 /* c2r-gcc-object: a64-handed-static.o */
 /* c2r-refuses: last_row an assertion c2r cannot decide: its condition depends on __builtin_constant_p's answer */

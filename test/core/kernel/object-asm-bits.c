@@ -1,6 +1,6 @@
 /* One statement a function, on bits and on wide numbers (doc/core/SPEC.md §15.32): operands by number and by name, one tied to another, one read and
    written, a flag as the answer, immediates made by C, the names of registers narrower and wider than their objects.
-   Judged against gcc's object of this file, linked with object-asm-bits.main.c. Arbace's own, EPL-1.0. */
+   Judged against gcc's object of this file, linked with object-asm-bits.main.c. Arbace's own. */
 /* c2r-text: bsrq */
 /* c2r-text: =>  */
 /* c2r-no-text: c2r_asm_ */

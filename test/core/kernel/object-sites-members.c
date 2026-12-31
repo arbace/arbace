@@ -2,7 +2,7 @@
    it, or the running program's. In `level` it is 0 or what a byte read elsewhere gave, never a number above 30 that gcc knows, and gcc makes no call of too_high (15.2, -O1 and -O2): the
    byte itself (`plain`), under a condition (`some`), the greatest of several in a loop (`tallest`), through two functions and a copy of the pointer (`deep`), beside a buffer that is filled
    (`beside`), zeros by memset (`wiped`). c2r had no list of the stores and refused `level`. What must still be refused is in object-sites-members-refused.c. Judged with
-   object-sites-members.main.c. Arbace's own, EPL-1.0. */
+   object-sites-members.main.c. Arbace's own. */
 /* c2r-same-undef */
 /* c2r-no-undef: too_high */
 /* c2r-mutant: sites-members */

@@ -1,4 +1,4 @@
-# Debugging information that is written, some of its fields to be filled. Our own, for gld-check (EPL-1.0).
+# Debugging information that is written, some of its fields to be filled. Our own, for gld-check.
 .globl _start
 .text
  nop

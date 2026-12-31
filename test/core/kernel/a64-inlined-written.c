@@ -1,4 +1,4 @@
-/* As a64-inlined.c, of a parameter that is written in the arm its own question chooses (doc/core/SPEC.md §15.56): the answer is the call's, not that of what the parameter holds then, and the arm is printed whole, a plain write as a loop that uses the parameter up. Arbace's own, EPL-1.0. */
+/* As a64-inlined.c, of a parameter that is written in the arm its own question chooses (doc/core/SPEC.md §15.56): the answer is the call's, not that of what the parameter holds then, and the arm is printed whole, a plain write as a loop that uses the parameter up. Arbace's own. */
 /* c2r-flags: -O2 */
 /* c2r-gcc-object: a64-inlined-written.o */
 /* c2r-text: twice(20, true) */

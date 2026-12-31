@@ -1,4 +1,4 @@
-/* object-union-inner.c's second unit and hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-union-inner.c's second unit and hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 union label;
 unsigned long member(unsigned long), inner(unsigned long), deeper(unsigned long), nameless(unsigned long), through(union label *), operand(unsigned long);

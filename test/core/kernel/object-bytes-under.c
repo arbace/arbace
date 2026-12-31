@@ -1,6 +1,6 @@
 /* The bytes behind an address that a step of the running program's led to before the start of the part it was in: none to gcc 15.2, by an int or a long, of an array's element where it stands or of a pointer kept and moved, so a check stops what would
    write in front of it (doc/core/SPEC.md §15.83). Where the step is a number, gcc has the whole part's bytes there, which c2r says is lost, and where it goes round, what is left of the round's before: the unknown, and a row `wide`. A piano's keys, counted from
-   any key downwards; written from that idea alone, judged with object-bytes-under.main.c, against gcc 15.2's object. Arbace's own, EPL-1.0. */
+   any key downwards; written from that idea alone, judged with object-bytes-under.main.c, against gcc 15.2's object. Arbace's own. */
 /* c2r-flags: -O2 -fstrict-flex-arrays=3 */
 /* c2r-gcc-object */
 /* c2r-rows: wide moved_twice walked_down */

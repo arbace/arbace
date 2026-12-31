@@ -1,7 +1,7 @@
 /* An asm immediate whose number hangs on whether a parameter or a local is known (doc/core/SPEC.md §15.56): gcc writes the constant's number where the
    function is inlined with one, the text's __builtin_constant_p, 0, gave another, with nothing said. The statement is gcc's, in the shim, its call a
    function there with the constant written in it. A const scalar's and a constant's own are Rust's asm!. Judged with object-const-p-imm.main.c.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-mutant: imm-asks */
 #define ALWAYS static inline __attribute__((__always_inline__))
 static const int four = 4;

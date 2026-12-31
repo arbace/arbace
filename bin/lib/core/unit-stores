@@ -1,5 +1,5 @@
 # The units' store judged (doc/core/SPEC.md §39.8, §39.12), sourced by bin/core-kernel (its $root, $work) for `bin/core-kernel unit-stores [STAGE...|--sample]`,
-# STAGE flatc, native, cgo, c2r or managedc-CROP (CROP scheme, ocaml, python, js or haskell); none: every one; --sample, the gate's C rows (a program a stage).
+# STAGE flatc, native, cgo, c2r, obj (the objects of C units, run_unit_stores_obj) or managedc-CROP (CROP scheme, ocaml, python, js or haskell); none: every one; --sample, the gate's C rows (a program a stage).
 # The C stages: test/core/unit_stores.ae's rows (the interface's; the stages flatc, native, cgo and c2r over their programs, their edits and controls),
 # and before them the rows only a new program can show, by flatc's own driver over c-sample.core, against its text without a store:
 #   driver      cold, then warm: the storeless text, every unit kept
@@ -11,12 +11,13 @@
 # The managed compilers' (run_unit_stores_managed): test/core/managed_units.ae's rows, then each crop's own command (its -main's emit, or
 # Scheme's program) over a sample, ARBACE_UNIT_STORE in its environment: cold, then warm, the storeless files, every unit kept.
 run_unit_stores() {
-  local s rc=0 cs=() mcs=() sample=
+  local s rc=0 cs=() mcs=() sample= obj=
   if [ "${1:-}" = --sample ]; then sample=--sample; shift; fi
-  for s; do case $s in managedc-*) mcs+=("${s#managedc-}") ;; *) cs+=("$s") ;; esac; done
-  [ $# != 0 ] || [ -n "$sample" ] || mcs=(scheme ocaml python js haskell)
+  for s; do case $s in managedc-*) mcs+=("${s#managedc-}") ;; obj) obj=1 ;; *) cs+=("$s") ;; esac; done
+  [ $# != 0 ] || [ -n "$sample" ] || { mcs=(scheme ocaml python js haskell); obj=1; }
   if [ $# = 0 ] || [ ${#cs[@]} != 0 ]; then run_unit_stores_c $sample ${cs[@]+"${cs[@]}"} || rc=1; fi
   if [ ${#mcs[@]} != 0 ]; then run_unit_stores_managed "${mcs[@]}" || rc=1; fi
+  if [ -n "$obj" ]; then run_unit_stores_obj || rc=1; fi
   return $rc
 }
 
@@ -60,6 +61,38 @@ run_unit_stores_c() {
   us_say "control unwritable: $(cut -c1-160 <<< "$r")"
   echo "core.kernel unit stores, by the driver: $n judged, $bad failed"
   (cd "$root" && ARBACE_CODE_STAMP=$(arbace_code_stamp "$root:$root/test" "$root/test/core") && export ARBACE_CODE_STAMP && arbace_tool -p "$root/test" -m core.unit-stores $cmd "$root" "$w" "$@") 2> >(grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing' >&2) || rc=1
+  [ $rc = 0 ] && [ $bad = 0 ]
+}
+
+# The store of objects (SPEC.md §39.14): test/core/object_store.ae's rows in one process, then those only a new program can show, one small unit a program:
+#   program    cold, then warm: the same object, kept the second time
+#   table      a table of the assembler's of another text at the same path: made again, the file named
+#   late       the same table written after the stamp: no store used, said, the object all the same
+#   switch     a planted fault of the environment's (C2R_FAULT): made again, the variable named
+#   relative   a store of no absolute path: not used, said
+run_unit_stores_obj() {
+  local w=$work/unit-stores-obj n=0 bad=0 rc=0 why r cold st
+  rm -rf "$w"; mkdir -p "$w/asm"
+  . "$root/bin/lib/code-stamp.bash"
+  cp "$root"/asm/amd64/*.edn "$w/asm/"
+  # uo ENV...: one unit's digest, the store's line, and why it was made; the table's place is the copy
+  uo() { (cd "$root" && env REPR_ASM_TABLE="$w/asm/table.edn" ARBACE_UNIT_STORE_WHY=1 "$@" bash -c 'root=$1; . "$root/bin/lib/tools.bash"; arbace_tool -p "$root/test" -m core.object-store once "$root" "$2"' - "$root" "$w/one" 2>&1 | grep "native-obj\|^made: \|^no store\|no store$" | tr '\n' ' '); }
+  uo_say() { n=$((n + 1)); if [ -z "$why" ]; then echo "   ok   $1"; else echo "   FAIL $1: $why" | cut -c1-600; bad=$((bad + 1)); fi; }
+  (cd "$root" && ARBACE_CODE_STAMP=$(arbace_code_stamp "$root:$root/test" "$root/test/core") && export ARBACE_CODE_STAMP && arbace_tool -p "$root/test" -m core.object-store check "$root" "$w/rows") 2> >(grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing' >&2) || rc=1
+  cold=$(uo ARBACE_UNIT_STORE="$w/s"); r=$(uo ARBACE_UNIT_STORE="$w/s")
+  why=; [[ "$cold" = [0-9a-f]*"native-obj: 0 kept, 1 made"* && "$r" = "${cold%% *} native-obj: 1 kept, 0 made"* ]] || why="not kept, or another object"
+  uo_say "program: $cold| $r"
+  echo ";; another text" >> "$w/asm/gas-pad.edn"; sleep 0.1
+  r=$(uo ARBACE_UNIT_STORE="$w/s"); why=; [[ "$r" = "${cold%% *} native-obj: 0 kept, 1 made"*"data $w/asm/gas-pad.edn"* ]] || why="the table written otherwise not seen"
+  uo_say "table: $(cut -c60-220 <<< "$r")"
+  st=$(arbace_code_stamp "$root:$root/test" "$root/test/core"); sleep 0.1; echo ";; and another" >> "$w/asm/gas-pad.edn"
+  r=$(uo ARBACE_UNIT_STORE="$w/s" ARBACE_CODE_STAMP="$st"); why=; [[ "$r" = *"not used: $w/asm/gas-pad.edn changed since the program started"*"${cold%% *} no store"* ]] || why="a table written after the stamp not refused"
+  uo_say "late: $r"
+  r=$(uo ARBACE_UNIT_STORE="$w/s" C2R_FAULT=no-such-fault); why=; [[ "$r" = *"0 kept, 1 made"*"env C2R_FAULT"* ]] || why="the variable not seen"
+  uo_say "switch: $(cut -c60-220 <<< "$r")"
+  r=$(uo ARBACE_UNIT_STORE=some/where); why=; [[ "$r" = *"not used: ARBACE_UNIT_STORE is no absolute path"*"no store"* && ! -e $root/some ]] || why="a relative place taken"
+  uo_say "relative: $r"
+  echo "core.kernel object store, by programs of their own: $n judged, $bad failed"
   [ $rc = 0 ] && [ $bad = 0 ]
 }
 

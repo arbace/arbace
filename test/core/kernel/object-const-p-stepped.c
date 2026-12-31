@@ -1,6 +1,6 @@
 /* __builtin_constant_p of the difference of two addresses in one object, where gcc's front end must answer: at file scope, in a block's static initializer and in __builtin_choose_expr's choice
    (doc/core/SPEC.md §15.3). It has the difference of a part's address and the object's, and of the object's moved by a number, not of a part's moved further, whatever the type it is moved by.
-   A garden bed: rows of plants, a path beside them, and how far a plant stands from the gate. Judged against gcc's object with object-const-p-stepped.main.c. Arbace's own, EPL-1.0. */
+   A garden bed: rows of plants, a path beside them, and how far a plant stands from the gate. Judged against gcc's object with object-const-p-stepped.main.c. Arbace's own. */
 /* c2r-mutant: const-p-stepped */
 #define KNOWN(x) (__builtin_constant_p (x) ? 'y' : 'n')
 #define PICK(x) __builtin_choose_expr (__builtin_constant_p (x), 'y', 'n')

@@ -1,7 +1,7 @@
 /* selfinit-1227 (doc/core/SPEC.md §15.90): a declaration's initializer that reads its own object, or hands its address out. gcc makes the object zero
    and stores it scalar by scalar in the members' order, each value when its turn comes; a literal of Rust is whole before it is stored. A pallet
    on a scale: each layer is weighed on those already there (`tally`), or set down by a hand that writes (`stamp`). An assignment of a
-   compound literal is made whole first, in both. Arbace's own, EPL-1.0. */
+   compound literal is made whole first, in both. Arbace's own. */
 /* c2r-flags: -ftrivial-auto-var-init=zero */
 /* c2r-mutant: own-init */
 /* c2r-mutant: own-range */

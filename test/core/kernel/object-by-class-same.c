@@ -1,5 +1,5 @@
 /* Values of other kinds than integers that gcc and rustc pass alike: a complex double, floats beside integers, a structure aligned to 16 whose second word
-   is empty, one of no member, and of over 16 bytes two long doubles, two vectors, and without AVX a vector of 32 (doc/core/SPEC.md §15.67). Arbace's own, EPL-1.0. */
+   is empty, one of no member, and of over 16 bytes two long doubles, two vectors, and without AVX a vector of 32 (doc/core/SPEC.md §15.67). Arbace's own. */
 typedef int four __attribute__((__vector_size__(16)));
 typedef int eight __attribute__((__vector_size__(32)));
 struct small { unsigned a : 3, b : 29; float f; };

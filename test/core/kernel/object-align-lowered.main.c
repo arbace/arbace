@@ -1,5 +1,5 @@
 /* object-align-lowered.c's harness. The loose crates and the bent tins are its own: they lie 8 past a multiple of 16 and 4 past a multiple of 8, for `mat`, 8 bytes, and `crumb`, 4 bytes, come before them in one structure each, and that is laid at a multiple of 16 or 8; each crate is 32 bytes long and each tin 24. Each line has what a function gave, the low bits of the address as the unit says and, in brackets, as reckoned here; at the end everything is read out, through pointers to the typedefs.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 struct crate { long weight; int apples; short price, bruised; long marks[2]; } __attribute__((__aligned__(16)));
 typedef struct crate loose_crate __attribute__((__aligned__(8)));

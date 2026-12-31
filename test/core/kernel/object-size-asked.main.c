@@ -1,4 +1,4 @@
-/* object-size-asked.c's harness: which way `slow_train` goes is not printed, for the two compilers differ there. Arbace's own, EPL-1.0. */
+/* object-size-asked.c's harness: which way `slow_train` goes is not printed, for the two compilers differ there. Arbace's own. */
 #include <stdio.h>
 #include <stdlib.h>
 static int night;

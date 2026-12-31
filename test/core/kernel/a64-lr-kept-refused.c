@@ -1,5 +1,5 @@
 /* What a64-lr-kept.c's rule does not take (doc/core/SPEC.md §15.70): a statement that begins as those do, and by its text or its operands may not leave x30 as it was, or hands on
-   what stood in it. Each ferry misses its landing in a way of its own; one comes home. Good C for the pinned gcc 15.2.0 (compiled, never run). Arbace's own, EPL-1.0. */
+   what stood in it. Each ferry misses its landing in a way of its own; one comes home. Good C for the pinned gcc 15.2.0 (compiled, never run). Arbace's own. */
 /* c2r-printed: home bank bell rings */
 /* c2r-refuses: count_trips c2r-asm: the text names x30, of the frame, the stack or the way back: no rule for it on aarch64 yet (x30 is kept, but it isn't put back at the end from the register it was kept in) */
 /* c2r-refuses: adrift it isn't put back at the end from the register it was kept in */

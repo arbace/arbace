@@ -2,7 +2,7 @@
    arms of three and hands on the tray it was given. A reading for each set of the counts would be 2187 of them, and c2r gave up; it carries a number no further than an argument
    leads to its place. `last` asks the count of the tray it is given, 3 at one end and 7 at the other. gcc drops the assertion (15.2, -O1 and -O2). The first mutant carries every number, the
    second stops at 8 readings: both refuse by name.
-   All stands in `first` and `second`, inline, so that the count is known at both ends and no answer 0 is wanted. Arbace's own, EPL-1.0. */
+   All stands in `first` and `second`, inline, so that the count is known at both ends and no answer 0 is wanted. Arbace's own. */
 /* c2r-mutant: sites-handed */
 /* c2r-mutant: sites-total */
 struct tray { int count, sum; };

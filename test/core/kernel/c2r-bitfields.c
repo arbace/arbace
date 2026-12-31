@@ -4,7 +4,7 @@
    sign-extended, the neighbours untouched by a write, a struct copied then changed (the copy keeps its bits), fields across a
    byte boundary and a storage unit, unnamed bit-fields (`:0` and a padding width), ordinary members between runs, a field of
    gcc's 40-bit type in the uses CR4b allows, compound assignments and ++ as values, a static's constant initializer, a
-   runtime initializer, a write through a pointer. Arbace's own, EPL-1.0. */
+   runtime initializer, a write through a pointer. Arbace's own. */
 #include <stdio.h>
 
 struct flags { unsigned a : 3; int b : 5; unsigned c : 1; int d : 7; };   /* one run: 16 bits of a 4-byte unit */

@@ -1,4 +1,4 @@
-/* object-bytes-ways.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-bytes-ways.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 #include <string.h>
 typedef unsigned long size;

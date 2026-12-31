@@ -1,4 +1,4 @@
-# The table of offsets' name (korc-1226): what is asked for is the distance to it, and what stands before the field in its instruction is added. Our own (EPL-1.0).
+# The table of offsets' name (korc-1226): what is asked for is the distance to it, and what stands before the field in its instruction is added. Our own.
 	.text
 here:	leaq	_GLOBAL_OFFSET_TABLE_(%rip), %rbx
 	movabsq	$_GLOBAL_OFFSET_TABLE_, %rbx

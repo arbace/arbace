@@ -4,7 +4,7 @@
    and pointer-sized objects, float and double through the generic forms, compare-exchange both ways, and fetch-add on a
    pointer unscaled ("as if the operands were of the uintptr_t type", extend.texi, "__atomic Builtins"). One thread: the
    memory orders change nothing. The program checks itself against extend.texi's semantics and aborts on a difference.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>

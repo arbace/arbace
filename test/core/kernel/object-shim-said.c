@@ -1,5 +1,5 @@
 /* A function whose asm statement no rule of c2r's covers, a statement that takes every register but one (doc/core/SPEC.md §15.64): the C shim holds
-   it, the unit is printed, and the function's row in ID.fns.tsv says that it is the shim's and why. Arbace's own, EPL-1.0. */
+   it, the unit is printed, and the function's row in ID.fns.tsv says that it is the shim's and why. Arbace's own. */
 /* c2r-shim: crowded clobber */
 /* c2r-mutant: shim-silent */
 int crowded(int v) {

@@ -3,7 +3,7 @@
    refused by name, classed c2r-nested: the one shape of a nested function's name that stays refused, for no rename of c2r's
    would make the two agree.
    c2r-expect: abs c2r-nested the nested function abs named as a library function
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 #include <stdlib.h>
 static int f(int x) { int abs(int v) { return v + 1000; } return abs(x); }

@@ -1,4 +1,4 @@
-/* object-alias-static.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-alias-static.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 typedef unsigned long pair __attribute__((vector_size(16)));
 struct entry { pair at; int size; };

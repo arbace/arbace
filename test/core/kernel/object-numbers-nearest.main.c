@@ -1,4 +1,4 @@
-/* object-numbers-nearest.c's harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-numbers-nearest.c's harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 int ask(int n) { return n; }
 int sold(int); unsigned wrapped(unsigned); long weighed(int, long *);

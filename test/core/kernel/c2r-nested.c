@@ -5,7 +5,7 @@
    each pass of a loop, a parameter, a struct and an array, two levels of nesting (the inner naming the outer's owner's
    object), a nested function as qsort's comparator counting its calls (a callback through musl), a nested function with no
    capture, a block-scope static of a nested function, and a nested function's computed goto through its owner's label
-   pointer (the label its own state). Arbace's own, EPL-1.0. */
+   pointer (the label its own state). Arbace's own. */
 #include <stdio.h>
 #include <stdlib.h>
 

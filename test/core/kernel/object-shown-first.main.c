@@ -1,4 +1,4 @@
-/* object-shown-first.c's harness (core-kernel c2r-objects-judge): gcc and c2r refuse the fixture, so it says who calls and never runs. Arbace's own, EPL-1.0. */
+/* object-shown-first.c's harness (core-kernel c2r-objects-judge): gcc and c2r refuse the fixture, so it says who calls and never runs. Arbace's own. */
 struct book { int leaves, seals; };
 extern int enter(struct book *, struct book *, int), open_book(struct book *, int);
 int stamp(int n) { return n; }

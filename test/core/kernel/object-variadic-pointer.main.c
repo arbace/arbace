@@ -1,4 +1,4 @@
-/* object-variadic-pointer.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-variadic-pointer.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdarg.h>
 #include <stdio.h>
 typedef int say_t(const char *f, ...);

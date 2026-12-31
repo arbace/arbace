@@ -1,7 +1,7 @@
 /* Initializer lists that are right beside those test/c/refused/init-list-types.c has (c-static-init-1223): a structure, a union or a
    vector whole, a braces' elided one after it, a member of a constexpr one, a complex for a double, a pointer for a _Bool. And the
    order of the static ones: u is const, a value gcc copies at compile time, and ci copied u before u had its bytes (ww, wf, uv, then
-   the objects of whole (): 0 in silence, by the link map's order). gcc 15.2's output; status 0. Arbace's own, EPL-1.0. */
+   the objects of whole (): 0 in silence, by the link map's order). gcc 15.2's output; status 0. Arbace's own. */
 extern int printf (const char *, ...);
 struct T { int x, y, z; }; struct U { struct T t; int k; }; struct A { int a[3]; }; struct P { const char *s; struct T t; }; union V { struct T t; double d; };
 struct F { _Bool b; float f; int *p; }; typedef int v4 __attribute__ ((vector_size (16))); struct Q { v4 v; int k; };

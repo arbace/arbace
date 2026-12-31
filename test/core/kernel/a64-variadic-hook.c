@@ -1,4 +1,4 @@
-/* A pointer to a function that takes a va_list, for aarch64, whose va_list is a structure of 32 bytes that goes by its place's address (doc/core/SPEC.md §15.65): Rust's own type in the pointer's, for a list and for a pointer to one. Its harness calls through both. Arbace's own, EPL-1.0. */
+/* A pointer to a function that takes a va_list, for aarch64, whose va_list is a structure of 32 bytes that goes by its place's address (doc/core/SPEC.md §15.65): Rust's own type in the pointer's, for a list and for a pointer to one. Its harness calls through both. Arbace's own. */
 /* c2r-text: Option<unsafe extern "C" fn(*mut i32, core::ffi::VaList) -> i32> */
 /* c2r-text: Option<unsafe extern "C" fn(*mut core::ffi::VaList, i32) -> i32> */
 /* c2r-mutant: fnp-va */

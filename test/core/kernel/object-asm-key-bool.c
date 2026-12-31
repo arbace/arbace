@@ -1,5 +1,5 @@
 /* kernel-survey-2-1226 (doc/core/SPEC.md §15.34): a number an asm's address depends on, given to a parameter of type _Bool: 0 or 1, whatever the
-   number's low byte is; to a narrow integer its low bits. Arbace's own, EPL-1.0. */
+   number's low byte is; to a narrow integer its low bits. Arbace's own. */
 /* c2r-text: c2r_key_at__1 */
 /* c2r-no-text: c2r_key_at__5 */
 /* c2r-mutant: key-bool */

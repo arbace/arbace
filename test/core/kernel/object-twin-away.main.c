@@ -1,4 +1,4 @@
-// object-twin-away.c's harness: the other unit's roast, and what each oven is after each call. Arbace's own, EPL-1.0.
+// object-twin-away.c's harness: the other unit's roast, and what each oven is after each call. Arbace's own.
 #include <stdio.h>
 struct oven { int warm, loaves; long ash; };
 struct oven ovens[6] = { { 9, 1, 2 }, { 70, 2, 19 }, { 3, 50, 0 }, { 5, 5, 5 }, { 99, 0, 49 }, { 1, 1, 1 } };

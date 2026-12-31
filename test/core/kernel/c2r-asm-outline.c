@@ -6,7 +6,7 @@
    the two ci runs (x87's fsqrt and fpatan, arbace.c.build's lower-asm). Operands: a local, a parameter, a block-scope static
    and a file-scope object. ci prints `9.000 6.000 0.785398 1.107149 4.000 12.000 6`.
    c2r-run: equal
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 
 static double gain = 2.0;

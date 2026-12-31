@@ -3,7 +3,7 @@
    after STRIP_NOPS, an ADDR_EXPR of a STRING_CST or of an ARRAY_REF of one at index zero, lines 9156-9163); a pointer
    expression past it, another object's address, a side effect and a non-constant 0 (lines 9172-9178); constants 1 (lines
    9152-9155). Checks itself: a FAIL line and SIGABRT on a wrong answer. The kernel's trace_puts and trace_printk choose their
-   arm this way. Arbace's own, EPL-1.0. */
+   arm this way. Arbace's own. */
 #include <stdio.h>
 #include <stdlib.h>
 

@@ -2,7 +2,7 @@
    side, a cast to void, a statement of its own, sizeof, dead code or a write of its own names; a function a shape. Go refuses a variable
    declared and not used: cgo had asked the C which objects are read, and what is read may leave no trace in the Go
    (`char h = d; int t = (h, 5);`); and it printed a member of a call's struct as a statement (`mk(d).a;`), which Go refuses too. The
-   runs must equal ci's and gcc 15.2's. cgo's faults unread and member-stmt make each wrong again. Dead code that stays in the Go: test/c/run/unused-dead.c. Arbace's own, EPL-1.0. */
+   runs must equal ci's and gcc 15.2's. cgo's faults unread and member-stmt make each wrong again. Dead code that stays in the Go: test/c/run/unused-dead.c. Arbace's own. */
 #include <stdio.h>
 #include <string.h>
 struct S { int a; long b[3]; }; union U { int i; char c[4]; }; int gi = 3; int g(void) { gi++; return gi; } static int id(int x) { return x; }

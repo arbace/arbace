@@ -15,6 +15,12 @@
   computed once and used where the same KEY stands (a complex operand taken apart: its parts are [:b complex T RE IM]). IDS: the leaves one read stands for."
   (:refer-clojure :exclude [swap]))
 
+;; mask-order, a planted fault (CI_FAULT ci's, CGO_FAULT and C2R_FAULT the core's roads'): a mask or a shift by a constant stays under its conversion (c-order-mask-1231)
+(def ^:private mask-fault? (boolean (some #(= "mask-order" (System/getenv %)) ["CI_FAULT" "CGO_FAULT" "C2R_FAULT"])))
+
+;; order-cut, another: what an assignment to a narrower type does under a comma and a complement is what a cast does (small-c2-1231)
+(def cut-fault? (boolean (some #(= "order-cut" (System/getenv %)) ["CI_FAULT" "CGO_FAULT" "C2R_FAULT"])))
+
 (def t-int [32 false])
 (def t-bool [1 true])
 (def ^:private t-ulong [64 true])
@@ -41,7 +47,8 @@
 (defn- b? [n ops] (and (= :b (n 0)) (contains? ops (n 1))))
 (defn- u? [n op] (and (= :u (n 0)) (= op (n 1))))
 (defn kids [n] (case (n 0) :b [(n 3) (n 4)] :p [(n 2) (n 3)] :e [(n 2) (n 3)] :s [(n 2)] :u [(n 3)] :x [(n 2)] :comma [(n 2) (n 3)] :q [(n 3) (n 4) (n 5)] []))
-(defn- fx? [n] (or (= :c (n 0)) (= :s (n 0)) (boolean (some fx? (kids n)))))
+(defn- kept? "A volatile variable's read, named by itself alone." [n] (and (= :v (n 0)) (vector? (n 2)) (= :kept (get (n 2) 0))))
+(defn- fx? [n] (or (= :c (n 0)) (= :s (n 0)) (kept? n) (boolean (some fx? (kids n)))))
 (defn- nop "Under the conversions that keep every bit." [n] (if (and (= :x (n 0)) (= (kind (n 1)) (kind (type-of (n 2)))) (= (bits (n 1)) (bits (type-of (n 2))))) (recur (n 2)) n))
 (defn- bare "Under the conversions to the type itself." [n] (if (and (= :x (n 0)) (= (n 1) (type-of (n 2)))) (recur (n 2)) n))
 (defn- sign-nop "Under the conversions that keep every bit and the sign." [n]
@@ -95,7 +102,7 @@
       + (.add a b) - (.subtract a b) * (.multiply a b) bit-and (.and a b) bit-or (.or a b) bit-xor (.xor a b) << (.shiftLeft a (int (.and b (biginteger 63))))
       < (cmp <) > (cmp >) <= (cmp <=) >= (cmp >=) == (cmp ==) != (cmp (complement ==)))))
 
-(declare leaves laid fold2 fold1 convert real-fold2 folded refolded as moved)
+(declare alike? leaves laid fold2 fold1 convert real-fold2 folded refolded as moved)
 
 (defn- easily-negated?
   "Whether gcc writes the negation of n without a minus of its own."
@@ -150,6 +157,9 @@
       ;; a product alone is cut inside
       (and cut? (b? x '#{*})) (let [tx [(bits t) true]] (convert t (fold2 '* tx (convert tx (x 3)) (convert tx (x 4)))))
       (and (u? x 'bit-not) (= (bits t) (bits u)) (= :x ((x 3) 0)) (<= (bits t) (bits (type-of ((x 3) 2))))) (fold1 'bit-not t (convert t (x 3)))
+      ;; a mask by a constant goes out of the conversion, but a negative one of a signed value widened: (long) (i & 15) is (long) i & 15
+      (and (not mask-fault?) (b? x '#{bit-and}) (k? (x 4)) (not (get t 2)) (or (<= (bits t) (bits u)) (unsigned? u) (not (neg? (.signum (biginteger ((x 4) 2)))))))
+      (fold2 'bit-and t (convert t (x 3)) (konst ((x 4) 2) t))
       ;; through a middle type that loses nothing the outer one keeps
       (= :x (x 0)) (let [i (type-of (x 2)) w (bits t) m (bits u) n (bits i)]
                      (if (and (or (<= w m) (and (< n m) (or (unsigned? i) (not (unsigned? u))))) (not (> w n m))) (convert t (x 2)) [:x t x]))
@@ -163,10 +173,38 @@
   [n]
   (if (and (= :x (n 0)) (truth? (unwidened (n 2)))) [:u 'cut (n 1) (unwidened (n 2))] n))
 
+(defn- complement-cut
+  "The complement, in the type t, of the folded tree n that an assignment has just cut to t: it goes into a difference or a sum with a constant made in
+  t's unsigned type, also as an operand of an exclusive or, and into a conditional's arms there: short s = ~l ^ (g - f ()) is ((f () - g) - 1) ^ l.
+  Of an unsigned t, whose exclusive or is a signed one, into a conditional alone. A cast's complement stays in front. Where signed types wrap the
+  difference is made in a signed type; one narrower than int is not C's own to gcc, and the complement stays before it (doc/c/SPEC.md §13.3)."
+  [t n]
+  (let [m (nop n)
+        sum? (fn [d] (or (b? d '#{-}) (and (b? d '#{+}) (k? (d 4)))))
+        sum (fn [z] (let [d (nop z)] (when (and (unsigned? (type-of d)) (sum? d)) (convert (type-of z) (fold1 'bit-not (type-of d) d)))))
+        signed-sum? (fn [z] (let [d (nop z)] (and *signed-wraps* (sum? d) (not (unsigned? (type-of d))))))
+        arm (fn arm [z] (cond (= :q (z 0)) (assoc z 4 (arm (z 4)) 5 (arm (z 5)))
+                              (and (signed-sum? z) (if (unsigned? t) (= :x (z 0)) (< (bits t) 32))) [:u 'bit-not (type-of z) z]
+                              :else (or (sum z) (fold1 'bit-not (type-of z) z))))
+        within (fn [z] (cond (= :q (z 0)) (arm z) (unsigned? t) nil :else (sum z)))]
+    (cond
+      cut-fault? (fold1 'bit-not t n)
+      (sum n) (sum n)
+      (b? m '#{bit-xor})
+      (let [[x y] (kids m) o (type-of m)]
+        (if-let [r (within x)]
+          (convert t (fold2 'bit-xor o r y))
+          (if-let [r (within y)]
+            (convert t (fold2 'bit-xor o x r))
+            (if (and (< (bits t) 32) (or (signed-sum? x) (signed-sum? y))) [:u 'bit-not t n] (fold1 'bit-not t n)))))
+      :else (fold1 'bit-not t n))))
+
 (defn narrowed
   "The conversion of the tree x to t, an operation computed in t where t is narrower. fold?: as by assignment, x folded already; else a
-  cast's, made before anything is folded, each operation's operands in their places as it is made."
-  [t x fold?]
+  cast's, made before anything is folded, each operation's operands in their places as it is made. place: :whole, x is all that is assigned,
+  or a conditional's arm of it, and :behind, it stands there behind an effect and a comma: a product or a shift that is not computed in t stays as it is,
+  short s = (f (), u * g ()), u an unsigned short, reads u first."
+  [t x fold? & [place]]
   (let [u (type-of x) w (bits t)
         op2 (if fold? fold2 (fn [o t a b] (let [[a b] (if (= o '*) [(uncut a) (uncut b)] [a b])] (if (and (commutes o) (swapped? a b)) [:b o t b a] [:b o t a b]))))
         cv (if fold? convert (fn [t y] (cond (= t (type-of y)) y (k? y) (konst (y 2) t) :else [:x t y])))]
@@ -191,11 +229,11 @@
           (and (= o '*) (not fold?))
           (let [tx [w true] cut (fn cut [y] (cv tx (if (b? y '#{*}) [:b '* tx (uncut (cut (y 3))) (uncut (cut (y 4)))] y)))] (cv t (cut x)))
           (and (= o '<<) (k? (x 4)) (unsigned? t) (< (long (.longValue (biginteger ((x 4) 2)))) w)) (cv t (op2 '<< t (narrowed t a fold?) (x 4)))
-          :else (cv t x)))
-      (= :u (x 0)) (let [tx (if (and fold? (= 'bit-not (x 1)) (<= w (bits (type-of (unwidened (x 3)))))) t (other t true)) r (narrowed tx (x 3) fold?)] (cv t (if fold? (fold1 (x 1) tx r) [:u (x 1) tx r])))
+          :else (if (= place :behind) [:x t x] (cv t x))))
+      (= :u (x 0)) (let [tx (if (and fold? (= 'bit-not (x 1)) (<= w (bits (type-of (unwidened (x 3)))))) t (other t true)) r (narrowed tx (x 3) fold?)] (cv t (cond (not fold?) [:u (x 1) tx r] (= 'bit-not (x 1)) (complement-cut tx r) :else (fold1 (x 1) tx r))))
       (= :x (x 0)) (if (= t (type-of (x 2))) (x 2) (let [y (unwidened (x 2) t)] (if (= t (type-of y)) y (narrowed t y fold?))))
-      (= :q (x 0)) [:q t (x 2) (x 3) (narrowed t (x 4) fold?) (narrowed t (x 5) fold?)]
-      (= :comma (x 0)) [:comma t (x 2) (narrowed t (x 3) fold?)]
+      (= :q (x 0)) [:q t (x 2) (x 3) (narrowed t (x 4) fold? (when (= place :whole) place)) (narrowed t (x 5) fold? (when (= place :whole) place))]
+      (= :comma (x 0)) [:comma t (x 2) (narrowed t (x 3) fold? (if (and place (fx? (x 2)) (not cut-fault?)) :behind place))]
       :else (cv t x))))
 
 (defn- real-negated?
@@ -291,10 +329,14 @@
       ;; into the operand whose complement is simpler, the left one first, which keeps its side
       (= o 'bit-xor)
       (let [simpler (fn [z] (let [n (nop z) in (fn [i] (nop (n i))) from (when (= :x (z 0)) (type-of (z 2)))]
-                              (if from
+                              (cond
+                                ;; into a conditional's arms, but where signed types wrap and it is converted to gcc's own type of the other signedness
+                                (and (= :q (n 0)) (not cut-fault?) (not (and *signed-wraps* from (= :x (get t 2))))) (fold1 op t (c z))
+                                from
                                 ;; a converted value: of a signed one no wider only - goes under the conversion
                                 (when (and (u? (z 2) '-) (nil? (kind from)) (not (unsigned? from)) (<= (bits from) (bits t)))
                                   (convert t (fold1 op from (z 2))))
+                                :else
                                 (when (or (= :u (n 0)) (b? n '#{-}) (and (b? n '#{+}) (or (k? (n 4)) (u? (in 3) 'bit-not) (u? (in 4) 'bit-not))))
                                   (let [r (fold1 op t (c z))] (when-not (u? (nop r) 'bit-not) r))))))]
         (if-let [r (simpler x)] (fold2 'bit-xor t r (c y)) (if-let [r (simpler y)] (fold2 'bit-xor t (c x) r) [:u op t a])))
@@ -302,9 +344,9 @@
       :else [:u op t a]))))
 
 (defn- shared
-  "[I J] for the operands of the operations a and b, the I-th and the J-th one value, or nil."
-  [a b]
-  (first (for [i [3 4] j [3 4] :when (same? (a i) (b j))] [i j])))
+  "[I J] for the operands of the operations a and b, the I-th and the J-th one value, typed?: of one type too, or nil."
+  [a b & [typed?]]
+  (first (for [i [3 4] j [3 4] :when (and (same? (a i) (b j)) (or (not typed?) (= (type-of (a i)) (type-of (b j)))))] [i j])))
 
 (defn- known-bits
   "The bits a comparison, a mask by a constant or a product by one can have set, under conversions, as an unsigned number; nil of another tree."
@@ -327,6 +369,12 @@
   [n k]
   (let [x (type-of (unwidened (n 3))) y (type-of (unwidened (n 4))) k (biginteger k)]
     (when (and (= x y) (< 1 (bits x) (bits (n 2))) (not (neg? (.signum k))) (<= (.bitLength k) (- (bits x) (if (unsigned? x) 0 1)))) x)))
+
+(defn- shifted-alike
+  "The bitwise operation op of two values shifted one way by one count: made before the shift, (x >> n) ^ (y >> n) is (x ^ y) >> n; or nil."
+  [op t a b]
+  (let [x (bare a) y (bare b)]
+    (when (and (b? x '#{<< >>}) (b? y #{(x 1)}) (same? (x 4) (y 4))) (fold2 (x 1) t (fold2 op t (x 3) (y 3)) (merged (x 4) (y 4))))))
 
 (defn- rewritten
   "What gcc makes of the operation by its shape, or nil."
@@ -407,8 +455,11 @@
           ;; a constant factor goes out; of a product under a conversion regrouped takes it, the other two factors as they stand
           (and (b? A '#{*}) (k? (A 4)) (or k (kind t) (= :b ((bare a) 0)))) (if k (fold2 '* t (c (A 3)) (konst (.multiply k (biginteger ((A 4) 2))) t)) (fold2 '* t (fold2 '* t (c (A 3)) (c b)) (konst ((A 4) 2) t)))
           (and (b? B '#{*}) (k? (B 4)) (or (kind t) (= :b ((bare b) 0)))) (fold2 '* t (if (and (= :b ((bare b) 0)) (not (kind t))) (fold2 '* t (c (B 3)) (c a)) (fold2 '* t (c a) (c (B 3)))) (konst ((B 4) 2) t)))
-      (bit-and bit-or) (let [q (if (= op 'bit-and) 'bit-or 'bit-and) [i j] (when (and (b? A #{q}) (b? B #{q})) (shared A B))
-                  over (fn [x y o] (and (b? x #{o}) (or (same? (x 3) y) (same? (x 4) y))))]
+      (bit-and bit-or) (let [q (if (= op 'bit-and) 'bit-or 'bit-and) [i j] (when (and (b? A #{q}) (b? B #{q})) (shared A B true))
+                  over (fn [x y o] (and (b? x #{o}) (or (same? (x 3) y) (same? (x 4) y))))
+                  ;; (x | y) & y is y, (x & y) & y is x & y: one read stands for both of y
+                  of-both (fn [x y] (if (or cut-fault? (k? (nop y))) y (merged y (if (same? (x 3) y) (x 3) (x 4)))))
+                  with-both (fn [x y] (let [i (if (same? (x 3) y) 3 4)] (if (or cut-fault? (k? (nop y))) x (assoc x i (merged (x i) y)))))]
               (cond
                 (same? A B) (if (k? A) (c a) (merged (c a) (c b)))
                 (if (= op 'bit-or) (kval? B 0) (all-ones? B)) (c a)
@@ -428,14 +479,15 @@
                 (and (= op 'bit-and) (not k) (or (minus-bit b) (minus-bit a)))
                 (let [z (minus-bit b)] (fold2 '* t (c (or z (minus-bit a))) (c (if z a b))))
                 i (fold2 q t (merged (c (A i)) (c (B j))) (fold2 op t (rest-of A i) (rest-of B j)))
-                (and (over A B q) (not (fx? A))) (c b)
-                (over A B op) (c a)
-                (and (over B A q) (not (fx? B))) (c a)
-                (over B A op) (c b)))
+                (and (over A B q) (not (fx? A))) (c (of-both A b))
+                (over A B op) (c (with-both A B))
+                (and (over B A q) (not (fx? B))) (c (of-both B a))
+                (over B A op) (c (with-both B A))
+                :else (shifted-alike op t a b)))
       ;; (x ^ 3) << 1 is (x << 1) ^ 6
       << (if (kval? A 0) (nought b) (when (and k (b? A '#{bit-and bit-or bit-xor}) (k? (A 4))) (fold2 (A 1) t (fold2 '<< t (c (A 3)) b) (konst (value-of '<< ((A 4) 2) k) t))))
       bit-xor (let [part-of (fn [x y] (when (b? x '#{bit-and bit-or}) (cond (same? (x 3) y) 3 (same? (x 4) y) 4)))
-                    [i j] (when (and (b? A '#{bit-and bit-xor}) (b? B #{(A 1)})) (shared A B))]
+                    [i j] (when (and (b? A '#{bit-and bit-xor}) (b? B #{(A 1)})) (shared A B (= 'bit-and (A 1))))]
           (cond
             (same? A B) (konst 0 t)
             (kval? B 0) (c a)
@@ -454,7 +506,11 @@
             (let [[X W i] (if-let [i (part-of A B)] [A (c b) i] [B (c a) (part-of B A)]) w (merged (c (X i)) W) y (rest-of X i)]
               (if (= 'bit-or (X 1)) (fold2 'bit-and t y (fold1 'bit-not t w)) (fold2 'bit-and t (fold1 'bit-not t y) w)))
             (and i (= 'bit-xor (A 1))) (fold2 'bit-xor t (rest-of A i) (rest-of B j))
-            i (fold2 'bit-and t (fold2 'bit-xor t (rest-of A i) (rest-of B j)) (merged (c (A i)) (c (B j))))))
+            i (fold2 'bit-and t (merged (c (A i)) (c (B j))) (fold2 'bit-xor t (rest-of A i) (rest-of B j)))
+            :else (shifted-alike 'bit-xor t a b)))
+      ;; (x & 12) >> 2 is x >> 2 & 3
+      >> (let [x (bare a)] (when (and k (b? x '#{bit-and bit-or bit-xor}) (k? (x 4)))
+                             (fold2 (x 1) t (fold2 '>> t (x 3) b) (konst (.shiftRight (biginteger ((x 4) 2)) (int k)) t))))
       ;; two sums of one base: their indices
       ;; a cast to another pointer type hides the sum, here alone: `(char *) (p + i) - (char *) p` stays
       pdiff (let [z? (same? A B) A (bare a) B (bare b)]
@@ -577,6 +633,8 @@
             (and (= op '+) (u? b '-)) [:b '- t (c a) (c (b 3))]
             (and ('#{+ -} op) (kval? b 0)) (c a)
             :else [:b op t (c a) (c b)])
+      ;; (gcc puts them side by side here as they stand)
+      (alike? op t (c a) (c b)) [:b op t (c a) (c b)]
       :else (fold2 op t (c a) (c b)))))
 
 (defn- regrouped
@@ -624,15 +682,23 @@
                   ;; x read last, or not at all: `x - (c ? x + y : x)` is `c ? -y : 0`
                   (and (empty? p) (every? own (drop-while (complement own) s))) (pair q x))))))))
 
+(defn- alike?
+  "Whether a and b are conversions to t from one integer type and gcc makes the bitwise operation op of them there: the type is narrower, but for `&`
+  (`({ (long) g; }) & (long) f ()` stays; without the block the operator's own narrower type has it), or of t's width, no machine's."
+  [op t a b]
+  (and ('#{bit-and bit-or bit-xor} op) (= :x (a 0) (b 0)) (nil? (kind t)) (= t (a 1) (b 1))
+       (let [u (type-of (a 2)) v (type-of (b 2))]
+         (and (nil? (kind u)) (nil? (kind v)) (= (unsigned? u) (unsigned? v)) (= (bits u) (bits v)) (not= :p (get u 2)) (not= :p (get v 2))
+              (or (and (not= op 'bit-and) (< 1 (bits u) (bits t))) (and (= (bits t) (bits u)) (not (#{1 8 16 32 64 128} (bits t)))))))))
+
 (defn fold2
   "The operation op of the folded trees a and b, folded."
   [op t a b]
   (let [A (nop a) B (nop b)]
     (cond
       (= op 'complex) (complex-of t a b)
-      ;; two operands converted from one type, in a type of no machine's width: converted after
-      (and ('#{bit-and bit-or bit-xor} op) (= :x (a 0) (b 0)) (= (unsigned? (type-of (a 2))) (unsigned? (type-of (b 2)))) (= (bits (type-of (a 2))) (bits (type-of (b 2)))) (nil? (kind (type-of (b 2)))) (nil? (kind t)) (nil? (kind (type-of (a 2)))) (= (bits t) (bits (type-of (a 2))))
-           (not (#{1 8 16 32 64 128} (bits t))))
+      ;; two operands converted from one type, a narrower one, or in a type of no machine's width: converted after
+      (alike? op t a b)
       (convert t (fold2 op (type-of (a 2)) (a 2) (b 2)))
       ('#{then pair difference} op) [:b op t a b]
       (and ('#{<< >>} op) (kval? B 0)) (convert t a)
@@ -813,12 +879,26 @@
 (defn difference "The difference of the pointers a and b to elements of size bytes." [size a b]
   (let [d [:b 'pdiff [64 false] a b]] (if (= 1 size) d [:b 'exact [64 false] d (konst size [64 false])])))
 
+(defn- settled?
+  "Whether a conversion of n to a wider type is none to gcc any more: a mask by a constant goes out of it (convert), a comparison takes its type."
+  [n]
+  (or (truth? n) (and (= :x (n 0)) (settled? (n 2)))
+      (and (b? n '#{bit-and}) (k? (n 4)) (or (unsigned? (n 2)) (not (neg? (.signum (biginteger ((n 4) 2)))))))))
+
 (defn binary
   "The binary operation op of the trees a and b, computed in the narrower type of the two where the front end does so."
   [op a b]
   (cond
     ('#{<< >>} op)
-    (let [p (promoted a)] [:b op (type-of p) p (promoted b)])
+    (let [p (promoted a) t (type-of p) b (promoted b)
+          ;; the value under its widening conversions, all of one signedness: a shift to the right by a constant below its bits is made there
+          [x ux] (loop [n p u nil] (let [m (when (= :x (n 0)) (n 2)) s (when m (type-of m)) d (when m (- (bits (type-of n)) (bits s)))]
+                                     (cond (or (nil? m) (kind s) (get s 2) (neg? d)) [n (if (nil? u) (unsigned? (type-of n)) u)]
+                                           (zero? d) (recur m (if (nil? u) (unsigned? (type-of n)) u)) (or (nil? u) (= u (unsigned? s))) (recur m (unsigned? s)) :else [n u])))
+          w (bits (type-of x))]
+      (if (and (not mask-fault?) (= op '>>) (k? b) (< 1 w (bits t)) (pos? (.signum (biginteger (b 2)))) (neg? (compare (b 2) w)) (or ux (not (unsigned? t))))
+        (as t [:b op [w ux] (as [w ux] x) b])
+        [:b op t p b]))
     ;; floating and complex: the wider type of both; a real operand of a complex sum, product or quotient keeps its kind
     (some #(kind (type-of %)) [a b])
     (let [ta (type-of a) tb (type-of b) ks (set (map kind [ta tb])) w (apply max (keep #(when (kind %) (bits %)) [ta tb])) w (if (some #{:f :c} ks) (max 32 (long w)) w)
@@ -838,6 +918,8 @@
                              (cond (and d (pos? d) (or (nil? u) (= u um))) (recur m um)
                                    (and d (zero? d)) (recur m (if (nil? u) (unsigned? t) u))
                                    :else [n t (if (nil? u) (unsigned? t) u)]))))
+          ;; what is settled in the wider type is no value widened: long v = (long) g ^ (f () & 15) reads g first
+          narrow (fn [n] (if (and (not cut-fault?) (< (bits (type-of (unwidened n))) w) (settled? n)) [n p (unsigned? p)] (narrow n)))
           [x tx ux] (narrow a) [y ty uy] (narrow b)
           ;; a _Bool made here is an int's comparison to gcc
           made? #(or (truth? %) (= :x (% 0)))
@@ -869,4 +951,4 @@
 (defn order
   "The leaves of the tree n in gcc's order (leaves), its value converted as by assignment to the type to, nil none."
   [n to]
-  (let [n (folded n)] (leaves (if to (narrowed to n true) n))))
+  (let [n (folded n)] (leaves (if to (narrowed to n true :whole) n))))

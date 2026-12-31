@@ -1,6 +1,6 @@
 /* an address held as a number and moved by a constant in a static's initializer (doc/core/SPEC.md §15.39): added on either side, taken
    away, through a cast to another integer, a part's and a function's; and back to a pointer. Judged against gcc's object of
-   this file, linked with object-word-offset.main.c. Arbace's own, EPL-1.0. */
+   this file, linked with object-word-offset.main.c. Arbace's own. */
 /* c2r-mutant: word-move */
 /* c2r-mutant: word-still */
 struct pair { int a, b; long c; };

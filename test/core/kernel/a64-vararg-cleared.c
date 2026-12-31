@@ -1,5 +1,5 @@
 /* Functions of variable arguments that leave no register as they used it: compiled with `-fzero-call-used-regs=used-gpr` for aarch64. Each starts its list, hands it to the harness and notes its way back. What a call may leave anywhere has to be 0 when they return: x16, and those of x0 to x7 that no named argument takes and no result. There are one, three, two and four named arguments, and for a result a number, nothing, two words in x0 and x1, and a structure in memory. The last one, `urgent`, is let off by its attribute, and nothing is said of its registers: they may hold whatever the harness's function left there, or what they were called with.
-   A telegraph office: words are counted and paid for. Judged with a64-vararg-cleared.main.c. Arbace's own, EPL-1.0. */
+   A telegraph office: words are counted and paid for. Judged with a64-vararg-cleared.main.c. Arbace's own. */
 /* c2r-flags: -fzero-call-used-regs=used-gpr */
 /* c2r-text: "bl {body}", "mov x16, 0", "mov x1, 0", "mov x2, 0", "mov x3, 0", "mov x4, 0", "mov x5, 0", "mov x6, 0", "mov x7, 0", "ldp x29, x30, [sp], 112", "ret", body = sym c2r_ra_toll) */
 /* c2r-text: "bl {body}", "mov x16, 0", "mov x3, 0", "mov x4, 0", "mov x5, 0", "mov x6, 0", "mov x7, 0", "ldp x29, x30, [sp], 112", "ret", body = sym c2r_ra_strike) */

@@ -1,4 +1,4 @@
-/* object-labels-apart.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-labels-apart.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 int hedge(void **, void *, int), mirrors(void **, void *, int), stairs(int, int, void **);
 void note(int n) { printf("note %d\n", n); }

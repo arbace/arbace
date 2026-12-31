@@ -2,7 +2,7 @@
    after the Rust's others, so the static is refused by its name. An entry alone in its section, and one of a plain data section, go
    to the shim as before; so do all of a section's (object-length.c). The entries without a form hold an address as a number in a vector
    (one in a plain member has a form: object-section-image.c). Judged against gcc's object of this file, linked with
-   object-section-place.main.c. Arbace's own, EPL-1.0. */
+   object-section-place.main.c. Arbace's own. */
 /* c2r-refused: (static second): its C would stand in the shim, its place in the section steps after */
 /* c2r-refused: (static noted): its C would stand in the shim, its place in the section .discard.steps after */
 /* c2r-printed: ids */

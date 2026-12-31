@@ -1,5 +1,5 @@
 /* A structure's member that gets what a function gives for the member itself, where what this gives hangs on the size behind its argument (doc/core/SPEC.md §15.83): the sizes that the function's own stores put there ask themselves, through a reading of the called function's each time, and
-   nobody can say them. gcc 15.2 sees the shelf that `grown` had first, so it is grown and the call is made, at -O1, -O2 and -Os: that the second store adds nothing to the first's 16 would be a lost check. Without the bound on questions under way the unit does not end. Arbace's own, EPL-1.0. */
+   nobody can say them. gcc 15.2 sees the shelf that `grown` had first, so it is grown and the call is made, at -O1, -O2 and -Os: that the second store adds nothing to the first's 16 would be a lost check. Without the bound on questions under way the unit does not end. Arbace's own. */
 /* c2r-refused: grown: an assertion c2r cannot decide: its condition depends on __builtin_constant_p's answer */
 /* c2r-printed: grow over */
 /* c2r-gcc-refuses: call to 'past' declared with attribute error */

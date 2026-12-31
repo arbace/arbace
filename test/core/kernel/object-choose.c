@@ -1,6 +1,6 @@
 /* choose-void (doc/core/SPEC.md §15.61): __builtin_choose_expr is the operand its constant condition chooses, a value or a place, as if
    it stood alone; the other one, void, of another type or no constant, is checked and leaves nothing: no symbol, no string, no static.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-no-undef: gone */
 /* c2r-no-undef: never */
 /* c2r-no-text: gone */

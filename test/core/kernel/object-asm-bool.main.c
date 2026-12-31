@@ -1,4 +1,4 @@
-/* object-asm-bool.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-asm-bool.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 int below(int, int), none(int), both(int, int), beside(int, int), stepped(int, int), chosen(int, int), passed(int);
 long either(int, int);

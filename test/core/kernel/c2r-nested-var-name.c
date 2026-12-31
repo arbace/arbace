@@ -3,7 +3,7 @@
    function, and stopped. A rename would translate it, so it is "not yet", until c2r renames it, and no refusal by principle
    (c2r-nested).
    c2r-expect: tick not-yet shape: the nested function tick's name defined twice, a file-scope object's or its owner's local's
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 int tick = 5;
 static int f(void) { int tick(void) { return 7; } return tick(); }

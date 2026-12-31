@@ -1,5 +1,5 @@
 /* A row in the arm for a known number, written one function further on: `if (known) press_the_seal ()`, and that is an inline function without parameters, whose asm writes a row of kilns[0]. All three callers hand in 4, gcc makes a copy for it, fire.constprop.0, answers there that the number is known, and has the row. A second statement in the same function writes a row of kilns[5] and asks nothing. In the object there are two rows, against kilns+0 and kilns+0x78. The first is there because the number is known, and is right to be; the second is there whatever the answer (at -O1, where no copy is made and the number isn't known, it's the only one). So by gcc 15.2 for aarch64 at `-std=gnu11 -ffreestanding -mgeneral-regs-only -O2 -fno-pie`.
-   A potter's: seals for the kilns. Arbace's own, EPL-1.0. */
+   A potter's: seals for the kilns. Arbace's own. */
 /* c2r-flags: -O2 -fno-pie */
 /* c2r-gcc-object: a64-row-fixed-on.o */
 /* c2r-left: fire_for_the_fair a call of fire, its argument 0 asked whether it is a constant and taken for none: gcc's object has a row of kilns in fire */

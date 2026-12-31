@@ -1,4 +1,4 @@
-/* object-const-p-two.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-const-p-two.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 void said(long what) { printf(" %ld", what); }
 extern int one(int), two(int), both(int), chain(int), part(int);

@@ -1,5 +1,5 @@
 /* object-const-p-hard.c's harness: it prints every answer, a line each, with who gave it, the question's name and 0 or 1; a list ends where a question has no name. Then the seats and the lamps are used once.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 struct answer { const char *question; int yes; };
 extern const struct answer board[], programme[], usher_at_the_door[];

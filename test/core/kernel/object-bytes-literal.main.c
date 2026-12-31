@@ -1,4 +1,4 @@
-/* object-bytes-literal.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-bytes-literal.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 void all(long *, int);
 int spell(int);

@@ -1,5 +1,5 @@
 /* The harness of object-asm-key.c: it calls everything, turns the forks of the keys that ask for it into jumps, and calls everything again.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <string.h>

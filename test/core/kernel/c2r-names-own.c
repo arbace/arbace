@@ -2,7 +2,7 @@
    gap's field, a function S_get_x beside a bit-field's accessor, two structs whose accessors are one name (S_get_set_x), a
    function, an object, a parameter and a local STR_0.. beside string literals, a vector helper's,
    a temporary's (c2r_a1), a dispatch label's (l1, c2), a block static's (f_n). c2r's own are in its
-   prefix now (c2r_bf_0, c2r_get_S_x, c2r_str_0). Control names-own: without it, refused by name. Arbace's own, EPL-1.0.
+   prefix now (c2r_bf_0, c2r_get_S_x, c2r_str_0). Control names-own: without it, refused by name. Arbace's own.
    c2r-run: equal */
 #include <stdio.h>
 struct S { unsigned x : 3; unsigned set_x : 3; int _bf0; int _pad0; };

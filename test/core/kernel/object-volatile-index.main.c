@@ -1,4 +1,4 @@
-/* object-volatile-index.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-volatile-index.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 #include <string.h>
 struct dev { volatile unsigned *regs; volatile unsigned own[2]; unsigned plain[2]; };

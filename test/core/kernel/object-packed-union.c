@@ -1,7 +1,7 @@
 /* A union laid by GNU's `packed` under its members' alignment (doc/core/SPEC.md §15.3): Rust's `#[repr(C, packed(A))] union`. Alone, in a
    structure at an odd offset, an array of it, with a structure in it, lowered to 2 and to 4; its members read, written,
    counted on, their addresses taken and passed, the whole copied, a volatile member. The harness puts each at every address of 8.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-mutant: packed-union */
 /* c2r-text: #[repr(C, packed(1))] */
 /* c2r-text: #[repr(C, packed(2))] */

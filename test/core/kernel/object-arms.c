@@ -1,7 +1,7 @@
 /* An arm that cannot run is not printed (doc/core/SPEC.md §15.55), so nothing in it is refused, nor is a function it alone calls
    asked of the linker: of `if`, `?:`, `&&`, `||`, a switch and a loop on a constant, __builtin_constant_p's answer in the text among them. An arm that
    a label is jumped to in stays. Judged by core-kernel c2r-objects-judge against gcc's object of this file, linked with
-   object-arms.main.c. Arbace's own, EPL-1.0. */
+   object-arms.main.c. Arbace's own. */
 /* c2r-same-undef */
 /* c2r-no-text: nowhere */
 /* c2r-text: static c2r_static_kept__first: i32 = 7; */

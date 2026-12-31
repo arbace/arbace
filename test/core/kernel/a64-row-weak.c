@@ -1,5 +1,5 @@
 /* A table with a second name by a pragma. `#pragma weak pits = shafts` makes `pits` a weak name for the table `shafts`, and C declares it as an extern array. The arm for a number known by heart names shafts[4] in its row, the other arm's row pits[4]. Three callers with three numbers, one copy of go_down, and gcc answers that the number isn't known and takes the other arm. In the object both symbols have one address and one size, `pits` weak and `shafts` global, and the row is against pits+0x60: the very place of shafts[4], but written by the arm that's taken when the number isn't known, so it proves nothing. So by gcc 15.2 for aarch64 at `-std=gnu11 -ffreestanding -mgeneral-regs-only -O2 -fno-pie`.
-   A mine: a shaft gets a cross on its first prop. Arbace's own, EPL-1.0. */
+   A mine: a shaft gets a cross on its first prop. Arbace's own. */
 /* c2r-flags: -O2 -fno-pie */
 /* c2r-gcc-object: a64-row-weak.o */
 /* c2r-accepted: go_down shafts+96 rows-unread .prop_cross 1/0 */

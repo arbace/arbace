@@ -1,5 +1,5 @@
 /* A row in the object that doesn't come from the statement behind the question, though it comes from the same function: in 1 to 3 the inline function has three callers with three numbers, gcc keeps one copy of it, knows no number there and calls the arm for a number from the catalogue; a second statement in the same function writes a row for the same fixed element that the statement in the other arm names. 1: in the arm that's taken, with the constraint "S" in place of "i"; 2: behind both arms, as the second of two rows, 72 bytes past its operand; 3: in the arm that's taken, but into another section, and the first one's own section isn't in the object at all. 4, for contrast: all callers hand on one number, the clone open_almanac.constprop.0 has the question's row and calls the arm for a number known by heart; beside it a plain statement that always runs writes a row for another element into the same section. So by gcc 15.2 for aarch64 at `-std=gnu11 -ffreestanding -mgeneral-regs-only -O2 -fno-pie`.
-   A library: a shelf whose number the librarian knows by heart gets a card on the rail. Arbace's own, EPL-1.0. */
+   A library: a shelf whose number the librarian knows by heart gets a card on the rail. Arbace's own. */
 /* c2r-flags: -O2 -fno-pie */
 /* c2r-gcc-object: a64-row-writers.o */
 /* c2r-accepted: copy_song songs+180 rows-unread .song_rail 1/0 */

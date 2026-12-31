@@ -808,7 +808,11 @@ DIR/
   program's constant reflective sites roots. `:roots :entry` (j2g's `--own-roots entry`) roots the program's
   own Java classes from the entry and those roots alone, so that a class nothing names is not in the program;
   a class j2g refuses (a type outside the world) does not fail the build: j2g's `report.edn` lists it under
-  `:refused`, `:stubbed` (reached: its uses throw, naming the refusal) or `:dropped`. The samples `services`,
+  `:refused`, `:stubbed` (reached: its uses throw, naming the refusal) or `:dropped`. That is so of the program's Java classes and the
+  JDK's alone: **a class of ours refused stops the build** (c2j-recur-1231), `--build-program`'s and `--build`'s, before Go's begins,
+  each class named with j2g's reason: one c2j wrote (the program's namespaces' and the base's, by their trees' `packages.edn`) or the
+  runtime's (`arbace/lang/`). What else j2g refused is said in a line, a method of ours refused alone by its name (`program_refused` of
+  bin/lib/program.bash; its control `test/gate/program-refused-test.bash`). The samples `services`,
   `resources`, `reflect-meta` and `refusals` of `test/programs/` show each.
 
 - **Pruning before the analysis** (`:prune true`, 2026-12-05, A30 of the Ghidra demo's G4 plan; J2G-SPEC §4.1, "Pruning before

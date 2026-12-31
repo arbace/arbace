@@ -1,6 +1,6 @@
 /* __func__ is an object of its own (C11 6.4.2.2): no string literal of the same bytes has its address, whichever way the two meet, and in one
    function it is one object; two literals compared as they stand, neither held in a pointer first (doc/core/SPEC.md §15.3).
-   Judged against gcc's object of this file, linked with object-func-compare.main.c. Arbace's own, EPL-1.0. */
+   Judged against gcc's object of this file, linked with object-func-compare.main.c. Arbace's own. */
 /* c2r-mutant: func-shared */
 /* c2r-mutant: str-compare */
 /* c2r-mutant: func-macro */

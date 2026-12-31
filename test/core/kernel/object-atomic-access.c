@@ -1,6 +1,6 @@
 /* What C writes as a plain access of an _Atomic object is one sequentially consistent operation (C23 6.2.6.1, 6.5.17.3; doc/core/SPEC.md §15.77): a load, a
    store, a fetch-and-op for `+= -= &= |= ^= ++ --` of integers and pointers, a compare-exchange loop for any other update, the operand evaluated
-   once and before the place. Judged against gcc's object of this file, linked with object-atomic-access.main.c. Arbace's own, EPL-1.0. */
+   once and before the place. Judged against gcc's object of this file, linked with object-atomic-access.main.c. Arbace's own. */
 /* c2r-text: AtomicI32::from_ptr(&raw mut stock).fetch_add( */
 /* c2r-text: .fetch_byte_sub( */
 /* c2r-text: .compare_exchange( */

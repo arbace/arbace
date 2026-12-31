@@ -1,0 +1,66 @@
+(ns arbace.recur-fx
+  "The fixture of test/c2j/recur-test.bash: a recur to the parameters in clause j of a case of k clauses, for every j <= k <= 7 (28
+  places), in each of the shapes below, every one a fn of [x n]. x picks the clause; the clause with the recur goes round n times,
+  the last time to the clause after it. c2j of 2026-12-31 wrote the method of a recur past the fourth clause without its loop.")
+
+(defn after "The clause a round's last recur goes to: the next one, past the last the default." [j k] (if (= j k) 90 (inc j)))
+
+(defn clauses
+  "k clauses, key of 1 to k, clause j the form again, another clause its own answer; then the default's."
+  [j k key again]
+  (concat (mapcat (fn [i] [(key i) (if (= i j) again [:clause i 'n])]) (range 1 (inc k)))
+          [[:none 'x 'n]]))
+
+(defn body
+  "The case of k clauses over x, the recur (or call: head) in clause j; more, what it passes besides."
+  [head j k & more]
+  `(case (int ~'x) ~@(clauses j k identity `(if (pos? ~'n) (~head (if (= 1 ~'n) ~(after j k) ~'x) (dec ~'n) ~@more) [:end ~'x ~'n]))))
+
+(defprotocol Stop (stop [this x n]))
+
+(def shapes
+  "By name: the defn of the place [j k] called nm."
+  {'plain (fn [nm j k] `(defn ~nm [~'x ~'n] ~(body 'recur j k)))
+   ;; over keywords: the other kind of switch, on hashes
+   'words (fn [nm j k]
+            `(defn ~nm [~'x ~'n]
+               (case (keyword (str "w" (long ~'x)))
+                 ~@(clauses j k #(keyword (str "w" %)) `(if (pos? ~'n) (recur (if (= 1 ~'n) ~(after j k) ~'x) (dec ~'n)) [:end ~'x ~'n])))))
+   'in-let (fn [nm j k] `(defn ~nm [~'x ~'n] (let [~'y (inc ~'n) ~'n (dec ~'y)] ~(body 'recur j k))))
+   ;; (no recur crosses a try: a fn's own, inside one, and one in the finally's)
+   'in-try (fn [nm j k]
+             `(defn ~nm [~'x ~'n]
+                (let [~'seen (atom [])]
+                  [(try ((fn [~'x ~'n] ~(body 'recur j k)) ~'x ~'n)
+                        (finally (swap! ~'seen conj ((fn [~'x ~'n] ~(body 'recur j k)) ~'x (inc ~'n)))))
+                   @~'seen])))
+   ;; the case in the last clause (they are emitted by their keys' order) of another of five
+   'nested (fn [nm j k] `(defn ~nm [~'x ~'n] (case (int (quot ~'x 100)) -4 :a -3 :b -2 :c -1 :d 0 ~(body 'recur j k) :far)))
+   ;; a loop's own recur in the case, and the method's to its parameters after it
+   'in-loop (fn [nm j k]
+              `(defn ~nm [~'x ~'n]
+                 (let [~'r (loop [~'x ~'x ~'n ~'n] ~(body 'recur j k))]
+                   (case (int ~'n) -4 :a -3 :b -2 :c -1 :d 2 (recur ~'x 1) ~'r))))
+   'arities (fn [nm j k]
+              `(defn ~nm [~'x ~'n]
+                 (let [~'f (fn ([~'x ~'n] ~(body 'recur j k)) ([~'x ~'n ~'z] ~(body 'recur j k 'z)))]
+                   [(~'f ~'x ~'n) (~'f ~'x ~'n :z)])))
+   ;; (analyzed, not called: a fn of rest arguments made at run time answers an ArityException, with or without a recur)
+   'rest-args (fn [nm j k] `(defn ~(vary-meta nm assoc :place :analyzed) [~'x ~'n & ~'more] ~(body 'recur j k 'more)))
+   ;; the recur after j + k statements
+   'statements (fn [nm j k]
+                 `(defn ~nm [~'x ~'n]
+                    ~@(for [i (range (+ j k))] `(when (= ~i ~'x) (vector ~'n)))
+                    (if (pos? ~'n) (recur (+ ~'x ~j) (dec ~'n)) [:end ~'x ~'n])))
+   'longs (fn [nm j k] `(defn ~nm [~(with-meta 'x {:tag 'long}) ~(with-meta 'n {:tag 'long})] ~(body 'recur j k)))
+   'reified (fn [nm j k] `(defn ~nm [~'x ~'n] (stop (reify Stop (~'stop [~'_ ~'x ~'n] ~(body 'recur j k))) ~'x ~'n)))
+   'typed (fn [nm j k]
+            (let [t (symbol (str "T" nm))]
+              `(do (deftype ~t [] Stop (~'stop [~'_ ~'x ~'n] ~(body 'recur j k)))
+                   (defn ~nm [~'x ~'n] (stop (new ~t) ~'x ~'n)))))})
+
+(defmacro places []
+  `(do ~@(for [[s f] (sort-by key shapes), k (range 1 8), j (range 1 (inc k))]
+           (f (with-meta (symbol (str s "-" j "-of-" k)) {:place true}) j k))))
+
+(places)

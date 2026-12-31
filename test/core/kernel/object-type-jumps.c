@@ -1,6 +1,6 @@
 /* A ferry whose hold is measured in a type's name: what stands in the size of a cast's, a compound literal's or a va_arg's variably modified type may leave
    the function, the loop or the block, read a volatile object or write an array's element, and C does it there, an element's size before its array's and both before
-   the operand (doc/core/SPEC.md §15.72). Judged against gcc's object of this file, linked with object-type-jumps.main.c. Arbace's own, EPL-1.0. */
+   the operand (doc/core/SPEC.md §15.72). Judged against gcc's object of this file, linked with object-type-jumps.main.c. Arbace's own. */
 /* c2r-mutant: type-jumps */
 /* (a volatile read whose value nothing asks for shows in no number: `tide` is named once in each of two functions, however an object reaches it) */
 /* c2r-relocs: tide */

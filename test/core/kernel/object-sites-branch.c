@@ -1,7 +1,7 @@
 /* A number that a condition over the call fixes (doc/core/SPEC.md §15.55): on the path past `n == 4`, `n != 4` that returned, `case 4:`, or `n` that is 0, gcc takes the
    number for the running program's own and makes the assertion's call (15.2, -O1 and -O2); c2r took its __builtin_constant_p for 0 there and dropped
    the call without a word. Refused by name. In `two`, `falls` and `asked` gcc makes none, nor does c2r keep one; a write on another path (`e11`) changes nothing.
-   `e8` and `e9` are refused too, though gcc makes no call there: c2r has to show that without gcc's object ("0 only where it is shown"), and does not where a condition named the number on one of two ways that have met since. Arbace's own, EPL-1.0. */
+   `e8` and `e9` are refused too, though gcc makes no call there: c2r has to show that without gcc's object ("0 only where it is shown"), and does not where a condition named the number on one of two ways that have met since. Arbace's own. */
 /* c2r-refused: e1: an assertion c2r cannot decide: the call of past under a condition that asks __builtin_constant_p, where gcc inlines after */
 /* c2r-refused: e2: an assertion c2r cannot decide: the call of past under a condition that asks __builtin_constant_p, where gcc inlines past_it */
 /* c2r-refused: e3: an assertion c2r cannot decide: the call of past under a condition that asks __builtin_constant_p, where gcc inlines in_case */

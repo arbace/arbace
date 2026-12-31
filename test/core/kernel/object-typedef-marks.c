@@ -1,7 +1,7 @@
 /* What a typedef's type says besides its kind (doc/core/SPEC.md §15.60): the alignment it lowers, so an access through a pointer to it stands at
    any address (§15.20), and its const, so nothing writes the object by any of its names (§15.52). The typedef's name stood around the type, and
    neither was seen: a plain access of an address that is not aligned, which Rust leaves undefined. Judged by core-kernel c2r-objects-judge
-   against gcc's object of this file, linked with object-typedef-marks.main.c. Arbace's own, EPL-1.0. */
+   against gcc's object of this file, linked with object-typedef-marks.main.c. Arbace's own. */
 /* c2r-text: pub extern "C" fn sum() */
 /* c2r-text: (*(p as *const c2r_rt::Unaligned<i32>)).0 */
 /* c2r-text: (*(p as *mut c2r_rt::Unaligned<i64>)).0 = v */

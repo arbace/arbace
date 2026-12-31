@@ -1,4 +1,4 @@
-/* Beside object-sites-either.c. Arbace's own, EPL-1.0. */
+/* Beside object-sites-either.c. Arbace's own. */
 #include <stdio.h>
 #include <string.h>
 typedef unsigned long size;

@@ -1,6 +1,6 @@
 /* What gcc knows of a number it doesn't know (doc/core/SPEC.md §15.55): `n | -1`, `(n & 7) < 8`, `(unsigned char)n < 256` have one answer whatever n is, so gcc makes the
    assertion's call (15.2, -O1 and -O2), through a local and a second function too (`handed`). c2r took their
-   __builtin_constant_p for 0 and dropped the call without a word. Refused by name. Of the others gcc has no number. (`n & 0` and `n * 0`: object-const-p-scalar.c.) Arbace's own, EPL-1.0. */
+   __builtin_constant_p for 0 and dropped the call without a word. Refused by name. Of the others gcc has no number. (`n & 0` and `n * 0`: object-const-p-scalar.c.) Arbace's own. */
 /* c2r-refused: e3: an assertion c2r cannot decide: the call of past under a condition that asks __builtin_constant_p, where gcc inlines every */
 /* c2r-refused: e4: an assertion c2r cannot decide: the call of past under a condition that asks __builtin_constant_p, where gcc inlines left */
 /* c2r-refused: e6: an assertion c2r cannot decide: the call of past under a condition that asks __builtin_constant_p, where gcc inlines sign */

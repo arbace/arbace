@@ -1,4 +1,4 @@
-/* A shared object of one piece without versions, names in front of it or an index of its frames; its tables stand before its code. Our own, for gld-check (EPL-1.0). */
+/* A shared object of one piece without versions, names in front of it or an index of its frames; its tables stand before its code. Our own, for gld-check. */
 PHDRS
 {
   whole PT_LOAD FILEHDR PHDRS FLAGS(5);

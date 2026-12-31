@@ -1,5 +1,5 @@
 /* An assembler's macro whose parameters each stand alone (doc/core/SPEC.md §15.40): every name it writes is spelled in its call, so the
-   text is cut, and what the call names is kept. Arbace's own, EPL-1.0. */
+   text is cut, and what the call names is kept. Arbace's own. */
 /* c2r-reached: 4 */
 static int unneeded(int x) { return x - 1; }
 int step(int x);

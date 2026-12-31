@@ -1,4 +1,4 @@
-/* An answer that a local is given piece by piece (doc/core/SPEC.md §15.55): a ferryman has a bell for a boat whose load is known. `board` adds the answer to what it has, `bell |= KNOWN (sacks)`; gcc 15.2 keeps the call (-O1, -O2, -Os). In `wait` a local is added to that no question goes into, beside a load that nobody knows: the call goes. The mutant: an addition is no question's. Arbace's own, EPL-1.0. */
+/* An answer that a local is given piece by piece (doc/core/SPEC.md §15.55): a ferryman has a bell for a boat whose load is known. `board` adds the answer to what it has, `bell |= KNOWN (sacks)`; gcc 15.2 keeps the call (-O1, -O2, -Os). In `wait` a local is added to that no question goes into, beside a load that nobody knows: the call goes. The mutant: an addition is no question's. Arbace's own. */
 /* c2r-flags: -O2 -fno-strict-overflow */
 /* c2r-refused: board: an assertion c2r cannot decide */
 /* c2r-printed: wait */

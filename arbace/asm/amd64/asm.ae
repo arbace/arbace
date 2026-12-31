@@ -26,35 +26,90 @@
     (.start t)
     (delay (let [[v e] @p] (if e (throw e) v)))))
 
-(defn- section-reads
-  "The table's text s cut into pieces read each by a thread, a vector a section, in the
-  file's order: [[KEY MAP? [DELAY-OF-ITS-ITEMS ...]] ...], nil when s is not laid
+(defn- sections
+  "Where the sections of the table's text s are, in the file's order: [[KEY MAP? FROM TO] ...], nil when s is not laid
   out as arbace.asm.amd64.gen writes it (a section's key on its line, its bracket on the next, an entry a line indented by
-  two, its closing bracket indented by one). A section's lines go in pieces of about half a MiB, each read as one vector."
+  two, its closing bracket indented by one) or holds a `#`, which no entry has: a text to be read whole."
   [^String s]
-  (let [head (re-matcher #"\n[{ ](:[a-z-]+)\n ([\[{])\n" s)
-        size 524288]
-    (loop [out [] at 0]
-      (if (.find head (int at))
-        (let [map? (= "{" (.group head 2)) from (dec (.end head))
-              to (.indexOf s (if map? "\n }" "\n ]") from)]
-          (when-not (neg? to)
-            (recur (conj out [(keyword (subs (.group head 1) 1)) map?
-                              (loop [a from fs []]
-                                (if (>= a to) fs
-                                    (let [b (.indexOf s "\n  " (int (min to (+ a size)))) b (if (or (neg? b) (> b to)) to b)]
-                                      (recur (long b) (conj fs (in-thread (fn [] (read-string (str "[" (subs s a b) "\n]")))))))))])
-                   (long to))))
-        (when (and (seq out) (re-matches #"\s*[}\]]\}\s*" (subs s at))) out)))))
+  (when (neg? (.indexOf s "#"))
+    (let [head (re-matcher #"\n[{ ](:[a-z-]+)\n ([\[{])\n" s)]
+      (loop [out [] at 0]
+        (if (.find head (int at))
+          (let [map? (= "{" (.group head 2)) from (dec (.end head))
+                to (.indexOf s (if map? "\n }" "\n ]") from)]
+            (when-not (neg? to)
+              (recur (conj out [(keyword (subs (.group head 1) 1)) map? from to]) (long to))))
+          (when (and (seq out) (re-matches #"\s*[}\]]\}\s*" (subs s at))) out))))))
+
+(defn- whole-section
+  "A section's items, its lines read in pieces of about half a MiB, each by a thread: a map or a vector."
+  [^String s path map? ^long from ^long to]
+  (let [fs (loop [a from fs []]
+             (if (>= a to) fs
+                 (let [b (.indexOf s "\n  " (int (min to (+ a 524288)))) b (if (or (neg? b) (> b to)) to b)]
+                   (recur (long b) (conj fs (in-thread (fn [] (df/guarded path s #(read-string (str "[" (subs s a b) "\n]"))))))))))]
+    (if map? (into {} (for [f fs p (partition 2 @f)] (vec p))) (into [] (mapcat deref) fs))))
+
+(defn- places
+  "{KEY WHERE} of the section of s between from and to: an entry's first text is its KEY, WHERE the place of the line its entries begin at (they stand together), or a list of such places;
+  nil when a line is not laid out so. Nothing is read."
+  ^java.util.HashMap [^String s ^long from ^long to]
+  (let [m (java.util.HashMap.)]
+    (loop [a from was nil]
+      (if (>= a to) m
+          (let [q (+ a 3) k (if (.startsWith s "\n  \"" (int a)) (+ q 1) (when (.startsWith s "\n  [\"" (int a)) (+ q 2)))]
+            (when k
+              (let [k (long k) e (.indexOf s "\"" (int k)) key (when (pos? e) (subs s k e)) b (.indexOf s "\n" (int k)) b (if (or (neg? b) (> b to)) to b)]
+                (when (and key (< e b) (neg? (.indexOf ^String key "\\")))
+                  (when-not (= key was) (let [o (.get m key)] (.put m key (cond (nil? o) a (vector? o) (conj o a) :else [o a]))))
+                  (recur (long b) key)))))))))
+
+(defn- kept-rows
+  "A section of the table's text as a map of its entries by their first text, each read when it is first asked for: a unit asks for some two hundred of the table's 66,000, and reading all of
+  them took it 1.6 s and four and a half of processor. Read whole when it is gone through."
+  [^String s path map? ^long from ^long to whole]
+  (when-let [at (places s from to)]
+    (let [kept (java.util.concurrent.ConcurrentHashMap.)
+          lines (fn [^long a k] ; the entries of k from the line at a on
+                  (let [head (str (if map? "\n  \"" "\n  [\"") k "\"")]
+                    (loop [b a] (if (and (< b to) (.startsWith s head (int b))) (let [n (.indexOf s "\n" (int (inc b)))] (recur (if (or (neg? n) (> n to)) to (long n)))) (subs s a b)))))
+          look (fn [k none]
+                 (if-some [v (when k (.get kept k))] v
+                   (if-let [w (when k (.get at k))]
+                     (let [rows (df/guarded path s #(read-string (str "[" (apply str (map (fn [a] (lines a k)) (if (vector? w) w [w]))) "\n]")))
+                           v (if map? (peek rows) rows)]
+                       (when (some? v) (.put kept k v))
+                       v)
+                     none)))]
+      (reify
+        arbace.lang.ILookup (valAt [_ k] (look k nil)) (valAt [_ k none] (look k none))
+        arbace.lang.IFn (invoke [_ k] (look k nil)) (invoke [_ k none] (look k none))
+        arbace.lang.Counted (count [_] (.size at))
+        arbace.lang.Seqable (seq [_] (seq @whole))))))
+
+(defn over
+  "The entries of the map `more` over those of the table's section `rows`."
+  [rows more]
+  (if (map? rows) (merge rows more)
+      (reify
+        arbace.lang.ILookup (valAt [_ k] (get more k (get rows k))) (valAt [_ k none] (get more k (get rows k none)))
+        arbace.lang.IFn (invoke [_ k] (get more k (get rows k))) (invoke [_ k none] (get more k (get rows k none)))
+        arbace.lang.Seqable (seq [_] (seq (into (into {} rows) more))))))
 
 (defn- read-table
-  "The table's map: its sections' pieces read side by side (45000 rows of 16 MB: the reader's 5 s are most of a small
-  program's emission, CR12-P75), or the text read whole when it is laid out otherwise."
+  "The table's map. Of a text laid out as arbace.asm.amd64.gen writes it the instructions and the matchables are read when they are asked for (kept-rows), their :by-mn and :by-mn-intel
+  among them, the small sections at once; any other text is read whole."
   [^String s ^String path]
-  (if-let [ss (section-reads s)]
-    (into {} (for [[k map? fs] ss]
-               [k (if map? (into {} (for [f fs p (partition 2 @f)] (vec p))) (into [] (mapcat deref) fs))]))
-    (df/read-text s path)))
+  (let [ss (sections s)
+        t (when ss (reduce (fn [t [k map? from to]]
+                             (let [whole (delay (whole-section s path map? from to)) by (when-let [n ({:insns :insns :match :by-mn :match-intel :by-mn-intel} k)] [n (kept-rows s path map? from to whole)])]
+                               (cond (nil? by) (assoc t k @whole)
+                                     (nil? (second by)) (reduced nil)
+                                     map? (assoc t k (second by))
+                                     :else (assoc t (first by) (second by) k (reify arbace.lang.Seqable (seq [_] (seq @whole)))))))
+                           {} ss))]
+    (or t (let [t (df/read-text s path) by (fn [es] (reduce (fn [m e] (update m (first e) (fnil conj []) e)) {} es))]
+            (if (map? t) (assoc t :by-mn (by (:match t)) :by-mn-intel (by (:match-intel t))) t)))))
 
 (defn- load-table [^String path]
   ;; (reader-guard-1224: read with *read-eval* false, a cut or empty table refused by its file's name, arbace.datafile; one the
@@ -66,11 +121,7 @@
                            [k (cond (vector? v) (if (.startsWith ^String k "reg:") (set v) v) :else v)]))
         regs (:regs t)
         by-asm (into {} (for [[n [a _]] regs] [(str/lower-case a) n]))]
-    (assoc t
-           :classes classes
-           :by-mn (reduce (fn [m e] (update m (first e) (fnil conj []) e)) {} (:match t))
-           :by-mn-intel (reduce (fn [m e] (update m (first e) (fnil conj []) e)) {} (:match-intel t))
-           :by-asm by-asm)))
+    (assoc t :classes classes :by-asm by-asm)))
 
 (def ^:private tables (atom {}))
 

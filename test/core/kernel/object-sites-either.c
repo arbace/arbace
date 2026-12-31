@@ -1,6 +1,6 @@
 /* An assertion over __builtin_object_size of a pointer that is one of several: null or a local's address, one of two objects, by an `if`, a `?:` or an argument that is either, or of one block that two ways ask for; of a part of what a member points to, `&p->m->n` (doc/core/SPEC.md §15.83).
    Which number gcc has of them hangs on its passes, the largest, the unknown where null is among them, or one way's alone: where all answer the assertion alike it is decided.
-   A joiner's yard, the task this file's own: `foot` gives the last byte of a ladder of so many rungs that is leant against a piece of wood, and asks whether the wood is that long; a ladder counted while the program runs stands on the end of a wood that is too short for it. Judged with object-sites-either.main.c, against gcc's object. Arbace's own, EPL-1.0. */
+   A joiner's yard, the task this file's own: `foot` gives the last byte of a ladder of so many rungs that is leant against a piece of wood, and asks whether the wood is that long; a ladder counted while the program runs stands on the end of a wood that is too short for it. Judged with object-sites-either.main.c, against gcc's object. Arbace's own. */
 /* c2r-mutant: os-either */
 /* c2r-mutant: os-arrow */
 /* c2r-mutant: os-back */

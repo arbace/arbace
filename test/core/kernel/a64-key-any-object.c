@@ -1,6 +1,6 @@
 /* An address in an asm statement's `"i"` operand that is known only when gcc has worked out an index: an always_inline function asks `__builtin_constant_p` of it, and the arm for a known one leaves a row in a section of its own, with the place and the address of a member of that very element. gcc 15.2 for aarch64 at `-O2 -fno-pie` leaves two rows here, for `bells[3]` of the literal and `bells[5]` of the local that is written twice, and takes the plain arm in the two others; `by_the_book` has no symbol, as it is taken whole into its one caller. Without `-fno-pie` or `-fno-pic` that gcc refuses the text ("impossible constraint"), since it builds position-independent code by default and an address is no constant there.
    The bells of a tower: whoever pulls a rope whose number is known beforehand has it painted on the wall, once and for all; any other pull is written on the slate as it happens. Both say which bell's rope was pulled.
-   gcc's object is asked (doc/core/SPEC.md §15.34, item 8): who pulls a rope whose number gcc has stays in C, and so does one whom the object doesn't name. Arbace's own, EPL-1.0. */
+   gcc's object is asked (doc/core/SPEC.md §15.34, item 8): who pulls a rope whose number gcc has stays in C, and so does one whom the object doesn't name. Arbace's own. */
 /* c2r-flags: -O2 -fno-pie */
 /* c2r-gcc-object: a64-key-any-object.o */
 /* c2r-left: strike_vespers gcc's object has a row of bells there */

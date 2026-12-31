@@ -2,7 +2,7 @@
    symbol; undefined, an extern item with its `link_name`; and a function `__c2r_weak_hook` beside a weak hook, whose body's symbol
    it was (now hook.c2r_weak, no C name). hooked calls the weak hook: in the unit as a crate of its own (pN.tu.rs) by its symbol,
    which another unit's strong definition takes, never the body's item (the symbols judge). Controls names-extern, names-export
-   and weak-own. Arbace's own, EPL-1.0. */
+   and weak-own. Arbace's own. */
 int self = 3, self_ = 4;
 int crate(int x) { return x + self * 10 + self_; }
 int crate_(int Some) { return Some + 1; }

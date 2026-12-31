@@ -1,7 +1,7 @@
 /* What an item left out still says of a kept one (doc/core/SPEC.md §15.40; arbace.kernel.c2r.reach): a block's function without `extern`,
    whose attributes gcc merges into the one symbol; a struct's member by typeof, which names an anonymous record; a tag declared first in
    a parenthesis that is no parameter list, or after a parameter list of a kept item; a name after an immediate's `$`. Its harness prints
-   what the kept ones do. Arbace's own, EPL-1.0. */
+   what the kept ones do. Arbace's own. */
 /* c2r-reached: 16 */
 /* c2r-text: #[unsafe(link_section = ".text.merged")] */
 /* c2r-text: struct c2r_tag_wraps__m */

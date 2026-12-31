@@ -1,5 +1,5 @@
 /* A function that calls itself with a larger number, too large at the second call (doc/core/SPEC.md §15.55): gcc inlines the function into itself, and
-   keeps the call (15.2, -O1 and -O2; the result goes on to `more`, or the function would be a loop to gcc, and the call gone). c2r refuses it by name. Arbace's own, EPL-1.0. */
+   keeps the call (15.2, -O1 and -O2; the result goes on to `more`, or the function would be a loop to gcc, and the call gone). c2r refuses it by name. Arbace's own. */
 /* c2r-refused: an assertion that may fail where gcc inlines rises, rises, fits: the call of too_large */
 /* c2r-no-undef: too_large */
 /* c2r-gcc-refuses: call to 'too_large' declared with attribute error: larger than its place */

@@ -2,7 +2,7 @@
    store, else the unknown (after a condition, a call, another structure's store). An assertion that every size the function puts there and the unknown answer alike is decided (doc/core/SPEC.md §15.83). A hive gets an empty tray for a full one, whose honey is weighed.
    Judged with object-sites-stored.main.c, against gcc's object; object-sites-stored-*.c are the ones that are refused.
   
-   `asked_emptied` is left to C: gcc 15.2 has no number there either, but without its object c2r has to show that ("0 only where it is shown"), and does not for a size read back from a member after a store and a call, asked together with the length. `emptied` and the others are printed. Arbace's own, EPL-1.0. */
+   `asked_emptied` is left to C: gcc 15.2 has no number there either, but without its object c2r has to show that ("0 only where it is shown"), and does not for a size read back from a member after a store and a call, asked together with the length. `emptied` and the others are printed. Arbace's own. */
 /* c2r-switch: C2R_LEAVE */
 /* c2r-refused: an assertion c2r cannot decide */
 /* c2r-left: asked_emptied */

@@ -198,13 +198,17 @@
       (try (with-open [o (java.io.FileWriter. at true)] (.write o (str (format "%.1f" (double seconds)) "\t" file "\n")))
            (catch java.io.IOException e (when (compare-and-set! said false true) (say (str "the times aren't kept, which only order the next run: " (ex-message e)))))))))
 
+(def ^:private objects-kept "Held while a line is written to OUT/.kernel-build.kept." (Object.))
+
 (defn step
   "What does the one command P in TO: [WHO F], or nil when none of ours does. OPTS: :objects, :host, delayed, the C headers' host, :build-id, :xz a function that packs bytes, :src; of the kernel's
   last link: :no-debug?, its debugging sections left out, :assembler a function that gives the command of a unit in the assembler's language. :own-as?: of a C unit the compiler writes the
   assembler's text alone, which is ours to assemble; :own-cc?: one with no object in :objects is compiled by our back end (arbace.kernel.native.unit), but for one of -m32, with what :cc-with (`asked-of`) says of it; :env the shell's. :programs [DIR CI MAKE]: the programs the build makes for itself, as DIR has them (NAME.nodes, bin/lib/kernel-hostprog), run by CI; MAKE, or nil: a function that makes the NODES of a command."
   [{:keys [^String to objects host build-id src xz no-debug? assembler compiler own-as? own-cc? cc-with env programs program?] :as opts} ^String p]
   (let [nodes-of (fn [out] (str (first programs) "/" (if (nth programs 2) (str/replace out "/" "__") (last (str/split out #"/"))) ".nodes")) ; (made here, two of one name in two directories are two)
-        ours-of (fn [out ws kind] ((requiring-resolve 'arbace.kernel.native.unit/object) @host to ws kind (:own (when cc-with (cc-with out)))))
+        ;; (a unit the store of objects had, ARBACE_UNIT_STORE, is told in OUT/.kernel-build.kept)
+        ours-of (fn [out ws kind] (let [r ((requiring-resolve 'arbace.kernel.native.unit/object) @host to ws kind (:own (when cc-with (cc-with out))))]
+                                    (when (:kept r) (locking objects-kept (with-open [w (java.io.FileWriter. (str to "/.kernel-build.kept") true)] (.write w (str out "\n"))))) r))
         at #(if (str/starts-with? % "/") % (str to "/" %)) ws (delay (gccas/words p)) none (fn [f] (fn [] (f) nil))
         [_ prog] (re-find #"^(\S+)" p) inner (when-let [[_ a t] (re-matches #"(.*\S)\s*>\s*(\S+)" p)] [a (at t)])
         [kind & of] (whole p) tree (delay (let [[x & more] (:list (shell/parsed p))] (when-not more x)))
@@ -633,7 +637,10 @@
                             (println (str "NOT COMPILED BY OURS though --own-cc was asked: " (count ts) " C unit(s), gcc's objects copied from --given: " (str/join " " ts))))
                           (doseq [[t why] @refused] (println (str "refused by ours: " t ": " why))) (doseq [[t why] @untyped] (println (str "without types: " t ": " why))) (when (seq there) (println (format "%5d  %s" (count there) (if made "there from the run begun before: given to it, or the configuration's" "the configuration's, by its own program"))))
                           (when-not walked? (println (format "%5d  given: make wrote them, taken from the recorded build" (count given)))) 0))))
-              (catch arbace.lang.ExceptionInfo e (println (str "kernel-build: " (ex-message e))) 1))]
+              (catch arbace.lang.ExceptionInfo e (println (str "kernel-build: " (ex-message e))) 1))
+        ;; (a wrong entry the check of the store found is an end of its own, whatever became of the unit)
+        end (try (when-let [s (some-> (find-ns 'arbace.kernel.native.unit) (ns-resolve 'told) (apply []))] (println (str "units' store: " s))) end
+                 (catch arbace.lang.ExceptionInfo e (println (str "kernel-build: " (ex-message e))) 1))]
     ;; what this run started, a line a program: how often, its digest, its path
     (when-let [a @recorded/only]
       (with-open [w (java.io.FileWriter. (str to "/.kernel-build.started") true)]

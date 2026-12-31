@@ -3,7 +3,7 @@
    assignment and its value, comparisons, casts to a pointer, an integer and another function's type, a statement expression,
    a return, arguments (fixed, variadic, through a pointer), && || ! and if on one, a switch and a loop. Alone, `Some(inc)` is of
    the function's own type, which rustc refuses beside another (E0308), and which through `...` has no size: garbage at va_arg,
-   nothing refused. doc/core/SPEC.md §15.28 (c2r-left-2-1223); control fn-bare. Arbace's own, EPL-1.0.
+   nothing refused. doc/core/SPEC.md §15.28 (c2r-left-2-1223); control fn-bare. Arbace's own.
    c2r-run: equal */
 #include <stdarg.h>
 #include <stdint.h>

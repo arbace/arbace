@@ -1,6 +1,6 @@
 /* An assertion of a function reached through a pointer gcc may know (doc/core/SPEC.md §15.55): a constant table's element, which gcc 15.2
    follows; its relatives, not measured: a structure's member, one of two, a function's result, a parameter's. c2r refuses by name each function
-   that calls so with a number too large. The mutant drops the assertion, as c2r did. Arbace's own, EPL-1.0. */
+   that calls so with a number too large. The mutant drops the assertion, as c2r did. Arbace's own. */
 /* c2r-refused: an assertion that may fail where gcc inlines fits through a pointer: the call of too_large */
 /* c2r-no-undef: too_large */
 /* c2r-mutant: sites-pointer */

@@ -1,5 +1,5 @@
 /* A name the assembler's own macro builds of its parameter (doc/core/SPEC.md §15.40) is spelled nowhere in the text, so the text is read
-   whole. A macro whose parameters each stand alone builds none (object-reach-param.c). Arbace's own, EPL-1.0. */
+   whole. A macro whose parameters each stand alone builds none (object-reach-param.c). Arbace's own. */
 /* c2r-whole: a name an assembler's macro builds */
 /* c2r-mutant: reach-paste */
 static int unneeded(int x) { return x - 1; }

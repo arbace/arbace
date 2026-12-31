@@ -3,7 +3,7 @@
    The proof: where the 0 would bring every run of the function to a call of a function the unit only declares, and gcc's object has a way from its entry to a return that passes no such call, the object proves the 1, and c2r is to say it: `evening`, `trim`,
    `bells`, `alone`, whose local is a null pointer, and `watch`, whose two copies both show the way. In all others the answer stays 0: the local is written again or lent, or the way would be there with the 0 too, or may pass the call by a pointer or through another function, or the
    question stands in a loop, or, in `relieve`, one of the two copies shows no way, so that nothing says what gcc answered in it, and c2r's text is one for both. A lighthouse keeper, who is woken or not. The task is this file's own; written from the idea alone. As object-once-set.c;
-   a64-once-set.o is gcc 15.2's object of this very text with these options, its sums beside it. Arbace's own, EPL-1.0. */
+   a64-once-set.o is gcc 15.2's object of this very text with these options, its sums beside it. Arbace's own. */
 /* c2r-flags: -O2 */
 /* c2r-gcc-object: a64-once-set.o */
 /* c2r-text: fog.wrapping_sub(70) */

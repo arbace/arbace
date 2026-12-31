@@ -1,6 +1,6 @@
 /* A value enters an enumeration over bool as v != 0 while the program runs (enum-bool-1224; test/c/run/enum-bool.c has every other place). No object here has
    an initializer that converts one: there c2r holds its number beside the checker's (SPEC §15.39, rule 8), and the fault enum-byte, the value cut to its byte,
-   would be refused before anything ran. Arbace's own, EPL-1.0. */
+   would be refused before anything ran. Arbace's own. */
 #include <stdio.h>
 enum lamp : _Bool { OFF, ON };
 struct room { enum lamp lamp; enum lamp hall : 1; unsigned chairs : 3; };

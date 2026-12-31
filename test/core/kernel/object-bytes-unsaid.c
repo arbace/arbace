@@ -1,6 +1,6 @@
 /* A size behind a parameter that a call gives and the function asked can't be handed: one of external linkage, or one whose address is taken, which gcc 15.2 inlines all the same and has the 16 bytes at
    that call, less the steps that the running program makes. c2r's one text of it has the unknown there and says so: a row `lost` (doc/core/SPEC.md §15.83). `ask_none` is called with what nobody has a size
-   of, and none is said to be lost. Judged with object-bytes-unsaid.main.c; the harness prints no size that differs. Arbace's own, EPL-1.0. */
+   of, and none is said to be lost. Judged with object-bytes-unsaid.main.c; the harness prints no size that differs. Arbace's own. */
 /* c2r-flags: -O2 -fstrict-flex-arrays=3 */
 /* c2r-lost: ask_open ask_taken ask_far */
 /* c2r-mutant: os-lost-calls */

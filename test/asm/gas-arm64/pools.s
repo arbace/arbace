@@ -1,5 +1,5 @@
 // The constants of `ldr REGISTER, =VALUE`: a pool a size, the small ones first; no constant is made by a move; an equal one is taken again; what
-// no .ltorg wrote comes at the end, the pool made last first, its section's others with it. Arbace's own, EPL-1.0.
+// no .ltorg wrote comes at the end, the pool made last first, its section's others with it. Arbace's own.
 	ldr x0, =1
 	ldr w1, =0x12345678
 	ldr x2, =there + 4

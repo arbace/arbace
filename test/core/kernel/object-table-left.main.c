@@ -1,4 +1,4 @@
-/* object-table-left.c's harness: each answer and the slips after it. Arbace's own, EPL-1.0. */
+/* object-table-left.c's harness: each answer and the slips after it. Arbace's own. */
 #include <stdio.h>
 extern int slips;
 struct gear;

@@ -1,7 +1,7 @@
 /* Compound literals of static storage in a function (C23's `(static T){..}`), beside c-static-literal.c's: two in one function
    beside a block static (the review of c2r-left-3's probe, rv3-cl.c: gcc 6 7 8), one holding pointers to others, the same address
    at every call, an array's too, and an automatic one beside them, new each time (doc/core/SPEC.md §15.26). gcc and ci:
-   6 7 8 / 21303 31506 / 1 1 1 / 2 / 223 226 246 / 6 6 / 2 3. Control static-literal-auto (both raisers). Arbace's own, EPL-1.0. */
+   6 7 8 / 21303 31506 / 1 1 1 / 2 / 223 226 246 / 6 6 / 2 3. Control static-literal-auto (both raisers). Arbace's own. */
 #include <stdio.h>
 struct n { int v; int *p; struct n *next; };
 /* two literals in one function beside a block static (rv3-cl.c): gcc 6 7 8 */

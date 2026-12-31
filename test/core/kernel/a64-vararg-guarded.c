@@ -1,5 +1,5 @@
 /* Functions of variable arguments and the guard on the stack, for aarch64 with `-fstack-protector-strong -mstack-protector-guard=sysreg -mstack-protector-guard-reg=tpidr_el0 -mstack-protector-guard-offset=24`: the guard is the word 24 bytes behind what tpidr_el0 points to. `rounds` has no array, but its list's address goes to the harness, and that's enough for a guard, which lies directly behind the list's 32 bytes. `yard` and `office` do the same and are let off, one by no_stack_protector, the other by optimize("no-stack-protector"); `gate` never starts its list, so it has none either. Each notes its way back.
-   A night watchman's walk: doors are counted. Judged with a64-vararg-guarded.main.c. Compiled without -ffreestanding: with it Alpine's gcc turns the guard off by itself. Arbace's own, EPL-1.0. */
+   A night watchman's walk: doors are counted. Judged with a64-vararg-guarded.main.c. Compiled without -ffreestanding: with it Alpine's gcc turns the guard off by itself. Arbace's own. */
 /* c2r-flags: -fstack-protector-strong -mstack-protector-guard=sysreg -mstack-protector-guard-reg=tpidr_el0 -mstack-protector-guard-offset=24 */
 /* c2r-gcc-hosted */
 /* c2r-text: "stp x29, x30, [sp, -128]!", "mov x29, sp" */

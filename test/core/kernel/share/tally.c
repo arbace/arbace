@@ -1,4 +1,4 @@
-/* The header read under a macro of this unit's: struct lanes and lanes_sum are another structure and another function. Arbace's own, EPL-1.0. */
+/* The header read under a macro of this unit's: struct lanes and lanes_sum are another structure and another function. Arbace's own. */
 #define LANES 8
 #include "shelf.h"
 long tally(const struct lanes *l, struct shelf *s)

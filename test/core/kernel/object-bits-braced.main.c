@@ -1,4 +1,4 @@
-/* object-bits-braced.c's harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-bits-braced.c's harness (core-kernel c2r-objects-judge). Arbace's own. */
 extern int printf(const char *, ...);
 struct bits { unsigned a : 3, b : 5; int c; };
 extern struct bits first;

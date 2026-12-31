@@ -1,5 +1,5 @@
 /* object-low-bits.c's harness: it calls every function with a straight address and with crooked ones, all in one floor that begins at a multiple of 64, and prints a line a call: the function's name, how many bytes beside the line the address was, what the foreman was told ("nothing" if he wasn't called) and what the call gave or left behind. The last line is lift_a_stone's too: what its calls did beside.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 int printf(const char *, ...);
 void *memcpy(void *, const void *, unsigned long);
 void *memset(void *, int, unsigned long);

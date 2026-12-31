@@ -1,5 +1,5 @@
 /* object-refused-typedef-size.c's harness: c2r refuses that file by name, so this runs for its mutant alone (core-kernel c2r-objects-judge).
-   The size stands in a page nobody may read: its read is a fault, counted, after which the page is readable. Arbace's own, EPL-1.0. */
+   The size stands in a page nobody may read: its read is a fault, counted, after which the page is readable. Arbace's own. */
 #include <signal.h>
 #include <stdio.h>
 #include <sys/mman.h>

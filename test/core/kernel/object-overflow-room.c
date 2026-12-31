@@ -1,6 +1,6 @@
 /* A tally in a cell that is as wide as the builtin's name says, handed over by a pointer to another type: to the other sign, to void, to a part of the cell. gcc declares
    the overflow builtins that name a type with a prototype, so the pointer becomes one to that type, the whole cell is written, and whether the result fits is asked of
-   that type, not of the pointer's (doc/core/SPEC.md §15.3). Judged against gcc's object of this file, linked with object-overflow-room.main.c. Arbace's own, EPL-1.0. */
+   that type, not of the pointer's (doc/core/SPEC.md §15.3). Judged against gcc's object of this file, linked with object-overflow-room.main.c. Arbace's own. */
 /* c2r-mutant: overflow-room */
 /* c2r-text: *mut u64 */
 #pragma GCC diagnostic warning "-Wincompatible-pointer-types" /* the part's: an error unless asked otherwise */

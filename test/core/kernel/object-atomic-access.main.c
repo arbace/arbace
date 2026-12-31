@@ -1,4 +1,4 @@
-/* object-atomic-access.c's harness. Arbace's own, EPL-1.0. */
+/* object-atomic-access.c's harness. Arbace's own. */
 int printf(const char *, ...);
 typedef struct { int from, to; } Span;
 struct shelf { char row; _Atomic unsigned full; };

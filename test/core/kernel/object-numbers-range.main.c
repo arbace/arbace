@@ -1,4 +1,4 @@
-/* object-numbers-range.c's harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-numbers-range.c's harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 typedef unsigned long size;
 static int asked;

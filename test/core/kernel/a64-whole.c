@@ -1,5 +1,5 @@
 /* A structure or a union of 4 or 8 bytes as an operand of an asm statement, whole in one general register (doc/core/SPEC.md §15.70). A dyer's shop: what the statement writes must reach
-   every part of the object, and what it reads must be all of its bytes, those that no part has too. For aarch64; what is refused is in a64-whole-refused.c. Arbace's own, EPL-1.0. */
+   every part of the object, and what it reads must be all of its bytes, those that no part has too. For aarch64; what is refused is in a64-whole-refused.c. Arbace's own. */
 /* c2r-text: MaybeUninit<u32> */
 /* c2r-text: MaybeUninit<u64> */
 /* c2r-text: inout(reg) */

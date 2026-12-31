@@ -1,4 +1,4 @@
-# Which alignment counts where: the script's beside the inputs', for an address said, for the address a section is loaded at; and what is defined where a script asks. Our own, for gld-check (EPL-1.0).
+# Which alignment counts where: the script's beside the inputs', for an address said, for the address a section is loaded at; and what is defined where a script asks. Our own, for gld-check.
 	.globl _start, object_s
 	.text
 _start:	ret

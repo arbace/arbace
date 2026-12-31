@@ -1,5 +1,5 @@
 /* object-refused-pair.c's harness (core-kernel c2r-objects-judge): gcc takes the fixture, c2r refuses it; under the mutant the padding of what is handed over
-   shows the stack's old bytes, where gcc's copy has the source's, zero here. Arbace's own, EPL-1.0. */
+   shows the stack's old bytes, where gcc's copy has the source's, zero here. Arbace's own. */
 #include <stdio.h>
 #include <string.h>
 struct tail { __int128 v; long a; };

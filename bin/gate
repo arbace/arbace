@@ -2053,11 +2053,16 @@ built= build_failed=
 # the memory lanes (2026-12-20, the run before arbace-reaps-18-crops-v1): a build that needs none and is no :heavy one (no program host's:
 # cpp-runtime, cpp-ppref, pyi-aot-runtime) runs beside the others, admitted by its declared memory, on a runner of its own (build.bg),
 # which the checks that need it wait for (need_wait); serially it took its turn, cpp-runtime's three hours before any check
+# The ordinary gate (GATE_LANES=free, the essential memory lane; gate-speed-1231): these builds are left out here and start with the
+# essential checks, below, after the second plan (so no plan is made while one runs), each on a runner of its own: on 2026-12-31
+# cpp-ppref and pyi-aot-runtime, 27 minutes one after the other, had held back a hundred checks, four of which needed them
 bgb=() bgpid=
-if [ "${GATE_LANES:-}" = 1 ]; then
+case ${GATE_LANES:-} in 1|free)
   for n in "${order[@]}"; do
     [ "${kind[$n]}" = build ] && [ "${dec[$n]}" = build ] && [ "${needs[$n]}" = - ] && [ "${heavy[$n]}" != yes ] && bgb+=("$n")
-  done
+  done ;;
+esac
+if [ "${GATE_LANES:-}" = 1 ]; then
   if [ ${#bgb[@]} -gt 0 ]; then
     queue_write build.bg "${bgb[@]}"
     ( run_queue build.bg "${bgb[@]}" ) > "$logs/build.bg.log" 2>&1 &
@@ -2105,18 +2110,29 @@ fi
 
 # the essential checks, concurrently on the cached executables. The heavy ones (the whole-program
 # j2g runs, the suite's 12 processes) take the heavy lock each, one at a time (GT6: it replaces
-# bin/j2g's J2G_LOCK here), the light ones run beside them
+# bin/j2g's J2G_LOCK here), the light ones run beside them, and in the ordinary gate the builds left out above (bgb), whose
+# failure fails what needs them and the gate at its end: the other checks run on, and keep their passes
+# --- essential begin (test/gate/needs-wait-test.bash runs this block, and the builds', on fabricated steps)
 if [ -n "$serial" ]; then
   # the clean run: one after another in the table's order (§7)
   run_queue essential.serial $(names_of essential)
 else
   pids=()
   queue_chains essential
+  if [ -z "$bgpid" ]; then
+    for n in ${bgb[@]+"${bgb[@]}"}; do queue_write "build.$n" "$n"; done
+    [ ${#bgb[@]} -eq 0 ] || echo "   the builds beside the checks: ${bgb[*]}"
+    # (the memory lane's first: checks wait for them, and behind a big check that waits they would start only after it)
+    for n in ${bgb[@]+"${bgb[@]}"}; do ordix[$n]=0; done
+    for n in ${bgb[@]+"${bgb[@]}"}; do run_queue "build.$n" "$n" & pids+=($!); done
+  fi
   for c in $(chains_of essential); do run_chain essential "$c" & pids+=($!); done
   # (none, --steps naming no essential step: a bare wait would wait for the sampler, for ever)
   [ ${#pids[@]} -eq 0 ] || wait "${pids[@]}"
 fi
+if [ -z "$bgpid" ]; then for n in ${bgb[@]+"${bgb[@]}"}; do report "$n"; done; fi
 for n in $(names_of essential); do [ "${kind[$n]}" = build ] || report "$n"; done
+# --- essential end
 stall_report
 
 if [ -n "$full" ]; then

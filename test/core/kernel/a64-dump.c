@@ -2,7 +2,7 @@
    and in Rust; that a store of all of them takes theirs too is the statement's. In what order they go, by which of the stores and at what kind of address is nothing to it:
    a photograph from the top down in pairs, its lower half first, and a cupboard, even drawers first. The photograph's statement does two things that c2r allows one after the other, each by a rule of its own:
    it stores all the registers, and it reads the stack pointer into another one, whose last four bits, 0, go into the sum. One register fewer, and a word of the frame's in any other instruction, is
-   refused: a64-refused.c. Arbace's own, EPL-1.0. */
+   refused: a64-refused.c. Arbace's own. */
 /* c2r-printed: photograph cupboard */
 /* c2r-text: stp x30, x29, [{ */
 /* c2r-text: stur fp, [x11, #232] */

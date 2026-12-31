@@ -1,6 +1,6 @@
 /* kernel-survey-1-1226 (doc/core/SPEC.md §15.42): the address of an extern object whose structure is never completed in the unit: passed,
    compared, returned, kept in a static and in a table, reached by a block's own declaration, a part of a conditional.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-text: static mut nobody: [u8; 0] */
 /* c2r-same-undef */
 /* c2r-mutant: opaque */

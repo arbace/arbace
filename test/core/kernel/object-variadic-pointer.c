@@ -1,6 +1,6 @@
 /* Pointers to variadic functions, and a callee named after statements (doc/core/SPEC.md §15.65): a member, a parameter, a local and a comparison
    of one, called with integers, a pointer and a double; the unit's own variadic function through one; a call through a statement
-   expression that ends in a function's address, its statements run first. Arbace's own, EPL-1.0. */
+   expression that ends in a function's address, its statements run first. Arbace's own. */
 /* c2r-text: ...) -> i32 */
 /* c2r-mutant: fnp-fixed */
 /* c2r-mutant: callee-stmts */

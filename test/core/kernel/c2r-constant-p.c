@@ -6,7 +6,7 @@
    arms agree by contract, so only code size differs. __builtin_object_size of a pointer's object as ci's builder answers with
    FORTIFY off: -1 for types 0 and 1, 0 for 2 and 3. A string literal's address is 1 too, gcc's front end's fold at every
    level (queue 817's review, M5: gcc 15.2's fold_builtin_constant_p, gcc/builtins.cc:9156-9163; decision 51, ruled by the user
-   2026-12-19, refining K3-D4 (a)). Arbace's own, EPL-1.0. */
+   2026-12-19, refining K3-D4 (a)). Arbace's own. */
 #include <stdio.h>
 #include <stddef.h>
 

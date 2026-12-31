@@ -3,7 +3,7 @@
 /* A value that no conversion as by assignment takes to what it initializes, is assigned to, returned as or passed for (C23 6.5.17.2,
    6.7.11p13 and p23), gcc 15.2's errors: `struct T v = { u };` of a struct T u gives v.x the whole u, no int. The checker took each in
    silence and v.x was u's address (the Mac's llvm-diff; c-static-init-1223). The right ones beside them: test/c/run/init-list-values.c.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 struct T { int x, y, z; }; struct S { struct T t; }; struct O { long a; char c; }; union V { int i; double d; };
 struct P { int *p; int n; }; struct F { double d; _Bool b; }; struct N { struct T t; int k; }; struct A { int a[3]; }; enum E { e0 };
 struct T u; union V uv; int arr[3]; int *ip; _Complex double cz; struct O o; double dd; void fn (void);

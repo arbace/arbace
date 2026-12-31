@@ -2,7 +2,7 @@
    (-ftrivial-auto-var-init=zero -fzero-init-padding-bits=all): `struct msg m = { .at = *p, .n = 1 }`, an event with a time or a key in it that copy_to_user,
    nla_put or a hash takes by its bytes. Rust writes the member's scalars alone, so its padding held what the frame did before: gcc leaves the source's
    padding or zero there. see gives the bytes of an object it is handed the address of; the harness fills the stack first.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-flags: -fno-strict-overflow -fno-strict-aliasing -fno-delete-null-pointer-checks -ftrivial-auto-var-init=zero -fzero-init-padding-bits=all */
 /* c2r-mutant: member-pad */
 struct pair { char c; int i; };

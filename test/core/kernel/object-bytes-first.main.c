@@ -1,4 +1,4 @@
-/* object-bytes-first.c's harness. Arbace's own, EPL-1.0. */
+/* object-bytes-first.c's harness. Arbace's own. */
 #include <stdio.h>
 typedef unsigned long size;
 static char block[4096];

@@ -1,5 +1,5 @@
 /* c-auto-tag-1227: gcc's __auto_type may define a structure, a union or an enumeration in its initializer, or name one first there, in any -std; C23's auto and
-   constexpr may not, nor an __auto_type inside theirs. KW the word, ONE one form alone, IN one of the nested forms. Arbace's own, EPL-1.0. */
+   constexpr may not, nor an __auto_type inside theirs. KW the word, ONE one form alone, IN one of the nested forms. Arbace's own. */
 #include <stdio.h>
 #ifndef KW
 #define KW __auto_type

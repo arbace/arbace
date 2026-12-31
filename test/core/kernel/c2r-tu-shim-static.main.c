@@ -1,5 +1,5 @@
 /* The harness of c2r-tu-shim-static.c (queue 865): the TU's internal objects written and read through its functions, Rust's
-   and the shim's; h_bias defined here, declared by the TU. Arbace's own, EPL-1.0. */
+   and the shim's; h_bias defined here, declared by the TU. Arbace's own. */
 #include <stdio.h>
 double h_bias = 0.0;
 double tu_root_cal(void);

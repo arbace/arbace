@@ -1,4 +1,4 @@
-// The state is a section's, and each subsection ends in an alignment to nothing. Arbace's own, EPL-1.0.
+// The state is a section's, and each subsection ends in an alignment to nothing. Arbace's own.
 	nop
 	.long 1
 	.subsection 2

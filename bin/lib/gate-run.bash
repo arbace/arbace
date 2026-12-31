@@ -1080,6 +1080,11 @@ caches_prune() {  # caches_prune DRY(--dry-run or "") all|cheap
     for base in $(caches_base "$w" "$p"); do
       [ -e "$base" ] || continue
       : > "$lst"
+      # a cache outside the checkout is every Go program's on the host: the gate removes nothing there unless this repository
+      # asks it to (a stranger's clone does not; where the disk is shared with Arbace alone: git config arbace.trimUserGoCache true)
+      if [ "$p" = '{gocache}' ] && ! gocache_own "$base" && [ "$(git -C "$root" config --bool arbace.trimUserGoCache 2>"$lst.err")" != true ]; then
+        echo "gate --prune: $base left alone: not Arbace's own (git config arbace.trimUserGoCache true trims it too)"; continue
+      fi
       if [ "${id:--}" = idle ] && caches_go_busy; then
         echo "gate --prune: $base left alone: a Go build runs (:idle-only, never trimmed under a live build)"; continue
       fi

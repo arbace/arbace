@@ -1,6 +1,6 @@
 /* An inline function that asks for the size behind a pointer in an object, or behind an element of a table, that its caller names: gcc 15.2 has the first value's once it inlines, where the object
    stands (object-sites-first.c). A size that no parameter can carry is asked of the function alone, and c2r says that gcc may know it (a row `lost` of each such function), but not of one whose
-   calls name nothing that stands. The mutant is silent. The assertions, read call by call, have the number, enough here (doc/core/SPEC.md §15.83). Arbace's own, EPL-1.0. */
+   calls name nothing that stands. The mutant is silent. The assertions, read call by call, have the number, enough here (doc/core/SPEC.md §15.83). Arbace's own. */
 /* c2r-lost: put_in put_at */
 /* c2r-mutant: os-first-handed */
 /* c2r-no-undef: short_of_room */

@@ -1,5 +1,5 @@
 /* A row by a label that's only a number. `looms` lies alone in a section of its own. The arm for a number known by heart hands looms[0] to its asm and writes a row of it. The other arm's asm has no operand at all: it goes to the looms' section, sets the label 4 there, comes back and writes the same row by `4b`. Three callers with two numbers, one copy of weave, and gcc answers that the number isn't known and takes the other arm. In the object the one row is against loom_shed+0, and `looms` begins at 0 of loom_shed: gcc writes the functions before the table, so the label comes to lie before it. (With -fno-toplevel-reorder the table comes first, and the label and the row stand behind its end, at 0x78.) So it's a row of the first loom, written by the arm that's taken when the number isn't known, and it proves nothing. So by gcc 15.2 for aarch64 at `-std=gnu11 -ffreestanding -mgeneral-regs-only -O2 -fno-pie`.
-   A weaving shed: a card is pinned on a loom. Arbace's own, EPL-1.0. */
+   A weaving shed: a card is pinned on a loom. Arbace's own. */
 /* c2r-flags: -O2 -fno-pie */
 /* c2r-gcc-object: a64-row-number.o */
 /* c2r-accepted: weave looms+0 rows-unread loom_cards 1/0 */

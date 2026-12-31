@@ -1,4 +1,4 @@
-/* object-bits-called.c's caller. Arbace's own, EPL-1.0. */
+/* object-bits-called.c's caller. Arbace's own. */
 int printf(const char *, ...);
 struct flags {
 	unsigned read : 3, written : 5;

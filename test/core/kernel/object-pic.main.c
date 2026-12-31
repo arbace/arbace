@@ -1,4 +1,4 @@
-/* object-pic.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-pic.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 unsigned slot(unsigned, unsigned);
 int plain(int);

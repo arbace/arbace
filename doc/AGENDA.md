@@ -1,10 +1,10 @@
 # Agenda
 
-Where the work stands (2026-12-30, after the kernel work's landing). This file is rewritten as things change. The history is in
+Where the work stands (2026-12-31, with the build of that night). This file is rewritten as things change. The history is in
 [JOURNAL.md](JOURNAL.md), which started over at the tag `arbace-reaps-18-crops-v1`, in the journals at the tags, and in arbace-2026
 (the end of this file).
 
-## Now: the kernel demo is closed, then the Lisp machine begins
+## Now: the kernel demo is published, then it is closed
 
 The core plan (doc/core/PLAN.md) is built: its engineering ended on 2026-12-25, the first block of its proofs on 12-28. The tag `arbace-core-plan-v1`
 stands on 3c9a9ea710 (the user, 2026-12-29); of the 106 steps of its essential clean run 105 passed, and the tag's text names the one that failed,
@@ -13,17 +13,21 @@ measured at in [core/BOUNDS.md](core/BOUNDS.md).
 
 The user's goal of 2026-12-29: **complete kernel-demo, the Linux kernel in Rust, then spawn the Lisp machine as a repository of its own.**
 
-1. **The kernel work is on main** as one commit (the user, 2026-12-27; what it is, what is red and what isn't proven: its journal entry).
-2. **One build with the cures of the last days** (in the night to 2026-12-31): what the reviews of 2026-12-30 found in the C reader, the printer to Rust, the
-   native compiler, the assembler and linker, the two machines and the runtime, and the older branches that had waited for a build.
-3. **Arbace's own C compiler compiled by Arbace** (the user, 2026-12-29: right after the landing): the same objects, faster; measured against the
-   evaluated one.
-4. **The final print**: all 2,229 C files of Alpine's x86-64 configuration once more, over one crate of shared headers, with small functions
-   compiled into their callers as gcc does (rustc's `-Zcross-crate-inline-threshold=always`, the user, 2026-12-30); the changed functions run again, the kernels booted
-   again. Then **kernel-demo is published** and closed.
-5. **`arbace/lisp-machine`** (the user, 2026-12-29: "Contemporary Lisp Machine", its own public repository, which depends on Arbace alone): published
-   after its start-up sessions have run once more with the new main.
-6. **The print-back**: every C unit of the kernel read into forms and printed back as C, judged by gcc's object; on the Mac, by night.
+1. **Done:** the kernel work on main as one commit (12-30); the build with the cures of its reviews (12-31), and from it a ready-built executable for x86-64 as
+   the release `build-a82a6454`; `github.com/arbace/lisp-machine`, public since 12-31, which runs Claude Code in a machine of its own.
+2. **The final print:** all 2,229 C files of Alpine's x86-64 configuration as Rust over one crate of shared headers, no function left in C (12-31). It is compiled, checked, linked
+   and booted now. Then **kernel-demo is published** and closed.
+3. **The build of the night to 2027-01-01:** ordinary C programs by the back end that builds our kernels, and the cures of values that it got wrong without a word (its
+   journal entry). After it, on this host: the kernel's tools compiled once more, our own kernel made again and compared with the one of 12-29, for that one was made
+   with the fault, and a census of how many of Alpine's units our own compiler takes, and how large its code is beside gcc's.
+4. **The print-back:** every C unit of the kernel read into forms and printed back as C, judged by gcc's object, on an arm64 host by night. Two units of 5,732 are
+   refused by name.
+5. **The build after that:** what this one left out: arm64's thread-local objects, vectors by value and stack unwinding, shared libraries, c2r's quicker walk over large units,
+   c2j's check of `recur` in variadic methods, the two units whose print makes fewer run-time checks, test files written afresh. And what the user decided on 2026-12-31: a generator
+   of small C functions beside gcc (a sample in the essential gate, the whole in the oracle tier), c2j's loops checked when it changed, a lower disk floor for steps that write little,
+   stricter admission by memory, the object store's control in the full tier.
+6. **A ready-built executable from this build** takes the place of `build-a82a6454`, which has the faults that this build cured; that release and its tag are then deleted
+   (the user, 2026-12-31).
 
 ## The Lisp machine, the next goal
 
@@ -36,8 +40,11 @@ user's side comes in steps, the originals in Arbace's forms first, then our own,
 - **Homogeneity before performance** during the engineering, unless a thing gets more than ten times slower; when the essential functions are there, rounds
   of optimization. The long-term aim is 100 % homogeneity with decent performance, first defined as at most twice the time of Alpine's own, the prompt
   within 0.1 s, and our own kernel at most 1.5 times gcc's (the user, 2026-12-29 and 12-30).
-- **Order:** computed jumps in our C compiler (`goto *`), Alpine's shell compiled by Arbace alone, the network from a user's program, Alpine's whole kernel
-  configuration by our own compiler step by step, a machine that builds itself.
+- **There since 12-31:** computed jumps in our C compiler, Alpine's shell and musl's C library compiled by Arbace alone, the network from a user's program, up to four processors,
+  a machine for Claude Code that reaches five named hosts and nothing else (the user, 2026-12-31). Where Arbace is its first process, the prompt is root, and what is started from
+  it runs as an ordinary user (the user, 2026-12-31). The machine on the user's MacBook gets the same five hosts once its third test has passed there.
+- **Order:** the machine's own commands in forms, Alpine's base programs compiled by Arbace, Alpine's whole kernel configuration by our own compiler step by step, a
+  machine that builds itself.
 - **The other host:** on macOS the machine runs over Hypervisor.framework on arm64; on amd64 KVM inside KVM is a target.
 - **The indicators** (`bin/homogeneity`) are recorded at each milestone, for Arbace and for the machine apart.
 
@@ -83,9 +90,7 @@ user's side comes in steps, the originals in Arbace's forms first, then our own,
 
 ## Decisions pending for the user
 
-- **A ready-built executable as a release asset** (the first build needs about 30 GB of memory).
-- **For the Lisp machine:** which downloads (Alpine's patches for busybox, OpenRC and apk; the sources of zlib, OpenSSL, libcap), whether its first programs are
-  static, and when the guest with a network may run on our own kernel.
+- **For the Lisp machine:** whether its first programs are static; when the guest with a network may run on our own kernel.
 - **The parts of the nine modules that make no sense on Arbace**, as they are measured.
 - Limits not ruled yet: the rows "not ruled" and "asked" of [core/LIMITS.md](core/LIMITS.md) that this list doesn't name. The user kept as
   limits, 2026-12-25: C's shift past a type's width, programs refused under -pedantic-errors alone, struct members of variable length, copies

@@ -1,5 +1,5 @@
 /* object-conv.c's hosted harness (core-kernel c2r-objects-judge): each function entered by assembly that knows which registers it may
-   change, in a process of its own. Arbace's own, EPL-1.0. */
+   change, in a process of its own. Arbace's own. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/wait.h>

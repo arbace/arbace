@@ -1,6 +1,6 @@
 // Fixture of c2r's objects: a block that ends inside an array in the middle of its structure. Where the running program alone knows the size, the
 // array has the block's rest, and a step back finds so much more, the array's own bytes at most; a block of a constant size counts whole.
-// SPEC: doc/core/SPEC.md §15.83. Arbace's own, EPL-1.0.
+// SPEC: doc/core/SPEC.md §15.83. Arbace's own.
 /* c2r-flags: -O2 */
 /* c2r-gcc-object */
 /* c2r-mutant: run-room */

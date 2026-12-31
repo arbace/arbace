@@ -1,6 +1,6 @@
 /* A function that calls itself with another number each time, and nothing says when it ends (doc/core/SPEC.md §15.55): c2r reads 2048 of them and refuses the
    assertion's function by name. In `rises` each number is even, and gcc drops the call. In `climbs` the second is the one asked for, and gcc, which takes the function
-   into itself, keeps the call (15.2, -O1 and -O2): that is what catches the mutant, which drops both. Arbace's own, EPL-1.0. */
+   into itself, keeps the call (15.2, -O1 and -O2): that is what catches the mutant, which drops both. Arbace's own. */
 /* c2r-refused: rises: an assertion c2r cannot decide */
 /* c2r-refused: climbs: an assertion c2r cannot decide */
 /* c2r-printed: risen climbed */

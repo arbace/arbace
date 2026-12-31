@@ -1,6 +1,6 @@
 /* As object-const-p-left.c, where a condition around the call says the number (doc/core/SPEC.md §15.56): gcc, which inlines the function, knows it on that path; the function left
    to C for its attribute, compiled alone, does not. The callers are left to C with it, one that only copies the number too, and one further out; where the condition says nothing of
-   what is handed over, or the number was written since, the call stays. Judged with object-const-p-under.main.c. Arbace's own, EPL-1.0. */
+   what is handed over, or the number was written since, the call stays. Judged with object-const-p-under.main.c. Arbace's own. */
 /* c2r-switch: C2R_LEAVE */
 /* c2r-refused: its attribute zero_call_used_regs */
 /* c2r-left: grade copied by_case early passes outward */

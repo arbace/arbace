@@ -1,6 +1,6 @@
 /* A block's bytes behind a pointer that a structure of the function's own holds, and behind a block moved on by a number (doc/core/SPEC.md §15.83), as gcc 15.2 has them at -O2. The pointer put into a member of a local structure stays known over calls and an
    asm that overwrites memory while nobody has the structure's address; where the address is given away anywhere in the function, also later, a call between makes it unknown, and an asm that overwrites nothing doesn't. A block of its own size, handed out whole, keeps its bytes for the
-   closest part too after a number's step and a further one that the running program makes. A ferry's tickets, written from that idea alone; judged with object-bytes-lent.main.c. Arbace's own, EPL-1.0. */
+   closest part too after a number's step and a further one that the running program makes. A ferry's tickets, written from that idea alone; judged with object-bytes-lent.main.c. Arbace's own. */
 /* c2r-flags: -O2 -fstrict-flex-arrays=3 */
 /* c2r-gcc-object */
 /* c2r-lost: gone_ashore */

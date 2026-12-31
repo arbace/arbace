@@ -1,4 +1,4 @@
-/* object-number-fn.c's harness. Arbace's own, EPL-1.0. */
+/* object-number-fn.c's harness. Arbace's own. */
 #include <stdio.h>
 typedef int pipe(int);
 extern pipe *spare;

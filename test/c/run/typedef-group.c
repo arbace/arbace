@@ -1,6 +1,6 @@
 /* A declarator that hides the typedef its own specifiers name: `tag tag, more;` declares two objects of the type tag, as a name's scope begins after its
    declarator and the specifiers stand before them all (C23 6.2.1p7). ci and c2r refused `more`, "unknown type name 'tag'" (c-typedef-group-1227; the kernel's
-   drivers/of/resolver.c has the shape). `typeof (x) *x, y;` gave y the new x's type without a word. Arbace's own, EPL-1.0. */
+   drivers/of/resolver.c has the shape). `typeof (x) *x, y;` gave y the new x's type without a word. Arbace's own. */
 typedef unsigned char tag;
 typedef struct { short a, b; } pair;
 extern int printf (const char *, ...);

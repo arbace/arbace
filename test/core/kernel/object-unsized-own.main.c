@@ -1,4 +1,4 @@
-/* object-unsized-own.c's harness: each table read and written through its function, then the sizes, the sums, the whole table through its address and the pointers that initializers gave. Arbace's own, EPL-1.0. */
+/* object-unsized-own.c's harness: each table read and written through its function, then the sizes, the sums, the whole table through its address and the pointers that initializers gave. Arbace's own. */
 #include <stdio.h>
 struct change { const char *bell; int beats; struct change *next; };
 extern struct change chimes[];

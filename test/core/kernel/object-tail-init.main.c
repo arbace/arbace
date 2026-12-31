@@ -1,4 +1,4 @@
-/* object-tail-init.c's harness: every byte of both objects after each. Arbace's own, EPL-1.0. */
+/* object-tail-init.c's harness: every byte of both objects after each. Arbace's own. */
 #include <stdio.h>
 struct two; struct three; struct outer;
 void two_swap(struct two *, struct two *), two_part(struct two *, struct two *, int), three_swap(struct three *, struct three *), three_part(struct three *, struct three *, int);

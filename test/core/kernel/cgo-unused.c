@@ -3,7 +3,7 @@
    declared and not used: cgo had asked the C which objects are read, and what is read may leave no trace in the Go
    (`char h = d; int t = (h, 5);`); and it printed a member of a call's struct as a statement (`mk(d).a;`), which Go refuses too. The
    runs must equal ci's and gcc 15.2's. The shapes that c2r refuses by name (_BitInt, _Atomic, __label__, statements before a switch's first
-   label, ...); the others, and cgo's controls, are c-unused.c's. Arbace's own, EPL-1.0. */
+   label, ...); the others, and cgo's controls, are c-unused.c's. Arbace's own. */
 #include <stdio.h>
 #include <string.h>
 struct S { int a; long b[3]; }; union U { int i; char c[4]; }; int gi = 3; int g(void) { gi++; return gi; } static int id(int x) { return x; }

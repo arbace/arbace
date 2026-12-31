@@ -1,4 +1,4 @@
-/* The harness of object-flexible.c: its functions called with and giving such structs. Arbace's own, EPL-1.0. */
+/* The harness of object-flexible.c: its functions called with and giving such structs. Arbace's own. */
 #include <stdio.h>
 struct T { int n; int d[]; };
 struct S { double n; double d[]; };

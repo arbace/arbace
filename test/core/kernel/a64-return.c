@@ -1,4 +1,4 @@
-/* Carriage returns in an asm text for aarch64 (doc/core/SPEC.md §15.32), as object-asm-return.c has them for x86-64: beside a line's end nothing, within a line refused by name. And directives that gas takes and LLVM's assembler has no word for: refused by name too. A tide table. Arbace's own, EPL-1.0. */
+/* Carriage returns in an asm text for aarch64 (doc/core/SPEC.md §15.32), as object-asm-return.c has them for x86-64: beside a line's end nothing, within a line refused by name. And directives that gas takes and LLVM's assembler has no word for: refused by name too. A tide table. Arbace's own. */
 /* c2r-text: core::arch::asm!("rbit {o0:x}, {o1:x}", "add {o0:x}, {o0:x}, #9" */
 /* c2r-left: neap a carriage return in the template */
 /* c2r-left: slack the control character 11 */

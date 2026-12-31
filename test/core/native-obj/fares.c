@@ -1,8 +1,10 @@
 /* What is known behind a condition that is decided where it stands: what the arm taken leaves, and so what a block that is an expression gives, and a value that comes of two such;
    and a member of a const object that a function has for itself, the one nobody names too. Without the rules the unit is refused, unpaid reached. Our own writing: a tram's fares.
    nobj-no-undef: unpaid
+   nobj-with: --walk-always
    nobj-mutant: part-next
-   nobj-mutant: way-label */
+   nobj-mutant: way-label
+   nobj-mutant: way-label-seen:found */
 extern void unpaid(void) __attribute__((error("a ride without a ticket")));
 extern int ring(int);
 enum { ZONES = 4, NIGHT = 0 };

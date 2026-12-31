@@ -1,4 +1,4 @@
-/* object-numbers-thrown.c's harness: what each gives, and how often it told. Arbace's own, EPL-1.0. */
+/* object-numbers-thrown.c's harness: what each gives, and how often it told. Arbace's own. */
 #include <stdio.h>
 static int told, turns;
 void tell(int n) { told += n; }

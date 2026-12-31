@@ -1,4 +1,4 @@
-/* What c2r refuses by name of a function's frame and return address, a line a reason: each stays met (doc/core/SPEC.md §15.63). Arbace's own, EPL-1.0. */
+/* What c2r refuses by name of a function's frame and return address, a line a reason: each stays met (doc/core/SPEC.md §15.63). Arbace's own. */
 /* c2r-refused: __builtin_return_address in a nested function */
 /* c2r-refused: the return address of a nested function, or of the function it is inlined into */
 /* c2r-refused: the return address in an inline function that calls itself */

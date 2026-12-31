@@ -1,6 +1,6 @@
 /* __builtin_constant_p of an operand that does more than give a value (doc/core/SPEC.md §15.55): gcc answers 0 at once, before it looks at the value, for a statement expression
    that declares, a call before a comma, a call, a volatile read, and for a pointer that is no constant itself; so each assertion here that wants a constant fails (15.2, -O1 and
-   -O2). c2r took the value it could follow for known, and dropped the call without a word. Not of `({ 5; })`, nor of an arm that a constant leaves out (`plain`). Arbace's own, EPL-1.0. */
+   -O2). c2r took the value it could follow for known, and dropped the call without a word. Not of `({ 5; })`, nor of an arm that a constant leaves out (`plain`). Arbace's own. */
 /* c2r-refused: declares: an assertion that fails */
 /* c2r-refused: comma: an assertion that fails */
 /* c2r-refused: calls: an assertion that fails */

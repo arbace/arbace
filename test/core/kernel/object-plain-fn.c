@@ -1,6 +1,6 @@
 /* Functions whose `unsafe` blocks hold their own answer, printed `fn` (doc/core/SPEC.md §15.87): a machine statement of no instruction, one that is
    its operands' values and no more, the address of a part of a static; and beside each one that needs its caller's word, `unsafe fn`. Judged against
-   gcc's object of this file, linked with object-plain-fn.main.c. Arbace's own, EPL-1.0. */
+   gcc's object of this file, linked with object-plain-fn.main.c. Arbace's own. */
 /* c2r-text: pub extern "C" fn grown( */
 /* c2r-text: pub extern "C" fn settled( */
 /* c2r-text: pub extern "C" fn crossed( */

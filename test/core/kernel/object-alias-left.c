@@ -1,6 +1,6 @@
 /* Functions left to the C shim (C2R_LEAVE=1, doc/core/SPEC.md §15.38) that have a second name, name one, or have an attribute c2r has no
    Rust for (§15.50, §15.52, §15.53): an alias is made once, where its target stands. Judged against gcc's object of this file: its symbols
-   and the harness's run (object-alias-left.main.c). Arbace's own, EPL-1.0. */
+   and the harness's run (object-alias-left.main.c). Arbace's own. */
 /* c2r-switch: C2R_LEAVE */
 /* c2r-refused: __builtin_frame_address */
 /* c2r-refused: its attribute zero_call_used_regs */

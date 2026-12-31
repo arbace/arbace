@@ -1,4 +1,4 @@
-# A library's member that is asked for weakly alone stays where it is; one that is asked for comes, and what it asks for. Our own, for gld-check (EPL-1.0).
+# A library's member that is asked for weakly alone stays where it is; one that is asked for comes, and what it asks for. Our own, for gld-check.
 	.globl _start
 	.text
 _start:	ret

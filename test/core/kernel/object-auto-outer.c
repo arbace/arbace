@@ -1,5 +1,5 @@
 /* kernel-random-1226 (doc/core/SPEC.md §15.66): an __auto_type object's initializer means the outer object of its name, a file's, a
-   parameter, a local, a static one: Rust's let has it so too, a declared zero that is then assigned has not. Arbace's own, EPL-1.0. */
+   parameter, a local, a static one: Rust's let has it so too, a declared zero that is then assigned has not. Arbace's own. */
 /* c2r-mutant: auto-outer */
 /* c2r-mutant: auto-own */
 extern void out(long);

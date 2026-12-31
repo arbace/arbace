@@ -2,7 +2,7 @@
    argument; the two arms are not alike, so the caller's answer is handed down, a bool more (doc/core/SPEC.md §15.56). A weaver reads the thread of a
    pattern off its card where the number of picks stands in the program, and has it counted where only the running program has it. A function whose address is
    taken keeps its C signature and answers 0. The tasks are this file's own. Judged with object-const-p-param.main.c.
-   `lofts` is left to C: gcc 15.2 has no number there either, but without its object c2r has to show that ("0 only where it is shown"), and its second loft asks for a number that the first was handed before. `large`, `half` and `fare` show the rule in the Rust. Arbace's own, EPL-1.0. */
+   `lofts` is left to C: gcc 15.2 has no number there either, but without its object c2r has to show that ("0 only where it is shown"), and its second loft asks for a number that the first was handed before. `large`, `half` and `fare` show the rule in the Rust. Arbace's own. */
 /* c2r-switch: C2R_LEAVE */
 /* c2r-refused: an assertion c2r cannot decide */
 /* c2r-left: lofts */

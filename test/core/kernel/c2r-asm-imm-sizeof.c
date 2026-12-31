@@ -5,7 +5,7 @@
    refused, `not a name`; ci ran no such asm goto (an input a sizeof, now of no effect too: arbace.c.build's
    asm-goto-lowered).
    c2r-run: equal
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 
 struct pair { double a, b; };

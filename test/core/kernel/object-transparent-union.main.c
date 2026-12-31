@@ -1,5 +1,5 @@
 #include <stdio.h>
-/* the hosted harness of object-transparent-union.c (doc/core/SPEC.md §15.39). Arbace's own, EPL-1.0. */
+/* the hosted harness of object-transparent-union.c (doc/core/SPEC.md §15.39). Arbace's own. */
 typedef union { int *one; long *other; const char *text; } either __attribute__((transparent_union));
 int take(either), give(int *), give_long(long *), give_void(void *), give_none(void), give_text(void), whole(int *);
 int through(int (*)(either), int *);

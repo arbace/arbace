@@ -10,7 +10,7 @@
    of thread storage: it printed t_cal as a plain static, one object for every thread, so main and the statics are refused.
    c2r-expect: main not-yet static: the object of thread storage t_cal: not yet
    c2r-expect: (statics) not-yet the object of thread storage t_cal: not yet
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 
 static __thread double t_cal = 16.0;

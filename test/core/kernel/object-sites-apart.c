@@ -1,7 +1,7 @@
 /* An assertion in a function gcc does not inline, or need not, whose call gives a number too large (doc/core/SPEC.md §15.55): gcc 15.2 at -O2
    carries it in (fortify-questions-5, `param_apart`). c2r refuses by name each function that calls so. The mutant drops the assertion, as c2r did, and
    prints the unit, which gcc refuses.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-refused: an assertion that may fail where gcc carries what a call gives into apart: the call of too_large */
 /* c2r-no-undef: too_large */
 /* c2r-flags: -O2 */

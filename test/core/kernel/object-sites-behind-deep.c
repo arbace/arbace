@@ -1,5 +1,5 @@
 /* An assertion that a number comes to through twelve calls of five arguments each, some of them from a function left to C (doc/core/SPEC.md §15.55). c2r reads each caller as its Rust hands the number on and as the C shim does, and carries the callers' readings from the one to
-   the other: one for all the arguments of a call. One for each would be 5^12, and c2r would never end. The assertion is left out, for `outer` too, which hands less than c2r's Rust. Judged with object-sites-behind-deep.main.c. Arbace's own, EPL-1.0. */
+   the other: one for all the arguments of a call. One for each would be 5^12, and c2r would never end. The assertion is left out, for `outer` too, which hands less than c2r's Rust. Judged with object-sites-behind-deep.main.c. Arbace's own. */
 /* c2r-switch: C2R_LEAVE */
 /* c2r-refused: its attribute zero_call_used_regs */
 /* c2r-flags: -O2 */

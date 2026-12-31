@@ -1,5 +1,5 @@
 /* The return address (doc/core/SPEC.md §15.36) beside a small packed structure whose place c2r does not say: one with a floating member, one aligned over its
-   members again: refused by name. Arbace's own, EPL-1.0. */
+   members again: refused by name. Arbace's own. */
 /* c2r-refused: warm: an argument or a result whose place c2r does not say */
 /* c2r-refused: level: an argument or a result whose place c2r does not say */
 /* c2r-printed: plain */

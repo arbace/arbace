@@ -1,4 +1,4 @@
-/* a64-key-block.c's harness, plain C: which lamps are lit, and what the statements noted, each place once. a64-key-block.out is gcc 15.2.0's. Arbace's own, EPL-1.0. */
+/* a64-key-block.c's harness, plain C: which lamps are lit, and what the statements noted, each place once. a64-key-block.out is gcc 15.2.0's. Arbace's own. */
 #include <stdio.h>
 struct lamp { int on; int watts; struct { int on; } spare; };
 extern struct lamp hall;

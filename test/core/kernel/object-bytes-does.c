@@ -1,5 +1,5 @@
 /* A size asked of an argument that does something, a call's result: gcc 15.2 has worked it out once and knows the block's bytes, in a function that it inlines. c2r tells a number of them and those of an object that the function's address is in (since 2026-12-28), not yet an allocated block's (doc/core/SPEC.md §15.83), and says so: the c2r-lost line.
-   Here a week is taken out of a calendar, a row of days for each month, or out of a block. Where the argument stands in the builtin itself, gcc says the unknown. Judged with object-bytes-does.main.c. Arbace's own, EPL-1.0. */
+   Here a week is taken out of a calendar, a row of days for each month, or out of a block. Where the argument stands in the builtin itself, gcc says the unknown. Judged with object-bytes-does.main.c. Arbace's own. */
 /* c2r-lost: from_call from_typed_call */
 /* c2r-told: ok, whole but for 2 sizes that gcc may know and c2r doesn't, in from_call, from_typed_call: a check that goes by one isn't made there */
 /* c2r-mutant: os-does */

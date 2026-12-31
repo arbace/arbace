@@ -1,6 +1,6 @@
 /* An outlined statement's operand declared by the type of another object, where the C shim cannot name that type (doc/core/SPEC.md §15.19, K3-D11): a
    structure its function declares, by a tag or a typedef, one with neither tag nor typedef,
-   one that an object's declaration at file scope defines, one that a typedef names const alone: refused by name. Arbace's own, EPL-1.0. */
+   one that an object's declaration at file scope defines, one that a typedef names const alone: refused by name. Arbace's own. */
 /* c2r-asm: shim */
 /* c2r-refused: inside: the asm operand b of a type naming the object a: not yet outlined */
 /* c2r-refused: named: the asm operand b of a type naming the object a: not yet outlined */

@@ -1,7 +1,7 @@
 /* An assertion on a number of the running program (doc/core/SPEC.md §15.55): it may well be true when the program runs, but __builtin_constant_p is 0, since on no way to it does a constant
    make it true and no condition over it leaves the number, or the comparison, one value. gcc 15.2 drops each call at -O1, -O2 and -Os. Where a way or a condition does, gcc keeps
    it: object-numbers-refused.c. A baker's loaves.
-   Of what c2r once printed `ordered` (a number that two ways give), `kneaded` (one read from memory after a store or a call), `passed` and `rounds` (one asked for in a loop) and `told` (one that a condition named before) are refused too: gcc 15.2 has no number there either, but without its object c2r has to show that ("0 only where it is shown"), and does not there. Arbace's own, EPL-1.0. */
+   Of what c2r once printed `ordered` (a number that two ways give), `kneaded` (one read from memory after a store or a call), `passed` and `rounds` (one asked for in a loop) and `told` (one that a condition named before) are refused too: gcc 15.2 has no number there either, but without its object c2r has to show that ("0 only where it is shown"), and does not there. Arbace's own. */
 /* c2r-flags: -fno-strict-overflow */
 /* The rule for these is not written yet (N: a number of the running program is no constant to gcc, whatever it is): until it is, c2r leaves these functions in C by name, where gcc drops the call; then every one is printed. */
 /* c2r-refused: shelves: an assertion c2r cannot decide: the call of past under a condition that asks __builtin_constant_p, where gcc inlines day_shelf */

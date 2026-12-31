@@ -1,4 +1,4 @@
-/* object-type-sizes.c's harness. Arbace's own, EPL-1.0. */
+/* object-type-sizes.c's harness. Arbace's own. */
 int printf(const char *, ...);
 int cast_steps(void *), cast_void(void *), cast_typeof(void *), cast_calls(void *), cast_loop(void *, int), cast_unasked(void *);
 int literal_steps(void *), literal_void(void *), literal_order(void *), argument_steps(int, ...), argument_caller(void *);

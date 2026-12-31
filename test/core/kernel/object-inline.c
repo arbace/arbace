@@ -1,6 +1,6 @@
 /* inline's kinds in an object: which definition makes a symbol, and whose body a call and an address reach (doc/core/SPEC.md §15.37). The second unit,
    object-inline.main.c, defines the functions this one defines only inline, each answering otherwise, so a run tells whose was reached.
-   Judged against gcc's object of this file: its symbols defined and undefined, and the run. Arbace's own, EPL-1.0. */
+   Judged against gcc's object of this file: its symbols defined and undefined, and the run. Arbace's own. */
 /* c2r-same-undef */
 /* c2r-mutant: inline-export */
 /* c2r-mutant: inline-address */

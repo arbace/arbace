@@ -1,5 +1,5 @@
 /* A size that gcc may know and c2r doesn't (doc/core/SPEC.md §15.83), in a unit whose object gcc made (§15.55): the object says that no assertion fails, and nothing of a check that the program makes while it runs. `letters_other` asks for
-   the size of `other`, which another unit defines with as many elements as it likes, to write no letter past it: the row `lost` stays, counted, beside the assertion of `counted` left out. The mutant takes the object's word for the size too. Arbace's own, EPL-1.0. */
+   the size of `other`, which another unit defines with as many elements as it likes, to write no letter past it: the row `lost` stays, counted, beside the assertion of `counted` left out. The mutant takes the object's word for the size too. Arbace's own. */
 /* c2r-flags: -O2 */
 /* c2r-gcc-object: a64-accepted-size.o */
 /* c2r-accepted: counted past open - - */

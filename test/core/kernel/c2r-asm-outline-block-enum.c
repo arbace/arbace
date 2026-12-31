@@ -15,7 +15,7 @@
    c2r-expect: in_sizeof c2r-asm the asm operand dl of a type naming the enumerator QK its function declares: not yet outlined
    c2r-expect: typed c2r-asm the asm operand cl of a type naming the enumerator TK its function declares: not yet outlined
    c2r-expect: ret_enum c2r-asm the asm operand rl of a type naming the enumerator RK its function declares: not yet outlined
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 
 enum { FK = 2 };

@@ -1,6 +1,6 @@
 /* seg-gs-1225 (doc/core/SPEC.md §15.35): address 0 in a segment, and what stands near it, are as good as any other: the segment's
    base is there. The null pointer is still its number, a test of it is made though the pointer was read through, and no place of
-   Rust's is projected from it. __seg_fs beside: musl's thread block begins with its own address. Arbace's own, EPL-1.0. */
+   Rust's is projected from it. __seg_fs beside: musl's thread block begins with its own address. Arbace's own. */
 /* c2r-text: gs:[{p}] */
 /* c2r-text: fs:[{p}] */
 /* c2r-mutant: seg-offset */

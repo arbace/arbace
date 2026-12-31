@@ -1,7 +1,7 @@
 /* The bytes of an array that another member counts, GNU's counted_by (doc/core/SPEC.md §15.83), asked for by __builtin_dynamic_object_size: the count as it stands when the array's address is
    reckoned, times an element's bytes, none for a negative count; what the block was allocated with says nothing against it, though it be less. The static question has no answer.
    The address of the array itself, `&s->books`, asks the same of gcc 15.2, through a cast and handed on too.
-   Judged with object-bytes-counted.main.c, against gcc's object. Arbace's own, EPL-1.0. */
+   Judged with object-bytes-counted.main.c, against gcc's object. Arbace's own. */
 /* c2r-mutant: run-counted */
 /* c2r-mutant: run-offset */
 /* c2r-mutant: os-counted-at */

@@ -1,6 +1,6 @@
 /* Item 226's landing (doc/core/SPEC.md §15.20, K3-D27): an assertion whose condition is true for every answer of
    __builtin_constant_p, so the call of the error function stays whatever gcc folds and gcc refuses the unit. c2r refuses it by
-   name. Arbace's own, EPL-1.0. */
+   name. Arbace's own. */
 /* c2r-refused: an assertion that fails for every answer */
 /* c2r-no-undef: bad */
 /* c2r-mutant: assert-undecided */

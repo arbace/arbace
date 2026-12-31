@@ -1,5 +1,5 @@
 /* Six calls, one handed on to the next, each of a function whose answer hangs on the size behind its argument (doc/core/SPEC.md §15.83): a fifth size asked for within others is not known, so either shelf may come of it, and the size is the larger's, 48, as in gcc 15.2, which makes the call at -O1, -O2 and
-   -Os. The mutant takes the unknown there for gcc's own answer, has the small shelf of it, and loses the call without a word. Arbace's own, EPL-1.0. */
+   -Os. The mutant takes the unknown there for gcc's own answer, has the small shelf of it, and loses the call without a word. Arbace's own. */
 /* c2r-refused: sixth: an assertion that fails for every answer of __builtin_constant_p */
 /* c2r-printed: keep second */
 /* c2r-gcc-refuses: call to 'past' declared with attribute error */

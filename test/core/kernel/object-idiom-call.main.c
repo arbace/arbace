@@ -1,5 +1,5 @@
 #include <stdio.h>
-/* the hosted harness of object-idiom-call.c (doc/core/SPEC.md §15.42). Arbace's own, EPL-1.0. */
+/* the hosted harness of object-idiom-call.c (doc/core/SPEC.md §15.42). Arbace's own. */
 int memcmp(const void *, const void *, unsigned long);
 int main(void)
 {

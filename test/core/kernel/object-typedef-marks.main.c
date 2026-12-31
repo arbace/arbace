@@ -1,4 +1,4 @@
-/* object-typedef-marks.c's harness, hosted (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-typedef-marks.c's harness, hosted (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 extern const unsigned short word_table[3];
 extern const struct { unsigned char at, by; } step_table[2];

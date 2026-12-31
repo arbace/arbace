@@ -1,4 +1,4 @@
-# What two files say of who may see a name, in either order, and what the link leaves out or lays apart: a section marked to be left out, and unloaded ones with an alignment. Our own, for gld-check (EPL-1.0).
+# What two files say of who may see a name, in either order, and what the link leaves out or lays apart: a section marked to be left out, and unloaded ones with an alignment. Our own, for gld-check.
 	.globl _start
 	.text
 _start:	ret

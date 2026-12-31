@@ -1,5 +1,5 @@
 /* a64-const.c's harness, plain C (doc/core/SPEC.md §15.70): what the calls give, and what the statements left in their sections, each entry named once and in order, for
-   how often a statement stands in the code is the compiler's. a64-const.out is gcc 15.2.0's. Arbace's own, EPL-1.0. */
+   how often a statement stands in the code is the compiler's. a64-const.out is gcc 15.2.0's. Arbace's own. */
 #include <stdio.h>
 struct shelf { char label[8]; int cups[14]; };
 extern struct shelf shelves[2];

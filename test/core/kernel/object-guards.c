@@ -1,7 +1,7 @@
 /* kernel-survey-1-1226 (doc/core/SPEC.md §15.58): the ways out of the scope of an object with GNU's cleanup, a goto above all: the handler
    runs once on each leaving, the last declared first, and what the jump computes is computed before. The harness prints each taking and
    giving in order, and what is held at the end.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-mutant: cleanup-back */
 /* c2r-mutant: cleanup-own */
 /* c2r-mutant: cleanup-exit */

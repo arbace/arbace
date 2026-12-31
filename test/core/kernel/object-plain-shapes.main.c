@@ -1,4 +1,4 @@
-/* object-plain-shapes.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-plain-shapes.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 int once(int), consts(int), typed(int), chain(int), again(int), nested(int); extern int steps;
 int main(void) {

@@ -1,6 +1,6 @@
 /* Keepers of a lighthouse who hand the oil on from one to the next and back again (doc/core/SPEC.md §15.55): each `keep` asks whether what stands behind the pointer lasts for five lamps, and is called again by the `hand` it calls. In `keep_same` the can goes round as it came, and whoever gives one from outside gives
    enough, `inn` in the midst of the round too: no turn brings another number, and all is printed. In `keep_less` it goes round a measure emptier each time, in `keep_other` the two cans change places: from some turn on, in `keep_other` at every other one, the text would come to the call of `dark`, which gcc, that knows no
-   size there, never makes. Each is refused, and the reason names the round. In `keep_cup` a cup is taken out, or none, before the can is handed back: what is left c2r doesn't say, the text hands the unknown, which lasts for all, and that is printed. a64-handed-ring.o is gcc 15.2's object of this very text, its sums beside it. Arbace's own, EPL-1.0. */
+   size there, never makes. Each is refused, and the reason names the round. In `keep_cup` a cup is taken out, or none, before the can is handed back: what is left c2r doesn't say, the text hands the unknown, which lasts for all, and that is printed. a64-handed-ring.o is gcc 15.2's object of this very text, its sums beside it. Arbace's own. */
 /* c2r-flags: -O2 */
 /* c2r-gcc-object: a64-handed-ring.o */
 /* c2r-lost: hand_cup */

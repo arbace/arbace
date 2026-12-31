@@ -1,6 +1,6 @@
 /* What the rule of object-asm-whole.c does not take (doc/core/SPEC.md §15.70): a structure in a general register that gcc takes all the same (the rule asks a union the same questions; none is here). Each has one
    thing about it that no integer of its size stands for here, or another operand whose text names its object, or a second output that may be stored in its place. The C shim's, the
-   function or the statement alone. A ferry's cargo. Judged against gcc's object of this file, linked with object-asm-whole-not.main.c. Arbace's own, EPL-1.0. */
+   function or the statement alone. A ferry's cargo. Judged against gcc's object of this file, linked with object-asm-whole-not.main.c. Arbace's own. */
 /* c2r-text: rorq $16, {o0:r} */
 /* c2r-shim: two_bytes type */
 /* c2r-text: _sixteen_0(&raw mut */

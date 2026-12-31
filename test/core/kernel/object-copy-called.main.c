@@ -1,4 +1,4 @@
-/* object-copy-called.c's harness. Arbace's own, EPL-1.0. */
+/* object-copy-called.c's harness. Arbace's own. */
 #include <stdio.h>
 long weigh(long), mill_scale(long, int);
 int main(void)

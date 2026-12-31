@@ -1,7 +1,7 @@
 /* What a pointer in an object of a fixed address holds from the start: gcc 15.2 has the size behind it where the object is const, or static and only read in the unit, whole or in parts, through
    another such pointer too; none where another unit may write it, nor of a volatile one, a null one, a static one in a section, marked `used` or with an alias, or of an element
    whose number the running program has (doc/core/SPEC.md §15.83). Judged with object-sites-first.main.c, against gcc's object; object-sites-first-*.c are the ones that are refused.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-mutant: os-first */
 /* c2r-mutant: os-first-open */
 /* c2r-mutant: os-constant-part */

@@ -1,7 +1,7 @@
 /* A compound literal of thread storage (C23 6.5.2.5, `(static thread_local T){..}` in a function): one object a thread, set
    before the thread starts; a second thread counts from 10 again (doc/core/SPEC.md §15.26). gcc 15 -std=gnu23 -pthread and ci:
    1112 11126 13 1. cgo leaves a function that uses one machine, by name, so cf2g's function reads ci's object; c2r refuses it by
-   name, and the functions naming tl (§15.27). Control thread-literal-auto (cgo's). Arbace's own, EPL-1.0.
+   name, and the functions naming tl (§15.27). Control thread-literal-auto (cgo's). Arbace's own.
    c2r-expect: bump not-yet compound-lit: a compound literal of thread storage: not yet
    c2r-expect: run not-yet static: the object of thread storage tl: not yet
    c2r-expect: main not-yet static: the object of thread storage tl: not yet */

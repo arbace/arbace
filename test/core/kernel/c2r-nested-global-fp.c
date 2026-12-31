@@ -2,7 +2,7 @@
    a function pointer whose only address-taking is a file-scope initializer (H1): refused c2r-nested, the initializer's address
    counted in the call graph's taken functions (ci prints walk 60; one static per activation printed walk 0).
    c2r-refused: c2r-nested
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 static int walk(int n);
 static int (*fp)(int) = walk;

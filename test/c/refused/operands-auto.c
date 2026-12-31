@@ -1,7 +1,7 @@
 /* { dg-do compile } */
 /* { dg-options "-std=gnu23 -w" } */
 /* What ci took in silence and gcc 15.2 refuses (c-silent-4-1223, a1dc's reading of it): a shift by a floating value and `%=`, `&=`, `<<=` with one, __auto_type
-   given a bit-field, an assignment to a `const auto` object (the qualifier was dropped). Arbace's own, EPL-1.0. */
+   given a bit-field, an assignment to a `const auto` object (the qualifier was dropped). Arbace's own. */
 struct S { int b : 5; } s; float x; double d; int gi;
 int a(void) { return 1 << 2.5f; } /* { dg-error "invalid operands to binary" } */
 int b(void) { return x >> 1; } /* { dg-error "invalid operands to binary" } */

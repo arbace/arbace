@@ -1,4 +1,4 @@
-/* object-asm-letter.c's harness. Arbace's own, EPL-1.0. */
+/* object-asm-letter.c's harness. Arbace's own. */
 #include <stdio.h>
 long written(long), given(long), high(long), same(long), any(long), one_of(long);
 int main(void)

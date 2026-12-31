@@ -2,7 +2,7 @@
    (`struct list_head name = { &name, &name }`), an ops table of the TU's static functions held by an external object, a
    static table reached only through it, an external object the TU never names (rooted by no_mangle alone, as rustc's
    collector roots it), and one the harness defines that the TU declares extern and names before its own definitions are
-   met. Its harness: c2r-tu-listhead.main.c (K3-D2 (a)). Arbace's own, EPL-1.0. */
+   met. Its harness: c2r-tu-listhead.main.c (K3-D2 (a)). Arbace's own. */
 struct list_head { struct list_head *next, *prev; };
 struct ops { int (*open)(int); int (*close)(int); const char *name; };
 

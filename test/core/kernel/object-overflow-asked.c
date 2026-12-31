@@ -1,6 +1,6 @@
 /* GNU's __builtin_OP_overflow_p, which asks whether the exact result fits the type of its third operand (a bit-field's own width) and stores nothing,
    the operand's effect kept; and the builtins whose names say the type their operands are converted to first (doc/core/SPEC.md §15.3).
-   Judged against gcc's object of this file, linked with object-overflow-asked.main.c. Arbace's own, EPL-1.0. */
+   Judged against gcc's object of this file, linked with object-overflow-asked.main.c. Arbace's own. */
 /* c2r-mutant: overflow-bits */
 /* c2r-mutant: overflow-named */
 struct parts { unsigned low : 5; int high : 7; long wide : 40; } parts;

@@ -3,7 +3,7 @@
    by a local's constant, the fold c2r's default since (the switch C2R_ASSERT_FOLD gone). Judged by core-kernel c2r-objects-judge
    against gcc's object of this file, linked with object-assert.main.c; without the fold the object names a function nothing
    defines. note's local, outside an assertion, is no constant (K3-D4 (a)): its arm left out of the text, where the mutant
-   cp-locals, 1 of a function's own locals in ordinary code too, keeps it. Arbace's own, EPL-1.0. */
+   cp-locals, 1 of a function's own locals in ordinary code too, keeps it. Arbace's own. */
 /* c2r-no-undef: no_mesh */
 /* c2r-text: pub extern "C" fn note() */
 /* c2r-no-text: kept = */

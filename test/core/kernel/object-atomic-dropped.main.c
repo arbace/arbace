@@ -1,4 +1,4 @@
-/* object-atomic-dropped.c's harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-atomic-dropped.c's harness (core-kernel c2r-objects-judge). Arbace's own. */
 void names(_Atomic int *p);
 void casts(_Atomic int *p);
 int main(void)

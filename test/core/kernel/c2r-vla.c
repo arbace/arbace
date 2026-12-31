@@ -5,7 +5,7 @@
    freed and taken again, musl's malloc hands out some hundred blocks again and again, ci's stack two slots; never freed,
    2000: the control vla-leak), a jump back before the declaration (the
    dispatch tier, vla-dealloc-1's shape), a VLA of structs and of fixed arrays, one passed to a function, one in a recursive
-   function, an early return out of a loop holding one. Arbace's own, EPL-1.0. */
+   function, an early return out of a loop holding one. Arbace's own. */
 #include <stdio.h>
 #include <stdint.h>
 

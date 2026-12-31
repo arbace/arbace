@@ -2,7 +2,7 @@
    static, a pointer against a function address that is not null, a part of an aligned object. A static read by name is unsafe where a
    local is not: its store into a union's member, safe by itself, keeps its block (kept, alone), and the static's address needs none (lent).
    Judged by core-kernel c2r-objects-judge against gcc's object of this file, linked with object-plain-names.main.c.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-mutant: static-write */
 /* c2r-mutant: fnp-null-any */
 /* c2r-mutant: tidy-static */

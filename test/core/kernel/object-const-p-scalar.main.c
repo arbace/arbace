@@ -1,4 +1,4 @@
-/* object-const-p-scalar.c's second unit and hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-const-p-scalar.c's second unit and hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 const int elsewhere = 8;
 long filed(void), scalars(void), others(void), operands(void), locals(int), forms(int);

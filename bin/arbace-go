@@ -225,6 +225,17 @@ variant=          # "" or "-tests"
 j2g_args=()       # bin/j2g's extra arguments (--input DIR for the test build)
 exe=arbace        # the executable's name in target/arbace-go/<arch>/
 
+# refused_stops EXE REPORT AOT...: status 1, the classes named on stderr, when j2g refused a class of ours (program_refused)
+refused_stops() {
+  local x st=0
+  x=$(program_refused "$@") || st=$?
+  [ $st != 0 ] || return 0
+  [ -z "$x" ] || printf '%s\n' "$x" >&2
+  if [ $st = 1 ]; then echo "arbace-go: j2g refused the classes of ours above, which throw where they are made or called ($2)" >&2
+  else echo "arbace-go: whether j2g refused a class of ours can't be told ($2)" >&2; fi
+  return 1
+}
+
 build() {
   mkdir -p "$dir"
   local t0
@@ -293,6 +304,11 @@ build() {
       || { tail -20 "$dir/j2g$variant.log" >&2; echo "arbace-go: j2g failed ($dir/j2g$variant.log)" >&2; return 1; }
   fi
   echo "   j2g: $(since "$t0")" >&2
+  # a class of ours refused stops the build (c2j-recur-1231): the compiled namespaces' among j2g's inputs, and the runtime's
+  local ours=() arg
+  [ -z "$j2g_pid" ] || ours=("$dir/aot$variant")
+  for arg in ${j2g_args[@]+"${j2g_args[@]}"}; do [ ! -f "$arg/packages.edn" ] || ours+=("$arg"); done
+  refused_stops "$hostexe" "$dir/j2g$variant/report.edn" ${ours[@]+"${ours[@]}"} || return 1
   local overlay host
   overlay=$(cd "$root" && bin/jrt overlay | tail -1) || return 1
   # (the overlay's path and list as it is compiled: what --fixpoint keeps beside G3)
@@ -1159,6 +1175,9 @@ build_program_locked() {
   program_j2g "$base_exe" "$w/j2g.log" "$w/j2g" "${j2g_in[@]}" --gotable "$gotable" \
     || { tail -20 "$w/j2g.log" >&2; echo "arbace-go: $name: j2g failed ($w/j2g.log)" >&2; return 1; }
   grep '^j2g: error\|analysis failure' "$w/j2g.log" | head -20 >&2
+  # a class of ours refused, the program's namespaces' or the base's, is no program (c2j-recur-1231; the program's own Java
+  # classes and the JDK's may be refused: program_refused)
+  refused_stops "$base_exe" "$w/j2g/report.edn" "$base_aot" ${ssrc:+"$w/aot"} || return 1
   echo "   j2g: $(since "$t1")" >&2
   for a in ${parch//,/ }; do
     t1=$(date +%s)

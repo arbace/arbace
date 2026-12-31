@@ -1,4 +1,4 @@
-/* What stays with a section when another is put behind it, and what moves on. Our own, for gld-check (EPL-1.0). */
+/* What stays with a section when another is put behind it, and what moves on. Our own, for gld-check. */
 SECTIONS
 {
   . = 0x1000;

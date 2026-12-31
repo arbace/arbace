@@ -1,6 +1,6 @@
 /* K3 (doc/core/SPEC.md §15.3's dispatch tier): a case inside an if of its switch, the switch itself inside an if, a loop, another switch's
-   arm. Judged by core-kernel c2r-objects-judge against gcc's object of this file, linked with object-case-nested.main.c. Arbace's own,
-   EPL-1.0. */
+   arm. Judged by core-kernel c2r-objects-judge against gcc's object of this file, linked with object-case-nested.main.c. Arbace's own.
+   */
 /* c2r-mutant: case-within */
 int in_if(int n, int r)
 {

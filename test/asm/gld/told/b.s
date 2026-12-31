@@ -1,4 +1,4 @@
-# Our own, for gld-check (EPL-1.0).
+# Our own, for gld-check.
 	.data
 	.globl weak_first, weak_told, asked_first
 weak_first: .quad 4

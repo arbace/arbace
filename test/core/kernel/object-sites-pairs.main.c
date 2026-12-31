@@ -1,4 +1,4 @@
-/* object-sites-pairs.c's harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-sites-pairs.c's harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 static int at;
 int ask(void) { return at += 3; }

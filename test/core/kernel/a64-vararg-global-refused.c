@@ -1,5 +1,5 @@
 /* To be refused: a function of variable arguments that has a guard on the stack, for aarch64 with `-fstack-protector-strong` alone, where the guard is the global __stack_chk_guard. gcc 15.2 compiles it.
-   A hotel porter counts the keys on the board. Compiled without -ffreestanding: with it Alpine's gcc turns the guard off by itself. Arbace's own, EPL-1.0. */
+   A hotel porter counts the keys on the board. Compiled without -ffreestanding: with it Alpine's gcc turns the guard off by itself. Arbace's own. */
 /* c2r-flags: -fstack-protector-strong */
 /* c2r-gcc-hosted */
 /* c2r-refuses: key_board the guard word in the entry of key_board, a variadic function: -mstack-protector-guard=global, one word for all */

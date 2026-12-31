@@ -55,6 +55,10 @@ plan "$t/a" || no "the plan: $(cat "$t/a.out")"
 [ "$(col "$t/a" disk 19)" = 3 ] && [ "$(col "$t/a" low 19)" = - ] && ok "DISK-GIB: the table's :disk-gib, - without" || no "disk: $(col "$t/a" disk 19)"
 grep -q 'UNDER  low: declared 2 GiB, 2 passes above it .* declare :mem-gib 5' "$t/a.out" && ok "UNDER printed for low (two passes), the figure to declare 5" || no "UNDER: $(grep UNDER "$t/a.out")"
 ! grep -q 'UNDER  once' "$t/a.out" && ok "not UNDER for once (one pass)" || no "once printed UNDER"
+# (gate-speed-1231) mem-since: a peak from before the step's command changed admits nothing, one after it does
+echo '{"once" {:since "2026-11-12T00:00:00Z"} "low" {:since "2026-11-12T00:00:00Z"}}' > "$t/since.edn"
+GATE_MEM_SINCE=$t/since.edn plan "$t/s"
+[ "$(col "$t/s" once 9)" = 2 ] && [ "$(col "$t/s" low 9)" = 4.5 ] && ok "mem-since: once at its declaration (its 5 GiB is older), low at 4.5 by its later peak" || no "mem-since: $(col "$t/s" once 9) $(col "$t/s" low 9) $(head -3 "$t/s.out")"
 k1=$(col "$t/a" disk 3); table ":disk-gib 9"; plan "$t/b"; k2=$(col "$t/b" disk 3)
 [ -n "$k1" ] && [ "$k1" = "$k2" ] && ok ":disk-gib in no key" || no ":disk-gib moved the key: $k1 $k2"
 [ "$(awk -F'\t' '{print $NF}' "$t/a/plan.tsv" | sort -u)" = bin/tool ] && ok "the command still the last column" || no "the last column: $(awk -F'\t' '{print $NF}' "$t/a/plan.tsv" | sort -u)"

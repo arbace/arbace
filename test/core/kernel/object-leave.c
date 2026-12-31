@@ -1,6 +1,6 @@
 /* A function c2r refuses, left to the C shim (C2R_LEAVE=1, doc/core/SPEC.md §15.38): it calls functions printed in Rust and is called by
    them, shares objects with them, internal and external, and has its address taken and compared on both sides. Judged against gcc's object
-   of this file: its symbols and the harness's run (object-leave.main.c). Arbace's own, EPL-1.0. */
+   of this file: its symbols and the harness's run (object-leave.main.c). Arbace's own. */
 /* c2r-switch: C2R_LEAVE */
 /* c2r-refused: __builtin_frame_address */
 /* c2r-mutant: shim-static-dup */

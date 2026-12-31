@@ -4,8 +4,8 @@
    VLA's empty initializer. Checks itself: each value worked out by hand (typedef 4 (3 + 2), 4 (20 + 2); rows 48 + 12 + 12
    + 24 + 2 + 21 + 12 + 1; sides 2 * 10 + 5; unnamed 2 * 10 + 3; rowparam 5, 7; types (n 3) 3 + 12, + 12 + 1 call, + 16 + 2
    calls, + 8 + 3, the operands of + taken left to right and the pointer type's size expression not evaluated, the two
-   choices C leaves unspecified that this program states; zeroed 0); a difference returns 1. Arbace's own, under the
-   EPL-1.0 (LICENSE.md). */
+   choices C leaves unspecified that this program states; zeroed 0); a difference returns 1. Arbace's own
+   (LICENSE.md). */
 int printf (const char *, ...);
 
 static int calls;

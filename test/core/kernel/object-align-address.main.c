@@ -1,4 +1,4 @@
-/* object-align-address.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-align-address.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 struct seat { short row, place; long price; };
 struct seat *sold(char, int), *stood(int), *exit_door(void), *offered(unsigned, struct seat *), *upstairs(int);

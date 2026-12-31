@@ -1,6 +1,6 @@
 /* C that compiles, and whose Rust, written word for word, rustc refuses (doc/core/SPEC.md §15.74): a null pointer's member by address and an access of
    it in a branch no one takes, an index past the end in another, an asm goto that jumps to one of its two labels, and the address of a part of a
-   union's member. Judged against gcc's object of this file, linked with object-refused-rust.main.c. Arbace's own, EPL-1.0. */
+   union's member. Judged against gcc's object of this file, linked with object-refused-rust.main.c. Arbace's own. */
 /* c2r-mutant: null-place */
 /* c2r-mutant: index-past */
 /* c2r-mutant: asm-label-idle */

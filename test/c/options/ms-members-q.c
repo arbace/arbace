@@ -1,5 +1,5 @@
 /* kernel-1226: -fms-extensions: a qualified or aligned type alone as a member: _Alignas counts, an attribute written there does not, the
-   type's own alignment does (gcc 15.2). Arbace's own, EPL-1.0. */
+   type's own alignment does (gcc 15.2). Arbace's own. */
 #include <stdio.h>
 #include <stddef.h>
 typedef struct named { short s; } named; typedef struct named wide __attribute__((aligned(16))); struct al { short s; } __attribute__((aligned(16)));

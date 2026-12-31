@@ -2,7 +2,7 @@
    _testcapimodule.c's #include "_testcapi_feature_macros.inc" inside get_feature_macros as split-declaration): statements
    with conditional groups, a table inside a local initializer, declarations and a #pragma pack, in a nested block and in a
    loop. gcc's #include replaces the directive by the file's tokens wherever it stands (cpp.texi, "Include Operation"). The
-   program checks itself and aborts on a difference. Arbace's own, EPL-1.0. */
+   program checks itself and aborts on a difference. Arbace's own. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

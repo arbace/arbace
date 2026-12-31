@@ -1,6 +1,6 @@
 /* A call of a function of GNU's attribute `warning`, beside gcc's object of the unit (doc/core/SPEC.md §15.55): gcc takes a unit that makes such a call, so the object says something of it only where nothing there asks for the
    function. `summed`: gcc reckons n back from the sum and makes the call of `odd`, the object leaves that name undefined, and c2r reads that nobody knows n. `tripled`: the object calls `strange` `there`, by its asm label, and c2r can't say whether n is known. Both stand in Rust, where c2r's own 0 decides the condition and the call isn't come to, and have a line. `plain`: no name `queer` in the object, so
-   gcc left the call out too: no line. The mutant asks the object for C's names (`accepted-labels`). Arbace's own, EPL-1.0. */
+   gcc left the call out too: no line. The mutant asks the object for C's names (`accepted-labels`). Arbace's own. */
 /* c2r-flags: -O2 -w */
 /* c2r-gcc-object: a64-read-warned.o */
 /* c2r-accepted: summed odd told 1 1 */

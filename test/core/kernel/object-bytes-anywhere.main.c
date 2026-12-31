@@ -1,4 +1,4 @@
-/* object-bytes-anywhere.c's harness. Arbace's own, EPL-1.0. */
+/* object-bytes-anywhere.c's harness. Arbace's own. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

@@ -8755,7 +8755,9 @@ the left operand itself; it now looks at the operand's right end too (`cast-edge
   Where the condition is a constant and the arm it does not choose calls such a C function, that arm is now left out (`unsaid-arm`), as
   C to Go leaves out a constant condition's (`const-branch`). Any other constant condition is printed with both arms, as before; so is
   one whose dropped arm holds a label. A long double's own `isnan` is still refused. Fixture c2r-dead-arm.c, control `dead-arm`.
-- **C23's `nullptr`** had no type (not yet). It is a void pointer's null. Fixture c2r-nullptr.c, control `nullptr`.
+- **C23's `nullptr`** had no type (not yet). It is a void pointer's null, and an object of its type is
+  null whatever bytes it holds (a union's other member, `memset`'s): it is read for its effect alone (small-c2-1231). Fixture
+  c2r-nullptr.c, controls `nullptr` and `null-bytes`.
 
 **The wrong answer.** `long double (*g) (long double) = sqrtl; g (16)` was translated and answered garbage: only the call by name was
 refused, and the pointer's type passes a long double's bits as a `u128`. The address of a C function of long double (or of any value a
@@ -9565,7 +9567,7 @@ The survey, rule by rule, with what was measured: doc/core/KERNEL-RUST-RULES.md.
   begins with `_R`, as a name of C's may: such a global of C's could be missing from the Rust and nobody said it. Cases in `c2r-objects-list-cases`, mutant `C2R_SYMBOLS_FAULT=prefix`.
 - **A unit's crate has its whole name as metadata**, `-Cmetadata=NAME`, NAME as it is before `-` and `.` are turned into `_` for `--crate-name` (`c2r_crate_is`). What tells two crates' names apart in rustc is a hash of the crate's name,
   of its metadata, of whether it is a program, and of rustc's version, and nothing else (rustc_span/src/def_id.rs:162, printed by rustc_symbol_mangling/src/v0.rs:912): two units of one crate name would each have a
-  strong global of one name, and a link of both would fail. Built as main chose, not ruled by the user; mutant `C2R_LISTS_FAULT=metadata`.
+  strong global of one name, and a link of both would fail. Ruled as built, the user, 2026-12-31; mutant `C2R_LISTS_FAULT=metadata`.
 - **The return address's wrapper on a stack of 8** (§15.36). It moves the stack by whole words, so the body is called at 8 from a caller at 8; its word of padding serves a body compiled for 16
   alone. gcc's object at the kernel's `-mpreferred-stack-boundary=3` keeps no 16 either, so `object-retaddr-stack.c`, which asks for it, is judged on rustc's own stack (`c2r-stack: 16`),
   and `object-retaddr-stack8.c` asks what the kernel has: a body at 8, an object of 16 in it at 16 (mutant `ra-skew`, 4 bytes off).
@@ -9939,7 +9941,7 @@ program's (a parameter of the outermost function, a load, what another function 
 - **More readings than are told apart** (`coarse`; kernel-refusals-2-1226): past 2,048 of one function, or the bounds on all of them, the question is asked once more, the readings told apart by the arguments alone. A place in memory that
   some condition of the unit fixes, and a member behind a pointer handed in, then may be anything, never the running program's (`object-sites-coarse.c`, 2,187 readings; mutant `sites-coarse`: it gives up at once).
 - **A question that takes too much work is given up by name** (`max-steps`; c2r-assert-callers-1226): one reading may cost six times another unit's, so not their number is bounded but the values and sizes worked out for them, the same count on
-  every machine: 2,000,000 for one question, over four times what the hardest settled one took of six slow units (449,002 for 11,864 readings in drivers/pmdomain/core, arm64). Past it nothing is taken as known: the assertion is *not decided*, never one
+  every machine: 4,000,000 for one question since 2026-12-31 (2,000,000 before), nearly twice what the hardest settled one took (2,194,570 for 1,052 readings of `fortify_memset_chk` in net/sched/cls_api, x86-64). Past it nothing is taken as known: the assertion is *not decided*, never one
   that holds, its function refused ("..., past the bound on steps") unless gcc's object settles it, and the unit's line names the function whose question it was: "; past the bound on steps, so taken as not known: NAMES". It isn't asked once more by the
   arguments alone, which are about as many. The count is the unit's own, whatever other threads read beside it
   (`a64-sites-beside.c`: eight copies raised at once under a bound a little above what one needs). (`a64-sites-tired.c`, mutant `sites-tired`: 200 steps.)
@@ -10145,7 +10147,7 @@ Before, each function above was read with all its arguments, and a ring anywhere
     where without one it was refused. So the reading that finds a question behind a value (`questioned?`, `asks-through`) is asked here as well: where a condition over a call of an `error` or `warning` function that the object names nowhere hangs on one, and that question's 0 may bring the call about (`by-its-zero?`), the function is refused by name, and where the object holds none of it, whoever calls it.
     Followed is what a local or a parameter is given, also under an `if` that asks, and what the function itself writes into an object it names, a global, an array, a member, or into a local by its address or by a call that is handed it. *Not followed* (LIMITS): an object's size kept so, and what another function or a pointer from elsewhere wrote. A call that hangs on a number at run time and on no
     question stays; so does one under a question whose 0 leads away from it, `if (__builtin_constant_p (n) && n > room) ..`, whatever of the rest gcc finds before and our text at run time, and one that what each call hands its function keeps the text from (mutant `asks-zero`; without it
-    `sum_vm_events` of mm/vmstat and five functions of net/netlink/genetlink had been refused). Fixture `a64-keepsakes.c`, mutant `asks-kept`. For one question a name is gone through once, however often the function reads it: a second time meets no value that wasn't followed already (`asks-named-again`: at each read, the same answer; in
+    `sum_vm_events` of mm/vmstat and five functions of net/netlink/genetlink had been refused). Fixture `a64-keepsakes.c`, mutant `asks-kept`. The call in an arm of a switch that no run comes to, whatever the question gives, is no such call (`never-run?`; fixture object-arm-kept.c, mutant `asks-kept-arm` and one for each kind of arm that only looks out of reach). For one question a name is gone through once, however often the function reads it: a second time meets no value that wasn't followed already (`asks-named-again`: at each read, the same answer; in
     kernel/workqueue of x86-64 that search took 447 s of 1,161 before, 2026-12-29).
     *And every such call that stands in the printed text is told of* (`unnamed-of`), refused or not asked, however it is come to, for a rule that follows an answer's way always misses one more: in the Rust as it is printed, each place that calls or names a function of `error` or `warning` which the object's table of symbols lacks. The forms themselves are walked (`mentions`), every item of them once nothing changes them any more, a static's or a constant's initializer and the texts of asm statements too, and no use of the C's is asked for; whose a name is says the symbol of its declaration there, not
     the name. So it is all one what c2r calls the function, or how often and by what name it prints the place: the body of a weak function, a copy for each key, a const generic, a nested function, a table of pointers. A member's name is no mention, nor a parameter's in its function. OUT/ID.accepted.tsv has a row of each such place, by the C's name of the function or the object where that is known, else by the Rust's, `-` for an asm statement at file scope, and of each name,
@@ -10590,7 +10592,10 @@ without the option, a union's member, a part past an offset: all unknown. `union
 
 Fixtures `object-bytes-open.c` (each check on both sides of its limit; mutant `os-flexible`) and `object-bytes.c`: the answers, and each check stopping the program; mutants `os-unknown` (no size known), `os-params` (no parameter more) and
 `os-closest` (a part's own size alone). `object-bytes-past.c`, a pointer moved on, each check on both sides of its limit: `os-past` (past an offset the closest part unknown, and all
-of a parameter's), `os-less` (what a parameter was moved by not taken off), `os-params`. `object-bytes-arg.c`, a parameter's own object: `os-arg` (none said).
+of a parameter's), `os-less` (what a parameter was moved by not taken off), `os-params`. `object-bytes-arg.c`, a parameter's own object: `os-arg` (none said). `object-bytes-index.c`, a member of an element further on behind a parameter, `p[1].tag`: `os-index` (its own size alone).
+`object-bytes-outside.c`, small-c3-0101: a member of an element past its array, `three[3].tag` of three, the index written as a number, has its own bytes, the element and the object's rest none (`os-outside`: none to all);
+once the element's address was kept, none too. An array at the end of a structure behind a parameter, `p->last`, `p[1].last`, has what the caller's object has left there, without `-fstrict-flex-arrays=3` (`os-trail`: not known). Left
+unsaid where gcc knows: such an index that is an inline function's parameter, and type 3 of `p[1].last`.
 `object-bytes-fixed.c`, a cast at a fixed address: `os-fixed` (the member's own bytes). `object-bytes-row.c`, an array on the way: `os-row` (any pointer's).
 
 **Named limits, silent, their cures to come** (a second reader's, gcc 16.2, -O1 and -O2; none stands in the 57 units of the demo's kernel nor in the ten of Alpine's that were asked, 66 of 67 measured):
@@ -11151,7 +11156,7 @@ file with the refused shapes) were compiled by rustc 1.99.1 and run on arm64 aga
   may be stored in one place. An operand in memory behind another pointer is taken, though it may be the very object that is in the register: gcc reads that object into the register before the statement and stores the register over it after, so what the statement wrote there through the other operand is lost, and the text here does the same (`rinse`; `swap_sides` and, of two pointers that are one, `meet` in object-asm-whole.c; gcc for arm64 run on such a function from -O0 to -O3). An `=r` that some way through the statement leaves
   unwritten can't be seen from outside: the object then holds whatever the register held, in C as in the Rust.
   *Refused by name* (`shim:type`, in brackets why): 1, 2 and 16 bytes; a volatile or `_Atomic` object or member; a pointer in it (an integer has no provenance); a `_Bool` in it (a byte that is neither 0 nor 1 would be no value of Rust's); any other member that is no plain integer (`_BitInt`, `_Complex`; a floating one the checker refuses before, under `-mgeneral-regs-only`); a member of another size than 1, 2, 4 or 8 bytes; `r` beside another letter; a register variable; what is no object
-  (a call's result, `n ? a : b`); one tied to another operand; and all of them in the native back end's plans. An array is no value here: as an input it hands its address, under `=r` and `+r` gcc takes it as one of its size, and that is refused. Fixtures `a64-whole.c` (gcc runs its statements from their plans), `a64-whole-refused.c` and `a64-whole-odd.c` (gcc refuses it too), mutants `asm-whole-out`, `asm-whole-in` and `asm-whole-before` (half
+  (a call's result, `n ? a : b`); one tied to another operand; and all of them in the native back end's plans for aarch64 (for x86-64 it takes them, KERNEL-NATIVE-SURVEY §21). An array is no value here: as an input it hands its address, under `=r` and `+r` gcc takes it as one of its size, and that is refused. Fixtures `a64-whole.c` (gcc runs its statements from their plans), `a64-whole-refused.c` and `a64-whole-odd.c` (gcc refuses it too), mutants `asm-whole-out`, `asm-whole-in` and `asm-whole-before` (half
   the bytes stored, half read by an input, half read under `+r`), `asm-whole-any` (any type of 4 or 8 bytes), `asm-whole-twice` (two operands in one object).
   *On x86-64* the rule is one code with arm64's (`whole` and `whole-alone!`, arbace/kernel/c2r/asm.ae). `r` alone here too: `q`, `a` and every other letter that names registers is refused by name, and so is all of it on 32-bit x86, whose gcc nobody has asked. A flag output
   beside one that is stored counts as a stored one. The way an rbx is exchanged and the ways out of an asm goto are §15.32's and §15.34's. What is refused is the C shim's, the function or the statement alone. Two units of Alpine's x86-64 kernel ask for it, a structure of one long under `+r` beside
@@ -11475,6 +11480,7 @@ program may change it after. Only a pointer whose answer is read gets them: a fu
   body gives `o->tag`, has none (`os-asked-call`). One of two parts of a named object that a pointer led to has the most of the two (`run-part-joined`; `s.a` and `s.b` where they stand each their own), and an index that the text doesn't write as a number and gcc folds in, `o->t[k]` with k 1, forgets the row (`os-folded`; both in
   object-part-joined.c). A parameter's number that a call hands as a literal is a step by a number (`run-told`). The static question of an element at the running program's index has no answer, asked where it stands or in a function it is handed to (`os-static-row`; the three in object-part-asked.c);
 - of a part whose block nobody can tell, its own bytes, where gcc may know that the block ends before it (0 there): the check is then looser than gcc's, never stricter;
+- *type 3* (2026-12-31): of the whole object type 2 is type 0's number, and of a part type 3 is the part's own bytes where its block may end in it; 0 for the unknown. Until then type 3 of the running program's was the unknown, with a row `lost` (fixture test/core/native-obj/sizes-run.c);
 - the distance is measured from the object's true start, not from the first address taken of it: `p = b + 8` stepped back by 4 has 4 bytes before it, not less than none;
 - **`counted_by`** (`p->items`): the count, read when the address is reckoned, times an element's bytes, 0 for a negative one. *It wins over the allocation, also where the block is shorter:* gcc's rule, so a
   count set larger than its block is not found by a check. The static `__builtin_object_size` has no answer there, in a block or an
@@ -31574,10 +31580,13 @@ rule `rounds` beside it are of the same kind: with `--peep none` an object is by
 One tool has passes of this section on by default: `native-obj`, for a kernel's objects (fold, truth, forward, dead and promote; `--passes none` takes them away). That is the user's ruling of 27 December 2026, for
 kernel objects alone; everywhere else they stay off. The look is on by default there too, every rule of it (`--peep none` takes it away): the user's ruling of
 28 December 2026, 06:42 UTC, for kernel objects alone (fixture `looked`). i386's part has no such look.
+In `native-obj`'s objects for x86-64 and arm64 `core.label-addr` is the label's address and `cf.indirect-br` one jump there; everywhere else they stay a number and a choice by it. The operations
+are the same, and a program can't tell but by looking at the number. **Recommended and built, not ruled by the user** (KERNEL-NATIVE-SURVEY.md §16, KN-D10).
 Two more may stay on for kernel objects alone, by the user's ruling of 28 December 2026, 10:43 UTC: the register allocator (`--regs body`), and functions that C declares always_inline written into their callers. The wide form, `--place`, which
 puts other static functions in place too, stays off. In this tree the caller says `--regs body` (without it the allocator is off), and always_inline functions alone have no switch yet; `--place` takes both kinds. K0's `native-7` (KERNEL-HOST-SURVEY.md) and the
 first native set of Alpine's configuration were made with the wide form before that hour; by the same ruling the latter stays a trial and is made again without it.
 A third is for kernel objects alone as well, by the user's ruling of 28 December 2026, 20:30 UTC: `--known-calls` (KERNEL-HOST-SURVEY.md, §15). The caller says it; four files of Alpine's configuration keep one trap each, by name.
+What a local holds at one place is asked only of a function that keeps a call its declaration makes an error, or a question about a written name that a call gives (KERNEL-NATIVE-SURVEY.md, §22); a call of a name that merely nobody defines is left to the link.
 Of memory they know the frame's slots alone, which no address reaches; every other load, a volatile's or not, is a value of its own to them. That none is left out, merged or moved over another
 access, a barrier, an asm statement or a call is asked of every function: the sequence of these before the look and after it is one (`kept-order`), or the unit is refused. Only `exits` changes how often
 one is written: two ways that end in the same instructions share them, and each still runs them once. `NATIVE_OBJ_TOUCHES=1` prints the numbers.
@@ -31622,7 +31631,7 @@ A block is worked on as its expression trees: each value's operation under the o
 | pass | what it does |
 |---|---|
 | `fold` | an operation of constants is evaluated by its own body, read by a small interpreter with Go's typed arithmetic; a trap, a NaN (its flag) and a head the interpreter does not know give no value, and the operation stays. A conversion to a type its operand is within goes. A branch, `scf.and`/`or`/`elvis` on a constant is its taken arm, a loop whose condition is false at entry goes, unless a label in the dropped part can be jumped to. A statement's condition reckoned from a choice between constants (`c ? 52 : 46`) is taken as known where each choice gives it one truth; what it does stays before the branch |
-| `forward` | a slot's known value (a constant, or a copy of another slot) at its reads, followed through the structured regions in the order they run: both arms meet, a loop starts from what it does not write, a label from nothing; a loop or a switch with a label a jump outside it may reach starts from nothing too, and in a function with a `goto *` every label may be reached. A `do ... while (0)`'s body starts from what is known before it, and of a branch on a constant only the taken arm says what holds after it. An operation whose operands became constants on the way is folded there, so a sum built up in a variable a term at a time is known in one walk, however long. A choice whose condition is known then is its arm's value there, and an address of the frame is not null (`fold` too). The frame's own bytes are followed too: a constant a plain store wrote, the bytes a fill made 0, until a write covers them, or a call, an asm or a write to an address not known to be the frame's; never a volatile access |
+| `forward` | a slot's known value (a constant, or a copy of another slot; where it was given one of several constants, these, for the conditions `fold` decides) at its reads, followed through the structured regions in the order they run: both arms meet, a loop starts from what it does not write, a label from nothing; a loop or a switch with a label a jump outside it may reach starts from nothing too, and in a function with a `goto *` every label may be reached. A `do ... while (0)`'s body starts from what is known before it, and of a branch on a constant only the taken arm says what holds after it. An operation whose operands became constants on the way is folded there, so a sum built up in a variable a term at a time is known in one walk, however long. A choice whose condition is known then is its arm's value there, and an address of the frame is not null (`fold` too). The frame's own bytes are followed too: a constant a plain store wrote, the bytes a fill made 0, until a write covers them, or a call, an asm or a write to an address not known to be the frame's; never a volatile access |
 | `sink` | a slot written once and read once: the value at its read, when nothing evaluated between conflicts with it and the read is not in a branch or a loop |
 | `dead` | a value nothing uses, an operand kept for its effect alone, a store to a slot nothing reads, a store written over before it is read, empty branches, scopes in scopes |
 | `inline` | a call by index of a *leaf*: a function with no frame, memory, trap, unknown call, label, wide value or setjmp, at most 64 operations, its returns a value of nested `scf.if`s, none inside a returned value or a condition (a statement expression's: it would be the caller's, sx-inline.core; c-left-3-1223). Its slots are new ones of the caller, the parameters stored right to left as the call evaluates them, an `f32` rounded, a slot read before it is written zeroed, as a frame is. Every call that stays is counted by its reason |
@@ -36203,6 +36212,49 @@ well-formed lie: the run enters there; `--native-check` judges the words, not wh
 reader-guard` (test/core/reader_guard.ae, 46 rows, its mutant `arbace.datafile/*guard*` false: every row but its control fails; then
 arm64's table and backend.edn, a process a row, 8 rows each with its mutant) and core-kernel's seal rows "control words" and "control
 code" (its mutant flatrun's `--native-bin-guard off`).
+
+### 39.14 The objects of C units (obj-store-1231)
+
+The stage `native-obj`: what `arbace.kernel.native.unit/object` gives for one C unit's command, its object or its text for the assembler. A kernel's
+build (bin/lib/kernel-build --own-cc) asks nothing else of our compiler, so with ARBACE_UNIT_STORE a kernel of another configuration, or a build
+begun anew, compiles only the units whose text moved. A wrong object here would be a silent fault in a kernel; so the key is argued part by part.
+
+**The rule: what is compiled is what the key holds.** The unit's source is preprocessed always, whether there is a store or not. The compiler is
+then given exactly the text that is in the key, and no path, so nothing of the text can choose the object and stand outside:
+
+- the text cut to what the object can hold (§15.40), without its linemarkers and blank lines. These say how many tokens stood before an item in the
+  whole text, so they would move with any declaration a header gains; `placeless` takes them out before the compiler sees the text;
+- where the cut gives up, or the cut text doesn't check, the whole text, under a key of its own. An object made of the whole text is never kept under
+  the cut one's.
+
+`__builtin_LINE`, `_FILE` and `_COLUMN` ask for a place that such a text doesn't have: refused by name (they got a wrong number before; Linux 7.3.11 has none).
+
+| part | what it holds |
+|---|---|
+| code and switches | §39.2's: every namespace loaded, the executable, the environment's variables by their prefixes (NATIVE_ and CSTRUCT_ since this stage), and the bytes of the assembler's tables (the .edn files beside REPR_ASM_TABLE's) |
+| text, part | the text compiled; whether it is the cut or the whole one |
+| options | the C options that say something here, in order |
+| own options | native-obj's (`--regs`, `--absent`, `--mutant`, ...) |
+| bound | every dynamic var bound to another value than its own when the unit is compiled, by name with its value: the back end's settings, among them what the **whole** text says of hidden names and `-mskip-rax-setup`; the machine; whatever a caller adds. A list of those that choose nothing is left out (`streams`). One bound to what is no data keeps the unit out of the store, and is named |
+| kind | the object, or the assembler's text |
+| host | the headers' host the caller gave, by its value |
+| tables | the core's definitions and gcc's options and macros (test/c/gcc-options.edn, gcc-macros.edn, test/cpp/gxx-macros.edn), by the values this process read |
+
+The files that a compile reads were taken from the system's calls (strace, one unit of lib/ on stage 0): beside the sources these tables, the host's
+and nothing else. Nothing tells of a table that a later change of the compiler reads; ARBACE_UNIT_STORE_CHECK=1 over some units does.
+
+**What makes an entry void**: a change of any of these; nothing by time. A change of any namespace of the program that runs, the build's own among
+them, voids every entry: the namespaces a compile can reach aren't told apart from the others.
+**What is refused**: a store of no absolute path; a table of the assembler's written after the program started (then no store is used) or while it
+runs (then nothing more is written). A refusal of the compiler is never kept. An entry that is torn, or another's under this name, is made again.
+**What only the check sees**: an entry whole in itself with another object in it. ARBACE_UNIT_STORE_CHECK=1 compiles each kept unit again, refuses a
+difference by name, removes the entry and ends the build badly.
+
+OUT/.kernel-build.kept names the units a build took from the store; its last lines count them.
+
+`bin/core-kernel unit-stores obj` judges it (test/core/object_store.ae): for each part two requests that differ in it alone, each with its own object;
+the part left out of the key, whereupon the second gets the first one's object and the check refuses it; what must void nothing (a comment, a
+declaration nothing names, a warning's option); the wrong entries above; and by programs of their own a table, a late write, a switch and a relative place.
 
 ## 40. The machine level: the assembly crops' instructions on the core (CRS23)
 
@@ -43764,7 +43816,8 @@ test/core/kernel/native-diff.c. Written from nothing; no other generator was rea
   has not (fixture regs says so too), and changed no object of 24 programs.
 - **Found** by some 590 programs of the first round and 1,950 of the second (seeds 500000-501949 of bd321a016f, 2026-12-30, 2 h by four threads on four cores shared with another task; 1,947
   judged): no miscompile. Then 90 more (502000-502088 and 502090, 8d3e3f24de, all judged): one, seed 502069 under mixed-kernel, a constant `a ?: b` that kept the value
-  of a at a's own type, `((-5) ?: 4u) > 0l` 0 for 1; the checker's, not the back end's, and not cured here (LIMITS). Three valid programs refused, cured: an empty asm statement's operand with a cast by a typedef's name (fixture ferry), a static object's
+  of a at a's own type, `((-5) ?: 4u) > 0l` 0 for 1; the checker's, not the back end's, cured since (fixture spares). With that cure 1,163 more (502069, and 502089-503252 but for 503247 and
+  503250, ebac1e7c31): all judged, no miscompile. Three valid programs refused, cured: an empty asm statement's operand with a cast by a typedef's name (fixture ferry), a static object's
   packed bit-field that ends past its eight bytes (tides), a volatile static object with members left out of its initializer (buoys). And two walks that
   took far too long, cured: the stores written over were looked for from each store anew (quadratic), and the value of a local that reads the one before it twice was worked
   out twice as often with each (fixture strands: 16 such locals took 7.7 s, 22 in an inlined function had not ended after 170 s; 0.3 s and 0.5 s now).
@@ -43797,9 +43850,14 @@ Written from nothing; no other generator was read or copied.
   gives gcc's side another constant: then programs must be unfit, or differ.
 - **Planted faults.** `--plants` switches a fault of c2r's on (C2R_FAULT, the fixtures' controls) and goes through the seeds until a program shows it, or until 40
   whose Rust it changes have not; a program counts only when it is the same without the fault. What no program shows is not tested here.
+- **Run so far** (2026-12-31): seeds 1-24, 101-700 and 701-880, the last 180 on the faster printer: 777 programs compared, 775 the same, 2 different, 27 not
+  compiled (15 the generator's fault, 11 the link's, one c2r's); 517 of the 5,563 functions stayed in C. 14 of 53 planted faults were tried on 240 programs. Shown: call-order,
+  update-late, store-late, store-read, post-pre, elvis-lit, cond-lit, bit-pos. Not shown (the programs whose Rust they changed): store-part (1), step-break (0),
+  overflow-bits (0), overflow-named (0), value-pad (27), bit-fx (2). The other 39 have no result.
 - **Found**: a loop whose test or step names an over-aligned object that a local of the body hides read the inner one (fixtures loop-aligned, loop-aligned-one); and
   that gcc's folds take a volatile operand as any other where the model of its order (`arbace.c.order`) leaves today's order: `(v & 28) == (f () & 28)`, v
-  volatile and written by f, is 1 by gcc and 0 here, silently. Not cured: the class is LIMITS.md's, the order of operands gcc rewrites first.
+  volatile and written by f, is 1 by gcc and was 0 here, silently; and so do `(g & 3) != (f () & 3)`, g signed and f () unsigned: the masks go out of the conversions.
+  Both cured by c-order-mask-1231 (c/SPEC §13.3; test/c/judge/mask-order-run.c), and with them the two programs that differed, seeds 841 (kernel) and 905 (size).
 - **What it can't make**: floating point (a kernel's units have none), vectors, objects in named address spaces and per-CPU data, sections and linker's tables,
   weak and aliased functions, several units, asm goto's outputs, inline asm that names symbols, concurrency, nested functions, variable length arrays by
   declaration (alloca only), I/O. An order that C leaves open is held to gcc's at -O0 and -O2 alone. Structures through `...`, alloca and overflow builtins of 128 bits are

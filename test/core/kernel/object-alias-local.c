@@ -1,7 +1,7 @@
 /* A second name of internal linkage for a table or a function of the unit's (doc/core/SPEC.md §15.52), as MODULE_DEVICE_TABLE writes one for every
    driver: a local symbol, which the build's own tool looks for by its name and measures by its size. No program can ask for a local symbol, so the
    lines c2r-local hold the two objects' symbol tables to each other. Judged against gcc's object of this file, linked with object-alias-local.main.c.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-local: port_table ports */
 /* c2r-local: disk_table disks */
 /* c2r-local: port_again ports */

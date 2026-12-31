@@ -1,4 +1,4 @@
-/* object-flex-static.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-flex-static.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 #include <string.h>
 struct course { char name[7]; const struct course *after; unsigned char n; struct { char dish[5]; const void *price; int (*spice)(int); } dishes[]; };

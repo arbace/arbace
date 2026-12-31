@@ -1,4 +1,4 @@
-/* the name __FILE__ gives in a header: the directory and the header's name as they are written (doc/c/SPEC.md §9.1; Arbace's own, EPL-1.0) */
+/* the name __FILE__ gives in a header: the directory and the header's name as they are written (doc/c/SPEC.md §9.1; Arbace's own) */
 #define WHERE __FILE__
 #define DIR names/
 #define STR_(x) #x

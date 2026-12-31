@@ -1,5 +1,5 @@
 /* A static object whose structure ends in an array of no size, given its elements by the initializer (GNU's; doc/core/SPEC.md §15.82): the object is as long as its
-   elements say, its type is not. Judged against gcc's object of this file, linked with object-flex-static.main.c. Arbace's own, EPL-1.0. */
+   elements say, its type is not. Judged against gcc's object of this file, linked with object-flex-static.main.c. Arbace's own. */
 /* c2r-text: pub static menu: c2r_rt::Image<c2r_ptrs_course, course> */
 /* c2r-mutant: static-flex */
 /* c2r-mutant: image-zero */

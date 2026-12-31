@@ -1,5 +1,5 @@
-/* The harness of c2r-tu-once.c (queue 831's fix round): each call site's counter turned apart from the other's. Arbace's own,
-   EPL-1.0. */
+/* The harness of c2r-tu-once.c (queue 831's fix round): each call site's counter turned apart from the other's. Arbace's own.
+   */
 #include <stdio.h>
 int tu_north(int people);
 int tu_south(int people);

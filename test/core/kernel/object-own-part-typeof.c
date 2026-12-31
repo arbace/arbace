@@ -1,5 +1,5 @@
 /* own-part (doc/core/SPEC.md §15.20, item 13): as object-own-part-label.c, the declaration that gives far_off another symbol written
-   with `typeof` of its own name, which the checker enters as a block's variable of function type. Arbace's own, EPL-1.0. */
+   with `typeof` of its own name, which the checker enters as a block's variable of function type. Arbace's own. */
 /* c2r-refused: of the asm label far_other */
 /* c2r-mutant: block-typeof */
 /* c2r-also: C2R_WHOLE block-typeof */

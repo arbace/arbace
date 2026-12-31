@@ -4,5 +4,5 @@
    from this one and abort (134) where ci's run faults (139). A reserved identifier of the library (C17 7.1.3) in a hosted
    program; refused by name:
    c2r-expect: tu/(raise) c2r-reserved raise defined, a function of external linkage
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 int raise(int s) { return 0; }

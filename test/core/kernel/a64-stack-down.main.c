@@ -1,4 +1,4 @@
-/* a64-stack-down.c's harness, plain C (doc/core/SPEC.md §15.71); a64-stack-down.out is gcc 15.2.0's for x86-64: no line of it hangs on the machine. Arbace's own, EPL-1.0. */
+/* a64-stack-down.c's harness, plain C (doc/core/SPEC.md §15.71); a64-stack-down.out is gcc 15.2.0's for x86-64: no line of it hangs on the machine. Arbace's own. */
 #include <stdio.h>
 int fathoms(int); long knots(int);
 static unsigned long top, low;

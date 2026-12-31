@@ -1,7 +1,7 @@
 /* The bytes of a block whose size is a product, rows by the bytes of each, reckoned so that one too large is found: __builtin_mul_overflow leaves the number in a local (doc/core/SPEC.md §15.83). gcc 15.2 has that number, 72 for a cloth woven here, and __builtin_object_size of a member goes by it, so the threads that are too many for the cloth are turned away.
    c2r had no number for what a builtin leaves through an address, and as the static question of an allocation was never said to be lost, the check went without a word. `measured` has its size from a function that writes it through a pointer: that one c2r does not know, and the row `lost` says so. Of `ordered`'s, a parameter, gcc knows nothing either.
    The assertion `never_so_wide` is come to nowhere, whether the C shim or the Rust hands the member's bytes: the number or none. Judged with object-bytes-product.main.c.
-   `measured` is left to C by that same unknown size: gcc 15.2 has no number there either, but without its object c2r has to show that ("0 only where it is shown"), and does not for a size that another function wrote; and since 2026-12-28 `far_too_large` and `ordered`, whose blocks are as large as a number says that a condition might. Arbace's own, EPL-1.0. */
+   `measured` is left to C by that same unknown size: gcc 15.2 has no number there either, but without its object c2r has to show that ("0 only where it is shown"), and does not for a size that another function wrote; and since 2026-12-28 `far_too_large` and `ordered`, whose blocks are as large as a number says that a condition might. Arbace's own. */
 /* c2r-switch: C2R_LEAVE */
 /* c2r-refused: an assertion c2r cannot decide */
 /* c2r-left: far_too_large measured ordered */

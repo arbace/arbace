@@ -181,9 +181,10 @@
   SLOT]), :away? (whether an operation runs with every slot in the frame: a call, a wide one), :lng, the ISA's :int, :leaf (one
   more integer register where the region has no call) and :float, :share (a control: two slots one register); an object's :kept, of :int
   those a call for which keeps? holds gives back, and :whole, the body a region whatever loops it has.
-  A loop with a label that something outside it jumps to has the mapping around it, and a function with a computed goto or a
-  setjmp none at all."
-  [rs {:keys [lng] :as opts}]
+  A loop with a label that something outside it jumps to has the mapping around it, and a function with a setjmp none at all, nor one with a
+  computed goto, unless :computed says which labels that may go to: it is a jump to each, and since one jump can't suit the registers to every label, a loop
+  that has some of these labels and jumps and not all of them has the mapping around it: one mapping holds at them all (:computed-apart, a control: it isn't looked at)."
+  [rs {:keys [lng computed computed-apart] :as opts}]
   (let [ops (vec (walk rs))
         at (IdentityHashMap.)
         _ (doseq [[i o] (map-indexed vector ops)] (.put at o i))
@@ -197,13 +198,19 @@
                           (mark inner (if (= 'scf.loop (k/op-name o)) [i o in] in))))))]
             (mark rs nil))
         label-at (into {} (for [o ops :when (= 'cf.label (k/op-name o))] [(lng (:label (attrs o))) (.get at o)]))
-        jumped (vec (for [o ops c (jumps o lng)] [(long (.get at o)) c]))
+        gotos (when (and (seq computed) (not computed-apart)) (filterv #(= 'cf.indirect-br (k/op-name %)) ops))
+        jumped (vec (concat (for [o ops c (jumps o lng)] [(long (.get at o)) c]) (for [o gotos c computed] [(long (.get at o)) c])))
         ;; the loops a jump enters from outside: those around its label and not around it (from each label outwards, up to the
         ;; first loop that has the jump too: a function of N jumps is read once, not once a loop)
         entered (let [out (IdentityHashMap.)]
                   (doseq [[from c] (distinct (map (fn [[from c]] [(aget around (int from)) c]) jumped))]
                     (let [has (loop [s #{} l from] (if l (recur (conj s (first l)) (nth l 2)) s))]
                       (loop [l (when-let [t (label-at c)] (aget around (int t)))]
+                        (when (and l (not (has (first l)))) (.put out (second l) true) (recur (nth l 2))))))
+                  ;; (the loops a computed goto may leave)
+                  (doseq [o gotos c computed]
+                    (let [has (loop [s #{} l (when-let [t (label-at c)] (aget around (int t)))] (if l (recur (conj s (first l)) (nth l 2)) s))]
+                      (loop [l (aget around (int (.get at o)))]
                         (when (and l (not (has (first l)))) (.put out (second l) true) (recur (nth l 2))))))
                   out)
         closed? (fn [o] (not (.get ^IdentityHashMap entered o)))
@@ -218,7 +225,7 @@
         loops (IdentityHashMap.)
         body (volatile! nil)
         labels (volatile! {})]
-    (when-not (some #('#{cf.indirect-br dc.prompt dc.capture} (k/op-name %)) ops)
+    (when-not (some #((if (seq computed) '#{dc.prompt dc.capture} '#{cf.indirect-br dc.prompt dc.capture}) (k/op-name %)) ops)
       (letfn [(visit [rs m]
                 (doseq [r rs o (region-ops r)]
                   (case (str (k/op-name o))

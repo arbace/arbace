@@ -5,7 +5,7 @@
    lost), so it is no barrier. At 68063d695 g was refused "an empty asm template"; since a7656084f it is a candidate, and the
    shim held it whole. Since cgo-alias-1224 ci's lowering makes the input a statement beside the asm: g is plain Rust (gcc and ci print `2 3`).
    c2r-run: equal
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 int g(int x) { asm volatile("" : : "r"(x++)); return x; }
 

@@ -1,6 +1,6 @@
 /* Calls of functions of GNU's attribute `warning` that gcc keeps, under conditions where c2r found no assertion or a certain 0, beside gcc's object of the unit (doc/core/SPEC.md §15.55): whatever a condition says, the object is asked for the names. A harbour's keeper: `moor` sounds the
    depth twice by a function that is constant by its type alone, and gcc has the two alike; `stow` asks nothing but how large a crate is, which a condition found to be the hull. gcc 15.2 calls `aground` and `cracked`: both functions are in Rust, and a line each says so. `drift` asks of a number that nobody
-   knows, and `lost` is no name in the object: no line. The mutants: no line, so that the unit is refused for the names nobody tells of (`told-silent`), and a unit that says nothing of them in its last line (`told-whole`). Arbace's own, EPL-1.0. */
+   knows, and `lost` is no name in the object: no line. The mutants: no line, so that the unit is refused for the names nobody tells of (`told-silent`), and a unit that says nothing of them in its last line (`told-whole`). Arbace's own. */
 /* c2r-flags: -O2 -w */
 /* c2r-gcc-object: a64-moorings.o */
 /* c2r-accepted: moor aground told 1 1 */

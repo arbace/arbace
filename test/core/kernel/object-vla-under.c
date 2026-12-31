@@ -1,7 +1,7 @@
 /* An array size that does something, further in a type than the array a declarator writes or its pointer leads to: `char (**t)[f ()]`, `char (*const t)[n++]`, a typeof, what a pointer to a function gives, a sizeof's
    (doc/core/SPEC.md §15.25). C evaluates it where it stands (6.7.6.2), c2r printed the declaration and left it out without a word; now such a function stays in C, by name.
    The others are printed: a size in the declarator's own place, one without effect, and those C evaluates nothing of, an _Alignof's, a sizeof's of a constant size.
-   Judged with object-vla-under.main.c. Arbace's own, EPL-1.0. */
+   Judged with object-vla-under.main.c. Arbace's own. */
 /* c2r-refused: an effect in an array size within a type */
 /* c2r-switch: C2R_LEAVE */
 /* c2r-left: twice fixed listed given typed cast bytes turns */

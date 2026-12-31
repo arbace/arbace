@@ -1,4 +1,4 @@
-/* object-extern-sizes.c's harness, plain C: each function at each index. Arbace's own, EPL-1.0. */
+/* object-extern-sizes.c's harness, plain C: each function at each index. Arbace's own. */
 #include <stdio.h>
 struct jar { int full, grams; } shelf[4] = { { 1, 100 }, { 0, 250 }, { 1, 500 }, { 0, 750 } };
 unsigned char tag[6] = "jar-7"; int bins[5] = { 3, 1, 4, 1, 5 };

@@ -1,4 +1,4 @@
-/* object-complex-not.c's harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-complex-not.c's harness (core-kernel c2r-objects-judge). Arbace's own. */
 extern int printf(const char *, ...);
 int none(double x, double y);
 int some(double x, double y);

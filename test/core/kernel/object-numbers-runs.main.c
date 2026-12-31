@@ -1,4 +1,4 @@
-/* object-numbers-runs.c's harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-numbers-runs.c's harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 typedef unsigned long size;
 struct shop { long sold[3], baked; _Bool open[3]; }; struct sack { unsigned char flour; size rye, salt; };

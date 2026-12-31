@@ -2,7 +2,7 @@
    printed as its Rust: section → #[unsafe(link_section)] (an initcall's table and __init's text), used → #[used] (an internal
    object nothing names kept), weak and alias → global_asm! (.weak, .set), noreturn → `-> !`, always_inline, noinline and cold
    → #[inline(always)], #[inline(never)] and #[cold]. Written from gcc's manual (Common Function and Variable Attributes) and
-   C23, no kernel text. Its harness: c2r-attrs.main.c (K3-D2 (a)). Arbace's own, EPL-1.0. */
+   C23, no kernel text. Its harness: c2r-attrs.main.c (K3-D2 (a)). Arbace's own. */
 int boot_level __attribute__((section(".init.data"))) = 3;
 static int keep_me __attribute__((used)) = 42;
 static int counter;

@@ -1,4 +1,4 @@
-/* object-retaddr-asm.c's hosted harness (core-kernel c2r-objects-judge). No address is printed. Arbace's own, EPL-1.0. */
+/* object-retaddr-asm.c's hosted harness (core-kernel c2r-objects-judge). No address is printed. Arbace's own. */
 #include <stdio.h>
 extern char __start_userpart[], __stop_userpart[], whole_at[], holds_at[];
 __asm__(".text\n.globl at_whole\nat_whole: sub $8, %rsp\n call whole\n.globl whole_at\nwhole_at: add $8, %rsp\n ret\n"

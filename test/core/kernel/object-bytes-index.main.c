@@ -1,19 +1,14 @@
-/* Beside object-bytes-index.c. */
+/* object-bytes-index.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
+#include <stdio.h>
 typedef unsigned long size;
-int printf(const char *, ...);
-void *calloc(size, size);
-struct mix { long state[4]; size count; unsigned char store[64]; };
-struct span { long from, to; short who; };
-struct spans { int n; struct span row[8]; char tail[4]; };
-void *fetch(size n) { return calloc(n + 256, 1); }
-long from_index(struct mix *), from_step(struct mix *, size), start(struct mix *), whole(struct mix *), rows(struct spans *, int), past_end(struct spans *, unsigned), in_block(size, size), given_by(size, size);
+void answers(size *);
+void use(void *p) { __asm__ volatile("" : : "r"(p) : "memory"); }
 int main(void)
 {
-	static struct mix m; static struct spans s;
-	for (int i = 0; i < 70; i += 23) {
-		m.count = i;
-		printf("%ld %ld %ld %ld %ld ", from_index(&m), from_step(&m, 5), start(&m), whole(&m), rows(&s, i % 8));
-		printf("%ld %ld %ld %ld %ld\n", past_end(&s, i % 6), in_block(104, i), in_block(70, i % 40), given_by(104, i), given_by(70, i % 30));
-	}
+	size a[12];
+	int i;
+	answers(a);
+	for (i = 0; i < 12; i++) printf("%ld ", (long)a[i]);
+	printf("\n");
 	return 0;
 }

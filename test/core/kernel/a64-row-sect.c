@@ -1,5 +1,5 @@
 /* Two more ways to spell the way into a section. The arm for a number known by heart writes its row by .pushsection. The other arm's asm opens a section for the floor drain, goes over to the row's section, writes the same row there and comes back to the code: in stir by a plain `.section`, in harness by `.section` with the name in quotes. Three callers with three numbers, one copy of each function, and gcc answers that the number isn't known and takes the other arm. So the object holds one row in .copper_mark and one in .collar_tag, for vats[3] and horses[5], and nothing in .floor_drain, which is there and empty; and the rows prove nothing about the number, for they stand in the arm that's taken when it isn't known. So by gcc 15.2 for aarch64 at `-std=gnu11 -ffreestanding -mgeneral-regs-only -O2 -fno-pie`.
-   A brewery: a vat gets a mark on its copper, a horse a tag on its collar. Arbace's own, EPL-1.0. */
+   A brewery: a vat gets a mark on its copper, a horse a tag on its collar. Arbace's own. */
 /* c2r-flags: -O2 -fno-pie */
 /* c2r-gcc-object: a64-row-sect.o */
 /* c2r-accepted: harness horses+120 rows .collar_tag 1/1 */

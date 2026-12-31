@@ -1,5 +1,5 @@
-(* oicmi (queue 480): `ocamlc -c FILE.mli` on oi, the interface's .cmi written by compiler-libs' units (Arbace's own program, under
-   the Eclipse Public License 1.0, written against OCaml 5.5.0's driver/compile_common.ml's interface step: Pparse, Typemod's
+(* oicmi (queue 480): `ocamlc -c FILE.mli` on oi, the interface's .cmi written by compiler-libs' units (Arbace's own program,
+   written against OCaml 5.5.0's driver/compile_common.ml's interface step: Pparse, Typemod's
    type_interface, Env's save_signature). bin/oi ocamldoc makes with it the standard library's .cmi files ocamldoc types a
    documented file against (ocamltest's `-nostdlib -I stdlib`), so no ocamlc is needed.
 

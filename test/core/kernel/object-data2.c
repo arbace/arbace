@@ -2,7 +2,7 @@
    of a member or an element of a static in another's initializer, its own too (a list's head); a compound literal in a
    block-scope static; an integer whose initializer is an address; a designator's index and a case label the checker folds; _Generic; an asm operand that is a register variable.
    Judged by core-kernel c2r-objects-judge against gcc's object of this file, linked with object-data2.main.c.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-asm: shim */
 /* c2r-mutant: static-part */
 /* c2r-mutant: static-literal */

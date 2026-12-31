@@ -1,4 +1,4 @@
-/* object-sites-least.c's harness. Arbace's own, EPL-1.0. */
+/* object-sites-least.c's harness. Arbace's own. */
 #include <stdio.h>
 struct boat { long oars[3]; };
 int harbour(struct boat *, int), regatta(int, int *);

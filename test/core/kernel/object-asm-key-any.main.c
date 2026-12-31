@@ -1,4 +1,4 @@
-/* The harness of object-asm-key-any.c: the loaves, each oven's count, and the ovens that the ledger's rows name. Arbace's own, EPL-1.0. */
+/* The harness of object-asm-key-any.c: the loaves, each oven's count, and the ovens that the ledger's rows name. Arbace's own. */
 #include <stdio.h>
 extern struct oven { short heat; int fired; } ovens[5];
 struct slip { char oven; short loaves; };

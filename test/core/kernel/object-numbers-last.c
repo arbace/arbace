@@ -1,6 +1,6 @@
 /* A call that the last number of a counter alone comes to (doc/core/SPEC.md §15.55): 12 where the loop ends, one past its last turn, and less than nothing once it is taken from 11, a great size
    where it is compared. gcc 15.2 keeps the call at -O1, -O2 and -Os. A reckoning with a bound one less, without the step, without what the loop leaves, without the sign's turn, or with
-   the number for a size that nobody knows, which is what the check alone is told of its tray, finds no run that comes to it. Refused by name. Arbace's own, EPL-1.0. */
+   the number for a size that nobody knows, which is what the check alone is told of its tray, finds no run that comes to it. Refused by name. Arbace's own. */
 /* c2r-flags: -fno-strict-overflow */
 /* c2r-refused: an assertion c2r cannot decide */
 /* c2r-gcc-refuses: call to 'past' declared with attribute error: past the end */

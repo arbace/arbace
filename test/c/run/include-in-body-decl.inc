@@ -1,4 +1,4 @@
-/* include-in-body.c's declarations and a pragma (Arbace's own, EPL-1.0) */
+/* include-in-body.c's declarations and a pragma (Arbace's own) */
 int inc_local = 40;
 #pragma pack(push, 1)
 struct IncPacked { char c; int i; };

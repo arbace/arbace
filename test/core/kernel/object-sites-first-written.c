@@ -1,5 +1,5 @@
 /* A static pointer that the unit writes, or whose address it hands on: what it holds from the start is no size that gcc 15.2 has then, and an assertion that asks for one stops the unit. c2r
-   refuses what hangs on it. The mutant takes the first value for the pointer's. (doc/core/SPEC.md §15.83) Arbace's own, EPL-1.0. */
+   refuses what hangs on it. The mutant takes the first value for the pointer's. (doc/core/SPEC.md §15.83) Arbace's own. */
 /* c2r-refused: f: an assertion c2r cannot decide: the call of short_of_room under a condition that asks __builtin_constant_p */
 /* c2r-refused: g: an assertion c2r cannot decide: the call of short_of_room under a condition that asks __builtin_constant_p */
 /* c2r-printed: known turn lend_it */

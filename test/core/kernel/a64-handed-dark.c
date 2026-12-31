@@ -1,6 +1,6 @@
 /* A call that gcc never makes and the text does (doc/core/SPEC.md §15.55). `buoy` knows its number, says so to gcc and is back at once: what stands behind is gone from gcc's program, `moor` with it. The text answers 0 there and goes on, and hands `moor`, which has a body of its own and takes the size as a parameter more, the 8 bytes
    of a ring, two spans of four where a chain of five links wants more. In `moor` gcc knows no size, so to its program the assertion is false at every call and c2r would count it as read by itself, with no word of it anywhere: the text would stand before the trap. `weighs` is refused by name. `pier` is the same with 32 bytes behind it, which are enough: `fits` stays printed.
-   The task is this file's own: a chain that needs a span of ground for each link and one to spare, a keel that needs eight bytes of quay beyond its length. a64-handed-dark.o is gcc 15.2's object of this very text, its sums beside it. Arbace's own, EPL-1.0. */
+   The task is this file's own: a chain that needs a span of ground for each link and one to spare, a keel that needs eight bytes of quay beyond its length. a64-handed-dark.o is gcc 15.2's object of this very text, its sums beside it. Arbace's own. */
 /* c2r-flags: -O2 */
 /* c2r-gcc-object: a64-handed-dark.o */
 /* c2r-refuses: weighs an assertion c2r cannot decide: the call of drags, which the Rust comes to by its own answer of __builtin_constant_p: that gcc accepted the unit says nothing of it */

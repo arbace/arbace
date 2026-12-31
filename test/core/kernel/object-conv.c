@@ -1,5 +1,5 @@
 /* K3 (doc/core/SPEC.md §15.50): functions that are entered, left or keep registers as no function of Rust's: each refused by name, where
-   their attributes were read past. The mutant prints them, and object-conv.main.c's assembly sees each one's fault. Judged by core-kernel c2r-objects-judge. Arbace's own, EPL-1.0. */
+   their attributes were read past. The mutant prints them, and object-conv.main.c's assembly sees each one's fault. Judged by core-kernel c2r-objects-judge. Arbace's own. */
 /* c2r-refused: keeps: the function keeps: its attribute no_caller_saved_registers */
 /* c2r-refused: gate: the function gate: its attribute interrupt */
 /* c2r-refused: cleared: the function cleared: its attribute zero_call_used_regs */

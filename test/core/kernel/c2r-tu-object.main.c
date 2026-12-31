@@ -1,5 +1,5 @@
 /* The hosted harness of c2r-tu-object.c (queue 817, K3-D2 (a)): the object the TU declares extern, the TU's object written
-   through its declaration. Arbace's own, EPL-1.0. */
+   through its declaration. Arbace's own. */
 #include <stdio.h>
 
 struct stats { int calls; long sum; struct { int lo, hi; } range; };

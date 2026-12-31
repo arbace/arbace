@@ -1,4 +1,4 @@
-/* object-const-p-nested.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-const-p-nested.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 void slow(int n) { printf(" %d", n); }
 extern void chooses(int), joins(int), sizes(int), steps(int), holds(int), nests(int);

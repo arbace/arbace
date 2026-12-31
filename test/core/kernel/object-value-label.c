@@ -1,5 +1,5 @@
 /* kernel-random-1226 (doc/core/SPEC.md §15.66): a statement expression whose goto passes a declaration, forward and back, from two
-   blocks to one label. Arbace's own, EPL-1.0. */
+   blocks to one label. Arbace's own. */
 /* c2r-mutant: label-value */
 extern int step(int what);
 struct pair { int a, b; };

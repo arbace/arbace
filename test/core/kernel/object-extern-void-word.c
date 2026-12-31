@@ -1,5 +1,5 @@
 /* An object declared of type void (GNU's; a linker's mark, doc/core/SPEC.md §15.57): no value and no size, an address alone, in a function, in a static's initializer and
-   as a number. Judged against gcc's object of this file, linked with object-extern-void-word.main.c. Arbace's own, EPL-1.0. */
+   as a number. Judged against gcc's object of this file, linked with object-extern-void-word.main.c. Arbace's own. */
 /* c2r-mutant: opaque-void */
 typedef unsigned long word;
 extern const void shelf_from, shelf_to;

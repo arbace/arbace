@@ -1,4 +1,4 @@
-/* object-bytes-product.c's harness: `measured` is asked for what fits alone, for beyond that the two compilers differ. Arbace's own, EPL-1.0. */
+/* object-bytes-product.c's harness: `measured` is asked for what fits alone, for beyond that the two compilers differ. Arbace's own. */
 #include <stdio.h>
 #include <string.h>
 typedef unsigned long size;

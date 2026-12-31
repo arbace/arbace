@@ -1,7 +1,7 @@
 /* kflags-1226 (doc/core/SPEC.md §15.43; doc/core/KERNEL-RUST-RULES.md, T2): a static that its unit never writes, placed in a section or `used`, is read from
    its memory: a table of the section's bounds, an assembly or the loader may have written it. The kernel's: __ro_after_init, __read_mostly, __initdata and
    __section(..) with __used, module_param's and early boot's words. A const one is its value for gcc too.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-flags: -fno-strict-overflow -fno-strict-aliasing -fno-delete-null-pointer-checks -ftrivial-auto-var-init=zero -fzero-init-padding-bits=all */
 /* c2r-text: static fixed: */
 /* c2r-text: static plain: */

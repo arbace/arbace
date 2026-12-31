@@ -1,4 +1,4 @@
-/* object-shown-passed.c's harness: who goes aboard. Arbace's own, EPL-1.0. */
+/* object-shown-passed.c's harness: who goes aboard. Arbace's own. */
 #include <stdio.h>
 int morning(int);
 int board(int n) { return n > 20 ? 20 : n; }

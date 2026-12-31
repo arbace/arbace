@@ -1,5 +1,5 @@
 /* Objects of a type that wants an alignment of 64 are declared with 8 inside a block: a static with an initializer and one without, two statics of one name in two functions, one that another file defines and the block only declares, and one of the function's own frame. The statics lie 48 past a multiple of 64. The address of each is handed to a helper that isn't taken into its caller; the helper reads and writes there, at the guest too, and gives the address's low bits: gcc gives them as they are, where a compiler that believes the type gives 0. The stage, of another type, lies as its type asks: 0.
-   A puppet theatre: whoever plays brings the puppet along and hands it to a helper. Judged with object-align-inside.main.c. Arbace's own, EPL-1.0. */
+   A puppet theatre: whoever plays brings the puppet along and hands it to a helper. Judged with object-align-inside.main.c. Arbace's own. */
 /* c2r-switch: C2R_LEAVE */
 /* c2r-refused: play_the_prince: static: the static prince, aligned to 8, less than its type's 64 */
 /* c2r-refused: play_the_ghost: static: the static ghost, aligned to 8, less than its type's 64 */

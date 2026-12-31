@@ -1,4 +1,4 @@
-/* A number counted down as it is asked for (doc/core/SPEC.md §15.55): a doorman tears off a ticket and lets nobody in where it wasn't the last. gcc 15.2 knows then that none is left, and keeps the call in `last` (-O1, -O2, -Os): what `n--` gives is the number that stood there. `next` counts and asks nothing before: the call goes. The mutant has the counting give a number that says nothing of any other. Arbace's own, EPL-1.0. */
+/* A number counted down as it is asked for (doc/core/SPEC.md §15.55): a doorman tears off a ticket and lets nobody in where it wasn't the last. gcc 15.2 knows then that none is left, and keeps the call in `last` (-O1, -O2, -Os): what `n--` gives is the number that stood there. `next` counts and asks nothing before: the call goes. The mutant has the counting give a number that says nothing of any other. Arbace's own. */
 /* c2r-flags: -O2 -fno-strict-overflow */
 /* c2r-refused: last: an assertion c2r cannot decide */
 /* c2r-printed: next */

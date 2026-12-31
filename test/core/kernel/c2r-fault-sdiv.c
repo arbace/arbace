@@ -2,7 +2,7 @@
    fault: integer division by zero" and status 136; the Rust's c2r_rt::sdiv raises SIGFPE, status 136 and no fault line. The
    run judge takes a fault by its status and the program's standard output: both-fault.
    c2r-run: both-fault
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 
 int zero;

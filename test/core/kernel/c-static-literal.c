@@ -1,6 +1,6 @@
 /* A compound literal of static storage in a function (C23 6.5.2.5, `(static T){..}`): one object, set before the program starts and
    not at each evaluation, its value kept from call to call and over a recursion; and an automatic one beside it, new each time
-   (doc/core/SPEC.md §15.25). c2r made a new object each time, in silence, and cgo where the frame had room. Control static-literal-auto. Arbace's own, EPL-1.0. */
+   (doc/core/SPEC.md §15.25). c2r made a new object each time, in silence, and cgo where the frame had room. Control static-literal-auto. Arbace's own. */
 #include <stdio.h>
 struct s { int a; char b[4]; const char *n; };
 static int g = 5;

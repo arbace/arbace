@@ -1,6 +1,6 @@
 /* Rows that several asm statements put together. In each function the arm for a number known by heart writes its row by one whole statement. The arm for a number from the board writes a row of the same look in three: one opens the section, the next writes the words and names no section, the third closes it. Three callers with three numbers, one copy of each function, and gcc takes the arm for a number from the board: so the one row that's in each section is no whole statement's, and it stands for cheeses[4] or churns[2] although nobody knows the number. turn_the_cheese leaves the section by .popsection; beat_the_butter, for contrast, opens it by .section and leaves it by .previous.
    What gcc put between two of the statements would land in the row's section. It has no reason to here: they stand right behind each other, before a call, and their only operand is an address known when the unit is linked, for which no register has to be filled. In the object the three follow each other with nothing between them, and the sections hold the words alone, 16 bytes and 24. So by gcc 15.2 for aarch64 at `-std=gnu11 -ffreestanding -mgeneral-regs-only -O2 -fno-pie`.
-   A dairy: a cheese gets a mark in its rind, a churn a tally on its lid. Arbace's own, EPL-1.0. */
+   A dairy: a cheese gets a mark in its rind, a churn a tally on its lid. Arbace's own. */
 /* c2r-flags: -O2 -fno-pie */
 /* c2r-gcc-object: a64-row-pieces.o */
 /* c2r-accepted: beat_the_butter churns+32 rows-unread .lid_tally 1/0 */

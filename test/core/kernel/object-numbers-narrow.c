@@ -1,6 +1,6 @@
 /* A number that one other leaves a single value (doc/core/SPEC.md §15.55): `at` is 20 at most, and where the row's 20 places are not enough it is 20 itself; gcc 15.2 knows that from the bounds and keeps the call
    (-O1, -O2, -Os). `mark` is first read for whoever hands it such a number, with a row of any size, and there the bound says nothing yet. The mutant takes that for a no and leaves the
-   call out without a word. Arbace's own, EPL-1.0. */
+   call out without a word. Arbace's own. */
 /* c2r-refused: scored: an assertion c2r cannot decide */
 /* c2r-printed: mark */
 /* c2r-gcc-refuses: call to 'past' declared with attribute error: past the end */

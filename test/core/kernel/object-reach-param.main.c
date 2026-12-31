@@ -1,4 +1,4 @@
-/* object-reach-param.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-reach-param.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 int stepped(int);
 int step(int x) { return x + 5; }

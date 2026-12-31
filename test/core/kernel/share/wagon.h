@@ -1,4 +1,4 @@
-/* The header of porter.c, for the shared crate at opt-level 2 (doc/core/SPEC.md §15.43). Arbace's own, EPL-1.0.
+/* The header of porter.c, for the shared crate at opt-level 2 (doc/core/SPEC.md §15.43). Arbace's own.
    Each of these has no word about inlining in the Rust and calls something that rustc's MIR inliner doesn't put in: a division that may fail (c2r_rt's helper, which panics), or a function of
    another unit's. rustc then puts the function itself in early only under -Zcross-crate-inline-threshold=always; without it LLVM decides, by its own weights. */
 #ifndef WAGON_H

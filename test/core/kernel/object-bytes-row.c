@@ -1,7 +1,7 @@
 /* The bytes of a member reached through an array of structures that stands for its first element, `corner.shelf->label` (doc/core/SPEC.md §15.56). To gcc
    15.2 that is `corner.shelf[0].label`, whose own bytes are the answer though more of the shop follows; at a fixed address it is the array
    moved on by the member's offset, so what is left of the shelves. c2r took the label for an array with an open end, the whole shop, a check
-   too late. Judged with object-bytes-row.main.c. Arbace's own, EPL-1.0. */
+   too late. Judged with object-bytes-row.main.c. Arbace's own. */
 /* c2r-same-undef */
 /* c2r-mutant: os-row */
 /* c2r-mutant: os-fixed */

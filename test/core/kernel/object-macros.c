@@ -3,7 +3,7 @@
    lock's return address given to a parameter nothing reads; a _Bool updated; a parameter named as an object another unit
    defines; a conditional of constants under an operator.
    Judged by core-kernel c2r-objects-judge against gcc's object of this file, linked with object-macros.main.c.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-mutant: step-break */
 /* c2r-mutant: local-labels */
 /* c2r-no-text: naked_asm */

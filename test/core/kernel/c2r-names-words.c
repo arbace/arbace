@@ -1,7 +1,7 @@
 /* C names that are Rust's words, and the names their escapes are (doc/core/SPEC.md §15.24), as members, tags, enumerators,
    functions, parameters, locals, labels and statics side by side: self self_ self__, crate crate_, None None_, `_` `__` ___;
    tags of Rust's own types' names (struct i32, struct Option); a local over an object of another unit's (E0530). One rule,
-   rust-name, one-to-one over C's names (proved over all pairs by test/core/c2r_names.ae). Arbace's own, EPL-1.0.
+   rust-name, one-to-one over C's names (proved over all pairs by test/core/c2r_names.ae). Arbace's own.
    c2r-run: equal */
 #include <stdio.h>
 struct crate { int self, self_, self__, match, match_, Some, Some_; };

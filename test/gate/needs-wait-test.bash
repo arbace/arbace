@@ -9,6 +9,11 @@
 #     both fail clearly ("a cycle of waits") and at once; a need later in the step's own chain fails at once; a need in no
 #     runner's queue (a later phase) at once, as before; a need whose runner ended without it, or is gone (killed), fails
 #     ("never run")
+#  4. the ordinary gate's builds beside the checks (gate-speed-1231): bin/gate's own two blocks, the builds' and the essential
+#     checks', on made-up steps: two builds that need nothing run beside each other and beside a check that needs neither, which
+#     ends before them; a check that needs one waits for it; a build that fails fails its dependant and the run, not the others;
+#     a :heavy build before all. Control: without the lane (GATE_LANES unset, as before) the same steps one build after the other,
+#     the free check after both
 # Seconds, no build, no gate run. Usage: test/gate/needs-wait-test.bash
 # gate-tests: alone (its synthetic steps hold on each other by time: beside the others, under gate-reads-test's trace, a case lost its state, n-gate-parts)
 set -u
@@ -107,6 +112,44 @@ echo g1 > "$t/gone/runners/full.gone.queue"; echo "$dead" > "$t/gone/runners/ful
 SECONDS=0; timeout 60 bash -c "$(declare -f run st); t=$t here=$here; run gone 'a1 full a g1 true'"; rc=$?
 case $rc:$(st gone a1) in "0:notrun g1: never run: its chain's runner (full.gone, PID $dead) is gone") ok "a need whose runner is gone (killed): never run (${SECONDS} s)" ;; *) no "gone (rc $rc): $(st gone a1)" ;; esac
 grep -q 'FAILED  a1 (not run: needs g1: never run' "$t/gone/report.txt" && ok "report: FAILED a1 (not run: needs g1: never run ...)" || no "report: $(cat "$t/gone/report.txt")"
+
+# ---- 4. the builds beside the checks: bin/gate's blocks (each step notes its start and end, in order, in LOGS/said)
+for b in builds essential; do sed -n "/^# --- $b begin/,/^# --- $b end/p" "$here/bin/gate"; done > "$t/blocks.bash"
+grep -q 'build_failed=' "$t/blocks.bash" && grep -q 'queue_chains essential' "$t/blocks.bash" || no "bin/gate's two blocks not found"
+gate_blocks() {  # gate_blocks CASE LANES "NAME DECISION PHASE CHAIN NEEDS HEAVY KIND CMD" ...
+  local c=$1 l=$2; shift 2
+  (
+    logs=$t/$c root=$here store=$t/$c/store; mkdir -p "$logs/plan" "$store"; : > "$logs/mem.tsv"
+    GATE_HEAVY_CMD=env; . "$here/bin/lib/gate-run.bash"
+    GATE_NEED_POLL=0.2 status=0 serial= start=$(date +%s)
+    record_pass() { echo "$1" >> "$logs/passes"; }; disk_admit() { return 0; }; gate_cache_cap() { :; }
+    [ -z "$l" ] || export GATE_LANES=$l GATE_LANE_POLL=0.1 GATE_LANE_MEMAVAIL_KIB=$((60 * 1048576))
+    local x nm de ph ch ne hv ki cm
+    for x in "$@"; do
+      read -r nm de ph ch ne hv ki cm <<< "$x"
+      printf '%s\t%s\tk%s\t%s\t%s\t%s\t-\t%s\t1\t-\t0\t-\t-\t-\tno\t-\t%s\t1\t-\techo "+%s" >> "%s/said"; %s; st=$?; echo "-%s" >> "%s/said"; exit $st\n' \
+        "$nm" "$de" "$nm" "$ph" "$ch" "$ne" "$hv" "$ki" "$nm" "$logs" "$cm" "$nm" "$logs"
+    done > "$logs/plan.tsv"
+    load_plan
+    . "$t/blocks.bash"
+    echo "status $status"
+  ) > "$t/$c.out" 2>&1
+}
+# before CASE LINE LINE...: the lines in this order in CASE's said
+before() { local c=$1 last=0 x i; shift; for x; do i=$(grep -nxF -- "$x" "$t/$c/said" | cut -d: -f1); [ -n "$i" ] && [ "$i" -gt "$last" ] || return 1; last=$i; done; }
+steps4=("h1 build build build - yes build true" "b1 build build build - - build sleep 2" "b2 build build build - - build sleep 2; false"
+        "free run essential x - - check true" "on1 run essential y b1 - check true" "on2 run essential z b2 - check true" "rest run essential z - - check true")
+gate_blocks beside free "${steps4[@]}"
+if before beside +h1 -h1 +b1 -b1 +on1 && before beside -h1 +b2 -b2 && before beside +b1 -b2 && before beside +b2 -b1 && before beside +free -free -b1 && before beside -free -b2; then
+  ok "the builds beside each other and beside a check that needs neither; a check that needs one after it; the heavy build first"
+else no "the builds beside the checks: $(tr '\n' ' ' < "$t/beside/said") $(tail -5 "$t/beside.out")"; fi
+if [ "$(st beside on2)" = "notrun b2" ] && ! grep -q on2 "$t/beside/said" && [ "$(st beside rest)" = 0 ] && grep -qx 'status 1' "$t/beside.out" \
+   && [ "$(grep -c '^   FAILED  \(b2\|on2\) ' "$t/beside.out")" = 2 ] && [ "$(sort "$t/beside/passes" | tr '\n' ' ')" = "free on1 rest " ]; then
+  ok "a failed build beside the checks: what needs it not run, the run failed, the other checks run and recorded"
+else no "a failed build: on2 $(st beside on2), passes $(tr '\n' ' ' < "$t/beside/passes"), $(cat "$t/beside.out")"; fi
+gate_blocks serial4 "" "${steps4[@]:0:2}" "b2 build build build - - build true" "${steps4[@]:3}"
+if before serial4 -h1 +b1 -b1 +b2 -b2 +free; then ok "control: without the lane the builds one after the other, before every check"
+else no "the control: $(tr '\n' ' ' < "$t/serial4/said")"; fi
 
 echo "needs-wait-test: $((n - bad)) of $n ok"
 [ "$bad" = 0 ]

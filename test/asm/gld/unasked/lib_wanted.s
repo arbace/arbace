@@ -1,4 +1,4 @@
-# A member that is fetched, and asks weakly itself. Our own, for gld-check (EPL-1.0).
+# A member that is fetched, and asks weakly itself. Our own, for gld-check.
 	.globl wanted
 	.weak perhaps
 	.data

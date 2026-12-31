@@ -1,4 +1,4 @@
-/* object-stack-down-options.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-stack-down-options.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 int shelf(int), shelves(int, int);
 __asm__(".globl __x86_return_thunk\n__x86_return_thunk: ret");

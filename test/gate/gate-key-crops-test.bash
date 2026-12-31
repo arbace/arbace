@@ -70,7 +70,8 @@ arbace/repr/mlir.ae arbace/repr/mlir/lex.ae arbace/mlir/ods.ae arbace/mlir/lit.a
 bin/lib/repr-mlir/x bin/lib/mliri/x mlir/ods.edn test/mlir/corpora.edn arbace/tablegen.ae
 arbace/repr/js.ae arbace/repr/js/lex.ae arbace/js.ae arbace/js/x.ae go/arbace/js.ae go/arbace/js/x.ae go/arbace/jsi.ae go/arbace/jsi/x.ae
 bin/lib/repr-js/x bin/lib/jsi/x
-arbace/kernel.ae arbace/kernel/mlir.ae arbace/kernel/c.ae arbace/c/btf.ae arbace/attach.ae arbace/attach/server.ae arbace/attach/haskell.ae"
+arbace/kernel.ae arbace/kernel/mlir.ae arbace/kernel/c.ae arbace/c/btf.ae arbace/attach.ae arbace/attach/server.ae arbace/attach/haskell.ae
+bin/lib/attach/program.bash bin/lib/kernel-build"
 kept="go/arbace/ci.ae go/arbace/ci/expr.ae go/arbace/cinterp.ae go/arbace/cinterp/natives.ae go/arbace/crt.ae go/arbace/crt/mem.ae
 arbace/c.ae arbace/c/build.ae arbace/c/cinterp.ae arbace/repr/c.ae arbace/repr/c/lex.ae arbace/lang/CInterp.ae
 arbace/repr/cpp.ae arbace/repr/cpp/convert.ae arbace/repr/llvm.ae arbace/repr/llvm/read.ae arbace/cpp/lower.ae arbace/cpp/rt/eh.c.ae
@@ -230,12 +231,12 @@ for p in $(echo "$crops" | grep '^arbace/'); do
 done
 cr=$(sed -n '/^(def crop-rules/,/\])$/p' "$aud")
 for p in $crops; do
-  q="!${p%\*}"
+  q="!$(sed 's|/\*$|/|' <<< "$p")"   # (a directory's rule ends in its slash; a name's beginning, bin/lib/kernel-*, keeps its star)
   if grep -qF "\"$q\"" <<< "$cr"; then ok "the audit's crop-rules name $q"; else bad "the audit's crop-rules do not name $q"; fi
 done
 # queue 808: each rule names a path of the list, by name (the count below then only confirms it)
 # (no pipe into grep -q: it leaves at the first match, and under pipefail the writer's SIGPIPE is then the pipe's failure)
-bare=$(sed 's/\*$//' <<< "$crops")
+bare=$(sed 's|/\*$|/|' <<< "$crops")
 for q in $(echo "$cr" | grep -o '"![^"]*"' | tr -d '"'); do
   if grep -qxF "${q#!}" <<< "$bare"; then ok "arbace_crop_paths names the audit's rule $q"
   else bad "arbace_crop_paths does not name the audit's rule $q"; fi

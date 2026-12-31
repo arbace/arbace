@@ -1,7 +1,7 @@
 // Fixture of c2r's objects: steps that gcc doesn't add up. A number added under a condition and a number taken off after it are two to gcc,
 // and so are a number kept in the pointer and the running program's after it. The last member of a named object ends where the object
 // does and begins later, so it isn't the whole of it. SPEC: doc/core/SPEC.md §15.83. No size is printed (`sure` is 0): the mutants
-// show in the rows alone. Arbace's own, EPL-1.0.
+// show in the rows alone. Arbace's own.
 /* c2r-flags: -O2 */
 /* c2r-gcc-object */
 /* c2r-rows: wide rim_gone_round */

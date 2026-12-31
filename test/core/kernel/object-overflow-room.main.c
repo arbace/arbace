@@ -1,4 +1,4 @@
-/* object-overflow-room.c's harness: every cell is an object of the type that is stored (or its other sign's), with a neighbour that must stay. Arbace's own, EPL-1.0. */
+/* object-overflow-room.c's harness: every cell is an object of the type that is stored (or its other sign's), with a neighbour that must stay. Arbace's own. */
 int printf(const char *, ...);
 int lent(void), turn(int, long, int, unsigned *), turn_wide(int, unsigned long, int, long long *), pour(int, unsigned long, int, void *), pour_int(int, long, int, void *);
 int part(int, long, int, short *), part_long(int, long, int, int *), bare(long, int, int *);

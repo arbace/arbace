@@ -1,5 +1,5 @@
 /* What a function left to the C shim hands on of a size that a function of the Rust's gives: gcc sees only its declaration there and has no number, where in the whole unit it has one. The unit's record says so, a row `shim` with the name of the giver
-   for each such call, one for the question itself, and no `number` (doc/core/SPEC.md §15.55). A lighthouse keeper's oil, written from that idea alone; judged with object-shim-handed.main.c. Arbace's own, EPL-1.0. */
+   for each such call, one for the question itself, and no `number` (doc/core/SPEC.md §15.55). A lighthouse keeper's oil, written from that idea alone; judged with object-shim-handed.main.c. Arbace's own. */
 /* c2r-switch: C2R_LEAVE */
 /* c2r-refused: __builtin_frame_address */
 /* c2r-rows: shim evening morning pour */

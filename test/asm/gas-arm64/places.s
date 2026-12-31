@@ -1,5 +1,5 @@
 // The frame's directives that say no instruction of the table, but a place: .cfi_signal_frame and .cfi_return_column behind an instruction are where
-// the table goes on. Arbace's own, EPL-1.0.
+// the table goes on. Arbace's own.
 	.text
 late:	.cfi_startproc
 	sub sp, sp, #48

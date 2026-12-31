@@ -1,5 +1,5 @@
 /* A block's statics whose initializers are lists, or reach a part of an object through a constant pointer (doc/core/SPEC.md §15.39, rule 8): a clockmaker's function keeps its wheels in a table of its own, a wheel's stamp with its bytes turned about, a tooth's place by the clock's address, beside a number
-   that a `static const` of the block has. Judged against gcc's object of this file, linked with object-static-again.main.c. Arbace's own, EPL-1.0. */
+   that a `static const` of the block has. Judged against gcc's object of this file, linked with object-static-again.main.c. Arbace's own. */
 /* c2r-printed: wound turned */
 /* c2r-mutant: static-again */
 /* c2r-mutant-refused: a block-scope static's initializer not constant */

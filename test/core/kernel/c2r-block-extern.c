@@ -2,7 +2,7 @@
    no object of the block's but names the file-scope g (C23 6.2.2), so its uses are the static's and no `let` is printed (it
    was a fresh local set to 0: text 6 100 against ci's text 106 105). Each shape: at a function's top, in an inner block
    written, in a loop's body, beside a local that shadows the global in the enclosing block, and in main (777's t15b, t15,
-   t15c, t20). Arbace's own, EPL-1.0. */
+   t15c, t20). Arbace's own. */
 #include <stdio.h>
 
 int g = 100;

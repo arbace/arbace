@@ -3,7 +3,7 @@
    each exit, a return's value computed first. Each shape: a block read back for the result, blocks in a loop (all live until
    the exit), the alignment, a size of 0, a void function falling off its end, an early return, a recursive function (each
    activation's blocks its own), a dispatch-tier function (a goto into a block), and a struct in a block (20070824-1's shape).
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 #include <string.h>
 

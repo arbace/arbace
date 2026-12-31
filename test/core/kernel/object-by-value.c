@@ -1,5 +1,5 @@
 /* kernel-survey-2-1226 (doc/core/SPEC.md §15.60, 5): structures and a union by value, which gcc and rustc pass alike: bit-fields among other
-   members, packed ones (on the stack for both), three packed bytes, an array, a flexible member. Each goes both ways. Arbace's own, EPL-1.0. */
+   members, packed ones (on the stack for both), three packed bytes, an array, a flexible member. Each goes both ways. Arbace's own. */
 struct mixed { unsigned char a; unsigned int b : 9; unsigned long c; };
 struct inner { unsigned int low : 5, high : 7; };
 struct holds { unsigned int a; struct inner in; unsigned long c; };

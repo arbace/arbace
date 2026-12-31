@@ -1,6 +1,6 @@
 /* A label at the head of an `if`'s arm inside a statement expression, and jumps to it from outside the arm (doc/core/SPEC.md §15.75): from the other
    arm, from before the `if`, from a loop and a switch within, through one such arm to the next, by an asm goto. The arm runs when its
-   condition says so and when a jump does, and in no other case. Arbace's own, EPL-1.0. */
+   condition says so and when a jump does, and in no other case. Arbace's own. */
 /* c2r-mutant: label-into */
 /* c2r-mutant: init-jump */
 extern int tick(int k);

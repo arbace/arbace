@@ -1,7 +1,7 @@
 /* Item 226's landing, the review of c8b6d83ef (its MEDIUM; the review's rv-written.c, winc): a local written besides its
    initializer is no known value in an assertion's sets. y++ makes gcc's y 41, so the condition
    holds and gcc refuses the unit. c2r cannot know y and refuses by name. The mutant assert-set-written, which takes the load
-   of any local as its initializer (y as 40), folds the assertion away. Arbace's own, EPL-1.0. */
+   of any local as its initializer (y as 40), folds the assertion away. Arbace's own. */
 /* c2r-refused: an assertion c2r cannot decide */
 /* c2r-no-undef: bad */
 /* c2r-mutant: assert-set-written */

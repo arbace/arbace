@@ -1,6 +1,6 @@
 /* What is a constant only where gcc inlines, for aarch64 (doc/core/SPEC.md §15.34, §15.55, §15.70). Bit-fields of a word: their place and width stand in an instruction and,
    as numbers, in a section, and a mask made of the width asks first whether the build knows it. Cups on a shelf: a load whose address is an object's and an index's,
-   both parameters, through a local. The harness reads the results and what the sections hold; what must be no constant is a64-const-refused.c. Arbace's own, EPL-1.0. */
+   both parameters, through a local. The harness reads the results and what the sections hold; what must be no constant is a64-const-refused.c. Arbace's own. */
 /* c2r-text: fn c2r_key_cup__own_shelf<const C2R_AT: i32> */
 /* c2r-text: fn c2r_key_cup__shelves__64<const C2R_AT: i32> */
 /* c2r-text: :lo12:{o1}+64+8+{o1_at}*4 */

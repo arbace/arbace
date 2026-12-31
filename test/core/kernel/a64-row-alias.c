@@ -1,5 +1,5 @@
 /* A file-scope asm that gives a table a second name, and with it a row may name the table's elements in a way that no operand shows. In feed_beast there is one copy for three callers with three numbers, gcc knows no number and calls the arm for a cage that's looked up; the row of cage 3, which the other arm would have written, is in the object all the same, and from the same function: the statement behind both arms writes the other name and the distance as text, and has no operand. The row's relocation doesn't name the table either, but the section, .bss+0x48, because `menagerie` is a local name. saddle_horse beside it is plain: one question, one number for all callers, a clone with its row, and it would prove its number in a unit without that asm. So by gcc 15.2 for aarch64 at `-std=gnu11 -ffreestanding -mgeneral-regs-only -O2 -fno-pie`: feed_beast with a row in .cage_bill, saddle_horse.constprop.0 with one in .horse_bill.
-   A circus: a beast or a horse gets a line on the bill by the entrance. Arbace's own, EPL-1.0. */
+   A circus: a beast or a horse gets a line on the bill by the entrance. Arbace's own. */
 /* c2r-flags: -O2 -fno-pie */
 /* c2r-gcc-object: a64-row-alias.o */
 /* c2r-accepted: feed_beast cages+72 rows-unread .cage_bill 1/0 */

@@ -1,4 +1,4 @@
-/* An option that takes another back (doc/core/SPEC.md §15.55): a clockmaker asks whether the next hour comes after this one. `-fno-strict-overflow` lets a signed number wrap, and `-fno-wrapv` behind it takes that back, for integers: the last word counts. So gcc 15.2 knows that it does, and keeps the call in `strike` (-O1, -O2, -Os). An unsigned hour wraps whatever the options say: `chime` has its call gone. The mutant asks only whether the first option is there. Arbace's own, EPL-1.0. */
+/* An option that takes another back (doc/core/SPEC.md §15.55): a clockmaker asks whether the next hour comes after this one. `-fno-strict-overflow` lets a signed number wrap, and `-fno-wrapv` behind it takes that back, for integers: the last word counts. So gcc 15.2 knows that it does, and keeps the call in `strike` (-O1, -O2, -Os). An unsigned hour wraps whatever the options say: `chime` has its call gone. The mutant asks only whether the first option is there. Arbace's own. */
 /* c2r-flags: -O2 -fno-strict-overflow -fno-wrapv */
 /* c2r-refused: strike: an assertion c2r cannot decide */
 /* c2r-printed: chime */

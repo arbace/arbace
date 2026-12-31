@@ -1,5 +1,5 @@
 /* A constant table that a function left to the C reads (doc/core/SPEC.md §15.39, rule 7): gcc must see what stands in it, as in the whole C, so its C is the shim's
-   and the Rust reads it by its symbol. What it points to stays where it is, a table of a walked section too. A mill's gears. Arbace's own, EPL-1.0. */
+   and the Rust reads it by its symbol. What it points to stays where it is, a table of a walked section too. A mill's gears. Arbace's own. */
 /* c2r-switch: C2R_LEAVE */
 /* c2r-refused: an assertion c2r cannot decide: the call of slip under a condition that asks __builtin_constant_p */
 /* c2r-statics: gears levers mills */

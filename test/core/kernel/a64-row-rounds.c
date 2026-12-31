@@ -1,5 +1,5 @@
 /* How often the arm for a known number writes its row (doc/core/SPEC.md §15.34, the twin). In each function the number was stored just before the question, so gcc 15.2 knows it and writes that arm, and the Rust, which follows no store, has the other. Both arms have the same statement, but in the first three gcc's writes it twice: in a loop of two rounds, in two rounds made by a jump back to a label, and by a jump into the other arm, in front of the statement there. The statement is `asm inline`, short enough for gcc to write both rounds out, so its object has two rows where the Rust would have one, and the three stay in C. `ride_once` has one on each side and is printed.
-   A carousel: brass nails in the wooden horses. Arbace's own, EPL-1.0. */
+   A carousel: brass nails in the wooden horses. Arbace's own. */
 /* c2r-flags: -O2 -fno-pie */
 /* c2r-gcc-object: a64-row-rounds.o */
 /* c2r-left: go_round_twice a question of its own whether something is a constant, answered 0 here: gcc's object has a row of horses there */

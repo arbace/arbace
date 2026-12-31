@@ -4002,6 +4002,18 @@
            (and (method? unsplit '(* dynCore) greet) (contains? (heads unsplit) 'dynSlots_DynSub_Throwable)
                 (not (contains? (heads unsplit) 'DynSubRegister)))
            (pr-str (take 3 unsplit)))
+    ;; quick-start-0101: one literal of every slot, dynSlots; a proxied class's table names its own methods alone
+    (let [lit-of (fn [nme] (some #(when (and (seq? %) (= 'go/var (first %)) (= nme (second %))) (nth % 2)) unsplit))
+          slots (set (map first (drop 2 (lit-of 'dynSlots))))
+          maps (filter #(and (seq? %) (= 'lit (first %)) (= '(map string int32) (second %))) (tree-seq coll? seq unsplit))
+          extras (into {} (for [f unsplit :when (and (seq? f) (= 'go/var (first f)) (str/starts-with? (str (second f)) "dynSlots_"))
+                                :let [[_ ty k [_ _ & ss]] (nth f 2)]]
+                            [(second f) (when (and (= 'dynExtraSlots ty) (= :Extras k)) (vec ss))]))]
+      (check "dyn slots: dynSlots is the one map literal of the slots, and each proxied class has its own methods apart from it"
+             (and (= 1 (count maps)) (< 10 (count extras)) (every? some? (vals extras)) (some #{"getCause()Ljava/lang/Throwable;"} (extras 'dynSlots_DynSub_Throwable))
+                  (every? #(and (not-any? slots %) (or (empty? %) (apply distinct? %))) (vals extras))
+                  (contains? (heads unsplit) '.All))
+             (pr-str (count maps) (count extras) (take 3 extras))))
     (check "split: lang's dynCore has no method of the program interface, nor lang any DynSub type; dynSlots numbers its method"
            (and (not (method? lang '(* dynCore) greet)) (not (method? lang '(* dynCore) 'Is_J_sq_Greeter_J))
                 (method? lang '(* dynCore) 'Run__V)
@@ -5194,6 +5206,66 @@
            (try (in-world #(#'jm/entry-plan "lm.NoMain" [["lm/NoMain" "members: Unknown type: X"]])) false
                 (catch Exception x (str/includes? (ex-message x) "class lm/NoMain: members: Unknown type: X"))))))
 
+;; a compiled namespace's package defined at its first use (J2G-SPEC §5.11, "A compiled package's code and literals";
+;; quick-start-0101): its literals and code classes as static data, its imports among the packages defined first; a package whose
+;; other class names a code class keeps its table at Go's initialization; jrt's and lang's literals stay interned there.
+
+(defn test-code-packages []
+  (let [w {:T #{} :jrt {} :jrt-classes {}}
+        run (fn [f] (binding [m/*w* w] (try (f) (catch Throwable t (.printStackTrace t) [(str "threw: " t)]))))
+        code (fn [g] (list 'j2g/code-decl (list 'lit 'jrt/CodeDecl :Out (list 'addr (symbol (str g "_class"))) :Name (str "p$" g))))
+        cls (fn [g & more] (list 'go/var (symbol (str g "_class")) (list 'jrt/Define (list 'addr (list* 'lit 'jrt/ClassInfo :Name g more)))))
+        rs (fn [& fs] [{:forms (vec fs)}])
+        lazy (rs '(go/var F_class) (code "F") (cls "P"))
+        named (rs '(go/var F_class) (code "F") (cls "R" :Declaring 'F_class))
+        reg (fn [pkg r] (run #(#'jm/registration-forms pkg r)))
+        has? (fn [fs s] (boolean (some #{s} (tree-seq coll? seq fs))))
+        lits {"a" 'Lit_0 "b\ud800" 'Lit_1 "" 'Lit_2}
+        strs (fn [pkg] (run #(vec (out/strings-forms pkg lits))))
+        pk (fn [table?] (run #(out/code-package-forms :aot_p lits table? [:jrt :lang :aot_z :aot_b :aot_p] ["p" "p$f" "p$f$g" "p/T" "p/T$x"])))
+        var-of (fn [fs nme] (some #(when (and (seq? %) (= 'go/var (first %)) (= nme (second %))) (nth % 2 :none)) fs))]
+    (check "code packages: a table no other class names is not defined at init; the class outside it is"
+           (let [r (reg :aot_p lazy)]
+             (and (has? r 'j2gCode) (not (has? r 'jrt/DefineCode)) (not (has? r 'jrt/LinkCode)) (has? r 'jrt/Define) (not (has? r 'j2g/code-decl))))
+           (pr-str (reg :aot_p lazy)))
+    (check "code packages: control: a table whose class another class names as its declaring class is defined at init, as in lang"
+           (every? #(and (has? % 'jrt/DefineCode) (has? % 'jrt/LinkCode)) [(reg :aot_p named) (reg :lang lazy)])
+           (pr-str (reg :aot_p named)))
+    (check "code packages: a compiled package's literals have no value but the one with a lone surrogate; control: lang's are interned at init"
+           (and (= [:none :none] [(var-of (strs :aot_p) 'Lit_0) (var-of (strs :aot_p) 'Lit_2)])
+                (= 'jrt/InternUTF16 (first (var-of (strs :aot_p) 'Lit_1)))
+                (= '(jrt/Intern "a") (var-of (strs :lang) 'Lit_0)))
+           (pr-str (strs :aot_p)))
+    (check "code packages: J2gPackage: the table, the literals, the compiled packages it imports, the top-level names"
+           (and (= '(lit (slice jrt/LitDecl) (lit jrt/LitDecl :Out (addr Lit_0) :Text "a") (lit jrt/LitDecl :Out (addr Lit_2) :Text "")) (var-of (pk true) 'j2gLits))
+                (= '(lit jrt/CodePackage :Code j2gCode :Lits j2gLits
+                         :Deps (lit (slice (* jrt/CodePackage)) (addr aot_b/J2gPackage) (addr aot_z/J2gPackage))
+                         :Tops (lit (slice string) "p" "p.T"))
+                   (var-of (pk true) 'J2gPackage))
+                (not (has? (pk false) 'j2gCode))
+                (has? (pk false) 'jrt/RegisterCode))
+           (pr-str (pk true)))
+    ;; rev-start-1231: a static final String's variable took the pool's before it had a value, and Field.get said null
+    (let [e (edge/read-edge "jdk/edge.edn")
+          world (binding [m/*run* true env/*declared* (:classes e) edge/*edge* e a/*source-lookup* false]
+                  (w/load-world [{:root "test/j2g/unit/namesin" :tree true}] :variant-files []))
+          mw {:T (set (keys @(:compile-set world))) :jrt-classes {} :jrt {} :vmethods-cache (atom {}) :trivial-cache (atom {})}
+          tag-var (fn [pkg] (w/with-world world
+                              (binding [m/*w* mw env/*declared* (:classes e) code/*pkgstate* {:lits (atom {}) :ups (atom #{}) :lambdas (atom #{}) :cuts (atom #{})}]
+                                (try (with-redefs [m/member-desc? (constantly true)]        ; String is jrt's, not of the fixture's world
+                                       (some #(when (= 'go/var (first %)) (last %)) (doall (decls/static-forms pkg "ni/RemoteIf"))))
+                                     (catch Throwable t (str "threw: " t))))))
+          text (fn [form] (binding [m/*w* w] (try (out/file-text :aot_p "p.go" [form]) (catch Throwable t [(ex-message t)]))))]
+      (check "code packages: a constant String's variable is interned by itself; control: lang's is the pool's"
+             (and (= '(jrt/Intern "remote") (tag-var :aot_p)) (= 'Lit_0 (tag-var :lang)))
+             (pr-str (tag-var :aot_p) (tag-var :lang)))
+      (check "code packages: a literal read at Go's initialization, in a variable or init, is refused; one in a function literal is not"
+             (and (every? #(let [t (text %)] (and (vector? t) (str/includes? (str t) "read at Go's initialization")))
+                          '[(go/var C_X Lit?c3_0) (go/func init [] (f Lit_1))])
+                  (every? #(string? (text %)) '[(go/var C_X (fn [] Lit_1)) (go/func f [] (g Lit_1))]))
+             (pr-str (text '(go/var C_X Lit_1)) (text '(go/func f [] (g Lit_1))))))
+    nil))
+
 (defn -main [& args]
   ;; J2G_UNIT_ONLY=NAME: the one test test-NAME (a fixture's turn by hand)
   (when-let [only (System/getenv "J2G_UNIT_ONLY")]
@@ -5202,6 +5274,7 @@
     (System/exit (if (zero? @failures) 0 1)))
   (test-split-scc)
   (test-split)
+  (test-code-packages)
   (test-gen-class)
   (test-gen-class-aot-form)
   (test-metadata-fields)

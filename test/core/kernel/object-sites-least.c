@@ -1,6 +1,6 @@
 /* A static function with a body of its own, called with blocks of several sizes, and an assertion in it on what is behind its pointer: gcc carries the range of what the calls hand into the body and sees that none is too small; the Rust is
    handed the number, and its first statement says the least that any call hands (doc/core/SPEC.md §15.56), without which LLVM keeps the trap that stands for the assertion. Here a boat is rowed, by three oars, and a race of four by its score. A size that every call hands alike, and one that the
-   running program alone has, say no least. Judged with object-sites-least.main.c. Arbace's own, EPL-1.0. */
+   running program alone has, say no least. Judged with object-sites-least.main.c. Arbace's own. */
 /* c2r-flags: -O2 -fstrict-flex-arrays=3 */
 /* c2r-text: let c2r_os0_1 = c2r_os0_1.max(32); */
 /* c2r-text: let c2r_os1_1 = c2r_os1_1.max(16); */

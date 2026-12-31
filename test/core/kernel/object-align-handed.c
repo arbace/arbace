@@ -1,6 +1,6 @@
 /* The address of one member handed on, and another member of the same whole reached from it, where the whole was declared with a smaller `aligned` (8) than its type's (256) and lies so: nothing at the place that reaches says which object it is, and who believes the type there takes the whole's address for a multiple of 256. gcc reads the address as it is: 40 past a multiple of 256 for each such object, 0 for the three that are aligned as the type asks.
    Beehives along a hedge with a post every 256 paces; a beekeeper is given the frames of a hive and puts the honey on its account. Each function has a hive and a helper of its own, so that each is judged alone. After its work each notes twice how many paces past a post the hive stands: asked of the address it reached, and of the hive by its name.
-   Judged with object-align-handed.main.c. Arbace's own, EPL-1.0. */
+   Judged with object-align-handed.main.c. Arbace's own. */
 /* c2r-statics: borage clover heather sage thyme */
 /* c2r-text: ).0.wrapping_add((*frames).wrapping_mul(each) as i64) */
 /* c2r-text: ).0.wrapping_add(each as i64) */

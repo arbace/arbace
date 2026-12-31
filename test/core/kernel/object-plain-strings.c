@@ -2,7 +2,7 @@
    ASCII character, the literal at two places, __func__ twice, a wide one, an array of its own; and where an array of
    the unit holds the same bytes (named, plain, __func__): an object of its own, never the literal.
    Judged by core-kernel c2r-objects-judge against gcc's object of this file, linked with object-plain-strings.main.c.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-mutant: plain-str-nul */
 /* c2r-mutant: plain-str-twin */
 /* c2r-text: c"plain\n\"quoted\"\t\\".as_ptr() as *mut u8 */

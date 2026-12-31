@@ -1,7 +1,7 @@
 /* A size asked some bytes behind a pointer that is a parameter (doc/core/SPEC.md §15.55): what the text works out of the number handed over, less those bytes. `noted` has a body of its own, takes
    the size of its locker as a parameter more and hands what is left behind the hooks to `whole`: for a locker from a list, whose size nobody knows, and for the unit's own, 28 bytes of 48.
    `door` comes to the same assertion for an array of its own, past a question that gcc may answer otherwise than the text. gcc 15.2 drops each call and every function is printed. Under the
-   mutant nothing is said of a size behind a parameter's, and `whole` is refused. A row of lockers and their notes. Arbace's own, EPL-1.0. */
+   mutant nothing is said of a size behind a parameter's, and `whole` is refused. A row of lockers and their notes. Arbace's own. */
 /* c2r-flags: -O2 -fstrict-flex-arrays=3 */
 /* c2r-gcc-object */
 /* c2r-mutant: text-less */

@@ -2,7 +2,7 @@
    written by the Rust through its alias, whose initializer names an object and two functions of the unit's, one internal, and a
    declared function; an external one,
    linked by symbol; one that only another's initializer names. Judged against gcc's object of this file, linked with
-   object-static-alone.main.c. Arbace's own, EPL-1.0. */
+   object-static-alone.main.c. Arbace's own. */
 /* c2r-statics: handler inner taken */
 /* c2r-told: ok, all functions in Rust; in C: 2 statics handler, taken: a static's function pointer that is a number, no function of Rust's constants, the static inner: its initializer not constant */
 /* c2r-text: static mut plain */

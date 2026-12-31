@@ -1,4 +1,4 @@
-/* object-asm-goto-out.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-asm-goto-out.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #define _GNU_SOURCE
 #include <signal.h>
 #include <stdio.h>

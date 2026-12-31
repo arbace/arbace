@@ -1,6 +1,6 @@
 /* A question of many readings is given up past a number of steps (doc/core/SPEC.md §15.55), here 200 of them: whoever asks for a sheet of paper tells how wide it is, each by another sum, one by a number
    of the running program's, and the desk behind them all takes no more than 64. gcc knows each sum but that one and drops the assertion (15.2, -O1 and -O2), and so does c2r. Given up, it is not decided,
-   by name, and never taken for one that holds: the function is not printed, and c2r says of the unit whose question it was. Arbace's own, EPL-1.0. */
+   by name, and never taken for one that holds: the function is not printed, and c2r says of the unit whose question it was. Arbace's own. */
 /* c2r-mutant-refused: sites-tired an assertion c2r cannot decide: its condition depends on __builtin_constant_p's answer, past the bound on steps */
 /* c2r-mutant-refused: sites-tired past the bound on steps, so taken as not known: desk */
 void too_wide(void) __attribute__((__error__("no desk is as wide")));

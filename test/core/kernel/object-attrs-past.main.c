@@ -1,4 +1,4 @@
-/* object-attrs-past.c's hosted harness (core-kernel c2r-objects-judge): each question in a process of its own. Arbace's own, EPL-1.0. */
+/* object-attrs-past.c's hosted harness (core-kernel c2r-objects-judge): each question in a process of its own. Arbace's own. */
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>

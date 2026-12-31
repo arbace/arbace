@@ -1,6 +1,6 @@
 /* A static c2r writes no Rust for, its C in the shim (doc/core/SPEC.md §15.39), that has a second name (§15.52): the shim makes the name
    too, beside the object, and the Rust reads and writes the one object by either. (An address as a number has no Rust form in a vector; in a
-   plain member it has one, §15.80.) Judged against gcc's object of this file, linked with object-alias-static.main.c. Arbace's own, EPL-1.0. */
+   plain member it has one, §15.80.) Judged against gcc's object of this file, linked with object-alias-static.main.c. Arbace's own. */
 /* c2r-statics: by_name shared table */
 /* c2r-told: ok, all functions in Rust; in C: 3 statics by_name, shared, table: its address held as a number where c2r has no form of it, in a vector */
 /* c2r-mutant: shim-alias */

@@ -1,6 +1,6 @@
 /* the address of an element of an extern array of no written size in a static's initializer (doc/core/SPEC.md §15.39): the first and
    the fourth, of structures, cast to void *, moved by a constant; and a member of such an element.
-   Judged against gcc's object of this file, linked with object-unsized-element.main.c. Arbace's own, EPL-1.0. */
+   Judged against gcc's object of this file, linked with object-unsized-element.main.c. Arbace's own. */
 /* c2r-mutant: static-parts */
 struct pair { int a, b; };
 extern const int limits[];

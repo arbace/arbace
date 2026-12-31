@@ -1,4 +1,4 @@
-/* object-bytes-statement.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-bytes-statement.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 struct link { struct link *next; };
 struct item { long key; struct link link; char text[6]; short rest; } items[3];

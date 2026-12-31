@@ -4,7 +4,7 @@
    kernel's alternatives, `"i" (X86_FEATURE_... * 32 + ...)`). ci's checker evaluates each; the shim keeps the value. ci
    prints `1 2`. At 37575845e refused (`the asm operand E_25 not an object of the function or the unit`).
    c2r-run: equal
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 
 enum { E_25 = 25, WORDS = 5 };

@@ -1,4 +1,4 @@
-/* object-sites-itself.c's harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-sites-itself.c's harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 int ask(void) { return 3; }
 int e1(int), e2(int), e3(int), e4(int), e5(void), e6(int), e7(int, int);

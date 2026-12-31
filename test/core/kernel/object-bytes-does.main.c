@@ -1,4 +1,4 @@
-/* Beside object-bytes-does.c: the blocks are as long as is asked for there. Arbace's own, EPL-1.0. */
+/* Beside object-bytes-does.c: the blocks are as long as is asked for there. Arbace's own. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

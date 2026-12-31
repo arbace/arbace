@@ -2,7 +2,7 @@
    their parameters and locals b, v, c and w, and a file-scope object of such a name beside a bit-field printed Rust that rustc
    refuses (E0530: a binding cannot shadow a static), which rust-front accepts and runs. Now c2r_b, c2r_v, c2r_c and c2r_w,
    names no C program's can be (rust-name renames c2r_ to c2r_c_), and a binding of an accessor's that names a static refused
-   by name (c2r.ae's static-shadow). Control acc-names (the old names: refused, the pin fails). Arbace's own, EPL-1.0.
+   by name (c2r.ae's static-shadow). Control acc-names (the old names: refused, the pin fails). Arbace's own.
    c2r-run: equal */
 #include <stdio.h>
 

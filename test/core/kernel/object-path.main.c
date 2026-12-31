@@ -1,4 +1,4 @@
-/* object-path.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-path.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 void trace(int v) { printf(" %d", v); }
 void trace_end(void) { printf(" end\n"); }

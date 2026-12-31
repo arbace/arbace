@@ -1,6 +1,6 @@
 /* K3 (doc/core/SPEC.md §15.52): a weak second name of an object, used by the unit in its place: a default another unit may replace. One name
    alone is used, or the object is const. Judged by core-kernel c2r-objects-judge against gcc's object of this file, linked with
-   object-weak-object.main.c, which replaces two of them. Arbace's own, EPL-1.0. */
+   object-weak-object.main.c, which replaces two of them. Arbace's own. */
 /* c2r-mutant: alias-alone */
 /* written through the weak name alone; its first declaration has no size */
 static long stock[3] = { 20, 40, 80 };

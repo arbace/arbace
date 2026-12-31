@@ -1,5 +1,5 @@
 /* `!` of a complex value: 1 where both its parts are 0 (C17 6.5.3.3p5, `0 == E`), as a value and as a condition (doc/core/SPEC.md §15.63).
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 /* c2r-mutant: cplx-not */
 static _Complex double held(double x, double y)
 {

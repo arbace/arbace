@@ -1,6 +1,6 @@
 /* The bytes of a compound literal (doc/core/SPEC.md §15.56): an object like any local, which gcc knows through a pointer that was given it; a literal written in the question itself is a store, an
    effect to the size builtins, and has none. c2r knew none of them, so a check of a length known only when the program runs was not made.
-   Judged with object-bytes-literal.main.c. Arbace's own, EPL-1.0. */
+   Judged with object-bytes-literal.main.c. Arbace's own. */
 /* c2r-mutant: os-literal */
 #define PART(p) ((long)__builtin_object_size(p, 1))
 #define REST(p) ((long)__builtin_object_size(p, 0))

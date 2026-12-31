@@ -1,6 +1,6 @@
 #include <stdio.h>
 #include <string.h>
-/* the hosted harness of object-copy.c (doc/core/SPEC.md §15.42). Arbace's own, EPL-1.0. */
+/* the hosted harness of object-copy.c (doc/core/SPEC.md §15.42). Arbace's own. */
 typedef unsigned long u64;
 struct parcel { char tag; u64 weight; } __attribute__((packed));
 u64 owed(const void *, u64), price(const void *), enter(char *, u64, int), weighed(const void *);

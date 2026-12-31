@@ -1,4 +1,4 @@
-/* object-assign-local.c's harness. Arbace's own, EPL-1.0. */
+/* object-assign-local.c's harness. Arbace's own. */
 #include <stdio.h>
 struct box { int size, count[6]; };
 int shelf[8]; struct box boxes[4]; int weigh(int n) { return n; }

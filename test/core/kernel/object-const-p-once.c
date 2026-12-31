@@ -1,7 +1,7 @@
 /* object-const-p-twice.c's other side: __builtin_constant_p is asked more than once in each function here, and no number has two answers in the Rust's text, so no place is named (doc/core/SPEC.md §15.56). `alike` asks its own local twice, 0 both times. In `away` the call that would hand the number on stands in the arm the 0
    leaves out. `other` hands another number on than it asks of, `running` one that nobody knows. `through` hands its own on through a function that asks its parameter and hands it on, 1 each time. `hidden` asks of a copy that an empty asm statement passes through itself, so that the compiler won't know the number: c2r has none for it either.
    `unsaid` and `none` ask of the size of an object that nobody knows, a number that says so, which is not theirs to tell.
-   The arms of each do the same, so the runs agree. Under the mutant a call is taken to hand on whichever number is asked. Written from that idea alone. Arbace's own, EPL-1.0. */
+   The arms of each do the same, so the runs agree. Under the mutant a call is taken to hand on whichever number is asked. Written from that idea alone. Arbace's own. */
 /* c2r-flags: -O2 */
 /* c2r-twice: none */
 /* c2r-mutant: twice-any */

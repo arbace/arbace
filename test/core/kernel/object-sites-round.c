@@ -1,6 +1,6 @@
 /* A walk whose step gives its own element back, and a size asked in the check the step makes (doc/core/SPEC.md §15.55): what the check gives is kept by what is known of its argument, and whether gcc may
    know that one's size hangs on what the step gave the turn before, which is what the check gives. Asked without end before; now such an answer is reckoned anew, not kept. The first element is an
-   object here, so gcc may know its size: c2r refuses the check by name, and the two around it stay. gcc 15.2 drops the call at -O1 and -O2. Arbace's own, EPL-1.0. */
+   object here, so gcc may know its size: c2r refuses the check by name, and the two around it stay. gcc 15.2 drops the call at -O1 and -O2. Arbace's own. */
 /* c2r-refused: sound: an assertion c2r cannot decide: the call of past under a condition that asks __builtin_constant_p, where gcc inlines paint */
 /* c2r-no-undef: past */
 typedef unsigned long size;

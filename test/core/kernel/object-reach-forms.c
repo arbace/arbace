@@ -1,6 +1,6 @@
 /* The short list (doc/core/SPEC.md §15.40; arbace.kernel.c2r.reach's forms): an item of each form nothing names, left out, and beside it
    one a step off the form, which the object needs or which is kept for what it holds beside; each mutant loosens one form or one rule. Its
-   harness prints what the kept ones do. Arbace's own, EPL-1.0. */
+   harness prints what the kept ones do. Arbace's own. */
 /* c2r-reached: 18 */
 /* c2r-mutant: reach-tag */
 /* c2r-mutant: reach-typedef */

@@ -1,4 +1,4 @@
-/* object-alias-left.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own, EPL-1.0. */
+/* object-alias-left.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
 #define MS __attribute__((ms_abi))
 int outer(int), outer_too(int), inner_too(int), inner_three(int), plain_too(int), stir(int), wiped(int), use(int), look(void), *ends(int);

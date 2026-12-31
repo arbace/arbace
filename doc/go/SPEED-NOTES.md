@@ -389,6 +389,29 @@ The micro workloads (fixed work, user Mcycles, `GOMAXPROCS=8`):
 Tried and dropped: the collector without Green Tea (`GOEXPERIMENT=nogreenteagc`): 18-42%
 more cycles. `GOMAXPROCS` lower than the processor count: no gain in wall time.
 
+#### The first collection (quick-start-0101, 2026-12-31; a decision, not ruled)
+
+By the end of 2026 the program's own initialization, before `main`, allocated enough for two collections (at 19 and at 86 MB, 46 of a
+start's 256 ms of processor time, on other threads), which freed 5 and 2 MB: what an initialization makes stays. So nothing is collected
+until the heap is of `firstHeap` (4) minimum heaps, 256 MiB, the ballast in it (`go/arbace/jrt/aa_gc.ae`): GOGC is raised so far that
+the goal is there, and from the end of that first collection on it is what it was before (200; 400 until `arbace.main` is loaded).
+
+| | |
+|---|---|
+| the heap when `main` begins | about 220 MB, the ballast's 67 in it (that executable; less once a package's classes and literals wait for its first use): the first collection isn't due there |
+| the first collection | not a burst of its own: it marks what is live, about 190 MB with the ballast, 6 ms by the clock on 64 processors (`GOGC=1200` on that executable, which puts it at 245 MB); the third collection of before, at 290 MB, was the same work |
+| `GOGC` set | holds from the start, nothing raised |
+| `ARBACE_MIN_HEAP_MB=0` | no ballast and nothing raised |
+| `GOMEMLIMIT` | holds as always, for the first collection too; below 512 MiB there is no ballast, which would count against it |
+
+A limit of 64 MB is below what the program holds, before and after: that executable then collects without end (191 collections, 1.9 s
+instead of 0.4, 21 s of processor time for `-e nil`; without the ballast 199). With 128 MB 185 and 1.7 s, without the ballast 127 and 1.4 s; with 256 MB 4,
+without it 2, and no loss of time.
+
+By `GOGC=2400` and `off` on that executable, which stand for no collection at all in `-e nil`: 166 to 191 ms of processor time a
+start, against 203 to 236 (20 starts each, twice, at a load of 21). An executable built with the change is not measured yet;
+`tools/startcost/startcost.py BEFORE AFTER` does it.
+
 ### 2. Reference arrays in one allocation (D7) — kept
 
 `jrt.NewRefArray` made a `RefArray` (header, component class, slice) and the slice's array: two

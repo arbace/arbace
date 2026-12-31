@@ -1,6 +1,6 @@
 /* What an assertion's own condition does in an arm that the Rust's text never comes to (doc/core/SPEC.md §15.55): it answers the question before it 0, or gcc and the text both do at once, for the question's operand calls a function. A read through a pointer there, which gcc's program may do or not
    by the question in between, a call that only reads or reckons, and a division are no act of the text's. gcc 15.2 drops each call at -O1, -O2 and -Os. A barn's sacks.
-   (Where the number stands behind a pointer, a call or a division it is cut to five bits, so that no answer makes the call: the other way round c2r could not show it open, and would leave the function to C.) Arbace's own, EPL-1.0. */
+   (Where the number stands behind a pointer, a call or a division it is cut to five bits, so that no answer makes the call: the other way round c2r could not show it open, and would leave the function to C.) Arbace's own. */
 /* c2r-flags: -fno-strict-overflow */
 /* c2r-mutant: text-never */
 /* c2r-mutant: text-none */

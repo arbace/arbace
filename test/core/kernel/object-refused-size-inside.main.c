@@ -1,4 +1,4 @@
-/* object-refused-size-inside.c's harness. Arbace's own, EPL-1.0. */
+/* object-refused-size-inside.c's harness. Arbace's own. */
 #include <stdio.h>
 int sow(int), pick(const void *, int), plant(int);
 int one_more(int *pots) { return *pots += 1; }

@@ -5,7 +5,7 @@
    designated ones naming a member inside; copies; sizeof and offsetof. The review of 816 added lo_of and set_get (a union
    reached through an anonymous member in a function otherwise safe: an unsafe access, H1), struct gen (a member C names
    __anon_0 inside an anonymous one, M1) and union sib (two anonymous structs in a union, the later one's member read: the
-   control anon-union-sibling). Arbace's own, EPL-1.0. */
+   control anon-union-sibling). Arbace's own. */
 #include <stdio.h>
 #include <stddef.h>
 

@@ -1,6 +1,6 @@
 /* The order of two effects where a constant decides one operand (doc/c/SPEC.md §13.3): gcc's parser makes `f () || 3` the pair (f (), 1), takes f's
    call out in front of the operation and evaluates the other operand after it; and where it does not. Each row: the value, the calls in their
-   order, and gcc's (16.2, r38 on 15.2 too, -O0, -O1 and -O2 alike). Checks itself. Arbace's own, EPL-1.0. */
+   order, and gcc's (16.2, r38 on 15.2 too, -O0, -O1 and -O2 alike). Checks itself. Arbace's own. */
 int printf (const char *, ...);
 static int g, n, a = 5, b, bad;
 static int s (int k) { n = n * 10 + k; return k; }

@@ -1,5 +1,5 @@
 /* The harness of c2r-tu-shim-obj.c (queue 831): the TU's object written through the TU's function and read through its
-   declaration and the shim's asm. Arbace's own, EPL-1.0. */
+   declaration and the shim's asm. Arbace's own. */
 #include <stdio.h>
 extern double tu_scale;
 double tu_root_scale(void);

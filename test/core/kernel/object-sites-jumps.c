@@ -1,5 +1,5 @@
 /* An assertion past a label or a case (doc/core/SPEC.md §15.55): the text before it leaves where the number is large, but a jump comes
-   there without that. gcc refuses the unit, and c2r the function by name. The mutant keeps what the text before a label says. Arbace's own, EPL-1.0. */
+   there without that. gcc refuses the unit, and c2r the function by name. The mutant keeps what the text before a label says. Arbace's own. */
 /* c2r-refused: an assertion c2r cannot decide */
 /* c2r-no-undef: too_large */
 /* c2r-mutant: sites-jump */

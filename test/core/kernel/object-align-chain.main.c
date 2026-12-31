@@ -1,5 +1,5 @@
 /* object-align-chain.c's harness. The lenses lie 48 past a multiple of 64 by this: `velvet`, 48 bytes at a multiple of 64, is in their section, and this file is linked first, so they follow it, each 64 bytes long and at a multiple of 8. (48 is a multiple of 16, which gcc on x86-64 wants where it copies a whole object of such a type.) Each line has what a function gave, the low bits of the address as the unit says and, in brackets, as reckoned here; then every lens and mirror is read out whole.
-   Arbace's own, EPL-1.0. */
+   Arbace's own. */
 #include <stdio.h>
 struct rim { int width; short screws, dents; };
 struct lens { long focus; unsigned tint : 3, grade : 6, cracks : 9; struct rim rim; int marks[7]; } __attribute__((__aligned__(64)));

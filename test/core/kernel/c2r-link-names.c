@@ -2,7 +2,7 @@
    object, a block's), a use of the name a definition's label takes, a weak object and a weak function no unit defines. The text named
    a symbol no object has (no link), or another's; each is refused by name. A weak declaration of a name musl defines, and a definition
    under a label used by its C name alone, print. gcc 15.2 runs it (`0`); ci reads no label (139). Controls asm-label and
-   weak-ref. Arbace's own, EPL-1.0.
+   weak-ref. Arbace's own.
    c2r-refused: c2r-symbol
    c2r-expect: labelled c2r-symbol y of the asm label x, another symbol's name
    c2r-expect: block c2r-symbol z of the asm label x, another symbol's name

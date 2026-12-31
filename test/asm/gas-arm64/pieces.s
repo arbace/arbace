@@ -1,6 +1,6 @@
 // gas: --gdwarf-5
 // A place within a merged piece, a number away from its name: the linker joins equal pieces, so the relocation says the name, in instructions
-// as in data; the name alone is its section and place. Arbace's own, EPL-1.0.
+// as in data; the name alone is its section and place. Arbace's own.
 	.text
 greet:	adrp x0, .Lhello
 	add x0, x0, :lo12:.Lhello

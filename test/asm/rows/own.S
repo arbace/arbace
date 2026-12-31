@@ -1,4 +1,4 @@
-/* a macro of the directive's name, and a symbol that is a number. EPL-1.0, our own */
+/* a macro of the directive's name, and a symbol that is a number. Our own */
 	.data
 	.set fixed, 40
 	.long fixed - . + (1)

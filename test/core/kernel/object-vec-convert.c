@@ -1,6 +1,6 @@
 /* __builtin_convertvector: each lane converted as C converts a value of it, to a lane of the same size, a wider or a narrower one, a number with a
    fraction or not; its second operand is a type, no value (doc/core/SPEC.md §15.3). The vectors are read and written behind pointers.
-   Judged against gcc's object of this file, linked with object-vec-convert.main.c. Arbace's own, EPL-1.0. */
+   Judged against gcc's object of this file, linked with object-vec-convert.main.c. Arbace's own. */
 /* c2r-mutant: vec-convert */
 #define V(t, n) __attribute__((__vector_size__((n) * sizeof(t)))) t
 typedef V(int, 4) ints;

@@ -1,5 +1,5 @@
 /* K3 (doc/core/SPEC.md §15.53): attributes whose symbol, section or code the printed Rust would lack, each refused by name. Read only: gcc for
-   musl has no ifunc, and a symbol's version asks the linker for its list; so no run and no mutant. Judged by core-kernel c2r-objects-judge. Arbace's own, EPL-1.0. */
+   musl has no ifunc, and a symbol's version asks the linker for its list; so no run and no mutant. Judged by core-kernel c2r-objects-judge. Arbace's own. */
 /* c2r-refused: the function chosen: its attribute ifunc */
 /* c2r-refused: the object shared: its attribute common */
 /* c2r-refused: the object kept: its attribute persistent */
