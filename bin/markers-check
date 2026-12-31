@@ -7,6 +7,7 @@
 #
 # Usage: bin/markers-check            the checkout's tracked files, then the control
 #        bin/markers-check DIR        DIR's tracked files alone (a git work tree), no control
+# A git that fails, or a directory with no tracked file, fails too.
 # Exit status: 0 when no marker is found and the control reports its marker.
 set -uo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -17,13 +18,18 @@ EXEMPT=(
 )
 
 re='^(<<<<<<<|>>>>>>>) '
-scan() {  # scan DIR: prints PATH:N:LINE for each marker of DIR's tracked text files not exempted; status 1 on any
-  local dir=$1 hit path rest text e bad=0
+scan() {  # scan DIR: prints PATH:N:LINE for each marker of DIR's tracked text files not exempted; status 1 on any, and when git fails or lists no file
+  local dir=$1 hit hits path rest text e bad=0 st=0 err=$TMPDIR/markers.err
+  hits=$(git -C "$dir" ls-files 2> "$err") || { echo "markers: FAIL git ls-files in $dir: $(sed -n 1p "$err")"; return 1; }
+  [ -n "$hits" ] || { echo "markers: FAIL $dir has no tracked file: nothing is looked at"; return 1; }
+  hits=$(git -C "$dir" grep -I -n -E "$re" 2> "$err") || st=$?
+  [ $st -le 1 ] || { echo "markers: FAIL git grep in $dir ended with status $st: $(sed -n 1p "$err")"; return 1; }
   while IFS= read -r hit; do
+    [ -n "$hit" ] || continue
     path=${hit%%:*}; rest=${hit#*:}; text=${rest#*:}
     for e in "${EXEMPT[@]}"; do [ "$e" = "$path"$'\t'"$text" ] && continue 2; done
     echo "markers: FAIL $hit"; bad=1
-  done < <(git -C "$dir" grep -I -n -E "$re" 2>/dev/null)
+  done <<< "$hits"
   return $bad
 }
 

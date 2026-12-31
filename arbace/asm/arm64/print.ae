@@ -46,18 +46,65 @@
 (defn- arg-of [^String p]
   (when-let [[_ a] (re-find #"<([^>]*)>" p)] (mapv str/trim (str/split (str/replace a "'" "") #","))))
 
+(defn- sysop-name
+  "The name of encoding V among the table's system operands KIND, else the number."
+  [kind ^long v]
+  (or (some (fn [[n e]] (when (= (long e) v) n)) (get-in (d/table) [:sysops kind])) (str "#" v)))
+
+(defn- log2 [bits] (Long/numberOfTrailingZeros (quot (Long/parseLong bits) 8)))
+
+(defn- tuple
+  "[PREFIX FIRST COUNT STRIDE] of the list of registers that field value V of an operand O of a tuple's class stands for (the
+  EncoderMethod inverted), or nil."
+  [o ^long v]
+  (when-let [[_ c n more] (re-matches #"([ZP])PR([234])(.*)" (str (:rc o)))]
+    (let [n (Long/parseLong n) [_ m lo] (re-matches #"EncodeRegMul_MinMax<(\d+), *(\d+), *\d+>" (str (:encoder o)))]
+      (if (= more "Strided")
+        (if (= n 2) ["z" (bit-or (bit-shift-left (bit-and v 8) 1) (bit-and v 7)) 2 8] ["z" (bit-or (bit-shift-left (bit-and v 4) 2) (bit-and v 3)) 4 4])
+        [(str/lower-case c) (if m (+ (* v (Long/parseLong m)) (Long/parseLong lo)) v) n 1]))))
+
+(defn- list-text
+  "printTypedVectorList of a tuple: two registers, or a stride, or a wrap after the last register, by commas, else FIRST - LAST."
+  [[pre first n stride] kind]
+  (let [size (if (= pre "p") 16 32) r (fn [i] (str pre (rem (+ (long first) (* (long i) (long stride))) (long size)) (when (seq kind) (str "." kind))))
+        wrap? (>= (+ (long first) (* (dec (long n)) (long stride))) (long size))]
+    (if (or (= n 2) (> (long stride) 1) wrap?)
+      (str "{ " (str/join ", " (map r (range n))) " }")
+      (str "{ " (r 0) " - " (r (dec (long n))) " }"))))
+
+(defn- shift-extend-text
+  "printRegWithShiftExtend<SIGN?, WIDTH, KIND, SUFFIX>."
+  [reg [sign? width kind suffix]]
+  (let [suffix (when (#{"s" "d"} suffix) (str "." suffix)) signed? (= sign? "true") shift? (not= width "8") lsl? (and (not signed?) (= kind "x"))]
+    (str reg suffix (when (or signed? shift? (= kind "w"))
+                      (str ", " (cond lsl? "lsl" signed? (str "sxt" kind) :else (str "uxt" kind)) (when (or shift? lsl?) (str " #" (log2 width))))))))
+
 (defn- op-text
   "The text of an operand of type TY with value V at PC, or nil."
   [insn ty v sp?]
-  (let [o (get (:operands (d/table)) ty) p (or (:print o) "")]
+  (let [o (get (:operands (d/table)) ty) p (or (:print o) "")
+        v (if (= "MPR8" (:rc o)) 'ZAB0 v)]                                ; the one byte tile, which has no field
     (cond
+      (= "ZTR" (:rc o)) "zt0"
       (#{:rc :regop} (:kind o)) (case (first (str/split p #"<"))
                                   ("" "printOperand") (reg-name v)
                                   "printVRegOperand" (when-let [n (reg-name v)] (str "v" (subs n 1)))
+                                  "printSVERegOp" (when-let [n (reg-name v)] (let [k (first (arg-of p))] (if (str/blank? k) n (str n "." k))))
                                   "printPostIncOperand" (if (= 'XZR v) (str "#" (first (arg-of p))) (reg-name v))
                                   "printTypedVectorList" (let [[n k] (arg-of p)]
-                                                           (when-let [r (reg-name v)]
-                                                             (when (= n "0") (str "{v" (subs r 1) "." (str/replace k "'" "") "}"))))
+                                                           (if (integer? v)
+                                                             (when-let [t (tuple o v)] (list-text t (when-not (= k "0") k)))
+                                                             (when-let [^String r (reg-name v)]
+                                                               (if (str/starts-with? r "z")
+                                                                 (str "{ " r (when-not (= k "0") (str "." k)) " }")
+                                                                 (when (= n "0") (str "{v" (subs r 1) "." (str/replace k "'" "") "}"))))))
+                                  "printRegWithShiftExtend" (when-let [r (reg-name v)] (shift-extend-text r (arg-of p)))
+                                  "printPredicateAsCounter" (when-let [r (reg-name v)] (let [k ({"8" ".b" "16" ".h" "32" ".s" "64" ".d"} (first (arg-of p)))] (str r k)))
+                                  "printZPRasFPR" (when-let [r (reg-name v)] (str ({"8" "b" "16" "h" "32" "s" "64" "d" "128" "q"} (first (arg-of p))) (subs r 1)))
+                                  "printGPR64as32" (when-let [r (reg-name v)] (str "w" (subs r 1)))
+                                  "printMatrix" (str "za" ({"8" ".b" "16" ".h" "32" ".s" "64" ".d" "128" ".q"} (first (arg-of p))))
+                                  "printMatrixTile" (reg-name v)
+                                  "printMatrixTileVector" (when-let [r (reg-name v)] (str/replace r "." (if (= "1" (first (arg-of p))) "v." "h.")))
                                   nil)
       (not (integer? v)) nil
       :else
@@ -69,7 +116,9 @@
           "printArithExtend" (let [e (bit-and (bit-shift-right v 3) 7) a (bit-and v 7) lsl? (and sp? (or (= e 2) (= e 3)))]
                                (cond (and lsl? (zero? a)) "" lsl? (str ", lsl #" a) :else (str ", " (extend-names e) (when (pos? a) (str " #" a)))))
           "printAddSubImm" (str "#" (bit-and v 0xfff) (when (pos? (bit-shift-right v 12)) ", lsl #12"))
-          "printLogicalImm" (str "#" (hex (logical-imm v (if (str/includes? p "int32") 32 64))))
+          "printLogicalImm" (let [x (logical-imm v (if (str/includes? p "int32") 32 64))]
+                              ;; SVE's as LLVM prints it, unsigned; the base's negative one as arm64's judges have it
+                              (if (str/ends-with? insn "_ZI") (str "#0x" (Long/toHexString x)) (str "#" (hex x))))
           "printShifter" (let [t (bit-shift-right v 6) a (bit-and v 0x3f)] (if (and (zero? t) (zero? a)) "" (str ", " (shift-names t) " #" a)))
           "printCondCode" (conds (bit-and v 15))
           "printAlignedLabel" (str "#" (* 4 v))
@@ -81,8 +130,21 @@
                                (str (if signed "sxt" "uxt") k (when shift (str " #" amt)))))
           "printBarrierOption" (or (some (fn [[n e]] (when (= (long e) v) n)) (get-in (d/table) [:sysops :db])) (str "#" v))
           "printBarriernXSOption" (or (some (fn [[n e]] (when (= (long e) v) n)) (get-in (d/table) [:sysops :dbnxs])) (str "#" v))
-          "printPrefetchOp" (or (some (fn [[n e]] (when (= (long e) v) n)) (get-in (d/table) [:sysops :prfm])) (str "#" v))
+          "printPrefetchOp" (sysop-name (if (str/includes? p "true") :sveprfm :prfm) v)
           "printVectorIndex" (str "[" v "]")
+          "printMatrixIndex" (str (* v (Long/parseLong (or (first (arg-of p)) "1"))))
+          "printImmRangeScale" (let [[k off] (map #(Long/parseLong %) (arg-of p)) x (* v (long k))] (str x ":" (+ x (long off))))
+          "printMatrixTileList" (str "{" (str/join ", " (for [i (range 8) :when (bit-test v i)] (str "za" i ".d"))) "}")
+          "printSVEPattern" (sysop-name :svepredpat v)
+          "printSVCROp" (sysop-name :svcr v)
+          "printSVEVecLenSpecifier" (sysop-name :sveveclen v)
+          "printSImm" (str "#" (if (= "8" (first (arg-of p))) (unchecked-byte v) (unchecked-short v)))
+          ;; an imm8, signed or not, and its shift by 8
+          "printImm8OptLsl" (let [x (bit-and v 255) sh (if (> v 255) 8 0)]
+                              (if (and (zero? x) (pos? sh)) "#0, lsl #8"
+                                  (str "#" (bit-shift-left (if (str/starts-with? (first (arg-of p)) "u") x (long (unchecked-byte x))) sh))))
+          "printExactFPImm" (let [n (last (str/split (nth (arg-of p) v) #"::"))]
+                              (str "#" (some (fn [x] (when (= n (first x)) (last x))) (get-in (d/table) [:sysops :exactfpimm]))))
           "printComplexRotationOp" (let [[a r] (arg-of p)] (str "#" (+ (* v (Long/parseLong a)) (Long/parseLong r))))
           "printFPImmOperand" (str "#" (format "%.8f" (fp-imm v)))
           "printRPRFMOperand" (or (some (fn [[n e]] (when (= (long e) v) n)) (get-in (d/table) [:sysops :rprfm])) (str "#" v))
@@ -101,7 +163,10 @@
               lsl? (str rn ", lsl #" a)
               :else (str rn ", " (extend-names e) (when (pos? a) (str " #" a))))))))
 
-(defn- template ^String [^String s] (str/replace s #"\{([^|}]*)(\|[^}]*)?\}" "$1"))
+(defn- template
+  "The AsmString's first variant; a brace the text prints (`\\{`, SVE's and SME's) kept."
+  ^String [^String s]
+  (-> s (str/replace "\\{" "\u0001") (str/replace "\\}" "\u0002") (str/replace #"\{([^|}]*)(\|[^}]*)?\}" "$1") (str/replace "\u0001" "{") (str/replace "\u0002" "}")))
 
 (defn insn-text
   "The text of record INSN with operands OPS, or nil when an operand's printer is not here."
@@ -109,6 +174,7 @@
   (let [rec (get (:insns (d/table)) insn)
         ss (d/slots-of insn)
         vs (zipmap (map :name ss) ops)
+        vs (if (#{"LDR_ZA" "STR_ZA"} insn) (assoc vs "offset" (vs "imm4")) vs)   ; one field, the slice's offset and the address's
         sp? (boolean (some #{'SP 'WSP} [(vs "Rd") (vs "Rn")]))
         texts (reduce (fn [m [n ty]]
                         (let [t (if (nil? ty)

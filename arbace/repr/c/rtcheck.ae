@@ -134,7 +134,7 @@
   (binding [arbace.repr.c/*asm-units* true]
   (let [nm (:name e)
         d (str work "/" id)
-        fc (:fc e)
+        fc (host/text-config (:fc e))
         cfg (host/config h fc base)
         orig (lex/read-bytes (str base "/" nm))
         budget (* 1000000000 (Long/parseLong (or (System/getenv "REPR_C_READ_BUDGET") "120")))
@@ -556,10 +556,16 @@
                 [ro rp (if (and (= ro rp) (eq (str rd "/run/" rn "/o/stdout") (str sd "/run/" sn "/p/stdout"))) "same" "differ")]))]
     [[os ps cmp] run]))
 
+(def ^:dynamic *no-gcc*
+  "True where the run had no gcc by its own choice (the driver's --no-gcc, judge-recorded): no print was compiled, so a
+  :roundtrip control, levels 3 and 4, is the oracle tier's (c-reds-1230). Said by the driver, never guessed from a missing
+  obj.tsv, which a gcc that failed leaves too." false)
+
 (defn roundtrip-control-result
   "A :roundtrip control judged after the corpora (ids): :left when a corpus was not judged or the subject's own row does
   not reach level 3 passing levels 1 and 2 (read ok, both equal, its print compiled: its own row says so), :not-judged when
-  the reference's original has no object file (no row or not compiled), else judge-row on the crossed row: :passes or
+  the reference's original has no object file (no row or not compiled), :oracle when the run had no gcc (*no-gcc*) and the
+  subject passes levels 1 and 2, else judge-row on the crossed row: :passes or
   :differs."
   [^String work ids gcc {:keys [subject reference]}]
   (let [split (fn [^String fid] (let [i (.indexOf fid "/")] [(subs fid 0 i) (subs fid (inc i))]))
@@ -572,9 +578,10 @@
             robj (get (read-tsv (str rd "/obj.tsv")) rn)
             [read l1 l2] srow]
         (cond
-          (not (and (= read "ok") (= l1 "equal") (= l2 "equal") (= "0" (second sobj)))) (if (results/held? work sc sn) :unjudged :left)
+          (not (and (= read "ok") (= l1 "equal") (= l2 "equal") (or *no-gcc* (= "0" (second sobj))))) (if (results/held? work sc sn) :unjudged :left)
           ;; GT8: a partial run (--only) that does not hold the reference leaves the control
           (and (results/partial-names work rc) (not (contains? (read-tsv (str rd "/forms.tsv")) rn))) :left
+          *no-gcc* :oracle
           (not= "0" (first robj)) :not-judged
           :else
           (let [man (read-string (slurp "test/c/corpora.edn"))
@@ -595,6 +602,7 @@
                                   :passes (str "repr-c roundtrip: control passed: " id " (" pair "): the judge passes what differs")
                                   :not-judged (str "repr-c roundtrip: control not judged: " id ": " reference "'s original has no object file in the run")
                                   :unjudged (str "repr-c roundtrip: control not judged: " id ": " subject " is in the run, not through levels 1-2 with its print compiled (fail-open-3-1222)")
+                                  :oracle (str "repr-c roundtrip: control " id " (" pair "): left to the oracle tier (c-roundtrip-oracle): this run has no gcc")
                                   :left (str "repr-c roundtrip: control " id ": left (" subject " or " reference " not in the run)")))]
                :when (#{:passes :not-judged :unjudged} v)]
            [id :fail (str "control " (name v) " (test/c/controls.edn)")]))))
@@ -770,7 +778,7 @@
 (defn- reprint-one
   "`reprint`'s file `f`, read in the directory `base` under `opts`, printed under `nm`: its row's columns after NAME, the first true when it holds."
   [h opts ^String base ^String f ^String nm ^String dir reread]
-  (let [fc (host/file-config opts "gnu23")
+  (let [fc (host/text-config (host/file-config opts "gnu23"))
         t0 (System/nanoTime)
         secs #(format "%.1f" (/ (- (System/nanoTime) t0) 1e9))
         rd (binding [arbace.repr.c/*asm-units* true]
@@ -870,12 +878,14 @@
                                (reprint host-dir opts files (or (:out flags) ".") (:reread flags)))))
     "forms" (let [[work & ids] args] (doseq [id ids] (forms work id)) (shutdown-agents))
     ("judge" "judge-recorded")
-    (let [[work & ids] (if (= cmd "judge") args (cons (first args) (drop 2 args)))
+    (let [no-gcc (or (= cmd "judge-recorded") (= "--no-gcc" (first args)))
+          args (if (= "--no-gcc" (first args)) (rest args) args)
+          [work & ids] (if (= cmd "judge") args (cons (first args) (drop 2 args)))
           recorded (when (= cmd "judge-recorded") (second args))
           st (reduce max 0 (map #(judge work % recorded) ids))
           ;; GTS81 (a): the negative controls (test/c/controls.edn, :roundtrip), no row of files.tsv or the counts; under
-          ;; judge-recorded the :roundtrip ones are left (no object in the run: obj.tsv absent)
-          cs (-> (roundtrip-controls work ids) (into (text-controls work ids)) (into (own-controls work ids)))]
+          ;; judge-recorded and --no-gcc the :roundtrip ones are the oracle tier's, by name (*no-gcc*)
+          cs (-> (binding [*no-gcc* no-gcc] (roundtrip-controls work ids)) (into (text-controls work ids)) (into (own-controls work ids)))]
       (doseq [r cs] (println (str "FAIL " (first r) "\t" (nth r 2))))
       (shutdown-agents)
       (System/exit (if (seq cs) 1 st)))
@@ -884,4 +894,4 @@
                (shutdown-agents)
                ;; 3: the known file written, failing files of no class left out of it (the caller judges and fails)
                (System/exit (if (pos? n) 3 0)))
-    (do (println "rtcheck: forms, judge, judge-recorded WORK RESULTS ID... or record") (System/exit 2))))
+    (do (println "rtcheck: forms, judge [--no-gcc], judge-recorded WORK RESULTS ID... or record") (System/exit 2))))

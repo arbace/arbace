@@ -28,7 +28,7 @@
 (defn -main
   "ROOT OUT PLAN: a line of PLAN a fixture, tab-separated: ID, its options, what its plain raise must be (`ok`, `refused`), whether a mutant
   must print it (`printed`, `any`), its mutants, a space between, gcc's object of it (`-`: none), the words that its mutants' refusal or fall
-  must hold (`-`: none). Out: `STATUS ID MUTANT WORDS`, STATUS ok, FAIL or same (the caller asks
+  must hold (`-`: none), the fault under which its plain text is raised, its mutants beside it (`-`: none). Out: `STATUS ID MUTANT WORDS`, STATUS ok, FAIL or same (the caller asks
   again, with C2R_FAULT)."
   [root out plan]
   (let [late (let [f (System/getenv "C2R_FAULT")] (when-not (str/blank? f) f))
@@ -47,6 +47,8 @@
                                (catch Throwable e ["fell" (str (.getName (class e)) ": " (.getMessage e))]))]
                   (into {:row row :read (vec (filter #(str/starts-with? % (str "c2r: " id ": ")) (str/split-lines (str w))))}
                         (for [k kinds :let [f (java.io.File. (str dir "/" id "." k))]] [k (when (.exists f) (slurp f))]))))
+        ;; (a fixture's own fault, c2r-under, and a mutant beside it: `A+B`)
+        with (fn [under m] (if under (if m (str under "+" m) under) m))
         say (fn [st id m words] (println (str st "\t" id "\t" m "\t" words)) (flush))
         judge (fn [id need m plain r words]
                 (let [what (filter #(not= (get plain %) (get r %)) (concat [:read] kinds [:row]))]
@@ -57,16 +59,16 @@
                         (nil? (get r "rs")) (say "ok" id m (str "not printed: " (first (:row r))))
                         :else (say "ok" id m (str "differs in " (str/join ", " (map #(if (string? %) (str "ID." %) ({:read "what is read" :row "its row"} %)) what)))))))]
     (doseq [l (remove str/blank? (str/split-lines (slurp plan)))]
-      (let [[id flags want need ms gcc words] (str/split l #"\t" -1) gcc (when-not (= "-" gcc) gcc) words (when-not (= "-" words) words) d (str out "/" id) kept (str d "/plain.edn")]
+      (let [[id flags want need ms gcc words under] (str/split l #"\t" -1) under (when-not (contains? #{nil "-"} under) under) gcc (when-not (= "-" gcc) gcc) words (when-not (= "-" words) words) d (str out "/" id) kept (str d "/plain.edn")]
         (if late
           (judge id need late (read-string (slurp kept)) (raise id flags (str d "/" late) gcc) words)
-          (let [plain (do (fault! nil) (raise id flags (str d "/plain") gcc))]
+          (let [plain (do (fault! (with under nil)) (raise id flags (str d "/plain") gcc))]
             (spit kept (pr-str plain))
             (if (or (= "fell" (first (:row plain))) (not= want (if (get plain "rs") "ok" "refused")))
               (say "FAIL" id "-" (str "without a fault: " (str/join " " (take 2 (:row plain))) ", not " want))
               (if (and (get plain "rs") (not= (str/blank? (or (get plain "left.tsv") (if (get plain "shim.c") "" "none"))) (nil? (get plain "shim.c"))))
               (say "FAIL" id "-" "its table of what the C shim holds and its C shim don't agree")
-              (do (doseq [m (str/split ms #" ")] (fault! m) (judge id need m plain (raise id flags (str d "/" m) gcc) words))
-                  (fault! nil)
+              (do (doseq [m (str/split ms #" ")] (fault! (with under m)) (judge id need m plain (raise id flags (str d "/" m) gcc) words))
+                  (fault! (with under nil))
                   (when (not= plain (raise id flags (str d "/plain") gcc)) (say "FAIL" id "-" "its plain raise after the mutants is another: a fault stayed")))))))))
     (shutdown-agents) (System/exit 0)))

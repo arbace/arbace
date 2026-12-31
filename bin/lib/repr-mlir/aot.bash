@@ -113,6 +113,7 @@ m2g_check_controls() {
       echo "  control $id: wrong ($kind: exit $rc: $(head -1 "$TMPDIR/m2g-control.out"))"; bad=1
     fi
   done < "$m2g_controls"
+  controls_listed "m2g" "$m2g_controls" || bad=1
   return $bad
 }
 

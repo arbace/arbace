@@ -2819,7 +2819,8 @@ each check; j2g may generate them later.
   `_clinit` as `<clinit>`). So j2g registers only what the names cannot express: lambdas
   (`lambda$m$0`), methods whose Java name contains `_`, and frames to elide. A function literal
   without an entry stands for its function (a `try` body), whose own frame below it is
-  dropped. jrt also drops a forwarder (its callee is `Impl_` of its own name), the frames
+  dropped. jrt also drops, in a trace, a lambda's adapter (`F$$Lambda`: a hidden class's frame on the JVM, which StackWalker
+  alone shows, when asked; java-probes-1230), a forwarder (its callee is `Impl_` of its own name), the frames
   before the last `runtime.gopanic` (an exception built in `Catch` for a run-time error starts
   at the failing frame), and at the top `fillInStackTrace` and the constructors of `Throwable`
   classes, as HotSpot does.
@@ -2827,7 +2828,9 @@ each check; j2g may generate them later.
   only: a `StackTraceElement`'s file and line are gc's, from the `--line-file` build's line
   tables (§4.3), so an element of translated code names its Java forms file and line. A
   function literal nested in a function literal (`f.func1.1`) stands for its function as
-  `f.func1` does. jrt's translated classes are named by their Go file
+  `f.func1` does. A statement has its own line, and so have a lambda's expression and a constructor's call of another
+  (`code.ae`'s `on-line`, java-reds-1230; until then the line of the statement or the member around them), as in javac's
+  line table. jrt's translated classes are named by their Go file
   (`java_util_HashMap.ae`, not `HashMap.java`), and a member a variant replaces shows the
   variant file's line under its class's file.
 - An exception that leaves a thread's `run` (or `main`) is handed to the thread's uncaught
@@ -2878,7 +2881,10 @@ each check; j2g may generate them later.
   after such a lambda then succeeds (`Comparator.comparing`, `thenComparing`,
   `Map.Entry.comparingByKey`) (amendment JB5, accepted 2026-10-10). Serializability itself is
   cut (§12); since JCS169 (a) a serializable lambda is made by its site's factory of its captured values and its
-  adapter's `writeReplace` answers a `SerializedLambda` (`arbace.j2g.code/serial-lambda-val`).
+  adapter's `writeReplace` answers a `SerializedLambda` (`arbace.j2g.code/serial-lambda-val`). Since java-probes-1230 the
+  site is made and registered by a function of the package, `C_serialSiteK`, which the code calls and which gives the factory;
+  `C_serialSites` initializes C and calls each, and the package's `init` hands it to jrt (`RegisterSerialSites`), so that
+  `SerialLambdas.deserialize` finds a site whose code has not run, as the JVM finds `$deserializeLambda$` (JCS242 (a)).
 - `FromFn` in the functional interface's class (§5.11) wraps an `IFn` into the adapter, `Fn`
   calling `invoke`: that is how jrt's `Reflector` support adapts a Clojure function passed where
   a functional interface is expected, without `java.lang.reflect.Proxy` (cut).

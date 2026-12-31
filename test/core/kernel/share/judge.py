@@ -2,33 +2,41 @@
 Arbace's own, EPL-1.0.
     judge.py code [--dead] [-jN] DIR A B [UNIT FUNCTION...]
         each unit's objects DIR/ID.A.o and DIR/ID.B.o: the global names, the undefined ones; code function by function; every other section entry by entry; each relocation by what stands
-        where it points (FUNCTION+OFFSET, a string, a constant's own bytes); and the crate's own object DIR/kernel.o, which holds nothing. Not compared: the order of the functions, a panic's
-        file, line and column. A function that nothing in its object names or calls is a difference like any other; with --dead one that only A or B has is counted instead.
+        where it points (FUNCTION+OFFSET, a string, a constant's own bytes); of each section that a program loads and that both have, by its name, its type, flags, entry size and alignment; and
+        the crate's own object DIR/kernel.o, which holds nothing. Not compared: the order of the functions, and of the objects in a section; a panic's file, line and column; how many zeros stand
+        behind a constant without a name; the numbers in c2r's own names; .eh_frame's contents; a section that no program loads (symbols, relocations' tables, .comment, debugging), one without a
+        byte; a symbol's visibility and a function's size field. A function that nothing in its object names or calls is a difference like any other; with --dead one that only A or B has is counted instead.
         With UNIT and FUNCTIONs their difference
+    judge.py differ DIR A B UNIT
+        the functions of UNIT whose code differs, or that one of the two objects lacks, a line each
     judge.py shims DIR A B PRINTS-A PRINTS-B GCC...
         the C shims' entries each unit's Rust calls, A's compiled from PRINTS-A/ID.shim.c, B's from PRINTS-B's or from the crate's (DIR/kernel.*.shim.c): each the same function, instruction for
-        instruction, with those it calls; none twice, none missing
-Status 1 where anything differs."""
+        instruction, whatever section it is in, with the functions and objects it names, their bytes and strings, and the entries of tables that name them; none twice, none missing
+Status 1 where anything differs. C2R_LISTS_FAULT judge-text: of a shim what stands in .text alone is read; judge-labels: a constant's label says nothing; judge-tables: a shim's objects and tables aren't asked."""
 import sys,glob,os,re,subprocess,collections,struct,bisect,difflib
 import concurrent.futures as cf
 arg=sys.argv[1:];MODE=arg.pop(0)
 DEAD='--dead' in arg[:2];J=next((int(x[2:]) for x in arg[:2] if x.startswith('-j')),1)
 while arg[0].startswith('-'): arg.pop(0)
-D,A,B=arg[:3];MORE=arg[3:]
+D,A,B=arg[:3];MORE=arg[3:];FAULT=os.environ.get('C2R_LISTS_FAULT','')
 run=lambda *a: subprocess.run(a,capture_output=True,text=True,check=True).stdout
 memo={}
+OWN=[r'\w+__\w+']      # the crates whose name says nothing of an item, for the other text has it in another crate: the units', by the kernel's paths, and the one at hand by its own name
+def unit(u): OWN[1:]=[re.escape(re.sub(r'\W','_',u))]
+# a name that rustc made: v0's path from a crate's root, which has the crate's hash and the length of its name. C's own name may begin with _R too
+MADE=re.compile(r'_R[A-Z].*Cs[0-9A-Za-z]+_[0-9]')
 def N(s):
     s=re.sub(r'^(c2r_(?:asm|stmt|imm))_(?:[0-9a-f]{8}|kernel)_',r'\1_#_',s)
     if s not in memo:
         t=run('c++filt','-s','rust',s).strip() if s.startswith('_R') else s
-        t=re.sub(r'\b(?:kernel|\w+__\w+|[ab])(?:\[\w+\])?::','',t)
+        t=re.sub(r'\b(?:kernel|%s|[ab])(?:\[\w+\])?::'%'|'.join(OWN),'',t)
         memo[s]=re.sub(r'\bc2r_([a-z]+)\d+\b',r'c2r_\1#',t) if s.startswith('_R') else t
         if s.startswith('_R') and s==t: memo[s]=re.sub(r'Cs\w+?_\d+\w+?_*(?=\d)','C',s)
     return memo[s]
 def elf(p):
     b=open(p,'rb').read();so,=struct.unpack_from('<Q',b,40);n,si=struct.unpack_from('<HH',b,60);S=[]
     for i in range(n):
-        nm,ty,fl,ad,of,sz,ln,inf,al,es=struct.unpack_from('<IIQQQQIIQQ',b,so+64*i);S.append(dict(nm=nm,ty=ty,fl=fl,of=of,sz=sz,ln=ln,inf=inf,es=es,d=b[of:of+sz] if ty!=8 else b'\0'*sz))
+        nm,ty,fl,ad,of,sz,ln,inf,al,es=struct.unpack_from('<IIQQQQIIQQ',b,so+64*i);S.append(dict(nm=nm,ty=ty,fl=fl,of=of,sz=sz,ln=ln,inf=inf,al=al,es=es,d=b[of:of+sz] if ty!=8 else b'\0'*sz))
     st=S[si]['d'];z=lambda t,o:t[o:t.index(b'\0',o)].decode()
     for s in S: s['n']=z(st,s['nm'])
     Y=[]
@@ -125,11 +133,11 @@ def tables(p):
         return nm,b.hex(),tuple(r)
     return {k:sorted(map(str,map(place_,v))) for k,v in out.items()}
 def funcs(o):
-    f=collections.defaultdict(list);cur=None;E_=elf(o);PL=Places(E_);sx={x['n']:i for i,x in enumerate(E_[0]) if x['n']};wait=[];tx=next((i for i,x in enumerate(E_[0]) if x['n']=='.text'),None);heads={y['v']:N(y['n']) for y in E_[1] if y['ty']==2 and y['sh']==tx}
+    f=collections.defaultdict(list);cur=None;E_=elf(o);PL=Places(E_);sx={x['n']:i for i,x in enumerate(E_[0]) if x['n']};sl={y['n']:(y['sh'],y['v']) for y in E_[1] if y['n'].startswith('.L') and 0<y['sh']<0xff00 and FAULT!='judge-labels'};wait=[];tx=next((i for i,x in enumerate(E_[0]) if x['n']=='.text'),None);heads={y['v']:N(y['n']) for y in E_[1] if y['ty']==2 and y['sh']==tx}
     ex=[a for s in elf(o)[0] if s['fl']&4 and s['sz'] for a in('-j',s['n'])]
     for l in (run('objdump','-dr','--no-show-raw-insn',*ex,o) if ex else '').split('\n'):
         m=re.match(r'Disassembly of section (\S+):',l)
-        if m: sec=m[1];continue
+        if m: sec=re.sub(r'(?<=\.)_R\w+$',lambda q:N(q[0]),m[1]);continue      # (a section of a function's own has its name)
         m=re.match(r'\s*([0-9a-f]+)(?: <.+>)?:(?!\s+R_X86)',l)
         if m or not l.strip():
             for c,k,t,sh,ad,of in wait: c[k]=(t,PL.at(sh,ad+((int(m[1],16)-of if m else 4) if t in('R_X86_64_PC32','R_X86_64_PLT32') else 0)),'')
@@ -144,8 +152,8 @@ def funcs(o):
             if s[1]=='.text':
                 k=int(s[2] or '0',16)+(4 if m[1] in('R_X86_64_PC32','R_X86_64_PLT32') else 0)
                 if k in heads: cur.append((m[1],heads[k],'-0x4' if m[1] in('R_X86_64_PC32','R_X86_64_PLT32') else ''));continue
-            if s[1] in sx:
-                wait.append((cur,len(cur),m[1],sx[s[1]],int(s[2] or '0',16),int(re.match(r'\s*([0-9a-f]+):',l)[1],16)));cur.append(None);continue
+            if s[1] in sx or s[1] in sl:      # (a constant's or a string's label, `.LC0`, `.LCPI0_0`: by its place too)
+                sh,v=sl[s[1]] if s[1] in sl else (sx[s[1]],0);wait.append((cur,len(cur),m[1],sh,v+int(s[2] or '0',16),int(re.match(r'\s*([0-9a-f]+):',l)[1],16)));cur.append(None);continue
             cur.append((m[1],N(s[1]) if not s[1].startswith('.') else re.sub(r'\.L\S*|\.\d+$','',s[1]),'' if s[1].startswith('.') else s[2] or ''));continue
         m=re.match(r'\s*([0-9a-f]+):\s+(.*)$',l)
         if m:
@@ -163,15 +171,22 @@ def funcs(o):
                     m=re.search(r'<(.+?)\+(0x[0-9a-f]+)>$',t)
                     if m and re.match(r'j|call|loop|xbegin',t) and int(m[2],16) in at: t=t[:m.start()]+'#%d'%at[int(m[2],16)]
                     n=c[k+1] if k+1<len(c) else None
-                    if isinstance(n,tuple) and n[0] in('R_X86_64_PLT32','R_X86_64_PC32') and re.match(r'(call|jmp|j\w+)\b',t) and n[2]=='-0x4': t=t.split()[0]+' <'+n[1]+'>';del c[k+1]
+                    if isinstance(n,tuple) and n[0] in('R_X86_64_PLT32','R_X86_64_PC32') and (q:=re.match(r'((?:cs )?(?:call|jmp|j\w+))\b',t)) and n[2]=='-0x4': t=q[1]+' <'+n[1]+'>';del c[k+1]
                     c[k]=re.sub(r'^(j\w+|call) +',r'\1 ',t)
                 k+=1
     return f
+def shapes(o):
+    """{section: its sorted (type, flags, entry size, alignment)} of what a program loads; an alignment of 0 is one of 1"""
+    out=collections.defaultdict(set)
+    for s in elf(o)[0]:
+        if s['fl']&2 and s['sz']: out[re.sub(r'\.L.*|\.\.L.*','',re.sub(r'_R\w+$',lambda m:N(m[0]),s['n']))].add((s['ty'],s['fl'],s['es'],max(s['al'],1)))
+    return {k:sorted(v) for k,v in out.items()}
 def syms(o,*a): return sorted((l.split()[-2],N(l.split()[-1])) for l in run('nm',*a,o).split('\n') if l.strip())
 def one(u):
+    unit(u)
     if not os.path.exists(f'{D}/{u}.{B}.o'): return u,0,0,['no object'],0,''
     w,s=(f'{D}/{u}.{v}.o' for v in(A,B))
-    g=lambda o:sorted((l.split()[-2],l.split()[-1]) for l in run('nm','-g',o).split('\n') if l.strip() and l.split()[-2]!='U' and not l.split()[-1].startswith('_R'));ud=lambda o:{x[1] for x in syms(o,'-u')}
+    g=lambda o:sorted((l.split()[-2],l.split()[-1]) for l in run('nm','-g',o).split('\n') if l.strip() and l.split()[-2]!='U' and not MADE.match(l.split()[-1]));ud=lambda o:{x[1] for x in syms(o,'-u')}
     a,b=funcs(w),funcs(s);S=lambda x:sorted(map(str,x));bad=[]
     if g(w)!=g(s): bad.append(('globals',sorted(set(g(w))^set(g(s)))[:4]))
     if ud(w)!=ud(s): bad.append(('undefined',sorted(ud(w)^ud(s))[:4]))
@@ -193,11 +208,13 @@ def one(u):
     if (oa-da)|(ob-db): bad.append(('only',sorted(oa-da)[:6],sorted(ob-db)[:6]))
     x,y=tables(w),tables(s);t=[k for k in sorted(set(x)|set(y)) if x.get(k)!=y.get(k)]
     if t: bad.append(('sections',t))
+    x_,y_=shapes(w),shapes(s);t=[(k,x_[k],y_[k]) for k in sorted(set(x_)&set(y_)) if x_[k]!=y_[k]]
+    if t: bad.append(('type, flags, entry size, alignment of',t[:4]))
     return u,len(a),len(same),bad,len(da)+len(db),' '.join('%s:%d'%(re.sub(r'(\._R\w+)$','',k),len(v)) for k,v in sorted(x.items()) if v)
 
 def code():
     if MORE:
-        a,b=(funcs(f'{D}/{MORE[0]}.{v}.o') for v in(A,B))
+        unit(MORE[0]);a,b=(funcs(f'{D}/{MORE[0]}.{v}.o') for v in(A,B))
         for n in MORE[1:]:
             for x,y in zip(a.get(n) or [[]],b.get(n) or [[]]): print('\n'.join(difflib.unified_diff(list(map(str,x)),list(map(str,y)),A+' '+n,B+' '+n,n=3,lineterm='')))
         return 0
@@ -214,6 +231,9 @@ def code():
     print('   units',len(R),'differ',len(bad),'| functions',n,'the same',sum(r[2] for r in R),*(['| copies that nothing calls, left out',sum(r[4] for r in R)] if DEAD else []))
     return int(bool(bad or held) or not n)
 
+def differ():
+    unit(MORE[0]);a,b=(funcs(f'{D}/{MORE[0]}.{v}.o') for v in(A,B));print('\n'.join(n for n in sorted(set(a)|set(b)) if sorted(map(str,a.get(n,[])))!=sorted(map(str,b.get(n,[])))));return 0
+
 PA,PB,CC=(MORE[0],MORE[1],MORE[2:]) if MODE=='shims' else ('','',[])
 und=lambda o:{l.split()[-1] for l in run('nm','-u',o).splitlines()}
 canon=lambda n:re.sub(r'^(c2r_(?:asm|stmt|imm))_(?:[0-9a-f]{8}|kernel)_',r'\1_#_',n)
@@ -226,28 +246,24 @@ def used(shim,to,names):
     open(to,'w').writelines(r)
 def cc(src,o): subprocess.run(CC+['-w','-c','-x','cpp-output',src,'-o',o],check=True)
 def fns(o):
-    """{symbol: (its function's name, {function: code} of all it reaches in the object)}"""
-    at=collections.defaultdict(list);sy={}
-    for l in run('nm',o).splitlines():
-        p=l.split()
-        if len(p)==3 and p[1] in 'tTwW': at[int(p[0],16)].append(p[2]);sy[p[2]]=int(p[0],16)
-    nm=lambda a:min(at[a],key=lambda n:(n.startswith('c2r_'),n)) if a in at else hex(a)
-    code={};cur=None
-    for l in run('objdump','-dr','--no-show-raw-insn','-j.text',o).splitlines() if sy else []:
-        m=re.match(r'([0-9a-f]+) <.+>:$',l)
-        if m: cur=code.setdefault(nm(int(m[1],16)),[]);continue
-        m=re.match(r'\s*([0-9a-f]+):\s+(.*)$',l)
-        if m and cur is not None: cur.append(canon(re.sub(r'\b([0-9a-f]+) <([^>+]+)(\+0x[0-9a-f]+)?>',lambda q:'<%s%s>'%(nm(sy[q[2]]) if q[2] in sy else q[2],q[3] or ''),m[2])))
-    for c in code.values():
-        while c and re.match(r'(nop|cs nop|int3|xchg +%ax,%ax|data16)',c[-1]): c.pop()
+    """{symbol: (its function's name, {function or object: its code, or bytes, and the entries of tables that name it} of all it reaches in the object)}"""
+    at=collections.defaultdict(list);sy={};code={}
+    for y in elf(o)[1]:
+        if y['ty'] in(1,2) and 0<y['sh']<0xff00: at[y['sh'],y['v'],y['ty']].append(y['n']);sy[y['n']]=(y['sh'],y['v'],y['ty'])
+    nm={n:N(min(at[a],key=lambda n:(n.startswith('c2r_'),n))) for n,a in sy.items()};by={N(n):m for n,m in nm.items()}
+    words=lambda x:re.sub(r'[\w.$#]+',lambda q:by.get(q[0],q[0]),str(x));held=lambda l:{q for q in re.findall(r'[\w.$#]+',l) if q in names};names=set(nm.values())
+    for n,cs in (funcs(o) if sy else {}).items(): code.setdefault(words(n),[]).extend(words(x) for c in cs if c[0]=='.text' or FAULT!='judge-text' for x in c)
+    for sec,es in (tables(o) if sy and FAULT!='judge-tables' else {}).items():
+        for l in map(words,es):
+            for n in held(l): code.setdefault(n,[]).append(sec+' '+l)
     def reach(n):
         s,t={},[n]
         while t:
             x=t.pop()
             if x in s or x not in code: continue
-            s[x]=code[x];t+=[m for l in code[x] for m in re.findall(r'<(\w+)>',l)]
+            s[x]=code[x];t+=[m for l in code[x] for m in held(l)]
         return s
-    return {n:(nm(a),reach(nm(a))) for n,a in sy.items()}
+    return {n:(nm[n],reach(nm[n])) for n,a in sy.items() if a[2]==2}
 def shims():
     K={};twice=0
     for f in sorted(glob.glob(D+'/kernel.*.shim.c')):
@@ -268,4 +284,4 @@ def shims():
         print('  ',u,'entries',len(x),len(y),"the crate's",len(k),'| the same' if not d and not tw else '| DIFFER %s %s'%(d,tw))
     print('   shim entries',tot,'faults',bad);return int(bool(bad) or not tot)
 
-if __name__=='__main__': sys.exit(code() if MODE=='code' else shims())
+if __name__=='__main__': sys.exit({'code':code,'differ':differ,'shims':shims}[MODE]())

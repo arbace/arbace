@@ -1,7 +1,7 @@
-/* K2's c2r, GNU's nested functions (doc/core/SPEC.md §15.3; 768b's review of queue 753, its probe n19): a nested function named as a
-   file-scope object (H2): one Rust item each (rustc's E0428; the run faulted, a call of a non-function), not yet; refused by
-   name in queue 864 (round 15), classed c2r-nested; not yet again since 864-D5 as the user ruled it (2026-12-21, 887's fix
-   round: a rename would translate it, so it is no principled refusal):
+/* K2's c2r, GNU's nested functions (doc/core/SPEC.md §15.3): a nested function named as a file-scope object. Each is an item in
+   Rust, and one name stands for one item (rustc's E0428). Printed all the same, the program called something that is no
+   function, and stopped. A rename would translate it, so it is "not yet", until c2r renames it, and no refusal by principle
+   (c2r-nested).
    c2r-expect: tick not-yet shape: the nested function tick's name defined twice, a file-scope object's or its owner's local's
    Arbace's own, EPL-1.0. */
 #include <stdio.h>

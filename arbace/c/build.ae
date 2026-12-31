@@ -2682,7 +2682,7 @@
   (promoted), a float against a double, an int against a long are read first. Complex (c-complex-1222): +, *, == and != of a
   complex right operand, ta a complex of the operation's part type, or a floating one of it added (ta's type alone asked:
   review-c2r-481-1222's finding 6, `z + gf ()`). hoist?: the right operand begins with an evaluation of its own
-  (hoisted-form?: a comma expression's left part, a variably modified type's size), a COMPOUND_EXPR, whose first part
+  (hoisted-form?: a comma expression's left part, a variably modified type's size, a compound assignment's value), a COMPOUND_EXPR, whose first part
   fold_binary hoists before the operation for every binary operator (fold-const.cc, fold_binary_loc: `TREE_CODE (arg1) ==
   COMPOUND_EXPR`, after STRIP_NOPS) and fold_unary through a conversion: `g + sizeof (int[f ()])`, g an int, is 112, `g - (f
   (), 0)` 100 (gcc 15.2's answers, c-order-core-1222's review and its cure round), whatever the operator, the types and the mode
@@ -2746,13 +2746,24 @@
               (and (seq? x) (= 'comma (first x))) (when (some effects? (butlast (rest x))) (truth (last x)))
               :else (decided-form res x))))))
 
+(def ^:private hoist-update? (not= "hoist-update" (System/getenv "CI_FAULT")))
+
+(defn update-value
+  "The value of the compound assignment f, `f ()` of `a += f ()`, where it has an effect: gcc's parser takes it out in front (c-typeck.cc's build_modify_expr: a COMPOUND_EXPR of the
+  value kept and the assignment), so it is evaluated before the operation f is an operand of, the place and the store in their turn: `g - (a += f ())` calls f, then
+  reads g. `++x`, `a = f ()` and `a += 1` begin with none. nil of any other form. res: the results of f's unit."
+  [res f]
+  (when (and hoist-update? (seq? f) (= 'set! (first f)) (= 4 (count f)))
+    (binding [*u* (assoc *u* :results res)] (let [v (nth f 3)] (when (effects? v) v)))))
+
 (defn hoisted-form?
   "Whether the checked form f begins, under its conversions, with an evaluation of its own that gcc hoists before the other
   operand of a binary operation (reads-after?'s hoist?): the size of a variably modified type (sizeof of a VLA type or
   object, no constant value: its C_MAYBE_CONST_EXPR folded to a COMPOUND_EXPR of the size's evaluation and its value), or a
   comma expression whose left parts have an effect and whose value has none (its value read where the whole is evaluated
   first: a value of an effect, `g - (h (), f ())`, which gcc evaluates after g, is not taken, doc/c/SPEC.md §13.3's limit), or
-  what a constant decides after an effect (decided-form).
+  what a constant decides after an effect (decided-form), or a compound assignment of a value with an effect to a place without one
+  (update-value). CI_FAULT hoist-update: not that.
   res: the checker's results of f's unit."
   [res f]
   (binding [*u* (assoc *u* :results res)]
@@ -2762,6 +2773,7 @@
         (and (seq? f) ('#{sizeof sizeof-type} (first f))) (let [r (ex-res f)] (boolean (and r (nil? (:v r)))))
         (and (seq? f) (= 'comma (first f)) (> (count f) 2))
         (boolean (and (some effects? (butlast (rest f))) (not (effects? (last f)))))
+        (update-value res f) (not (effects? (second f)))
         :else (some? (decided-form res f))))))
 
 (declare binary*)
@@ -4272,9 +4284,23 @@
   "c-words-roads-2-1224: whether x is a string literal's form, which os-pointer follows in a sum (CI_WORDS_MUTANT=osstr: not)."
   [x] (and (string? x) (not= "osstr" (System/getenv "CI_WORDS_MUTANT"))))
 
+(defn- os-chosen
+  "small-check-1230: [THE OPERAND] that the conditional a is to gcc's front end, which folds it at -O0: the arm a constant condition takes, or either where both are written
+  alike (`1 ? b : c`, `k ? b : b`), and what a _Generic or a __builtin_choose_expr chooses; nil of any other form, `k ? b : c` among them, whose object gcc -O0 does not
+  know (at -O1 the most of the two for types 0 and 1, the least for 2 and 3: the kernel's, arbace.kernel.c2r.sites). CI_WORDS_MUTANT=osarm: nil always; osarms: `k ? b : c` its first arm's."
+  [a]
+  (when (and (seq? a) (not= "osarm" (System/getenv "CI_WORDS_MUTANT")))
+    (if (= '? (first a))
+      (let [[c p q] (if (= 4 (count a)) (rest a) [(second a) (second a) (nth a 2)]) v (:v (or (lit-res c) (ex-res c)))]
+        (cond (string? c) [p]
+              (char? v) [(if (zero? (int v)) q p)]
+              (number? v) [(if (zero? v) q p)]
+              (or (= p q) (= "osarms" (System/getenv "CI_WORDS_MUTANT"))) [p]))
+      (let [x (chosen-form (:results *u*) a)] (when-not (identical? x a) [x])))))
+
 (defn- os-pointer
   "c-words-1224: os-place's answer for the pointer value a, when gcc -O0 knows its object: the address of a place os-place knows
-  (`&x.m`, `&a[2]`, `&*p`), an array that decays, a string literal (its bytes), a pointer conversion of one, and one of these plus
+  (`&x.m`, `&a[2]`, `&*p`), an array that decays, a string literal (its bytes), a pointer conversion of one, the operand a constant's conditional is (os-chosen), and one of these plus
   a constant (its closest subobject then unknown: gcc's `loc + 3` is 13 -1 13 0). One moved back is unknown, as gcc -O0 has it (of
   `buf + 4 - 1`, folded to buf + 3, gcc knows the 13). CI_WORDS_MUTANT=osback: 0 bytes there."
   [a]
@@ -4287,6 +4313,7 @@
       (and (seq? a) (= 'conv (first a)) (= 3 (count a)) (chk/int-type? (unq (:t (ex-res a)))) (= 8 (long (size-of (:t (ex-res a))))))
       (os-pointer (nth a 2))
       (and (seq? a) (= 'comma (first a)) (> (count a) 2)) (os-pointer (last a))
+      (os-chosen a) (os-pointer (first (os-chosen a)))
       ;; (`1 + buf` is `buf + 1`; c-words-roads-2-1224: a string literal's sum too, `"abc" + 1` gcc's 3 -1 3 0, CI_WORDS_MUTANT=osstr not)
       (and (seq? a) (= '+ (first a)) (= 3 (count a)) (int-value (second a)) (or (os-str? (nth a 2)) (#{:ptr :array} (:k (unq (:t (ex-res (nth a 2))))))))
       (os-pointer (list '+ (nth a 2) (second a)))
@@ -4583,6 +4610,13 @@
   ^long [t]
   (let [[n s] (with-types (chk/int-bits (under t)))] (if s (long n) (inc (long n)))))
 
+(defn- overflow-param
+  "The type of the operands of a __builtin_OP_overflow of one type, `__builtin_uaddl_overflow` an unsigned long's, which gcc declares with a
+  prototype, so that a -1 given to an unsigned one is its largest value; nil of a generic one. The result's type too (overflow-call)."
+  [nm]
+  (when-let [[_ s l] (re-matches #"__builtin_([su])(?:add|sub|mul)(l|ll)?_overflow" nm)]
+    ({"s" chk/t-int "sl" chk/t-long "sll" chk/t-llong "u" chk/t-uint "ul" chk/t-ulong "ull" {:k :ullong}} (str s l))))
+
 (defn- overflow-plan
   "How the exact A OP B of the integer types ta and tb is found out to fit in rt, by the least work: {:exact TYPE}, computed in TYPE (of 64 or 128 bits), which holds
   it and in which rt's value widened back is another one whenever it doesn't fit; {:wrap SIGNED}, a result of 64 bits and operands of its sign: the wrapped result
@@ -4604,13 +4638,13 @@
 
 (defn- overflow-narrow
   "The builtin computed in 64 bits by the plan p (overflow-plan): PRE run first, POST after the arithmetic, given the result's node in rt; its answer."
-  [op p rt xa xb pre post]
+  [op p rt va vb pre post]
   (let [e (temp-i) sa (temp-i) sb (temp-i) put (fn [s n] (list 'ei (list 'is s n)))
         w (if (:exact p) (:exact p) rt) it (ity w)
         r (:n (conv {:k :i :t w :n (list 'il e)} rt))
         sign (fn [x y z] (list 'cmp "lt" "i64" (list 'bin "and" "i64" (list 'bin "xor" "i64" x y) (list 'bin "xor" "i64" x z)) '(i 0)))
         [A B E] (map #(list 'il %) [sa sb e])
-        na (:n (conv (ex xa) w)) nb (:n (conv (ex xb) w))
+        na (:n (conv (va) w)) nb (:n (conv (vb) w))
         literal (fn [n] (when (and (seq? n) (= 'i (first n)) (integer? (second n))) (long (second n))))
         ;; whether the unsigned product X Y passes 64 bits: by a literal Y, X is over the greatest that doesn't; else both below 2^32 never do, and
         ;; the wrapped product divided by Y isn't X
@@ -4636,13 +4670,17 @@
   (let [[a b p] args
         op (cond (str/includes? nm "add") "add" (str/includes? nm "sub") "sub" :else "mul")
         pred (str/ends-with? nm "_overflow_p")
+        ;; an object's faults: overflow-as-given, the operands as they are; overflow-result-as-given, RES as it is where it points to an integer
+        fault (some-> *object* deref :fault) named (overflow-param nm) pt (when-not (= "overflow-as-given" fault) named)
         to (when-not pred (:to (chk/decay (unq (:t (res-of p))))))
         rt (if pred
              (let [rp (res-of p) t (under (unq (:t rp)))]
                (if (and (:bits rp) (not= :bool (:k t))) {:k :bitint :n (long (:bits rp)) :u (not (second (with-types (chk/int-bits t))))} t))
-             (unq to))
+             ;; one that names a type converts RES to a pointer to it, whatever it points to: the whole of that type is stored
+             (if (and named (not (and (= "overflow-result-as-given" fault) to (with-types (chk/int-type? (unq to)))))) named (unq to)))
         marked (fn [n] (if (contains? (or (:q to) #{}) :volatile) (list 'vol n) n))
-        ta (chk/decay (unq (:t (res-of a)))) tb (chk/decay (unq (:t (res-of b))))
+        ta (or pt (chk/decay (unq (:t (res-of a))))) tb (or pt (chk/decay (unq (:t (res-of b)))))
+        va (if pt #(conv (ex a) pt) #(ex a)) vb (if pt #(conv (ex b) pt) #(ex b))
         ;; wide enough for the exact result and for every value of rt, so rt's value widened back is exact (queue 154:
         ;; an unsigned _BitInt(162) result of a 39-bit exact result compared in 128 bits wrapped back to the same value)
         need (max (if (= op "mul") (+ (exact-bits ta) (exact-bits tb)) (inc (max (exact-bits ta) (exact-bits tb))))
@@ -4655,10 +4693,10 @@
     (cond
       (not (with-types (chk/int-type? rt))) (refuse :builder nm " with a result of type " (chk/tstr rt))
       (and plan (not= w (:exact plan)))
-      (overflow-narrow op plan rt a b (if pred [(effect (ex p))] []) (if pred (constantly []) stores))
+      (overflow-narrow op plan rt va vb (if pred [(effect (ex p))] []) (if pred (constantly []) stores))
       :else
       (let [wt (wty w)
-        xa (conv (ex a) w) xb (conv (ex b) w)
+        xa (conv (va) w) xb (conv (vb) w)
         tmp (frame-temp w)
         v {:k :w :t w :n (list 'wbin op wt (:n xa) (:n xb))}
         exact (list 'wld wt tmp)
@@ -5270,12 +5308,31 @@
                (some (fn [m] (or (and (:bits m) (two-words? (:t m))) (<= 16 (long (with-types (#'chk/member-align m (.get r :packed) (.get r :max-align)))))))
                      (.get r :members))))))
 
+(defn- vector-words
+  "[[KIND SIZE] COUNT] of an aggregate, or a part of one, made of floating values or of short vectors of one kind and nothing else, padding included; nil of any other (AAPCS64's
+  homogeneous aggregates, as gcc's aapcs_vfp_sub_candidate counts them: a union's the most of a member's, a complex value two)."
+  [t]
+  (let [t (under t)
+        whole (fn [[e n :as r]] (when (and r (or (nil? e) (= (long (size-of t)) (* (long n) (long (second e)))))) r))
+        joined (fn [f rs] (when (every? some? rs) (let [es (distinct (keep first rs))] (when (<= (count es) 1) (whole [(first es) (reduce f 0 (map second rs))])))))]
+    (case (:k t)
+      (:struct :union) (joined (if (= :union (:k t)) max +) (for [m (.get ^HashMap (:rec t) :members) :when (not= 0 (:bits m))] (when-not (:bits m) (vector-words (:t m)))))
+      :array (when-let [[e n] (vector-words (:of t))] (let [sz (long (size-of (:of t)))] (whole [e (if (or (open-array? t) (zero? sz)) 0 (* (long n) (quot (long (size-of t)) sz)))])))
+      :vector (when (contains? #{8 16} (size-of t)) [[:v (size-of t)] 1])
+      :complex (when-let [[e n] (vector-words (:of t))] [e (* 2 (long n))])
+      (when (or (= :f (kind t)) (and (= :w (kind t)) (not (two-words? t)))) [[:f (size-of t)] 1]))))
+
+(defn- in-vectors?
+  "Whether AAPCS64 passes the aggregate t in the vector registers, one to four of them, whatever its size. Fault aggr-floats: never."
+  [t]
+  (let [[e n] (vector-words t)] (and (some? e) (<= 1 (long n) 4) (not (object-fault? "aggr-floats")))))
+
 (defn- aapcs-words "object-words for AAPCS64: {:n WORDS :regs [WORDS a register holds] :even :copy (the word is the address of a copy)}." [t]
   (case (if (var-size? t) :var (kind t))
     :i {:n 1 :regs [0]}
-    :m (let [n (long (size-of t)) words (quot (+ n 7) 8) ls (when (<= n 16) (gcc-leaves t 0))]
-         (cond (> n 16) {:n 1 :regs [0] :copy true}
-               (and (seq ls) (every? #(#{:f :e :x} (first %)) ls)) (refuse :by-design "an aggregate of floating or vector members alone passed by value in an object")
+    :m (let [n (long (size-of t)) words (quot (+ n 7) 8)]
+         (cond (in-vectors? t) (refuse :by-design "an aggregate of floating or vector members alone passed by value in an object")
+               (> n 16) {:n 1 :regs [0] :copy true}
                :else {:n words :regs (vec (range words)) :even (and (pos? n) (even-aligned? t) (not (object-fault? "aggr-even")))}))
     :w (if (two-words? t) {:n 2 :regs [0 1] :even (not (object-fault? "aggr-even"))} (refuse :by-design "a value of the type " (chk/tstr t) " passed or given back in an object"))
     (refuse :by-design "a value of the type " (chk/tstr t) " passed beside an aggregate or to a variadic definition in an object")))
@@ -6067,8 +6124,9 @@
                         _ (set-rtt! e rt)
                         v (or (:vsize rt) (refuse :vla "a VLA's size"))]
                     (cond-> (conj es (vla-alloc v loc))
-                      ;; C23's empty initializer, the only one a VLA takes: its bytes zeroed
-                      (seq more) (conj (let [i (new-slot! :i)]
+                      ;; C23's empty initializer, the only one a VLA takes: its bytes zeroed; so are an object's without one under
+                      ;; -ftrivial-auto-var-init=zero, as gcc's (alloca's memory is not)
+                      (or (seq more) (and *object* (:zero-init @*object*))) (conj (let [i (new-slot! :i)]
                                          (list 'do [(list 'x (list 'ei (list 'is i '(i 0))))
                                                     (list 'loop (list 'cmp "lt" "u64" (list 'il i) v)
                                                           (list 'ei (list 'is i (list 'bin "add" "u64" (list 'il i) '(i 1))))
@@ -6407,10 +6465,12 @@
   "The statement an empty-template asm statement f (c/asm TEXT) is (see above): (do (c/asm TEXT) STMT...), the c/asm
   marked :ci/lowered, or nil when f is outside what is lowered (its refusal or barrier stays). An asm goto: asm-goto-lowered."
   [f]
-  (let [text (asm-text f)]
+  (let [text (asm-text f)
+        ;; (the form knows a cast; the text's grammar took `(T) (x)`, T a typedef's name, for a call of T: c-random-1230)
+        cast? (some #(and (seq? %) (= 'conv (first %))) (tree-seq coll? seq (drop 2 f)))]
     (if (:goto (meta f))
       (asm-goto-lowered f)
-    (when (and (string? text) (re-find #"\"=|\"\+" text))
+    (when (and (string? text) (not cast?) (re-find #"\"=|\"\+" text))
       (when-let [{:keys [outputs inputs x87]} (asm-operands text)]
        (if x87
         (let [[out] (asm-expr (:ts (first outputs)))
@@ -7446,6 +7506,19 @@
              :let [[w k] ((:sts fr) (second ev))]
              :when (and (= :obj w) (string? k))]
          k)))
+
+(defn ref-sites
+  "Who names what in a unit's fragment, for a link that says it (arbace.c.runtime's check-unresolved): [[KIND NAME WHO KEPT] ...], KIND :f a function
+  or :o an object, NAME its own, WHO the function or the object that names it, KEPT whether gcc -O0 keeps the reference (kept-walk): not
+  that of code it drops, nor one of a function nothing kept calls."
+  [fr]
+  (let [ks (java.util.IdentityHashMap.) _ (doseq [c (second (kept-walk fr))] (.put ks c true))
+        nm (fn [k] (cond (string? k) k (and (vector? k) (string? (second k))) (second k) :else (pr-str k)))]
+    (distinct (for [c (concat (:fcands fr) (:objs fr))
+                    :let [un (set (:unreached c)) kept (.containsKey ks c)]
+                    [e l] (:ev (:item c)) :when (#{:f :o} e)
+                    :let [k (if (= :f e) (first ((:fns fr) l)) (let [[w k] ((:sts fr) l)] (when (= :obj w) k)))] :when k]
+                [e (nm k) (nm (:k c)) (and kept (not (un (if (= :f e) l [:o l]))))]))))
 
 (declare unit-forms)
 
@@ -9845,7 +9918,7 @@
 (defn read-program
   "A node program's commands from its text (program-text's, link-text's)."
   [^String text]
-  (vec (for [l (str/split-lines text) :when (not (str/blank? l))] (read-string l))))
+  (vec (for [l (str/split-lines text) :when (not (or (str/blank? l) (str/starts-with? l ";")))] (read-string l)))) ; (; a comment line: bin/ci nodes' dead-only)
 
 (defn build-program
   "The node program of checked units [{:rd :results :std :unsigned-char}] (a program's, in link order):
@@ -10001,7 +10074,7 @@
                   (emit! x)))))))
         ;; queue 854's fix round: an unimplemented builtin the program can reach, refused by name (link-text's the same)
         (unimplemented-builtin (vec dcands) #(.containsKey chosen %)))
-      (when (asks-flags? (for [{:keys [k obj] :as c} dcands] (assoc c :own (:own (.get ^java.util.Map (if obj defs chosen) k)))) own)
+      (when (asks-flags? (for [{:keys [k obj] :as c} dcands] (assoc c :own (:own (get (if obj defs chosen) k)))) own)
         (vreset! asks true)
         (doseq [^ArrayList l [(:out *p*) (:inits *p*)] i (range (.size l)) :let [x (.get l (int i))] :when (.containsKey ours x)]
           (let [t (pr-str x) q (quiet-consts t)] (when-not (= t q) (.set l (int i) (with-meta (read-string q) (meta x))))))

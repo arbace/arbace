@@ -217,6 +217,9 @@ bunc_controls() {
       *) printf '%s\t%s\t%s\tBROKEN: unknown mode\n' "$cid" "$subj" "$mode" >> "$work/controls.tsv" ;;
     esac
   done < "$root/test/js/controls-bun.txt"
+  # none listed fails in the judge, as a broken control
+  controls_listed "jsi bun check" <(grep '^_control/corpus-' "$root/test/js/controls-bun.txt") ||
+    printf '_control/corpus-none\t-\t-\tBROKEN: test/js/controls-bun.txt lists no control of the corpus\n' >> "$work/controls.tsv"
 }
 
 bun_corpus_main() {

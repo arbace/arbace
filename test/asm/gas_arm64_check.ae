@@ -3,7 +3,7 @@
   the options its `// gas:` line names and held to what GNU as 2.45.1 makes of it, recorded in test/asm/gas-arm64/objects.edn, by the shape of
   asm.gas-check (loaded before): sections, bytes, relocations, symbols, in their order, and by the sum of the whole file. The controls are the assembler with one rule left out: with
   each at least one file differs. A file .S goes the road of arbace.asm.gccas instead, by the options of its `// gcc:` line: our preprocessor with the
-  names the machine's gcc defines, then the assembler; its record is gcc 15.2.0's object.
+  names the machine's gcc defines, then the assembler; its record is gcc 15.2.0's object. Each line of refused.txt alone in a file is refused, as GNU as refuses it.
     check ROOT        (bin/repr-asm limits: no host tool)
     record ROOT AS CC (by hand, AS GNU as 2.45.1 and CC gcc 15.2.0 for AArch64: bin/repr-asm --arch arm64 gas-record AS CC) rewrites objects.edn"
   (:require [arbace.string :as str]
@@ -46,6 +46,14 @@
   "Options of the machine that change what is defined or made, each to be refused by its name."
   ["-march=armv8.2-a" "-mcpu=cortex-a53" "-mbig-endian" "-mabi=ilp32" "-mcmodel=large" "-mgeneral-regs-only" "-mbranch-protection=standard" "-m64" "-m32" "-msse2"])
 
+(defn- lines [root] (str/split-lines (slurp (str (dir root) "/refused.txt"))))
+(defn- taken-lines
+  "The lines of refused.txt that ours takes."
+  [root]
+  (let [f (java.io.File/createTempFile "line" ".s")]
+    (try (vec (remove (fn [l] (spit f (str "\t.arch armv8.4-a\n\t" l "\n")) (nil? (:bytes (a/assemble-gas (str f) {})))) (lines root)))
+         (finally (.delete f)))))
+
 (defmacro ^:private without
   "The files' objects with the private function NAME of the assembler put in place by F."
   [nm f]
@@ -61,6 +69,7 @@
   (let [arch (fn [f] (fn [root n] (ours root (f a/gas-arch) n)))
         place (fn [what] (arch (fn [m] (let [f (:on-place m)] (assoc m :on-place (fn [ctx w] (when-not (= w what) (f ctx w))))))))]
     [["data's mark" (place :data)] ["a room's mark" (place :fill)] ["an alignment's mark" (place :align)]
+     ["a mark before the code of a later subsection" (without before-it? (fn [sec] (@(resolve 'arbace.asm.arm64.obj/holds-something?) sec)))]
      ["the sections' symbols" (arch #(dissoc % :section-symbols))]
      ["code aligned behind data" (arch #(dissoc % :before-insn))]
      ["the ends: pools, subsections" (arch #(assoc % :at-end (fn [ctx] (swap! @(resolve 'arbace.asm.arm64.obj/*gas*) assoc :read (count (:order ctx)) :ends (count (:order ctx))))))]
@@ -72,8 +81,8 @@
      ["a macro's name in any case" (without gas-dialect (dissoc a/gas-dialect :fold-macros))]
      ["a register's names" (without unalias (fn [_ f] f))]
      ["taken from for added to" (without gas-negative identity)]
+     ["a thread's movz one" (without gas-movz (fn [_ w _] w))]
      ["a word widened by a move" (without gas-widened identity)]
-     ["a predicate's size left out" (without gas-predicate identity)]
      ["a .loc kept over .popsection" (without-common pop-drops-loc? (constantly true))]
      ["a row's place known when it's read" (without-common moved-on? (fn [_ _ _] false))]
      ["the last symbol .ident's section's" (without-common ident-last (fn [ctx] (:order ctx)))]
@@ -102,13 +111,20 @@
   (let [rec (:objects (read-string (slurp (str (dir root) "/objects.edn")))) ns (names root)
         bad (vec (for [n (sort (distinct (concat ns (keys rec)))) :let [d (cond (not (rec n)) ["not recorded"] (not (some #{n} ns)) ["no file"] :else (differences (rec n) (ours root a/gas-arch n)))] :when (seq d)] [n d]))
         missed (vec (for [[what f] controls :when (every? (fn [n] (empty? (differences (rec n) (try (f root n) (catch arbace.lang.ExceptionInfo e {:refused (ex-message e)}))))) ns)] what))
-        taken (vec (for [o refused :let [r (made root @the-host (into [o] (unit root "unit")))] :when (not (str/includes? (str (:refused r)) o))] o))]
+        taken (vec (for [o refused :let [r (made root @the-host (into [o] (unit root "unit")))] :when (not (str/includes? (str (:refused r)) o))] o))
+        loose (taken-lines root)
+        refused-all? (= (lines root) (:refused (read-string (slurp (str (dir root) "/objects.edn")))))
+        held? (= (lines root) (with-redefs-fn {(resolve 'arbace.asm.arm64.obj/gas-held) identity} (fn [] (taken-lines root))))]
+    (doseq [l loose] (println (str "FAIL: limits gas-arm64: refused.txt: taken: " l)))
+    (when-not refused-all? (println "FAIL: limits gas-arm64: refused.txt isn't what GNU as was asked"))
+    (when-not held? (println "FAIL: control limits gas-arm64: without gas-held a line of refused.txt is refused all the same"))
     (doseq [[n d] bad l d] (println (str "FAIL: limits gas-arm64: " n ".s: " l)))
     (doseq [o taken] (println (str "FAIL: limits gas-arm64: unit.S with " o " isn't refused by name")))
     (doseq [w missed] (println (str "FAIL: control limits gas-arm64: without " w " every file is as before")))
     (println (str "repr-asm limits: GNU as's objects for AArch64: " (- (count ns) (count bad)) " of " (count ns) " files equal; control: " (- (count controls) (count missed)) " of "
-                  (count controls) " rules left out caught; " (- (count refused) (count taken)) " of " (count refused) " options of the machine refused"))
-    (and (seq ns) (empty? bad) (empty? missed) (empty? taken))))
+                  (count controls) " rules left out caught; " (- (count refused) (count taken)) " of " (count refused) " options of the machine refused; "
+                  (- (count (lines root)) (count loose)) " of " (count (lines root)) " lines"))
+    (and (empty? loose) refused-all? held? (seq ns) (empty? bad) (empty? missed) (empty? taken))))
 
 (defn record [root as cc]
   (let [say (fn [& ws] (let [pr (.start (doto (ProcessBuilder. ^java.util.List (vec ws)) (.directory (java.io.File. ^String (dir root))) (.redirectErrorStream true))) t (slurp (.getInputStream pr))]
@@ -127,7 +143,12 @@
         (.append sb (str " " (pr-str n) " {:file " (pr-str (:file s)) "\n  "))
         (doseq [k [:sections :relocs :symbols]]
           (.append sb (str (if (= k :sections) "" "  ") k " [" (str/join "\n    " (map pr-str (k s))) "]" (if (= k :symbols) "}\n" "\n"))))))
-    (.append sb " }}\n") (.delete out)
+    (.append sb " }\n :refused [")
+    (doseq [l (lines root)]
+      (spit out (str "\t.arch armv8.4-a\n\t" l "\n"))
+      (when (try (say as "-o" (str out ".o") (str out)) (catch arbace.lang.ExceptionInfo _ nil)) (throw (ex-info (str "GNU as takes: " l) {})))
+      (.append sb (str "\n  " (pr-str l))))
+    (.append sb "]}\n") (.delete out)
     (spit (str (dir root) "/objects.edn") (str sb))
     (println (str "repr-asm gas-record: " (count (names root)) " objects recorded in test/asm/gas-arm64"))
     true))

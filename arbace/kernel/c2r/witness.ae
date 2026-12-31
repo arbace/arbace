@@ -1,0 +1,76 @@
+(ns arbace.kernel.c2r.witness
+  "Whether no compiler can know the answer to a question (doc/core/SPEC.md §15.55; silent-open-1228): two assignments of what is free, both of which come by the conditions on the way there, by the same arms, and give the number asked for two values.
+  Then no right compiler has folded it, whatever it knows. Where none are found nothing is said.
+  A term is exact, each operation in its own kind: [:n N], [:leaf ID KIND], [:conv KIND T], [:op HEAD KIND A B], [:cmp HEAD A B], [:not T], [:if C A B], [:and A B], [:or A B]. KIND is [BITS SIGNED?] or :bool. A leaf is free over all the numbers of its kind; who makes the
+  terms says what is free. ID is [WHAT ..], WHAT :mem of a load.")
+
+(def ^:private zero BigInteger/ZERO)
+(def ^:private one BigInteger/ONE)
+(defn- bits-of [ik] (if (= :bool ik) [1 false] ik))
+(defn- range-of "The least and the greatest number of a kind." [ik]
+  (let [[bits sg] (bits-of ik)] (if sg [(.negate (.shiftLeft BigInteger/ONE (int (dec bits)))) (.subtract (.shiftLeft BigInteger/ONE (int (dec bits))) BigInteger/ONE)] [zero (.subtract (.shiftLeft BigInteger/ONE (int bits)) BigInteger/ONE)])))
+(defn- in? [ik ^BigInteger n] (let [[lo hi] (range-of ik)] (and (<= (compare lo n) 0) (<= (compare n hi) 0))))
+(defn- wrap [ik ^BigInteger n]
+  (if (= :bool ik) (if (zero? (.signum n)) zero one)
+      (let [[bits sg] ik m (.shiftLeft BigInteger/ONE (int bits)) v (.mod n m)] (if (and sg (.testBit v (dec (int bits)))) (.subtract v m) v))))
+
+(defn- parts "The terms that a term is made of." [t] (case (first t) (:n :leaf) [] :conv [(nth t 2)] :op [(nth t 3) (nth t 4)] :cmp [(nth t 2) (nth t 3)] (rest t)))
+(defn leaves "The leaves of a term, {ID KIND}." [t] (if (= :leaf (first t)) {(second t) (nth t 2)} (reduce merge {} (map leaves (parts t)))))
+(defn- numbers "The numbers that a term names." [t] (if (= :n (first t)) #{(second t)} (reduce into #{} (map numbers (parts t)))))
+(defn weight "How many parts a term has." [t] (reduce + 1 (map weight (parts t))))
+
+(def ops "The operations a term may have, by c2r's names of C's." {'+ '+ '- '- '* '* '/ 'quot '% 'rem '<< 'bit-shift-left '>> 'bit-shift-right 'bit-and 'bit-and 'bit-or 'bit-or 'bit-xor 'bit-xor})
+(def ^:private undone "What a run has that no right program does." ::undone)
+(defn- value
+  "The number of the term T where each leaf is what ENV says; `undone` past C's rules: a division by nought, a shift by too many, a signed number past its kind where WRAPS? doesn't say that it goes round. ARMS, a volatile vector, takes each arm on the way."
+  [t env wraps? arms]
+  (letfn [(go [t]
+            (case (first t)
+              :n (second t)
+              :leaf (get env (second t))
+              :conv (let [x (go (nth t 2))] (if (= undone x) x (wrap (second t) x)))
+              :not (let [x (go (second t))] (if (= undone x) x (if (zero? (.signum ^BigInteger x)) one zero)))
+              :cmp (let [[_ h a b] t a (go a) b (go b)]
+                     (if (or (= undone a) (= undone b)) undone (let [d (compare a b)] (if (case h < (neg? d) > (pos? d) <= (<= d 0) >= (>= d 0) == (zero? d) != (not (zero? d))) one zero))))
+              :if (let [[_ c a b] t c (go c)] (if (= undone c) c (let [y (not (zero? (.signum ^BigInteger c)))] (vswap! arms conj y) (go (if y a b)))))
+              (:and :or) (let [[h a b] t x (go a)] (if (= undone x) x (let [y (not (zero? (.signum ^BigInteger x)))] (vswap! arms conj y) (if (= y (= h :and)) (let [z (go b)] (if (= undone z) z (if (zero? (.signum ^BigInteger z)) zero one))) (if y one zero)))))
+              :op (let [[_ h ik a b] t a (go a) b (go b)]
+                    (if (or (= undone a) (= undone b)) undone
+                        (let [^BigInteger a a ^BigInteger b b [bits sg] (bits-of ik) short? (or (neg? (.signum b)) (>= (compare b (biginteger bits)) 0))
+                              x (case h + (.add a b) - (.subtract a b) * (.multiply a b) bit-and (.and a b) bit-or (.or a b) bit-xor (.xor a b)
+                                      (quot rem) (if (zero? (.signum b)) undone (if (= 'quot h) (.divide a b) (.remainder a b)))
+                                      bit-shift-left (if short? undone (.shiftLeft a (.intValue b))) bit-shift-right (if short? undone (.shiftRight a (.intValue b))) undone)]
+                          (cond (= undone x) x (and sg (not (in? ik x)) (or (= 'quot h) (not wraps?))) undone :else (wrap ik x)))))
+              undone))]
+    (go t)))
+
+(defn- tries "The numbers tried for a leaf of the kind IK, those of NAMED and their neighbours first." [ik named most]
+  (let [[lo hi] (range-of ik) near (mapcat (fn [^BigInteger n] [n (.add n one) (.subtract n one)]) (sort-by #(.abs ^BigInteger %) named))]
+    (vec (take most (distinct (filter #(in? ik %) (concat near (map biginteger [0 1 -1 2 7 -6 40 100]) [hi lo (.subtract ^BigInteger hi one) (.add ^BigInteger lo one)] (mapcat (fn [^BigInteger n] [(.negate n) (.add n n)]) named))))))))
+(def ^:private max-leaves "The leaves that two witnesses may differ in or hang on." 4)
+(def ^:private max-weight "The parts of all the terms that are asked for." 200)
+
+(defn two?
+  "Whether two witnesses are found: ASKED is the term asked for, WAY the conditions on the way there, [TERM TRUE?] each, DARK the ids of leaves that are not free there, :mem for every load, :all for every leaf. A condition that shares a leaf with the question, or with such a condition, counts. Each way by its arms that is found needs two of its own,
+  since a compiler may have a copy of the code for each. A load is free only alone: no other may be the same place.
+  FAULT? says what is left out for a control: `witness-dark`, `witness-loads`, `witness-undone`, `witness-way`."
+  [asked way dark wraps? fault?]
+  (let [way (if (fault? "witness-way") [] (map (fn [[t y]] [t y (leaves t)]) way))
+        [free conds] (loop [free (leaves asked) conds [] rest way] (let [near (filter (fn [[_ _ ls]] (some #(contains? free %) (keys ls))) rest)] (if (empty? near) [free conds] (recur (reduce merge free (map #(nth % 2) near)) (into conds near) (remove (set near) rest)))))
+        loads (fn [ids] (filter #(and (vector? %) (= :mem (first %))) ids)) mem (set (loads (keys free)))
+        others (remove mem (concat (loads dark) (loads (mapcat #(keys (nth % 2)) way)))) n (count free)]
+    (boolean
+     (and (pos? n) (<= n (long max-leaves)) (<= (reduce + (weight asked) (map (comp weight first) conds)) (long max-weight))
+          (or (fault? "witness-dark") (and (not (contains? dark :all)) (not-any? #(contains? dark %) (keys free)) (or (empty? mem) (not (contains? dark :mem)))))
+          (or (empty? mem) (fault? "witness-loads") (and (= 1 (count mem)) (empty? others)))
+          (let [ids (vec (sort-by str (keys free))) named (reduce into (numbers asked) (map (comp numbers first) conds)) wraps? (or wraps? (fault? "witness-undone"))
+                sets (mapv #(tries (get free %) named (nth [64 64 48 14 7] n)) ids)
+                ;; {ARMS NUMBER}, ::two in a number's place where another was found
+                found (loop [found {} at (vec (repeat n 0))]
+                        (let [env (zipmap ids (map nth sets at)) arms (volatile! [])
+                              on? (every? (fn [[t y]] (let [x (value t env wraps? arms)] (and (not= undone x) (= y (not (zero? (.signum ^BigInteger x))))))) conds) x (if on? (value asked env wraps? arms) undone)
+                              k @arms had (get found k)
+                              found (cond (= undone x) found (nil? had) (assoc found k x) (or (= ::two had) (= had x)) found :else (assoc found k ::two))
+                              at (loop [at at i 0] (cond (= i n) nil (< (inc (long (nth at i))) (count (nth sets i))) (assoc at i (inc (long (nth at i)))) :else (recur (assoc at i 0) (inc i))))]
+                          (if at (recur found at) found)))]
+            (and (seq found) (every? #(= ::two %) (vals found))))))))

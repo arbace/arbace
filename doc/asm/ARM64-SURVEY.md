@@ -3299,6 +3299,76 @@ Since 2026-12-07 (branch `asm-follow-1207`) the shared linker lays out `.relro_p
 STT_GNU_IFUNC on this target (RVS75 (b)), keeps `.eh_frame`'s ZERO terminator (RVS77 (a)) and applies the relocations of non-allocated
 sections (review 613's F1): doc/asm/RISCV64-SURVEY.md, "As built: RVS74, RVS75, RVS77".
 
+## As built: AR11's encoder (2026-12-25; branch `arm64-sve-sme-1225`, from `0c96d1b23c`)
+
+The assembler's half of AR11: SVE's and SME's instructions read, matched, encoded, decoded and printed. Built as recommended, not
+ruled by the user, where a decision is named below. Of llvm-project 23.1.5 at its pin, read only; no LLVM tool run, nothing fetched
+(Arm's specification was not needed); no code copied.
+
+- **What is counted.** The encodings: the records of `asm/arm64/table.edn` with an encoding and a predicate of SVE, SME or streaming
+  mode, 4,024; the kinds: the operand types only they name, 221 (both counts are the branch's brief's, met by `sve_check.ae`'s own). The
+  lines: every line of MC/AArch64's 12 SVE and SME directories (FP8_SVE2 and FP8_SME2 among them; 1,851 files) that states an encoding,
+  19,939 (19,680 `ENCODING:`, 259 `encoding:`): not the 20,678 of §4.3's row, which counts otherwise and was not judged by.
+- **At the start** the decoder decoded these words already, but the printers were missing: 135 of the 4,024 went round, 1 of the 221
+  kinds, 446 of the 19,939 lines encoded.
+- **The matcher** (`arbace.repr.asm.arm64.sve`). LLVM reads such an operand by its text and its place, so the form's canonical text is
+  lexed and read again as parseInstruction reads it, each operand by the custom parser a class of the mnemonic has there; the
+  matchables are flat rows of tokens and classes in AsmMatcherEmitter's order; a class is its predicate, by the name and the arguments
+  the table has (`isSVEDataVectorRegOfWidth<32, ...>`), so 221 kinds are some 30 tests. `lenc` gives it the forms that name a Z, P,
+  PN, ZA or ZT0 register, and the mnemonics that are SVE's or SME's alone; every other form goes where it went. The refusal is the
+  one MatchInstructionImpl keeps: the last diagnostic at the furthest operand.
+- **The table** (`arbace.asm.arm64.gen`): the operand classes without a name are numbered in the order of their definitions, as
+  LLVM numbers them (the matcher sorts by these names, and 22 messages hung on it); `:movprfx`, DestructiveInstType and ElementSize
+  of TSFlags, on 1,214 records. Nothing else in it changed.
+- **MOVPRFX** (`arbace.asm.arm64.movprfx`): what may follow one, as validateInstruction asks; the object assembler refuses the rest
+  (the statement alone is not wrong, so `lenc/encode` takes it).
+- **The judge** (`bin/repr-asm --arch arm64 sve-check`, test/asm/sve_check.ae). `rows`, the default, about 15 s, no corpus: the
+  fixture `test/asm/sve-rows.edn`, 402 statements with LLVM's words (each of the 221 kinds in at least one) and 393 wrong ones with
+  LLVM's messages, by families, and the controls: each of five rules of the matcher left out turns wrong lines of each family that has
+  it, a MOVPRFX left out turns each of its 13, and each word with a bit changed and each message changed fails its row. By hand the
+  whole judges: `words` (every field of every record at its bounds: 107,078 words, of which 105,838 go round
+  and 1,240 are no encoding of any instruction; about 3 minutes), `lines` and `reject` (about a
+  minute each). Since the review the lines with other words, the ones not judged and the words not printed are named, any other one is
+  a fault, and `lines` and `reject` change the reference of up to 100 of their good lines, each of which must fail.
+- **The result.** 4,024 of 4,024 encodings go round and 221 of 221 kinds. 19,937 of the 19,939 lines encode to the stated word from the
+  input and from the CHECK text; the other 2 are lines whose CHECK text is only the beginning of what llvm-mc prints (`sqincd x0, w0,
+  all` of `..., mul #16`, `smstart` of `smstart sm`): their input is equal. The decoder's print of the stated word is the CHECK text or
+  another spelling that encodes to the same word, never a wrong one; 29 words (MRS, MSR and their aliases) are not printed, as before,
+  and the 10 conditional branches, whose word a line states in part, are not judged by it.
+  The error lines: 20,003 of a missing feature, each refused with LLVM's words; 8,648 wrong statements, none accepted: 8,634 with
+  LLVM's words (its text found in ours, as FileCheck asks), 6 with others, 8 not judged.
+- **A word and a symbol of one name.** A pattern, `vlx2` or `vlx4` and a prefetch's name are looked up before the file's symbols, as
+  LLVM's parser does: after `.set vl1, 5`, `ptrue p0.b, vl1` is VL1's still (the review's finding: it was the pattern 5's).
+  Since arm64-names-1226 every such operand of the base too: a barrier's option, a prefetch's operation, a condition, a system register,
+  a PSTATE field, a CN, a keyword (`bti c`), the operation of IC, DC, AT, TLBI and their kin (`.set ish, 3`, `dsb ish` was barrier 3).
+  The places are LLVM's records', by the operand's class. A lane, a slice's offset, a shift's amount and `mul`'s factor take a constant's
+  symbol (`.set I, 2`, `v0.s[I]`, `lsl #I`).
+- **A register and a symbol of one name** (arm64-names-1226; AArch64AsmParser.cpp of llvm-project 23.1.5). What each place of a symbol does
+  with a register's name:
+
+  | place | z0-z31, p0-p15, pn0-pn15, za and its tiles | x0-x30, w0-w30, sp, wsp, xzr, wzr, fp, lr, b, h, s, d, q, v0-v31, zt0 |
+  |---|---|---|
+  | adr, adrp (tryParseAdrLabel, tryParseAdrpLabel) | the symbol | the symbol |
+  | b, bl, b.COND, bc.COND, cbz, cbnz, tbz, tbnz, cbCOND, the literal ldr, ldrsw and prfm, autiasppc and its kin (parseOperand: parseRegister first) | the symbol | the register, so refused (LLVM's own test: `cbz x3, x5`) |
+  | after `=`, `#` or `:lo12:`, in parentheses or quotes, in a data directive (parseExpression) | the symbol | the symbol |
+
+  A condition's name is a symbol in all of them. So a function named `p1` is called by `bl p1`, one named `x0` by `bl "x0"` or `bl (x0)`,
+  and the printer writes `bl (x0)`. Before, the first two rows' names were all registers and refused. Arbace's own C compiler writes no
+  assembly: its branches are offsets, a function's name a key of a table, so a C function or variable of any of these names is one.
+- **The review** (a non-author, 2026-12-25): each record's words of the least and the greatest fields printed, and one number, suffix,
+  `/z` or `/m`, register's width or extension of the text changed: 174,548 statements, 27,653 accepted, of which 27,557 print back as
+  they were written and 96 as an equal spelling (an amount of 0, `cmple` of `cmpge`, a tile named twice); none another instruction's.
+- **What stays.** The 6 with other words: `zero {za` and `movt zt0[0, mul vl 3], z0` (refused by the reader: "expected , or }"), `ldr
+  zt1, [x0]` and `str zt, [x0]` ("invalid operand for instruction", no register of SME's is named), `f1cvt { z0.h, z1.h }, z0` (the
+  same, for "unknown token in expression"), `b.nfirst` ("expected AArch64 condition code", without the hint). The 8: `.req` of a
+  register with an element suffix; `.req` is read, and assembled for no register, a base one either. And the meaning: a64i has none
+  of these instructions, which is AR11's other half (its scalable state, predicates, streaming mode).
+
+### Proposed (AR11's encoder)
+
+A step of the gate, not added: `bin/repr-asm --arch arm64 sve-check` at the end of `asm-arm64-essential`'s command (7 to 16 s on one core,
+a peak of 1.5 GiB, no corpus), and `sve-check words && sve-check lines && sve-check reject` in `asm-arm64-full` (about 5 minutes on one core).
+
 ## As built: the object GNU as writes for AArch64 (2026-12-26; branch `kernel-obj-read-1226`)
 
 `bin/repr-asm --arch arm64 object --gas [OPTION...] IN OUT` writes GNU as 2.45.1's object (`gas-arch`, `assemble-gas`, arbace/asm/arm64/obj.ae), for sources whose
@@ -3308,7 +3378,7 @@ reference is gas: the 76 `.S` units of an arm64 kernel 7.3.11. llvm-mc's object 
 Every rule is measured from the objects of GNU as 2.45.1 for AArch64, for texts of our own; its sources were not read. What differs from llvm-mc's:
 
 - **`$x` and `$d`.** The state is a section's, over its subsections. Data in a section without code says nothing until an alignment, a room (`.skip`) or code comes; an
-  alignment in code is code; `.org` says nothing. Code behind data in a code section is aligned to 4 first. Each subsection ends in an alignment to nothing. A padding of code
+  alignment in code is code; `.org` says nothing. A section's first code, when that is in a later subsection, says `$d` at the section's start. Code behind data in a code section is aligned to 4 first. Each subsection ends in an alignment to nothing. A padding of code
   that is no multiple of 4 has a `$d` and a `$x` of its own, behind all symbols the text made. Of several at one place the last stays, none at a section's end.
 - **Symbols.** Every section has its symbol, where the section is first named. What the assembler makes itself comes in an order of its own (`gas-symbols!`).
 - **Alignment.** A section is aligned to 4 only once an instruction stands in it.
@@ -3316,14 +3386,19 @@ Every rule is measured from the objects of GNU as 2.45.1 for AArch64, for texts 
 - **`.req`, `.unreq`.** A name is known as written, all small and all capital; a second `.req` of it and one of a register's own name are passed over, as gas does with a
   warning (none is printed here). In a branch, `adr` and `adrp` the last operand is a place, never a register's name.
 - **Constants.** 64 bits, `>>` without a sign; `add`, `sub`, `cmp`, `cmn`, `adds`, `subs` of a negative one are the other instruction.
+- **Refused, though LLVM takes them** (30 December 2026; before, taken without a word, and each means something else than it says; `refused.txt`): `mov w5, 0x100000000` and any other number
+  whose upper 32 bits are neither all 0 nor all 1 (LLVM cuts it: `mov w5, 0`); more than 0 or 1 to `uao`, `pan`, `dit`, `spsel`, `tco`, `allint`; an option of `isb` but `sy`; `:lo12:` and its like
+  in `adds`, `sub`, `subs`, `cmp`, `cmn`; `movk` with a group that has a sign (`:abs_g0_s:`, `:prel_g1:`, `:tprel_g0:`), which a linker would make a `movz` or `movn`. Taken here and by LLVM, with the
+  meaning written, not by gas: `mov x0, #:abs_g1_s:s` for `movz`, `fmov d8, 0.0`. A `movz` with `:tprel_g1:`, `:dtprel_g1:`, `:gottprel_g1:` stays one, where LLVM writes a `movn`.
 - **Relocations.** A local symbol is its section and a distance, but one in a section of merged pieces keeps its name in PREL16 to PREL64, and in every other
   relocation, data's or an instruction's, where something is added (`pieces.s`: a linker that joins equal pieces would find another one by the section's distance). A numbered label's name is gas's (`.L5^B1`).
 - **Frames and lines** are counted in instructions (4 bytes), the data in eights, with a `$d` in the first CIE.
-- **`uxtw x0, w1`** is `mov w0, w1` (ORR), not LLVM's UBFM. `wrffr p0.b` and `rdffr p0.b` are taken; SVE as a whole is AR11's.
+- **`uxtw x0, w1`** is `mov w0, w1` (ORR), not LLVM's UBFM. `wrffr p0.b` and `rdffr p0.b` are taken, as all of SVE and SME since AR11's encoder (above; until then these
+  two and `pfalse` by a rule of their own).
 - **What is x86's alike** (doc/asm/AMD64.md: macros' arguments, merged sections' last entries, the frame's directives that are places): `arguments.s`, `filled.s`, `places.s`. AArch64 has no signs a blank
   stays beside but those of names; `.balign N, 0x90` writes the byte, which is no NOP here.
 - **SVE's counts without a pattern** (`cntb x0`, `incd x0`, `uqdecw w0`, ...: `counts.s`) were encoded wrongly before 2026-12-28, silently and in clang's way too: as with `mul #2`, the
-  multiplier written into a field that holds one less. With a pattern, for a vector, and `sqincb x0, w0` and its kind are refused, as before.
+  multiplier written into a field that holds one less. With a pattern, for a vector, and `sqincb x0, w0` and its kind were refused until AR11's encoder.
 - **A line's row with `view -0`** (`views.s`; x86 alike) is written by its address again unless gas knows, reading it, that it stands behind the row before: by the bytes from that row to the first
   padding, room or jump that may grow (its first byte counts), or by those from the last of them on; what lies between two of them doesn't count. Of 2,057 sequences asked for AArch64 six differ,
   each a `.skip 0` straight after a row, an instruction and a padding (a longer line table, the same rows, nothing said); of x86's 1,111 none. A `.loc` no instruction has taken yet stays over `.popsection`.
@@ -3368,11 +3443,14 @@ relocations, and `arbace.asm.gld` asks it; `bin/repr-asm limits` holds gld's own
 - **Empty entries** (`left-empty`). ABS64 in a discarded loaded section leaves a NONE entry in `.rela.dyn` when its symbol isn't local: global, weak, hidden, undefined or the
   script's, whatever the section's alignment. By a local symbol: nothing. PREL32, PREL64, a section that isn't loaded, one with SHF_EXCLUDE: nothing.
 - **Absolute symbols** (`absolute`). The value stands as it is, with no relocation, and a symbol that isn't local leaves a NONE entry; a local one, which as itself writes as its
-  number, is relocated as a place in the image is (an object changed by `objcopy --localize-symbol`). At an odd place ld writes a RELATIVE all the same.
+  number, is relocated as a place in the image is (an object changed by `objcopy --localize-symbol`). At an odd place ld writes a RELATIVE all the same, and at an even one in an input section
+  aligned to 1 (`absolute-unaligned`; until 30 December ours left the number and a NONE there).
   Assigned in SECTIONS, `name = other + 1` is absolute; `name = other` after SECTIONS is not.
+  **Not as ld has it:** a name that the script gives a section's address by `ADDR(.s)`, alone, with SIZEOF added or under a condition, stands in its section, but ld doesn't relocate a pointer to it: the address as linked
+  and a NONE entry, so that an image that is moved reads a wrong one. Ours relocates it as any place, without a word. A script that wants the place writes `name = .` in the section. No kernel linked here has such a pointer: their files are ld's.
 - **An undefined weak symbol** keeps ABS64, or GLOB_DAT in `.got`, with its number in the discarded `.dynsym` (`weak-order`, `provided`, `no-table`): 1 for the null entry; one if an
   output section is loaded and read only, one if one is to be written (`numbers`; no table counts, nor one of ld's own under its own name); then the provided names below; then the undefined weak ones in the order of ld's table of names.
-  A hidden one gets no relocation and is 0; PREL32 to a weak one writes 0, not a distance.
+  A hidden one gets no relocation and is 0; A protected one is as a hidden one (`nobodys`). PREL32 to a weak one writes 0, not a distance.
 - **Provided names that take a number** (`provided`): by PROVIDE, not by an assignment or PROVIDE_HIDDEN; hidden or internal where they are named; named by one object only; reached by no CALL26 or
   JUMP26. The kernel's 24 are exactly these.
 - **The order in `.rela.dyn`** (`weak-order`): the RELATIVE by place, then the others grouped by symbol, a group where its first place stands. The NONE
@@ -3384,7 +3462,9 @@ relocations, and `arbace.asm.gld` asks it; `bin/repr-asm limits` holds gld's own
 - **`.note.gnu.property`** (`property-shared`, `property-lost`): the features every object states; no note, and nothing of its alignment, when none is left or one object has no such note.
 - **What a field reaches**, asked of ld one distance after another (the table `reaches`): PREL32 from -2^31 to 2^31 - 1 only; ABS32 from 0 to 2^32 - 1, for an absolute symbol alone; a branch by 26 bits
   out of reach gets a veneer, and is refused here by name. A branch to a target that is no multiple of 4 away ld cuts off without a word: refused here. To a weak symbol nobody defines, hidden: PREL32 and
-  PREL64 hold the addend, ADRP its own page, a CALL26 or JUMP26 becomes a NOP; ADRP or a call to one others may see is refused.
+  PREL64 hold the addend, ADRP its own page, a CALL26 or JUMP26 becomes a NOP; a call to one others may see is refused.
+  A distance to that one or to its page (PREL32, PREL64, ADR, ADRP, a load by 19 bits) ends ld's link where the input section is loaded and read only, and is refused so here; in one written to, and in debugging information, it is as to a hidden one (`nobodys`). A
+  conditional branch to it goes to its own place either way.
 - **`-S`** (`undressed`) leaves out the debugging sections that aren't loaded and their own names, also `.line*` (`line-names`), `.stab*`, `.gdb_index`. A script's `*(.rela.dyn)` finds nothing: before the output there is a
   section `.rela.NAME` for each section relocated, which `*(.rela.*)` finds. The first is refused here by name (`:orphan`).
 - **The erratum 843419** (`sequences`, `memory-words`): ADRP in a page's last two words, a load or store after it, then as the next or the one after a load or store by ADRP's register and an unsigned number,

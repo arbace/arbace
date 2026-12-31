@@ -2,6 +2,7 @@
    A pharmacy: jars and bottles get a label on the cupboard's door. Arbace's own, EPL-1.0. */
 /* c2r-flags: -O2 -fno-pie */
 /* c2r-gcc-object: a64-row-macro.o */
+/* c2r-accepted: mix_powder powder+64 rows-unread .powder_label 1/0 */
 /* c2r-left: syrup_for_the_school gcc's object has a row of syrup in pour_syrup */
 /* c2r-left: syrup_for_the_choir gcc's object has a row of syrup in pour_syrup */
 /* a label is: 8 bytes, the jar; 4 bytes, "Rx."; 4 bytes, how far from them the place lies where it was pasted */

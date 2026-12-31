@@ -2,6 +2,7 @@
 
 
     ^{:line 4} [binary "encoding/binary"]
+    [slices "slices"]
     ^{:line 5} [strings "strings"]
 
     ^{:line 7} [emu "arbace/emu"]])
@@ -11,19 +12,148 @@
 
 (go/var sysFamilies (lit (map string execFn)))
 
+(go/var ^{:doc "controls are the instructions that Sys.OnControl is told of, but for the moves to control, debug and segment registers.\n"} controls (lit (map string bool)))
+
+
+(go/func locking "locking is f, an instruction that has the bus for itself, with that told once it is done.\n" ^execFn [^execFn f]
+  (fn ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+    (let [s (.-Sys c)
+        ^{:tag uint64} a (zero uint64)]
+      (when (or (== (.-OnControl s) nil) (!= (.-CPL s) 0))
+        (return (f c in)))
+
+      (range [i (.-Ops in)]
+        (when (== (.-K (aget (.-Ops in) i)) OMem)
+          (set! a (.ea c in (addr (aget (.-Ops in) i))))))
+
+      (let [r (f c in)]
+        (when (== r stepOK)
+          (.OnControl s CtlLock a))
+
+        r))))
+
+
+(go/func controlling "controlling is f, with what it did to the processor told once it is done (Sys.OnControl).\n" ^execFn [^execFn f]
+  (fn ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+    (let [s (.-Sys c)]
+      (when (or (== (.-OnControl s) nil) (!= (.-CPL s) 0))
+        (return (f c in)))
+
+      (let [m (.-Mnem in)
+          ^{:tag uint64} a (zero uint64) ; the operand's address
+          ^{:tag uint64} v (zero uint64)] ; and what it holds
+        (when (and (> (len (.-Ops in)) 0) (== (.-K (aget (.-Ops in) (- (len (.-Ops in)) 1))) OMem))
+          (set! a (.ea c in (addr (aget (.-Ops in) (- (len (.-Ops in)) 1))))))
+
+        (cond (and (== m "mov") (!= (.-K (aget (.-Ops in) 0)) OSeg))
+          (set! v (aget (.-R c) (.-Reg (aget (.-Ops in) 1))))
+          (== m "invpcid")
+          (set! v (aget (.-R c) (.-Reg (aget (.-Ops in) 0))))
+          (strings/Contains m "rstor") ; which of the state
+          (set! v (bit-or (bit-and (aget (.-R c) 0) 0xffffffff) (<< (aget (.-R c) 2) 32)))
+          (== m "sysretq")
+          (set! v (bit-and (aget (.-R c) 11) IF)))
+
+        (when [r (f c in)] (!= r stepOK)
+          (return r))
+
+        (let [tell (.-OnControl s)]
+          (switch m
+            (case ["mov"]
+              (let [n (conv uint32 (.-Reg (aget (.-Ops in) 0)))]
+                (if (== (.-K (aget (.-Ops in) 0)) OSeg)
+                  (tell (+ CtlSegment n) (conv uint64 (.-Sel (aget (.-Seg s) n))))
+                  (if (strings/HasSuffix (.-Name in) "dr")
+                    (tell (+ CtlDR (bit-and n 7)) v)
+                    (tell (+ CtlCR n) v)))))
+            (case ["clts"]
+              (tell CtlClts 0))
+            (case ["mfence"]
+              (tell CtlMfence 0))
+            (case ["sfence"]
+              (tell CtlSfence 0))
+            (case ["lfence"]
+              (tell CtlLfence 0))
+            (case ["hlt"]
+              (tell CtlHlt 0))
+            (case ["cli"]
+              (tell CtlCli 0))
+            (case ["sti"]
+              (tell CtlSti 0))
+            (case ["clac"]
+              (tell CtlClac 0))
+            (case ["stac"]
+              (tell CtlStac 0))
+            (case ["popfq"]
+              (tell CtlPopf (bit-and (.-raw (.-F c)) IF)))
+            (case ["iretq"]
+              (tell CtlReturn (bit-and (.-raw (.-F c)) IF)))
+            (case ["sysretq"]
+              (tell CtlReturn v))
+            (case ["verw"]
+              (tell CtlVerw 0))
+            (case ["clflush"]
+              (tell CtlClflush a))
+            (case ["clflushopt"]
+              (tell CtlClflushopt a))
+            (case ["clwb"]
+              (tell CtlClwb a))
+            (case ["swapgs"]
+              (tell CtlSwapgs 0))
+            (case ["wbinvd" "wbnoinvd"]
+              (tell CtlWbinvd 0))
+            (case ["lgdt"]
+              (tell CtlGDT (.-Base (.-GDT s)))
+              (tell CtlGDTLimit (conv uint64 (.-Limit (.-GDT s)))))
+            (case ["lidt"]
+              (tell CtlIDT (.-Base (.-IDT s)))
+              (tell CtlIDTLimit (conv uint64 (.-Limit (.-IDT s)))))
+            (case ["lldt"]
+              (tell CtlLDT (conv uint64 (.-Sel (.-LDT s)))))
+            (case ["ltr"]
+              (tell CtlTR (conv uint64 (.-Sel (.-TR s)))))
+            (case ["wrfsbase"]
+              (tell (+ CtlBase segFS) (.-FS c)))
+            (case ["wrgsbase"]
+              (tell (+ CtlBase segGS) (.-GS c)))
+            (case ["xsetbv"]
+              (tell CtlXCR (.-XCR0 s)))
+            (case ["invlpg"]
+              (tell CtlInvlpg a))
+            (case ["invpcid"]
+              (let [(values pcid _) (.Read (.-AS c) a 8)
+                  (values va _) (.Read (.-AS c) (+ a 8) 8)]
+                (when (< v 2) ; one context's
+                  (tell CtlContext pcid))
+
+                (when (!= v 0) ; every address
+                  (set! va 0))
+
+                (tell (+ CtlInvpcid (conv uint32 v)) va)))
+            (default
+              (tell CtlRestore a)
+              (when (strings/HasPrefix m "x")
+                (tell CtlRestored v)))))
+
+        stepOK))))
+
+
 ^{:go/end 30} (go/func init []
+  (range [_ m (strings/Fields "clts hlt lgdt lidt ltr lldt swapgs wrfsbase wrgsbase invlpg invpcid wbinvd wbnoinvd xsetbv fxrstor fxrstor64 xrstor xrstor64 xrstors xrstors64 mfence sfence lfence cli sti popfq clac stac iretq sysretq verw clflush clflushopt clwb")]
+    (aset controls m true))
+
   (range [m f (lit (map string execFn)
         ^{:line 16} ["cli" sysIF] ["sti" sysIF] ["clac" sysAC] ["stac" sysAC] ["popfq" sysPopf] ["clts" sysCR]
         ^{:line 17} ["rdmsr" sysRdmsr] ["wrmsr" sysWrmsr] ["in" sysIn] ["out" sysOut] ["hlt" sysHlt]
         ^{:line 18} ["lgdt" sysTable] ["lidt" sysTable] ["sgdt" sysTable] ["sidt" sysTable] ["ltr" sysLtr] ["lldt" sysLtr] ["str" sysLtr] ["sldt" sysLtr]
         ^{:line 19} ["swapgs" sysSwapgs] ["rdfsbase" sysBase] ["wrfsbase" sysBase] ["rdgsbase" sysBase] ["wrgsbase" sysBase]
         ^{:line 20} ["iretq" sysIret] ["retfq" sysRetf] ["int" sysInt] ["syscall" sysSyscall] ["sysretq" sysSysret]
-        ^{:line 21} ["invlpg" sysInv] ["invpcid" sysInv] ["wbinvd" sysNop0] ["wbnoinvd" sysNop0] ["clflushopt" nop] ["clwb" nop] ["verw" sysVerw]
+        ^{:line 21} ["invlpg" sysInv] ["invpcid" sysInv] ["wbinvd" sysNop0] ["wbnoinvd" sysNop0] ["clflush" clflush] ["clflushopt" clflush] ["clwb" clflush] ["verw" sysVerw]
         ^{:line 22} ["cpuid" sysCpuid] ["rdtsc" sysTsc] ["rdtscp" sysTsc] ["rdpid" sysPid] ["rdrand" sysRandom] ["rdseed" sysRandom]
         ^{:line 23} ["wait" sysWait] ["fwait" sysWait] ["xgetbv" sysXcr] ["xsetbv" sysXcr] ["fxsave" sysFx] ["fxsave64" sysFx] ["fxrstor" sysFx] ["fxrstor64" sysFx]
         ^{:line 24} ["xsave" sysXsave] ["xsave64" sysXsave] ["xsavec" sysXsave] ["xsavec64" sysXsave] ["xsaveopt" sysXsave] ["xsaveopt64" sysXsave]
         ^{:line 25} ["xsaves" sysXsave] ["xsaves64" sysXsave] ["xrstor" sysXrstor] ["xrstor64" sysXrstor] ["xrstors" sysXrstor] ["xrstors64" sysXrstor]
-        ^{:line 26} ["pshufb" sysPshufb] ["palignr" sysPalignr])]
+        ^{:line 26} ["mfence" nop] ["sfence" nop] ["lfence" nop] ["pshufb" sysPshufb] ["palignr" sysPalignr])]
 
     (aset sysFamilies m f)))
 
@@ -36,15 +166,25 @@
       (case [(and (== (.-Mnem in) "mov") (> (len (.-Name in)) 6) ^:go/paren (or (strings/HasPrefix (.-Name in) "MOV64") (strings/HasPrefix (.-Name in) "MOV32") (strings/HasPrefix (.-Name in) "MOV16")))]
         (switch (subslice (.-Name in) 5)
           (case ["rc" "cr" "rd" "dr"]
-            (set! (values f ok) (values sysCR true)))
+            (set! (values f ok) (values sysCR true))
+            (when (strings/HasSuffix (.-Name in) "r") ; to it
+              (set! f (controlling sysCR))))
           (case ["rs" "sr" "ms" "sm"]
-            (set! (values f ok) (values sysMovSeg true)))))
+            (set! (values f ok) (values sysMovSeg true))
+            (when (== (.-K (aget (.-Ops in) 0)) OSeg)
+              (set! f (controlling sysMovSeg))))))
 
       (case [(and ^:go/paren (or (== (.-Mnem in) "pop") (== (.-Mnem in) "push")) (== (len (.-Ops in)) 0))]
         (set! (values f ok) (values sysPushSeg true))))
 
-    (when (and ok (> (len (.-Name in)) 0) (!= (aget (.-Name in) 0) \V))
-      (set! (values (.-exec in) (.-fam in)) (values f famMisc)))))
+    (when (aget controls (.-Mnem in))
+      (set! f (controlling f)))
+
+    (when (and ok (> (len (.-Name in)) 0) ^:go/paren (or (!= (aget (.-Name in) 0) \V) (== (.-Mnem in) "verw"))) ; a V is the vector form's, but for this one
+      (set! (values (.-exec in) (.-fam in)) (values f famMisc)))
+
+    (when (or (.-Lock in) (and (== (.-Mnem in) "xchg") (^{:inst [(slice Opnd) Opnd]} slices/ContainsFunc (.-Ops in) (fn ^bool [^Opnd o] (== (.-K o) OMem)))))
+      (set! (.-exec in) (locking (.-exec in))))))
 
 
 
@@ -60,6 +200,7 @@
         (return nil (.raise c SIGILL rip "invalid instruction after a lock prefix")))
 
       (set! (.-Len nx) + (.-Len in))
+      (set! (.-Lock nx) true)
       (bind nx)
       (set! in nx)))
 
@@ -170,6 +311,9 @@
           (when (and (== n 7) (!= (bit-and v 0xff) 0))
             (return (.stop s ":unimplemented hardware breakpoints (dr7 %#x at %#x)" v (.-RIP c))))
 
+          (when (and (>= n 4) (!= (>> v 32) 0))
+            (return (.gp s 0)))
+
           (aset (.-DR s) n v)
           (return (.done c))))
       (when (== form "rc")
@@ -218,6 +362,9 @@
         (case [3]
           (when (!= (bit-and (.-CR4 s) cr4PCIDE) 0)
             (set! v bit-and-not (<< 1 63)))
+
+          (when (!= (>> v 48) 0) ; no address: beyond what the processor has
+            (return (.gp s 0)))
 
           (set! (.-CR3 s) v)
           (.flush s))
@@ -658,6 +805,9 @@
         (when (not amd) ; AMD's leaves SS's privilege bits as STAR has them
           (set! ss bit-or 3))
 
+        (when (!= (bit-and (aget (.-R c) 11) TF) 0)
+          (return (.stop s ":unimplemented single-stepping (TF set by sysretq at %#x)" (.-RIP c))))
+
         (aset (.-Seg s) segCS (lit Segment :Sel (bit-or (+ sel 16) 3) :Attr 0xa0fb :Limit 0xffffffff))
         (aset (.-Seg s) segSS (lit Segment :Sel ss :Attr 0xc0f3 :Limit 0xffffffff))
         (.setCPL s 3)
@@ -679,8 +829,19 @@
   (when [t (aget (.-R c) (.-Reg (aget (.-Ops in) 0)))] (> t 3)
     (return (.gp (.-Sys c) 0)))
 
-  (when [(values _ ok) (.Read (.-AS c) (.ea c in (addr (aget (.-Ops in) 1))) 8)] (not ok)
-    (return (.fault c (.-FaultAddr (.-AS c)))))
+  (let [a (.ea c in (addr (aget (.-Ops in) 1)))
+      kind (aget (.-R c) (.-Reg (aget (.-Ops in) 0)))
+      (values pcid ok) (.Read (.-AS c) a 8)]
+    (when (not ok)
+      (return (.fault c (.-FaultAddr (.-AS c)))))
+
+    (let [(values va ^:assign ok) (.Read (.-AS c) (+ a 8) 8)]
+      (when (not ok)
+        (return (.fault c (.-FaultAddr (.-AS c)))))
+
+      ;; no such context; none but the first without CR4.PCIDE; no address
+      (when (or (!= (>> pcid 12) 0) (and (< kind 2) (!= pcid 0) (== (bit-and (.-CR4 (.-Sys c)) cr4PCIDE) 0)) (and (== kind 0) (not (canonical va))))
+        (return (.gp (.-Sys c) 0)))))
 
   (.flush (.-Sys c))
   (.done c))
@@ -919,6 +1080,9 @@
 
 
 ^{:go/end 909} (go/func sysFx ^int [^{:tag (* CPU)} c ^{:tag (* Inst)} in]
+  (when (!= (bit-and (.-CR0 (.-Sys c)) (bit-or cr0TS cr0EM)) 0)
+    (return (.fault (.-Sys c) 7 0 false)))
+
   (let [s (.-Sys c)
       ^{:line 886} a (.ea c in (addr (aget (.-Ops in) 0)))]
     (when (!= (bit-and a 15) 0)
@@ -950,6 +1114,9 @@
   (let [s (.-Sys c)]
     (when (== (bit-and (.-CR4 s) cr4OSXSAVE) 0)
       (return (.fault s 6 0 false)))
+
+    (when (!= (bit-and (.-CR0 s) cr0TS) 0)
+      (return (.fault s 7 0 false)))
 
     (let [m (strings/TrimSuffix (.-Mnem in) "64")]
       (when (and (== m "xsaves") (not (.priv c)))
@@ -1011,6 +1178,9 @@
   (let [s (.-Sys c)]
     (when (== (bit-and (.-CR4 s) cr4OSXSAVE) 0)
       (return (.fault s 6 0 false)))
+
+    (when (!= (bit-and (.-CR0 s) cr0TS) 0)
+      (return (.fault s 7 0 false)))
 
     (let [m (strings/TrimSuffix (.-Mnem in) "64")]
       (when (and (== m "xrstors") (not (.priv c)))

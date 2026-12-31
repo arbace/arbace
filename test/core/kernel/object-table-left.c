@@ -3,7 +3,7 @@
 /* c2r-switch: C2R_LEAVE */
 /* c2r-refused: an assertion c2r cannot decide: the call of slip under a condition that asks __builtin_constant_p */
 /* c2r-statics: gears levers mills */
-/* c2r-told: ok, in part: 9 of 18 functions stay in C; in C: 3 statics gears, levers, mills: a constant table that a function in C names */
+/* c2r-told: ok, in part: 8 of 18 functions stay in C; in C: 3 statics gears, levers, mills: a constant table that a function in C names; 1 assertion that c2r reads gcc doesn't know the number of: no object says so */
 /* c2r-mutant: table-rust */
 /* c2r-shim-no-text: turned = */
 /* c2r-shim-no-text: row_two = */
@@ -24,7 +24,7 @@ static int (*const levers[])(int) = { quick, slow, 0 };
 static const struct mill mills[] = { { &gears[2], "upper", 1 }, { &gears[1], "lower", 8 } };
 static const int plain[4] = { 1, 8, 2, 9 };
 
-/* in the C, for the assertion behind teeth() */
+/* in the C, for the assertion behind teeth(): each stays there by its own name, and the Rust has a teeth() that nothing calls */
 int first_teeth(void) { return teeth(gears[0].teeth); }
 int second_teeth(void) { return teeth(gears[1].teeth); }
 int through(void) { return teeth(mills[0].first->teeth) + mills[1].name[0]; }

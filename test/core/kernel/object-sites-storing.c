@@ -1,9 +1,11 @@
 /* A pointer to a function loaded into a local by an assignment, called there (doc/core/SPEC.md §15.55), in a unit whose assertion is reached
    through a table: whether the function stores a pointer gcc may know asked of that very store, and c2r ran out of stack (Alpine's
    arch/x86/kernel/nmi.c). What `through`, `kept` and `both` load is the running program's: nothing is refused. The mutant takes the store for one
-   of a pointer gcc may know. Arbace's own, EPL-1.0. */
+   of a pointer gcc may know. Without gcc's object c2r takes nothing for the running program's alone but by two witnesses, since 2026-12-28, and leaves more to C, whatever this rule says: so the text is raised without that ground, the mutant too (c2r-under). Arbace's own, EPL-1.0. */
 /* c2r-no-undef: too_large */
+/* c2r-under: sites-runs-shown+sites-runs-pointed */
 /* c2r-mutant: sites-storing */
+/* c2r-mutant-refused: an assertion c2r cannot decide */
 typedef unsigned long size;
 typedef size sized(size);
 /* a rule asked for a size as often as it says */

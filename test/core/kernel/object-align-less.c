@@ -1,10 +1,7 @@
 /* An object aligned less than its type (GNU's `aligned` on the variable): gcc 15.2 takes the variable's own number, of several the largest; a Rust static is never aligned less than its type, and the
-   section it stands in would be aligned more than C's. Such an object is the C shim's (doc/core/SPEC.md §15.20), but a structure without an initializer: bytes of its own alignment. Each access is an unaligned one, wherever the object is, and what hands its address on as a pointer to the type is the C's, a function or a table. One of the type's number, of a larger one, or of none is the Rust's. Judged against
+   section it stands in would be aligned more than C's. Such an object is the C shim's (doc/core/SPEC.md §15.20), but a structure without an initializer: bytes of its own alignment. Each access is an unaligned one, wherever the object is, and so is each through any pointer to its type, so what hands its address on, a function or a table, is the Rust's. One of the type's number, of a larger one, or of none is the Rust's. Judged against
    gcc's object with object-align-less.main.c. Arbace's own, EPL-1.0. */
-/* c2r-switch: C2R_LEAVE */
-/* c2r-refused: less than its type, given to another as a pointer to the type */
-/* c2r-statics: apart at_pier lows odd word */
-/* c2r-left: stow */
+/* c2r-statics: apart lows odd word */
 /* c2r-text: pub static mut yard: c2r_rt::Align4096<[u8; 16384]> = c2r_rt::Align4096([0; 16384]); */
 /* c2r-text: static mut inner: c2r_rt::Align16<[u8; 64]> */
 /* c2r-text: pub static mut two: c2r_rt::Align32<[u8; 64]> */
@@ -16,7 +13,8 @@
 /* c2r-mutant: under-bytes */
 /* c2r-mutant: under-plain */
 /* c2r-text: (*(c2r_a1 as *mut c2r_rt::Unaligned<i32>)).0 = c2r_o3 */
-/* c2r-mutant: under-handed */
+/* c2r-text: (*(&raw mut (*p).a[i as usize] as *mut c2r_rt::Unaligned<u8>)).0 = ( */
+/* c2r-mutant: under-type */
 /* c2r-mutant: under-bound */
 /* c2r-mutant: under-member */
 /* c2r-mutant: under-declared */

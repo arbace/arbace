@@ -1,0 +1,340 @@
+# The kernel's tools compiled ahead of time (native-exe-1229; doc/core/KERNEL-HOST-SURVEY.md §17): one program that holds c2r (C to Rust), the native
+# back end of C units (native-obj) and the kernel's build (arbace.asm.kbuild), which stage 0 evaluates from the checkout. Sourced by bin/core-kernel and
+# bin/lib/kernel-build after $root and the tools are set.
+#
+# One program, since c2r's namespaces all lie within native-obj's (30 of 76 that no base holds), and the build adds 26. As the Rust front (RF14a,
+# bin/lib/repr-rust/compiled.bash) it is a user's program of bin/arbace-go --build-program: src/ holds each file these load that no base embeds, and
+# kernelexe.main, whose -main is arbace.main/main: it takes `-m NS ARG...` as the arbace executable does. The C reader and compiler (arbace.repr.c.*,
+# arbace.c.*) are the base's, so the base has to be of the same checkout.
+#
+# STAGE 0 STAYS THE DEFAULT AND THE JUDGE. The switch, read by native-obj, c2r-objects, c2r-judge and bin/lib/kernel-build, and by nothing else:
+#   KERNEL_EXE unset or empty   stage 0 (or ARBACE_HOST_EXE), as before
+#   KERNEL_EXE=compiled         the program the store has for this checkout, else refused by name: never another's, never stage 0 in silence
+#   KERNEL_EXE=/PATH/kernel-tools   that one, when it was made of this checkout's sources, else refused by name
+#
+# STALE is what its manifest says: beside the program, files.sha256 (each file it was made of and each of the build's own scripts and data that --build-program
+# keys it by, with its digest), made.with (kernelexe.main's digest, that of the VERSION of Go's toolchain, and the base executable's, its path, size and
+# time), aot.key (the base's key: the namespaces and the runtime it takes from the base) and exe.sha256, compared once, when the program is taken. A
+# compiled program runs the arbace/kernel/ and arbace/asm/ it was made with whatever the checkout says now (RT.load asks only the paths of its toolSource),
+# so a changed file has to be found here. A file newly needed is named by a changed one. Not found: a base gone from its place (its key is the
+# checkout's all the same), and a script changed while the program was built and put back before its end.
+#
+# A program built under a switch of c2j, j2g or the build (bin/lib/version.bash's arbace_switched: J2G_CORE, ARBACE_CORE_CONTROL...) is another program:
+# none is built for the store. The store's programs are the directories named by 24 hex digits; KEY.new is a build that wasn't finished or was refused.
+#
+#   kernel_exe_verb [path]          its path, or why there is none (exit 1)
+#   kernel_exe_verb prog DIR        the program directory: DIR/program.edn, DIR/src, DIR/files.sha256 (loads all: 1.5 GiB)
+#   kernel_exe_verb compile DIR     c2j alone over DIR/src on stage 0, into DIR.c2j: refusals named, exit 1 (declare 9 GiB). --build-program goes on
+#                                   behind a refusal and leaves that namespace evaluated, so this comes first
+#   kernel_exe_verb build           both, then the program, into the store: the main checkout's .tmp/kernel-exe/KEY24 (bin/heavy-lock's ticket is the
+#                                   caller's). Refused when the checkout moved meanwhile
+#   kernel_exe_verb controls        the refusals, each with its fault planted, on a stand-in for the program (seconds, builds nothing)
+
+kernel_exe_roots="arbace.main arbace.asm.kbuild arbace.kernel.native.unit arbace.kernel.native.obj arbace.kernel.native.obj-arm64 arbace.kernel.native.obj-i386
+  arbace.kernel.c2r arbace.kernel.c2r.share arbace.kernel.cgostore arbace.repr.rust.write arbace.c.runtime arbace.repr.c.ppcheck
+  arbace.kernel.native.arm64-templates"
+
+# the namespaces the program's files name in quotes and that it does not hold, NS (a pattern) REASON: asked for all the same, one is read from the
+# checkout and evaluated, or fails by name
+kernel_exe_left() {
+  cat <<'EOL'
+arbace.asm.amd64.coff another object format
+arbace.asm.amd64.macho another object format
+arbace.asm.riscv64.* the linker's RISC-V half
+arbace.box* arbace.main's box, not the kernel's
+arbace.c.aotlib cf2g's, C to Go
+arbace.kernel.flatc cf2g's, C to Go
+arbace.kernel.asm the managed kernel's (arbace.kernel.control)
+arbace.kernel.jvm the managed kernel's (arbace.kernel.control)
+arbace.kernel.haskell another language's rows of provenance
+arbace.kernel.scheme another language's rows of provenance
+arbace.kernel.enc a store's, off without ARBACE_UNIT_STORE
+arbace.kernel.units a store's, off without ARBACE_UNIT_STORE
+arbace.kernel.llvm.emit LLVM's text, no object
+arbace.llvm.run LLVM's interpreter
+arbace.repr.cpp.host C++'s options
+arbace.repr.llvm* LLVM's reader
+EOL
+}
+
+kernel_exe_arch() { case $(uname -m) in aarch64) echo arm64 ;; *) echo amd64 ;; esac; }
+kernel_exe_taken= # the program a caller has taken already, by kernel_exe_path (bin/lib/kernel-build)
+kernel_exe_store() { [ -z "${KERNEL_EXE_STORE:-}" ] || { echo "$KERNEL_EXE_STORE"; return; }; echo "$(cd "$(git -C "$root" rev-parse --path-format=absolute --git-common-dir)/.." && pwd)/.tmp/kernel-exe"; }
+
+# kernel_exe_named DIR EXCLUDED: each namespace of no base that a file of DIR/src names in quotes is there too, or in kernel_exe_left; else named, and 1
+kernel_exe_named() {
+  local d=$1 ex=$2 f n p l st=0 left; left=$(kernel_exe_left | cut -d' ' -f1)
+  while read -r f; do
+    while read -r n; do
+      p=arbace/$(echo "${n#arbace.}" | tr . / | tr - _).ae
+      # (a name's last part may be a var's)
+      [ -f "$root/$p" ] && [ ! -e "$d/src/$p" ] || continue
+      attach_of_no_base "$p" "$ex" || continue
+      while read -r l; do [[ $n == $l ]] && continue 2; done <<< "$left"
+      echo "kernel-exe: $f names $n, which the program does not hold: one of kernel_exe_roots, or of kernel_exe_left with the reason" >&2; st=1
+    done < <(grep -av '^[[:space:]]*;' "$d/src/$f" | grep -aoE "('|\(quote |\(symbol \")arbace\.[a-z0-9_.*-]+" | sed 's/^.*arbace\./arbace./; s/[.]$//' | LC_ALL=C sort -u)
+  done < <(cd "$d/src" && find arbace -name '*.ae' | LC_ALL=C sort)
+  return $st
+}
+
+# kernel_exe_files DIR: DIR/files.sha256 of DIR/src's files, by their paths in the checkout, and of the files --build-program keys a program by
+# (bin/arbace-go's program_key; what isn't a file of the checkout there is in made.with or refused, `kernel_exe_switch`)
+kernel_exe_files() {
+  { (cd "$1/src" && find arbace -type f | LC_ALL=C sort | xargs -d '\n' sha256sum)
+    (cd "$root" && { find x509roots jdk/edge.edn -type f; printf '%s\n' bin/arbace-go bin/lib/program.bash bin/j2g bin/build-go bin/java-project test/java/project.ae; } |
+      LC_ALL=C sort | xargs -d '\n' sha256sum); } > "$1/files.sha256"
+}
+
+# kernel_exe_switch: the switches set in the environment under which a build makes another program, NAME=VALUE...; nothing: none
+kernel_exe_switch() (
+  . "$root/bin/lib/version.bash"
+  for v in $arbace_aot_switches $arbace_program_switches J2G_SPLIT_CHECK ARBACE_C2J_CORE; do [ -z "${!v:-}" ] || [ "$v=${!v}" = ARBACE_C2J_CORE=0 ] || printf '%s ' "$v=${!v}"; done
+)
+
+# what made.with says of the checkout and of Go's toolchain
+kernel_exe_with() {
+  echo "main $(kernel_exe_main | sha256sum | cut -d' ' -f1)"
+  echo "goroot $(sha256sum < "${ARBACE_GOROOT:-/root/tamago-go}/VERSION" | cut -d' ' -f1)"
+}
+
+# kernel_exe_base LOG: the base that a --build-program with that log took, as bin/lib/program.bash's program_base says: AOT TAB EXE
+kernel_exe_base() {
+  local l a= e=
+  while IFS= read -r l; do
+    case $l in
+      "== the shipped build's compiled namespaces: "*) l=${l#*namespaces: }; a=${l%% (key *}; e=${l##*; }; e=${e%)} ;;
+      "== stage 0's compiled namespaces made "*) a=${l##*; }; a=${a%)}; e=${a%/aot}/$(kernel_exe_arch)/arbace ;;
+      "== no shipped build of the checkout's compiled namespaces "*) a=$root/target/arbace-go/aot; e=$root/target/arbace-go/$(kernel_exe_arch)/arbace ;;
+    esac
+  done < "$1"
+  [ -n "$a" ] || { echo "kernel-exe: $1 doesn't say which base the program was built on" >&2; return 1; }
+  printf '%s\t%s\n' "$a" "$e"
+}
+
+# kernelexe.main's text
+kernel_exe_main() {
+  echo '(ns kernelexe.main'
+  echo '  "The kernel'"'"'s tools compiled (bin/lib/core/kernel-exe): the command line is arbace.main'"'"'s, as the arbace executable'"'"'s (-m NS ARG...)."'
+  echo "  (:require $(echo $kernel_exe_roots)))"; echo
+  echo '(defn -main [& args] (apply arbace.main/main args))'
+}
+
+kernel_exe_prog() {
+  local d=$1 t ex p n
+  . "$root/bin/lib/attach/program.bash"; . "$root/bin/lib/version.bash"; . "$root/bin/lib/out-path.bash"
+  arbace_out_ok "core-kernel kernel-exe prog" "$d" || return 2
+  [ ! -e "$d" ] || [ -f "$d/program.edn" ] || { echo "kernel-exe: $d is there and no program directory" >&2; return 2; }
+  t=$(mktemp -d "${TMPDIR:-$root/.tmp/tmp}/kernel-exe.XXXXXX") || return 1
+  printf '%s\n' $kernel_exe_roots > "$t/nss"; : > "$t/loaded"
+  ARBACE_LOADED_LOG=$t/loaded attach_loads "$t/nss" > "$t/loads" || { rm -rf "$t"; return 1; }
+  ! grep '^NOTLOADED' "$t/loads" >&2 || { rm -rf "$t"; return 1; }
+  ex=$( (cd "$root" && arbace_tool -e "(require 'arbace.j2g.embed) (doseq [p arbace.j2g.embed/excluded] (println p))") | grep '^arbace/' | grep -v '^arbace/lang/') || { rm -rf "$t"; return 1; }
+  rm -rf "$d/src" "$d/program.edn" "$d/files.sha256"; mkdir -p "$d/src/kernelexe" || return 1
+  while read -r p; do
+    [[ $p == arbace/* && -f $root/$p ]] && attach_of_no_base "$p" "$ex" || continue
+    mkdir -p "$d/src/${p%/*}" && cp "$root/$p" "$d/src/$p" || return 1
+  done < <({ awk '{ print $3 }' "$t/loads"; sed 's/$/.ae/' "$t/loaded"; } | LC_ALL=C sort -u)
+  rm -rf "$t"
+  for n in $kernel_exe_roots; do
+    p=arbace/$(echo "${n#arbace.}" | tr . / | tr - _).ae
+    [ -f "$d/src/$p" ] || ! attach_of_no_base "$p" "$ex" || { echo "kernel-exe: the loads do not name $p" >&2; return 1; }
+  done
+  kernel_exe_named "$d" "$ex" || return 1
+  kernel_exe_files "$d"
+  printf '{:main kernelexe.main :name "kernel-tools"}\n' > "$d/program.edn"
+  kernel_exe_main > "$d/src/kernelexe/main.ae"
+  echo "kernel-exe: $(grep -c '  arbace/' "$d/files.sha256") files in $d/src" >&2
+}
+
+kernel_exe_compile() {
+  local d; d=$(cd "$1" && pwd) || return 2; local o=$d.c2j nss us st=0
+  [ -f "$d/files.sha256" ] || { echo "kernel-exe: $d is no program directory of kernel-exe prog" >&2; return 2; }
+  . "$root/bin/lib/host.bash" # arbace_host_exe
+  rm -rf "$o"; mkdir -p "$o"
+  nss=$(cd "$d/src" && grep -rlE '^\(ns( |$)' --include='*.ae' . | LC_ALL=C sort | sed 's|^\./||; s/\.ae$//; s|/|.|g; s/_/-/g' | tr '\n' ' ')
+  us=$( (cd "$d/src" && find . -type f -name '*.ae') | sed 's|^\./||' | LC_ALL=C sort | sed 's/.*/"&"/' | tr '\n' ' ')
+  printf '(doseq [n (quote [%s])] (try (require n) (catch Throwable e (println "aot: not loaded:" n (.getMessage e)) (System/exit 1))))
+(require (quote arbace.c2j.main))
+(let [srcs (vec (distinct (filter #{%s} (map #(aget ^objects %% 0) (arbace.lang.Compiler$AST/units))))) r (arbace.c2j.main/run "%s/aot" srcs)]
+  (println "aot:" (count (:compiled r)) "sources compiled," (:classes r) "classes;" (count (:failed r)) "failed")
+  (doseq [[s m] (:failed r)] (println "aot: not compiled:" s m)) (shutdown-agents) (System/exit (if (seq (:failed r)) 1 0)))
+' "$nss" "$us" "$o" > "$o/compile.ae"
+  # (on stage 0, whose compiler is the checkout's, loaded from its sources: ARBACE_NO_AOT)
+  (cd "$d" && GOGC=${GOGC:-400} ARBACE_COMPILE=1 ARBACE_NO_AOT=1 ARBACE_NO_IMAGE=1 ARBACE_PATH_FIRST=1 ARBACE_PATH=$d/src:$root ARBACE_AOT_ROOT=$root ARBACE_PREPARE=$o/compile.image \
+     "$(arbace_host_exe)" "$o/compile.ae") > "$o/compile.log" 2>&1 || st=$?
+  grep '^aot:' "$o/compile.log" || { tail -20 "$o/compile.log" >&2; st=1; }
+  rm -rf "$o/aot" "$o/compile.image"
+  [ $st = 0 ] || { echo "kernel-exe: c2j refuses the program ($o/compile.log)" >&2; return 1; }
+}
+
+# kernel_exe_stale DIR: why the program in DIR may not be taken for this checkout (nothing: it may)
+kernel_exe_stale() {
+  local d=$1 f bad n key what sum at size time
+  for f in kernel-tools files.sha256 made.with aot.key exe.sha256; do [ -s "$d/$f" ] || { echo "$f is missing"; return; }; done
+  bad=$(cd "$root" && sha256sum -c --quiet "$d/files.sha256" 2>&1 | sed -n 's/^\(.*\): FAILED.*/\1/p'); n=$(echo -n "$bad" | grep -c '')
+  [ "$n" = 0 ] || { echo "$n of $(wc -l < "$d/files.sha256") files differ from the checkout's: $(echo $bad | cut -c1-200)"; return; }
+  # (sha256sum's own word on a list that is none)
+  (cd "$root" && sha256sum -c --status --strict "$d/files.sha256") || { echo "files.sha256 is no list of digests"; return; }
+  while read -r what sum; do grep -qx "$what $sum" "$d/made.with" || { case $what in main) echo "its main isn't the one this checkout writes" ;; *) echo "it was built by another Go toolchain (VERSION of ${ARBACE_GOROOT:-/root/tamago-go})" ;; esac; return; }; done < <(kernel_exe_with)
+  key=$(. "$root/bin/lib/version.bash" && arbace_aot_key "$root")
+  [ "$key" = "$(cat "$d/aot.key")" ] || { echo "its base is $(cut -c1-12 "$d/aot.key"), the checkout's ${key:0:12} (arbace_aot_key)"; return; }
+  # (the base's own bytes, when it is still there and not the very file: --build-program keys by them too)
+  read -r what sum size time at < <(grep '^base ' "$d/made.with") || { echo "made.with names no base"; return; }
+  [ ! -f "$at" ] || [ "$(stat -c '%s %Y' "$at")" = "$size $time" ] || [ "$(sha256sum < "$at" | cut -d' ' -f1)" = "$sum" ] || { echo "its base $at has other bytes now"; return; }
+  [ "$(sha256sum < "$d/kernel-tools" | cut -d' ' -f1)" = "$(cut -d' ' -f1 "$d/exe.sha256")" ] || echo "kernel-tools is not the program that was made: other bytes"
+}
+
+kernel_exe_path() {
+  local want=${1:-compiled} store d why said=
+  if [ "$want" != compiled ]; then
+    case $want in /*.new/kernel-tools) echo "KERNEL_EXE: $want is a build that wasn't finished or was refused" >&2; return 1 ;; /*/kernel-tools) ;; *) echo "KERNEL_EXE: compiled, or the absolute path of a kernel-tools, not $want" >&2; return 1 ;; esac
+    why=$(kernel_exe_stale "${want%/*}"); [ -z "$why" ] || { echo "KERNEL_EXE: $want is not this checkout's: $why" >&2; return 1; }
+    echo "$want"; return
+  fi
+  store=$(kernel_exe_store)
+  for d in "$store"/*/; do
+    d=${d%/}; [[ -d $d && ${d##*/} =~ ^[0-9a-f]{24}$ ]] || continue
+    why=$(kernel_exe_stale "$d"); [ -n "$why" ] || { echo "$d/kernel-tools"; return; }
+    said+="  ${d##*/}: $why"$'\n'
+  done
+  echo "KERNEL_EXE: $store has no program of this checkout (bin/core-kernel kernel-exe build; or KERNEL_EXE unset: stage 0)"$'\n'"$said" | sed '/^$/d' >&2; return 1
+}
+
+# kernel_exe_tool ARG...: arbace_tool, on what KERNEL_EXE says
+kernel_exe_tool() {
+  local exe
+  [ -n "${KERNEL_EXE:-}" ] || { arbace_tool "$@"; return; }
+  exe=$KERNEL_EXE; [ "$exe" = "$kernel_exe_taken" ] || exe=$(kernel_exe_path "$KERNEL_EXE") || return 1
+  echo "compiled: $exe" >&2
+  ARBACE_HOST_EXE=$exe arbace_tool "$@"
+}
+
+# kernel_exe_refused EXE FILES: each class of a file of FILES that j2g refused, with its reason, as EXE's bytes hold them (code/class-missing): --build-program ends well with such a class in it, which throws
+# UnsupportedOperationException where one is made. c2j's 0 refusals don't say it: the forms it wrote are the ones refused. A class of the base's own isn't told
+kernel_exe_refused() {
+  { LC_ALL=C /bin/grep -aoE 'class arbace[A-Za-z0-9_.$]* was refused by j2g: [ -~]{1,60}' "$1" || true; } | LC_ALL=C sort -u | while read -r x c why; do
+    x=${c%%\$*}; ! grep -qF "  ${x//.//}.ae" "$2" || echo "class $c $why"; done
+}
+
+# kernel_exe_seal NEW PROG LOG KEY: the program NEW/kernel-tools, built from PROG with the log LOG when the checkout's key was KEY, into the store by its name, whose path is
+# told; refused, and NEW left, when the base used is of another key or the checkout isn't any more what the program was made of
+kernel_exe_seal() {
+  local new=$1 prog=$2 log=$3 base=$4 store aot exe used key d x
+  store=$(kernel_exe_store)
+  IFS=$'\t' read -r aot exe < <(kernel_exe_base "$log") || return 1
+  used=$(cat "$aot.key") && [ -f "$exe" ] || { echo "kernel-exe: the base $aot is gone" >&2; return 1; }
+  [ "$used" = "$base" ] || { echo "kernel-exe: the checkout moved while the program was built: the base it was built on, $aot, is of ${used:0:12}, the checkout was at ${base:0:12} ($new)" >&2; return 1; }
+  cp "$prog/files.sha256" "$new/" && echo "$used" > "$new/aot.key"
+  { echo "main $(sha256sum < "$prog/src/kernelexe/main.ae" | cut -d' ' -f1)"; kernel_exe_with | grep '^goroot '
+    echo "base $(sha256sum < "$exe" | cut -d' ' -f1) $(stat -c '%s %Y' "$exe") $exe"; } > "$new/made.with"
+  echo "$(sha256sum < "$new/kernel-tools" | cut -d' ' -f1) $(stat -c %s "$new/kernel-tools")" > "$new/exe.sha256"
+  x=$(kernel_exe_refused "$new/kernel-tools" "$prog/files.sha256"); [ -z "$x" ] || { echo "kernel-exe: j2g refused classes of the program, which fail where they are made or called ($new):"; echo "$x"; } >&2
+  [ -z "$x" ] || return 1
+  # what it was made of is what the checkout has now, too
+  x=$(kernel_exe_stale "$new"); [ -z "$x" ] || { echo "kernel-exe: the checkout moved while the program was built: $x ($new)" >&2; return 1; }
+  # (the base's bytes are in the key, its place and time are not)
+  key=$( { cat "$new/files.sha256" "$new/aot.key"; cut -d' ' -f1,2 "$new/made.with"; } | sha256sum | cut -c1-24); d=$store/$key
+  rm -rf "$d" && mv "$new" "$d" && echo "$d/kernel-tools"
+}
+
+kernel_exe_build() {
+  local store prog key d base x
+  x=$(kernel_exe_switch); [ -z "$x" ] || { echo "kernel-exe: ${x% } makes another program than the plain one: none is built for the store under a switch" >&2; return 1; }
+  store=$(kernel_exe_store); prog=$root/.tmp/kernel-exe-prog/kernel-tools
+  if d=$(kernel_exe_path compiled 2> /dev/null); then echo "$d"; return; fi
+  . "$root/bin/lib/version.bash"; base=$(arbace_aot_key "$root") || return 1
+  kernel_exe_prog "$prog" && kernel_exe_compile "$prog" || return 1
+  key=$( { cat "$prog/files.sha256"; sha256sum < "$prog/src/kernelexe/main.ae"; echo "$base"; } | sha256sum | cut -c1-24); d=$store/$key
+  rm -rf "$d.new"; mkdir -p "$d.new" || return 1
+  (cd "$root" && bin/arbace-go --build-program "$prog" -o "$d.new/kernel-tools") > "$store/$key.build.log" 2>&1 ||
+    { tail -20 "$store/$key.build.log" >&2; echo "kernel-exe: the build failed ($store/$key.build.log)" >&2; return 1; }
+  ! grep 'aot: not compiled' "$store/$key.build.log" >&2 || { echo "kernel-exe: a namespace was left evaluated" >&2; return 1; }
+  kernel_exe_seal "$d.new" "$prog" "$store/$key.build.log" "$base"
+}
+
+# the refusals, on a stand-in: two files of the checkout in its manifest, a script for its program that says `stand-in` and its arguments, a text for its base
+kernel_exe_controls() {
+  local w=$root/.tmp/core-kernel/kernel-exe-controls.$$ n=0 bad=0 d b x got f=arbace/kernel/native/peep.ae g=bin/j2g k
+  local KERNEL_EXE_STORE=$w/store ARBACE_GOROOT=$w/goroot; export ARBACE_GOROOT
+  d=$w/store/0123456789abcdef01234567 b=$w/base; k=$(. "$root/bin/lib/version.bash"; arbace_aot_key "$root")
+  kexe_base() { mkdir -p "$b/$(kernel_exe_arch)"; echo "a base" > "$b/$(kernel_exe_arch)/arbace"; echo "$k" > "$b/aot.key"; }
+  kexe_put() { # the store as it is right
+    # (arbace_tool's own first form, bin/lib/whole-load.ae, isn't told)
+    rm -rf "$w"; mkdir -p "$d" "$w/goroot"; printf '#!/bin/sh\n[ "$1" != -e ] || shift 2\necho "stand-in $*"\n' > "$d/kernel-tools"; chmod +x "$d/kernel-tools"; echo go1 > "$w/goroot/VERSION"; kexe_base
+    (cd "$root" && sha256sum arbace/kernel/c2r.ae $f $g) > "$d/files.sha256"; echo "$k" > "$d/aot.key"
+    local e=$b/$(kernel_exe_arch)/arbace; { kernel_exe_with; echo "base $(sha256sum < "$e" | cut -d' ' -f1) $(stat -c '%s %Y' "$e") $e"; } > "$d/made.with"
+    echo "$(sha256sum < "$d/kernel-tools" | cut -d' ' -f1) $(stat -c %s "$d/kernel-tools")" > "$d/exe.sha256"
+  }
+  kexe_says() { # WHAT WANT GOT: GOT holds WANT, and the stand-in ran when WANT says so alone
+    n=$((n + 1)); if [[ $3 == *"$2"* && ( $2 == stand-in* || $3 != *stand-in\ * ) ]]; then echo "   ok   $1"; else echo "   FAIL $1: $3"; bad=1; fi
+  }
+  kexe_asks() { kexe_says "$1" "$2" "$(KERNEL_EXE=${3-compiled} kernel_exe_tool -m arbace.kernel.native.obj build 2>&1)"; } # WHAT WANT [KERNEL_EXE]: a tool's call
+  kexe_put; kexe_asks "this checkout's program is taken" "stand-in -m arbace.kernel.native.obj build"
+  kexe_asks "the same by its path" "stand-in -m" "$d/kernel-tools"
+  sed -i "2s/^../00/" "$d/files.sha256"; grep -q "^00.*  $f\$" "$d/files.sha256" || { echo "   FAIL the fault isn't planted"; bad=1; }
+  kexe_asks "a file of another text" "1 of 3 files differ from the checkout's: $f"; kexe_asks "the same by its path" "1 of 3 files differ" "$d/kernel-tools"
+  kexe_put; echo "$(printf '0%.0s' {1..64})  arbace/kernel/no_such.ae" >> "$d/files.sha256"; kexe_asks "a file that is gone" "arbace/kernel/no_such.ae"
+  kexe_put; echo 0123 > "$d/aot.key"; kexe_asks "another base" "its base is 0123, the checkout's"
+  kexe_put; rm "$d/files.sha256"; kexe_asks "no manifest" "files.sha256 is missing"
+  kexe_put; echo "no digest" > "$d/files.sha256"; kexe_asks "a manifest that is none" "no list of digests"
+  kexe_put; echo >> "$d/kernel-tools"; kexe_asks "a cut or longer program" "not the program that was made"
+  kexe_put; sed -i 's/stand-in/stand-on/' "$d/kernel-tools"; kexe_asks "other bytes of the same size" "not the program that was made"
+  kexe_put; kexe_asks "no such word" "not yes" yes
+  # what --build-program keys a program by beside its files
+  kexe_put; sed -i "3s/^../00/" "$d/files.sha256"; kexe_asks "a script of the build of another text" "1 of 3 files differ from the checkout's: $g"
+  kexe_put; echo go2 > "$w/goroot/VERSION"; kexe_asks "another Go toolchain" "another Go toolchain"
+  kexe_put; sed -i "s/^main ../main 00/" "$d/made.with"; kexe_asks "another main" "its main isn't"
+  kexe_put; echo "a rebuilt base" > "$b/$(kernel_exe_arch)/arbace"; kexe_asks "a base of other bytes" "has other bytes now"
+  rm -rf "$b"; kexe_asks "a base that is gone" "stand-in"
+  kexe_put; sed -i '/^base /d' "$d/made.with"; kexe_asks "no base named" "names no base"
+  kexe_put; mkdir -p "$w/prog/src/arbace"; kernel_exe_files "$w/prog"; got=
+  for x in jdk/edge.edn bin/arbace-go bin/build-go bin/j2g bin/java-project bin/lib/program.bash test/java/project.ae "$(cd "$root" && find x509roots -type f | head -1)"; do grep -qF "  $x" "$w/prog/files.sha256" || got+=" $x"; done
+  kexe_says "--build-program's own files are in the manifest" "missing:." "missing:$got."
+  # a switch: refused before anything is made, and what is in the store already is no answer (each of the two is one switch of each kind and of j2g's)
+  for x in J2G_CORE=all ARBACE_CORE_CONTROL=x ARBACE_C2J_CORE=1 HOST_COMPILE_NSS=a J2G_SPLIT_CHECK=1; do kexe_says "a build under $x" "kernel-exe: $x makes another program" "$(export "$x"; kernel_exe_prog() { echo "a build was begun"; return 1; }; kernel_exe_build 2>&1)"; done
+  kexe_says "a build without one" "$d/kernel-tools" "$(kernel_exe_build 2>&1)"
+  # which base a build's log names, by each of program_base's three words, the last one counting
+  for x in "the shipped build's compiled namespaces: /c/aot (key 0123456789ab; /c/amd64/arbace)|/c/aot /c/amd64/arbace" "stage 0's compiled namespaces made (its runtime is the checkout's; /c/seed/aot)|/c/seed/aot /c/seed/$(kernel_exe_arch)/arbace" \
+    "no shipped build of the checkout's compiled namespaces (key 0123456789ab): --build for amd64 first|$root/target/arbace-go/aot $root/target/arbace-go/$(kernel_exe_arch)/arbace"; do
+    printf '%s\n' "== the shipped build's compiled namespaces: /b/aot (key 0; /b/arbace)" "== ${x%|*}" "a word behind" > "$w/log"; kexe_says "the base of a log: ${x:0:20}..." "[${x#*|}]" "[$(kernel_exe_base "$w/log" | tr '\t' ' ')]"; done
+  # a build that wasn't finished, or was refused
+  mv "$d" "$d.new"; kexe_asks "KEY.new, whole" "has no program of this checkout"; kexe_asks "KEY.new by its path" "wasn't finished or was refused" "$d.new/kernel-tools"
+  # its end: the program just built, KEY.new, into the store
+  mkdir -p "$w/prog/src/kernelexe"; cp "$d.new/files.sha256" "$w/prog/"; kernel_exe_main > "$w/prog/src/kernelexe/main.ae"; rm "$d.new"/{files.sha256,aot.key,made.with,exe.sha256}
+  echo "== the shipped build's compiled namespaces: $b/aot (key ${k:0:12}; $b/$(kernel_exe_arch)/arbace)" > "$w/log"
+  kexe_ends() { rm -rf "$w/new.new"; cp -r "$d.new" "$w/new.new"; kexe_says "$1" "$2" "$(kernel_exe_seal "$w/new.new" "$w/prog" "$w/log" "$k" 2>&1)"; }
+  echo 4567 > "$b/aot.key"; kexe_ends "the base used is of another key than the checkout" "is of 4567, the checkout was at ${k:0:12}"
+  kexe_base; mv "$w/log" "$w/log.1"; echo "== nothing" > "$w/log"; kexe_ends "a log that names no base" "doesn't say which base"
+  echo "== stage 0's compiled namespaces made (its runtime is the checkout's; $w/other/aot)" > "$w/log"; kexe_ends "the base of the log's last word, and it is gone" "the base $w/other/aot is gone"; cp "$w/log.1" "$w/log"
+  sed -i "2s/^../00/" "$w/prog/files.sha256"; kexe_ends "a file changed meanwhile" "the checkout moved while the program was built: 1 of 3"; (cd "$root" && sha256sum arbace/kernel/c2r.ae $f $g) > "$w/prog/files.sha256"
+  [ -z "$(ls "$w/store" | grep -v '\.new$')" ] || { echo "   FAIL a refused end left a program in the store"; bad=1; }
+  cp "$d.new/kernel-tools" "$w/tools"; echo '# class arbace.kernel.c2r$tram was refused by j2g: a stop outside the line' >> "$d.new/kernel-tools"; kexe_ends "a class of the program that j2g refused" "class arbace.kernel.c2r\$tram was refused by j2g: a stop"
+  cp "$w/tools" "$d.new/kernel-tools"; echo '# class arbace.lang.Tram was refused by j2g: a stop outside the line' >> "$d.new/kernel-tools"
+  kexe_says "one of the base's own isn't told" "told:." "told:$(kernel_exe_refused "$d.new/kernel-tools" "$w/prog/files.sha256")."; cp "$w/tools" "$d.new/kernel-tools"
+  kexe_ends "a right end" "/kernel-tools"; kexe_asks "and it is taken" "stand-in"
+  # bin/lib/kernel-build on the stand-in, which makes nothing: a slice is gone on with in the environment it was begun in, or refused by the variable's name
+  kexe_put; mkdir -p "$w/src" "$w/host" "$w/host2"; echo "# none" > "$w/config"; echo "int tram;" > "$w/host/tram.h"; echo "int bus;" > "$w/host2/tram.h"
+  kexe_kbuild() { local o=$w/out r=--resume; [ "$1" = begin ] && { r=--jobs=1; rm -rf "$o"; }; shift; env KERNEL_EXE="$d/kernel-tools" "$@" "$root/bin/lib/kernel-build" "$w/src" "$w/config" "$o" --goal=x $r 2>&1; }
+  kexe_says "a build of a plain environment" "stand-in -m arbace.asm.kbuild" "$(kexe_kbuild begin)"; kexe_says "gone on with" "stand-in" "$(kexe_kbuild on C2R_DEBUG=1 REPR_C_THREADS=2 ARBACE_HEAVY_SLOT=3 GOMEMLIMIT=1GiB)"
+  for x in C2R_FAULT=leftover ARBACE_ORC_FAULT=x ARBACE_OBJTOOL_FAULT=x ARBACE_REGIONS_FAULT=x CI_WORDS_MUTANT=x; do kexe_says "not gone on with under $x" "another environment: ${x%%=*} unset, now ${x#*=}; " "$(kexe_kbuild on "$x")"; done
+  kexe_says "not gone on with under another headers' host" "another environment: ARBACE_C_HOST unset, now $w/host " "$(kexe_kbuild on ARBACE_C_HOST="$w/host")"
+  kexe_kbuild begin C2R_FAULT=leftover ARBACE_C_HOST="$w/host" > "$w/said"; kexe_says "a build begun with a fault, gone on with it" "stand-in" "$(kexe_kbuild on C2R_FAULT=leftover ARBACE_C_HOST="$w/host")"
+  kexe_says "the same without the fault" "another environment: C2R_FAULT=leftover, now unset; what" "$(kexe_kbuild on ARBACE_C_HOST="$w/host")"
+  kexe_says "the same with another" "another environment: C2R_FAULT=leftover, now other; what" "$(kexe_kbuild on ARBACE_C_HOST="$w/host" C2R_FAULT=other)"
+  echo "int bus;" > "$w/host/tram.h"; kexe_says "the headers' host of other bytes" "another environment: ARBACE_C_HOST=" "$(kexe_kbuild on C2R_FAULT=leftover ARBACE_C_HOST="$w/host")"
+  # (another stage 0: refused before it is started, KERNEL_EXE unset; `begun` is a build's directory as one of this checkout leaves it)
+  mkdir -p "$w/out2"; echo none > "$w/out2/.kernel-build.with"; got=$(env -u KERNEL_EXE ARBACE_HOST_EXE="$d/kernel-tools" "$root/bin/lib/kernel-build" "$w/src" "$w/config" "$w/out2" --goal=x --resume 2>&1)
+  kexe_says "not gone on with by another stage 0" "another environment: ARBACE_HOST_EXE unset, now $d/kernel-tools $(cut -d' ' -f1 "$d/exe.sha256"); " "$got"
+  rm -rf "$w/store"; mkdir -p "$w/store"; kexe_asks "an empty store" "has no program of this checkout"
+  rm -rf "$w"; echo "kernel-exe controls: $n, $([ $bad = 0 ] && echo ok || echo FAILED)"; return $bad
+}
+
+kernel_exe_verb() {
+  local v=${1:-path}; [ $# = 0 ] || shift
+  case $v in
+    path) kernel_exe_path "${1:-compiled}" ;;
+    prog | compile) [ $# = 1 ] || { echo "core-kernel kernel-exe $v DIR" >&2; return 2; }; "kernel_exe_$v" "$1" ;;
+    build | controls) "kernel_exe_$v" ;;
+    *) echo "core-kernel kernel-exe: [path [EXE] | prog DIR | compile DIR | build | controls]" >&2; return 2 ;;
+  esac
+}

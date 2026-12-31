@@ -14,6 +14,8 @@
   (:require [arbace.repr.asm :as asm]
             [arbace.repr.asm.arm64.lenc :as lenc]
             [arbace.repr.asm.arm64.enc :as enc]
+            [arbace.repr.asm.arm64.gnu :as agnu]
+            [arbace.asm.arm64.movprfx :as movprfx]
             [arbace.asm.obj :as o]
             [arbace.asm.elf :as elf]
             [arbace.string :as str]))
@@ -82,18 +84,36 @@
     (#{'reg 'shift 'rlist 'elt} (head op)) nil
     :else [op nil]))
 
+(def ^:dynamic *index-mutant* "`const-subst`'s control (arm64-names-1226): true, no constant's symbol read as a lane or an amount, as before." nil)
+
+(def ^:private imm-shifted "The mnemonics (without `movi.4s`'s suffix) whose immediate's shift is parsed as a register's is (tryParseOptionalShiftExtend)." #{"movz" "movn" "movk" "movi" "mvni" "orr" "bic"})
+
 (defn- const-subst
-  "The form with the symbols the file assigned a constant replaced by their values (outside registers)."
+  "The form with the symbols the file assigned a constant replaced by their values (outside registers); an operand's own word
+  (`dsb ish`, `cset x0, eq`, `ptrue p0.b, vl1`) stays that word, as LLVM's parser looks its name up first."
   [ctx f]
   (let [syms @(:syms ctx)]
     (letfn [(walk [x]
               (cond (symbol? x) (if-let [c (and (contains? syms (name x)) (o/const-value x syms))] c x)
                     ;; a literal beyond a long is its 64 bits (MCExpr's int64_t arithmetic)
                     (and (integer? x) (not (instance? Long x))) (o/literal x)
-                    (#{'reg 'shift 'elt 'rlist} (head x)) x
+                    ;; a lane, a slice's offset (tryParseVectorIndex, parseOperand), a shift's amount and mul's factor (`v0.s[I]`, `lsl #I`)
+                    (and (= 'elt (head x)) (not *index-mutant*)) (list* 'elt (second x) (map #(if (#{"vgx2" "vgx4"} (when (symbol? %) (str/lower-case (name %)))) % (walk %)) (drop 2 x)))
+                    (and (= 'shift (head x)) (not *index-mutant*) (= 'imm (head (nth x 2 nil)))) (list 'shift (second x) (walk (nth x 2)))
+                    ;; a ZA slice in a list, `{za0h.b[w12, I]}`
+                    (and (= 'rlist (head x)) (not *index-mutant*)) (list* 'rlist (map #(if (= 'elt (head %)) (walk %) %) (rest x)))
+                    (#{'reg 'shift 'elt 'rlist 'range} (head x)) x
                     (seq? x) (apply list (first x) (map walk (rest x)))
                     :else x))]
-      (cons (first f) (map walk (rest f))))))
+      (cons (first f)
+            (map-indexed (fn [i x]
+                           (cond (and (symbol? x) (not= x (walk x)) (lenc/operand-word? (first f) i x)) x
+                                 ;; a label named as a shift (`.set lsl, 8`, `b lsl`)
+                                 (and (= 'shift (head x)) (= 2 (count x)) (= i (agnu/label-place (str/lower-case (name (first f)))))) (let [v (walk (second x))] (if (= v (second x)) x v))
+                                 ;; tryParseImmWithOptionalShift: after an immediate `lsl #` takes a number alone (`add x0, x0, #1, lsl #12`)
+                                 (and (= 'shift (head x)) (= 'imm (head (nth f i nil))) (not (imm-shifted (first (str/split (str/lower-case (name (first f))) #"\."))))) x
+                                 :else (walk x)))
+                         (rest f))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------------
 ;; the instructions
@@ -108,14 +128,26 @@
 (defn- holds-something? [sec]
   (some (fn [c] (let [m @c] (case (:kind m) :data (pos? (.size ^java.util.ArrayList (:bytes m))) :org (not= 0 (:target m)) true))) (:chunks @sec)))
 
+(defn- first-chunk
+  "The first chunk of the section's first subsection, made when nothing stands there yet."
+  [sec]
+  (let [{:keys [^java.util.TreeMap subs index]} @sec ^java.util.ArrayList cs (if subs (.getValue (.firstEntry subs)) (:chunks @sec))]
+    (when (zero? (.size cs)) (.add cs (doto (o/data-chunk) (swap! assoc :order 0 :sec index :sub (long (.firstKey subs)) :lorder 0))))
+    (.get cs 0)))
+
+(defn- before-it?
+  "Whether something stands before the first code of a section, or that isn't in the section's first subsection, to GNU as the same."
+  [sec]
+  (or (pos? (o/cur-sub sec)) (holds-something? sec)))
+
 (defn- gas-code!
   "The state is code's from here; where something stands before it that said nothing, that is data."
   [ctx]
   (let [sec (o/cur-sec ctx)]
-    (when (and (nil? (:ems @sec)) (holds-something? sec))
+    (when (and (nil? (:ems @sec)) (before-it? sec))
       (mapping! ctx :data)
       (let [^java.util.ArrayList order (:order ctx)]
-        (swap! (o/symbol! ctx (.get order (dec (.size order)))) assoc :chunk (first (:chunks @sec)) :off 0)))
+        (swap! (o/symbol! ctx (.get order (dec (.size order)))) assoc :chunk (first-chunk sec) :off 0)))
     (mapping! ctx :code)))
 
 (defn- gas-place! [ctx what]
@@ -417,24 +449,44 @@
       (with-meta (list 'mov (list 'reg (symbol (str "w" (str/lower-case (w d))))) s) (meta f))
       f)))
 
-(defn- gas-predicate
-  "`wrffr p0.b`, `rdffr` and `pfalse`: SVE's instructions with an element's size that the kernel's C units have: the encoder's operand has no size (SVE as a whole is AR11's)."
+(defn- gas-held
+  "Refused here: what GNU as refuses and LLVM's encoder takes, each of which would mean something else than what is written: a W register's number cut to
+  32 bits, more than one bit for a field of PSTATE that has one, a barrier's option isb hasn't, the low 12 bits of an address taken from or added with
+  flags, a movk whose sign the linker would settle by making it another instruction."
   [f]
-  (let [[op r] f]
-    (if (and (= 2 (count f)) (#{"wrffr" "rdffr" "pfalse"} (str/lower-case (name op))) (= 'reg (head r)))
-      (if (= :b (nth r 2 nil)) (with-meta (list op (list 'reg (second r))) (meta f)) (o/unsupported :instruction (str (name op) " of a predicate without .b")))
-      f)))
+  (let [low (fn [x] (str/lower-case (name x))) mn (low (first f)) [a b c] (rest f)
+        num (fn [x] (let [x (if (= 'imm (head x)) (second x) x)] (when (integer? x) x)))
+        spec (some (fn [x] (let [x (if (= 'imm (head x)) (second x) x)] (when (= 'spec (head x)) (str/lower-case (str (second x)))))) (rest f))]
+    (cond (and (= mn "mov") (= 'reg (head a)) (num b) (re-matches #"w(\d+|zr|sp)" (low (second a))) (not (#{0 -1} (bit-shift-right (unchecked-long (num b)) 32))))
+          (o/fail "immediate cannot be moved by a single instruction")
+          (and (= mn "msr") (symbol? a) (#{"uao" "pan" "dit" "spsel" "tco" "allint"} (low a)) (num b) (not (#{0 1} (num b))))
+          (o/fail "immediate value out of range 0 to 1")
+          (and (= mn "isb") (symbol? a) (not= "sy" (low a))) (o/fail "the specified option is not accepted in ISB")
+          (and (#{"adds" "sub" "subs" "cmp" "cmn"} mn) spec) (o/fail "bad expression")
+          (and (= mn "movk") spec (re-matches #"abs_g[0-2]_s|prel_g[0-3]|tprel_g[0-2]" spec)) (o/fail "the specified relocation type is not allowed for MOVK")
+          :else f)))
 
 (def ^:dynamic *feats*
   "asm-refuse-1225: an atom, the features the file's .arch, .cpu and .arch_extension set (arbace.repr.asm.arm64.lenc/
   directive-features), nil until one does: the caller's lenc/*features* then (nil: every feature, -mattr=+all)."
   nil)
 
+(def ^:dynamic *previous*
+  "An atom, the word of the instruction before (AArch64AsmParser's NextPrefix: a directive or a label between does not clear it)."
+  nil)
+
+(defn- gas-movz
+  "A movz of a thread's offset stays one, where LLVM writes a movn (a linker makes what the sign asks for of either): the word W of the form F."
+  [f w fixups]
+  (if (and (not= "movn" (str/lower-case (name (first f)))) (= 0x12800000 (bit-and w 0x7f800000)) (some #(re-find #"tprel_g" (str (second (fix-expr %)))) fixups))
+    (bit-or w 0x40000000)
+    w))
+
 (defn- emit-insn! [ctx f]
   (let [f (if-let [b (cond-branch (first f))] (cons b (rest f)) f)
         f (if *gas* (unalias ctx f) f)
         f (const-subst ctx (o/resolve-expr ctx f))
-        f (if *gas* (gas-predicate (gas-widened (gas-negative (gas-folded f)))) f)
+        f (if *gas* (gas-widened (gas-negative (gas-held (gas-folded f)))) f)
         f (if (some #(= 'float (head %)) (rest f)) (optional-hash f) f)
         f (if *gas* (gas-literal ctx f) (literal-form ctx f))
         refused (fn [^Exception e] (o/unsupported :instruction (str (or (:asm/message (ex-data e)) (.getMessage e)) ": " (pr-str f))))
@@ -456,10 +508,14 @@
                            (try (lenc/encode (cons 'movz (rest f))) (catch arbace.lang.ExceptionInfo _ nil)))
                          (refused e)))))))
         w (long (:word r))
+        _ (when *previous*
+            (when-let [why (movprfx/refusal (or @*previous* 0) w)] (o/unsupported :instruction (str why ": " (pr-str f))))
+            (reset! *previous* w))
         ;; emitA64MappingSymbol before the instruction's symbols are visited
         _ (mapping! ctx :code)
         ;; getAddSubImmOpValue: a HI12 specifier shifts the immediate by 12
         w (if (some #(let [[_ sp] (fix-expr %)] (and sp (str/ends-with? sp "hi12"))) (:fixups r)) (bit-or w 0x400000) w)
+        w (if *gas* (gas-movz f w (:fixups r)) w)
         fxs (vec (for [op (distinct (:fixups r))
                        :let [[e spec] (fix-expr op)]
                        :when (some? e)]
@@ -884,7 +940,7 @@
    :keep-symbol? keep-symbol?
    :tls-specs tls-specs
    :directive directive
-   :wrap (fn [t] (binding [*attrs* (atom {:subs [] :active nil}) *pools* (atom {:order [] :pools {}}) *feats* (atom nil)] (t)))
+   :wrap (fn [t] (binding [*attrs* (atom {:subs [] :active nil}) *pools* (atom {:order [] :pools {}}) *feats* (atom nil) *previous* (atom nil)] (t)))
    :finish (fn [ctx] (emit-pools! ctx) (when *implicit-mapsyms* (implicit-end! ctx)) (attributes-section! ctx))
    :cfi cfi
    ;; a macro's or a repetition's expanded body read as AArch64's GNU text (AX11's macros, ARS49 (a): macro-hex-int)

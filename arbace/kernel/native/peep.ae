@@ -30,11 +30,11 @@
 (def mutants
   "Planted faults, each its fixture's: a slot's old value read past a new one, a register's past a call, a copy's register taken though the
   value is read later, a widening dropped whatever the value, an address' distance left out,
-  a jump past other code dropped, two ends taken for one, a value put where another is, any word of memory taken for a slot (built by the first name;
+  a jump past other code dropped, a label dropped whose address something has, two ends taken for one, a value put where another is, any word of memory taken for a slot (built by the first name;
   by the second refused, as `kept-order` finds it), a jump on a constant made the wrong way, two slots stored as one in each other's places (arm64),
   what is asked of an answer's opposite asked of the answer, a shift to the right taken to ask no more of its value than is asked of it, the second register a
   function gives back forgotten, the registers an asm statement holds taken from its text alone."
-  #{"peep-slot-old" "peep-call-kept" "peep-copy-live" "peep-width" "peep-distance" "peep-jump-far" "peep-ends" "peep-life-over" "peep-any-memory" "peep-any-memory-found" "peep-told" "peep-pair-turned" "peep-truth-turned" "peep-asked-shift" "peep-one-result" "peep-asm-names"})
+  #{"peep-slot-old" "peep-call-kept" "peep-copy-live" "peep-width" "peep-distance" "peep-jump-far" "peep-label" "peep-ends" "peep-life-over" "peep-any-memory" "peep-any-memory-found" "peep-told" "peep-pair-turned" "peep-truth-turned" "peep-asked-shift" "peep-one-result" "peep-asm-names"})
 (def ^:dynamic *mutant* nil)
 (defn mutant? [m] (= m *mutant*))
 (defn any-memory? [] (contains? #{"peep-any-memory" "peep-any-memory-found"} *mutant*))
@@ -137,8 +137,16 @@
       (= '(retq) form) (let [r (bit-or (long (gives 0 2)) (long (bits RSP)))] {:r r :w 0 :fixed r})
       :else all)))
 
+(def ^:dynamic ^java.util.IdentityHashMap *effects*
+  "nil, or {FORM [TO? EFFECTS]} of one look, by the form itself: what an instruction does hangs on it, on whether it is a jump of the function's own, and on what stays as it is while a
+  function is looked at (*machine*, *results*, *mutant*)." nil)
+
 (defn effects "What an item does: {:r READS :w WRITES}, :d the one register it is written for, :fixed those it takes unnamed, :all when it isn't known."
-  [f] (if (:label f) {:r 0 :w 0} ((:effects *machine*) (:form f) (boolean (:to f)))))
+  [f]
+  (if (:label f) {:r 0 :w 0}
+    (let [form (:form f) to? (boolean (:to f)) m *effects* q (when m (.get m form))]
+      (if (and q (= to? (nth q 0))) (nth q 1)
+        (let [e ((:effects *machine*) form to?)] (when m (.put m form [to? e])) e)))))
 
 (defn- all-effects
   "The items' effects; a byte set by a flag and widened by the next instruction leaves nothing of what its register held."
@@ -202,7 +210,11 @@
      :value-of (fn [st r] (or (nth (:regs @st) r) (let [v (fresh)] (vswap! st assoc-in [:regs r] v) v)))
      :kept (fn [st s] (if (cell? s) (or (@cells s) (let [v (fresh)] (vswap! cells assoc s v) v))
                           (or (get (:slots @st) s) (let [v (fresh)] (vswap! st assoc-in [:slots s] v) v))))
-     :first-of! (fn [st v] (first (sort-by (fn [r] (get (:since @st) r 0)) (filter (fn [r] (and (= v (nth (:regs @st) r)) (not (has? own r)))) (range k)))))
+     :first-of! (fn [st v] (let [regs (:regs @st) since (:since @st) k (long k)]
+                             (loop [r 0 best nil at 0]
+                               (cond (= r k) best
+                                     (and (= v (nth regs r)) (not (has? own r))) (let [s (long (get since r 0))] (if (or (nil? best) (< s at)) (recur (inc r) r s) (recur (inc r) best at)))
+                                     :else (recur (inc r) best at)))))
      :ways! (fn [f e st]
               (cond
                 (:label f) (let [ways (get @came (:label f)) all (long (preds (:label f) 0))]
@@ -457,7 +469,7 @@
                :else f)))
          fs)))
 
-(defn- threaded "The jumps by the shortest way, and no label nothing jumps to." [fs]
+(defn- threaded "The jumps by the shortest way, and no label nothing jumps to, unless something has its address (:taken)." [fs]
   (let [n (count fs) at (places-of fs) {:keys [jmp inverse]} *machine*
         next-ins (fn [i] (loop [i (long i)] (if (and (< i n) (:label (nth fs i))) (recur (inc i)) i)))
         ;; where a jump to l ends, past the jumps that stand there
@@ -473,7 +485,7 @@
                    (recur (inc i1) (conj out (assoc f :to (:to g) :form (apply list (inverse (first (:form f))) (rest (:form f))))))
                    :else (recur i1 (conj out f))))))
         used (into #{} (mapcat (fn [f] (concat (when (:to f) [(:to f)]) (:tos f)))) fs)]
-    (filterv (fn [f] (or (nil? (:label f)) (used (:label f)))) fs)))
+    (filterv (fn [f] (or (nil? (:label f)) (used (:label f)) (and (:taken f) (not (mutant? "peep-label"))))) fs)))
 
 (defn- told
   "The conditional jumps that a constant made just before them decides, no label between: the ones made are the machine's plain jump, the others none. The constant stays, for
@@ -664,6 +676,7 @@
   [fs fact sweep reach]
   (if (empty? *rules*)
     fs
+    (binding [*effects* (java.util.IdentityHashMap.)]
     (let [{of :all-effects :keys [forward narrowed paired tidied]} *machine*
           ;; (before the account of what the items do: what no way comes to does nothing)
           fs (if (rule? "jumps") (vec (reach (told fs))) fs)
@@ -690,4 +703,4 @@
               (let [of (fn [ts] (mapv (fn [k] (count (filter #(= k (if (vector? %) (first %) :other)) ts))) [:r :w :other])) a (of was) b (of (touches fs))]
                 (println (str "touches\t" (str/join "\t" (concat a (map - a b)))))))
           es (of fs) [out] (live fs es)]
-      (if (rule? "constants") (tidied fs es out fact) fs))))
+      (if (rule? "constants") (tidied fs es out fact) fs)))))

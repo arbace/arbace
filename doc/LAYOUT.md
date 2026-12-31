@@ -85,7 +85,7 @@ Direction:
   need of that tree as data (repr/java's corpus, the baseline of Clojure's suite) from the tag,
   extracted into `.tmp/frozen/` by `bin/lib/tools.bash`. Since GG2 (doc/GREAT-GREAT-SURVEY.md §3, "As built: GG2"; GGS10-GGS12 (a))
   the old history is read by pin, as jdk26u's tree is: `bin/lib/arbace2026.bash`'s pins (the frozen tags `arbace-for-java-26-v1`
-  and `-v4`, the current seed's commit; each a commit and its tree id) fetched shallow into the main checkout's
+  and `-v4`, and the commit the seed before the present one, c8aea390, was printed from; the present seed 13f38bee was printed from a commit of this repository, b7e9ae05d0; each pin a commit and its tree id) fetched shallow into the main checkout's
   `.tmp/arbace-2026.git` (`bin/arbace-2026 fetch|check|show|worktree|ancestors`; the places: this repository when it holds the commit,
   the Mac's mirror, then GitHub's `arbace/arbace-2026` and, until the rename, `arbace/arbace`; `ARBACE2026_REPO` one place,
   `ARBACE2026_OFFLINE=1` no URL), read by `frozen_clojure`, `frozen_jar`, `bin/gate --pins`, `bin/seed --verify` and
@@ -104,7 +104,8 @@ Direction:
   `ARBACE_SEED_GO` names another seed for the host as for `bin/seed`): c2j, j2g, repr/go, repr/clojure, the suite's runner,
   compiled into it (S6, SA133), a namespace of a tool or of goi (`arbace/go/`;
   RT.toolSource) whose source in the checkout differs from the embedded copy loaded from the checkout instead, evaluated (`bin/lib/tools.bash`'s
-  `arbace_tool`, `ARBACE_PATH`). The JVM (Java 26 explicitly, the JDK of the jdk26u checkout's own build, `${JDK:-/root/jdk26u}/build/linux-x86_64-server-release/images/jdk`, or `ARBACE_FROZEN_JAVA_HOME`, never the system default: `bin/lib/java26.bash`) runs only the frozen jar of `arbace-for-java-26-v4` (built from its tag,
+  `arbace_tool`, `ARBACE_PATH`; since tokcast-1230, 2026-12-30, so is a namespace that requires such a one, directly or not:
+  `bin/lib/whole-load.ae`, for what `arbace_tool` starts). The JVM (Java 26 explicitly, the JDK of the jdk26u checkout's own build, `${JDK:-/root/jdk26u}/build/linux-x86_64-server-release/images/jdk`, or `ARBACE_FROZEN_JAVA_HOME`, never the system default: `bin/lib/java26.bash`) runs only the frozen jar of `arbace-for-java-26-v4` (built from its tag,
   pinned by `test/oracle/frozen-jar.sha256`; `bin/lib/frozen.bash`, its tools' namespaces from the
   checkout as `.clj` links before the jar, repr/java's not among them since JN6): the oracle's
   reference (its recording, `bin/oracle record`; its check's runner on stage 0 since 2026-11-30, the frozen JVM's runner,
@@ -226,7 +227,7 @@ Direction:
   `.class` to `.java` and to `.clj` at a self-decompilation fixpoint; doc/classes/CLASSFILE-CROP-SURVEY.md, JVS4 (a)), harvested
   2026-12-08 before the user retires /root/alliin and /root/jdk26slim: its 281 sources byte for byte as a deterministic tar.xz
   pinned by `alliin-decompiler-6b82f937.sha256`, and `provenance.edn` (the commit, every artifact's digest, every path of alliin's
-  tree accounted for); its Java forms are JV5's, to come. `doc/jvm/alliin/`: alliin's own record as of that commit, unchanged (its
+  tree accounted for); its Java forms, JV5's, in `jvm/alliin/java/` (doc/ARBACE.md). `doc/jvm/alliin/`: alliin's own record as of that commit, unchanged (its
   CLAUDE.md as `ALLIIN-CLAUDE.md`, RULES, NOTES, DEAD-ENDS, DIALECT, the censuses, the harness as a tar.xz): alliin's text, not
   Arbace's rules. `test/jvm/alliin/`: its ambiguity probes, repros, corpora and recorded results as data. Out of every key (no
   key's roots hold them). The recompiler (javac) and Cloiure (Clojure) are not vendored; their deviations are recorded there.
@@ -301,7 +302,7 @@ Direction:
     keeps the Java text, printed back byte for byte: `roundtrip --text`); `arbace.repr.go`
     (`arbace/repr/go{.ae,/}`), Go as Go forms and back (spec `doc/go/SPEC.md`; mode `:full` keeps
     the text: comments, spellings, layout, printed back byte for byte; helpers `tools/godump`, `tools/gocmp`;
-    `bin/repr-go read`, `print`, `roundtrip`, `check`, `test`, `carry-comments` (a re-read's lost `;` comments carried back, `arbace.repr.go.carry`, doc/go/SPEC.md §10.1); `read` reads natively since GP5 (GPS7; doc/go/GO-PARSER-SURVEY.md): Go's go/parser and the dumper, `go/arbace/repr/go/godump` (generated from go/ast's forms, committed), GP1, compiled since GP7 (go/parser, go/scanner, go/ast, go/token and the dumper listed in goi's table; on an executable whose table does not list them, the tools' host until the re-seed that carries GP7, run by goi from the digest and the checkout), the loader `arbace.repr.go.load` with go list's part in `arbace.box.plan`, GP2, raw forms (the decisions that need types left open, GP3; `read --reader native --raw`), goi's checker in its resolve mode answering them as go/types does, its answers written into the native dumps as go/types' annotations by `arbace.repr.go.annotate`, GP4, converted as the helper's dumps are: no helper and no go command; `read --reader helper` (or `REPR_GO_READER=helper`): the helper `tools/godump`, the oracle; `read` writes `OUT.tsv`, the summary in the helper's format, the vendoring tools' and goi's; `read --reader native --trees`: the native dumps alone; `native-check`: each dump read once, E-tree, the raw forms resolved by the final ones, E-ann, E-forms (the `.ae` text of both readers byte for byte in modes `:lines` and `:full`); `native-check --headers`: the loader's headers alone; `syntax-errors`: syntax errors in gc's words, gc's own parser `cmd/compile/internal/syntax` (its renamed copy `go/arbace/repr/go/internal/syntax`, from `tamago/cmd`'s forms) by the driver `go/arbace/repr/go/gcsyntax`, listed in goi's table since GP7, `arbace.repr.go.syntax`, GP6, also the native read's message for a file go/parser rejects; since GPS41 (c) the driver ports gc's noder's pragma handling, its errors among the parse's, and `--decls` adds the declarations' checks of noder's writer; a listed driver of another `Revision` than the checkout's is replaced by the checkout's, interpreted), on the tools' host
+    `bin/repr-go read`, `print`, `roundtrip`, `check`, `test`, `carry-comments` (a re-read's lost `;` comments carried back, `arbace.repr.go.carry`, doc/go/SPEC.md §10.1); `read` reads natively since GP5 (GPS7; doc/go/GO-PARSER-SURVEY.md): Go's go/parser and the dumper, `go/arbace/repr/go/godump` (generated from go/ast's forms, committed), GP1, compiled since GP7 (go/parser, go/scanner, go/ast, go/token and the dumper listed in goi's table; on an executable whose table does not list them, run by goi from the digest and the checkout; stage 0's table has listed them since the re-seed that carried GP7), the loader `arbace.repr.go.load` with go list's part in `arbace.box.plan`, GP2, raw forms (the decisions that need types left open, GP3; `read --reader native --raw`), goi's checker in its resolve mode answering them as go/types does, its answers written into the native dumps as go/types' annotations by `arbace.repr.go.annotate`, GP4, converted as the helper's dumps are: no helper and no go command; `read --reader helper` (or `REPR_GO_READER=helper`): the helper `tools/godump`, the oracle; `read` writes `OUT.tsv`, the summary in the helper's format, the vendoring tools' and goi's; `read --reader native --trees`: the native dumps alone; `native-check`: each dump read once, E-tree, the raw forms resolved by the final ones, E-ann, E-forms (the `.ae` text of both readers byte for byte in modes `:lines` and `:full`); `native-check --headers`: the loader's headers alone; `syntax-errors`: syntax errors in gc's words, gc's own parser `cmd/compile/internal/syntax` (its renamed copy `go/arbace/repr/go/internal/syntax`, from `tamago/cmd`'s forms) by the driver `go/arbace/repr/go/gcsyntax`, listed in goi's table since GP7, `arbace.repr.go.syntax`, GP6, also the native read's message for a file go/parser rejects; since GPS41 (c) the driver ports gc's noder's pragma handling, its errors among the parse's, and `--decls` adds the declarations' checks of noder's writer; a listed driver of another `Revision` than the checkout's is replaced by the checkout's, interpreted), on the tools' host
     (`REPR_GO_EXE` names another executable); `arbace.repr.haskell` (`arbace/repr/haskell{.ae,/}`),
     Haskell as Haskell forms and back (spec `doc/haskell/SPEC.md`, notes
     `doc/haskell/HASKELL-NOTES.md`; helper `tools/hsdump` on GHC 9.14.1, pinned by
@@ -367,7 +368,8 @@ Direction:
     `arbace_runtime_not`, W-P3 (a)); repr/ocaml's namespaces stay evaluated from the checkout, not embedded (`arbace/j2g/embed.ae`'s
     exclusions). Out of every key: since the keys commit (PYS30 (a), the user 2026-11-04; batch 1, 2026-11-07) one list,
     `bin/lib/version.bash`'s `arbace_crop_paths` (the namespaces no executable embeds: repr/haskell, repr/rust, repr/ocaml, rsi's
-    `arbace/rust`, llvmi's `arbace/llvm`, repr/asm, `arbace/asm/`, the shared TableGen `arbace/tablegen.ae` (MLS6 (a)), repr/wasm, `arbace/wasm/`, repr/js, `arbace/js/` (JS0, queue 658), and C++'s oracle check tools
+    `arbace/rust`, llvmi's `arbace/llvm`, repr/asm, `arbace/asm/`, the shared TableGen `arbace/tablegen.ae` (MLS6 (a)), repr/wasm, `arbace/wasm/`, repr/jvm, `arbace/jvm/`, repr/mlir,
+    `arbace/mlir/`, `arbace/filecheck`, the core `arbace/kernel`, `arbace/attach`, `arbace/c/btf.ae`, repr/js, `arbace/js/` (JS0, queue 658), and C++'s oracle check tools
     `arbace/repr/cpp/{ncheck,tcheck}.ae` and `arbace/repr/llvm/{mutate,expect}.ae`, W-P4 (a); the Go forms `go/arbace/{oicapi,expat,
     pyexpat,hs,coreworlds,coreunits,corecheck,x86i,x86m,a64m,twin,emu,mliri,rv64i,js,jsi,a64i,wai,cix86,corewasm,coreocaml,corepy,corehs,hscompiled}`, pyi's lazy modules `go/arbace/{pyssl,pysqlite3}` (`go/arbace/{pybz2,pylzma,pyzstd}` listed in goi's table since py-speed-1126,
     out of `arbace_runtime_key` alone by `arbace_runtime_not`), OCaml's
@@ -388,10 +390,10 @@ Direction:
     `arbace/llvm/`, in `arbace_crop_paths`) on C's own target; Rust's from `crops/llvm-rust.edn` and `natives.edn` (`rust-read-essential`,
     `rust-front-essential`, `rust-core-essential`, `rsi-shim-essential` in the crops tier; `--full` the chains `rust-full`, `rsi-runtime` (the lowered std, since gate-split
     2026-11-20) then `rsi-essential` its first, `rsi-check`'s weekly slices each a chain of its own, and `rust-aot`, on stage 0 and Go; the host `:rustc` only the oracle tier's, `rust-native-essential` among its steps).
-    The fragments of later batches not spliced yet wait in `test/gate/crops/`: cpp-native's, `python-night.edn`'s three (Python's steps that name the records night's check records, queue 436; `python-packs.edn`'s three,
-    those that read its pydump packs, spliced since n-py-packs recorded the packs, and `python.edn`'s pyi-wheels and pyi-runtime since it
-    recorded their outcomes; the rest of `python.edn` and `python-oracle.edn` spliced, queue 428), `natives.edn`'s
-    `ocaml-native-essential` and `ocaml-native`, `llvm-rust.edn`'s `llvm-roundtrip` (haskell's oracle steps are spliced).
+    One fragment step is not in the table: `llvm-rust.edn`'s `llvm-roundtrip`, which waits for its verb (test/gate/crops-test.bash lists it).
+    Since gate-steps-2-1224 (the user, 2026-12-24) `python-night.edn`'s are (python-roundtrip, pyi-check-aot-goi and pyi-check in the full
+    tier; pyi-check-whole, Lib/test whole in thirteen parts, and pyi-clib-verify, the C libraries' committed node programs built afresh, weekly), and C++'s and OCaml's native readers against the hosts' own
+    (`cpp-native`, `ocaml-native`) in the oracle tier.
     C++'s since CX10 (doc/cpp/CPP-SURVEY.md, "As built: CX10 (write-ahead)"), on stage 0 (the host's g++
     and clang++, the host `:cxx`, only the oracle tier's steps' since cpp-indep and cpp-90; `bin/gate --pins` runs `bin/repr-cpp pins check` and `host check`, `:crop-pins :cpp`):
     essential `cpp-essential` (since the crops tier, 2026-11-17, one step of the three subsets: the read, `bin/repr-cpp pp-check --essential`, `test/cpp/essential-read.txt`; `--only FILE`, CORPUS/NAME a line,
@@ -622,6 +624,8 @@ Direction:
   their numbers (the old README's).
 - `doc/core/GUIDE.md`: a first reading of the core (the common representation, `arbace/kernel/`, `bin/core-kernel`): what it
   is, a map of doc/core/SPEC.md, where the code lies, ten commands to run by hand, its words.
+- `doc/core/OWN-FILES-SURVEY.md`: `bin/arbace run|check|build FILE...`, a person's own files in several languages as one program
+  (`arbace/kernel/own.ae`, the runner `tools/ownrun/`; its programs `test/core/own/`, run by `bin/core-kernel own-sample`).
 - `doc/core/LIMITS.md`: what the core refuses by name, answers otherwise or leaves unchecked, a table a source language.
 - `doc/core/BOUNDS.md`: the core's time and peak memory a stage, against the crops' machines, and what is not measured.
 - `doc/ALPINE.md`: the host's Alpine packages as one minimal `apk add` line (`bin/alpine-env
@@ -822,7 +826,7 @@ Direction:
   seven nights, the subset every night), on the
   night that starts on Saturday `bin/gate --weekly` (since GD3 `--full` with the `:phase :weekly` steps and parts: the jdk corpora
   of repr/java's front and nojavac checks, cpp-roundtrip's libstdcxx-testsuite-every-40, rsi-aot's samples, javac-platform-rebuild, javac-ctsym-rebuild,
-  rsi-check, si-ecraven-aot, haskell-target-probe, llvmi-aot, ocaml-typer-repros, ocaml-ppx-expect, RISC-V's rv64i-goroot and rv64i-torture (RV9+), core-asm-libc-arm64 (musl's aarch64 libc.a through our arm64 round trip, either host; libc-arm64-roundtrip-1224), on an arm64 host core-native-exe-arm64 (native-exe's six programs a64i cannot run, by the processor; skips-1224), the native emitters' templates judged whole core-native-template-meaning-whole (doc/core/SPEC.md §48; its sample is the full gate's), the JVM .class crop's jvm-classfile, jvmi-java-whole, javad-check, jvm-aot, jvmi-aot-b2j and jvm-source-weekly (JV9; the nine modules, the user 2026-12-12), JavaScript's jsi-ucd (JS12), the core's core-kernel-flat (C's run corpora on CR3's evaluator, doc/core/SPEC.md §37, recommended), core-kernel-fp-flags (the floating exceptions of a program that asks for them, on every road, §12), the tests no tier ran before 12-23, each its own step: c2j-tests, core-resume, goi-retry, java-runner, mliri-aot-cache, c-musl-lock and repr-go-controls (doc/GATE-SURVEY.md; the user 2026-12-23), the fixpoint and programs-full, these two also
+  rsi-check, si-ecraven-aot, haskell-target-probe, llvmi-aot, ocaml-typer-repros, ocaml-ppx-expect, RISC-V's rv64i-goroot and rv64i-torture (RV9+), core-asm-libc-arm64 (musl's aarch64 libc.a through our arm64 round trip, either host; libc-arm64-roundtrip-1224), on an arm64 host core-native-exe-arm64 (native-exe's six programs a64i cannot run, by the processor; skips-1224), the native emitters' templates judged whole core-native-template-meaning-whole (doc/core/SPEC.md §48; its sample is the full gate's), the JVM .class crop's jvm-classfile, jvmi-java-whole, javad-check, jvm-aot, jvmi-aot-b2j and jvm-source-weekly (JV9; the nine modules, the user 2026-12-12), JavaScript's jsi-ucd (JS12), the core's core-kernel-flat (C's run corpora on CR3's evaluator, doc/core/SPEC.md §37, recommended), core-kernel-fp-flags (the floating exceptions of a program that asks for them, on every road, §12), the tests no tier ran before 12-23, each its own step: c2j-tests, core-resume, goi-retry, java-runner, mliri-aot-cache, c-musl-lock and repr-go-controls (doc/GATE-SURVEY.md; the user 2026-12-23), core-jvm-jar (the frozen jar's class files lowered to units and back, in four shards) and core-ocaml-o24-sample (OCaml's effects on the core's fibers; both gate-steps-2-1224), Python's pyi-check-whole and pyi-clib-verify,, the fixpoint and programs-full, these two also
   on a night whose changes touch their `:also-changed` files; the parked `:clean-only` parts the clean run's alone); since GD3
   every key holds the epoch `test/gate/epoch` in place of the runner's and planner's text, and an audited step's arbace/ files are
   its load closure, `test/gate/loads.edn` (`bin/gate --loads-update`); `gate-tests`
@@ -843,7 +847,9 @@ Direction:
   Logs in `.tmp/gate/`. Go's build cache follows one rule, by hand and in the gate (`bin/lib/gocache.bash`'s `gocache_cap_kib`
   and `caches_go_busy`, `test/gate/caches.edn`'s `{gocache}` row; `test/gate/gocache-trim-test.bash`): the least recently used
   trimmed to 40 GiB, less when keeping it would leave under 35 GiB free, never under 8, nothing while a Go build runs and nothing
-  while the cache is under its cap (no age-based wipe while there is disk to spare); every `bin/arbace-go --build` first applies it
+  while the cache is under its cap (no age-based wipe while there is disk to spare). A build of Arbace's holds the cache from its first
+  step to its last (`gocache_held`, the lock `GOCACHE/arbace-build.lock`; `test/gate/gocache-held-test.bash`), and no trim runs beside it.
+  Every `bin/arbace-go --build` first applies the rule to a cache inside the checkout or its main checkout, never to the user's own
   (`gocache_trim`; `ARBACE_GOCACHE_KEEP_MIN`, default 90, the gate's Go's own five days: no entry used within that many minutes
   removed), and the gate before its steps (8 GiB before 2026-11-19, which started each gate's builds cold; until then the builds
   by hand removed every entry unused for 90 minutes). No build may use the host's `go`: only TamaGo's (`ARBACE_GOROOT`).

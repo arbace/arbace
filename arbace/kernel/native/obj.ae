@@ -25,6 +25,10 @@
      registers in AL (a program without SSE).
      --known-calls: constants go through the calls of the unit's own functions, out of one that only returns a constant and into a parameter that every call gives the same one (known!); what they decide is no code
      then, and a name behind it is not left undefined. Its faults: constant-none, known-one (the first call speaks for all), known-held (a function whose address something has too), known-other (one more), known-placed (a body in its caller has what is known of the function's own calls).
+     GNU's `&&L` is the label's place in the code, in a function and in its static objects' initializers (*taken*). Its faults: label-number (the number the core has for it, in the code),
+     label-first (in data every label is the function's first), label-lost (a label nothing comes to stands nowhere), label-placed (a function
+     whose static objects have its labels put in its caller), label-distance (the distance of two labels in data that of their numbers),
+     label-shared (two bodies of one function share its table of labels).
      --whole-text: a unit's text not cut to what its object holds before it is read (read-unit); the object is the same.
      Mutants, for the controls: cut-bare (the cut text without the declarations with attributes), raw-params (parameters not converted), no-save (a kept register not given back), inline-own (an inline definition's address this unit's copy), wide-at (the wide registers'
      area over the frame's memory), one-place (slots share places they may not), sections-alone (a static function in .text wherever its callers are), data-skew (an
@@ -61,6 +65,7 @@
 (defn- ctx-base "The base the templates' cells of the frame have here: no register's name, since RBX, the context's in a program, may hold a value." [] (if (mutant? "regs-cell") 'rbx 'CTX*))
 (defn- cell "exe's cell C, of a program's context, as an object's templates write it." [[_ m]] (list 'mem (assoc m :base (ctx-base))))
 (defn- regs-mutant "The allocator's own fault (native's --regs-X) a mutant regs-X names, or nil." [m] (n/regs-flags (str "--" m)))
+(def ^:private built "How many units this process has built: counted and read for the fault `leftover` alone, by which a unit's names go on where the last one's ended (native-obj-order)." (atom 0))
 (def ^:private ^:dynamic *planted* nil) ; an atom, the unit's own: whether the unit holds the fault branch:F:N or byte:O:N asks: one of no place is no control
 (defn- planted! [] (when *planted* (reset! *planted* true)))
 
@@ -234,10 +239,19 @@
 
 (def ^:private own-names "The builder's names that are a place in the frame and no symbol (own!)." #{"__arbace_frame" "__arbace_caller_frame"})
 
+(def ^:dynamic *taken* "The function in work's labels (as the emitter names them) whose address its code or an initializer of its static objects takes." (atom #{}))
+(defn- code-label "The emitter's name of the label of the code C." [c] (keyword (str "C" c)))
+(defn- label-sym "The symbol of the label L of the function NM." [nm l] (symbol (str ".L" nm "." (name l))))
+(defn- labels-of "The codes of the labels whose address the operations OPS take." [ops]
+  (for [o ops :when (= "core.label-addr" (str (k/op-name o)))] (lng (:label (:attrs (k/op-opts o))))))
+
 (defn- own!
-  "An address: a symbol's, or one of the frame's (:frame, :caller), written by the machine's :address!."
+  "An address: a symbol's, a label's, or one of the frame's (:frame, :caller), written by the machine's :address!."
   [op]
   (when-let [sym (case (str (k/op-name op))
+                   ;; (the core's own value for it is a number, which only a `goto *` of an executable of ours understands)
+                   "core.label-addr" (when-not (mutant? "label-number")
+                                       (let [l (code-label (lng (:label (:attrs (k/op-opts op)))))] (swap! *taken* conj l) (label-sym (:me *unit*) l)))
                    "flat.global" (let [as (:attrs (k/op-opts op))]
                                    (when-not (= [:static] (keys as)) (refuse "flat.global" nil "an address of the attributes " (pr-str (keys as))))
                                    ((:static-name *unit*) (lng (:static as))))
@@ -302,11 +316,11 @@
 (defn- amd64-def [form] (when (and (= 'movq (first form)) (seq? (second form)) (= 'mem (first (second form)))) (first (amd64-slots (second form)))))
 
 (defn- facts
-  "Each item with its slots: {:form :def :uses :to :end}, or {:label}."
+  "Each item with its slots: {:form :def :uses :to :end}, or {:label}, with :taken where something has its address."
   [items]
   (mapv (fn [[kd a :as it]]
           (if (= :label kd)
-            {:label a}
+            (cond-> {:label a} (contains? @*taken* a) (assoc :taken true))
             (let [form (form-of it) d ((side :def-of) form)]
               {:form form :def d :uses (if d ((side :uses-of) form) ((side :slots-in) form)) :to (when (= :br kd) a) :tos (when (= 'asm/lines (first form)) (seq (:to (second form)))) :end ((side :ends?) form)})))
         items))
@@ -446,7 +460,7 @@
   round a loop go too, the stores at one region's end for the next region to load."
   [fs]
   (if-let [quiet (when-not (mutant? "keep-unread") (side :quiet))]
-    (loop [fs (vec fs)]
+    (loop [fs (vec fs) writes (register-writes fs quiet)]
       (let [n (count fs) at (label-places fs) rounds? (contains? (:peep *opts*) "rounds")
             top (inc (long (reduce max -1 (mapcat (fn [f] (if (:def f) (cons (:def f) (:uses f)) (:uses f))) fs))))
             number (zipmap (distinct (vals quiet)) (iterate inc top)) ; the registers' numbers follow the slots'
@@ -454,7 +468,7 @@
             does (mapv (fn [f [rd w spare]]
                          (let [reads (reduce (fn [^BitSet b x] (.set b (int x)) b) (BitSet.) (concat (when rounds? (:uses f)) (map number rd)))]
                            (if (and rounds? (:def f)) [reads (:def f) true] [reads (when w (number w)) spare])))
-                       fs (register-writes fs quiet))
+                       fs writes)
             in (object-array (repeatedly (inc n) #(BitSet.)))
             out (fn ^BitSet [i] (let [{:keys [to tos end]} (nth fs i) o (BitSet.)]
                                   (when-not end (.or o ^BitSet (aget in (inc (long i)))))
@@ -471,16 +485,16 @@
                             (if (.equals ^BitSet o (aget in i)) ch (do (aset in i o) true))))
                         false (range (dec n) -1 -1))
             (recur)))
-        (let [left (vec (keep-indexed (fn [i f] (when-not (idle? i (out i)) f)) fs))]
-          (if (= n (count left)) fs (recur left)))))
+        (let [left (filterv (fn [i] (not (idle? i (out i)))) (range n))]
+          (if (= n (count left)) fs (recur (mapv #(nth fs %) left) (mapv #(nth writes %) left))))))
     fs))
 
 (defn- slots-laid
   "A function's items without those nothing reaches, the stores nothing reads and the loads a register spares, and the places of the slots left:
-  [ITEMS {SLOT PLACE}]."
+  [ITEMS {SLOT PLACE}]. A label whose address is taken and to which nothing comes any more stands at the beginning, behind the entry: an address in the function, as gcc keeps one too."
   [items]
   (let [fs (reachable (facts items))
-        kept (fn [after fs] (if-let [machine (side :look)] (binding [peep/*machine* (machine fs)] (peep/kept-order (peep/touches fs) after)) after))
+        kept (fn [after fs] (if-let [machine (side :look)] (binding [peep/*machine* (machine fs) peep/*effects* (java.util.IdentityHashMap.)] (peep/kept-order (peep/touches fs) after)) after))
         fs (kept (drop-unread (drop-dead fs)) fs)
         [_ ^BitSet in0] (live-out fs)
         ;; a slot that may be read before it is written begins as zero
@@ -490,8 +504,9 @@
         fs (if-let [machine (side :look)]
              (binding [peep/*rules* (disj (:peep *opts* #{}) "rounds") peep/*mutant* (:mutant *opts*) peep/*machine* (machine fs)]
                (peep/look fs (fn [form] (first (facts [[:ins form]]))) drop-dead reachable))
-             fs)]
-    [fs (places fs)]))
+             fs)
+        lost (when-not (mutant? "label-lost") (sort (remove (set (keep :label fs)) @*taken*)))]
+    [(into (mapv (fn [l] {:label l}) lost) fs) (places fs)]))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; what a function's text has beside its own code where the unit's options harden it (-fstack-protector-strong, -fzero-call-used-regs=used-gpr): made here, behind
@@ -582,7 +597,7 @@
         size (* part (quot (+ size (dec part)) part))
         _ (when (> size (long (:frame-max *opts*))) (refuse "core.code" nil "a frame of " size " bytes, past " (:frame-max *opts*)))
         disp (fn [s] (- (+ cell (* 8 (inc (long (pl s)))))))
-        lab (fn [l] (symbol (str ".L" nm "." (name l))))
+        lab (fn [l] (label-sym nm l))
         [_ mfn mk] (re-matches #"branch:(.*):([0-9]+)" (str (:mutant *opts*)))
         flip (when (= mfn nm) (parse-long mk)) seen (volatile! -1)
         ;; (of a call what it's given: what the callee left elsewhere gcc's object of the same leaves too)
@@ -638,6 +653,7 @@
 (defn- emit-function
   "The function op (a core.code) as forms: {:forms :frame}, or refused by what its templates refuse."
   [nm op sig natives]
+  (binding [k/*op-opts* (java.util.IdentityHashMap.)] ; (each operation's keys are asked for many times over)
   (if-let [emit (side :emit)] (binding [*unit* (assoc *unit* :sig sig :me nm)] (emit nm op sig))
   (let [isa (side :isa) finish (side :finish)
         me (or (binding [n/*isa* @isa n/*exe* {}] (n/callee-frame op))
@@ -656,7 +672,7 @@
       (when-let [w (first @steps)] (refuse "native" nil w))
       ;; the wide registers' area (integers of 128 bits, a checked product's) follows the frame's memory
       (let [frame (long (:frame me)) nw (long (:nw r)) wide (when (pos? nw) (* 16 (quot (+ frame 15) 16)))]
-        (binding [peep/*results* @results *kept-own* (set (filter (side :own-regs) (map symbol (:mapped r)))) *harden* (when *harden* (assoc *harden* :results @results))] (finish nm (:code r) (if wide (+ (long wide) (* 8 nw (long (:wstride r)))) frame) (if (and wide (mutant? "wide-at")) 0 wide))))))))
+        (binding [peep/*results* @results *kept-own* (set (filter (side :own-regs) (map symbol (:mapped r)))) *harden* (when *harden* (assoc *harden* :results @results))] (finish nm (:code r) (if wide (+ (long wide) (* 8 nw (long (:wstride r)))) frame) (if (and wide (mutant? "wide-at")) 0 wide)))))))))
 
 (defn- amd64-bits!
   "The builtin NM of the word in the slot A into the slot R by the machine's own instruction, as gcc has it without a processor's extension (of 0 the first two say nothing in C):
@@ -719,9 +735,10 @@
 (defn- word-ty? "Whether the type T holds an address whole." [t] (contains? (if (= 4 (ptr-size)) #{"i32" "u32"} #{"i64" "u64" "p"}) (str t)))
 
 (declare refs)
+(def ^:dynamic *owner* "The name of the function whose static objects' initializers are run." nil)
 (defn- run-init!
   "The initializer op's stores into the images im (an atom: static -> {:bytes {OFFSET BYTE} :addrs {OFFSET ADDRESS}}): a value is an
-  integer or an ADDRESS, [:at :static|:fn NUMBER OFFSET]. What it names on the way it takes: of a condition's branches the chosen one's alone, as refs."
+  integer or an ADDRESS, [:at :static|:fn NUMBER OFFSET] or [:at :label [FUNCTION CODE] OFFSET], FUNCTION (*owner*) the one whose object it is. What it names on the way it takes: of a condition's branches the chosen one's alone, as refs."
   [op im]
   (let [env (HashMap.) seen (volatile! []) P (ptr-size)
         ;; (an integer of two words, i386's long long, a class of its own: its constant is one number here as any)
@@ -737,6 +754,8 @@
                           ;; an address a later store touches in part is no longer one
                           (when-let [[at] (first (filter (fn [[at]] (and (< off (+ (long at) P)) (< (long at) (+ off w)) (not (and (= at off) (= P w))))) (:addrs m)))]
                             (bad o "a store over part of the address at " at))
+                          (let [was (get-in m [:addrs off]) f (fn [x] (when (and (vector? x) (= :label (nth x 1))) (first (nth x 2))))] ; (one object, two bodies: jumps of the one would go into the other)
+                            (when (and (f was) (f v) (not= (f was) (f v)) (not (mutant? "label-shared"))) (bad o "the labels of two functions")))
                           (let [m (reduce (fn [m i] (assoc-in m [:bytes (+ off (long i))] (if (vector? v) 0 (bit-and 0xff (bit-shift-right (lng v) (* 8 (long i)))))))
                                           (update m :addrs dissoc off) (range w))]
                             (cond-> m (vector? v) (assoc-in [:addrs off] v)))))))
@@ -751,7 +770,7 @@
                                           (let [as (:attrs (k/op-opts o)) [res] (nth o 1) vs (mapv #(.get env %) (nth o 3)) [a b] vs
                                                 give! (fn [v] (when res (.put env res v)))
                                                 ty (some-> (:ty as) n/nm)]
-                                            (when (and (:volatile as) (not (#{"flat.store" "flat.store-bits"} (str (k/op-name o))))) (bad o "a volatile access")) ; (an image's byte is no access)
+                                            (when (and (:volatile as) (not (#{"flat.store" "flat.store-bits" "flat.zero" "flat.copy"} (str (k/op-name o))))) (bad o "a volatile access")) ; (an image's byte is no access)
                                             (case (str (k/op-name o))
                                               ("scf.scope" "scf.seq" "scf.stmt-expr") (give! (region! (first (:regions (k/op-opts o)))))
                                               "scf.if" (let [rs (:regions (k/op-opts o)) r (when (int? a) (nth rs (if (zero? (long a)) 1 0) nil))]
@@ -760,14 +779,16 @@
                                               ;; two addresses in one object by their places, else two integers
                                               "num.cmp" (let [same (and (vector? a) (vector? b) (= (subvec a 0 3) (subvec b 0 3))) [x y] (if same [(nth a 3) (nth b 3)] [a b])
                                                               ;; (an object's or a function's address is no null pointer, unless its name may be nowhere: linked elsewhere or not at all)
-                                                              there? (fn [q z] (and (vector? q) (= 0 z (nth q 3)) (#{"eq" "ne"} (n/nm (:op as))) (not ((:nowhere? *unit*) (str ((if (= :fn (nth q 1)) (:fn-name *unit*) (:static-name *unit*)) (nth q 2)))))))
+                                                              there? (fn [q z] (and (vector? q) (= 0 z (nth q 3)) (#{"eq" "ne"} (n/nm (:op as))) (or (= :label (nth q 1)) (not ((:nowhere? *unit*) (str ((if (= :fn (nth q 1)) (:fn-name *unit*) (:static-name *unit*)) (nth q 2))))))))
                                                               [x y] (if (or (there? a b) (there? b a)) (if (mutant? "init-null") [0 0] [1 0]) [x y])
                                                               u (and (not same) (contains? #{"u64" "p" "u32" "u16" "u8" "b"} ty))]
                                                           (when-not (and (int? x) (int? y) ty) (bad o "a comparison of an address with what is not in its object"))
                                                           (let [c (if u (Long/compareUnsigned (long x) (long y)) (compare (long x) (long y)))]
                                                             (give! (if (case (n/nm (:op as)) "eq" (= 0 c) "ne" (not= 0 c) "lt" (neg? c) "le" (<= c 0) "gt" (pos? c) "ge" (>= c 0) (bad o)) 1 0))))
-                                              "flat.ptr-diff" (let [[x y] (if (and (vector? a) (vector? b) (= (subvec a 0 3) (subvec b 0 3))) [(nth a 3) (nth b 3)] [a b]) n (long (lng (:size as 1)))]
-                                                                (when-not (and (int? x) (int? y) (pos? n)) (bad o "the distance of two objects"))
+                                              "flat.ptr-diff" (let [[x y] (cond (and (vector? a) (vector? b) (= (subvec a 0 3) (subvec b 0 3))) [(nth a 3) (nth b 3)]
+                                                                            (and (mutant? "label-distance") (every? #(= :label (nth % 1)) [a b])) (map #(second (nth % 2)) [a b])
+                                                                            :else [a b]) n (long (lng (:size as 1)))]
+                                                                (when-not (and (int? x) (int? y) (pos? n)) (bad o (if (some #(and (vector? %) (= :label (nth % 1))) [a b]) "the distance of two labels" "the distance of two objects")))
                                                                 (give! (quot (unchecked-subtract (long x) (long y)) n)))
                                               "core.const" (cond (and (contains? as :value) (nil? ty)) (give! (lng (:value as)))
                                                                  (and (contains? as :value) (wide-int? ty)) (give! (wrap-int (let [v (:value as)] (if (string? v) (bigint v) v)) ty))
@@ -775,6 +796,8 @@
                                                                  :else (bad o "a constant that is no integer"))
                                               "flat.global" (if (= [:static] (keys as)) (give! [:at :static (lng (:static as)) 0]) (bad o))
                                               "core.fn-ref" (give! [:at :fn (lng (:fn as)) 0])
+                                              "core.label-addr" (do (when-not (and *owner* (side :address!)) (bad o "a label's address"))
+                                                                    (give! [:at :label [*owner* (lng (:label as))] 0]))
                                               "flat.offset" (let [by (* (long (if (int? b) b (bad o))) (long (lng (:scale as 1))))]
                                                               (give! (if (vector? a) (update a 3 + by) (+ (long a) by))))
                                               ("num.conv" "num.float")
@@ -808,9 +831,15 @@
                                                     [_ kd l off] (if (and (vector? a) (int? b)) a (bad o)) off (long off)
                                                     old (reduce (fn [x i] (bit-or (long x) (bit-shift-left (long (get-in @im [l :bytes (+ off (long i))] 0)) (* 8 (long i))))) 0 (range w))
                                                     mask (bit-shift-left (if (= n 64) -1 (unchecked-dec (bit-shift-left 1 n))) at)]
-                                                (when (or (not= :static kd) (> (+ at n) (* 8 w))) (bad o "a field past its unit"))
-                                                (let [lo (if (mutant? "whole-unit") 0 (quot at 8)) hi (if (mutant? "whole-unit") w (quot (+ at n 7) 8))]
-                                                  (put! o (update a 3 + lo) (- hi lo) (unsigned-bit-shift-right (bit-or (bit-and (long old) (bit-not mask)) (bit-and (bit-shift-left (long b) at) mask)) (* 8 lo))))
+                                                (when (or (not= :static kd) (>= at (* 8 w)) (> n (* 8 w))) (bad o "a field past its unit"))
+                                                (if (> (+ at n) (* 8 w))
+                                                  ;; (packed, a field begun within a byte may end past its unit: its bits byte by byte)
+                                                  (doseq [i (range (quot at 8) (if (mutant? "last-bytes") w (quot (+ at n 7) 8)))
+                                                          :let [by (- (* 8 (long i)) at) was (long (get-in @im [l :bytes (+ off (long i))] 0)) v (if (neg? by) (bit-shift-left (long b) (- by)) (bit-shift-right (long b) by))
+                                                                own (reduce (fn [m k] (if (<= 0 (+ by (long k)) (dec n)) (bit-or (long m) (bit-shift-left 1 (long k))) m)) 0 (range 8))]]
+                                                    (put! o (update a 3 + i) 1 (bit-or (bit-and was (bit-not (long own))) (bit-and v (long own)))))
+                                                  (let [lo (if (mutant? "whole-unit") 0 (quot at 8)) hi (if (mutant? "whole-unit") w (quot (+ at n 7) 8))]
+                                                    (put! o (update a 3 + lo) (- hi lo) (unsigned-bit-shift-right (bit-or (bit-and (long old) (bit-not mask)) (bit-and (bit-shift-left (long b) at) mask)) (* 8 lo)))))
                                                 (give! b))
                                               "flat.zero" (do (dotimes [i (lng (or (:size as) (bad o)))] (put! o (update a 3 + i) 1 0)) (give! a))
                                               "flat.copy" (let [[_ kd l off] b spec (when (= :static kd) (nth (:spec *unit*) l))]
@@ -845,7 +874,7 @@
       (cond
         (>= i size) (flush run out)
         (get addrs i) (let [[_ kd l off] (get addrs i)
-                            sym (if (= :fn kd) (callee-sym l) ((:static-name *unit*) l)) off (+ (long off) (if (mutant? "data-skew") 8 0))]
+                            sym (case kd :fn (callee-sym l) :label (label-sym (first l) (code-label (if (mutant? "label-first") 16 (second l)))) ((:static-name *unit*) l)) off (+ (long off) (if (mutant? "data-skew") 8 0))]
                         (recur (+ i P) [] (conj (flush run out) (list (if (= 4 P) 'asm/long 'asm/quad) (cond (zero? off) sym (neg? off) (list '- sym (- off)) :else (list '+ sym off))))))
         :else (recur (inc i) (conj run (get bytes i 0)) out)))))
 
@@ -980,7 +1009,7 @@
           odefs (into {} (for [c (:objs fr)] [(:k c) c]))
           static-key (fn [l] (let [s (nth sts l)] (when (= :obj (first s)) (second s))))
           static-name (fn [l] (let [s (nth sts l)]
-                                (case (first s) :obj (symbol (key-name (second s))) :str (symbol (str ".LC" l)) :n (symbol (str (nth s 4)))
+                                (case (first s) :obj (symbol (key-name (second s))) :str (symbol (if (mutant? "leftover") (str "LC" (+ (long l) (long @built))) (str ".LC" l))) :n (symbol (str (nth s 4)))
                                       (refuse "flat.global" nil "a static of the kind " (first s)))))
           ;; the definition a reference names: [:fn KEY], [:obj KEY], [:static N], nil when another object has it
           target (fn [[kd i]] (if (= :f kd)
@@ -1006,7 +1035,7 @@
               raised (fn [text] (bind-holes (cmd-op text) (:convs fr)))
               passed (fn [op] (if (empty? (:passes *opts*)) op
                                 (let [m (:mutant *opts*) ; (a pass's own planted fault among them)
-                                      fs (:forms (first (binding [p/*mutant* (when (contains? p/mutants m) m)] (p/run-passes {:header {:next-id 1000000} :forms [op]} (:passes *opts*)))))]
+                                      fs (:forms (binding [p/*mutant* (when (contains? p/mutants m) m)] (p/passed {:header {:next-id 1000000} :forms [op]} (:passes *opts*))))]
                                   (when-not (= 1 (count fs)) (refuse "core.code" nil "the passes left " (count fs) " commands"))
                                   (first fs))))
               ;; --place: the unit's static functions that one call names, the always_inline and the small ones, put in the place of their calls (the passes' inline). One whose code C or the
@@ -1049,6 +1078,8 @@
                                     (recur (into (pop todo) (keep #(fdefs (first (nth fns %)))) is) (conj seen (:k c)) (reduce (fn [n i] (update n i (fnil inc 0))) n is))))
                                 n))))
               count-of (fn [op] (count (n/walk-ops (:regions (k/op-opts op)))))
+              ;; the labels whose address the initializers of a function's static objects take: such a function stands apart, as gcc's does, for in another its labels were others
+              data-labels (memoize (fn [kk] (vec (mapcat (fn [[kd text]] (when (and (= :i kd) (str/includes? (str text) "labaddr")) (labels-of (n/walk-ops (:regions (k/op-opts (raised text))))))) (:ev (:item (fdefs kk)))))))
               small (atom {}) busy (atom #{}) once (atom #{})
               calls-of (fn [op] (frequencies (for [o (n/walk-ops (:regions (k/op-opts op))) :when (= 'core.call (k/op-name o)) :let [f (:fn (:attrs (k/op-opts o)))] :when f] (lng f))))
               ;; one unit of several functions' operations: each number once, no word of what an operation was made from
@@ -1066,7 +1097,7 @@
               known (atom {})
               raised-of (fn [kk text] (let [op (raised text)]
                                         (if-let [m (not-empty (@known kk))]
-                                          (first (:forms (first (binding [p/*known* m p/*mutant* (#{"known-other"} (:mutant *opts*))] (p/run-passes {:header {:next-id 900000} :forms [op]} ["known-params"])))))
+                                          (first (:forms (binding [p/*known* m p/*mutant* (#{"known-other"} (:mutant *opts*))] (p/passed {:header {:next-id 900000} :forms [op]} ["known-params"]))))
                                           op)))
               ;; what C's own words ask to stand in its caller: --place-always takes these alone, whatever their size
               always? (fn [g] (let [as (said-of g)] (or (contains? as "always_inline") (contains? as "__always_inline__"))))
@@ -1076,7 +1107,7 @@
                          (if-not (:known-calls *opts*) op
                            (loop [op op]
                              (let [n (fn [o] (reduce + 0 (vals (calls-of o))))
-                                   o (first (:forms (first (binding [p/*answers* (fn [i] (@constant (first (nth fns i))))] (p/run-passes {:header {:next-id 9000000} :forms (numbered [op])} ["answer-calls"])))))]
+                                   o (first (:forms (binding [p/*answers* (fn [i] (@constant (first (nth fns i))))] (p/passed {:header {:next-id 9000000} :forms (numbered [op])} ["answer-calls"]))))]
                                (if (= (n o) (n op)) op (recur (passed (first (numbered [o])))))))))
               called (fn [kk op] (for [i (keys (calls-of op)) :let [g (first (nth fns i))] :when (and (vector? g) (not= :asm (first g)) (not= g kk) (fdefs g) (not (apart? kk g)) (not (counts? g)) (or (= true (:place *opts*)) (and (:place *opts*) (or (mutant? "place-inline") (always? g)))))] g))
               placed (fn placed [kk op]
@@ -1085,7 +1116,7 @@
                                                (when-not (@busy g)
                                                  (when-not (contains? @small g)
                                                    (swap! small assoc g
-                                                          (try (let [c (fdefs g) t ((if (mutant? "known-placed") (partial raised-of g) raised) (or (:text (:item c)) (refuse "core.code" nil "no code: refused, which is said where its own turn comes"))) id (lng (:fn (:attrs (k/op-opts t)))) one (or (= 1 (@uses id)) (and (not (mutant? "place-always")) (always? g))) whole (and (= :always (:place *opts*)) (always? g) (not (mutant? "place-size")) (not (mutant? "place-always")))]
+                                                          (try (let [c (fdefs g) _ (when (and (seq (data-labels g)) (not (mutant? "label-placed"))) (refuse "core.code" nil "a label's address in an object of its own")) t ((if (mutant? "known-placed") (partial raised-of g) raised) (or (:text (:item c)) (refuse "core.code" nil "no code: refused, which is said where its own turn comes"))) id (lng (:fn (:attrs (k/op-opts t)))) one (or (= 1 (@uses id)) (and (not (mutant? "place-always")) (always? g))) whole (and (= :always (:place *opts*)) (always? g) (not (mutant? "place-size")) (not (mutant? "place-always")))]
                                                                  (when (and (not (:alias c)) (not (:ex (:item c))) (= 'core.code (k/op-name t)) (or whole (< (long (count-of t)) (if one 4000 200))))
                                                                    (swap! busy conj g)
                                                                    (let [o (try (placed g t) (finally (swap! busy disj g)))]
@@ -1098,8 +1129,8 @@
                            (answered (passed (if (empty? gs) op
                                      (let [at (atom {})
                                            u (binding [p/*once* @once p/*framed* at p/*one-place* (boolean (:small-frames *opts*)) p/*mutant* (#{"once-frame" "keep-zeros" "once-cases"} (:mutant *opts*))]
-                                               (p/run-passes {:header {:next-id 3000000} :forms (numbered (into [op] gs))} ["inline-untraced"]))
-                                           o (first (numbered (take 1 (:forms (first u))))) attrs (fn [x] (:attrs (k/op-opts x))) before (calls-of op) after (calls-of o)
+                                               (p/passed {:header {:next-id 3000000} :forms (numbered (into [op] gs))} ["inline-untraced"]))
+                                           o (first (numbered (take 1 (:forms u)))) attrs (fn [x] (:attrs (k/op-opts x))) before (calls-of op) after (calls-of o)
                                            in (filter (fn [g] (some #(and (= g (first (nth fns (key %)))) (< (long (get after (key %) 0)) (long (val %)))) before)) (called kk op))]
                                        (when-not (mutant? "place-statics") (swap! within assoc kk (into (set in) (mapcat @within) in)))
                                        ;; what declarations write of its memory, and of that of the functions now in it (frame-words)
@@ -1116,7 +1147,8 @@
               ;; a literal whose bytes an initializer has copied, and whose address nothing holds, is no object of the unit's
               copied? (fn [[kd i]] (and (= :s kd) (contains? (:copied (meta @im)) i) (not (mutant? "literal-kept"))
                                         (not-any? (fn [[_ m]] (some (fn [[_ v]] (and (= :static (second v)) (= i (nth v 2)))) (:addrs m))) @im)))
-              inits! (fn [it] (vec (mapcat (fn [[kd text]] (when (= :i kd) (init! text))) (:ev it))))
+              inits-of (fn [nm it] (binding [*owner* nm] (vec (mapcat (fn [[kd text]] (when (= :i kd) (init! text))) (:ev it)))))
+              inits! (fn [kk] (inits-of (key-name kk) (:item (fdefs kk))))
               alias-of (fn [c]
                          (let [to (:k (:te c))]
                            (when-not (contains? (if (:fn c) fdefs odefs) to) (when-not (:alias (fdefs to)) (refuse "unit" nil "an alias of " (:alias c) ", which the unit defines not in C")))
@@ -1137,7 +1169,7 @@
                                                      (catch arbace.lang.ExceptionInfo _ nil)))]
                                         (swap! constants assoc g v) v)))))
               ;; {FUNCTION #{ARGUMENTS}} of the calls an operation has, and whether what is known of a function is what these hand it
-              told-by (fn [op] (let [mine (atom {})] (binding [p/*told* mine] (p/run-passes {:header {:next-id 9000000} :forms [op]} ["tell-calls"])) @mine))
+              told-by (fn [op] (let [mine (atom {})] (binding [p/*told* mine] (p/passed {:header {:next-id 9000000} :forms [op]} ["tell-calls"])) @mine))
               agrees? (fn [m as] (every? (fn [a] (and (not= :marked a) (every? (fn [[j v]] (= v (nth a j nil))) m))) (if (mutant? "known-one") (take 1 as) as)))
               ;; the unit gone through before it is made, till no call tells more: what a round finds is so whenever the program runs, for every call the round before left
               ready (atom {}) ; {KEY the function as the last round left it}, for make
@@ -1189,11 +1221,11 @@
                            (:ex it) (refuse "unit" nil (str/join ": " (map str (rest (:ex it)))))
                            (= :fn kd) (let [op (settled (held-to! kk (if (@alone? kk) (passed (raised-of kk (:text it))) (or (@ready kk) (placed kk (raised-of kk (:text it)))))))]
                                         (when-not (= 'core.code (k/op-name op)) (refuse "unit.function" nil "no code"))
-                                        (let [more (concat (inits! it) (when-not (@alone? kk) (mapcat (fn [g] (inits! (:item (fdefs g)))) (@within kk))))]
-                                          (merge (binding [*harden* (hardened kk)] (emit-function (key-name kk) op (second (:sig c)) natives)) {:c c :refs (asm-refs (concat (refs op) more)) :stored more})))
+                                        (let [more (concat (inits! kk) (when-not (@alone? kk) (mapcat inits! (@within kk))))]
+                                          (merge (binding [*harden* (hardened kk) *taken* (atom (set (map code-label (data-labels kk))))] (emit-function (key-name kk) op (second (:sig c)) natives)) {:c c :refs (asm-refs (concat (refs op) more)) :stored more})))
                            (or (:tls c) (= :tls (:ro c))) (refuse "unit.object" nil "a thread-local object")
                            (:ex c) (refuse "unit.object" nil (pr-str (:ex c)))
-                           :else {:c c :refs (when it (concat (inits! it) (init! (:text it))))}))))
+                           :else {:c c :refs (when it (concat (inits-of nil it) (init! (:text it))))}))))
               ;; what the unit keeps, and what that reaches, each made once
               _ (when (:known-calls *opts*) (known!))
               [done order]
@@ -1316,7 +1348,7 @@
    [#"-fcf-protection(=.*)?" #"-fcf-protection(?!=(none|return)$).*"] ; no endbr64 begins a function
    [#"-fpatchable-function-entry=.*" #"-fpatchable-function-entry=(?!0(,0)?$).*"]
    [#"-mindirect-branch=.*" #"-mindirect-branch=(?!keep$).*"] [#"-mfunction-return=.*" #"-mfunction-return=(?!keep$).*"] [#"-mharden-sls=.*" #"-mharden-sls=(?!none$).*"]
-   [#"-f(no-)?stack-protector(-.*)?" #"-fstack-protector.*"] [#"-f(no-)?stack-check(=.*)?" #"-fstack-check(?!=no$).*"] [#"-f(no-)?split-stack" #"-fsplit-stack"] [#"-f(no-)?stack-limit.*" #"-fstack-limit.*"]
+   [#"-f(no-)?stack-protector(-.*)?" #"-fstack-protector.*"] [#"-f(no-)?stack-check(=.*)?" #"-fstack-check(?!=no$).*"] [#"-f(no-)?stack-clash-protection" #"-fstack-clash-protection"] [#"-f(no-)?split-stack" #"-fsplit-stack"] [#"-f(no-)?stack-limit.*" #"-fstack-limit.*"]
    [#"-fzero-call-used-regs=.*" #"-fzero-call-used-regs=(?!skip$).*"] [#"-fstrub=.*" #"-fstrub=(?!disable$).*"]
    ;; (.eh_frame, whose reader finds the way out of a function by it, where the machine's part can't write one; without the option nobody is told that there is none)
    [#"-f(no-)?asynchronous-unwind-tables" #"-fasynchronous-unwind-tables"] [#"-f(no-)?unwind-tables" #"-funwind-tables"]
@@ -1362,6 +1394,7 @@
         t (if other {:status :option :message (str "the option " other ": it asks other code of a compiler than this back end makes")}
             (binding [run/*zero-init* true] (read-unit h out id f opts)))]
     (binding [*planted* (atom false) *opts* (assoc *opts* :id id)]
+    (when (mutant? "leftover") (swap! built inc))
     (cond
       (not= :ok (:status t)) ["refused" "-" "-" "-" (str (name (:status t)) ": " (:message t))]
       (= :part hides) ["refused" "-" "-" "-" "unit: a pragma that hides the names after it"]
@@ -1394,9 +1427,20 @@
             (val-of "--regs") (assoc :regs (if (= "body" (val-of "--regs")) :loop (n/regs-of (val-of "--regs"))) :whole (= "body" (val-of "--regs")))
             (val-of "--mutant") (assoc :mutant (val-of "--mutant")))))
 
+(defn- handed
+  "ROW of each line that comes in, THREADS at once, each as it comes: a warm process that is handed units (LIST `-`). What it prints of one says that its object is there. The rows, in the order the lines came."
+  [threads row]
+  (let [in (java.io.BufferedReader. (java.io.InputStreamReader. System/in)) todo (java.util.concurrent.LinkedBlockingQueue.) done (java.util.concurrent.ConcurrentHashMap.)
+        work (bound-fn [] (loop [] (let [[i l] (.take todo)] (if l (do (.put done i (row l)) (recur)) (.put todo [nil nil])))))
+        ts (vec (for [_ (range threads)] (doto (Thread. ^Runnable work) .start)))
+        n (loop [i 0] (let [l (.readLine in)] (cond (nil? l) i (str/blank? l) (recur i) :else (do (.put todo [i l]) (recur (inc i))))))]
+    (.put todo [nil nil])
+    (doseq [^Thread t ts] (.join t))
+    (mapv #(.get done %) (range n))))
+
 (defn -main [& args]
   (let [[verb lst out & more] args root (System/getenv "root")]
-    (when-not (and (= "build" verb) lst out root) (println "native-obj: build LIST OUT [--frame-max N] [--skip-rax-setup] [--passes LIST] [--peep LIST] [--regs off|block|loop|body] [--threads N] [--whole-text] [--place|--place-always] [--known-calls] [--small-frames] [--mutant NAME]") (System/exit 2))
+    (when-not (and (= "build" verb) lst out root) (println "native-obj: build LIST|- OUT [--frame-max N] [--skip-rax-setup] [--passes LIST] [--peep LIST] [--regs off|block|loop|body] [--threads N] [--whole-text] [--place|--place-always] [--known-calls] [--small-frames] [--mutant NAME]") (System/exit 2))
     (.mkdirs (java.io.File. ^String out))
     (binding [p/*defs* (p/read-defs root)
               *opts* (with-options *opts* more)]
@@ -1417,13 +1461,13 @@
                         row (str/join "\t" (map clean (concat [id] (butlast r) [(- (System/currentTimeMillis) t0) (last r)])))]
                     (locking hosts (println (subs row 0 (min 1500 (count row)))) (flush))
                     row))
-            ls (vec (remove str/blank? (str/split-lines (slurp lst)))) threads (parse-long (or (second (drop-while #(not= % "--threads") more)) "1"))
+            ls (if (= lst "-") [] (vec (remove str/blank? (str/split-lines (slurp lst))))) threads (parse-long (or (second (drop-while #(not= % "--threads") more)) "1"))
             size (fn [i] (let [f (java.io.File. ^String (second (str/split (ls i) #"\t" -1)))] (- (.length f))))
             ;; (the largest texts first, so that no thread is left with one at the end)
             todo (java.util.concurrent.ConcurrentLinkedQueue. ^java.util.Collection (vec (if (= 1 threads) (range (count ls)) (sort-by size (range (count ls))))))
             done (java.util.concurrent.ConcurrentHashMap.) work (bound-fn [] (loop [] (when-let [i (.poll todo)] (.put done i (row (ls i))) (recur))))
-            _ (if (= 1 threads) (work) (doseq [^Thread t (vec (for [_ (range threads)] (doto (Thread. ^Runnable work) .start)))] (.join t)))
-            rows (mapv #(.get done %) (range (count ls)))]
+            _ (cond (= lst "-") nil (= 1 threads) (work) :else (doseq [^Thread t (vec (for [_ (range threads)] (doto (Thread. ^Runnable work) .start)))] (.join t)))
+            rows (if (= lst "-") (handed threads row) (mapv #(.get done %) (range (count ls))))]
         (spit (str out "/objects.tsv") (str (str/join "\n" rows) "\n"))
         (shutdown-agents)
         (System/exit (if (every? #(= "ok" (nth (str/split % #"\t") 1)) rows) 0 1))))))

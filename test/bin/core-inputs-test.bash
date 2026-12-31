@@ -83,6 +83,7 @@ check() { "$exe" "$w/check.ae" "$@"; }
 check "$here/test/gate/steps.edn" "$here" "$here/test/gate/core-inputs-exceptions.edn" > "$w/out" 2> "$w/err"; st=$?
 if [ $st = 0 ] && [ ! -s "$w/out" ]; then ok "every core step's drivers' literal test/ and tools/ paths lie under its inputs (or are excepted with a reason)"
 else bad "core steps whose driver reads a path they do not declare (status $st; STEP DRIVER PATH):"; sed 's/^/     /' "$w/out" "$w/err" | head -200; fi
+n=$(grep -c '{:name core-' "$here/test/gate/steps.edn"); [ "${n:-0}" -gt 0 ] || bad "test/gate/steps.edn has no step core-*: nothing is looked at"
 # every exception names a step of the table, or :all, and gives its reason
 "$exe" -e "(let [t (read-string (slurp \"$here/test/gate/steps.edn\")) ns (set (map :name (:steps t))) e (read-string (slurp \"$here/test/gate/core-inputs-exceptions.edn\"))]
   (doseq [[k m] e [p why] m :when (or (not (or (= k :all) (ns k))) (not (string? why)) (< (count why) 10))] (println k p)))" > "$w/exc" 2>&1

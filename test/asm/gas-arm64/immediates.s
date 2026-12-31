@@ -21,3 +21,14 @@
 1:	nop
 2:	ldr x5, [x0, #(2b - 1b) * 2]
 	.quad -1 >> 1
+	mov w5, #-0x100000000
+	mov w5, #0xffffffff
+	mov w5, #0xffffffff00000001
+	msr spsel, #1
+	isb #3
+	add x1, x1, #:tprel_hi12:elsewhere
+	movk x0, #:prel_g1_nc:elsewhere
+	movk x0, #:abs_g1:elsewhere
+	movz x0, #:tprel_g1:elsewhere
+	movn w0, #:dtprel_g0:elsewhere
+	movz x0, #:gottprel_g1:elsewhere

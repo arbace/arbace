@@ -11,6 +11,7 @@
 #                                                  `/* c2r-gcc-object: FILE */`, SPEC.md §15.55: gcc's object and its sums made again are the recorded FILE and FILE.sums. Two lines say of a
 #                                                  record that is no object of the fixture's own text: `/* c2r-gcc-made-of: A/B */`, B in the place of A; `/* c2r-gcc-sums-as-if */`, the sums
 #                                                  say this text's all the same. ARBACE_C2R_RECORD=1: the records written)
+#                                                  One with a line `/* c2r-gcc-hosted */` is compiled without -ffreestanding, behind which Alpine's gcc puts a -fno-stack-protector of its own.
 #   Both hold the directory to test/core/kernel/a64-fixtures.tsv first, `ID WORDS` a line, what is asked of each fixture: a fixture, harness, output or object that is gone, or that no line has, is a fault by its name.
 
 # c2r_a64_fixtures D: the directory D's fixtures a64-ID.c and their records are those of D/a64-fixtures.tsv, both ways; else a line for each that isn't, status 1. WORDS: `run` with a harness and
@@ -34,6 +35,7 @@ c2r_a64_fixtures() {
 c2r_a64_ids() {
   local d=$1 i; shift
   [ $# -gt 0 ] || { awk -F'\t' '!/^#/ && NF { print $1; n++ } END { exit !n }' "$d/a64-fixtures.tsv" || { echo "core-kernel c2r-objects-a64: no fixture in the list" >&2; return 1; }; return 0; }
+  # (a here-string, no pipe: under pipefail grep -q's early exit could kill cut, and a fixture of the list was "no fixture", some twice in a thousand)
   for i in "$@"; do grep -qxF -e "$i" <<< "$(cut -f1 "$d/a64-fixtures.tsv")" || [ "${C2R_LISTS_FAULT:-}" = ids ] || { echo "core-kernel c2r-objects-a64: no fixture $i" >&2; return 1; }; printf '%s\n' "$i"; done
 }
 
@@ -42,7 +44,9 @@ c2r_a64_planned() {
   [ "${C2R_LISTS_FAULT:-}" != plans ] || return 0
   [[ $1 =~ :\ ([0-9]+)\ of\ ([0-9]+)\ statements ]] && [ "${BASH_REMATCH[1]}" = "${BASH_REMATCH[2]}" ] && [ "${BASH_REMATCH[1]}" != 0 ]
 }
-c2r_a64_compile() { "$ARBACE_GCC" -std=gnu11 -ffreestanding -mgeneral-regs-only -fno-pie -O2 -w "$@"; }
+# c2r_a64_freestanding ARGS: -ffreestanding, nothing where a C file among ARGS is a fixture with the line c2r-gcc-hosted
+c2r_a64_freestanding() { local a; for a in "$@"; do [[ $a != *.c ]] || ! grep -qxF '/* c2r-gcc-hosted */' "$a" || return 0; done; echo -ffreestanding; }
+c2r_a64_compile() { "$ARBACE_GCC" -std=gnu11 $(c2r_a64_freestanding "$@") -mgeneral-regs-only -fno-pie -O2 -w "$@"; }
 
 # c2r_a64_blocks S APART: the asm statements' text in gcc's assembly S, a line each with its function, registers numbered as they first appear in it
 c2r_a64_blocks() {
@@ -88,7 +92,7 @@ c2r_a64_object() {
 }
 
 run_c2r_objects_a64() {
-  local gcc= ids i d=$root/test/core/kernel out=$work/c2r-a64 rc=0 st w f faults
+  local gcc= m ids i d=$root/test/core/kernel out=$work/c2r-a64 rc=0 st w f faults
   [ "${1:-}" != --gcc ] || { gcc=1; shift; }
   c2r_a64_fixtures "$d" || rc=1
   w=$(c2r_a64_ids "$d" "$@") || return 2
@@ -99,7 +103,17 @@ run_c2r_objects_a64() {
     rm -rf "${out:?}"; mkdir -p "$out"
     (unset C2R_FAULT C2R_ASM C2R_ASSERTS_ONCE C2R_LEAVE C2R_OWN_PART C2R_REFS C2R_WHOLE CI_FAULT CGO_FAULT
       GOMEMLIMIT=${GOMEMLIMIT:-6GiB} arbace_tool -p "$root/test" -m core.kernel.a64-texts "$root" "$out" "${ids[@]}") 2>&1 | { grep -v '^Reflection warning\|recur arg\|^Auto-boxing' || true; }
-    st=${PIPESTATUS[0]}; [ "$st" = 0 ] && [ $rc = 0 ]; return
+    st=${PIPESTATUS[0]}
+    # (SPEC §15.55, from outside c2r: the calls that the texts have and gcc's objects don't are those of the tables, and under each fault unnamed-.. they aren't)
+    . "$root/bin/lib/core/c2r-objects"
+    for i in "${ids[@]}"; do
+      f=$(sed -n 's|^/\* c2r-gcc-object: \(.*\) \*/$|\1|p' "$d/a64-$i.c"); [ -n "$f" ] && [ -f "$out/base/$i.rs" ] || continue
+      if w=$(c2r_unnamed_agrees "$out/base" "$i" "$d/a64-$i.c" "$d/$f"); then echo "   ok   $i: the calls in the text that gcc's object names nowhere, counted from outside"; else echo "   FAIL $i: $w"; rc=1; continue; fi
+      for m in $(sed -n 's|^/\* c2r-mutant: \(unnamed-.*\) \*/$|\1|p' "$d/a64-$i.c"); do
+        if w=$(c2r_unnamed_agrees "$out/$m" "$i" "$d/a64-$i.c" "$d/$f"); then echo "   FAIL $i, mutant $m: the table agrees with the text"; rc=1; else echo "   ok   $i, mutant $m: ${w%%$'\n'*}"; fi
+      done
+    done
+    [ "$st" = 0 ] && [ $rc = 0 ]; return
   fi
   [ "$(uname -m)" = aarch64 ] || { echo "core-kernel c2r-objects-a64 --gcc: an arm64 host's" >&2; return 2; }
   if [ -z "${ARBACE_GCC:-}" ]; then . "$root/bin/lib/repr-c/gcc-pin.bash"; gcc_pin_env; fi

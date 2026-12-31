@@ -60,4 +60,7 @@ else echo "BAD: pp-asm-test: $(tail -1 "$w/pp-asm.out")"; bad=1; fi
 # a line directive between C's tokens is no part of ci's tree (kspeed-1226)
 if (ulimit -v 8388608; arbace_tool -p "$root/test" -m repr.c.line-place-test "$root" "$w/line-place") > "$w/line-place.out" 2>&1; then echo "ok:  $(tail -1 "$w/line-place.out")"
 else echo "BAD: line-place-test: $(tail -1 "$w/line-place.out")"; bad=1; fi
+# the main file's tokens, scanned once for the preprocessor and the converter (reader-speed-1230)
+if (ulimit -v 8388608; arbace_tool -p "$root/test" -m repr.c.main-tokens-test "$root" "$w/main-tokens") > "$w/main-tokens.out" 2>&1; then echo "ok:  $(tail -1 "$w/main-tokens.out")"
+else echo "BAD: main-tokens-test: $(tail -1 "$w/main-tokens.out")"; bad=1; fi
 [ "$bad" = 0 ] && echo "float-huge-read: ok" || { echo "float-huge-read: bad"; exit 1; }

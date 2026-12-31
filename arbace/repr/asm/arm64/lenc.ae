@@ -11,6 +11,7 @@
   instruction with its fixed registers and immediates; a tied operand takes the value of the one it is tied to. The features an
   instruction or a system register requires are checked when the caller binds `*features*` (a test's -mattr/-mcpu, ARS26)."
   (:require [arbace.repr.asm.arm64.enc :as enc]
+            [arbace.repr.asm.arm64.sve :as sve]
             [arbace.datafile :as df]
             [arbace.string :as str]))
 
@@ -261,11 +262,12 @@
     (let [{:keys [insns aliases]} @table
           ins (for [[n m] (sort-by key insns) :when (:enc m)
                     :let [[mn items] (template (:asm m))]]
-                {:insn n :mn mn :tpl items :preds (:preds m)})
+                {:insn n :mn mn :asm (variant (:asm m) 0) :tpl items :preds (:preds m)})
           als (for [a aliases :when (and (:enc (insns (:result a))) (contains? #{nil ""} (:variant a)))
                     :let [[mn items] (template (:asm a))
                           m (insns (:result a))
-                          tied (ties m)
+                          ;; a tied operand has no entry in the alias's result, unless the result names every operand (`sqdecb x0, w0`)
+                          tied (if (= (count (:args a)) (count (op-types m))) {} (ties m))
                           names (remove tied (map first (op-types m)))
                           fixed (into {} (keep (fn [[nm [k v an]]]
                                                  (case k
@@ -275,7 +277,7 @@
                                                    :dag [nm [:dag (mapv first (rest v))]]
                                                    nil))
                                                (map vector names (:args a))))]]
-                {:insn (:result a) :mn mn :tpl items :fixed fixed :preds (vec (distinct (concat (:preds a) (:preds m))))
+                {:insn (:result a) :mn mn :asm (variant (:asm a) 0) :tpl items :fixed fixed :preds (vec (distinct (concat (:preds a) (:preds m))))
                  :alias? true :priority (:priority a)
                  ;; the alias's operand names in its text, each the result instruction's operands it stands for, and its types
                  :rename (reduce (fn [m [nm [k v an]]] (if (and (= k :op) an) (update m an (fnil conj []) nm) m))
@@ -632,9 +634,9 @@
     identity
     (or (when-let [[_ n] (re-matches #"getVecShiftR(\d+)OpValue" em)] (shift-r (Long/parseLong n)))
         (when-let [[_ n] (re-matches #"getVecShiftL(\d+)OpValue" em)] (shift-l (Long/parseLong n)))
+        (sve/encoder em)
         (case em
           "getFixedPointScaleOpValue" (fn [v] (- 64 v))
-          "getSVEIncDecImm" (fn [v] (dec v))
           identity))))
 
 (defn- operand-values
@@ -806,10 +808,81 @@
                 (refuse :operands (str "specified " (str/lower-case label) " op does not use a register")))
               {:word (sys-word (if gicr? 0xd5280000 0xd5080000) e (or rt 31)) :fixups [] :row (if gicr? "SYSLxt" "SYSxt")})))))))
 
+(def ^:private sve-rows
+  "A mnemonic's matchables as arbace.repr.asm.arm64.sve matches them, in the matcher's order."
+  (memoize (fn [^String mn]
+             (let [{:keys [insns aliases]} @table]
+               (sve/compile-rows @table (for [mt (get @matchables mn) :let [m (insns (:insn mt)) tys (into {} (op-types m))]]
+                                          (assoc mt :tys (or (:types mt) tys)
+                                                 ;; an alias's operands by their names in its own text
+                                                 :ties (if (:alias? mt)
+                                                         (let [own (into {} (for [[k ns] (:rename mt) n ns] [n k]))]
+                                                           (into {} (for [[a b] (ties m) :let [x (own a) y (own b)] :when (and x y (not= x y))] [x y])))
+                                                         (ties m)))))))))
+
+(def ^:private word-parsers
+  "The custom parsers that look a bare word up before they read a symbol, each with the table's system operands it looks in."
+  {"tryParseSVEPattern" :svepredpat "tryParseSVEVecLenSpecifier" :sveveclen "tryParsePrefetch<true>" :sveprfm})
+
+(def ^:private sve-words
+  "The words an instruction of mnemonic MN has for an operand (`ptrue`'s vl1, `whilelt`'s vlx2, `prfb`'s pldl1keep), a set."
+  (memoize (fn [mn]
+             (set (for [kind (distinct (for [r (sve-rows mn) [k c] (:row r) :when (= k :op) :let [w (word-parsers (:parser c))] :when w] w))
+                        [n] (get-in @table [:sysops kind])]
+                    n)))))
+
+(def ^:private base-words
+  "The places of an instruction of the base where a word is looked up and no symbol read, by mnemonic: {INDEX TEST}, TEST of the word:
+  a condition, a system register, a PSTATE field, a CN, a keyword (parseKeywordOperand), the operation of IC, DC, AT, TLBI and their kin are
+  words whatever they say (a number is none of them); a barrier's option and a prefetch's operation, where a number stands too, by the
+  names of the table (tryParseBarrierOperand, tryParseBarriernXSOperand, tryParsePrefetch, tryParseRPRFMOperand)."
+  (memoize (fn [^String mn]
+             (let [{:keys [insns operands classes sysops]} @table any (constantly true)
+                   names (fn [& ks] (set (for [k ks [n] (k sysops)] (str/lower-case n))))]
+               (cond
+                 (or (sys-kinds mn) (re-matches #"cfp|dvp|cosp|cpp" mn)) {(if (= mn "gicr") 1 0) any}
+                 ;; ISB's one name
+                 (= mn "isb") {0 #{"sy"}}
+                 :else
+                 (into {} (for [mt (candidates mn) :let [tys (or (:types mt) (into {} (op-types (insns (:insn mt)))))]
+                                [i [k x]] (map-indexed vector (:tpl mt))
+                                :let [w (case k
+                                          :sym any
+                                          :op (case (str (:name (classes (:class (operands (tys x))))))
+                                                ("CondCode" "MRSSystemRegister" "MSRSystemRegister" "SystemPStateFieldWithImm0_15"
+                                                 "SystemPStateFieldWithImm0_1" "SVCR" "SysCR" "TIndexHint") any
+                                                ("Barrier" "BarriernXS") (names :db :dbnxs)
+                                                "Prefetch" (names :prfm)
+                                                "RangePrefetch" (names :rprfm)
+                                                nil)
+                                          nil)]
+                                :when w]
+                            [i w])))))))
+
+(defn operand-word?
+  "Whether the bare operand S, the I-th of the instruction MN, is a word of its own there: it is one though a symbol of the file has
+  that name."
+  [mn i s]
+  (let [mn (str/lower-case (str mn)) s (str/lower-case (str s))]
+    (boolean (or (contains? (sve-words mn) s) (when-let [w (get (base-words mn) i)] (w s))))))
+
 (defn- requires-message
   "Match_MissingFeature's message: `instruction requires:` and each missing predicate's name, in the predicates' order."
   [miss]
   (str "instruction requires:" (apply str (for [p (sort miss)] (str " " (or (:name ((:preds @table) p)) p))))))
+
+(defn- sve-encode-ops
+  "`llvm-encode-ops` of an instruction of SVE or SME."
+  [^String mn ops]
+  (let [insns (:insns @table)]
+    (sve/match-insn @table mn ops (sve-rows mn)
+                    (fn [mt] (preds-hold? (:preds mt)))
+                    ;; the matchable missing the fewest features, a later one on a tie
+                    (fn [mts] (let [miss (reduce (fn [a b] (if (<= (count b) (count a)) b a)) (map #(missing-preds (:preds %)) mts))]
+                                (refuse :feature (str "feature: " mn " requires " (str/join ", " miss)) (requires-message miss))))
+                    (fn [mt vals] (let [m (insns (:insn mt))]
+                                    (assoc (or (assemble m (operand-values mt m vals)) (refuse :arg-kind (str "a field without a value: " (:insn mt)) nil))
+                                           :row (:insn mt)))))))
 
 (defn llvm-encode-ops
   "The word of (MNEMONIC OPS) by LLVM's records: {:word W :fixups [...] :row INSN}, or throws {:asm/refused CAUSE
@@ -817,6 +890,7 @@
   showMatchError's words)."
   [^String mn ops]
   (or (sys-alias mn ops)
+      (when (sve/scalable? mn ops (get @matchables mn)) (sve-encode-ops mn ops))
       (let [ops (twiddle mn ops)
             cs (candidates mn)
             insns (:insns @table)]
@@ -862,7 +936,7 @@
   :asm/message, LLVM's words, when LLVM's matcher gives them. Under *features*, an instruction Go's table encodes is refused
   when LLVM's matcher refuses it for a feature."
   [form]
-  (try (let [r (enc/encode form)]
+  (try (let [r (if (some sve/scalable-op? (rest form)) (llvm-encode-ops (str/lower-case (str (first form))) (rest form)) (enc/encode form))]
          (when *features*
            (let [x (llvm-candidates form)]
              ;; a feature LLVM's matcher misses, or (MRS, MSR) a system register the features or the access do not give

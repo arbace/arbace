@@ -15,6 +15,16 @@
 
 . "$root/bin/lib/core/judged.bash"
 
+# ocaml_record_text ROWS: the record --record writes, from the rows of a whole run
+ocaml_record_text() {
+  echo ';; CR11'"'"'s OCaml round trip (doc/core/SPEC.md §23; bin/core-kernel ocaml --record): the stdlib'"'"'s units, lib/testing and the'
+  echo ';; run corpus'"'"'s plain programs, each Lambda dump lowered into a unit, printed, read back, checked and lifted back to the'
+  echo ';; dump'"'"'s bytes; every refusal counted by its class. Generated: :pass the units equal, :refused CLASS -> count, :failing ids.'
+  awk -F'\t' '{ n++; v[$2]++; if ($2 == "refused") c[$3]++; if ($2 == "fail") f = f "\n  \"" $1 "\"" }
+    END { printf "{:units %d :pass %d :fail %d :refused {", n, v["pass"], v["fail"]; s = ""
+          for (k in c) { printf "%s:%s %d", s, k, c[k]; s = " " }; printf "}\n :failing [%s]}\n", f }' "$1"
+}
+
 run_ocaml() {
   local which=both step=1 record= w oi top tests exe n=0 id kind flags incs args env base u d st
   while [ $# -gt 0 ]; do
@@ -66,19 +76,14 @@ run_ocaml() {
   [ -s "$w/nodump.tsv" ] && echo "   refused no-dump: $(wc -l < "$w/nodump.tsv") (the typer gave no Lambda: no unit exists)"
   if [ -n "$record" ] && ! round_trip_whole ocaml "$w/rows.tsv" "$w/listed.tsv"; then echo "core.kernel ocaml: nothing recorded: a fault is no record"; return 1
   elif [ -n "$record" ]; then
-    { echo ';; CR11'"'"'s OCaml round trip (doc/core/SPEC.md §23; bin/core-kernel ocaml --record): the stdlib'"'"'s units, lib/testing and the'
-      echo ';; run corpus'"'"'s plain programs, each Lambda dump lowered into a unit, printed, read back, checked and lifted back to the'
-      echo ';; dump'"'"'s bytes; every refusal counted by its class. Generated: :pass the units equal, :refused CLASS -> count, :failing ids.'
-      awk -F'\t' '{ n++; v[$2]++; if ($2 == "refused") c[$3]++; if ($2 == "fail") f = f "\n  \"" $1 "\"" }
-        END { printf "{:units %d :pass %d :fail %d :refused {", n, v["pass"], v["fail"]; s = ""
-              for (k in c) { printf "%s:%s %d", s, k, c[k]; s = " " }; printf "}\n :failing [%s]}\n", f }' "$w/rows.tsv"
-    } > "$rec"
+    ocaml_record_text "$w/rows.tsv" > "$rec"
     echo "core.kernel ocaml: recorded test/core/kernel/ocaml-results.edn"
   elif [ -f "$rec" ]; then
     awk -F'\t' -v q="'" 'NR == FNR { if ($0 ~ /^  "/) { gsub(/[ "]/, ""); bad[$0] = 1 } next } $2 == "fail" && !($1 in bad) { print "   FAIL (not among the record" q "s failures) " $1; e = 1 } END { exit e }' "$rec" "$w/rows.tsv" || rc=1
   fi
   # what the judge's status does not say: a unit with no row, a crash of the lowering in a refusal's place, none passed
-  local whole=; [ -z "$record" ] && [ -f "$rec" ] && [ "$which$step" = both1 ] && whole=1
-  round_trip_whole ocaml "$w/rows.tsv" "$w/listed.tsv" ${whole:+"$rec"} || rc=1
+  local whole= keep=; [ -z "$record" ] && [ "$which$step" = both1 ] && { if [ -f "$rec" ]; then whole=1; else keep=1; fi; }
+  if ! round_trip_whole ocaml "$w/rows.tsv" "$w/listed.tsv" ${whole:+"$rec"}; then rc=1
+  elif [ -n "$keep" ]; then ocaml_record_text "$w/rows.tsv" > "$w/ocaml-results.edn"; record_kept "core.kernel ocaml" "$rec" "$w/ocaml-results.edn" || rc=1; fi
   return $rc
 }

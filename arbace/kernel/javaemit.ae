@@ -405,12 +405,12 @@
 
 (defn- adapted
   "The value and the interface's descriptor when scf.if o, whose test is the operation test, is a Clojure fn's conversion to a
-  functional interface (§24.21: an object of it as it is, an IFn adapted by the host's adaptFn, else cast), or nil."
+  functional interface (§24.21: an object of it as it is, an IFn adapted by Evaluator.fiAdapt, else cast), or nil."
   [test {[a b] :rg :as o}]
-  (let [[is? inner y] (:ops b) [h k ad] (:ops (first (:rg inner))) v (first (:in test))]
+  (let [[is? inner y] (:ops b) [k ad] (:ops (first (:rg inner))) v (first (:in test))]
     (when (and (= 'scf.if (:op o)) (= 'obj.is (:op test)) (= [(:r test)] (:in o)) (= [v] (:in (first (:ops a))))
                (= 'obj.is (:op is?)) (= [v] (:in is?)) (= "arbace.lang.IFn" (:class (:at is?))) (= 'scf.if (:op inner)) (= [(:r inner)] (:in y))
-               (= "arbace.lang.Compiler$CF$Host/adaptFn" (:member (:at ad))) (= [(:r h) (:r k) v] (:in ad)))
+               (= "arbace.lang.Compiler$Evaluator/fiAdapt" (:member (:at ad))) (= [(:r k) v] (:in ad)))
       [v (cname->desc (:class (:at test)))])))
 
 (defn- catch-type [classes] (reduce env/lub (map t/internal->desc classes)))
@@ -523,6 +523,9 @@
   nil)
 
 (def ^:dynamic *regions* "The unit's regions, {[CLASS KEY] REGION}: a serializable lambda's implementation is one." nil)
+
+(def ^:private ^:dynamic *checked*
+  "The operands null-checked in the region being emitted, the last first: [[V VALUE-BEFORE] ...] (a volatile; run!*)." nil)
 
 (defn- val-of [v] (or (get @(:vals *e*) v) (refuse :value "no value " v)))
 (defn- set-val! [v x] (swap! (:vals *e*) assoc v x) nil)
@@ -868,11 +871,12 @@
                           :ctor {:desc "(Ljava/lang/String;Ljava/lang/Throwable;)V"}}))
         (refuse :host-call (:member at)))
       (= ow "arbace/lang/Compiler$CF$Host") (refuse :functional-adapter nm)
-      ;; the check of a synthetic null (CR9b-26 (a)): its operand, checked, from here on
+      ;; the check of a synthetic null (CR9b-26 (a)): its operand, checked, from here to the end of its region (run!*)
       (and (= "java.util.Objects/requireNonNull" (:member at)) (= desc "(Ljava/lang/Object;)Ljava/lang/Object;") (zero? (used r))
            (> (used (first in)) 1))
       (let [x (val-of (first in))]
         (when-not (ctl? "null-check")
+          (vswap! *checked* conj [(first in) x])
           (set-val! (first in) (temp! (c/expr {:op :null-checked :type (:t x) :expr (go (first in))}))))
         (set-val! r {:x nil :t "V"}))
       ;; a concatenation (own-builder?): each part converted where it is appended, one Concat at the end
@@ -1110,7 +1114,7 @@
   "Operations ops in order, the last one's value into ctx."
   [ops ctx]
   ;; an operation without a line has the last one's before it in its region, or the region's own operation's
-  (binding [c/*line* c/*line*]
+  (binding [c/*line* c/*line* *checked* (volatile! ())]
   (loop [ops (seq ops)]
     (when ops
       (when-let [l (when-not (ctl? "lines") (:line (first ops)))] (set! c/*line* l))
@@ -1187,7 +1191,10 @@
                    (re-matches #"java\.lang\.(Integer|Long|Short|Byte|Character|Boolean|Float|Double)/valueOf" (:member at)) (not= STR (subs (:desc at) 1 (min (count (:desc at)) 19))))
               nil
 
-              :else (do (simple-op! o) (recur more))))))))))
+              :else (do (simple-op! o) (recur more))))))))
+  ;; a check made here says nothing past the region: another arm, or what follows a loop or a lambda, has not run it, and its
+  ;; local is this block's
+  (when-not (ctl? "check-scope") (doseq [[v x] @*checked*] (set-val! v x)))))
 
 (defn- adapter
   "The adapter value of lambda l (its declaration) whose body is region b, its last arguments the interface's: J2G-SPEC §7.11."

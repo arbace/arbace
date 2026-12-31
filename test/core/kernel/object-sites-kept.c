@@ -1,9 +1,12 @@
 /* What an inline function gives, asked again where the number handed to it has another of its values (doc/core/SPEC.md §15.55): `whole (n)` is n for each value n may
    have, so no value makes the call. The mutant keeps the answer for the first value and gives it for the next. Judged against gcc's object with
-   object-sites-kept.main.c. Arbace's own, EPL-1.0. */
+   object-sites-kept.main.c.
+   `either` is left to C: gcc 15.2 has no number there either, but without its object c2r has to show that ("0 only where it is shown"), and does not for a number that two ways give. `least` and `asked` are printed. Arbace's own, EPL-1.0. */
+/* c2r-switch: C2R_LEAVE */
+/* c2r-refused: an assertion c2r cannot decide */
+/* c2r-left: either */
 /* c2r-no-undef: apart */
 /* c2r-mutant: sites-kept */
-/* c2r-mutant-refused: an assertion c2r cannot decide */
 typedef unsigned long size;
 void apart(void) __attribute__((__error__("not the same")));
 int ask(void);

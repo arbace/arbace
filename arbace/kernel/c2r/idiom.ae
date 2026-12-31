@@ -198,6 +198,9 @@
                               "core/ptr/write_unaligned" "core/ptr/swap" "core/ptr/replace" "core/ptr/drop_in_place"
                               "core/mem/transmute" "core/mem/zeroed" "core/hint/unreachable_unchecked"})
 
+(defn- cstr-t? "&CStr, a C string literal's type (`c\"..\"`) and that of a name declared so." [t]
+  (boolean (and (seq? t) (= '& (first t)) (symbol? (last t)) (= "CStr" (name (last t))) (not (fault? :cstr-untyped)))))
+
 (defn- method-head "A method call's name (.m, or a turbofish's (:turbofish .m T)), or nil." [h]
   (let [h (if (and (seq? h) (= :turbofish (first h))) (second h) h)]
     (when (and (symbol? h) (nil? (namespace h)))
@@ -391,6 +394,8 @@
         ;; atoms
         (= :lit h) (when (= 3 (count x)) (nth x 2))
         (contains? '#{:bytes :tt :builtin :rust} h) nil
+        ;; a C string literal, no call of :cstr (small-c-1230)
+        (and (contains? #{:cstr :raw-cstr} h) (not (fault? :cstr-call))) '(& core.ffi/CStr)
         (= 'quote h) nil
         (= :paren h) (ex ctx (second x))
         ;; blocks and control
@@ -509,6 +514,8 @@
                 (unsafe-op! ctx :method)
                 (and (contains? unsafe-methods m) (not (fault? :next-arg-unknown))) (unsafe-op! ctx :method)
                 (and (prim-t? rt) (unchecked-method? m)) (unsafe-op! ctx :method)
+                ;; CStr::as_ptr, a safe fn whose result is `*const c_char` (library/core/src/ffi/c_str.rs)
+                (and (cstr-t? rt) (= 'as_ptr m)) nil
                 (or (contains? safe-methods m) (and (prim-t? rt) (not (fault? :method-unknown)))) nil
                 ;; a method of the file's own impl (rustc 1.99.1: q2_own_struct_method's block unnecessary)
                 (and own (not (raw-t? rt)) (not (fault? :impl-unknown))) (when (:unsafe own) (unsafe-op! ctx :method))
@@ -518,6 +525,7 @@
                          (and (raw-t? rt) (contains? raw-same-methods m) (not (fault? :raw-add-untyped))) rt
                          (contains? '#{read read_unaligned read_volatile} m) (pointee rt)
                          (contains? '#{write write_unaligned write_volatile} m) '()
+                         (and (cstr-t? rt) (= 'as_ptr m)) '(*const core.ffi/c_char)
                          (and own (not (raw-t? rt)) (not (fault? :impl-unknown))) (:ret own)
                          :else nil)))
         (and (symbol? h) (str/ends-with? (name h) "!"))
@@ -703,7 +711,9 @@
    ;; the second read's (rv-k2-idiom-2, M1-M3: mA, mB, mC), each caught by a control or a row
    :worse-drop-unsafe-fns :two-path-ops-only :core-unsafe-none
    ;; the third read's (rv-k2-idiom-3): a fault each control of the lists and the held errors catches (mU, mLAb, mP3-mP5)
-   :worse-add-untyped :lists-drop-bare :show-wrong-key :judge-extra-key :accept-reverted :held-any-class :now-ok-risen])
+   :worse-add-untyped :lists-drop-bare :show-wrong-key :judge-extra-key :accept-reverted :held-any-class :now-ok-risen
+   ;; small-c-1230: a C string's pointer untyped, its literal a call
+   :cstr-untyped :cstr-call])
 
 (declare fixture-rows* judge-controls two-path-control two-path-diffs)
 

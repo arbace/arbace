@@ -1,10 +1,12 @@
 /* An assertion's call whose value is used (doc/core/SPEC.md §15.55): `known odd ? odd_one () : n / 2`, returned, an argument, in a statement expression. gcc keeps each call where the
-   number is known to be odd; c2r took none of them for an assertion and printed the unit without one. Arbace's own, EPL-1.0. */
+   number is known to be odd; c2r took none of them for an assertion and printed the unit without one.
+   `right` is left to C too: gcc 15.2 has no number there either, but without its object c2r has to show that ("0 only where it is shown"), and does not for a number that three functions of the unit are handed one after another. Arbace's own, EPL-1.0. */
 /* c2r-refused: w1: an assertion that fails */
 /* c2r-refused: w2: an assertion that fails */
 /* c2r-refused: w3: an assertion that fails */
 /* c2r-refused: w4: an assertion that fails */
-/* c2r-printed: chosen returned handed inner right */
+/* c2r-refused: right: an assertion c2r cannot decide */
+/* c2r-printed: chosen returned handed inner */
 /* c2r-gcc-refuses: call to 'past' declared with attribute error: past the end */
 /* c2r-mutant: sites-valued */
 int past(void) __attribute__((__error__("past the end")));

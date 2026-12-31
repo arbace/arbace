@@ -114,11 +114,55 @@
          (do (write! d "up.sh" "#!/bin/sh\nexec '/bin/cat' \"$@\"\n") (.setExecutable (java.io.File. (str d "/up.sh")) true)
              (or (f d {"PWD" "/"} "./up.sh /proc/self/environ > o") (= (.getCanonicalPath (java.io.File. d)) (second (re-find #"(?:^|\u0000)PWD=([^\u0000]*)" (slurp (str d "/o"))))))))))
 
+;; five files that need nothing, FILE its weight; A and B not at once
+(defn- begun "The order in which five files are begun, one job, by their weights: the heaviest first, equal ones by name." [work n]
+  (let [to (str work "/" n) ws {"p" 2 "q" 9 "r" 2 "s" 30 "t" 0} order (atom []) make (fn [t _] {:who "ours" :do (fn [] (swap! order conj t) (spit (str to "/" t) t) nil)})]
+    (.mkdirs (java.io.File. to))
+    (recorded/build {:from to :to to :records (update-vals ws (constantly {:command "x" :listed (delay nil)})) :goal (vec (keys ws)) :own make :weight ws})
+    @order))
+(defn- apart "Two jobs, A and B alone and heavier than C: how many of A and B are made at once at most, and whether C is made while one of them is." [work n]
+  (let [to (str work "/" n) ws {"a" 9 "b" 8 "c" 1} now (atom 0) most (atom 0) came (java.util.concurrent.CountDownLatch. 1) beside (atom nil)
+        make (fn [t _] {:who "ours" :do (fn [] (if (= t "c") (.countDown came)
+                                                 (do (swap! most max (swap! now inc)) (let [c (.await came 5 java.util.concurrent.TimeUnit/SECONDS)] (when (= t "a") (reset! beside c))) (swap! now dec))) (spit (str to "/" t) t) nil)})]
+    (.mkdirs (java.io.File. to))
+    (recorded/build {:from to :to to :records (update-vals ws (constantly {:command "x" :listed (delay nil)})) :goal (vec (keys ws)) :own make :weight ws :alone? #{"a" "b"} :jobs 2})
+    [@most @beside]))
+(defn- beside "Three jobs, A ends badly while B and C still run, then B badly and C well: the one it failed at, those told as made, those with their seconds, those told as not made." [work n]
+  (let [to (str work "/" n) made (atom []) secs (atom []) not-made (atom []) bad (java.util.concurrent.CountDownLatch. 1)
+        make (fn [t _] {:who "ours" :do (fn [] (if (= t "a") (do (.countDown bad) "no") (do (.await bad 5 java.util.concurrent.TimeUnit/SECONDS) (Thread/sleep (long ({"b" 200 "c" 400} t))) (if (= t "b") "nor this" (do (spit (str to "/" t) t) nil)))))})]
+    (.mkdirs (java.io.File. to))
+    [(:failed (recorded/build {:from to :to to :records (into {} (for [t ["a" "b" "c"]] [t {:command "x" :listed (delay nil)}])) :goal ["a" "b" "c"] :own make :jobs 3
+                               :say (fn [t & _] (swap! made conj t)) :took (fn [t s] (when (number? s) (swap! secs conj t))) :told (fn [t _ why] (swap! not-made conj [t why]))}))
+     @made @secs @not-made]))
+(defn- late-beside "Two jobs, A and Q; when Q is made its time is over and A has ended badly, and only then R, made of Q, comes to its turn: so R is neither made nor failed. As `beside`, and whether R is there." [work n]
+  (let [to (str work "/" n) made (atom []) not-made (atom []) until (+ (System/currentTimeMillis) 2000) q (java.util.concurrent.CountDownLatch. 1)
+        make (fn [t _] {:who "ours" :do (fn [] (if (= t "a") (do (.await q 9 java.util.concurrent.TimeUnit/SECONDS) "no") (do (spit (str to "/" t) t) nil)))})]
+    (.mkdirs (java.io.File. to))
+    [(:failed (recorded/build {:from to :to to :records {"a" {:command "x" :listed (delay nil)} "q" {:command "x" :listed (delay nil)} "r" {:command "x" :listed (delay ["q"])}} :goal ["a" "r"] :own make :jobs 2 :until until
+                               :say (fn [t & _] (swap! made conj t) (when (= t "q") (.countDown q) (Thread/sleep (long (max 300 (- (+ until 300) (System/currentTimeMillis)))))))
+                               :told (fn [t & _] (swap! not-made conj t))}))
+     @made @not-made (.exists (java.io.File. (str to "/r")))]))
+(defn- weights "The order by weight-of of a long file, a short one, one that no line names and one alone: with an earlier build's times and the directory's own, with none, and with lines cut off among the directory's own; how often something was said of each." [_ _]
+  (vec (for [[times here] [["2.0\tshort\n70.5\tlong\n3.0\talone\n" "99.0\tshort\n"] [nil nil] ["2.0\tshort\n70.5\tlong\n" "1.2.3\tlong\n\n1.0\tsho2.0\tlong\n\tlong\n70"]] :let [said (atom 0)]]
+    [(vec (sort-by (comp - (kbuild/weight-of times here #{"alone"} (fn [_] (swap! said inc)))) ["short" "long" "new" "alone"])) @said])))
+(defn- given-times "What weight-of says to a line of --times that is none." [_ _]
+  (vec (for [l ["70" "1.2.3\tb" "12\t"]] (try (kbuild/weight-of (str "1.0\ta\n" l "\n") nil (constantly false) identity) (catch arbace.lang.ExceptionInfo e (:recorded/refused (ex-data e)))))))
+(defn- unkept "The seconds of two files kept, and what is said of two when the file can't be written, being a directory." [work n]
+  (let [to (str work "/" n) said (atom 0) say (fn [_] (swap! said inc)) f (kbuild/took-to (str to "/kept") say) d (kbuild/took-to to say)]
+    (.mkdirs (java.io.File. to)) (f "a" 1.25) (f "b" 70) (d "a" 1) (d "b" 1) [(count (str/split-lines (slurp (str to "/kept")))) (some? (re-find #"70\.0\tb\n$" (slurp (str to "/kept")))) @said]))
+
 (def ^:private cases
   "{NAME [F WANT]}: F of WORK and the name of a new directory there gives what is held against WANT."
   (into {"paths" [(fn [_ _] (mapv (fn [[p]] [p (recorded/plain "/x/y/b" p)]) paths)) paths]
          "programs" [run-programs (mapv #(conj % true) programs)]
          "stands" [stands [true true]]
+         "begun" [begun ["s" "q" "p" "r" "t"]]
+         "apart" [apart [1 true]]
+         "beside" [beside ["a" ["c"] ["c"] [["a" "no"] ["b" "nor this"]]]]
+         "late beside" [late-beside ["a" ["q"] ["a"] false]]
+         "weights" [weights [[["alone" "new" "short" "long"] 0] [["alone" "short" "long" "new"] 0] [["alone" "new" "long" "short"] 1]]]
+         "given times" [given-times [:times :times :times]]
+         "unkept" [unkept [2 true 1]]
          "behind" [(fn [_ _] (recorded/behind {"a" ["b"] "c" ["a" "d"] "e" ["d"]} ["b"])) #{"b" "a" "c"}]}
         (for [[n changes w how] ends] [n [(fn [work d] (made work d changes how)) w]])))
 (defn- outcome "What the case NAME gives in WORK/D." [work d name] (try ((first (cases name)) work (str/replace d " " "-")) (catch Throwable e [:threw (ex-message e)])))
@@ -228,9 +272,37 @@
     "there #{}"
     ["there before"]]
    ["the build goes on after a bad end"
-    "(when (and (peek r) (not keep-going)) (reset! over? true))"
-    "nil"
-    ["one at a time"]]])
+    "(when (< (count running) (long jobs)) (if"
+    "(when true (if"
+    ["one at a time"]]
+   ["the heaviest not begun first"
+    "(- (double (weight t)))"
+    "0.0"
+    ["begun"]]
+   ["what ran beside a bad end not told as made"
+    "(when well? (say t who n (count todo))"
+    "(when false (say t who n (count todo))"
+    ["beside"]]
+   ["a second bad end told as made"
+    "well? (not (or bad late?))"
+    "well? (not late?)"
+    ["beside"]]
+   ["what came too late told as made beside a bad end"
+    "well? (not (or bad late?))"
+    "well? (not bad)"
+    ["late beside"]]
+   ["the seconds not told beside a bad end"
+    "(when well? (say t who n (count todo)) (took t seconds))"
+    "(when well? (say t who n (count todo)))"
+    ["beside"]]
+   ["a second bad end not named"
+    "(when (and bad (not late?)) (told t who bad))"
+    "(when false (told t who bad))"
+    ["beside"]]
+   ["two at once of those that are to be made alone"
+    "(if (some alone? running) (some"
+    "(if false (some"
+    ["apart"]]])
 
 (defn- plant!
   "Each of `planted` put into the text of recorded.ae and that loaded; the text as it is loaded again behind them. RIGHT: the cases that came out right without a fault; no other one counts. FAIL is told what isn't caught."
@@ -335,6 +407,24 @@
   (let [d (java.io.File. (str work "/objs/s"))] (.mkdirs d) (spit (java.io.File. d "w.o") "o")
     (spit (java.io.File. d "w.o.by") (str "native\tx\nobject\t" (#'kbuild/sha256 (.getBytes "o")) "\n" more))
     (first (kbuild/step {:to work :objects (str work "/objs") :own-cc? true :host (delay nil)} "gcc -c -o s/w.o s/w.c"))))
+
+(defn- by-ci
+  "A program made for ci while the run that compiles it is a script of ours, in WORK/N: what comes of each of ENDS, {WHAT the script's lines, $f the file it is to write}: the answer, the text of the program's file, and whether a half
+  is left beside it. `killed` is ended by this check, from without, when half of its file is there."
+  [work n ends]
+  (into {} (for [[k text] ends :let [d (str (.getCanonicalPath (java.io.File. (str work))) "/" n "/" (name k)) at #(str d "/" %) there (fn [f] (.isFile (java.io.File. (at f))))]]
+    (do (write! d "run" (str "#!/bin/sh\nwhile [ $# -gt 1 ]; do [ \"$1\" = -o ] && f=$2; shift; done\n" text "\n")) (.setExecutable (java.io.File. (at "run")) true)
+        (write! d "p.nodes.part" "an earlier half")
+        (let [killer (when (= k :killed) (doto (Thread. ^Runnable (fn [] (loop [i 0] (cond (there "pid") (.waitFor (.start (ProcessBuilder. ^java.util.List ["/bin/kill" "-9" (str/trim (slurp (at "pid")))])))
+                                                                                          (< i 200) (do (Thread/sleep 50) (recur (inc i))))))) .start))
+              r (with-redefs-fn {#'kbuild/this-program (constantly (at "run"))} #(#'kbuild/host-program! d d d {} "gcc -o p p.c" {} (at "p.nodes")))]
+          (when killer (.join ^Thread killer))
+          [k [r (when (there "p.nodes") (slurp (at "p.nodes"))) (there "p.nodes.part")]])))))
+(def ^:private by-ci-ends
+  {:whole "echo whole > $f" :killed "echo ha > $f; echo $$ > ${f%/*}/pid.new; mv ${f%/*}/pid.new ${f%/*}/pid; exec sleep 60" :refused "echo whole > $f; echo said; echo 'x.ae:1 recur arg for primitive' >&2; echo 'Reflection warning, x.ae:1' >&2; echo why >&2; exit 1" :nothing "exit 0"})
+(def ^:private by-ci-want
+  {:whole [nil "whole\n" false] :killed ["no program for ci: status 137: " nil false] :refused ["no program for ci: status 1: why; it said: said" nil false]
+   :nothing ["no program for ci: the run ended well and wrote none" nil false]})
 
 (defn- linked-kernel
   "The last link of a kernel of one object of ours whose configuration asks for types and not for a table of names, in the new directory TO: where the given table has its variables behind it, and what is told."
@@ -450,7 +540,7 @@
       (when (= want (with-redefs-fn {#'recorded/foreign (constantly nil)} #(ends ["/bin/cat"]))) (fail "control: any program started: not caught")))
     ;; what our compiler is asked of each unit
     (let [f (str work "/asked") ask (fn [t] (spit f t) (try (kbuild/asked-of f) (catch arbace.lang.ExceptionInfo e (subs (ex-message e) (+ 2 (count f)))))) g (ask "# ours\n*\t--regs body --place-always\na/b.o\t--absent f,g --alone\nc.o\t--alone\n")]
-      (when (not= [["--regs" "body" "--place-always" "--absent" "f,g"] ["--regs" "body" "--place-always"] #{"a/b.o" "c.o"} true nil] [(:own (g "a/b.o")) (:own (g "x.o")) (:files (meta g)) (and (some? (:alone (g "c.o"))) (identical? (:alone (g "c.o")) (:alone (g "a/b.o")))) (:alone (g "x.o"))]) (fail "what a unit is asked: " (pr-str (g "a/b.o"))))
+      (when (not= [["--regs" "body" "--place-always" "--absent" "f,g"] ["--regs" "body" "--place-always"] #{"a/b.o" "c.o"} true false] [(:own (g "a/b.o")) (:own (g "x.o")) (:files (meta g)) (and (:alone (g "c.o")) (:alone (g "a/b.o"))) (:alone (g "x.o"))]) (fail "what a unit is asked: " (pr-str (g "a/b.o"))))
       (doseq [[t why] [["a.o --regs body" "not FILE TAB OPTIONS"] ["a.o\t--rags body" "--rags: no option"] ["a.o\t--alone\na.o\t--alone" "a file twice"]]] (when-not (str/includes? (str (ask t)) why) (fail "asked: " t ": " (ask t))))
       ;; the words reach the compiler, for an object and for a text (a compiler of ours that says them, in the real one's place)
       (let [had (atom []) in (create-ns 'arbace.kernel.native.unit) real (ns-resolve in 'object)]
@@ -463,6 +553,10 @@
     (let [cs {"t/p.o" "gcc -Wall -O2 -I t/inc -DX=\\\"y\\\" -c -o t/p.o t/p.c" "t/q.o" "gcc -Wall -O2 -It/inc -include t/first.h -c -o t/q.o /s/q.c"} got (try (kbuild/host-program "gcc -o t/p t/p.o t/q.o -lelf; ./x t/p" cs) (catch arbace.lang.ExceptionInfo e (ex-message e)))]
       (when (not= [#{"t/p.c" "/s/q.c"} #{["-O2"] ["-I" "t/inc"] ["-DX=\"y\""] ["-include" "t/first.h"]} 4 ["t/p.o" "t/q.o"]] [(set (:files got)) (set (:opts got)) (count (:opts got)) (:objects got)]) (fail "a program's sources: " (pr-str got)))
       (when-not (str/includes? (try (str (kbuild/host-program "gcc -o t/p t/p.o t/r.a" cs)) (catch arbace.lang.ExceptionInfo e (ex-message e))) "t/r.a") (fail "a program of an archive, which nobody reads")))
+    ;; the run that compiles it killed with half of the file written, or ended badly: no program, and the reason
+    (let [got (by-ci work "by-ci" by-ci-ends) start recorded/start]
+      (when (not= by-ci-want got) (fail "a program for ci: " (pr-str got)))
+      (when (= (:killed by-ci-want) (:killed (with-redefs [recorded/start (fn [& xs] (apply start xs) nil)] (by-ci work "by-ci2" (select-keys by-ci-ends [:killed]))))) (fail "control: how the run ended not asked: not caught")))
     ;; a kernel with types and without a table of its names; a name no type has is told
     (let [want ["linked" [[2 4 4]] ["no type of the name struct gone"]] got (linked-kernel (str work "/link"))]
       (when (not= want got) (fail "types without a table of names: " (pr-str got)))

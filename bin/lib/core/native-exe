@@ -1,16 +1,18 @@
 #!/bin/bash
 # The static linux/amd64 executable Arbace compiles alone (cr12-exe-1222, doc/core/BACKEND-PILOT.md §27; arbace.kernel.native.exe):
 # the flat dialect through Arbace's own templates, encoder and linker, with no Go runtime, no cgo and no host toolchain.
-# Usage: bin/core-kernel native-exe build UNIT OUT [--isa amd64|arm64] [--regs off|block|loop] [--without NATIVE,...] [--mutant NAME]
+# Usage: bin/core-kernel native-exe build UNIT OUT [--isa amd64|arm64] [--regs off|block|loop] [--without NATIVE,...] [--dead-calls refuse|trap] [--mutant NAME]
 #                                                             UNIT a unit's text (.core) or a node program (.nodes)
 #        bin/core-kernel native-exe census UNIT ID            what the program reaches that has no template, a row an operation
 #        bin/core-kernel native-exe census-list FILE          the same for FILE's rows ID UNIT
-#        bin/core-kernel native-exe-sample [--arm64-native]   test/core/exe's programs and three of the pilot's fixtures built and run
+#        bin/core-kernel native-exe-sample [--arm64-native|--missing]   test/core/exe's programs and three of the pilot's fixtures built and run
 #                                                             against their outputs, the faults, the limits, the refusals, the
 #                                                             controls and mutants
 #                                                             (--arm64-native, an arm64 host's alone: the six programs a64i cannot
 #                                                             run, sig, thr, atom, stacks, volsig and volov, run by this processor;
 #                                                             .tmp/core-kernel/native-exe-arm64/; skips-1224)
+#                                                             (--missing: bin/lib/core/native-exe-missing's rows alone, which the
+#                                                             whole has too: names nothing defines, functions nothing reaches)
 # The sample writes .tmp/core-kernel/native-exe/. Environment: GOMEMLIMIT (default 3GiB).
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -21,7 +23,7 @@ cd "$root" || exit 1
 export REPR_ASM_TABLE=${REPR_ASM_TABLE:-$root/asm/amd64/table.edn} GOMEMLIMIT=${GOMEMLIMIT:-3GiB}
 exe_tool() { arbace_tool -m arbace.kernel.native.exe "$@" 2>&1 | { grep -v '^recur arg\|^Reflection warning\|Auto-boxing' || true; }; }
 if [ "${1:-}" != --sample ]; then
-  case ${1:-} in build|census|census-list) ;; *) echo "core-kernel native-exe: build UNIT OUT [--isa ISA] [--regs MODE] [--without NATIVE,...] [--mutant NAME] | census UNIT ID | census-list FILE" >&2; exit 2 ;; esac
+  case ${1:-} in build|census|census-list) ;; *) echo "core-kernel native-exe: build UNIT OUT [--isa ISA] [--regs MODE] [--without NATIVE,...] [--dead-calls refuse|trap] [--mutant NAME] | census UNIT ID | census-list FILE" >&2; exit 2 ;; esac
   exe_tool "$@"; exit
 fi
 # an arm64 host runs arm64's programs alone, itself; x86-64's runs all, arm64's under a64i
@@ -32,15 +34,17 @@ case $host in
   *) echo "core-kernel native-exe-sample: the executables are linux/amd64's and linux/arm64's; this host is $host" >&2; exit 2 ;;
 esac
 # --arm64-native (skips-1224): the six programs a64i cannot run, by an arm64 processor, and nothing else (the gate's step on :arm64)
-six=
+six= missing=
 case ${2:-} in
   '') ;;
+  --missing) missing=1
+    [ "$host" = Linux/x86_64 ] || { echo "core-kernel native-exe-sample --missing: an amd64 host's; this host is $host" >&2; exit 2; } ;;
   --arm64-native) six=1
     [ "$host" = Linux/aarch64 ] || { echo "core-kernel native-exe-sample --arm64-native: an arm64 host's; this host is $host" >&2; exit 2; } ;;
-  *) echo "core-kernel native-exe-sample [--arm64-native]" >&2; exit 2 ;;
+  *) echo "core-kernel native-exe-sample [--arm64-native|--missing]" >&2; exit 2 ;;
 esac
 
-w=$root/.tmp/core-kernel/native-exe${six:+-arm64} d=$root/test/core n=0 bad=0
+w=$root/.tmp/core-kernel/native-exe${six:+-arm64}${missing:+-missing} d=$root/test/core n=0 bad=0
 . "$root/bin/lib/core/workdir-lock.bash" && wl_hold "$w" native-exe-sample || exit 1   # one run at a time in its work directory (workdir-lock-1224)
 rm -rf "${w:?}"; mkdir -p "$w"
 row() { n=$((n + 1)); if [ "$1" = ok ]; then echo "   ok   $2"; else echo "   FAIL $2"; bad=$((bad + 1)); fi; }
@@ -56,6 +60,19 @@ exe_end_in() {
 }
 # part GOT WANT: the first line of WANT that GOT lacks or changes, by its tag
 part() { diff "$1" "$2" | sed -n 's/^> \([^ ]*\).*/\1/p' | head -1; }
+# refused LABEL TEXT UNIT FLAG...: no executable, and TEXT in the reason
+refused() {
+  local l=$1 t=$2 u=$3 f; shift 3; case $u in /*) f=$u ;; *.nodes) f=$d/$u ;; *) f=$d/$u.core ;; esac
+  rm -f "$w/no"; exe_tool build "$f" "$w/no" "$@" > "$w/no.log"
+  if [ -e "$w/no" ]; then row bad "$l: an executable was written"
+  elif grep -qF "$t" "$w/no.log"; then row ok "$l: $(grep -F -m1 "$t" "$w/no.log" | cut -c1-160)"
+  else row bad "$l: the reason does not say \"$t\": $(tail -1 "$w/no.log")"; fi
+}
+if [ -n "$missing" ]; then
+  . "$root/bin/lib/core/native-exe-missing"
+  echo "core.kernel native-exe-sample --missing: $n rows, $bad failed ($w)"
+  [ "$bad" = 0 ] && [ "$n" -gt 0 ]; exit
+fi
 
 if [ "$host" = Linux/x86_64 ]; then
 # the programs: UNIT OUTPUT-FILE STATUS FLAG...
@@ -107,7 +124,7 @@ sed 's/(i2w "s128" "i32" (w2i "i32" "s128" (wld "s128" (fp 32))))/(i2w "s128" "i
 exe_tool build "$w/volov-back.nodes" "$w/volov-back" > "$w/volov-back.log" 2>&1; ( ulimit -c 0; timeout 60 "$w/volov-back" ) > /dev/null 2>&1; st=$?
 if cmp -s "$d/exe/volov.nodes" "$w/volov-back.nodes"; then row bad "control volov-read-back: nothing changed"
 elif [ $st = 1 ] || [ $st = 2 ]; then row ok "control volov-read-back: caught, an overflow of 1 + 2 (status $st)"; else row bad "control volov-read-back: status $st"; fi
-# vollv.c built: each way C reads and writes a volatile object is as many marked nodes as its function's name says (L loads, S stores,
+# vollv.c built (--host-natives: it isn't run, and names two functions that nothing defines): each way C reads and writes a volatile object is as many marked nodes as its function's name says (L loads, S stores,
 # C copies, Z zeroings, counted by hand from the source); the control: the mark lost at the parts of a wide type alone
 vol_forms() {
   awk '/^\(fn / { n = $3; gsub(/[")]/, "", n); name[$2] = n }
@@ -120,7 +137,7 @@ vol_forms() {
          if (w["L"] != L || w["S"] != S || w["C"] != C || w["Z"] != Z) { print s ": L" L "S" S "C" C "Z" Z; bad++ } }
        END { print N " functions, " bad + 0 " wrong" }' "$1"
 }
-if CI_NO_MUSL=1 "$root/bin/ci" nodes -o "$w/vollv.nodes" "$d/exe/vollv.c" > "$w/vollv.log" 2>&1 && vol_forms "$w/vollv.nodes" > "$w/vollv.forms" && [ "$(cat "$w/vollv.forms")" = "109 functions, 0 wrong" ]
+if CI_NO_MUSL=1 "$root/bin/ci" nodes --host-natives -o "$w/vollv.nodes" "$d/exe/vollv.c" > "$w/vollv.log" 2>&1 && vol_forms "$w/vollv.nodes" > "$w/vollv.forms" && [ "$(cat "$w/vollv.forms")" = "109 functions, 0 wrong" ]
 then row ok "vollv.c: each access of a volatile object a marked node: $(cat "$w/vollv.forms")"
 else row bad "vollv.c: $(tail -1 "$w/vollv.log"); $(head -3 "$w/vollv.forms" | tr '\n' ';')"; fi
 sed 's/(vol (wld \("[a-z0-9]*"\) \((g [0-9]*)\)))/(wld \1 \2)/g' "$w/vollv.nodes" > "$w/vollv.lost"; vol_forms "$w/vollv.lost" > "$w/vollv.forms"
@@ -160,14 +177,8 @@ s 139 a recursion without end
 t 132 __builtin_trap
 ROWS
 
-# refused LABEL TEXT UNIT FLAG...: no executable, and TEXT in the reason
-refused() {
-  local l=$1 t=$2 u=$3 f; shift 3; case $u in /*) f=$u ;; *.nodes) f=$d/$u ;; *) f=$d/$u.core ;; esac
-  rm -f "$w/no"; exe_tool build "$f" "$w/no" "$@" > "$w/no.log"
-  if [ -e "$w/no" ]; then row bad "$l: an executable was written"
-  elif grep -qF "$t" "$w/no.log"; then row ok "$l: $(grep -F -m1 "$t" "$w/no.log" | cut -c1-160)"
-  else row bad "$l: the reason does not say \"$t\": $(tail -1 "$w/no.log")"; fi
-}
+# what nothing defines, what nothing reaches, and tables as bytes (nodes-missing-1230)
+. "$root/bin/lib/core/native-exe-missing"
 refused "a call without a prototype, its argument of another type" "refused main: core.call: a call of kr" kernel/native-wframes
 refused "a thread's cancellation" "refused pthread_cancel: a thread's cancellation" exe/cancel.nodes
 refused "an atomic object of 16 bytes" "refused main: flat.fence: an access to an atomic object the machine reads or writes by no one instruction" exe/atomwide.nodes

@@ -224,6 +224,8 @@
 ;; by the standard as gcc's libcpp gates them (lang_defaults); in C only F-RAW, in the GNU modes from gnu99
 ;; (CS325 (a), arbace.repr.c.host's config)
 (def ^:const FEAT 10)
+;; reader-speed-1230: whether F-HEADERS had a token read as it would not be without the bit (tokens-as)
+(def ^:const HEADERED 11)
 (def ^:const F-CXX 2)         ; C++'s lexer
 (def ^:const F-ULIT 4)        ; u"", U"", u8"", u'', U'' (C++11)
 (def ^:const F-RAW 8)         ; R"d(...)d" and its prefixes (C++11; CS325 (a): also C's GNU modes from gnu99, libcpp's rliterals)
@@ -264,7 +266,7 @@
   (^Scanner [^CFile f eh] (scanner f eh false))
   (^Scanner [^CFile f eh trigraphs?]
   (let [^bytes buf (.-buf f)
-        st (long-array 11)
+        st (long-array 12)
         len (alength buf)
         mask (if (number? trigraphs?) (long trigraphs?) (if trigraphs? 1 0))]
     (aset st CH EOF)
@@ -276,7 +278,11 @@
     (Scanner. f buf len st eh))))
 
 (defmacro ^:private st [s k] (list 'aget (with-meta (list '.-st (vary-meta s assoc :tag 'arbace.repr.c.lex.Scanner)) {:tag 'longs}) k))
-(defmacro ^:private st! [s k v] (list 'aset (with-meta (list '.-st (vary-meta s assoc :tag 'arbace.repr.c.lex.Scanner)) {:tag 'longs}) k (list 'long v)))
+(defmacro ^:private st!
+  "The slot `k` of the scanner `s` set to `v`; nil. The aset's value goes into a primitive local: as a statement's it was made a
+  Long, an object or two for each character read (reader-speed-1230)."
+  [s k v]
+  (list 'let [(gensym "v") (list 'aset (with-meta (list '.-st (vary-meta s assoc :tag 'arbace.repr.c.lex.Scanner)) {:tag 'longs}) k (list 'long v))] nil))
 
 (defn- cxx?
   "Arbace (CX2): whether the scanner reads C++."
@@ -467,7 +473,7 @@
   "The offset moved past the bytes the table `t` has, from the offset on, and the rune there."
   ^long [^Scanner s ^bytes t]
   (let [^bytes buf (.-buf s) len (.-len s) off (st s OFF)
-        e (long (loop [i off] (if (< i len) (let [b (long (aget buf i))] (if (and (>= b 0) (= 1 (aget t b))) (recur (inc i)) i)) i)))]
+        e (long (loop [i off] (if (< i len) (let [b (long (aget buf i))] (if (and (>= b 0) (= 1 (long (aget t b)))) (recur (inc i)) i)) i)))]
     (when (and (> e off) (zero? (st s CLOSED))) (st! s OFF e) (st! s CH EOF))
     (rune s)))
 
@@ -1014,7 +1020,11 @@
 (defn- run-end
   "The end of the run of bytes the table `t` has from `i` on."
   ^long [^bytes buf ^long len ^bytes t ^long i]
-  (loop [i i] (if (< i len) (let [b (long (aget buf i))] (if (and (>= b 0) (= 1 (aget t b))) (recur (inc i)) i)) i)))
+  (loop [i i] (if (< i len) (let [b (long (aget buf i))] (if (and (>= b 0) (= 1 (long (aget t b)))) (recur (inc i)) i)) i)))
+
+(def ^{:private true :tag 'objects} one-char-texts
+  "The texts of one character of ASCII, a string each: half of a file's tokens, each of which had its own (reader-speed-1230)."
+  (object-array (map #(String/valueOf (char %)) (range 128))))
 
 (defn- quick
   "The next token when it is of the most common ones, read from the bytes alone (kpp-1226: nine of ten): after blanks a name, a number
@@ -1028,14 +1038,14 @@
                    (when (plain-end? buf len e)
                      (st! s SEP off) (st! s SRC i) (st! s OFF e) (st! s CH EOF)
                      (when (= b 10) (add-line (.-f s) e))
-                     (tok ch (latin1 buf i e) (cond (= i off) "" (and (= (inc off) i) (= 32 (aget buf off))) " " :else (latin1 buf off i))
+                     (tok ch (if (= e (inc i)) (aget ^objects one-char-texts b) (latin1 buf i e)) (cond (= i off) "" (and (= (inc off) i) (= 32 (aget buf off))) " " :else (latin1 buf off i))
                           (.-f s) i)))]
         (cond
           (< b 0) nil
-          (= 1 (aget ident-bytes b))
+          (= 1 (long (aget ident-bytes b)))
           (if (and (>= b 48) (<= b 57))
             (let [e (run-end buf len number-bytes i) x (if (< e len) (long (aget buf e)) -1)]
-              (when (and (>= x 0) (not (= x 39)) (zero? (aget ident-bytes x))) (take :PPNUMBER e)))
+              (when (and (>= x 0) (not (= x 39)) (zero? (long (aget ident-bytes x)))) (take :PPNUMBER e)))
             (let [e (run-end buf len ident-bytes i) x (if (< e len) (long (aget buf e)) -1)]
               ;; (before a quote it may be a literal's prefix)
               (when-not (or (= x 34) (= x 39)) (take :IDENTIFIER e))))
@@ -1228,7 +1238,7 @@
         (st! s STATE (cond (nil? v) OTHER
                            (contains? header-verbs v) (if (= v "embed") HEADER-EMBED HEADER-NAME)
                            (not (cfeat? s F-HEADERS)) OTHER
-                           (= v "import") HEADER-EMBED
+                           (= v "import") (do (st! s HEADERED 1) HEADER-EMBED)
                            (or (= v "if") (= v "elif")) IF-LINE
                            :else OTHER))
         t)
@@ -1241,13 +1251,26 @@
         (when (= (.-ch t) \newline) (st! s STATE AT-LINE-START))
         t)
       (or (= state IF-LINE) (= state HAS) (= state HAS-NAME))
-      (let [t (if (= state HAS-NAME) (header-name s true) (scan0 s))]
+      (let [t (if (= state HAS-NAME) (do (st! s HEADERED 1) (header-name s true)) (scan0 s))]
         (st! s STATE (line-state s t state))
         t)
       :else
       (let [t (scan0 s)]
         (when (= (.-ch t) \newline) (st! s STATE AT-LINE-START))
         t))))
+
+(defn tokens-as
+  "The tokens `ts` that `scan` gave of `s`, one after another to its first :eof, as `tokens` has them of `bs` under `mask`: a vector
+  without the :eof; nil when they may differ, the scan of other bytes or under another mask, F-HEADERS aside where no token hung on it,
+  or not to its end."
+  [^java.util.ArrayList ts ^Scanner s ^bytes bs mask]
+  (let [n (.size ts) ^CFile f (new-file "m" bs) ^CFile f0 (.-f s) ^Scanner o (scanner f nil mask)]
+    (when (and (pos? n) (= :eof (.-ch ^Tok (.get ts (dec n)))) (zero? (st s HEADERED))
+               (= (boolean (.-cut f)) (boolean (.-cut f0))) (java.util.Arrays/equals ^bytes (.-buf f) ^bytes (.-buf f0))
+               (= (st s TRIGRAPHS) (st o TRIGRAPHS)) (= (bit-and-not (st s FEAT) F-HEADERS) (bit-and-not (st o FEAT) F-HEADERS)))
+      (loop [k n] (if (and (pos? k) (= :eof (.-ch ^Tok (.get ts (dec k))))) (recur (dec k)) (vec (.subList ts 0 k)))))))
+
+(defn headers-aside! "tokens-as's mutant: what F-HEADERS changed forgotten." [^Scanner s] (when s (st! s HEADERED 0)))
 
 (defn read-bytes ^bytes [^String path]
   (java.nio.file.Files/readAllBytes (.toPath (java.io.File. path))))

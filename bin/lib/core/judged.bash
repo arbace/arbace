@@ -43,3 +43,11 @@ round_trip_whole() {
       exit bad > 0
     }' "$list" "$rows"
 }
+
+# record_kept WHO REC KEPT: a whole run that found no record REC was held to none: said, with KEPT, the file that holds what --record
+# would have written (the runs take hours, and are not to be made again for it). Status 1: a run held to nothing is no pass, for the
+# caller's count of failures.
+record_kept() {
+  echo "   FAIL $1: NO RECORD ${2#"$root/"}: this run was held to none; what --record would write is kept in ${3#"$root/"}"
+  return 1
+}

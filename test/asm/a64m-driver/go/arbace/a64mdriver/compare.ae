@@ -30,15 +30,46 @@
       (case [(== (>> w 26) 5)]
         (return (lit twin/Jump :What "a jump to " :To (+ at (far 0 26)) :Len 4)))
       (case [(or (== (>> w 24) 0x54) (== (bit-and (>> w 25) 0x3f) 0x1a))] ; b.cond, cbz, cbnz
-        (return (lit twin/Jump :What "a jump on a condition to " :To (+ at (far 5 19)) :Len 4 :If true)))
+        (let [what (fmt/Sprintf "a jump on b.%s to " (aget (lit (slice string) "eq" "ne" "cs" "cc" "mi" "pl" "vs" "vc" "hi" "ls" "ge" "lt" "gt" "le" "al" "nv") (bit-and w 15)))]
+          (when (!= (>> w 24) 0x54)
+            (set! what (fmt/Sprintf "a jump on %s %s%d to " (aget (lit (slice string) "cbz" "cbnz") (bit-and (>> w 24) 1)) (aget (lit (slice string) "w" "x") (>> w 31)) (bit-and w 31))))
+
+          (return (lit twin/Jump :What what :To (+ at (far 5 19)) :Len 4 :If true))))
       (case [(== (bit-and (>> w 25) 0x3f) 0x1b)] ; tbz, tbnz
-        (return (lit twin/Jump :What "a jump on a bit to " :To (+ at (far 5 14)) :Len 4 :If true))))
+        (return (lit twin/Jump :What (fmt/Sprintf "a jump on %s x%d #%d to " (aget (lit (slice string) "tbz" "tbnz") (bit-and (>> w 24) 1)) (bit-and w 31) (bit-or (<< (>> w 31) 5) (bit-and (>> w 19) 31))) :To (+ at (far 5 14)) :Len 4 :If true))))
 
     (lit twin/Jump)))
 
 
 
 ^{:go/end 39} (go/method Rest "Rest: a call is one word, which is written whole.\n" [processor (slice byte) uint64] :results [uint64 bool] (return 0 false))
+
+(go/method Refers "Refers: also adr, a load from a place named by its distance, and adrp, with the add to the same register behind it.\n" ^{:tag (slice twin/Refer)} [^processor p ^{:tag (slice byte)} b ^uint64 at]
+  (let [^{:tag (slice twin/Refer)} l (zero (slice twin/Refer))]
+    (when (or (!= (bit-and at 3) 0) (!= (bit-and (len b) 3) 0))
+      (return nil))
+
+    (for [i 0] (< i (len b)) (set! i + 4)
+      (let [w (.Uint32 binary/LittleEndian (subslice b i))
+            pc (+ at (conv uint64 i))
+            j (.Jump p (subslice b i) pc)
+            far (conv uint64 (bit-or (<< (>> (<< (conv int64 w) 40) 45) 2) (conv int64 (bit-and (>> w 29) 3))))]
+        (cond (> (.-Len j) 0) (set! l (append l (lit twin/Refer :From i :Len 4 :What (.-What j) :To (.-To j))))
+              (== (bit-and w 0x9f000000) 0x10000000) (set! l (append l (lit twin/Refer :From i :Len 4 :What (fmt/Sprintf "adr x%d, " (bit-and w 31)) :To (+ pc far))))
+              (== (bit-and w 0x3b000000) 0x18000000) (set! l (append l (lit twin/Refer :From i :Len 4 :What (fmt/Sprintf "a load %02x of register %d from " (>> w 24) (bit-and w 31)) :To (+ pc (bit-and-not far 3)))))
+              (== (bit-and w 0x9f000000) 0x90000000)
+              (let [x (lit twin/Refer :From i :Len 4 :What (fmt/Sprintf "adrp x%d, the page " (bit-and w 31)) :To (+ (bit-and-not pc 0xfff) (<< far 12)))]
+                (when (<= (+ i 8) (len b))
+                  (when [v (.Uint32 binary/LittleEndian (subslice b (+ i 4)))] (and (== (bit-and v 0xffc00000) 0x91000000) (== (bit-and (>> v 5) 31) (bit-and w 31)))
+                    (set! (.-What x) (fmt/Sprintf "adrp x%d and add x%d, " (bit-and w 31) (bit-and v 31)))
+                    (set! (.-To x) + (conv uint64 (bit-and (>> v 10) 0xfff)))
+                    (set! (.-Len x) 8)
+                    (set! i + 4)))
+
+                (set! l (append l x))))))
+
+    l))
+
 
 ^{:go/end 44} (go/method Leaps ^bool [^processor p ^{:tag (slice byte)} b]
   (let [j (.Jump p b 0)]
@@ -208,18 +239,26 @@
     ^{:tag bool} apart ; with others
     ^{:tag (func [])} other
     ^{:tag (slice twin/Wrote)} wrote ; since the last Wrote
+    ^{:tag (* ruler)} rule
     ^{:line 201 :tag (* a64m/Machine)} m
     ^{:line 202 :tag uint8} el))
 
 
 ^{:go/end 208} (go/method Step ^bool [^{:tag (* running)} r]
   (set! (.-el r) (.-EL (.-Sys (.-c r))))
+  (.steps (.-rule r))
   (when (not (.-apart r))
-    (return (== (.Step (.-m r)) a64i/StepOK)))
+    (let [ok (== (.Step (.-m r)) a64i/StepOK)]
+      (.settle (.-rule r))
+      (.stored (.-rule r) (.Stores r))
+      (return ok)))
 
   (let [(values m c el) (values (.-m r) (.-c r) (.-el r))]
     (when (and (== (.-CPU m) c) (!= (.Step m) a64i/StepOK))
       (return false))
+
+    (.settle (.-rule r))
+    (.stored (.-rule r) (.Stores r))
 
     (while (!= (.-CPU m) c)
       (set! (.-c r) (.-CPU m))
@@ -235,22 +274,14 @@
     true))
 
 
-(go/const ^{:doc "The places that a write can be to: a device's memory, a register of the processor's.\n"} toDevice 0)
-(go/const toRegister 1)
+(go/const ^{:doc "The place that a write can be to, but for twin's ToControl (control.ae): a device's memory.\n"} toDevice 0)
 
-(go/method watch "watch notes what c writes elsewhere than to the memory.\n" [^{:tag (* running)} r ^{:tag (* a64i/CPU)} c]
+(go/method watch "watch notes what c writes elsewhere than to the memory, and what it does to itself.\n" [^{:tag (* running)} r ^{:tag (* a64i/CPU)} c]
   (set! (.-OnStore (.-m r)) (fn [^uint64 pa ^int size ^uint64 v]
       (when (== (.-CPU (.-m r)) c)
         (set! (.-wrote r) (append (.-wrote r) (lit twin/Wrote toDevice pa size v 0))))))
-  (set! (.-OnReg (.-Sys c)) (fn [^uint32 n ^uint64 v ^bool w]
-      (when w
-        (let [^uint64 free (zero uint64)]
-          (cond (and (== n a64i/SysELR) (== (>> v 47) 0x1ffff)) ; a return into the kernel's code
-            (set! free (bit-not (conv uint64 0)))
-            (and (== n a64i/SysSPSR) (!= (bit-and v 15) 0)) ; with these flags
-            (set! free (<< 15 28)))
-
-          (set! (.-wrote r) (append (.-wrote r) (lit twin/Wrote toRegister (conv uint64 n) 8 v free))))))))
+  (set! (.-OnControl (.-Sys c)) (fn [^a64i/Control q]
+      (set! (.-wrote r) (append (.-wrote r) (spread (.told (.-rule r) q)))))))
 
 
 (go/method Wrote "Wrote and Place are twin's Writer.\n" ^{:tag (slice twin/Wrote)} [^{:tag (* running)} r]
@@ -270,10 +301,14 @@
 
 
 (go/method Place ^string [^{:tag (* running)} r ^twin/Wrote w]
-  (when (== (.-Kind w) toRegister)
-    (return (+ "register " (a64i/RegName (conv uint32 (.-At w))))))
+  (when (== (.-Kind w) twin/ToControl)
+    (return (placed (.-At w))))
 
   (fmt/Sprintf "the device's %#x" (.-At w)))
+
+
+(go/method State "State and Switches are twin's Stater.\n" ^uint64 [^{:tag (* running)} r] (.Switches (.-Sys (.-c r))))
+(go/method Switches ^string [^{:tag (* running)} r ^uint64 v] (switches v))
 
 
 (go/method Other [^{:tag (* running)} r ^{:tag (func [])} f] (set! (.-other r) f))
@@ -283,7 +318,11 @@
 ^{:go/end 211} (go/method Steps ^uint64 [^{:tag (* running)} r] (.-Steps (.-c r)))
 ^{:go/end 212} (go/method Time [^{:tag (* running)} r] :results [^uint64 ticks ^uint64 forced] (return (.Count (.-Sys (.-CPU (.-m r)))) (+ (.-Forced (.-Sys (.-c r))) (.-Forced (.-m r)))))
 ^{:go/end 213} (go/method PC ^uint64 [^{:tag (* running)} r] (.-PC (.-c r)))
-^{:go/end 214} (go/method SP ^uint64 [^{:tag (* running)} r] (aget (.-X (.-c r)) 31))
+^{:go/end 214} (go/method SP "SP is where the stack is, which SP may tell only a few instructions later (settle).\n" ^uint64 [^{:tag (* running)} r]
+  (when (== (.-c r) (.-c (.-rule r)))
+    (return (.stand (.-rule r))))
+
+  (aget (.-X (.-c r)) 31))
 
 ^{:go/end 221} (go/method Arg ^uint64 [^{:tag (* running)} r ^int n]
   (when (< n 8)

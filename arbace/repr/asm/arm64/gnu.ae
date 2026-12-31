@@ -36,6 +36,30 @@
                (or (nil? kind) (re-matches #"[0-9]*[a-zA-Z]" kind)))
       [(symbol (str/lower-case n)) (when kind (keyword (str/lower-case kind)))])))
 
+(def ^:dynamic *label-mutant*
+  "The control of `label-name?` (arm64-names-1226): true, a register's name is that register where a label stands too, as before."
+  nil)
+
+(defn label-place
+  "The index of the operand of the mnemonic `mn` (lower case) that is a PC-relative label, or nil: the operand classes AdrLabel,
+  AdrpLabel, BranchTarget*, PCRelLabel* and PAuthPCRelLabel16 of LLVM's records (sve-check rows holds it to asm/arm64/table.edn)."
+  [^String mn]
+  (cond (re-matches #"bl?|bc?\.[a-z]+|b(eq|ne|cs|hs|cc|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al|nv)|(auti|reta)[ab]sppc" mn) 0
+        (re-matches #"adrp?|cbn?z|ldr(sw)?|prfm" mn) 1
+        (re-matches #"tbn?z|cb[bh]?(eq|ne|hs|lo|hi|ls|ge|lt|gt|le)" mn) 2))
+
+(defn label-name?
+  "Whether the identifier `s`, a register's name, is a symbol as operand `i` of `mn`: AArch64AsmParser reads adr's and adrp's label
+  as an expression at once (tryParseAdrLabel, tryParseAdrpLabel), whatever its name; another label's place asks first for a
+  NEON register, ZT0 and a scalar one (parseRegister), so `cbz x3, x5` is refused and `b p1`, `b z3`, `b za` go to a symbol."
+  [^String mn ^long i ^String s]
+  (when-not *label-mutant*
+    (when-let [[r kind] (register s)]
+      (and (= i (label-place mn))
+           (or (str/starts-with? mn "adr")
+               (boolean (re-matches #"(z|pn?)[0-9]+|za.*" (name r)))
+               (and (some? kind) (not (re-matches #"v[0-9]+" (name r)))))))))
+
 
 (def fp-imm-mnemonics
   "The mnemonics whose immediate LLVM may read as a floating-point one (AArch64AsmParser's tryParseFPImm: FPImmOperand's FMOV,
@@ -155,7 +179,10 @@
         ops (binding [*fp-imm* (contains? fp-imm-mnemonics (str mn))] (loop [i (inc i) ops []]
               (if (>= i (count ts))
                 ops
-                (let [[x j] (parse-operand src ts i cpp?)
+                (let [t (tok ts i)
+                      [x j] (if (and t (= :ident (lex/kind t)) (label-name? (str mn) (count ops) (lex/value t)))
+                              (parse-value src ts i cpp?)
+                              (parse-operand src ts i cpp?))
                       n (tok ts j)]
                   (cond
                     (nil? n) (conj ops x)
@@ -177,9 +204,16 @@
     (and (seq? e) (= 'cpp-call (first e))) (str (gnu/name-text (second e)) "(" (nth e 2) ")")
     :else (gnu/expr-text e)))
 
+(defn- symbol-text
+  "An expression as a whole operand: a symbol with a register's name in front stands in parentheses, `(x1)`, which every
+  assembler reads as the symbol, unless a label's place takes it bare; and so a symbol that is a shift's or an extend's name."
+  ^String [x]
+  (let [s (value-text x) n (when-not (and (seq? x) (= 'cpp-call (first x))) (re-find #"^[A-Za-z_.$][A-Za-z0-9_.$]*" s))]
+    (if (and n (or (register n) (and (= n s) (shifts (str/lower-case n))))) (str "(" n ")" (subs s (count n))) s)))
+
 (defn operand-text ^String [x]
   (if-not (seq? x)
-    (value-text x)
+    (symbol-text x)
     (case (first x)
       reg (let [[_ r & more] x
                 k (first (filter keyword? more))
@@ -193,8 +227,8 @@
       range (let [[_ a b] x] (str (operand-text a) (if (and (seq? a) (#{'reg 'elt} (first a))) " - " ":") (operand-text b)))
       elt (let [[_ y & ps] x] (str (operand-text y) "[" (str/join ", " (map operand-text ps)) "]"))
       shift (let [[_ s a] x] (str (name s) (when (> (count x) 2) (str " " (operand-text a)))))
-      (value-text x))))
+      (symbol-text x))))
 
 (defn insn-text ^String [f]
   (let [[mn & ops] f]
-    (str (name mn) (when (seq ops) (str "\t" (str/join ", " (map operand-text ops)))))))
+    (str (name mn) (when (seq ops) (str "\t" (str/join ", " (map-indexed (fn [i x] (if (and (symbol? x) (label-name? (name mn) i (name x))) (name x) (operand-text x))) ops)))))))

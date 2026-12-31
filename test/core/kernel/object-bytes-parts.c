@@ -1,11 +1,15 @@
 /* The bytes of a part of an object nobody knows, asked where a tile is laid on a wall or taken from a heap, and an assertion, `cracked`, that they decide (doc/core/SPEC.md §15.83): the closest part has its own bytes, less the steps that the running program made in it, and the whole is unknown, in both compilers: the assertion fails nowhere, and none is
-   left open. Where a tile finds less room than it needs, that is told while the program runs. Judged with object-bytes-parts.main.c. Arbace's own, EPL-1.0. */
-/* c2r-told: ok, whole; 1 assertion that c2r reads gcc doesn't know the number of: no object says so; 1 trap where a call of assertions would stand */
+   left open. Where a tile finds less room than it needs, that is told while the program runs. Judged with object-bytes-parts.main.c.
+   `a_row`, `old_wall` and `new_wall` are left to C: gcc 15.2 has no number there either, but without its object c2r has to show that ("0 only where it is shown"), and does not for what is left of a part once the running program has made steps in it. `reglazed` is, too, since 2026-12-28: its heap is a pointer made through a number, of which c2r can't say what gcc has. Arbace's own, EPL-1.0. */
+/* c2r-switch: C2R_LEAVE */
+/* c2r-refused: an assertion c2r cannot decide */
+/* c2r-left: a_row new_wall old_wall reglazed */
+/* c2r-told: ok, in part: 4 of 9 functions stay in C; 1 assertion that c2r reads gcc doesn't know the number of: no object says so; 1 trap where a call of assertions would stand */
+/* c2r-rows: wide filled */
 /* c2r-mutant: os-index */
 /* c2r-mutant: run-stepped */
 /* c2r-mutant: run-whole */
 /* c2r-mutant: os-part */
-/* c2r-mutant-refused: an assertion c2r cannot decide: the call of cracked under a condition that asks __builtin_constant_p, where gcc inlines rests */
 typedef unsigned long bytes;
 struct tile { short edge[2], glaze; };
 struct wall { char owner[10]; long paid; short mortar[45]; int hooks; const char *deed; };

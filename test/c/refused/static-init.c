@@ -238,3 +238,19 @@ static int r226 = gb6 + 1; /* { dg-error "constant" } */
 static int r227 = gb7 + 1; /* { dg-error "constant" } */
 static int r228 = gb8 + 1; /* { dg-error "constant" } */
 static int r229 = gb9 + 1; /* { dg-error "constant" } */
+extern const int due; const int late = -3; const volatile int wait = 1; int *const shelf = &gi; struct fee { int days; long sum; };
+static int r230 = __builtin_abs(late); /* { dg-error "constant" } */
+void b231 (void) { static int r231 = __builtin_abs(late + 1); } /* { dg-error "constant" } */
+static int r232 = __builtin_abs(late > 0 ? 1 : late); /* { dg-error "constant" } */
+void b233 (void) { static int r233 = __builtin_popcount(late ? late : 2); } /* { dg-error "constant" } */
+static int r234 = __builtin_popcount(shelf == 0); /* { dg-error "constant" } */
+void b235 (void) { static int r235 = __builtin_popcount(!shelf); } /* { dg-error "constant" } */
+static int r236 = __builtin_abs(due == 0); /* { dg-error "constant" } */
+void b237 (void) { static int r237 = __builtin_abs(!wait); } /* { dg-error "constant" } */
+static int r238 = __builtin_abs(gi < 3); /* { dg-error "constant" } */
+void b239 (void) { static int r239 = __builtin_expect(late, 1); } /* { dg-error "constant" } */
+static int r240 = __builtin_expect(late, 1) < 2; /* { dg-error "constant" } */
+void b241 (void) { static int r241 = __builtin_abs(__builtin_expect(late, 1) < 2); } /* { dg-error "constant" } */
+void b242 (void) { static struct fee r242 = (struct fee){1, late < 0}; } /* { dg-error "constant" } */
+void b243 (void) { static struct fee r243 = (struct fee){1, !late}; } /* { dg-error "constant" } */
+void b244 (void) { static struct fee r244 = (struct fee){1, __builtin_expect(late < 0, 1)}; } /* { dg-error "constant" } */

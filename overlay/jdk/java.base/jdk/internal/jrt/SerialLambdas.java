@@ -8,7 +8,7 @@
  * SerializedLambda.readResolve calls by reflection. The Go build has no invokedynamic and no class made at
  * run time for a translated lambda: each serializable lambda's site registers here what the two know of it
  * (the SerializedLambda's fields and a Factory making the lambda's object from captured values: j2g for a
- * translated class, at its package's initialization; the interpreter for an interpreted one, when it builds
+ * translated class, when the site runs or a stream asks for it first; the interpreter for an interpreted one, when it builds
  * the site), each serializable lambda's object holds an Instance (its site and captured values), its
  * class's writeReplace is replace(instance), and SerializedLambda's readResolve (jrt's variant,
  * overlay/jdk/variants/SerializedLambda.ae) is deserialize: the site found by javac's $deserializeLambda$
@@ -146,19 +146,32 @@ public final class SerialLambdas {
                                     i.capturedArgs.clone());
     }
 
-    /** SerializedLambda.readResolve: the lambda made again by its site's factory, as $deserializeLambda$. */
-    public static Object deserialize(SerializedLambda sl) throws ObjectStreamException {
+    private static Site find(SerializedLambda sl) {
         List<Site> l = SITES.get(key(sl.getCapturingClass(), sl.getImplMethodName(), sl.getImplMethodSignature()));
-        Site s = null;
         if (l != null) {
             for (Site c : l) {
                 if (matches(c, sl.getImplMethodKind(), sl.getFunctionalInterfaceClass(),
                             sl.getFunctionalInterfaceMethodName(), sl.getFunctionalInterfaceMethodSignature(),
                             sl.getImplClass())) {
-                    s = c;
-                    break;
+                    return c;
                 }
             }
+        }
+        return null;
+    }
+
+    /**
+     * Initializes the translated class of that name and registers its sites, which its own code may not have run
+     * yet (jrt's RegisterSerialSites, go/arbace/jrt/serial.ae), as the JVM finds a class's $deserializeLambda$
+     * from its loading on; false when it has none.
+     */
+    private static native boolean registerSites0(String capturingClass);
+
+    /** SerializedLambda.readResolve: the lambda made again by its site's factory, as $deserializeLambda$. */
+    public static Object deserialize(SerializedLambda sl) throws ObjectStreamException {
+        Site s = find(sl);
+        if (s == null && registerSites0(sl.getCapturingClass().replace('/', '.'))) {
+            s = find(sl);
         }
         if (s == null) {
             // javac's $deserializeLambda$ throws IllegalArgumentException, which readResolve gets through

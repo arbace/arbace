@@ -157,6 +157,8 @@
     (switch
       (case [(!= why "")]
         (set! k kBad))
+      (case [(and (== (.-Op in) OpBARRIER) (== (>> (.-Sys in) 4) 6))]
+        (set! k kSync))
       (case [(or (isFPOp (.-Op in)) (.-Vreg in))]
         (set! k kFP))
       (case [(and (== (bf w 29 24) 56) (== (bf w 21 21) 0) (== (bf w 11 10) 2))]
@@ -264,6 +266,7 @@
     (set! (.-SS s) (and (!= (bit-and (.-debug s) onStep) 0) (== (bit-and (>> v 21) 1) 1)))
     (set! (.-PC c) (.target s (.-ELR s)))
     (set! (.-exclValid c) false)
+    (set! (.-fresh s) 0)
     (set! (.-at s) 0)))
 
 
@@ -324,12 +327,21 @@
               (return)))
 
           (.maintain s x pc)
+          (when (== crm 5) ; ic ivau
+            (.dropCodeAt s x))
+
           (return)))
       (case [(== (.-EL s) 0)])
       (case [(and (== op1 0) (== crn 7) (<= op2 3) (== crm 8))]
         (.at1 s x op2)
         (return))
       (case [(and (== op1 0) (== crn 7) ^:go/paren (or (== crm 1) (== crm 5)) (== op2 0))] ; ic iallu, iallis
+        (.dropCode s nil 0)
+        (when (== crm 1)
+          (range [_ p (.-Peers s)]
+            (when (!= p s)
+              (.dropCode p nil 0))))
+
         (return))
       (case [(and (== op1 0) (== crn 7) (== crm 6) (== op2 1))] ; dc ivac, which may drop what was written: it asks for the right to write
         (when [w (.walk s x)] (and (not (.-bad w)) (not (aget (.can w (.-view s)) 1)))
@@ -342,9 +354,12 @@
         (return))
       (case [(and (== op1 0) (== crn 8) ^:go/paren (or (== crm 3) (== crm 7)) ^:go/paren (or (<= op2 3) (== op2 5) (== op2 7)))] ; tlbi
         (.flush s)
+        (.dropPages s op2 x)
         (when (== crm 3) ; is: every processor's
           (range [_ p (.-Peers s)]
-            (.flush p)))
+            (when (!= p s)
+              (.flush p)
+              (.dropPages p op2 x))))
 
         (return))
       (default
@@ -549,18 +564,24 @@
 
           (when (!= (bit-xor v (.-SCTLR s)) 0)
             (set! (.-SCTLR s) v)
+            (set! (.-fresh s) bit-or freshTables)
             (.flush s)))
 
         (case [sysCPACR]
+          (when (!= (bit-and v (<< 3 20)) (.-CPACR s))
+            (set! (.-fresh s) bit-or freshFP))
+
           (set! (.-CPACR s) (bit-and v (<< 3 20))))
         (case [sysTTBR0]
           (when (!= v (.-TTBR0 s))
             (set! (.-TTBR0 s) v)
+            (set! (.-fresh s) bit-or freshTables)
             (.flush s)))
 
         (case [sysTTBR1]
           (when (!= v (.-TTBR1 s))
             (set! (.-TTBR1 s) v)
+            (set! (.-fresh s) bit-or freshTables)
             (.flush s)))
 
         (case [sysTCR]
@@ -569,6 +590,7 @@
             (return false))
 
           (set! (.-TCR s) v)
+          (set! (.-fresh s) bit-or freshTables)
           (.flush s))
         (case [SysSPSR]
           (set! (.-SPSR s) v))
@@ -641,6 +663,7 @@
 
           (aset (.-plain s) r v)
           (when (== r sysMAIR)
+            (set! (.-fresh s) bit-or freshTables)
             (.flush s))
 
           (when (== r sysMDSCR)

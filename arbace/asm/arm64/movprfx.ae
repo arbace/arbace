@@ -1,0 +1,37 @@
+(ns arbace.asm.arm64.movprfx
+  "What an instruction after SVE's MOVPRFX must be, as LLVM's assembler checks it (llvm-project 23.1.5,
+  llvm/lib/Target/AArch64/AsmParser/AArch64AsmParser.cpp, PrefixInfo and validateInstruction, Apache-2.0 WITH LLVM-exception; written
+  again from their rules): a destructive one (the record's :movprfx, TSFlags' DestructiveInstType and ElementSize), of the prefix's
+  destination, which no other source of its names, and after a predicated prefix governed by the same predicate over elements of the
+  same size; BRK and HLT are free of them. Both instructions are read from their words (arbace.asm.arm64.decode)."
+  (:require [arbace.asm.arm64.decode :as d]
+            [arbace.repr.asm.arm64.lenc :as lenc]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- prefix
+  "{:dst REG :pg REG :size N} of word W when it is a MOVPRFX (:pg and :size a predicated one's), else nil."
+  [^long w]
+  ;; `movprfx zD, zN`, and `movprfx zD.T, pG/m|z, zN.T`
+  (when (or (= 0x0420bc00 (bit-and w 0xfffffc00)) (= 0x04102000 (bit-and w 0xff3ee000)))
+    (let [{:keys [insn ops]} (d/decode-word w) vs (zipmap (map :name (d/slots-of insn)) ops)]
+      (cond-> {:dst (vs "Zd")} (vs "Pg") (assoc :pg (vs "Pg") :size (second (:movprfx (get (:insns (d/table)) insn))))))))
+
+(defn refusal
+  "LLVM's words for word W right after word PREV when PREV is a MOVPRFX that W may not follow, else nil."
+  [^long prev ^long w]
+  (when-let [{:keys [dst pg size]} (prefix prev)]
+    (let [{:keys [insn ops]} (d/decode-word w) rec (get (:insns (d/table)) insn) [kind esize] (or (:movprfx rec) [0 0])
+          tied (set (keys (lenc/ties rec))) same? (fn [r] (and (symbol? r) (re-matches #"[BHSDQZ][0-9]+" (str r)) (= (subs (str r) 1) (subs (str dst) 1))))
+          sources (rest (map vector (d/slots-of insn) ops)) after "instruction is unpredictable when following a"]
+      (cond
+        (#{"BRK" "HLT"} insn) nil
+        ;; 0 not destructive, 11 a predicate's
+        (#{0 11} kind) (str after " movprfx, suggest replacing movprfx with mov")
+        (not= dst (first ops)) (str after " movprfx writing to a different destination")
+        (some (fn [[s v]] (and (not (tied (:name s))) (same? v))) sources) (str after " movprfx and destination also used as non-destructive source")
+        pg (let [g (some (fn [[_ v]] (when (and (symbol? v) (re-matches #"P[0-9]+" (str v))) v)) sources)]
+             (cond (or (nil? g) (= 0 esize)) (str after " predicated movprfx, suggest using unpredicated movprfx")
+                   (not= g pg) (str after " predicated movprfx using a different general predicate")
+                   (not= esize size) (str after " predicated movprfx with a different element size")))))))

@@ -4770,6 +4770,22 @@
   (and (has? (:flags m) Opcodes/ACC_PROTECTED)
        (not= (t/package-of (:owner m)) (t/package-of (:class actx)))))
 
+(defn- class-reached?
+  "Can the code of class `from` name class c (javac's Resolve.isAccessible of a class: its own flags, a nested one's as a
+  member of its outer class, an inner one's enclosing classes too)?"
+  [from c]
+  (if-let [i (env/info c)]
+    (and (env/accessible? from {:owner (or (:outer i) c) :flags (:flags i)})
+         (or (not (:outer-instance? i)) (class-reached? from (:outer i))))
+    true))
+
+(defn- owner-hidden?
+  "Is method m declared in a class the class of the reference cannot name (TransTypes' receiverAccessible, a public method
+  of the package-private AbstractStringBuilder by StringBuilder::length): javac makes the reference a lambda, whose call
+  names the class the reference does?"
+  [actx m]
+  (not (class-reached? (:class actx) (:owner m))))
+
 (defn analyze-method-ref [actx [_ fi & more :as form]]
   (let [[sig more] (if (vector? (first more)) [(first more) (rest more)] [nil more])
         [recv msym] (case (count more) 1 [nil (first more)] 2 more
@@ -4850,7 +4866,7 @@
             mn (if (str/starts-with? mname ".") (subs mname 1) mname)
             cands (->> (env/member-methods cn mn) (remove static-flag?) (filter #(env/accessible? (:class actx) %)))
             [m va] (select-method actx cands (mapv arg-stub ps) (str "method " mn) param-tags)]
-        (if (or va (protected-elsewhere? actx m))
+        (if (or va (protected-elsewhere? actx m) (owner-hidden? actx m))
           ;; javac evaluates and checks the receiver, keeps it in a local and makes a lambda
           ;; capturing it for the variable arity adaptation
           (let [sym (gensym "rec$")
@@ -4873,7 +4889,7 @@
             cands (->> (env/member-methods cn mn) (remove static-flag?) (filter #(env/accessible? (:class actx) %)))
             [m va cast?] (select-ref actx cands (mapv arg-stub (rest ps)) (str "method " mn) param-tags)]
         (when (empty? ps) (fail "An unbound method reference needs the receiver as first parameter"))
-        (if (or va cast? (protected-elsewhere? actx m))
+        (if (or va cast? (protected-elsewhere? actx m) (owner-hidden? actx m))
           (ref-as-lambda actx fi ps ret (fn [[r & args]] (list* '. r (with-meta (symbol mn) {:param-tags (:param-tags (meta msym))})
                                                                (cond cast? (cast-args m args) va (ref-args actx msym m args) :else args))))
         (let [owner (ref-owner cn m)]
@@ -4883,7 +4899,7 @@
       :else
       (let [cands (->> (env/member-methods cn mname) (filter static-flag?) (filter #(env/accessible? (:class actx) %)))
             [m va cast?] (select-ref actx cands (mapv arg-stub ps) (str "static method " mname) param-tags)]
-        (if (or va cast? (protected-elsewhere? actx m))
+        (if (or va cast? (protected-elsewhere? actx m) (owner-hidden? actx m))
           (ref-as-lambda actx fi ps ret (fn [args] (list* '. (symbol (str/replace cn "/" ".")) (with-meta (symbol mname) {:param-tags param-tags})
                                                           (cond cast? (cast-args m args) va (ref-args actx msym m args) :else args))))
         (assoc base :kind :static :owner (:owner m) :name mname :desc (:desc m) :itf (env/interface? (:owner m)))))))))

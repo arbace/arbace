@@ -446,6 +446,20 @@ if [ "$ifaces" = own ]; then
   if [ -n "$judge" ]; then
     arbace_tool -m arbace.repr.haskell.libcheck judge "$judge" "$ow/modules.edn" "$([ -n "$partial" ] && echo partial || echo whole)" || st=1
   fi
+  # the hs-boot files, in no record: each elaborates without an error; the control: GHC.Internal.Real's again with a fault in
+  # its class (a method's type names a type that is not there), which must be seen (hsi-partial-sig-1230)
+  if grep -q '^boot' "$ow/order.txt"; then
+    arbace_tool -m arbace.repr.haskell.libcheck judge-boot "$ow/order.txt" "$ow/results.edn" || st=1
+    if grep -P '^boot\tGHC\.Internal\.Real\t' "$ow/order.txt" > "$ow/boot-line"; then
+      c=$ow/boot-control; rm -rf "$c"; mkdir -p "$c"; ln -s "$ow/pool" "$c/pool"; cp -r "$ow/boot" "$c/boot"
+      IFS=$'\t' read -r k n d rest < "$ow/boot-line"
+      sed 's/"Rational"/"Rationa1"/2' "$d" > "$c/${d##*/}"; ! cmp -s "$d" "$c/${d##*/}" || { echo "lib-check: no fault planted in $d" >&2; st=1; }
+      printf '%s\t%s\t%s\t%s\n' "$k" "$n" "$c/${d##*/}" "$rest" > "$c/order.txt"
+      GOMEMLIMIT=${GOMEMLIMIT:-1500MiB} arbace_tool -m arbace.repr.haskell.libcheck own --order "$c/order.txt" --units "$ow/order.txt" -o "$c" \
+        --wired "$wired" --ghc-pool "$pool" --libs "${olibs//:/,}" --unit "$unit" --dep-pools "$deps" --cabals "${cabals:-}" --timeout 900 > "$c/results.edn" 2>> "$ow/err" || true
+      arbace_tool -m arbace.repr.haskell.libcheck judge-boot "$c/order.txt" "$c/results.edn" planted || st=1
+    fi
+  fi
   # the interface judge's negative control (GTS81 (a)): an own interface against another module's GHC interface, renamed
   # a package above ghc-internal: its own control pair (test/haskell/lib-check-controls-PKG.tsv), GHC's interfaces from haskell-ifaces
   cpool=$pool; [ -z "${above:-}" ] || { controls=$root/test/haskell/lib-check-controls-$pkg.tsv; cpool=$gif; }
@@ -512,5 +526,6 @@ if [ -n "$judge" ]; then
     GOMEMLIMIT=${GOMEMLIMIT:-1500MiB} arbace_tool -m arbace.repr.haskell.libcheck check --plan "$c/plan.txt" -o "$c/work" > "$c/result.edn" 2> "$c/err" || true
     arbace_tool -m arbace.repr.haskell.libcheck control "$c/result.edn" "$subj judged against $other's interface" || st=1
   done < "$controls"
+  controls_listed "repr-haskell lib-check" "$controls" || st=1
   exit $st
 fi

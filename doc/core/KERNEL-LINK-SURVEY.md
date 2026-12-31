@@ -186,6 +186,14 @@ small inputs of our own; the rules are from its manual, the ELF documents and th
   segment and is said to stand in the file where its address says; one without any stands behind what has contents. The kernel's `.data..percpu` is of the second kind in memory, too: its counter once moved.
 - **Load addresses.** A section without `AT` is loaded as far from its address as the one before, though the script gives it an address of its own, and at its address when it lies before that one. Ours had taken an address of its own for the load
   address. An `INFO` section counts for none of it.
+- **`ALIGN(PLACE, N)` in an output section** aligns the place's offset in its own section, whatever that section's address is; `ALIGN(N)` there, and both outside the sections, an address (asm-cures-1230,
+  `aligned-places`: ours had always aligned the address, another value wherever a section doesn't begin at a multiple of N).
+- **A fill** in hexadecimal is its digits also when `/DISCARD/` stands behind it (`fill-before`: ours read a division and filled with the number's four bytes), and one that names a symbol or a place ends the link.
+- **`--start-group` and `--end-group`**: the libraries between them are searched in turn until none gives a member any more (`group`; ours had passed the two options over).
+- **The headers' order** is the order in which the script first names the sections, by a statement or in ADDR or LOADADDR, not in SIZEOF or ALIGNOF (`named-early`). What only an unused `PROVIDE` reads isn't
+  asked for (`provided-for-none`).
+- **An address read from the counter** (`.x ALIGN(16) :`) behind a section with nothing in it and an address of its own is read from that address, where a name's value (`e = .;`) is not: refused by name
+  (`gld-refused/hollow-read.lds`; ours had gone on from the section before, without a word).
 - **`ALIGN` of an output section** aligns an address of its own; the inputs' alignment doesn't.
 - **`INFO` sections** whose inputs are loaded move the counter. The flags of a section are those of its first statement that isn't an input description of nothing.
 - **`__start_NAME`, `__stop_NAME`** are ld's when nobody defines them. Refused (`start-stop`): in a shared object, for AArch64, with `PROVIDE` or `DEFINED`; `.startof.`, `.sizeof.`, `__ehdr_start`.

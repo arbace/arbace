@@ -18,6 +18,12 @@
             [arbace.repr.haskell.cabal :as cabal])
   (:import [java.io File]))
 
+(defn- rename-errors
+  "The renamer's errors of a module (a type not in scope): a check that took the elaborator's alone passed them (hsi-partial-sig-1230;
+  the front end stops at them). Not a typed hole, which the elaborator reports"
+  [rr]
+  (remove #(str/starts-with? % "typed hole: ") (map str (:errors rr))))
+
 (defn- msg [^Throwable e] (str/replace (str (.getName (class e)) ": " (ex-message e)) #"\s+" " "))
 
 (def feature-rules
@@ -85,7 +91,7 @@
           (if (:fail r)
             {:name nm :stage :typecheck :msg (:fail r)}
             (let [c (try (tc/compare-with-iface r giface) (catch Throwable e {:fail (msg e)}))
-                  errs (:errors r)]
+                  errs (concat (rename-errors rr) (:errors r))]
               (merge {:name nm :stage (if (seq errs) :errors :ok)
                       :errors (vec (take 12 (distinct (map #(subs % 0 (min 300 (count %))) errs))))
                       :n-errors (count errs)
@@ -143,7 +149,7 @@
                      (catch Throwable e {:fail (msg e)}))]
           (if (:fail r)
             {:name nm :stage :typecheck :msg (:fail r)}
-            (let [errs (:errors r)
+            (let [errs (concat (rename-errors rr) (:errors r))
                   sdir (str out "/stg/" unit)
                   f (try (let [forms (binding [tostg/*unit* unit tc/*unit* unit tostg/*o0-layout* o0] (tostg/module-stg r units srcfile))]
                            (tostg/write-stg forms sdir (:module r))
@@ -363,7 +369,7 @@
                       (.mkdirs d)
                       (spit (str d "/" nm ".iface.edn.part") text)
                       (.renameTo (File. (str d "/" nm ".iface.edn.part")) (File. (str d "/" nm ".iface.edn")))))
-                errs (:errors r)
+                errs (concat (rename-errors rr) (:errors r))
                 c (when (and giface (not boot?)) (try (tc/compare-with-iface (assoc r :kind-arity gka) giface) (catch Throwable e {:fail (msg e)})))
                 ic (when (and (string? text) giface (not boot?))
                      (try (ownface/compare-ifaces text (slurp giface) (:syns r) (:kind-arity r) gka) (catch Throwable e {:fail (msg e)})))]
@@ -507,6 +513,19 @@
                ";; test/haskell/divergences-lib-check.edn. Read with the Clojure reader.\n"
                (apply str (for [[_ r] by] (str (binding [*print-length* nil *print-level* nil] (pr-str r)) "\n")))))
     (println (str "lib-check: " (count new) " modules recorded into " record-file " (" (count by) " rows)"))))
+
+(defn judge-boot
+  "The hs-boot files of an own run, which no record holds: each of the order's has its row, renamed and elaborated without an
+  error (GHC has no interface of one to hold it against); exit status 1 otherwise. planted?: the control's, whose fault must
+  be seen: status 1 when it is not"
+  [order-file results-file planted?]
+  (let [want (for [l (str/split-lines (slurp order-file)) :let [[k n] (str/split l #"\t")] :when (= "boot" k)] n)
+        rows (into {} (map (juxt :name identity) (filter #(= :boot (:kind %)) (read-results [results-file]))))
+        bad (for [n want :let [r (get rows n)] :when (not (and r (= :ok (:stage r)) (zero? (:n-errors r 0)) (not (:write r))))]
+              (str n ": " (if r (str (name (:stage r)) " " (pr-str (or (:msg r) (:write r) (:errors r)))) "no row")))]
+    (doseq [b bad] (println (str "lib-check judge: hs-boot file " (when planted? "with a planted fault ") b)))
+    (println (str "lib-check judge: " (count want) " hs-boot files" (when planted? " with a planted fault") ", " (count bad) " not elaborated without an error"))
+    (System/exit (if (= (boolean planted?) (boolean (seq bad))) 0 1))))
 
 (defn control
   "The negative control's verdict: its one result must not be a module elaborated with every binder equal"
@@ -857,6 +876,8 @@
       "judge" (let [[rec res w cls] more] (judge rec res (= w "whole") cls))
       "record" (let [[res rec w src] more] (record res rec (not= w "whole") src))
       "control" (let [[res what] more] (control res what))
+      ;; judge-boot ORDER RESULTS [planted]: an own run's hs-boot files
+      "judge-boot" (let [[order res p] more] (judge-boot order res (= p "planted")))
       "rank-stg" (rank-stg (read-results more))
       "replaceable" (replaceable (read-results [(first more)]) (or (second more) "all"))
       "compare-runs" (compare-runs (first more) (second more))

@@ -24,15 +24,19 @@
 
 (defn- objects!
   "The inputs made of DIR's assembly, written into WORK under the names ld was given (a file without a name of its own is called by them): an object of
-  each file, GNU as's for a shared object and where the file's name begins with gas_, those of lib_*.s in the library lib.a behind the others. i386's when DIR's args say so."
+  each file, GNU as's for a shared object and where the file's name begins with gas_, those of lib_*.s in the library lib.a behind the others, those of lib1_*.s, lib2_*.s... each in a library of
+  its own, all between --start-group and --end-group, behind them. i386's when DIR's args say so."
   [dir work]
   (.mkdirs (java.io.File. ^String work))
   (let [i386 (some #{"elf_i386"} (args-of dir))
         object (fn [f] (let [r (if i386 (obj/assemble (asm/read-items (asm/latin1 (str dir "/" f)) asm/amd64) (if (some #{"-shared"} (args-of dir)) {:rel? true :ptr-mode 32 :mode 32 :backend {:gas true}} {:rel? true :ptr-mode 32})) (obj/assemble-file (str dir "/" f) (if (or (str/starts-with? f "gas_") (some #{"-shared"} (args-of dir))) {:backend {:gas true}} {})))]
                          (or (:bytes r) (throw (ex-info (str f ": " (dissoc r :bytes)) {})))))
-        o-name #(str/replace % #"\.s$" ".o") {lib true, own false} (group-by #(str/starts-with? % "lib_") (files dir ".s"))
-        os (vec (for [f own] (let [o (str work "/" (o-name f))] (write! o (object f)) o)))]
-    (if lib (let [a (str work "/lib.a")] (write! a (ar/write (mapv (fn [f] [(o-name f) (object f)]) lib))) (conj os a)) os)))
+        o-name #(str/replace % #"\.s$" ".o") {lib "lib_", own nil :as by} (group-by #(re-find #"^lib\d*_" %) (files dir ".s"))
+        os (vec (for [f own] (let [o (str work "/" (o-name f))] (write! o (object f)) o)))
+        library (fn [nm fs] (let [a (str work "/" nm ".a")] (write! a (ar/write (mapv (fn [f] [(o-name f) (object f)]) fs))) a))]
+    (cond-> os
+      lib (conj (library "lib" lib))
+      (next (dissoc by nil "lib_")) (into (concat ["--start-group"] (for [[k fs] (sort-by key (dissoc by nil "lib_"))] (library (subs k 0 (dec (count k))) fs)) ["--end-group"])))))
 
 (defn- sha [^bytes b] (str/join (map #(format "%02x" %) (.digest (java.security.MessageDigest/getInstance "SHA-256") b))))
 
@@ -100,6 +104,7 @@
    ["memory" [] "refused script" "MEMORY"]
    ["touching" [] "refused script" "touches its name"]
    ["divide" [] "refused script" "division by zero"]
+   ["fill-name" [] "refused script" "a fill that isn't a number"]
    ["assert" [] "error" "the data are five bytes"]
    ["backwards" [] "error" "backwards"]
    ["overlap" [] "error" "overlaps .text"]
@@ -119,6 +124,7 @@
    ["undefined-in-script" [] "error" "nobody"]
    ["absent-assert" [] "error" "nothing stands here"]
    ["hollow-address" [] "refused hollow-address" ".data"]
+   ["hollow-read" [] "refused hollow-address" "read from the counter"]
    ["hollow-load" ["void"] "refused hollow-load" "the load address of .extra"]
    ["nobits-load" [] "refused nobits-load" ".room"]
    ["bounds" ["hooks"] "links" ""]
@@ -159,6 +165,8 @@
   "[WHAT VAR CHANGE BY]: a rule taken out, with which the first row of the refusals of that script, or whose last object is that one, must end otherwise."
   [;; a rule taken out, and the row of the refusals above that must tell
    ["the last of two PROVIDEs" #'gld/provided-twice (fn [_] (constantly nil)) "provided-twice"]
+   ["an address read from the counter as a name's value is" #'gld/stray! (fn [_] (constantly nil)) "hollow-read"]
+   ["a name in a fill nought" #'ls/reads? (fn [_] (constantly false)) "fill-name"]
    ["a section aligned to more than a page in a segment that isn't" #'gld/beyond-page (fn [_] (constantly nil)) "beyond-page"]
    ["a property of one object the image's" #'gld/one-files-property (fn [_] (constantly false)) "property"]
    ["a section kept once written twice" #'gld/once-again (fn [_] (constantly nil)) "once"]
@@ -254,6 +262,11 @@
    ["a symbol outside the sections: always the section before" #'gld/around
     (fn [f] (fn [outs attrs kept i _] (f outs attrs kept i false))) "empty2"]
    ["a section the script only grows: as its inputs say" #'gld/grown-attributes (fn [_] (fn [_ a] a)) "counter2"]
+   ["libraries of a group searched once" #'gld/on-demand (fn [f] (fn [es & more] (apply f (mapcat #(or (:group %) [%]) es) more))) "group"]
+   ["what an unused PROVIDE reads asked for" #'gld/script-uses (fn [f] (fn [script asked? _] (f script asked? (constantly false)))) "provided-for-none"]
+   ["the headers in the order of the sections" #'gld/in-turn (fn [_] (fn [_ outs] (map :n outs))) "named-early"]
+   ["a place aligned by its address" #'ls/aligned-place (fn [f] (fn [_ addr v n] (f true addr v n))) "aligned-places"]
+   ["a slash behind a fill always a division" #'ls/bytes-re (fn [_] #"\G0[xX][0-9a-fA-F]+(?![0-9a-zA-Z]|\s*[-+*/%&|<>?])") "fill-before"]
    ["a division without signs" #'ls/op2 (fn [f] (fn [op a b] (if (= op :div) (Long/divideUnsigned (long a) (long b)) (f op a b)))) "values"]
    ["a shift by its whole count" #'ls/op2 (fn [f] (fn [op a b] (if (and (= op :shl) (> (long b) 63)) 0 (f op a b)))) "values"]
    ["comparisons with signs" #'ls/op2 (fn [f] (fn [op a b] (if (= op :<) (if (< (long a) (long b)) 1 0) (f op a b)))) "values"]
@@ -312,7 +325,7 @@
 
 (def ^:private moved "The links objcopy -S lays out again, which ours refuses by this class." {"empty" "moved" "expr" "moved" "headers-of-nothing" "moved" "aligned" "moved" "own-empties" "moved" "own-empties32" "moved"})
 
-(def ^:private links-wanted "How many directories test/asm/gld has, each with ld's file and objcopy's." 56)
+(def ^:private links-wanted "How many directories test/asm/gld has, each with ld's file and objcopy's." 61)
 
 (def ^:private crowds
   "How the pinned ld orders the names n0, n1, ... of a link of N of them, N -> the SHA-256 of a line a name, its .symtab's globals. By hand: an object of N labels in .text, `ld -z noexecstack -T` a script

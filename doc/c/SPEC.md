@@ -713,7 +713,12 @@ is the pointer type's, `int *[[gnu::aligned(16)]] p` (it was dropped), beside GN
 test/c/run/attribute-variants.c). Of several `aligned` among the specifiers of a typedef or a type name the last of the first place that has
 one counts, a run of attributes being one place, C23's before GNU's in it, the declarator's after them (convert.ae's :c/place; the last
 of all, before c-silent-4-1223); in a type name none beside an enumeration's `packed`, which on one of an underlying type changes
-nothing (test/c/run/aligned-places.c). A
+nothing (test/c/run/aligned-places.c).
+`__alignof__` and `_Alignof` of an expression give, as gcc 15.2's, the place's alignment: a name's own; a member's as it is laid out, so 1 in a
+packed structure and the pack under #pragma pack; of `*p` the larger of its type's and of what p pointed to before it was cast (`*(char *) lp` is a
+long's 8), an address taken and read through being the object (`*&x`), `p[0]` as `*p`; a cast's without its typedef's `aligned`; else the type's
+(check.ae's place-align; the type's for all but a name before c-front-1230; test/c/run/alignof-places.c). Not taken over: `*(p + 0)` and `0[p]`, which are
+`*p` to gcc and here their type's. A
 union's own counts as a structure's (aligned-names.c; the one taken everywhere, the other dropped, before c-silent-2-1223). An enumeration's `packed`
 that an `aligned` precedes (`aligned(8), packed`) is dropped, as in gcc, which warns; before the `aligned` it packs. A type name may begin with an attribute wherever
 one stands (`sizeof(__attribute__((aligned(16))) int)`, `_Generic`, `typeof`, `_Alignas`, a compound literal), not in a cast alone. A compound literal's type name may have alignment
@@ -994,6 +999,9 @@ Elements keep source order; brace elision is written as the source elides (the c
 aggregate as 6.7.11 says). `(c/embed ...)` may stand among the elements (§9.3), and directives (§9.2: an `#include`
 inside a table, the `#define` and `#undef` around it, CS329 (a)).
 
+**A vector's list takes no designator**: `v4 a = { [2] = 1 }` is "array index in non-array initializer" at every depth and `{ .x = 1 }` "field name not in record or union initializer", as of a scalar
+(gcc 15.2; small-check-1230, taken in silence before; `test/c/refused/one-each.c`). Taken still: braces around a vector's element, `v4 a = { { 1 } }`, which gcc refuses.
+
 **After a designator** (queue 826, after-tag 40; `test/c/run/desig-continue.c`). The elements after `(at D1 ... Dn) v` go on
 with the next subobject after the one the path names, at the path's innermost level (C11 6.7.9p17), as gcc's `set_designator`
 pushes an implicit level for each component but the last (c-typeck.cc): `{ [0].x = 1, 5 }` gives `[0].y` 5, `{ .a.b = 1, 2 }`
@@ -1068,14 +1076,17 @@ the lists of compound literals of static storage too: ci took `static unsigned v
 `const-lval`): a number; an address of static storage (a function's, a string's, `&ar[2]`, `gs.b + 1`) and a number added; differences and
 comparisons of addresses in one object; an address as an integer of its own width, "initializer element is not computable at load time" for a
 narrower one, and for a `_Bool` of a part's address (`&ar[0]`, `&s.a`), a string's or a weak symbol's, while a whole object's or a function's is 1 (gcc's too the first time it meets the object so, an error after); a const object's value and its members' where the initializer gives them (`cs.a`, `car[1]`, not `*car`, `csp->a` or an element
-no value initializes), as gcc's `decl_constant_value_1`; a call of a builtin gcc folds, its arguments constant without a const object's value
-(`folded-builtins`, each of gcc's own names asked of it); a whole compound literal of constants, no part of one. An operand that a constant one
+no value initializes), as gcc's `decl_constant_value_1`; a call of a builtin gcc folds
+(`folded-builtins`, each of gcc's own names asked of it), its arguments constant without a const object's value, but for a number's read under a comparison or a condition
+there: `__builtin_abs (k < 0)`, `(!k)`, `(k ? 1 : 2)` are constant, `__builtin_abs (k)`, `(k + 1)`, the arm of `(k ? k : 2)` and `__builtin_expect (k, 1)` not, and in a function's compound literal none
+(`*fold-arg*`, small-check-1230; gcc 15.2 asked of 79 forms in 7 places; mutant `C2R_FAULT=init-argument`); a whole compound literal of constants, no part of one. An operand that a constant one
 or another leaves unread is not asked (`0 && f (1)`, `1 ? 2 : f (1)`), a comma never constant. gcc folds what is one value for every value of an integer object,
 `gi - gi`, `(gi & 7) < 8`: `sampled` computes such an expression for several values and takes it when all agree, which gcc's rules may not. The
 judge was gcc 15.2's `-fsyntax-only` on 1,222 declarations: test/c/run/static-init-const.c has what it takes, test/c/refused/static-init.c what it refuses. Taken still, though
 gcc refuses them: a builtin's domain error (`sqrt (-1.0)`, `log (0.0)`) and `gi ? 0 : 0` for a pointer. A constant whose value the checker does not compute (a
 builtin's, two addresses' difference) is a constant still, as a divisor or a condition too: the load computes it, and `100 / __builtin_strlen ("")` is left to it. Refused
-though gcc takes them: a comma as a condition, `gp == gp` of a pointer object, `sizeof (int[ci])`. The initializers that remain ci's to
+though gcc takes them: a comma as a condition, `gp == gp` of a pointer object, `gp < 0`, `sizeof (int[ci])`; and of a builtin's argument a const pointer under a comparison, which gcc reads for
+`__builtin_abs (cp == 0)` and `fabs` and not for `popcount`, `ffs` and `clz`, a cast, `__builtin_abs ((char) k)`, a builtin's call under a condition, `!__builtin_abs (k)`, and `(k < 2) * gi`. The initializers that remain ci's to
 run are the calls and copies above.
 Equal string literals are one object to a constant, as they are when the program runs (`"ab" - "ab"`). An array takes a list or a string literal, one of static storage an array
 compound literal too; `char a[4] = str;` is refused (it was given str's address; test/c/refused/array-init.c).
@@ -1263,7 +1274,7 @@ unprototyped function get the default argument promotions, derived.
 |---|---|
 | `(T)e`, `(void)e` | `(conv T e)`, `(conv void e)` |
 | `sizeof e`, `sizeof(T)` | `(sizeof e)`, `(sizeof-type T)` |
-| `alignof(T)`, `_Alignof(T)`, GNU's `__alignof__(e)` | `(alignof-type T)`, `(alignof e)`; GNU's `__alignof__(T)` is `(alignof-type T)` with `:c/gnu` metadata: C's is at most 16 but where the program aligned T, GNU's the type's own (c-reads-1224) |
+| `alignof(T)`, `_Alignof(T)`, GNU's `__alignof__(e)` | `(alignof-type T)`, `(alignof e)`; GNU's `__alignof__(T)` is `(alignof-type T)` with `:c/gnu` metadata: C's is at most 16 but where the program aligned T, GNU's the type's own (c-reads-1224); of an expression both are the place's (below) |
 | `_Generic(e, int: a, char *: b, default: c)` | `(generic e [int a] [(* char) b] [:default c])` |
 | `_Generic(int, ...)` (a type operand, C2y; gcc 15 accepts it with a pedantic diagnostic) | `(generic ^:c/type int ...)`: the operand is a type form |
 | `(T){1, 2}`, `(static T){...}` (C23 6.5.3.6) | `(compound-lit T 1 2)`, `^:static (compound-lit T ...)` (storage classes on the form) |
@@ -1804,6 +1815,14 @@ the unit's own roundeven (roundeven-plain-defined and -after, 12), and does not 
 Of queue 891's four it differs on one: it refuses roundeven-plain-defined-oldstyle at gnu23 (an old-style definition; gcc 12).
 
 ### 7.9 Builtins and GNU expression forms
+
+The overflow builtins that name a type (`__builtin_uadd_overflow`, `__builtin_smull_overflow` and the rest) have a prototype in gcc: an
+operand becomes that type's before the arithmetic, so `__builtin_uadd_overflow (y, -1, &y)` adds 4294967295 and overflows for every y but 0
+(until 2026-12-30 ci's builder took the operands as they were given, as for the generic ones, and answered 0). The result's pointer is converted
+too, one to the other sign, to void or, where the error is turned off, to a narrower type: `__builtin_uadd_overflow (b, -1, &m)` of an int m and
+b = 0 fits, and the whole of the name's type is stored. c2r's text does the same (object-overflow-room.c,
+its mutant `overflow-room`). The fixture is `test/core/native-obj/overflow-typed.c`, its mutants `overflow-as-given` and
+`overflow-result-as-given`.
 
 **A program that defines roundeven: roundeven as gcc** (ruled by the user, decision 98, 2026-12-21; queue 885's second round,
 queue 891 (a)). gcc 15.2 folds a call of `roundeven` of a constant even when the unit defines the function, before the call or
@@ -2400,6 +2419,7 @@ of a call) is a form there:
 | `#define MAX(a, b) ((a) > (b) ? (a) : (b))` | `(c/define MAX [a b] "((a) > (b) ? (a) : (b))")` |
 | `#define F(a, ...) f(a __VA_OPT__(,) __VA_ARGS__)`, GNU's `#define G(a, rest...) ...` | `(c/define F [a &] "...")`, `(c/define G [a & rest] "...")` |
 | `#define g\u00e9(\u00e9) 1`: a name spelled with a universal character name | `(c/define "g\\u00e9" ["\\u00e9"] "1")`, the name a string: a symbol cannot hold the backslash |
+| `#define true 5`: a name the Clojure reader takes for a value (`nil`, `true`, `false`) | `(c/define "true" "5")`, a string too (c-reds-1230) |
 | `#undef N` | `(c/undef N)` |
 | `#if X > 1`, `#ifdef X`, `#elifdef Y`, `#else`, `#endif` (and the rest of the conditional family) | `(c/directive "#if X > 1")`, ...: the line's text after the `#`'s white space is normalized to one space |
 | `#pragma pack(1)`, `_Pragma("pack(1)")` | `(c/pragma "pack(1)")`, `^:c/operator (c/pragma "pack(1)")` |
@@ -3405,7 +3425,9 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
     `-Oz`, `__NO_INLINE__` kept under `-fno-inline`), the char and bit-field signedness, `-trigraphs`, `-fpreprocessed`,
     `-pedantic`, `-Wpedantic`, `-pedantic-errors`, `-fpermissive`, `-Wno-implicit-int`, the `-Wno-` of the C23 and C2y
     compatibility pedwarns, `-fno-builtin` (and `-fbuiltin`), `-fwrapv`, `-fwrapv-pointer`, `-fno-strict-overflow` (ci's own
-    rule), `-ftrapv` (§13.2: the abort gcc's code makes, ftrapv-1224; the reference is given it too), and `-fexec-charset=` (the read judges no character constant; a run refuses it);
+    rule), `-ftrapv` (§13.2: the abort gcc's code makes, ftrapv-1224; the reference is given it too), and `-fexec-charset=` (the read judges no character constant; a run refuses it). Every
+    `-D` and `-U` acts, in their order, after what the other options define, wherever they stand, as gcc's: `-U__OPTIMIZE__ -O2` leaves
+    `__OPTIMIZE__` undefined (c-front-1230; test/repr/c/pp-answers/orders, fault `macro-in-place`);
   - *modelled by gcc's macros* (D5): an option whose whole effect on what ci computes is a set of predefined macros, plus
     effects ci already has (no builtins, inlining off), given its macros by gcc's own `-dM -E` difference
     (test/c/gcc-macros.edn): `-ffreestanding`, `-fpic` and its kin, `-pthread`, `-fexceptions`, `-fstack-protector*`,
@@ -3414,6 +3436,12 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
     refuses (`-mtune=i686` on x86-64) is refused with gcc's words; one that changes `__BIGGEST_ALIGNMENT__` (`-mavx`'s 32,
     `-mavx512f`'s 64) is refused, since `_Alignof` of a wide vector follows it (a bare `aligned` is 16 whatever the option). The file is main's run of
     bin/lib/repr-c/gcc-macros with the pinned gcc and g++ 15.2.0 (Alpine 15.2.0-r9, the oracle tier's, never at check time);
+    a read for the text's sake (`bin/repr-c read` and its round trip, the attached read's `:text`; arbace.repr.c.host's
+    `text-config`, c-reds-1230) takes such an ISA option, and `-finstrument-functions`, `-ffast-math`, `-frounding-math`,
+    `-fsignaling-nans`, `-mfpmath=387`, `-mpc64`, `-fpack-struct`, `-fprofile-generate` and `-Werror`, by the macros measured for it, since the
+    forms and the print hold nothing else of it (`c/file`'s `:args` keep the option); `read` names the option on the standard error, and every run, check and
+    compile refuses it as before (`-fopenmp`, a language the read does not read, and an option that changes a constant's type
+    are refused by both);
     Alpine's own `_FORTIFY_SOURCE` 2 from `-O1` up is left out (host's `alpine-macros`; GCC's gcc defines none, as main
     ruled, not ruled by the user), and its baseline holds Alpine's default `-fPIE`'s `__PIE__`;
   - *modelled for the builder*: `-fgnu89-inline` and `-fno-gnu89-inline` (built as recommended, not ruled by the user): their macros
@@ -3931,8 +3959,8 @@ arbace/repr/c/host.ae's row of `-ftrapv` says this since c-options-1224 (it had 
   The alternative is CS31's. c-order-core-1222 states the rule once (build.ae's `reads-after?` and `reads-before?`), which the
   core's raising asks too, so that cgo and c2r follow it (doc/core/SPEC.md, "Operand order (`:c.late`)"), and its review added
   gcc 15.2's answers to its probes (-O0 and -O2 alike; the review's data/rv-c-order-core/ and the cure round's
-  data/c-order-core-cure/): a right operand that begins with an evaluation of its own, a comma expression's left part or a
-  variably modified type's size (a COMPOUND_EXPR: fold-const.cc's fold_binary_loc hoists its first part before the operation
+  data/c-order-core-cure/): a right operand that begins with an evaluation of its own, a comma expression's left part, a compound assignment's
+  value of an effect (below) or a variably modified type's size (a COMPOUND_EXPR: fold-const.cc's fold_binary_loc hoists its first part before the operation
   for every binary operator, after STRIP_NOPS, and fold_unary through a conversion), is evaluated before a variable on the
   left whatever the operator and the mode (`g + sizeof (int[f ()])`, g an int: 112, `g - sizeof (int[f ()])` 88, `g - (f (),
   0)` 100, `g / (f (), 1)` 100; build.ae's `hoisted-form?`; size-order.c, operand-order.c); a real operand added to or
@@ -4042,6 +4070,7 @@ arbace/repr/c/host.ae's row of `-ftrapv` says this since c-options-1224 (it had 
   | but a cast's narrower type, and that of an operator, do not reach into `({ e; })`: gcc's parser wraps it till the whole is folded; an assignment's, an argument's or a return's does | of `g + fl ()`, g an int: `(int) ({ g + fl (); })` reads g first, `int i = ({ g + fl (); })` last; `(int) (0, g + fl ())` last |
   | `f () ? x : x`, x of no effect, made `f (), x` | `g () * (f () ? 2 : 2)` calls f first |
   | a conditional one arm of which repeats the other operand, the other arm no constant, no address of an object either | `x - (c () ? x : f ())` is `c () ? 0 : x - f ()`: c, x, f; `x - (c () ? x + y : x)` is `c () ? -y : 0`; `p - (c () ? p : arr)` reads p first; `i < (c () ? l : i)` is `c () && i < l` |
+  | two values under one mask compared for equality: the bits in which they differ, under the mask; not under two masks, nor under `<` | `(g & 8) == (f () & 8)` is `((f () ^ g) & 8) == 0` and reads g last; `(g & 3) == (f () & 1)` stays |
   | a floating negation moved, constants not brought together | `-d + fd ()` is `fd () - d`; `d + 1 + fd ()` stays as written |
   | an index's constant added to the pointer first; two sums' common pointer or index dropped | `p + (i - 3)` is `(p - 3) + i`; `(p + i) - (p + f ())` is `i - f ()` |
   | a cast to another pointer type hides the sum in a difference, not in a comparison; nor does a cast to an integer of its width; `p + i < p + 2` keeps both; the indices left are compared as signed | `(char *) (p + f ()) - (char *) p` reads p first; `(long) (p + f ()) - (long) p` is `f () * 4` |
@@ -4052,7 +4081,7 @@ arbace/repr/c/host.ae's row of `-ftrapv` says this since c-options-1224 (it had 
   | a complex and a real operand's result made of parts, the complex one evaluated once | `double d = gd () + z` reads z first |
   | a real part taken of an operation, of its operands alone | `__real__ (z + g1 ())` reads z last |
 
-  Known and not taken over, each with its smallest expression: a _Bool's negation cast to a narrower signed type, `f () & (short) -b`; two _Bool beside each other that are such only after a rewrite or by
+  Known and not taken over, each with its smallest expression: a mask no bit passes under a cast to a wider type, `fl () == ((f () == 8) & 8)`, gcc fl, f; a _Bool's negation cast to a narrower signed type, `f () & (short) -b`; two _Bool beside each other that are such only after a rewrite or by
   way of a cast to a narrower unsigned type, `b & 1u & f ()`, `(unsigned char) b & (unsigned char) f ()`; an arm that repeats x and has an effect after it, `x - (c () ? x - f () : x)`, where gcc reads x nowhere; the negation of a
   signed _BitInt narrower than the type a sum is cut to, `(signed char) ~(-v () + f ())`; the
   difference of pointers cast to integers, `(long) p - (long) (c () ? q () : p)`; a pointer that goes out of a difference beside an integer, `((void *) (p - f ()) - (void *) p) + h`, gcc h, f; a product by a power of two under a cast of its own
@@ -4064,8 +4093,11 @@ arbace/repr/c/host.ae's row of `-ftrapv` says this since c-options-1224 (it had 
   floating, complex or pointer operands whose new order can be SEEN is rewritten: another sequence of effects, or a read of what an effect
   may change on another side of one. Every other form stays as it was read, and so does one with a volatile or an _Atomic operand (the
   rules above order it), and one of more than 256 leaves, those of its conditionals' arms counted: the model's time grows with their
-  square. To gcc a comma, and so moved alike, is also a compound assignment of a value with an effect (`g + (a[1] += f ())` calls f, then
-  reads g), an assignment of a constant that is converted (`h () < (sh[L ()] = 5)`: L first), and an operation on any of them (`(f (), x)
+  square. To gcc a comma, and so moved alike, is also a compound assignment of a value with an effect: its value alone, then the place and the store in the assignment's
+  turn (`g - (a[1] += f ())` calls f, then reads g; `h () - (a += f ())` calls f, then h, which finds the old a; `h (3) - (b[h (2)] += f ())` calls f, h (3), h (2)). reorder.ae's `:update` keeps the value a leaf of its own;
+  build.ae's `hoisted-form?` has it for a volatile variable, whose operations are not rewritten (small-check-1230: only commutative operations read g last before; gcc 15.2 for arm64 at -O0 and -O2, 270 forms by hand and 3,000 random rows, none in another
+  order, 243 of the 3,000 before; test/c/judge/update-order-run.c, the fault hoist-update). `++x`, `a = f ()` and `a += 1` begin with nothing. Not taken over: a volatile variable beside a place with an
+  effect, `v - (b[h ()] += f ())`, where v is read first, and an operand of `__builtin_abs`, `g - __builtin_abs (a += f ())`, where gcc takes f out of the call. So is an assignment of a constant that is converted (`h () < (sh[L ()] = 5)`: L first), and an operation on any of them (`(f (), x)
   % 3`). A variable array's length in its declarator is ordered like any expression; one in a function's parameter is not. Measured beside gcc 15.2, -O0 and -O2
   alike, on rows of test/core/diff/order_rest.py that no rule was made from: 1,050 random expressions one to three operations deep
   (constants, signs, commas, casts, conditionals), 1,007 with _BitInts among them, 600 of the shapes the integer expressions with a call
@@ -4263,7 +4295,11 @@ bit for bit. What stays apart:
 - The symbols of ld's default script (`__executable_start`, `etext`, `_etext`, `__etext`, `edata`, `_edata`, `__bss_start`, `end`, `_end`) are
   placed when no unit defines them. They go at crt.Text, at crt.Rodata0 (above every function and label) and at crt.Heap (above every static;
   ci keeps no .bss apart). `bin/ci run` links under its own id (`CI_RUN_LINK_ID`, default `bin-ci-run`), so an object or a function nothing
-  defines is refused by name, as gcc's link refuses it. `bin/ci nodes` and the MLIR runner stay unbound.
+  defines is refused by name, as gcc's link refuses it. the MLIR runner stays unbound. `bin/ci nodes` asks the same of a program
+  without an id (nodes-missing-1230; `arbace.c.runtime/*told*`): the refusal says who names each missing name and in which file, and a name only code
+  that gcc -O0 drops names is told, on the standard error and in the node program's last lines (`; dead-only FN NAME WHO`, a comment to every reader but
+  native-exe, doc/core/BACKEND-PILOT.md §27.10). `--host-natives` leaves both out: a library whose host registers functions of its own at run time
+  (`bin/pyi-clib`, Bun's `ccomp.bash`, the MLIR runner's object).
 - GNU's mode on an enumeration's definition is its precision: the integer type of the mode's bits, unsigned when no value is negative
   (enum-mode-type). Values the mode cannot hold get gcc's "specified mode too small for enumerated values".
 - aligned(N) on a function puts it at a multiple of N: the link gives it an id that is a multiple of N/16, the ids before it gaps. Past 4 MiB
@@ -4278,10 +4314,13 @@ bit for bit. What stays apart:
   padding of a structure's tail, and in a union begins at the start (c-cures-3b-1226: ci added the array's bytes to the type's size, 24 for
   `union { char a; int b[]; } u = { .b = { 1, 2, 3, 4, 5 } }`, gcc 20; ci-run/object-size-flex.c). The closest subobject of an array's element is that array (`&m[1][2]` of `int m[3][4]`: the row). A
   string literal, a pointer conversion and a constant added to a known pointer are followed (the sum's subobject unknown). So are an address through an integer of its
-  size and a comma's last operand. One moved back (`&buf[16] - 4`) is unknown, as with gcc. A pointer's
+  size, a comma's last operand, the arm a constant condition takes (`1 ? ga : lb`), either of two arms written alike (`k ? ga : ga`) and what a `_Generic` or a `__builtin_choose_expr`
+  chooses (`os-chosen`, small-check-1230). One of two by the running program's condition, `k ? b : b + 4` of `char b[12]`, is the unknown, -1 -1 0 0, as gcc 15.2's at -O0; at -O1 and -O2 gcc has
+  12 12 8 8, the most of the two for types 0 and 1, which c2r's kernel objects answer too (doc/core/SPEC.md §15.56, §15.83), and the least for 2 and 3, the unknown there. One moved back (`&buf[16] - 4`) is unknown, as with gcc. A pointer's
   object stays unknown: ci follows -O0, where gcc -O2 may know it. Where gcc -O0 knows more, ci gives the unknown, which never stops a
   right program: a member through a pointer conversion of a known pointer (`&((struct s *) ga)->b`, `((struct s *) ga)->a`), an index
-  gcc folds that the checker does not (`&ga[n * 0]`), a conditional whose condition is a constant (`1 ? ga : lb`), a statement
+  gcc folds that the checker does not (`&ga[n * 0]`), a conditional whose condition gcc folds and the checker does not (`k * 0 ? ga : lb`, `ga ? ga : lb`), or whose
+  arm not taken has an effect (`1 ? ga : f ()`), a place through a conditional (`(1 ? &g1 : &g2)->a`), a statement
   expression's value (`({ ga; })`), a parameter's object for types 0 and 1 (`&argc`), and the dynamic builtin of a null pointer for
   type 0 (gcc's 0). Where ci knows more: a constexpr object is a constant to ci, so `&ga[kx]` of `constexpr int kx = 2` is 14, the
   true size, which gcc -O0 leaves unknown (it knows `ga + kx`, 14 too); ours (c-words-roads-2-1224, abf570's ow.c).
@@ -4305,7 +4344,7 @@ bit for bit. What stays apart:
 - The rows: ci-run/fn-aligned.c, sections.c, enum-mode.c, return-address.c, object-size.c, object-size-back.c (each checking itself), ci-refused/words.c, and
   c.judge-test's words-link-run, words-refused-run, words-section-weak-run and words-fragment-unit (the fragment unit's key lists,
   arbace.kernel.llvm's). Each fails under its mutant `CI_WORDS_MUTANT` (`align`, `sections`, `sectorder`, `sectdecl`, `sectweak`, `mode`,
-  `retaddr`, `objsize`, `osflex`, `osrow`, `osback`, `oseffect`, `alignlate`, `linksyms`, `linkid`, `refusals`, `llvmkeys`).
+  `retaddr`, `objsize`, `osflex`, `osrow`, `osback`, `osarm`, `osarms`, `oseffect`, `alignlate`, `linksyms`, `linkid`, `refusals`, `llvmkeys`).
 - The other roads, run (c-words-roads-1224; built as main ruled, not ruled by the user). The core's evaluator and native code
   (`bin/core-kernel flat` and `native`) raise ci's node program, linked under the program's id, so they carry every word of the
   link and the builder: fn-aligned.c, sections.c, enum-mode.c, return-address.c, object-size.c and link-syms.c give gcc -O0's

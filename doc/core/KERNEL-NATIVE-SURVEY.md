@@ -71,6 +71,7 @@ in the function's own stream, so a jump out of it, a section entry written from 
   then the unit is refused by its functions' names, not mixed.
 - **KN-D7, initial zeros.** The configuration asks every automatic object to begin as zero (`-ftrivial-auto-var-init=zero`). (a) The frame's memory zeroed at the entry; (b) nothing, as in C; (c) a store of
   zero over the object wherever its declaration without an initializer is reached. Built **(c)** over (a) (not ruled; the survey's first text had (a) alone): gcc does so, and under (a) an object of a block entered twice keeps its last value.
+  An array whose length is known only there is zeroed there too (`granary`; until 30 December it began with what the stack held, without a word); `alloca`'s memory is not, as gcc 15.2 has it.
 - **KN-D8, where a unit is not whole.** (a) No object, every refused function named with its reason; (b) an object without them. Recommended **(a)**.
 - **KN-D9, objtool.** (a) Our object goes through the unit's own objtool step in the demo until KL6; (b) skipped where the unit has no static call. Recommended **(a)**: it is also a judge.
 
@@ -85,7 +86,7 @@ in the function's own stream, so a jump out of it, a section entry written from 
 - **`__builtin_return_address (0)`** is the machine's, read above the frame. The builder's stand-in for hosted programs, a constant, had come through: c2r's fixture found it, no unit booted here held it. In an inline
   function it is its caller's or refused (§12), and `__builtin_frame_address` is refused.
 - **An inline definition that makes no symbol:** a call takes the unit's copy (`NAME.inline`, local), its address is the other unit's.
-- **Refused by name, no object written** (after §6 and §7): floats and vectors, a VLA, a C11 atomic operation, a constructor, ms_abi (at a call or a definition; its type in a header is taken since 27 December), -pg, a call that returns twice, an initializer that is no constant, a frame past
+- **Refused by name, no object written** (after §6 and §7): floats and vectors, a C11 atomic operation, a constructor, ms_abi (at a call or a definition; its type in a header is taken since 27 December), -pg, a call that returns twice, an initializer that is no constant, a frame past
   the bound, a compile-time assertion that is still reached, `__builtin_frame_address`, `__builtin_return_address` in some inline functions (§12), an asm's constant that no caller gives, RBP as a clobber.
 - **The judge** (`bin/core-kernel native-obj-judge`, the oracle tier): eight programs of our own beside gcc's objects of the same text (output, global symbols, sections), our text assembled again by GNU as to the same sections, bytes,
   symbols and relocations, no SSE and nothing below RSP; twelve planted faults and nine refusals. A fault that has no place in the unit is refused itself. Over c2r-objects' 183 fixtures as they
@@ -274,7 +275,7 @@ definition and its va_list, the bytes of a va_arg.
 | an aggregate past 16 bytes | its bytes on the stack | the address of a copy the caller makes |
 | its result | through a hidden first argument, which comes back | through x8, which is no argument and does not come back |
 | aligned to 16, `__int128` | registers any, the stack even | registers from an even one, the stack even |
-| floating members (HFA) | refused | refused (`-mgeneral-regs-only`: gcc has none either) |
+| floating members (HFA) | refused | refused (`-mgeneral-regs-only`: gcc has none either), of any size: one to four alike go in v registers past 16 bytes too, a `long double`, a short vector and a union of them counted; any other mixture as an integer's (`a64/refused-doubles`, `a64/refused-quad`, mutant `aggr-floats`) |
 | a variadic definition | va_list of 24 bytes, an array | of 32 bytes, a structure: `__gr_offs` from -8 x the registers left to 0, `__vr_offs` 0; a va_arg that finds it below 0 rounds it (a 16-aligned argument), moves it past the argument and stores it before asking whether the registers held it, so a register passed over is lost to the next (`a64/moorings`, mutant `va-skip`) |
 | an address | `movq $SYM` (32S), `leaq` | `adrp`, `add :lo12:` (ADR_PREL_PG_HI21, ADD_ABS_LO12_NC); one text for `-fPIC` too |
 | a call; data | PLT32; 64 | CALL26 (the linker makes veneers); ABS64. JUMP26 only in asm; MOVW and PREL32 nowhere in our code, both in asm text, the assembler's |
@@ -341,7 +342,8 @@ the condition has one answer in every copy. Where nothing asserts, our code stil
 
 So an object that asks a name its own text never says is refused by both judges, and what it asks beyond clang's is printed.
 Refused by name, so no fault, but in the way of the first units, and cured: a `switch` over what a caller's constant decides (`ways`), `alloca` (`room`), x30 as an asm statement's variable
-(`a64/statements`), an address against the null pointer in an initializer (`chosen`).
+(`a64/statements`), an address against the null pointer in an initializer (`chosen`), a function of more than 4,096 values (`almanac`: each value has a numbered place until the frame is laid,
+and the number was held to a load's reach, which only the frame's own offsets have to keep; the refusal named a label that was missing for it, and names the reason now).
 
 ## 14. The ways out of a function, .eh_frame (2026-12-29)
 
@@ -361,3 +363,16 @@ Without the option not a byte changes. Written after DWARF 5 (6.4), System V's s
   for a statement that pushes, whose table is false there, and the fixture says so (`nobj-unwind-gcc-not`).
 - Six planted faults, each caught: a register's place 8 bytes off, the CFA 8 bytes off, no line where the frame is left, the row behind a way out not brought back, every line an instruction
   late, and no table at all. `NOBJ_OPTS=-fasynchronous-unwind-tables` puts every other fixture through both looks.
+
+## 15. A label's address (2026-12-30)
+
+GNU's `&&L` gave, in an object's code, the number the core has for it (0x600000 and the label's own), where gcc gives the address, and nobody was told: a five-line function shows it, for x86-64 and for
+arm64. In a static object it was refused by name, for i386 both. No unit of the kernel is known to have met it: its macro for the place where it stands is an asm statement on both machines, and its
+interpreter, which has a table of labels, has `goto *` too and is refused by that.
+
+- **Now it is the label's symbol**, in the code by the instructions any address has, in data as a word with a relocation. The core's form and its number stay as they are; only this back end reads it so.
+- **A label to which nothing jumps** keeps its place among the instructions. One whose code was dropped stands at the beginning of the function, behind its entry: gcc too keeps an address in the function.
+- **A function whose static objects have its labels stands apart**, though `--place` would put it in its caller: there its labels were others. gcc does the same.
+- **Two bodies of one function**, made for the constants its asm statements ask, share its static objects; the labels in them could be one body's alone. Refused by name.
+- **Refused by name as before**: `goto *`, and the distance of two labels in a static object. A distance in the code is right, being taken when it runs.
+- The judge's fixtures are `labels` (both machines), `refused-labels`, `refused-labels-shared`, `i386/refused-label`; seven planted faults, each caught.

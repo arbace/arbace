@@ -219,3 +219,16 @@ char w1[2][2][3] = {"a", "b", "c"}; const char *w2[][2] = {"a", "b", "c", "d"}; 
 struct { char *p[2]; char c[3]; } w5 = {"a", "b", "cd"}; union { const char *p[2]; int i; } w6 = {"a", "b"}; const char *w7b[2][2] = {[0] = {"a"}, [1][1] = "b"};
 int w8(void) { static char *m[1][2] = {"a", "b"}; return m[0][1][0] + ((const char *[2][2]) {"a", "b", "c"})[1][0][0]; }
 int w9[2][2] = {"abc"}; /* { dg-error "from a string literal|inappropriate type" } */
+typedef int LN4 __attribute__((vector_size(16))); struct TRAY { LN4 cup; int lid; }; /* small-check-1230: a vector is no array to a designator */
+LN4 cup_1 = { [0] = 1 }; /* { dg-error "array index in non-array initializer" } */
+LN4 cup_2 = { 1, [1] = 2, 3 }; /* { dg-error "array index in non-array initializer" } */
+LN4 cup_3 = { [0 ... 3] = 7 }; /* { dg-error "array index in non-array initializer" } */
+LN4 cup_4 = { .x = 1 }; /* { dg-error "field name not in record or union initializer" } */
+struct TRAY cup_5 = { .cup = { [2] = 1 }, 3 }; /* { dg-error "array index in non-array initializer" } */
+struct TRAY cup_6 = { .cup[2] = 1 }; /* { dg-error "array index in non-array initializer" } */
+LN4 cup_7[2] = { [1][2] = 5 }; /* { dg-error "array index in non-array initializer" } */
+LN4 cup_8[2] = { { 1 }, { [2] = 5 } }; /* { dg-error "array index in non-array initializer" } */
+void cup_9(int q) { LN4 v = { [1] = q }; (void)v; } /* { dg-error "array index in non-array initializer" } */
+void cup_10(int q) { LN4 v; v = (LN4){ q, [2] = q }; (void)v; } /* { dg-error "array index in non-array initializer" } */
+LN4 cup_11 = { [1.5] = 1 }; /* { dg-error "array index in initializer not of integer type" } */
+LN4 cup_12[2] = { [1] = { 1, 2 } }, cup_13 = { 1, 2 }, cup_14[] = { [2] = {} }; struct TRAY cup_15 = { .cup = { 1, 2 }, .lid = 3 }, cup_16 = { 1, 2, 3, 4, .lid = 5 };

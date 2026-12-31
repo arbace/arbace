@@ -464,8 +464,10 @@ cgo_faults=(nbit-wide:test/core/kernel/cgo-bit-values.c switch-bits:test/core/ke
             enum-byte:test/c/run/enum-bool.c va-align:test/core/kernel/cgo-va-align.c assume-offset:test/c/run/builtin-operands.c expect-drop:test/c/run/builtin-operands.c overflow-bits:test/c/run/builtin-operands.c
             ref-null:test/core/kernel/cgo-refs-struct.c)
 
-# the guard's faults, each in its fixture making one function's form one repr/go's printer refuses (FAULT:FILE:FUNCTION)
-cgo_guards=(raise-throw:test/core/kernel/cgo-return-struct.c:fall reserved-head:test/core/kernel/cgo-names.c:fn)
+# the guard's faults, each in its fixture making some functions' forms ones repr/go's printer refuses (FAULT:FILE:FUNCTION,... the first
+# named by the raiser, all of them machine). reserved-head writes the bare name fn as a head in every call of it: fn's adapter and its
+# callers main, nested and when are each refused in the settling's first turn, which asks none of them again
+cgo_guards=(raise-throw:test/core/kernel/cgo-return-struct.c:fall reserved-head:test/core/kernel/cgo-names.c:fn,main,nested,when)
 # the names' faults, each in its fixture refused before a run (Go's checker, or a function fewer plain): FAULT:FILE:WORDS, WORDS in the row
 cgo_names_faults=("static-join:test/core/kernel/cgo-own-names.c:redeclared" "static-raw:test/core/kernel/cgo-own-names.c:invalid character U+0024"
                   "operand-type:test/core/kernel/c-value-type.c:mismatched types"
@@ -619,20 +621,25 @@ cgo_names_one() {
   else echo "   FAIL control names $f (${x##*/}): goi $gerr, build $build, plain $fp of $bp, same run $same, without: $w"; return 1; fi
 }
 
-# cgo_guard_one DIR FAULT:FILE:FUNCTION: the raiser's guard (raise-fn, queue 822's review): the fault makes FUNCTION's form (or
-# its adapter's) one repr/go's printer refuses; the guard must leave exactly it machine, by name ("the raiser failed"), every
-# other function on its tier as unfaulted (DIR/base's row), and the program built and run as ci's
+# cgo_plain_of FILE ID: the plain functions of ID's row in a cgo.tsv ("plain: A B ...; machine: ..."), a line each, sorted
+cgo_plain_of() { awk -F'\t' -v x="$2" '$1 == x { print $9 }' "$1" | sed -n 's/^plain: \([^;]*\);.*/\1/p' | tr ' ' '\n' | grep . | LC_ALL=C sort; }
+
+# cgo_guard_one DIR FAULT:FILE:FUNCTION,...: the raiser's guard (raise-fn, queue 822's review): the fault makes the FUNCTIONs' forms (or
+# the first one's adapter) ones repr/go's printer refuses; the guard must leave exactly them machine, the first by name ("the raiser
+# failed"), every other function on its tier as unfaulted (DIR/base's row), and the program built and run as ci's
 cgo_guard_one() {
-  local d=$1 f=${2%%:*} x=${2#*:} fn=${2##*:} bp fp fdetail id gerr gofmt vet base pf build same gr cr
-  x=${x%:*}
+  local d=$1 f=${2%%:*} x=${2#*:} fns=${2##*:} fn want bp fp fdetail id gerr gofmt vet base pf build same gr cr
+  x=${x%:*} fn=${fns%%,*}
   bp=$(awk -F'\t' -v x="$x" '$1 == x { print $4 }' "$d/base/cgo.tsv")
   if ! cgo_fault_pkg "$d/guard-$f" "$f" "$x"; then echo "   FAIL control guard $f: $(cat "$d/guard-$f/error")"; return 1; fi
   fp=$(awk -F'\t' '{ print $4 }' "$d/guard-$f/cgo.tsv"); fdetail=$(awk -F'\t' '{ print $9 }' "$d/guard-$f/cgo.tsv")
   IFS=$'\t' read -r id gerr gofmt vet base pf build same gr cr < "$d/guard-$f/judged.tsv"
-  if [ "$fp" = $((bp - 1)) ] && grep -qF "\"$fn\" \"the raiser failed" <<< "$fdetail" && [ "$gerr" = 0 ] && [ "$same" = yes ]; then
-    echo "   ok   control guard $f (${x##*/}): $fn refused by name, the others raised ($fp of $((bp)) plain), its run ci's"
+  want=$(cgo_plain_of "$d/base/cgo.tsv" "$x" | grep -vxF -- "$(tr ',' '\n' <<< "$fns")")
+  if [ -n "$want" ] && [ "$(cgo_plain_of "$d/guard-$f/cgo.tsv" "$x")" = "$want" ] && [ "$fp" = $((bp - $(tr ',' '\n' <<< "$fns" | wc -l))) ] \
+     && grep -qF "\"$fn\" \"the raiser failed" <<< "$fdetail" && [ "$gerr" = 0 ] && [ "$same" = yes ]; then
+    echo "   ok   control guard $f (${x##*/}): $fn refused by name, machine exactly ${fns//,/ }, the others raised ($fp of $((bp)) plain), its run ci's"
   else
-    echo "   FAIL control guard $f (${x##*/}): plain $fp against $bp unfaulted, goi $gerr, same run $same: $(cut -c1-160 <<< "$fdetail")"; return 1
+    echo "   FAIL control guard $f (${x##*/}): plain $fp against $bp unfaulted (machine wanted: ${fns//,/ }), goi $gerr, same run $same: $(cut -c1-160 <<< "$fdetail")"; return 1
   fi
 }
 
@@ -690,9 +697,10 @@ run_cgo() {
   export -f budget_run cgo_corpus_row cgo_measure cgo_run cd_outside cd_put cd_key cgo_findings_in cgo_machine_findings ci_budget; export root TMPDIR cw
   cd_shards cgo_raise cgo_error_row cgo_shard_rows "${CGO_SHARD:-20}" cgo.tsv
   cd_rows cgo || return 3
+  local keep=; [ "$corpora" = "$cgo_all" ] && keep=--keep   # no record yet: the judge keeps what --record would write (a whole run alone)
   IFS=, read -r -a ids <<< "$corpora"
   (cd "$root" && arbace_tool -p "$root/test" -m core.cgo judge "$cw" "$runref" test/c/check-linux-amd64.edn test/core/cgo-divergences.edn \
-     test/c/divergences.edn "$arch" "test/core/kernel/cgo-results-$arch.edn" $record $subset "${ids[@]}"); local rc=$?
+     test/c/divergences.edn "$arch" "test/core/kernel/cgo-results-$arch.edn" ${record:-$keep} $subset "${ids[@]}"); local rc=$?
   echo "core.kernel cgo: $(( $(date +%s) - t0 )) s in all"
   return $rc
 }

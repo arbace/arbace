@@ -4,6 +4,7 @@
 # read only as level 1 or 3 false, so a file known as print-rejected stayed known. Now the statuses are kept, a dump's own failure
 # fails the file (known or not), and a reused WORK is emptied first.
 . "$(dirname "$0")/lib.bash"
+export REPR_CPP_JUDGE=clang   # clang's dumps are what this test is about; since CP243 (a) the round trip's own judge, which makes none, is the default
 "$root/bin/repr-cpp" cxxdump-build > "$t/build.log" 2>&1 || die "cxxdump-build"
 real=$root/.tmp/repr-cpp/cxxdump
 src=$root/test/cpp/selftest/min.cpp

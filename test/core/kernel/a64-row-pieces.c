@@ -3,6 +3,8 @@
    A dairy: a cheese gets a mark in its rind, a churn a tally on its lid. Arbace's own, EPL-1.0. */
 /* c2r-flags: -O2 -fno-pie */
 /* c2r-gcc-object: a64-row-pieces.o */
+/* c2r-accepted: beat_the_butter churns+32 rows-unread .lid_tally 1/0 */
+/* c2r-accepted: turn_the_cheese cheeses+96 rows-unread .rind_mark 1/0 */
 /* c2r-mutant: ck-row-open */
 struct cheese { long grams; int months, holes; short rind, mites; int turned; };
 struct churn { int litres, sour; long strokes; };

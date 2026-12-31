@@ -516,5 +516,6 @@ gorun_controls_run() {
       *) if [ "$v" != pass ]; then echo "control $cid: fails as it must"; else echo "FAIL: control $cid: passes"; fails=$((fails + 1)); fi ;;
     esac
   done < "$gorun_controls"
+  controls_listed "wai go-run" "$gorun_controls" || fails=$((fails + 1))
   [ $fails = 0 ]
 }

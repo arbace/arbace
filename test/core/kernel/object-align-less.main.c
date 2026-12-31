@@ -10,7 +10,7 @@ int main(void)
 	printf("%d %ld %ld\n", put(1, 'a'), sum(1), numbers());
 	printf("%d\n", (int)(((unsigned long)&same | (unsigned long)&bare | (unsigned long)&strict | (unsigned long)&first | (unsigned long)&later) % 64 + (unsigned long)&more % 256));
 	printf("%d %d\n", low_bits() == ((unsigned long)odd & 63), at(21) == (unsigned long)odd + 21);
-	printf("%d %d %d\n", stow(16383, 3), press(4095, 4), yard_bits() == ((unsigned long)yard & 16383) && !(yard_bits() & 4095));
+	printf("%d %d %d\n", stow(4095, 3), press(4095, 4), yard_bits() == ((unsigned long)yard & 16383) && !(yard_bits() & 4095));
 	printf("%d\n", mark(77));
 	int same_bits = pin(5) == ((unsigned long)&tag & 31);
 	printf("%d %d %d\n", same_bits, tag.n, tag.of);

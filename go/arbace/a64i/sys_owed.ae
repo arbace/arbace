@@ -1,0 +1,171 @@
+(in-ns 'go.arbace.a64i) (go/file "sys_owed.go" :imports [[fmt "fmt"]])
+
+;; What a kernel owes a processor with an instruction cache, a TLB and a pipeline, and one memory lets pass (doc/asm/KERNEL-EMU-SURVEY.md §8, "What
+;; the machine lets pass"): code changed without `ic`, a page led elsewhere without a `tlbi` for it, a register's new value used before an `isb`. A
+;; processor may do what this one does each time, or not. So nothing here changes what runs: it is counted, and told at the run's end.
+
+
+(go/type Debt "Debt is one kind of thing owed: how often, and where first; and by the place of the instruction that was at it.\n" (struct ^uint64 N ^string First ^{:tag (map uint64 (* Spot))} At))
+
+(go/type Spot "Spot is one such place: how often there, what was said first, and how many there had been anywhere by then.\n" (struct ^uint64 N ^string First ^uint64 Nth))
+
+
+(go/method Owe "Owe counts a thing of the kind that was owed; f and a say where.\n" [^{:tag (* Sys)} s ^string kind ^string f & ^{:tag (slice any)} a]
+  (when (== (.-Debts s) nil)
+    (set! (.-Debts s) (lit (map string (* Debt)))))
+
+  (let [d (aget (.-Debts s) kind)]
+    (when (== d nil)
+      (set! d (addr (lit Debt :First (fmt/Sprintf f (spread a)) :At (lit (map uint64 (* Spot))))))
+      (aset (.-Debts s) kind d))
+
+    (inc! (.-N d))
+    (let [p (aget (.-At d) (.-PC (.-c s)))]
+      (when (== p nil)
+        (set! p (addr (lit Spot :First (fmt/Sprintf f (spread a)) :Nth (.-N d))))
+        (aset (.-At d) (.-PC (.-c s)) p))
+
+      (inc! (.-N p)))))
+
+
+(go/type lineAges "lineAges is when `ic ivau` was last given for each line of a page.\n" (struct ^{:tag (array 64 uint64)} at))
+
+
+(go/const "The lines' size (CTR_EL0.IminLine of the processor there is), and CTR_EL0.DIC: no `ic` is needed.\n"
+  [^{:val 6} lineBits 6]
+  [^{:val 29} ctrDIC 29])
+
+
+(go/method dropCode "dropCode is `ic` on this processor: of the line that holds the offset o of the page b, or with b nil of all.\n" [^{:tag (* Sys)} s ^{:tag (* byte)} b ^uint64 o]
+  (inc! (.-ics s))
+  (when (== b nil)
+    (set! (.-icAll s) (.-ics s))
+    (return))
+
+  (when (== (.-icLines s) nil)
+    (set! (.-icLines s) (lit (map (* byte) (* lineAges)))))
+
+  (let [l (aget (.-icLines s) b)]
+    (when (== l nil)
+      (set! l (new lineAges))
+      (aset (.-icLines s) b l))
+
+    (aset (.-at l) (>> o lineBits) (.-ics s))))
+
+
+(go/method dropCodeAt "dropCodeAt is `ic ivau` of the address x, on every processor.\n" [^{:tag (* Sys)} s ^uint64 x]
+  (let [w (.walk s x)]
+    (when (.-bad w)
+      (return))
+
+    (when [b (.Page (.-Board s) (bit-and-not (.-pa w) 4095))] (!= b nil)
+      (.dropCode s (addr (aget b 0)) (bit-and x 4095))
+      (range [_ p (.-Peers s)]
+        (when (!= p s)
+          (.dropCode p (addr (aget b 0)) (bit-and x 4095)))))))
+
+
+(go/method changed "changed is asked where the word at pc, offset o of the page of code b, isn't the one last decoded there, at the age at.\n" [^{:tag (* Sys)} s ^{:tag (* byte)} b ^uint64 pc ^uint64 o ^uint64 at]
+  (when (or (> (.-icAll s) at) (== (bit-and (>> (aget (.-ID s) SysCTR) ctrDIC) 1) 1))
+    (return))
+
+  (when [l (aget (.-icLines s) b)] (and (!= l nil) (> (aget (.-at l) (>> o lineBits)) at))
+    (return))
+
+  (.Owe s "code changed without ic" "at %#x" pc))
+
+
+(go/type pageKey "pageKey is a page of virtual memory (or, of kind aRegion, 2 MiB of it) and whose it is: an ASID, or one of the kinds below.\n" (struct ^uint64 vp ^uint64 whose))
+
+
+(go/const "Whose a page is, or what a `tlbi` by address was for, beyond an ASID: everybody's (nG 0); a page whatever its ASID (vaae1); the region around a page.\n"
+  [^{:val 65536} aGlobal (<< 1 16)]
+  [^{:val 131072} anyASID (<< 2 16)]
+  [^{:val 196608} aRegion (<< 3 16)]
+  [^{:val 17592186044415} pageNumber (- (<< 1 44) 1)] ; VA[55:12], as `tlbi` takes it
+  [^{:val 1048576} manyPages (<< 1 20)]) ; so many are remembered
+
+
+(go/type leaf "leaf is where a page led when the tables were last asked, and when.\n" (struct ^uint64 pa ^uint64 level ^uint64 at))
+
+
+(go/method asid "asid is the ASID in use: TCR_EL1.A1 says in which TTBR it stands, AS how wide it is.\n" ^uint64 [^{:tag (* Sys)} s]
+  (let [t (.-TTBR0 s)]
+    (when (== (bit-and (>> (.-TCR s) 22) 1) 1)
+      (set! t (.-TTBR1 s)))
+
+    (when (== (bit-and (>> (.-TCR s) 36) 1) 0)
+      (return (bit-and (>> t 48) 255)))
+
+    (>> t 48)))
+
+
+(go/method dropPages "dropPages is `tlbi` on this processor: op2 0 all, 2 an ASID's, 1 and 5 a page's of an ASID, 3 and 7 a page's of all.\n" [^{:tag (* Sys)} s ^uint32 op2 ^uint64 x]
+  (inc! (.-tlbis s))
+  (when (or (== op2 0) (== (.-tlbPages s) nil) (> (len (.-tlbPages s)) manyPages))
+    (set! (values (.-leaves s) (.-tlbPages s) (.-tlbASIDs s)) (values (lit (map pageKey leaf)) (lit (map pageKey uint64)) (lit (map uint64 uint64))))
+    (when (== op2 0)
+      (return)))
+
+  (let [(values whose vp) (values (>> x 48) (bit-and x pageNumber))]
+    (when (== op2 2)
+      (aset (.-tlbASIDs s) whose (.-tlbis s))
+      (return))
+
+    (when (or (== op2 3) (== op2 7))
+      (set! whose anyASID))
+
+    (range [_ k (lit (slice pageKey) (lit pageKey vp whose) (lit pageKey vp aGlobal) (lit pageKey (>> vp 9) aRegion))]
+      (aset (.-tlbPages s) k (.-tlbis s)))))
+
+
+(go/method translated "translated is told that the tables led va to w, just now, for an access. Where the same page led elsewhere before, a TLB may still say so, but for a `tlbi` since.\n" [^{:tag (* Sys)} s ^uint64 va ^{:tag (* walked)} w]
+  (when (or (.-flat w) (== (.-leaves s) nil)) ; before the first `tlbi` nothing is held
+    (return))
+
+  (when (> (len (.-leaves s)) manyPages)
+    (set! (.-leaves s) (lit (map pageKey leaf))))
+
+  (let [(values k pa) (values (lit pageKey (bit-and (>> va 12) pageNumber) aGlobal) (bit-and-not (.-pa w) 4095))]
+    (when (== (bit-and (>> (.-desc w) 11) 1) 1)
+      (set! (.-whose k) (.asid s)))
+
+    (let [(values old ok) (aget (.-leaves s) k)]
+      (when (and ok (!= (.-pa old) pa))
+        (let [last (max (aget (.-tlbPages s) k) (aget (.-tlbASIDs s) (.-whose k)))]
+          (when (!= (.-whose k) aGlobal)
+            (set! last (max last (aget (.-tlbPages s) (lit pageKey (.-vp k) anyASID)))))
+
+          (when (< (.-level old) 3) ; one of any page in it takes a block's entry away
+            (set! last (max last (aget (.-tlbPages s) (lit pageKey (>> (.-vp k) 9) aRegion)))))
+
+          (when (and (<= last (.-at old)) (> (.-level old) 1))
+            (.Owe s "a page led elsewhere without tlbi" "%#x from %#x to %#x, asked at %#x" (bit-and-not va 4095) (.-pa old) pa (.-PC (.-c s))))))
+
+      (aset (.-leaves s) k (lit leaf pa (.-level w) (.-tlbis s))))))
+
+
+(go/const "What was written to a system register and isn't sure to hold before an `isb` or an exception's entry or return (Sys.fresh).\n"
+  [^{:val 1} freshTables 1] ; TTBR0, TTBR1, TCR, MAIR, SCTLR
+  [^{:val 2} freshFP 2]) ; CPACR
+
+
+(go/method fails "fails is whether a store-exclusive that could succeed doesn't: each so many-th, when the driver asks (Fickle). The architecture lets one fail at any time.\n" ^bool [^{:tag (* Sys)} s]
+  (when (== (.-Fickle s) 0)
+    (return false))
+
+  (inc! (.-stores s))
+  (== (% (.-stores s) (.-Fickle s)) 0))
+
+
+(go/const ^{:val 12297829382473034410N :doc "unknown is what a register holds that a reset leaves unknown (Litter).\n"} unknown 0xaaaaaaaaaaaaaaaa)
+
+
+(go/method Litter "Litter leaves a pattern in what a reset, or a loader, leaves unknown: the general registers from the one on, the stack pointers, and system registers that say nothing until something is turned on.\n" [^{:tag (* Sys)} s ^int from]
+  (for [i from] (< i 32) (inc! i)
+    (aset (.-X (.-c s)) i unknown))
+
+  (set! (.-sp s) (lit (array 2 uint64) unknown unknown))
+  (set! (values (.-ELR s) (.-SPSR s) (.-ESR s) (.-FAR s) (.-PAR s) (.-TPIDR1 s) (.-TPIDRRO s)) (values unknown unknown unknown unknown unknown unknown unknown))
+  (set! (values (.-TTBR0 s) (.-TTBR1 s) (.-VBAR s) (.-TPIDR (.-c s))) (values unknown unknown (bit-and-not unknown 2047) unknown))
+  (aset (.-plain s) sysMAIR unknown))

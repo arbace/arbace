@@ -206,9 +206,12 @@
                   k (when (and (:store e) (= 'str (first form1)) (mem b)) (slot-key b))
                   sv (when k (cond (= '(reg xzr) a) (const 0) (= 8 wa) (value (first (reg a))) :else (fresh)))]
               (when-not drop?
-                (dotimes [r 33]
-                  (when (and (has? (:w e) r) (not (and (:call e) (mutant? "peep-call-kept") (<= 9 r 11))))
-                    (vswap! st (fn [s] (-> s (assoc-in [:regs r] (when (= r dst) v)) (assoc-in [:since r] i)))))))
+                (loop [ws (bit-and (long (:w e)) (long everything))]
+                  (when-not (zero? ws)
+                    (let [r (Long/numberOfTrailingZeros ws)]
+                      (when-not (and (:call e) (mutant? "peep-call-kept") (<= 9 r 11))
+                        (vswap! st (fn [s] (assoc s :regs (assoc (:regs s) r (when (= r dst) v)) :since (assoc (:since s) r i)))))
+                      (recur (bit-and ws (dec ws)))))))
               (when (and k (not (mutant? "peep-slot-old"))) (vswap! st assoc-in [:slots k] sv))
               (recur (inc i) (when-not (:end f) @st)
                      (cond drop? res (= form1 form) (conj res f) :else (conj res (fact form1)))))))))))
@@ -245,21 +248,28 @@
   [fs es]
   (let [n (count fs) at (into {} (keep-indexed (fn [i f] (when-let [l (:label f)] [l i])) fs)) ^ints in (int-array (* 31 (inc n))) res (int-array n)
         fa (object-array fs) ea (object-array es) now (int-array 31)
-        join! (fn [i] (let [base (* 31 (long i))] (dotimes [r 31] (let [v (aget in (+ base r))] (when (> v (aget now r)) (aset now r v))))))]
+        ;; who has to be asked again when what is asked before an item changes: the item above it, where control falls through, and the jumps to it. The others would answer as they did
+        from (reduce (fn [m [i f]] (reduce (fn [m t] (update m (at t) (fnil conj []) i)) m (if (:to f) (cons (:to f) (:tos f)) (:tos f)))) {} (map-indexed vector fs))
+        stale (boolean-array (inc n) true)
+        join! (fn [i] (let [base (* 31 (long i))] (loop [r 0] (when (< r 31) (let [v (aget in (+ base r))] (when (> v (aget now r)) (aset now r v))) (recur (inc r))))))]
     (loop []
       (let [changed (volatile! false)]
         (loop [i (dec n)]
           (when-not (neg? i)
-            (let [f (aget fa i) e (aget ea i) d (:d e) base (* 31 i)]
-              (dotimes [r 31] (aset now r (int 0)))
-              (when-not (:end f) (join! (inc i)))
-              (when-let [t (:to f)] (join! (at t)))
-              (doseq [t (:tos f)] (join! (at t)))
-              (let [w (if (and d (< (long d) 31)) (aget now (int d)) 64)]
-                (aset res i (int w))
-                (dotimes [r 31] (when (has? (:w e) r) (aset now r (int 0))))
-                (when (:form f) (doseq [[r k] (asked-by f e w)] (when (and (< (long r) 31) (> (long k) (aget now (int r)))) (aset now (int r) (int k))))))
-              (dotimes [r 31] (when-not (= (aget now r) (aget in (+ base r))) (aset in (+ base r) (aget now r)) (vreset! changed true))))
+            (when (aget stale i)
+              (aset stale i false)
+              (let [f (aget fa i) e (aget ea i) d (:d e) base (* 31 i)]
+                (if (:end f) (java.util.Arrays/fill now (int 0)) (System/arraycopy in (+ base 31) now 0 31))
+                (when-let [t (:to f)] (join! (at t)))
+                (doseq [t (:tos f)] (join! (at t)))
+                (let [w (if (and d (< (long d) 31)) (aget now (int d)) 64)]
+                  (aset res i (int w))
+                  (loop [ws (bit-and (long (:w e)) 0x7fffffff)] (when-not (zero? ws) (aset now (Long/numberOfTrailingZeros ws) (int 0)) (recur (bit-and ws (dec ws)))))
+                  (when (:form f) (doseq [[r k] (asked-by f e w)] (when (and (< (long r) 31) (> (long k) (aget now (int r)))) (aset now (int r) (int k))))))
+                (when (loop [r 0 other false] (if (= r 31) other (let [v (aget now r) q (+ base r)] (if (= v (aget in q)) (recur (inc r) other) (do (aset in q v) (recur (inc r) true))))))
+                  (vreset! changed true)
+                  (when (and (pos? i) (not (:end (aget fa (dec i))))) (aset stale (dec i) true))
+                  (doseq [j (get from i)] (aset stale (int j) true)))))
             (recur (dec i))))
         (when @changed (recur))))
     res))

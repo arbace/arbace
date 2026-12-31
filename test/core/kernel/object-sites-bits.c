@@ -1,6 +1,7 @@
 /* What gcc knows of a number by its bits (doc/core/SPEC.md §15.55), beside object-sites-span.c: a bit-field's width, the bits that `&`, `|`, `^` and a shift set or clear, a quotient, a
    count of bits, a difference that always wraps. gcc makes the call in each of the first thirteen (15.2, -O1 and -O2), and has no number for the six after. Refused by name.
-   Arbace's own, EPL-1.0. */
+  
+   `b14` and `b18` are refused too: gcc 15.2 has no number there either, but without its object c2r has to show that ("0 only where it is shown"), and does not for a bit-field, nor for a count of bits. Arbace's own, EPL-1.0. */
 /* c2r-refused: b1: an assertion c2r cannot decide: the call of past under a condition that asks __builtin_constant_p, where gcc inlines field */
 /* c2r-refused: b2: an assertion c2r cannot decide: the call of past under a condition that asks __builtin_constant_p, where gcc inlines mark */
 /* c2r-refused: b3: an assertion c2r cannot decide: the call of past under a condition that asks __builtin_constant_p, where gcc inlines apart */
@@ -14,7 +15,9 @@
 /* c2r-refused: b11: an assertion c2r cannot decide: the call of past under a condition that asks __builtin_constant_p, where gcc inlines count */
 /* c2r-refused: b12: an assertion c2r cannot decide: the call of past under a condition that asks __builtin_constant_p, where gcc inlines some */
 /* c2r-refused: b13: an assertion c2r cannot decide: the call of past under a condition that asks __builtin_constant_p, where gcc inlines around */
-/* c2r-printed: field mark apart odd high filled flip shifted lower share count some around field7 odd3 high16 shift7 count31 around4 b14 b15 b16 b17 b18 b19 */
+/* c2r-refused: b14: an assertion c2r cannot decide */
+/* c2r-refused: b18: an assertion c2r cannot decide */
+/* c2r-printed: field mark apart odd high filled flip shifted lower share count some around field7 odd3 high16 shift7 count31 around4 b15 b16 b17 b19 */
 /* c2r-gcc-refuses: call to 'past' declared with attribute error: past the end */
 /* c2r-mutant: sites-span */
 struct part { unsigned three : 3; int sign : 3; };

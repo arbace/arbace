@@ -38,7 +38,7 @@ runner_object() {
   rm -rf "$w"; mkdir -p "$w/mod/progs/mlirobj" "$w/mod/runmain"
   fail() { cat "$w/log" > "$o.aot.err" 2>/dev/null; : > "$o.aot.out"; echo 1 > "$o.aot.code"; }
   {
-    "$root/bin/ci" nodes -o "$w/prog.nodes" "$d/run.c" "$d/utils.c" "$d/jit.c" \
+    "$root/bin/ci" nodes --host-natives -o "$w/prog.nodes" "$d/run.c" "$d/utils.c" "$d/jit.c" \
     && "$root/bin/ci" cirun-build --ensure \
     && arbace_tool -m arbace.c.cf2g translate "$w/prog.nodes" "$w/mod/progs/mlirobj" mlirobj arbace/progs/mlirobj
   } > "$w/log" 2>&1 || { [ -z "$o" ] || fail; cat "$w/log" >&2; return 1; }

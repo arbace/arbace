@@ -39,6 +39,10 @@
 
 (set! *warn-on-reflection* true)
 
+(def ^:dynamic *dead-calls*
+  "What a function becomes that nothing defines and only code no run reaches names (the node program's `; dead-only` lines, bin/ci nodes): :refuse, the
+  program refused with the list of them, or :trap (--dead-calls trap), a body that says its name on standard error and faults (SIGILL)."
+  :refuse)
 (def ^:dynamic *without* #{}) ; natives taken out of the table (emit's --without)
 (def ^:dynamic *mutants* #{}) ; -main's --mutant, a keyword
 (def ^:dynamic *target* nil) ; the target's part (§29.5): amd64's below, arm64's arbace.kernel.native.exe-arm64
@@ -161,15 +165,20 @@
                                (i! '(jmpq (ind (reg rax))))))
                 :rt-call! (fn [sym] (n/rel! sym (fn [t] (list 'callq (list 'mem {:disp t}))))))))
 
-(defn- stop!
-  "The program ended with a line: arbace: TEXT on standard error, the status 127."
+(defn- say!
+  "A line on standard error: arbace: TEXT."
   [text]
   (let [text (str "arbace: " text "\n") words (partition 8 8 (repeat 0) (map int text))]
     (doseq [w (reverse words)]
       (n/mov-imm! 'rax (reduce (fn [a [k b]] (bit-or (long a) (bit-shift-left (long b) (* 8 (long k))))) 0 (map-indexed vector w)))
       (i! '(pushq (reg rax))))
-    (i! '(movl (reg edi) (imm 2)) '(movq (reg rsi) (reg rsp)) (list 'movl (R 'edx) (imm (count text))) '(movl (reg eax) (imm 1)) '(syscall)
-        '(movl (reg edi) (imm 127)) '(movl (reg eax) (imm 231)) '(syscall))))
+    (i! '(movl (reg edi) (imm 2)) '(movq (reg rsi) (reg rsp)) (list 'movl (R 'edx) (imm (count text))) '(movl (reg eax) (imm 1)) '(syscall))))
+
+(defn- stop!
+  "The program ended with a line: arbace: TEXT on standard error, the status 127."
+  [text]
+  (say! text)
+  (i! '(movl (reg edi) (imm 127)) '(movl (reg eax) (imm 231)) '(syscall)))
 
 (def runtime
   "The runtime's routines, called on RSP; they change RAX, RCX and RDX alone. rt.wdiv: a division of more than 128 bits. rt.memmove: RCX bytes from RDX to RAX, the ranges
@@ -704,6 +713,7 @@
     (when-not entry (refuse "unit.entry" nil "a unit without an entry"))
     {:forms forms :names (into names (map-indexed (fn [i [fid]] [fid (str "init." i)]) inits)) :natives nats
      :code (into code inits) :alias alias :fetched fetched :inits (mapv first inits)
+     :cut (:cut u #{}) :dead (:dead u {})
      :main (lng (:fn (as entry))) :start (when (:start (as entry)) (lng (:start (as entry)))) :data (of 'flat.data)}))
 
 (defn resolve-fn [p fid] (loop [f fid i 0] (if-let [t (and (< i 64) (nil? ((:code p) f)) ((:alias p) f))] (recur t (inc i)) f)))
@@ -1048,6 +1058,8 @@
   `(try ~x (catch arbace.lang.ExceptionInfo e#
              (if-let [o# (:native/op (ex-data e#))] (~k [~f (str o# ": " (.getMessage e#))]) (throw e#)))))
 
+(declare emit-reached)
+
 (defn- emit-program
   "The program's functions: {:fns [{:fid :sym :code :relocs :traps}] :refused [[FUNCTION WHY] ...] :reached N :layout L}."
   [p]
@@ -1058,8 +1070,20 @@
                                    (update :names into (map (fn [[k v]] [v k]) soft-names))
                                    (update :code into (for [x soft-forms :when (= 'core.code (k/op-name x))] [(lng (:fn (:attrs (k/op-opts x)))) x]))))
         soft {:fid soft-names :used (atom #{})}
-        lay (layout (:forms p))
         reached (reach p)
+        idle (vec (filter (:dead p {}) reached))]
+    (cond
+      ;; a fault of the cut itself: what the operations reach, the commands' text did not
+      (some (:cut p #{}) reached)
+      {:refused [["-" (str "left out as reached by nothing, and reached: " (str/join " " (map (:names p) (filter (:cut p) reached))))]] :reached (count reached)}
+      (and (seq idle) (= :refuse *dead-calls*))
+      {:refused (vec (for [f idle :let [[nm by] ((:dead p) f)]] [nm (str "nothing defines it, and only code no run reaches names it: " by)])) :reached (count reached)}
+      :else (emit-reached p soft-forms soft-names soft reached idle))))
+
+(defn- emit-reached
+  "emit-program's functions, REACHED; IDLE those of them nothing defines, each a body that says so and faults."
+  [p soft-forms soft-names soft reached idle]
+  (let [lay (layout (:forms p))
         code (:code p)
         ;; a function with neither code nor a native's name is the native of its own (ci's FuncAt)
         native-of (fn [f] (or ((:natives p) f) ((:names p) f)))
@@ -1077,6 +1101,8 @@
                 n/*va-most* (n/va-most (for [f reached :let [x (code f)] :when x o (n/walk-ops (:regions (k/op-opts x)))] o))]
       (let [frames (into {} (for [f (concat reached (vals soft-names)) :let [c (if-let [x (code f)] (n/callee-frame x) (native-frame (native-of f)))] :when c] [f c]))
             ;; an alias's index is its target's function
+            ;; (a call's arguments are evaluated and dropped, its result is 0: no code runs after it)
+            frames (into frames (for [f idle] [f {:NI 1 :ni 1 :NF 0 :nf 0 :NW 0 :wstride 3 :frame 0 :rets #{} :wret nil :ret-agg false :ret-f32 false :variadic false :params []}]))
             frames (into frames (for [[f] (:alias p) :let [t (resolve-fn p f)] :when (and (not= t f) (frames t))] [f (frames t)]))
             ;; the functions the kernel may call as handlers, and __clone's child: by their parameters, of those whose address is taken
             ints (fn [ok] (vec (for [f (sort fnrefs) :let [c (frames f)] :when (and c (not (:variadic c)) (not (:ret-agg c)) (nil? (:wret c))
@@ -1096,6 +1122,13 @@
                                    (refuse! f (cond ((:fetched p) f) "machine code fetched from an object (mach.fetch)"
                                                     (code f) (frame-why (code f))
                                                     :else (str "the native " (native-of f) " has no template")))
+                                   (some #{f} idle)
+                                   (let [[nm by] ((:dead p) f)
+                                         r (with-emission {} f
+                                             ((n/*isa* :prologue!) (frames f))
+                                             (when-not (some *mutants* [:dead-silent :dead-return]) ((:say! *target*) (str nm ", which nothing defines, is called; only code no run reaches was to name it: " by)))
+                                             (if (:dead-return *mutants*) ((:ret! *target*)) ((n/*isa* :trap!) :ill)))]
+                                     {:fid f :sym (sym f) :code (:code r) :relocs (:relocs r) :traps (:traps r)})
                                    (nil? (code f)) (let [r (emit-native f (frames f))] {:fid f :sym (sym f) :code (:code r) :relocs (:relocs r) :traps (:traps r)})
                                    :else
                                    (try
@@ -1152,7 +1185,7 @@
   "amd64's part of an executable: the templates' table and registers, the runtime, the natives, _start, the arguments of a routine
   of c/exe, the object's facts (:type a relocation's, :land where a jump's field at an offset of the code leads, :refused an
   instruction no executable may hold undeclared)."
-  {:name "amd64" :isa isa :temps x86/temps :ftemps x86/ftemps :assemble #(x86/assemble %) :runtime runtime :natives natives :start! start!
+  {:name "amd64" :isa isa :temps x86/temps :ftemps x86/ftemps :assemble #(x86/assemble %) :runtime runtime :natives natives :start! start! :say! say! :ret! ret!
    :arg! soft-arg! :atomic! atomic!
    :count! (fn [k limbs] (i! (list 'movq (R 'rdx) (ctx env-wslots)) (list 'movq (M 'rdx (+ (long (n/wslot-off k)) (long (n/wcount-off)))) (imm limbs))))
    :pack-len! (fn [slot] (i! (list 'movl (R 'eax) (M 'rsi (- 28 (* 8 (long record-words)))))) (slot-st! 'rax slot))
@@ -1282,13 +1315,79 @@
           {:bad why :reached (:reached g)}
           {:bytes b :fns placed :reached (:reached g)})))))
 
+(defn- reached-commands
+  "A node program's commands without the functions' code nothing reaches from its entry and its initializers, by the numbers the commands name:
+  [COMMANDS LEFT-OUT], LEFT-OUT those functions' numbers. What is left out is neither raised nor checked. A machine program's (mcode, framed) stay whole."
+  [cmds]
+  (let [edges (fn [x] (let [out (volatile! [])] ; each (fnref N) and (fa N) of x
+                        ((fn walk [x] (cond (and (seq? x) ('#{fnref fa} (first x)) (= 2 (count x))) (vswap! out conj (lng (second x)))
+                                            (or (seq? x) (vector? x)) (run! walk x)))
+                         x)
+                        @out))
+        by (group-by first cmds) code (into {} (map (juxt (comp lng second) identity)) (by 'code)) to (into {} (map (fn [[_ a b]] [(lng a) (lng b)])) (by 'fnalias))
+        roots (into (vec (mapcat edges (by 'init))) (map lng) (mapcat rest (concat (by 'entry) (by 'start))))]
+    (if (or (by 'mcode) (by 'framed)) [cmds #{}]
+      (let [seen (loop [todo roots seen (transient #{})]
+                   (if-let [f (peek todo)]
+                     (if (seen f) (recur (pop todo) seen)
+                       (recur (cond-> (pop todo) (and (to f) (not (:cut-alias *mutants*))) (conj (to f)) (code f) (into (edges (code f)))) (conj! seen f)))
+                     (persistent! seen)))
+            out (into #{} (remove seen) (keys code))]
+        [(vec (remove (fn [c] (and (= 'code (first c)) (out (lng (second c))))) cmds)) out]))))
+
+(def ^:private int-bytes {"u8" 1 "i8" 1 "u16" 2 "i16" 2 "u32" 4 "i32" 4 "u64" 8 "i64" 8 "p" 8})
+
+(defn- table-data
+  "The commands with each initializer that only stores integer constants into objects of its program (not a thread's own, none at a given address) written as those
+  bytes (data), which the image holds from the start: a table of N elements was N stores run before main. Any other initializer stays as it is, whole."
+  [cmds]
+  (let [elsewhere (into #{} (comp (filter #('#{at alias} (first %))) (mapcat (fn [c] (if (= 'alias (first c)) [(lng (nth c 1)) (lng (nth c 2))] [(lng (nth c 1))])))) cmds)
+        size (into {} (for [[h i n _ ro] cmds :when (and (= 'static h) (#{0 1} ro) (not (elsewhere (lng i))))] [(lng i) (lng n)]))
+        value (fn value [x] ; an integer constant, or nil
+                (when (seq? x)
+                  (case (str (first x))
+                    "i" (when (and (= 2 (count x)) (integer? (second x))) (biginteger (second x)))
+                    "cv" (let [[_ t y] x bits (some-> (int-bytes t) (* 8) int) v (when (and bits (= 3 (count x))) (value y))]
+                           (when v
+                             (let [m (.and ^BigInteger v (.subtract (.shiftLeft BigInteger/ONE bits) BigInteger/ONE))]
+                               (if (and (= \i (first t)) (.testBit m (dec bits))) (.subtract m (.shiftLeft BigInteger/ONE bits)) m))))
+                    nil)))
+        place (fn [x] ; [STATIC OFFSET]
+                (when (seq? x)
+                  (case (str (first x))
+                    "g" [(lng (second x)) 0]
+                    "adds" (let [[_ g i by] x] (when (and (= 4 (count x)) (seq? g) (= 'g (first g)) (seq? i) (= 'i (first i))) [(lng (second g)) (* (lng (second i)) (lng by))]))
+                    nil)))
+        store (fn [e] ; (ei (st T PLACE VALUE)) as [STATIC OFFSET WIDTH VALUE]
+                (when (and (seq? e) (= 'ei (first e)) (seq? (second e)) (= 'st (first (second e))) (= 4 (count (second e))))
+                  (let [[_ t a v] (second e) w (int-bytes t) [g off] (place a) v (value v)]
+                    (when (and w g v (size g) (<= 0 (long off) (+ (long off) (long w)) (long (size g)))) [g off w v]))))
+        stores (fn [c] ; every store of an initializer, or nil
+                 (let [[_ _ _ s] (if (= 2 (count c)) [nil 0 0 (second c)] c) q (when (and (seq? s) (= 'x (first s)) (seq? (second s)) (= 'ei (first (second s)))) (second (second s)))]
+                   (when (and (seq? q) (= 'seq (first q)) (= 3 (count q)) (= '(i 0) (nth q 2)) (seq (second q)))
+                     (reduce (fn [acc e] (if-let [x (store e)] (conj acc x) (reduced nil))) [] (second q)))))
+        hex (fn [b] (let [b (bit-and 0xff (long b))] (str (Character/forDigit (quot b 16) 16) (Character/forDigit (rem b 16) 16))))
+        written (fn [xs]
+                  (let [m (reduce (fn [m [g off w v]] (reduce (fn [m k] (assoc m [g (+ (long off) (long k))] (.byteValue (.shiftRight ^BigInteger v (* 8 (int k)))))) m (range w))) (sorted-map) xs)
+                        runs (reduce (fn [out [[g o] b]] (let [[g1 o1 bs] (peek out)]
+                                                           (if (and (= g g1) (= o (+ (long o1) (count bs)))) (conj (pop out) [g o1 (conj bs b)]) (conj out [g o [b]])))) [] m)]
+                    (for [[g o bs] runs] (list 'data g o (apply str (map hex (if (:table-end *mutants*) (conj (pop bs) 0) bs)))))))]
+    (vec (mapcat (fn [c] (or (when (= 'init (first c)) (some-> (stores c) written)) [c])) cmds))))
+
 (defn- read-unit
-  "The unit of the file f: a unit's text, or a node program's (.nodes) raised."
+  "The unit of the file f: a unit's text, or a node program's (.nodes) raised: what it reaches (reached-commands), its constant tables as data (table-data), with
+  :cut the functions left out, :coded how many have code, :dead those bin/ci nodes says nothing defines and only code no run reaches names, NUMBER -> [NAME WHO]. For --pc,
+  whose rows are the whole program's operations, it is raised whole."
   [^String f]
-  (let [t (slurp f)
-        u (c/read-flat (if (.endsWith f ".nodes") ((requiring-resolve 'arbace.kernel.cstruct/flat-text) t (.getName (java.io.File. f))) t))]
+  (let [t (slurp f) nodes (.endsWith f ".nodes")
+        cmds (when nodes (c/read-program t))
+        [cmds cut] (if (or (not nodes) n/*pcs*) [cmds #{}] (let [[cs cut] (reached-commands cmds)] [(table-data cs) cut]))
+        pname (.getName (java.io.File. f))
+        u (c/read-flat (if nodes (c/raise-text cmds (str pname ".nodes") {:crop :c :nodes pname}) t))]
     (when (seq (:problems u)) (refuse "native" nil "the unit: " (first (:problems u))))
-    u))
+    (cond-> u
+      nodes (assoc :cut cut :coded (+ (count cut) (count (filter #(= 'code (first %)) cmds)))
+                   :dead (into {} (map (fn [[_ i n by]] [(Long/parseLong i) [n by]])) (re-seq #"(?m)^; dead-only (\d+) \"([^\"]*)\" \"([^\"]*)\"$" t))))))
 
 (defn -main [& args]
   (let [[verb unit out & more] args
@@ -1297,16 +1396,17 @@
         ms #(quot (- (System/nanoTime) t0) 1000000)
         clean #(str/replace (str %) #"[\t\n]" " ")]
     (when-let [m (first (remove #{:rel-skew :leave-refused :sys-skew :copy-forward :wdiv-abs :sj-floats :flags-crt :round-crt :de-segv
+                                   :dead-silent :dead-return :cut-alias :table-end
                                    :no-sse3 :vdso :jump-any :arena-once :no-red-zone :sig-keep :stub-skew :sj-mask :tls-shared :pack-skew :fcv-move :fcmp-quiet :f32-look :farg-near :soft-env
                                    :file-refused :short-bss :entry-skew :atom-nolock :atom-nofence :atom-store :cas-nobarrier :tls-64 :stack-any :arena-fixed :map-keep :no-reserve :atom-clobber}
                                 (for [[a b] (partition 2 1 more) :when (= "--mutant" a)] (keyword b))))]
       (println (str "arbace.kernel.native.exe: no mutant " (name m)))
       (System/exit 2))
-    (when-let [o (first (filter #(and (str/starts-with? (str %) "--") (not (#{"--isa" "--without" "--mutant" "--regs" "--pc"} %))) more))]
+    (when-let [o (first (filter #(and (str/starts-with? (str %) "--") (not (#{"--isa" "--without" "--mutant" "--regs" "--pc" "--dead-calls"} %))) more))]
       (println (str "arbace.kernel.native.exe: no option " o))
       (System/exit 2))
     (when-not (#{"build" "census" "census-list" "natives"} verb)
-      (println "usage: arbace.kernel.native.exe build UNIT OUT [--without NATIVE,...] [--isa amd64|arm64] [--regs off|block|loop] [--mutant NAME] | census UNIT ID | census-list FILE | natives NAME,... - [--isa ISA] [--mutant NAME]")
+      (println "usage: arbace.kernel.native.exe build UNIT OUT [--without NATIVE,...] [--isa amd64|arm64] [--regs off|block|loop] [--dead-calls refuse|trap] [--mutant NAME] | census UNIT ID | census-list FILE | natives NAME,... - [--isa ISA] [--mutant NAME]")
       (System/exit 2))
     (binding [*target* (case (or (second (drop-while #(not= "--isa" %) args)) "amd64")
                          "amd64" amd64 "arm64" @(requiring-resolve 'arbace.kernel.native.exe-arm64/arm64)
@@ -1314,6 +1414,8 @@
               n/*pcs* (boolean (some #{"--pc"} more))
               n/*regs-mode* (if-let [m (second (drop-while #(not= "--regs" %) more))] (n/regs-of m) n/*regs-mode*)
               *without* (or without #{})
+              *dead-calls* (case (second (drop-while #(not= "--dead-calls" %) more)) (nil "refuse") :refuse "trap" :trap
+                             (do (println "arbace.kernel.native.exe: --dead-calls refuse|trap") (System/exit 2)))
               *mutants* (set (for [[a b] (partition 2 1 more) :when (= "--mutant" a)] (keyword b)))
               n/*abi-mutants* (set (for [[a b] (partition 2 1 more) :when (and (= "--mutant" a) (#{"pack-skew" "fcv-move" "fcmp-quiet" "farg-near" "f32-look"} b))] (keyword b)))]
         (if (= "natives" verb)
@@ -1332,7 +1434,10 @@
                 (println (str id "\t-\t" (:reached g) "\t" (count (distinct (map first (:refused g)))))))
               (catch Exception e (println (str id "\t!\t" (clean (.getMessage e))))))
             (flush))
-          (let [r (build (read-unit unit))]
+          (let [u (read-unit unit) r (build u)]
+            (when (seq (:cut u)) (println (str "core.kernel exe: " (count (:cut u)) " of " (:coded u) " functions with code reached by nothing: not read further, not compiled")))
+            (when (and (:bytes r) (= :trap *dead-calls*))
+              (doseq [[f [nm by]] (sort (:dead u))] (println (str "a trap: " nm ", which nothing defines; only code no run reaches names it: " by))))
             (cond
               (:bytes r)
               (let [f (java.io.File. ^String out)]

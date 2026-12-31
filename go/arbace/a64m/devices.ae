@@ -15,6 +15,7 @@
     ^{:line 15 :tag (array lines uint8)} prio
     ^{:line 16 :tag uint8} pmr ^uint8 bpr
     ^{:line 17 :tag (slice uint8)} running ; the priorities of what is being handled, the last the highest
+    ^{:tag (slice uint32)} taken ; what GICC_IAR said of each
     ^{:tag (array 16 uint8)} src ; the processors that sent each of the software's interrupts that is pending
 
     ^{:tag int} cpus ^int cur
@@ -30,6 +31,7 @@
     ^{:tag (array 32 uint8)} prio
     ^{:tag uint8} pmr ^uint8 bpr
     ^{:tag (slice uint8)} running
+    ^{:tag (slice uint32)} taken
     ^{:tag (array 16 uint8)} src))
 
 
@@ -50,10 +52,10 @@
     (return))
 
   (let [b (addr (aget (.-banks g) (.-cur g)))]
-    (set! @b (lit own (.-cpuOn g) (.-split g) (aget (.-enable g) 0) (aget (.-latch g) 0) (aget (.-active g) 0) (aget (.-high g) 0) (aget (.-edge g) 0) (lit (array 32 uint8)) (.-pmr g) (.-bpr g) (.-running g) (.-src g)))
+    (set! @b (lit own (.-cpuOn g) (.-split g) (aget (.-enable g) 0) (aget (.-latch g) 0) (aget (.-active g) 0) (aget (.-high g) 0) (aget (.-edge g) 0) (lit (array 32 uint8)) (.-pmr g) (.-bpr g) (.-running g) (.-taken g) (.-src g)))
     (copy (subslice (.-prio b)) (subslice (.-prio g) _ 32))
     (set! b (addr (aget (.-banks g) k)))
-    (set! (values (.-cpuOn g) (.-split g) (.-pmr g) (.-bpr g) (.-running g) (.-src g)) (values (.-cpuOn b) (.-split b) (.-pmr b) (.-bpr b) (.-running b) (.-src b)))
+    (set! (values (.-cpuOn g) (.-split g) (.-pmr g) (.-bpr g) (.-running g) (.-taken g) (.-src g)) (values (.-cpuOn b) (.-split b) (.-pmr b) (.-bpr b) (.-running b) (.-taken b) (.-src b)))
     (set! (values (aget (.-enable g) 0) (aget (.-latch g) 0) (aget (.-active g) 0) (aget (.-high g) 0) (aget (.-edge g) 0)) (values (.-enable b) (.-latch b) (.-active b) (.-high b) (.-edge b)))
     (copy (subslice (.-prio g) _ 32) (subslice (.-prio b)))
     (set! (.-cur g) k)
@@ -136,16 +138,25 @@
     (let [(values w b) (values (>> n 5) (<< (conv uint32 1) (bit-and n 31)))]
       (set! (aget (.-latch g) w) bit-and-not b)
       (set! (aget (.-active g) w) bit-or b)
-      (set! (.-running g) (append (.-running g) (aget (.-prio g) n)))
+      (set! (values (.-running g) (.-taken g)) (values (append (.-running g) (aget (.-prio g) n)) (append (.-taken g) (conv uint32 n))))
       (when (and (< n 16) (!= (aget (.-src g) n) 0)) ; one sender at a time, and who it is
         (let [from (bits/TrailingZeros8 (aget (.-src g) n))]
           (set! (aget (.-src g) n) bit-and (- (aget (.-src g) n) 1))
           (when (!= (aget (.-src g) n) 0)
             (set! (aget (.-latch g) w) bit-or b))
 
-          (return (bit-or (conv uint32 n) (<< (conv uint32 from) 10)))))
+          (set! (aget (.-taken g) (- (len (.-taken g)) 1)) bit-or (<< (conv uint32 from) 10))
+          (return (aget (.-taken g) (- (len (.-taken g)) 1)))))
 
       (conv uint32 n))))
+
+
+(go/method owed "owed is whether what GICC_EOIR is given isn't what GICC_IAR said last and hasn't been given back: then the architecture says nothing of what follows, and end takes the last off all the same.\n" ^bool [^{:tag (* gic)} g ^uint32 v]
+  (when (>= (bit-and v 1023) lines)
+    (return false))
+
+  (let [k (len (.-taken g))]
+    (or (== k 0) (!= (aget (.-taken g) (- k 1)) (bit-and v 8191)))))
 
 
 ^{:go/end 97} (go/method end [^{:tag (* gic)} g ^uint32 n]
@@ -153,7 +164,7 @@
     (return))
 
   (when [k (len (.-running g))] (> k 0)
-    (set! (.-running g) (subslice (.-running g) _ (- k 1))))
+    (set! (values (.-running g) (.-taken g)) (values (subslice (.-running g) _ (- k 1)) (subslice (.-taken g) _ (- k 1)))))
 
   (when (not (.-split g))
     (set! (aget (.-active g) (>> n 5)) bit-and-not ^uint32 (<< 1 (bit-and n 31)))))

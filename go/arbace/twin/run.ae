@@ -118,6 +118,12 @@
                     (aset holds k (append (aget holds k) (lit held (.-at p) was (and (>= (.-at p) (aget (.-of y) "__per_cpu_start")) (< (.-at p) (aget (.-of y) "__per_cpu_end")))))))))))
 
 
+          (range [k y ys] ; before the runs, which go beside each other
+            (set! (.-lone y) (lit (map string bool)))
+            (range [_ p (.-all y)]
+              (when (not (.has (aget ys (- 1 k)) (.-name p)))
+                (aset (.-lone y) (.-name p) true))))
+
           (let [^{:tag (array 2 string)} said (zero (array 2 string))
               ^{:tag (array 2 Writer)} writers (zero (array 2 Writer))
               ^{:line 109 :tag sync/WaitGroup} wait (zero sync/WaitGroup)
@@ -134,9 +140,13 @@
                   (when (!= err nil)
                     (fail (fmt/Errorf "%s: %v" (aget files k) err)))
 
-                  (let [(values store kept) (values (make (slice event) 0 (<< 1 16)) (lit ledger :sigs sigs))]
+                  (let [(values store kept) (values (make (slice event) 0 (<< 1 16)) (lit ledger :sigs sigs))
+                        ^{:tag (slice written)} outs (zero (slice written))]
                     (when (!= (.-Spill o) "")
                       (when [(set! (values store err) (spilled (.-Spill o) (.-Events o)))] (!= err nil)
+                        (fail err))
+
+                      (when [(set! (values outs err) (spilledOuts (.-Spill o) (max 1 (/ (.-Events o) 4))))] (!= err nil)
                         (fail err))
 
                       (when (!= (.-Judge o) "")
@@ -147,7 +157,7 @@
 
 
                     (let [why ""
-                        (values pulse err) (pulses (fmt/Sprintf "machine %d" (+ k 1)) (.-State o) (/ (* 2 (.-Most o)) 3))
+                        (values pulse ^:assign err) (pulses (fmt/Sprintf "machine %d" (+ k 1)) (.-State o) (/ (* 2 (.-Most o)) 3))
                         ^{:tag (* lister)} l (zero (* lister))]
                       (when (!= err nil)
                         (fail err))
@@ -159,7 +169,7 @@
                         (when [(set! (values l err) (newLister (.-List o) k))] (!= err nil)
                           (fail err)))
 
-                      (set! (values (aget ev k) why) (record m (aget ys k) n sigs (addr sent) limit store kept ^{:go/end 136} (fn ^bool [] end) (aget (lit (map int (* fault)) [1 bad]) k) (aget holds k) l pulse))
+                      (set! (values (aget ev k) why) (record m (aget ys k) n sigs (addr sent) limit store outs kept ^{:go/end 136} (fn ^bool [] end) (aget (lit (map int (* fault)) [1 bad]) k) (aget holds k) l pulse))
                       (when (!= l nil)
                         (when [err (.Flush (.-w l))] (!= err nil)
                           (fail err)))
@@ -218,13 +228,26 @@
               (when (or (.-Path o) (== (.-Units o) ""))
                 (set! ok (compare w n (aget ev 0) (aget ev 1) (.-Ignore o) (.-First o) sigs v homes)))
 
+              (when [(values a b) (values (.-small (aget ev 0)) (.-small (aget ev 1)))] (or (> (len a) 0) (> (len b) 0))
+                (fmt/Fprintf w "stacks that are variables of the image, which go as far as those: %s\n" (strings/Join a ", "))
+                (when (not (^{:inst [(slice string) string]} slices/Equal a b))
+                  (fmt/Fprintf w "  and in the second: %s\n" (strings/Join b ", "))))
+
               (when (!= (.-Judge o) "")
                 (.seek v (aget ev 0) (aget ev 1))
                 (.print v w sigs)
+                (patches w ev (.-First o))
+                (unheld w ev)
+                (valued w ev (.-First o))
                 (.reached v w ev))
 
               (when (and (!= (aget writers 0) nil) (!= (aget writers 1) nil))
-                (set! ok (and (outsides w n ev writers (.-First o)) ok)))
+                (let [same (outsides w n ev writers (.-First o) (.-skips v) false)]
+                (set! same (and (outsides w n ev writers (.-First o) (.-skips v) true) same))
+                (set! ok (and ok same))
+                (if (== (.-Judge o) "")
+                  (fmt/Fprintln w "the order of what is written isn't held: without --judge there is no copy of the memory")
+                  (set! ok (and (ordered w n ev writers (.-First o) (.-skips v) same) ok)))))
 
               (set! ok (and ok (== (len (.-bad v)) 0)))
               (set! (.-Status o) 0)
@@ -238,8 +261,22 @@
               (when (.-astray v) ; whatever else it is: most of it can be behind that
                 (set! (.-Status o) 4))
 
+              (range [k r ev] ; both stop there, and are alike as far as that
+                (when (strings/HasPrefix (.-why r) ":")
+                  (fmt/Fprintf w "not compared to the end: the machine doesn't know what the %s run came to%s\n" (aget (lit (slice string) "first" "second") k) (.-why r))
+                  (set! (.-Status o) 4)))
+
+              (range [k r ev]
+                (when (.-lost r)
+                  (fmt/Fprintf w "the %s run wrote more than %d times elsewhere than to the memory, a fourth of --events: its file is full\n" (aget (lit (slice string) "first" "second") k) (len (.-outs r)))
+                  (set! (.-gave v) true)))
+
               (when (.-gave v)
-                (fmt/Fprintf w "given up: %s; compared until then: %d calls judged\n" (reasoned (.-Most o)) (.-calls v))
+                (let [why (reasoned (.-Most o))]
+                  (when (or (.-lost (aget ev 0)) (.-lost (aget ev 1)))
+                    (set! why "the file for what a run writes elsewhere than to the memory is full (--events)"))
+
+                  (fmt/Fprintf w "given up: %s; compared until then: %d calls judged\n" why (.-calls v)))
                 (set! (.-Status o) 4))
 
               ok)))))))

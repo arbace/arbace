@@ -283,6 +283,11 @@ What differs from llvm-mc's:
   section's others.
 - **Encodings**: a symbolic immediate is never of 8 bits, the accumulator's form is taken; the sources of a commutative VEX instruction are not
   exchanged for a shorter prefix; the prefixes stand segment, `67`, `66`, repeat, `f0`.
+- **Names, groups and prefixes** (asm-cures-1230, each asked of the pinned as; all were silent): `.ifdef` knows a common symbol and no name of a register; `\+` in `.irp` and `.irpc` counts their copies; the
+  name of a section in a group is the section's symbol, the first's of the name (`defined.s`), and a group named by a section has that section's symbol (`group-of-section.s`; one named by a `.L` label is refused); a `@gnu_unique_object` symbol is the object's own to its jumps and relocations unless `.weak` or `.globl` names it
+  (`unique.s`); an address of 32 bits, and `lea`'s into 32 or 16, has R_X86_64_32, not 32S (`short.s`). Where as takes a prefix otherwise than it says (`data16` before a call, a jump or a push of more than a
+  byte: an operand of two bytes; an address's prefix before a call or a jump, a segment's before a call: left out) ours ends by name: `data16 push $0x7fff` had come out with four bytes of number, of which the
+  processor takes two.
 - **Padding of code**: `asm/amd64/gas-pad.edn`, measured: `bin/repr-asm gas-pad` (by hand, the pinned binutils) asks as for every length from 1 to
   4,095 in 64-bit and 32-bit objects, in 64-bit, 32-bit and 16-bit code, after an instruction and after a byte of data, and finds the rows in the
   answers: the fills of each length to the longest, and from which length on a jump stands first. A longer padding is refused by its name.
@@ -361,7 +366,7 @@ Refused by name, as neither gcc 15.2 for x86-64 nor the kernel at Alpine's confi
 (GNU as refuses it too; gcc writes `.local` and `.comm`), `{disp16}`, a branch hint `jne,pt` (gcc writes the prefix `ds` or `cs`), `.cfi_label`, `.cfi_window_save`
 (SPARC's), `md5` in `.file` (clang's), the flag `l`, `.base64` of a length that is no multiple of four, `movsxd` to 32 bits, a mask by an equated name (`{K}`).
 
-Not yet: APX (the encoder's), COMDAT groups beyond the one tested, x32 and i386 objects.
+Not yet: APX (the encoder's), a group named by its own section, x32 and i386 objects.
 
 ### 7.3 A build's passes over an object (kobjtool-1226)
 

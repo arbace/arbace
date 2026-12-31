@@ -1,0 +1,5 @@
+(import (rnrs) (marks))
+(define v (vector 3 1 2))
+(sort v 3) (write v) (newline)
+(write (sum '(1 2 3) 3)) (newline)
+(sort (list 2 1) 2)

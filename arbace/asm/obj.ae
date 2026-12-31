@@ -43,7 +43,7 @@
   section's least alignment); :dwarf-regs; :cie {:ra :data-align :init :cfa}; :eh-frame-type; :on-data (fn [ctx]: before data
   is emitted, AArch64's $d); :finish (fn [ctx]: before the layout); :gas (kasm-1226: the object GNU as writes, where it is not
   llvm-mc's: the sections every object has, the padding of code, the symbols' and the relocations' order, a jump to a global
-  symbol of its own section, amd64's; doc/asm/AMD64.md ง7.2), with :code-align (fn [mode n after-data?]: the padding's bytes) and
+  symbol of its own section, amd64's; doc/asm/AMD64.md ยง7.2), with :code-align (fn [mode n after-data?]: the padding's bytes) and
   :fixup-kind (fn [ctx chunk value kind]: a fixup's kind at the end); and for AArch64's (kernel-obj-read-1226, doc/asm/ARM64-SURVEY.md):
   :on-place (fn [ctx what]: :data, :fill, :org or :align comes next), :before-insn (fn [ctx]), :at-end (fn [ctx]: the text read, its
   subsections still apart), :blank-signs (the signs a macro's argument keeps a blank between, as between names), :nop-fill (the byte an
@@ -300,6 +300,11 @@
           (and type (not= type t) (not= nm ".eh_frame")) (str "changed section type for " nm ", expected: 0x" (Long/toHexString t))
           (and flags (not= flags f)) (str "changed section flags for " nm ", expected: 0x" (Long/toHexString f)))))
 
+(defn- names-itself?
+  "Whether the name of a section of the GROUP (or nil) is the name of its symbol: always to GNU as, for the first section of the name (test/asm/gas/defined.s)."
+  [group]
+  (or (nil? group) (boolean (:gas *arch*))))
+
 (defn section! [ctx ^String nm type flags entsize group comdat & [unique]]
   ;; (UNIQUE: a section of the same name kept apart, COFF's unique sections: Win64's .xdata and .pdata of a text section but
   ;; the main one; x86-objs)
@@ -315,11 +320,12 @@
                   (let [;; a symbol of the section's name met before it, undefined, is the section's, in its place (MCContext's
                         ;; getELFSection takes an undefined symbol of that name as the section's begin symbol; AR6's
                         ;; `.reloc ., T, .data`)
-                        old (when-not (or group (.containsKey ^java.util.HashMap (:sec-names ctx) nm))
+                        named? (and (names-itself? group) (not (.containsKey ^java.util.HashMap (:sec-names ctx) nm)))
+                        old (when named?
                               (when-let [o (.get ^java.util.LinkedHashMap (:symbols ctx) nm)]
                                 (let [m @o] (when-not (or (:chunk m) (:var m) (:section-sym m) (:common m) (:bind m)) o))))
                         key (if old nm (str "\u0000section:" (.size ss)))]
-                    (when-not (or group (.containsKey ^java.util.HashMap (:sec-names ctx) nm)) (.put ^java.util.HashMap (:sec-names ctx) nm key))
+                    (when named? (.put ^java.util.HashMap (:sec-names ctx) nm key))
                     (register! ctx key)
                     (swap! s assoc :sym-key key)
                     (swap! (symbol! ctx key) assoc :section-sym (:index @s) :temp false :bind elf/STB_LOCAL :type elf/STT_SECTION
@@ -2106,7 +2112,7 @@
           (swap! c assoc :computed a :size (mod (- a (mod offset a)) a))
           (ensure-align! (.get ^java.util.ArrayList (:sections ctx) (int (:sec m))) a))))))
 
-(declare defined?)
+(declare defined? stays-local?)
 ;; MCSymbolELF::getBinding: the binding set, else LOCAL when defined (a label, a section, a variable whose value is), else GLOBAL
 (declare value)
 (defn- chunk-error!
@@ -2189,6 +2195,11 @@
 
 (defn binding-of [ctx s] (let [m @s] (or (when (:one-only m) 10) (:bind m) (if (or (:chunk m) (:section-sym m) (and (:var m) (defined? ctx s))) elf/STB_LOCAL elf/STB_GLOBAL))))
 
+(defn stays-local?
+  "Whether the symbol S is the object's own to a relocation: a local one, and GNU as's unique one that neither .globl nor .weak names (test/asm/gas/unique.s)."
+  [ctx s]
+  (or (= elf/STB_LOCAL (binding-of ctx s)) (boolean (and (:gas *arch*) (:one-only @s) (nil? (:bind @s)) (defined? ctx s)))))
+
 (defn defined? [ctx s] (some? (sym-offset ctx s 0)))
 
 (defn- chunk-of
@@ -2210,7 +2221,7 @@
         ;; (a field that has no relocation of its own takes the number)
         v (if (and (:number v) (nil? (:spec v)) (when-let [f (:number-field? *arch*)] (f kind))) (as-number v) v)
         ;; gas: a call through the table of a symbol that stays the object's own is a plain one
-        v (if (and (:gas *arch*) pcrel (:add v) (= "PLT" (str (:spec v))) (= elf/STB_LOCAL (binding-of ctx (:add v)))) (dissoc v :spec) v)
+        v (if (and (:gas *arch*) pcrel (:add v) (= "PLT" (str (:spec v))) (stays-local? ctx (:add v))) (dissoc v :spec) v)
         v (if pcrel (update v :c #(- (long %) (long ((:pcrel-bias *arch*) size)))) v)
         cm @c
         foff (+ (long (:offset cm)) (long off))
@@ -2233,7 +2244,7 @@
                      (boolean (and (:add v) (nil? (:sub v)) oa (not= :abs (first oa)) (f ctx v c)))
                      (boolean (and (:add v) (nil? (:sub v)) oa (not= :abs (first oa)) (= (first oa) (:sec cm))
                                    (let [b (binding-of ctx (:add v))]
-                                     (or (= elf/STB_LOCAL b)
+                                     (or (stays-local? ctx (:add v))
                                          ;; gas without -mshared: a jump whose size it finds, to a global symbol of its section
                                          (and (:gas *arch*) (= :relax (:kind cm)) (= elf/STB_GLOBAL b))))
                                    (not= 10 (:type @(:add v))))))
@@ -2420,7 +2431,7 @@
                     am (when add @add)
                     type (if-let [f (when (and add (:gas *arch*)) (:named-type *arch*))] (f type (:name am)) type)
                     oa (when add (sym-offset ctx add 0))
-                    sec-sym? (and add (= elf/STB_LOCAL (binding-of ctx add)) oa (not= :abs (first oa))
+                    sec-sym? (and add (stays-local? ctx add) oa (not= :abs (first oa))
                                   (not= 10 (:type am))
                                   (let [ts @(.get ^java.util.ArrayList (:sections ctx) (first oa)) fl (long (:flags ts))]
                                     (and (not (and (pos? (bit-and fl elf/SHF_MERGE)) ; (gas: under a PC-relative relocation whatever its addend; measured, knative-1226)
@@ -2552,6 +2563,18 @@
 (defn- foreign-name? "Whether GNU as has the symbol M, a name of .L, in the table: one that .globl, .weak or .comm says is for other objects." [m]
   (boolean (and (:gas *arch*) (or (:common m) (contains? #{elf/STB_GLOBAL elf/STB_WEAK} (:bind m))))))
 
+(defn- group-key
+  "The key of the symbol that stands for a group of the name G (or nil): a section's own when the name is a section's, whichever of the two came first (test/asm/gas/group-of-section.s)."
+  [ctx g]
+  (if (and g (:gas *arch*)) (canon-name ctx g) g))
+(defn- keep-group-names!
+  "GNU as: a group's name that is a section's keeps the section's symbol in the table, though nothing else uses it (test/asm/gas/group-of-section.s). One that is a label of the object's own (.L) would
+  leave the group without a symbol: refused."
+  [ctx]
+  (doseq [n (distinct (keep #(:group @%) (:sections ctx))) :let [m @(symbol! ctx n)]]
+    (when (some? (:section-sym m)) (swap! (symbol! ctx n) assoc :used-in-reloc true))
+    (when (and (:temp m) (:chunk m)) (unsupported :group (str "a group named by the label " n)))))
+
 (defn in-symtab? [ctx m]
   (cond (or (:weakref m) (:gone m)) false
         (:used-in-reloc m) true
@@ -2629,6 +2652,12 @@
 (defn- cond-ignore? [ctx] (boolean (:ignore (peek @(:conds ctx)))))
 
 (declare scrubbed)
+(defn- known-name?
+  "Whether the symbol M is defined where an .ifdef stands: a label, a section, an assignment; to GNU as a common symbol too, and no name of a register (test/asm/gas/defined.s)."
+  [m]
+  (boolean (or (:chunk m) (some? (:section-sym m))
+               (if (:gas *arch*) (or (:common m) (and (:var m) (not (reg-value? (:var m))))) (:var m)))))
+
 (defn- cond-met?
   "The condition of the conditional directive `h` with `args`."
   [ctx ^String h args]
@@ -2636,7 +2665,7 @@
                      (long (or (absolute ctx e) (unsupported :expression (str "." h " " (pr-str e)))))))
         ;; ifdef: the symbol is known and not undefined (a label, a section, an assignment)
         defined (fn [s] (let [a (.get ^java.util.LinkedHashMap (:symbols ctx) (canon-name ctx (sym-name s)))]
-                          (boolean (when a (let [m @a] (or (:chunk m) (:var m) (some? (:section-sym m))))))))
+                          (boolean (when a (known-name? @a)))))
         text (fn [] (str/trim (str (or (first args) ""))))
         ;; (GNU as compares what its reader left of the blanks)
         two (fn [] (let [t (str (or (first args) "")) ^String t (if (:gas *arch*) (scrubbed t) t) i (.indexOf t ",")]
@@ -2985,6 +3014,11 @@
       (.put vals nm (format ".LL%04x" @(:local-n ctx))) (vswap! (:local-n ctx) inc))
     [(str/join "\n" out) (into (vec params) @names) vals]))
 
+(defn- turn-of
+  "The number an .irp's or .irpc's copy K has for `\\+`: GNU as counts them as it does a .rept's (test/asm/gas/defined.s)."
+  [k]
+  (if (:gas *arch*) k 0))
+
 (declare run-items!)
 
 (defn- body-of
@@ -3127,7 +3161,7 @@
                    ;; (GNU as: a comma at the end adds none)
                    (let [vs (if (and (:gas *arch*) (next vs) (= "" (second (last vs)))) (butlast vs) vs)]
                      (if (seq vs) (map (comp (if (and alt (:gas *arch*)) identity unquote-arg) first) vs) [""])))]
-          (instantiate! ctx (apply str (for [v vs] (expand-body (body-of (nth f 2)) [p] (doto (java.util.HashMap.) (.put p v)) nil 0 nil alt))) false (newlines (body-of (nth f 2)))))
+          (instantiate! ctx (apply str (map-indexed (fn [k v] (expand-body (body-of (nth f 2)) [p] (doto (java.util.HashMap.) (.put p v)) nil (turn-of k) nil alt)) vs)) false (newlines (body-of (nth f 2)))))
         :else (item! ctx f)))
       (catch arbace.lang.ExceptionInfo ex
         (if (:obj/error (ex-data ex)) (report! ctx @(:pos ctx) (:obj/error (ex-data ex)) (:obj/expr (ex-data ex))) (throw ex))))))
@@ -3232,9 +3266,10 @@
                                         k)))]
                         (when @(:addrsig ctx) ks))
               secs (vec (:sections ctx))
+              _ (when (:gas *arch*) (keep-group-names! ctx))
               sec-out (vec (for [s secs :let [m @s]]
                              (cond-> {:name (:name m) :type (:type m) :flags (:flags m) :align (:align m) :entsize (:entsize m)
-                                      :relocs (.get ^java.util.HashMap relocs (:index m)) :group (:group m) :comdat (:comdat m)
+                                      :relocs (.get ^java.util.HashMap relocs (:index m)) :group (group-key ctx (:group m)) :comdat (:comdat m)
                                       :link-section (when-let [l (:link-sym m)]
                                                       ;; the linked-to symbol: a section's name is its section symbol's
                                                       (or (some #(when (= l (:name @%)) (:index @%)) secs)

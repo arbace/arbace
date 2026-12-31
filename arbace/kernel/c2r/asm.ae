@@ -30,6 +30,7 @@
   rustc keeps for itself, is exchanged by hand with a register of its own, every other operand then in a register named here. The stack
   pointer as an output is dropped. What no rule covers is refused by its class, never guessed."
   (:require [arbace.c.target :as tgt]
+            [arbace.kernel.c2r.asmtext :as asmtext]
             [arbace.string :as str]))
 
 (set! *warn-on-reflection* true)
@@ -41,7 +42,9 @@
 ;; asm-drop (the template's first line left out), asm-basic (a basic statement's text read as an extended one's), asm-unnamed (an operand
 ;; the template does not name left out, its evaluation with it), asm-digit (a `0` between a number and the memory operand after it),
 ;; asm-whole-out, asm-whole-in, asm-whole-before (of a structure in a register half the bytes stored, half read, half read of one that is stored too),
-;; asm-return-any (a carriage return wherever it stands taken for nothing),
+;; asm-return-any (a carriage return wherever it stands taken for nothing), asm-directive-any (a directive that LLVM doesn't know taken as any),
+;; asm-read-number (an input that gcc may have as a number taken for one in a register always),
+;; asm-early-lead (a `&` after the letter dropped), asm-letter-reg (a register variable's register taken under a letter of another),
 ;; asm-whole-any (one of any type of 4 or 8 bytes), asm-whole-twice (one that another operand may lie in, taken)
 (def ^:private fault (System/getenv "C2R_FAULT"))
 (defn- fault? [w] (= w fault))
@@ -88,11 +91,12 @@
                       (concat (:outputs m) (:inputs m))))))
 
 (defn constraint
-  "A constraint read: {:early :rw :flag CC :tie WORD :letters STRING}, its first alternative."
+  "A constraint read: {:early :rw :flag CC :tie WORD :letters STRING}, its first alternative. The early clobber `&` may stand after the letter too, `=r&`
+  (SPEC §15.32). C2R_FAULT asm-early-lead: read before the letter alone, dropped elsewhere."
   [c]
   (let [c (first (str/split c #","))
         mods (re-find #"^[=+&%*?!]*" c) more (subs c (count mods))]
-    (cond-> {:early (str/includes? mods "&") :rw (str/includes? mods "+")}
+    (cond-> {:early (str/includes? (if (fault? "asm-early-lead") mods c) "&") :rw (str/includes? mods "+")}
       (str/starts-with? more "@cc") (assoc :flag (subs more 3))
       (re-matches #"[0-9]+" more) (assoc :tie more)
       (re-matches #"\[[^\]]+\]" more) (assoc :tie (subs more 1 (dec (count more))))
@@ -128,8 +132,8 @@
 
 (defn template-of
   "The template of the statement F as rustc is given it: without the carriage returns that stand beside a line's end, `\"incq typed(%rip)\\n\\r\"`, which gas takes for a blank and LLVM's assembler for one more line's end, nothing
-  in both (SPEC §15.32). One within a line ends the statement for LLVM alone; every other control character but a tab is an error of one of the two. Both are refused, a string's too. C2R_FAULT asm-return-any: a
-  carriage return is nothing anywhere."
+  in both (SPEC §15.32). One within a line ends the statement for LLVM alone; every other control character but a tab is an error of one of the two. Both are refused, a string's too. A directive that LLVM's assembler has no word for (`.sect`) is refused as well. C2R_FAULT asm-return-any: a
+  carriage return is nothing anywhere; asm-directive-any: every directive is taken."
   [f]
   (let [t (second f)]
     (when-not (string? t) (refuse! :text "a template that is no string"))
@@ -139,6 +143,7 @@
       (when-let [c (first (re-seq #"[^\t\n -~]" t))]
         (let [n (int (first c))]
           (refuse! :text (cond (= 13 n) "a carriage return in the template, not surely at a line's end" (< n 128) (str "the control character " n " in the template") :else "a character outside ASCII in the template"))))
+      (when-let [d (when-not (fault? "asm-directive-any") (asmtext/gas-directive t))] (refuse! :text "the directive " d ", which LLVM's assembler doesn't know"))
       t)))
 
 (defn pieces
@@ -229,6 +234,19 @@
       (when (and out (:out p) (#{:reg :flag} (:as p)) (or (= :ptr root) (not (string? @(:root (:fx p)))))) (no! "stored beside " (pr-str (:x p)) ", which may be in the same object"))))
   ops)
 
+(defn- letter-takes?
+  "Whether one of the constraint's LETTERS has the register BASE. Where none has, gcc copies a register variable's value to a register of the letter's, or
+  from it (SPEC §15.32)."
+  [letters base]
+  (let [abcd #{"ax" "bx" "cx" "dx"}]
+    (boolean (some (fn [c] (case c
+                             (\r \l \g \X) true
+                             \q (or (not (word32?)) (contains? abcd base))
+                             \Q (contains? abcd base)
+                             \R (or (contains? abcd base) (contains? #{"si" "di" "bp"} base))
+                             (= base (letter-reg c))))
+                   letters))))
+
 (defn- classify
   "One operand: its place among the rules, or its refusal."
   [{:keys [i c x out] :as o} facts own]
@@ -263,6 +281,7 @@
       (let [among (when (and own (nil? reg) (not general) (> (count fixed) 1)) fixed) ; (one of several registers: a back end of our own takes a free one of them)
             r (or (base-of reg) (when-not (or general among) (when (> (count fixed) 1) (refuse! :constraint what ", one of several registers")) (first fixed)))]
         (when (and reg (nil? (base-of reg))) (refuse! :register what ", the register " reg))
+        (when-not (or (nil? reg) (letter-takes? letters r) (fault? "asm-letter-reg")) (refuse! :register what ", a register variable in " reg ", which is none of these letters'"))
         (when (= r "bp") (refuse! :register what ", the frame pointer"))
         (when (and out (not place)) (refuse! :place what ", no place"))
         (assoc base :as :reg :reg r :abcd (and (nil? r) (or (and (has #"Q") (not (has #"[rqRlgX]"))) (and (word32?) (or (= 1 (width-of-kind (carrier kind))) (and (has #"q") (not (has #"[rRlgX]"))))))) :among among :k (carrier kind)))
@@ -339,10 +358,18 @@
                         (cond-> (update-in v [end :text] str "@") (= :op (first p)) (update-in [end :ops] conj (second p))))))
           [{:text "" :ops []}] ps))
 
+(defn- maybe-number?
+  "Whether the operand O is an input in a register here that gcc may have as an immediate: one of its constraint's letters, of any alternative, takes one.
+  C2R_FAULT asm-read-number: none."
+  [o]
+  (and (= :reg (:as o)) (not (:out o)) (not (fault? "asm-read-number"))
+       (boolean (re-find (if (= :aarch64 (tgt/target :asm-text)) #"[inSIJKLMNZ]" #"[inseIJKLMNOZgX]") (:c o)))))
+
 (defn read-after?
-  "Whether the statement has an input in memory and may read an input after the first instruction that has an output: no `lateout` then. Where the memory
-  is a local's (the function's, or a caller's it is inlined in) gcc's operand is an offset from the stack pointer, with no register an output could
-  be given, so the statement works without a `&`; ours has the address in a register. PS the template's pieces, OPS its operands. By the text: an
+  "Whether the statement has an input in memory, or one that gcc may have as a number (maybe-number?), and may read such an input after the first instruction that
+  has an output: no `lateout` then. A number has no register an output could be given, so the statement works without a `&` where an inline function is
+  handed a constant; ours has it in a register. With one in memory any input counts. Where the memory is a local's (the function's, or a caller's it
+  is inlined in) gcc's operand is an offset from the stack pointer, with no register an output could be given, so the statement works without a `&`; ours has the address in a register. PS the template's pieces, OPS its operands. By the text: an
   input in a register or in memory named in a later statement than the first that names a register output (an output the text does not name: the
   first of all). A text that does not run from top to bottom counts as reading it: a numeric label behind (`1b`) in an instruction, and an input
   named from the first .macro, .rept, .irp or .if on."
@@ -350,12 +377,13 @@
   (let [untied (fn [j] (let [o (nth ops j)] (if (= :tied (:as o)) (nth ops (:to o)) o)))
         outs (filter #(and (:out %) (= :reg (:as %)) (not (:rw %)) (not (:in-op %)) (not (:early %))) ops)]
     (boolean
-     (when (and (seq outs) (some #(and (= :mem (:as %)) (not (:out %))) ops) (not (fault? "asm-read-after")))
-       (let [sts (map-indexed vector (statements ps))
+     (when (and (seq outs) (some #(or (and (= :mem (:as %)) (not (:out %))) (maybe-number? %)) ops) (not (fault? "asm-read-after")))
+       (let [mem? (some #(and (= :mem (:as %)) (not (:out %))) ops)
+             sts (map-indexed vector (statements ps))
              named (fn [ok?] (for [[n s] sts j (:ops s) :when (ok? (untied j))] n))
              firsts (for [o outs] (or (first (named #(= (:i o) (:i %)))) 0))
              odd (first (for [[n s] sts :when (re-find #"^\s*\.(?:macro|rept|irp|if)" (:text s))] n))
-             reads (named #(and (not (:out %)) (#{:mem :reg} (:as %))))]
+             reads (named #(and (not (:out %)) (if mem? (#{:mem :reg} (:as %)) (maybe-number? %))))]
          (or (some #(or (> (long %) (long (apply min firsts))) (and odd (>= (long %) (long odd)))) reads)
              (some (fn [[_ s]] (and (not (re-find #"^\s*(?:\w+:\s*)*\." (:text s))) (re-find #"(?<![\w$])[0-9]+b(?!\w)" (:text s)))) sts)))))))
 
@@ -519,6 +547,8 @@
         sargs (for [o outs :when exits :let [{:keys [n reg]} (get slots (:i o))]] {:n n :spec (str "in(" (if reg (str "\"" (reg-name reg 8) "\"") "reg") ")") :slot (at results (:i o))})
         args (vec (concat (filter :n args) (filter :n sargs) dargs largs (remove :n sargs) (remove :n args) cargs))]
     {:raise raise :results results :labels labels :template lines :args args :exits (boolean exits)
+     ;; the operands that the template has as numbers
+     :nums (into #{} (comp (filter #(= :imm (:as %))) (map :i)) ops)
      ;; (SPEC §15.87) the C says the statement is its outputs as its operands' values make them, and no more: outputs, no `volatile`, no
      ;; label, registers and constants alone, nothing said of memory. C2R_FAULT plain-volatile: whatever it says
      :calm (boolean (and (seq outs) (empty? labels) (every? #(#{:reg :flag :imm :const :tied} (:as %)) ops)

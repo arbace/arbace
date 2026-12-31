@@ -531,11 +531,24 @@
       (vec (doall (map w body))))))
 
 (defn- go-faults
-  "What Go would refuse in the statements body, of what the normal form does not show: a local nothing reads, and a member of a
-  class taken of a local or a parameter (types, {SYMBOL GO-TYPE}) declared wider. Each a string."
+  "What Go would refuse in the statements body, of what the normal form does not show: a local nothing reads, a temporary (c/tmp's)
+  named outside the block that declares it (the normal form knows a local by its name alone), and a member of a class taken of a
+  local or a parameter (types, {SYMBOL GO-TYPE}) declared wider. Each a string."
   [body types]
   (let [types (volatile! types) bound (volatile! []) read (volatile! #{}) wide (volatile! [])
-        names (fn [b] (if (symbol? b) [b] (filter symbol? (rest b))))]
+        names (fn [b] (if (symbol? b) [b] (filter symbol? (rest b))))
+        ;; the names where no declaration of theirs is in scope, the package's and the parameters among them
+        free (volatile! #{})]
+    ((fn s [in x]
+       (cond (symbol? x) (when-not (in x) (vswap! free conj x))
+             (vector? x) (run! #(s in %) x)
+             (seq? x) (let [[h a & more] x]
+                        (cond (and (= 'let h) (vector? a))
+                              (let [in (reduce (fn [in [b init]] (s in init) (into in (names b))) in (partition 2 a))] (run! #(s in %) more))
+                              (and (= 'fn h) (vector? a))
+                              (let [rs (when (= :results (first more)) (second more))] (run! #(s (into (into in a) rs) %) (if rs (nnext more) more)))
+                              :else (run! #(s in %) x)))))
+     #{} (vec body))
     ((fn w [x]
        (cond (symbol? x) (vswap! read conj x)
              (vector? x) (run! w x)
@@ -556,15 +569,21 @@
                                   (run! w more))
                               :else (run! w x)))))
      (vec body))
-    (concat (for [s (distinct @bound) :when (not (@read s))] (str "nothing reads " s)) (distinct @wide))))
+    (concat (for [s (distinct @bound) :when (not (@read s))] (str "nothing reads " s))
+            (for [s (sort-by name @free) :when (re-matches #"tmp\d+" (name s))] (str "undefined: " s))
+            (distinct @wide))))
 
 (def ^:private ^:dynamic *forms* "Where emitted leaves its [PARAMS BODY] (a volatile), or nil." nil)
 
 (defn- emitted [f & [as?]]
   (let [ps {:lits (atom {}) :ups (atom #{}) :lambdas (atom #{}) :cuts (atom #{})}]
     (binding [c/*pkgstate* ps
+              c/*serial-sites* (atom [])
               c/*node-memo* {:simple (java.util.IdentityHashMap.) :effects (java.util.IdentityHashMap.)}]
-      (let [[params body] (f) body (vec body) body (if *mutate* (*mutate* body) body)]
+      (let [[params body] (f)
+            ;; and what its serializable lambdas' sites are made by, functions beside it (c/serial-lambda-val)
+            body (into (vec body) (mapcat #(drop 3 %)) @c/*serial-sites*)
+            body (if *mutate* (*mutate* body) body)]
         (when *forms* (vreset! *forms* [params body]))
         (when *dump* (doseq [x body] (swap! lines conj (pr-str x))) (swap! lines conj "--"))
         (normal params body (into (constants) (map (fn [[s y]] [y s]) @(:lits ps))) as?)))))

@@ -2,6 +2,15 @@
    A railway: what is served, set, crossed, closed and passed on the way of a train. Arbace's own, EPL-1.0. */
 /* c2r-flags: -O2 -fno-pie */
 /* c2r-gcc-object: a64-row-elsewhere.o */
+/* c2r-left: morning_mail gcc's object has a row of station in stop_at_station */
+/* c2r-left: noon_express gcc's object has a row of station in stop_at_station */
+/* c2r-left: night_goods gcc's object has a row of station in stop_at_station */
+/* c2r-left: bridge_for_the_mail gcc's object has a row of bridge in cross_bridge */
+/* c2r-left: bridge_for_the_express gcc's object has a row of bridge in cross_bridge */
+/* c2r-left: bridge_for_the_goods gcc's object has a row of bridge in cross_bridge */
+/* c2r-left: crossing_for_the_mail gcc's object has a row of crossing in close_crossing */
+/* c2r-left: crossing_for_the_express gcc's object has a row of crossing in close_crossing */
+/* c2r-left: crossing_for_the_goods gcc's object has a row of crossing in close_crossing */
 /* c2r-proof: tunnel_for_the_express pass_tunnel 0 row tunnel */
 /* c2r-proof: tunnel_for_the_mail pass_tunnel 0 row tunnel */
 /* c2r-mutant: ck-row-sum */

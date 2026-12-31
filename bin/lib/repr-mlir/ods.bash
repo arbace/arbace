@@ -182,6 +182,7 @@ case ${1:-} in
         echo "repr-mlir ods oracle: control $name: $label: '$got', NOT 'differs $record $field'"; st=1
       fi
     done < "$o/controls.tsv"
+    controls_listed "repr-mlir ods oracle" "$o/controls.tsv" || st=1
     exit $st ;;
   *) echo "bin/repr-mlir ods gen|check|oracle [--record]|linalg-yaml ..." >&2; exit 2 ;;
 esac

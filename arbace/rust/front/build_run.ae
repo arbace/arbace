@@ -381,17 +381,18 @@
   false)
 
 (defn- strip-generic-args
-  "A def path's text without its generic arguments (`std::option::Option::<Vec<u8>>::Some` -> `std::option::Option::Some`)"
+  "queue 600c (board 600c-5): a path's text without its generic arguments' groups (balanced `<..>`, a `::` before one too)"
   [^String s]
-  (loop [i 0 depth 0 out (StringBuilder.)]
-    (if (>= i (count s))
-      (str out)
-      (let [c (.charAt s i)]
-        (cond (and (zero? depth) (.startsWith s "::<" i)) (recur (+ i 3) 1 out)
-              (and (pos? depth) (= c \<)) (recur (inc i) (inc depth) out)
-              (and (pos? depth) (= c \>)) (recur (inc i) (dec depth) out)
-              (pos? depth) (recur (inc i) depth out)
-              :else (recur (inc i) depth (.append out c)))))))
+  (let [sb (StringBuilder.)]
+    (loop [i 0 depth 0]
+      (if (>= i (count s))
+        (str/replace (str sb) #"::$" "")
+        (let [ch (.charAt s i)]
+          (cond (= ch \<) (do (when (and (zero? depth) (str/ends-with? (str sb) "::")) (.setLength sb (- (.length sb) 2)))
+                              (recur (inc i) (inc depth)))
+                (and (= ch \>) (pos? depth) (not= \- (.charAt s (dec i)))) (recur (inc i) (dec depth))
+                (pos? depth) (recur (inc i) depth)
+                :else (do (.append sb ch) (recur (inc i) depth))))))))
 
 (defn- variant-agg?
   "An aggregate's ADT KIND (build's adt-agg: (adt NAME CTOR FIELDS ADT VARIANT ARGS)) is an enum's variant: its name the enum's
@@ -1200,6 +1201,12 @@
                                            (let [ta (first (nth ft 2 nil))] (and (vector? ta) (#{:ref :fnptr} (first ta)))))
                                       (let [v (operand (first cargs))]
                                         (when (and (= 8 (count (:bytes v))) (seq (:relocs v))) (select-keys v [:bytes :align :relocs])))
+                                      ;; small-c-1230: `as_ptr` of a CStr, a str or a slice, the address of the fat pointer it is given, its length left
+                                      ;; (a C string literal's pointer in a static, `c"x".as_ptr()`)
+                                      (and (not= *fault* "rf-const-as-ptr") (= 1 (count cargs)) (re-find #"^core::(ffi::c_str|str|slice)::\{impl#\d+\}::as_ptr$" fd))
+                                      (let [v (operand (first cargs))]
+                                        (when (= 16 (count (:bytes v)))
+                                          {:bytes (subvec (vec (:bytes v)) 0 8) :align 8 :relocs (filterv #(= 0 (first %)) (:relocs v))}))
                                       ;; static-literal (SL-D4): a thin raw pointer's `wrapping_add(n)` and `wrapping_sub(n)` as CTFE
                                       ;; runs them (arith_offset: the pointer's offset in its allocation moved by n times the
                                       ;; pointee's size, its relocation kept): c2r's `(&raw mut A as *mut i32).wrapping_add(1usize)`,
@@ -2468,20 +2475,6 @@
   "queue 600c (slice 38c): within reprint of a body's blocks, the generic body's :local-tys (an aggregate's ADT by its local's type)"
   nil)
 
-(defn- strip-generic-args
-  "queue 600c (board 600c-5): a path's text without its generic arguments' groups (balanced `<..>`, a `::` before one too)"
-  [^String s]
-  (let [sb (StringBuilder.)]
-    (loop [i 0 depth 0]
-      (if (>= i (count s))
-        (str/replace (str sb) #"::$" "")
-        (let [ch (.charAt s i)]
-          (cond (= ch \<) (do (when (and (zero? depth) (str/ends-with? (str sb) "::")) (.setLength sb (- (.length sb) 2)))
-                              (recur (inc i) (inc depth)))
-                (and (= ch \>) (pos? depth) (not= \- (.charAt s (dec i)))) (recur (inc i) (dec depth))
-                (pos? depth) (recur (inc i) depth)
-                :else (do (.append sb ch) (recur (inc i) depth))))))))
-
 (defn- reprint-agg-by-local
   "queue 600c (slice 38c): `(assign (place N) (aggregate (adt ..) OPS))` whose ADT reprint-agg-adt left in the export's crate-relative
   text (a fn-local struct: `<collections::btree::map::IntoIter<K, V, A> as core::ops::Drop>::drop::DropGuard::<'_, K, V, A>`,
@@ -2760,11 +2753,12 @@
 (declare eval-const-whole)
 
 (defn- concrete-args?
-  "queue 600k: a named constant's :nc arguments, some and none a parameter: a generic constant at an instance's arguments
-  (hashbrown's `RawTable::<T, A>::TABLE_LAYOUT` in RawTable::<(u32, ())>::into_allocation), its value one CTFE gives there"
+  "Whether no type of the arguments AS (an instance's, or a constant's, queue 600k: hashbrown's `RawTable::<T, A>::TABLE_LAYOUT` in
+  RawTable::<(u32, ())>::into_allocation, its value one CTFE gives there) is a parameter, an inference variable, a projection or
+  opaque; no arguments are concrete."
   [as]
-  (boolean (and (seq as) (not-any? #(or (and (vector? %) (= :param (first %))) (and (seq? %) (#{'param 'const-param} (first %))))
-                                   (tree-seq coll? seq as)))))
+  (not-any? #(and (vector? %) (#{:param :infer :proj :ext-opaque} (first %))) (tree-seq coll? seq as)))
+
 (defn- const-whole-body
   "rust-l1 (C6): a library constant's exported body by its def path D: a named constant's (export-consts', const-bodies) or an
   inline const's (the export's `ITEM::{constant#N}` body, its parent's identity: a non-generic item's), reprinted in the
@@ -2926,9 +2920,6 @@
                           nil)
                         (finally (swap! depth dec))))))]
     (binding [*const-call* call *arg-values* nil] (eval-promoted b raw-alloc nest-alloc unit-variant nil nil lay lc true))))
-
-(defn- concrete-args? [as]
-  (not-any? #(and (vector? %) (#{:param :infer :proj :ext-opaque} (first %))) (tree-seq coll? seq as)))
 
 (def ^:dynamic *program-consts*
   "queue 600c (board item 7): within a run's native plan, the program's own `const` items' built bodies by their local def id

@@ -1,0 +1,266 @@
+(in-ns 'go.arbace.a64i) (go/file "control.go" :imports [
+    [fmt "fmt"]])
+
+;; The instructions by which a kernel rules its processor, told one by one in the order they run (Sys.OnControl): what they do shows in no register of the program and in no byte of its
+;; memory, so whoever compares two programs has to be told of them (doc/asm/KERNEL-EMU-SURVEY.md §8, "The instructions that rule the processor").
+
+(go/type Control "Control is one such instruction: What it is of, At which of those, and its operand.\n" (struct
+    ^{:tag uint8} What
+    ^{:tag uint32} At
+    ^{:tag uint64} Value))
+
+(go/const "What a Control is, and what its At and its Value are.\n"
+  [^{:val 1} CtlBarrier (+ iota 1)] ; dsb, dmb, isb, sb: op2<<4 | CRm, which is the domain and the kind; no value
+  [^{:val 2} CtlHint] ; yield, wfe, wfi, sev, sevl and those that hold something back: the hint's number; no value
+  [^{:val 3} CtlState] ; msr of a field of PSTATE by a number: op1<<3 | op2; the number
+  [^{:val 4} CtlSys] ; tlbi, dc, ic, at: the encoding, as a register's; the operand, 0 where it is xzr
+  [^{:val 5} CtlCall] ; hvc and smc: 1 for smc; x0
+  [^{:val 6} CtlReturn] ; eret: 0; SPSR_EL1
+  [^{:val 7} CtlReg] ; msr of a register: its encoding; the value
+  [^{:val 8} CtlOrder]) ; an access to the memory that orders others, an acquire or a release: ordered's; its address
+
+
+(go/func ordered "ordered is an acquire's or a release's At, 0 for any other instruction: bits 1 and 0 the size, 2 a pair, 3 acquire, 4 release, 8 to 5 an atomic's operation, 12 to 9 which of them\n(orderNames).\n" ^uint32 [^{:tag (* Inst)} in ^uint32 w]
+  (when (not (or (.-Acq in) (.-Rel in)))
+    (return 0))
+
+  (let [(values v of) (values (conv uint32 (.-Size in)) (conv uint32 0))]
+    (when (.-Pair in)
+      (set! v bit-or 4))
+
+    (when (.-Acq in)
+      (set! v bit-or 8))
+
+    (when (.-Rel in)
+      (set! v bit-or 16))
+
+    (switch (.-Op in)
+      (case [OpLDAR]
+        (set! of 1)
+        (when (== (bf w 29 24) 0x38) ; ldapr
+          (set! of 2)))
+      (case [OpLDAPUR]
+        (set! of 2))
+      (case [OpSTLR OpSTLUR]
+        (set! of 3))
+      (case [OpLDXR]
+        (set! of 4))
+      (case [OpSTXR]
+        (set! of 5))
+      (case [OpLDOP]
+        (set! of 6)
+        (set! v bit-or (<< (bit-and (.-Sys in) 15) 5)))
+      (case [OpSWP]
+        (set! of 7))
+      (case [OpCAS]
+        (set! of 8))
+      (case [OpCASP]
+        (set! of 9))
+      (default
+        (return 0)))
+
+    (bit-or v (<< of 9))))
+
+
+(go/func controls "controls tells what of these a decoded instruction is; what 0: none. Left out are nop, the hints that a compiler puts into every function (the signing of return addresses, bti),\nclrex, the arithmetic flags, and dc zva, which is a store.\n" [^{:tag (* Inst)} in ^uint32 w] :results [^uint8 what ^uint32 at]
+  (switch (.-Op in)
+    (case [OpBARRIER]
+      (return CtlBarrier (.-Sys in)))
+    (case [OpHINT]
+      (when (or (and (>= (.-Sys in) 1) (<= (.-Sys in) 6)) (and (>= (.-Sys in) 16) (<= (.-Sys in) 23)))
+        (return CtlHint (.-Sys in))))
+    (case [opSysWait]
+      (return CtlHint 3))
+    (case [opSysMSRI]
+      (return CtlState (.-Sys in)))
+    (case [OpMSR]
+      (switch
+        (case [(== (.-Sys in) SysNZCV)])
+        (case [(!= (.-Rm in) 255)]
+          (return CtlReg (.-Sys in)))
+        (case [(== (.-Sys in) SysSSBS)]
+          (return CtlState 25))
+        (default
+          (return CtlState 26))))
+    (case [opSysMSR]
+      (return CtlReg (.-Sys in)))
+    (case [opSysOp]
+      (when (!= (>> (.-Sys in) 3) (>> (encReg 1 3 7 4 0) 3))
+        (return CtlSys (.-Sys in))))
+    (case [opSysCall]
+      (when (!= (.-Imm2 in) 1)
+        (return CtlCall (conv uint32 (- (.-Imm2 in) 2)))))
+    (case [opSysERET]
+      (return CtlReturn 0))
+    (default
+      (when [at (ordered in w)] (!= at 0)
+        (return CtlOrder at))))
+
+  (return 0 0))
+
+
+(go/func ControlOf "ControlOf is a word of code as such an instruction, without its operand; What 0 for any other.\n" ^Control [^uint32 w]
+  (let [(values in k _) (decodeSys w 0)]
+    (when (== k kBad)
+      (return (lit Control)))
+
+    (let [(values what at) (controls (addr in) w)]
+      (return (lit Control :What what :At at)))))
+
+
+(go/method control "control tells of the instruction e, which is about to be executed.\n" [^{:tag (* Sys)} s ^{:tag (* sysCached)} e]
+  (let [in (addr (.-in e))
+      q (lit Control :What (.-what e) :At (.-which e))]
+    (switch (.-what e)
+      (case [CtlState]
+        (set! (.-Value q) (conv uint64 (.-Imm in))))
+      (case [CtlSys CtlReg]
+        (set! (.-Value q) (.reg (.-c s) (.-Rd in) false)))
+      (case [CtlCall]
+        (set! (.-Value q) (aget (.-X (.-c s)) 0)))
+      (case [CtlReturn]
+        (set! (.-Value q) (.-SPSR s)))
+      (case [CtlOrder]
+        (set! (.-Value q) (+ (.reg (.-c s) (.-Rn in) true) (conv uint64 (.-Imm in))))))
+
+    ((.-OnControl s) q)))
+
+
+(go/var barrierNames (lit (array 16 string) [1 " oshld"] [2 " oshst"] [3 " osh"] [5 " nshld"] [6 " nshst"] [7 " nsh"] [9 " ishld"] [10 " ishst"] [11 " ish"] [13 " ld"] [14 " st"] [15 " sy"]))
+(go/var hintNames (lit (map uint32 string) [1 "yield"] [2 "wfe"] [3 "wfi"] [4 "sev"] [5 "sevl"] [16 "esb"] [20 "csdb"]))
+(go/var stateNames (lit (map uint32 string) [4 "pan"] [5 "spsel"] [25 "ssbs"] [26 "dit"] [30 "daifset"] [31 "daifclr"]))
+(go/var tlbiNames (lit (array 8 string) "vmalle1" "vae1" "aside1" "vaae1" "" "vale1" "" "vaale1"))
+(go/var cacheNames (lit (map uint32 string) [(encReg 1 0 7 1 0) "ic ialluis"] [(encReg 1 0 7 5 0) "ic iallu"] [(encReg 1 0 7 6 1) "dc ivac"] [(encReg 1 0 7 6 2) "dc isw"] [(encReg 1 0 7 10 2) "dc csw"] [(encReg 1 0 7 14 2) "dc cisw"]
+    [(encReg 1 3 7 5 1) "ic ivau"] [(encReg 1 3 7 10 1) "dc cvac"] [(encReg 1 3 7 11 1) "dc cvau"] [(encReg 1 3 7 12 1) "dc cvap"] [(encReg 1 3 7 13 1) "dc cvadp"] [(encReg 1 3 7 14 1) "dc civac"]
+    [(encReg 1 0 7 8 0) "at s1e1r"] [(encReg 1 0 7 8 1) "at s1e1w"] [(encReg 1 0 7 8 2) "at s1e0r"] [(encReg 1 0 7 8 3) "at s1e0w"]))
+
+
+(go/var orderNames (lit (array 10 string) "" "ldar" "ldapr" "stlr" "ld" "st" "ld" "swp" "cas" "casp"))
+(go/var atomNames (lit (array 9 string) "add" "clr" "eor" "set" "smax" "smin" "umax" "umin" ""))
+
+
+(go/method Orders "Orders tells whether the instruction orders the accesses to the memory around it, by the architecture's rules: dsb, dmb, and an acquire or a release. The others may do so by the way,\nor in what comes after them.\n" ^bool [^Control q]
+  (or (== (.-What q) CtlOrder) (and (== (.-What q) CtlBarrier) ^:go/paren (or (== (>> (.-At q) 4) 4) (== (>> (.-At q) 4) 5)))))
+
+
+(go/method access "access is an acquire's or a release's name.\n" ^string [^Control q]
+  (let [(values of acq rel) (values (bit-and (>> (.-At q) 9) 15) (!= (bit-and (.-At q) 8) 0) (!= (bit-and (.-At q) 16) 0))
+      size (aget (lit (array 4 string) "b" "h" "" "") (bit-and (.-At q) 3))]
+    (when (>= (conv int of) (len orderNames))
+      (return "?"))
+
+    (let [s (aget orderNames of)]
+      (switch of
+        (case [1 2 3]
+          (return (+ s size)))
+        (case [4 5]
+          (if acq
+            (set! s + "a")
+            (set! s + "l"))
+
+          (if (!= (bit-and (.-At q) 4) 0)
+            (set! s + "xp")
+            (set! s + "xr"))
+
+          (return (+ s size)))
+        (case [6]
+          (set! s + (aget atomNames (min (bit-and (>> (.-At q) 5) 15) 8)))))
+
+      (when acq
+        (set! s + "a"))
+
+      (when rel
+        (set! s + "l"))
+
+      (+ s size))))
+
+
+(go/method Name "Name is the instruction without its operand, as it is written.\n" ^string [^Control q]
+  (switch (.-What q)
+    (case [CtlBarrier]
+      (let [n (aget barrierNames (bit-and (.-At q) 15))]
+        (when (== n "")
+          (set! n (fmt/Sprintf " #%d" (bit-and (.-At q) 15))))
+
+        (switch (>> (.-At q) 4)
+          (case [4]
+            (return (+ "dsb" n)))
+          (case [5]
+            (return (+ "dmb" n)))
+          (case [7]
+            (return "sb")))
+
+        (when (== (bit-and (.-At q) 15) 15)
+          (return "isb"))
+
+        (return (+ "isb" n))))
+    (case [CtlHint]
+      (when [n (aget hintNames (.-At q))] (!= n "")
+        (return n))
+
+      (return (fmt/Sprintf "hint #%d" (.-At q))))
+    (case [CtlState]
+      (when [n (aget stateNames (.-At q))] (!= n "")
+        (return (+ "msr " n)))
+
+      (return (fmt/Sprintf "msr of PSTATE, op1 %d, op2 %d" (>> (.-At q) 3) (bit-and (.-At q) 7))))
+    (case [CtlSys]
+      (when [n (aget cacheNames (.-At q))] (!= n "")
+        (return n))
+
+      (let [(values op1 crn crm) (values (bit-and (>> (.-At q) 11) 7) (bit-and (>> (.-At q) 7) 15) (bit-and (>> (.-At q) 3) 15))
+          n (aget tlbiNames (bit-and (.-At q) 7))]
+        (when (and (== op1 0) (== crn 8) (!= n ""))
+          (switch crm
+            (case [1]
+              (return (+ "tlbi " n "os")))
+            (case [3]
+              (return (+ "tlbi " n "is")))
+            (case [7]
+              (return (+ "tlbi " n)))))
+
+        (return (+ "sys " (RegName (.-At q))))))
+    (case [CtlCall]
+      (when (== (.-At q) 0)
+        (return "hvc"))
+
+      (return "smc"))
+    (case [CtlReturn]
+      (return "eret"))
+    (case [CtlOrder]
+      (return (.access q))))
+
+  (+ "register " (RegName (.-At q))))
+
+
+(go/method Address "Address is the address that the operand of a tlbi, a dc, an ic or an at names, how many bytes from there on it is of, and the operand's other bits, moved down (an address space, a\nlevel); size 0 where it names none. ctr is CTR_EL0, which has the caches' lines.\n" [^Control q ^uint64 ctr] :results [^uint64 at ^uint64 size ^uint64 rest]
+  (let [(values op1 crn crm op2) (values (bit-and (>> (.-At q) 11) 7) (bit-and (>> (.-At q) 7) 15) (bit-and (>> (.-At q) 3) 15) (bit-and (.-At q) 7))]
+    (switch
+      (case [(!= (.-What q) CtlSys)])
+      (case [(and (== crn 8) (== op1 0) (== (bit-and op2 1) 1))] ; bits 43 to 0 are the page's number
+        (return (conv uint64 (>> (conv int64 (<< (.-Value q) 20)) 8)) 4096 (>> (.-Value q) 44)))
+      (case [(and (== crn 7) (== op1 0) (== crm 8))]
+        (return (.-Value q) 1 0))
+      (case [(and (== crn 7) (== op1 3) (== crm 5))]
+        (return (.-Value q) ^{:tag uint64} (<< 4 (bit-and ctr 15)) 0))
+      (case [(and (== crn 7) ^:go/paren (or (== op1 3) (== crm 6)) (== op2 1))]
+        (return (.-Value q) ^{:tag uint64} (<< 4 (bit-and (>> ctr 16) 15)) 0))))
+
+  (return 0 0 0))
+
+
+(go/method Switches "Switches is what of the processor's state a call can leave behind for its caller and no store shows: in the lower half PSTATE's D, A, I and F, where they lie in SPSR, PAN (bit 22) and\nthe stack pointer's choice (bit 0), in the upper a digest of the registers that hold no address: SCTLR, CPACR, TCR, MAIR, CNTKCTL.\n" ^uint64 [^{:tag (* Sys)} s]
+  (let [v (bit-or (.-DAIF s) (conv uint64 (.-SPSel s)))
+      h (conv uint64 14695981039346656037N)]
+    (when (.-PAN s)
+      (set! v bit-or (<< 1 22)))
+
+    (range [_ r (.Settings s)]
+      (set! h (* (bit-xor h r) 1099511628211))
+      (set! h bit-xor (>> h 29)))
+
+    (bit-or v (<< (>> h 32) 32))))
+
+
+(go/method Settings "Settings are the registers of Switches' upper half, in its order.\n" ^{:tag (array 5 uint64)} [^{:tag (* Sys)} s]
+  (lit (array 5 uint64) (.-SCTLR s) (.-CPACR s) (.-TCR s) (aget (.-plain s) sysMAIR) (.-CNTKCTL s)))

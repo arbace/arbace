@@ -59,9 +59,9 @@ because they ask for something that Arbace doesn't mean to have, such as the mes
 **What you need**
 
 - Linux on x86-64 or arm64, with `bash`, `git`, `curl`, `wget`, `xz`, `tar` and the GNU tools (`coreutils`, `findutils`, `grep`, `sed`, `awk`, `util-linux`).
-- **About 30 GB of free memory for the build.** Go compiles very large files here. With less, the system may stop the build.
-- About 10 minutes on a machine with 64 threads; the build used 44 minutes of processor time in all. A small machine needs correspondingly longer.
-- About 5 GB of disk: 0.9 GB for the checkout, the rest for the build and Go's cache.
+- **About 33 GB of free memory for the build.** Go compiles very large files here. With less, the system may stop the build.
+- 10 to 15 minutes on a machine with 64 threads; the build used 44 minutes of processor time in all. A small machine needs correspondingly longer.
+- About 20 GB of free disk while it builds. About 11 GB stay afterwards: 0.9 GB for the checkout, the rest for the build and Go's cache.
 - Go 1.27.1 in the version of the TamaGo project, built from its sources: https://github.com/usbarmory/tamago-go. Another Go is refused: `bin/seed` compares the sources with [seed/goroot.sha256](seed/goroot.sha256).
 
 **Build it**

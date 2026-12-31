@@ -482,6 +482,11 @@
   ["RAX" "RCX" "RDX"])
 (def ^:private quiet #"^(NOOP.*|ENDBR64|LOCK_PREFIX|STAC|CLAC|[MLS]FENCE|PAUSE|PREFETCH.*|CLD|CLI|STI|SERIALIZE|CLFLUSH.*|CLWB|WBINVD|WBNOINVD|INVLPG|SWAPGS|FNOP|NOP)$")
 (def ^:private from-outside "Instructions whose answer no register decides." #"^(RDMSR.*|RDTSCP?|RDPMC|CPUID|IN\d.*|RDRAND.*|RDSEED.*|XGETBV|RDPID.*|VMCALL|VMMCALL|VMREAD.*|LAR.*|LSL.*|STR.*|SLDT.*|SMSW.*|MOV64rc|MOV64rd|MOV\d+rs|RDFSBASE.*|RDGSBASE.*)$")
+(defn- answered
+  "Of `beside`, those that hold what the instruction NM of from-outside answers; nil for another instruction. It leaves the others alone, but for a hypercall, whose host may change them."
+  [^String nm]
+  (when (re-matches from-outside nm)
+    (cond (re-find #"^(RDTSCP|CPUID)" nm) beside (re-find #"^(RDMSR|RDTSC|RDPMC|XGETBV)" nm) ["RAX" "RDX"] (re-find #"^(IN\d|VMM?CALL)" nm) ["RAX"] :else [])))
 (defn- new-thing [st] (atom* [:met (count (:path st)) (swap! ids inc)]))
 
 (defn- other86 "An instruction that isn't followed." [m st sec i ops]
@@ -489,9 +494,10 @@
         regs (distinct (concat beside (when (re-find #"^(MOVS|CMPS|LODS|STOS|SCAS|INS|OUTS|XLAT|CPUID|CMPXCHG1?\d?B?|VM.*|ENC.*)" nm) ["RBX" "RSI" "RDI"]) (keep (fn [o] (when (:reg o) (wide (:reg o)))) (if ops os (filter :reg (:mi i))))))
         ds (reduce into #{} (concat (map #(deps (all-of st %)) regs) (keep #(when (:mem %) (deps (:mem %))) os) [(deps (:fl st))]))
         [ds st] (reduce (fn [[ds st] o] (if (:mem o) (let [[v st] (ld st (:mem o) 8)] [(into ds (deps v)) st]) [ds st])) [ds st] os)
-        fresh (fn [] (if (re-matches from-outside nm) (new-thing st) (murk ds)))
+        said (when (rule? "leaves") (answered nm)) call? (boolean (re-find #"^VMM?CALL" nm))
+        fresh (fn [r] (if (and (re-matches from-outside nm) (not (and said call? (not= r "RAX")))) (new-thing st) (murk ds)))
         defs (set (concat (keep (fn [x] (when (:reg x) (wide (:reg x)))) (take (long (or (:defs (get (:insns (:table m)) nm)) 0)) (:mi i)))
-                          (when-not (re-matches #"^(BT|OUT|WRMSR|LGDT|LIDT|LLDT|LTR|INV|WR|LD|VERW).*" nm) beside) (when (re-find #"^(MOVS|CMPS|LODS|STOS|SCAS|INS|OUTS)" nm) ["RSI" "RDI"]) (when (re-find #"^CPUID|^ENC|^XSTORE" nm) ["RBX"]) (when (re-find #"^VM(M?CALL|RUN)|^TPAUSE|^UMWAIT|^MONITOR|^MWAIT" nm) ["RBX" "RSI" "RDI" "R8" "R9" "R10" "R11" "R12" "R13" "R14" "R15"])))
+                          (cond (and said (not call?)) said (not (re-matches #"^(BT|OUT|WRMSR|LGDT|LIDT|LLDT|LTR|INV|WR|LD|VERW).*" nm)) beside) (when (re-find #"^(MOVS|CMPS|LODS|STOS|SCAS|INS|OUTS)" nm) ["RSI" "RDI"]) (when (re-find #"^CPUID|^ENC|^XSTORE" nm) ["RBX"]) (when (re-find #"^VM(M?CALL|RUN)|^TPAUSE|^UMWAIT|^MONITOR|^MWAIT" nm) ["RBX" "RSI" "RDI" "R8" "R9" "R10" "R11" "R12" "R13" "R14" "R15"])))
         st (cond (re-find #"^(MOVS|STOS|INS)[BWLQ]" nm)
                  (let [to (all-of st "RDI") cx (all-of st "RCX") unit (case (last nm) \B 1 \W 2 \L 4 8) n (cond (not (:rep (:flags i))) unit (num? cx) (* (long unit) (long (nth cx 1))))
                        whole? (and n (not (murk? to)) (< 0 (long n) 1048576))]
@@ -502,7 +508,7 @@
                  (:mem (first os)) (let [a (:mem (first os)) [b o] (when-not (murk? a) (split a))]
                                      (blur st ds (if (and b (stack? b o)) #(and (= b (:b %)) (< (Math/abs (- (long (:o %)) (long o))) 512)) #(not (and b (stack? (:b %) (:o %)))))))
                  :else st)]
-    (reduce (fn [st r] (assoc-in st [:r r] (fresh))) (assoc st :fl (murk ds)) defs)))
+    (reduce (fn [st r] (assoc-in st [:r r] (fresh r))) (assoc st :fl (murk ds)) defs)))
 
 (defn- exec86 [m st sec i]
   (let [^String nm (:inst i) ops (operands86 m st sec i) [_ op w form] (re-matches #"^([A-Z]+?)(\d+)(.*)$" nm) w (long (if w (parse-long w) 64)) n (count ops)

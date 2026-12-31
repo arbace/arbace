@@ -576,11 +576,20 @@
   [^String p]
   (or (= p "arbace") (str/starts-with? p "arbace/")))
 
+(def ^:dynamic *only*
+  "When set (bin/goi annotations --only PATH,..., of the corpus arbace), the import paths of the packages checked: with what they
+  import, in a fraction of the whole's memory; the counts are held to no reference."
+  nil)
+
 (defn- check-own
   "The results of the checkout's packages in each configuration of cc (arbace-config), their paths
   \"GOARCH path\". A package none of whose files a configuration's build constraints select is skipped."
   [{:keys [program configs]} jobs]
-  (let [paths (cons "arbace" (map load/package-path-of (load/package-files program "arbace")))]
+  (let [paths (cons "arbace" (map load/package-path-of (load/package-files program "arbace")))
+        paths (if-not *only* paths
+                (do (when-let [no (seq (remove (set paths) *only*))]
+                      (throw (ex-info (str "corpus arbace has no package " (str/join ", " no)) {:only *only*})))
+                    (filter (set *only*) paths)))]
     (vec (apply concat
                 (for [{:keys [arch roots config]} configs]
                   (let [s (session (fn [path _]
@@ -782,11 +791,13 @@
       (println "   not checked:" (pr-str (:unsupported sm))))
     (cond
       ;; (checks-left-1224) a run that is not clean counts less than the corpus holds: never recorded over
+      (and record *only*) (do (println "   not recorded: --only checks a part") false)
       (and record (not clean)) (do (println "   not recorded: errors, crashes, or declarations unchecked or annotations unverified") false)
       record (do (write-edn (reference-path corpus) (assoc (dissoc sm :crashed) :note "bin/goi annotations --record"))
                  (println "   recorded" (reference-path corpus))
                  true)
       (not clean) false
+      *only* true
       (nil? ref) (do (println "   no reference" (reference-path corpus) "(bin/goi annotations --record)") false)
       (not same) (do (println "   the counts differ from the reference" (reference-path corpus) ":")
                      (println "   recorded:" (pr-str (dissoc ref :note)))
@@ -904,14 +915,18 @@
                        "--forms" (recur (nnext as) (assoc o :forms (second as)))
                        "--std" (let [[arch dir] (str/split (second as) #"=" 2)]
                                  (recur (nnext as) (assoc-in o [:std arch] dir)))
+                       "--only" (recur (nnext as) (assoc o :only (str/split (second as) #",")))
                        "--reference" (recur (nnext as) (assoc o :reference (second as)))
                        (recur (rest as) (update o :corpora conj (first as))))))
             cs (if (seq (:corpora opts)) (:corpora opts) corpora)
+            _ (when (and (:only opts) (not= cs ["arbace"]))
+                (println "goi annotations: --only is of the corpus arbace alone") (System/exit 2))
             ok (binding [*forms-root* (:forms opts)
+                         *only* (:only opts)
                          *std-roots* (:std opts {})
                          *reference-dir* (:reference opts)]
                  (doall (for [c cs] (annotations c opts))))]
         (shutdown-agents)
         (System/exit (if (every? true? ok) 0 1)))
-      (do (println "usage: arbace.go.check annotations [--record] [--jobs N] [--work DIR] [--forms DIR] [--reference DIR] [CORPUS...]")
+      (do (println "usage: arbace.go.check annotations [--record] [--jobs N] [--work DIR] [--forms DIR] [--reference DIR] [--only PATH,... arbace | CORPUS...]")
           (System/exit 2)))))

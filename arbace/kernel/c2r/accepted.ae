@@ -24,7 +24,7 @@
 
 (defn named
   "TAKEN with its functions named as the unit names them, so that whoever asks it of a function asks by the name that this one's symbol has: C's name isn't the object's where an asm label (or `weakref`) gives another, `void odd (void) __asm__ (\"there\");`. LINKS: [NAME SYMBOL] of each such
-  declaration, KNOWN the unit's other names of functions. A clone's name follows its function's, `there.constprop.0` is `odd.constprop.0`; two names of one symbol are both there, and in :shared; a symbol spelled as a function that has another one is nobody's here, `the symbol odd`.
+  declaration, KNOWN the unit's other names of functions. A clone's name follows its function's, `there.constprop.0` is `odd.constprop.0`; two names of one symbol are both there, and in :shared; a symbol spelled as a function that has another one is nobody's here, `the symbol odd`; and one that the assembler drops, `.L..`, is in no table, so its function is among the :others, called or not.
   A name of two symbols, or of one that can't be read (nil), refuses the unit: whose it is nobody says. C2R_FAULT accepted-labels: the object's names as they are."
   [taken links known fault?]
   (let [links (distinct links)]
@@ -35,7 +35,7 @@
               of (fn [^String s] (let [l (last (sort-by count (filter #(or (= % s) (str/starts-with? s (str % "."))) (keys back)))) base (first (str/split s #"\\."))
                                        own (cond (contains? labelled base) (str "the symbol " s) (or (nil? l) (contains? known base)) s)]
                                    (cond->> (when l (map #(str (first %) (subs s (count l))) (get back l))) own (cons own))))]
-          (assoc taken :names (into #{} (mapcat of) (:names taken)) :undefined (into #{} (mapcat of) (:undefined taken)) :others (into #{} (mapcat of) (:others taken)) :hidden (into #{} (mapcat of) (:hidden taken))
+          (assoc taken :names (into #{} (mapcat of) (:names taken)) :undefined (into #{} (mapcat of) (:undefined taken)) :others (into (into #{} (mapcat of) (:others taken)) (keep (fn [[n s]] (when (str/starts-with? s ".L") n))) links) :hidden (into #{} (mapcat of) (:hidden taken))
                  :calls (reduce (fn [m [f ns]] (let [ns (into #{} (mapcat of) ns)] (reduce (fn [m f] (update m f (fnil into #{}) ns)) m (of f)))) {} (:calls taken))
                  :placed (update (:placed taken) :fns (partial mapv #(update % :names (partial mapcat of))))
                  :shared (set (for [[s ns] back [n] ns :when (or (next ns) (contains? known s))] n)))))))
@@ -63,6 +63,28 @@
 
 (defn there? "Whether the object names the function N, as one of its own, as another unit's or as a label: then a call of it may be live there." [accepted n]
   (boolean (some #(contains? (get accepted %) n) [:undefined :names :others])))
+
+(defn symbol-stands
+  "What the object ACCEPTED says of the SYMBOL by its table of symbols, asked for by nothing else: :there, undefined, so that every call of it leaves a relocation; :here, defined, by whatever text, so that one from the same section may leave none; nil, it isn't in it, and gcc wrote no call. A name that the assembler drops, `.L..`, is never in it: :here. (:TYPED: C2R_FAULT accepted-untyped, a label of no type isn't there)"
+  [accepted ^String symbol]
+  (if (str/starts-with? symbol ".L") :here
+      (let [ss (filter #(and (= symbol (name-of %)) (or (not (:typed accepted)) (= elf/SHN_UNDEF (:shndx %)) (= elf/STT_FUNC (:type %)))) (:symbols @(:whole accepted)))] (cond (empty? ss) nil (every? #(= elf/SHN_UNDEF (:shndx %)) ss) :there :else :here))))
+(defn versioned? "Whether the object ACCEPTED has the SYMBOL undefined by a version, `SYMBOL@V1`, as an asm statement's `.symver` names what is called; one that is defined is the function's that has a body there, `.symver hall, SYMBOL@V1`." [accepted ^String symbol]
+  (boolean (some #(and (= elf/SHN_UNDEF (:shndx %)) (str/starts-with? (str (name-of %)) (str symbol "@"))) (:symbols @(:whole accepted)))))
+(defn places-of
+  "Where the object ACCEPTED names the SYMBOL by a relocation in what a program loads, a call or an address: {:all N, :in {FUNCTION N}}, FUNCTION the function's symbol that the place lies in without what gcc puts behind one of its clones and parts (`.isra.0`, `.constprop.0`, `.part.0`, `.cold`), or nil: none."
+  [accepted symbol]
+  (let [{:keys [symbols relocs sections]} @(:whole accepted) base #(str/replace % #"(\.(isra|constprop|part|cold)(\.\d+)*)+$" "")
+        at (group-by :shndx (filter #(= elf/STT_FUNC (:type %)) symbols)) its (set (map :index (filter #(= symbol (name-of %)) symbols)))
+        hits (filter #(and (contains? its (:sym %)) (pos? (bit-and 2 (long (:flags (nth sections (:target %))))))) relocs)]
+    {:all (count hits)
+     :in (frequencies (mapcat (fn [r] (let [x (long (:offset r))] (or (seq (distinct (for [s (get at (:target r)) :let [v (long (:value s))] :when (and (<= v x) (< x (+ v (long (:size s)))))] (base (name-of s))))) [nil]))) hits))}))
+
+(defn same-place
+  "The functions of the object ACCEPTED that stand where its function F does, F among them: an alias of one, a C attribute's or an asm statement's `.set`, has its code and no text of its own."
+  [accepted f]
+  (let [fs (filter #(and (= elf/STT_FUNC (:type %)) (not= elf/SHN_UNDEF (:shndx %))) (:symbols @(:whole accepted))) at (set (map (juxt :shndx :value) (filter #(= f (name-of %)) fs)))]
+    (into #{f} (comp (filter #(contains? at [(:shndx %) (:value %)])) (map name-of)) fs)))
 
 (defn- calls-of
   "{FUNCTION #{NAME ..}}: the names that each function of an ELF object, of which the sections that a program holds were read, comes to in its code by a relocation: a call, a jump at the end, an address. A name of another unit leaves one for certain; one of the same section may leave none.
@@ -144,7 +166,7 @@
     (same "text" text "text") (same "words" (.getBytes (words-text opts) "UTF-8") "command line") (same "object" o "object")
     (let [{:keys [header symbols] :as read} (try (elf/read-object o #(zero? (bit-and 6 (long (:flags %))))) (catch Exception e (refuse! object (str "not read as ELF: " (.getMessage e)))))]
       (when-not (and (= 2 (:class header)) (= 1 (:type header)) (= (get machines machine) (:machine header))) (refuse! object "no relocatable ELF64 object of the unit's machine"))
-      {:object object :sum (sum o) :machine machine :calls (calls-of read) :placed (placed read)
+      {:object object :typed (fault? "accepted-untyped") :sum (sum o) :machine machine :calls (calls-of read) :placed (placed read) :whole (delay (elf/read-object o))
        :sizes (reduce (fn [m s] (if (and (contains? #{elf/STT_OBJECT elf/STT_TLS} (:type s)) (not= elf/SHN_UNDEF (:shndx s))) (assoc m (name-of s) (long (:size s))) m)) {} symbols)
        :names (into #{} (comp (filter #(and (= elf/STT_FUNC (:type %)) (not= elf/SHN_UNDEF (:shndx %)))) (map name-of)) symbols)
        :others (if (fault? "accepted-untyped") #{}

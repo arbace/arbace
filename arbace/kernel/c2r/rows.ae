@@ -1,0 +1,268 @@
+(ns arbace.kernel.c2r.rows
+  "The rows that asm statements write into tables, in gcc's object of a unit beside rustc's (doc/core/SPEC.md §15.34, the count after rustc): a row that gcc's object has and rustc's nowhere fails the unit by name, unless c2r told of it (OUT/ID.accepted.tsv) or a list of known ones has it with its reason.
+  What a row is: in a table whose shape the kernel gives (shapes) by that shape; in any other section that a program loads and doesn't run, that names a symbol, that holds no object or function of C's in either object and that no compiler or tool fills (theirs) by what it names and the numbers beside it.
+  Each row is of the function in whose code its place lies. Read only, by arbace.asm.elf; no host tool."
+  (:require [arbace.asm.elf :as elf] [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; an object
+
+(defn- le "The little-endian number of N bytes at AT of B." ^long [^bytes b ^long at ^long n]
+  (loop [i (dec n) v 0] (if (neg? i) v (recur (dec i) (bit-or (bit-shift-left v 8) (bit-and 0xff (long (aget b (+ at i)))))))))
+(defn- text-at "The string at AT of B, up to its zero." [^bytes b ^long at]
+  (let [end (loop [i at] (if (or (>= i (alength b)) (zero? (aget b i))) i (recur (inc i))))] (String. b (int at) (int (- (long end) at)) "ISO-8859-1")))
+(defn- run? [s] (pos? (bit-and 4 (long (:flags s)))))
+(defn- held? [s] (pos? (bit-and 2 (long (:flags s)))))
+
+(defn mangled? "Whether the symbol N is one of rustc's own spelling." [^String n] (boolean (re-find #"^(_R|_ZN|__ZN)" n)))
+(defn plain
+  "The symbol N as C has it: without what gcc puts behind a clone or a part (`.isra.0`, `.constprop.0`, `.part.0`, `.cold`), LLVM behind one of another module (`.llvm.123`), and c2r before an inline function it wraps or a function's body that it prints beside it (`c2r_ra_F`, one that is handed its return address; of an F with `__` in it its length stands before it, `c2r_ra_6q___bake`); of a name that rustc mangled (v0) its last word. One that can't be read stays as it is, mangled?."
+  [^String n]
+  (let [n (str/replace n #"\.llvm\..*$" "")
+        n (if-not (str/starts-with? n "_R") n
+                  ;; (the longest end of the name that a number of as many letters stands before)
+                  (or (some (fn [i] (when-let [[_ d u w] (re-matches #"(?s)([1-9][0-9]*)(_?)(.*)" (subs n i))]
+                                      (when (and (not (Character/isDigit (.charAt n (dec (long i))))) (<= (count d) 4)
+                                                 (= (count w) (parse-long d)) (or (= "_" u) (not (re-find #"^[0-9_]" w)))) w)))
+                            (range 3 (dec (count n)))) n))]
+    (-> n (str/replace #"\.(constprop|isra|part|cold)(\.\d+)*" "") (str/replace #"^c2r_(?:inline|ra)_(?:\d+q_)?" ""))))
+
+(defn object
+  "What the bytes B of an ELF64 object say: {:machine :sections :symbols, :relocs {SECTION {OFFSET RELOCATION}} of what a program loads, :funs and :objs {SECTION [[START END NAME ..] ..]}}. No relocatable object of one of the two machines, one without symbols, one of gcc's intermediate code alone: ex-info with :c2r/unread, why."
+  [^bytes b]
+  (let [no (fn [w] (throw (ex-info w {:c2r/unread w})))
+        {:keys [header sections symbols relocs]} (try (elf/read-object b #(not (held? %))) (catch Exception e (no (str "it is no ELF object that is read here: " (.getMessage e)))))
+        here? (fn [s] (< 0 (long (:shndx s)) (count sections)))]
+    (cond (not (and (= 2 (:class header)) (contains? #{62 183} (:machine header)))) (no "it is no ELF64 object of x86-64 or aarch64")
+          (not= 1 (:type header)) (no "it is linked, and its rows stand in no relocation")
+          (empty? symbols) (no "it has no symbols")
+          (some #(= "__gnu_lto_slim" (:name %)) symbols) (no "it holds gcc's intermediate code alone (-flto)")
+          (some :rel relocs) (no "its relocations have no addends"))
+    {:machine (:machine header) :sections sections :symbols symbols
+     :relocs (update-vals (group-by :target relocs) (fn [rs] (reduce (fn [m r] (if (contains? m (:offset r)) m (assoc m (:offset r) r))) {} rs)))
+     :funs (update-vals (group-by :shndx (filter #(and (= elf/STT_FUNC (:type %)) (here? %)) symbols)) (fn [ss] (vec (sort (for [s ss] [(:value s) (+ (long (:value s)) (long (:size s))) (:name s)])))))
+     :objs (update-vals (group-by :shndx (filter #(and (contains? #{elf/STT_NOTYPE elf/STT_OBJECT elf/STT_TLS} (:type %)) (here? %) (not= "" (:name %)) (not (re-find #"^(\$|\.L)" (:name %)))) symbols))
+                        (fn [ss] (vec (for [s ss] [(zero? (long (:size s))) (max 1 (long (:size s))) (:name s) (:value s)]))))}))
+
+(defn- to "Where the relocation at OFF of the section I goes to: {:sec :off :name :add}, :name nil of a section's own symbol; nil: there is none." [o i off]
+  (when-let [r (get (get (:relocs o) i) off)]
+    (let [s (nth (:symbols o) (:sym r))] {:sec (:shndx s) :off (+ (long (:value s)) (long (:addend r))) :name (when-not (= elf/STT_SECTION (:type s)) (:name s)) :add (:addend r)})))
+(defn- section-of [o t] (when (and t (< 0 (long (:sec t)) (count (:sections o)))) (nth (:sections o) (:sec t))))
+(defn- fun-of
+  "The function in whose code the place T lies, as C has it; of code outside any the section's name, in brackets."
+  [o t]
+  (let [x (long (:off t 0)) fs (when t (filter (fn [[a e _]] (and (<= (long a) x) (< x (max (long e) (inc (long a)))))) (get (:funs o) (:sec t)))) n (peek (or (first (remove #(str/starts-with? (peek %) "__pfx_") fs)) (first fs)))]
+    (cond (nil? t) "[no relocation]" n (plain n) (section-of o t) (str "[" (:name (section-of o t)) "]") :else (or (:name t) "[?]"))))
+(defn- thing
+  "The object that the place T lies in, NAME+OFFSET, LOW bits of the distance left out; a block's static without gcc's number. Of what C has no name for the section, in brackets."
+  [o t low]
+  (if (nil? t) "?"
+      (let [cut (fn [n] (bit-and (long n) (bit-not (long low)))) say (fn [n d] (let [d (cut d)] (str n (if (neg? d) "" "+") d))) c #(str/replace (plain %) #"\.\d+$" "") x (cut (:off t))]
+        (if-let [s (section-of o t)]
+          (let [os (filter (fn [[_ z _ v]] (and (<= (long v) x) (< x (+ (long v) (long z))))) (get (:objs o) (:sec t)))]
+            (if (empty? os) (say (str "[" (:name s) "]") x) (let [[_ _ n v] (first (sort os))] (say (c n) (- x (long v))))))
+          (say (c (:name t)) (:add t))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; its rows
+
+(def ^:private shapes "{SECTION {MACHINE a row's bytes}}: the tables whose rows the kernel gives a shape of its own." {"__jump_table" {62 16 183 16} "__bug_table" {62 16 183 12} ".altinstructions" {62 14 183 12} "__ex_table" {62 12 183 12} ".smp_locks" {62 4 183 4}})
+(def ^:private theirs
+  "Sections that a compiler fills by its own rules, or a tool after it, so that the two objects differ there by right: C's objects and constants, unwinding, places for tracing, objtool's lists."
+  #"^(\.(rodata|data|bss|sdata|sbss|tdata|tbss|text|eh_frame|sframe|gcc_except_table|note|ref\.data|init\.(ro)?data|exit\.data|init_array|fini_array|ARM\.|orc_|static_call_sites|retpoline_sites|return_sites|call_sites|cfi_sites|ibt_endbr_seal|kcfi_traps|comment)|__patchable_function_entries$|__mcount_loc$)")
+
+(defn- shaped-rows "The rows of the section S of a known shape: [{:key :in} ..]." [o s fault?]
+  (let [i (:index s) nm (:name s) ^bytes b (:data s) x86 (= 62 (:machine o)) w (long (get-in shapes [nm (:machine o)])) n (quot (alength b) w) n (if (fault? "rows-left") (max 0 (dec n)) n)]
+    (when-not (and (zero? (rem (alength b) w)) (every? #(get (get (:relocs o) i) (* w (long %))) (range n)))
+      (throw (ex-info "" {:c2r/unread (str nm " has " (alength b) " bytes, and not a place at each " w " of them: a row of another shape")})))
+    (vec (for [k (range n) :let [p (* w (long k)) at #(to o i (+ p (long %))) num (fn [d z] (le b (+ p (long d)) z))]]
+           {:in (fun-of o (at 0))
+            :key (case nm
+                   ;; (the lengths of the two instructions are the compiler's choice)
+                   ".altinstructions" (if x86 (format "feat=%d flags=%d" (num 8 2) (num 10 2)) (format "cap=%d" (num 8 2)))
+                   "__jump_table" (thing o (at 8) 3)
+                   "__bug_table" (let [t (at (- w 8)) f (section-of o t)] (format "%s:%d flags=%#x" (if f (text-at (:data f) (:off t)) "?") (num (- w 4) 2) (num (- w 2) 2)))
+                   "__ex_table" (format "type=%#x" (if x86 (num 8 1) (num 8 2)))
+                   "-")}))))
+
+(def ^:private widths "{MACHINE {a relocation's type its bytes}} of those that stand in data." {62 {1 8 24 8 2 4 4 4 10 4 11 4 12 2 13 2 14 1 15 1} 183 {257 8 260 8 258 4 261 4 314 4 259 2 262 2}})
+(defn- words "The relocations of the section S in order: [{:at :bytes :to :code? :start?} ..], :start? of one that goes to a function's first byte." [o s]
+  (vec (for [[at r] (sort-by key (get (:relocs o) (:index s))) :let [t (to o (:index s) at) f (section-of o t) code? (boolean (and f (run? f)))]]
+         {:at at :bytes (get-in widths [(:machine o) (:type r)] 4) :to t :code? code? :start? (boolean (and code? (some #(= (:off t) (first %)) (get (:funs o) (:sec t)))))})))
+(defn- fits? "Whether every W bytes of the section S, whose relocations are WS, are one row: the same words at the same places." [s ws ^long w]
+  (let [size (alength ^bytes (:data s)) shape (fn [xs] (mapv (juxt #(rem (long (:at %)) w) :bytes :code?) xs)) rows (partition-by #(quot (long (:at %)) w) ws)]
+    (and (zero? (rem size w)) (= (count rows) (quot size w)) (apply = (map shape rows)))))
+(defn- width
+  "How long a row is in the sections SS [[OBJECT SECTION WORDS] ..] of one name: the least number of bytes that fits all of them, or nil."
+  [ss]
+  (let [least (reduce min (map (fn [[_ s _]] (alength ^bytes (:data s))) ss))] (first (filter (fn [w] (every? (fn [[_ s ws]] (fits? s ws w)) ss)) (range 4 (inc (long least)) 2)))))
+(defn- open-rows
+  "The rows of the section S, whose relocations are WS, of W bytes each, CODE? the places in a row at which a place in the code stands: the names and numbers in it, in order. W nil: each relocation a row, the numbers beside them not looked at."
+  [o s ws w code? fault?]
+  (let [b (:data s) called (fn [x] (if (and (:name (:to x)) (:start? x)) (plain (:name (:to x))) (fun-of o (:to x)))) name-of (fn [x p] (if (code? p) "code" (if (:code? x) (str (called x) (when-not (:start? x) "+?")) (thing o (:to x) 0))))
+        number (fn [a e] (let [a (long a) e (long e) n (- e a)] (when (and (pos? n) (not (fault? "rows-number")) (not-every? #(zero? (aget ^bytes b (int %))) (range a e))) (if (contains? #{1 2 4 8} n) (str (le b a n)) (apply str "0x" (map #(format "%02x" (bit-and 0xff (long (aget ^bytes b (int %))))) (range a e)))))))
+        by (fn [xs p] (or (some (fn [x] (when (code? (p x)) (fun-of o (:to x)))) xs) (some (fn [x] (when (:code? x) (called x))) xs) "-"))]
+    (if (nil? w) (vec (for [x ws] {:in (by [x] (constantly 0)) :key (name-of x 0)}))
+        (let [of (group-by #(quot (long (:at %)) (long w)) ws)] (vec (for [k (range (quot (alength ^bytes b) (long w))) :let [xs (get of k []) from (* (long w) (long k)) p #(- (long (:at %)) from)]]
+               {:in (by xs p)
+                :key (loop [xs xs at from out (if (seq xs) [] ["number"])]
+                       (if-let [x (first xs)] (recur (rest xs) (+ (long (:at x)) (long (:bytes x))) (into out (remove nil?) [(number at (:at x)) (name-of x (p x))]))
+                               (str/join " " (remove nil? (conj out (number at (+ from (long w))))))))}))))))
+
+(defn- open-section? "Whether the section S of the object O may be one that asm statements alone fill." [o s]
+  (and (held? s) (not (run? s)) (= elf/SHT_PROGBITS (:type s)) (not (contains? shapes (:name s))) (not (re-find theirs (:name s)))))
+(defn- c-holds? "Whether an object or a function of C's stands in the section S." [o s]
+  (boolean (some #(and (= (:index s) (:shndx %)) (contains? #{elf/STT_OBJECT elf/STT_TLS elf/STT_FUNC} (:type %))) (:symbols o))))
+
+(defn tables
+  "The tables of the objects G and R, gcc's and rustc's, that are compared: {:tables {SECTION [ROWS ROWS]}, :aside #{SECTION}: those that may hold rows and are not, :loose #{SECTION}: those of :tables whose rows have no common length (open-rows)}. Rows as {:key :in}. The sections ASKED are compared whatever stands in them."
+  [g r asked fault?]
+  (let [os [g r] of (fn [o nm] (filter #(and (= nm (:name %)) (held? %) (pos? (long (:size %)))) (:sections o)))
+        names (into (sorted-set) (for [o os s (:sections o) :when (and (held? s) (not (run? s)) (pos? (long (:size s))) (or (seq (get (:relocs o) (:index s))) (open-section? o s)))] (:name s)))
+        known (filter #(and (contains? shapes %) (not (and (fault? "rows-section") (= "__bug_table" %)))) (into names (for [o os s (:sections o) :when (and (contains? shapes (:name s)) (pos? (long (:size s))))] (:name s))))
+        open (filter (fn [nm] (or (and (contains? asked nm) (not (contains? shapes nm))) (every? (fn [o] (every? #(and (open-section? o %) (not (c-holds? o %))) (of o nm))) os))) names)
+        long-of (fn [ss] (let [ws (filter #(seq (peek %)) ss)] (if (seq ws) (width ws) (if (every? (fn [[_ s _]] (zero? (rem (alength ^bytes (:data s)) 4))) ss) 4 1))))
+        opened (into {} (for [nm open] [nm (vec (for [o os s (of o nm)] [o s (words o s)]))])) lengths (update-vals opened long-of)]
+    {:aside (into (sorted-set) (remove (into (set known) open)) names) :loose (into (sorted-set) (remove lengths) open)
+     :tables (into (sorted-map)
+                   (concat (for [nm known] [nm (mapv (fn [o] (into [] (mapcat #(shaped-rows o % fault?)) (of o nm))) os)])
+                           (for [nm open :let [ss (opened nm) w (lengths nm)
+                                               ;; (a place in the code: one that is no function's first byte, in either object, at that place of a row; every other name is what the row says)
+                                               code? (into #{} (for [[_ _ ws] ss x ws :when (and (:code? x) (not (:start? x)))] (if w (rem (long (:at x)) (long w)) 0)))]]
+                             [nm (mapv (fn [o] (into [] (mapcat (fn [[p s ws]] (when (identical? p o) (open-rows o s ws w (if w #(contains? code? %) (constantly false)) fault?)))) ss)) os)])))}))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; which function is taken into which
+
+(defn- calls "{FUNCTION #{FUNCTION ..}}: whom each function of the object O jumps to or calls, by a relocation or, within a section, by the number in the instruction: a call, a jump and, for x86-64, a near jump on a condition, which LLVM makes of a call at a function's end. Its short one isn't read: the bytes are looked through one by one, and two bytes mean too little. Two names of one place come to each other." [o fault?]
+  (let [x86 (= 62 (:machine o)) starts (into {} (for [[i fs] (:funs o)] [i (into {} (for [[a _ n] fs] [a (plain n)]))]))]
+    (reduce (fn [m [a b]] (if (= a b) m (update m a (fnil conj #{}) b))) {}
+            (concat (for [[_ fs] (:funs o) [_ same] (group-by first fs) :when (next same) [_ _ a] same [_ _ b] same] [(plain a) (plain b)])
+                    ;; (x86-64's distances count from the instruction's next, 4 bytes on)
+                    (for [s (:sections o) :when (run? s) [at r] (get (:relocs o) (:index s))
+                          :let [t (cond-> (to o (:index s) at) (and x86 (contains? #{2 4} (:type r))) (update :off + 4)) n (if (section-of o t) (get-in starts [(:sec t) (:off t)]) (some-> (:name t) plain))] :when n]
+                      [(fun-of o {:sec (:index s) :off at}) n])
+                    (for [s (:sections o) :when (and (run? s) (get starts (:index s))) :let [^bytes b (:data s) here (get starts (:index s)) rs (get (:relocs o) (:index s) {})
+                                                                                                by-4 (fn [^long at] (when-not (contains? rs at) (get here (+ at 4 (long (unchecked-int (le b at 4)))))))]
+                          i (if x86 (range 0 (- (alength b) 4)) (range 0 (- (alength b) 3) 4))
+                          :let [i (long i) n (if x86 (cond (contains? #{-24 -23} (long (aget b i))) (by-4 (inc i))
+                                                       (and (= 0x0f (long (aget b i))) (= -128 (bit-and -16 (long (aget b (inc i))))) (<= (+ i 6) (alength b)) (not (fault? "rows-jumps"))) (by-4 (+ i 2)))
+                                                 (when (= 0x14 (bit-and 0x7c (long (aget b (+ i 3))))) (when-not (contains? rs i) (get here (+ i (* 4 (long (let [v (bit-and 0x3ffffff (le b i 4))] (if (>= v 0x2000000) (- v 0x4000000) v)))))))))] :when n]
+                      [(fun-of o {:sec (:index s) :off i}) n])))))
+(defn- near
+  "The functions that may hold what F's code does in the other object: those that come to F by calls, in either, and those that these or F come to; CALLS {F #{F}} of both together."
+  [calls f]
+  (let [back (reduce (fn [m [a bs]] (reduce (fn [m b] (update m b (fnil conj #{}) a)) m bs)) {} calls)
+        all (fn [g seen] (loop [seen (set seen) todo (vec seen)] (if-let [x (peek todo)] (let [new (remove seen (get g x))] (recur (into seen new) (into (pop todo) new))) seen)))]
+    (all calls (all back [f]))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the two beside each other
+
+(defn- by-function "`F:2 G`, `-` none." [m] (if (empty? m) "-" (str/join " " (for [[f n] (sort m)] (if (= 1 n) f (str f ":" n))))))
+(defn accepted
+  "The lines of the text T of ID.accepted.tsv that tell of rows (§15.34): [{:in F :key NAME :off N|nil :which \"rows\"|\"rows-unread\" :section S :gcc N :rust N :why TEXT} ..]."
+  [t]
+  (vec (for [l (str/split-lines t) :let [[in k _ which section rows why] (str/split l #"\t")] :when (contains? #{"rows" "rows-unread"} which)
+             :let [[_ n o] (re-matches #"(.*?)(?:\+(-?\d+))?" k) [_ g r] (re-matches #"(\d+)/(\d+)" (or rows ""))]]
+         {:in (plain in) :key (str/replace n #"\.\d+$" "") :off (some-> o parse-long) :which which :section section :gcc (parse-long (or g "0")) :rust (parse-long (or r "0")) :why (or why "-")})))
+(defn- lines-of
+  "The LINES (accepted) that are of the row KEY in SECTION."
+  [lines section key]
+  (let [low (if (= "__jump_table" section) -4 -1) names (set (str/split key #" "))
+        of? (fn [{:keys [key off]}] (if off (let [d (bit-and (long off) (long low))] (contains? names (str key (if (neg? d) "" "+") d))) (some #(re-matches (re-pattern (str (java.util.regex.Pattern/quote key) "([+-]\\d+)?")) %) names)))]
+    (filter #(and (= section (:section %)) (of? %)) lines)))
+
+(defn compared
+  "The rows of G and R, gcc's object and rustc's of one unit, beside each other: {:lines [{:word :section :key :gcc :rust :in :by :lone :told :known :note} ..], one a key of a section, :aside, :loose (tables), :used #{[SECTION KEY]} of KNOWN {[SECTION KEY] REASON}, :nothing: neither object has a row that is asked for, :bad [WHY ..]}.
+  :word `same`; `spread`, as many in the unit, in other functions; `more`; `fewer`; `missing`, gcc's object has the row and the Rust's nowhere. :lone, of the middle three, the functions of gcc's that have rows of it where in the Rust neither they do nor any that comes to them by calls or that they come to.
+  LINES are those of ID.accepted.tsv (accepted): a `missing` is told of where each function that has the row in gcc's object has a line `rows-unread`, which says what may have written it, for as many; a line `rows`, as many read in the text, tells of nothing lost. A `missing` that is neither told of nor known is a fault.
+  FAULT? the rule left out by its name (C2R_LISTS_FAULT): rows-missing, it passes; rows-section, __bug_table isn't asked; rows-left, the last row of each table isn't read; rows-mangled, a name that rustc mangled is one like any other; rows-counted, a line `rows` tells; rows-number, the numbers beside a row's names aren't looked at; rows-lone, nobody asks who is alone; rows-spread, as many is the same; rows-other, a table of another object's passes; and of run: rows-known, a known row that isn't needed; rows-empty, nothing compared."
+  [g r lines known fault?]
+  (when (not= (:machine g) (:machine r)) (throw (ex-info "" {:c2r/unread "the two objects are of two machines"})))
+  (let [{:keys [tables aside loose]} (tables g r (into #{} (map :section) lines) fault?) graph (delay (merge-with into (calls g fault?) (calls r fault?)))
+        rows-of (fn [rows] (update-vals (group-by :key rows) #(frequencies (map :in %)))) sum #(reduce + 0 (vals %))
+        ls (vec (for [[nm [a b]] tables :let [a (rows-of a) b (rows-of b)] k (sort (into (set (keys a)) (keys b)))
+                      :let [x (get a k {}) y (get b k {}) n (long (sum x)) m (long (sum y))
+                            w (cond (= x y) "same" (zero? m) "missing" (< m n) "fewer" (> m n) "more" (fault? "rows-spread") "same" :else "spread")
+                            lone (when (and (contains? #{"fewer" "more" "spread"} w) (not (fault? "rows-lone"))) (let [away (remove y (keys x))] (when (seq away) (seq (sort (remove (fn [f] (some (near @graph f) (keys y))) away))))))
+                            mine (when (= "missing" w) (lines-of lines nm k)) unread (filter #(or (= "rows-unread" (:which %)) (fault? "rows-counted")) mine)
+                            told (and (seq unread) (every? (fn [[f c]] (some #(and (= f (:in %)) (>= (long (:gcc %)) (long c))) unread)) x)) why (when (and (= "missing" w) (not told)) (get known [nm k]))]]
+                  {:word w :section nm :key k :gcc n :rust m :in x :by y :lone lone :told (boolean told) :known (boolean why)
+                   :note (cond told (str "told: " (:why (first unread))) why (str "known: " why) (seq mine) (str "silent, and c2r counted " (str/join ", " (for [l mine] (str (:which l) " " (:gcc l) "/" (:rust l) " in " (:in l))))) (= "missing" w) "silent"
+                               lone (str "alone: " (str/join " " lone)) :else "-")}))
+        spelt (sort (distinct (for [[_ two] tables rows two row rows w (str/split (:key row) #" ") :when (mangled? w)] w)))]
+    {:lines ls :aside aside :loose loose :nothing (empty? ls) :used (into #{} (comp (filter :known) (map (juxt :section :key))) ls)
+     :bad (vec (concat (when-not (fault? "rows-missing") (for [l ls :when (and (= "missing" (:word l)) (not (:told l)) (not (:known l)))] (str "a row of gcc's object is nowhere in the Rust's: " (:section l) " " (:key l) ", in " (by-function (:in l)))))
+                       (when-not (fault? "rows-mangled") (for [n spelt] (str "a name that rustc mangled can't be read, so its rows can't be compared: " n)))
+                       (for [{:keys [section key off in]} (when-not (fault? "rows-other") (distinct (remove (fn [l] (some #(and (= (:section %) (:section l)) (pos? (long (:gcc %))) (seq (lines-of [l] (:section %) (:key %)))) ls)) lines)))]
+                         (str "the table of what c2r accepted is of another object: gcc's has no row " section " " key (when off (str "+" off)) ", told of in " in))))}))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the units
+
+(defn known-of
+  "The lines of the text T of KNOWN.tsv, UNIT SECTION KEY REASON, `#` before a remark: {UNIT {[SECTION KEY] REASON}}. A line without a reason, or one that stands twice: ex-info with :c2r/unread."
+  [t]
+  (reduce (fn [m l] (let [[u s k why :as f] (str/split l #"\t") no (fn [w] (throw (ex-info "" {:c2r/unread (str "the table of known rows has " w ": " l)})))]
+                      (cond (or (< (count f) 4) (str/blank? why)) (no "a line without its reason") (get-in m [u [s k]]) (no "a line twice") :else (assoc-in m [u [s k]] why))))
+          {} (remove #(or (str/blank? %) (str/starts-with? % "#")) (str/split-lines t))))
+
+(defn- bytes-of ^bytes [^String p] (java.nio.file.Files/readAllBytes (.toPath (java.io.File. p))))
+(defn unit
+  "compared of the files GCC and RUST, with the text of the file ACCEPTED where it is one, and KNOWN's lines of this unit: with each of those that isn't needed among :bad. What can't be read: {:unread WHY :bad [WHY]}."
+  [gcc rust accepted-file known fault?]
+  (try (let [there (fn [p] (if (.isFile (java.io.File. ^String p)) p (throw (ex-info "" {:c2r/unread (str "there is no file " p)})))) read (fn [p] (object (bytes-of (there p))))
+             c (compared (read gcc) (read rust) (if accepted-file (accepted (slurp (there accepted-file))) []) known fault?)]
+         (cond-> c (not (fault? "rows-known")) (update :bad into (for [k (sort (keys known)) :when (not (contains? (:used c) k))] (str "a known row isn't needed, for it is no silent `missing` here: " (str/join " " k))))))
+       (catch Exception e (if-let [w (:c2r/unread (ex-data e))] {:unread w :bad [(str "can't be read: " w)]} (throw e)))))
+
+(defn- line-text [l] (str/join "\t" [(str (when (:lone l) "lone-") (:word l)) (:section l) (:key l) (:gcc l) (:rust l) (by-function (:in l)) (by-function (:by l)) (:note l)]))
+(defn- family "The section's name for the table: a section a variable has to itself goes with the others of its kind." [s] (str/replace s #"^runtime_(ptr|mask|shift)_.*" "runtime_$1_*"))
+(defn table
+  "The lines of the table of the units CS (compared): SECTION, how many units have rows in it, gcc's rows and the Rust's, then gcc's rows by their word, those of them that are told of, known and silent, and those of a key with a function alone."
+  [cs]
+  (let [heads ["SECTION" "UNITS" "GCC" "RUST" "same" "spread" "more" "fewer" "missing" "told" "known" "silent" "alone"]
+        row (fn [nm ls] (let [n (fn [p] (reduce + 0 (map :gcc (filter p ls)))) w (fn [x] (n #(= x (:word %))))]
+                          [nm (count (distinct (map :unit ls))) (n any?) (reduce + 0 (map :rust ls)) (w "same") (w "spread") (w "more") (w "fewer") (w "missing") (n :told) (n :known) (n #(and (= "missing" (:word %)) (not (:told %)) (not (:known %)))) (n :lone)]))
+        all (for [[i c] (map-indexed vector cs) l (:lines c)] (assoc l :unit i)) rows (cons heads (concat (for [[nm ls] (sort-by key (group-by (comp family :section) all))] (row nm ls)) [(row "all" all)]))
+        wide (apply mapv (fn [& xs] (reduce max (map (comp count str) xs))) rows)]
+    (for [r rows] (str/trimr (str/join "  " (map-indexed (fn [i [x w]] (format (str "%" (if (zero? (long i)) "-" "") w "s") (str x))) (map vector r wide)))))))
+
+(defn run
+  "[-k KNOWN.tsv] [-n UNIT] GCC.o RUST.o [ACCEPTED.tsv], or [-k KNOWN.tsv] [-o LINES.tsv] -l LIST, ARGS: see bin/core-kernel c2r-objects-rows. Says what it found and gives the status: 0; 1, a fault; 2, wrong words; 3, nothing to compare. FAULT as in compared, or nil."
+  [fault args]
+  (let [[opts files] (loop [o {} as args] (if (and (contains? #{"-k" "-n" "-o" "-l"} (first as)) (second as)) (recur (assoc o (first as) (second as)) (drop 2 as)) [o as])) fault? #(= fault %)
+        known (try (if-let [k (opts "-k")] (known-of (slurp k)) {}) (catch Exception e (if-let [w (:c2r/unread (ex-data e))] w (throw e))))]
+    (cond
+      (string? known) (do (println known) 1)
+      (opts "-l")
+      (let [us (vec (for [l (str/split-lines (slurp (opts "-l"))) :when (not (str/blank? l))] (str/split l #"\t"))) ids (set (map first us)) out (when-let [o (opts "-o")] (java.io.FileWriter. ^String o))
+            tell (fn [id w] (println (str id ": " w)))
+            cs (vec (for [[id gcc rust acc :as u] us] (if (not= 4 (count u)) (do (tell id "no line UNIT GCC.o RUST.o ACCEPTED.tsv") {:bad ["no line"]})
+                                                       (let [c (unit gcc rust (when-not (contains? #{"-" "old"} acc) acc) (get known id {}) fault?)]
+                                                         (doseq [l (:lines c) :when (not= "same" (:word l)) :let [t (str id "\t" (line-text l) "\n")]] (if out (.write out t) (print t)))
+                                                         (doseq [w (:bad c)] (tell id w)) (assoc c :old (= "old" acc))))))
+            stray (when-not (fault? "rows-known") (remove ids (sort (keys known)))) twice (- (count us) (count ids)) n (fn [p] (count (filter p cs)))]
+        (when out (.close out))
+        (doseq [s stray] (tell s "known rows of a unit that isn't in the list"))
+        (doseq [l (table cs)] (println l))
+        (println (str "not asked, for C's own objects stand in them or a compiler or tool fills them: " (str/join " " (into (sorted-set) (comp (mapcat :aside) (map #(if-let [[_ s] (re-find #"^(\.(?:text|rodata|data|bss|init\.data|init\.rodata)\b)" %)] (str s "*") %))) cs))))
+        (when-let [ls (seq (into (sorted-set) (mapcat :loose) cs))] (println (str "asked by the names alone, in a unit at least, for the rows have no common length: " (str/join " " ls))))
+        (println (str (count us) " units: " (n #(and (empty? (:bad %)) (not (:nothing %)))) " compared, " (n #(and (:nothing %) (empty? (:bad %)))) " with no row in either object, nothing compared, " (n #(seq (:bad %))) " at fault; " (n :old) " whose text is older than c2r's telling of rows"
+                      (when (pos? twice) (str "; " twice " named twice"))))
+        (cond (or (seq stray) (pos? twice) (some #(seq (:bad %)) cs)) 1 (and (every? :nothing cs) (not (fault? "rows-empty"))) 3 :else 0))
+      (contains? #{2 3} (count files))
+      (let [[gcc rust acc] files id (or (opts "-n") "") c (unit gcc rust acc (get known id {}) fault?) by (sort-by key (group-by :section (:lines c)))]
+        (doseq [l (:lines c) :when (not= "same" (:word l))] (println (line-text l)))
+        (when-not (:unread c)
+          (println (str "asked: " (if (empty? by) "-" (str/join ", " (for [[s ls] by] (str s " " (reduce + 0 (map :gcc ls)) "/" (reduce + 0 (map :rust ls)) (when (contains? (:loose c) s) ", by the names alone")))))))
+          (println (str "not asked: " (if (empty? (:aside c)) "-" (str/join " " (:aside c))))))
+        (doseq [w (:bad c)] (println w))
+        (when (:nothing c) (println "nothing compared: neither object has a row that is asked for"))
+        (cond (seq (:bad c)) 1 (and (:nothing c) (not (fault? "rows-empty"))) 3 :else 0))
+      :else (do (println "c2r-objects-rows: [-k KNOWN.tsv] [-n UNIT] GCC.o RUST.o [ACCEPTED.tsv], or [-k KNOWN.tsv] [-o LINES.tsv] -l LIST") 2))))
+
+(defn -main [& args] (let [s (run (System/getenv "C2R_LISTS_FAULT") args)] (flush) (System/exit s)))

@@ -34,6 +34,7 @@
     ^{:line 33 :tag (func [^byte b])} Out
     ^{:line 34 :tag (func [^string s])} Log
     ^{:tag int} CPUs ; how many processors; 0 is one
+    ^{:tag bool} Litter ; what a machine leaves unknown at its start holds a pattern, not zeros: the memory where nothing was loaded, the registers
     ^{:tag uint64} Every)) ; a turn after so many instructions, too; 0: only where a processor gives its own away
 
 
@@ -67,7 +68,7 @@
       (for [k 0] (< k ^{:go/via [Config]} (.-CPUs m)) (inc! k)
         (let [id (.-ID cfg)]
           (when (> k 0)
-            (set! id (maps/Clone id))
+            (set! id (^{:inst [(map uint32 uint64) uint32 uint64]} maps/Clone id))
             (set! (aget id mpidr) + (conv uint64 k)))
 
           (let [c (a64i/NewSys m id)]
@@ -76,6 +77,12 @@
       (when (> ^{:go/via [Config]} (.-CPUs m) 1)
         (range [_ c (.-All m)]
           (set! (.-Peers (.-Sys c)) peers))))
+
+    (when (.-Litter cfg)
+      (range [i (.-Mem m)]
+        (aset (.-Mem m) i 0xaa))
+
+      (.Litter (.-Sys (aget (.-All m) 0)) 4)) ; x1 to x3 are zero by the boot protocol
 
     (set! (.-CPU m) (aget (.-All m) 0))
     (.reset (.-gic m) ^{:go/via [Config]} (.-CPUs m))
@@ -224,8 +231,27 @@
 
 
 
+(go/method known "known tells, at the run's end, of a device's register that isn't modelled: it reads as 0, and what is written to it is lost.\n" [^{:tag (* Machine)} m ^uint64 pa ^bool store]
+  (let [(values o ok) (values (bit-and pa 4092) false)]
+    (switch [p (bit-and-not pa 4095)]
+      (case [(== p gicdBase)]
+        (set! ok (or (< o 12) (and (>= o 128) (< o 3328)) (and store (== o 3840)) (and (not store) (== o 4072)))))
+      (case [(== p giccBase)]
+        (set! ok (or (< o 28) (== o 252))))
+      (case [(== p uartBase)]
+        (set! ok (or (== o 0) (== o 24) (and (>= o 36) (<= o 72)) (and (not store) (>= o 4064)))))
+      (case [(== p rtcBase)]
+        (set! ok (or (< o 32) (and (not store) (>= o 4064)))))
+      (default ; GICC_DIR
+        (set! ok (and store (== o 0)))))
+
+    (when (not ok)
+      (.Owe (.-Sys (.-CPU m)) "a device's register that isn't modelled" "%#x at %#x" pa (.-PC (.-CPU m))))))
+
+
 ^{:go/end 106} (go/method Load "Load and Store reach the devices, whose registers are words; a part of one is read by its shift, and written alone.\n" ^uint64 [^{:tag (* Machine)} m ^uint64 pa ^int size]
   (.Ask (.-Sys (.-CPU m)))
+  (.known m pa false)
   (let [^uint32 v (zero uint32)
       ^{:line 86} o (bit-and pa 4095)]
     (switch [p (bit-and-not pa 4095)]
@@ -252,6 +278,7 @@
 ^{:go/end 128} (go/method Store [^{:tag (* Machine)} m ^uint64 pa ^int size ^uint64 v]
   (.Ask (.-Sys (.-CPU m)))
   (.log m "store %#x size %d = %#x" pa size v)
+  (.known m pa true)
   (let [(values o out) (values (bit-and pa 4095) false)]
     (switch [p (bit-and-not pa 4095)]
       (case [(> size 4)]
@@ -268,6 +295,9 @@
       (case [(== p rtcBase)]
         (.write (.-rtc m) (bit-and-not o 3) (conv uint32 v) (.seconds m)))
       (default
+        (when (and (== (- pa giccBase) 16) (.owed (.-gic m) (conv uint32 v)))
+          (.Owe (.-Sys (.-CPU m)) "an interrupt given back that wasn't the last taken" "%#x at %#x" v (.-PC (.-CPU m))))
+
         (.cpuWrite (.-gic m) (- pa (bit-and-not giccBase 3)) (conv uint32 v))))
 
     (when (and (not out) (!= (.-OnStore m) nil))
@@ -345,6 +375,9 @@
             (set! r alreadyOn)
             (do
               (.Start (.-Sys (aget (.-All m) x)) (aget (.-X c) 2) (aget (.-X c) 3))
+              (when ^{:go/via [Config]} (.-Litter m)
+                (.Litter (.-Sys (aget (.-All m) x)) 1))
+
               (set! (values (aget (.-on m) x) r) (values true 0))))))
 
       (case [psciAffinity64]

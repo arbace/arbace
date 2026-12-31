@@ -15,11 +15,13 @@
     their wrapper types (forall univ ex. ctx => fields -> T), their source bangs and their implementation bangs as -O0
     decides them (dataConSrcToImplBang with bang_opt_unbox_disable: an UNPACK pragma is not honoured, HsStrict True),
     their tags; type constructors (data, newtype, synonym with its right-hand side, family with its flavour and a closed
-    family's equations), each with a kind of its arity (the elaborator trusts kinds: FRONTEND-SURVEY §3.4, HF9-P4 (a)),
-    classes with their methods, superclasses, variables, functional dependencies and default methods, pattern synonyms
+    family's equations), a data type with the kind inferred, a family with the one written, else none;
+    classes with their methods, superclasses, variables (their kinds, where closed), functional dependencies and default methods, pattern synonyms
     with patSynSig's parts and their builders' types;
   - instances (mi_insts): each dictionary function with its type; family instances (mi_fam_insts) with their
-    equations, a data instance's with its representation tycon;
+    equations, a data instance's with its representation tycon; behind each, behind a closed family's equation and in a
+    constructor's map the kinds known of its variables, {:kinds {TV KIND}}: instances and equations are chosen by the kind
+    (hsi-partial-sig-1230, `:own 2`; one without is refused by typecheck/load-ifaces!);
   - unfoldings: the compulsory ones alone. At -O0 GHC.Iface.Tidy's addExternal exposes no unfolding but a compulsory one
     (opt_expose_unfoldings = ExposeNone with -fomit-interface-pragmas, which -O0 implies), and an importer at -O0 reads
     none but a compulsory one (tcIdInfo with -fignore-interface-pragmas); every default method has one
@@ -188,6 +190,7 @@
         ka (into (or (:kind-arity r) {})
                  (for [[n ti] (:tycons r) :when (and (own? n) (= :forall (first (:kind ti))))] [n (count (nth (:kind ti) 1))]))
         tf (fn [t] (type-form ka t))
+        kinds (fn [m] (tc/kinds-text tf m))
         exported (set (filter own? (:exported r)))
         genv (:own-genv r)
         types (:types r)
@@ -213,7 +216,7 @@
                      (str "(datacon " (ns-str n) " \"\" " (- (:arity info) d) " " (vec* (map (comp pr-str occ) (:fields info))) " " (tf t)
                           " {:src-bangs " (vec* (map pr-str bangs))
                           " :impl-bangs " (vec* (map-indexed (fn [i s] (pr-str (impl-bang s (nth bangs i nil)))) strict))
-                          " :tag " (:tag info 1) "})")))
+                          " :tag " (:tag info 1) " " (subs (kinds (or (:kinds (:gadt info)) (:ex-kinds info))) 1) ")")))
         tycon-forms (for [[n ti] (sort-by (comp ns-str key) tycons) :when (not (str/starts-with? (occ n) "R:"))]
                       (let [ar (count (:tvs ti))]
                         (str "(tycon " (ns-str n) " \"\" " (:flavour ti) " " (vec* (map ns-str (:cons ti))) " "
@@ -228,7 +231,7 @@
                                     "")
                              ":arity " ar "})")))
         syn-forms (for [[n [tvs rhs]] (sort-by (comp ns-str key) (:syns r)) :when (own? n)]
-                    (str "(tycon " (ns-str n) " \"\" synonym [] " (kind-of-arity (count tvs))
+                    (str "(tycon " (ns-str n) " \"\" synonym [] nil"
                          " {:roles " (vec* (repeat (count tvs) "representational")) " :arity " (count tvs)
                          " :synonym [" (vec* (map pr-str tvs)) " " (tf rhs) "]})"))
         ;; a family's arity and its equations' left-hand sides with its invisible kind arguments (the reader takes them
@@ -236,12 +239,13 @@
         kph (fn [n] (repeat (get ka n 0) ph))
         fam-forms (for [[n f] (sort-by (comp ns-str key) (:families r))]
                     (let [ar (+ (:arity f 0) (get ka n 0))]
-                      (str "(tycon " (ns-str n) " \"\" family [] " (kind-of-arity ar)
+                      ;; (its kind as written, or nil: Type for each was no kind of `type family Nm (a :: k) :: Symbol`)
+                      (str "(tycon " (ns-str n) " \"\" family [] " (if (and (:kind f) (= 0 (get ka n 0))) (tf (:kind f)) "nil")
                            " {:roles " (vec* (repeat ar "nominal")) " :arity " ar
                            " :family " (name (:flavour f :open))
                            (when (= :closed (:flavour f))
                              (str " :equations " (vec* (for [e (:eqns f)]
-                                                         (str "(eqn " (vec* (map pr-str (:tvs e))) " " (vec* (concat (kph n) (map tf (:lhs e)))) " " (tf (:rhs e)) ")")))))
+                                                         (str "(eqn " (vec* (map pr-str (:tvs e))) " " (vec* (concat (kph n) (map tf (:lhs e)))) " " (tf (:rhs e)) " " (kinds (:kinds (meta e))) ")")))))
                            "})")))
         ;; every class the module defines, exported or not (GHC.Iface.Tidy keeps every TyCon in mi_decls: an exported
         ;; class's superclass may be one the module does not export, Real of Integral in GHC.Internal.Real's hs-boot file)
@@ -260,7 +264,8 @@
                            ;; applies $dm to the context's dictionaries (the judge's class fact leaves them out: GHC's dump lacks them)
                            (when (seq (:dsigs info))
                              (str " :dsigs " (vec* (for [[mn t] (sort-by (comp ns-str key) (:dsigs info))] (str "[" (ns-str mn) " " (tf t) "]")))))
-                           " :ats []})"))
+                           ;; its parameters' kinds, those closed (their methods' binders say Type here)
+                           " :ats [] " (subs (kinds (:pkinds info)) 1) ")"))
         patsyn-forms (for [[n ps] (sort-by (comp ns-str key) patsyns) :when (contains? exported n)]
                        (str "(patsyn " (ns-str n)
                             " {:univ " (vec* (map pr-str (:univ ps))) " :req " (vec* (map #(pred-form ka %) (:req ps)))
@@ -268,8 +273,8 @@
                             " :args " (vec* (map tf (:args ps))) " :res " (tf (:res ps))
                             " :fields " (vec* (map (comp pr-str occ) (:fields ps)))
                             " :builder " (if-let [b (get genv n)] (tf b) "nil") "})"))
-        insts (for [{:keys [dfun tvs ctx head]} (:own-insts r)]
-                (str "(instance " (ns-str dfun) " " (tf [:forall tvs ctx [:tc (first head) (second head)]]) ")"))
+        insts (for [{:keys [dfun tvs ctx head] ks :kinds} (:own-insts r)]
+                (str "(instance " (ns-str dfun) " " (tf [:forall tvs ctx [:tc (first head) (second head)]]) " " (kinds ks) ")"))
         ;; the default methods' compulsory unfoldings (GHC.HsToCore.Binds' makeCorePair with is_default_method: every
         ;; $dm, IsDefaultMethod's export, Note [INLINE and default methods]), the only unfoldings an -O0 interface carries
         ;; (addExternal's Note [Always expose compulsory unfoldings]); since HF10-P12 (a) the $dm's stable unfolding after
@@ -287,8 +292,8 @@
         head-occ (fn [t] (case (first t) :tc (occ (second t)) :tv (first (str/split (second t) #"_")) :app (recur (second t)) ""))
         fis (for [[fam e] (:fam-insts r)]
               (let [ax (cond (:ax e) (:ax e) (:data e) (str "D:" (occ (second (:rhs e))) "0") :else (str "D:R:" (occ fam) (apply str (map head-occ (:lhs e)))))]
-                (str "(fam-instance (ext tc " (pr-str m) " " (pr-str ax) ") " (ns-str fam) " " (vec* (concat (kph fam) (map tf (:lhs e)))) " " (tf (:rhs e)) ")")))]
-    (str "(hsiface/module " (pr-str m) " {:unit " (pr-str unit) " :verb \"own\" :own 1})\n"
+                (str "(fam-instance (ext tc " (pr-str m) " " (pr-str ax) ") " (ns-str fam) " " (vec* (concat (kph fam) (map tf (:lhs e)))) " " (tf (:rhs e)) " " (kinds (or (:kinds e) (:kinds (meta e)))) ")")))]
+    (str "(hsiface/module " (pr-str m) " {:unit " (pr-str unit) " :verb \"own\" :own 2})\n"
          "(hsiface/exports [" (str/join "\n  " (:exports rr)) "])\n"
          "(hsiface/fixities [" (str/join "\n  " (for [[n [p d]] (sort-by (comp ns-str key) (:fixities rr))]
                                                   (str "(fixity " (nth n 1) " " (pr-str (nth n 3)) " " p " " d ")"))) "])\n"

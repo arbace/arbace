@@ -16,7 +16,8 @@
             of WORK/controls.tsv (CID SUBJECT MODE DIR: the subject's rows from DIR's report, a _control/ held when they differ
             from its own run's, a _check/ when they do not; other-report: another file's report as the subject's;
             expectations-ignored: the file expectations.txt takes out, run, must fail; expectations-honoured: it must be
-            planned out). WORK/rows.tsv, WORK/summary.edn; MODE record: RECORD written from a whole run that holds; check: held
+            planned out; with only, a control whose files the list leaves out is left, by name, neither held nor broken).
+            WORK/rows.tsv, WORK/summary.edn; MODE record: RECORD written from a whole run that holds; check: held
             to RECORD (with only: the rows of the files run alone; a row one side has not, in a file a cap stopped now or in
             the recorded run, not held: how far a capped file gets depends on the load). The files that do not load, were stopped
             before their end or had an error outside a test hide tests no row tells of: WORK/hidden.tsv lists them (KIND PATH
@@ -258,6 +259,16 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the judge
 
+(defn control-unjudged
+  "Whether a control line's files gave nothing to compare: nil when they did, else [WORD WHY], WORD left when the run is of --only's
+  list and it leaves one of them out, BROKEN in a whole run. BY-FILE the run's rows by file, OTHER the file whose report an
+  other-report control takes (nil: none of the run's). The modes expectations-* read no row of the subject's own run."
+  [only by-file subj mode other]
+  (when-let [why (cond (#{"expectations-ignored" "expectations-honoured"} mode) nil
+                       (nil? (by-file subj)) (str mode " " subj ": the subject was not run")
+                       (and (= "other-report" mode) (nil? other)) (str mode " " subj ": the file whose report it takes was not run"))]
+    (if only ["left" (str why " (not in --only's list)")] ["BROKEN" why])))
+
 (defn bun [work tree record-path classes-path mode & [only0]]
   (let [only (when (seq only0) only0)
         record (= mode "record")
@@ -279,13 +290,13 @@
         ctl (vec (for [l (lines (str work "/controls.tsv"))
                        :let [[cid subj m dir] (tsv l)
                              check? (.startsWith ^String cid "_check/")
-                             strip (fn [rs] (set (map (juxt first second) rs)))]]
-                   (if (.startsWith ^String dir "BROKEN")
-                     [cid "BROKEN" dir]
+                             strip (fn [rs] (set (map (juxt first second) rs)))
+                             op (first (filter #(= (str work "/runs/" (file-id %)) dir) (keys by-file)))]]
+                   (if-let [none (if (.startsWith ^String dir "BROKEN") ["BROKEN" dir] (control-unjudged only by-file subj m op))]
+                     (into [cid] none)
                      (let [own (by-file subj)
                            got (case m
-                                 "other-report" (let [[op] (filter #(= (str work "/runs/" (file-id %)) dir) (keys by-file))]
-                                                  (when op (mapv (fn [[i r s]] [(str subj (subs i (count op))) r s]) (by-file op))))
+                                 "other-report" (mapv (fn [[i r s]] [(str subj (subs i (count op))) r s]) (by-file op))
                                  "expectations-ignored" (rows-of subj dir)
                                  "expectations-honoured" nil
                                  (rows-of subj dir))
@@ -293,12 +304,11 @@
                                      ;; Bun says the file fails here: run, it must fail (or not load)
                                      "expectations-ignored" (or (not= "0" (run-status dir)) (some #(= :fail (second %)) got))
                                      "expectations-honoured" (not (some #(.contains ^String subj ^String %) exp-lines))
-                                     (or (nil? own) (not= (strip own) (strip got))))
+                                     (not= (strip own) (strip got)))
                            held (if check? (not differs) differs)]
                        [cid (if held "held" "BROKEN")
-                        (str m " " subj ": " (if differs "differs from its own run" "as its own run")
-                             (when (and (nil? own) (not (#{"expectations-ignored" "expectations-honoured"} m))) " (the subject was not run)"))]))))
-        broken (remove #(= "held" (second %)) ctl)
+                        (str m " " subj ": " (if differs "differs from its own run" "as its own run"))]))))
+        broken (remove #(#{"held" "left"} (second %)) ctl)
         tests (remove #(.endsWith ^String (first %) " > (load)") rows)
         loads (filter #(.endsWith ^String (first %) " > (load)") rows)
         count-res (fn [rs] (into (sorted-map) (frequencies (map second rs))))
@@ -307,7 +317,8 @@
                  :tests (count-res tests) :rows (count rows)
                  :by-class (into (sorted-map) (frequencies (remove nil? (vals cls))))
                  :unclassed (count unclassed)
-                 :controls (count ctl) :controls-held (count (filter #(= "held" (second %)) ctl))}
+                 :controls (count ctl) :controls-held (count (filter #(= "held" (second %)) ctl))
+                 :controls-left (count (filter #(= "left" (second %)) ctl))}
         hs (hidden by-file tree work)
         refusals (refusal-text rows record-path)
         past (past-limits rows work)

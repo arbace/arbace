@@ -1,7 +1,8 @@
 /* A call through a pointer that may be a null one, the number at the end of `c ? s : 0` (doc/core/SPEC.md §15.55). The number names no function, so gcc
    doesn't know whom the call reaches, and an assertion in a function of the unit whose address is taken isn't asked with that call's arguments. The
-   program's own pointer comes out of a statement expression whose last statement is the local itself. Judged with object-sites-null.main.c. Arbace's own, EPL-1.0. */
+   program's own pointer comes out of a statement expression whose last statement is the local itself. Judged with object-sites-null.main.c. Without gcc's object c2r takes nothing for the running program's alone but by two witnesses, since 2026-12-28, and leaves more to C, whatever this rule says: so the text is raised without that ground, the mutant too (c2r-under). Arbace's own, EPL-1.0. */
 /* c2r-no-undef: past */
+/* c2r-under: sites-runs-shown+sites-runs-pointed */
 /* c2r-mutant: sites-null */
 /* c2r-mutant: sites-round */
 /* c2r-mutant-refused: an assertion c2r cannot decide */

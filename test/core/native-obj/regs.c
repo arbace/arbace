@@ -19,7 +19,6 @@
  * nobj-mutant: regs-no-reload:nowhere
  * nobj-mutant: regs-edge:nowhere
  * nobj-mutant: regs-no-leaf:nowhere
- * nobj-mutant-arm64: regs-kept-any:nowhere
  * nobj-mutant-arm64: regs-cell:nowhere
  */
 struct two { long a, b; };

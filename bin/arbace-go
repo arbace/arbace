@@ -202,11 +202,12 @@ program_build="dir_locked build"
 # dir_locked CMD ARG...: CMD with target/arbace-go to itself (its lock .tmp/arbace-go.lock): every build there, and what copies one out
 # before another begins (review of seed-audit-1223: a --build with ARBACE_GO_SYMBOLS=1 beside the gate's build was kept under its key).
 # Not within itself
+# (each holds Go's build cache too, against a trim: bin/lib/gocache.bash's gocache_held, which trims a cache of Arbace's own first)
 dir_locked() {
   mkdir -p "$root/.tmp" || return 1
   {
     flock -n 8 || { echo "arbace-go: waiting for another build in target/arbace-go (its lock .tmp/arbace-go.lock)" >&2; flock 8; } || return 1
-    "$@"
+    gocache_held "$@"
   } 8> "$root/.tmp/arbace-go.lock"
 }
 
@@ -228,9 +229,6 @@ build() {
   mkdir -p "$dir"
   local t0
   t0=$(date +%s)
-  # Go's build cache held to its cap before each build, by the gate's rule (bin/lib/gocache.bash: the least recently
-  # used, only over the cap, only when no other Go build runs)
-  gocache_trim "${ARBACE_GOROOT:-/root/tamago-go}/bin/go" >&2
   build_go_print_cache_trim "$root/.tmp/repr-go-print-cache"
   local hostexe
   hostexe=${J2G_GO_EXE:-$(. "$root/bin/lib/host.bash" && arbace_host_exe)} || return 1
@@ -904,6 +902,7 @@ build_program() {
       *) [ -z "$src" ] || { echo "arbace-go --build-program: one DIR" >&2; return 2; }; src=$1; shift ;;
     esac
   done
+  [ -z "$out" ] || { . "$root/bin/lib/out-path.bash" && arbace_out_ok "arbace-go --build-program" "$out"; } || return 2
   [ -n "$src" ] && [ -d "$src" ] || { echo "arbace-go --build-program: no program directory ${src:-(none)}" >&2; return 2; }
   src=$(cd "$src" && pwd)
   t0=$(date +%s)
@@ -1761,7 +1760,7 @@ cover_build() {
   # a miss replaces a cover build's directory, nothing else (GTS121's allow-list, review 182 L6)
   case $(basename "$cache") in cover-*) ;; *) echo "arbace-go: $cache is not a cover build's directory (cover-KEY20): not replaced" >&2; return 1 ;; esac
   mkdir -p "$(dirname "$cache")" || return 1
-  cover_miss "$cache" "$ckey" "$gc" "$t0" 9> "$(dirname "$cache")/.$(basename "$cache").lock"
+  gocache_held cover_miss "$cache" "$ckey" "$gc" "$t0" 9> "$(dirname "$cache")/.$(basename "$cache").lock"
 }
 
 # cover_one OUT NAME PROG LOG: PROG (a j2g program) built with the cover flags into OUT/amd64/NAME, its work
@@ -1972,7 +1971,10 @@ case ${1:-} in
   --build-java) shift; dir_locked build_java "$@" ;;
   --build-program)
     shift
-    if [ "${1:-}" = --check ]; then shift; check_programs "$@"; else build_program "$@"; fi ;;
+    if [ "${1:-}" = --check ]; then shift; gocache_held check_programs "$@"; else
+      # the output is refused before anything runs: the hold asks Go for its build cache (build_program asks the rule again)
+      prev=""; for a in "$@"; do [ "$prev" != -o ] || { . "$root/bin/lib/out-path.bash" && arbace_out_ok "arbace-go --build-program" "$a"; } || exit 2; prev=$a; done
+      gocache_held build_program "$@"; fi ;;
   --compile-aot)
     # --compile-aot HOST OUT: stage 0's compiled namespaces (seed_aot; bin/seed --build's)
     [ $# = 3 ] || { echo "usage: bin/arbace-go --compile-aot HOST OUT" >&2; exit 2; }

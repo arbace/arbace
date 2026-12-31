@@ -1,0 +1,72 @@
+#!/bin/bash
+# Random C programs through the native back end's arm64 objects (doc/core/SPEC.md §64; arbace.kernel.nativediff, its head): each seed's
+# program compiled by Arbace's own back end and by the pinned gcc at -O0 and -O2, run on this processor, the driver's lines compared.
+# The oracle tier's, by hand, on an arm64 host: it needs gcc at its pin (bin/lib/repr-c/gcc-pin.bash, or ARBACE_GCC).
+# Usage: bin/core-kernel native-diff [--seeds LO-HI] [--per N] [--threads N] [--config NAME] [--first] [--without FAMILY,...] [OPTION...]
+#          the seeds LO..HI (default 1-20) in units of N programs (default 1), by N threads of one process (default 1; the lines as
+#          they come, the verdicts the same). A seed has its turn's config, body and kernel twice in thirteen
+#          (arbace.kernel.nativediff/configs: body kernel placed off place body-kernel loop bare mixed mixed-kernel vector), or it is NAME for all, or, when there
+#          are any, under native-obj's own OPTIONs (--regs body --mutant X) and --cc OPTIONS, both compilers'. --first: up to the first
+#          fault. --keep: every program's files stay. --without: sexpr, rec, va, asm, wide (128 bits): families left out. A line a unit; a program whose lines differ is a line
+#          FAULT, its files stay in the work directory; one that gcc's own two compilations differ on is `unfit`, and is not asked of
+#          ours; a refusal is by name, no fault. mixed and vector: every other function is gcc's, so calls go both ways;
+#          vector: floating registers allowed, and structures with floating members drawn (--floats: under OPTIONs too). Status 1 when there is a fault or an unfit program, or when nothing was judged.
+#        bin/core-kernel native-diff --sane [--seeds LO-HI]    ours left out: gcc alone, at -O3 with locals that begin as a pattern and with
+#          -fsanitize=undefined too, each finding a trap: a program with undefined behaviour, or that C leaves open, is unfit. --unguarded:
+#          the control, the same programs printed without their guards, of which most must be unfit.
+#          --broken-reference, with either: gcc's side given another constant; nearly every program must be a FAULT, or with --sane unfit
+#        bin/core-kernel native-diff --plants [NAME...] [--seeds LO-HI]    each planted fault of the back end (default nd_plants, seeds 1-40) until a
+#          program shows it, and how many it took; status 1 when one is found by none. Under --config
+#          NAME, else body: a fault of the calling convention shows under mixed alone, where the other side is gcc's
+#        bin/core-kernel native-diff --reduce SEED [--config NAME] [OPTION...]    the seed's program made smaller while its lines differ, or
+#          while it is refused in the same words: WORK/reduce/SEED.c
+#        bin/core-kernel native-diff --gen LO-HI [--config NAME]    the programs' text
+# Writes ${CORE_KERNEL_WORK:-.tmp/core-kernel}/native-diff/. The process takes about 4 GiB (GOMEMLIMIT); GOMAXPROCS should be the threads'.
+set -uo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd); export root
+. "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/tools.bash"
+cd "$root" || exit 1
+base=${CORE_KERNEL_WORK:-$root/.tmp/core-kernel}/native-diff
+nd_plants=(peep-call-kept peep-slot-old regs-share frame-kill loop-other aggr-split one-place)
+seeds= per=1 threads=1 mode=run seed= plants=() more=()
+while [ $# -gt 0 ]; do
+  case $1 in
+    --seeds) seeds=$2; shift 2 ;;
+    --per) per=$2; shift 2 ;;
+    --threads) threads=$2; shift 2 ;;
+    --sane) mode=sane; shift ;;
+    --gen) mode=gen seeds=$2; shift 2 ;;
+    --reduce) mode=reduce seed=$2; shift 2 ;;
+    --plants) mode=plants; shift; while [ $# -gt 0 ] && [ "${1#--}" = "$1" ]; do plants+=("$1"); shift; done ;;
+    -h|--help) sed -n '2,/^set -/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2; exit 2 ;;
+    *) more+=("$1"); shift ;;
+  esac
+done
+[ "$mode" != plants ] || seeds=${seeds:-1-40}
+seeds=${seeds:-1-20}; lo=${seeds%-*} hi=${seeds#*-}
+case $lo:$hi:$per:$threads:${seed:-0} in *[!0-9:]*|*::*) echo "core-kernel native-diff: numbers wanted: --seeds $seeds --per $per --threads $threads --reduce $seed" >&2; exit 2 ;; esac
+[ "$lo" -le "$hi" ] && [ "$per" -gt 0 ] && [ "$threads" -gt 0 ] || { echo "core-kernel native-diff: no seeds in $seeds, or none a unit or a thread" >&2; exit 2; }
+n=$((hi - lo + 1))
+nd() { arbace_tool -m arbace.kernel.nativediff "$@" 2>&1 | grep --line-buffered -v '^Reflection warning\|recur arg\|^Auto-boxing\|: no digest'; return "${PIPESTATUS[0]}"; }
+[ "$mode" != gen ] || { nd gen "$lo" "$n" ${more[@]+"${more[@]}"}; exit; }
+[ "$(uname -m)" = aarch64 ] || { echo "core-kernel native-diff: the programs run on this processor, and it is no arm64" >&2; exit 2; }
+if [ -z "${ARBACE_GCC:-}" ]; then . "$root/bin/lib/repr-c/gcc-pin.bash"; gcc_pin_env; fi
+command -v "$ARBACE_GCC" > /dev/null || { echo "core-kernel native-diff: no gcc at its pin ($ARBACE_GCC)" >&2; exit 2; }
+export ARBACE_GCC
+. "$root/bin/lib/core/workdir-lock.bash" && wl_hold "$base" native-diff || exit 1   # one run at a time in its work directory
+out=$base/$mode; mkdir -p "$out" || exit 1
+# nd_verdict LOG...: the sums of the units' lines; status 1 at a fault, an unfit program, or nothing judged
+nd_verdict() {
+  awk '/^u[0-9]+ / { for (i = 2; i <= NF; i++) { if ($i == "judged,") j += $(i - 1); if ($i == "faults,") f += $(i - 1); if ($i ~ /^refused,?$/) r += $(i - 1); if ($i ~ /^programs,?$/) p += $(i - 1) } }
+    /^   unfit / { u++ } /^   ERROR / { e++ } END { printf "== native-diff: %d programs, %d judged, %d faults, %d refused by name, %d unfit, %d errors\n", p, j, f, r, u, e; exit !(j > 0 && f == 0 && u == 0 && e == 0) }' "$@"
+}
+case $mode in
+  run|sane)
+    nd $mode "$out/0" "$lo" "$n" "$per" --threads "$threads" ${more[@]+"${more[@]}"} | tee "$out/log.txt"; st=${PIPESTATUS[0]}
+    nd_verdict "$out/log.txt" && [ "$st" = 0 ] ;;
+  plants)
+    [ ${#plants[@]} -gt 0 ] || plants=("${nd_plants[@]}")
+    nd plants "$out/w" "$lo" "$n" "$(IFS=,; echo "${plants[*]}")" --threads "$threads" ${more[@]+"${more[@]}"} ;;
+  reduce) nd reduce "$out" "$seed" ${more[@]+"${more[@]}"} ;;
+esac

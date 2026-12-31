@@ -2,6 +2,7 @@
    A wine cellar: a cask gets a chalk line. Arbace's own, EPL-1.0. */
 /* c2r-flags: -O2 -fno-pie */
 /* c2r-gcc-object: a64-row-second-word.o */
+/* c2r-accepted: tap_the_red red+120 rows-unread .chalk_line 1/0 */
 /* c2r-mutant: ck-row-word */
 struct cask { long litres; int year, leaks; int cork, tasted; };
 struct guest { int thirst, coins, songs; };

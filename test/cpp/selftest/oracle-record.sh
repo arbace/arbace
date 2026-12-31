@@ -4,6 +4,7 @@
 # failures are recorded per corpus by name and kind (test/repr/cpp/roundtrip-oracle.edn, REPR_CPP_ROUNDTRIP_ORACLE): recorded ones do
 # not fail the round trip, a new rejection, a new failure or a failure of another kind does.
 . "$(dirname "$0")/lib.bash"
+export REPR_CPP_JUDGE=clang   # clang's dumps are what this test is about; since CP243 (a) the round trip's own judge, which makes none, is the default
 "$root/bin/repr-cpp" cxxdump-build > "$t/build.log" 2>&1 || die "cxxdump-build"
 real=$root/.tmp/repr-cpp/cxxdump
 mkdir -p "$t/src"

@@ -2,6 +2,7 @@
    A printing house: a press gets a label. Arbace's own, EPL-1.0. */
 /* c2r-flags: -O2 -fno-pie */
 /* c2r-gcc-object: a64-row-other-name.o */
+/* c2r-accepted: run_the_press presses+72 rows-unread .press_label 1/0 */
 /* c2r-mutant: ck-row-name */
 struct press { long sheets; int ink, jams; short rollers, loose; int cleaned; };
 struct job { int pages, colours, tomorrow; };

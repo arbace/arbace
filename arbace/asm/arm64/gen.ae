@@ -4,7 +4,7 @@
   LLVM-exception) read by Arbace's TableGen (arbace.tablegen), then what the encoder needs of them as data:
   - each instruction the assembler can match (Namespace AArch64, not a pseudo, not codegen-only, an AsmString): its AsmString
     (every variant), its operands (OutOperandList, InOperandList), its ties (Constraints), its required predicates and its
-    encoding, the `Inst` field's fixed bits (mask, value) and the runs of bits each operand's field sets (CodeEmitterGen's
+    encoding (and :movprfx, the destructive type and element size its TSFlags hold, when one is not 0), the `Inst` field's fixed bits (mask, value) and the runs of bits each operand's field sets (CodeEmitterGen's
     reading of `let Inst{4-0} = Rd;`: a field of the record that is an unset bits<n> is the operand of that name);
   - each InstAlias: its AsmString, the instruction and operands it stands for, its predicates and emit priority;
   - the operand types the instructions name (register classes, RegisterOperands, Operands: their parser match class, encoder,
@@ -183,6 +183,11 @@
     (vec (for [[_ n fs] (re-seq #"\{\{\"([^\"]+)\"\},\s*\{([^}]*)\}\}" body)]
            [n (vec (map second (re-seq #"AArch64::(\w+)" fs)))]))))
 
+(defn- movprfx-flags
+  "[DESTRUCTIVE-TYPE ELEMENT-SIZE] of an instruction (TSFlags{6-3} and {2-0}), 0 where the record has none."
+  [r]
+  (vec (for [n ["DestructiveInstType" "ElementSize"]] (let [v (f r n)] (long (or (when (tg/rec? v) (fint v "Value")) 0))))))
+
 (defn generate
   "The text of asm/arm64/table.edn from the llvm tree `llvm`."
   ^String [^String llvm]
@@ -193,6 +198,9 @@
     (tg/with-world w
       (binding [*sets* (HashMap.)]
         (let [recs (tg/records)
+              ;; an operand's class without a name is numbered when it is first read: in the order of the definitions, as LLVM numbers
+              ;; it, for AsmMatcherEmitter orders its rows by these names
+              _ (doseq [r recs :when (tg/field? r "ParserMatchClass")] (f r "ParserMatchClass"))
               insn? (fn [r] (and (tg/subclass? r "Instruction") (= "AArch64" (fstr r "Namespace"))
                                  (not= 1 (fint r "isPseudo")) (not= 1 (fint r "isCodeGenOnly"))
                                  (seq (fstr r "AsmString")) (tg/field? r "Inst")))
@@ -205,6 +213,8 @@
                                        :ins (dag-ops "InOperandList")
                                        :preds (mapv rn (f r "Predicates"))}
                                 (seq (fstr r "Constraints")) (assoc :constraints (fstr r "Constraints"))
+                                ;; TSFlags' DestructiveInstType and ElementSize: what a MOVPRFX before it asks
+                                (some pos? (movprfx-flags r)) (assoc :movprfx (movprfx-flags r))
                                 (seq (fstr r "DecoderNamespace")) (assoc :decoder-ns (fstr r "DecoderNamespace"))
                                 (= 1 (fint r "isAsmParserOnly")) (assoc :parser-only true)
                                 (vector? bits) (assoc :enc (encoding bits))

@@ -1,0 +1,139 @@
+(in-ns 'go.arbace.a64mdriver) (go/file "owed.go" :imports [
+    [fmt "fmt"]
+    [io "io"]
+    [maps "maps"]
+    [os "os"]
+    [slices "slices"]
+    [sort "sort"]
+    [strings "strings"]
+
+    [a64i "arbace/a64i"]
+    [a64m "arbace/a64m"]
+    [twin "arbace/twin"]])
+
+;; What the kernel owed the processors (arbace/a64i's sys_owed.go): of one run, and of two side by side.
+
+
+(go/func owed "owed tells what the kernel owed the processors (a64i.Debt), a line for each kind.\n" [^{:tag (* a64m/Machine)} m]
+  (range [k c (.-All m)]
+    (let [ks (make (slice string) 0 (len (.-Debts (.-Sys c))))]
+      (range [kind (.-Debts (.-Sys c))]
+        (set! ks (append ks kind)))
+
+      (sort/Strings ks)
+      (range [_ kind ks]
+        (let [d (aget (.-Debts (.-Sys c)) kind)]
+          (fmt/Fprintf os/Stderr "a64m: processor %d: %s: %d, first %s\n" k kind (.-N d) (.-First d)))))))
+
+
+(go/type debtor "debtor is a function that the kernel was in when it owed something of one kind: how often in each run, and the first place there.\n" (struct
+    ^{:tag string} name
+    ^{:tag (array 2 uint64)} n
+    ^{:tag (array 2 (* a64i/Spot))} spot
+    ^{:tag (array 2 string)} at))
+
+
+(go/func debtors "debtors are those of both runs, first the ones that owed another number in each, and each part in the order they came.\n" ^{:tag (slice (* debtor))} [^{:tag (array 2 (* ruler))} r ^{:tag (array 2 (* twin/Image))} im ^{:tag (array 2 (* a64i/Debt))} d]
+  (let [by (lit (map string (* debtor)))]
+    (range [k q d]
+      (when (== q nil)
+        (continue))
+
+      (range [a s (.-At q)]
+        (let [at (.Where (aget im k) (.own (aget r k) a))
+            (values name _ ok) (strings/Cut at "+0x")]
+          (when (not ok)
+            (set! name "no function of the image"))
+
+          (let [e (aget by name)]
+            (when (== e nil)
+              (set! e (addr (lit debtor :name name)))
+              (aset by name e))
+
+            (set! (aget (.-n e) k) + (.-N s))
+            (when (or (== (aget (.-spot e) k) nil) (< (.-Nth s) (.-Nth (aget (.-spot e) k))))
+              (set! (values (aget (.-spot e) k) (aget (.-at e) k)) (values s at)))))))
+
+    (let [l (make (slice (* debtor)) 0 (len by))
+        came (fn ^uint64 [^{:tag (* debtor)} e]
+            (let [n (bit-not (conv uint64 0))]
+              (range [_ s (.-spot e)]
+                (when (!= s nil)
+                  (set! n (min n (.-Nth s)))))
+
+              n))]
+      (range [_ e by]
+        (set! l (append l e)))
+
+      (sort/Slice l (fn ^bool [^int i ^int j]
+          (let [(values a b) (values (aget l i) (aget l j))
+              (values x y) (values (!= (aget (.-n a) 0) (aget (.-n a) 1)) (!= (aget (.-n b) 0) (aget (.-n b) 1)))]
+            (when (!= x y)
+              (return x))
+
+            (when (!= (came a) (came b))
+              (return (< (came a) (came b))))
+
+            (< (.-name a) (.-name b)))))
+
+      l)))
+
+
+(go/func owing "owing tells on w what each of two kernels owed its processors, and is false when one owed another number of a kind than the other. The same number in other functions is told alone, as one compiler puts a function into its caller\nand another doesn't. Where a run was ended by the limit, or gave up, the numbers are of runs of another length, and told alone too.\n" ^bool [^io/Writer w ^{:tag (array 2 (* ruler))} r ^{:tag (array 2 (* twin/Image))} im ^uint64 limit ^bool gaveUp ^int first]
+  (when (or (== (aget r 0) nil) (== (aget r 1) nil))
+    (return true))
+
+  (let [cut gaveUp
+      ^{:tag (array 2 uint64)} sum (zero (array 2 uint64))
+      differ 0]
+    (range [_ q r]
+      (when (>= (.-Steps (.-c q)) limit)
+        (set! cut true)))
+
+    (range [k (.-All (.-m (aget r 0)))]
+      (let [^{:tag (array 2 (map string (* a64i/Debt)))} of (lit (array 2 (map string (* a64i/Debt))) (.-Debts (.-Sys (aget (.-All (.-m (aget r 0))) k))) (.-Debts (.-Sys (aget (.-All (.-m (aget r 1))) k))))
+          kinds (lit (map string bool))
+          who ""]
+        (when (> (len (.-All (.-m (aget r 0)))) 1)
+          (set! who (fmt/Sprintf "processor %d: " k)))
+
+        (range [_ ds of]
+          (range [kind ds]
+            (aset kinds kind true)))
+
+        (range [_ kind (^{:inst [string]} slices/Sorted (^{:inst [(map string bool) string bool]} maps/Keys kinds))]
+          (let [d (lit (array 2 (* a64i/Debt)) (aget (aget of 0) kind) (aget (aget of 1) kind))
+              ^{:tag (array 2 uint64)} n (zero (array 2 uint64))
+              l (debtors r im d)
+              what "by both"]
+            (range [i q d]
+              (when (!= q nil)
+                (aset n i (.-N q))
+                (set! (aget sum i) + (.-N q))))
+
+            (switch
+              (case [(and (!= (aget n 0) (aget n 1)) cut)]
+                (set! what "not judged as a run didn't come to its end"))
+              (case [(!= (aget n 0) (aget n 1))]
+                (inc! differ)
+                (set! what (fmt/Sprintf "difference %d" differ)))
+              (case [(!= (aget (.-n (aget l 0)) 0) (aget (.-n (aget l 0)) 1))]
+                (set! what "by both, but not in the same functions")))
+
+            (fmt/Fprintf w "owed to the processor, %s: %s%s: %d and %d times\n" what who kind (aget n 0) (aget n 1))
+            (range [i e l]
+              (when (>= i first)
+                (fmt/Fprintf w "  and in %d more functions\n" (- (len l) i))
+                (break))
+
+              (let [(values a b) (values "none" "none")]
+                (when (!= (aget (.-spot e) 0) nil)
+                  (set! a (fmt/Sprintf "%s: %s" (aget (.-at e) 0) (.-First (aget (.-spot e) 0)))))
+
+                (when (!= (aget (.-spot e) 1) nil)
+                  (set! b (fmt/Sprintf "%s: %s" (aget (.-at e) 1) (.-First (aget (.-spot e) 1)))))
+
+                (fmt/Fprintf w "  %s: %d and %d times; %s in the first; %s in the second\n" (.-name e) (aget (.-n e) 0) (aget (.-n e) 1) a b)))))))
+
+    (fmt/Fprintf w "owed to the processor: %d and %d times, %d differences\n" (aget sum 0) (aget sum 1) differ)
+    (== differ 0)))

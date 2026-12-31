@@ -1,0 +1,468 @@
+(in-ns 'go.arbace.twin) (go/file "order.go" :imports [
+    [elf "debug/elf"]
+    [fmt "fmt"]
+    [io "io"]
+    [maps "maps"]
+    [slices "slices"]
+    [strconv "strconv"]
+    [strings "strings"]])
+
+;; Which store comes before which nobody sees in what a call leaves, but a device, another processor and the processor itself can: what is written elsewhere than to the memory, a fence, a lock and
+;; what an instruction does to the processor itself are points that the stores of the two runs are held at. Each point has the sum of all that the memory changed by until then: of each byte
+;; outside the stacks, by how much its value grew, times a number made of its place's name; a word of eight that is an address counts by the name of what it leads to. A sum so made of steps depends on nothing but how the words stood at the start and stand
+;; now: whatever was stored in between, how often and in which order. So a store that one run makes before a point and the other behind it makes the two memories unlike at the point, and a few
+;; points on they are alike again. That is a difference of the runs, when in one of the stretches between not the same words had changed; when they had, another value stood in one of them for
+;; a while, and that is counted (P=3, P=1, a point, P=2 against P=3, a point, P=1, P=2 is only counted, therefore). One that stays, a word that holds something else in each image, is counted,
+;; too; what a call left is the judge's.
+
+(go/const ^{:doc "A store that is moved over more than so many points is only counted.\n"} span 8)
+(go/const ^{:val 4194304 :doc "The words that changed are kept by name as far as so many, for the telling.\n"} manyMoves (<< 1 22))
+
+
+(go/type fresh "fresh is a word that was stored to since the last point.\n" (struct ^uint64 at ^uint64 was))
+
+(go/type move "move is a word that had changed at a point.\n" (struct ^uint64 at ^uint64 now ^uint64 was))
+
+
+(go/method touch "touch notes the word that a store at a goes to, o in the memory and own in the image, before the store.\n" [^{:tag (* keep)} k ^uint64 o ^uint64 a ^uint64 own]
+  (when (.stacked k a)
+    (return))
+
+  (when (== (.-fresh k) nil)
+    (set! (.-fresh k) (lit (map uint64 fresh))))
+
+  (when [(values _ ok) (aget (.-fresh k) (>> o 3))] (not ok)
+    (aset (.-fresh k) (>> o 3) (lit fresh (bit-and-not own 7) (.word k (bit-and-not o 7))))))
+
+
+(go/method window "window is the image's own address of a place, o in the memory, that a store reaches by another one, a. A kernel writes its code through a page that it leads there for a moment,\nand that leads elsewhere at the next point already; so it is asked at the store.\n" ^uint64 [^{:tag (* keep)} k ^Machine m ^{:tag (* symbols)} y ^uint64 o ^uint64 a]
+  (when (and (>= a (.-from y)) (< a (.-to y)))
+    (return a))
+
+  (let [in (fn [^uint64 v] :results [^uint64 at ^bool ok]
+        (let [b (.Page m v 1)]
+          (return (conv uint64 (- (cap (.Memory m)) (cap b))) (== (len b) 1))))]
+    (when (not (.-housed k))
+      (set! (values (.-home k) (.-housed k)) (in (.-from y))))
+
+    (when (or (not (.-housed k)) (< o (.-home k)) (>= (- o (.-home k)) (- (.-to y) (.-from y))))
+      (return a))
+
+    (let [own (+ (.-from y) (- o (.-home k)))]
+      (when [(values at ok) (in own)] (and ok (== at o))
+        (return own))
+
+      a)))
+
+
+(go/method word "word is one of the memory without the stores of the instruction at hand.\n" ^uint64 [^{:tag (* keep)} k ^uint64 o]
+  (let [^uint64 v (zero uint64)]
+    (range [i c (subslice (.-shadow k) o (+ o 8))]
+      (set! v bit-or (<< (conv uint64 c) (* 8 i))))
+
+    v))
+
+
+(go/func mixed "mixed is a number of a name, or of a number.\n" ^uint64 [^string s ^uint64 v]
+  (let [h (bit-xor v 0xcbf29ce484222325)]
+    (for [i 0] (< i (len s)) (inc! i)
+      (set! h (* (bit-xor h (conv uint64 (aget s i))) 0x100000001b3)))
+
+    (set! h (* (bit-xor h (>> h 30)) 0xbf58476d1ce4e5b9))
+    (set! h (* (bit-xor h (>> h 27)) 0x94d049bb133111eb))
+    (bit-xor h (>> h 31))))
+
+
+(go/method known "known names an address of the image, or of a processor's variable, as both images do; ok is false when it has no name that both know, in the image's code, and in a variable that one image alone has.\n" [^{:tag (* keep)} k ^Machine m ^{:tag (* symbols)} y ^uint64 v] :results [^string s ^bool ok]
+  (let [(values a via) (.near k m y v)]
+    (when (or (< a (.-from y)) (>= a (.-to y)))
+      (return "" true))
+
+    (set! s (.lies y a))
+    (when (or (== s "") (numbered s))
+      (return "the image" false))
+
+    (when [(values name _ _) (strings/Cut s "+0x")] (aget (.-lone y) name)
+      (return "the image" false))
+
+    (when (>= via 2)
+      (set! s (fmt/Sprintf "%s of processor %d" s (- via 2))))
+
+    (when [i (.section y a)] (and (>= i 0) (!= (bit-and ^{:go/via [SectionHeader]} (.-Flags (aget (.-secs y) i)) elf/SHF_EXECINSTR) 0))
+      (return s false))
+
+    (return s true)))
+
+
+(go/type spotted "spotted is a byte's place as two numbers: of its name with the distance, and of the eight bytes from the name on that it is among. 0: it isn't held.\n" (struct ^uint64 byte ^uint64 part))
+
+
+(go/method spot "spot is a byte's place, by its name: a variable of four bytes can lie in the first half of its word in one image and in the other half in the other.\n" ^spotted [^{:tag (* keep)} k ^Machine m ^{:tag (* symbols)} y ^uint64 a]
+  (when [(values h ok) (aget (.-spots k) a)] ok
+    (return h))
+
+  (let [(values s ok) (.known k m y a)
+        h (lit spotted)]
+    (when (and ok (== s ""))
+      (return (lit spotted (bit-or (mixed "" a) 1) (bit-or (mixed "part" (>> a 3)) 1))))
+
+    (when ok
+      (let [(values name far _) (strings/Cut s "+0x")
+            (values of cpu _) (strings/Cut far " ")
+            (values n _) (strconv/ParseUint of 16 64)]
+        (set! h (lit spotted (bit-or (mixed s 0) 1) (bit-or (mixed (+ name " " cpu) (>> n 3)) 1)))))
+
+    (when (== (.-spots k) nil)
+      (set! (.-spots k) (lit (map uint64 spotted))))
+
+    (aset (.-spots k) a h)
+    h))
+
+
+(go/method means "means is what a whole word is, an address of the image by its name, one of a stack as a stack; 0 for any other, which goes by its bytes.\n" ^uint64 [^{:tag (* keep)} k ^Machine m ^{:tag (* symbols)} y ^uint64 v]
+  (when (< v 4096)
+    (return 0))
+
+  (when (.stacked k v)
+    (return (bit-or (mixed "a stack" 0) 1)))
+
+  (when [(values s _) (.known k m y v)] (!= s "")
+    (return (bit-or (mixed s 0) 1)))
+
+  0)
+
+
+(go/func bytewise "bytewise adds up a word's bytes, each times its place's number.\n" ^uint64 [^{:tag (array 8 uint64)} at ^uint64 v]
+  (let [^{:tag uint64} t (zero uint64)]
+    (range [i h at]
+      (set! t + (* h (bit-and (>> v (* 8 i)) 0xff))))
+
+    t))
+
+
+(go/method part "part puts one into the set of a stretch, once.\n" [^{:tag (* keep)} k ^{:tag (* uint64)} places ^uint64 h]
+  (when (not (aget (.-parts k) h))
+    (aset (.-parts k) h true)
+    (set! @places bit-xor h)))
+
+
+(go/method point "point is what the memory changed by until now, before the stores of the instruction at hand; and which places since the last point, a number of their set.\n" [^{:tag (* keep)} k ^Machine m ^{:tag (* run)} r] :results [^uint64 sum ^uint64 places]
+  (if (== (.-parts k) nil)
+    (set! (.-parts k) (lit (map uint64 bool)))
+    (clear (.-parts k)))
+
+  (range [o f (.-fresh k)]
+    (let [now (.word k (<< o 3))]
+      (when (or (== now (.-was f)) (aget (.-regs k) (.-at f)) (.stacked k (.-at f))) ; the registers that the switch from one task to another keeps; what is a stack by now
+        (continue))
+
+      (let [^{:tag (array 8 uint64)} at (zero (array 8 uint64))
+          ^{:tag (array 8 uint64)} of (zero (array 8 uint64))
+          (values p q) (values (.means k m (.-y r) now) (.means k m (.-y r) (.-was f)))]
+        (range [i at]
+          (let [h (.spot k m (.-y r) (+ (.-at f) (conv uint64 i)))]
+            (set! (values (aget at i) (aget of i)) (values (.-byte h) (.-part h)))))
+
+        (when (== at (lit (array 8 uint64)))
+          (continue))
+
+        (if (== (bit-or p q) 0)
+          (range [i h of]
+            (when (and (!= h 0) (!= (bit-and (>> (bit-xor now (.-was f)) (* 8 i)) 0xff) 0))
+              (.part k (addr places) h)))
+
+          (.part k (addr places) (aget of 0)))
+
+        (if (!= p 0)
+          (set! p * (aget at 0))
+          (set! p (bytewise at now)))
+
+        (if (!= q 0)
+          (set! q * (aget at 0))
+          (set! q (bytewise at (.-was f))))
+
+        (set! (.-sum k) + (- p q))
+        (when (< (len (.-moves r)) manyMoves)
+          (if (== (bit-and (bit-xor now (.-was f)) 0xffffffff) 0) ; the word's other half
+            (set! (.-moves r) (append (.-moves r) (lit move (+ (.-at f) 4) (>> now 32) (>> (.-was f) 32))))
+            (set! (.-moves r) (append (.-moves r) (lit move (.-at f) now (.-was f)))))))))
+
+  (clear (.-fresh k))
+  (return (.-sum k) places))
+
+
+(go/func points "points is a run's writes elsewhere, fences and locks, but for those in calls that were passed over.\n" ^{:tag (slice int32)} [^{:tag (* run)} r ^{:tag (slice skip)} skips]
+  (let [^{:tag (slice int32)} l (zero (slice int32))
+        g (walking skips)]
+    (range [i (.-outs r)]
+      (when (not (.over g (.-ev (aget (.-outs r) i))))
+        (set! l (append l (conv int32 i)))))
+
+    l))
+
+
+(go/func ordered "ordered holds the order of the two runs' points and of the stores between them; false when they differ. alone: the points themselves are the same,\nso that one at another place among them is told here.\n" ^bool [^io/Writer w ^{:tag (* names)} n ^{:tag (array 2 (* run))} r ^{:tag (array 2 Writer)} m ^int first ^{:tag (array 2 (slice skip))} skips ^bool alone]
+  (let [(values ra rb) (values (aget r 0) (aget r 1))
+      (values a b) (values (points ra (aget skips 0)) (points rb (aget skips 1)))
+      place (fn ^bool [^int i ^int j]
+        (let [(values p q) (values (aget (.-outs ra) (aget a i)) (aget (.-outs rb) (aget b j)))]
+          (and (== ^{:go/via [Wrote]} (.-Kind p) ^{:go/via [Wrote]} (.-Kind q)) (== ^{:go/via [Wrote]} (.-At p) ^{:go/via [Wrote]} (.-At q)) (or (< ^{:go/via [Wrote]} (.-Kind p) ToControl) (likewise (.-y ra) (aget m 0) p (.-y rb) (aget m 1) q)))))
+      say (fn ^string [^int k ^int i]
+        (let [q (aget (.-outs (aget r k)) i)
+            of ""]
+          (when (and (== ^{:go/via [Wrote]} (.-Kind q) ToControl) (!= ^{:go/via [Wrote]} (.-Value q) 0))
+            (set! of (+ " of " (.thing (aget r k) ^{:go/via [Wrote]} (.-Value q)))))
+
+          (fmt/Sprintf "%s%s (instruction %d, at %s)" (.Place (aget m k) (.-Wrote q)) of (.-step q) (.where (.-y (aget r k)) (.-at q)))))
+      ^{:tag (slice (array 2 int))} pairs (zero (slice (array 2 int)))
+      (values i j apart) (values 0 0 0)
+      row (fn [^string s] ; outsides has told of what one alone has, and what it has at its end
+        (when alone
+          (inc! apart)
+          (when (<= apart first)
+            (fmt/Fprintf w "the order of what is written, difference %d: %s\n" apart s))))
+      tell (fn [^string s]
+        (when [(inc! apart)] (<= apart first)
+          (fmt/Fprintf w "the order of what is written, difference %d: %s\n" apart s)))]
+    (when (and (== (len a) 0) (== (len b) 0))
+      (return true))
+
+    (label :walk
+      (while (and (< i (len a)) (< j (len b)))
+        (when (place i j)
+          (set! pairs (append pairs (lit (array 2 int) (conv int (aget a i)) (conv int (aget b j)))))
+          (inc! i)
+          (inc! j)
+          (continue))
+
+        (for [d 1] (<= d far) (inc! d)
+          (for [x 0] (<= x d) (inc! x)
+            (let [(values p q) (values (+ i x) (+ j (- d x)))
+                same (and (<= p (len a)) (<= q (len b)))]
+              (for [k 0] (and same (< k alike) (< (+ p k) (len a)) (< (+ q k) (len b))) (inc! k)
+                (set! same (place (+ p k) (+ q k))))
+
+              (when (and same (or (< p (len a)) (== q (len b))) (or (< q (len b)) (== p (len a))))
+                (for [] (< i p) (inc! i)
+                  (row (+ "here in the first alone, " (say 0 (conv int (aget a i))))))
+
+                (for [] (< j q) (inc! j)
+                  (row (+ "here in the second alone, " (say 1 (conv int (aget b j))))))
+
+                (continue :walk)))))
+
+        (row (fmt/Sprintf "and not together again: %s in the first; %s in the second" (say 0 (conv int (aget a i))) (say 1 (conv int (aget b j)))))
+        (set! (values i j) (values (len a) (len b)))))
+
+    ;; of each stretch from one point held together to the next: how much more the first's memory changed by, and whether the same words did
+    (let [^{:tag (slice uint64)} unlike (zero (slice uint64))
+        ^{:tag (slice bool)} others (zero (slice bool))
+        (values moved last) (values 0 (conv uint64 0))
+        (values stay while alike) (values (lit (map string int)) (lit (map string int)) (lit (map string int)))
+        ^{:tag (slice string)} stood (zero (slice string)) ; the first of stay
+        (values kinds begins) (values (lit (map string int)) (lit (map string string))) ; and all of it by the variables, with where each began
+        in (fn ^string [^int p] ; the function
+          (let [(values f _ _) (strings/Cut (.where (.-y ra) (.-at (aget (.-outs ra) (aget (aget pairs p) 0)))) "+0x")]
+            f))]
+      (range [p g pairs]
+        (let [(values from places) (values (lit (array 2 int) -1 -1) (lit (array 2 uint64)))
+              now (- (.-sum (aget (.-outs ra) (aget g 0))) (.-sum (aget (.-outs rb) (aget g 1))))]
+          (when (> p 0)
+            (set! from (aget pairs (- p 1))))
+
+          (range [k x r]
+            (for [i (+ (aget from k) 1)] (<= i (aget g k)) (inc! i)
+              (set! (aget places k) bit-xor (.-places (aget (.-outs x) i)))))
+
+          (set! unlike (append unlike (- now last)))
+          (set! others (append others (!= (aget places 0) (aget places 1))))
+          (set! last now)))
+
+      (for [p 0] (< p (len pairs)) (inc! p)
+        (when (== (aget unlike p) 0)
+          (when (aget others p)
+            (inc! (aget alike (in p))))
+
+          (continue))
+
+        (let [(values sum back run other) (values (aget unlike p) 0 false (aget others p))]
+          (for [q 1] (and (<= q span) (< (+ p q) (len pairs)) (== back 0)) (inc! q)
+            (set! sum + (aget unlike (+ p q)))
+            (cond (== sum 0) (do
+                (set! (values back run) (values q true))
+                (for [i 1] (<= i q) (inc! i)
+                  (set! other (or other (aget others (+ p i))))))
+              (== (+ (aget unlike p) (aget unlike (+ p q))) 0) (do ; something else between, that stays
+                (set! back q)
+                (set! other (or other (aget others (+ p q)))))))
+
+          (when (== back 0)
+            (inc! (aget stay (in p)))
+            (let [(values what names) (unlikeness r m pairs p first)]
+              (when (== (aget kinds names) 0)
+                (aset begins names (say 0 (aget (aget pairs p) 0))))
+
+              (inc! (aget kinds names))
+              (when (< (len stood) 400)
+                (set! stood (append stood (fmt/Sprintf "%s: %s" (say 0 (aget (aget pairs p) 0)) what)))))
+
+            (continue))
+
+          (if other
+            (do
+              (inc! moved)
+              (tell (fmt/Sprintf "a store on the other side of a point, %d of them on the way: %s in the first, %s in the second: %s" back (say 0 (aget (aget pairs p) 0)) (say 1 (aget (aget pairs p) 1)) (across r (aget pairs p)))))
+            (inc! (aget while (in p))))
+
+          (if run
+            (set! p + back)
+            (aset unlike (+ p back) 0))))
+
+      (fmt/Fprintf w "the order of what is written: %d points held together, %d stores moved over one, %d differences%s\n" (len pairs) moved apart (early r))
+      (when (> (len while) 0)
+        (fmt/Fprintf w "not judged: %d times another value stood in the same words for a while, before a point in %s\n" (total while) (most while 20)))
+
+      (when (> (len alike) 0)
+        (fmt/Fprintf w "not judged: %d times not the same places had changed before a point and the memories were alike all the same, as where one address of a stack, or of a thing without a name, came for another, in %s\n" (total alike) (most alike 20)))
+
+      (when (> (len stay) 0)
+        (fmt/Fprintf w "not judged: %d times the memories became unlike before a point and did not become alike again within %d, in %s\n" (total stay) span (most stay 20))
+        (range [_ s (^{:inst [string]} slices/Sorted (^{:inst [(map string int) string int]} maps/Keys kinds))]
+          (fmt/Fprintf w "  unlike in %s: %d times, the first before %s\n" s (aget kinds s) (aget begins s)))
+
+        (range [_ s stood]
+          (fmt/Fprintf w "  unlike from there on: %s\n" s))))
+
+    (== apart 0)))
+
+
+(go/method thing "thing names an address for the telling.\n" ^string [^{:tag (* run)} r ^uint64 a]
+  (when [s (.lies (.-y r) a)] (!= s "")
+    (return s))
+
+  (fmt/Sprintf "%#x" a))
+
+
+(go/func unlikeness "unlikeness names what the digests of the two runs had unlike in the words that changed from the point before pair p to it, as the digest sees them: each place with the two values; and the variables alone; no more than first words of each run.\n" [^{:tag (array 2 (* run))} r ^{:tag (array 2 Writer)} m ^{:tag (slice (array 2 int))} pairs ^int p ^int first] :results [^string what ^string names]
+  (let [^{:tag (array 2 (map string string))} l (zero (array 2 (map string string)))
+      ^{:tag (array 2 (map string string))} words (zero (array 2 (map string string))) ; of each byte's place, the word it is in
+      ^{:tag (array 2 (map string bool))} t (zero (array 2 (map string bool)))
+      of (lit (map string bool))]
+    (range [k g r]
+      (set! (values (aget l k) (aget words k) (aget t k)) (values (lit (map string string)) (lit (map string string)) (lit (map string bool))))
+      (let [(values mm ok) (assert Machine (aget m k))
+            to (aget (.-outs g) (aget (aget pairs p) k))
+            from (conv int32 0)
+            each (lit (map uint64 move))] ; once, with what it was at first and is at last
+        (when (not ok)
+          (return "" ""))
+
+        (when (> p 0)
+          (set! from (.-to (aget (.-outs g) (aget (aget pairs (- p 1)) k)))))
+
+        (range [_ x (subslice (.-moves g) from (.-to to))]
+          (when [(values b ok) (aget each (.-at x))] ok
+            (set! (.-was x) (.-was b)))
+
+          (aset each (.-at x) x))
+
+        (let [mean (fn ^string [^uint64 v]
+                (when (< v 4096)
+                  (return ""))
+
+                (when (.stacked (.-mind g) v)
+                  (return "a stack"))
+
+                (let [(values s _) (.known (.-mind g) mm (.-y g) v)]
+                  s))]
+          (range [_ place (^{:inst [uint64]} slices/Sorted (^{:inst [(map uint64 move) uint64 move]} maps/Keys each))] ; several variables can have one name
+            (let [x (aget each place)]
+            (when (== (.-now x) (.-was x))
+              (continue))
+
+            (let [(values whole old) (values (mean (.-now x)) (mean (.-was x)))]
+              (when (and (!= whole "") (== whole old)) ; the digest has the two as one
+                (continue))
+
+              (for [i (conv uint64 0)] (< i 8) (inc! i)
+                (let [(values s ok) (.known (.-mind g) mm (.-y g) (+ (.-at x) i))]
+                  (when (or (not ok) (and (== whole "") (== old "") (== (bit-and (>> (bit-xor (.-now x) (.-was x)) (* 8 i)) 0xff) 0))) ; not held, or not changed
+                    (continue))
+
+                  (when (== s "")
+                    (set! s (fmt/Sprintf "%#x" (+ (.-at x) i))))
+
+                  (let [before (fmt/Sprintf "%02x" (bit-and (>> (.-was x) (* 8 i)) 0xff))
+                        after (fmt/Sprintf "%02x" (bit-and (>> (.-now x) (* 8 i)) 0xff))]
+                    (when (!= old "")
+                      (set! before old))
+
+                    (when (!= whole "")
+                      (set! after whole))
+
+                    (aset (aget l k) s (+ before "->" after)))
+
+                  (let [(values name _) (.known (.-mind g) mm (.-y g) (.-at x))
+                        (values before after) (values (fmt/Sprintf "%#x" (.-was x)) (fmt/Sprintf "%#x" (.-now x)))]
+                    (when (== name "")
+                      (set! name (fmt/Sprintf "%#x" (.-at x))))
+
+                    (when (!= old "")
+                      (set! before (+ before " (" old ")")))
+
+                    (when (!= whole "")
+                      (set! after (+ after " (" whole ")")))
+
+                    (aset (aget words k) s (+ name ": " before " -> " after)))))))))))
+
+    (range [k _ r]
+      (range [s v (aget l k)]
+        (let [(values o ok) (aget (aget l (- 1 k)) s)]
+          (when (and ok (== o v))
+            (continue))
+
+          (range [n _ r]
+            (when [(values x ok) (aget (aget words n) s)] ok
+              (aset (aget t n) x true)))
+
+          (let [(values name _ _) (strings/Cut s "+0x")]
+            (when (strings/HasPrefix name "0x")
+              (cond (< (len name) 18) (set! name "a place in a program's half")
+                (strings/HasPrefix name "0xffff888") (set! name "the kernel's memory")
+                true (set! name "elsewhere")))
+
+            (aset of name true)))))
+
+    (when (== (len of) 0)
+      (return "nothing that the last words of the stretch show" "nothing at that point"))
+
+    (let [^{:tag (array 2 string)} say (zero (array 2 string))
+          b (^{:inst [string]} slices/Sorted (^{:inst [(map string bool) string bool]} maps/Keys of))]
+      (range [k x t]
+        (let [a (^{:inst [string]} slices/Sorted (^{:inst [(map string bool) string bool]} maps/Keys x))]
+          (aset say k (strings/Join (subslice a _ (min first (len a))) "; "))
+          (when (> (len a) first)
+            (set! (aget say k) + (fmt/Sprintf "; and %d more" (- (len a) first))))))
+
+      (return (fmt/Sprintf "in the first %s | in the second %s" (aget say 0) (aget say 1)) (strings/Join (subslice b _ (min 12 (len b))) ", ")))))
+
+
+(go/func across "across names the words that one run alone had changed when it came to a point.\n" ^string [^{:tag (array 2 (* run))} r ^{:tag (array 2 int)} at]
+  (let [^{:tag (array 2 (map string bool))} l (zero (array 2 (map string bool)))
+      ^{:tag (slice string)} t (zero (slice string))]
+    (range [k g r]
+      (aset l k (lit (map string bool)))
+      (let [q (aget (.-outs g) (aget at k))]
+        (range [_ x (subslice (.-moves g) (.-from q) (.-to q))]
+          (aset (aget l k) (fmt/Sprintf "%s = %s" (.thing g (.-at x)) (.thing g (.-now x))) true))))
+
+    (range [k s (lit (slice string) "first" "second")]
+      (range [x (aget l k)]
+        (when (not (aget (aget l (- 1 k)) x))
+          (set! t (append t (fmt/Sprintf "%s before it in the %s alone" x s))))))
+
+    (^{:inst [(slice string) string]} slices/Sort t)
+    (when (== (len t) 0)
+      (return "its words are the same by name"))
+
+    (strings/Join (subslice t _ (min 8 (len t))) "; ")))

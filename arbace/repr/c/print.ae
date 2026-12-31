@@ -18,6 +18,11 @@
 
 (defn- fail [^String msg x] (throw (ex-info (str "print: " msg ": " (pr-str x)) {:c/print true})))
 
+(defn- refuse
+  "A form C's reader gives and no text of this printer says: refused by name (:c/refused; the core's judge counts it so, c-reds-1230),
+  where `fail` is for a form that is none of the reader's."
+  [^String msg x] (throw (ex-info (str "print: " msg ": " (pr-str x)) {:c/print true :c/refused true})))
+
 ;; ---------------------------------------------------------------------------------------------
 ;; Literals (§8)
 
@@ -286,7 +291,7 @@
     (cond
       (or (nil? want) (= want (place-choice as #(if (< (long %) n) 0 1)))) [(lead-attrs m) nil]
       (and typedef? (seq before) (= want (place-choice as #(cond (>= (long %) n) 2 (late %) 1 :else 0)))) [before after]
-      :else (fail "attributes in several places among the specifiers (:c/place), whose `aligned` the print would change" as))))
+      :else (refuse "attributes in several places among the specifiers (:c/place), whose `aligned` the print would change" as))))
 
 (defn- signed-str
   "The specifiers `s` of a member or a typedef whose own say `signed` (:c/signed, the converter's under -funsigned-bitfields, where a plain int bit-field is
@@ -297,7 +302,7 @@
     (re-find #"(^|\s)signed(\s|$)" s) s
     (re-find #"(^|\s)(char|short|int|long|__int128|_BitInt\(.*\))$" s) (str "signed " s)
     (re-find #"(^|\s)[A-Za-z_$][\w$]*$" s) s
-    :else (fail "a declaration written signed (:c/signed), whose type the print does not write so" s)))
+    :else (refuse "a declaration written signed (:c/signed), whose type the print does not write so" s)))
 
 (defn- type-attrs-str ^String [m] (when (seq (:c/type-attrs m)) (attrs-str (:c/type-attrs m))))
 
@@ -449,7 +454,9 @@
                                    (str/join ", " (map (fn [f] (second (member-str f bs))) fs)) ";"))
                             ;; an anonymous member, also a qualified one (`const struct { ... };`, the kernel's struct vm_fault:
                             ;; kernel-demo K1; it was printed as a member named by its member list)
-                            (and (seq? m) ('#{struct union enum} (first (loop [t m] (if (and (seq? t) (quals (first t))) (recur (second t)) t)))))
+                            ;; and any other type alone (`int;`, `const long;`, a typedef's name), which declares nothing (c-reds-1230: its
+                            ;; print took the type for a member's name and threw)
+                            (not (or (contains? (meta m) :tag) (and (seq? m) (= 'c/bits (first m)))))
                             (let [mm (meta m)] (str (join-sp (decl-head (:c/spec mm)) (type-name (vary-meta m dissoc :c/spec :c/after-attrs)) (type-attrs-str (:c/spec mm)) (attrs-str (:c/after-attrs mm))) ";"))
                             :else
                             (let [mm (meta m) [s d] (member-str m nil)] (str (join-sp (decl-head mm) s (type-attrs-str mm) d) ";")))
@@ -562,11 +569,14 @@
         (recur (inc j) (.append b ^String (seg j (ds j)))))
       (str b))))
 
-(defn- designation-str [d]
+(defn- designation-str
+  "The designator d, the Jth of an (at ...) form of the metadata xm (whose :c/amacro names an index a macro made: userland-1230, printed as its
+  number before)."
+  [d xm j]
   (cond
     (keyword? d) (str "." (name d))
     (vector? d) (str "[" (expr-str (first d) 15 (meta d) 0) " ... " (expr-str (second d) 15 (meta d) 1) "]")
-    :else (str "[" (expr-str d 16 nil nil) "]")))
+    :else (str "[" (expr-str d 16 xm (inc (long j))) "]")))
 
 (defn init-str
   "An initializer list's elements, as (init ...) and compound-lit hold them: the text inside its braces (the directives among
@@ -582,7 +592,7 @@
             (let [xm (meta x) dm (:c/dmacro xm) ds (vec (rest x))]
               (unprintable! x xm)
               ;; c-print-macros-1225: designators I to J an invocation's expansion made (:c/dmacro {I [J TEXT]}): `.TEXT`
-              (recur (+ i 2) (conj out [:el (str (path-str ds dm (fn [_ d] (designation-str d)) (fn [_ text] (str "." text)))
+              (recur (+ i 2) (conj out [:el (str (path-str ds dm (fn [j d] (designation-str d xm j)) (fn [_ text] (str "." text)))
                                                  " = " (expr-str (els (inc i)) 15 pm (+ off i 1)))])))
             (and (seq? x) (= (first x) 'c/embed)) (fail "#embed in an initializer" x)
             (list-directive? x) (recur (inc i) (conj out [:dir x]))
@@ -902,7 +912,7 @@
               (let [x (second f) m (meta x) hid (if (:c/grouped m) hid #{})
                     t (case (first f) c/typedef (nth f 2 nil) c/declare (or (:tag m) (:tag (meta (nth f 2 nil)))) (:tag m))]
                 (when-let [n (and (seq hid) (some hid (spec-names t)))]
-                  (fail (str "a declarator after one of the same declaration that hides the name " n " in their type (:c/grouped)") f))
+                  (refuse (str "a declarator after one of the same declaration that hides the name " n " in their type (:c/grouped)") f))
                 (conj hid (name (if (seq? x) (second x) x))))))
           #{} fs)
   fs)
@@ -1062,7 +1072,7 @@
   each top-level form's :c/text), the original byte for byte; a form without its text (written or
   changed by hand) printed as :lines prints it."
   ^String [file-form forms]
-  (let [b (StringBuilder. ^String (or (:c/head (meta file-form)) ""))]
+  (let [b (StringBuilder. (str (:c/head (meta file-form))))]
     (doseq [f forms]
       (if-let [t (:c/text (meta f))]
         (.append b ^String t)

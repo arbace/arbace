@@ -538,6 +538,7 @@
 
 (def ^:private elif-verbs #{"elif" "elifdef" "elifndef"}) ; Arbace: C23's #elifdef, #elifndef
 
+;; `line`: the line read; whether the end was; reader-speed-1230: an ArrayList that takes each token scanned, or nil
 (deftype Parser [^arbace.repr.c.lex.Scanner s ^objects line eh])
 
 (defn- p-rune
@@ -546,9 +547,10 @@
   (let [^objects l (.-line p)]
     (if (or (some? (aget l 0)) (some? (aget l 1)))
       (ch (first (aget l 0)))
-      (let [out (ArrayList.)]
+      (let [out (ArrayList.) ^ArrayList all (aget l 2)]
         (loop []
           (let [t (lex/scan (.-s p))]
+            (when all (.add all t))
             (if (= (ch t) :eof)
               (if (.isEmpty out)
                 (do (aset l 0 [t]) (aset l 1 true))
@@ -727,8 +729,9 @@
 (def ^:dynamic *read-as* "[NAME TEXT]: the file NAME read as TEXT, its places the text's (khost-1226: arbace.asm.gccas's tables)." nil)
 
 (defn- parse-file-now
-  "The groups of `name` (read from `file`), and its errors; `keep?`: kept for the units to come."
-  [^String name ^java.io.File file trigraphs? keep?]
+  "The groups of `name` (read from `file`), and its errors; `keep?`: kept for the units to come; `held` (main-tokens), when given and
+  empty: the scanner and its tokens put into it."
+  [^String name ^java.io.File file trigraphs? keep? ^objects held]
   (.add ^java.util.Set opened (let [p (.getAbsolutePath file)]
                                 (if (and sysroot (.startsWith p (str sysroot "/"))) (subs p (count sysroot)) p)))
   (let [bs (if (and *read-as* (= name (first *read-as*))) (.getBytes ^String (second *read-as*) "ISO-8859-1") (lex/read-bytes (.getPath file)))
@@ -737,7 +740,9 @@
     (or (when (and bs0 (or (= *fault* "file-by-hash") (java.util.Arrays/equals bs0 ^bytes bs))) r0)
         (let [errs (ArrayList.)
               f (lex/new-file name bs)
-              p (Parser. (lex/scanner f (fn [m] (.add errs m)) trigraphs?) (object-array 2) (fn [m] (.add errs m)))
+              p (Parser. (lex/scanner f (fn [m] (.add errs m)) trigraphs?) (object-array 3) (fn [m] (.add errs m)))
+              _ (when (and held (nil? (aget held 0)))
+                  (aset held 0 (.-s p)) (aset held 1 (ArrayList.)) (aset ^objects (.-line p) 2 (aget held 1)))
               deferred (volatile! false)
               g (binding [*deferred* deferred] (p-group p false))
               r [g (vec errs)]]
@@ -750,14 +755,25 @@
 (defn- parse-file
   "parse-file-now's result, under *stable* the one kept for the name, path and mask; a unit's main file is kept nowhere, no other unit
   has it: in file-cache each stayed for the process's life, 1.6 GB after nine units of the kernel's lib/ (file-cache-1227)."
-  [^String name ^java.io.File file mask main?]
+  [^String name ^java.io.File file mask main? held]
   (if (and *stable* (not main?))
     (let [k [name (.getPath file) mask]]
       (or (.get ^java.util.concurrent.ConcurrentHashMap stable-files k)
-          (let [r (parse-file-now name file mask true)]
+          (let [r (parse-file-now name file mask true nil)]
             (when-not (get r 2) (.put ^java.util.concurrent.ConcurrentHashMap stable-files k r)) ; (one read anew each time)
             r)))
-    (parse-file-now name file mask (or (not main?) (= *fault* "keeps-main")))))
+    (parse-file-now name file mask (or (not main?) (= *fault* "keeps-main")) (when main? held))))
+
+(defn main-tokens
+  "reader-speed-1230: the main file's preprocessing tokens as lex/tokens has them of its bytes `bs` under `mask`, taken from `held`, an
+  array of two that the configuration's :main-tokens gave the preprocessor, whose own scan of the file they are; held no longer. nil
+  when it has none or not those (lex/tokens-as): the caller scans the file."
+  [^objects held bs mask]
+  (when held
+    (let [s (aget held 0) ts (aget held 1)]
+      (aset held 0 nil) (aset held 1 nil)
+      (when (= *fault* "headers-anyway") (lex/headers-aside! s)) ; (the mutant of test/repr/c/main_tokens_test.ae)
+      (when (and s ts) (lex/tokens-as ts s bs mask)))))
 
 (def ^:dynamic *reentry*
   "Arbace (CS275 (b)): when true (ci's read, arbace.c.run), the main file entered again (#include __FILE__) is read as a file
@@ -787,12 +803,12 @@
             r (if text
                 (let [errs (ArrayList.)
                       f (lex/new-file name (.getBytes ^String text "ISO-8859-1"))
-                      p (Parser. (lex/scanner f (fn [m] (.add errs m)) mask) (object-array 2) (fn [m] (.add errs m)))]
+                      p (Parser. (lex/scanner f (fn [m] (.add errs m)) mask) (object-array 3) (fn [m] (.add errs m)))]
                   [(p-group p false) (vec errs)])
                 (let [f (resolve-file c name0)]
                   ;; (/dev/null, no regular file, is an empty header, as __has_include says and libcpp's open_file has it)
                   (when (and (or (.isFile f) (= "/dev/null" (.getPath f))) (.canRead f))
-                    (parse-file name f mask (= name0 (slot c MAIN))))))]
+                    (parse-file name f mask (= name0 (slot c MAIN)) (when-not again (:main-tokens (.-cfg c)))))))]
         (when r
           (doseq [e (r 1)] (eh c e))
           ;; leftovers-1222 row 6: a file whose executed #line numbers its lines (parse-file's third element) is parsed anew for each

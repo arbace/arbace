@@ -3654,6 +3654,29 @@ A register allocator over the same templates (P61 (b)); an entry for a function'
 kernel can call (P62 (b)), which signal handlers and threads need; `_Float128`'s routines; arm64's instructions for the start
 and the natives; then a static corpus census to order them.
 
+### 27.10 What nothing defines, what nothing reaches, and tables (nodes-missing-1230), as built
+
+**A name nothing defines.** `bin/ci nodes` left it in the node program without a word, and native-exe refused the function as a native with no template. Now:
+
+- Named by code gcc -O0 keeps, or by a table, called through or not: `bin/ci nodes` refuses, with the name, who names it and the file (doc/c/SPEC.md, the
+  rule of an unresolved function). `vfork`, which only native-exe defines, is taken (`arbace.c.runtime/executables-own`).
+- Named only by code gcc drops: told by `bin/ci nodes`, and written as a last line `; dead-only FN NAME WHO`. native-exe refuses such a program before it
+  compiles anything, with the list. `--dead-calls trap` instead makes each a body that writes `arbace: NAME, which nothing defines, is called; ...`
+  and faults (`ud2`, SIGILL): a wrong mark stops the program and never gives it a value. A result wider than a register stays refused.
+
+> **CR12-P128. A function only dead code names** (not ruled). (a) Refused, with the list (as built, the default); (b) a trap that names itself
+> (`--dead-calls trap`); (c) the dead branches folded away before the walk, a second judge of what is dead. Recommended: (b) as the default.
+
+**What nothing reaches.** The reach was taken after the whole node program had been raised, read and checked. It is taken first on the commands (`reached-commands`), and what
+it leaves out is neither raised nor checked: a fault in such a function is not seen. The build says how many. A function it left out that the operations reach
+after all is a refusal. `--pc` raises the program whole, for its rows are the whole program's operations.
+
+**Tables.** An initializer that only stores integer constants is written as bytes of the image (`table-data`); before, a table of N elements was N stores,
+compiled and run at each start. One with an address, a string, a bit-field, a double or an object of a thread's own stays code, whole.
+
+**Checked by** `bin/core-kernel native-exe-sample --missing` (`bin/lib/core/native-exe-missing`, in the whole sample too): test/core/exe/missing's
+programs, each with a planted fault.
+
 ## 28. The emission made fast (cr12-emit-1222), as built
 
 Built from ae98b476d. No template and no word changed: every image compared is the same bytes (§28.5). Times are of a shared

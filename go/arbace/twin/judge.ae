@@ -148,6 +148,7 @@
 
 (go/type made (struct
     ^{:line 135 :tag int32} n ; its number
+    ^{:tag uint64} lo ^uint64 hi ; of the stack, where that is a variable of the image
     ^{:line 136 :tag (* signature)} sig
     ^{:line 137 :tag (slice value)} args
     ^{:line 138 :tag value} ret
@@ -155,6 +156,7 @@
     ^{:line 140 :tag uint64} sp
     ^{:tag uint64} cut ; where the stack begins of a program that was cut off, when an argument leads to its registers; else 0
     ^{:tag uint64} ip ; and where in its code it was
+    ^{:tag uint64} on ^uint64 off ; the processor's switches (Stater) at its entry and when it returned
     ^{:tag (slice uint64)} hidden ; the words stored that are no cells, each by its address >> 3: a stack's frames left there what they hold
     ^{:tag (map uint64 bool)} stood ; other's: the bytes that stand for one of the other call's
     ^{:line 141 :tag int} from ; its first store in keep.stores
@@ -192,11 +194,26 @@
 
 
 
+(go/type home "home is a stack that is a variable of the image, at any address that leads to it: it goes as far as that.\n" (struct
+    ^{:tag uint64} at ^uint64 to
+    ^{:tag uint64} of ; the variable's own address
+    ^{:tag string} name))
+
+
+(go/method holds "holds tells whether a lies in the stack that the call was entered on.\n" ^bool [^{:tag (* made)} d ^uint64 a]
+  (when (!= (.-hi d) 0)
+    (return (and (>= a (.-lo d)) (< a (.-hi d)))))
+
+  (== (>> a stackBits) (>> (- (.-sp d) 1) stackBits)))
+
+
 (go/type keep "keep is the stores of the judged functions that have not returned.\n" (struct
     ^{:line 172 :tag (slice store)} stores
     ^{:line 173 :tag (slice (* made))} open ; the calls
     ^{:tag (map uint64 (slice (* shown)))} after ; of the calls that returned, by the stack, the places in the callers' frames where what they left still stands (prove)
-    ^{:line 174 :tag (map uint64 bool)} stacks ; where the stack pointer has been, by 16 KiB
+    ^{:line 174 :tag (map uint64 bool)} stacks ; where the stack pointer has been, by 16 KiB, outside homes
+    ^{:tag (slice home)} homes ; the stacks that are a variable of the image
+    ^{:tag uint64} lo ^uint64 hi ; the bounds of the variable that the stack pointer is in, 0 and 0 for another stack
     ^{:line 175 :tag (array 16 uint64)} flags ; what pushf saved last
     ^{:line 176 :tag int} nflags
     ^{:line 177 :tag (slice uint64)} cpus ; how far each processor's variables lie from the image's
@@ -211,6 +228,15 @@
     ^{:tag (map uint64 string)} calls ; and how it is called
     ^{:tag bool} away ; a call that ends now ends on another processor
     ^{:line 185 :tag bool} freed ; the image has given the memory of its start back
+    ^{:tag (map uint64 fresh)} fresh ; the words stored to since the last point, by their place in the memory (order)
+    ^{:tag uint64} sum ; and what the memory changed by until that
+    ^{:tag uint64} home ^bool housed ; where in the memory the image begins, once it is known (window)
+    ^{:tag (slice patch)} patches ; what was stored into the image's code
+    ^{:tag (map uint64 lain)} strewn ; the words of stacks stored to since the last point by code that runs on another, or beside its own (worths)
+    ^{:tag uint64} on ^uint64 top ; the stack that the code runs on (base), and how high the stack pointer has been there
+    ^{:tag (map uint64 uint64)} tops ; of each other stack
+    ^{:tag (map uint64 spotted)} spots ; of a place of the image, its numbers (spot)
+    ^{:tag (map uint64 bool)} parts ; the set of what changed since the last point
     ^{:line 186 :tag (slice byte)} shadow)) ; the machine's memory without the stores of the instruction at hand
 
 
@@ -233,7 +259,12 @@
 
 
 ^{:go/end 242} (go/method take "take adds an instruction's stores, and gives up on the calls with too many.\n" [^{:tag (* keep)} k ^Machine m ^{:tag (* run)} r ^uint64 at]
-  (let [l (.Stores m)]
+  (let [l (.Stores m)
+        held (or (!= (>> at 63) 0) (not (.abroad k m (.-y r) at)))] ; not what a program stores itself, nor the switch from one task to another (order)
+    (when [s (.-Switch (.-shape (.-y r)))] (and held (!= s "") (!= (.-from k) 0))
+      (when [i (.index (.-y r) at)] (and (>= i 0) (== (aget (.-name (.-y r)) i) s))
+        (set! held false)))
+
     (when [s (.-Switch (.-shape (.-y r)))] (and (!= s "") (!= (.-from k) 0))
       (if [i (.index (.-y r) at)] (and (>= i 0) (== (aget (.-name (.-y r)) i) s))
         (for [i 0] (< i (len l)) (set! i + 2)
@@ -249,7 +280,7 @@
           (when [b (.Page m a (conv int c))] (== (len b) (conv int c))
             (let [o (conv uint64 (- (cap (.Memory m)) (cap b)))]
               (when (> (len (.-open k)) 0)
-                (let [s (lit store :at a :size (conv uint8 c) :own (.own r at) :far (and (aget (.-stacks k) (>> a stackBits)) (!= (>> a stackBits) (>> (- (.SP m) 1) stackBits))))]
+                (let [s (lit store :at a :size (conv uint8 c) :own (.own r at) :far (and (.stacked k a) (!= (.base k a) (.base k (- (.SP m) 1)))))]
                   (when (and (== c 8) (.Saves (.-p (.-y r)) (peek m at 4)))
                     (set! (.-flags s) (.Uint64 binary/LittleEndian b))
                     (aset (.-flags k) (% (.-nflags k) (len (.-flags k))) (.-flags s))
@@ -265,6 +296,12 @@
                 (.heads k a (.Uint64 binary/LittleEndian b)))
 
               (.writes k a c)
+              (when held
+                (let [own (.window k m (.-y r) o a)]
+                  (.touch k o a own)
+                  (.aside k m o a c at)
+                  (.patched k (.-y r) own a b at (len (.-outs r)))))
+
               (copy (subslice (.-shadow k) o) b)))
 
           (set! (values a n) (values (+ a c) (- n c))))))
@@ -304,6 +341,81 @@
 
 
 
+(go/method stacked "stacked tells of a place of a stack.\n" ^bool [^{:tag (* keep)} k ^uint64 a]
+  (range [i (.-homes k)]
+    (when [h (addr (aget (.-homes k) i))] (and (>= a (.-at h)) (< a (.-to h)))
+      (return true)))
+
+  (aget (.-stacks k) (>> a stackBits)))
+
+
+(go/method base "base is one number for each stack, that of the block of 16 KiB for a place in none that is a variable's.\n" ^uint64 [^{:tag (* keep)} k ^uint64 a]
+  (range [i (.-homes k)]
+    (when [h (addr (aget (.-homes k) i))] (and (>= a (.-at h)) (< a (.-to h)))
+      (return (bit-or (.-at h) 1))))
+
+  (<< (>> a stackBits) stackBits))
+
+
+(go/method dwell "dwell finds the stack that a lies in, for a stack pointer that comes there: from where on to where it is that one, and whether that is a variable of the image. One of 16 KiB\nand aligned so needs none.\n" [^{:tag (* keep)} k ^Machine m ^{:tag (* symbols)} y ^uint64 a] :results [^uint64 lo ^uint64 hi ^bool known]
+  (range [i (.-homes k)]
+    (when [h (addr (aget (.-homes k) i))] (and (>= a (.-at h)) (< a (.-to h)))
+      (return (.-at h) (.-to h) true)))
+
+  (set! (values lo hi) (values (<< (>> a stackBits) stackBits) (<< (+ (>> a stackBits) 1) stackBits)))
+  (let [(values at via) (.near k m y a)]
+    (when (or (< at (.-from y)) (>= at (.-to y)) (and (!= via 0) (== (>> a 63) 0)) (and (.-freed k) (!= (.former y at) "")))
+      (return lo hi false))
+
+    (let [i (- (sort/Search (len (.-all y)) (fn ^bool [^int i] (> (.-at (aget (.-all y) i)) at))) 1)
+          s (.section y at)
+          far (- a at)]
+      (when (and (>= s 0) (!= (bit-and ^{:go/via [SectionHeader]} (.-Flags (aget (.-secs y) s)) elf/SHF_EXECINSTR) 0))
+        (return lo hi false))
+
+      (if [p (lit place)] (and (>= i 0) (< at (+ (.-at (aget (.-all y) i)) (.-size (aget (.-all y) i)))))
+        (do
+          (set! p (aget (.-all y) i))
+          (let [h (lit home :at (+ (.-at p) far) :to (+ (.-at p) (.-size p) far) :of (.-at p) :name (.-name p))
+                leads (fn ^bool [^uint64 b] (let [(values c _) (.near k m y b)] (== c (- b far))))]
+            (when (!= via 0) ; as far as the pages follow one another there, too
+              (for [b (bit-and-not a 4095)] (> b (.-at h)) (set! b - 4096)
+                (when (not (leads (- b 1)))
+                  (set! (.-at h) b)
+                  (break)))
+
+              (for [b (+ (bit-and-not a 4095) 4096)] (< b (.-to h)) (set! b + 4096)
+                (when (not (leads b))
+                  (set! (.-to h) b)
+                  (break))))
+
+            (when (and (== (bit-and (.-at h) (- (<< (conv uint64 1) stackBits) 1)) 0) (== (- (.-to h) (.-at h)) (<< 1 stackBits)))
+              (return (.-at h) (.-to h) false))
+
+            (set! (.-homes k) (append (.-homes k) h))
+            (return (.-at h) (.-to h) true)))
+
+        ; between two variables
+        (do
+          (when (>= i 0)
+            (set! lo (max lo (+ (.-at (aget (.-all y) i)) (.-size (aget (.-all y) i)) far))))
+
+          (when (< (+ i 1) (len (.-all y)))
+            (set! hi (min hi (+ (.-at (aget (.-all y) (+ i 1))) far))))
+
+          (return lo hi false))))))
+
+
+(go/method small "small names the stacks that are variables of the image, each with its size.\n" ^{:tag (slice string)} [^{:tag (* keep)} k]
+  (let [^{:tag (slice string)} l (zero (slice string))]
+    (range [_ h (.-homes k)]
+      (when [s (fmt/Sprintf "%s (%d bytes)" (.-name h) (- (.-to h) (.-at h)))] (not (^{:inst [(slice string) string]} slices/Contains l s))
+        (set! l (append l s))))
+
+    (^{:inst [(slice string) string]} slices/Sort l)
+    l))
+
+
 (go/method abroad "abroad tells whether an address leads to no place of the image.\n" ^bool [^{:tag (* keep)} k ^Machine m ^{:tag (* symbols)} y ^uint64 v]
   (let [(values a via) (.near k m y v)]
     (and (== via 0) (or (< a (.-from y)) (>= a (.-to y))))))
@@ -323,11 +435,11 @@
 
 
 
-^{:go/end 286} (go/method framed "framed notes the pages of a stack: a kernel can see them by another address too, where each compiler's frames lie all the same.\n" [^{:tag (* keep)} k ^Machine m ^uint64 at]
+^{:go/end 286} (go/method framed "framed notes the pages of a stack: a kernel can see them by another address too, where each compiler's frames lie all the same.\n" [^{:tag (* keep)} k ^Machine m ^uint64 at ^uint64 to]
   (when (== (.-frames k) nil)
     (set! (.-frames k) (lit (map uint64 uint64))))
 
-  (for [a at] (< a (+ at (<< 1 stackBits))) (set! a + 4096)
+  (for [a (bit-and-not at 4095)] (< a to) (set! a + 4096)
     (when [b (.Page m a 1)] (!= b nil)
       (aset (.-frames k) (>> (conv uint64 (- (cap (.Memory m)) (cap b))) 12) a))))
 
@@ -336,16 +448,16 @@
 
 
 (go/method heads "heads notes a word stored outside the stacks that leads into one: a task's own list, say, whose head is in a caller's frame.\n" [^{:tag (* keep)} k ^uint64 a ^uint64 v]
-  (when (or (not (aget (.-stacks k) (>> v stackBits))) (!= (bit-and v 7) 0) (aget (.-stacks k) (>> a stackBits)))
+  (when (or (not (.stacked k v)) (!= (bit-and v 7) 0) (.stacked k a))
     (return))
 
   (when (== (.-leads k) nil)
     (set! (.-leads k) (lit (map uint64 (map uint64 uint64)))))
 
-  (when (== (aget (.-leads k) (>> v stackBits)) nil)
-    (aset (.-leads k) (>> v stackBits) (lit (map uint64 uint64))))
+  (when (== (aget (.-leads k) (.base k v)) nil)
+    (aset (.-leads k) (.base k v) (lit (map uint64 uint64))))
 
-  (aset (aget (.-leads k) (>> v stackBits)) a v))
+  (aset (aget (.-leads k) (.base k v)) a v))
 
 
 (go/method called "called is the name of what such a word leads to, by where the word is; kept, for each call asks.\n" ^string [^{:tag (* keep)} k ^{:tag (* symbols)} y ^uint64 a]
@@ -363,7 +475,7 @@
 
 
 (go/method led "led adds the objects of the callers' stack that such words lead to still. One that leads below the callers' frames, or was written anew, is forgotten.\n" [^{:tag (* made)} d ^Machine m ^{:tag (* symbols)} y ^{:tag (* keep)} k]
-  (let [l (aget (.-leads k) (>> (- (.-sp d) 1) stackBits))]
+  (let [l (aget (.-leads k) (.base k (- (.-sp d) 1)))]
     (when (== (len l) 0)
       (return))
 
@@ -383,7 +495,7 @@
   (when (== (.-spilt k) nil)
     (set! (.-spilt k) (make (slice byte) (+ (/ (len (.-shadow k)) 64) 1))))
 
-  (if [bit (<< (conv byte 1) (bit-and (>> o 3) 7))] (aget (.-stacks k) (>> a stackBits))
+  (if [bit (<< (conv byte 1) (bit-and (>> o 3) 7))] (.stacked k a)
     (set! (aget (.-spilt k) (>> o 6)) bit-or bit)
 
     (set! (aget (.-spilt k) (>> o 6)) bit-and-not bit)))
@@ -451,21 +563,29 @@
       (set! (values (.-back d) (.-ret d)) (values true (see m (.-y r) k (.-ret (.-sig d)) (.Result m) (.SP m)))))
 
     (set! (values (.-freed d) (.-away d)) (values (.-freed k) (.-away k)))
+    (when [(values s ok) (assert Stater m)] ok
+      (set! (.-off d) (.State s)))
+
     (when (or (not back) (.-many d))
       (return))
 
     (let [(values was own far) (values (lit (map uint64 byte)) (lit (map uint64 bool)) (lit (map uint64 bool)))
         ^{:line 364} flags (lit (map uint64 bool))
-        swung (lit (map uint64 bool))]
+        swung (lit (map uint64 bool))
+        others (lit (map uint64 bool))]
       (range [_ s (subslice (.-stores k) (min (.-from d) (len (.-stores k))))]
         (when (!= (.-flags s) 0)
           (aset flags (.-flags s) true))
 
-        (when (and (< (.-at s) (.-sp d)) (== (>> (.-at s) stackBits) (>> (- (.-sp d) 1) stackBits)))
+        (when (and (< (.-at s) (.-sp d)) (.holds d (.-at s)))
           (continue)) ; the frames of the function and of what it called
 
-        (when (and (!= (>> (.-at s) stackBits) (>> (- (.-sp d) 1) stackBits)) (aget (.-stacks k) (>> (.-at s) stackBits)))
-          (continue)) ; another program's
+        (when (and (not (.holds d (.-at s))) (.stacked k (.-at s))) ; another program's, or what was a stack once
+          (when (.-far s) ; not what a program puts into its own frames
+            (range [j (conv uint64 (.-size s))]
+              (aset others (+ (.-at s) j) true)))
+
+          (continue))
 
         (range [j (conv uint64 (.-size s))]
           (aset own (+ (.-at s) j) (.-own s))
@@ -477,6 +597,9 @@
               (aset was (+ (.-at s) j) here)
               (when (!= here first)
                 (aset swung (+ (.-at s) j) true))))))
+
+      (when (> (len others) 0)
+        (set! (aget (.-others r) (.-name (.-sig d))) + (len others)))
 
 
 
@@ -511,6 +634,7 @@
 
               (let [b (peek m a 1)]
                 (when (== (len b) 0)
+                  (inc! (aget (.-nowhere r) (.-name (.-sig d))))
                   (continue))
 
                 (when (.frame k m a b)
@@ -838,7 +962,7 @@
     (for [i 0] (and (< i (len (.-objects d))) (< i 16)) (inc! i)
       (let [o (aget (.-objects d) i)]
         (for [k (conv uint64 0)] (< k 64) (set! k + 8)
-          (when [v (Word m (+ (.-at o) k))] (and (>= v (.-sp d)) (== (>> (- v 1) stackBits) (>> (- (.-sp d) 1) stackBits)))
+          (when [v (Word m (+ (.-at o) k))] (and (>= v (.-sp d)) (.holds d (- v 1)))
             (add v (fmt/Sprintf "(%s+%#x)->" (.-name o) k))))))
 
 
@@ -860,14 +984,14 @@
 
 
 (go/method above "above tells whether a place lies in the frames of a program that was cut off.\n" ^bool [^{:tag (* made)} d ^uint64 a]
-  (and (!= (.-cut d) 0) (>= a (.-cut d)) (== (>> a stackBits) (>> (- (.-sp d) 1) stackBits))))
+  (and (!= (.-cut d) 0) (>= a (.-cut d)) (.holds d a)))
 
 
 ^{:go/end 725} (go/method place "place is where a byte lies as the two builds can share it, \"\" when they cannot.\n" ^string [^{:tag (* made)} d ^{:tag (* symbols)} y ^uint64 a]
   (when (.above d a)
     (return ""))
 
-  (when (== (>> a stackBits) (>> (- (.-sp d) 1) stackBits))
+  (when (.holds d a)
     (range [_ o (^{:inst [(slice place) place]} slices/Backward (.-objects d))]
       (when (and (>= a (.-at o)) (< (- a (.-at o)) 256) (not (strings/HasPrefix (.-name o) "["))) ; led's count only where the other call has them, too (shares)
         (return (fmt/Sprintf "%s+%#x" (.-name o) (- a (.-at o))))))
@@ -903,13 +1027,13 @@
 
 
 ^{:go/end 769} (go/method shares "shares gives what the other run left at a place of the stack that has a name in common with place a here: a word there may lead to the same place, by which\nit is named first, and may be what an earlier call left, so only one of the two has it.\n" [^{:tag (* made)} d ^uint64 a ^{:tag (* made)} o] :results [^cell c ^bool ok]
-  (when (or (!= (>> a stackBits) (>> (- (.-sp d) 1) stackBits)) (.above d a))
+  (when (or (not (.holds d a)) (.above d a))
     (return c false))
 
   (when (== (.-left o) nil)
     (set! (.-left o) (lit (map spot int)))
     (range [i c (.-stored o)]
-      (when (or (!= (>> (.-at c) stackBits) (>> (- (.-sp o) 1) stackBits)) (.above o (.-at c)))
+      (when (or (not (.holds o (.-at c))) (.above o (.-at c)))
         (continue))
 
       (range [_ y (.-objects o)]
@@ -1190,9 +1314,9 @@
   (switch
     (case [(> v (bit-not (conv uint64 4095)))] ; an error's number, though a stack pointer of 0 lay there at the start
       (return (lit value :v v)))
-    (case [(== (>> (- v 1) stackBits) (>> (- sp 1) stackBits))]
+    (case [(== (.base k (- v 1)) (.base k (- sp 1)))]
       (return (lit value :v v :kind \s :mine (or (and (>= v (.-from y)) (< v (.-to y))) (== (>> v 63) 0)))))
-    (case [(and (aget (.-stacks k) (>> v stackBits)) (>= v (.Physical m)))] ; another program's
+    (case [(and (.stacked k v) (>= v (.Physical m)))] ; another program's
       (return (lit value :v v :kind \s :mine (or (and (>= v (.-from y)) (< v (.-to y))) (== (>> v 63) 0)))))
     (case [(and (!= (bit-and v 2) 0) (^{:inst [(slice uint64) uint64]} slices/Contains (subslice (.-flags k)) v))]
       (return (lit value :v v :kind \f :far (.-Flags (.-shape y)))))
@@ -1304,7 +1428,7 @@
         (set! l (append l (lit cutoff :first c))))
 
       (let [(values t s) (values (addr (aget l (- (len l) 1))) (* 8 (bit-and (.-at c) 7)))]
-        (set! (.-bytes t) bit-or (<< 0xff s))
+        (set! (.-bytes t) bit-or ^{:tag uint64} (<< 0xff s))
         (set! (.-now t) bit-or (<< (conv uint64 (.-now c)) s))
         (set! (.-other t) (or (.-other t) (!= (.-now c) (.-was c))))))
 
@@ -1402,11 +1526,11 @@
 
 
 (go/method outside "outside tells whether another program left the same byte of the same word in the callers' frames in the other call, where no argument leads: what lies\nbeside the thing that an argument points at is each compiler's choice. Each byte stands for one.\n" ^bool [^{:tag (* verdict)} v ^cell c ^{:tag (* made)} x ^{:tag (* made)} y ^{:tag (* symbols)} s]
-  (when (or (not (.-far c)) (< (.-at c) (.-sp x)) (!= (>> (.-at c) stackBits) (>> (- (.-sp x) 1) stackBits)))
+  (when (or (not (.-far c)) (< (.-at c) (.-sp x)) (not (.holds x (.-at c))))
     (return false))
 
   (range [_ d (.-stored y)]
-    (when (or (not (.-far d)) (!= (bit-and (.-at d) 7) (bit-and (.-at c) 7)) (aget (.-stood y) (.-at d)) (!= (>> (.-at d) stackBits) (>> (- (.-sp y) 1) stackBits)) (!= (.place y s (.-at d)) ""))
+    (when (or (not (.-far d)) (!= (bit-and (.-at d) 7) (bit-and (.-at c) 7)) (aget (.-stood y) (.-at d)) (not (.holds y (.-at d))) (!= (.place y s (.-at d)) ""))
       (continue))
 
     (let [(values p q) (values (.-word c) (.-word d))]
@@ -1435,7 +1559,10 @@
 
 ^{:go/end 1002} (go/func entered ^{:tag (* made)} [^Machine m ^{:tag (* symbols)} y ^{:tag (* keep)} k ^{:tag (* signature)} s]
   (set! (.-cpus k) (processors m y (.-cpus k)))
-  (let [d (addr (lit made :sig s :sp (.SP m)))]
+  (let [d (addr (lit made :sig s :sp (.SP m) :lo (.-lo k) :hi (.-hi k)))]
+    (when [(values s ok) (assert Stater m)] ok
+      (set! (.-on d) (.State s)))
+
     (range [i t (.-args s)]
       (set! (.-args d) (append (.-args d) (see m y k t (.Arg m i) (.-sp d)))))
 
@@ -1444,6 +1571,13 @@
     ^{:line 1001} d))
 
 
+
+
+(go/method switches "switches is what a machine calls such.\n" ^string [^{:tag (* run)} r ^uint64 s]
+  (when (== (.-switched r) nil)
+    (return (fmt/Sprintf "%#x" s)))
+
+  (.switched r s))
 
 
 (go/type tally "verdict is what the judge found of the calls that stand for each other.\ntally is what one function's calls came to: the bytes stored the same, its differences, and what was counted and not judged.\n" (struct ^int stores ^int bad ^int not))
@@ -1516,6 +1650,7 @@
     ^{:tag (* pulse)} pulse ; how far it is (state.ae)
     ^{:tag int} turns
     ^{:tag bool} gave ; it gave up, or one of the machines did
+    ^{:tag (array 2 (slice skip))} skips ; the calls whose events weren't compared: what they did to the processor isn't either (outsides)
     ^{:tag silent} silent)) ; and what passes by less than could be asked for
 
 
@@ -1804,6 +1939,9 @@
                 (say (fmt/Sprintf "argument %d" (+ k 1)) (.String (aget (.-args x) k)) (.String (aget (.-args y) k)))))
 
 
+            (when (!= (.-on x) (.-on y))
+              (say "the processor's switches at its entry" (.switches a (.-on x)) (.switches b (.-on y))))
+
             (let [yes (lit (map bool string) [true "it returned"] [false "it did not return"])]
               (when (or (and (not (.-back x)) (.-cut a) (== (.-after (aget (.-ev a) i)) 0)) (and (not (.-back y)) (.-cut b) (== (.-after (aget (.-ev b) j)) 0)))
                 (when (!= (.-back x) (.-back y))
@@ -1824,6 +1962,9 @@
 
               (when (or (.-away x) (.-away y))
                 (.endless v (.-name (.-sig x)) true))
+
+              (when (and (!= (.-off x) (.-off y)) (== (.-on x) (.-on y)) (not (.-away x)) (not (.-away y)))
+                (say "the processor's switches when it returned" (.switches a (.-off x)) (.switches b (.-off y))))
 
               (when (and (!= (.-ret (.-sig x)) "-") (.same (.-ret x) (.-ret y)))
                 (.framed v x y (.-ret x) (.-ret y) "the result" -1)
@@ -2142,7 +2283,7 @@
                       ;; stray tells whether a place of the callers' stack is named by a word of theirs, and the other call was given none there that leads to their stack: a
                       ;; word behind what the argument points at, which one compiler keeps in a register
                       ^{:line 1446} stray ^{:go/breaks [5] :go/end 1457} (fn ^bool [^cell c ^{:tag (* made)} x ^{:tag (* made)} y]
-                        (when (or (== (.-returns v) nil) (!= (>> (.-at c) stackBits) (>> (- (.-sp x) 1) stackBits)))
+                        (when (or (== (.-returns v) nil) (not (.holds x (.-at c))))
                           (return false))
 
                         (range [_ o (.-objects x)]
@@ -2666,7 +2807,7 @@
         (delete (.-of v) s)
         (delete (.-by v) s)))
 
-    (fmt/Fprintf w "judged: %d calls of %d functions by their arguments, results and %d bytes stored, %d differences\n" (.-calls v) (len (.-of v)) (.-stores v) (len (.-bad v)))
+    (fmt/Fprintf w "judged: %d calls of %d functions by their arguments, results and %d bytes stored, %d differences%s\n" (.-calls v) (len (.-of v)) (.-stores v) (len (.-bad v)) (aget (lit (map bool string) [true ", as far as the runs went: they ended early"]) (.-gave v)))
     (^{:inst [(slice wrong) wrong]} slices/SortStableFunc (.-bad v) ^{:go/end 1812} (fn ^int [^wrong a ^wrong b] (^{:inst [int32]} cmp/Compare (.-end a) (.-end b))))
     (range [_ x (subslice (.-bad v) _ (min (len (.-bad v)) (.-first v)))]
       (io/WriteString w (.-text x)))
@@ -2728,7 +2869,7 @@
           (set! l (append l (fmt/Sprintf "%s %d" s n))))
 
         (when (> sum 0)
-          (slices/Sort l)
+          (^{:inst [(slice string) string]} slices/Sort l)
           (fmt/Fprintf w "not judged: %d bytes that the %s run alone stored to and left as they had been, another value between: %s\n" sum (aget (lit (array 2 string) "first" "second") k) (strings/Join l "; ")))))
 
     (when (> (.-hid v) 0)

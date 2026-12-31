@@ -25,3 +25,18 @@ interface P { boolean t(int s); }
 class Q { boolean eq(int s) { return true; } }
 class F { int n; }
 class S { S(P p) { } void run() { } }
+class M extends X {
+    M(Throwable a) {
+        super(
+            a);
+    }
+    M() {
+        this(null);
+    }
+    static P f() {
+        P p =
+            i ->
+                i > 1;
+        return p;
+    }
+}

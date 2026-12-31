@@ -13,7 +13,9 @@
 #            package: amd64 natively, arm64
 #            under qemu-aarch64 (go test -exec); other flags go to go test (-run RE, -v,
 #            -bench RE, -count N ...). No -race: Go's race detector needs cgo, which Arbace
-#            does not use (--race removed on 2026-10-16, doc/go/BOX-NOTES.md)
+#            does not use (--race removed on 2026-10-16, doc/go/BOX-NOTES.md).
+#            build and test leave corejrt, jsi/bun and jsi/web out of go/'s module, each named with
+#            where it is built and tested (module_left_out below)
 #        --package P (JCS285 (b), doc/classes/JAVA-DEFERRED-TRIAGE.md, "As built: JCS285 (b)"): build,
 #            vet or test only the module's package P (its directory under the module, jrt for
 #            arbace/jrt; repeated or comma-separated for several), one package at a time (-p 1): the
@@ -296,12 +298,30 @@ arches() {
 # --package's list (pkgs) -p 1 and each ./P (JCS285 (b))
 pkgs=()
 targets() {
-  local p
+  local p x
   if [ ${#pkgs[@]} = 0 ]; then echo ./...; return 0; fi
   echo -p 1
   for p in "${pkgs[@]}"; do
     case $p in ''|/*|*..*) echo "bin/jrt: --package $p: a package directory of the module (jrt, goi, ...)" >&2; exit 2 ;; esac
+    # (its own jobs' module, --prog's, may hold what these lack)
+    if [ -z "${prog:-}" ]; then for x in "${module_left_out[@]}"; do [ "${p#./}" != "${x%%:*}" ] || { echo "bin/jrt: --package $p: ${x#*: }" >&2; exit 2; }; done; fi
     echo "./${p#./}"
+  done
+}
+# The packages of go/ whose module is not go/'s alone, PACKAGE: WHY and where each is built: build and test take them out of the printed
+# module by name (./... stopped at them with status 1, every other package's tests passed: the final proofs' row 2.4a, 2026-12-27). One of
+# them that the module does not hold is an error: the list is then old.
+module_left_out=("corejrt: it imports arbace/lang, which j2g prints: bin/core-kernel corejrt-build --test"
+                 "jsi/bun: it imports arbace/js/bunts, made by its build: bin/lib/jsi/bun.bash"
+                 "jsi/web: functions without a body, the page's (js/wasm): bin/lib/jsi/wasm.bash")
+leave_out() { # MOD, the printed module
+  local x p
+  [ ${#pkgs[@]} = 0 ] || return 0 # (--package names its own)
+  for x in "${module_left_out[@]}"; do
+    p=${x%%:*}
+    [ -d "${1:?}/$p" ] || { echo "bin/jrt: $p is left out by name (module_left_out) and not in the module $1" >&2; return 1; }
+    find "$1/$p" -maxdepth 1 -type f -name '*.go' -delete # (its subpackages stay)
+    echo "== left out: $x" >&2
   done
 }
 add_pkgs() { local IFS=, p; for p in $1; do pkgs+=("$p"); done; }
@@ -358,7 +378,7 @@ case $cmd in
     files_check || exit 1
     tg=$(targets) || exit 2
     mod=$work
-    if [ -n "$prog" ]; then mod=$work/prog; print_module "$mod" "$(cd "$prog" && pwd)"; else print_module "$mod"; fi
+    if [ -n "$prog" ]; then mod=$work/prog; print_module "$mod" "$(cd "$prog" && pwd)"; else print_module "$mod"; leave_out "$mod/mod" || exit 1; fi
     ovl=$(make_overlay)
     status=0
     for a in $(arches "$arch"); do
@@ -383,7 +403,7 @@ case $cmd in
     files_check || exit 1
     tg=$(targets) || exit 2
     mod=$work
-    if [ -n "$prog" ]; then mod=$work/prog; print_module "$mod" "$(cd "$prog" && pwd)"; else print_module "$mod"; fi
+    if [ -n "$prog" ]; then mod=$work/prog; print_module "$mod" "$(cd "$prog" && pwd)"; else print_module "$mod"; leave_out "$mod/mod" || exit 1; fi
     ovl=$(make_overlay)
     status=0
     for a in $(arches "$arch"); do

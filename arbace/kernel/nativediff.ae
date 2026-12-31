@@ -1,0 +1,1310 @@
+(ns arbace.kernel.nativediff
+  "Random C programs for the native back end's objects (doc/core/SPEC.md §64; c-random-1230): each seed one small
+  program, always the same one, as a tree that is printed as C. It has no undefined behaviour by construction, since what could have some is one node of the
+  tree with its guard in its print: a shift's count is masked, a divisor is never 0 nor -1, an index is masked by its array's length, a loop carries its own
+  bound, every object begins with a value. Signed sums wrap, as -fno-strict-overflow promises, which a kernel is compiled with. What C leaves open is not
+  drawn: an expression calls only functions that write nothing, one that writes stands alone in its statement.
+
+  A program is a function `u64 pSEED (u64, u64)` with its types, objects and functions; what it computes it hands to `chk`, which the driver has
+  (test/core/kernel/native-diff.c), or folds itself. Many stand in one unit. The unit is compiled by arbace.kernel.native.obj, here in this process, and
+  by gcc at -O0 and at -O2; the driver runs each program in a process of its own and prints a line for it; the lines are compared.
+
+  Verbs (the tools' host; bin/lib/core/native-diff gives them their environment):
+    gen FROM COUNT              the unit of the seeds on the standard output
+    run DIR FROM COUNT PER ...  units of PER seeds, judged; a line a unit, a line a fault; ... the back end's options (native-obj's) and --cc OPTIONS
+    plants DIR FROM COUNT NAME,... ...   how many seeds each planted fault of the back end takes
+    reduce DIR SEED ...         the seed's program made smaller while the fault stays; DIR/SEED.c"
+  (:require [arbace.c.target :as tgt]
+            [arbace.kernel.native.obj :as nobj]
+            [arbace.kernel.passes :as p]
+            [arbace.repr.c.host :as host]
+            [arbace.string :as str]
+            [arbace.walk :as walk]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the randomness: splitmix64, the seed its first state
+
+(def ^:dynamic *rng* nil)
+(defn- next! ^long []
+  (let [s (unchecked-add (long @*rng*) -7046029254386353131)]
+    (reset! *rng* s)
+    (let [z (unchecked-multiply (bit-xor s (unsigned-bit-shift-right s 30)) -4658895280553007687)
+          z (unchecked-multiply (bit-xor z (unsigned-bit-shift-right z 27)) -7723592293110705685)]
+      (bit-xor z (unsigned-bit-shift-right z 31)))))
+(defn- rint "0 <= r < n" ^long [^long n] (Long/remainderUnsigned (next!) n))
+(defn- pick [xs] (let [xs (vec xs)] (nth xs (rint (count xs)))))
+(defn- chance [^long pct] (< (rint 100) pct))
+(defn- weighted "One X of [WEIGHT X ...], by the weights." [& wx]
+  (let [ps (partition 2 wx) n (reduce + (map first ps))]
+    (loop [r (rint n) [[w x] & more] ps] (if (< r (long w)) x (recur (- r (long w)) more)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; types: [:i BITS] and [:u BITS], [:b 1] (_Bool), [:struct NAME], [:arr T N], [:ptr T N] (a pointer behind which N elements stand)
+
+(def ^:dynamic *g* "An atom, the program being written: {:sfx SEED :structs {NAME STRUCT} :order [NAME...] :globals [...] :fns [...] :n COUNTER :without #{FAMILY}}" nil)
+(def ^:private I32 [:i 32]) (def ^:private U32 [:u 32]) (def ^:private I64 [:i 64]) (def ^:private U64 [:u 64])
+(def ^:private int-names {[:i 8] "s8" [:u 8] "u8" [:i 16] "s16" [:u 16] "u16" I32 "s32" U32 "u32" I64 "s64" U64 "u64" [:i 128] "s128" [:u 128] "u128" [:b 1] "bool"})
+(defn- int-t? [t] (contains? #{:i :u :b} (first t)))
+(defn- bits ^long [t] (long (second t)))
+(defn- promoted [[k n :as t]] (if (or (= :b k) (< (long n) 32)) I32 t))
+(defn- common "The type C's usual conversions give two operands of types A and B." [a b]
+  (let [a (promoted a) b (promoted b)]
+    (cond (= a b) a (> (bits a) (bits b)) a (< (bits a) (bits b)) b :else [:u (bits a)])))
+(defn- no? "Whether the family WHAT is left out." [what] (contains? (:without @*g*) what))
+(defn- draw-int [] (weighted 3 [:i 8] 5 [:u 8] 3 [:i 16] 4 [:u 16] 12 I32 12 U32 9 I64 11 U64 (if (no? :wide) 0 1) [:i 128] (if (no? :wide) 0 2) [:u 128] 2 [:b 1]))
+(defn- more? "Whether c2r-diff's shapes are drawn too." [] (:more @*g*))
+(defn- listed "T, now and then by the name of an enumeration that has it for its type (the prelude's): its metadata, so that it is the same type to every question here." [t]
+  (if (and (more?) (#{U32 I32 [:u 8]} t) (chance 12)) (with-meta t {:enum true}) t))
+(defn- draw-scalar "An integer type an array or a member has: 128 bits seldom." [] (let [t (draw-int)] (listed (if (and (= 128 (bits t)) (chance 60)) U64 t))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the program being written
+
+(def ^:dynamic *fn* "An atom: {:n COUNTER :cost N :budget N}, the function being written" nil)
+(defn- fresh [prefix] (str prefix (:n (swap! *fn* update :n inc))))
+(defn- gname [prefix] (let [n (:n (swap! *g* update :n inc))] (str prefix n "_" (:sfx @*g*))))
+(defn- drawn! "One node more of the program; whether it is large enough, so that a place takes the simplest there is." [] (> (long (:drawn (swap! *g* update :drawn inc))) 800))
+(defn- spend! [env ^long n] (swap! *fn* update :cost + (* n (long (:mult env)))))
+
+(def ^:private pow2 (fn [^long n] (.shiftLeft BigInteger/ONE (int n))))
+(defn- wrap "The integer V as a value of type T." [t v]
+  (let [v (biginteger v) n (bits t)]
+    (case (first t)
+      :b (if (zero? v) 0N 1N)
+      :u (bigint (.mod v ^BigInteger (pow2 n)))
+      :i (let [m (.mod v ^BigInteger (pow2 n))] (bigint (if (.testBit m (int (dec n))) (.subtract m ^BigInteger (pow2 n)) m))))))
+(defn- draw-value "A value of the integer type T, those at the edges often." [t]
+  (let [n (bits t)]
+    (wrap t (case (int (rint 12))
+              (0 1 2) (rint 8)
+              3 -1
+              4 (.shiftLeft BigInteger/ONE (int (rint n)))
+              5 (dec (bigint (.shiftLeft BigInteger/ONE (int (rint n)))))
+              6 (.negate (.shiftLeft BigInteger/ONE (int (rint n))))
+              7 (rint 256)
+              8 (rint 70000)
+              9 (let [w (bigint (dec (long (.longValue ^BigInteger (.shiftLeft BigInteger/ONE (int (inc (rint 16)))))))) ] (.shiftLeft (biginteger w) (int (rint n))))
+              10 (- (rint 5000))
+              (+ (bigint (next!)) (* (bigint (next!)) (bigint (pow2 64))))))))
+(defn- const ([t] (const t (draw-value t))) ([t v] {:k :const :t t :v (wrap t v)}))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; objects: structures and unions. A member: {:n NAME :t TYPE :w THE BITS OF A BIT-FIELD :cut a zero-width one stands before it}
+
+(defn- struct-of [t] (get-in @*g* [:structs (second t)]))
+(defn- shuffled [xs] (map second (sort-by first (mapv (fn [x] [(next!) x]) xs))))
+(defn- size-of "About how many bytes T has, for budgets alone: no padding is reckoned." ^long [t]
+  (case (first t)
+    (:i :u) (max 1 (quot (bits t) 8))
+    :b 1
+    :ptr 8
+    :f (quot (long (second t)) 8)
+    :arr (* (long (nth t 2)) (size-of (nth t 1)))
+    :struct (long (:size (struct-of t)))))
+(defn- draw-members []
+  (let [n (inc (rint 6)) flat (chance 50)]
+    (loop [i 0 out []]
+      (if (>= i n)
+        out
+        (let [nm (str "m" i)]
+          (recur (inc i)
+                 (case (int (rint 10))
+                   (0 1 2 3 4) (conj out (cond-> {:n nm :t (draw-scalar)} (chance 5) (assoc :vol true)))
+                   (5 6) (conj out {:n nm :t (if (chance 15) [:arr [:arr (draw-scalar) (pick [2 3 4])] (pick [2 3])] [:arr (draw-scalar) (pick [1 2 3 4 5 8])])})
+                   7 (let [ss (when-not flat (filterv #(< (long (get-in @*g* [:structs % :size])) 40) (:order @*g*)))]
+                       (conj out {:n nm :t (if (seq ss) [:struct (pick ss)] (draw-scalar))}))
+                   (into out (mapv (fn [j] (let [t (pick [[:u 8] [:u 16] U32 U32 I32 I32 U64 I64 [:b 1] [:i 16] [:i 8]]) w (inc (rint (bits t)))]
+                                             (cond-> {:n (str nm "_" j) :t (listed t) :w w} (chance 6) (assoc :cut true))))
+                                   (range (inc (rint 5))))))))))))
+(defn- add-struct! []
+  (let [union? (chance 15) nm (gname (if union? "U" "S"))
+        ;; (one that a call hands over in registers, some of an even pair's alignment)
+        small (when (and (not union?) (chance 35))
+                (pick (into [[[U64 U64] nil] [[I64] "aligned (16)"] [[U32 [:u 16]] "aligned (16)"] [[U32 U32 U32] nil] [[[:u 8]] nil] [[U64 [:u 8]] nil] [[[:arr [:u 8] 9]] nil]]
+                             (into (if (no? :wide) [] [[[[:u 128]] nil] [[[:i 128]] nil]])
+                                   ;; (floating members, which nothing but their bits is asked of: beside an integer they go in x registers; those of floats alone we refuse by name)
+                                   (when-not (no? :float) [[[[:f 32] I32] nil] [[[:f 64] I64] nil] [[I64 [:f 32]] nil] [[[:f 32] [:u 16]] nil] [[[:f 32] [:f 32] U32] nil]])))))
+        ;; (a union's first member has all its bytes, so its beginning fills it and its sum reads it whole)
+        ms (cond
+             small (vec (map-indexed (fn [i t] {:n (str "m" i) :t t}) (first small)))
+             union?
+             (let [[a b] (shuffled [U64 [:arr U32 2] [:arr [:u 8] 8] [:arr [:i 16] 4]])]
+               (vec (map-indexed (fn [i t] {:n (str "m" i) :t t}) (cons a (take (inc (rint 3)) (shuffled [b I32 [:u 16] [:arr [:i 8] 3] I64]))))))
+             :else (draw-members))
+        size (reduce + (map #(if (:w %) 4 (size-of (:t %))) ms))]
+    (swap! *g* #(-> % (assoc-in [:structs nm] {:name nm :union union? :ms ms :size size :attr (if small (second small) (when-not union? (weighted 14 nil 3 "packed" 1 "aligned (16)" 1 "aligned (8)")))})
+                    (update :order conj nm)))
+    [:struct nm]))
+(defn- add-big! "A structure whose members stand far from its beginning, for objects alone." []
+  (let [nm (gname "S") ms [{:n "m0" :t (draw-scalar)} {:n "m1" :t [:arr (draw-scalar) (pick [70 300 600 1100 4100 5000])]} {:n "m2" :t (draw-scalar)} {:n "m3" :t [:arr (draw-scalar) 4]} {:n "m4" :t (draw-scalar)}]]
+    (swap! *g* assoc-in [:structs nm] {:name nm :ms ms :size (reduce + (map #(size-of (:t %)) ms))}) (swap! *g* assoc :big nm) [:struct nm]))
+(defn- draw-struct "A structure's type, or nil when the program has none." [] (when-let [o (seq (:order @*g*))] [:struct (pick o)]))
+(defn- member-type "The type a member's value has: a bit-field's own width, as gcc has it." [m] (if (and (:w m) (not= :b (first (:t m)))) [(first (:t m)) (:w m)] (:t m)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; expressions. A node: {:k KIND :t TYPE :a [NODE ...] :b [[STATEMENT ...] ...] ...}. ENV: {:vars [VAR ...] the longest-lived first, :mult how often the place
+;; runs, :pure nothing but locals may be written, :loop :switch what break and continue leave, :labels those a goto may name, :ret the function's type}.
+;; A VAR: {:n NAME :t TYPE :ro no store :vol volatile :own its address is never taken :max a loop's variable, below it}
+
+(declare gen-e gen-body gen-init gen-ptr more-e more-stmt type-text list-text)
+(defn- var-node [v] (cond-> {:k :var :t (:t v) :n (:n v)} (:max v) (assoc :max (:max v)) (:vol v) (assoc :vol true)))
+(defn- gen-index "An index below N: a loop's variable, a constant, or anything, masked where it is printed." [env ^long n]
+  (let [lv (filterv #(and (:max %) (<= (long (:max %)) n)) (:vars env))]
+    (cond (and (seq lv) (chance 60)) (var-node (pick lv))
+          (or (:steady env) (chance 45)) {:k :const :t I32 :v (bigint (rint n))}
+          :else (gen-e env (rint 2)))))
+(defn- drill "From the object NODE down to an integer, or to where STOP? of the type says to." [env node stop?]
+  (let [t (:t node) sub (select-keys node [:ro :vol :packed :own])]
+    (cond
+      (stop? t) node
+      (int-t? t) node
+      (= :arr (first t)) (recur env (merge sub {:k :idx :t (nth t 1) :a [(dissoc node :max) (gen-index env (nth t 2))] :n (nth t 2)}) stop?)
+      (= :struct (first t)) (let [s (struct-of t) place? (fn place? [n] (case (:k n) (:var :deref :idx :literal) true :mem (recur (first (:a n))) false))
+                                 ;; (a floating member of a call's result has no address, so no bits to ask for)
+                                 m (pick (if (place? node) (:ms s) (filterv #(not= :f (first (:t %))) (:ms s))))]
+                              ;; (a floating member is asked for its bits)
+                              (if (= :f (first (:t m))) (merge sub {:k :bits :t [:u (second (:t m))] :a [{:k :mem :t (:t m) :a [node] :f (:n m)}]})
+                              (recur env (merge sub (cond-> {:k :mem :t (member-type m) :a [node] :f (:n m)} (:w m) (assoc :bf true) (:vol m) (assoc :vol true) (= "packed" (:attr s)) (assoc :packed true))) stop?)))
+      (= :ptr (first t)) (let [[_ to n ro] t sub (cond-> (dissoc sub :own :ro :packed :vol) (= :ro ro) (assoc :ro true))]
+                           (if (and (= 1 n) (chance 80))
+                             (recur env (merge sub {:k :deref :t to :a [node]}) stop?)
+                             (recur env (merge sub {:k :idx :t to :a [node (gen-index env n)] :n n}) stop?))))))
+(defn- pick-var "A variable, those declared last more often." [vars]
+  (when-let [vs (seq vars)] (let [vs (vec vs) n (count vs)] (nth vs (if (chance 50) (rint n) (- n 1 (rint (max 1 (quot n 2)))))))))
+(defn- readable "An integer read, or a constant where there is no variable." [env]
+  (if-let [v (pick-var (:vars env))] (drill env (assoc (var-node v) :ro (:ro v) :own (:own v)) (constantly false)) (const (draw-int))))
+(defn- writable
+  "An integer object that may be stored to, or nil. OK? asks more of the node."
+  [env ok?]
+  (let [vs (filterv #(and (not (:ro %)) (not (:max %)) (or (not (:pure env)) (and (:local %) (not= :ptr (first (:t %)))))) (:vars env))]
+    (loop [i 0]
+      (when (and (seq vs) (< i 6))
+        (let [v (pick-var vs) n (drill env (assoc (var-node v) :own (:own v)) (constantly false))]
+          (if (and (not (:ro n)) (ok? n)) n (recur (inc i))))))))
+
+(defn- fits? "Whether a pointer to T's N elements may be had of an object of type HAVE: how, or nil." [[_ to n ro] have]
+  (cond (= have to) (when (= 1 n) :self)
+        (and (= :arr (first have)) (= to (nth have 1)) (>= (long (nth have 2)) (long n))) :elements
+        (and (= :ptr (first have)) (= to (nth have 1)) (>= (long (nth have 2)) (long n)) (or (= :ro ro) (not= :ro (nth have 3 nil)))) :pointer))
+(defn- gen-ptr
+  "A pointer of type T, [:ptr TO N RO], from the variables of ENV, or nil when none has such an object."
+  [env [_ to n ro :as t]]
+  (let [ok? (fn [v] (and (not (:own v)) (not (:vol v)) (not (:max v)) (or (= :ro ro) (not (:ro v)))))
+        places (for [v (:vars env) :when (or (ok? v) (and (= :ptr (first (:t v))) (not (:vol v)))) :let [how (fits? t (:t v))] :when (and how (or (= :pointer how) (ok? v)))] [how (var-node v)])
+        inner (for [v (:vars env) :when (and (ok? v) (= :struct (first (:t v))) (not= "packed" (:attr (struct-of (:t v)))))
+                    m (:ms (struct-of (:t v))) :when (not (or (:w m) (:vol m) (:flex m))) :let [how (fits? t (:t m))] :when (and how (not= :pointer how))]
+                [how {:k :mem :t (:t m) :a [(var-node v)] :f (:n m)}])]
+    ;; (a structure by the address of one of its members, as container_of has it)
+    (if-let [[v m] (when (and (= 1 n) (= :struct (first to)) (chance 25))
+                     (let [vs (filterv #(and (ok? %) (= to (:t %))) (:vars env)) ms (filterv #(not (:w %)) (:ms (struct-of to)))] (when (and (seq vs) (seq ms)) [(pick vs) (pick ms)])))]
+      {:k :container :t t :f (:n m) :a [(var-node v)]}
+    (when-let [all (seq (concat places inner))]
+      (let [[how node] (pick all)]
+        (case how
+          :self {:k :addr :t t :a [node]}
+          :pointer (assoc node :t t)
+          :elements (let [m (long (nth (:t node) 2)) room (- m (long n))]
+                      (if (and (pos? room) (chance 60))
+                        {:k :addr :t t :a [{:k :idx :t to :a [node (if (chance 50) {:k :const :t I32 :v (bigint (rint (inc room)))} (gen-e env 1))] :n (inc room)}]}
+                        (assoc node :t t)))))))))
+
+(defn- cost-of ^long [f] (long (:cost f)))
+(defn- affords? [env f] (and (<= (* (long (:mult env)) (cost-of f)) 6000) (<= (+ (long (:cost @*fn*)) (* (long (:mult env)) (cost-of f))) (long (:budget @*fn*)))))
+(declare gen-struct)
+(defn- gen-arg [env t d]
+  (case (first t)
+    :struct (gen-struct env t d)
+    :ptr (gen-ptr env t)
+    (gen-e env d)))
+(defn- gen-call "A call of F, or nil when an argument can't be had." [env f d]
+  (let [args (mapv #(if (and (:nullable %) (chance 25)) {:k :nullptr :t (:t %)} (gen-arg env (:t %) (dec (long d)))) (:params f))
+        more (mapv (fn [t] (let [a (gen-arg env t (dec (long d)))] (if (and a (int-t? t)) {:k :cast :t t :a [a]} a))) (:more f))]
+    (when (and (every? some? args) (every? some? more))
+      (spend! env (cost-of f))
+      (cond-> {:k :call :t (:ret f) :f (:n f) :a (into args more)}
+        (:rec f) (assoc :depth (inc (rint 4)))
+        (:tab f) (assoc :tab (:tab f) :a (into [(gen-e env 1)] args))))))
+(defn- calls-of "The functions a place may call whose result OK? takes: in an expression, those that write nothing." [env pure ok?]
+  (if (:leaf env) [] (filterv #(and (or (not pure) (:pure %)) (ok? (:ret %)) (affords? env %)) (:fns @*g*))))
+(defn- gen-struct "A value of the structure's type T." [env t d]
+  (let [vs (filterv #(let [h (:t %)] (or (= h t) (and (= :arr (first h)) (= t (nth h 1))) (and (= :ptr (first h)) (= t (nth h 1))))) (:vars env))
+        fs (when (and (pos? (long d)) (chance 40)) (calls-of env true #(= t %)))]
+    (or (when (seq fs) (gen-call env (pick fs) d))
+        (when (and (seq vs) (chance 80))
+          (let [v (pick vs) n (drill env (var-node v) #(= t %))]
+            (if (and (pos? (long d)) (chance 12)) {:k :cond :t t :a [(gen-e env 1) n (gen-struct env t 0)]} n)))
+        {:k :literal :t t :a [(gen-init env t)]})))
+(defn- wide? "An integer past 64 bits: an object that begins as such a constant is refused by name (arbace.kernel.native.obj)." [t] (case (first t) (:i :u) (= 128 (bits t)) :arr (recur (nth t 1)) :struct (boolean (some #(wide? (:t %)) (:ms (struct-of t)))) false))
+(defn- gen-init
+  "How an object of type T begins; ENV nil: by constants."
+  [env t]
+  (case (first t)
+    (:i :u :b) (cond (or (nil? env) (chance 40)) (const t) :else (gen-e env (rint 3)))
+    :arr (let [[_ to n] t n (long n) k (if (chance 70) n (rint (inc n))) k (if (> n 40) (rint 9) k) k (if (and (nil? env) (wide? to)) 0 k)]
+           (if (and (zero? k)) {:k :init :t t :a []}
+               (if (and (chance 12) (> n 2)) {:k :init :t t :at (vec (sort (take 2 (distinct (repeatedly 8 #(rint n)))))) :a (mapv (fn [_] (gen-init nil to)) (range 2))}
+                   {:k :init :t t :a (mapv (fn [_] (gen-init (when (and env (<= n 8)) env) to)) (range k))})))
+    :struct (let [s (struct-of t) ms (if (nil? env) (filterv #(not (wide? (:t %))) (:ms s)) (:ms s)) ms (remove #(= :f (first (:t %))) ms) s (assoc s :ms (vec ms)) ms (if (:union s) (take 1 (:ms s)) (if (chance 75) (:ms s) (filterv (fn [_] (chance 60)) (:ms s))))]
+              {:k :init :t t :names (mapv :n ms) :a (mapv #(gen-init env (:t %)) ms)})
+    :ptr (gen-ptr env t)))
+
+(defn- bin [op a b] {:k :bin :op op :t (common (:t a) (:t b)) :a [a b]})
+(defn- std "The standard type that holds T: a bit-field's value has a type of its own width." [t] (if (int-names t) t [(first t) (first (filter #(>= (long %) (bits t)) [8 16 32 64 128]))]))
+(defn- gen-cond [env d]
+  (let [d (long d)]
+    (case (int (rint 9))
+      8 (let [vs (filterv #(and (not (:own %)) (not (:max %)) (not (:vol %))) (:vars env))]
+          (if (or (empty? vs) (:only env)) (gen-e env 0)
+              (let [v (pick vs) n (if (#{:ptr :arr} (first (:t v))) (var-node v) {:k :addr :t [:ptr (:t v) 1] :a [(var-node v)]})]
+                (if (and (pos? d) (chance 30)) (let [a (gen-e env (dec d)) b (gen-e env (dec d))] {:k :null :op "?" :t (common (:t a) (:t b)) :a [n a b]}) {:k :null :t I32 :op (pick ["!" "==" "!="]) :a [n]}))))
+      (0 1 2 3 4) {:k :cmp :t I32 :op (pick ["<" ">" "<=" ">=" "==" "!="]) :a [(gen-e env (dec d)) (gen-e env (dec d))]}
+      5 (if (pos? d) {:k :logic :t I32 :op (pick ["&&" "||"]) :a [(gen-cond env (dec d)) (gen-cond env (dec d))]} (gen-e env 0))
+      6 {:k :un :t I32 :op "!" :a [(gen-e env (dec d))]}
+      (let [e (gen-e env (dec d))] (if (chance 50) {:k :bin :op "&" :t (common (:t e) I32) :a [e {:k :const :t I32 :v (bigint (bit-shift-left 1 (rint 8)))}]} e)))))
+(def ^:private builtins
+  "gcc's own functions of one integer: [NAME ARGUMENT RESULT HOW], HOW the print of the argument that keeps it defined."
+  [["__builtin_clz" U32 I32 :one] ["__builtin_clzl" U64 I32 :one] ["__builtin_ctz" U32 I32 :one] ["__builtin_ctzl" U64 I32 :one] ["__builtin_ffs" I32 I32 nil] ["__builtin_ffsl" I64 I32 nil]
+   ["__builtin_bswap16" [:u 16] [:u 16] nil] ["__builtin_bswap32" U32 U32 nil] ["__builtin_bswap64" U64 U64 nil]])
+(defn- gen-tmp "A statement expression: a local of its own, a few statements on it, its value." [env d]
+  (let [t (draw-int) v {:n (fresh "t") :t t :local true :own true} in (gen-e env (dec (long d)))
+        body-env (-> env (update :vars conj v) (assoc :pure true :only (:n v) :loop nil :switch nil :labels nil))]
+    {:k :sexpr :t t :a [(var-node v)] :b [[{:k :decl :v v :a [in]}
+                                           (if (chance 60) {:k :if :a [(gen-cond body-env 1)] :b [[{:k :set :a [(var-node v) (gen-e body-env 1)]}] []]}
+                                               {:k :opset :op (pick ["+" "^" "-" "|"]) :a [(var-node v) (gen-e env 1)]})]]}))
+(defn- gen-e
+  "An integer expression of the variables of ENV, at most D deep."
+  [env d]
+  (let [d (long d) sub #(gen-e env (dec d))]
+    (if (or (drawn!) (<= d 0) (chance 12))
+      (if (chance 72) (readable env) (const (weighted 6 I32 3 U32 2 I64 2 U64 1 [:u 128])))
+      (if-let [x (when (and (more?) (chance 13)) (more-e env d))] x
+      (case (int (rint 28))
+        27 (let [as (filterv #(and (= :arr (first (:t %))) (int-t? (nth (:t %) 1)) (= 8 (bits (nth (:t %) 1))) (not (:vol %)) (>= (long (nth (:t %) 2)) 4)) (:vars env))]
+             (if (empty? as) (sub)
+                 (let [a (pick as) have (long (nth (:t a) 2)) t (pick (if (>= have 8) [[:u 16] U32 U64 I64 I32] [[:u 16] U32 [:i 16]]))]
+                   {:k :unaligned :t t :v (var-node a) :n (inc (- have (quot (bits t) 8))) :a [(gen-e env 1)]})))
+        (0 1 2 3 4 5) (bin (pick ["+" "-" "*" "+" "-"]) (sub) (sub))
+        (6 7 8) (bin (pick ["&" "|" "^"]) (sub) (sub))
+        (9 10 11) (let [a (sub)] {:k :shift :op (pick ["<<" ">>"]) :t (promoted (:t a)) :a [a (if (chance 60) {:k :const :t I32 :v (bigint (rint (bits (promoted (:t a)))))} (sub))]})
+        12 (let [a (sub) b (if (chance 50) {:k :const :t I32 :v (bigint (pick [2 3 5 7 8 10 16 60 100 255 1000 4096 -3 -8 65537]))} (sub))]
+             {:k :div :op (pick ["/" "%"]) :neg (chance 15) :t (common (:t a) (:t b)) :a [a b]})
+        (13 14) (let [t (draw-int)] {:k :cast :t t :a [(sub)]})
+        (15 16) (gen-cond env d)
+        17 (let [a (sub)] (if (= [:b 1] (:t a)) {:k :un :op "!" :t I32 :a [a]} {:k :un :op (pick ["~" "-"]) :t (promoted (:t a)) :a [a]}))
+        18 (let [a (sub) b (sub)] {:k :cond :t (common (:t a) (:t b)) :a [(gen-cond env (dec d)) a b]})
+        19 (if (chance 30) (let [a (sub) b (sub)] {:k :elvis :t (common (:t a) (:t b)) :a [a b]}) (let [t (draw-int)] {:k (pick [:min :max]) :t (promoted t) :u t :a [(sub) (sub)] :id (fresh "z")}))
+        20 (let [[n a r how] (pick builtins)] {:k :blt :f n :t r :u a :how how :a [(sub)]})
+        21 (if (and (not (:only env)) (not (no? :sexpr))) (gen-tmp env d) (sub))
+        22 (let [v (readable env)] (if (or (:bf v) (:packed v) (= 128 (bits (:t v))) (contains? #{:const} (:k v))) v {:k :once :t (:t v) :a [v]}))
+        23 (let [fs (calls-of env true int-t?)] (or (when (seq fs) (gen-call env (pick fs) d)) (sub)))
+        ;; a member of what a function gives back
+        24 (let [fs (calls-of env true #(= :struct (first %))) c (when (seq fs) (gen-call env (pick fs) d))] (if c (drill env c (constantly false)) (sub)))
+        25 (let [a (sub) t (pick [U32 U64 [:u 16] [:u 8]]) n (rint (bits t))] {:k :rotate :t (promoted t) :u t :n (max 1 n) :id (fresh "z") :a [a]})
+        ;; (no const object: the compilers don't agree on its answer)
+        (let [as (filterv #(and (= :arr (first (:t %))) (int-t? (nth (:t %) 1)) (not (:vol %)) (not (:ro %))) (:vars env)) a (when (seq as) (pick as))
+              b (when a (gen-ptr (update env :vars (fn [vs] (filterv #(and (not (:ro %)) (not= :ptr (first (:t %)))) vs))) [:ptr (nth (:t a) 1) (inc (rint (nth (:t a) 2))) :ro]))]
+          (if (and b (not (:leaf env))) {:k :same :t I32 :op (pick ["==" "!=" "<" ">"]) :p (var-node a) :a [b] :n (nth (:t b) 2)} (sub))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; statements
+
+(defn- used-count [env] (count (:vars env)))
+(defn- holds-bool? "Whether T holds a _Bool, in which only 0 and 1 may be written." [t]
+  (case (first t) :b true :arr (recur (nth t 1)) :struct (boolean (some #(and (not (:bf %)) (holds-bool? (:t %))) (:ms (struct-of t)))) false))
+(defn- gen-decl "A local's declaration with what it begins as, and the variable; nil when there is no such value." [env]
+  (let [hidden (when (and (:above env) (chance 25)) (let [ns (filterv #(and ((:above env) (:n %)) (not (:hides %)) (not (:max %))) (:vars env))] (when (seq ns) (:n (pick ns)))))
+        env (if hidden (update env :vars (fn [vs] (vec (remove #(= hidden (:n %)) vs)))) env)
+        t (case (int (rint 12))
+            (0 1 2 3 4 5) (listed (draw-int))
+            (6 7) (weighted 12 [:arr (draw-scalar) (pick [2 3 4 4 7 8 8 16])] 2 [:arr [:arr (draw-scalar) (pick [2 3 4 8])] (pick [2 3 4])] (if (= 1 (long (:mult env))) 1 0) [:arr (draw-scalar) (pick [40 70 130 200])])
+            (8 9) (or (draw-struct) (draw-int))
+            10 (if-let [s (draw-struct)] [:arr s (pick [1 2 3 4])] I32)
+            (let [n (pick [1 1 1 2 4]) to (or (when (chance 40) (draw-struct)) (draw-int))
+                  have (keep #(let [h (:t %)] (when (= :arr (first h)) [(nth h 1) (nth h 2)])) (:vars env))]
+              (if (and (seq have) (chance 70)) (let [[to m] (pick have)] [:ptr to (inc (rint m)) (when (chance 40) :ro)]) [:ptr to n (when (chance 50) :ro)])))
+        v (cond-> (if hidden {:n hidden :t t :local true :hides true} {:n (fresh "v") :t t :local true})
+            (and (int-t? t) (chance 60)) (assoc :own true)
+            (and (not= :ptr (first t)) (chance 6)) (assoc :vol true)
+            (chance 5) (assoc :ro true)
+            (and (not= :ptr (first t)) (chance 5)) (assoc :al (pick [16 16 32 64]))
+            (and (not= :ptr (first t)) (not (:pure env)) (not (:self env)) (not (wide? t)) (chance 5)) (assoc :keeps true))
+        fs (when (and (= :struct (first t)) (chance 40)) (calls-of env (:pure env) #(= t %)))
+        init (or (when (and (more?) (= :ptr (first t)) (chance 45)) {:k :lit-ptr :t t :a [(gen-init env (if (= 1 (long (nth t 2))) (nth t 1) [:arr (nth t 1) (nth t 2)]))]}) (when (:keeps v) (gen-init nil t)) (when (seq fs) (gen-call env (pick fs) 2)) (if (= :struct (first t)) (gen-struct env t 1) (gen-init env t)))]
+    (when init
+      (let [cs (when (and (:local v) (not (:pure env)) (not (:ro v)) (not (:vol v)) (not (:keeps v)) (not (:leaf env)) (chance 35)) (filterv #(and (= (:t v) (:of %)) (affords? env %)) (:cleaners @*g*)))]
+        [{:k :decl :v (cond-> v (seq cs) (assoc :cleanup (:n (pick cs)) :own nil)) :a [init]} (cond-> v (seq cs) (dissoc :own))]))))
+(defn- inner [env & kvs] (apply assoc env kvs))
+(defn- block "Statements in a scope of their own; under :open others follow them there that name what stands outside, so that no local of theirs hides it." [env d n]
+  (first (gen-body (cond (:open env) (dissoc env :open :above) (more?) (assoc env :above (into #{} (map :n) (:vars env))) :else env) (dec (long d)) n)))
+(defn- gen-loop [env d]
+  (let [n (inc (rint (pick [3 5 8 8 16]))) env* (update env :mult * n)]
+    (case (int (rint 7))
+      6 (let [m (inc (rint n)) as (filterv #(and (= :arr (first (:t %))) (not (:vol %)) (<= 2 (long (nth (:t %) 2)) 32)) (:vars env)) a (when (seq as) (pick as))]
+          (if (nil? a) (recur env d)
+              (let [[_ to n] (:t a) v {:n (fresh "p") :t [:ptr to 1 (when (or (:ro a) (chance 40)) :ro)] :ro true :own true :local true} env* (update env :mult * (long n))]
+                {:k :walk :v v :over (var-node a) :n n :down (chance 30) :b [(block (-> env* (update :vars conj v) (assoc :loop true :switch nil)) d (inc (rint 3)))]})))
+      (0 1 2) (let [style (pick [:up :up :up :ne :down :le :step]) t (pick [I32 I32 U32 U64 I64 [:u 8] [:u 16]]) v {:n (fresh "i") :t t :max n :own true :ro true :local true}]
+                {:k :for :v v :n n :style style :b [(block (-> env* (update :vars conj v) (assoc :loop true :switch nil)) d (inc (rint 4)))]})
+      (3 4) {:k :while :id (fresh "k") :n n :a [(gen-cond env 1)] :b [(block (assoc env* :loop true :switch nil) d (inc (rint 4)))]}
+      {:k :do :id (fresh "k") :n n :a [(gen-cond env 1)] :b [(block (assoc env* :loop true :switch nil) d (inc (rint 4)))]})))
+(defn- gen-switch [env d]
+  (let [e (gen-e env 2) t (promoted (:t e)) t (std t) small (chance 60)
+        lo (if (= :i (first t)) (pick [0 0 0 -3 1 100]) (pick [0 0 1 7])) step (pick [1 1 1 1 2 5 1000])
+        n (inc (rint 7))
+        labels (loop [i 0 at (long lo) out []]
+                 (if (= i n) out
+                     (let [w (if (chance 15) (inc (rint 3)) 0)]
+                       (recur (inc i) (long (+ at w (* (long step) (inc (if (chance 25) (rint 3) 0))))) (conj out [at (+ at w)])))))
+        span (- (long (second (peek labels))) (long lo))
+        ;; (a value that meets the labels most of the time)
+        sel (if small {:k :bin :op "+" :t t :a [{:k :cast :t t :a [{:k :rem :t U32 :n (+ span 2) :a [e]}]} {:k :const :t t :v (bigint lo)}]} {:k :cast :t t :a [e]})
+        default (when (chance 70) (rint (inc n)))
+        env (assoc env :switch true)
+        arms (vec (for [i (range n)] {:labels (nth labels i) :fall (chance 20)}))
+        arms (if default (vec (concat (take default arms) [{:default true :fall (chance 20)}] (drop default arms))) arms)]
+    {:k :switch :t t :a [sel] :arms arms :b (mapv (fn [_] (block env d (rint 3))) arms)}))
+(defn- gen-asm "An asm statement of the machine's, or an empty one that hides a value." [env]
+  (case (int (rint 7))
+    4 (when-let [v (writable env #(and (not (:bf %)) (not (:packed %)) (#{U32 U64} (:t %)) (or (not= :var (:k %)) (str/starts-with? (:n %) "g"))))]
+        (let [w (= U32 (:t v)) r (if w "w" "x")]
+          {:k :asm-excl :id (fresh "z") :u (:t v) :a [v {:k :cast :t (:t v) :a [(gen-e env 1)]}]
+           :text (pick [(str "1:\tldxr %" r "0, %1\n\tadd " r "9, %" r "0, %" r "2\n\tstlxr w10, " r "9, %1\n\tcbnz w10, 1b") (str "ldar %" r "0, %1\n\tstlr %" r "2, %1")])}))
+    5 (when-let [v (writable env #(and (not (:bf %)) (not (:packed %)) (#{I32 U32 I64 U64} (:t %))))]
+        {:k :asm-regs :empty (chance 40) :id (fresh "z") :a [v {:k :cast :t U64 :a [(gen-e env 1)]} {:k :cast :t U64 :a [(gen-e env 1)]}]})
+    0 (when-let [v (writable env #(and (not (:bf %)) (not (:packed %)) (#{I32 U32 I64 U64} (:t %))))] {:k :hide :a [v]})
+    1 (if-let [l (seq (:labels env))]
+        (let [w (pick ["w" "x"])] {:k :asm-goto :text (pick [(str "cbz %" w "0, %l1") (str "cbnz %" w "0, %l1") "tbnz %w0, #3, %l1"]) :l (pick l) :a [{:k :cast :t (if (= "x" w) U64 U32) :a [(gen-e env 1)]}]})
+        {:k :barrier})
+    2 (when-let [v (writable env #(and (not (:bf %)) (not (:packed %)) (#{I32 U32 I64 U64} (:t %)) ;; (a local that is in memory for this alone is refused by name)
+                                      (or (not= :var (:k %)) (str/starts-with? (:n %) "g"))))]
+        (let [r (if (= 32 (bits (:t v))) "w" "x")]
+          {:k :asm-mem :id (fresh "z") :u [:u (bits (:t v))] :how (pick ["+Q" "+m"]) :r r :op (pick ["add" "eor" "sub"]) :a [v {:k :cast :t [:u (bits (:t v))] :a [(gen-e env 1)]}]}))
+    (when-let [v (writable env #(and (not (:bf %)) (not (:packed %)) (#{I32 U32 I64 U64} (:t %)) (or (not (:pure env)) (:local %) true)))]
+      (let [w (bits (:t v)) t [:u w] r (if (= 32 w) "w" "x")]
+        {:k :asm :a [v {:k :cast :t t :a [(gen-e env 1)]} {:k :cast :t t :a [(gen-e env 1)]}]
+         :text (pick [(str "add %" r "0, %" r "1, %" r "2") (str "sub %" r "0, %" r "1, %" r "2, lsl #3") (str "eor %" r "0, %" r "1, %" r "2, ror #7") (str "bic %" r "0, %" r "1, %" r "2")
+                      (str "cmp %" r "1, %" r "2\\n\\tcsel %" r "0, %" r "1, %" r "2, lo") (str "mul %" r "0, %" r "1, %" r "2\\n\\tadd %" r "0, %" r "0, #1") (str "mov " r "9, %" r "2\\n\\tadd %" r "0, %" r "1, " r "9")])}))))
+(defn- gen-stmt
+  "One statement: [STATEMENTS VARIABLE], the variable it declares or nil; nil when nothing came of it."
+  [env d]
+  (let [d (long d) pure (:pure env) one (fn [s] (when s [[s] nil])) any (constantly true)]
+    (spend! env 1)
+    (if (and (more?) (chance 30))
+      (more-stmt env d)
+    (case (int (rint 54))
+      ;; else ifs whose conditions lend a literal that the ways after them still read
+      (42 43) (when (and (pos? d) (not (:only env)) (seq (:order @*g*)))
+                (let [n (inc (rint 3)) vs (vec (for [_ (range n)] {:n (fresh "l") :t [:ptr (draw-struct) 1] :local true :ro true}))
+                      conds (vec (for [i (range n)] (let [v (nth vs i) st (nth (:t v) 1) lent {:k :lend :v v :t (:t v) :a [{:k :literal :t st :a [(gen-init env st)]}]}]
+                                                      {:k :cmp :t I32 :op (pick ["<" ">" "==" "!="]) :a [(drill env {:k :deref :t st :a [lent]} (constantly false)) (gen-e env 1)]})))]
+                  (one {:k :chain :vs vs :a conds :b (vec (for [i (range (inc n)) :let [seen (vec (take (inc i) vs)) env* (update env :vars into seen)]]
+                                                                (if (and (= i n) (chance 20)) []
+                                                                    ;; (an object of the way's own first, where a literal's place might be, then what was lent asked)
+                                                                    (let [own {:n (fresh "v") :t (nth (:t (pick vs)) 1) :local true}]
+                                                                      (-> [{:k :decl :v own :a [(gen-init env* (:t own))]}]
+                                                                          (into (block (assoc (update env* :vars conj own) :open true) d (inc (rint 3))))
+                                                                          (into (keep (fn [v] (when-let [lv (writable env any)] {:k :opset :op (pick ["+" "^"]) :a [lv (drill env* {:k :deref :t (nth (:t v) 1) :a [(var-node v)]} (constantly false))]})) seen)))))))})))
+      ;; a way that a function's one answer closes: what it calls is nowhere
+      44 (when-let [hs (seq (remove :arms (:helpers @*g*)))]
+           (when-not (:only env) (let [h (pick hs)] (one {:k :dead :how (rint 3) :a [{:k :known :t I32 :f (:n h) :v (:v h) :a [(gen-e env 0)]} {:k :cast :t I32 :a [(gen-e env 1)]} (gen-e env 1)]}))))
+      45 (when-let [hs (seq (filter :arms (:helpers @*g*)))]
+           (let [h (pick hs) {:keys [lo hi]} (pick (:arms h))]
+             (one (when-let [lv (writable env any)] {:k :set :a [lv {:k :known :t U64 :f (:n h) :a [(gen-e env 1) {:k :const :t I32 :v (bigint (+ (long lo) (rint (inc (- (long hi) (long lo))))))}]}]}))))
+      46 (when-let [l (seq (:labels env))] (when-not (or (:only env) (no? :label)) (one {:k :label-at :id (fresh "z") :l (pick l) :a [(gen-cond env 1)]})))
+      (47 48) (one (when-not (or (no? :asm) (:only env))
+                     (when-let [[v how] (when-let [v (writable env #(and (not (:bf %)) (not (:packed %)) (#{I32 U32 I64 U64} (:t %))))] [v (pick [:names :names :inst :inst :inst :scratch])])]
+                       {:k :asm-kept :id (fresh "z") :how how :c (inc (rint 200)) :regs (vec (if (= :scratch how) (take (+ 5 (rint 9)) (shuffled (range 0 16))) (if (= :inst how) (let [k (+ 2 (rint 5))] (cons (+ 22 k) (range 22 (+ 22 k)))) (take (+ 3 (rint 4)) (shuffled (range 20 29)))))) :a [v {:k :cast :t U64 :a [(gen-e env 1)]}]})))
+      ;; a comparison kept over other work, then branched on
+      49 (when (pos? d) (let [v {:n (fresh "v") :t (pick [I32 [:b 1]]) :local true :own true} c {:k :cmp :t I32 :op (pick ["<" ">" "==" "!="]) :a [(gen-e env 1) (gen-e env 1)]} [ss] (gen-body (dissoc env :above) (dec d) (inc (rint 2)))]
+                          [(conj (into [{:k :decl :v v :a [c]}] ss) {:k :if :a [(var-node v)] :b [(block env d (inc (rint 2))) (if (chance 50) (block env d 1) [])]}) v]))
+      ;; a value read before its variable changes, and used after
+      (50 51 52) (one (let [own (shuffled (filter #(and (:local %) (:own %) (not (:ro %)) (not (:vol %)) (not (:max %)) (int-t? (:t %)) (not= [:b 1] (:t %))) (:vars env))) [x t] own]
+                     (when x
+                       (let [without (fn [vs] (update env :vars (fn [ws] (vec (remove #(contains? (set (map :n vs)) (:n %)) ws))))) env- (without [x])]
+                         (cond
+                           ;; (stored, and the value stored used once more: beside a sum, as an index, handed on to another)
+                           (chance 60)
+                           (let [as {:k :asgn :t (:t x) :a [(var-node x) (gen-e env 2)]}]
+                             (if (and t (chance 40))
+                               {:k :set :a [(var-node t) as]}
+                               (when-let [lv (writable env- any)] {:k (if (chance 50) :set :opset) :op (pick ["+" "^"]) :a [lv (bin (pick ["+" "^" "*"]) as (gen-e env- 1))]})))
+                           (and t (chance 50))
+                           (let [env- (without [x t])] (when-let [lv (writable env- any)] {:k :set :a [lv (bin (pick ["+" "^" "-"]) {:k :seq :t (:t t) :a [(var-node t) (var-node x) (gen-e env- 2)]} (const I32))]}))
+                           :else
+                           (when-let [lv (writable env- any)] {:k :set :a [lv (bin (pick ["+" "^" "-" "*"]) {:k :step :op (pick ["++" "--"]) :pre (chance 20) :t (promoted (:t x)) :a [(var-node x)]} (gen-e env- 1))]}))))))
+      ;; forward out of a loop, and of the loops around it
+      53 (when (and (pos? d) (not (:only env)) (< (long (:mult env)) 60))
+           (let [l (fresh "L") env* (update env :labels conj l) loop1 (gen-loop (assoc env* :open true) d)]
+             (one {:k :region :l l :b [[(update-in loop1 [:b 0] conj {:k :if :a [(gen-cond env 1)] :b [[{:k :goto :l l}] []]})]]})))
+      (0 1 2 3 4 5 6 7) (one (when-let [lv (writable env any)] {:k :set :a [lv (gen-e env (inc (rint 3)))]}))
+      (8 9 10 11) (one (when-let [lv (writable env any)]
+                         (let [op (pick ["+" "-" "*" "&" "|" "^" "<<" ">>" "/" "%" "+" "^"]) e (gen-e env (rint 3))] {:k :opset :op op :a [lv e]})))
+      (12 13) (one (when-let [lv (writable env any)] {:k :inc :op (pick ["++" "--"]) :pre (chance 50) :a [lv]}))
+      ;; a value and the step of its index in one expression: of a local that nothing else names there
+      14 (one (when-let [i (first (shuffled (filter #(and (:local %) (:own %) (not (:ro %)) (not (:vol %)) (int-t? (:t %)) (not (contains? #{[:b 1]} (:t %)))) (:vars env))))]
+                (let [env- (update env :vars (fn [vs] (vec (remove #(= (:n i) (:n %)) vs)))) arr (first (shuffled (filter #(= :arr (first (:t %))) (:vars env-))))
+                      lv (writable env- any)]
+                  (when (and arr lv (int-t? (nth (:t arr) 1)))
+                    {:k :set :a [lv (bin (pick ["+" "^" "-"]) {:k :idx :t (nth (:t arr) 1) :n (nth (:t arr) 2) :a [(var-node arr) {:k :step :op (pick ["++" "--"]) :pre (chance 50) :t (promoted (:t i)) :a [(var-node i)]}]} (gen-e env- 1))]}))))
+      (15 16 17 18) (when (pos? d) (one {:k :if :a [(gen-cond env 2)] :b [(block env d (inc (rint 3))) (if (chance 45) (block env d (inc (rint 3))) [])]}))
+      (19 20 21) (when (and (pos? d) (< (long (:mult env)) 60)) (one (gen-loop env d)))
+      22 (when (pos? d) (one (gen-switch env d)))
+      ;; forward out of nested blocks; back, as often as its bound says; into the middle of a block
+      23 (when (pos? d) (let [l (fresh "L")] (one {:k :region :l l :b [(block (update env :labels conj l) d (+ 2 (rint 3)))]})))
+      24 (when (and (pos? d) (< (long (:mult env)) 60)) (let [n (inc (rint 5))] (one {:k :back :l (fresh "L") :n n :a [(gen-cond env 1)] :b [(block (assoc (update env :mult * (inc n)) :loop nil :switch nil) d (inc (rint 3)))]})))
+      25 (when (pos? d) (one {:k :into :l (fresh "L") :a [(gen-cond env 1) (gen-cond env 1)] :b [(block env d (inc (rint 2))) (block env d (inc (rint 2)))]}))
+      26 (when-let [l (seq (:labels env))] (one {:k :if :a [(gen-cond env 1)] :b [[{:k :goto :l (pick l)}] []]}))
+      27 (when (or (:loop env) (:switch env)) (one {:k :if :a [(gen-cond env 1)] :b [[{:k (if (and (:loop env) (chance 40)) :continue :break)}] []]}))
+      28 (when (and (:ret env) (chance 40)) (one {:k :if :a [(gen-cond env 1)] :b [[{:k :return :a [(if (int-t? (:ret env)) (gen-e env 1) (gen-struct env (:ret env) 0))]}] []]}))
+      ;; a call that writes stands alone
+      (29 30 31 32) (when-not pure
+                      (let [fs (calls-of env false any)]
+                        (when (seq fs)
+                          (let [f (pick fs) c (gen-call env f 2) r (:ret f)]
+                            (when c
+                              (if (and (int-t? r) (chance 30))
+                                (let [w (case (int (rint 3)) 0 {:k :logic :t I32 :op (pick ["&&" "||"]) :a [(gen-cond env 1) c]}
+                                              1 {:k :cond :t (common r I32) :a [(gen-cond env 1) c {:k :const :t I32 :v (bigint (rint 100))}]} {:k :un :t I32 :op "!" :a [c]})]
+                                  (if (chance 50) (when (pos? d) (one {:k :if :a [w] :b [(block env d (inc (rint 2))) []]}))
+                                      (let [v {:n (fresh "v") :t (draw-int) :local true}] [[{:k :decl :v v :a [w]}] v])))
+                              (if (and (int-t? r) (chance 80))
+                                (if (chance 50)
+                                  (let [v {:n (fresh "v") :t (draw-int) :local true}] [[{:k :decl :v v :a [c]}] v])
+                                  (let [vs (filterv #(and (int-t? (:t %)) (not (:ro %)) (not (:max %))) (:vars env))]
+                                    (one {:k :set :a [(if (seq vs) (var-node (pick vs)) (var-node {:n "h" :t U64})) c]})))
+                                (let [vs (when r (filterv #(and (= r (:t %)) (not (:ro %))) (:vars env)))]
+                                  (one (if (seq vs) {:k :set :a [(var-node (pick vs)) c]} {:k :call-only :a [c]}))))))))))
+      39 (when-let [v (first (shuffled (filter #(and (:local %) (:own %) (not (:ro %)) (not (:vol %)) (int-t? (:t %))) (:vars env))))]
+           (let [env- (update env :vars (fn [vs] (vec (remove #(= (:n v) (:n %)) vs))))]
+             (when (pos? d) (one {:k :if :a [{:k :cmp :t I32 :op (pick ["!=" "<" ">"]) :a [{:k :asgn :t (:t v) :a [(var-node v) (gen-e env- 2)]} (gen-e env- 1)]}] :b [(block env d (inc (rint 2))) (if (chance 40) (block env d 1) [])]}))))
+      ;; (seldom with c2r-diff's shapes: most functions with it, or with structures through ..., stay in C, named)
+      40 (when-not (or (:only env) (:leaf env) (> (long (:mult env)) 8) (:labels env) (and (more?) (chance 80)))
+           (let [v {:n (fresh "r") :t [:ptr (if (chance 40) (or (draw-struct) U64) (draw-scalar)) (inc (rint 6))] :local true}] [[{:k :room :v v :a [(gen-e env 1)]}] v]))
+      33 (when-not (or pure (:leaf env)) (one (if (chance 20)
+                               ;; (0: where an object stands is no matter of the program's, its alignment is)
+                               (when-let [v (first (shuffled (filter #(and (not= :ptr (first (:t %))) (not (:max %)) (not (:member %))) (:vars env))))] {:k :stands :a [(var-node v)]})
+                               {:k :chk :a [(gen-e env 2)]})))
+      34 (one (when-let [v (pick-var (filter #(and (not (:ro %)) (or (not pure) (and (:local %) (not= :ptr (first (:t %)))))
+                                                   (let [t (:t %)] (or (= :struct (first t)) (and (#{:arr :ptr} (first t)) (= :struct (first (nth t 1))) (not= :ro (nth t 3 nil)))))) (:vars env)))]
+                (let [n (drill env (assoc (var-node v) :own (:own v)) #(= :struct (first %)))] (when-not (or (= (second (:t n)) (:big @*g*)) (some #{(second (:t n))} (:flex @*g*))) {:k :set :a [n (gen-struct env (:t n) 1)]}))))
+      35 (one (when-let [v (pick-var (filter #(and (= :ptr (first (:t %))) (not (:ro %)) (or (not pure) (:local %))) (:vars env)))]
+                ;; (only what lives as long as the pointer: what was declared before it)
+                (let [before (vec (take-while #(not= (:n v) (:n %)) (:vars env)))] (when-let [e (gen-ptr (assoc env :vars before) (:t v))] {:k :set :a [(var-node v) e]}))))
+      36 (when-not (or pure (:leaf env)) (one (when-let [a (first (shuffled (filter #(and (= :arr (first (:t %))) (not (:ro %)) (not (:vol %))) (:vars env))))]
+                               (let [[_ to n] (:t a)]
+                                 (if (chance 35)
+                                   {:k :fill :v (var-node a) :n (rint (inc (long n))) :a [(if (holds-bool? to) (const I32 0) (gen-e env 1))]}
+                                   (when-let [p (gen-ptr env [:ptr to (inc (rint n)) :ro])] {:k :copy :to (var-node a) :n (nth (:t p) 2) :a [p]}))))))
+      37 (one (when-let [v (writable env #(and (not (:bf %)) (not (:packed %)) (not= [:b 1] (:t %)) (not (:enum (meta (:t %)))) (not (:vol %))))]
+                (let [f (when-let [r (writable env #(and (not (:vol %)) (not= (:n %) (:n v)) (= :var (:k %)) (:own %)))] r)]
+                  {:k :over :op (pick ["add" "sub" "mul"]) :a (cond-> [v (gen-e env 1) (gen-e env 1)] (and f (not= (:n f) (:n v))) (conj f))})))
+      38 (one (when-not (or (no? :asm) (and pure (:only env))) (gen-asm env)))
+      (one (when-let [v (writable env #(and (not (:bf %)) (not (:packed %)) (not= 128 (bits (:t %)))))] {:k :once-set :a [v (gen-e env 1)]}))))))
+(defn- gen-body
+  "N statements or so: [STATEMENTS ENV]."
+  [env d n]
+  (loop [i 0 env env out []]
+    (if (or (>= i (long n)) (> (long (:drawn @*g*)) 900) (> (long (:cost @*fn*)) (long (:budget @*fn*))))
+      [out env]
+      (let [[ss v] (if (chance 22) (when-let [[s v] (gen-decl env)] [[s] v]) (gen-stmt env d))]
+        (recur (inc i) (if v (update env :vars #(conj (if (:hides v) (vec (remove (fn [w] (= (:n v) (:n w))) %)) %) v)) env) (into out ss))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the shapes of c2r-diff (§65): what a printer of another language has a rule of its own for. What C leaves open but doesn't call undefined is drawn here,
+;; the order in which a call that writes and a read of what it writes are done: gcc's two compilations must agree on it, and then that is the kernel's meaning
+
+(defn- standard? "Whether the value of the node X has a type C has a name for, and not a bit-field's own." [x] (and (int-names (:t x)) (not (:bf x))))
+(defn- named-e "An expression of a named type." [env d] (let [x (gen-e env d)] (if (standard? x) x {:k :cast :t (std (:t x)) :a [x]})))
+(defn- arrays [env] (filterv #(and (= :arr (first (:t %))) (not (:vol %))) (:vars env)))
+(defn- more-e "An expression that writes nothing, or nil." [env d]
+  (let [d (long d) sub #(gen-e env (dec d)) named #(named-e env (dec d)) as (arrays env)]
+    (case (int (rint 21))
+      (0 1) (when (seq as) (let [a (pick as) n (nth (:t a) 2) bytes (chance 20) cmp (chance 35)]
+                             {:k :pdiff :op (if cmp (pick ["<" ">" "<=" ">=" "==" "!="]) "-") :t (if cmp I32 I64) :bytes bytes :n n :a (cond-> [(var-node a) (gen-index env n)] (chance 60) (conj (gen-index env n)))}))
+      2 {:k :size :t U64 :a [(named)]}
+      (3 4) {:k :class :t I32 :a [(sub)]}
+      5 (let [x (sub) t (draw-int)] {:k :generic :t t :u (if (standard? x) (:t x) (draw-int)) :a [x (sub) (sub)]})
+      6 (let [x (named)] {:k :like :t (:t x) :a [x (sub)]})
+      7 {:k :signed :t I32 :a [(named)]}
+      8 (let [x (named)] {:k :choose :t (draw-int) :u (if (chance 50) (:t x) (draw-int)) :a [x (sub) (sub)]})
+      9 {:k :over-p :op (pick ["add" "sub" "mul"]) :t [:b 1] :u (pick [[:u 8] [:i 8] [:u 16] [:i 16] U32 I32 U64 I64]) :a [(named) (named)]}
+      10 (when (seq as) (let [a (pick as) n (long (nth (:t a) 2))]
+                          {:k :osize :t U64 :n (rint 4) :a [(if (chance 40) (var-node a) {:k :addr :t [:ptr (nth (:t a) 1) 1] :a [{:k :idx :t (nth (:t a) 1) :n n :a [(var-node a) {:k :const :t I32 :v (bigint (rint n))}]}]})]}))
+      11 (let [x (sub)] {:k :fixed :t (:t x) :a [x]})
+      12 {:k :expect :t I64 :n (rint 2) :a [(gen-cond env (dec d))]}
+      13 (let [y (sub)] {:k :comma :t (:t y) :a [(sub) y]})
+      14 (let [t (draw-int) n (pick [2 3 4 4])] {:k :lit-idx :t t :u [:arr t n] :a [{:k :init :t [:arr t n] :a (vec (repeatedly n #(gen-e env 1)))} (gen-index env n)]})
+      15 {:k :str-idx :t [:u 8] :s (pick ["abcdefg" "x" "0123456789abcde" "AZaz_09"]) :a [(sub)]}
+      16 (let [[u w n] (pick [[U64 U32 2] [U64 [:u 8] 8] [U32 [:i 16] 2] [I64 [:i 8] 8] [U32 [:u 8] 4] [[:u 128] U64 2]])] {:k :pun :t w :u u :w w :n n :a [(sub) (gen-index env n)]})
+      17 (let [x (named) y (named)] {:k :auto-min :op (pick ["<" ">" "<="]) :t (common (:t x) (:t y)) :id (fresh "z") :a [x y]})
+      18 (let [bs (filterv #(and (int-t? (nth (:t %) 1)) (= 8 (bits (nth (:t %) 1))) (>= (long (nth (:t %) 2)) 8)) as)]
+           (when (seq bs) (let [a (pick bs) t (pick [U64 U32 [:u 16] I32])] {:k :through :t t :id (fresh "z") :v (var-node a) :n (inc (- (long (nth (:t a) 2)) (quot (bits t) 8))) :a [(gen-e env 1)]})))
+      19 (let [[n a r how] (pick [["__builtin_popcountl" U64 I32 nil] ["__builtin_popcount" U32 I32 nil] ["__builtin_parity" U32 I32 nil] ["__builtin_clrsb" I32 I32 nil] ["__builtin_clrsbl" I64 I32 nil]])] {:k :blt :f n :t r :u a :how how :a [(sub)]})
+      (when-let [s (first (shuffled (filter #(and (= :struct (first (:t %))) (not (:vol %)) (not= (:big @*g*) (second (:t %))) (not (:flex %))) (:vars env))))]
+        ;; a member of an object that has no name
+        (drill env {:k :literal :t (:t s) :a [(gen-init env (:t s))]} (constantly false))))))
+
+(defn- held-struct "A structure that may be stored to, of the type T when given: a variable, or an element or member; or nil." [env & [t]]
+  (let [is? #(and (= :struct (first %)) (or (nil? t) (= t %)) (not= (:big @*g*) (second %)))
+        holds? (fn holds? [u] (or (is? u) (and (= :arr (first u)) (holds? (nth u 1)))))
+        vs (filterv #(and (not (:ro %)) (not (:vol %)) (not (:flex %)) (holds? (:t %)) (or (not (:pure env)) (:local %))) (:vars env))]
+    (when (seq vs) (drill env (var-node (pick vs)) is?))))
+(defn- own-var "A local integer whose address nothing takes, that may be stored to." [env]
+  (first (shuffled (filter #(and (:local %) (:own %) (not (:ro %)) (not (:vol %)) (int-t? (:t %))) (:vars env)))))
+(defn- less [env v] (if v (update env :vars (fn [vs] (vec (remove #(= (:n v) (:n %)) vs)))) env))
+(defn- writes "A call of a function that writes, of an integer result, most often a writer's; nil without one." [env]
+  (let [fs (filterv #(not (:pure %)) (calls-of env false #(and (some? %) (int-t? %)))) ws (filterv :writes fs) fs (if (and (seq ws) (chance 70)) ws fs)] (when (seq fs) (gen-call env (pick fs) 1))))
+(defn- written "The object the writer that C calls changes, or nil, as where a local of ENV hides it." [env c]
+  (when (= :call (:k c))
+    (when-let [lv (:writes (first (filter #(= (:f c) (:n %)) (:fns @*g*))))]
+      (let [n (loop [x lv] (if (= :var (:k x)) (:n x) (recur (first (:a x)))))] (when (some #(and (= n (:n %)) (not (:local %))) (:vars env)) lv)))))
+(defn- shared-read "A read of what a called function may write, most often of what the call C writes: no local whose address nothing takes." [env & [c]]
+  (if-let [lv (when (chance 75) (written env c))] lv
+  (let [vs (filterv #(not (:own %)) (:vars env))] (if (seq vs) (let [v (pick vs)] (drill env (assoc (var-node v) :ro (:ro v)) (constantly false))) (gen-e env 0)))))
+(defn- beside "What the writer that C calls changes, or, of a bit-field, another of the same structure." [env c]
+  (when-let [lv (written env c)]
+    (let [ms (when (:bf lv) (filterv :w (:ms (struct-of (:t (first (:a lv)))))))]
+      (if (and (seq ms) (chance 60)) (let [m (pick ms)] (cond-> (assoc lv :f (:n m) :t (member-type m)) (:vol m) (assoc :vol true))) lv))))
+(defn- order-e "An expression with a call that writes beside a read of what it may write." [env]
+  (when-let [c (writes env)]
+    (let [r (shared-read env c) two (fn [f] (if (chance 50) (f r c) (f c r))) k {:k :const :t I32 :v (bigint (pick [1 8 3 255 -4]))}]
+      (case (int (rint 14))
+        (0 1 2) (two #(bin (pick ["+" "-" "*" "&" "|" "^"]) %1 %2))
+        3 (two (fn [a b] {:k :cmp :t I32 :op (pick ["<" "==" "!=" ">="]) :a [a b]}))
+        4 (two (fn [a b] {:k :cmp :t I32 :op (pick ["==" "!="]) :a [(bin "&" a k) (bin "&" b k)]}))
+        5 (if-let [c2 (writes env)] (bin (pick ["-" "^" "+"]) c c2) (bin "-" r c))
+        6 (two (fn [a b] {:k :elvis :t (common (:t a) (:t b)) :a [a b]}))
+        7 (let [r2 (shared-read env c)] {:k :cond :t (common (:t c) (:t r2)) :a [r c r2]})
+        8 (two (fn [a b] {:k :comma :t (:t b) :a [a b]}))
+        9 {:k :shift :op (pick ["<<" ">>"]) :t (promoted (:t r)) :a [r c]}
+        ;; two arguments of one call
+        (let [fs (filterv #(<= 2 (count (filter (fn [p] (int-t? (:t p))) (:params %)))) (calls-of env false #(and (some? %) (int-t? %)))) g (when (seq fs) (gen-call env (pick fs) 1))]
+          (if-not g (bin "+" r c)
+                  (let [f (first (filter #(= (:f g) (:n %)) (:fns @*g*))) off (if (:tab g) 1 0) at (vec (shuffled (keep-indexed (fn [i p] (when (int-t? (:t p)) (+ i (long off)))) (:params f))))]
+                    (-> g (assoc-in [:a (at 0)] {:k :cast :t (:t (nth (:params f) (- (long (at 0)) (long off)))) :a [c]}) (assoc-in [:a (at 1)] (or (when (chance 25) (when-let [c2 (writes env)] {:k :cast :t (:t c2) :a [c2]})) r))))))))))
+(defn- signature [f] (str (if (:ret f) (type-text (:ret f)) "void") " (*) (" (or (not-empty (list-text (concat (when (:rec f) ["s32"]) (map #(type-text (:t %)) (:params f))))) "void") ")"))
+(defn- mix-asm "An asm statement of x86-64's." [env]
+  (let [v (writable env #(and (not (:bf %)) (not (:packed %)) (#{I32 U32 I64 U64} (:t %)))) e #(gen-e env 1)]
+    (when v
+      (let [w (bits (:t v)) s (if (= 32 w) "l" "q") t [:u w] c (fn [x] {:k :cast :t t :a [x]}) z (fresh "z") tn (type-text t)]
+        (case (int (rint 9))
+          0 {:k :as1 :a [v] :text "asm (\"\" : \"+r\" (@0));"}
+          1 {:k :as1 :a [v (c (e))] :text (str "asm (\"" (pick ["add" "sub" "xor"]) s " %1, %0\" : \"+" (pick ["r" "rm" "m"]) "\" (@0) : \"" (pick ["r" "re"]) "\" (@1) : \"cc\");")}
+          2 {:k :as1 :a [v (c (e)) (c (e))] :text (str "asm (\"cmp" s " %2, %1\\n\\tsbb" s " %0, %0\" : \"=r\" (@0) : \"r\" (@1), \"r\" (@2) : \"cc\");")}
+          3 {:k :as1 :a [v (c (e)) (c (e))] :text (str "{ bool " z "; asm (\"cmp" s " %2, %1\" : \"=@cc" (pick ["a" "b" "e" "l"]) "\" (" z ") : \"r\" (@1), \"r\" (@2)); @0 = " z "; }")}
+          4 {:k :as1 :a [v (c (e))] :text (str "{ " tn " " z " = @1; asm volatile (\"xadd" s " %0, %1\" : \"+r\" (" z "), \"+m\" (@0) : : \"memory\", \"cc\"); h += " z "; }")}
+          5 {:k :as1 :a [v (c (e)) (c (e))] :text (str "{ " tn " " z " = @1, " z "b = @2, " z "c; asm (\"mul" s " %3\" : \"=a\" (" z "), \"=d\" (" z "c) : \"a\" (" z "), \"r\" (" z "b) : \"cc\"); @0 = " z " ^ " z "c; }")}
+          6 (when-let [l (seq (:labels env))] {:k :as1 :a [(c (e))] :text (str "asm goto (\"test" s " %0, %0\\n\\t" (pick ["jne" "je" "js"]) " %l1\" : : \"r\" (@0) : \"cc\" : " (pick l) ");")})
+          7 {:k :as :text "asm volatile (\"\" : : : \"memory\");"}
+          {:k :as1 :a [v (c (e))] :text (str "{ u8 " z "; asm (\"test" s " %1, %1\\n\\tsets %b0\" : \"=q\" (" z ") : \"r\" (@1) : \"cc\"); @0 += " z "; }")})))))
+(defn- more-stmt "gen-stmt's answer, of one of these shapes." [env d]
+  (let [d (long d) pure (:pure env) one (fn [s] (when s [[s] nil])) any (constantly true) w (own-var env) deep (pos? d) few (< (long (:mult env)) 60)
+        ;; (where a value goes: a local that the rest doesn't name, or chk)
+        to (fn [w x] (cond (nil? x) nil w {:k :set :a [(var-node w) x]} pure nil :else {:k :chk :a [x]}))]
+    (case (int (rint 27))
+      ;; the value of an assignment, of a step
+      (0 1 2 3) (let [w (when (or pure (chance 60)) w) e* (less env w) lv (writable e* any)]
+                  (when lv (one (to w (let [v (if (chance 25) {:k :step :op (pick ["++" "--"]) :pre (chance 50) :t (:t lv) :a [lv]}
+                                                  {:k :aval :op (pick [nil nil "+" "-" "&" "|" "^" "<<" ">>" "*"]) :t (:t lv) :a [lv (gen-e e* 1)]})]
+                                        (case (int (rint 4)) 0 (bin (pick ["+" "^" "-"]) v (const I32)) 1 {:k :cmp :t I32 :op (pick ["<" "==" ">"]) :a [v (const (pick [I32 U32]))]} v))))))
+      ;; a call that writes, in an expression
+      (4 5 6 7) (when-not pure (let [w (when (chance 50) w)] (one (to w (order-e (less env w))))))
+      8 (when-not pure (when-let [c (writes env)] (when-let [lv (or (when (chance 60) (beside env c)) (writable env any))] (one (if (chance 50) {:k :set :a [lv c]} {:k :opset :op (pick ["+" "-" "^" "|" "*"]) :a [lv c]})))))
+      9 (when-not pure (when-let [c (writes env)] (let [as (filterv #(and (not (:ro %)) (int-t? (nth (:t %) 1))) (arrays env))]
+                                                    (when (seq as) (let [a (pick as) lv {:k :idx :t (nth (:t a) 1) :n (nth (:t a) 2) :a [(var-node a) c]} i (written env c)]
+                                                                     (one (if (and i (chance 50)) {:k (if (chance 50) :set :opset) :op (pick ["+" "-" "^"]) :a [(assoc-in lv [:a 1] i) c]}
+                                                                            (if (chance 50) {:k :set :a [lv (shared-read env c)]} {:k :opset :op (pick ["+" "-" "^"]) :a [lv (shared-read env c)]}))))))))
+      10 (when-not pure (when deep (when-let [x (order-e env)] (one {:k :if :a [x] :b [(block env d 2) (if (chance 40) (block env d 1) [])]}))))
+      11 (when-not pure (let [n (+ 2 (rint 3)) t (draw-int) xs (vec (repeatedly n #(or (when (chance 60) (writes env)) (shared-read env)))) v {:n (fresh "v") :t [:arr t n] :local true}]
+                          [[{:k :decl :v v :a [{:k :init :t (:t v) :a xs}]}] v]))
+      ;; a statement expression that its scope is left from
+      (12 13) (let [how (cond (seq (:labels env)) (str "goto " (pick (:labels env))) (:loop env) (pick ["break" "continue"]) (:switch env) "break")]
+                (when (and how w) (let [e* (less env w) v {:n (fresh "t") :t (draw-int) :local true :own true} in (update e* :vars conj v)
+                                        x {:k :leave :t (:t v) :v v :how how :a [(gen-e e* 1) (gen-cond in 1) (var-node v)]}]
+                                    (one {:k :set :a [(var-node w) (if (chance 50) (bin (pick ["+" "-"]) (gen-e e* 1) x) x)]}))))
+      14 (when (and deep few) (let [n (inc (rint 5)) l (fresh "L") env* (assoc (update env :mult * (inc n)) :loop true :switch nil)] (one {:k :into-loop :l l :n n :a [(gen-cond env 1) (gen-cond env 1)] :b [(block env* d (inc (rint 2))) (block env* d (inc (rint 2)))]})))
+      15 (when (and deep few) (let [n (inc (rint 4)) env* (assoc (update env :mult * (inc n)) :loop true :switch true)] (one {:k :duff :id (fresh "k") :n n :a [(gen-e env 1) (gen-cond env 1)] :b [(block env* d (inc (rint 2))) (block env* d (rint 2)) (block env* d (inc (rint 2)))]})))
+      16 (when (and deep (not pure)) (let [env* (assoc env :switch true)] (one {:k :switch2 :v {:n (fresh "d") :t (draw-int)} :a [(gen-e env 1) (gen-e env 1) (gen-e env 1) (gen-cond env 1)] :b (vec (repeatedly 4 #(block env* d (rint 3))))})))
+      17 (when (and deep (not (:no-labels @*fn*))) (swap! *fn* assoc :kept-labels true) (one {:k :cgoto :l (fresh "L") :id (fresh "l") :a [(gen-e env 1)] :b (vec (repeatedly 3 #(block env d (inc (rint 2)))))}))
+      18 (when (and deep few) (let [n (+ 2 (rint 7)) v {:n (fresh "i") :t I32 :max n :own true :ro true :local true} u {:n (fresh "j") :t I32 :max (inc n) :own true :ro true :local true}]
+                                (one {:k :for2 :v v :u u :n n :b [(block (-> env (update :mult * n) (update :vars into [v u]) (assoc :loop true :switch nil)) d (inc (rint 3)))]})))
+      (19 20) (when-let [lv (writable env any)] (one {:k :side :op (pick ["&&" "||" "?"]) :a [(gen-cond env 1) {:k :aval :op (pick [nil "+" "^"]) :t (:t lv) :a [lv (gen-e env 1)]}]}))
+      ;; a function by a pointer to it
+      21 (let [fs (filterv #(not (or (seq (:more %)) (:tab %) (:member %))) (calls-of env pure #(and (some? %) (int-t? %)))) f (when (seq fs) (pick fs)) w (when (or pure (chance 50)) w) c (when f (gen-call (less env w) f 1))]
+           (when c (let [s (signature f) z (fresh "z")]
+                     (one (to w (assoc c :cast (case (int (rint 3)) 0 (str "((" s ") (void *) @)") 1 "(*&@)" (str "({ " (str/replace s "(*)" (str "(*" z ")")) " = @; " z "; })")))))))) 
+      ;; a structure's member, of an assignment's value, a choice's, a call's or a comma's
+      (24 25) (let [s (held-struct env) t (or (:t s) (draw-struct))]
+                (when (and t (not= (:big @*g*) (second t)))
+                  (let [u (gen-struct env t 1) x (case (int (rint 4)) (0 1) (if (and s (not pure)) {:k :aval :t t :a [s (if (= u s) {:k :literal :t t :a [(gen-init env t)]} u)]} u) 2 {:k :comma :t t :a [(gen-e env 1) u]} {:k :cond :t t :a [(gen-e env 1) u (gen-struct env t 0)]})]
+                    (one (to w (let [m (drill (less env w) x (constantly false))] (when (int-t? (:t m)) m)))))))
+      ;; an argument that is a structure's assignment
+      26 (when-not pure
+           (let [fs (filterv (fn [f] (and (not (:tab f)) (not (:member f)) (some #(= :struct (first (:t %))) (:params f)))) (calls-of env false #(and (some? %) (int-t? %)))) f (when (seq fs) (pick fs)) c (when f (gen-call env f 1))
+                 at (when c (first (shuffled (keep-indexed (fn [i p] (when (= :struct (first (:t p))) i)) (:params f))))) s (when at (held-struct env (:t (nth (:params f) at))))]
+             (when s (one (to nil (update-in c [:a at] (fn [u] {:k :aval :t (:t s) :a [s (if (= u s) {:k :literal :t (:t s) :a [(gen-init env (:t s))]} u)]})))))))
+      (one (when-not (no? :sexpr) (mix-asm env))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; functions and the whole program
+
+(defn- draw-param [i]
+  (let [t (case (int (rint 10))
+            (0 1 2 3 4 5) (draw-int)
+            (6 7) (or (draw-struct) U64)
+            (let [arrs (keep #(when (= :arr (first (:t %))) (:t %)) (:globals @*g*))]
+              (if (and (seq arrs) (chance 60)) (let [[_ to m] (pick arrs)] [:ptr to (inc (rint m)) (when (chance 40) :ro)])
+                  [:ptr (or (when (chance 40) (draw-struct)) (draw-int)) 1 (when (chance 50) :ro)])))]
+    {:n (str "a" i) :t t :local true}))
+(defn- globals-env [] (vec (:globals @*g*)))
+(defn- fn-env [params ret pure] {:vars (into (if pure (mapv #(assoc % :ro true) (globals-env)) (globals-env)) params) :mult 1 :pure pure :ret ret :labels nil})
+(defn- result [env t] (cond (nil? t) nil (int-t? t) (gen-e env 2) :else (gen-struct env t 1)))
+(defn- add-fn! []
+  (let [pure (chance 40) va (and (chance 15) (not (no? :va))) rec (and (not va) (chance 10) (not (no? :rec)))
+        ret (weighted 12 (draw-int) 4 (or (draw-struct) U32) (if pure 0 2) nil)
+        n (if (chance 8) (+ 7 (rint 5)) (rint 6))
+        params (mapv draw-param (range (if va (max 1 n) n)))
+        params (if pure (mapv #(if (= :ptr (first (:t %))) (assoc % :t (assoc (vec (take 3 (:t %))) 3 :ro)) %) params) params)
+        ;; (more than the registers hold: a structure of two words where one register is left, and what comes after it)
+        two (filterv #(<= 9 (size-of [:struct %]) 16) (:order @*g*))
+        params (if (and (not va) (chance 25))
+                 (vec (map-indexed (fn [i v] (assoc v :n (str "a" i)))
+                                   (concat (repeatedly (pick [5 6 7 7 7]) (fn [] {:t (pick [I32 U32 I64 U64 [:u 8] [:i 16]]) :local true})) [{:t (cond (seq two) [:struct (pick two)] (no? :wide) U64 :else [:u 128]) :local true}]
+                                           (mapv draw-param (range (inc (rint 3)))))))
+                 params)
+        params (if pure (mapv #(if (= :ptr (first (:t %))) (assoc % :t (assoc (vec (take 3 (:t %))) 3 :ro)) %) params) params)
+        leaf (and (not va) (not rec) (chance 35))
+        params (if (or va rec) params (mapv #(if (and (= :ptr (first (:t %))) (chance 30)) (assoc % :nullable true) %) params))
+        params (if va (assoc params (dec (count params)) {:n (str "a" (dec (count params))) :t (pick [I32 U64]) :local true}) params)
+        summed (and va (chance 40))
+        more (if summed (vec (repeat (inc (rint 10)) U64)) (when va (vec (repeatedly (inc (rint 9)) #(weighted 6 I32 4 U32 4 I64 4 U64 3 (or (when-not (and (more?) (chance 85)) (draw-struct)) U64) (if (no? :wide) 0 (if (more?) 1 4)) [:u 128])))))
+        nm (gname "f")]
+    (reset! *fn* {:n 0 :cost 3 :budget 1500})
+    (let [env (cond-> (fn-env params ret pure) rec (assoc :self true) leaf (assoc :leaf true))
+          takes (mapv (fn [t] {:n (fresh "w") :t t :local true}) more) env (update env :vars into takes)
+          self {:n nm :ret ret :params params :cost 1 :pure pure}
+          ;; (many values that live at once, so that a function without a call has them in registers it gives back and in its frame)
+          [crowd env] (if (and leaf (chance 50))
+                        (loop [i (+ 8 (rint 14)) env env out []]
+                          (if (= 0 i) [out env] (let [v {:n (fresh "v") :t (weighted 3 U64 2 I64 2 U32 2 I32 1 (draw-int)) :local true :own true}] (recur (dec i) (update env :vars conj v) (conj out {:k :decl :v v :a [(gen-e env 1)]})))))
+                        [[] env])
+          crowded (count crowd)
+          [body env] (gen-body env 3 (+ 2 (rint 8))) body (into crowd body)
+          ;; (its own calls, one level deeper each: one statement, one place)
+          again (when rec (let [args (mapv #(gen-arg env (:t %) 1) params)]
+                            (when (every? some? args)
+                              (let [c {:k :call :t ret :f nm :deeper true :a args}]
+                                (if (and ret (int-t? ret)) (when-let [v (writable env #(and (= :var (:k %)) (:own %)))] [{:k :set :a [v c]}]) [{:k :call-only :a [c]}])))))
+          body (into (into body again) (first (gen-body env 1 (rint 3))))
+          f {:n nm :ret ret :params params :more more :takes takes :pure pure :rec (boolean again)
+             :body body :folds (vec (for [v (take-last (+ 4 crowded) (filter #(and (:local %) (not (:max %)) (not= :ptr (first (:t %)))) (:vars env)))] {:k :fold :v v})) :result (result env ret) :low (when (or again (some :nullable params)) (if (or (nil? ret) (int-t? ret)) (when ret (const ret)) {:k :literal :t ret :a [(gen-init nil ret)]}))
+             :leaf leaf :nulls (mapv :n (filter :nullable params))
+             :summed (when summed (inc (rint (count more))))
+             :said (if (:kept-labels @*fn*) "static __attribute__ ((noinline))" (weighted 6 "static" 4 "static __attribute__ ((noinline))" (if (or va again) 0 4) "static inline __attribute__ ((always_inline))" 2 "static inline" 3 ""))
+             :cost (* (long (:cost @*fn*)) (if again 6 1))}]
+      (swap! *g* update :fns conj f)
+      f)))
+(defn- add-writer! "A function that changes one object, which an expression reads beside a call of it." []
+  (let [env {:vars (globals-env) :mult 1 :pure false :steady true} lv (do (reset! *fn* {:n 0 :cost 3 :budget 100}) (writable env (constantly true)))]
+    (when lv
+      (let [ret (draw-int) ps (mapv (fn [i] {:n (str "a" i) :t (draw-int) :local true}) (range 2)) [a b] (map var-node ps)]
+        (swap! *g* update :fns conj
+               {:n (gname "w") :ret ret :params ps :writes lv :cost 5 :folds [] :said (pick ["static __attribute__ ((noinline))" "static" "" "static inline"])
+                :body [{:k :opset :op (pick ["+" "^" "-"]) :a [lv (if (chance 50) a (bin (pick ["+" "|" "*"]) b (const I32 7)))]}] :result (if (chance 60) lv (bin "^" a b))})))))
+(defn- add-cleaner! "What a local's cleanup calls when its scope is left, whatever the way." []
+  (let [t (weighted 2 U32 2 U64 1 I32 2 (or (draw-struct) U64)) nm (gname "c") p {:n "a0" :t [:ptr t 1] :local true}]
+    (reset! *fn* {:n 0 :cost 3 :budget 100 :no-labels true})
+    (let [[body env] (gen-body (fn-env [p] nil false) 1 (inc (rint 2)))]
+      (swap! *g* update :cleaners conj {:n nm :of t :cost (:cost @*fn*)})
+      (swap! *g* update :fns conj {:n nm :ret nil :params [p] :body body :folds [{:k :fold :v p}] :said (pick ["static" "static inline" "static inline __attribute__ ((always_inline))"]) :cost (:cost @*fn*)}))))
+(defn- add-helper! "A function that a place may ask while it is built (helper-lines)." []
+  (swap! *g* update :helpers conj
+         (if (chance 50)
+           (loop [i (+ 2 (rint 4)) at (long (pick [-3 0 0 1 9])) out []]
+             (if (= 0 i) {:n (gname "way") :arms (vec (shuffled out))}
+                 (let [hi (+ at (if (chance 30) (inc (rint 5)) 0))] (recur (dec i) (+ hi 1 (rint 4)) (conj out {:lo at :hi hi :op (pick ["+" "^" "*"]) :c (inc (* 2 (rint 500))) :fall (chance 25)})))))
+           {:n (gname "is") :v (rint 2) :as (pick ["_Bool" "s32" "u64"])})))
+(defn- add-table! "Functions of one signature behind a table of pointers." []
+  (let [params (mapv #(assoc % :t (let [t (:t %)] (if (= :ptr (first t)) U64 t))) (mapv draw-param (range (inc (rint 4))))) ret (draw-int) n (pick [2 4])
+        nm (gname "tab")
+        fs (vec (for [_ (range n)]
+                  (do (reset! *fn* {:n 0 :cost 3 :budget 300})
+                      (let [[body env] (gen-body (fn-env params ret true) 1 (rint 3))]
+                        {:n (gname "f") :ret ret :params params :pure true :body body :result (gen-e env 2) :said "static" :cost (:cost @*fn*) :member nm}))))]
+    (swap! *g* update :fns into fs)
+    (swap! *g* update :tables conj {:n nm :ret ret :params params :of (mapv :n fs)})
+    (swap! *g* update :fns conj {:n nm :tab n :ret ret :params params :pure true :cost (reduce max (map :cost fs)) :table true})))
+(defn- add-flex! "An object whose last member is a flexible array, begun with a list." []
+  (let [nm (gname "F") n (inc (rint 6)) ms (into (mapv (fn [i] {:n (str "m" i) :t (draw-scalar)}) (range (inc (rint 3)))) [{:n "tail" :t [:arr (draw-scalar) n] :flex true}]) t [:struct nm]]
+    (when-not (wide? [:arr (nth (:t (peek ms)) 1) 1])
+      (swap! *g* #(-> % (assoc-in [:structs nm] {:name nm :ms ms :size 1000}) (update :flex (fnil conj []) nm)))
+      (let [i (gen-init nil t) at (.indexOf ^java.util.List (:names i) "tail") i (if (neg? at) (-> i (update :names conj "tail") (update :a conj (gen-init nil (:t (peek ms))))) i)
+            at (.indexOf ^java.util.List (:names i) "tail") el (nth (:t (peek ms)) 1)
+            ;; (its whole length is said by its list)
+            i (assoc-in i [:a at] {:k :init :t (:t (peek ms)) :a (mapv (fn [_] (gen-init nil el)) (range n))})]
+        (when-not (some #(wide? (:t %)) (butlast ms)) (swap! *g* update :globals conj {:n (gname "g") :t t :static (chance 60) :flex true :init i}))))))
+(defn- add-global! []
+  (let [t (case (int (rint 10))
+            (0 1 2 3) (draw-int)
+            (4 5) [:arr (draw-scalar) (pick [2 3 4 5 8 8 16 32])]
+            6 (weighted 3 [:arr (draw-scalar) (pick [4 8])] 2 [:arr [:arr (draw-scalar) (pick [2 3 4 5])] (pick [2 3 4])] 1 (if (:big @*g*) I32 (add-big!)))
+            (7 8) (or (draw-struct) U32)
+            (if-let [s (draw-struct)] [:arr s (pick [2 3 4])] I64))
+        ptr (when (chance 12) (let [vs (filter #(and (= :arr (first (:t %))) (not (:vol %))) (:globals @*g*))] (when (seq vs) (let [v (pick vs) [_ to m] (:t v)] [:ptr to (inc (rint m)) (when (:ro v) :ro)]))))
+        t (or ptr t)
+        v (cond-> {:n (gname "g") :t t :static (chance 60)}
+            (and (not ptr) (chance 12)) (assoc :ro true)
+            (and (int-t? t) (chance 14)) (assoc :vol true)
+            (and (not ptr) (chance 6)) (assoc :al (pick [16 32 64])))
+        init (if ptr (let [p (gen-ptr {:vars (filterv #(= :arr (first (:t %))) (globals-env))} t)] (if (and (= :addr (:k p)) (not= :const (:k (second (:a (first (:a p))))))) (first (:a (first (:a p)))) p))
+                 (when (and (or (:ro v) (chance 75)) (not (wide? t))) (gen-init nil t)))]
+    (swap! *g* update :globals conj (assoc v :init init))))
+
+(defn program
+  "The program of SEED, a tree: {:sfx SEED :structs {NAME STRUCT} :order [NAME] :globals [VAR] :tables [..] :fns [FN] :main FN}. WITHOUT: what it leaves out. MORE: c2r-diff's
+  shapes too (§65), of which nothing is drawn without it. A seed is one program as long as the shapes stay as they are: one more, here or there, and it is another."
+  ([seed] (program seed #{}))
+  ([seed without] (program seed without false))
+  ([seed without more]
+   (binding [*rng* (atom (long seed)) *fn* (atom {:n 0 :cost 0 :budget 100000})
+             *g* (atom {:sfx seed :floats (not (contains? without :float)) :structs {} :order [] :globals [] :tables [] :fns [] :cleaners [] :helpers [] :n 0 :drawn 0 :without without :more more})]
+     (dotimes [_ (rint 5)] (add-struct!))
+     (dotimes [_ (+ 2 (rint 6))] (add-global!))
+     (swap! *g* assoc :macro (chance 40))
+     (when-not (no? :nowhere) (dotimes [_ (rint 4)] (add-helper!)))
+     (when (and more (chance 30)) (add-flex!))
+     (when more (dotimes [_ (inc (rint 3))] (add-writer!)))
+     (when (chance 50) (add-cleaner!))
+     (dotimes [_ (+ 2 (rint 5))] (add-fn!))
+     (when (chance 25) (add-table!) (add-fn!))
+     (reset! *fn* {:n 0 :cost 0 :budget 60000})
+     (let [params [{:n "a" :t U64 :local true} {:n "b" :t U64 :local true}]
+           [b1 env] (gen-body (fn-env params U64 false) 3 (+ 5 (rint 8)))
+           ;; (every function once more, so that none is there for nothing)
+           [b2 env] (reduce (fn [[out env] f] (let [c (when (and (not (:member f)) (affords? env f)) (gen-call env f 1))]
+                                                (cond (nil? c) [out env]
+                                                      (int-t? (or (:ret f) [:none])) [(conj out {:k :chk :a [c]}) env]
+                                                      (:ret f) (let [v {:n (fresh "v") :t (:ret f) :local true}] [(conj out {:k :decl :v v :a [c]}) (update env :vars conj v)])
+                                                      :else [(conj out {:k :call-only :a [c]}) env])))
+                            [[] env] (:fns @*g*))]
+       (assoc @*g* :main {:n (str "p" seed) :ret U64 :params params :said "" :body (into b1 b2)
+                          :folds (vec (for [v (:vars env) :when (not (:max v))] {:k :fold :v v}))
+                          :result {:k :var :t U64 :n "h"}})))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the print
+
+(defn- decl-text "The declaration of NAME as an object of type T." [t nm]
+  (case (first t)
+    :arr (recur (nth t 1) (str nm "[" (nth t 2) "]"))
+    :ptr (str (if (= :ro (nth t 3 nil)) "const " "") (decl-text (nth t 1) (if (= :arr (first (nth t 1))) (str "(*" nm ")") (str "*" nm))))
+    :f (str (if (= 32 (second t)) "float " "double ") nm)
+    :struct (str (if (str/starts-with? (second t) "U") "union " "struct ") (second t) " " nm)
+    (str (if (:enum (meta t)) (if (= I32 t) "enum es" (if (= U32 t) "enum eu" "enum eb")) (int-names t)) " " nm)))
+(defn- type-text [t] (str/trim (decl-text t "")))
+(defn- hex64 [v] (str "0x" (.toString (.mod (biginteger v) ^BigInteger (pow2 64)) 16) "ul"))
+(defn- const-text [t v]
+  (let [t (std t)]
+    (cond
+      (= I32 t) (cond (= v -2147483648) "(-2147483647 - 1)" (neg? v) (str "(" v ")") :else (str v))
+      (= U32 t) (str v "u")
+      (= I64 t) (cond (= v -9223372036854775808) "(-9223372036854775807l - 1)" (neg? v) (str "(" v "l)") :else (str v "l"))
+      (= U64 t) (str v "ul")
+      (and (= 128 (bits t)) (<= -1000000 v 9223372036854775807)) (str "((" (int-names t) ") " v "l)")
+      (= 128 (bits t)) (str "((" (int-names t) ") (((u128) " (hex64 (.shiftRight (biginteger v) 64)) " << 64) | " (hex64 v) "))")
+      :else (str "((" (int-names t) ") " v ")"))))
+(declare px ps)
+(def ^:dynamic *bare* "The planted fault of the generator itself: nothing is guarded, so --sane must find programs with undefined behaviour." false)
+(defn- power2? [^long n] (zero? (bit-and n (dec n))))
+(defn- index-text [i ^long n]
+  (cond (or *bare* (and (= :const (:k i)) (<= 0 (:v i) (dec n))) (and (:max i) (<= (long (:max i)) n))) (px i)
+        (power2? n) (str (px i) " & " (dec n))
+        :else (str "(u32) " (px i) " % " n)))
+(defn- count-text "A shift's count, below the bits of T." [t e]
+  (let [n (bits (promoted t))] (if (or *bare* (and (= :const (:k e)) (<= 0 (:v e) (dec n)))) (px e) (str "(" (px e) " & " (if (power2? n) (dec n) 31) ")"))))
+(defn- divisor-text "A divisor E of a quotient of type T: not 0, nor -1 where that could overflow." [t e neg]
+  (cond *bare* (px e)
+        (and (= :const (:k e)) (not (zero? (:v e))) (not= -1 (:v e))) (px e)
+        (= :u (first t)) (str "(" (px e) " | 1)")
+        neg (str "(-(" (px e) " & 63) - 2)")
+        :else (str "((" (px e) " & 63) + 1)")))
+(defn- list-text [xs] (str/join ", " xs))
+;; (`{ 0 }` stores a floating zero where a structure begins with a float, which an object of ours refuses by name)
+(defn- floats? [t] (case (first t) :f true :arr (recur (nth t 1)) :struct (boolean (some #(floats? (:t %)) (:ms (struct-of t)))) false))
+(defn- init-text [{:keys [k t a names at] :as n}]
+  (if (= :init k)
+    (cond (empty? a) (if (floats? t) "{ }" "{ 0 }")
+          names (str "{ " (list-text (map #(str "." %1 " = " (init-text %2)) names a)) " }")
+          at (str "{ " (list-text (map #(str "[" %1 "] = " (init-text %2)) at a)) " }")
+          :else (str "{ " (list-text (map init-text a)) " }"))
+    (px n)))
+(defn- px "The C text of an expression, in parentheses where it has parts." [{:keys [k t a op] :as n}]
+  (let [[x y z] a]
+    (case k
+      :const (const-text t (:v n))
+      :var (:n n)
+      :mem (if (= :deref (:k x)) (str (px (first (:a x))) "->" (:f n)) (str (px x) "." (:f n)))
+      :idx (str (px x) "[" (index-text y (:n n)) "]")
+      :deref (str "(*" (px x) ")")
+      :addr (str "(&" (px x) ")")
+      :bits (str "(*(" (type-text t) " *) &" (px x) ")")
+      :container (let [st (type-text (nth t 1))] (str "((" (type-text t) ") ((u8 *) &" (px x) "." (:f n) " - __builtin_offsetof (" st ", " (:f n) ")))"))
+      :unaligned (str "(((const struct any_" (type-text t) " *) &" (px (:v n)) "[" (index-text x (:n n)) "])->x)")
+      :cast (str "((" (type-text (std t)) ") " (px x) ")")
+      (:bin :cmp :logic) (str "(" (px x) " " op " " (px y) ")")
+      :shift (str "(" (px x) " " op " " (count-text (:t x) y) ")")
+      :div (str "(" (px x) " " op " " (divisor-text t y (:neg n)) ")")
+      :rem (str "((u32) " (px x) " % " (:n n) ")")
+      :un (str "(" op (px x) ")")
+      :step (if (:pre n) (str "(" op (px x) ")") (str "(" (px x) op ")"))
+      :cond (str "(" (px x) " ? " (px y) " : " (px z) ")")
+      :elvis (str "(" (px x) " ?: " (px y) ")")
+      (:min :max) (let [i (:id n) u (type-text (:u n))] (str "({ " u " " i " = " (px x) "; " u " " i "b = " (px y) "; " i (if (= k :min) " < " " > ") i "b ? " i " : " i "b; })"))
+      :rotate (let [i (:id n) u (type-text (:u n)) w (bits (:u n))] (str "({ " u " " i " = " (px x) "; (" u ") (" i " << " (:n n) " | " i " >> " (- w (long (:n n))) "); })"))
+      :same (str "(__builtin_memcmp (" (px (:p n)) ", " (px x) ", " (:n n) " * sizeof (" (type-text (nth (:t x) 1)) ")) " op " 0)")
+      :asgn (str "(" (px x) " = " (px y) ")")
+      :null (case op "!" (str "(!" (px x) ")") "?" (str "(" (px x) " ? " (px y) " : " (px z) ")") (str "(" (px x) " " op " 0)"))
+      :nullptr (str "((" (type-text t) ") 0)")
+      :lend (str "(" (:n (:v n)) " = &" (px x) ")")
+      :known (str (:f n) " (" (list-text (map px a)) ")")
+      :seq (str "(" (px x) " = " (px y) ", " (px y) " = " (px z) ", " (px x) ")")
+      :blt (str (:f n) " (" (case (:how n) :one (str "(" (type-text (:u n)) ") " (px x) " | 1") (px x)) ")")
+      :sexpr (str "({ " (str/join " " (mapcat #(ps % "") (first (:b n)))) " " (px x) "; })")
+      :pdiff (str "(" (if (:bytes n) "(u8 *) " "") "&" (px x) "[" (index-text y (:n n)) "] " op " " (if (:bytes n) "(u8 *) " "") (if z (str "&" (px x) "[" (index-text z (:n n)) "]") (px x)) ")")
+      :size (str "sizeof (" (px x) ")")
+      :generic (str "((" (type-text t) ") _Generic ((" (px x) "), " (type-text (:u n)) ": (" (px y) "), default: (" (px z) ")))")
+      :class (str "_Generic ((" (px x) "), " (list-text (map-indexed (fn [i t] (str t ": " (inc (long i)))) ["_Bool" "s8" "u8" "s16" "u16" "s32" "u32" "s64" "u64" "s128" "u128"])) ", default: 99)")
+      :like (str "((__typeof__ (" (px x) ")) " (px y) ")")
+      :signed (str "((__typeof__ (" (px x) ")) -1 < (__typeof__ (" (px x) ")) 1)")
+      :choose (str "((" (type-text t) ") __builtin_choose_expr (__builtin_types_compatible_p (" (type-text (:u n)) ", __typeof__ (" (px x) ")), " (px y) ", " (px z) "))")
+      :over-p (str "__builtin_" op "_overflow_p (" (px x) ", " (px y) ", (" (type-text (:u n)) ") 0)")
+      :osize (str "__builtin_object_size (" (px x) ", " (:n n) ")")
+      :fixed (str "(__builtin_constant_p (" (px x) ") ? " (px x) " : " (px x) ")")
+      :expect (str "__builtin_expect (" (px x) ", " (:n n) ")")
+      :comma (str "(" (px x) ", " (px y) ")")
+      :lit-idx (str "((" (type-text (:u n)) ") " (init-text x) ")[" (index-text y (nth (:u n) 2)) "]")
+      :lit-ptr (str (if (= :arr (first (:t x :no))) "" "") (let [[_ to m] t] (if (= 1 (long m)) (str "&(" (type-text to) ") " (let [i (init-text x)] (if (= :init (:k x)) i (str "{ " i " }")))) (str "(" (type-text [:arr to m]) ") " (init-text x)))))
+      :str-idx (str "\"" (:s n) "\"[" (index-text x (inc (count (:s n)))) "]")
+      :pun (str "((union { " (type-text (:u n)) " a; " (type-text (:w n)) " b[" (:n n) "]; }) { .a = " (px x) " }).b[" (index-text y (:n n)) "]")
+      :auto-min (let [i (:id n)] (str "({ __auto_type " i " = " (px x) "; __typeof__ (" (px y) ") " i "b = " (px y) "; " i " " op " " i "b ? " i " : " i "b; })"))
+      :through (let [i (:id n) c (px x)] (str "({ " (type-text t) " " i "; __builtin_memcpy (&" i ", &" (px (:v n)) "[" (index-text x (:n n)) "], sizeof (" i ")); " i "; })"))
+      :aval (str "(" (px x) " " (or op "") "= " (case op nil (px y) ("<<" ">>") (count-text (:t x) y) ("/" "%") (divisor-text (common (:t x) (:t y)) y false) (px y)) ")")
+      :leave (str "({ " (decl-text (:t (:v n)) (:n (:v n))) " = " (px x) "; if (" (px y) ") " (:how n) "; " (px z) "; })")
+      :once (str "(*(const volatile " (type-text t) " *) &" (px x) ")")
+      :literal (str "((" (type-text t) ") " (init-text x) ")")
+      :call (let [as (map px (if (:tab n) (rest a) a)) as (cond (:depth n) (cons (:depth n) as) (:deeper n) (cons "dd - 1" as) :else as)]
+              (str (if-let [c (:cast n)] (str/replace c "@" (:f n)) (:f n)) (when (:tab n) (str "[" (index-text x (:tab n)) "]")) " (" (list-text as) ")")))))
+
+(def ^:dynamic *q* "The loops of the sums so far: their variables' numbers." nil)
+(def ^:dynamic *mix* "How a sum is stepped: by the function mix, or by the macro MIX, which leaves a function without a call." "mix")
+(defn- fold-lines "The lines that fold the object LV of type T into h." [lv t ind]
+  (case (first t)
+    (:i :u :b) (if (= 128 (bits t)) [(str ind "h = " *mix* " (" *mix* " (h, (u64) " lv "), (u64) (" lv " >> 64));")] [(str ind "h = " *mix* " (h, (u64) " lv ");")])
+    :f [(str ind "h = " *mix* " (h, *(const volatile u" (second t) " *) &" lv ");")]
+    (:arr :ptr) (let [q (str "q" (swap! *q* inc))]
+                  (concat [(str ind "for (s32 " q " = 0; " q " < " (nth t 2) "; " q "++) {")] (fold-lines (str lv "[" q "]") (nth t 1) (str ind "  ")) [(str ind "}")]))
+    :struct (let [s (struct-of t)] (mapcat (fn [m] (fold-lines (str lv "." (:n m)) (:t m) ind)) (if (:union s) (take 1 (:ms s)) (:ms s))))))
+(defn- qualified [v text] (str (when (:cleanup v) (str "__attribute__ ((cleanup (" (:cleanup v) "))) ")) (when (:keeps v) "static ") (when (:ro v) "const ") (when (:vol v) "volatile ") (when (:al v) (str "__attribute__ ((aligned (" (:al v) "))) ")) text))
+(defn- root-of [n] (if (= :var (:k n)) n (recur (first (:a n)))))
+(defn- ps "The lines of a statement." [{:keys [k a b op] :as n} ind]
+  (let [[x y z] a more (str ind "  ") in (fn [ss] (mapcat #(ps % more) ss)) line (fn [& s] [(str ind (apply str s))])]
+    (case k
+      :decl (let [v (:v n)] (line (qualified v (decl-text (:t v) (:n v))) " = " (init-text x) ";"))
+      :set (line (px x) " = " (px y) ";")
+      :opset (line (px x) " " op "= " (case op ("<<" ">>") (count-text (:t x) y) ("/" "%") (divisor-text (common (:t x) (:t y)) y false) (px y)) ";")
+      :inc (line (if (:pre n) (str op (px x)) (str (px x) op)) ";")
+      :if (concat (line "if (" (px x) ") {") (in (first b)) (if (seq (second b)) (concat [(str ind "} else {")] (in (second b))) nil) [(str ind "}")])
+      :for (let [v (:v n) i (:n v) t (type-text (:t v)) m (:n n)]
+             (concat (line "for (" t " " i " = " (if (= :down (:style n)) (str m "; " i "-- > 0; ")
+                                                      (str "0; " i (case (:style n) :ne " != " :le " <= " " < ") (if (= :le (:style n)) (dec (long m)) m) "; " (if (= :step (:style n)) (str i " += 2") (str i "++")))) ") {")
+                     (in (first b)) [(str ind "}")]))
+      :walk (let [v (:v n) i (:n v) a (px (:over n)) m (:n n) d (decl-text (:t v) i)]
+              (concat (if (:down n) (line "for (" d " = " a " + " m "; " i " > " a "; ) { " i "--;") (line "for (" d " = " a "; " i " < " a " + " m "; " i "++) {")) (in (first b)) [(str ind "}")]))
+      :while (concat (line "{ s32 " (:id n) " = " (:n n) ";") [(str ind "while (" (:id n) "-- > 0 && " (px x) ") {")] (in (first b)) [(str ind "} }")])
+      :do (concat (line "{ s32 " (:id n) " = " (:n n) ";") [(str ind "do {")] (in (first b)) [(str ind "} while (--" (:id n) " > 0 && " (px x) "); }")])
+      :switch (concat (line "switch (" (px x) ") {")
+                      (mapcat (fn [arm ss] (concat (if (:default arm) [(str ind "default: {")]
+                                                       (let [[lo hi] (:labels arm)] [(str ind "case " (const-text (:t n) (wrap (:t n) lo)) (when (< (long lo) (long hi)) (str " ... " (const-text (:t n) (wrap (:t n) hi)))) ": {")]))
+                                                   (in ss) [(str more (if (:fall arm) "}" "} break;"))])) (:arms n) b)
+                      [(str ind "}")])
+      :region (concat (line "{") (in (first b)) [(str ind "} " (:l n) ": ;")])
+      :back (concat (line "{ s32 " (:l n) "k = " (:n n) ";") [(str ind (:l n) ": ;")]
+                    ;; (braces of its own where a local of it hides another, which the condition names)
+                    (let [hides (some #(and (= :decl (:k %)) (:hides (:v %))) (first b))] (concat (when hides [(str more "{")]) (in (first b)) (when hides [(str more "}")])))
+                    [(str more "if (" (:l n) "k-- > 0 && " (px x) ") goto " (:l n) "; }")])
+      :into (concat (line "if (" (px x) ") goto " (:l n) ";") [(str ind "if (" (px y) ") {")] [(str more "{")] (in (first b)) [(str more "}") (str ind (:l n) ": ;")] (in (second b)) [(str ind "}")])
+      :into-loop (concat (line "{ s32 " (:l n) "k = " (:n n) "; if (" (px x) ") goto " (:l n) ";") [(str ind "while (" (:l n) "k-- > 0 && " (px y) ") {") (str more "{")] (in (first b)) [(str more "} " (:l n) ": ; {")] (in (second b)) [(str ind "} } }")])
+      :duff (concat (line "{ s32 " (:id n) " = " (:n n) "; switch ((u32) " (px x) " % 5) { case 0: do { {") (in (first b)) [(str more "} case 1: {")] (in (second b)) [(str more "} case 2: ; {")] (in (nth b 2)) [(str ind "} } while (--" (:id n) " > 0 && " (px y) "); } }")])
+      :switch2 (let [v (:v n) d (:n v)]
+                 (concat (line "switch ((u32) " (px x) " % 6) { " (decl-text (:t v) d) "; case 0: {") (in (first b)) [(str more "} " d " = " (px y) "; if (0) { case 1: " d " = " (px z) "; } chk ((u64) " d "); {")] (in (second b))
+                         [(str more "} break; case 2: if (" (px (nth a 3)) ") { {")] (in (nth b 2)) [(str more "} case 3: {")] (in (nth b 3)) [(str ind "} } default: ; }")]))
+      :cgoto (let [l (:l n) t (:id n)]
+               (concat (line "{ static const void *const " t "[] = { &&" l "a, &&" l "b, &&" l "c }; goto *" t "[(u32) " (px x) " % 3]; " l "a: {") (in (first b)) [(str more "} goto " l "e; " l "b: {")] (in (second b))
+                       [(str more "} " l "c: {")] (in (nth b 2)) [(str ind "} " l "e: ; }")]))
+      :for2 (concat (line "for (s32 " (:n (:v n)) " = 0, " (:n (:u n)) " = " (:n n) "; " (:n (:v n)) " < " (:n (:u n)) "; " (:n (:v n)) "++, " (:n (:u n)) "--) {") (in (first b)) [(str ind "}")])
+      :side (line (px x) " " op " (" (px y) ", " (if (= op "?") "1) : 0" "1)") ";")
+      :as (line (:text n))
+      :as1 (line (reduce-kv (fn [s i x] (str/replace s (str "@" i) (px x))) (:text n) (vec a)))
+      :stands (line "chk ((u64) &" (px x) " & (__alignof__ (" (px x) ") - 1));")
+      :goto (line "goto " (:l n) ";")
+      (:break :continue) (line (name k) ";")
+      :return (line "return " (px x) ";")
+      ;; (each pointer begins at an object of its own: a reducer may take the condition that lends it another)
+      :chain (concat (line "{ " (str/join " " (for [v (:vs n)] (str (decl-text (:t v) (:n v)) " = &(" (type-text (nth (:t v) 1)) (if (floats? (nth (:t v) 1)) ") { };" ") { 0 };")))))
+                     (mapcat (fn [i c body] (concat [(str ind (if (= 0 i) "if (" "} else if (") (px c) ") {")] (in body))) (range) a b)
+                     (when (seq (peek b)) (concat [(str ind "} else {")] (in (peek b)))) [(str ind "} }")])
+      :dead (let [k (px x) no (str "nowhere (" (px y) ")")]
+              (if (= 0 (:v x))
+                (case (int (:how n)) 0 (line "if (" k ") " no ";") 1 (line "if (" k " && " (px z) ") h += " no ";") (line "if ((" (px z) ") != 5 && " k ") { h ^= 3; " no "; }"))
+                (case (int (:how n)) 0 (line "if (!" k ") " no ";") 1 (line "if (" k ") h += " (px z) "; else " no ";") (line "if (!" k " && " (px z) ") h ^= " no ";"))))
+      :label-at (let [i (:id n)] (line "{ const void *" i " = " (px x) " ? &&" (:l n) " : 0; asm (\"\" : \"+r\" (" i ")); h = " *mix* " (h, " i " == &&" (:l n) "); }"))
+      :asm-kept (let [[r1 r2 r3 & more] (:regs n) i (:id n) t (type-text (:t x)) said (fn [rs] (str/join ", " (map #(str "\"x" % "\"") rs)))]
+                  (case (:how n)
+                    ;; registers that a function gives back, changed and said
+                    :names (line "{ u64 " i "; asm volatile (\"mov x" r1 ", %1\\n\\tadd x" r2 ", x" r1 ", #" (:c n) "\\n\\t" (str/join (map #(str "mov x" % ", #-1\\n\\t") (cons r3 more))) "eor %0, x" r2 ", x" r1 ", lsl #3\" : \"=r\" (" i ") : \"r\" (" (px y) ") : " (said (:regs n)) "); " (px x) " = " i "; }")
+                    ;; registers a function needn't give back, changed by words of the machine's: the clobbers alone say which
+                    :scratch (line "{ asm volatile (\"" (str/join "\\n\\t" (map #(str ".inst 0x" (Long/toHexString (bit-or 0x92800000 (long %)))) (:regs n))) "\" : : : " (said (:regs n)) "); " (px x) " = " (px y) "; }")
+                    ;; and changed by a word of the machine's that no name stands in, those the allocator gives out first
+                    (line "{ register u64 " i " asm (\"x" r1 "\") = " (px y) "; asm volatile (\".inst 0x" (Long/toHexString (bit-or 0x91000000 (bit-shift-left (long (:c n)) 10) (bit-shift-left (long r1) 5) (long r1)))
+                          (str/join (map #(str "\\n\\t.inst 0x" (Long/toHexString (bit-or 0x92800000 (long %)))) (rest (:regs n)))) "\" : \"+r\" (" i ") : : " (said (rest (:regs n))) "); " (px x) " = " i "; }")))
+      :call-only (line (px x) ";")
+      :chk (if (= 128 (bits (:t x))) (line "chk2 (" (px x) ");") (line "chk ((u64) " (px x) ");"))
+      :fold (fold-lines (:n (:v n)) (:t (:v n)) ind)
+      :fill (line "__builtin_memset (" (px (:v n)) ", " (px x) ", " (:n n) " * sizeof (" (type-text (nth (:t (:v n)) 1)) "));")
+      :copy (let [r (root-of x) apart (and (not= (:n r) (:n (:to n))) (not= :ptr (first (:t r))))]
+              (line "__builtin_" (if apart "memcpy" "memmove") " (" (px (:to n)) ", " (px x) ", " (:n n) " * sizeof (" (type-text (nth (:t x) 1)) "));"))
+      :hide (line "asm (\"\" : \"+r\" (" (px x) "));")
+      :barrier (line "asm volatile (\"\" : : : \"memory\");")
+      :asm (line "asm (\"" (:text n) "\" : \"=&r\" (" (px x) ") : \"r\" (" (px y) "), \"r\" (" (px z) ") : \"cc\", \"x9\");")
+      :asm-goto (line "asm goto (\"" (:text n) "\" : : \"r\" (" (px x) ") : : " (:l n) ");")
+      :asm-excl (let [z (:id n)] (line "{ " (type-text (:u n)) " " z "; asm volatile (\"" (str/replace (str/replace (:text n) "\n" "\\n") "\t" "\\t") "\" : \"=&r\" (" z "), \"+Q\" (" (px x) ") : \"rZ\" (" (px y) ") : \"x9\", \"x10\", \"memory\"); h += " z "; }"))
+      :asm-regs (let [i (:id n)] (line "{ u64 " i "p = " (px y) ", " i "q = " (px z) "; register u64 " i "a asm (\"x0\") = " i "p; register u64 " i "b asm (\"x3\") = " i "q; asm volatile (\"" (if (:empty n) "" "eor x0, x0, x3\\n\\tadd x3, x3, #5") "\" : \"+r\" (" i "a), \"+r\" (" i "b) : : \"x1\", \"x2\"); " (px x) " = " i "a - " i "b; }"))
+      :asm-mem (let [z (:id n) r (:r n)] (line "{ " (type-text (:u n)) " " z "; asm (\"ldr %" r "0, %1\\n\\t" op " %" r "0, %" r "0, %" r "2\\n\\tstr %" r "0, %1\" : \"=&r\" (" z "), \"" (:how n) "\" (" (px x) ") : \"r\" (" (px y) ")); h += " z "; }"))
+      :room (let [v (:v n) i (:n v) [_ to m] (:t v) z (str i "z")] (line "u32 " z " = " m " + (" (px x) " & 7); " (decl-text (:t v) i) " = __builtin_alloca (" z " * sizeof (*" i ")); __builtin_memset (" i ", 0, " z " * sizeof (*" i "));"))
+      :over (let [e (str "__builtin_" op "_overflow (" (px y) ", " (px z) ", &" (px x) ")")] (if-let [f (nth a 3 nil)] (line (px f) " = " e ";") (line "h += " e ";")))
+      :once-set (line "*(volatile " (type-text (:t x)) " *) &" (px x) " = " (px y) ";"))))
+
+(def ^:dynamic *half* "Of a program in two units, :ours or :theirs; nil, one unit." nil)
+(defn- inlined? [f] (str/includes? (:said f) "always_inline"))
+(defn- half-of "The unit the I-th function of a program stands in; an always_inline one in both." [prog i] (if (even? (bit-xor (long (:sfx prog)) (quot (long (:sfx prog)) 2) (long i))) :ours :theirs))
+(defn- fn-head [f]
+  (str (if (:ret f) (type-text (:ret f)) "void") " " (:n f) " ("
+       (or (not-empty (list-text (concat (when (:rec f) ["s32 dd"]) (map #(decl-text (:t %) (:n %)) (:params f)) (when (seq (:more f)) ["..."])))) "void") ")"))
+(defn- fn-lines [f]
+  (binding [*mix* (if (:leaf f) "MIX" *mix*)]
+  (let [{:keys [said ret params more takes]} f said (if (and *half* (not (inlined? f))) (when (str/includes? said "noinline") "__attribute__ ((noinline))") said)]
+    (vec (concat [(str (when (seq said) (str said " ")) (fn-head f)) "{" "  u64 h = 1;"]
+            (for [nm (:nulls f)] (str "  if (!" nm ") return" (if ret (str " " (px (:low f))) "") ";"))
+            (when (:rec f) [(str "  if (dd <= 0) return" (if ret (str " " (px (:low f))) "") ";")])
+            (when (seq more) (concat ["  __builtin_va_list ap;" (str "  __builtin_va_start (ap, " (:n (peek params)) ");")
+                                      (when-let [k (:summed f)] (str "  __builtin_va_list aq; __builtin_va_copy (aq, ap); h += vsum (" k ", aq); __builtin_va_end (aq);"))]
+                                     (map #(str "  " (decl-text (:t %) (:n %)) " = __builtin_va_arg (ap, " (type-text (:t %)) ");") takes) ["  __builtin_va_end (ap);"]))
+            (mapcat #(ps % "  ") (:body f)) (mapcat #(ps % "  ") (:folds f))
+            (when-not (or (:pure f) (:leaf f) (= U64 ret)) ["  chk (h);"])
+            (when ret [(if (int-t? ret) (str "  return " (px (:result f)) (if (= "h" (:n (:result f))) ";" " ^ h;")) (str "  return " (px (:result f)) ";"))])
+            ["}"])))))
+(defn- helper-lines "A function whose answer is known where it is built: always one number, or a switch by a constant whose other ways never run." [{:keys [n v arms] :as f}]
+  (if arms
+    [(str "static inline __attribute__ ((always_inline)) u64 " n " (u64 a, const s32 way) { u64 r = a; switch (way) { "
+          (str/join " " (for [{:keys [lo hi op c fall]} (conj (pop arms) (dissoc (peek arms) :fall))] (str "case " (if (neg? (long lo)) (str "(" lo ")") lo) (when (< (long lo) (long hi)) (str " ... " hi)) ": r " op "= " c "ul;" (if fall "" " break;"))))
+          " default: never_run (); } return r; }")]
+    [(str "static inline " (:as f) " " n " (u64 a) { return " v "; }")]))
+(defn- struct-lines [s]
+  (concat [(str (if (:union s) "union " "struct ") (:name s) " {")]
+          (mapcat (fn [m] (concat (when (:cut m) [(str "  " (type-text (:t m)) " : 0;")]) [(str "  " (when (:vol m) "volatile ") (if (:flex m) (str (type-text (nth (:t m) 1)) " " (:n m) "[]") (decl-text (:t m) (:n m))) (when (:w m) (str " : " (:w m))) ";")])) (:ms s))
+          [(str "}" (when (:attr s) (str " __attribute__ ((" (:attr s) "))")) ";")]))
+(defn text "The C text of a program's tree." [prog]
+  (binding [*g* (atom prog) *q* (atom 0) *mix* (if (:macro prog) "MIX" "mix")]
+    (str/join "\n"
+              (concat [(str "/* seed " (:sfx prog) " */")]
+                      (mapcat #(struct-lines (get-in prog [:structs %])) (cond-> (into (vec (:order prog)) (filter #(get-in prog [:structs %]) (:flex prog))) (get-in prog [:structs (:big prog)]) (conj (:big prog))))
+                      (for [v (:globals prog)] (if (= :ours *half*) (str "extern " (qualified v (decl-text (:t v) (:n v))) ";")
+                                                       (str (when (and (:static v) (not *half*)) "static ") (qualified v (decl-text (:t v) (:n v))) (when (:init v) (str " = " (init-text (:init v)))) ";")))
+                      (mapcat helper-lines (:helpers prog))
+                      (mapcat (fn [i f] (cond
+                                        (and *half* (not (:table f)) (not (inlined? f)) (not= *half* (half-of prog i))) [(str (fn-head f) ";")]
+                                        (:table f)
+                                        (let [tb (first (filter #(= (:n f) (:n %)) (:tables prog)))]
+                                          [(str "static " (type-text (:ret tb)) " (*const " (:n tb) "[]) (" (list-text (map #(type-text (:t %)) (:params tb))) ") = { " (list-text (:of tb)) " };")])
+                                        :else (fn-lines f)))
+                              (range) (:fns prog))
+                      (when (or (nil? *half*) (= *half* (half-of prog 1))) (fn-lines (:main prog))) [""]))))
+(def ^:private prelude
+  (str "#ifdef BROKEN_REFERENCE\n#define SHIFT 28\n#else\n#define SHIFT 29\n#endif\ntypedef signed char s8; typedef unsigned char u8; typedef short s16; typedef unsigned short u16; typedef int s32; typedef unsigned int u32;\n"
+       "typedef long s64; typedef unsigned long u64; typedef __int128 s128; typedef unsigned __int128 u128; typedef _Bool bool;\n"
+       "extern void chk (u64); extern void chk2 (u128);\n"
+       "enum es { ES_LOW = -5, ES_ONE = 1 }; enum eu { EU_NONE, EU_ONE }; enum __attribute__ ((packed)) eb { EB_NONE, EB_MOST = 255 };\n"
+       (str/join " " (for [t ["s16" "u16" "s32" "u32" "s64" "u64"]] (str "struct any_" t " { " t " x; } __attribute__ ((packed));"))) "\n"
+       "static __attribute__ ((noinline)) u64 vsum (u32 n, __builtin_va_list ap) { u64 r = n; while (n--) r = r * 31 + __builtin_va_arg (ap, u64); return r; }\n"
+       "static inline __attribute__ ((always_inline)) u64 mix (u64 h, u64 v) { h = (h ^ v) * 0x9e3779b97f4a7c15ul; return h ^ h >> SHIFT; }\n"
+       "#define MIX(h, v) ({ u64 m_ = ((h) ^ (u64) (v)) * 0x9e3779b97f4a7c15ul; m_ ^ m_ >> SHIFT; })\n"
+       ;; what no run comes to: at -O2 gcc has no call of either left, the second an error while it has; the references that keep them have them from the driver
+       "extern s32 nowhere (s32);\n#ifdef MAY_NAME\nextern void never_run (void);\n#else\nextern void never_run (void) __attribute__ ((error (\"a way that never runs\")));\n#endif\n"))
+(defn unit-text [progs] (str prelude (str/join "\n" (map text progs))))
+(defn table-text "The driver's table of the programs SEEDS." [seeds]
+  (str "typedef unsigned long u64; " (str/join " " (map #(str "u64 p" % " (u64, u64);") seeds)) "\nconst struct { long seed; u64 (*f) (u64, u64); } progs[] = { "
+       (str/join ", " (map #(str "{ " % ", p" % " }") seeds)) ", { 0, 0 } };\n"))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the judge: a unit compiled by ours and by gcc, the driver's lines compared
+
+(def ^:private both-opts "What both compilers are told." ["-std=gnu11" "-funsigned-char" "-mgeneral-regs-only" "-fno-strict-overflow" "-fno-strict-aliasing" "-fno-delete-null-pointer-checks" "-fno-pie"])
+(def ^:private kernel-opts
+  "What a kernel's build adds for this machine, the guard's register one that a program may read."
+  ["-mabi=lp64" "-mlittle-endian" "-mbranch-protection=pac-ret" "-fstack-protector-strong" "-mstack-protector-guard=sysreg" "-mstack-protector-guard-reg=tpidr_el0"
+   "-mstack-protector-guard-offset=0" "-fzero-call-used-regs=used-gpr" "-ftrivial-auto-var-init=zero" "-fstrict-flex-arrays=3" "-fno-omit-frame-pointer"
+   "-O2" "-fno-optimize-sibling-calls" "-fno-common" "-fmin-function-alignment=4" "-fno-stack-clash-protection"])
+(def configs
+  "The ways a unit is compiled, one after the other: [NAME THE BACK END'S OPTIONS BOTH COMPILERS']."
+  [["body" ["--regs" "body"] []]
+   ["kernel" ["--regs" "body" "--known-calls"] kernel-opts]
+   ["placed" ["--regs" "body" "--known-calls" "--place-always" "--small-frames"] kernel-opts]
+   ["off" [] kernel-opts]
+   ["place" ["--regs" "body" "--place"] []]
+   ["body-kernel" ["--regs" "body"] kernel-opts]
+   ["loop" ["--regs" "loop" "--known-calls" "--peep" "none"] []]
+   ["bare" ["--regs" "block" "--passes" "none"] []]
+   ;; every other function gcc's (-O2), all of them extern: calls in both directions
+   ["mixed" ["--regs" "body"] []]
+   ["mixed-kernel" ["--regs" "body" "--known-calls"] kernel-opts]
+   ;; mixed, and floating registers are nobody's secret: structures with floating members, by value too (gcc takes none of those without the registers, nor do we)
+   ["vector" ["--regs" "body"] []]])
+(def ^:private rota "The configs a run goes through, by the seed: the allocator alone and a kernel's options twice." (into configs (filter #(contains? #{"body" "kernel"} (first %))) configs))
+(defn- mixed? [cname] (contains? #{"mixed" "mixed-kernel" "vector"} cname))
+(defn- config-of "The config of SEED's program: the one asked for, or its turn." [seed {:keys [config]}] (if config (first (filter #(= config (first %)) configs)) (nth rota (mod (long seed) (count rota)))))
+(defn- drawn "SEED's program as OPTS have it: one judged under `vector` has floating members, and one of --floats." [seed {:keys [without floats back cc] :as opts}]
+  ;; (a variadic function's callers may pass floats in registers there: refused by name)
+  (program seed (conj without (if (or floats (= "vector" (first (config-of seed opts)))) :va :float))))
+(defn sh "The status and the output (both streams) of ARGV, under a limit of memory and of a file's size." [& argv]
+  (let [p (.start (doto (ProcessBuilder. ^java.util.List (into ["bash" "-c" "ulimit -v 4000000 -f 204800; exec \"$@\"" "sh"] argv)) (.redirectErrorStream true)))]
+    (.close (.getOutputStream p))
+    (let [out (slurp (.getInputStream p))] [(.waitFor p) out])))
+(defn- settings
+  "The command's words after the verb's own: {:cc OPTIONS of both compilers :without FAMILIES :sane BOOL :back native-obj's options}."
+  [more]
+  (loop [[w x & r :as ws] more m {:cc [] :without #{} :back []}]
+    (cond (nil? w) m
+          (= "--cc" w) (recur r (update m :cc into (remove str/blank? (str/split x #" "))))
+          (= "--without" w) (recur r (update m :without into (map keyword (str/split x #","))))
+          (= "--config" w) (if (some #(= x (first %)) configs) (recur r (assoc m :config x)) (throw (ex-info (str "no config " x) {})))
+          (= "--threads" w) (recur r (assoc m :threads (parse-long x)))
+          (= "--floats" w) (recur (rest ws) (assoc m :floats true))
+          (= "--keep" w) (recur (rest ws) (assoc m :keep true))
+          (= "--first" w) (recur (rest ws) (assoc m :first true))
+          (= "--unguarded" w) (recur (rest ws) (assoc m :unguarded true))
+          (= "--broken-reference" w) (recur (rest ws) (assoc m :broken true))
+          (= "--sane" w) (recur (rest ws) (assoc m :sane true))
+          :else (recur (rest ws) (update m :back conj w)))))
+(def ^:private host* (atom nil))
+(defn- ours! "Our object of FILE at DIR/ID.o: nil, or why there is none." [dir id file {:keys [cc back told]}]
+  (let [root (System/getenv "root")]
+    (binding [p/*defs* (locking host* (or (:defs @host*) (:defs (swap! host* assoc :defs (p/read-defs root))))) nobj/*opts* (nobj/with-options nobj/*opts* back) tgt/*target* (tgt/named :aarch64)]
+      (let [h (locking host* (or (:host @host*) (:host (swap! host* assoc :host (host/target-host root)))))
+            r (try (nobj/build-unit h dir id file (into (vec (or told both-opts)) cc)) (catch Throwable e ["error" "-" "-" "-" (str (.getName (class e)) ": " (.getMessage e))]))]
+        (when-not (= "ok" (first r)) (str (first r) " " (peek r)))))))
+(defn host-cc [] (or (System/getenv "ARBACE_GCC") "gcc"))
+(defn lines-of "The driver's lines of N programs, {SEED REST}, nil when it didn't end." [exe n]
+  (let [[st out] (sh "timeout" (str (+ 5 (* 5 (long n)))) exe) ls (str/split-lines out)]
+    (when (and (zero? (long st)) (= "end" (peek ls)))
+      (into {} (map #(let [[a b] (str/split % #" " 2)] [a b]) (butlast ls))))))
+(def ^:private references
+  "gcc's compilations that must agree before anything is asked of ours; those of --sane look for undefined behaviour: a trap at each, and locals that begin as a pattern."
+  {:plain [["O0" "-O0" "-DMAY_NAME"] ["O2" "-O2"]]
+   :sane [["O0" "-O0" "-DMAY_NAME"] ["O2" "-O2"] ["O3" "-O3" "-ftrivial-auto-var-init=pattern"] ["ub" "-O1" "-DMAY_NAME" "-fsanitize=undefined" "-fsanitize=bounds-strict" "-fsanitize=float-cast-overflow" "-fsanitize-trap=all" "-fno-sanitize=alignment"]]})
+(defn- driver! "The driver's object in DIR, made anew: before any thread asks for it." [dir]
+  (let [[st out] (sh (host-cc) "-O1" "-c" (str (System/getenv "root") "/test/core/kernel/native-diff.c") "-o" (str dir "/driver.o"))
+        [st2 out2] (sh (host-cc) "-DNOWHERE" "-c" (str (System/getenv "root") "/test/core/kernel/native-diff.c") "-o" (str dir "/nowhere.o"))]
+    (when-not (= 0 (long st) (long st2)) (throw (ex-info (str "the driver: " out out2) {})))))
+(defn judge
+  "The unit of the programs PROGS in DIR: {:refused WHY} or {:rows [[SEED THEIRS OURS]] :unfit {SEED LINES}}, the programs whose lines differ, and those gcc's own compilations differ on.
+  OURS false: gcc's alone."
+  [dir id progs {:keys [cc back sane mixed broken] :as opts} ours]
+  (let [seeds (mapv :sfx progs) f (str dir "/" id ".c") t (str dir "/" id ".tab.c") drv (str dir "/driver.o") refs (cond->> (references (if sane :sane :plain))
+               ;; (the reference side's own control: gcc given another shift in `mix`, in both its compilations or, with --sane, in the last alone)
+               broken (map-indexed (fn [i ref] (if (or (not sane) (= i 2)) (conj ref "-DBROKEN_REFERENCE") ref))))
+        must (fn [& argv] (let [[st out] (apply sh argv)] (when-not (zero? (long st)) (throw (ex-info (str (str/join " " argv) ": " (subs out 0 (min 600 (count out)))) {})))))
+        gcc (host-cc)
+        floats (some :floats progs) told (if floats (filterv #(not= "-mgeneral-regs-only" %) both-opts) both-opts) opts (assoc opts :told told)]
+    (spit f (binding [*bare* (:unguarded opts)] (unit-text progs))) (spit t (table-text seeds))
+    (when-not (.isFile (java.io.File. drv)) (driver! dir))
+    (let [exe (fn [nm & os] (let [e (str dir "/" id "." nm ".exe")] (apply must gcc "-no-pie" drv t "-o" e os) e))
+          made (vec (for [[nm & os] refs] (let [o (str dir "/" id "." nm ".o")] (apply must (concat [gcc "-w" "-Wno-psabi"] told cc os ["-c" f "-o" o])) (lines-of (if (some #{"-DMAY_NAME"} os) (exe nm o (str dir "/nowhere.o")) (exe nm o)) (count seeds)))))
+          base (first made)
+          unfit (into {} (for [s seeds :let [ls (map #(get % (str s)) made)] :when (or (some nil? ls) (not (apply = ls)) (re-find #"^status" (str (first ls))))] [s (vec ls)]))]
+      (if-not ours
+        {:rows [] :unfit unfit}
+          (if-let [why (if-not mixed (ours! dir id f opts)
+                         (let [g (str dir "/" id ".ours.c") g2 (str dir "/" id ".theirs.c")]
+                           (spit g (binding [*half* :ours] (unit-text progs))) (spit g2 (binding [*half* :theirs] (unit-text progs)))
+                           (apply must (concat [gcc "-w" "-Wno-psabi"] told cc ["-O2" "-c" g2 "-o" (str dir "/" id ".theirs.o")]))
+                           (ours! dir id g opts)))]
+            {:refused why :unfit unfit}
+            ;; (ours that can't be linked is ours at fault: it names what no run comes to)
+            (let [e (str dir "/" id ".our.exe") [st out] (apply sh gcc "-no-pie" drv t "-o" e (str dir "/" id ".o") (when mixed [(str dir "/" id ".theirs.o")]))
+                  got (when (zero? (long st)) (lines-of e (count seeds))) why (if (zero? (long st)) "no line" (str "no link: " (first (re-seq #"undefined reference to [^\n]*|[^\n]*rror[^\n]*" out))))]
+              {:unfit unfit :rows (vec (for [s seeds :let [a (get base (str s)) b (get got (str s))] :when (and (not (unfit s)) (not= a b))] [s a (or b why)]))}))))))
+(defn clean! [dir id] (doseq [^java.io.File f (.listFiles (java.io.File. ^String dir)) :when (str/starts-with? (.getName f) (str id "."))] (.delete f)))
+
+(defn- side-by-side
+  "(f K) for K from 0 below N, begun in their order by THREADS threads until (enough? K); what is begun is finished."
+  [threads n enough? f]
+  (let [nxt (java.util.concurrent.atomic.AtomicLong. 0) n (long n)
+        work (bound-fn [] (loop [] (let [k (.getAndIncrement nxt)] (when (and (< k n) (not (enough? k))) (f k) (recur)))))]
+    (if (= 1 (long threads)) (work)
+        (doseq [^Thread t (mapv (fn [_] (doto (Thread. ^Runnable work) .start)) (range threads))] (.join t)))))
+(defn- say! "XS's lines, whole beside other threads'." [& xs] (locking host* (doseq [x xs] (println x)) (flush)))
+
+(defn- run-unit
+  "The unit of SEEDS judged by OPTS: [LINES FAULTS], the lines what is said of it. Its config is the seed's, so that one alone is judged as in any run."
+  [dir seeds opts ours]
+  (let [[cname back cc] (config-of (first seeds) opts) by opts
+        opts (cond-> opts (mixed? cname) (assoc :mixed true))
+        [cname opts] (if (or (seq (:back opts)) (seq (:cc opts)) (not ours)) ["as asked" opts] [cname (assoc opts :back back :cc cc)])
+        opts (update opts :back into ["--frame-max" "32000"])
+        t0 (System/currentTimeMillis) id (str "u" (first seeds)) progs (mapv #(drawn % by) seeds) t1 (System/currentTimeMillis)
+        out (volatile! []) say (fn [& xs] (vswap! out conj (apply str xs)))
+        one (fn one [id progs]
+              (let [ss (mapv :sfx progs) r (judge dir id progs opts ours)]
+                (doseq [[s ls] (sort (:unfit r))] (say "   unfit " s ": gcc's own differ: " (str/join " | " ls)))
+                (doseq [[s a b] (:rows r)] (say "   FAULT " s " (" cname "): gcc " a ", ours " b))
+                (cond
+                  ;; (a refusal is one program's: the unit's halves again, until it stands alone)
+                  (and (:refused r) (= 1 (count progs))) (do (say "   refused " (first ss) " (" cname "): " (let [^String w (:refused r)] (subs w 0 (min 300 (count w))))) (clean! dir id) [0 0 1])
+                  (:refused r) (let [k (quot (count progs) 2)] (clean! dir id) (mapv + (one (str id "a") (subvec progs 0 k)) (one (str id "b") (subvec progs k))))
+                  :else (do (when (and (empty? (:rows r)) (empty? (:unfit r)) (not (:keep opts))) (clean! dir id)) [(- (count ss) (count (:unfit r))) (count (:rows r)) 0]))))
+        [judged faults refused] (one id progs)]
+    (say id " " (count seeds) " programs, " cname ", " judged " judged, " faults " faults, " refused " refused, " (- (System/currentTimeMillis) t1) " ms (" (- t1 t0) " to draw)")
+    [@out faults]))
+(defn- run-units
+  "The seeds FROM.. in units of PER, judged by OPTS on :threads threads, each unit's lines as it ends; the status: how many faults."
+  [dir from n per opts ours]
+  (.mkdirs (java.io.File. ^String dir))
+  (driver! dir)
+  (let [bad (atom 0) units (vec (partition-all per (range from (+ (long from) (long n)))))]
+    (side-by-side (:threads opts 1) (count units) (fn [_] (and (:first opts) (pos? (long @bad))))
+                  (fn [k]
+                    (let [seeds (nth units k)
+                          [ls f] (try (run-unit dir seeds opts ours)
+                                      ;; (the harness's own trouble is no program's, and no silence)
+                                      (catch Throwable e [[(str "   ERROR " (first seeds) ": " (.getName (class e)) ": " (.getMessage e))] 1]))]
+                      (swap! bad + f) (apply say! ls))))
+    @bad))
+
+(defn- plants
+  "Each planted fault of NAMES (native-obj's --mutant), the seeds from FROM on until one of N shows it: a line a fault; how many none showed.
+  On several threads too the first seed that shows it is the one told. One that shows nothing is asked whether the fault changed its object at all: a fault that
+  changes none has no place in these programs, one that does isn't noticed by them."
+  [dir from n names opts]
+  (.mkdirs (java.io.File. ^String dir))
+  (driver! dir)
+  (let [plain (java.util.concurrent.ConcurrentHashMap.) ; SEED -> [the unplanted object's text, its rows]
+        text-of (fn [id] (let [f (java.io.File. (str dir "/" id ".s"))] (when (.isFile f) (hash (slurp f)))))]
+  (reduce (fn [missed nm]
+            (let [[_ back cc] (or (first (filter #(= (:config opts) (first %)) configs)) ["body" ["--regs" "body"] []])
+                  asked (update opts :config #(or % "body"))
+                  opts (-> opts (assoc :mixed (mixed? (:config opts))) (update :cc #(into (vec cc) %)) (update :back #(-> (vec back) (into ["--frame-max" "32000"]) (into %))))
+                  planted (update opts :back into ["--mutant" nm])
+                  found (atom (sorted-map)) refused (atom (sorted-map)) changed (atom #{})
+                  unplanted (fn [s prog] (or (.get plain s) (let [id (str "p" s) r (judge dir id [prog] opts true) v [(text-of id) (:rows r)]] (clean! dir id) (.put plain s v) v)))]
+              (side-by-side (:threads opts 1) n (fn [k] (when-let [[j] (first @found)] (> (long k) (long j))))
+                            (fn [k]
+                              (let [s (+ (long from) (long k)) id (str "m" s) prog (drawn s asked) r (judge dir id [prog] planted true) text (text-of id)]
+                                (clean! dir id)
+                                (if (:refused r)
+                                  (swap! refused assoc k (:refused r))
+                                  (let [[plain-text plain-rows] (unplanted s prog)]
+                                    (when (not= text plain-text) (swap! changed conj k))
+                                    ;; (what the unplanted back end gets wrong too is no plant's)
+                                    (when-let [row (first (:rows r))] (when (empty? plain-rows) (swap! found assoc k row))))))))
+              (let [[k [s a b]] (first @found) rs (vals @refused)]
+                (say! (str (if k (str "   ok   " nm ": shown by program " (inc (long k)) ", seed " s ": gcc " a ", ours " b)
+                               (str "   FAIL " nm ": no program of " n " shows it, " (if (empty? @changed) "it changes the object of none" (str "it changes the objects of " (count @changed) ", the first seed " (+ (long from) (long (apply min @changed)))))))
+                           (if (seq rs) (let [^String w (first rs)] (str " (" (count rs) " refused: " (subs w 0 (min 120 (count w))) ")")) "")))
+                (if k missed (inc (long missed))))))
+          0 names)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the reducer: edits of the tree, each kept when the fault is still there. What a node's print guards stays guarded, so a smaller program has no undefined
+;; behaviour either; one that is no C any more (a variable without its declaration, a goto without its label) gcc refuses.
+
+(defn strings "Every name in X." [x] (into #{} (filter string?) (tree-seq coll? seq x)))
+(defn- swept "PROG without the functions, objects and structures nothing names." [prog]
+  (let [one (fn [prog]
+              (let [fns (:fns prog) in (fn [f] (strings (dissoc f :n)))
+                    fnames (reduce into (strings (:main prog)) (concat (map in (remove :table fns)) (map #(strings (:of %)) (:tables prog))))
+                    fns (filterv #(fnames (:n %)) fns) tables (filterv #(fnames (:n %)) (:tables prog))
+                    names (into fnames (mapcat (fn [v] (strings (dissoc v :n)))) (:globals prog)) globals (filterv #(names (:n %)) (:globals prog))
+                    snames (into (strings [fns (:main prog) globals]) (mapcat (fn [[_ s]] (strings (map :t (:ms s))))) (:structs prog)) order (filterv snames (:order prog))]
+                (assoc prog :helpers (filterv #(snames (:n %)) (:helpers prog)) :fns fns :tables tables :globals globals :order order :structs (select-keys (:structs prog) (cond-> (into order (filter snames (:flex prog))) (snames (:big prog)) (conj (:big prog)))))))]
+    (loop [p prog] (let [q (one p)] (if (= p q) p (recur q))))))
+(defn- expr-paths "The paths of the expressions under NODE at PATH, outer ones first, and of the statement lists." [path node]
+  (concat [[:node path]]
+          (mapcat (fn [[i x]] (when (map? x) (expr-paths (conj path :a i) x))) (map-indexed vector (:a node)))
+          (mapcat (fn [[i ss]] (cons [:list (conj path :b i)] (mapcat (fn [[j s]] (expr-paths (conj path :b i j) s)) (map-indexed vector ss)))) (map-indexed vector (:b node)))))
+(defn- places [prog]
+  (mapcat (fn [at] (let [f (get-in prog at)]
+                     (concat (mapcat (fn [k] (cons [:list (conj at k)] (mapcat (fn [[j s]] (expr-paths (conj at k j) s)) (map-indexed vector (k f))))) [:body :folds])
+                             (when (:result f) (expr-paths (conj at :result) (:result f))))))
+          (cons [:main] (map (fn [i] [:fns i]) (reverse (range (count (:fns prog))))))))
+(def ^:private edits
+  "The passes, each PROG -> its smaller programs."
+  [(fn bodies [prog] (for [at (cons [:main] (map (fn [i] [:fns i]) (range (count (:fns prog))))) k [:body :folds] :when (seq (get-in prog (conj at k)))] (assoc-in prog (conj at k) [])))
+   (fn chunks [prog] (for [[kd p] (places prog) :when (= :list kd) :let [ss (get-in prog p) n (count ss)] size (distinct (take-while pos? (iterate #(quot % 2) n))) from (range 0 n size)]
+                       (update-in prog p (fn [ss] (into (subvec ss 0 from) (subvec ss (min n (+ from size))))))))
+   (fn hoists [prog] (for [[kd p] (places prog) :when (= :list kd) :let [ss (vec (get-in prog p))] j (range (count ss)) :let [b (:b (ss j))] part (when (> (count b) 1) (range (count b))) :when true]
+                       (assoc-in prog p (into (into (subvec ss 0 j) (get b part)) (subvec ss (inc j))))))
+   (fn hoists-1 [prog] (for [[kd p] (places prog) :when (= :list kd) :let [ss (vec (get-in prog p))] j (range (count ss)) :let [b (:b (ss j))] :when (= 1 (count b))]
+                         (assoc-in prog p (into (into (subvec ss 0 j) (first b)) (subvec ss (inc j))))))
+   (fn nodes [prog] (for [[kd p] (places prog) :when (= :node kd) :let [n (get-in prog p) t (:t n)] :when (and t (int-t? t) (not (#{:const :init} (:k n))))
+                          new (concat (for [c (:a n) :when (and (:t c) (int-t? (:t c)) (not= :init (:k c)))] (if (= (:t c) t) c {:k :cast :t t :a [c]})) [{:k :const :t t :v 0N} {:k :const :t t :v 1N}])
+                          :when (not= n new)]
+                      (assoc-in prog p new)))
+   (fn members [prog] (for [s (:order prog) :let [ms (get-in prog [:structs s :ms])] i (range (count ms)) :when (> (count ms) 1)
+                            :let [nm (:n (ms i))]]
+                        (walk/postwalk (fn [x] (if (and (map? x) (= :init (:k x)) (= [:struct s] (:t x)))
+                                                 (let [keep? (mapv #(not= nm %) (:names x)) by (fn [xs] (vec (keep-indexed (fn [j y] (when (keep? j) y)) xs)))] (assoc x :names (by (:names x)) :a (by (:a x)))) x))
+                                       (assoc-in prog [:structs s :ms] (into (subvec ms 0 i) (subvec ms (inc i)))))))
+   (fn words [prog] (concat (for [i (range (count (:fns prog))) s ["" "static"] :when (not= s (get-in prog [:fns i :said]))] (assoc-in prog [:fns i :said] s))
+                            (for [s (:order prog) :when (get-in prog [:structs s :attr])] (assoc-in prog [:structs s :attr] nil))
+                            (for [i (range (count (:globals prog))) k [:ro :vol :static] :when (get-in prog [:globals i k])] (update-in prog [:globals i] dissoc k))
+                            (for [i (range (count (:globals prog))) :let [n (get-in prog [:globals i :init])] :when (and (= :init (:k n)) (seq (:a n)))] (assoc-in prog [:globals i :init] {:k :init :t (:t n) :a []}))))])
+(defn smaller
+  "PROG made smaller while (HOLDS? PROG) says so, SAY told of each step."
+  [prog holds? say]
+  (loop [prog (swept prog) round 1]
+    (let [q (reduce (fn [prog edit]
+                      (loop [prog prog i 0]
+                        (if-let [c (first (drop i (edit prog)))]
+                          (let [c (swept c)] (if (and (not= c prog) (holds? c)) (do (say c) (recur c i)) (recur prog (inc i))))
+                          prog)))
+                    prog edits)]
+      (if (or (= q prog) (> round 6)) q (recur q (inc round))))))
+(defn- reduce-seed!
+  "The program of SEED reduced under OPTS (the first config, or --config's): DIR/SEED.c, and its tree, DIR/SEED.tree. What stays: the lines differ, or the refusal's words."
+  [dir seed opts]
+  (.mkdirs (java.io.File. ^String dir))
+  (let [asked (update opts :config #(or % "body")) [_ back cc] (or (first (filter #(= (:config opts) (first %)) configs)) [nil [] []]) opts (-> opts (update :back into back) (update :cc into cc) (update :back into ["--frame-max" "32000"]) (assoc :mixed (mixed? (:config opts))))
+        tried (atom 0) id (str "r" seed)
+        look (fn [prog] (swap! tried inc) (try (judge dir id [prog] opts true) (catch arbace.lang.ExceptionInfo e nil)))
+        first-look (look (drawn seed asked))
+        kind (cond (seq (:rows first-look)) :differs (:refused first-look) :refused)
+        words (some-> ^String (:refused first-look) (str/replace #"\b[fpgSU]?\d+(_\d+)?\b" "") (str/split #":") last str/trim)
+        holds? (fn [prog] (let [r (look prog)] (and r (empty? (:unfit r)) (case kind :differs (boolean (seq (:rows r))) (boolean (when (:refused r) (str/includes? (str/replace (:refused r) #"\b[fpgSU]?\d+(_\d+)?\b" "") words)))))))
+        save (fn [prog] (spit (str dir "/" seed ".c") (if (:mixed opts) (str "#ifdef OURS\n" (binding [*half* :ours] (unit-text [prog])) "\n#else\n" (binding [*half* :theirs] (unit-text [prog])) "\n#endif\n") (unit-text [prog]))) (spit (str dir "/" seed ".tree") (pr-str prog)))]
+    (if-not kind
+      (do (println "native-diff: seed" seed "shows no fault") 1)
+      (let [p (smaller (drawn seed asked) holds? (fn [p] (save p) (println (str "   " (count (str/split-lines (text p))) " lines, " @tried " tried")) (flush)))
+            r (look p)]
+        (save p) (println (str "seed " seed ": " (count (str/split-lines (text p))) " lines after " @tried " programs: " (or (:refused r) (first (:rows r))))) 0))))
+
+(defn -main [& args]
+  (let [[verb a b c d & more] args
+        st (case verb
+             "gen" (let [from (parse-long a)] (print (unit-text (map #(drawn % (settings (remove nil? (list* c d more)))) (range from (+ from (parse-long b)))))) (flush) 0)
+             ("run" "sane") (run-units a (parse-long b) (parse-long c) (parse-long d) (cond-> (settings more) (= "sane" verb) (assoc :sane true)) (= "run" verb))
+             "plants" (plants a (parse-long b) (parse-long c) (str/split d #",") (settings more))
+             "reduce" (reduce-seed! a (parse-long b) (settings (concat (when c [c]) (when d [d]) more)))
+             (do (println "native-diff: no verb" verb) 2))]
+    (flush) (shutdown-agents) (System/exit (min 1 (long st)))))

@@ -145,6 +145,7 @@
     ^{:line 142 :tag string} Why ; why the machine stopped
     ^{:line 143 :tag int} Took ; the last vector entered (SysStep: this step's, -1 none)
     ^{:line 144 :tag (func [^uint32 n ^uint64 v ^bool write ^int st])} OnMSR
+    ^{:tag (func [^uint32 what ^uint64 v])} OnControl ; when set it is told what the supervisor's control instructions did: which, one of the numbers from CtlCR on, and the operand
     ^{:line 145 :tag (array 256 uint64)} Exceptions))
 
 
@@ -174,12 +175,51 @@
 
 
 
-(go/const ^{:doc "What is asked of the machine (OnBeat): the time; a model register's number, a port; nothing, for so long that the time was moved.\n"} AskTime (<< 1 32))
-(go/const AskRead (<< 2 32))
-(go/const AskWrite (<< 3 32))
-(go/const AskIn (<< 4 32))
-(go/const AskOut (<< 5 32))
-(go/const AskNothing (<< 6 32))
+(go/const ^{:doc "What a kernel's instruction does to the processor itself (OnControl), the number of a register with it: a control register's or a debug register's move, a
+translation forgotten (the address; of invpcid its kind, and the context apart), a table's address and its limit, a selector, a mask, a segment's selector or base, where the
+floating-point state was taken from and which of it; interrupts and the user's pages, on or off; of the flags that popfq, iretq and sysretq take, the interrupts' alone;
+a line of the caches, its address.\n"} CtlCR 0)
+(go/const CtlDR 0x10)
+(go/const CtlInvlpg 0x20)
+(go/const CtlInvpcid 0x30)
+(go/const CtlContext 0x38)
+(go/const CtlGDT 0x40)
+(go/const CtlGDTLimit 0x41)
+(go/const CtlIDT 0x42)
+(go/const CtlIDTLimit 0x43)
+(go/const CtlLDT 0x44)
+(go/const CtlTR 0x45)
+(go/const CtlXCR 0x46)
+(go/const CtlWbinvd 0x47)
+(go/const CtlSwapgs 0x48)
+(go/const CtlClts 0x49)
+(go/const CtlHlt 0x4a)
+(go/const CtlCli 0x4b)
+(go/const CtlSti 0x4c)
+(go/const CtlPopf 0x4d)
+(go/const CtlClac 0x4e)
+(go/const CtlStac 0x4f)
+(go/const CtlBase 0x50)
+(go/const CtlSegment 0x58)
+(go/const CtlRestore 0x60)
+(go/const CtlRestored 0x61)
+(go/const CtlReturn 0x62)
+(go/const CtlVerw 0x63)
+(go/const CtlClflush 0x64)
+(go/const CtlClflushopt 0x65)
+(go/const CtlClwb 0x66)
+(go/const ^{:doc "And what only orders the stores: the fences; a locked instruction, with the address of what it locks.\n"} CtlMfence 0x70)
+(go/const CtlSfence 0x71)
+(go/const CtlLfence 0x72)
+(go/const CtlLock 0x73)
+
+
+(go/const ^{:val 4294967296 :doc "What is asked of the machine (OnBeat): the time; a model register's number, a port; nothing, for so long that the time was moved.\n"} AskTime (<< 1 32))
+(go/const ^{:val 8589934592} AskRead (<< 2 32))
+(go/const ^{:val 12884901888} AskWrite (<< 3 32))
+(go/const ^{:val 17179869184} AskIn (<< 4 32))
+(go/const ^{:val 21474836480} AskOut (<< 5 32))
+(go/const ^{:val 25769803776} AskNothing (<< 6 32))
 
 
 ^{:go/end 181} (go/method beat "beat is one thing asked of the machine: the time read, a port, a model register of the board's. Two builds of one program ask for the\nsame in the same order however many instructions each needs between, so with Beat set their times are the same, and their interrupts come\nat the same place. A program that asks for nothing for longer than still would wait forever for a timer: its time is moved then, and counted.\nA user's program, which the two builds have in common, is at the next timer after spin: its own instructions are counted, and each of its calls as aCall, for\nhow many the kernel needs for one is another number in each build.\n" [^{:tag (* Sys)} s ^uint64 what]
@@ -244,6 +284,9 @@
           (set! (values w u nx) (values (and w (!= (bit-and v ptW) 0)) (and u (!= (bit-and v ptU) 0)) (or nx (!= (bit-and v ptNX) 0))))
           (when (or (== l 0) (!= (bit-and v ptPS) 0))
             (set! size (- ^uint64 (<< 1 sh) 1))
+            (when (!= (bit-and v size ptPA 0xffffffffffffe000) 0) ; of a large page's address the bits below its size, but for 12, which is the memory's type
+              (return 0 0 (bit-or code 9) false))
+
             (set! pa (bit-or (bit-and-not (bit-and v ptPA) size) (bit-and va size)))
             (break))
 
@@ -355,10 +398,14 @@
 
 
 ^{:go/end 360} (go/method read "read and write are the processor's own accesses (descriptor tables, the TSS, an exception's frame), the supervisor's whatever CPL.\n" [^{:tag (* Sys)} s ^uint64 va ^int size] :results [uint64 bool]
+  (when (or (not (canonical va)) (not (canonical (+ va (conv uint64 (- size 1))))))
+    (.gp s 0)
+    (return 0 false))
+
   (let [^uint64 v (zero uint64)]
-    (for [i (- size 1)] (>= i 0) (dec! i)
+    (for [i 0] (< i size) (inc! i) ; upwards: CR2 has the first byte that faults
       (let [a (+ va (conv uint64 i))
-          (values pa _ code ok) (.walk s a emu/FaultRead 0 true)
+          (values pa _ code ok) (.walk s a emu/FaultRead 0 false)
           ^{:line 348 :tag (slice byte)} b (zero (slice byte))]
         (when ok
           (set! b (.Page (.-Board s) (bit-and-not pa 4095))))
@@ -368,15 +415,19 @@
           (.fault s 14 code true)
           (return 0 false))
 
-        (set! v (bit-or (<< v 8) (conv uint64 (aget b (bit-and pa 4095)))))))
+        (set! v (bit-or v (<< (conv uint64 (aget b (bit-and pa 4095))) (conv uint (* 8 i)))))))
 
     (return v true)))
 
 
 ^{:go/breaks [[4 377]] :go/end 378} (go/method write ^bool [^{:tag (* Sys)} s ^uint64 va ^int size ^uint64 v]
+  (when (or (not (canonical va)) (not (canonical (+ va (conv uint64 (- size 1))))))
+    (.gp s 0)
+    (return false))
+
   (for [i 0] (< i size) (inc! i)
     (let [a (+ va (conv uint64 i))
-        (values pa _ code ok) (.walk s a emu/FaultWrite 0 true)
+        (values pa _ code ok) (.walk s a emu/FaultWrite 0 false)
         ^{:line 366 :tag (slice byte)} b (zero (slice byte))]
       (when ok
         (set! b (.Page (.-Board s) (bit-and-not pa 4095))))
@@ -522,6 +573,9 @@
 
 ^{:go/end 533} (go/method loadCS "loadCS makes sel the code segment at privilege cpl.\n" ^bool [^{:tag (* Sys)} s ^uint16 sel ^uint8 cpl]
   (let [(values lo _ ok) (.descriptor s sel)]
+    (when (>= (.-vec s) 0) ; the table's own page fault
+      (return false))
+
     (when (or (not ok) (== (bit-and-not sel 3) 0))
       (.gp s (conv uint64 (bit-and-not sel 3)))
       (return false))
@@ -560,6 +614,9 @@
   (let [g (lit Segment :Sel sel)]
     (cond (!= (bit-and-not sel 3) 0)
       (let [(values lo _ ok) (.descriptor s sel)]
+        (when (>= (.-vec s) 0)
+          (return false))
+
         (when (not ok)
           (.gp s (conv uint64 (bit-and-not sel 3)))
           (return false))
@@ -634,6 +691,12 @@
             (when (not okc)
               (return (.stop s "vector %d's code selector %#x" vec sel)))
 
+            (when (> (conv uint8 (bit-and (>> cl 45) 3)) (.-CPL s)) ; a program's
+              (when soft
+                (return (.gp s (conv uint64 (bit-and-not sel 3)))))
+
+              (return (.stop s "vector %d's code segment %#x is of less privilege" vec sel)))
+
             (let [dpl (conv uint8 (bit-and (>> cl 45) 3))
                 ^{:line 615} top sp]
               (if [ist (bit-and (>> lo 32) 7)] (!= ist 0)
@@ -674,6 +737,9 @@
 
 
 ^{:go/end 694} (go/method iret "iret is iretq.\n" ^int [^{:tag (* Sys)} s]
+  (when (and (!= (bit-and (.-raw (.-F (.-c s))) (<< 1 14)) 0) (!= (bit-and (.-EFER s) eferLMA) 0)) ; a nested task's return, which long mode has not
+    (return (.gp s 0)))
+
   (let [c (.-c s)
       ^{:line 655 :tag (array 5 uint64)} w (zero (array 5 uint64))]
     (range [i w]

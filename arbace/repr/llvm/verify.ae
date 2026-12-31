@@ -5492,6 +5492,32 @@
          nil nil])
       (let [[forms spans e] (rd/read-module-items s true)] [forms s spans e]))))
 
+(defn- partial-error
+  "[OFFSET MESSAGE RULE], LLParser's first error in a text whose reading ended at the error `e` (read-module-items' partial
+  reading: `forms` those read before it): what LLParser checks before that place, in the forms read so far and in the
+  reader's notes, comes first; else e's own, when its message is LLVM's. Nil when neither is."
+  [forms ^String src spans e]
+  (let [d (ex-data e) off (long (:llvm/offset d))
+        [pe] (try (binding [*partial* true] (run-phases-parser forms)) (catch Throwable _ [nil]))
+        pe (first-parser-error forms src spans pe)   ; a note of the reading before the error comes first (llvm-verify-1224)
+        poff (when pe (try (parse-offset src spans forms pe) (catch Throwable _ nil)))]
+    (cond (and pe poff (< (long poff) off)) [(long poff) (.getMessage ^Throwable pe) (:llvm/verify (ex-data pe))]
+          (:llvm/message d) [off (:llvm/message d) (or (:llvm/rule d) :parser/syntax)])))
+
+(defn first-refusal
+  "The refusal of the IR text `src` whose reading threw `e`, as the reader throws one (\"llvm: line N: MESSAGE\", ex-data
+  :llvm/message, :llvm/offset, :llvm/rule): LLParser's first error, the one verify-file names, where a check of LLParser's fails before
+  the place the reader stopped at; else e itself. So a read and a verify of one text name one error."
+  ^Throwable [^String src ^Throwable e]
+  (or (when (:llvm/offset (ex-data e))
+        (when-let [[forms spans pending] (try (rd/read-module-items src true) (catch Throwable _ nil))]
+          (when pending
+            (let [[off msg rule] (partial-error forms src spans pending)]
+              (when (and msg (< (long off) (long (:llvm/offset (ex-data e)))))
+                (ex-info (str "llvm: line " (rd/line-at src (long off)) ": " msg)
+                         {:llvm/refused :llparser :llvm/message msg :llvm/offset off :llvm/rule rule}))))))
+      e))
+
 (defn- verify-read
   "[verdict message rule text forms] of a file: verify-file's, and the forms read when the reading reached the text's end."
   [^String path]
@@ -5505,15 +5531,10 @@
       ["unread" (str/replace (str (.getMessage ^Throwable r)) #"[\t\n]" " ") "" ""]
       (nth r 3 nil)
       ;; the reader met an LLParser error: what LLParser checked before it, in the forms read so far, may fail first
-      (let [[forms src spans e] r d (ex-data e) off (long (:llvm/offset d))
-            [pe] (try (binding [*partial* true] (run-phases-parser forms)) (catch Throwable _ [nil]))
-            pe (first-parser-error forms src spans pe)   ; a note of the reading before the error comes first (llvm-verify-1224)
-            poff (when pe (try (parse-offset src spans forms pe) (catch Throwable _ nil)))]
-        (cond
-          (and pe poff (< (long poff) off))
-          ["invalid" (.getMessage ^Throwable pe) (str (:llvm/verify (ex-data pe))) (diag/parse-error-text (prog) path src (long poff) (.getMessage ^Throwable pe))]
-          (:llvm/message d) ["invalid" (:llvm/message d) (str (or (:llvm/rule d) :parser/syntax)) (diag/parse-error-text (prog) path src off (:llvm/message d))]
-          :else ["unread" (str/replace (str (.getMessage ^Throwable e)) #"[\t\n]" " ") "" ""]))
+      (let [[forms src spans e] r]
+        (if-let [[off msg rule] (partial-error forms src spans e)]
+          ["invalid" msg (str rule) (diag/parse-error-text (prog) path src (long off) msg)]
+          ["unread" (str/replace (str (.getMessage ^Throwable e)) #"[\t\n]" " ") "" ""]))
       :else
       (let [[forms src spans] r]
         (conj (try (vec (diagnose forms src spans path))

@@ -1,16 +1,14 @@
 /* An object whose own `aligned` is smaller than its type's: C lets it lie at any multiple of 32, though the type asks for 512, and a compiler that writes or reads it as a value of the type may take its address for a multiple of 512 and answer a question about the address's low bits wrongly.
    Barges along a quay, whose berths begin every 512 metres while a barge may be made fast at any bollard, one every 32; an address is a metre of the quay. Seven barges are this file's, each with functions of its own; the eighth, `hemp`, is defined in another file and only declared here, with the smaller `aligned` too. The section and the harness's own object, which stands in it first, see to it that no barge lies at the head of a berth.
    Judged with object-under-aligned.main.c. Arbace's own, EPL-1.0. */
-/* c2r-switch: C2R_LEAVE */
-/* c2r-refused: less than its type, given to another as a pointer to the type */
-/* c2r-statics: coal flax malt rye */
-/* c2r-left: load_salt send_oats send_wine */
+/* c2r-statics: coal flax malt oats rye salt wine */
 /* c2r-text: ).0.wrapping_add(tons as i64) */
 /* c2r-text: *(&raw const hemp.crew as *const c2r_rt::Unaligned<i16>) */
 /* c2r-text:     } as *mut u8 as *mut i64; */
 /* c2r-text: _flax.tons as *mut u8 as *mut i64, tons) */
+/* c2r-text: (*(&raw mut (*b).tons as *mut c2r_rt::Unaligned<i64>)).0 = tons as i64 */
 /* c2r-mutant: under-plain */
-/* c2r-mutant: under-handed */
+/* c2r-mutant: under-type */
 /* c2r-mutant: under-member */
 struct barge { long tons; short crew; unsigned char hatches[6]; } __attribute__((__aligned__(512)));
 #define MOORED __attribute__((__aligned__(32), __section__(".quay")))

@@ -91,6 +91,7 @@
    "volatile-move" "a volatile access moved over another"
    "volatile-slot" "frame memory a volatile access names made a slot"
    "param-order" "an inlined call's parameters bound in the reverse order"
+   "float-round" "a float parameter, result or frame place rounded by a conversion, which quiets a signaling NaN (as before small-runtime-1230)"
    "lost-from" "an operation that replaces others does not name them (the log's judge, SPEC §38.5)"
    "first-root" "the first of the ids an operation replaces is said to be the one it stands for (the same)"
    "lost-copy" "an inlined operation is not said to be a copy of the callee's (the same)"
@@ -183,12 +184,23 @@
     (when-not (contains? as kk) (refuse "no attribute " kk))
     (if (= '$s (first h)) (nm (get as kk)) (lng (get as kk)))))
 
-(def ^:dynamic *resolved* nil) ; [KIND ATTRS] -> its resolved body and that body's facts, a HashMap
+(def ^:dynamic *resolved* nil) ; [KIND ATTRS] -> its resolved body and that body's facts, a Map
+
+(def ^:private resolved-ever
+  "The bodies resolved so far, for the process: they are the same for every unit while the bodies and their macros are the table's own. [PLAIN ASKED], by whether the
+  floating exceptions are asked for."
+  [(java.util.concurrent.ConcurrentHashMap.) (java.util.concurrent.ConcurrentHashMap.)])
+(def ^:private resolved-most "How many of them are kept: past it they are begun again (a constant's value is among the attributes)." 20000)
+
+(defn- resolved-map "The map *resolved* for a step whose unit asks for the floating exceptions or not: the process', or a new one where a control has other bodies." [asked?]
+  (if (and (identical? flat/*bodies* flat/bodies) (identical? flat/*body-macros* flat/body-macros))
+    (let [^java.util.concurrent.ConcurrentHashMap m (nth resolved-ever (if asked? 1 0))] (when (> (.size m) (long resolved-most)) (.clear m)) m)
+    (HashMap.)))
 
 (defn- resolved
   "[BODY FACTS] of a table operation: its kind's body with its attributes' choices taken, a divisor's hole its value."
   [[kd] as]
-  (let [^HashMap m *resolved* key [kd as]]
+  (let [^java.util.Map m *resolved* key [kd as]]
     (or (.get m key)
         (let [b (flat/resolve-statics (flat/expand (get flat/*bodies* kd)) #(attr-value as %))
               ;; a division's divisor known: whether it is zero is the body's fact
@@ -459,6 +471,57 @@
 
 (defn- mk-frame [n from] (mk 'flat.frame {:offset n} [] c/I :from from))
 
+;; a float's value in its slot, which is a double's: a call rounds a float parameter and result and keeps a signaling NaN (ci's
+;; F32ToF64 of F64ToF32), and no operation of the dialect does that beside a store to memory; num.conv {:round "f32"} is C's
+;; conversion and quiets it. So where the value is a float already nothing is written, where it cannot be a signaling NaN the
+;; conversion is, and elsewhere the call or the place stays as it is (small-runtime-1230)
+
+(defn- const-double ^double [t] (Double/longBitsToDouble (lng (:bits (:attrs t)))))
+
+(defn- float-held?
+  "Whether the value of the tree t is a float: SLOTS the numbers of the f slots that hold nothing else, RETS tells whether function N gives a float."
+  [slots rets t]
+  (let [g #(float-held? slots rets %) as (:attrs t) kd (first (:row t))]
+    (boolean
+      (and (= :f (:rcls t))
+           (cond
+             (slot-load t) (contains? slots (second (slot-load t)))
+             (slot-store t) (g (first (:in t)))
+             (#{"f32" "f16"} (when ('#{fld fst} kd) (nm (:ty as)))) true
+             ('#{r32 r16} kd) true
+             ('#{i2f fbin} kd) (not= 0 (lng (:f32 as)))
+             (= 'fneg kd) (g (first (:in t)))
+             (= 'core.const (:name t)) (let [d (const-double t)]
+                                         (if (Double/isNaN d) (zero? (bit-and (Double/doubleToRawLongBits d) 0x1fffffff)) (== d (double (unchecked-float d)))))
+             (= 'core.call (:name t)) (rets (:fn as))
+             ('#{scf.if scf.seq scf.stmt-expr} (:name t)) (and (seq (:regions t)) (every? #(some-> (:yield %) g) (:regions t)))
+             :else false)))))
+
+(defn- quiet-valued? "Whether the value of the f tree t is no signaling NaN: a constant that is none, a conversion's or an operation's result." [t]
+  (let [kd (first (:row t))]
+    (cond ('#{r32 r16 i2f fbin} kd) true
+          (= 'fneg kd) (quiet-valued? (first (:in t)))
+          (= 'core.const (:name t)) (let [d (const-double t)] (or (not (Double/isNaN d)) (bit-test (Double/doubleToRawLongBits d) 51)))
+          :else false)))
+
+(defn- float-kept? "Whether as-float keeps the bits a call hands on." [slots rets t]
+  (or (mutant? "float-round") (quiet-valued? t) (float-held? slots rets t)))
+
+(defn- as-float "The f tree t (float-kept?) as a call hands on a float: itself where it is one, else converted." [slots rets t]
+  (if (and (float-held? slots rets t) (not (mutant? "float-round"))) t (mk 'num.conv {:round "f32"} [t] c/F)))
+
+(defn- float-slots
+  "The numbers of the f slots of a body (its TREES, its PARAMS) that hold floats alone: the parameters that are floats, and
+  the slots every write of which stores one; a slot begins as zero."
+  [params trees rets]
+  (let [ns (mapcat nodes trees)
+        wide (set (for [[kd k f32] params :when (and (= :slot kd) f32 (zero? (lng f32)))] (lng k)))
+        writes (for [t ns [kd cl n] (filter slot-fact? (own-facts t)) :when (and (= :wr kd) (= :f cl))] [n (when (= [:f n] (slot-store t)) (first (:in t)))])]
+    (loop [s (into (set (for [[kd k f32] params :when (and (= :slot kd) f32)] (lng k))) (keep #(when (= :f (first %)) (second %))) (keep slot-load ns))
+           s (reduce disj (into s (map first writes)) wide)]
+      (let [bad (set (for [[n v] writes :when (and (s n) (not (and v (float-held? s rets v))))] n))]
+        (if (empty? bad) s (recur s (reduce disj s bad)))))))
+
 (defn- frame-op "The offset of an operation that gives an address of its frame, by its body." [t]
   (when (and (body? t) (= '(+ ($base) ($n :offset)) (first (resolved (:row t) (:attrs t))))) (lng (:offset (:attrs t)))))
 
@@ -546,8 +609,9 @@
                 (seq? x)
                 (let [[h & xs] x]
                   (case h
-                    (let-stable let-bind) (let [[_ [v e] b] xs] (recur b (assoc env v (ev e env))))
-                    then (if (= 1 (count xs)) (recur (first xs) env) (fail))
+                    ;; (calls and no `recur`: arith! of native/obj_i386.ae says why)
+                    (let-stable let-bind) (let [[_ [v e] b] xs] (ev b (assoc env v (ev e env))))
+                    then (if (= 1 (count xs)) (ev (first xs) env) (fail))
                     conv (let [[t e] xs [et v] (ev e env)]
                            (cond
                              (= 'float64 t) (cond (double? v) ['float64 v]
@@ -830,20 +894,19 @@
   "The stores of a statement list whose slot the list writes again before anything reads it or control leaves: each its value,
   unused."
   [statements? roots]
-  (loop [i 0 out []]
-    (if (= i (count roots))
-      out
-      (let [t (roots i) s (slot-store t)
-            dead? (when s
-                    (loop [j (inc i)]
-                      (when (< j (count roots))
-                        (let [u (roots j) fs (facts u)]
-                          (cond (or (:control fs) (contains? fs (into [:rd] s))) false
-                                (= s (slot-store u)) true
-                                :else (recur (inc j)))))))]
-        (if dead?
-          (do (did! :dead-places) (recur (inc i) (into out (unused-in statements? (first (:in t))))))
-          (recur (inc i) (conj out t)))))))
+  (let [;; from the last statement to the first, the slots whose next touch is a store: which statement stores in vain
+        dead (loop [i (dec (count roots)) again #{} dead #{}]
+               (if (neg? i)
+                 dead
+                 (let [t (roots i) s (slot-store t) fs (facts t)
+                       left (if (:control fs) #{} (reduce (fn [a f] (if (and (vector? f) (= :rd (first f))) (disj a (subvec f 1)) a)) again (if (empty? again) nil fs)))]
+                   (recur (dec i) (if (and s (not (:control fs)) (not (contains? fs (into [:rd] s)))) (conj left s) left) (if (and s (contains? again s)) (conj dead i) dead)))))]
+    (loop [i 0 out []]
+      (if (= i (count roots))
+        out
+        (if (contains? dead i)
+          (do (did! :dead-places) (recur (inc i) (into out (unused-in statements? (first (:in (roots i)))))))
+          (recur (inc i) (conj out (roots i))))))))
 
 (defn- clean-roots [statements? reentry? roots]
   (let [rs (vec (mapcat (fn [t]
@@ -1150,12 +1213,16 @@
                                                (:write (access t)) [t (conj env p)]
                                                :else (do (when-not (env p) (vswap! unset conj p)) [t env]))))}
                                 #{})
-                ok (remove #(or (nil? seen) (past %) (kept %) (and (clash %) (not (mutant? "promote-width"))) (and (@unset %) (not (mutant? "promote-unset")))) (sort-by str ps))
+                no-rets (constantly false)
+                own (float-slots (:params (:attrs cmd)) (region-trees r) no-rets)
+                ;; a float's place whose stored value may be a double, or a signaling NaN of one, stays memory
+                rough (set (for [t direct :let [{:keys [write ty]} (access t)] :when (and write (= "f32" ty) (not (float-kept? own no-rets (second (:in t)))))] (place t)))
+                ok (remove #(or (nil? seen) (rough %) (past %) (kept %) (and (clash %) (not (mutant? "promote-width"))) (and (@unset %) (not (mutant? "promote-unset")))) (sort-by str ps))
                 [slots ni nf] (reduce (fn [[m ni nf] [_ _ cls :as p]]
                                         (if (= :i cls) [(assoc m p [:i ni]) (inc (long ni)) nf] [(assoc m p [:f nf]) ni (inc (long nf))]))
                                       [{} (lng (:ni (:attrs cmd))) (lng (:nf (:attrs cmd)))] ok)
                 stored (reduce (fn [m t] (if (:write (access t)) (update m (place t) (fnil conj #{}) (:ty (access t))) m)) {} direct)
-                wrap-to (fn [ty v] (cond (= "f32" ty) (mk 'num.conv {:round "f32"} [v] c/F)
+                wrap-to (fn [ty v] (cond (= "f32" ty) (if (and (quiet-valued? v) (not (float-held? own no-rets v))) (as-float own no-rets v) v)
                                          (or (#{"f64" "i64" "u64" "p"} ty) (mutant? "promote-wrap")) v
                                          :else (mk 'num.conv {:ty ty} [v] c/I)))
                 r2 (each-region identity
@@ -1172,6 +1239,7 @@
                 left? (some names-frame? (region-nodes r2))]
             (when (seq clash) (did! [:not-promoted "a place read or written at two widths"] (count clash)))
             (when (seq kept) (did! [:not-promoted "a volatile object"] (count kept)))
+            (when (seq rough) (did! [:not-promoted "a float's place, whose value a conversion may change"] (count rough)))
             (when (seq past) (did! [:not-promoted "a place where a call may write its result"] (count past)))
             (when (seq @unset) (did! [:not-promoted "a place that may be read before it is written"] (count @unset)))
             (did! :promoted (count slots))
@@ -1506,8 +1574,6 @@
                       (assoc :regions (mapv #(when % (assoc % :id (new-id!) :from nil :yfrom nil :yid (when (:yield %) (new-id!)))) (:regions t)))))
           t)))
 
-(defn- to-f32 [t] (mk 'num.conv {:round "f32"} [t] c/F))
-
 (defn- inline-pass-unit
   "Every call of a leaf function by its index, in the commands cs ({:fn :attrs :region}), replaced by the function's body; a
   function's own calls first, so that one left without calls is a leaf in its turn."
@@ -1517,6 +1583,8 @@
         nslots (atom {})
         frames (atom {}) ; a command's frame size, by its key as nslots
         tops (atom {}) ; the highest code of a label in it
+        rets (fn [f] (some-> (by-fn (lng f)) :attrs :ret-f32 lng (not= 0))) ; a function of the unit that gives a float
+        floats (atom {}) ; a command's f slots that hold floats alone, by its key as nslots
         ;; in a unit that may start a thread no call inside a loop is inlined (SPEC §34.14): a call is a switch point of ci's
         threaded (starts-threads? cs funcs)
         labeled (set (for [c cs :when (labeled? (:region c))] (or (:fn c) [:init (:index c)])))]
@@ -1533,8 +1601,10 @@
                                 :else (if-let [why (why-not-leaf cmd)]
                                         {:refused why}
                                         (assoc (to-value (flat-roots (:roots (:region cmd)))) :attrs (:attrs cmd) :needs (discharges cmd))))]
-                    (swap! plans assoc fid p)
-                    p)))
+                    (let [p (if (:refused p) p
+                              (assoc p :floats (float-slots (:params (:attrs p)) (cond-> (vec (:before p)) (:value p) (conj (:value p))) rets)))]
+                      (swap! plans assoc fid p)
+                      p))))
             (passed [fid]
               (cond (contains? @done fid) (@done fid)
                     (or (@busy fid) (nil? (by-fn fid))) nil
@@ -1559,6 +1629,8 @@
                               (not= cls (map :rcls (:in t))) "arguments of another count or class"
                               (and (:rcls t) (not= (:rcls t) (:rcls (:value p)))) "a result of another class"
                               (and (not root?) (nil? (:rcls t))) "a call with no value inside an expression"
+                              (some (fn [[[_ _ f] a]] (and f (not= 0 (lng f)) (not (float-kept? (@floats cmd) rets a)))) (map vector params (:in t))) "a float argument a conversion may change"
+                              (and (:value p) (= :f (:rcls (:value p))) (not= 0 (lng (:ret-f32 (:attrs p)))) (not (float-kept? (:floats p) rets (:value p)))) "a float result a conversion may change"
                               (and (not root?) (not (every? effect? (:before p))) (not (#{:i :f} (:rcls t)))) "statements inside an expression")]
                 (if why
                   (do (did! [:not-inlined why]) nil)
@@ -1573,20 +1645,22 @@
                         _ (when-not (mutant? "shared-slots") (swap! nslots assoc cmd [(+ (long ci) (lng ni)) (+ (long cf) (lng nf))]))
                         _ (swap! nslots update [:max cmd] (fn [[a b]] [(max (long (or a 0)) (+ (long ci) (lng ni))) (max (long (or b 0)) (+ (long cf) (lng nf)))]))
                         from (superseded [(assoc t :in [] :regions [])])
+                        _ (swap! floats update cmd into (map #(+ (long %) (long cf))) (:floats p))
                         n (count params)
                         pslots (set (map (fn [[_ k f]] [(if f :f :i) (lng k)]) params))
                         ;; the arguments in the order a call evaluates them, each in its parameter's slot
                         sets (for [i (range (dec n) -1 -1)
                                    :let [[_ kk f32] (nth params (if (mutant? "param-order") (- n 1 i) i)) cl (if f32 :f :i) a (nth (:in t) i)]]
-                               (mk-store [cl (+ (lng kk) (long (base cl)))] (if (and f32 (not= 0 (lng f32))) (to-f32 a) a) nil))
+                               (mk-store [cl (+ (lng kk) (long (base cl)))] (if (and f32 (not= 0 (lng f32))) (as-float (@floats cmd) rets a) a) nil))
                         ;; a frame's slots are zero when it is entered: those the body reads, but the parameters
                         first-read (when (and *framed* (not (mutant? "keep-zeros"))) (read-first (cond-> (vec (:before p)) (:value p) (conj (:value p)))))
                         zeros (for [[kd cl k] (sort-by str (distinct (filter slot-fact? (mapcat own-facts (concat (mapcat nodes (:before p)) (when (:value p) (nodes (:value p))))))))
                                     :when (and (= :rd kd) (not (pslots [cl k])) (or (nil? first-read) (contains? first-read [cl k])))]
                                 (mk-store [cl (+ (long k) (long (base cl)))] (if (= :i cl) (const-i 0 nil) (const-f 0 nil)) nil))
                         before (mapv #(rename % base) (:before p))
+                        ;; what as-float says of the value it says of its copy too: the callee's slots are the caller's by now
                         v (when (:value p) (rename (:value p) base))
-                        v (if (and v (= :f (:rcls v)) (not= 0 (lng (:ret-f32 (:attrs p))))) (to-f32 v) v)]
+                        v (if (and v (= :f (:rcls v)) (not= 0 (lng (:ret-f32 (:attrs p))))) (as-float (@floats cmd) rets v) v)]
                     (did! :inlined)
                     {:roots (vec (concat sets zeros before)) :value v :from from}))))
             (expr [cmd t]
@@ -1615,6 +1689,7 @@
             (go [cmd]
               (let [key (or (:fn cmd) [:init (:index cmd)]) ni (lng (:ni (:attrs cmd) 0)) nf (lng (:nf (:attrs cmd) 0))]
                 (swap! nslots assoc key [ni nf])
+                (swap! floats assoc key (float-slots (:params (:attrs cmd)) (region-trees (:region cmd)) rets))
                 (let [f (lng (or (:frame (:attrs cmd)) 0))] (swap! frames assoc key f [:own key] f))
                 (when (seq *once*) (swap! tops assoc key (top-label (region-nodes (:region cmd)))))
                 (let [r (binding [*in-loop* nil] (region key nil (:region cmd))) [a b] (@nslots [:max key])]
@@ -1667,9 +1742,9 @@
   the functions it names) :run a function of the unit's commands and its functions' attributes}. A change of what a pass gives
   takes a new version."
   (let [each (fn [f] (fn [cs _] (mapv f cs)))]
-    {"inline" {:version 5 :key :content :run inline-pass-unit}
-     "inline-untraced" {:version 3 :key :content :run (fn [cs funcs] (binding [*untraced* true] (inline-pass-unit cs funcs)))}
-     "promote" {:version 1 :key :name :run (each promote-pass)}
+    {"inline" {:version 6 :key :content :run inline-pass-unit}
+     "inline-untraced" {:version 4 :key :content :run (fn [cs funcs] (binding [*untraced* true] (inline-pass-unit cs funcs)))}
+     "promote" {:version 2 :key :name :run (each promote-pass)}
      "cse" {:version 1 :key :name :run (each cse-pass)}
      "forward" {:version 7 :key :name :run (each forward-pass)}
      "sink" {:version 1 :key :name :run (each sink-pass)}
@@ -1740,8 +1815,8 @@
   (let [{:keys [header forms]} u
         ps (mapv #(or (passes %) (refuse "no pass " % ": " (str/join ", " (sort (keys passes))))) names)
         funcs (into {} (for [f forms :when (= 'core.func (k/op-name f)) :let [a (:attrs (k/op-opts f))]] [(lng (:fn a)) a]))]
-    (binding [flat/*fp-flags* (flat/asks-flags? forms) *next* (volatile! (:next-id header)) *first* (:next-id header) *facts* (IdentityHashMap.) *resolved* (HashMap.)
-              *stats* (volatile! {})
+    (binding [flat/*fp-flags* (flat/asks-flags? forms) *next* (volatile! (:next-id header)) *first* (:next-id header) *facts* (IdentityHashMap.)
+              *resolved* (resolved-map (flat/asks-flags? forms)) *stats* (volatile! {})
               *entries* (not-empty (set (for [f forms :when (= 'unit.entry (k/op-name f))] (lng (:fn (:attrs (k/op-opts f)))))))]
       (let [cs (vec (keep-indexed
                       (fn [i f]
@@ -1777,11 +1852,15 @@
   command lowered to its node (the values block-local, used once, in ci's order). A class file's unit has no nodes: it is held to
   arbace.kernel.control's check (§43.3), which a flat unit is not (C's setjmp is a dc.capture with no :tag)."
   [old new]
-  (or (seq (k/unit-problems new))
-      (seq (k/succession-problems old new))
+  (or (when-not (k/later-holds? old new) (or (seq (k/unit-problems new)) (seq (k/succession-problems old new))))
       (if (ctl/classfile? new)
         (seq (ctl/unit-problems (ctl/defs *root*) new))
         (try (c/lower new) nil (catch arbace.lang.ExceptionInfo e [(str "lower: " (.getMessage e))])))))
+
+(defn passed "The unit the passes names give of u, refused when it breaks the contract: run-passes' without its counts." [u names]
+  (let [[w] (step u names)]
+    (when-let [ps (problems u w)] (refuse "the passes " (str/join "," names) " broke the dialect's contract: " (first ps)))
+    w))
 
 (defn run-passes
   "The passes names over a unit: [UNIT {:before OPS :after OPS :stats {...}}], refused when the unit breaks the contract. each?

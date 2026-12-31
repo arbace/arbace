@@ -265,13 +265,15 @@ for cf in "$root/test/asm/controls-rv64i-go-tools.txt" "$root/test/asm/controls-
     case $subj in
       */*) # a tool's run: NAME/RUN's out, err, status and files' digests (their names aside) judged by REF's (NAME/RUN) want
         sf=$gw/${subj%%/*}/$csi/.out/${subj#*/} rf=$td/${ref%%/*}/want/${ref#*/}
-        [ -f "$sf.status" ] && [ -f "$rf.status" ] || continue
+        [ -f "$rf.status" ] || { echo "FAIL: control $id: its reference $ref has no recorded run: nothing is judged"; bad=1; continue; }
+        [ -f "$sf.status" ] || { echo "FAIL: control $id: $subj did not run"; bad=1; continue; }
         if cmp -s "$sf.out" "$rf.out" && cmp -s "$sf.err" "$rf.err" && cmp -s "$sf.status" "$rf.status" &&
            [ "$(cut -c1-64 "$sf.files")" = "$(cut -c1-64 "$rf.files")" ]; then
           echo "FAIL: control $id: $subj's run passes as $ref"; bad=1
         else echo "control $id: fails as it must ($subj's $csi run judged by $ref's output)"; fi
         continue ;;
     esac
+    [ -f "$td/$ref/want.txt" ] || { echo "FAIL: control $id: its reference $ref has no want.txt: nothing is judged"; bad=1; continue; }
     so=$gw/$subj/$csi.out
     if [ -n "${inj:-}" ]; then
       [ -n "$nonly" ] && continue
@@ -281,7 +283,7 @@ for cf in "$root/test/asm/controls-rv64i-go-tools.txt" "$root/test/asm/controls-
         echo "FAIL: control $id: $subj's run under $inj ended with status $ist, not its stated outcome ${out:-(none stated)}"; bad=1; continue
       fi
     fi
-    [ -f "$so" ] && [ -f "$td/$ref/want.txt" ] || continue
+    [ -f "$so" ] || continue   # (not built: failed by name above; or riscv64 machine code under --native-only)
     if cmp -s "$so" "$td/$ref/want.txt"; then echo "FAIL: control $id: $subj's $csi run${inj:+ under $inj} passes as $ref"; bad=1
     else echo "control $id: fails as it must ($subj's $csi run${inj:+ under $inj} judged by $ref's output${inj:+, status $ist as stated: $out})"; fi
   done < "$cf"

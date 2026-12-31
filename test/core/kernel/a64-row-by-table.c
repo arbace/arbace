@@ -2,6 +2,7 @@
    A lithographer's shop: a stone gets a label. Arbace's own, EPL-1.0. */
 /* c2r-flags: -O2 -fno-pie */
 /* c2r-gcc-object: a64-row-by-table.o */
+/* c2r-accepted: draw_on_the_stone stones+80 rows-unread .stone_label 1/0 */
 /* c2r-mutant: ck-row-run */
 struct stone { int width, cracks; long prints; };
 struct job { int pages, colours, tomorrow; };

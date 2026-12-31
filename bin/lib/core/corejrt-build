@@ -12,13 +12,19 @@
 # host, not in the Mac VM's light runs; tries at 10 and 13 GiB declared were killed. Later builds take the cache. Keyed:
 # .tmp/core-corejrt/key holds the digest of what the build is made from; --ensure keeps the build when the key is the
 # checkout's.
-# Usage: bin/core-kernel corejrt-build [--ensure]
+# --test: the executable built or kept as by --ensure, then the package's own Go tests (fn_test.ae), which bin/jrt test cannot run: the
+# module here is the one that holds arbace/lang. The compiles are the build's, from its cache; the test's program is linked anew.
+# Usage: bin/core-kernel corejrt-build [--ensure|--test]
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
 . "$root/bin/lib/repr-go-host.bash" # build_key_held
 . "$root/bin/lib/seed-go.bash"
 out=$root/.tmp/core-corejrt
+if [ "${1:-}" = --test ]; then
+  [ $# = 1 ] || { echo "usage: bin/core-kernel corejrt-build [--ensure|--test]" >&2; exit 2; }
+  "$0" --ensure
+fi
 goroot=$(seed_go_goroot)
 go=$goroot/bin/go
 pin=$root/seed/arbace-seed-go.tar.xz.sha256
@@ -30,11 +36,24 @@ key() {
        echo seed/arbace-seed-go.tar.xz.sha256; } 2>"$TMPDIR/corejrt-key.err" | LC_ALL=C sort | xargs -d '\n' sha256sum
      printf 'go %s %s\n' "$goroot" "$(head -1 "$goroot/VERSION" 2>"$TMPDIR/corejrt-key.err")"; } | sha256sum | cut -c1-64)
 }
-if [ "${1:-}" = --ensure ]; then
+if [ "${1:-}" = --test ]; then
+  mod=$out/seed/$seed_go_top/mod w=$out/test; rm -rf "$w"; mkdir -p "$w/print"
+  [ -f "$mod/corejrt/run.go" ] && [ "$(cat "$out/key")" = "$(key)" ] || { echo "corejrt-build: --test: no module of this checkout in $mod" >&2; exit 1; }
+  "$root/bin/repr-go" print --layout lines --no-line-directives "$root/go/arbace/corejrt.ae" "$w/print" > "$w/print.log" 2>&1 || { cat "$w/print.log" >&2; exit 1; }
+  ls "$w/print"/*_test.go > "$w/files" || { echo "corejrt-build: --test: corejrt.ae prints no _test.go" >&2; exit 1; }
+  cp "$w/print"/*_test.go "$mod/corejrt/"; trap 'rm -f "$mod/corejrt"/*_test.go' EXIT   # (the build's key and its module know none)
+  st=0
+  (cd "$mod" && env $(seed_go_env "$(seed_go_host_arch)") GOCACHE="$out/gocache" GOMAXPROCS="${GOMAXPROCS:-2}" \
+     "$go" test -count=1 -v -vet=off -p "${GOMAXPROCS:-2}" -trimpath -buildvcs=false -overlay "$out/overlay.json" arbace/corejrt) > "$w/log" 2>&1 || st=$?
+  n=$(grep -c '^--- PASS: Test' "$w/log" || :) want=$(grep -ch '^func Test' "$w/print"/*_test.go | awk '{ s += $1 } END { print s + 0 }')
+  grep -E '^(---|ok|FAIL|panic)' "$w/log" || tail -20 "$w/log"
+  [ "$st" = 0 ] && [ "$want" -gt 0 ] && [ "$n" = "$want" ] || { echo "corejrt-build: --test: status $st, $n of $want tests passed ($w/log)" >&2; exit 1; }
+  echo "corejrt's Go tests: $n of $want passed"; exit 0
+elif [ "${1:-}" = --ensure ]; then
   if [ -x "$out/corejrtrun" ] && [ "$(cat "$out/key" 2>"$TMPDIR/corejrt-key.err")" = "$(key)" ]; then
     echo "kept $out/corejrtrun (its key the checkout's)"; exit 0
   fi
-elif [ -n "${1:-}" ]; then echo "usage: bin/core-kernel corejrt-build [--ensure]" >&2; exit 2
+elif [ -n "${1:-}" ]; then echo "usage: bin/core-kernel corejrt-build [--ensure|--test]" >&2; exit 2
 fi
 k=$(key)
 rm -f "$out/key"

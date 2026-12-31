@@ -3203,6 +3203,14 @@
                               (some #(and (symbol? %) (#{"NN" "J2g_NotNull"} (name %))) (tree-seq coll? seq x))))
                  (tree-seq coll? seq ctor-forms))
            (pr-str (lines-of ctor-forms)))
+    ;; java-reds-1230: a constructor's call of another and a lambda's expression on their own lines, not the member's nor the
+    ;; statement's around them (javac's: M in L.java)
+    (let [inits (vec (for [mm (:methods (binding [env/*declared* (:classes e)] (w/with-world world (a/decl "ln/M")))) :when (= "<init>" (:name mm))]
+                       (lines-of (go "ln/M" (fn [n] (decls/ctor-forms (m/pkg n) n mm))))))
+          f (go "ln/M" (fn [n] (decls/method-forms (m/pkg n) n (some #(when (= "f" (:name %)) %) (:methods (a/decl n))))))
+          calls (fn [ls] (set (for [[l h] ls :when (not (#{'go/func 'go/method} h))] l)))]
+      (check "java-lines: super(...) stands on its line, 30, and this(null) on 34" (= [#{30} #{34}] (mapv calls inits)) (pr-str inits))
+      (check "java-lines: a lambda's expression returns on its line, 39" (some #(= [39 'return] %) (lines-of f)) (pr-str f)))
     ;; a class of no field over jrt.Object is padded to 16 bytes (Go's tiny allocator: t04816), one with a field is not
     (let [struct-of (fn [n] (some #(when (and (seq? %) (= 'go/type (first %)) (seq? (nth % 2 nil)) (= 'struct (first (nth % 2)))) (nth % 2))
                                   (go n (fn [n] (decls/class-forms n)))))
@@ -3235,6 +3243,69 @@
            (and (vector? sabs) (= 1 (count sabs)) (str/includes? (first sabs) "(I)")
                 (not (str/includes? (first sabs) "ai.Outer2")))
            (pr-str sabs))))
+
+;; java-probes-1230: what the core's probes found in every compiled program, over their own forms
+;; (test/core/kernel/java_probes, whose .out are java 26's): a program's class lists its synthetic fields behind its own, the
+;; captured locals' before the outer instance's; an enum constant's body has its constructor (the name and the ordinal first);
+;; a serializable lambda's site is a function of the package, registered when the program starts, not when the site runs
+;; (JCS242 (a)); a reference to a method that a class not accessible here declares is a lambda.
+(defn test-java-probes []
+  (when-let [srcs (outside-sources)]
+  (let [e (edge/read-edge "jdk/edge.edn")
+        d (outside/declared (:classes e) srcs)
+        p #(str "test/core/kernel/java_probes/" % ".ae")
+        world (binding [m/*run* true env/*declared* d edge/*edge* e a/*source-lookup* false]
+                (w/load-world [{:files (concat (map p ["p738/Fields" "p748/Far" "pbridge/Refs"])
+                                               ["jdk/forms/jdk/internal/jrt/SerialLambdas.ae"])}]
+                              :variant-files []))
+        T (set (keys @(:compile-set world)))
+        scan (jrt/scan "go/arbace/jrt")
+        jc (jm/jrt-classes scan (jm/manifest-classes "go/arbace/jrt"))
+        mw (let [mw {:T T :jrt scan :jrt-classes jc :vmethods-cache (atom {}) :trivial-cache (atom {})}]
+             (assoc mw :subclass-index (m/make-subclass-index mw)))
+        reached (w/with-world world (set (for [n T mm (:methods (a/decl n))] [n (:name mm) (:desc mm)])))
+        go (fn [f] (w/with-world world
+                     (binding [m/*w* mw env/*declared* d decls/*reached* reached out/*absent-members* true
+                               code/*pkgstate* {:lits (atom {}) :ups (atom #{}) :lambdas (atom #{}) :cuts (atom #{})}]
+                       (try (f) (catch Throwable t (str "threw: " t))))))
+        table (fn [k n] (go #(mapv :line (k (out/member-tables (m/pkg n) n)))))
+        fields (fn [n] (let [ls (table :fields n)] (if (string? ls) ls (mapv #(second (str/split % #" ")) ls))))
+        nodes (fn [n] (go #(vec (nodes-of (vals (:bodies @(:state (a/decl n))))))))
+        far (go #(decls/class-forms "p748/Far$Site"))
+        plain (go #(decls/class-forms "p738/Fields"))
+        named (fn [forms re] (filter #(and (seq? %) (= 'go/func (first %)) (re-find re (str (second %)))) forms))
+        calls (fn [f sym] (count (filter #(and (seq? %) (= sym (first %))) (tree-seq coll? seq f))))]
+    (check "java probes: the fixtures analyze" (empty? (:failed world)) (pr-str (:failed world)))
+    (check "java probes: an inner class's fields: its own, then this$0"
+           (= ["b" "a" "this$0"] (fields "p738/Fields$In")) (pr-str (fields "p738/Fields$In")))
+    (check "java probes: a local class's: its own, the captured locals', this$0"
+           (= ["q" "p" "val$x" "val$y" "this$0"] (fields "p738/Fields$1L")) (pr-str (fields "p738/Fields$1L")))
+    (check "java probes: an anonymous class's in a static method: no this$0"
+           (= ["q" "val$x"] (fields "p738/Fields$2")) (pr-str (fields "p738/Fields$2")))
+    (check "java probes: an enum constant's body's constructor: private, (String, int), and its enum's parameter behind"
+           (= [["C2 (Ljava.lang.String;I)V"] ["C2 (Ljava.lang.String;II)V"]] (mapv #(table :ctors %) ["p738/Fields$Op$1" "p738/Fields$Op$2"]))
+           (pr-str (mapv #(table :ctors %) ["p738/Fields$Op$1" "p738/Fields$Op$2"])))
+    (let [sites (named far #"_serialSite\d+$") all (first (named far #"_serialSites$")) init (first (filter #(calls % 'RegisterSerialSites) (named far #"^init$")))
+          sym (second all)]
+      (check "java probes: Site's two serializable references: a function each, which registers its site"
+             (and (= 2 (count sites)) (every? #(some (fn [x] (and (symbol? x) (re-find #"SerialLambdas_Register_" (name x)))) (tree-seq coll? seq %)) sites))
+             (pr-str far))
+      (check "java probes: C_serialSites initializes the class first, then registers each; the package's init hands it to jrt"
+             (and all init (re-find #"_Init$" (str (first (nth all 3)))) (= (map second sites) (map first (drop 4 all)))
+                  (some #{"p748.Far$Site"} (tree-seq coll? seq init)) (some #{sym} (tree-seq coll? seq init)))
+             (pr-str all init))
+      (check "java probes: control: a class of no serializable lambda has neither"
+             (and (vector? plain) (empty? (named plain #"_serialSite|^init$"))) (pr-str plain)))
+    (let [refs (filter #(and (#{:lambda :method-ref} (:op %)) (:fi %)) (let [x (nodes "pbridge/Refs")] (if (string? x) [] x)))
+          of (fn [fi] (set (map (juxt :op :kind) (filter #(= fi (:fi %)) refs))))]
+      (check "java probes: StringBuilder::length, which AbstractStringBuilder declares: a lambda, unbound and bound"
+             (and (= #{[:lambda nil]} (of "java/util/function/ToIntFunction")) (= #{[:lambda nil]} (of "pbridge/Refs$SB")) (= #{[:lambda nil]} (of "java/util/function/IntSupplier")))
+             (pr-str (map (juxt :op :kind :fi :owner :name) refs)))
+      (let [nn (filter #(and (seq? %) (symbol? (first %)) (#{"NN" "J2g_RequireNonNullP"} (name (first %)))) (tree-seq coll? seq (go #(decls/class-forms "pbridge/Refs"))))]
+        (check "java probes: a null's check has a type Go can read: ((StringBuilder) null)::length"
+               (and (some #(and (seq? (second %)) (= 'conv (first (second %)))) nn) (not-any? #(nil? (second %)) nn)) (pr-str nn)))
+      (check "java probes: control: String::length stays a method reference"
+             (= #{[:method-ref :unbound]} (of "pbridge/Refs$St")) (pr-str (of "pbridge/Refs$St")))))))
 
 ;; DH3a (doc/DEFINITION-HASH-SURVEY.md §14, "As built: DH3a"): a class's translation reads the world through the door's
 ;; questions alone (arbace.j2g.door). Over the fixture test/j2g/unit/outersuper: the forms behind the door are those without
@@ -5167,6 +5238,7 @@
   (test-bridge-members)
   (test-this0-names)
   (test-hidden-names)
+  (test-java-probes)
   (test-generics-hand-written)
   (test-mxbean-signatures)
   (test-annotation-gaps)

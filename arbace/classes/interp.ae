@@ -25,7 +25,7 @@
                         Compiler$CF$Jump Compiler$CF$Recur Compiler$CF$If Compiler$CF$AndOr
                         Compiler$CF$Throw Compiler$CF$Try Compiler$CF$Monitor Compiler$CF$CallI
                         Compiler$CF$CallV Compiler$CF$CallR Compiler$CF$ObjectCall
-                        Compiler$CF$VarDeref Compiler$CF$VarInvoke Compiler$CF$FiAdapter
+                        Compiler$CF$VarDeref Compiler$CF$VarInvoke
                         Compiler$CF$NewI Compiler$CF$CtorCall Compiler$CF$NewR Compiler$CF$GetField
                         Compiler$CF$SetField Compiler$CF$GetStatic Compiler$CF$SetStatic
                         Compiler$CF$FieldR Compiler$CF$VolField Compiler$CF$NewArray Compiler$CF$ArrayInit
@@ -957,7 +957,11 @@
     (arbace.lang.Compiler$CF$VarInvoke. v (nodes (map #(coerce ctx % "Ljava/lang/Object;") (:args an))))))
 
 (defmethod build-op :fi-adapter [ctx an]
-  (arbace.lang.Compiler$CF$FiAdapter. (desc->class (:type an)) (node ctx (:expr an))))
+  ;; Evaluator.fiAdapt, what a call Clojure's compiler resolves gives (java-probes-1230): where the interface's method
+  ;; answers a boolean, the fn's value is cast to Boolean; a call by reflection takes its truth (Reflector.boxArg)
+  (node ctx {:op :invoke :kind :static :owner "arbace/lang/Compiler$Evaluator" :itf false :name "fiAdapt"
+             :desc "(Ljava/lang/Class;Ljava/lang/Object;)Ljava/lang/Object;" :target nil :type t/object-desc
+             :args [{:op :class-lit :class (:type an) :type "Ljava/lang/Class;"} (:expr an)]}))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; arrays, strings
@@ -1984,9 +1988,10 @@
     (let [info (.-info k)]
       (doseq [f (:own-fields info)]
         (.addField h k (:name f) (sig-class (:desc f)) (int (:flags f)) (int (field-index k (:name f))) false))
-      ;; javac's synthetic instance fields: the enclosing instance's this$N and the captured locals'
-      ;; (final, synthetic: getDeclaredFields lists them, as the JVM's; JCS167's third slice)
-      (doseq [f (drop (count (:own-fields info)) (:fields info))]
+      ;; javac's synthetic instance fields, the captured locals' and then the enclosing instance's this$N
+      ;; (final, synthetic: getDeclaredFields lists them in java 26's order; JCS167's third slice, java-probes-1230)
+      (doseq [f (let [[lead more] (split-at (if (:this0 info) 1 0) (drop (count (:own-fields info)) (:fields info)))]
+                  (concat more lead))]
         (.addField h k (:name f) (sig-class (:desc f)) (int 0x1010) (int (field-index k (:name f))) false))
       (doseq [[i f] (map-indexed vector (:statics info))]
         (.addField h k (:name f) (sig-class (:desc f)) (int (:flags f)) (int i) true)))

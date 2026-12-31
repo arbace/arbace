@@ -1,0 +1,95 @@
+(ns core.kernel.rows-check
+  "bin/core-kernel c2r-rows-check: arbace.kernel.c2r.rows, the count of the rows that asm statements write, gcc's object beside rustc's (doc/core/SPEC.md §15.55), over small assembler texts, assembled here, for x86-64 and for aarch64: for each pair the words, the status and what is told, and each rule's control: the rule left out, by its name, the answer is another. No gcc, no rustc, no host tool."
+  (:require [arbace.asm.amd64.asm :as x] [arbace.asm.amd64.obj :as xo] [arbace.asm.arm64.obj :as ao] [arbace.kernel.c2r.rows :as rows] [arbace.string :as str]))
+
+;; a text is made of functions and of things: [:f NAME PART ..], a PART a row in the function's code or [:to G], a call of G, or [:jump G], for x86-64 one on a condition
+;;   [:key NAME OFF] a row of __jump_table, [:bug LINE] one of __bug_table, [:num SECTION NAME N] a place, a name and a number in a section that no compiler knows, [:raw LINE ..] of assembler
+(defn- pushed [section & lines] (concat [(str ".pushsection " section ",\"aw\"") ".balign 4"] lines [".popsection"]))
+(defn- part [m [k a b c :as p]]
+  (let [x? (= m :x86-64)]
+    (case k
+      :to [(str (if x? "call " "bl ") a)]
+      ;; (far enough that the jump is a near one)
+      :jump (if x? [(str "jne " a) ".skip 200"] [(str "b " a)])
+      :key (cons "661: nop" (pushed "__jump_table" ".long 661b - ." ".long 661b - ." (str ".quad " a " + " b " - .")))
+      :bug (cons "661: nop" (apply pushed "__bug_table" (concat [".long 661b - ."] (when x? [".long 0"]) [".long .Lfile - ." (str ".short " a) ".short 9"])))
+      :num (cons "661: nop" (pushed a ".quad 661b" (str ".quad " b) (str ".long " c) ".long 0"))
+      :raw (rest p))))
+(defn- text [m things]
+  (str "\t.section .rodata.str1.1,\"aMS\",@progbits,1\n.Lfile:\t.string \"oven/bread.c\"\n\t.text\n"
+       (apply str (for [[k nm & ps] things]
+                    (if (= k :raw) (str (str/join "\n" (cons nm ps)) "\n")
+                        (str "\t.type " nm ", %function\n" nm ":\n" (apply str (for [p ps l (part m p)] (str (if (re-find #"^\S+:" l) "" "\t") l "\n"))) "\tret\n\t.size " nm ", . - " nm "\n"))))))
+
+;; [NAME GCC'S RUST'S OPTS WANT RULES]: OPTS :accepted, :known the texts of the two tables (a tab where a | stands); WANT the status, then each `WORD NAME-IN-THE-KEY` in order, then a word of each thing told as a fault;
+;; RULES those that, left out by name, change the answer (OPTS :rules, those of one machine alone)
+(def ^:private cases
+  [["the same rows, one function's code in another's" [[:f "f" [:key "dough" 0] [:bug 7]]] [[:f "g" [:key "dough" 0] [:bug 7]]] {} [0 "lone-spread oven/bread.c:7" "lone-spread dough+0"] ["rows-spread" "rows-lone"]]
+   ["the same rows in the same functions" [[:f "f" [:key "dough" 0] [:bug 7]]] [[:f "f" [:key "dough" 2] [:bug 7]]] {} [0] []]
+   ;; the three losses that c2r says nothing of
+   ["the number stands in the statement itself, and the Rust leaves it out" [[:f "f" [:num "salt" "dough" 4]] [:f "g" [:key "dough" 0]]] [[:f "f"] [:f "g" [:key "dough" 0]]] {} [1 "missing dough+0 4" "nowhere"] ["rows-missing"]]
+   ["as many rows, `rows` 1/1, and the Rust's is another's" [[:f "f" [:num "salt" "dough" 4]]] [[:f "f" [:num "salt" "dough" 5]]] {:accepted "f|dough+0|-|rows|salt|1/1|-"}
+    [1 "missing dough+0 4" "more dough+0 5" "nowhere"] ["rows-counted" "rows-number" "rows-missing"]]
+   ["a call hands a number behind a parameter's question: the callee's row in the caller's code, and in the Rust none" [[:f "bake" [:num "salt" "dough" 4]] [:f "g" [:num "salt" "dough" 9]]] [[:f "bake" [:to "heat"]] [:f "heat"] [:f "g" [:num "salt" "dough" 9]]] {}
+    [1 "missing dough+0 4" "nowhere"] ["rows-missing"]]
+   ;; what is told, or known
+   ["a row that c2r says may be missing" [[:f "f" [:key "dough" 1]] [:f "g" [:bug 7]]] [[:f "f"] [:f "g" [:bug 7]]] {:accepted "f|dough+0|-|rows-unread|__jump_table|1/0|the statement of line 9 isn't read"} [0 "missing dough+0"] []]
+   ["the same, said of another function" [[:f "f" [:key "dough" 1]] [:f "g" [:bug 7]]] [[:f "f"] [:f "g" [:bug 7]]] {:accepted "g|dough+0|-|rows-unread|__jump_table|1/0|the statement of line 9 isn't read"} [1 "missing dough+0" "nowhere"] []]
+   ["the same, said of one row of two" [[:f "f" [:key "dough" 1] [:key "dough" 1]] [:f "g" [:bug 7]]] [[:f "f"] [:f "g" [:bug 7]]] {:accepted "f|dough+0|-|rows-unread|__jump_table|1/0|the statement of line 9 isn't read"} [1 "missing dough+0" "nowhere"] []]
+   ["a table of what was accepted, of another object" [[:f "f" [:key "dough" 0]]] [[:f "f" [:key "dough" 0]]] {:accepted "f|yeast+0|-|rows|__jump_table|1/1|-"} [1 "another object"] ["rows-other"]]
+   ["a row that is known not to be needed" [[:f "f" [:bug 7] [:bug 8]]] [[:f "f" [:bug 7]]] {:known "u|__bug_table|oven/bread.c:8 flags=0x9|it can't fail"} [0 "missing oven/bread.c:8"] []]
+   ["a known row that is there after all" [[:f "f" [:bug 7] [:bug 8]]] [[:f "f" [:bug 7] [:bug 8]]] {:known "u|__bug_table|oven/bread.c:8 flags=0x9|it can't fail"} [1 "isn't needed"] ["rows-known"]]
+   ["a known row without its reason" [[:f "f" [:bug 7]]] [[:f "f"]] {:known "u|__bug_table|oven/bread.c:7 flags=0x9|"} [1 "without its reason"] []]
+   ;; what must not be let pass
+   ["the last row of a table" [[:f "f" [:bug 7] [:bug 8]]] [[:f "f" [:bug 7]]] {} [1 "missing oven/bread.c:8" "nowhere"] ["rows-left" "rows-missing"]]
+   ["a table that one of them hasn't" [[:f "f" [:bug 7] [:key "dough" 0]]] [[:f "f" [:key "dough" 0]]] {} [1 "missing oven/bread.c:7" "nowhere"] ["rows-section"]]
+   ["another object's row at another distance" [[:f "f" [:key "dough" 8]]] [[:f "f" [:key "dough" 16]]] {} [1 "missing dough+8" "more dough+16" "nowhere"] []]
+   ["a name that rustc mangled, read" [[:f "f" [:key "dough" 0]]] [[:f "_RNvCs1a2B_4oven1f" [:key "_RNvNvCs1a2B_4oven1f5dough" 0]]] {} [0] []]
+   ["one that can't be read isn't absent" [[:f "f" [:key "dough" 0]]] [[:f "f" [:key "_ZN5dough17h0123456789abcdefE" 0]]] {:known "u|__jump_table|dough+0|the Rust hasn't it"} [1 "missing dough+0" "more _ZN5dough17h0123456789abcdefE+0" "can't be read"] ["rows-mangled"]]
+   ["nothing that is asked for" [[:f "f"]] [[:f "f"]] {} [3 "nothing compared"] ["rows-empty"]]
+   ["rows of no known length" [[:f "f" [:bug 7]] [:raw "\t.section __bug_table,\"aw\"" "\t.long 0" "\t.text"]] [[:f "f" [:bug 7]]] {} [1 "can't be read"] []]
+   ;; what is said and passes
+   ["one copy fewer, in a function that another calls" [[:f "f" [:key "dough" 0]] [:f "g" [:to "f"] [:key "dough" 0]]] [[:f "f"] [:f "g" [:to "f"] [:key "dough" 0]]] {} [0 "fewer dough+0"] []]
+   ["one copy fewer, in a function that has nothing to do with the other" [[:f "f" [:key "dough" 0]] [:f "g" [:key "dough" 0]]] [[:f "f"] [:f "g" [:key "dough" 0]]] {} [0 "lone-fewer dough+0"] ["rows-lone"]]
+   ["one copy fewer, in a function that the other jumps to on a condition" [[:f "f" [:key "dough" 0]] [:f "g" [:key "dough" 0]]] [[:f "f" [:jump "g"]] [:f "g" [:key "dough" 0]]] {:rules {:x86-64 ["rows-jumps"]}} [0 "fewer dough+0"] []]
+   ["a body that c2r prints beside its function is that function's" [[:f "bake" [:key "dough" 0]] [:f "__heat" [:bug 7]]] [[:f "bake" [:to "c2r_ra_bake"]] [:f "c2r_ra_bake" [:key "dough" 0]] [:f "__heat" [:to "c2r_ra_6q___heat"]] [:f "c2r_ra_6q___heat" [:bug 7]]] {} [0] []]
+   ["one lost and another twice" [[:f "f" [:key "dough" 0]] [:f "g" [:key "dough" 0]]] [[:f "f"] [:f "g" [:key "dough" 0] [:key "dough" 0]]] {} [0 "lone-spread dough+0"] ["rows-spread"]]
+   ["C's own objects aren't asked" [[:f "f" [:key "dough" 0]] [:raw "\t.section __param,\"aw\"" "\t.type p, %object" "p:\t.quad dough" "\t.size p, 8" "\t.text"]] [[:f "f" [:key "dough" 0]]] {} [0] []]
+   ["a section that holds numbers alone" [[:f "f" [:raw ".pushsection salt,\"a\"" ".long 4, 7" ".popsection"]]] [[:f "f" [:raw ".pushsection salt,\"a\"" ".long 5, 7" ".popsection"]]] {} [1 "missing number 4" "more number 5" "nowhere"] ["rows-number"]]
+   ["rows of no common length are asked by their names" [[:f "f" [:raw ".pushsection salt,\"a\"" ".quad dough" ".long 4" ".quad yeast" ".popsection"]]] [[:f "f" [:raw ".pushsection salt,\"a\"" ".long 4" ".quad yeast" ".popsection"]]] {} [1 "missing dough+0" "nowhere"] []]
+   ["they are where c2r tells of a row there" [[:f "f" [:num "salt" "dough" 4]] [:raw "\t.section salt,\"aw\"" "\t.type p, %object" "p:\t.quad 0, 0, 0" "\t.size p, 24" "\t.text"]]
+    [[:f "f"] [:raw "\t.section salt,\"aw\"" "\t.type p, %object" "p:\t.quad 0, 0, 0" "\t.size p, 24" "\t.text"]] {:accepted "f|dough+0|-|rows|salt|1/1|-"} [1 "missing dough" "nowhere"] []]])
+
+(defn- object [machine p things]
+  (spit (str p ".s") (text machine things))
+  (let [r (if (= machine :x86-64) (xo/assemble-file (str p ".s") (first (xo/gas-options []))) (ao/assemble-gas (str p ".s")))]
+    (if (:bytes r) (java.nio.file.Files/write (.toPath (java.io.File. (str p ".o"))) ^bytes (:bytes r) (make-array java.nio.file.OpenOption 0)) (throw (ex-info (str p ": not assembled: " (pr-str (dissoc r :bytes))) {}))) (str p ".o")))
+(defn- asked "The status and the lines of rows/run." [fault args] (let [st (atom nil) t (with-out-str (reset! st (rows/run fault args)))] [@st (str/split-lines t)]))
+(defn- agrees? "Whether the answer is WANT: the status, as many lines of words as wanted, in order, and in some line each of the other wants." [[st lines] want]
+  (let [word? #(re-find #"^(lone-)?(missing|fewer|more|spread)[ \t]" %) ws (filter word? lines) [wanted told] ((juxt filter remove) word? (rest want))
+        of? (fn [w] (let [[a b] (str/split w #" " 2)] (some (fn [l] (let [f (str/split l #"\t")] (and (= a (first f)) (str/includes? (nth f 2) b)))) ws)))]
+    (and (= st (first want)) (= (count ws) (count wanted)) (every? of? wanted) (every? (fn [t] (some #(and (not (word? %)) (str/includes? % t)) lines)) told))))
+
+(defn -main [_ out]
+  (.mkdirs (java.io.File. (str out)))
+  (let [bad (atom 0) n (atom 0) say (fn [ok & what] (swap! n inc) (when-not ok (swap! bad inc)) (println (str (if ok "   ok   " "   FAIL ") (apply str what))))]
+    (binding [x/*t* (x/table)]
+      (doseq [m [:x86-64 :aarch64]]
+        (doseq [[i [nm g r {:keys [accepted known] of-machine :rules} want rules]] (map-indexed vector cases)]
+          (let [p (str out "/" (name m) "-" i) put (fn [t end] (when t (spit (str p end) (str (str/replace t "|" "\t") "\n")) (str p end))) a (put accepted ".accepted.tsv") k (put known ".known.tsv")
+                args (concat (when k ["-k" k]) ["-n" "u" (object m (str p "-gcc") g) (object m (str p "-rust") r)] (when a [a])) got (asked nil args)]
+            (say (agrees? got want) (name m) ": " nm (when-not (agrees? got want) (str ": wanted " (pr-str want) ", got " (pr-str got))))
+            (doseq [rule (concat rules (get of-machine m))] (say (not (agrees? (asked rule args) want)) (name m) ": mutant " rule ": " nm))))
+        ;; a list of units in one process: the sound ones, one with a loss, one with nothing to compare; and what the table counts
+        (let [o (fn [i w] (str out "/" (name m) "-" i "-" w ".o")) list (str out "/" (name m) ".list") unit (fn [id i acc] (str id "\t" (o i "gcc") "\t" (o i "rust") "\t" acc "\n")) nothing (first (keep-indexed (fn [i c] (when (= 3 (first (nth c 4))) i)) cases))
+              ask (fn [fault ls & more] (spit list (apply str ls)) (asked fault (concat more ["-l" list]))) has (fn [[_ ls] t] (some #(str/includes? % t) ls)) row (fn [[_ ls] nm] (some #(let [f (str/split % #" +")] (when (= nm (first f)) (mapv parse-long (rest f)))) ls))
+              good (ask nil [(unit "u1" 1 "-") (unit "u2" nothing "old")]) lost (ask nil [(unit "u1" 1 "-") (unit "u2" 2 "old")])]
+          (say (and (= 0 (first good)) (has good "2 units: 1 compared, 1 with no row in either object, nothing compared, 0 at fault; 1 whose text is older")) (name m) ": a list, one of nothing: " (last (second good)))
+          (say (and (= 1 (first lost)) (has lost "u2: a row of gcc's object is nowhere") (= [1 1 0 0 0 0 0 1 0 0 1 0] (row lost "salt")) (= [2 4 3 3 0 0 0 1 0 0 1 0] (row lost "all"))) (name m) ": a list, a row lost: " (last (second lost)))
+          (say (= 3 (first (ask nil [(unit "u2" nothing "-")]))) (name m) ": a list of nothing to compare is no pass")
+          (say (= 1 (first (ask nil [(unit "u1" 1 "-") (unit "u1" 1 "-")]))) (name m) ": a unit named twice")
+          (say (= 1 (first (ask nil [(unit "u1" 1 "-") (str "u2\t" out "/none.o\t" (o 1 "rust") "\t-\n")]))) (name m) ": an object that isn't there")
+          (let [k (str out "/" (name m) ".known.tsv")] (spit k "u9\t__bug_table\ta.c:1 flags=0x9\tno unit of these\n") (say (= 1 (first (ask nil [(unit "u1" 1 "-")] "-k" k))) (name m) ": a known row of a unit that isn't listed")
+            (say (= 0 (first (ask "rows-known" [(unit "u1" 1 "-")] "-k" k))) (name m) ": mutant rows-known: the same")))))
+    (println (str "core.kernel c2r-rows: " (- @n @bad) "/" @n " as told, the count of rows, x86-64 and aarch64, and its mutants")) (flush)
+    (System/exit (if (zero? @bad) 0 1))))

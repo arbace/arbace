@@ -553,6 +553,12 @@ code. Three kinds of things live here:
   (printLogicalImm, printSIMDType10Operand), `llvm/utils/TableGen/AsmMatcherEmitter.cpp` (MatchInstructionImpl's diagnostics) and
   `llvm/lib/MC/MCSubtargetInfo.cpp` (the features' implications); written by hand; no code is copied (LICENSE.md); evaluated from
   the checkout.
+- `repr/asm/arm64/sve.ae` and `asm/arm64/movprfx.ae` (`arbace.repr.asm.arm64.sve`, `arbace.asm.arm64.movprfx`; AR11's encoder,
+  2026-12-25, doc/asm/ARM64-SURVEY.md, "As built: AR11's encoder"): SVE's and SME's operands and their matching, from the same tarball's
+  `AsmParser/AArch64AsmParser.cpp` (parseInstruction, the tryParse functions, the operand predicates, showMatchError,
+  checkAsmTiedOperandConstraints, PrefixInfo and validateInstruction's MOVPRFX and LDR/STR ZA rules) and
+  `llvm/utils/TableGen/AsmMatcherEmitter.cpp` (the matchables' order, MatchInstructionImpl's diagnostics); the printers of their
+  operands in `asm/arm64/print.ae` after `MCTargetDesc/AArch64InstPrinter.cpp`; written by hand; no code is copied (LICENSE.md).
 - `asm/riscv64/gen.ae` (`arbace.asm.riscv64.gen`; RV2, 2026-12-02, doc/asm/RISCV64-SURVEY.md, "As built: RV2"): the generator of
   `asm/riscv64/table.edn` (outside `arbace/`: data) from the same llvm-project tarball's `llvm/lib/Target/RISCV/*.td` (read by
   `tablegen.ae`, to which `let append`/`let prepend`, `!range`'s step, a dropped record's fields never made, and TGParser's

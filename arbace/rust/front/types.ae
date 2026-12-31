@@ -208,6 +208,16 @@
             (and (= :float a) (= :fnptr b)) "E0605"
             :else nil))))
 
+(defn missing-fields
+  "E0063's words, report_missing_fields' (rustc_hir_typeck/src/expr.rs): the fields NAMES a struct expression of type TY lacks, in the
+  order of their names, three of them at most named where there are four or more"
+  [names ty]
+  (let [q (mapv #(str "`" % "`") (sort (map str names))) q (if (= tc/*fault* "rf-first-missing") (vec (take 1 q)) q) n (count q)]
+    (str "missing field" (when (not= 1 n) "s") " "
+         (case n 1 (q 0) 2 (str (q 0) " and " (q 1)) 3 (str (q 0) ", " (q 1) " and " (q 2))
+           (str (q 0) ", " (q 1) ", " (q 2) " and " (- n 3) " other field" (when (not= 4 n) "s")))
+         " in initializer of `" (show ty) "`")))
+
 (defn- check-adt! [{:keys [adt variant fields base ty] :as x}]
   (let [union? (= "Union" (adt-kind ty)) struct? (= "Struct" (adt-kind ty))
         fts (when (and (or struct? union?) (or (number? adt) (not (any-as-before?)))) (try (vec (if (number? adt) (tc/all-fields adt (nth ty 2 nil)) (tc/variant-fields adt (nth ty 2 [])))) (catch Throwable _ nil)))]
@@ -215,7 +225,7 @@
       (doseq [[i v] fields :when (and (number? i) (< (long i) (count fts)))]
         (want! v (second (nth fts i)) (str "field `" (first (nth fts i)) "`")))
       (when (and struct? (nil? base) (< (count fields) (count fts)))
-        (report! x "E0063" (str "missing a field in the initializer of `" (show ty) "`"))))))
+        (report! x "E0063" (missing-fields (keep-indexed (fn [i [nm]] (when-not (some #(= i (first %)) fields) nm)) fts) ty))))))
 
 (defn- pat-type! [p t sp]
   (when (and (map? p) (or (prim? t) (and (known? t) (not (any-as-before?)))))
@@ -272,7 +282,7 @@
           :index (do (walk (:lhs x)) (walk (:index x))
                      (let [i (:ty (:index x))]
                        (when (and (prim? i) (not= [:uint "usize"] i))
-                         (report! (:index x) "E0277" (str "an array or a slice cannot be indexed by `" (show i) "`")))))
+                         (report! (:index x) "E0277" (str "the type `" (show (tc/index-self (:ty (:lhs x)))) "` cannot be indexed by `" (show i) "`")))))
           (:binary :assign-op) (let [l (:ty (:lhs x)) r (:ty (:rhs x))]
                                  (walk (:lhs x)) (walk (:rhs x))
                                  (when-not (contains? #{"Shl" "Shr"} (:op x))

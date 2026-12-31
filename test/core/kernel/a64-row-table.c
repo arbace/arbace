@@ -2,6 +2,7 @@
    A post office: letters are sorted into slots, and a pair on the frame says which slot and where. Arbace's own, EPL-1.0. */
 /* c2r-flags: -O2 -fno-pie */
 /* c2r-gcc-object: a64-row-table.o */
+/* c2r-accepted: sort_letters slots+72 rows-unread .sorting_frame 1/0 */
 /* c2r-mutant: ck-row-table */
 struct slot { int letters, stamps; long weight; short torn, late; };
 struct sack { int letters, coins, wet; };

@@ -648,7 +648,7 @@
 
 (def ^:dynamic *self-var* nil)
 (def ^:dynamic *upvars* #{})   ; the current body's upvars (a closure's upvars_mentioned)
-(def ^:dynamic *closure-info* nil)   ; the typeck root's closures' captures by HIR id (closure-analyze)
+(def ^:dynamic *closure-info* nil)   ; atom: the typeck root's closures' captures, closure hir-id -> {:kind :captures :fake-reads} (closure-analyze)
 (def ^:dynamic *names* {})   ; the bindings in scope by name: a derive's or a desugaring's paths carry no resolution (`other`, `iter`)
 
 (defn- bind-names! [thir-pat]
@@ -1033,7 +1033,7 @@
                                (if (and (vector? is) (vector? sp)) [(is 0) (is 1) (sp 2) (sp 3)] sp))))
       :struct (let [_ (unqualified! e)
                     [adt vi vid] (or (ctor-info (:path e)) (unsupported "a struct expression" (:path e)))]
-                (check-fields! e vid)
+                (check-fields! e vid ty)
                 (mk e :adt ty :adt adt :variant vi :vid vid :base (some-> (:base e) mirror-expr) :user-ty (:user-ty (r-of e)) :decl (:decl-ty (r-of e))
                     :fields (mapv (fn [f] [(field-index vid (:ident f)) (mirror-expr (:expr f))]) (:fields e))))
       :block (if (:label e)
@@ -1434,15 +1434,15 @@
   p)
 
 (defn- check-fields!
-  "A struct expression E's fields against the variant VID's: E0062 one twice, E0063 one missing, E0784 a union's not one"
-  [e vid]
+  "The fields of a struct expression E of type TY against the variant VID's: E0062 one twice, E0063 one missing, E0784 a union's not one"
+  [e vid ty]
   (when (and *refuse-unresolved* *unsafety-unit*)
     (let [ns (mapv #(str (:ident %)) (:fields e)) all (mapv #(str (first %)) (tc/all-fields-of-variant vid)) d (when (number? vid) (c/def-of vid))
           say (fn [code & ws] (refuse-own! [{:code code :span (:span e) :words (apply str ws)}])) gone (remove (set ns) all)]
       (cond (not= (count ns) (count (distinct ns))) (say "E0062" "field `" (first (keep (fn [[n k]] (when (> (long k) 1) n)) (frequencies ns))) "` specified more than once")
             (= "Union" (:kind d)) (when (not= 1 (count ns)) (say "E0784" "union expressions should have exactly one field"))
             (and (:rest-default e) (not (tc/has-feature? "default_field_values"))) (say "E0797" "base expression required after `..`")
-            (and (nil? (:base e)) (not (:rest-default e)) (seq gone) (not (some (fn [n] (re-matches #"\d+" n)) all))) (say "E0063" "missing field `" (first gone) "` in the initializer of `" (tc/variant-name vid) "`")))))
+            (and (nil? (:base e)) (not (:rest-default e)) (seq gone) (not (some (fn [n] (re-matches #"\d+" n)) all))) (say "E0063" (types/missing-fields gone ty))))))
 
 (defn- unqualified!
   "E0658: a qualified path (`<T as Tr>::V`) before the fields of the pattern or the struct expression X"
@@ -3557,7 +3557,6 @@
 
 ;; the analysis' state
 (def ^:dynamic *cx* nil)   ; {:owner closure-node :upvars #{key} :var-tys {key T} :modes {key [by-ref mut]} :caps atom :fakes atom}
-(def ^:dynamic *closure-info* nil)   ; atom: closure hir-id -> {:kind :captures :fake-reads}
 
 (defn- deref-ty [t]
   (case (first t)

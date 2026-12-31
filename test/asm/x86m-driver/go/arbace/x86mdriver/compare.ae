@@ -1,8 +1,10 @@
 (in-ns 'go.arbace.x86mdriver) (go/file "compare.go" :imports [
 
 
+    [bytes "bytes"]
     ^{:line 4} [binary "encoding/binary"]
     ^{:line 5} [fmt "fmt"]
+    [strings "strings"]
 
     ^{:line 7} [twin "arbace/twin"]
     ^{:line 8} [x86i "arbace/x86i"]
@@ -13,7 +15,7 @@
 (go/type processor "What the comparison of two images (arbace/twin) asks of an x86-64 processor.\n" (struct))
 
 ^{:go/end 17} (go/method Shape ^twin/Shape [processor]
-  (lit twin/Shape :Align 1 :Call 5 :Args (len arguments) :Brink 7 :Flags 0x8d5 :Cut cut :Sets sets :Counts counts :Opens (lit (slice byte) 0xfb))) ; CF PF AF ZF SF OF
+  (lit twin/Shape :Align 1 :Call 5 :Trap 0xcc :Args (len arguments) :Brink 7 :Flags 0x8d5 :Cut cut :Sets sets :Counts counts :Opens (lit (slice byte) 0xfb))) ; CF PF AF ZF SF OF
 
 
 (go/func sets "sets is the length of a mov of a number into an argument's register (edi, esi, edx, ecx, r8d, r9d) at the front of b.\n" ^int [^{:tag (slice byte)} b]
@@ -71,6 +73,33 @@
     (return 0 false))
 
   (return (+ at 4 (rel32 b)) true))
+
+
+(go/method Refers "Refers: also the operands in memory that the instruction names by their distance from its end. Nothing where one of b can't be decoded.\n" ^{:tag (slice twin/Refer)} [^processor p ^{:tag (slice byte)} b ^uint64 at]
+  (let [^{:tag (slice twin/Refer)} l (zero (slice twin/Refer))]
+    (for [i 0] (< i (len b)) _
+      (let [(values in st) (x86i/Decode (subslice b i) false)
+            j (.Jump p (subslice b i) (+ at (conv uint64 i)))]
+        (when (or (!= st x86i/DecOK) (== (.-Len in) 0) (> (+ i (conv int (.-Len in))) (len b)))
+          (return nil))
+
+        (let [n (conv int (.-Len in))]
+          (if (> (.-Len j) 0)
+            (do
+              (set! n (.-Len j))
+              (set! l (append l (lit twin/Refer :From i :Len n :What (.-What j) :To (.-To j)))))
+            (range [_ o (.-Ops in)]
+              (when (and (== (.-K o) x86i/OMem) (== (.-Base o) x86i/RIP))
+                (let [^{:tag (array 4 byte)} d (zero (array 4 byte))
+                      c (subslice b i (+ i n))]
+                  (.PutUint32 binary/LittleEndian (subslice d _) (conv uint32 (.-Disp o)))
+                  (when [x (bytes/Index c (subslice d _))] (> x 0)
+                    (set! l (append l (lit twin/Refer :From i :Len n :What (+ (strings/TrimRight (fmt/Sprintf "%x with the distance %x" (subslice c _ x) (subslice c (+ x 4))) " ") " to ") :To (+ at (conv uint64 (+ i n)) (conv uint64 (.-Disp o))))))
+                    (break))))))
+
+          (set! i + n))))
+
+    l))
 
 
 ^{:go/end 42} (go/method Leaps ^bool [processor ^{:tag (slice byte)} b] (and (> (len b) 0) ^:go/paren (or (== (aget b 0) 0xe9) (== (aget b 0) 0xeb))))
@@ -244,12 +273,16 @@
 
 (go/type running "running is one image's run.\n" (struct
     ^{:tag (* x86m/Machine)} m
+    ^{:tag (* ruler)} rules ; what of the image's code was executed
     ^{:tag (* (slice uint64))} asked ; since the last Asked
     ^{:tag (* (slice twin/Wrote))} wrote)) ; and since the last Wrote
 
 (go/const ^{:doc "The places that a write can be to: a port, a device's memory, a model register.\n"} toPort 0)
 (go/const toDevice 1)
 (go/const toModel 2)
+(go/const toControl twin/ToControl)
+
+(go/const cr3Bits 0x80) ; the number of what a write of cr3 has beside the table's address: the PCID, and whether the translations are kept.
 
 (go/method Wrote "Wrote and Place are twin's Writer.\n" ^{:tag (slice twin/Wrote)} [^running r]
   (let [l @(.-wrote r)]
@@ -262,7 +295,56 @@
   (+ 0xffff888000000000 at))
 
 
+(go/func control "control is what an instruction of the processor's own did.\n" ^string [^uint32 what]
+  (let [n (bit-and what 7)
+      names (lit (map uint32 string)
+        [x86i/CtlInvlpg "invlpg"] [x86i/CtlContext "invpcid's context"] [x86i/CtlGDT "lgdt's address"] [x86i/CtlGDTLimit "lgdt's limit"] [x86i/CtlIDT "lidt's address"] [x86i/CtlIDTLimit "lidt's limit"]
+        [x86i/CtlLDT "lldt"] [x86i/CtlTR "ltr"] [x86i/CtlXCR "xsetbv"] [x86i/CtlWbinvd "wbinvd"] [x86i/CtlSwapgs "swapgs"] [x86i/CtlClts "clts"] [x86i/CtlHlt "hlt"]
+        [x86i/CtlCli "cli"] [x86i/CtlSti "sti"] [x86i/CtlPopf "popfq, of it the interrupts' flag"] [x86i/CtlClac "clac"] [x86i/CtlStac "stac"] [x86i/CtlReturn "iretq or sysretq, of its flags the interrupts'"]
+        [x86i/CtlVerw "verw"] [x86i/CtlClflush "clflush"] [x86i/CtlClflushopt "clflushopt"] [x86i/CtlClwb "clwb"]
+        [x86i/CtlRestore "the floating-point state's place"] [x86i/CtlRestored "the floating-point state's parts"]
+        [x86i/CtlMfence "mfence"] [x86i/CtlSfence "sfence"] [x86i/CtlLfence "lfence"] [x86i/CtlLock "a lock"] [cr3Bits "cr3's bits beside the table"])]
+    (when [(values s ok) (aget names what)] ok
+      (return s))
+
+    (switch (>> what 3)
+      (case [0]
+        (return (fmt/Sprintf "cr%d" n)))
+      (case [1]
+        (return "cr8"))
+      (case [2]
+        (return (fmt/Sprintf "dr%d" n)))
+      (case [6]
+        (return (fmt/Sprintf "invpcid of kind %d" n))))
+
+    (let [seg (aget (lit (array 8 string) "es" "cs" "ss" "ds" "fs" "gs" "" "") n)]
+      (when (== (>> what 3) (>> x86i/CtlBase 3))
+        (return (fmt/Sprintf "%s's base" seg)))
+
+      (fmt/Sprintf "the selector of %s" seg))))
+
+
+(go/method State "State and Switches are twin's Stater: interrupts on, the direction of the string instructions, a nested task, the user's pages open to the kernel; above 32 bits CR4; above 24 bits CR8, and of CR0 TS,\nEM and WP.\n" ^uint64 [^running r]
+  (let [s (.-Sys (.-CPU (.-m r)))]
+    (bit-or (bit-and (.Get (.-F (.-CPU (.-m r)))) (bit-or (<< 1 9) (<< 1 10) (<< 1 14) (<< 1 18))) (<< (bit-and (.-CR8 s) 15) 24)
+      (<< (bit-and (>> (.-CR0 s) 2) 3) 28) (<< (bit-and (>> (.-CR0 s) 16) 1) 30) (<< (.-CR4 s) 32))))
+
+(go/method Switches ^string [running ^uint64 s]
+  (let [^{:tag (slice string)} l (zero (slice string))]
+    (range [_ f (lit (slice (struct ^uint64 bit ^string on ^string off)) (lit _ 9 "interrupts on" "interrupts off") (lit _ 10 "DF set" "") (lit _ 14 "NT set" "") (lit _ 18 "AC set" ""))]
+      (let [t (.-off f)]
+        (when (!= (bit-and (>> s (.-bit f)) 1) 0)
+          (set! t (.-on f)))
+
+        (when (!= t "")
+          (set! l (append l t)))))
+
+    (strings/Join (append l (fmt/Sprintf "cr4 %#x, cr8 %d, WP EM TS %03b" (>> s 32) (bit-and (>> s 24) 15) (bit-and (>> s 28) 7))) ", ")))
+
 (go/method Place ^string [running ^twin/Wrote w]
+  (when (== (.-Kind w) toControl)
+    (return (control (conv uint32 (.-At w)))))
+
   (fmt/Sprintf (aget (lit (slice string) "port %#x" "the device's %#x" "model register %#x") (.-Kind w)) (.-At w)))
 
 (go/method Asked "Asked and Ask are twin's Asker.\n" ^{:tag (slice uint64)} [^running r]
@@ -288,7 +370,9 @@
 
     "nothing for so long that the time was moved"))
 
-^{:go/end 206} (go/method Step ^bool [^running r] (== (.SysStep (.-CPU (.-m r))) x86i/StepOK))
+^{:go/end 206} (go/method Step ^bool [^running r]
+  (.at (.-rules r) (.-RIP (.-CPU (.-m r))) (aget (.-R (.-CPU (.-m r))) 4) (.-CPL (.-Sys (.-CPU (.-m r)))))
+  (== (.SysStep (.-CPU (.-m r))) x86i/StepOK))
 ^{:go/end 207} (go/method Why ^string [^running r] (.-Why (.-Sys (.-CPU (.-m r)))))
 ^{:go/end 208} (go/method Steps ^uint64 [^running r] (.-Steps (.-CPU (.-m r))))
 ^{:go/end 209} (go/method Time [^running r] :results [^uint64 ticks ^uint64 forced] (return (.TSC (.-Sys (.-CPU (.-m r)))) (.-Forced (.-Sys (.-CPU (.-m r))))))

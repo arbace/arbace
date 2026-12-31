@@ -1,0 +1,65 @@
+#!/bin/bash
+# Random C programs through c2r (doc/core/SPEC.md §65; arbace.kernel.c2rdiff, its head): each seed's program printed as Rust as a kernel's unit is, compiled
+# by the pinned rustc, and by the pinned gcc at -O0 and -O2, which must agree; the driver's lines compared. The oracle tier's, by hand, on an x86-64 host.
+# Usage: bin/core-kernel c2r-diff [--seeds LO-HI] [--per N] [--threads N] [OPTION...]    the seeds LO..HI (1-20) in units of N programs (4), N units at once (1),
+#          the configs of arbace.kernel.c2rdiff in turn (kernel, size, mixed), or --config NAME alone. A line FAULT: a program that computes another
+#          thing; BROKEN: Rust that rustc or the link refuses, or c2r threw; refused: c2r refuses the unit by name; unfit: gcc's two differ. The files of
+#          the first two stay in the work directory. Status 1 with any of FAULT, BROKEN, unfit, or when nothing was compared.
+#          OPTION: --without FAMILY,... (sexpr, rec, va, wide), --plain (native-diff's shapes alone), --fault NAME (C2R_FAULT), --sane (gcc alone, four
+#          ways, one with undefined behaviour as traps); the controls --broken-reference (gcc's side given another constant: all must differ) and --unguarded
+#        bin/core-kernel c2r-diff --plants [NAME...] [--seeds LO-HI] [--threads N]    each planted fault of c2r's (default cd_plants, seeds 1-600) until a
+#          program shows it or 40 (--touch N) whose Rust it changes have not; status 1 when one is shown by none
+#        bin/core-kernel c2r-diff --reduce SEED [OPTION...]    the seed's program made smaller while the same is wrong: WORK/reduce/SEED.c
+#        bin/core-kernel c2r-diff --gen LO-HI [OPTION...]      the programs' text
+# Writes ${CORE_KERNEL_WORK:-.tmp/core-kernel}/c2r-diff/. The process takes about 3 GiB (GOMEMLIMIT).
+set -uo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd); export root
+. "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/tools.bash"
+cd "$root" || exit 1
+base=${CORE_KERNEL_WORK:-$root/.tmp/core-kernel}/c2r-diff
+cd_plants=(switch-dead)
+seeds= per=4 threads=1 mode=run seed= plants=() more=()
+while [ $# -gt 0 ]; do
+  case $1 in
+    --seeds) seeds=$2; shift 2 ;;
+    --per) per=$2; shift 2 ;;
+    --threads) threads=$2; shift 2 ;;
+    --gen) mode=gen seeds=$2; shift 2 ;;
+    --reduce) mode=reduce seed=$2; shift 2 ;;
+    --plants) mode=plants; shift; while [ $# -gt 0 ] && [ "${1#--}" = "$1" ]; do plants+=("$1"); shift; done ;;
+    -h|--help) sed -n '2,/^set -/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2; exit 2 ;;
+    *) more+=("$1"); shift ;;
+  esac
+done
+[ "$mode" != plants ] || seeds=${seeds:-1-600}
+seeds=${seeds:-1-20}; lo=${seeds%-*} hi=${seeds#*-}
+case $lo:$hi:$per:$threads:${seed:-0} in *[!0-9:]*|*::*) echo "core-kernel c2r-diff: numbers wanted: --seeds $seeds --per $per --threads $threads --reduce $seed" >&2; exit 2 ;; esac
+[ "$lo" -le "$hi" ] && [ "$per" -gt 0 ] && [ "$threads" -gt 0 ] || { echo "core-kernel c2r-diff: no seeds in $seeds, or none a unit or at once" >&2; exit 2; }
+n=$((hi - lo + 1))
+export REPR_ASM_TABLE=${REPR_ASM_TABLE:-$root/asm/amd64/table.edn} GOMEMLIMIT=${GOMEMLIMIT:-2600MiB}
+cd_run() { C2R_LEAVE=1 C2R_UNPROVED=1 C2R_FAULT= arbace_tool -m arbace.kernel.c2rdiff "$@" 2>&1 | grep --line-buffered -v '^Reflection warning\|recur arg\|^Auto-boxing\|: no digest'; return "${PIPESTATUS[0]}"; }
+[ "$mode" != gen ] || { cd_run gen "$lo" "$n" ${more[@]+"${more[@]}"}; exit; }
+[ "$(uname -m)" = x86_64 ] || { echo "core-kernel c2r-diff: the programs run on this processor, and it is no x86-64" >&2; exit 2; }
+if [ -z "${ARBACE_GCC:-}" ]; then . "$root/bin/lib/repr-c/gcc-pin.bash"; gcc_pin_env; fi
+if [ -z "${ARBACE_RUSTC:-}" ]; then . "$root/bin/lib/repr-rust/rustc-pin.bash"; rustc_pin_path; fi
+for i in "$ARBACE_GCC" "$ARBACE_RUSTC"; do command -v "$i" > /dev/null || { echo "core-kernel c2r-diff: no $i: the oracle tier's host only" >&2; exit 2; }; done
+export ARBACE_GCC ARBACE_RUSTC
+. "$root/bin/lib/repr-c/sysroot.bash"; c_sysroot || exit 1
+work=$base; . "$root/bin/lib/core/c2r-objects"   # c2r_rustc_options
+. "$root/bin/lib/core/workdir-lock.bash" && wl_hold "$base" c2r-diff || exit 1   # one run at a time in its work directory
+out=$base/$mode; mkdir -p "$out" || exit 1
+export C2R_RUSTC_OPTIONS="${c2r_rustc_options[*]}" C2R_DIFF_DRIVER=$base/driver.o
+rlibs=$("$ARBACE_RUSTC" --print target-libdir) || exit 1
+printf '%s\n' '#![no_std]' '#[panic_handler] fn p(_: &core::panic::PanicInfo) -> ! { loop {} }' \
+  '#[unsafe(no_mangle)] pub extern "C" fn rust_eh_personality() {}' > "$base/rt.rs"
+"$ARBACE_RUSTC" --edition 2024 --crate-type lib --emit "obj=$base/rt.o" -C panic=abort "$base/rt.rs" || exit 1
+C2R_DIFF_LINK="$base/rt.o $(echo "$rlibs"/libcore-*.rlib "$rlibs"/libcompiler_builtins-*.rlib)"; export C2R_DIFF_LINK
+# (the units keep their stack at 8, as a kernel's do: the driver is entered so)
+"$ARBACE_GCC" -O1 -mincoming-stack-boundary=3 -c "$root/test/core/kernel/native-diff.c" -o "$C2R_DIFF_DRIVER" || exit 1
+case $mode in
+  run) cd_run run "$out" "$lo" "$n" "$per" "$threads" ${more[@]+"${more[@]}"} ;;
+  plants) [ ${#plants[@]} -gt 0 ] || plants=("${cd_plants[@]}")
+    cd_run plants "$out" "$lo" "$n" "$threads" "$(IFS=,; echo "${plants[*]}")" ${more[@]+"${more[@]}"} ;;
+  reduce) cd_run reduce "$out" "$seed" ${more[@]+"${more[@]}"} ;;
+esac

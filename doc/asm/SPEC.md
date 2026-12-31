@@ -254,7 +254,7 @@ operand classes.
 | `v0.s[1]`, `{v0.s, v1.s}[1]`, `za0h.s[w12, 0]`, `za.d[w8, 0:1, vgx2]` | `(elt (reg v0 :s) 1)`, `(elt (rlist ...) 1)`, `(elt (reg za0h :s) (reg w12) 0)`, `(elt (reg za :d) (reg w8) (range 0 1) vgx2)` |
 | `lsl #12`, `uxtw`, `sxtw #2`, `msl 8`, `mul vl` | `(shift lsl (imm 12))`, `(shift uxtw)`, `(shift sxtw (imm 2))`, `(shift msl 8)`, `(shift mul vl)` |
 | `x(tmp0)` (in a `.S`: a cpp macro's call) | `(cpp-call x "tmp0")` |
-| `foo`, `1f`, `eq`, `vmalle1is`, `CNTVCT_EL0`, `c7`, `4` | the expression itself: a label, a condition, an operation's or a system register's name (case kept), a bare immediate |
+| `foo`, `1f`, `eq`, `vmalle1is`, `CNTVCT_EL0`, `c7`, `4` | the expression itself: a label, a condition, an operation's or a system register's name (case kept), a bare immediate; a register's name where a label stands is the label as LLVM reads it (`b p1`, `adr x0, x1`; `b x0` is a register), and a symbol so named prints elsewhere in parentheses, `(x0)` |
 
 The canonical text is llvm-mc's layout (a tab after the mnemonic, `, ` between operands, `{ a, b }` with blanks inside the braces as
 LLVM's InstPrinter writes lists, `{ a - b }` for a range, integers in decimal); AR2 holds it to the `CHECK:` lines. `.arch`,

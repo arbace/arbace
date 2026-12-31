@@ -2,6 +2,7 @@
    A violin maker's shop: a card tells where the wall of fiddles ends. Arbace's own, EPL-1.0. */
 /* c2r-flags: -O2 -fno-pie */
 /* c2r-gcc-object: a64-row-past.o */
+/* c2r-accepted: sell_a_fiddle fiddles+120 rows .wall_card 1/1 */
 /* c2r-mutant: ck-row-inside */
 struct fiddle { long price; int strings, cracks; short varnish, lent; int sold; };
 struct flute { long price; int holes, dents; };

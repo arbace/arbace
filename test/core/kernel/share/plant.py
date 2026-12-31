@@ -3,8 +3,9 @@ ladder, --crate-plant). Arbace's own, EPL-1.0. It prints what it changed; status
   field KERNEL.rs          two neighbouring members of one size in a structure of the crate's change places, its assertion as it was: rustc must refuse the crate
   told KERNEL.rs           the same, and the assertion says so too, as if the forms had lied to both: the code of the units that read them must differ
   helper FORMS.ae ITEMS.tsv UNIT   one operator of a header's function, in the forms of UNIT alone (ITEMS: what the crate holds): it is another text than the crate's now, so
-                           it must stay in that unit, whose code differs from its whole text's, and no other unit's may"""
-import re, sys
+                           it must stay in that unit, whose code differs from its whole text's, and no other unit's may
+  type|flags|entry|align OBJECT   that field of the header of one section that a program loads: judge.py must tell it"""
+import re, struct, sys
 
 PTR = re.compile(r'\*(?:mut|const) |Option<unsafe extern')
 SIZE = {'u8': 1, 'i8': 1, 'bool': 1, 'u16': 2, 'i16': 2, 'u32': 4, 'i32': 4, 'u64': 8, 'i64': 8, 'usize': 8, 'isize': 8}
@@ -64,7 +65,21 @@ def helper(text, rows, unit):
     raise SystemExit('plant: no function that %s shares has an operator to change' % unit)
 
 
+def section(b, how):
+    """The object's bytes with one field of a loaded section's header changed: the first with contents that isn't code, else the first."""
+    at, = struct.unpack_from('<Q', b, 40); n, names = struct.unpack_from('<HH', b, 60); b = bytearray(b)
+    head = lambda i: struct.unpack_from('<IIQQQQIIQQ', b, at + 64 * i)
+    have = [i for i in range(n) if head(i)[2] & 2 and head(i)[5]]
+    if not have: raise SystemExit('plant: no section that a program loads')
+    i = next((i for i in have if not head(i)[2] & 4 and head(i)[1] == 1), have[0]); h = head(i); s = head(names)[4] + h[0]
+    where, form, old, new = {'type': (4, '<I', h[1], 0x70000001), 'flags': (8, '<Q', h[2], h[2] ^ 1), 'entry': (56, '<Q', h[9], h[9] + 8), 'align': (48, '<Q', h[8], max(h[8], 1) * 64)}[how]
+    struct.pack_into(form, b, at + 64 * i + where, new)
+    return bytes(b), '%s of %s: %d for %d' % (how, bytes(b[s:b.index(0, s)]).decode(), new, old)
+
+
 def main(how, file, *more):
+    if how in ('type', 'flags', 'entry', 'align'):
+        new, what = section(open(file, 'rb').read(), how); open(file, 'wb').write(new); print(what); return
     t = open(file).read()
     new, what = helper(t, [l.rstrip('\n').split('\t') for l in open(more[0])], more[1]) if how == 'helper' else swapped(t, {'field': False, 'told': True}[how])
     open(file, 'w').write(new)

@@ -23,6 +23,7 @@
             [arbace.j2g.decls :as d]
             [arbace.j2g.main :as jm]
             [arbace.j2g.model :as m]
+            [arbace.j2g.out :as out]
             [arbace.j2g.world :as w]))
 
 (set! *warn-on-reflection* false)
@@ -179,6 +180,8 @@
     (reset! originals true)
     ;; the emitter's deliberate faults (ARBACE_CORE_CONTROL=emit:WHAT), as the judge has them
     (when-let [x (System/getenv "ARBACE_CORE_CONTROL")] (when (str/starts-with? x "emit:") (alter-var-root #'je/*control* (constantly (subs x 5)))))
+    ;; a file that does not import what its bodies name
+    (when (= "imports" je/*control*) (alter-var-root #'out/used-qualifiers (fn [orig] (fn [forms] (disj (orig forms) "jrt")))))
     ;; the unit names a private member itself; j2g reads the member an accessor stands for all the same
     (alter-var-root #'a/accessorize (constantly (fn [_ node] node)))
     (alter-var-root #'a/*accessors* (constantly false))
@@ -228,7 +231,9 @@
   "The differences between what j2g (directory a) and j2g with the core's bodies (b) wrote for one world, as lines; and
   {:same N, :body N, :lacking N, :helpers N}: the forms alike, the functions alike but for their bodies, those of them in which
   j2g left out a call of a class the world lacks with its arguments, which the core evaluates first; and the helpers (a
-  conversion, a class's stand-in) only the core's bodies use, none unless there are such functions."
+  conversion, a class's stand-in) only the core's bodies use, none unless there are such functions. A file's imports are what its
+  forms name, on each side by itself; one that the bodies of one side alone name is counted (:imports), no difference: j2g
+  writes math.Mod of two locals where the core has computed 3.5f % -2.0f (jd1.Consts; java-reds-1230)."
   [a b]
   (let [files (fn [d] (into (sorted-map) (for [^java.io.File f (file-seq (java.io.File. ^String d)) :when (str/ends-with? (.getName f) ".ae")]
                                            [(subs (.getPath f) (inc (count d))) f])))
@@ -240,6 +245,14 @@
         both (for [[k f] fa :let [g (fb k)] :when (and g (not (pool? k)))] [k f g])
         special? #(re-find #"/j2g_(up|cut|lambdas|frames)\.ae$" (first %))
         lacking (atom #{})
+        file? #(and (seq? %) (= 'go/file (first %)))
+        imports (fn [xs] (into {} (some #(when (file? %) (get (apply hash-map (drop 2 %)) :imports)) xs)))
+        ;; forms xs of file k but their imports, these held to what xs name; more: the other side's imports
+        own (fn [side k xs more]
+              (let [im (imports xs) used (into #{} (map symbol) (@#'out/used-qualifiers (remove file? xs)))]
+                (doseq [q (sort (keys im)) :when (not (used q))] (swap! lines conj (str k ": " side " imports " q ", which nothing in it names")))
+                (doseq [q (sort (remove im used)) :when (or (more q) (out/import-paths (name q)))] (swap! lines conj (str k ": " side " names " q ", which it does not import")))
+                (mapv #(if (file? %) (list 'go/file (second %) (into (sorted-map) (filter (fn [[q _]] (more q)) im))) %) xs)))
         ;; the names the core's run writes, but for the helpers' own
         names (delay (into #{} (for [[k f g] both :when (not (re-find #"/j2g_(up|cut|lambdas)\.ae$" k)) x (w/read-forms g) s (tree-seq coll? seq x) :when (symbol? s)] (name s))))
         short (fn [x] (let [t (pr-str x)] (subs t 0 (min 300 (count t)))))
@@ -248,7 +261,9 @@
       (let [ma (lits (.getParent f)) mb (lits (.getParent g))
             ;; a long initializer's parts (d/split-clinit) are bodies, in as many functions as each side needs
             whole (fn [f] (vec (remove #(and (seq? %) (symbol? (second %)) (re-find #"_clinit_p\d+$" (name (second %)))) (w/read-forms f))))
-            xs (whole f) ys (whole g)]
+            xs (whole f) ys (whole g) ix (imports xs) iy (imports ys) n (count (concat (remove iy (keys ix)) (remove ix (keys iy))))
+            [xs ys] [(own "j2g's" k xs iy) (own "the core's" k ys ix)]]
+        (when (pos? n) (swap! counts update :imports (fnil + 0) n))
         (when (not= (count xs) (count ys)) (swap! lines conj (str k ": " (count xs) " forms, " (count ys))))
         (doseq [[x y] (map vector xs ys)]
           (cond
@@ -267,7 +282,7 @@
           (doseq [e (remove x y)] (swap! lines conj (str k ": only the core's: " (short e)))))
         (let [x (set (map #(shape {} % false) xs)) y (set (map #(shape {} % false) ys)) more (count (remove x y))]
           ;; one only j2g's bodies use (a conversion of a value the core knows not null) is no loss
-          (doseq [e (remove y x)] (if (@names (name (second (rest e))))
+          (doseq [e (remove y x)] (if (@names (let [s (second (rest e))] (name (if (vector? s) (first s) s)))) ; a tagged name is [NAME TAG]
                                     (swap! lines conj (str k ": only j2g's: " (short e))) (swap! counts update :unused (fnil inc 0))))
           (if (seq @lacking) (swap! counts update :helpers + more)
               (doseq [e (remove x y)] (swap! lines conj (str k ": only the core's: " (short e))))))))

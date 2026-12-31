@@ -154,10 +154,14 @@
   (let [op (re-at r assign-re) e (expr r) old (if (= n ".") [:dot] [:sym n])]
     [:assign n (if (= op "=") e [(op-names (subs op 0 (dec (count op)))) old e]) {}]))
 
+(def ^:private bytes-re ; a number that is the fill by its digits: hexadecimal, and no operator behind it. The section /DISCARD/ behind it is none
+  #"\G0[xX][0-9a-fA-F]+(?![0-9a-zA-Z]|\s*(?!/DISCARD/)[-+*/%&|<>?])")
+(defn- reads? "Whether the expression E asks for anything but numbers: a fill that does ends ld's link (a nonconstant expression)." [e]
+  (boolean (some #(and (vector? %) (contains? #{:sym :dot :next :addr :loadaddr :sizeof :alignof :defined :sizeof-headers} (first %))) (tree-seq vector? seq e))))
 (defn- fill! [r]
-  (if-let [h (peek-at r #"\G0[xX][0-9a-fA-F]+(?![0-9a-zA-Z]|\s*[-+*/%&|<>?])")]
+  (if-let [h (peek-at r bytes-re)]
     (do (re-at r num-re) [:pattern (let [d (subs h 2)] (if (odd? (count d)) (str "0" d) d))])
-    [:value (expr r)]))
+    (let [e (expr r)] (when (reads? e) (stop r "a fill that isn't a number")) [:value e])))
 
 (defn- glob! [r] (if (peek-at r #"\G\"") (string! r) (or (re-at r glob-re) (stop r "a pattern expected"))))
 (defn- globs-in-parens [r] (lit! r "(") (loop [gs []] (if (lit? r ")") gs (do (lit? r ",") (recur (conj gs (glob! r)))))))
@@ -342,6 +346,12 @@
     := (bool (= a b)) :not= (bool (not= a b)) :< (bool (neg? (Long/compareUnsigned a b))) :<= (bool (<= (Long/compareUnsigned a b) 0))
     :> (bool (pos? (Long/compareUnsigned a b))) :>= (bool (>= (Long/compareUnsigned a b) 0))))
 
+(defn- aligned-place
+  "The place V bytes into the output section S (ADDR its address) aligned to N, as an offset: what ALIGN(N) says of the location counter is aligned as an address, what
+  ALIGN(PLACE, N) says of a place by its offset, whatever the section's address is (the pinned ld; test/asm/gld/aligned-places)."
+  [alone addr v n]
+  (if alone (unchecked-subtract (align-up (unchecked-add (long addr) (long v)) n) (long addr)) (align-up v n)))
+
 (def ^:dynamic *names* "A volatile that takes the names ev reads the values of, but those of a condition; or nil." nil)
 (def ^:dynamic *other-names* "Beside *names*, a volatile that takes the names of a branch that wasn't taken, but would be were every section at address nought, as ld may have seen them in an earlier pass." nil)
 
@@ -378,12 +388,11 @@
           :log2ceil (let [w (ev a cx) v (abs w) k (loop [k 0] (if (or (= k 63) (>= (Long/compareUnsigned (bit-shift-left 1 k) v) 0)) k (recur (inc k))))] (if (and (vector? w) (= :size (first w))) [:size k] k))
           :next [:abs (abs (ev [:align a] cx))]
           :align (let [one (nil? b) x (if one ((:dot cx)) (ev a cx)) n (abs (ev (if one a b) cx))]
-                   ;; an address in a section is aligned as an address
                    (cond (number? x) (align-up x n)
                          (= :size (first x)) (align-up (second x) n)
                          (not= :rel (first x)) [(first x) (align-up (second x) n)]
                          (not (:in cx)) [:abs (align-up (abs x) n)]
-                         :else [:rel (second x) (unchecked-subtract (align-up (abs x) n) (long (vma (second x))))]))
+                         :else [:rel (second x) (aligned-place one (long (vma (second x))) (long (nth x 2)) n)]))
           ;; the C operators
           (let [x (ev a cx) y (ev b cx) kx (if (number? x) :num (first x)) ky (if (number? y) :num (first y)) ks (hash-set kx ky)
                 off (fn [v] (long (cond (number? v) v (= :rel (first v)) (nth v 2) :else (second v))))

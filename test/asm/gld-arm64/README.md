@@ -9,6 +9,7 @@ A text is written from its question, never along another project's script. Every
 | Text | What it asks |
 |---|---|
 | `absolute` | Is an absolute symbol's value relocated, by its place and by where a script assigns the name? |
+| `absolute-unaligned` | And at an even place in a section aligned to 1? |
 | `debug-gone` | What stands in debugging information for a place in a section left out? |
 | `erratum` | What stands behind code with the sequence of erratum 843419, in which order, under which names? |
 | `erratum-many` | And of many places in one section? |
@@ -25,6 +26,7 @@ A text is written from its question, never along another project's script. Every
 | `names` | Which local names stay in the table with `-X`? |
 | `names-few` | Has ld's table a third name of its own, behind the files'? |
 | `names-many` | When does ld's table of names grow? |
+| `nobodys` | What do a protected weak symbol nobody defines, and debugging information that speaks of one others may see, leave? |
 | `no-table` | What stands in `.got` and `.got.plt` when nobody asks for an entry, and which number has a weak symbol when no section is written? |
 | `numbers` | Which sections take a number before a weak symbol's, and is `.text` ever to be written? |
 | `own-empty` | What does an empty section of ld's own leave of itself beside others? |

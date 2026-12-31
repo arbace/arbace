@@ -1,0 +1,281 @@
+#!/bin/bash
+# bin/arbace: a person's own files as one program (doc/core/OWN-FILES-SURVEY.md §7).
+#
+#   bin/arbace run FILE... [-- ARG...]   the files run as one program: the first is the program, given ARG...; the others start before it.
+#                                        A file's language is its ending's: .c, .ml (OCaml), .py, .scm .ss .sps (Scheme); .js and
+#                                        .clj run alone. A file names another's function in its own language's words: `from price import total`,
+#                                        `external`, `extern`, `(import (rules))`. Nothing but the program's own output is printed,
+#                                        and its status is the program's; files that don't fit together are refused by file and
+#                                        line, nothing run, status 2
+#   bin/arbace check FILE...             the calls from one file to another, each with its type; nothing runs
+#   bin/arbace build -o OUT FILE...      the program as one executable, OUT, which needs none of the files, nor Arbace, beside it: Python and C
+#                                        for now, each run in it as `run` runs it, not compiled to machine code
+#   NAME.cross, given with the files     the type of a function neither file states, a line each: (keep "rules.scm" (fn [s64] [bool]))
+#
+# One file goes its own language's road: C on ci, OCaml on oi, Scheme on si's machine, Python with its own
+# library on the runner (`ownrun py`), JavaScript bin/jsi bun.
+# Several go through arbace.kernel.own (names, types and crossings read from the files) and tools/ownrun (the languages' machines in
+# one process). What the front ends make is kept in .tmp/arbace/kept/ by the files' content and the tools', so the next run starts at
+# once; the tools themselves are built the first time a language is used. kept/ holds the 256 used last (ARBACE_OWN_KEEP another
+# number, 8 at least): the rest goes when something new was made there.
+set -uo pipefail
+unset CDPATH # exported, it makes `cd sub` another directory's sub, and says so into $(cd sub && pwd)
+caller=$PWD
+root=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/tools.bash"
+own=$root/.tmp/arbace
+die() { echo "arbace: $*" >&2; exit 2; }
+usage() { sed -n '4,14s/^# \{0,1\}//p' "$0"; }
+
+verb=${1:-}; [ $# = 0 ] || shift
+case $verb in
+  run|check|build) ;;
+  ""|help|-h|--help) usage; [ -n "$verb" ]; exit $(( $? * 2 )) ;;
+  *) die "$verb is no command (run, check, build; bin/arbace help)" ;;
+esac
+files=() args=() out=
+while [ $# -gt 0 ]; do case $1 in -o) [ $verb = build ] || die "-o goes with build: bin/arbace build -o OUT FILE..."; out=${2:-}; [ -n "$out" ] || die "-o what? bin/arbace build -o OUT FILE..."; shift 2 ;; --) shift; args=("$@"); break ;; -*) die "$1 is no option; the program's own arguments come after --" ;; *) files+=("$1"); shift ;; esac; done
+[ ${#files[@]} -gt 0 ] || die "$verb what? bin/arbace $verb $([ $verb != build ] || echo "-o OUT ")FILE..."
+if [ $verb = build ]; then
+  [ -n "$out" ] || die "build into what? bin/arbace build -o OUT ${files[*]}"
+  [ ${#args[@]} = 0 ] || die "a built program is given its arguments when it runs, not here"
+  [ ! -d "$out" ] || die "$out is a directory; -o names the program to write"
+  [ -d "$(dirname "$out")" ] || die "there is no directory $(dirname "$out")"
+  . "$root/bin/lib/out-path.bash" && arbace_out_ok arbace "$out" || exit 2
+  for f in "${files[@]}"; do [ ! "$f" -ef "$out" ] || die "$out is one of the files"; done
+fi
+
+# each file's language and its absolute path
+langs=() paths=() n=0 endings=".c .ml .py .scm .ss .sps .js and .clj"
+for f in "${files[@]}"; do
+  [ ! -d "$f" ] || die "$f is a directory; name its files"
+  [ -f "$f" ] || die "there is no file $f$([ $n = 0 ] || echo "; the program's own arguments come after --: bin/arbace $verb ${files[0]} -- $f")"
+  [ -r "$f" ] || die "$f can't be read"
+  case $f in *$'\t'*|*$'\n'*) die "a file's name with a tab or a line's end in it is not taken" ;; esac
+  case $f in
+    *.c) l=c ;; *.ml) l=ocaml ;; *.py) l=py ;; *.scm|*.ss|*.sps) l=scheme ;; *.js|*.mjs) l=js ;; *.clj) l=clj ;; *.cross) l=cross ;;
+    *.h) die "$f: leave a header out; the C file that includes it reads it" ;;
+    *.hs) die "$f: Haskell files can't be run yet; $endings can" ;;
+    *.go) die "$f: Go files can't be run yet; $endings can" ;;
+    *.java) die "$f: Java files can't be run yet; $endings can" ;;
+    *.rs) die "$f: Rust files can't be run yet; $endings can" ;;
+    *.cpp|*.cc|*.cxx) die "$f: C++ files can't be run yet; $endings can" ;;
+    *) die "$f: the ending tells the language, and those taken are $endings" ;;
+  esac
+  p=$(cd "$(dirname "$f")" && pwd)/$(basename "$f")
+  for q in ${paths[@]+"${paths[@]}"}; do [ "$q" != "$p" ] || die "$f is given twice"; done
+  langs+=("$l"); paths+=("$p"); [ "$l" = cross ] || n=$((n + 1))
+done
+if [ $verb = build ]; then
+  for i in "${!langs[@]}"; do case ${langs[$i]} in c|py|cross) ;; *) die "${files[$i]}: build takes only .py and .c files so far; bin/arbace run ${files[*]} runs the program" ;; esac; done
+fi
+[ "${langs[0]}" != cross ] || die "${files[0]}: the first file is the program"
+if [ $n -gt 1 ]; then
+  for l in ocaml py scheme js clj; do
+    k=0; for i in "${!langs[@]}"; do [ "${langs[$i]}" != $l ] || { k=$((k + 1)); [ $k = 1 ] || die "only C can have several files yet: put what ${files[$i]} defines into the other .${files[$i]##*.} file"; case $l in js|clj) die "${files[$i]}: a .$l file runs alone; it can't take part with others yet" ;; esac; }; done
+  done
+fi
+
+mkdir -p "$own/kept" "$own/ready"
+said() { printf 'arbace: %s\n' "$*" >&2; }
+# the Arbace that runs the front ends (bin/lib/host.bash): found once, and told in one line when there is none
+host_exe() {
+  [ -z "${host_ok:-}" ] || return 0
+  . "$root/bin/lib/host.bash"
+  local x main; x=$(arbace_host_exe 2> "$own/host.log") && { export ARBACE_HOST_EXE=$x; host_ok=1; return 0; }
+  main=$(cd "$root" && cd "$(git rev-parse --git-common-dir 2>/dev/null || echo .git)/.." && pwd)/target/seed/$(arbace_host_arch)/arbace
+  if [ -n "${ARBACE_HOST_EXE:-}" ]; then said "ARBACE_HOST_EXE names no program: $ARBACE_HOST_EXE"
+  elif [ -x "$main" ]; then said "this checkout has no Arbace built yet; type this, then the command again: export ARBACE_HOST_EXE=$main"
+  else said "this checkout has no Arbace built yet; type this, about 10 minutes, then the command again: $root/bin/seed --build"; fi
+  exit 70
+}
+has() { local l; for l in "${langs[@]}"; do [ "$l" != "$1" ] || return 0; done; return 1; }
+
+# the tools: each made when a language is first used, and again when what it is made from changed: its files' names, sizes and times, and
+# where only those moved (another branch and back), their bytes
+log=$own/tools.log
+stamp_of() { (cd "$root" && find "$@" -type f -printf '%p %s %T@\n' | LC_ALL=C sort | sha256sum | cut -c1-40); }
+bytes_of() { (cd "$root" && find "$@" -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -c1-40); }
+# key_of NAME PATH...: the digest of the files under PATH..., kept beside their stamp
+key_of() {
+  local n=$1 st was k; shift; st=$(stamp_of "$@"); was=$(cat "$own/ready/$n.key" 2>/dev/null)
+  if [ "${was% *}" = "$st" ]; then k=${was#* }; else k=$(bytes_of "$@"); echo "$st $k" > "$own/ready/$n.key"; fi
+  echo "$k"
+}
+make_tool() { # NAME WHAT CMD PATH...: CMD unless NAME was made from PATH... as they are
+  local n=$1 what=$2 cmd=$3 k; shift 3; k=$(key_of "$n" "$@")
+  [ "$(cat "$own/ready/$n" 2>/dev/null)" != "$k" ] || return
+  host_exe
+  said "making $what ready, once"
+  ( set -e; $cmd ) > "$log" 2>&1 < /dev/null; [ $? = 0 ] || { tail -5 "$log" >&2; said "$what could not be made ready ($log)"; exit 70; }
+  echo "$k" > "$own/ready/$n"
+}
+ownrun() {
+  "$root/bin/lib/core/bound-build" --ensure
+  local g=$root/.tmp/core-bound/go go=${ARBACE_GOROOT:-/root/tamago-go}/bin/go
+  rm -rf "$g/ownrun"; mkdir -p "$g/ownrun"; cp "$root"/tools/ownrun/*.go "$g/ownrun/"
+  (cd "$g" && CGO_ENABLED=0 GOFLAGS=-mod=mod GOTOOLCHAIN=local GOCACHE=$root/.tmp/core-bound/gocache GOMAXPROCS=2 "$go" build -p 2 -trimpath -o "$own/ownrun.new" ./ownrun)
+  mv -f "$own/ownrun.new" "$own/ownrun"
+}
+# OCaml's standard library typed and translated by Arbace's typer, as bin/oi stdlib does it (its stdlib_prepare and stdlib-build), without the
+# 131 units of unix, compiler-libs and the others, which no program here links; and the unit linked before a person's file
+ocaml_tools() {
+  "$root/bin/repr-ocaml" corpus fetch
+  local top=$root/.tmp/repr-ocaml/ocaml-5.5.0 b=$own/ml/src f; [ -d "$top/stdlib" ]
+  rm -rf "$own/ml"; mkdir -p "$b" "$own/ml/lib"
+  cp "$top"/stdlib/*.ml "$top"/stdlib/*.mli "$top"/stdlib/expand_module_aliases.awk "$b/"
+  sed -e 's/@configure_input@/generated by bin\/oi stdlib from sys.ml.in/' -e 's/@VERSION@/5.5.0/' \
+      -e 's/@OCAML_DEVELOPMENT_VERSION@/false/' -e 's/@OCAML_VERSION_MAJOR@/5/' -e 's/@OCAML_VERSION_MINOR@/5/' \
+      -e 's/@OCAML_VERSION_PATCHLEVEL@/0/' -e 's/@OCAML_RELEASE_EXTRA@/None/' "$top/stdlib/sys.ml.in" > "$b/sys.ml"
+  (cd "$b" && for f in stdlib.ml stdlib.mli *Labels.mli; do awk -f expand_module_aliases.awk "$f" > "$f.pp" && mv "$f.pp" "$f"; done)
+  sed -n '/^STDLIB_MODULE_BASENAMES = /,/^$/p' "$top/stdlib/StdlibModules" | tr -d '\\' | tail -n +2 | tr -s ' \n' '\n\n' | sed '/^$/d' > "$b/bases.txt"
+  typer() { ARBACE_PATH= GOMEMLIMIT=1500MiB GOMAXPROCS=2 arbace_tool -m arbace.repr.ocaml.typer "$@"; }
+  typer stdlib-build --debug --dir "$b" --out "$own/ml/lib" --bases "$b/bases.txt"
+  typer lambda --simplify --stdlib "$b" --file arbace_own.ml "$root/tools/ownrun/arbace_own.ml" > "$own/ml/Arbace_own.ae"
+}
+scheme_tools() { "$root/bin/repr-scheme" print "$root/scheme/psyntax/psyntax.pp.ae" > "$own/psyntax.pp.ss"; }
+c_tools() { "$root/bin/ci" cirun-build --ensure; }
+js_tools() { JSI_BUN_GOCACHE=$root/.tmp/core-bound/gocache "$root/bin/jsi" bun build; }
+python_tools() { "$root/bin/repr-python" pins --tree; }
+# the script that reads Python source for the runner: Arbace's compiler in a process of its own, started when a module's source is not in its
+# kept answers (py/ir-cache, by the source and the compiler's key)
+python_compiler() {
+  local f k dg; host_exe
+  # the compiler's key as arbace.python.run (compiler-digest) names its kept answers by
+  k=$(key_of python-compiler arbace/python arbace/repr/python); dg=$(cat "$own/py/digest.$k" 2>/dev/null)
+  [ -n "$dg" ] || dg=$(cd "$root" && for f in arbace/python/compile.ae arbace/python/ir.ae arbace/python/scope.ae arbace/python/run.ae arbace/python/libpatch.ae \
+                         $(ls arbace/repr/python/*.ae | LC_ALL=C sort); do printf '%s\0' "$f"; cat "$f"; printf '\0'; done | sha256sum | cut -c1-64)
+  mkdir -p "$own/py/ir-cache" "$own/py/tmp"
+  cat > "$own/py/compiler.new" <<SH
+#!/bin/sh
+# ir-cache: $own/py/ir-cache $dg
+exec env ARBACE_PATH="$root" PYI_ROOT="$root" PYI_WORK="$own/py" PYI_RUN_ID="own\$\$" GOMEMLIMIT=1500MiB GOMAXPROCS=2 \\
+  "$ARBACE_HOST_EXE" -m arbace.python.aot compile-server
+SH
+  echo "$dg" > "$own/py/digest.$k"
+  chmod +x "$own/py/compiler.new"; mv "$own/py/compiler.new" "$own/py/compiler.sh"
+}
+exec 8>"$own/lock"; flock 8
+# one Python, JavaScript or Clojure file, run from the caller's directory: Python on the runner, with its whole library; the others by their
+# language's own command
+if [ $n = 1 ] && [ ${#files[@]} = 1 ]; then
+  case ${langs[0]}-$verb in
+    py-run)
+      make_tool ownrun "the runner" ownrun go/arbace tools/ownrun tools/boundrun bin/lib/core/bound-build bin/lib/core/python-build
+      make_tool python "Python's library" python_tools bin/repr-python tools/pydump/PYTHON_VERSION test/python/corpora.edn
+      python_compiler; flock -u 8; exec 8>&-
+      cd "$caller" && PYI_AOT_COMPILER=$own/py/compiler.sh exec "$own/ownrun" py "$root/.tmp/repr-python/Python-3.14.10/Lib" "${paths[0]}" "${files[0]}" ${args[@]+"${args[@]}"} ;;
+    js-run) make_tool js "JavaScript's machine (some minutes)" js_tools go/arbace/js go/arbace/js.ae go/arbace/jsi/bun go/arbace/jsi/bun.ae js/bun
+      flock -u 8; exec 8>&-; cd "$caller" && exec "$root/bin/jsi" bun run "${files[0]}" ${args[@]+"${args[@]}"} ;;
+    clj-run) host_exe; cd "$caller" && ARBACE_PATH= exec "$ARBACE_HOST_EXE" "${paths[0]}" ${args[@]+"${args[@]}"} ;;
+    js-check|clj-check) die "${files[0]}: check reads no .${langs[0]} file yet; bin/arbace run ${files[0]} runs it" ;;
+  esac
+fi
+if has scheme || has ocaml || [ $n -gt 1 ] || [ $verb = build ]; then make_tool ownrun "the runner" ownrun go/arbace tools/ownrun tools/boundrun bin/lib/core/bound-build bin/lib/core/python-build; fi
+if has ocaml; then make_tool ocaml "OCaml's library (some minutes)" ocaml_tools arbace/repr/ocaml.ae arbace/repr/ocaml tools/ownrun/arbace_own.ml; fi
+if has scheme; then make_tool scheme "Scheme's machine" scheme_tools scheme/psyntax arbace/repr/scheme.ae arbace/repr/scheme; fi
+if has c && [ $n = 1 ] && [ $verb = run ]; then make_tool c "C's machine" c_tools go/arbace/ci.ae go/arbace/ci go/arbace/crt.ae go/arbace/crt tools/cirun; fi
+
+# each file read by its language's front end into kept/KEY (arbace.kernel.own's unit), KEY its name, place and bytes and the front end's, so
+# that an edit reads one file again, not the others; C's files are read and linked together. The languages to read are read side by side
+# (ARBACE_OWN_JOBS, 3 at most by default)
+mutant=${ARBACE_OWN_MUTANT:-} # own-sample's controls: a fault in the join or the run
+front() { # LANG: the key of its front end
+  local me="arbace/kernel/own.ae"
+  case $1 in
+    c) key_of front-c $me arbace/c arbace/c.ae arbace/repr/c arbace/repr/c.ae c test/c/host ;;
+    ocaml) key_of front-ocaml $me arbace/kernel/bound.ae arbace/repr/ocaml arbace/repr/ocaml.ae ;;
+    py) key_of front-py $me arbace/python arbace/python.ae arbace/repr/python arbace/repr/python.ae ;;
+    scheme) key_of front-scheme tools/ownrun go/arbace/scm go/arbace/scm.ae ;;
+  esac
+}
+current() { # DIR: read, or refused, with every other file its front end read (a C file's headers) as it was, and none where it found none
+  local p; [ -f "$1/status" ] || return 1
+  [ "$mutant" != headers ] || return 0
+  [ ! -s "$1/deps.sha" ] || sha256sum -c --status "$1/deps.sha" 2>/dev/null || return 1
+  [ ! -s "$1/absent.txt" ] || while IFS= read -r p; do [ ! -f "$p" ] || return 1; done < "$1/absent.txt"
+}
+tool_env() {
+  (cd "$root" && ARBACE_OWN_ML_TYPES=$own/ml/src ARBACE_OWN_ML_LIB=$own/ml/lib ARBACE_OWN_ML_SUPPORT=$own/ml/Arbace_own.ae ARBACE_OWN_PSYNTAX=$own/psyntax.pp.ss \
+    GOMEMLIMIT=${ARBACE_OWN_GOMEMLIMIT:-1500MiB} GOMAXPROCS=4 ARBACE_PATH= arbace_tool -m arbace.kernel.own "$@")
+}
+read_unit() { # LANG DIR, in a shell of its own beside the others: Ctrl-C, which bash keeps from such a one, ends it too
+  trap - INT
+  local st=0
+  if [ $1 = scheme ]; then "$own/ownrun" scheme-face "$(cut -f3 "$2/files")" > "$2/scheme.face" 2> "$2/log" || st=$?; [ $st != 2 ] || st=0
+  else tool_env unit $1 "$2" "$2/files" > "$2/log" 2>&1 < /dev/null || st=$?; fi
+  [ $st = 0 ] || { [ $st = 2 ] && [ -s "$2/refused.txt" ]; } || return 1
+  echo $st > "$2/status"
+}
+declare -A dir_of; todo=() names= made=
+for l in c ocaml py scheme; do
+  has $l || continue
+  t=$(for i in "${!files[@]}"; do [ "${langs[$i]}" != $l ] || printf '%s\t%s\t%s\n' "$l" "${files[$i]}" "${paths[$i]}"; done)
+  k=$({ echo "$l $(front $l)"; echo "$t"; for i in "${!files[@]}"; do [ "${langs[$i]}" != $l ] || sha256sum < "${paths[$i]}"; done; } | sha256sum | cut -c1-40)
+  d=$own/kept/$k; dir_of[$l]=$d
+  current "$d" && continue
+  rm -rf "$d"; mkdir -p "$d"; echo "$t" > "$d/files"; todo+=("$l"); names+=" $(echo "$t" | cut -f2 | tr '\n' ' ')"
+done
+internal() { said "internal: $1 could not be read ($2/log):"; grep -v 'Reflection warning\|recur arg\|Auto-boxing\|^ARBACE_HOST_EXE: no digest' "$2/log" | head -5 >&2; exit 70; }
+if [ ${#todo[@]} -gt 0 ]; then
+  [ ! -t 2 ] || said "reading$(echo "$names" | tr -s ' ' | sed 's/ $//') (up to half a minute after a change)"
+  for l in "${todo[@]}"; do [ $l = scheme ] || host_exe; done
+  for l in "${todo[@]}"; do
+    [ $l = c ] || continue
+    . "$root/bin/lib/crops/musl-hold.bash"; . "$root/bin/lib/repr-c/sysroot.bash"
+    ci_musl_hold > "$log" 2>&1 && c_sysroot >> "$log" 2>&1 || { tail -5 "$log" >&2; exit 70; }
+  done
+  pids=()
+  for l in "${todo[@]}"; do
+    [ ${#pids[@]} -lt "${ARBACE_OWN_JOBS:-3}" ] || { wait "${pids[0]}"; pids=("${pids[@]:1}"); }
+    read_unit $l "${dir_of[$l]}" & pids+=($!)
+  done
+  wait ${pids[@]+"${pids[@]}"}
+  for l in "${todo[@]}"; do [ -f "${dir_of[$l]}/status" ] || internal "$(cut -f2 "${dir_of[$l]}/files" | tr '\n' ' ' | sed 's/ $//')" "${dir_of[$l]}"; done
+fi
+# what is wrong inside a file, the files in the order given; else the program joined from its units
+work=
+for i in "${!files[@]}"; do
+  d=${dir_of[${langs[$i]}]:-}; [ -n "$d" ] && [ "$(cat "$d/status")" != 0 ] && { work=$d; break; }
+done
+if [ -z "$work" ]; then
+  k=$({ echo "join $mutant $(key_of join arbace/kernel/own.ae)"; for i in "${!files[@]}"; do printf '%s\t%s\t%s\t%s\n' "${langs[$i]}" "${files[$i]}" "${paths[$i]}" "${dir_of[${langs[$i]}]:-}"; if [ "${langs[$i]}" = cross ]; then sha256sum < "${paths[$i]}"; else cat "${dir_of[${langs[$i]}]}"/{unit,scheme.face} 2>/dev/null | sha256sum; fi; done; } | sha256sum | cut -c1-40)
+  work=$own/kept/$k
+  if [ ! -f "$work/status" ]; then
+    made=1; host_exe; rm -rf "$work"; mkdir -p "$work"; st=0
+    for i in "${!files[@]}"; do printf '%s\t%s\t%s\t%s\n' "${langs[$i]}" "${files[$i]}" "${paths[$i]}" "${dir_of[${langs[$i]}]:-}"; done > "$work/files"
+    tool_env join "$work" "$work/files" > "$work/log" 2>&1 < /dev/null || st=$?
+    [ $st = 0 ] || { [ $st = 2 ] && [ -s "$work/refused.txt" ]; } || internal "the program" "$work"
+    echo $st > "$work/status"
+  fi
+fi
+st=$(cat "$work/status")
+# kept/ pruned, under the lock: what this run uses is the newest, then the oldest go
+for d in ${dir_of[@]+"${dir_of[@]}"} "$work"; do touch -c "$d"; done
+if [ -n "$made" ] || [ ${#todo[@]} -gt 0 ]; then
+  keep=${ARBACE_OWN_KEEP:-256}; case $keep in ''|*[!0-9]*) keep=256 ;; esac; [ "$keep" -ge 8 ] || keep=8
+  ls -t "$own/kept" | tail -n +$((keep + 1)) | while IFS= read -r d; do rm -rf "${own:?}/kept/${d:?}"; done
+fi
+flock -u 8; exec 8>&-
+if [ "$st" != 0 ]; then
+  if [ $verb = check ]; then cat "$work/refused.txt" >&2
+  else sed '$s/^The two types don.t meet\.$/& Nothing ran./' "$work/refused.txt" >&2; tail -1 "$work/refused.txt" | grep "^The two types don't meet\.$" > /dev/null || echo "Nothing ran." >&2; fi
+  exit 2
+fi
+if [ $verb = check ]; then
+  if [ -s "$work/crossings.txt" ]; then cat "$work/crossings.txt"; else echo "no file calls another"; fi
+  exit 0
+fi
+if [ $verb = build ]; then
+  cd "$caller" || exit 70
+  "$own/ownrun" build "$work/table.ae" "$out" 197>&- || exit 1
+  echo "built $out ($(printf '%s, ' "${files[@]}" | sed 's/, $//'): run inside it by Arbace's own machines, not compiled to machine code)"
+  exit 0
+fi
+# musl's forms lock (musl-hold.bash) is not the program's
+cd "$caller" || exit 70
+case $n-${langs[0]} in
+  1-c) exec "$root/.tmp/ci/cirun" --env "${dir_of[c]}/c.nodes" ${args[@]+"${args[@]}"} 197>&- ;;
+  *) exec "$own/ownrun" run "$work/table.ae" ${args[@]+"${args[@]}"} 197>&- ;;
+esac

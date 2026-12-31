@@ -2,6 +2,7 @@
    A fire brigade: an engine gets a tag on the board. Arbace's own, EPL-1.0. */
 /* c2r-flags: -O2 -fno-pie -fno-ipa-cp */
 /* c2r-gcc-object: a64-row-decided.o */
+/* c2r-accepted: drive_out engines+72 rows .engine_tag 1/1 */
 /* c2r-mutant: ck-row-asked */
 struct engine { int water, hoses; long miles; short axles, buckets; int out; };
 struct alarm { int floors, smoke, cats; };

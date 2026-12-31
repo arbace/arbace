@@ -12,6 +12,9 @@ one:	sub sp, sp, #64
 	msr daifset, #3
 	msr daif, x9
 	msr daifclr, #1
+	dmb ishst
+	dsb sy
+	isb
 	ldr x8, [x8, #2112]
 	str x8, [sp, #24]
 	bl away

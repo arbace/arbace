@@ -7,6 +7,7 @@
 #   2. gocache_cap_kib: min(MAX, size + free - FREE), at least MIN;
 #   3. under its cap nothing is removed, however old (no age-based wipe while there is disk to spare);
 #   4. over its cap the least recently used are removed down to it, an entry used within ARBACE_GOCACHE_KEEP_MIN minutes never;
+#   (the scratch is Arbace's own by GATE_CACHES_MAIN; another cache: gocache-held-test.bash)
 #   5. a Go build running: nothing removed; ARBACE_GOCACHE_TRIM_DRY=1: nothing removed.
 # Usage: test/gate/gocache-trim-test.bash
 set -uo pipefail
@@ -43,9 +44,9 @@ g=1048576
 
 # a scratch cache: 12 files of 1 MiB, used 1..12 hours ago (in Go's layout, a directory each)
 mk() { rm -rf "$T/c"; local i; for i in $(seq 1 12); do mkdir -p "$T/c/$(printf %02x "$i")"; yes | head -c 1048576 > "$T/c/$(printf %02x "$i")/f$i"; touch -d "@$(( now - i * 3600 ))" "$T/c/$(printf %02x "$i")/f$i"; done; }
-left() { find "$T/c" -type f | wc -l; }
+left() { find "$T/c" -type f ! -name arbace-build.lock | wc -l; }
 # toy numbers in GiB: max 1 GiB, 4 MiB free, :free-gib 8 MiB: cap 12 + 4 - 8 = 8 MiB
-trim() { GATE_CACHES_GOCACHE=$T/c GATE_CACHES_FREE_KIB=4096 ARBACE_GOCACHE_MAX_GIB=1 ARBACE_GOCACHE_FREE_GIB=0.0078125 ARBACE_GOCACHE_MIN_GIB=0 "$@" \
+trim() { GATE_CACHES_MAIN=$T GATE_CACHES_GOCACHE=$T/c GATE_CACHES_FREE_KIB=4096 ARBACE_GOCACHE_MAX_GIB=1 ARBACE_GOCACHE_FREE_GIB=0.0078125 ARBACE_GOCACHE_MIN_GIB=0 "$@" \
   bash -c 'root=$1; . "$1/bin/lib/gocache.bash"; gocache_trim /nonexistent/go' x "$here" > "$T/out" 2>&1; }
 
 # 3. under the cap: nothing, though every entry is hours old (the 90-minute wipe removed 11 of 12)

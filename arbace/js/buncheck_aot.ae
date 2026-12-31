@@ -193,28 +193,27 @@
         strip (fn [rs] (set (map (juxt first second) rs)))
         ctl (vec (for [l (lines (str work "/controls.tsv"))
                        :let [[cid subj m dir] (tsv l)
-                             check? (.startsWith ^String cid "_check/")]]
-                   (if (.startsWith ^String dir "BROKEN")
-                     [cid "BROKEN" dir]
+                             check? (.startsWith ^String cid "_check/")
+                             op (first (filter #(= (str work "/runs/" (file-id %)) dir) (keys by-file)))]]
+                   (if-let [none (if (.startsWith ^String dir "BROKEN") ["BROKEN" dir] (bc/control-unjudged only by-file subj m op))]
+                     (into [cid] none)
                      (let [own (by-file subj)
                            got (case m
-                                 "other-report" (let [[op] (filter #(= (str work "/runs/" (file-id %)) dir) (keys by-file))]
-                                                  (when op (mapv (fn [[i r s]] [(str subj (subs i (count op))) r s]) (by-file op))))
+                                 "other-report" (mapv (fn [[i r s]] [(str subj (subs i (count op))) r s]) (by-file op))
                                  "expectations-honoured" nil
                                  (rows-of subj dir))
                            differs (case m
                                      "expectations-ignored" (or (not= "0" (str/trim (if (exists? (str dir "/status")) (slurp-text (str dir "/status")) "none")))
                                                                 (some #(= :fail (second %)) got))
                                      "expectations-honoured" (not (some #(.contains ^String subj ^String %) exp-lines))
-                                     (or (nil? own) (not= (strip own) (strip got))))
+                                     (not= (strip own) (strip got)))
                            held (if check? (not differs) differs)
                            c (when (#{"as-interpreted" "self"} m) (counts-of dir))]
                        [cid (if held "held" "BROKEN")
                         (str m " " subj ": " (if differs "differs from its own run" "as its own run")
                              (when c (str " (counts: " (:static c) " known on the machine, " (:dynamic c) " made at run time, "
-                                          (:procs c) " processes)"))
-                             (when (and (nil? own) (not (#{"expectations-ignored" "expectations-honoured"} m))) " (the subject was not run)"))]))))
-        broken (remove #(= "held" (second %)) ctl)
+                                          (:procs c) " processes)")))]))))
+        broken (remove #(#{"held" "left"} (second %)) ctl)
         tests (remove #(.endsWith ^String (first %) " > (load)") rows)
         loads (filter #(.endsWith ^String (first %) " > (load)") rows)
         count-res (fn [rs] (into (sorted-map) (frequencies (map second rs))))
@@ -232,7 +231,8 @@
                        :files-without-counts (count (filter #(zero? (:procs %)) cs))
                        :static (reduce + (map :static cs)) :dynamic (reduce + (map :dynamic cs))
                        :processes (reduce + (map :procs cs))}
-                 :controls (count ctl) :controls-held (count (filter #(= "held" (second %)) ctl))}
+                 :controls (count ctl) :controls-held (count (filter #(= "held" (second %)) ctl))
+                 :controls-left (count (filter #(= "left" (second %)) ctl))}
         ok (and (empty? unclassed) (empty? missing-unclassed) (empty? broken) (zero? dup))]
     (spit-text (str work "/rows.tsv")
                (apply str (for [{[i r s] :row e :eval c :class} judged]

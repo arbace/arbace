@@ -83,14 +83,37 @@
 (defn names "The symbols TEXT names, a set." [text] (set (for [[k w] (pieces text) :when (= :sym k)] w)))
 
 (def ^:private leaves "A word that leaves the section a text is in." #"(?i)\.(?:pushsection|popsection|section|previous|subsection|text|data|bss|struct)\b")
+(def ^:private known-directives "The directives of GNU as, but those of `leaves`, that change neither the section, nor what a later line means, nor what a name of the C stands for."
+  (into #{} (mapcat #(str/split % #"\s+"))
+        ["byte 2byte 4byte 8byte short hword half int long word xword quad octa dword inst ascii asciz string string8 string16 string32 string64 float single double sleb128 uleb128 zero skip space fill org"
+         "align balign balignw balignl p2align p2alignw p2alignl nops globl global local weak hidden protected internal type size ident loc file line ln arch arch_extension cpu fpu code32 code64 att_syntax variant_pcs ltorg pool"
+         "set equ equiv macro endm purgem irp irpc rept endr if ifdef ifndef ifnotdef ifb ifnb ifc ifnc ifeq ifne ifge ifgt ifle iflt ifeqs ifnes else elseif endif error warning print err"
+         "cfi_startproc cfi_endproc cfi_personality cfi_lsda cfi_def_cfa cfi_def_cfa_register cfi_def_cfa_offset cfi_adjust_cfa_offset cfi_offset cfi_rel_offset cfi_register cfi_restore cfi_undefined cfi_same_value cfi_remember_state cfi_restore_state cfi_return_column cfi_signal_frame cfi_window_save cfi_escape cfi_val_offset cfi_negate_ra_state cfi_b_key_frame"]))
+(def ^:private gas-alone "The directives of GNU as that LLVM's assembler has no word for (asked of 23.1.5's, SPEC §15.32), and those of one machine's."
+  {:all #{"sect" "offset" "struct" "string8" "string16" "string32" "string64" "bfloat16" "float16" "eject" "fail" "func" "endfunc" "gnu_attribute" "lflags" "linkonce" "list" "nolist" "mri" "psize" "sbttl" "title" "stabs" "stabd" "stabn"
+          "tls_common" "vtable_entry" "vtable_inherit" "attach_to_group"}
+   :aarch64 #{"nops"} :x86 #{"hword" "insn" "largecomm"}})
+(defn gas-directive
+  "The first directive in the asm TEXT that gas takes and LLVM's assembler has no word for, as it stands there, or nil: one of gas-alone, or a section's (`leaves`) that isn't written in small letters. A text may have it in a comment or a string: that isn't asked, and says yes too often, not too seldom."
+  [text]
+  (let [own (if (= :aarch64 (tgt/target :asm-text)) :aarch64 :x86)]
+    (some (fn [[_ d]] (let [n (str/lower-case d)] (when (or (contains? (:all gas-alone) n) (contains? (own gas-alone) n) (and (not= n d) (re-matches leaves (str "." n)))) (str "." d))))
+          (re-seq #"(?m)(?:^|[;\n])[ \t]*(?:[\w.$]+:[ \t]*)*\.(\w+)(?![\w.$:])" text))))
+(defn- plain-text?
+  "Whether each statement of DIRS, a text's with its labels gone and a number for each of STRINGS, begins with a plain word: a mnemonic, a macro's name or a directive of `leaves` or known-directives. Not so one that the assembler puts together (`.\\s` in a loop or a macro), one in quotes, one that holds an operand; nor may a
+  string hold a statement's end, which a macro's argument may bring in; nor, on x86, a template gcc's alternatives, `{a|b}` (gcc's documentation: Multiple assembler dialects in asm templates; `%{` is a brace. For aarch64 gcc writes the braces as they stand)."
+  [text strings dirs]
+  (and (not-any? #(re-find #"[;\n]" %) strings) (not (re-find #"#(?:NO_)?APP" text)) (or (= :aarch64 (tgt/target :asm-text)) (not (str/includes? (str/replace text #"%." "") "{")))
+       (every? (fn [d] (or (re-find #"^(?:$|//|#)" d) (re-find #"^[A-Za-z_][\w.]*(?![\w.$\\%{}\"])" d)
+                           (when-let [[w n] (re-find #"^\.([\w.]+)(?![\w.$\\%{}\"])" d)] (or (contains? known-directives (str/lower-case n)) (boolean (re-matches leaves w)))))) dirs)))
 (defn sections
-  "Where the asm TEXT writes, read by itself: {:names #{SECTION}, those that it goes to, :whole? whether it ends in the section it began in, leaves none that it didn't enter, and all of this was read}. Not read: a section's name that isn't plain, such a word where no statement begins (in a comment, a text, a macro's body, behind `{`), a loop or
+  "Where the asm TEXT writes, read by itself: {:names #{SECTION}, those that it goes to, :whole? whether it ends in the section it began in, leaves none that it didn't enter, and all of this was read, :plain? plain-text?'s}. Not read: a section's name that isn't plain, such a word where no statement begins (in a comment, a text, a macro's body, behind `{`), a loop or
   an arm of an `.if` that ends in another section than it began in."
   [^String text]
   (let [strings (atom []) hidden? (volatile! false)
         text (str/replace text #"(?s)\"((?:\\.|[^\"\\])*)\"" (fn [[_ in]] (when (re-find leaves in) (when-not (re-matches #"[\w.$-]+" in) (vreset! hidden? true))) (swap! strings conj in) (str "\"" (dec (count @strings)) "\"")))
         named (fn [arg] (let [[_ q w] (re-find #"^\s*(?:\"([0-9]+)\"|([\w.$-]+))\s*(?:,|$)" arg) w (if q (nth @strings (parse-long q)) w)] (when (and w (re-matches #"[\w.$-]+" w)) w)))
-        dirs (for [line (str/split text #"\n") part (str/split line #";")] (str/replace part #"^(?:\s*(?:[\w.$]+|%[a-zA-Z]?(?:[0-9]+|\[\w+\]))+\s*:)*\s*" ""))
+        dirs (for [line (str/split text #"\n") part (str/split line #";")] (str/replace part #"^(?:\s*(?:[\w.$]+|%(?:=|[a-zA-Z]?(?:[0-9]+|\[\w+\])))+\s*:)*\s*" ""))
         bad? (or @hidden? (re-find #"/\*" text) (some #(re-find leaves (str (second (re-find #"(?:#|//|\{)(.*)" %)))) (str/split text #"\n")))
         same (fn [st [cur stack prev]] (when (and (= cur (:cur st)) (= stack (:stack st))) (if (= prev (:prev st)) st (assoc st :prev nil))))
         ;; CUR and PREV the sections, nil one that isn't known, :own the one that the text began in
@@ -113,13 +136,23 @@
                        (= "endr" w) (when (= "rept" kind) (some-> (same st at) (assoc :open more)))
                        :else st)))
         st0 {:cur [:own] :prev nil :stack () :open () :names #{}}
-        [st names] (reduce (fn [[st names] d] (if-let [st* (step st d)] [st* (into names (:names st*))] (reduced [nil names]))) [st0 #{}] dirs)]
+        [st names] (reduce (fn [[st names] d] (if-let [st* (step st d)] [st* (into names (:names st*))] (reduced [nil names]))) [st0 #{}] dirs)
+        ;; [[NUMBER SECTION] ..] of the labels that are numbers
+        labels (first (reduce (fn [[out st] [ns d]] [(into out (map #(vector % (:cur st))) ns) (when st (step st d))]) [[] st0]
+                              (map vector (for [line (str/split text #"\n") part (str/split line #";")] (map second (re-seq #"(?<![\w.$%])([0-9]+)\s*:" part))) dirs)))]
     {:names (into (disj names :own) (keep (fn [d] (when-let [[_ arg] (re-find #"(?i)^\.(?:push)?section\b(.*)" d)] (named arg)))) dirs)
+     :plain? (plain-text? text @strings dirs) :labels labels
      :whole? (boolean (and st (not bad?) (= [:own] (:cur st)) (empty? (:stack st)) (empty? (:open st))))}))
-(defn defines? "Whether TEXT gives the assembler a word of its own, or takes another file in, so that another text of the unit may mean another thing than it says: a macro that it doesn't take back (`.purgem`); of a FILE?-scope text any macro, and a symbol by `.set`, `.equ` or `=`." [text file?]
+(defn far-label? "Whether TEXT has a label that is a number, `7:`, and may stand for a place in an object of the C: it sets one in another section than the one it began in, or names one, `7b`, that it doesn't set there."
+  [text]
+  (let [labels (:labels (sections text)) here (into #{} (keep (fn [[n at]] (when (= [:own] at) n))) labels)]
+    (boolean (or (some (fn [[_ at]] (not= [:own] at)) labels) (some (fn [[_ n]] (not (contains? here n))) (re-seq #"(?<![\w.$%])([0-9]+)[bfBF](?![\w.$])" (str/replace text #"(?s)\"(?:\\.|[^\"\\])*\"" "")))))))
+(defn defines? "Whether TEXT gives the assembler a word of its own, or takes another file in, so that another text of the unit may mean another thing than it says: a macro that it doesn't take back (`.purgem`), of a FILE?-scope text any (names-one? the symbols)." [text file?]
   (boolean (or (re-find #"(?i)\.(?:include|altmacro)\b" text)
-               (if file? (re-find #"(?im)\.(?:macro|set|equ|equiv|eqv)\b|(?:^|[;:])[ \t]*[a-z_.$][\w.$]*[ \t]*==?(?!=)" text)
+               (if file? (re-find #"(?i)\.macro\b" text)
                    (let [of (fn [w] (map second (re-seq (re-pattern (str "(?i)\\." w "\\s+([^\\s,;]+)")) text)))] (not= (sort (distinct (of "macro"))) (sort (distinct (of "purgem")))))))))
+(defn names-one? "Whether TEXT gives a symbol a value by `.set`, `.equ` or `=`, which may be a second name for a thing of the C. Not where it is `.L..`, which no C names, and the text stands in a function." [text file?]
+  (boolean (some (fn [[_ a b]] (or file? (not (str/starts-with? (or a b) ".L")))) (re-seq #"(?im)\.(?:set|equ|equiv|eqv)\b[ \t]*([^\s,]*)|(?:^|[;:])[ \t]*([a-z_.$][\w.$]*)[ \t]*==?(?!=)" text))))
 (defn own-names "The symbols that the C template TEXT names by itself, not by an operand or a label of the C (`%l[far]`)." [text] (names (str/replace text #"%[A-Za-z]?(?:[0-9]+|\[[A-Za-z_0-9]+\])" "0")))
 (defn mentions "How often the C template TEXT has its operand I (its name NAME, or nil)." [text i name]
   (count (re-seq (re-pattern (str "%[A-Za-z]?(?:" i "(?![0-9])" (when name (str "|\\[" (java.util.regex.Pattern/quote name) "\\]")) ")")) text)))

@@ -43,6 +43,7 @@ control_outcome() { local o; for o in ${2//|/ }; do case $o in timeout) [ "$1" =
 while read -r id subj ref inj out; do
   case $id in ''|'#'*) continue ;; esac
   case $ran in *" $subj "*) ;; *) continue ;; esac
+  [ -f "$root/test/asm/rv64i-go/$ref/want.txt" ] || { echo "FAIL: control $id: its reference $ref has no want.txt: nothing is judged"; bad=1; continue; }
   [ -f "$gw/$subj/rv64i.out" ] || continue
   so=$gw/$subj/rv64i.out
   if [ -n "${inj:-}" ]; then
@@ -55,4 +56,6 @@ while read -r id subj ref inj out; do
   if cmp -s "$so" "$root/test/asm/rv64i-go/$ref/want.txt"; then echo "FAIL: control $id: $subj's run${inj:+ under $inj} passes as $ref"; bad=1
   else echo "control $id: fails as it must ($subj's run${inj:+ under $inj} judged by $ref's output${inj:+, status $ist as stated: $out})"; fi
 done < "$root/test/asm/controls-rv64i-go.txt"
+. "$root/bin/lib/tools.bash"
+controls_listed "rv64i go-check" "$root/test/asm/controls-rv64i-go.txt" || bad=1
 [ $bad = 0 ] || { echo "FAIL: rv64i go-check"; exit 1; }

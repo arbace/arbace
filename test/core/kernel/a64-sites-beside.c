@@ -5,9 +5,10 @@
 void spilled(void) __attribute__((__error__("more than the jug holds")));
 int pour(int);
 static int jug(int cups, int hot) { if (__builtin_constant_p(cups) && cups * 3 > 90) spilled(); return pour(cups) - pour(hot); }
-static int tray(int few, int more, int hot) { return jug(few + more, hot) + jug(few * 2 - more, hot); }
-int breakfast(int n) { return tray(4, 1, n) + tray(5, 2, n) + tray(6, 3, n); }
-int tea(int n) { return tray(8, 1, n) + tray(9, 2, n) + tray(n, 1, n); }
-int lunch(int n) { return tray(10, 3, n) + tray(11, 4, n) + tray(12, 5, n) + tray(13, 6, n); }
-int supper(int n) { return tray(7, 2, n) + tray(3, 1, n) + tray(2, 1, n) + tray(14, 7, n); }
-int night(int n) { return tray(1, 1, n) + tray(6, 1, n) + tray(9, 5, n); }
+static int tray(int few, int more, int hot) { return jug(few + more, hot); }
+static int pot(int few, int more, int hot) { return jug(few * 2 - more, hot); }
+int breakfast(int n) { return tray(4, 1, n) + pot(4, 1, n) + tray(5, 2, n) + pot(5, 2, n) + tray(6, 3, n) + pot(6, 3, n); }
+int tea(int n) { return tray(n, 1, n) + tray(8, 1, n) + pot(8, 1, n) + tray(9, 2, n) + pot(9, 2, n); }
+int lunch(int n) { return tray(10, 3, n) + pot(10, 3, n) + tray(11, 4, n) + pot(11, 4, n); }
+int supper(int n) { return tray(7, 2, n) + pot(7, 2, n) + tray(3, 1, n) + pot(3, 1, n); }
+int night(int n) { return tray(1, 1, n) + pot(1, 1, n) + tray(6, 1, n) + pot(6, 1, n); }

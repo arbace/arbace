@@ -2,6 +2,8 @@
    A village school: a desk gets a carving under its lid, a slate a letter on its frame. Arbace's own, EPL-1.0. */
 /* c2r-flags: -O2 -fno-pie */
 /* c2r-gcc-object: a64-row-two-names.o */
+/* c2r-accepted: do_sums slates+16 rows-unread .slate_frame 1/0 */
+/* c2r-accepted: keep_order desks+96 rows-unread .desk_lid 1/0 */
 /* c2r-mutant: ck-row-name */
 struct desk { int scratches, inkblots; long pupil; short chewing, gum; int kept_in; };
 struct slate { long sums; int wrong, wiped; };

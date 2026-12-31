@@ -32,6 +32,11 @@
   was conj'ed, in order, for the merge to replay)."
   nil)
 
+(def ^:dynamic *serial-sites*
+  "The functions of the class being written that make its serializable lambdas' sites (serial-lambda-val), an atom of a
+  vector of forms (decls/class-forms puts them behind the class's), or nil: no site can be written."
+  nil)
+
 (def ^:dynamic *races*
   "An atom collecting the candidate two-word races (J2G-SPEC §8.3, Q10), or nil:
   #{[class field-name desc static? writer]}."
@@ -88,6 +93,12 @@
 
 (defn tmp [] (fresh-raw (str "tmp" (new-counter! :tmp))))
 
+(defn- typed-null
+  "Value x as the operand of a null check generic in what it points to: null written there, ((StringBuilder) null)::length, of its
+  own type, for Go infers none of a bare nil (java-probes-1230: \"cannot infer T\")."
+  [x]
+  (if (nil? (:x x)) (list 'conv (gotype (:t x)) nil) (:x x)))
+
 (defn use-sym! [s] (swap! (:used *f*) conj (str s)) s)
 
 (defn binding-sym
@@ -130,6 +141,13 @@
   (if (and *line* (seq? form) (not (:j2g/line (meta form))))
     (vary-meta form assoc :j2g/line *line*)
     form))
+
+(defn on-line
+  "f called where node's line is the current one, as a statement's is (stmt!), for a node that is none: a lambda's expression,
+  javac's `return` of it on the expression's own line, and a constructor's call of another (java-reds-1230)."
+  [node f]
+  (let [l (:line node)]
+    (binding [*line* (or l *line*) *member-line?* (and *member-line?* (nil? l))] (f))))
 
 (defn emit! [form] (swap! *block* conj (with-line form)) nil)
 
@@ -1068,7 +1086,7 @@
                           ;; built: JC4c"): j2g's helpers call it on null (out/support-forms)
                           (let [rnn (m/translated? "java/util/Objects")]
                             (v (if (m/pointer-desc? (:t x))
-                                 (list (jsym (if rnn "J2g_RequireNonNullP" "NN")) (:x x))
+                                 (list (jsym (if rnn "J2g_RequireNonNullP" "NN")) (typed-null x))
                                  (list (list 'inst (jsym (if rnn "J2g_RequireNonNull" "J2g_NotNull")) (gotype (:t x))) (:x x)))
                                (:t x) :nn true)))
           (:new-array :array-init) (array-val node)
@@ -2856,7 +2874,9 @@
   $deserializeLambda$ would find it, and whose objects hold their serial state (the adapter's Ser:
   SerialLambdas.instance), so that the adapter's writeReplace answers a SerializedLambda. caps are
   [go-name java-type] of the Go locals the adapter's code closes over (the receiver first): the
-  factory's code is the site's, those names shadowed by the factory's captured arguments."
+  factory's code is the site's, those names declared by the factory of its captured arguments. The site is made by a
+  function of the package, C_serialSiteK (*serial-sites*), which registers it and gives its factory: called here, and
+  for a stream read before this code ran (decls/serial-site-forms; JCS242 (a), java-probes-1230)."
   [node adapter-x caps extra]
   (let [fi (:fi node)
         a (adapter-sym fi (lambda-markers node))
@@ -2882,14 +2902,26 @@
                             [(list 'let [recv-sym adapter-x]
                                    (list 'set! (list '.-Ser recv-sym) (mcall "instance" idesc site 'caps))
                                    (list 'return recv-sym))])))]
-    (decl! site (gotype "Ljdk/internal/jrt/SerialLambdas$Site;") nil)
-    (decl! fac (list 'func [(list '* (jsym "RefArray"))] ['any]) facf)
-    (emit! (list 'set! site
-                 (apply mcall (concat (first serial-lambdas-methods)
-                                      [(csym cls "_class") (str-lit fi) (str-lit (:name sam)) (str-lit (:desc sam))
-                                       (list 'conv 'int32 kind) (str-lit icls) (str-lit iname) (str-lit isig)
-                                       (str-lit (:inst-desc node))
-                                       (list 'addr (list 'lit (adapter-sym "jdk/internal/jrt/SerialLambdas$Factory") :Fn fac))]))))
+    (when-not *serial-sites* (fail (str "a serializable lambda outside a class: " icls "." iname)))
+    (let [facty (list 'func [(list '* (jsym "RefArray"))] ['any])
+          sitef (symbol (str (m/go-name (:class *f*)) "_serialSite" (count @*serial-sites*)))]
+      (swap! *serial-sites* conj
+             (list* 'go/func sitef (with-meta [] {:tag facty})
+                    (with-block
+                      (fn []
+                        (decl! site (gotype "Ljdk/internal/jrt/SerialLambdas$Site;") nil)
+                        (decl! fac facty facf)
+                        (use-sym! site)
+                        (use-sym! fac)
+                        (emit! (list 'set! site
+                                     (apply mcall (concat (first serial-lambdas-methods)
+                                                          [(csym cls "_class") (str-lit fi) (str-lit (:name sam)) (str-lit (:desc sam))
+                                                           (list 'conv 'int32 kind) (str-lit icls) (str-lit iname) (str-lit isig)
+                                                           (str-lit (:inst-desc node))
+                                                           (list 'addr (list 'lit (adapter-sym "jdk/internal/jrt/SerialLambdas$Factory") :Fn fac))]))))
+                        (emit! (list 'return fac))))))
+      (decl! fac facty (list sitef))
+      (use-sym! fac))
     (v (list (m/class-sym (pkg) fi "_Cast")
              (list fac (apply list (jsym "RefArrayOf") (jsym "Object_class")
                               (for [[nme d] caps] (convert-ref-or-prim nme d "Ljava/lang/Object;")))))
@@ -2939,8 +2971,9 @@
                                    (decl! (binding-sym b) (gotype (:type b)) (param-val p sp (:type b))))
                                  (if (= "V" iret)
                                    (stmt! (:body node))
-                                   (let [x (expr-as (:body node) iret)]
-                                     (emit! (list 'return (convert-ref-or-prim x iret r)))))))]
+                                   (on-line (:body node)
+                                     #(let [x (expr-as (:body node) iret)]
+                                        (emit! (list 'return (convert-ref-or-prim x iret r))))))))]
                     (concat (list 'fn (cond-> (with-meta (vec (map (fn [s d] (tag s (gotype d))) psyms ps)) {})
                                         (not= "V" r) (vary-meta assoc :tag (gotype r))))
                             body)))))
@@ -2987,7 +3020,7 @@
         recv (when (= kind :bound)
                (let [x (expr (:recv node))]
                  (hoist-value (if (:null-check node)
-                                (assoc x :x (cond-> (if (m/pointer-desc? (:t x)) (list (jsym "NN") (:x x))
+                                (assoc x :x (cond-> (if (m/pointer-desc? (:t x)) (list (jsym "NN") (typed-null x))
                                                         (list (list 'inst (jsym "J2g_NotNull") (gotype (:t x))) (:x x)))
                                               ;; read with its Java lines: the check on the reference's own line (its
                                               ;; temporary's let may be another's, folded: java-tail-1129, t06329)

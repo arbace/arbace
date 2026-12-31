@@ -17,7 +17,7 @@ hsi_c_hash() { (cd "$root" && find arbace/c test/haskell/eval/cnodes.ae test/has
 hsi_plan_add() { printf '%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\n' "$@" >> "$plan"; }
 
 # hsi_plan_corpus CORPUS PLAN WORK: the corpus's programs as rows of PLAN (ID SRC MAIN FLAGS RUN-OPTS NAME STDIN KIND, separated
-# by U+001F, "-" for none); WORK holds the testsuite's fetch log and plan notes. Status 1 when the testsuite cannot be fetched, 2
+# by U+001F, "-" for none); WORK holds the testsuite's fetch log and plan notes. Status 1 when the testsuite or nofib cannot be fetched, 2
 # for a corpus that is none of samples, synthetic, testsuite-core, nofib
 hsi_plan_corpus() {
   local c=$1 plan=$2 work=$3 d f n a tests dirs id dir kind main flags ropts exit name sin s rel p mk fo pa hc deps dpk cf bsin args hcf
@@ -40,6 +40,8 @@ hsi_plan_corpus() {
         hsi_plan_add "$id" "$tests/$dir" "$main" "$flags" "$ropts" "$name" "$sin" "$kind"
       done ;;
     nofib)
+      # (its pinned tree fetched as the testsuite's: absent, the corpus planned no program)
+      "$root/bin/hsi" pins --fetch nofib > "$work/fetch-nofib.log" 2>&1 || { cat "$work/fetch-nofib.log" >&2; return 1; }
       # nofib's programs as record-ref plans them (the Makefile's FAST_OPTS, PROG_ARGS, SRC_HC_OPTS, SRC_DEPS; HE5)
       for s in imaginary spectral real shootout gc parallel smp; do
         for rel in $(nofib_programs "$root/.tmp/hsi/nofib/$s"); do

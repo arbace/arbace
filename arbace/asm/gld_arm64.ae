@@ -109,14 +109,16 @@
       (if branch (refuse :veneer (str says " out of reach of " (hex sa) ": ld would write a veneer")) (wrong (str says " doesn't hold " (hex v)))))
     (fill-field! b at r n)))
 
+(def unseen? "The visibilities (internal, hidden, protected) by which a weak symbol that nobody defines is nothing to the loader." #{1 2 3})
+
 (defn relocate-absent!
   "As relocate!, for a weak symbol nobody defines, A the addend: 0 is its address, but what is relative to the place is as if it stood there, and a branch by 26
-  bits the next instruction's place, a NOP. One that others may see (not HIDDEN) has its number for the loader: ADRP and a call of it, which would need an
-  entry, are refused."
-  [^bytes b ^long at t ^long a hidden ^long p what]
+  bits the next instruction's place, a NOP. One that others may see (not HIDDEN) has its number for the loader: a call of it, which would need an entry, is
+  refused; so are a distance to it and one of pages, but a branch's by 19 or 14 bits, in an input section that isn't WRITTEN to: there ld ends the link."
+  [^bytes b ^long at t ^long a hidden written ^long p what]
   (let [{:keys [of branch] :as r} (relocation t what)]
     (cond
-      (and (not hidden) (or branch (= :pages of))) (refuse :absent (str what ": " (:name r) " to a weak symbol which nobody defines and others may"))
+      (and (not hidden) (or branch (and (not written) (or (= :pages of) (and (= :distance of) (not (contains? #{279 280} t))))))) (refuse :absent (str what ": " (:name r) " to a weak symbol which nobody defines and others may"))
       (= 258 t) (refuse :absent (str what ": " (:name r) " to a weak symbol which nobody defines"))
       branch (put! b at 0xd503201f 4)
       (= :distance of) (relocate! b at t (unchecked-add p a) p what)
@@ -130,13 +132,13 @@
 
 (defn loader-entry
   "What the loader is left of an address: ABS64 at PLACE, or an entry of .got (GOT?), of a symbol KIND, :place, :absolute or :absent (weak, nobody's), HIDDEN; OWN, a
-  local one: ld adds where the image stands to its address even when it is absolute; ALIGN the alignment of the input section; VALUE its S+A. [:relr PLACE], the place holds VALUE; [:rela [PLACE TYPE SYMBOL ADDEND]], the place
+  local one: ld adds where the image stands to its address even when it is absolute, and to anybody's at an odd place or in a section aligned to 1; ALIGN the alignment of the input section; VALUE its S+A. [:relr PLACE], the place holds VALUE; [:rela [PLACE TYPE SYMBOL ADDEND]], the place
   holds 0; [:empty], VALUE and an empty entry; nil, nothing: 0 there."
   [{:keys [place align kind own hidden got? value name addend]}]
   (let [step (and (even? (long place)) (or got? (<= 2 (long align))))]
     (case (if (and own (= kind :absolute)) :place kind)
       :absent (when-not hidden [:rela [place (if got? GLOB_DAT ABS64) name (if got? 0 addend)]])
-      :absolute (if (or got? (even? (long place))) [:empty] [:rela [place RELATIVE nil value]])
+      :absolute (if step [:empty] [:rela [place RELATIVE nil value]])
       :place (if step [:relr place] [:rela [place RELATIVE nil value]]))))
 
 (defn empty-entry?

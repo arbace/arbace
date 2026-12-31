@@ -651,19 +651,30 @@
 (defn control-result
   "A :dg control judged: :differs, :passes (the judge passes what differs), :not-judged (a file of a group the run judged
   is not in it: no directives or no read row of the reference), :left (the subject's or the reference's group not judged,
-  or the subject not read: its own row says so). dgs and rds: GROUP -> its dg.edn and read.edn maps."
-  [wording dgs rds {:keys [subject reference]}]
+  or the subject not read: its own row says so; or a file outside a run of a list, OUTSIDE? of its GROUP/NAME, the others
+  there). dgs and rds: GROUP -> its dg.edn and read.edn maps."
+  [wording dgs rds outside? {:keys [subject reference]}]
   (let [split (fn [^String fid] (let [i (.indexOf fid "/")] [(subs fid 0 i) (subs fid (inc i))]))
         [sg sn] (split subject) [rg rn] (split reference)]
     (if-not (and (contains? dgs sg) (contains? dgs rg))
       :left
       (let [d (get-in dgs [rg rn]) sd (get-in dgs [sg sn]) r (get-in rds [sg sn])]
         (cond
-          (or (nil? d) (nil? sd)) :not-judged
+          (or (nil? d) (nil? sd)) (if (and (or d (outside? reference)) (or sd (outside? subject))) :left :not-judged)
           (nil? r) :left
           :else (let [v (verdict d r)
                       v (if-let [mv (and (= [:pass] v) (seq (:msgs d)) (message-verdict wording reference d r))] [:fail (first mv)] v)]
                   (if (= [:pass] v) :passes :differs)))))))
+
+(defn- outside-list
+  "Of a run's work directory, whether a file GROUP/NAME is outside the list the run was given (bin/ci dg --only: CI_DG_ONLY, or
+  GROUP/subset, the marker that run left for a --judge after it). Never so for --essential, whose list must hold the controls'
+  files, nor for a run of whole groups."
+  [work ids]
+  (let [marks (keep #(let [m (java.io.File. (str work "/" % "/subset"))] (when (.exists m) (str/trim (slurp m)))) ids)
+        only (when-not (System/getenv "CI_DG_ESSENTIAL") (or (System/getenv "CI_DG_ONLY") (first marks)))
+        listed (when (and only (.exists (java.io.File. ^String only))) (into #{} (map str/trim) (str/split-lines (slurp only))))]
+    (fn [fid] (boolean (and listed (not (contains? listed fid)))))))
 
 (defn- control-rows
   "Each :dg control's result printed; the failing ones as rows [ID :fail WHY]. A control with :mutate [FROM TO] (queue 814) takes
@@ -671,12 +682,13 @@
   read against them, and the failure is printed; FROM not found once in the file fails the control."
   [work ids wording]
   (let [dgs (into {} (for [id ids] [id (into {} (read-string (slurp (str work "/" id "/dg.edn"))))]))
-        rds (into {} (for [id ids] [id (into {} (read-string (slurp (str work "/" id "/read.edn"))))]))]
+        rds (into {} (for [id ids] [id (into {} (read-string (slurp (str work "/" id "/read.edn"))))]))
+        outside? (outside-list work ids)]
     (vec (for [{:keys [id subject reference mutate] :as c} (filter #(= :dg (:level %)) (read-string (slurp "test/c/controls.edn")))
                :let [[rg rn] (let [i (.indexOf ^String reference "/")] [(subs reference 0 i) (subs reference (inc i))])
                      md (when (and mutate (contains? dgs rg) (get-in dgs [rg rn]))
                           (or (mutated-directives (slurp-latin1 (str (base-of work rg) "/" rn)) mutate) :unmutated))
-                     v (if (= md :unmutated) :unmutated (control-result wording (cond-> dgs md (assoc-in [rg rn] md)) rds c))
+                     v (if (= md :unmutated) :unmutated (control-result wording (cond-> dgs md (assoc-in [rg rn] md)) rds outside? c))
                      why (when (and md (not= md :unmutated) (= v :differs))
                            (let [[sg sn] (let [i (.indexOf ^String subject "/")] [(subs subject 0 i) (subs subject (inc i))])
                                  r (get-in rds [sg sn])
@@ -689,7 +701,7 @@
                                                 (when why (str "; " why)))
                                   :passes (str "control passed: " id " (" subject "'s read against " reference "'s directives): the judge passes what differs")
                                   :not-judged (str "control not judged: " id ": " subject " or " reference " not in its group's run")
-                                  :left (str "control " id ": left (" subject "'s or " reference "'s group not judged, or " subject " not read)")))]
+                                  :left (str "control " id ": left (" subject "'s or " reference "'s group not judged, or " subject " not read, or not in the run's list)")))]
                :when (#{:passes :not-judged :unmutated} v)]
            [id :fail (str "control " (name v) " (test/c/controls.edn)")]))))
 

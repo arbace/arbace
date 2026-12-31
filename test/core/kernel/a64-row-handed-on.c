@@ -2,8 +2,12 @@
    A hut of mountain guides: what's taken from a shelf gets an entry. Arbace's own, EPL-1.0. */
 /* c2r-flags: -O2 -fno-pie */
 /* c2r-gcc-object: a64-row-handed-on.o */
+/* c2r-left: lead_up a function no printed call gives an address (called by up_the_north_side, up_with_the_school, not printed) */
+/* c2r-left: up_the_north_side gcc's object has a row of ropes in lead_up */
+/* c2r-left: up_with_the_school gcc's object has a row of ropes in lead_up */
 /* c2r-proof: cut_steps take 0 names gear_by_heart */
 /* c2r-mutant: ck-row-between */
+/* c2r-mutant: key-any-address */
 struct gear { long bought; int metres, knots; int worn, lent; };
 struct party { int guests, songs, blisters; };
 extern int fog, tea, daylight;

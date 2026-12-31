@@ -1111,7 +1111,7 @@ caches_prune() {  # caches_prune DRY(--dry-run or "") all|cheap
                   if ($1 == n) t[u] = $2; s[u] += $3 } END { for (u in t) printf "%s\t%d\t%s/%s\n", t[u], s[u], b, u }' | sort -n \
               | awk -F'\t' -v capk="$capk" '{ f[NR] = $3; s[NR] = $2; t += $2 } END { lim = capk * 1024; for (i = 1; i <= NR && t > lim; i++) { print s[i] "\t" f[i]; t -= s[i] } }' > "$lst"
           else
-          find "$base" -type f -printf '%T@\t%s\t%p\n' 2>"$lst.err" | sort -n \
+          find "$base" -type f ! -path "$base/$lk" -printf '%T@\t%s\t%p\n' 2>"$lst.err" | sort -n \
             | awk -F'\t' -v capk="$capk" '{ f[NR] = $3; s[NR] = $2; t += $2 } END { lim = capk * 1024; for (i = 1; i <= NR && t > lim; i++) { print s[i] "\t" f[i]; t -= s[i] } }' > "$lst"
           fi ;;
         age)

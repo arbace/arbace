@@ -2,6 +2,8 @@
    A library: a shelf whose number the librarian knows by heart gets a card on the rail. Arbace's own, EPL-1.0. */
 /* c2r-flags: -O2 -fno-pie */
 /* c2r-gcc-object: a64-row-writers.o */
+/* c2r-accepted: copy_song songs+180 rows-unread .song_rail 1/0 */
+/* c2r-accepted: unroll_map maps+32 rows-unread .map_rail 1/0 */
 /* c2r-left: almanac_for_the_bride gcc's object has a row of almanacs in open_almanac */
 /* c2r-left: almanac_for_the_farmer gcc's object has a row of almanacs in open_almanac */
 /* c2r-mutant: ck-row-operand */

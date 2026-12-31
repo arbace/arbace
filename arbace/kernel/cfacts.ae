@@ -146,22 +146,28 @@
       false)))
 (defn aggregate? [t] (boolean (#{:struct :union :array} (:k (un t)))))
 
+(def ^:dynamic ^:private *volatile*
+  "nil, or a HashMap of what volatile-in? found of one unit's records: a record's :rec to true, it holds a volatile type, or false, it holds none." nil)
+
 (defn volatile-in?
   "Whether type t, or a type it holds (an element, a member, a pointer's target), is volatile-qualified. Each record is read
-  once: a kernel unit's records point at one another, and the paths through them grow exponentially."
+  once: a kernel unit's records point at one another, and the paths through them grow exponentially. In a census (*volatile*) once for all
+  its questions: where the answer is no, none of the records gone through holds one; where it is yes, the first of them does."
   [recs t]
-  (loop [todo (list t) seen #{}]
-    (if (empty? todo) false
-        (let [t (un (first todo)) todo (rest todo)]
-          (cond (not (map? t)) (recur todo seen)
-                (contains? (:q t) :volatile) true
-                :else (case (:k t)
-                        :array (recur (cons (:of t) todo) seen)
-                        :ptr (recur (cons (:to t) todo) seen)
-                        (:struct :union) (let [r (:rec t)]
-                                           (if (seen r) (recur todo seen)
-                                               (recur (into todo (map :t (:members (rec-of recs t)))) (conj seen r))))
-                        (recur todo seen)))))))
+  (let [^HashMap known *volatile*]
+    (loop [todo (list t) seen #{} top nil]
+      (if (empty? todo) (do (when known (doseq [r seen] (.put known r false))) false)
+          (let [t (un (first todo)) todo (rest todo)]
+            (cond (not (map? t)) (recur todo seen top)
+                  (contains? (:q t) :volatile) (do (when (and known top) (.put known (first top) true)) true)
+                  :else (case (:k t)
+                          :array (recur (cons (:of t) todo) seen top)
+                          :ptr (recur (cons (:to t) todo) seen top)
+                          (:struct :union) (let [r (:rec t) k (when known (.get known r))]
+                                             (cond (true? k) (do (when top (.put known (first top) true)) true)
+                                                   (or (false? k) (seen r)) (recur todo seen top)
+                                                   :else (recur (into todo (map :t (:members (rec-of recs t)))) (conj seen r) (or top [r]))))
+                          (recur todo seen top))))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; where an object's place goes (§14.4's escape rule): :ok when every use reads, writes or selects a member or an element of
@@ -524,8 +530,8 @@
         recs (into {} (for [o (every-op forms) :when (= "type.layout" (oname o)) :let [a (attrs o)]] [(:c.key a) (:c.rec a)]))
         tus (filter #(and (k/op? %) (= "unit.tu" (oname %))) forms)
         defs (vec (for [t tus :let [tu (:c.tu (attrs t))] [o] (walk t) :when (#{"unit.defn" "unit.var"} (oname o))] [tu o]))
-        vasm (asm-volatile-ops u)
-        facts (vec (for [[tu o] defs :when (= "unit.defn" (oname o))] (function-facts o recs tu static-key vasm)))
+        [vasm facts] (binding [*volatile* (HashMap.)]
+                       (let [vasm (asm-volatile-ops u)] [vasm (vec (for [[tu o] defs :when (= "unit.defn" (oname o))] (function-facts o recs tu static-key vasm)))]))
         vars (vec (for [[tu o] defs :when (= "unit.var" (oname o))
                         :let [e (get-in (attrs o) [:c.sub [1]])]]
                     {:key (static-key tu e) :t (:t e) :tu tu
@@ -572,6 +578,11 @@
                             {} (mapcat :local-objects rungs))
      :undefined-callees (frequencies (for [f rungs c (:callees f) :when (not (defined c))] c))
      :unit-ops (count (every-op forms))}))
+
+(defn census-once
+  "The census of the unit u, made once while its operations' walks are kept (*walks*): each round of a print asks for the same unit's."
+  [u]
+  (if-let [^java.util.IdentityHashMap m *walks*] (or (.get m u) (let [c (census u)] (.put m u c) c)) (census u)))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; sizes and layouts, the checker's (over *ctx*'s records)

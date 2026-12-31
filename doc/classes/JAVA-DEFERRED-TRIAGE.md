@@ -4737,7 +4737,8 @@ for translated lambdas, so the two halves meet in jrt's own Java:
 
 **Divergences, recorded**: the capturing class has no `$deserializeLambda$` (reflection does not list it); an interpreted
 site registers when its method is built, so a stream read before the site ran in this process is refused (a translated
-site likewise registers when it runs; JCS242 proposes registering at class initialization); an adapter of a Clojure fn to
+site likewise registers when it runs; JCS242 proposes registering at class initialization, and since java-probes-1230,
+2026-12-30, a translated class's sites are registered, the class initialized, when a stream first asks for one); an adapter of a Clojure fn to
 a serializable interface (no site) is refused with NotSerializableException.
 
 **Checked by day**: the joint javac check (SerialLambdas, SerializedLambda); the interpreter's sites on stage 0 over a

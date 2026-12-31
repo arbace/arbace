@@ -16,9 +16,10 @@
 #                                  repr/go and built by TamaGo's go into .tmp/oi/bin/oi (kept by the forms'
 #                                  hash); OI_GO_SRC=DIR builds from a Go tree instead (development)
 #   bin/oi test                    go vet and go test on the printed package (its _test files' forms; the golden
-#                                  data in test/ocaml/oi/testdata/), then host-fds
+#                                  data in test/ocaml/oi/testdata/), then host-fds and host-out
 #   bin/oi host-fds                a C program run by oi (oi cmain, as a test's helper) sees the descriptors the process was started
 #                                  with, with its negative control (test/ocaml/host-fds.c)
+#   bin/oi host-out                a C program's end under oi cmain: its buffered output written, its atexit functions run (test/ocaml/host-out.c)
 #   bin/oi fma-check [--record]    queue 675 (674-Q3 (a), 674-Q4 (b)): oi's floats the reference's (OCaml on Alpine: C, unfused, musl's
 #                                  libm) on every host: tools/fmacheck over go/arbace/oi, oicapi and libm as printed (every float product
 #                                  a conversion of itself), its negative control (caml_mul_float's conversion taken out must be found),
@@ -413,7 +414,7 @@ arbace_exe() {
   local arch main
   case $(uname -m) in x86_64) arch=amd64 ;; aarch64) arch=arm64 ;; *) arch=$(uname -m) ;; esac
   if [ -x "$root/target/seed/$arch/arbace" ]; then echo "$root/target/seed/$arch/arbace"; return; fi
-  main=$(cd "$(git -C "$root" rev-parse --git-common-dir)/.." && pwd)
+  main=$(cd "$(git -C "$root" rev-parse --path-format=absolute --git-common-dir)/.." && pwd)
   if [ -x "$main/target/seed/$arch/arbace" ]; then echo "$main/target/seed/$arch/arbace"; return; fi
   die "no stage 0 (bin/seed --build, or ARBACE_HOST_EXE)"
 }
@@ -813,7 +814,7 @@ cmd_build_locked() {
 cmd_test() {
   cmd_build
   (cd "$OI_DIR/mod" && GOCACHE=$OI_DIR/gocache GOFLAGS=-p=4 GOMAXPROCS=4 CGO_ENABLED=0 GOTOOLCHAIN=local GOENV=off "$GO" vet ./oi/... && \
-    GOCACHE=$OI_DIR/gocache GOFLAGS=-p=4 GOMAXPROCS=4 CGO_ENABLED=0 GOTOOLCHAIN=local GOENV=off "$GO" test ./oi) && cmd_host_fds
+    GOCACHE=$OI_DIR/gocache GOFLAGS=-p=4 GOMAXPROCS=4 CGO_ENABLED=0 GOTOOLCHAIN=local GOENV=off "$GO" test ./oi) && cmd_host_fds && cmd_host_out
 }
 
 # (proof-cures-1230) a C program of oi's (oi cmain, a test's helper) sees the descriptors the process was started with: started with 5 open
@@ -830,6 +831,22 @@ cmd_host_fds() {
   [ "$got" = "closed EBADF" ] || die "host-fds: control: without the aliases' names 5 is '$got', want closed EBADF"
   rm -rf "$d"
   echo "ok   host-fds: descriptor 5 open and 6 closed as the process was started; control caught"
+}
+
+# (small-runtime-1230) a C program's end under oi cmain is libc's exit: what stdio still holds is written and the atexit functions run,
+# where main returns and where it calls exit; _Exit, the control, writes only the first line, which musl never holds back. Before, a helper's output into a pipe or a file was lost
+cmd_host_out() {
+  local d=$OI_DIR/host-out nodes got a want; [ -x "$EXE" ] || cmd_build
+  rm -rf "$d"; mkdir -p "$d"
+  nodes=$(cstubs_nodes "$root/test/ocaml" host-out.c --program 2> "$d/err") || { grep -v '^Reflection\|^Auto-boxing\|recur arg' "$d/err" >&2; die "host-out: cnodes"; }
+  for a in 'return:first return last 2' 'exit:first exit last 3' 'now:first 4'; do
+    want=${a#*:} a=${a%%:*} got=0
+    "$EXE" cmain "$nodes" "$a" > "$d/out" 2> "$d/err" || got=$?
+    got=$(tr '\n' ' ' < "$d/out")$got
+    [ "$got" = "$want" ] || die "host-out: $a gave '$got', want '$want': $(head -1 "$d/err")"
+  done
+  rm -rf "$d"
+  echo "ok   host-out: a C program's buffered output and atexit function, returned from and exited; _Exit writes neither"
 }
 
 # fma_check [--record]: bin/oi fma-check (queue 675, si's and pyi's fma-check's way)
@@ -2512,6 +2529,7 @@ case $cmd in
   build) cmd_build ;;
   test) cmd_test ;;
   host-fds) cmd_host_fds ;;
+  host-out) cmd_host_out ;;
   fma-check) fma_check "$@" ;;
   run) if [ "${1:-}" = --ocdump ]; then shift; cmd_run "$@"; else cmd_run_native "$@"; fi ;;
   run-native) cmd_run_native "$@" ;;

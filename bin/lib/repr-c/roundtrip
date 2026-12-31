@@ -57,6 +57,7 @@
 # The negative control (GTS81 (a), test/c/controls.edn, :level :roundtrip; queue 144): a file's own row with levels 3 and
 # 4 crossed, its print's object and run against another file's original's (obj/orig/, run/NAME/o/), judged by the judge's
 # row rule, must not pass, else the judgment fails; no row of files.tsv, the known file, the results file or the counts.
+# A run without gcc compiles no print: it names that control as left to the oracle tier (c-roundtrip-oracle).
 # Levels 1 and 2 crossed likewise (:level :roundtrip-forms, :roundtrip-full; queue 159): the subject's reread forms against
 # the reference's read forms, its :full print against the reference's original, by the level's own comparison; the run
 # keeps those texts for the controls' files alone (CORPUS/control/NAME.read, .reread, .orig, .full).
@@ -162,11 +163,11 @@ fi
 # the originals' half of levels 3 and 4 (CS77 (a)): ORIG_KEY the entry's key (the original's bytes, its standard and options:
 # what the pack's member depends on besides gcc, whose identity the manifest's header names)
 orig_one() { # DIR NAME STD ARGS BASE RUN READ OUT: the original compiled (and linked and run) by gcc into OUT/NAME.{o,cc,stdout}
-  local d=$1 f=$2 std=$3 args=$4 base=$5 run=$6 rd=${7:-$2} out=$8 gstd o os ro r
+  local d=$1 f=$2 std=$3 args=$4 base=$5 run=$6 rd=${7:-$2} out=$8 ca gstd o os ro r
   gstd=$std; [ "$std" = c94 ] && gstd=iso9899:199409
-  o=$out/$f.o; mkdir -p "$(dirname "$o")"
+  o=$out/$f.o; mkdir -p "$(dirname "$o")"; ca=${args//-fprofile-generate/} # (as cc_pair's)
   # shellcheck disable=SC2086
-  (cd "$base" && SOURCE_DATE_EPOCH=$epoch LC_ALL=C timeout 120 gcc -std=$gstd $args -isystem "$gi" -O0 -fno-stack-protector -fpermissive -w -c "$rd" -o "$o") > "$o.err" 2>&1
+  (cd "$base" && SOURCE_DATE_EPOCH=$epoch LC_ALL=C timeout 120 gcc -std=$gstd $ca -isystem "$gi" -O0 -fno-stack-protector -fpermissive -w -c "$rd" -o "$o") > "$o.err" 2>&1
   os=$?; rm -f "$o.err"; [ $os = 0 ] || rm -f "$o"
   ro=-
   if [ "$run" = 1 ] && [ $os = 0 ]; then
@@ -250,8 +251,11 @@ fi
 
 # level 3: both compiled, the objects compared; level 4: both linked and run
 cc_pair() { # DIR NAME STD ARGS BASE RUN READ [ORIG]: ORIG the unpacked c-roundtrip-orig-CORPUS (the originals' half recorded)
-  local d=$1 f=$2 std=$3 args=$4 base=$5 run=$6 rd=${7:-$2} og=${8:-} gstd o p os ps cmp rdir ro rp same oro= pf
+  local d=$1 f=$2 std=$3 args=$4 base=$5 run=$6 rd=${7:-$2} og=${8:-} ca gstd o p os ps cmp rdir ro rp same oro= pf
   gstd=$std; [ "$std" = c94 ] && gstd=iso9899:199409
+  # c-reds-1230: gcc's profile counters are not compiled in: their record holds the object's own path and each function's line, which the
+  # :lines print does not keep, so the two objects of one program differ (pr44686.c; at the original's lines and path they are equal)
+  ca=${args//-fprofile-generate/}
   o=$d/obj/orig/$f.o; p=$d/obj/print/$f.o
   mkdir -p "$(dirname "$o")" "$(dirname "$p")"
   if [ -n "$og" ]; then
@@ -264,7 +268,7 @@ cc_pair() { # DIR NAME STD ARGS BASE RUN READ [ORIG]: ORIG the unpacked c-roundt
     [ "$os" = 0 ] && cp "$og/$f.o" "$o"
   else
   # shellcheck disable=SC2086
-  (cd "$base" && SOURCE_DATE_EPOCH=$epoch LC_ALL=C timeout 120 gcc -std=$gstd $args -isystem "$gi" -O0 -fno-stack-protector -fpermissive -w -c "$rd" -o "$o") > "$o.err" 2>&1
+  (cd "$base" && SOURCE_DATE_EPOCH=$epoch LC_ALL=C timeout 120 gcc -std=$gstd $ca -isystem "$gi" -O0 -fno-stack-protector -fpermissive -w -c "$rd" -o "$o") > "$o.err" 2>&1
   os=$?
   fi
   # shellcheck disable=SC2086
@@ -272,7 +276,7 @@ cc_pair() { # DIR NAME STD ARGS BASE RUN READ [ORIG]: ORIG the unpacked c-roundt
   # print), the original's resources linked beside it by the judge (arbace.repr.c.rtcheck/link-resources!), not the original's
   # directory as an --embed-dir, which would answer an angle-bracketed __has_embed too (embed-1.c's <embed-1.c>)
   pf=$f; case $rd in /*) pf=$d/print/$f.d/$f ;; esac
-  (cd "$d/print/$f.d" && SOURCE_DATE_EPOCH=$epoch LC_ALL=C timeout 120 gcc -std=$gstd $args -iquote "$base/$(dirname "$f")" -isystem "$gi" -O0 -fno-stack-protector -fpermissive -w -c "$pf" -o "$p") > "$p.err" 2>&1
+  (cd "$d/print/$f.d" && SOURCE_DATE_EPOCH=$epoch LC_ALL=C timeout 120 gcc -std=$gstd $ca -iquote "$base/$(dirname "$f")" -isystem "$gi" -O0 -fno-stack-protector -fpermissive -w -c "$pf" -o "$p") > "$p.err" 2>&1
   ps=$?
   cmp=-
   [ $os = 0 ] && [ $ps = 0 ] && { if cmp -s "$o" "$p"; then cmp=equal; else cmp=differ; fi; }
@@ -330,7 +334,7 @@ elif [ -n "$nogcc" ]; then
   # no gcc (carried from mac/oracle-records-cpp2's --no-gcc, ORS16): the judge's stale known entries of the classes only levels
   # 3 and 4 give, for files that pass the rest, deferred to the oracle tier
   for id in "${ids[@]}"; do rm -f "$work/$id/obj.tsv" "$work/$id/run.tsv"; done
-  arbace_tool -m arbace.repr.c.rtcheck judge "$work" "${ids[@]}" > "$work/judge.out" 2>&1; jst=$?
+  arbace_tool -m arbace.repr.c.rtcheck judge --no-gcc "$work" "${ids[@]}" > "$work/judge.out" 2>&1; jst=$?
   arbace_tool -e "(doseq [[c es] (:roundtrip (read-string (slurp \"test/repr/c/roundtrip-known.edn\"))) [f e] es] (println (str (name c) \"/\" f \"\t\" (name (:class e)))))" > "$work/known-classes.tsv"
   # the own target's triage (night 7): also an entry of another class whose recorded row (the results file) shows that only
   # the oracle tier's levels gave it: levels 1 and 2 equal (c23-named-loops-1's :cc-grammar at level 3), or a read error only
@@ -365,7 +369,7 @@ if [ -n "$record" ]; then
     arbace_tool -m arbace.repr.c.results roundtrip "$work" "$rf" "${ids[@]}" || status=1
     # CSP5 (doc/CROPS-SCORE.md): no host path in the record, the checkout as ${root} (here, not in arbace.repr.c.results,
     # which is embedded: gate_key)
-    [ ! -f "$rf" ] || { mainroot=$(cd "$(git -C "$root" rev-parse --git-common-dir)/.." && pwd); sed -i -e "s|$root/|\${root}/|g" -e "s|$mainroot/|\${root}/|g" "$rf"; }
+    [ ! -f "$rf" ] || { mainroot=$(cd "$(git -C "$root" rev-parse --path-format=absolute --git-common-dir)/.." && pwd); sed -i -e "s|$root/|\${root}/|g" -e "s|$mainroot/|\${root}/|g" "$rf"; }
   else
     echo "roundtrip: no results file written (--no-run)"
   fi

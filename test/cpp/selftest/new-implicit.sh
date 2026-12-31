@@ -3,6 +3,7 @@
 # name's token), which the printer has no spelling for: the read threw "a literal: (lit __size_t 10)" (g++.old-deja's g++.law/cvt22.C).
 # Now the converter reads the size from the source text: not a number, so the allocated type is the text's and the form is `new A`.
 . "$(dirname "$0")/lib.bash"
+export REPR_CPP_JUDGE=clang   # clang's dumps are what this test is about; since CP243 (a) the round trip's own judge, which makes none, is the default
 "$root/bin/repr-cpp" cxxdump-build > "$t/build.log" 2>&1 || die "cxxdump-build"
 src=$root/test/cpp/selftest/new-implicit.cpp
 printf 'new-implicit.cpp\tc++23\t-std=c++23\t%s\t-std=c++23\n' "$src" > "$t/list.tsv"

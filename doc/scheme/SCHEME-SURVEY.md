@@ -1477,7 +1477,7 @@ Makefile targets (`si-aot-check`, `si-aot-check-record`, `si-srfi-aot`, `si-benc
   evaluator (`eval-core`). Racket's `eval.sps` (eval of `(environment '(rnrs))` and of a prefixed `only` set, and
   `eval` at expand time inside `let-syntax`) passes compiled, in 0.04 s.
 - **The runtime's half** (`go/arbace/scm/aot.ae`, `eval.ae`): `Single`, `SingleV`, `GlobalRef`, `RefChecked`, `NewEnv`,
-  `NewLoc`, `PrimProc`, `PrimValue`, `MissingPrim`, `ApplyPrim`, `ReadAOT`; the frame kind `kCode` with `KFn` and
+  `NewLoc`, `PrimProc`, `PlainPrim`, `PrimValue`, `MissingPrim`, `ApplyPrim`, `ReadAOT`; the frame kind `kCode` with `KFn` and
   `PushK` (`K` gains the field `A`); the speed pass: `Apply0`..`Apply4` (a closure whose one clause takes the
   arguments gets its environment and values in one allocation) and fast paths for `+ - < <= > >= =` on fixnums
   (overflow checked), `car cdr cons null? not pair? eq?`, each falling back to the primitive's own function for its

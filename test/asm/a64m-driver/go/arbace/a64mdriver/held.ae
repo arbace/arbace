@@ -1,0 +1,135 @@
+(in-ns 'go.arbace.a64mdriver) (go/file "held.go" :imports [
+    [bufio "bufio"]
+    [fmt "fmt"]
+    [io "io"]
+    [maps "maps"]
+    [os "os"]
+    [slices "slices"]
+    [strings "strings"]])
+
+
+;; What no comparison covers: the functions of an image that hold an instruction which rules the processor or orders the memory, found in its code, each with whether the run was in it.
+;; A function that holds one and was never entered isn't compared by any event of these.
+
+(go/method unlist "unlist takes a function out of the list, for the check's control (--unlist).\n" ^bool [^{:tag (* ruler)} r ^string name]
+  (range [i (.-list r)]
+    (when [h (addr (aget (.-list r) i))] (and (== (.-name h) name) (> (len (.-at h)) 0))
+      (set! (.-at h) nil)
+      (return true)))
+
+  false)
+
+
+(go/method was "was tells whether any word from lo to below hi was executed.\n" ^bool [^{:tag (* ruler)} r ^span s]
+  (^{:inst [(slice bool) bool]} slices/Contains (subslice (.-ran r) (>> (- (.-lo s) (.-lo (.-image r))) 2) (>> (- (+ (.-hi s) 3) (.-lo (.-image r))) 2)) true))
+
+
+(go/method names "names are the instructions that a function holds, each once, and * behind one that was executed.\n" ^string [^{:tag (* ruler)} r ^held h]
+  (let [n (lit (map string bool))]
+    (range [_ a (.-at h)]
+      (when (.was r (lit span a (+ a 4)))
+        (aset n (.Name (.of r a)) true))
+
+      (when [(values _ ok) (aget n (.Name (.of r a)))] (not ok)
+        (aset n (.Name (.of r a)) false)))
+
+    (let [l (^{:inst [string]} slices/Sorted (^{:inst [(map string bool) string bool]} maps/Keys n))]
+      (range [i s l]
+        (when (aget n s)
+          (aset l i (+ s "*"))))
+
+      (strings/Join l ", "))))
+
+
+(go/method covered "covered tells on w how many functions hold such an instruction and in how many the run was, and names the first of the others; all of them, and the entered ones, go to all when it isn't nil.\nfalse when one was executed that is in none of the list, in code that the image's file has like that: then the list lacks some.\n" ^bool [^{:tag (* ruler)} r ^io/Writer w ^string file ^int first ^{:tag (* bufio/Writer)} all]
+  (let [(values holding entered of ranof) (values 0 0 0 0)
+      (values rule ruled) (values 0 0) ; those that hold more than what orders the memory
+      ^{:tag (slice string)} never (zero (slice string))]
+    (range [i (.-list r)]
+      (let [h (addr (aget (.-list r) i))
+          more false]
+        (when (== (len (.-at h)) 0)
+          (continue))
+
+        (set! (.-entered h) (.was r (.-span h)))
+        (inc! holding)
+        (range [_ a (.-at h)]
+          (inc! of)
+          (when (.was r (lit span a (+ a 4)))
+            (inc! ranof))
+
+          (set! more (or more (not (.Orders (.of r a))))))
+
+        (when more
+          (inc! rule))
+
+        (let [name (.-name h)
+            say "never entered"]
+          (when (== name "")
+            (set! name (fmt/Sprintf "no function's code, at %#x" (.-lo h))))
+
+          (if (.-entered h)
+            (do
+              (inc! entered)
+              (when more
+                (inc! ruled))
+
+              (set! say "entered"))
+            (if more
+              (set! never (append never (fmt/Sprintf "%s (%s)" name (.names r @h))))))
+
+          (when (!= all nil)
+            (fmt/Fprintf all "%s|%s|%s|%s\n" file name say (.names r @h))))))
+
+    (fmt/Fprintf w "%s: %d functions hold an instruction that rules the processor or orders the memory, %d in all; the run was in %d of them and executed %d of these instructions\n" file holding of entered ranof)
+    (fmt/Fprintf w "%s: %d of them hold one that rules the processor; not compared, for the run was never in them: %d\n" file rule (- rule ruled))
+    (range [i s never]
+      (when (>= i first)
+        (when (== all nil)
+          (fmt/Fprintf w "  and %d more (--ruling FILE: all)\n" (- (len never) i)))
+        (break))
+
+      (fmt/Fprintf w "  never entered: %s\n" s))
+
+    (let [(values lacks patched) (values (lit (slice string)) 0)]
+      (range [_ a (^{:inst [uint64]} slices/Sorted (^{:inst [(map uint64 a64i/Control) uint64 a64i/Control]} maps/Keys (.-patched r)))]
+        (let [q (aget (.-patched r) a)
+            is (.of r a)]
+          (when (or (!= (.-What is) (.-What q)) (!= (.-At is) (.-At q))) ; the image wrote it there itself
+            (inc! patched)
+            (continue))
+
+          (let [name ""]
+            (when [k (.function r a)] (>= k 0)
+              (set! name (.-name (aget (.-list r) k))))
+
+            (set! lacks (append lacks (fmt/Sprintf "%s at %#x in %s" (.Name q) a name))))))
+
+      (when (> patched 0)
+        (fmt/Fprintf w "%s: %d places where such an instruction was executed that the image itself had written there\n" file patched))
+
+      (when (> (len lacks) 0)
+        (fmt/Fprintf w "%s: the list of the functions that hold such an instruction lacks %d that were executed: %s\n" file (len lacks) (strings/Join (subslice lacks _ (min (len lacks) (max first 1))) "; "))
+        (return false)))
+
+    true))
+
+
+(go/func ruling "ruling tells of both runs what covered does; false when a list lacks some.\n" ^bool [^io/Writer w ^{:tag (array 2 (* ruler))} r ^{:tag (array 2 string)} files ^int first ^string to]
+  (let [^{:tag (* bufio/Writer)} all (zero (* bufio/Writer))
+      ok true]
+    (when (!= to "")
+      (let [(values f err) (os/Create to)]
+        (when (!= err nil)
+          (fail err))
+
+        (set! all (bufio/NewWriter f))
+        (defer ((fn []
+            (when [err (.Flush all)] (!= err nil)
+              (fail err)))))))
+
+    (range [k q r]
+      (when (!= q nil)
+        (set! ok (and (.covered q w (aget files k) first all) ok))))
+
+    ok))

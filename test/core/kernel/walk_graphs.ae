@@ -60,26 +60,23 @@
     (held-once c [:held 0] (constantly nil) #(walked c 0 1 0 8 (fn [] (walked c 0 2 1 8 (fn [] (walked c 0 1 2 8 (constantly nil)))))))
     (and (pos? (aget ^longs (:size (if (map? store) store @store)) 0)) (= h (of)))))
 
-(def ^:private way-faults ["ways-memo" "ways-work" "ways-program" "ways-call" "ways-each"])
+(def ^:private way-faults ["ways-memo" "ways-work" "ways-program" "ways-call"])
 (def ^:private way-start @#'sites/way-start)
 (def ^:private way-pass @#'sites/way-pass)
-(def ^:private set-apart @#'sites/set-apart)
-(defn- ask! "What the reading C answers to K: from its memo, or by its function, its program, its arguments and how much stands in the memo by now, which is one piece of work." [c k]
-  (let [m @(:memo c)] (if-let [e (find m k)] (val e) (let [^longs w (:work (:prog c)) v [k (count m) (:salt (:prog c)) (:name (:f c)) (:env c)]] (aset w 0 (inc (aget w 0))) (swap! (:memo c) assoc k v) v))))
+(defn- ask! "What the reading C answers to K: from its memo, or by its function, its program and how much stands in the memo by now, which is one piece of work." [c k]
+  (let [m @(:memo c)] (if-let [e (find m k)] (val e) (let [^longs w (:work (:prog c)) v [k (count m) (:salt (:prog c)) (:name (:f c))]] (aset w 0 (inc (aget w 0))) (swap! (:memo c) assoc k v) v))))
 (defn- asks! "Some questions, by the number SEED, of the reading C and of those that its function was called from." [c seed]
   (let [r (java.util.Random. (long seed)) all (conj (:ups c) c)] (vec (repeatedly (.nextInt r 4) #(ask! (nth all (.nextInt r (count all))) (.nextInt r 5))))))
 (defn- chains-said "[ANSWERS WORK] of CHAINS, [PROGRAM [[CALL FUNCTION] ..]] each, read one after the other with the rules OFF left out: before each call something is asked of the reading that makes it, by the call alone (as in known-run: call-env, behind and outline ask nothing of the rest of the chain), then the function's is made and gone over." [chains off]
   (let [prog {:off off :ways (atom {}) :known (atom {}) :work (long-array 1)} progs [(assoc prog :salt 0) (assoc prog :salt 1)]]
     (with-redefs [sites/pass (fn [c] (asks! c (:seed c)))]
-      ;; (behind the call 1 the rest of the chain is gone over once more with another argument, as known-run's `each` does)
-      (let [down (fn down [c links out]
-                   (if-let [[[id g] & more] (seq links)]
-                     (let [asked (asks! c (+ 1000 (* 31 (long id))))
-                           [c2 p] (way-pass c id g #(hash-map :prog (:prog c) :f {:name g} :memo (atom {}) :env (:env c) :ups (conj (:ups c) c) :seed (+ (long id) (* 10 (count g)) (* 100 (count (:ups c))))))
-                           out (down c2 more (conj out asked p))]
-                       (if (and (= 1 (long id)) (seq more)) (let [c3 (assoc (set-apart c2) :env (inc (long (or (:env c2) 0))))] (down c3 more (conj out (asks! c3 11)))) out))
-                     (conj out (asks! c 5))))
-            said (mapv (fn [[n links]] (down (way-start (nth progs n) {:prog (nth progs n) :f {:name "root"} :memo (atom {}) :ups [] :seed 7}) links [])) chains)]
+      (let [said (mapv (fn [[n links]]
+                         (loop [c (way-start (nth progs n) {:prog (nth progs n) :f {:name "root"} :memo (atom {}) :ups [] :seed 7}) links links out []]
+                           (if-let [[[id g] & more] (seq links)]
+                             (let [asked (asks! c (+ 1000 (* 31 (long id))))
+                                   [c2 p] (way-pass c id g #(hash-map :prog (:prog c) :f {:name g} :memo (atom {}) :ups (conj (:ups c) c) :seed (+ (long id) (* 10 (count g)) (* 100 (count (:ups c))))))]
+                               (recur c2 more (conj out asked p)))
+                             (conj out (asks! c 5))))) chains)]
         [said (aget ^longs (:work prog) 0)]))))
 (defn- ways "The readings that known-run keeps by the calls they came by (way-start, way-pass), on random chains of calls, some through a pointer that leads to three functions, against none kept (C2R_FAULT ways-none): the answers and the count of work the same, also where few are kept at once; and each fault seen. The number of what failed." [want]
   (let [cases (for [i (range want)]

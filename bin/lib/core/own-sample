@@ -1,0 +1,76 @@
+#!/bin/bash
+# The programs of a person's own files (bin/arbace; doc/core/OWN-FILES-SURVEY.md §7): each directory of test/core/own a program and the
+# file `expect`, hand-written: a line `$ bin/arbace ...` a command, run in the directory, then what it prints, stderr's lines after
+# "2> ", and its status. Each command runs twice, the second time from what the first kept, and both must be the expectation byte
+# for byte. NAME-wrong is NAME with one fault, whose words and status are its expectation; text, list, array, fail, through and pointer are what
+# a person tries next, right and wrong in one program; args (arguments, input, output into another program) and files (several C files with a
+# header, a Scheme library file, one .clj) what they type first. build is one executable from a program's files,
+# run without them, and one with a piece missing. Run without names, Ctrl-C too: while a program runs and while its files are
+# read, bin/arbace ends within 5 s with a status that says so (130) and leaves no process.
+# headers and second: a file the given ones read is edited between two runs, and the new one is run: a person's own headers (one a header
+# includes, one that was missing, one put where C's own was found before), a Python module, a Scheme library and a loaded file, an OCaml .mli.
+# Controls, each found: MUTANT=NAME a fault put into the tools (ARBACE_OWN_MUTANT), under which the program named must no longer be its
+# expectation; and an expectation with its first printed line changed, which the judge must refuse.
+# Usage: bin/core-kernel own-sample [NAME...]
+set -uo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+dir=$root/test/core/own
+work=$(mktemp -d "${TMPDIR:?}/own-sample.XXXXXX"); trap 'rm -rf "$work"' EXIT
+# edits NAME: NAME's expectation has other commands too, a person's edits between two runs: it runs once, in a copy of the directory
+edits() { grep '^\$ ' "$dir/$1/expect" | grep -v '^\$ bin/arbace ' > /dev/null; }
+# transcript NAME: the commands of NAME's expectation run, in the expectation's form
+transcript() {
+  local c st
+  local at=$dir/$1
+  ! edits "$1" || { at=$(mktemp -d "$work/$1.XXXXXX"); cp "$dir/$1"/* "$at/"; }
+  grep '^\$ ' "$dir/$1/expect" | while IFS= read -r c; do
+    printf '%s\n' "$c"
+    case $c in '$ bin/arbace '*) ;; *) (cd "$at" && eval "${c#\$ }") < /dev/null 2>&1; continue ;; esac
+    (cd "$at" && eval "\"\$root/bin/arbace\" ${c#\$ bin/arbace }") > "$work/out" 2> "$work/err" < /dev/null; st=$?
+    cat "$work/out"; grep -v '^arbace: making .* ready, once$\|^ARBACE_HOST_EXE: no digest of ' "$work/err" | sed 's/^/2> /'; echo "status $st"
+  done
+}
+bad=0
+row() { echo "own-sample: $1: $2"; [ "$2" = pass ] || bad=1; }
+names=("$@"); [ $# -gt 0 ] || for d in "$dir"/*/; do names+=("$(basename "$d")"); done
+for n in "${names[@]}"; do
+  [ -f "$dir/$n/expect" ] || { row "$n" "no expectation"; continue; }
+  r=pass
+  for i in first kept; do
+    [ $i = first ] || ! edits "$n" || break
+    transcript "$n" > "$work/$n.$i"
+    diff "$dir/$n/expect" "$work/$n.$i" > "$work/diff" || { r="FAIL ($i run)"; cat "$work/diff"; break; }
+  done
+  row "$n" "$r"
+done
+[ $# = 0 ] || exit $bad
+# interrupted WHAT PROGRAM READY: the program started as a terminal starts it, in a process group of its own, Ctrl-C's signal once READY holds
+interrupted() {
+  local p st t; mkdir -p "$work/int"; cp "$dir/args/price.c" "$work/int/"; : > "$work/out"
+  set -m; (cd "$work/int" && exec "$root/bin/arbace" run "$2" price.c) > "$work/out" 2> "$work/err" < /dev/null & p=$!; set +m
+  for t in $(seq 600); do eval "$3" && break; kill -0 $p 2>/dev/null || break; sleep 0.1; done
+  kill -INT -- -$p 2>/dev/null || { row "Ctrl-C $1" "FAIL: it had ended before"; wait $p; return; }
+  t=$SECONDS; wait $p; st=$?; t=$((SECONDS - t)); sleep 0.5
+  if [ $st != 130 ] || [ $t -gt 5 ]; then row "Ctrl-C $1" "FAIL: status $st after $t s"
+  elif pgrep -g $p > "$work/diff"; then row "Ctrl-C $1" "FAIL: left running: $(tr '\n' ' ' < "$work/diff")"
+  else row "Ctrl-C $1" pass; fi
+}
+# a CDPATH exported, whose directory has another file of the same name: the file named is the caller's
+mkdir -p "$work/here/sub" "$work/there/sub"; cp "$dir/single/scale".* "$work/here/sub/"; cp "$dir/single/scale".* "$work/there/sub/"; echo 'def f() -> int: return 1' > "$work/there/sub/scale.py"
+r=$(cd "$work/here" && CDPATH=$work/there "$root/bin/arbace" run sub/scale.c sub/scale.py 2>&1 < /dev/null)
+if [ "$r" = "$(printf '1 1 1\n1 1')" ]; then row CDPATH pass; else row CDPATH "FAIL: $(head -3 <<< "$r")"; fi
+mkdir -p "$work/int"; cp "$dir/args/count.py" "$work/int/runs.py"; { cat "$dir/args/count.py"; echo "# $$ $RANDOM $RANDOM"; } > "$work/int/reads.py"
+interrupted "while it runs" runs.py '[ -s "$work/out" ]'
+interrupted "while it reads" reads.py '[ "$t" -gt 15 ]'
+control() { # WHAT NAME: NAME's transcript in work/control must not be its expectation
+  if diff "$dir/$2/expect" "$work/control" > "$work/diff"; then row "control $1" "NOT FOUND in $2"; else row "control $1" pass; fi
+}
+# an array C changed not written back; a float C is given left a double; every argument the first one's value; every two types meeting; a wrong value let through as 0; a header edited and the old
+# program kept
+for m in "arguments a" "meet b-wrong" "checks a-wrong" "back array" "single single" "headers headers"; do
+  set -- $m
+  ARBACE_OWN_MUTANT=$1 transcript "$2" > "$work/control"; control "$1" "$2"
+done
+awk 'NR == 2 {$0 = $0 "x"} 1' "$dir/c/expect" > "$work/control"; control expectation c
+exit $bad

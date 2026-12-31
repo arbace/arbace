@@ -22,6 +22,7 @@ rule() { arbace_tool -p "$root/test" "$root/test/gate/load-inputs.ae" "$@" > "$w
 X=$root/test/gate/load-inputs-exceptions.edn
 
 git -C "$root" ls-files > "$w/tracked" || bad "git ls-files"
+[ -s "$w/tracked" ] || bad "git lists no tracked file: nothing is looked at"
 if rule "$root/test/gate/steps.edn" "$root" "$w/tracked" "$X" && [ ! -s "$w/out" ]; then ok "the checkout: what each step's entry points require lies in its inputs"
 else bad "loaded and not in the step's :inputs (STEP FILE, and what names it):"; sed 's/^/     /' "$w/out" "$w/err" | head -100; fi
 "$ARBACE_HOST_EXE" -e "(let [t (read-string (slurp \"$root/test/gate/steps.edn\")) ns (set (map :name (:steps t)))]

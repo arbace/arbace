@@ -446,6 +446,7 @@ bun_check() {
     esac
     bun_control "$cid" "$v" >> "$work/controls.tsv"
   done < "$controls"
+  controls_listed "jsi bun --check" "$controls" || return 1
   # bun:test's controls (JS10.2): their lines tab-separated, the rows' IDs holding spaces
   { grep -P '^_(control|check)/test-' "$controls" || true; } | while IFS=$'\t' read -r cid mode a b c d; do
     bun_tests_control "$cid" "$mode" "$a" "$b" "$c" "$d"

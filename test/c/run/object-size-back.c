@@ -3,9 +3,12 @@
    gcc 15.2 -O0's four answers (types 0 to 3); the unknown (-1 -1 0 0) is right too, since ci folds less than gcc does (`buf + 4 - 1`).
    gcc -O2 folds more, and answers 1 here. Checks itself; its mutant CI_WORDS_MUTANT=osback. An argument with a side effect
    is unknown and not evaluated (gcc's answers, ab9aa's a.c; the mutant oseffect), so those rows take the unknown alone. A string
-   literal plus a constant is followed (`"abc" + 1`, gcc 3 -1 3 0; c-words-roads-2-1224, abf570; the mutant osstr). */
+   literal plus a constant is followed (`"abc" + 1`, gcc 3 -1 3 0; c-words-roads-2-1224, abf570; the mutant osstr). chosen (small-check-1230): the pointer a conditional
+   gives, gcc -O0's four answers alone (E): the arm of a constant condition, either of two alike, and the unknown where the running program chooses, for which gcc
+   from -O1 on has the most of the two (types 0 and 1) and the least (2 and 3); the mutants osarm and osarms. */
 #include <stdio.h>
 #include <string.h>
+struct shelf { char lid[6]; char cup[10]; int n; } shelf;
 struct rec { char tag[4]; char body[12]; } r, rs[4];
 char buf[16];
 int a[4];
@@ -27,6 +30,18 @@ static void checked (void *d, const void *s, size_t n, size_t room)
   else memcpy (d, s, n);
 }
 #define copy(d, s, n) checked (d, s, n, __builtin_object_size (d, 0))
+#define E(p, w, x, y, z) (row++, one ((int) __builtin_object_size (p, 0), w, w), one ((int) __builtin_object_size (p, 1), x, x), \
+                          one ((int) __builtin_object_size (p, 2), y, y), one ((int) __builtin_dynamic_object_size (p, 3), z, z))
+static void chosen (int k)
+{
+  enum { YES = 1 }; char *held = buf;
+  E (k ? buf : buf + 4, -1, -1, 0, 0); E (k ? buf + 4 : buf, -1, -1, 0, 0); E (k ? shelf.lid : shelf.cup, -1, -1, 0, 0); E (k ? buf : 0, -1, -1, 0, 0);
+  E (1 ? buf : buf + 4, 16, 16, 16, 16); E (0 ? buf : buf + 4, 12, -1, 12, 0); E (sizeof (long) > 4 ? shelf.cup : shelf.lid, 14, 10, 14, 10);
+  E (YES ? shelf.lid : 0, 20, 6, 20, 6); E ((0 ? buf : shelf.cup) + 2, 12, -1, 12, 0); E (1 ? (0 ? buf : shelf.lid) : buf, 20, 6, 20, 6);
+  E (0 ?: buf, 16, 16, 16, 16); E ("on" ? buf : 0, 16, 16, 16, 16); E ('\0' ? buf : shelf.cup, 14, 10, 14, 10); E (.5 ? buf : shelf.cup, 16, 16, 16, 16);
+  E (k ? buf : buf, 16, 16, 16, 16); E (k ? shelf.cup : shelf.cup, 14, 10, 14, 10); E (1 ? held : buf, -1, -1, 0, 0); E (1 ? 0 : buf, -1, -1, 0, 0);
+  E (_Generic (k, int: shelf.cup, default: buf), 14, 10, 14, 10); E (__builtin_choose_expr (0, buf, shelf.lid), 20, 6, 20, 6);
+}
 int main (void)
 {
   O (buf - 1, -1, -1, 0, 0);
@@ -64,6 +79,7 @@ int main (void)
   UNKNOWN (n++ ? buf : buf + 4);
   UNKNOWN ((vol, buf));
   O (((void) 0, buf), 16, 16, 16, 16);
+  chosen (n);
   if (n || __builtin_object_size (1 + buf, 0) != 15) bad = 1;
   copy (LAST (rs), "0123456789abcde", 16);
   copy (END (buf) - 4, "end", 4);

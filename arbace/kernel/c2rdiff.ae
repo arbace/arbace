@@ -1,0 +1,212 @@
+(ns arbace.kernel.c2rdiff
+  "Random C programs through c2r (doc/core/SPEC.md §65; c2r-random-1231): arbace.kernel.nativediff's programs, printed as Rust by
+  arbace.kernel.c2r as a kernel's units are (object-unit, here in this process, under the options a kernel's units are read with), compiled by the pinned
+  rustc, what c2r leaves to its C shim by gcc, run on this processor and compared with gcc's own -O0 and -O2, which must agree first.
+
+  What becomes of a program: its lines are the same; or they differ (FAULT); or rustc or the link refuses our Rust, or c2r threw (BROKEN, a fault too);
+  or c2r refuses the whole unit by name (refused). A function c2r leaves in C (C2R_LEAVE, as the kernel's print has it) is counted by its reason.
+
+  Verbs (the tools' host; bin/lib/core/c2r-diff gives them their environment):
+    gen FROM COUNT ...            the programs' text
+    run DIR FROM COUNT PER THREADS ...    units of PER seeds, THREADS at once
+    plants DIR FROM COUNT THREADS NAME,... ...   how many seeds each fault of c2r's (C2R_FAULT) takes
+    reduce DIR SEED ...           the seed's program made smaller while the fault stays
+  ...: --config NAME, --without FAMILY,..., --plain (the shapes of native-diff alone), --broken-reference, --unguarded, --fault NAME"
+  (:require [arbace.c.target :as tgt]
+            [arbace.kernel.c2r :as c2r]
+            [arbace.kernel.nativediff :as nd]
+            [arbace.repr.c.host :as host]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:private means
+  "The options that say what a kernel's C means, told to gcc and to c2r (kernel-demo's READ_OPTS, but for the four gcc takes only one way here)."
+  ["-std=gnu11" "-funsigned-char" "-fms-extensions" "-fshort-wchar" "-fno-strict-overflow" "-fno-common" "-fstrict-flex-arrays=3" "-ftrivial-auto-var-init=zero"
+   "-fzero-init-padding-bits=all" "-fno-delete-null-pointer-checks" "-mno-sse" "-mno-mmx" "-mno-sse2" "-mno-3dnow" "-mno-avx" "-mno-sse4a" "-mno-80387" "-mno-fp-ret-in-387"])
+(def ^:private gcc-only ["-fno-strict-aliasing" "-fno-allow-store-data-races" "-mno-red-zone" "-mpreferred-stack-boundary=3"])
+(def configs
+  "The ways a unit is printed and compiled, one after the other: [NAME C2R'S OPTIONS RUSTC'S LEVEL]."
+  [["kernel" ["-O2" "-fcf-protection=branch" "-fzero-call-used-regs=used-gpr"] "2"]
+   ["size" [] "s"]
+   ;; every other function gcc's (-O2), all of them extern: calls in both directions
+   ["mixed" ["-O2"] "2"]])
+
+(def ^:private never
+  "The families of nativediff's shapes that no judge here can take, under --plain too: arm64's asm statements and named registers; floating members (a kernel's units
+  have no floating registers); a call of what is defined nowhere, or an error where it is left, in a way never taken (gcc -O0 keeps it, and the C doesn't link or compile); a
+  label's address told to an asm statement."
+  #{:asm :float :nowhere :label})
+(defn- setting [more]
+  (loop [[w x & r :as ws] more m {:without never :more true :touch 40}]
+    (cond (nil? w) m
+          (= "--config" w) (if (some #(= x (first %)) configs) (recur r (assoc m :config x)) (throw (ex-info (str "no config " x) {})))
+          (= "--without" w) (recur r (update m :without into (map keyword (str/split x #","))))
+          (= "--fault" w) (recur r (assoc m :fault x))
+          (= "--touch" w) (recur r (assoc m :touch (parse-long x)))
+          (= "--plain" w) (recur (rest ws) (assoc m :more false))
+          (= "--unguarded" w) (recur (rest ws) (assoc m :unguarded true))
+          (= "--broken-reference" w) (recur (rest ws) (assoc m :broken true))
+          (= "--sane" w) (recur (rest ws) (assoc m :sane true))
+          :else (throw (ex-info (str "c2r-diff: no option " w) {})))))
+(defn- program [seed opts] (nd/program seed (:without opts) (:more opts)))
+
+(defn- env ^String [n] (or (System/getenv n) (throw (ex-info (str "c2r-diff: " n " is not set") {}))))
+(defn- unquiet "What is worth saying of a tool's output." [^String out] (let [l (or (first (filter #(re-find #"error|undefined|multiple" %) (str/split-lines out))) out)] (if (< (count l) 400) l (str (subs l 0 90) " .. " (subs l (- (count l) 300))))))
+(defn- threw [^Throwable e] (str (.getName (class e)) ": " (.getMessage e)))
+
+(def ^:private the-host (delay (host/target-host (env "root"))))
+(def ^:private fault-vars [#'c2r/fault #'arbace.kernel.c2r.asm/fault #'arbace.kernel.c2r.operand/fault #'arbace.kernel.c2r.plain/fault #'arbace.kernel.c2r.refs/fault])
+(defn- fault! "c2r's C2R_FAULT from here on, for every thread." [nm] (doseq [v fault-vars] (alter-var-root v (constantly nm))))
+
+(defn- raise!
+  "FILE printed as DIR/ID.rs: {:row objects' row}, or {:broken WHY} where c2r threw, or {:refused WHY}."
+  [dir id file opts]
+  (let [said (java.io.StringWriter.)
+        row (try (binding [tgt/*target* (tgt/named nil) *out* said] (c2r/object-unit @the-host (env "root") dir id file (into (conj means "-ffreestanding") opts)))
+                 (catch Throwable e [(if (some (or (ex-data e) {}) [:ci/refused :c2r/machine :c2r/accepted]) "refused" "error") (threw e)]))]
+    (case (first row)
+      "ok" (if (= "same" (nth row 10)) {:row row} {:broken (str "the Rust read back: " (nth row 10))})
+      "error" {:broken (str "c2r threw: " (peek row))}
+      {:refused (str (first row) " " (peek (vec row)))})))
+(defn- left-of "The functions and statements of the unit that stay in C: [[KIND NAME WHY] ..]." [dir id]
+  (let [f (java.io.File. (str dir "/" id ".left.tsv"))] (when (.isFile f) (mapv #(str/split % #"\t") (remove str/blank? (str/split-lines (slurp f)))))))
+
+(defn- build!
+  "The Rust and the shim of the unit ID as objects: {:objs [...]} or {:broken WHY}."
+  [dir id level]
+  (let [rs (str dir "/" id ".rs.o") sh (java.io.File. (str dir "/" id ".shim.c")) so (str dir "/" id ".shim.o")
+        [st out] (apply nd/sh "env" "RUSTC_BOOTSTRAP=1" "timeout" "300" (env "ARBACE_RUSTC")
+                        (concat (str/split (env "C2R_RUSTC_OPTIONS") #" ") ["--edition" "2024" "--crate-name" (str/replace id "-" "_") "--crate-type" "lib" "--emit" (str "obj=" rs) "--target" "x86_64-alpine-linux-musl" "-Awarnings"
+                                                                            "-C" "panic=abort" "-C" "codegen-units=1" "-C" (str "opt-level=" level) "-D" "unsafe_op_in_unsafe_fn" (str dir "/" id ".rs")]))]
+    (cond (not (zero? (long st))) {:broken (str "rustc: " (unquiet out))}
+          (not (.isFile sh)) {:objs [rs]}
+          :else (let [[st out] (apply nd/sh (nd/host-cc) (concat ["-w" "-Wno-psabi"] means gcc-only ["-O2" "-c" (str sh) "-o" so]))]
+                  (if (zero? (long st)) {:objs [rs so]} {:broken (str "gcc of the shim: " (unquiet out))})))))
+
+(defn judge
+  "The unit of the programs PROGS in DIR under the config [_ OPTIONS LEVEL]: {:unfit {SEED LINES} :rows [[SEED GCC'S OURS] ..] :fns N :left [..]}, with :refused or :broken and no rows where there is no Rust to run."
+  [dir id progs [cname opts level] {:keys [broken sane unguarded]}]
+  (let [seeds (mapv :sfx progs) f (str dir "/" id ".c") t (str dir "/" id ".tab.c") mixed (= "mixed" cname)
+        must (fn [& argv] (let [[st out] (apply nd/sh argv)] (when-not (zero? (long st)) (throw (ex-info (str (first argv) ": " (unquiet out)) {:gcc true})))))
+        exe (fn [nm objs] (let [e (str dir "/" id "." nm ".exe")] [(apply nd/sh (nd/host-cc) "-no-pie" (env "C2R_DIFF_DRIVER") t (concat ["-o" e "-Wl,--gc-sections"] objs)) e]))
+        ;; (what gcc makes of it with overflow trapped at -O1, too, with --sane: undefined behaviour the lines alone don't show; asked for a trap alone: the checks
+        ;; keep gcc from folds, so that a call stands before or after a read otherwise, which C leaves open)
+        refs (cond-> [["O0" "-O0"] ["O2" "-O2"]] sane (into [["O3" "-O3"] ["ub" "-O1" "-fsanitize=undefined" "-fsanitize=bounds-strict" "-fsanitize-trap=all" "-fno-sanitize=alignment"]]))
+        text (fn [half] (binding [nd/*half* half nd/*bare* (boolean unguarded)] (nd/unit-text progs)))]
+    (spit f (text nil)) (spit t (nd/table-text seeds))
+    (let [made (vec (for [[nm & os] refs] (let [o (str dir "/" id "." nm ".o")]
+                                            (apply must (nd/host-cc) (concat ["-w" "-Wno-psabi"] means gcc-only (when broken ["-DBROKEN_REFERENCE"]) os ["-c" f "-o" o]))
+                                            (let [[[st out] e] (exe nm [o])] (when-not (zero? (long st)) (throw (ex-info (str "the C doesn't link: " (unquiet out)) {:gcc true}))) (nd/lines-of e (count seeds))))))
+          base (first made)
+          unfit (into {} (for [s seeds :let [ls (map #(get % (str s)) made)] :when (or (some nil? ls) (some #(re-find #"^status" (str %)) ls) (not (apply = (if sane (butlast ls) ls))))] [s (vec ls)]))]
+      (if (or sane (= (count unfit) (count seeds))) {:unfit unfit :rows [] :fns 0}
+          (let [g (if mixed (str dir "/" id ".ours.c") f) theirs (str dir "/" id ".theirs.o")
+                _ (when mixed (spit g (text :ours)) (spit (str dir "/" id ".theirs.c") (text :theirs))
+                    (apply must (nd/host-cc) (concat ["-w" "-Wno-psabi"] means gcc-only ["-O2" "-c" (str dir "/" id ".theirs.c") "-o" theirs])))
+                r (raise! dir id g opts) b (when (:row r) (build! dir id level))]
+            (if-let [no (or (:refused r) (:broken r) (:broken b))]
+              {:unfit unfit (if (:refused r) :refused :broken) no}
+              (let [[[st out] e] (exe "our" (concat (:objs b) (when mixed [theirs]) (str/split (env "C2R_DIFF_LINK") #" ")))]
+                (if-not (zero? (long st)) {:unfit unfit :broken (str "link: " (unquiet out))}
+                        (let [got (nd/lines-of e (count seeds))]
+                          {:unfit unfit :fns (parse-long (str (nth (:row r) 1))) :left (left-of dir id)
+                           :rows (vec (for [s seeds :let [x (get base (str s)) y (get got (str s))] :when (and (not (unfit s)) (not= x y))] [s x (or y "no line")]))})))))))))
+
+(defn- in-threads "F of each of XS, N at once." [n xs f]
+  (let [q (java.util.concurrent.ConcurrentLinkedQueue. ^java.util.Collection (vec (map-indexed vector xs))) go (fn [] (loop [] (when-let [[i x] (.poll q)] (f i x) (recur))))]
+    (run! deref (doall (for [_ (range (long n))] (future (go)))))))
+(defn- reason "A refusal's words without the program's own names and numbers, for counting." [^String w]
+  (let [w (-> w (str/replace #"\b[a-zA-Z]+\d+(_\d+)?[a-z]?\b" "NAME") (str/replace #"\b\d+\b" "N") (str/replace #"\(.*" ""))] (subs w 0 (min 110 (count w)))))
+(def ^:private lock (Object.))
+(defn- say [& xs] (locking lock (println (apply str xs)) (flush)))
+
+(defn- run-units
+  "The seeds FROM.. in units of PER, judged; how many faults, and at the end the sums."
+  [^String dir from n per threads opts]
+  (.mkdirs (java.io.File. dir))
+  (when (:fault opts) (fault! (:fault opts)))
+  (let [sum (atom {}) why (atom {}) add (fn [k v] (swap! sum update k (fnil + 0) v))]
+    (in-threads threads (partition-all per (range from (+ (long from) (long n))))
+      (fn [i seeds]
+        (let [c (if-let [c (:config opts)] (first (filter #(= c (first %)) configs)) (nth configs (mod (quot (long (first seeds)) (long per)) (count configs))))
+              one (fn one [id progs]
+                    (let [ss (mapv :sfx progs) r (try (judge dir id progs c opts) (catch Throwable e {:broken (str (if (:gcc (ex-data e)) "gcc refuses the C: " "the harness threw: ") (threw e))}))]
+                      (cond
+                        ;; (a refusal, or Rust that rustc refuses, is one program's: the unit's halves again, until it stands alone)
+                        (and (or (:refused r) (:broken r)) (< 1 (count progs))) (let [k (quot (count progs) 2)] (nd/clean! dir id) (one (str id "a") (subvec progs 0 k)) (one (str id "b") (subvec progs k)))
+                        :else
+                        (do (doseq [[s ls] (sort (:unfit r))] (say "   unfit " s ": gcc's own differ: " (str/join " | " ls))) (add :unfit (count (:unfit r)))
+                            (doseq [[s a b] (:rows r)] (say "   FAULT " s " (" (first c) "): gcc " a ", ours " b)) (add :fault (count (:rows r)))
+                            (when (:refused r) (say "   refused " (first ss) " (" (first c) "): " (:refused r)) (add :refused 1) (swap! why update (reason (:refused r)) (fnil inc 0)))
+                            (when (:broken r) (say "   BROKEN " (first ss) " (" (first c) "): " (:broken r)) (add :broken 1))
+                            (when-not (or (:refused r) (:broken r)) (add :same (- (count ss) (count (:unfit r)) (count (:rows r)))) (add :fns (:fns r)) (add :left (count (filter #(= "function" (first %)) (:left r))))
+                                      (doseq [[k _ w] (:left r)] (swap! why update (str k ": " (reason (str w))) (fnil inc 0))))
+                            (when (and (empty? (:rows r)) (not (:broken r)) (empty? (:unfit r))) (nd/clean! dir id))))))]
+          (one (str "u" (first seeds)) (mapv #(program % opts) seeds)))))
+    (doseq [[w k] (sort-by (fn [[w k]] [(- (long k)) w]) @why)] (say "   left in C or refused, " k ": " w))
+    (let [{:keys [same fault broken refused unfit fns left] :or {same 0 fault 0 broken 0 refused 0 unfit 0 fns 0 left 0}} @sum]
+      (say "== c2r-diff: seeds " from "-" (+ (long from) (long n) -1) ": " (+ (long same) (long fault)) " programs run and compared, " same " the same, " fault " DIFFERENT; " broken " BROKEN, " refused " refused by name, " unfit " unfit; " fns " functions, " left " of them left in C")
+      (cond (:sane opts) unfit (zero? (+ (long same) (long fault))) 1 :else (+ (long fault) (long broken) (long unfit))))))
+
+(defn- slurped [f] (let [f (java.io.File. ^String f)] (when (.isFile f) (slurp f))))
+(defn- plants
+  "Each fault of NAMES, the seeds FROM.. until one shows it, or until TOUCH (40) programs that it changes the Rust of have shown nothing: a line a fault. A program is raised as
+  it is once, and compiled and run only where the fault changes its Rust; one that shows the fault must be the same without it."
+  [^String dir from n threads names opts]
+  (let [c (or (first (filter #(= (:config opts) (first %)) configs)) (first configs)) n (long n) from (long from) enough (long (:touch opts)) half (= "mixed" (first c))
+        clean (str dir "/clean") bad (str dir "/bad") _ (doseq [d [clean bad]] (.mkdirs (java.io.File. ^String d)))
+        text (fn [d s] (str (slurped (str d "/m" s ".rs")) (slurped (str d "/m" s ".shim.c"))))
+        raised (fn [d s] (let [id (str "m" s) f (str d "/" id ".c")]
+                           (spit f (binding [nd/*half* (when half :ours)] (nd/unit-text [(program s opts)])))
+                           (let [r (try (raise! d id f (second c)) (catch Throwable e {:broken (threw e)}))] (assoc r :text (hash (text d s)) :size (count (text d s))))))
+        judged (fn [d s] (try (judge d (str "m" s) [(program s opts)] c opts) (catch Throwable e {:broken (threw e)})))
+        good (atom {}) sound (atom {}) piece (* 4 (long threads))
+        ;; (the fault is one var for every thread: what is raised without it is raised before the fault's turn, a piece of seeds at a time)
+        clean! (fn [seeds] (fault! nil) (in-threads threads (remove @good seeds) (fn [_ s] (let [r (raised clean s)] (swap! good assoc s (if (:row r) [(:text r) (:size r)] :none)) (nd/clean! clean (str "m" s))))))
+        sound? (fn [s] (when-not (contains? @sound s) (fault! nil) (let [r (judged clean s)] (swap! sound assoc s (and (empty? (:rows r)) (empty? (:unfit r)) (not (:broken r)) (not (:refused r)))) (nd/clean! clean (str "m" s)))) (@sound s))
+        missed
+        (reduce
+          (fn [missed nm]
+            (loop [at from touched 0 refused 0 used 0]
+              (let [seeds (vec (range at (min (+ from n) (+ at piece))))]
+                (if (or (empty? seeds) (>= touched enough))
+                  (do (say "   FAIL " nm ": shown by none of " used " programs; it changed the Rust of " touched ", refused " refused) (inc (long missed)))
+                  (let [_ (clean! seeds) _ (fault! nm) seen (atom []) t (atom 0) no (atom 0)]
+                    (in-threads threads (remove #(= :none (@good %)) seeds)
+                      (fn [_ s]
+                        (let [r (raised bad s)]
+                          (cond (:refused r) (swap! no inc)
+                                (and (:row r) (= [(:text r) (:size r)] (@good s))) nil
+                                :else (let [r (judged bad s)]
+                                        (swap! t inc)
+                                        (when-let [w (or (:broken r) (when-let [x (first (:rows r))] (str "gcc " (second x) ", ours " (nth x 2))))] (swap! seen conj [s w])))))
+                        (nd/clean! bad (str "m" s))))
+                    (if-let [[s w] (first (filter (fn [[s _]] (sound? s)) (sort @seen)))]
+                      (do (say "   ok   " nm ": shown by seed " s ", the Rust of " (+ touched (long @t)) " changed: " w) missed)
+                      (recur (+ at piece) (+ touched (long @t)) (+ refused (long @no)) (+ used (count seeds)))))))))
+          0 names)]
+    (fault! nil)
+    (say "== c2r-diff --plants: " (- (count names) (long missed)) " of " (count names) " faults shown")
+    missed))
+
+(defn- reduce-seed! [^String dir seed opts]
+  (.mkdirs (java.io.File. dir))
+  (when (:fault opts) (fault! (:fault opts)))
+  (let [c (or (first (filter #(= (:config opts) (first %)) configs)) (first configs)) tried (atom 0) id (str "r" seed)
+        look (fn [prog] (swap! tried inc) (try (judge dir id [prog] c opts) (catch Throwable e nil)))
+        kind (fn [r] (cond (or (nil? r) (seq (:unfit r))) nil (seq (:rows r)) :differs (:broken r) [:broken (reason (:broken r))] (:refused r) [:refused (reason (:refused r))]))
+        first-kind (kind (look (program seed opts)))
+        save (fn [prog] (spit (str dir "/" seed ".c") (nd/unit-text [prog])) (spit (str dir "/" seed ".tree") (pr-str prog)))]
+    (if-not first-kind (do (say "c2r-diff: seed " seed " shows no fault") 1)
+            (let [p (nd/smaller (program seed opts) #(= first-kind (kind (look %))) (fn [p] (save p) (say "   " (count (str/split-lines (nd/text p))) " lines, " @tried " tried")))]
+              (save p) (say "seed " seed ": " (count (str/split-lines (nd/text p))) " lines after " @tried " programs: " (pr-str first-kind)) 0))))
+
+(defn -main [& args]
+  (let [[verb a b c d e & more] args _ (tgt/strict!)
+        st (case verb
+             "gen" (let [from (parse-long a) opts (setting (remove nil? (list* c d e more)))] (print (nd/unit-text (map #(program % opts) (range from (+ from (parse-long b)))))) (flush) 0)
+             "run" (run-units a (parse-long b) (parse-long c) (parse-long d) (parse-long e) (setting more))
+             "plants" (plants a (parse-long b) (parse-long c) (parse-long d) (str/split e #",") (setting more))
+             "reduce" (reduce-seed! a (parse-long b) (setting (remove nil? (list* c d e more)))))]
+    (flush) (shutdown-agents) (System/exit (min 1 (long st)))))

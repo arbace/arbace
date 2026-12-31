@@ -1,7 +1,8 @@
 /* A macro's call kept as text whose arguments cross a line's end (c-pp-dg-1224): the :lines print joined the words at the end, `unsigned`
    and `int` one name; a splice with blanks after its backslash; and macros' names of
    other characters (`é` printed as two, a universal character name did not print); and #embed in a
-   case's expression, whose line was printed again after the colon. Read and printed by test/c/float-huge-read.bash. */
+   case's expression, whose line was printed again after the colon; and an index of an initializer that a macro
+   made, printed as its number (userland-1230). Read and printed by test/c/float-huge-read.bash. */
 #include <stdarg.h>
 #define ID(x) x
 #define DO(x) x
@@ -38,3 +39,8 @@ int g(int x) {
   : return 2; }
   return 0;
 }
+#define FIRST 0
+#define THIRD (1 + 1)
+const char *const names[] = { [FIRST] = "a", [THIRD] = "c", [3] = "d", [THIRD + 3] = "f" };
+int grid[3][3] = { [FIRST][THIRD] = 7, [1][FIRST] = 8, [FIRST ... 1][1] = 9 };
+struct s { int v[4]; } s = { .v[THIRD] = 5 };

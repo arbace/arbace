@@ -270,17 +270,17 @@
           (tag (symbol (nm/field-name (capture-field-name n b))) (gt pkg (:type b))))))))
 
 (defn synthetic-fields
-  "javac's synthetic fields of an inner, local or anonymous class n as reflection lists them, FINAL|SYNTHETIC, in
-  javac's order (Lower prepends the captured locals' then the outer instance's): this$N, then val$x (extra-fields'
-  Go fields; java-tail-1125, jdk26u's DontOptimizeOuterThis)."
+  "javac's synthetic fields of an inner, local or anonymous class n as reflection lists them, FINAL|SYNTHETIC, after the
+  class's own and in java 26's order (java-probes-1230: getDeclaredFields run on java 26): val$x, then this$N
+  (extra-fields' Go fields; java-tail-1125, jdk26u's DontOptimizeOuterThis)."
   [n]
   (let [d (a/decl n)]
     (concat
-      (when (and (:outer-instance? d) (m/in-world? (:outer d)))
-        [{:name (m/this0-name n) :desc (str "L" (:outer d) ";") :flags 0x1010}])
       (when (#{:local :anon} (:nesting d))
         (for [b (:captures @(:state d)) :when (m/desc-in-world? (:type b))]
-          {:name (capture-field-name n b) :desc (:type b) :flags 0x1010})))))
+          {:name (capture-field-name n b) :desc (:type b) :flags 0x1010}))
+      (when (and (:outer-instance? d) (m/in-world? (:outer d)))
+        [{:name (m/this0-name n) :desc (str "L" (:outer d) ";") :flags 0x1010}]))))
 
 (defn iface-method-elem
   "The element of method mm of class or interface owner (mm's :owner, else owner) in a Go
@@ -459,7 +459,7 @@
                              (do
                                (doseq [p (:prologue ab)] (c/stmt! p))
                                (if-let [call (:call ab)]
-                                 ((ctor-call-translator pkg n info) call)
+                                 (c/on-line call #((ctor-call-translator pkg n info) call))
                                  ((ctor-call-translator pkg n info) {:op :ctor-call :kind :super :class (:super d)
                                                                      :ctor {:desc "()V"} :args []}))
                                (when calls-super
@@ -1121,8 +1121,30 @@ member returning AnnotationObj.Member in n's Go types; C_AnnNew, the new object 
                                     :else (list (list 'inst (m/jrt-sym pkg "As") (m/go-type pkg r)) v)))))
         [(list 'go/func (symbol (str g "_AnnNew")) (with-meta [] {:tag 'any}) (list 'addr (list 'lit ty)))]))))
 
+(defn- serial-site-forms
+  "Class n's serializable lambdas' sites (c/serial-lambda-val's functions, forms), and C_serialSites, which initializes n
+  and registers them all, handed to jrt when the program starts: a stream read before a site ran finds it, as the JVM's
+  $deserializeLambda$ does, which its class has from its loading (JCS242 (a))."
+  [pkg n forms]
+  (when (seq forms)
+    (let [all (symbol (str (m/go-name n) "_serialSites"))]
+      (concat forms
+              [(list* 'go/func all []
+                      (concat (when-not (m/trivial-init? n) [(list (symbol (str (m/go-name n) "_Init")))])
+                              (map #(list (second %)) forms)))
+               (list 'go/func 'init [] (list (m/jrt-sym pkg "RegisterSerialSites") (str/replace n "/" ".") all))]))))
+
+(declare class-forms*)
+
 (defn class-forms
   "All Go forms of translated class n (in package pkg), in order."
+  [n]
+  (binding [c/*serial-sites* (atom [])]
+    (let [forms (class-forms* n)]
+      (into forms (serial-site-forms (m/pkg n) n @c/*serial-sites*)))))
+
+(defn- class-forms*
+  "class-forms' but the serializable lambdas' sites."
   [n]
   (let [pkg (m/pkg n)
         g (m/go-name n)

@@ -256,6 +256,15 @@
         named ['arbace.asm.obj 'named-number (fn [_ _ _] nil) "a number asked for by its name"] own ['arbace.asm.obj 'own-name? (fn [s] (:temp @s)) "a name of .L that nothing defines"]
         cases [["names" named] ["names" own] ["names32" named] ["names32" own] ["fields" named] ["fields" ['arbace.asm.amd64.obj 'of-later? (fn [_ _] false) "a call before its name's number"]]
                ["arguments" ['arbace.asm.obj 'scrubbed (fn [t] t) "a call's blanks as gas's reader leaves them"]] ["filled" ['arbace.asm.obj 'fill-entries! (fn [_ _] nil) "a merged section's last entry filled"]]
+               ;; (asm-cures-1230)
+               ["defined" ['arbace.asm.obj 'known-name? (fn [m] (boolean (or (:chunk m) (:var m) (some? (:section-sym m))))) "a common symbol and a register's name to .ifdef"]]
+               ["defined" ['arbace.asm.obj 'turn-of (fn [_] 0) "an .irp's copies counted"]]
+               ["defined" ['arbace.asm.obj 'names-itself? nil? "a group's section by its name"]]
+               ["group-of-section" ['arbace.asm.obj 'group-key (fn [_ g] g) "a group by the name of a section before it"]]
+               ["group-of-section" ['arbace.asm.obj 'keep-group-names! (fn [_] nil) "a group's section kept in the table"]]
+               ["defined" ['arbace.asm.objcopy 'groups-last identity "the groups' name behind the others"]]
+               ["unique" ['arbace.asm.obj 'stays-local? (fn [ctx s] (= elf/STB_LOCAL (o/binding-of ctx s))) "a unique symbol the object's own"]]
+               ["short" ['arbace.asm.amd64.asm 'short-place? (fn [_ _ _] false) "an address of 32 bits without its sign"]]
                ["grow" ['arbace.asm.obj '*still-over-aligns* false "a jump over an alignment grows by where its target stood"]]
                ["code16gcc" ['arbace.asm.amd64.asm '*near-strings* false "a string instruction's 16-bit addresses"]]
                ["code16gcc" ['arbace.asm.amd64.obj '*sixteen* #{} "a jump through memory left at 16 bits"]]
@@ -266,9 +275,25 @@
     (println (str "repr-asm limits: names other objects may see, jumps over an alignment, 16-bit code: " (- (count cases) (count missed)) " of " (count cases) " left out caught"))
     (empty? missed)))
 
+(def ^:private otherwise
+  "Statements whose prefix GNU as takes otherwise than it says (it gives the operand of data16's two bytes, and leaves the others out), in 64-bit code and in 32-bit: refused by name."
+  (concat (for [t ["data16 push $0x7fff" "data16 push $f" "data16 call f" "data16 jmp f" "data16 je f" "data16 loop f" "addr32 call f" "addr32 jmp f" "addr32 jne f" "cs call f" "fs call f"]] [64 t])
+          [[64 "data16 jrcxz f"] [32 "data16 push $0x7fff"] [32 "data16 call f"] [32 "addr16 call f"] [32 "ds call f"] [32 "data16 jmp f"]]))
+(defn- check-prefixes
+  "Each of `otherwise` refused, and made with the rule left out; and the like that as takes as it stands made."
+  []
+  (let [end (fn [[mode t]] (let [r (xobj/assemble (asm/read-items (str t "\nf:\n") asm/amd64) (first (xobj/gas-options [(str "--" mode)])))] (cond (:bytes r) :made (= :prefix (:unsupported r)) :refused :else r)))
+        like (for [t ["data16 push $5" "data16 push %rax" "cs jmp f" "cs call *%rax" "data16 call *%rax" "addr32 jmp *%rax" "rex.w call f"]] [64 t])
+        ends (mapv end otherwise) without (with-redefs-fn {(ns-resolve 'arbace.asm.amd64.asm 'prefix-taken-otherwise) (fn [_ _] nil)} (fn [] (mapv end otherwise)))
+        bad (concat (for [[t e] (map vector otherwise ends) :when (not= :refused e)] (str t ": " (pr-str e))) (for [[t e] (map vector otherwise without) :when (not= :made e)] (str t " without the rule: " (pr-str e)))
+                    (for [t like :let [e (end t)] :when (not= :made e)] (str t ": " (pr-str e))))]
+    (doseq [b bad] (println (str "FAIL: limits gas: prefixes: " b)))
+    (println (str "repr-asm limits: prefixes GNU as takes otherwise: " (count (filter #{:refused} ends)) " of " (count otherwise) " refused by name, made with the rule left out"))
+    (empty? bad)))
+
 (defn check [root]
-  (let [j (check-joined) l (command-lines root) r (refusals root) a (check-dir root "gas" "GNU as's" "symbols") b (check-dir root "objtool" "objtool's" "static-call") c (check-refused root) d (check-rules root) o (check-answers root) n (names-rules root) g (check-regions root)]
-    (and g a b c d o r j l n)))
+  (let [px (check-prefixes) j (check-joined) l (command-lines root) r (refusals root) a (check-dir root "gas" "GNU as's" "symbols") b (check-dir root "objtool" "objtool's" "static-call") c (check-refused root) d (check-rules root) o (check-answers root) n (names-rules root) g (check-regions root)]
+    (and g a b c d o r j l n px)))
 
 (defn- run-as
   "The object the pinned as makes of the file, or nil when it refuses it (its words printed when `say?`)."

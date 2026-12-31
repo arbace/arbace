@@ -98,6 +98,8 @@
 
     ^{:line 98 :tag (func [^uint32 reg ^uint64 v ^bool write]) :doc "OnReg, when set, is told each system register moved\n"} OnReg
 
+    ^{:tag (func [^Control q]) :doc "OnControl, when set, is told each instruction at EL1 that rules the processor, before it is executed (control.go)\n"} OnControl
+
     ^{:line 100 :tag (array 65 uint64) :doc "Exceptions counts the exceptions taken by class (an interrupt's: 64)\n"} Exceptions
     ^{:line 101 :tag uint64} Interrupts
 
@@ -109,7 +111,15 @@
     ^{:tag uint64 :doc "Still is how many instructions a kernel may go on without asking the machine for anything before its time passes all the same (NewSys: 2^26)\n"} Still
 
     ^{:tag (slice (* Sys)) :doc "Peers are the board's processors, this one too; nil when it is the only one. Then none of what follows is ever set. They take turns, and the board gives\nthem: Away says that this one gives its turn away, and why (AwayWait and so on), Asleep that it waits for an interrupt (wfi)\n"} Peers
-    ^{:tag uint8} Away ^bool Asleep))
+    ^{:tag uint8} Away ^bool Asleep
+
+    ^{:tag (map string (* Debt)) :doc "Debts are what the kernel owed the processor, by kind (sys_owed.go): counted here, and when each line of code and each page of the tables was last asked for\n"} Debts
+    ^{:tag uint64} ics ^uint64 icAll ^{:tag (map (* byte) (* lineAges))} icLines
+    ^{:tag uint64} tlbis ^{:tag (map pageKey uint64)} tlbPages ^{:tag (map uint64 uint64)} tlbASIDs
+    ^{:tag (map pageKey leaf)} leaves
+    ^{:tag uint8} fresh
+
+    ^{:tag uint64 :doc "Fickle, when not 0, lets each so many-th store-exclusive fail; stores counts them\n"} Fickle ^uint64 stores))
 
 
 (go/const "Why a processor gives its turn away.\n"
@@ -144,7 +154,10 @@
     ^{:line 126 :tag uint32} w
     ^{:line 127 :tag uint8} k
     ^{:line 128 :tag Inst} in
-    ^{:line 129 :tag string} r))
+    ^{:line 129 :tag string} r
+    ^{:tag uint8} what ; of the instructions that rule the processor (controls), 0 for any other
+    ^{:tag uint32} which
+    ^{:tag uint64} at)) ; Sys.ics when it was decoded
 
 
 
@@ -295,6 +308,7 @@
     (set! (values (.-SPSR s) (.-ELR s)) (values (.pstate s) ret))
     (set! (values (.-SS s) (.-stepped s) (.-redo s)) (values false false 0))
     (set! (.-DAIF s) 960)
+    (set! (.-fresh s) 0)
     (when (and (.-hasPAN s) (== (bit-and (>> (.-SCTLR s) 23) 1) 0))
       (set! (.-PAN s) true))
 
@@ -492,7 +506,8 @@
   ^{:line 441} [^{:val 1} kFP] ; the same, when CPACR lets the floating-point unit be used
   ^{:line 442} [^{:val 2} kUnpriv] ; a load or store as a program's (ldtr, sttr)
   ^{:line 443} [^{:val 3} kSys] ; the supervisor's own (sysExec)
-  ^{:line 444} [^{:val 4} kBad]) ; none
+  ^{:line 444} [^{:val 4} kBad] ; none
+  [^{:val 5} kSync]) ; isb
 
 
 
@@ -516,10 +531,16 @@
             ^{:line 465} w (.Uint32 binary/LittleEndian (subslice (.-b f) o))
             ^{:line 466} e (aget (.-ents (.-cp f)) (>> o 2))]
           (when (or (== e nil) (!= (.-w e) w))
+            (when (!= e nil)
+              (.changed s (addr (aget (.-b f) 0)) pc o (.-at e)))
+
             (when (or (== e nil) (not injWord))
-              (set! e (addr (lit sysCached :w w)))
+              (set! e (addr (lit sysCached :w w :at (.-ics s))))
               (when [(set! (values (.-in e) (.-k e) (.-r e)) (decodeSys w pc))] (and (< (.-k e) kSys) (.beyond s w (addr (.-in e))))
                 (set! (values (.-k e) (.-r e)) (values kBad undef)))
+
+              (when (!= (.-k e) kBad)
+                (set! (values (.-what e) (.-which e)) (controls (addr (.-in e)) w)))
 
               (aset (.-ents (.-cp f)) (>> o 2) e)))
 
@@ -529,6 +550,9 @@
           (when (!= (.-Cover c) nil)
             (inc! (aget (.-Cover c) (.SysName (.-in e)))))
 
+          (when (and (!= (.-what e) 0) (!= (.-OnControl s) nil) (== (.-EL s) 1))
+            (.control s e))
+
           (switch (.-k e)
             (case [kPlain]
               (.exec c (addr (.-in e))))
@@ -537,6 +561,12 @@
                 (.sync s ecFP 31457280 pc)
                 (return StepOK))
 
+              (when (!= (bit-and (.-fresh s) freshFP) 0)
+                (.Owe s "the floating-point unit used before the isb after CPACR_EL1" "at %#x" pc))
+
+              (.exec c (addr (.-in e))))
+            (case [kSync]
+              (set! (.-fresh s) 0)
               (.exec c (addr (.-in e))))
             (case [kUnpriv]
               (if (== (.-EL s) 1) (do
@@ -599,6 +629,7 @@
 
       (return false))
 
+    (.translated s pc (addr w))
     (let [b (.Page (.-Board s) (bit-and-not (.-pa w) 4095))]
       (when (== b nil)
         (.Stop s (fmt/Sprintf "a jump to %#x, where physical %#x is no memory" pc (.-pa w)))
@@ -779,6 +810,9 @@
         (when (or (== k 1) (not (aget can 2)))
           (return nil 0 false)))
 
+      (.translated s addr (addr w))
+      (when (and (!= (bit-and (.-fresh s) freshTables) 0) (not (.-flat w)))
+        (.Owe s "memory reached before the isb after a register of the translation" "at %#x, to %#x" (.-PC (.-c s)) addr))
 
       (when [(set! b (.Page (.-Board s) (bit-and-not (.-pa w) 4095)))] (== b nil)
         (when (not (.Device (.-Board s) (.-pa w)))

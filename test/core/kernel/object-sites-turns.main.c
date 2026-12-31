@@ -2,6 +2,6 @@
 #include <stdio.h>
 int ask(void) { return 5; }
 struct job { int left; };
-int body(struct job *, int), third(struct job *, int), past_it(struct job *, int), after(struct job *, int), broken(struct job *, int);
+int body(struct job *, int), third(struct job *, int), past_it(struct job *, int), after(struct job *, int), broken(struct job *, int), ahead(struct job *, int);
 int local(int), first(int);
-int main(void) { struct job p = { 5 }; printf("%ld %ld %ld %ld %ld %ld %ld\n", (long)body(&p, 3), (long)third(&p, 3), (long)past_it(&p, 3), (long)after(&p, 3), (long)broken(&p, 3), (long)local(3), (long)first(3)); return 0; }
+int main(void) { struct job p = { 5 }; printf("%ld %ld %ld %ld %ld %ld %ld %ld\n", (long)body(&p, 3), (long)third(&p, 3), (long)past_it(&p, 3), (long)after(&p, 3), (long)broken(&p, 3), (long)local(3), (long)first(3), (long)ahead(&p, 3)); return 0; }

@@ -45,7 +45,7 @@ awk -F'\t' '$1 ~ /^\.tmp\// {p = $1; sub(/^\.tmp\//, "", p); sub(/\/.*/, "", p);
 while IFS= read -r k; do
   awk -v k="$k" 'BEGIN { st = 1 } { g = $0; gsub(/\./, "\\.", g); gsub(/\*/, ".*", g); if (k ~ ("^" g "$")) st = 0 } END { exit st }' "$T/globs" || echo "$k" >> "$T/missing"
 done < "$T/names"
-[ ! -s "$T/missing" ] && ok "every .tmp name bin/ writes ($(wc -l < "$T/names")) is a row's" || bad "names no row covers: $(tr '\n' ' ' < "$T/missing")"
+[ ! -s "$T/missing" ] && ok "every .tmp name bin/ writes ($(wc -l < "$T/names")) is a row's" || bad "names no row covers: $(tr '\n' ' ' < "$T/missing")(give each a row in test/gate/caches.edn; this check alone, in seconds: test/gate/caches-test.bash --coverage)"
 [ $fail = 0 ] && rm -rf "$T"
 exit $fail
 fi

@@ -2,7 +2,7 @@
   "CR4b's corpus judge and its in-process controls (doc/core/SPEC.md §14.7; queue task 669, slices 3 and 4), for
   bin/core-kernel cgo and cgo-controls (bin/lib/core/cgo, its header).
 
-  judge WORK REF CI-RECORD CGO-CLASSES CI-CLASSES ARCH CGO-RECORD [--record] [--subset] CORPUS...
+  judge WORK REF CI-RECORD CGO-CLASSES CI-CLASSES ARCH CGO-RECORD [--record | --keep] [--subset] CORPUS...
     WORK/rows.tsv (bin/lib/core/cgo's rows, one a program) judged a test at a time as ci's check judges a run
     (arbace.c.run/result against REF, c_run_ref's file: each case's own verdict where it has one, gcc's run for the rest),
     the Go executable's run in place of ci's. A test ci's record (CI-RECORD, test/c/check-linux-amd64.edn) does not pass
@@ -14,7 +14,7 @@
     none while a plain function holds a finding; short of Q9 (c) with every finding in machine functions, the package is the
     idiom gap cgo-vet-machine, printed with its evidence and counted, not failing); a row CGO-RECORD (test/core/kernel/cgo-results-ARCH.edn) passes that does not pass now; one of its rows absent
     (not --subset); a :run control of test/c/controls.edn whose subject ran that passes. --record writes CGO-RECORD (not
-    with --subset). Prints a line a corpus, the total, the FAIL lines.
+    with --subset); --keep, a whole run's: with no CGO-RECORD it fails, what --record would write kept in WORK. Prints a line a corpus, the total, the FAIL lines.
 
   controls ROOT OUT
     The controls' programs (slice 4, §10.4's style): test/core/kernel/c-sample.c translated (arbace.kernel.cgo) into OUT/base
@@ -131,7 +131,10 @@
 (defn- judge [[work reff cirecf cgoclf ciclf arch cgorecf & more]]
   (let [record (some #{"--record"} more)
         subset (some #{"--subset"} more)
-        corpora (remove #{"--record" "--subset" ""} more)
+        corpora (remove #{"--record" "--subset" "--keep" ""} more)
+        ;; a whole run with no record is held to none and fails: what --record would write is kept in WORK, the run not to be made again for it
+        kept (when (and (some #{"--keep"} more) (not record) (not subset) (not (.exists (java.io.File. ^String cgorecf))))
+               (str work "/" (.getName (java.io.File. ^String cgorecf))))
         _ (when (and record subset)
             (binding [*out* *err*] (println "cgo judge: --record records whole corpora, not a subset (--only, --sample)")) (System/exit 2))
         refs (into {} (map (juxt :id identity) (read-all-forms reff)))
@@ -186,8 +189,8 @@
       (when (seq improved) (println (count improved) "recorded non-passes now pass (re-record):" (pr-str (vec (take 10 improved)))))
       ;; (tokcast-1230: a failure no class explains, an exception's too, is no record; the run ends 1 by it)
       (when (and record (some #(and (= :fail (:result %)) (nil? (:class %))) rows)) (println "core.kernel cgo: not recorded: a failure of no class"))
-      (when (and record (not-any? #(and (= :fail (:result %)) (nil? (:class %))) rows))
-        (spit cgorecf
+      (when (and (or record kept) (not-any? #(and (= :fail (:result %)) (nil? (:class %))) rows))
+        (spit (or kept cgorecf)
               (str ";; CR4b over C's run corpora (doc/core/SPEC.md §14.7; bin/core-kernel cgo --record), on " arch ": each program's\n"
                    ";; package (cf2g's with its plain functions printed from the structured unit) built and run, judged as ci's check judges\n"
                    ";; a run; [ID RESULT CLASS COUNTS], the classes test/core/cgo-divergences.edn's (:ci-record: ci's own record does not\n"
@@ -199,12 +202,15 @@
                                          (pr-str (cond-> [id result (some-> class :id) (cond-> (counts+ m) vet-machine (assoc :idiom :cgo-vet-machine))]
                                                    ci-class (conj ci-class)))) (sort-by :id rows)))
                    "\n]}\n"))
-        (println "core.kernel cgo: recorded" cgorecf)))
+        (when record (println "core.kernel cgo: recorded" cgorecf)))
+      (when kept
+        (println (str "   FAIL core.kernel cgo: NO RECORD " cgorecf ": this run was held to none; "
+                      (if (not-any? #(and (= :fail (:result %)) (nil? (:class %))) rows) (str "what --record would write is kept in " kept) "nothing is kept: a failure of no class")))))
     (doseq [[id why] (take 60 fails)] (println (str "   FAIL " id "\t" why)))
     (when-let [f (not-empty (System/getenv "GATE_FAIL_LINES"))]
       (spit f (apply str (map (fn [[id why]] (str "FAIL " id "\t" why "\n")) fails)) :append true))
     (println (str "core.kernel cgo: " (count fails) " failing"))
-    (System/exit (if (seq fails) 1 0))))
+    (System/exit (if (or (seq fails) kept) 1 0))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the controls
@@ -314,5 +320,5 @@
   (case (first args)
     "judge" (judge (rest args))
     "controls" (controls (rest args))
-    (do (println "core.cgo: judge WORK REF CI-RECORD CGO-CLASSES CI-CLASSES ARCH CGO-RECORD [--record] [--subset] CORPUS... | controls ROOT OUT")
+    (do (println "core.cgo: judge WORK REF CI-RECORD CGO-CLASSES CI-CLASSES ARCH CGO-RECORD [--record | --keep] [--subset] CORPUS... | controls ROOT OUT")
         (System/exit 2))))

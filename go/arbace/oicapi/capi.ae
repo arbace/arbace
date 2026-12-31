@@ -276,18 +276,34 @@
 
 
 
-^{:go/end 290} (go/func RunMain "RunMain runs a C program of its own on ci (a test's helper program, OC201 (a), doc/ocaml/OCAML-SURVEY.md \"As built:\nOC199-OC201\"): the node program at path loaded as Load loads the stubs (musl initialized, the process's getpid, kill and\nraise the host's: a helper's kill of another process reaches it, which ci's own emulation, crt's, refuses), then its main\ncalled with argv and the environment; main's status, C's stdio flushed.\n" [^string path ^{:tag (slice string)} argv] :results [int error]
+(go/func RunMain "RunMain runs a C program of its own on ci (a test's helper program, OC201 (a), doc/ocaml/OCAML-SURVEY.md \"As built:\nOC199-OC201\"): the node program at path loaded as Load loads the stubs (musl initialized, the process's getpid, kill and\nraise the host's: a helper's kill of another process reaches it, which ci's own emulation, crt's, refuses), then its main\ncalled with argv and the environment, and libc's exit with main's status, as __libc_start_main does: the atexit functions run and\nstdio is flushed (__oi_c_exit, test/ocaml/capi/program.c). The status is the exit's, wherever the program makes it.\n" [^string path ^{:tag (slice string)} argv] :results [^int status ^error fault]
   (when [err (Load path argv)] (!= err nil)
     (return 0 err))
   (let [c the
-      ^{:line 283} f (aget (.-ByName (.-p c)) "main")]
+        f (aget (.-ByName (.-p c)) "main")
+        end (aget (.-ByName (.-p c)) "__oi_c_exit")]
     (when (or (== f nil) (== (.-Code f) nil))
       (return 0 (fmt/Errorf "%s: no main" path)))
-    (let [env (os/Environ)
-        (values envp _) (.stack c argv env)
-        ^{:line 288} av (- envp (conv uint64 (* 8 (+ (len argv) 1))))
-        ^{:line 289} r (.Call (.-p c) (.-Main (.-p c)) f (lit (slice ci/Arg) (lit ci/Arg :K \i :I (conv int64 (len argv))) (lit ci/Arg :K \i :I (conv int64 av)) (lit ci/Arg :K \i :I (conv int64 envp))))] (Flush)
-      (return (conv int (conv int32 (.-I r))) nil))))
+    (when (or (== end nil) (== (.-Code end) nil))
+      (return 0 (fmt/Errorf "%s: no __oi_c_exit: not linked as a program (test/ocaml/capi/cnodes.ae --program)" path)))
+    (defer ((fn []
+              (let [r (recover)]
+                (when (!= r nil)
+                  (type-switch [x r]
+                    (case [(* crt/Exit)]
+                      (set! (values status fault) (values (.-Code x) nil))
+                      (when (!= (.-Signal x) 0)
+                        (set! status (+ 128 (.-Signal x)))))
+                    (case [(* crt/Fault)]
+                      (set! (values status fault) (values 0 (fmt/Errorf "%s at %#x" (.-Msg x) (.-Addr x)))))
+                    (default
+                      (panic r))))))))
+    (let [(values envp _) (.stack c argv (os/Environ))
+          av (- envp (conv uint64 (* 8 (+ (len argv) 1))))
+          t (.-Main (.-p c))
+          r (.Call (.-p c) t f (lit (slice ci/Arg) (lit ci/Arg :K \i :I (conv int64 (len argv))) (lit ci/Arg :K \i :I (conv int64 av)) (lit ci/Arg :K \i :I (conv int64 envp))))]
+      (.Call (.-p c) t end (lit (slice ci/Arg) (lit ci/Arg :K \i :I (.-I r))))
+      (return 0 (fmt/Errorf "%s: its exit came back" path)))))
 
 
 ^{:go/end 294} (go/func OwnMain "OwnMain tells whether the loaded stubs have a main of their own (queue 539: a C program that embeds OCaml,\nembedded/cmcaml); test/ocaml/capi/main.c, linked when they have none, defines __oi_no_main.\n" ^bool []

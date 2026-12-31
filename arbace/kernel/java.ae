@@ -36,7 +36,7 @@
     first run, its method calling the closure;
   - Arbace's Clojure in a Java form's body (A10, §24.21): a Clojure var's value unit.global-get :dynamic, its call
     core.call-indirect of it, a Clojure constant core.const of its printed text (CR9b-50 (a)), a Clojure fn passed for a
-    functional interface interp's FiAdapter: obj.is, then the host's adaptFn for an IFn, else obj.cast (CR9b-49 (a)).
+    functional interface interp's :fi-adapter: obj.is, then Evaluator.fiAdapt for an IFn, else obj.cast (CR9b-49 (a)).
   A kind not lowered is refused by name (core-refused: KIND), a recorded class, never a skip (CR9b-13 (a)); a serializable
   lambda or method reference is an obj.new of its class (the class's fields the captured values, its body a region of the unit taking
   them: CR9b-24 (b), queue 738), so that it serializes."
@@ -1268,19 +1268,16 @@
 
 (defmethod lower* :fi-adapter [env an]
   ;; A10 (SPEC §24.21, CR9b-49 (a)): a Clojure fn passed for a functional interface (Compiler's FISupport adapter, the
-  ;; analyzer's :fi-adapter, made in a Clojure fn's body only), as interp's CF$FiAdapter runs it: an object of the
-  ;; interface as it is; an IFn adapted by the host's adaptFn (Rt/HOST's, Reflector.boxArg: the interface's adapter);
+  ;; analyzer's :fi-adapter, made in a Clojure fn's body only), as interp's does: an object of the
+  ;; interface as it is; an IFn adapted by Evaluator.fiAdapt, as interp and compiled code adapt it (java-probes-1230);
   ;; anything else cast (nil passes, another object ClassCastException through the host's checkCast)
   (let [c (desc-cname (:type an))
         v (lower env (:expr an))]
     (if! (emit! 'obj.is [v] :attrs {:class c})
          (fn [] v)
          (fn [] (if! (if (ctl? "fi-adapter") (false!) (emit! 'obj.is [v] :attrs {:class "arbace.lang.IFn"}))
-                     (fn [] (let [h (emit! 'obj.get [] :attrs {:member "arbace.lang.Compiler$CF$Rt/HOST"
-                                                               :desc "Larbace/lang/Compiler$CF$Host;" :static true})
-                                  k (emit! 'core.const [] :attrs {:class c})]
-                              (call! [h k v] "arbace.lang.Compiler$CF$Host/adaptFn"
-                                     "(Ljava/lang/Class;Ljava/lang/Object;)Ljava/lang/Object;" :virtual)))
+                     (fn [] (call! [(emit! 'core.const [] :attrs {:class c}) v] "arbace.lang.Compiler$Evaluator/fiAdapt"
+                                   "(Ljava/lang/Class;Ljava/lang/Object;)Ljava/lang/Object;" :static))
                      (fn [] (cast! v (:type an))))))))
 (defmethod lower* :assert [env an]
   ;; queue 718 (CR9b-25 (a)): javac's shape, the class's $assertionsDisabled read (obj.get :static), the test, an
@@ -1366,7 +1363,10 @@
         params (:params ab)
         pargs (vec (repeatedly (count params) fresh))
         env0 (base-env d [(:prologue ab) (:call ab) (:body ab) (:init @(:state d))])
-        inits (fn [env] (when (:calls-super ab) (doseq [x (:init @(:state d))] (lower env x))))
+        ;; back on the member's line, where the call before them has its own (:member-at)
+        inits (fn [env] (when (:calls-super ab)
+                          (let [[l p] (or (:member-at env) [*line* *place*])]
+                            (binding [*line* l *place* p] (doseq [x (:init @(:state d))] (lower env x))))))
         call-site
         (fn [env call]
           (cond
@@ -1411,7 +1411,12 @@
                     (if (:nested-call ab)
                       (lower env (:body ab))
                       (do (doseq [x (:prologue ab)] (lower env x))
-                          (call-site env (:call ab))
+                          ;; on its own line, as j2g has it (code.ae's on-line) and javac (java-reds-1230)
+                          (let [l (:line (:call ab))]
+                            (if (and *place* l)
+                              (let [env (assoc env :member-at [*line* *place*])]
+                                (binding [*line* l *place* [false (:call ab)]] (call-site env (:call ab))))
+                              (call-site env (:call ab))))
                           (when-let [b (:body ab)] (lower env b))))
                     (when (and (= :record (:kind d)) (or (:compact m) (= :record-canonical (:derived m))))
                       (doseq [[b c] (map vector params (:components d))]
@@ -1575,27 +1580,13 @@
       [(interp/desc->class n) nil]
       (if-let [k (interp/klass n)] [(.-cls k) k] [(interp/internal->class n) nil]))))
 
-;; the host's own lookup (Host.superHas), or nil on an executable older than it (stage 0 until the next seed)
-(def ^:private host-super-has
-  (delay (some #(when (= "superHas" (.getName ^java.lang.reflect.Method %)) %) (.getMethods Compiler$CF$Host))))
-
-(def ^:private super-probe
-  ;; on such an executable: superCall by key on a plain Object, which is no object of c's DynSub, so that nothing of c's runs:
-  ;; its implementation of the key rejects the receiver before it reads an argument (ClassCastException), a key it lacks is
-  ;; the host's UnsupportedOperationException
-  (memoize (fn [^Class c ^String key]
-             (try (.superCall (host) (Object.) c key (object-array 0)) true
-                  (catch UnsupportedOperationException _ false)
-                  (catch Throwable _ true)))))
-
 (defn world-super-has?
   "Whether the host's superCall has an implementation of method key of world class c (not Object, not an interface), a member
   reflection may not list (a protected one): asked before the call, whose own UnsupportedOperationException
   (AbstractList.removeRange's, of a list without remove) is then the call's, never taken for the method's absence."
   [^Class c ^String key]
   (cond (or (identical? c Object) (.isInterface c)) false
-        @host-super-has (.superHas (host) c key)
-        :else (super-probe c key)))
+        :else (.superHas (host) c key)))
 
 (defn world-abstract
   "The class (a Class) that declares method key where world class c leaves it abstract and protected, or nil: what resolution
@@ -2154,14 +2145,11 @@
 
 (defn install!
   "The core in place of interp's bodies and classes (the `core` level): interp's build-method!, clinit! and define! replaced,
-  the units judged and loaded at each definition's end; ROOT the checkout (the core's tables). A stage 0 whose host lacks
-  JBS54's permits (the seed's runtime) has interp's permitted answer nil (CR9b-17)."
+  the units judged and loaded at each definition's end; ROOT the checkout (the core's tables)."
   [root]
   (alter-var-root #'*root* (constantly root))
   (when-not @originals
     (reset! originals {:define @#'interp/define! :permitted @#'interp/permitted})
-    (when-not @jk/permits?
-      (alter-var-root #'interp/permitted (constantly (fn [& _] nil))))
     (alter-var-root #'interp/build-method! (constantly build-method!))
     (alter-var-root #'interp/clinit! (constantly clinit!))
     (alter-var-root #'interp/define! (constantly define!))))

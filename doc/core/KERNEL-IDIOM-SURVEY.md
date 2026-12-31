@@ -794,7 +794,8 @@ interrupts and RCU: few types, and the C's pairs of calls must be seen to be pai
 - **KID-D16, a header's function that is left to C.** (a) The crate's, once, in a shim of the crate's own (built, recommended). (b) In each unit's shim, as before: a header's Rust
   function that calls it is then another text in each unit and stays there too.
 - **KID-D17, how rustc is told that the crate's functions are made where they are called.** (a) By its option `-Zcross-crate-inline-threshold=always` for the crate alone, the text
-  without a hint (built, recommended: §11.5 says why). It is an unstable option, as others of the demo's are; a new rustc must be asked again. (b) By `#[inline]` on each
+  without a hint (built, recommended: §11.5 says why). Since 2026-12-30 every file has it, the units' whole and short texts too (the user; SPEC §15.43): the crate's alone made other code of it than the whole
+  text at opt-level 2, which the fixture, compiled at `s` alone, had not shown. It is an unstable option, as others of the demo's are; a new rustc must be asked again. (b) By `#[inline]` on each
   function: stable, and code that differs from the unshared text's in many units.
 
 ### 11.5 K0 whole over one crate (2026-12-27)
@@ -822,6 +823,9 @@ only in what a pointer points to (114 of 2,578 structures) has the named type in
 - **`c2r_rt`'s `Cleanup` stays in each unit that uses it.** Its `drop` for a closure of the unit's is a function other objects may see when the type is the unit's own, and a local one when the type is another
   crate's: LLVM then inlined it at more places and left it out (1,200 copies that nothing calls gone, which is no loss, and 32 that something calls: other code there). Both rules are in the prototype now; the
   fixture has a clean-up.
+  (Since 2026-12-30 it is the crate's, as every item of `c2r_rt` with one text: under KID-D17's option for every file rustc takes `drop` for "cross-crate inlinable" wherever its type stands, cross_crate_inline.rs:34, so it is
+  a private copy of each unit's in both texts, rustc_middle/src/mono.rs:132. The fixture's fault `share-cleanup`, which put it there, gave the same code at `s` and at 2, and is gone with the rule. Without the option for
+  every file the rule is needed again.)
 - What stays in the units, of 17,596 functions: 9,023 the unit's own, 6,681 with a symbol, 829 with a section, 595 that name something the unit keeps, 379 of another text (the parameter that c2r adds for
   `__builtin_constant_p`, §11.2), 84 never inlined, 5 kept or naked. Every static stays, 8,507.
 - Of the crate's functions 4,274 have one unit that uses them, about half; KID-D9 (a) puts them there all the same.
@@ -848,7 +852,7 @@ only in what a pointer points to (114 of 2,578 structures) has the named type in
 
 - **Two verbs.** `bin/core-kernel c2r-crate LIST OUT` makes the crate and the short texts of the units that LIST names, in the order in which they came, from the prints of
   `c2r-objects` with `C2R_SHARE=1 C2R_OPAQUE=1`. `bin/core-kernel c2r-crate-judge [--mutants]` holds the fixture: printed whole and for the crate, factored, compiled, each object against the
-  whole text's, the shims' entries, the keys, the faults. Its rustc and gcc are the pinned ones, so it is a check of the oracle tier; it is in no gate yet.
+  whole text's, at `s` and at 2 (with a control there without KID-D17's option), the shims' entries, the keys, the faults. Its rustc and gcc are the pinned ones, so it is a check of the oracle tier; it is in no gate yet.
 - **The memory.** The factoring keeps a digest of an item in place of its form, reads each unit once for that and once more to write it, so 541 units need not stand in memory at once.
 - **`keys.tsv`**: the crate's digest (its text's); an item's (its text and those of all it reaches in the crate; items that reach each other, one digest of the group); a unit's: its short text, the
   digests of what it names in the crate, and what it holds of `c2r_rt`. The driver adds the options, rustc's pin and the shim. An item of `c2r_rt` with another text than the crate's stays in its unit.
@@ -881,6 +885,10 @@ seconds) and a fault that must fail there:
 - **A `use` brings every item of a name.** A structure and an object may have one name, and a unit that has the structure alone may name a parameter or a local so, which Rust refuses beside a static in sight (E0530): 2 of
   the kernel's 541 units, met on 29 December, when all 541 were factored. Such a unit now takes the type alone, by `type room = kernel::room;` (`share-name-twice`). Where a local has the name of an object that stands beside it all the same,
   in a unit or in the crate, the factoring refuses it by name, as rustc would (`share-shadow`): c2r renames such a local where the unit itself has the object, so only another unit's object can meet it.
+- **An entry of the shared shim was taken for one whose meaning differed by unit** (read on 30 December, each shown by a run of two units against gcc; the crate's entry gave the second unit the first one's answer, and the Rust's own
+  comparison says nothing of it, for the entries are C). Compared are now also: the declaration of each object and external function that an entry reaches, with its type (`share-shim-symbols`); the structure behind a member's pointer, a typedef's or a
+  function's result (`share-shim-pointee`); a structure or an enumerator that stands in a typedef, an object's declaration or another structure (`share-shim-inner`); a name the function uses before a block of its own hides it (`share-shim-hidden`); and
+  the unit's options that may change code, `-funsigned-char` for one, for the entry is compiled with the giver's (`share-shim-options`). A structure that one unit doesn't complete still changes nothing. The fixture's entries are shared as before.
 - **c2r itself was loaded for its three lines of a printer.** Without it ten units take 1.2 GiB in place of 2.1, the executable's own 0.8 among them. A third argument reads several units at once: the same files byte for byte, 34 s with one
   and 20 s with three for ten units.
 

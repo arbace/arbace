@@ -118,6 +118,7 @@ web_check() {
       *) case $v in *"	fail	"*) echo "control $cid: fails as it must" ;; *) echo "FAIL: control $cid: $v"; fails=$((fails + 1)) ;; esac ;;
     esac
   done < "$web_controls"
+  controls_listed "wai shim-check" "$web_controls" || fails=$((fails + 1))
   judge "$web_results" "$work/rows.edn" "$web_classes" "$record" "js" js || fails=$((fails + 1))
   [ $fails = 0 ]
 }

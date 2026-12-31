@@ -17,7 +17,10 @@
 # .tmp/core-bound/compiled-NAME. C's flat unit stays the core run's (CR3's evaluator). Keyed as the build.
 # --compiler-key [DIR]: the digest of the compiler's files (test/gate/steps.edn's :managedc and :core-tables) under DIR, the checkout by
 # default: the compiled key's part, which bound-sample compiled's control plants a change under
-# Usage: bin/core-kernel bound-build [--ensure | --compiled [--ensure] | --compiler-key [DIR]]
+# --test (gate-steps-2-1224): corebound's own Go tests (go/arbace/corebound/bound_test.ae): the build above (kept when its key is the
+# checkout's), the package printed again with its tests, which the build leaves out, and go test on it; each test function of the
+# forms must be said to pass by name, since go test passes a package without tests
+# Usage: bin/core-kernel bound-build [--ensure | --test | --compiled [--ensure] | --compiler-key [DIR]]
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
@@ -54,6 +57,21 @@ key() {
      printf 'jsi %s\n' "$(jsi_key)"
      printf 'pyi %s\n' "$("$root/bin/lib/core/python-build" --rt-key)"; } | sha256sum | cut -c1-64)
 }
+if [ "${1:-}" = --test ]; then
+  exec 9>&-
+  "$0" --ensure || exit
+  d=$out/go/corebound rc=0
+  "$root/bin/repr-go" print --layout lines --no-line-directives "$root/go/arbace/corebound.ae" "$d" > "$out/print-test.log" 2>&1 || { cat "$out/print-test.log" >&2; exit 1; }
+  (cd "$out/go" && CGO_ENABLED=0 GOFLAGS=-mod=mod GOCACHE=$out/gocache GOMAXPROCS=2 "$go" test -p 2 -count=1 -v ./corebound) > "$out/test.log" 2>&1 || rc=1
+  rm -f "$d"/*_test.go
+  names=$(sed -n 's/^(go\/func \(Test[A-Z][A-Za-z0-9_]*\) .*/\1/p' "$root"/go/arbace/corebound/*_test.ae)
+  [ -n "$names" ] || { echo "   FAIL bound-build --test: no test function in go/arbace/corebound's forms"; exit 1; }
+  for n in $names; do
+    if grep -q "^--- PASS: $n " "$out/test.log"; then echo "   ok   corebound $n"; else echo "   FAIL corebound $n: not passed ($out/test.log)"; rc=1; fi
+  done
+  [ $rc = 0 ] || tail -20 "$out/test.log" >&2
+  echo "core.bound test: $(wc -w <<< "$names") Go tests of corebound, $([ $rc = 0 ] && echo "all passed" || echo FAILED)"; exit $rc
+fi
 if [ "${1:-}" = --compiled ]; then
   shift; [ -z "${1:-}" ] || [ "$1" = --ensure ] || { echo "usage: bin/core-kernel bound-build --compiled [--ensure]" >&2; exit 2; }
   exec 9>&-
@@ -206,7 +224,7 @@ if [ "${1:-}" = --ensure ]; then
   if [ -x "$out/boundrun" ] && [ "$(cat "$out/key" 2>"$TMPDIR/bound-key.err")" = "$(key)" ]; then
     echo "kept $out/boundrun (its key the checkout's)"; exit 0
   fi
-elif [ -n "${1:-}" ]; then echo "usage: bin/core-kernel bound-build [--ensure | --compiled [--ensure]]" >&2; exit 2
+elif [ -n "${1:-}" ]; then echo "usage: bin/core-kernel bound-build [--ensure | --test | --compiled [--ensure]]" >&2; exit 2
 fi
 k=$(key)
 rm -f "$out/key"

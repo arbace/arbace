@@ -1,7 +1,7 @@
 (ns asm.guard-check
   "bin/repr-asm guard-check (guard-1228): the place of the stack protector's guard, said in an object after the compiler (arbace.asm.guard, objcopy's --stack-guard). test/asm/guard/ARCH.s is what LLVM
   writes, ARCH.want.s what gcc's options would have it read, each function's code as long as before: our assembler's two objects must be the same but for the order of their symbols. A program was run once by hand
-  over rustc's object (plan/HARDENING.md of the kernel demo). Then ends by name, each with a word of its message, and the controls: a rule changed, which one of these must tell."
+  over rustc's object (plan/HARDENING.md of the kernel demo). What reads the guard at the place already stays as it is, byte for byte (kept). Then ends by name, each with a word of its message, and the controls: a rule changed, which one of these must tell."
   (:require [arbace.string :as str]
             [arbace.asm.amd64.obj :as x64]
             [arbace.asm.arm64.obj :as a64]
@@ -23,7 +23,7 @@
 (def ^:private refused
   "[CLASS WORD ARCH TEXT PLACE?]: a function `f` of TEXT must end by that class and message."
   (let [x (fn [& ls] (str "\t.text\n\t.type f, @function\nf:\t" (str/join "\n\t" ls) "\n\t.size f, .-f\n")) a (fn [& ls] (str/replace (apply x ls) "@" "%")) rd "movq %gs:305419896, %rax" no "callq __stack_chk_fail"
-        page "adrp x8, __stack_chk_guard" low "ldr x8, [x8, :lo12:__stack_chk_guard]" bad "bl __stack_chk_fail"]
+        page "adrp x8, __stack_chk_guard" low "ldr x8, [x8, :lo12:__stack_chk_guard]" bad "bl __stack_chk_fail" mine "mrs x8, sp_el0" there "ldr x8, [x8, #2112]"]
     [["guard-shape" "no read of it" "amd64" (x "leaq %gs:305419896, %rax" no)]
      ["guard-shape" "no read of it" "amd64" (x "addq %gs:305419896, %rax" no)]
      ["guard-shape" "no read of it" "amd64" (x "movl %gs:305419896, %eax" no)]
@@ -35,6 +35,14 @@
      ["guard-elsewhere" "f calls" "amd64" (x "movq %gs:40, %rax" no)]
      ["guard-elsewhere" "f calls" "amd64" (x "movq __stack_chk_guard(%rip), %rax" no)]
      ["guard-elsewhere" "g calls" "amd64" (str (x rd no) "\t.type g, @function\ng:\tcallq __stack_chk_fail\n\t.size g, .-g\n")]
+     ;; (beside `kept`: nearly the place, and not it)
+     ["guard-elsewhere" "f calls" "amd64" (x "movq %gs:other(%rip), %rax" no)]
+     ["guard-elsewhere" "f calls" "amd64" (x "movq %gs:guard+8(%rip), %rax" no)]
+     ["guard-elsewhere" "f calls" "amd64" (x "movq %fs:guard(%rip), %rax" no)]
+     ["guard-elsewhere" "f calls" "amd64" (x "movq guard(%rip), %rax" no)]
+     ["guard-elsewhere" "f calls" "amd64" (x "movl %gs:guard(%rip), %eax" no)]
+     ["guard-elsewhere" "f calls" "amd64" (x "addq %gs:guard(%rip), %rax" no)]
+     ["guard-elsewhere" "g calls" "amd64" (str (x "movq %gs:guard(%rip), %rax" no) "\t.type g, @function\ng:\tcallq __stack_chk_fail\n\t.size g, .-g\n")]
      ["option" "too near" "amd64" (x rd no) {:mark 40 :symbol "guard"}]
      ["input-kind" "x86-64" "arm64" (a page low bad) {:mark 305419896 :symbol "guard"}]
      ["input-kind" "AArch64" "amd64" (x rd no) {:offset 2112}]
@@ -49,6 +57,7 @@
      ["guard-shape" "what may change it" "arm64" (a page "msr sp_el0, x9" low bad)]
      ["guard-shape" "what may change it" "arm64" (a page "msr spsel, #1" low bad)]
      ["guard-shape" "what may change it" "arm64" (a page "svc #0" low bad)]
+     ["guard-shape" "what may change it" "arm64" (a page "clrex" low bad)]
      ["guard-shape" "what may change it" "arm64" (a page "cbz x0, 1f" low "1: bl __stack_chk_fail")]
      ["guard-shape" "into the middle" "arm64" (a "cbz x0, 1f" page "1: ldr x8, [x8, :lo12:__stack_chk_guard]" bad)]
      ["guard-shape" "into the middle" "arm64" (a page "nop_free: ldr x8, [x8, :lo12:__stack_chk_guard]" "tbz x0, #3, nop_free" bad)]
@@ -59,7 +68,27 @@
      ["guard-shape" "first half" "arm64" (str (a page bad) "\t.type g, %function\ng:\tldr x8, [x8, :lo12:__stack_chk_guard]\n\t.size g, .-g\n")]
      ["guard-alone" "f reads" "arm64" (a page low "ret")]
      ["guard-elsewhere" "f calls" "arm64" (a "mov x0, x1" bad)]
+     ["guard-elsewhere" "f calls" "arm64" (a mine "ldr x8, [x8, #2104]" bad)]
+     ["guard-elsewhere" "f calls" "arm64" (a mine "ldr w8, [x8, #2112]" bad)]
+     ["guard-elsewhere" "f calls" "arm64" (a mine "ldr x8, [x9, #2112]" bad)]
+     ["guard-elsewhere" "f calls" "arm64" (a "mrs x8, tpidr_el0" there bad)]
+     ["guard-elsewhere" "f calls" "arm64" (a mine "mov x8, x0" there bad)]
+     ["guard-elsewhere" "f calls" "arm64" (a mine "bl away" there bad)]
+     ["guard-elsewhere" "f calls" "arm64" (a mine "msr sp_el0, x9" there bad)]
+     ["guard-elsewhere" "f calls" "arm64" (a mine "cbz x0, 1f" there "1: bl __stack_chk_fail")]
+     ["guard-elsewhere" "f calls" "arm64" (a "cbz x0, 1f" mine (str "1: " there) bad)]
+     ["guard-elsewhere" "g calls" "arm64" (str (a mine there bad "nop" mine) "\t.type g, %function\ng:\tldr x8, [x8, #2112]\n\tbl __stack_chk_fail\n\t.size g, .-g\n")]
      ["guard-elsewhere" "the object's own" "arm64" (str (a page low bad) "\t.data\n\t.globl __stack_chk_guard\n__stack_chk_guard: .quad 1\n")]]))
+
+(def ^:private kept
+  "[ARCH TEXT]: a function that reads the guard at the place already; the object stays as it is. The first of each machine is the shape of c2r's entry of a variadic function."
+  [["amd64" "\t.text\n\t.type f, @function\nf:\tmovq %gs:guard(%rip), %r11\n\tmovq %r11, 24(%rsp)\n\tcallq away\n\tmovq 24(%rsp), %r11\n\tsubq %gs:guard(%rip), %r11\n\tjne 4f\n\tretq\n4:\tcallq __stack_chk_fail\n\t.size f, .-f\n"]
+   ["amd64" "\t.text\n\t.type f, @function\nf:\tcmpq %gs:guard(%rip), %rcx\n\tcallq __stack_chk_fail\n\t.size f, .-f\n"]
+   ;; (one that only reads there and says nothing was no matter of this before)
+   ["amd64" "\t.text\n\t.type f, @function\nf:\tmovq %gs:guard(%rip), %rax\n\tretq\n\t.size f, .-f\n"]
+   ["arm64" "\t.text\n\t.type f, %function\nf:\tmrs x16, sp_el0\n\tldr x16, [x16, #2112]\n\tstr x16, [sp, #48]\n\tbl away\n\tldr x17, [sp, #48]\n\tmrs x16, sp_el0\n\tldr x16, [x16, #2112]\n\tsubs x17, x17, x16\n\tb.ne 4f\n\tret\n4:\tbl __stack_chk_fail\n\t.size f, .-f\n"]
+   ["arm64" "\t.text\n\t.type f, %function\nf:\tmrs x9, sp_el0\n\tldp x0, x1, [sp]\n\tmrs x10, daif\n\tldr x3, [x9, #2112]\n\tbl __stack_chk_fail\n\t.size f, .-f\n"]
+   ["arm64" "\t.text\n\t.type f, %function\nf:\tmrs x9, sp_el0\n\tldr x3, [x9, #2112]\n\tret\n\t.size f, .-f\n"]])
 
 (defn- ends [f] (try (f) ["ends well" ""] (catch arbace.lang.ExceptionInfo e (if-let [c (:objcopy/refused (ex-data e))] [(name c) (ex-message e)] (throw e)))))
 
@@ -103,21 +132,25 @@
 
 (defn- faults
   "What is wrong: texts, none when all is right. OBJECTS: the fixtures' and the refusals', made once."
-  [{:keys [pairs rows tmp] :as os}]
+  [{:keys [pairs rows held tmp] :as os}]
   (concat (in-one tmp os) (jumps-turned os)
           (for [[arch in want] pairs :let [got (try (shape (guard/placed in (places arch))) (catch arbace.lang.ExceptionInfo e (str "refused: " (ex-message e))))] :when (not= got (shape want))] (str arch ": another object"))
-          (for [[arch _ want] pairs
-                :let [r (ends #(guard/placed want (places arch)))] :when (not= "guard-elsewhere" (first r))] (str arch ": an object without a mark: " (first r)))
+          ;; (what is right already, the wanted objects too, is given back as it came)
+          (for [[k [arch b]] (map-indexed vector (concat (for [[arch _ want] pairs] [arch want]) held)) :let [r (atom nil) [c m] (ends #(reset! r (guard/placed b (places arch))))] :when (not (identical? b @r))]
+            (str arch ", kept " k ": " c " " m))
           (for [[k [cls word arch _ place] o] rows :let [[c m] (ends #(guard/placed o (or place (places arch))))] :when (not (and (= c cls) (str/includes? m word)))] (str "row " k ": " c " " m ", wanted " cls " " word))))
 
 (def ^:private planted
   [["a marked number anywhere taken for a read" #'guard/read-at? (fn [_] (constantly true))]
    ["a read by any register's low bits" #'guard/read-at? (fn [f] (fn [b p] (or (f b p) (and (= 0x65 (bit-and 0xff (long (aget ^bytes b (int (- (long p) 5)))))) (= 0x25 (bit-and 0xff (long (aget ^bytes b (int (dec (long p)))))))))))]
    ["reads and calls not held together" #'guard/paired! (fn [_] (constantly nil))]
+   ["a read at the place already not counted" #'guard/in-place (fn [_] (constantly {}))]
+   ["any read by %gs and a symbol's name counted" #'guard/by-symbol? (fn [_] (constantly true))]
    ["anything between the halves" #'guard/between-ok? (fn [_] (constantly true))]
    ["nothing between the halves" #'guard/between-ok? (fn [_] (constantly false))]
    ["any instruction of the system between the halves" #'guard/between-ok? (fn [f] (fn [insn n] (or (f insn n) (= 0xd5000000 (bit-and (long insn) 0xff000000)))))]
    ["no instruction of the system between the halves" #'guard/between-ok? (fn [f] (fn [insn n] (and (f insn n) (not= 0xd5000000 (bit-and (long insn) 0xff000000)))))]
+   ["a barrier between the halves" #'guard/between-ok? (fn [f] (fn [insn n] (and (f insn n) (not= 0xd5033000 (bit-and (long insn) 0xfffff000)))))]
    ["a system register's number taken for a base" #'guard/between-ok? (fn [f] (fn [insn n] (and (f insn n) (not (and (= 0xd5000000 (bit-and (long insn) 0xff000000)) (= (long n) (bit-and 31 (bit-shift-right (long insn) 5))))))))]
    ["branches not looked at" #'guard/target (fn [_] (constantly nil))]
    ["every function the section's first" #'guard/at-function (fn [_] (fn [fs _] (first fs)))]
@@ -134,10 +167,11 @@
         odd "\t.section .bare,\"ax\",@progbits\n\tnop\n\t.section .twice,\"ax\",@progbits,unique,1\n\tjmp thunk\n\t.section .twice,\"ax\",@progbits,unique,2\n\tjmp thunk\n\t.section .text.odd,\"ax\",@progbits\n\t.byte 0xe9\n\t.long thunk - . + 4\n"
         os {:jumps (mapv #(object "amd64" (str dir % ".s")) ["jumps" "jumps.want"]) :odd (let [f (str tmp "/odd.s")] (spit f odd) (object "amd64" f)) :arm (object "arm64" (str dir "arm64.s"))
             :tmp tmp :other (let [f (str tmp "/other.s")] (spit f "\t.text\n\t.type f, @function\nf:\tnop\n\tmovq %gs:305419896, %rcx\n\tcallq __stack_chk_fail\n\t.size f, .-f\n") (object "amd64" f)) :pairs (vec (for [a ["amd64" "arm64"]] [a (object a (str dir a ".s")) (object a (str dir a ".want.s"))]))
-            :rows (vec (map-indexed (fn [k [_ _ arch text :as row]] (let [f (str tmp "/" k ".s")] (spit f text) [k row (object arch f)])) refused))}
+            :rows (vec (map-indexed (fn [k [_ _ arch text :as row]] (let [f (str tmp "/" k ".s")] (spit f text) [k row (object arch f)])) refused))
+            :held (vec (map-indexed (fn [k [arch text]] (let [f (str tmp "/kept-" k ".s")] (spit f text) [arch (object arch f)])) kept))}
         bad (concat (faults os)
                     (for [[what v by] planted :when (empty? (with-redefs-fn {v (by @v)} #(try (doall (faults os)) (catch Throwable e [(str e)]))))] (str "the control passes: " what)))]
     (doseq [b bad] (println "FAIL guard-check" b))
-    (println (str "guard-check: 2 machines, " (+ (count refused) (count unturned)) " ends by name, " (count planted) " mutants, many objects by one process: " (if (empty? bad) "ok" (str (count bad) " failed"))))
+    (println (str "guard-check: 2 machines, " (+ (count refused) (count unturned)) " ends by name, " (count kept) " kept, " (count planted) " mutants, many objects by one process: " (if (empty? bad) "ok" (str (count bad) " failed"))))
     (flush)
     (System/exit (if (empty? bad) 0 1))))

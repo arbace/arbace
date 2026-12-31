@@ -5745,3 +5745,422 @@ Checks: `test/homogeneity/control.bash`, all held (an empty listing, an uncovere
 - **C's scores:** 27 files passed the print check with one of their options silently dropped. The reader refuses that option by name now, so they count as deferred: print goes from 4,853 to 4,826 passes, completeness from 0.9961 to 0.9947.
 - **How much of the Rust is unsafe** (c2r-idiom): 21,178 unsafe operations in 295 test programs, 225 of them translated; before, 21,271 in 285, 218 translated. In the 218 translated in both the number goes from 21,271 to 20,931, up in 5 and down in 14. All operations that stand inside unsafe code go from 60,569 to 55,406 in the same 218, but up in 103 programs, since a C string is written `c"..".as_ptr()` now. The check fails when a number rises in any program; it failed, and its record was made anew.
 - **Vendored code:** none. What stands after musl is named in LICENSE.md.
+
+## 2026-12-31 05:35 UTC: The first build after the landing: the kernel's line, C's reader and its red steps, a class's method on nil, the compiled Java probes, Haskell's signatures, small faults of C, and the branches held back until after the final proofs (next-build-1231)
+
+The branches that waited for a build of the executables, joined on the landing's tree: inline-all-1230 (with entry-clears-1229 and guard-barrier-1229), reader-speed-1230, java-tmp-1230 (with java-probes-1230), clj-probes-1230, c-reds-1230, hsi-partial-sig-1230, userland-1230, small-c-1230, native-carry-1230, after-seed-1230 and older-next-1231. The parts below are each branch's own account.
+
+### How they were joined
+
+- One by one, each conflict read from both sides. Two in the text: `bin/lib/core/java-emit`'s list of controls (the landing asks a pipe's writer to its end, the Java branch adds check-scope: both stand), and the `binding` of `*cx*` in arbace/repr/c/convert.ae (the reader's branch adds :structs and :main-tokens, the C branch :pedantic-errors: all stand; `cx-keys-bound` holds the list).
+- Four texts of doc/core/LIMITS.md that the landing wrote were no longer true with the kernel's line in, though no conflict showed it: the count of rows that "joins later", calls "that nobody tells of", members of packed structures read as aligned, four questions `__builtin_constant_p` of an address answered 1. Corrected or taken out; so is the row on a builtin's call over a const object, which small-c-1230 cures in part.
+- One record was changed on two sides, test/core/kernel/c2r-idiom.edn: whole by the landing, for 205 of its 295 programs by small-c-1230's new counter. No count of unsafe operations, functions or blocks differs between the two. It and the records that a tool makes from code another branch changed are made anew by their tools, not joined by hand. c2r-idiom.edn is: 156 unsafe operations fewer in eight programs, one raw local more in c2r-volatile.c. Those of `core-kernel c`, `c2r` and `cgo` come with their next runs.
+- The two C branches (c-reds-1230 and small-c-1230) touch the checker and the converter in different places and cure nothing twice. The core's raise asks small-c-1230's rule of order through `build/hoisted-form?`, and the lowering gets c-reds-1230's narrowed marks, so both hold for a unit that goes through the core.
+
+### The kernel's C in Rust (c2r)
+
+What the landing's entry names as known and not cured in c2r is cured here, or told by name. Built as recommended; the two that the user decided are marked.
+
+- **Calls that gcc dropped are told.** A call of a function of attribute `error` or `warning` in the printed text that gcc's object names nowhere has a row `unnamed` in ID.accepted.tsv, and such a unit's line never says "whole". An answer kept for a later condition (`int k = __builtin_constant_p (n); if (!k) bad ();`) is refused by name beside gcc's object as without it, unless every way of the text that has the answer 0 comes to the call the object lacks: then the object proves the 1. An array's length that hangs on such a question is refused `c2r-vla`. `c2r-objects-told GCC.o RUST.o` compares two objects by their calls (doc/core/SPEC.md §15.55).
+- **Rows that asm statements write into another section** (§15.34, §15.55). A statement that a question's 0 hides is asked of gcc's object: in C where the Rust has fewer rows, a line `rows` where it has as many. A twin in the other arm stands for one hidden statement, not for several. What the text can't show the count shows: `c2r-objects-rows GCC.o RUST.o` fails a unit by name for a row that gcc's object has and the Rust's nowhere. Counted over arm64's 2,054 units and x86-64's 2,229: 38 and 57 missing, all of them known with their reasons, none without a word. A copy lost beside another copy of the same row is said as `fewer`, with status 0: a written limit (accepted by the user, 2026-12-30, with the count as the check).
+- **Objects aligned less than their type** (§15.20). In a unit that has one, every access through a pointer to that type is written as an unaligned one; members of packed structures too. Handing such an address to another function as a pointer to the type, or copying the object whole where its type is written with an alignment, is refused by name. `__builtin_constant_p` of an address says 1 only where gcc's front end is known to.
+- **The entry of a variadic function** clears every argument register it stored under `-fzero-call-used-regs=used-gpr` and has the stack protector's guard word where gcc's function has it; memory of a length known at run time is refused by name where the options ask for a guard. `objcopy --stack-guard` takes a barrier between the two halves of a read.
+- **An asm directive that gas alone knows** (`.sect`, `.offset`, `.func` and some thirty more) is refused by name, for rustc's error would name no function.
+- **rustc's options** (§15.87, §15.91): `-Zcross-crate-inline-threshold=always` for every file (the user, 2026-12-30), and `-Cmetadata=NAME` with the unit's whole name, so that two units whose names differ in `-` and `_` alone (coat-rack, coat_rack) don't define one symbol twice (built as chosen, not ruled). LLVM's pass InferAlignment is off in the fixtures' judge alone: measured on the two kernels, the build needs it nowhere.
+- **The slow walk**: c2r's readings over an open question are kept, one for each chain of calls; `c2r-walks` holds what is kept against a walk that keeps nothing.
+- The fixtures were judged by gcc 15.2.0 and rustc 1.99.1 for x86-64: nine reds, each cured, among them the judge's own.
+
+### C's reader: 43 % less processor time (reader-speed-1230)
+
+- The lexer made one or two number objects for every character it read, for `(aset longs k v)` in a statement's place boxes the value; it takes the value into a primitive now. A node's first token is found by the extents, where every token of the node was gathered and sorted. One walk of the tree serves the extents and the structs, where there were two. The converter takes the main file's tokens from the preprocessor's scan, where it scanned the same bytes again; it still scans when a header's name was read as one token or the bytes aren't its own.
+- **Held:** forms and prints byte for byte the same as before over 30 units of the kernel and 5,368 files of the C corpora; `test/repr/c/main_tokens_test.ae` with a mutant that hands the tokens over always.
+
+### C's printer: an index that a macro made (userland-1230)
+
+- `[NAME] = x`, NAME a macro, was printed as `[1] = x` by the print from the forms alone: the macro's mark stands on the index's form and wasn't handed on. Found by reading and printing the C files of busybox, OpenRC and apk (600 of 600 read and checked).
+- **Open:** a function defined under a macro of its own name is printed with its parameters rewritten.
+
+### Three red C steps, and the core's lowering of C (c-reds-1230)
+
+Three faults of main, each found by running a C step by hand before the landing, whose entry names them as red.
+
+- c-dg, gcc.dg/c23-utf8char-3.c: `u8'\x100'` passed under -pedantic-errors. eed2df209e's rule (arbace/repr/c/convert.ae, `bad-units`)
+  asks `(cx :pedantic-errors)`, and no binding of `*cx*` had the key, though `convert`'s options carry it. It is bound now. gcc 15.2
+  (the pinned one) refuses each of `'\x100'`, `'\400'`, `u'\x10000'`, `L'\x100000000'`, `U'\x100000000'`, `u8'\400'` and the like in
+  strings under -pedantic-errors, and only warns without: judge_test's `escapes-out-of-range` holds both ways. So that the next such
+  key is found, `cx-keys-bound` reads convert.ae's and arbace/c/check.ae's forms and holds every key asked of `*cx*` to a binding; it
+  found no other unbound key, and its mutant (the binding taken out) names :pedantic-errors.
+- c-annotations, c23/lib_nullptr_t.c: in `p == none`, `none` a nullptr_t, cc annotates `*void` and our checker nullptr_t. Ours is right:
+  gcc 15.2 selects nullptr_t in a `_Generic` of `none`, and only converts it to the pointer's type in the comparison (`p == 0B`, C23's
+  equality operators). cc has no nullptr_t; its <stddef.h> typedef is the type of its macro ((void*)0). The class cc-c23-constants was
+  marked only on an item with a nullptr, true or false written in it; an annotation that names nullptr_t marks its item too. The
+  alternative, an entry of annot-known.edn for the one file, would have hidden the file's other differences.
+- c-roundtrip, benchmarksgame: the control _control/roundtrip/fannkuchredux-vs-fasta-8 compares compiled objects, and since 4578020a75
+  a control whose subject the run holds may not be left, so every run without gcc was red. The driver now tells the judge that it has no
+  gcc (`judge --no-gcc`; judge-recorded is such a run too), and the control is printed as left to c-roundtrip-oracle, if its subject
+  passes levels 1 and 2. It is told, not inferred from a missing obj.tsv: a gcc that failed leaves none either, and that still fails.
+  judge_test's `roundtrip-controls` has both cases.
+
+Two records of c-annotations.torture-execute, red on main too (records only; judged by a run of the two files):
+- zerolen-2.c: `mode(word)` is 8 bytes on x86-64. gcc 15.2 and our checker give long; the reference, modernc's cc, keeps the typedef's
+  int. A row of the class cc-attr-mode, the reason in its :why.
+- ieee/20010226-1.c: its entry gcc-rejects was stale: the one difference is cc's float folding (cc-float-fold), which passes by itself.
+  The entry is gone, the results' row renewed.
+
+Seen and left: an array initialized by a refused string literal gets a second error, "invalid initializer", on the same line; and
+`bin/ci dg --only LIST` exited 1 when the list lacked the :dg controls' files; small-tools-1230 cures it, below.
+
+The eight files of core-kernel-cstruct, run whole on 12-30 for the first time (2,592 units: 4 fail, 4 throw):
+
+- **A wrong answer, in the lowering, not another spelling:** ci-run/order-narrow.c, order-narrow-ci.c and order-rest.c. gcc computes
+  `int i = g + f ()` (f a long) in int and then reads g after the call. The checker marks such operations under a key of its results of
+  its own (chk/narrow-key), which arbace.kernel.cstruct did not carry: the lowered program read g before the call. The raised unit's
+  own order and :c.late were right, since the raise asks the raw results, so cgo and c2r were not touched. flat-sample could not see
+  it: it takes ci's node program, not cstruct's. The marks are now a result's :narrow in the unit, given back in the lowering.
+- ci-run/ctor-nested.c: wrong too, though no run showed another answer: gcc emits nothing of a nested function whose constructor or
+  destructor attribute gives a priority; the checker says so (:lost) under the function's identity, not a form's. The lowered unit
+  defined both such functions. They are unit.tu's :c.lost now.
+- Making the comparison lenient (two orders both right) was not done: neither case was one.
+- ci-run/alignof-vectors.c threw: `const long;` in a struct, a member that declares nothing, was printed as a member named by its type.
+- ci-run/c23-constants.c threw: `#define true 5` was (c/define true "5"), whose text reads back as a boolean. A macro's name (or
+  parameter's) of true, false or nil is a string in the form, as one with a universal character name already was.
+- ci-run/aligned-places.c and typedef-group.c: the C printer's refusals by name now carry :c/refused; the judge does every other step,
+  then counts the unit `refused` with the printer's words. A printer's `fail` (a form none of the reader's) stays a throw.
+- Not carried, on purpose: chk/target-key (arbace.c.reorder alone reads it) and chk/unsupported-key (refused before the raise).
+
+The other reds of c-annotations, and the twenty-seven files whose option the read refused:
+
+- tcc-tests2/90_struct-init.c, mir's 0028-inits11.c: the reference is right. Since 444a4edfed list-conv! evaluates each array designator's
+  index again, for its value, and did so aloud: the index's constant was annotated twice, once by check-init and once there. The second
+  is quiet now (judge_test's `designators-annotated-once`; without the cure 31, 41 and 43 are noted 2, 3 and 3 times).
+- gcc-c23's c23-nullptr-2.c: ours is right, by gcc 15.2 (`void f(nullptr_t)` is not compatible with `void f(void *)`); classed by
+  the rule on nullptr_t above, its row renewed.
+- The round trip refused twenty-seven files by an option since c-options-1223. For twenty-five the option changes only what the program
+  computes, calls or lays out: -finstrument-functions(-once), -mavx, -mavx2, -mavx512f, -march=skylake, -ffast-math, -frounding-math,
+  -fsignaling-nans, -mfpmath=387, -mpc64, -fpack-struct, -fprofile-generate, -Werror. host/text-config takes them for a read for the text's
+  sake (bin/repr-c read and its round trip, the attached read's :text), by the macros the pinned gcc defines for each (nine spellings
+  measured into gcc-macros.edn and gxx-macros.edn); before c-options-1223 they were dropped with their macros. c/file's :args keep the option,
+  and every run, check and compile refuses it still, the REPL's read too. An explicit list, not the refusals' kinds: -m32 or
+  -fsingle-precision-constant changes a constant's type. Two stay refused: pr89235.c (-fopenmp, whose pragmas the read does not read) and
+  pr88347.c (-mtune=603e, which gcc refuses too). C's print cell: 4,851 passes, 3 deferred.
+- Levels 3 and 4 of the twenty-five by the pinned gcc, with their options this time: 23 objects equal, 3 runs the same (pr88423.c is rejected by both: its
+  #include lies outside the corpus). The 24th, pr44686.c, differed under -fprofile-generate, whose record holds the object's own path and the function's line;
+  at the original's path and lines the objects are equal, so the driver leaves that option out of both compiles.
+
+### Six small faults, of C, the Rust front and two checks (small-c-1230)
+
+- **C's order of evaluation:** in `g - (a += f ())` gcc calls f, then reads g, for its parser takes the value of a compound assignment out in front of the operation where it has an effect. ci read g first (90 for gcc's 100). arbace/c/reorder.ae takes the value as a leaf of its own; `build/hoisted-form?`, which the core's raise asks too, has the same. Beside gcc 15.2 at -O0 and -O2: 270 forms by hand and 3,000 random rows, none in another order; 243 of the 3,000 before. Of the corpora's 2,840 programs none is reached; c.judge-test's update-order, fault hoist-update.
+- **C's checker:** `int a = __builtin_abs (owed < 0);` of a const int, "initializer element is not constant" before, is taken as gcc takes it, and `static int r = __builtin_expect (k, 1);` is refused as gcc refuses it. A designator in a vector's list, `v4 a = { [2] = 1 }`, taken in silence and stored before, is refused in gcc's words. Mutants init-argument and vector-index.
+- **C's builder:** `__builtin_object_size` of a conditional that gcc's front end folds at -O0 has the arm's size, where ci said unknown; it still says unknown in some shapes, never another number (67 shapes asked).
+- **The Rust front** takes `c"x".as_ptr()` in a static's initializer, as rustc does, so c2r no longer keeps such a literal's own static in a hosted program; a missing field and an index of a wrong type are refused in rustc's words (E0063, E0277).
+- **c2r-idiom** counts a C string literal as an atom and its as_ptr as an operation of a raw type; each had been counted as an untyped operation.
+- **cppi selftest:** four tests of the round trip under clang's judge name that judge. Since the round trip's own judge became the default they had run without what they are about: two failed, two passed or saw nothing.
+
+### A class's method on nil, on the core and the twin (clj-probes-1230)
+
+- **Found by** the proofs' first whole run of `clojure-sample` with corejrt's twin: 89, 72 and 45 probes differed from compiled code, of arbace.string/split, the coll-fold of PersistentHashMap and arbace.pprint's use-method, each with nil for the receiver and an argument of another class. The compiled code was right: the seed 13f38bee is the first made with Java's order.
+- **Cause:** the core kept the order of the seed before. Java 26 raises the NullPointerException at the call, after the arguments' code has run and their casts were made, so `(split 0 nil)` is a ClassCastException. The core checked the receiver before the arguments' code, so `(.split ^Pattern nil ^CharSequence (do (swap! n inc) x))` never ran the swap!.
+- **Cure** (doc/core/SPEC.md §21.18): the lowering and the twin both raise at the call. This corrects CR9-35 (a) and CR9-64 (a) for a class's member; not ruled by the user.
+- The twin's own frames stay out of `arbace.core`'s class stack, as jrt's do. The 14 differences of `arbace.test` on the twin are positions in its printed Go files, not faults.
+- Rows: cr9.sample's split-counted and root-call.
+- **Left:** `Compiler.ae`'s InstanceMethodExpr.evalIn checks a receiver of the wrong class after the arguments' code, and Java 26 before it.
+
+### The compiled Java probes' first whole run: seven differences, whose they were (java-probes-1230, java-tmp-1230)
+
+- Proof row r3.17 (`bin/core-kernel java-emit compiled probes`) ran to its end for the first time and seven mains differed. None was the core emitter's: four were in j2g and jrt, one in the analyzer, one in interp and the core, one in the way the probe is run. Java 26 was asked for Kinds, This0, Frames and SbT and printed the records as they were.
+- FiFn: a fn given for an interface whose method answers a boolean. The frozen jar on Java 26 (fibool's record) casts the fn's value to Boolean at a call the compiler resolves and takes its truth in a call by reflection. Compiled code did so already; interp and the core took the truth. Both now call `Evaluator.fiAdapt`; `CF$FiAdapter` and `Host.adaptFn` are gone. FiFn.out is made anew, its header saying where the lines come from.
+- Kinds: an enum constant's body had no constructor in j2g's member table. This0: j2g listed the synthetic fields before the class's own; java 26 lists the class's own, then val$x, then this$N, which interp and the core's class maker had not with captures either.
+- Des: a translated serializable lambda's site was registered when its code ran, so a stream read before was refused. JCS242 (a) had decided registering at class initialization. Built otherwise, and not ruled: the package's init hands jrt one function a class, which initializes the class and registers its sites, run when a stream asks for a site not found. At class initialization it would have given Comparator, which every compiled fn implements, an initializer.
+- Frames: a lambda's adapter (`F$$Lambda`) was a frame of a Throwable's trace; now of a StackWalker's walk alone, hidden there, as before.
+- SbT: a reference to a method that a class not accessible here declares (`StringBuilder::length`) is a lambda, javac's `receiverAccessible`.
+- Found by compiling Refs: `((StringBuilder) null)::length` made a null check of a bare nil, of which Go infers no type; j2g writes the null of its own type there (`code.ae`'s `typed-null`; every method reference bound to a literal null had it).
+- VarCall is left out of the compiled probes by name: its class names vars that its own namespace's file defines, which no build compiles beside it. j2g now names each class its analysis refused.
+- Fixtures: probes p738.Fields, p748.Far and pbridge.Refs with java 26's records, j2g.unit's java-probes, a case of TestInterpFrames; each failed before. java-emit.edn names the bodies of SbT (which the judge had met unlisted on main too) and Refs.
+- Compiled, 2026-12-30 09:25 UTC: one small program of p5k, p738, p748, p802 and pbridge with the core's bodies, a program's members listed as `--program` lists them (a scratch copy of j2g's main), under a ticket of 14 GiB: 20 of 22 mains as recorded, Kinds, This0, Fields, Des, Far, SbT and Refs among them. Frames' frames and names are the record's, its line numbers the forms' (no Java lines in such a program), and Refl calls by reflection a method the small roots do not reach: both wait for the whole compiled run, as does FiFn, which needs `arbace.core`.
+- The same program with j2g's own bodies (10:10 UTC): the same 20 mains print their records, Frames and Refl differ alike.
+- With the core writing the JDK's bodies too (`J2G_CORE` empty means every class), Go refused some of them, "undefined: tmp2" in ImmutableCollections.MapN.get and four bodies of TreeMap. javaemit's Objects.requireNonNull made its operand the checked local for all that was written after it: in the other arm, past a loop, a try or a lambda, where the local isn't declared. Such an operand has its own value again where the region of the check ends (doc/core/SPEC.md §24.27). The judge had called these bodies equal; it names a temporary used outside the block that declares it now. Fixture jd1.Checks (java 26's record), control emit:check-scope.
+- Two reds of `java-emit` seen beside it and left: the judge's default set has 10 calls of p738 whose Java line differs from j2g's, and `world jd1` differs by an import of math that j2g writes for jd1's constants and the core doesn't.
+
+### Haskell: a signature with an extra-constraints wildcard, one of a pattern's variable, and the kinds in the own interfaces (hsi-partial-sig-1230)
+
+- **Found by** GHC's test testsuite/typecheck/should_run/T10846: `f3 :: (?loc :: CallStack, _) => String` printed [], where GHC 9.14.1 and our record say [20]. It had passed on 2026-12-18.
+- **Cause, by a run:** 0782a523bc (2026-12-24) read `_ => ...` as "inferred" and dropped the whole signature. With its `wildcard-context?` made to find nothing, and nothing else changed, T10846 passes again. More was lost than `?loc`: the written type too. `n :: _ => Word8; n = fromIntegral (300 :: Int)`, printed 300 (GHC 44), `f :: _ => a -> a` was taken at Int, `sh :: _ => a -> String; sh = show` was restricted to one type. Before 0782a523bc the wildcard was read as no constraint, so what it stood for was "unsolved": that commit's own case, `h :: _ => y -> String`, still holds (managed-diff's r44).
+- **Cure** (arbace/repr/haskell/typecheck.ae, tc-group): such a binding is inferred at the type written, as GHC.Tc.Gen.Bind's tcPolyInfer and GHC.Tc.Solver's simplifyInfer do (ghc-9.14.1): the signature's variables rigid, its constraints given (Note [Add signature contexts as givens]) and quantified first, then those the inference finds, an implicit parameter among them (never a CallStack's). The monomorphism restriction leaves the binding alone; a group it holds for otherwise (a pattern's, one with `g = e`) is refused, GHC-16675. A type application takes the written variables.
+- **The two other places** that skipped these signatures: the kind check now judges a signature whose only wildcard is the constraints'; the ambiguity check is made in tc-group, with the inferred constraints.
+- **Alternative left:** the written variables as metas (GHC's TyVarTvs), made distinct afterwards. They are skolems, so a GADT match or `(a ~ Int, _)` works by the code a full signature uses. Two functions that call each other, `ev :: _ => a -> Bool; od :: _ => b -> Bool`, were refused by the first commit though right; since the second the variables of two signatures of a group may be joined (join-sig-tvs!), those of one never (GHC-88793).
+- **Rows, GHC 9.14.1's answers:** test/haskell/eval/front's PartialImplicit, PartialClasses, PartialWildcard (each refused by the front before the cure); `managed-diff host haskell`'s r115 to r119 (each taken before it). Three mutants (the stated constraints dropped, the restriction applied, the implicit parameters not inferred) each fail a fixture.
+- **Run, on stage 0:** T10846 over the own libraries' archives of 18 December (pass); eval/front's 42 programs by run-check over the packs, 35 as recorded, the 7 others stopped before the type checker (next point); rows r44, r47, r73, r76, r115 to r119; the narrow compile check of the namespace (0 failed). T10846 is the only program of the run corpora with a partial signature. Not run: the whole of hsi check, lib-check, the gate.
+- **Second commit: a signature of a variable that a pattern binds** (Haskell 2010 §4.4.1, §4.5.5) was not read: `hi :: Int8; (hi, lo) = (fromIntegral (200 :: Int), 5)` printed 200, GHC -56. tc-group takes it as it takes a partial one: the pattern first, so that the written types go into the right-hand side; the variable polymorphic in its own group (§4.5.1: it breaks the group, split-by-sigs) and after it; under the restriction a signature with constraints is refused (GHC-16675), one without holds; under NoMonomorphismRestriction each variable takes its own signature's dictionaries (mkExport's wrapper). Fixtures PatternSigs, PatternSigsPoly and PartialGroup, rows r120 to r126 (main's front takes r119 to r125, GHC refuses each); four mutants (signature unread, variables not joined, group not split, the group's dictionaries) each fail one.
+- **run-check** read all its programs under -XHaskell2010, the front's default since the first commit. Their expected outputs were made by ghc without an -X option, GHC2021, or checked so. GHC refuses 12 of eval/front's programs under Haskell2010, the front 7. OwnNames could not pass since 7439fedd96 (2026-12-24 15:57 UTC), the six others since they were added (dc31c7cbb1, 89a4fab87c, 2026-12-25), by the dates of the commits, not by runs of them. Now each line of run-check.edn and run-check-nofib.edn has its :flags; run-check refuses a program without, and `--flags` against its record. FamilyKinds alone is Haskell2010's (GHC2021 refuses it, GHC-25897). All of eval/front judged by ghc -O0 under its options.
+- **Third commit: the own interfaces have the kinds.** Families' equations and instances apart in kind alone, declared in an imported module, printed `symsymsym`, GHC `natsymbool`; so did the libraries' own `Compare` (KindedSynonyms with own interfaces). ownface wrote `Type` for each kind argument and binder, and the reader took it for the kind, so the first was taken. Now an instance, a family instance, a closed family's equation and a constructor have the kinds known of their variables behind them, `{:kinds {TV KIND}}`; a family has the kind it writes, or none; a synonym none, where it had `Type` for each. An existential's kind goes on the pattern's variable, in one module too. The mark is `:own 2`; an `:own 1` interface is refused by name (typecheck/load-ifaces!). GHC's interfaces: instances and closed equations by their kinds too, before only open families' instances.
+- **Alternatives left:** the real kinds in the placeholders' own places, as GHC writes them: the elaborator has them only where they are written, and `Type` for the rest would again look like a kind. Reading `:own 1` as before with its mark: two meanings of one form.
+- **Met on the way:** `()` and a tuple stand for a constraint too in the elaborator, so an instance at kind Constraint (CTuple2's) refused them; such a one fits when nothing else does (kinds-settled; the fixture DictScope found it). Two instances of one head whose kinds only their contexts tell (`KnownNat a => C a`, `KnownSymbol a => C a`), imported, gave the first: refused now, as in one module (GHC takes them; LIMITS.md).
+- **Rows of the third commit:** test/haskell/eval/front's ImportedKinds with Own/Kinds.hs, GHC 9.14.1's output. Four mutants of the writer (no kinds, none for instances, none for constructors, a family's kind all `Type`) and two of the type checker (an existential's kind not noted; instances of one head not refused) each fail. KindedSynonyms passes with Data.Type.Ord's interface written by the new ownface, and with the mark set back to 1 is refused by name. Other places read and probed (about 100 written types in signatures, patterns, guards, records, do, mdo, class and instance bodies, `default`): none drops its type.
+- **doc/core/LIMITS.md**: the five refused right programs, the instances told apart by context, and those met on the way (puns in an expression, `rec`'s let names, NamedWildCards, `Just @Int x`, two functions joined through one with a signature).
+- **Run for the second commit, on stage 0:** run-check over the packs, all 108 programs in parts: 107 as recorded. samples/AsyncRerun ran out of memory under the check's 2 GiB (next point). nofib's 53: the STG made under GHC2021 and Haskell2010 byte for byte the same, not run. T10846; r44, r47, r73, r76, r115 to r126; lib-check on six modules of ghc-internal, none worse; the narrow compile check (0 failed). Not run: the whole of lib-check, lib-stg, hsi check, the gate; the own interfaces' records.
+- **Run for the third commit, on stage 0:** run-check over the packs, eval/front's 46 programs and 55 of the 63 of samples and synthetic: as recorded but for AsyncRerun (next point; left out by their length: Loop, runtime-deep, class-integral, the five primops programs); lib-check on seven modules on GHC's interfaces, none worse; the first 100 units of ghc-internal with the new own interfaces (lib-check --ifaces own; the units after the first 39 by libcheck itself at a larger heap, the script's 1500 MiB being mostly collection): 83 modules, 0 worse than the record. The kinds those interfaces write beside GHC's: none contradicts. The narrow compile check (0 failed). Not run: nofib, the own interfaces of the other modules and packages, lib-stg on them, hsi check, the gate; no record of theirs changed. compare-ifaces does not judge the kinds.
+- **samples/AsyncRerun** needs 2154 MiB of address space (passes at 2176, fails at 2112; hsi built from main's sources) and 0.6 GiB of memory; the check's 2 GiB is `ulimit -v`. About 1.1 GiB is Go's own reservations, 0.6 its heap, 256 MiB the reservation crt's Mmap takes its mappings from (nearSize, 60e0c71613, 2026-12-23). With `CI_MMAP_APART=1` the same binary needs 1897 MiB and passes at 2 GiB: over the pack's libraries it fails since that commit. Over the -O0 libraries it needs 2354 MiB (2164 without the reservation), so it failed there before: haskell-lib-stg-own's stored log of 2026-12-18 (039f5cc056) has it `:pass -> :fail`; on 11-20 it failed for its other reason, its stdout (class :hsi), cured since. No ceiling changed.
+- **Fourth commit: a kind that a context implies.** `instance KnownNat a => C a; instance KnownSymbol a => C a` was refused, GHC takes it. GHC solves an instance's or a signature's whole type for its kinds, each class's argument at its parameter's kind, and generalises only what is left (GHC.Tc.Gen.HsType's tc_top_lhs_type); a family's equation the same, both sides together (GHC.Tc.TyCl's tcTyFamInstEqnGuts). Now typecheck.ae's implied-kinds does so for instances, signatures, equations and a constructor's existentials; what a context adds to the head is written behind the instance, `:kinds`, so an own interface carries it. A class's parameters' kinds: as inferred; an imported one's from its interface (GHC's: its methods' binders; ours: `:kinds` in the class's map, new), its methods and its superclasses. A class's written kind, `class Tag (a :: Bool)`, was not read by the kind inference; a tuple was of kind Type also where a constraint is meant; a kind with a variable, `instance E (f :: k -> r)`, was left out as unknown.
+- **The module's own families had no kind**: two equations `F a = N a; F a = AppendSymbol a "!"` gave the first silently (GHC goes by the kind). infer-fam-kinds! gives them: as written, generalised; a class's parameter's; what a closed family leaves unwritten from its equations. Two equations of one left-hand side whose kinds are not known apart are refused by name. Left, refused by name (LIMITS.md): the same through an imported own family whose kind is open or unwritten. Alternative left: writing such a kind in the own interface, whose uses would then need kind arguments (placeholders) wherever the family stands.
+- **hs-boot files.** GHC.Internal.Real's had 7 errors: its class's default methods name `signum`, `==`, not in scope there. GHC renames them and never checks them, nor builds the instances' dictionaries (GHC.Tc.Module's tcRnHsBootDecls); now neither do we. lib-check --ifaces own judges the boot files (libcheck judge-boot): each of the order elaborates without an error; no record, GHC's pack has no interface of one. Its control: Real's with a planted type that does not exist.
+- **The control found the next gap:** the planted fault passed. libcheck counted the elaborator's errors alone and dropped the renamer's ("not in scope", which the front end stops at); now both count, in lib-check and lib-stg. 150 of ghc-internal's 266 modules then had errors: names that documentation comments mention, out of scope. GHC passes over them (GHC.Rename.Doc), and so does our renamer since the fifth commit: 0 of 266.
+- **hsi check's seven of 780** (synthetic+testsuite-core over the own libraries, 2026-12-30 11:23): T10846 cured above. TypeableEq: the run's archives are of two dates. ghc-internal-own.tar of 2026-12-18 has KindRepVar's field boxed, base-own.tar of 2026-12-30 unboxed (f9d7ff4324, 2026-12-25, between them); with base-own.tar of 2026-12-18 the same program gives GHC's output, with the run's own the red. Nothing to cure in the code: haskell-lib-stg-own is to be made again. unboxedsums_unit_tests waits for GHC's record (bin/hsi record-ref at the oracle window). T24809 and T4262 are skipped by the suite, T21305 (undefined behaviour) and T24672 (forkProcess) not applicable by the user's decisions of 2026-11-22.
+- **Rows of the fourth commit:** eval/front's ContextKinds with Own/Contexts.hs, and ContextFamilies, GHC 9.14.1's output. Ten mutants (the context's kinds dropped in an instance's head, or in its methods; no superclasses; no equations' kinds; the interface's `:kinds` of a class unread; a kind with a variable taken for any; a closed family's equations unread; a tuple always Type's; a constraint family's context unread; a class's written kind unread) each fail ContextKinds, ContextFamilies or DictScope. Boot files: without the change Real's fails again; the planted fault is found.
+- **Run for the fourth commit, on stage 0:** run-check over the packs, eval/front's 48 programs and 46 of the 63 of samples and synthetic, as recorded (left out: Loop, AsyncRerun, runtime-deep, class-integral and thirteen primops programs, for their length); ghc-internal whole on its own interfaces, 266 modules, 0 worse, its 24 boot files judged, the control; base on them, 241 modules, 0 worse, four better than the record (Data.Functor.Compose, Data.Functor.Contravariant, Data.Array.Byte, GHC.RTS.Flags: errors to none; since when was not looked for, the record is left). Types and Classes take as long as before. By hand in parts of 10 minutes at 2 GiB, not by the script in one go. The narrow compile check of the four namespaces (libcheck, ownface, rename, typecheck): not run yet. Not run: lib-check on the other packages, lib-stg, nofib, hsi check, the gate.
+- Built as recommended, not ruled by the user.
+
+### A 64-bit sum's carry on i386 (native-carry-1230)
+
+- **A wrong answer in native-obj for i386:** the pass that drops values nothing reads asked for registers alone, not for flags. Of `(a + b) >> 32` it dropped the `add` of the low words, and the `adc` after it added whatever carry stood there: 0 for 0xffffffff and 1. Differences and negations the same. An instruction whose flags a later one reads stays now.
+- The 46 units of the kernel's setup and wakeup code, x86's 16- and 32-bit parts, are the same bytes before and after. Fixture test/core/native-obj/i386/half.c, planted fault i386-flags.
+
+### What waited for the seed 13f38bee (after-seed-1230)
+
+- Gone, for the seed's own sources (b7e9ae05d0) hold what they stood in for: the two fallbacks of arbace.kernel.java for a host without permits and without Host.superHas, the reload of the verifier's source, and the host's readings (`host-seed`) of class-diff and jvm-eval, with their controls. A program that was equal only as the host made it must be equal now, else it fails. doc/core/SPEC.md §49, §52 and §55 still speak of them, as history.
+- Kept, though a comment said "until the next re-seed": `ARBACE_NO_AOT=1` of cpp-essential and c-parse on the gate's executable. The skew they avoid comes back with every change of an embedded source.
+- bin/homogeneity has rules for the predefined macros' headers of the two other machines (it would have refused the landing's tree), and the Lisp machine's own classes. doc/LAYOUT.md read against the tree.
+
+### Branches held back until after the final proofs, joined (older-next-1231)
+
+- **What.** Seven finished branches of 2026-12-24 to 12-27, merged one by one onto the kernel's landing: gitdir-1226, out-path-1226, cpp-reversed-1227, gate-steps-2-1224, arm64-names-1226 with arm64-sve-sme-1225, own-files-1226. box-b7-1220 is not in it.
+- **The checks run by hand, in the gate** (gate-steps-2-1224; the user, 2026-12-24): fifteen steps or new forms of steps in the full, weekly and oracle tiers, Lib/test whole weekly in thirteen parts among them. Its c2r-objects-judge was left out: the landing has that step, by slices.
+- **arm64's assembler reads, encodes, decodes and prints SVE and SME** (AR11's encoder). GNU as's way of writing an object, which came with the kernel, had a rule that took the size off `wrffr p0.b`, `rdffr p0.b` and `pfalse p0.b`; the matcher asks for the size, so the rule and its control are gone. a64i still has no meaning of them.
+- **bin/arbace** runs, checks and builds a person's own files in C, OCaml, Python and Scheme as one program (doc/core/OWN-FILES-SURVEY.md; its choices OF-1 to OF-12 are built as recommended, not ruled).
+- **No tool replaces a device given as its output** (bin/lib/out-path.bash), `bin/arbace build` now too. `bin/repr-java declarations` does not ask yet: that script is in the digest four provenance files keep, which a merge as the branch had it left stale.
+- **C++:** a relational operator by a reversed `<=>` is 0 @ (y <=> x), without a second three-way comparison.
+- **Eighteen scripts, and tools/m1/m1.bash,** find the main checkout from any directory.
+- **The box's removal waits:** what it renames has new users in arbace/kernel/cgo.ae, bin/lib/core/cgo and go, arbace/attach.ae and the first build's key. To be made anew step by step, not merged.
+
+### `&&L` in an object, and the kernel's table of labels (label-address-1230)
+
+- **A wrong answer in native-obj:** `&&L` in an x86-64 or arm64 object was the number the core has for a label, 0x600000 and more, without a word. It is a relocation to the label now, in the code and in a function's static objects; a label whose address is taken keeps its place. Refused by name: the distance of two labels in a static object, two bodies that share a table of labels, any label's address for i386, and `goto *` as before. An executable of ours and ci keep the number (doc/core/LIMITS.md). Seven planted faults.
+- **orc** follows a jump through the table of labels that a C unit of the kernel has in `.data.rel.ro.c_jump_table`; it looked in `.rodata` alone and refused the jump. Fixture orc-labels.s, its record the kernel tool's.
+
+### A function folded into C99's `inline` (proofs-cures-1230)
+
+- gcc 15.2 folds a function into one of the same body that the unit gives and leaves undefined, C99's `inline` alone, and calls that. The first's name is nowhere then, though nothing was inlined, and c2r handed on 1 for `__builtin_constant_p` there. Such functions count among those another may have been folded into (`away`, mutant ck-away). Not GNU's gnu_inline: that gcc folds nothing into those is a reading of its rule, not proven (doc/core/LIMITS.md). 0 of 2,789 such answers of the kernel's units change.
+- The judge of the shared crate said the same of two objects that differed in a section's type, flags, entry size or alignment alone; it asks them now, each with a planted fault.
+
+### A function nothing defines (nodes-missing-1230)
+
+- **Found by** the survey of a large C program: `bin/ci nodes` left a name nothing defines in the node program without a word. The fault showed only at native-exe, as "the native X has no template", or on ci at the call.
+- C's link asks a program without an id the same as one with an id: the refusal gives the name, who names it and the file. A function in a table that nothing calls through counts as named, as at gcc's link.
+- A name that only code gcc -O0 drops names is told, on the standard error and as a last line of the node program (`; dead-only FN NAME WHO`), a comment to every other reader. native-exe refuses such a program with the list; `--dead-calls trap` makes each a body that says its name and faults. **Which of the two is the default is not ruled** (CR12-P128).
+- `--host-natives` leaves the question out: pyi's and Bun's C libraries, the MLIR runner, and test/core/bound's programs, whose missing names another crop defines. `vfork` is native-exe's own and taken.
+- native-exe takes the reach on the commands before raising: what nothing reaches is neither raised nor checked, and the build says how many. An initializer of integer constants alone is written as bytes.
+- Not taken: folding dead branches in native-exe (a second judge of what is dead); a field of the program's commands for the mark (every reader changed).
+- Held by `bin/core-kernel native-exe-sample --missing`, each program with a planted fault. Open: 22 of 78 recorded C programs differ from their record, with and without this; the cause isn't traced.
+
+### Three constraints of asm statements (c2r-constraints-1230, SPEC.md §15.32)
+
+- `"=r&"` was read without its `&`, so the output could get an input's register: wrong code without a word. The `&` is read wherever it stands, for aarch64 and the native back end too.
+- A register variable under a letter that names another register (`"=a"` of one in rdx) got the variable's register, where gcc has the letter's and copies: refused by name, so the function is the C shim's.
+- `"=r" (o) : "ri" (i)`, read after the output is written, in an inline function handed a constant: gcc has a number there, ours a register that the output could share. It can't now. Mutants asm-early-lead, asm-letter-reg, asm-read-number.
+
+### Small faults of bin/ and the gate (small-tools-1230)
+
+- The gate. `bin/gate --clean --concurrent` without a tier planned the full run without a word; it is refused by name. `bin/gate --steps` took a
+  warning of git's for a change of the tree.
+- Negative controls. One function, `controls_listed` (bin/lib/tools.bash), refuses a list that holds no control, at some forty loops of thirty files; the
+  alternative, a check in each, is what had been forgotten. `bin/ci dg --only` and `bin/jsi bun check --only` leave a control, by name, when the list
+  leaves out a file it compares; before, the first failed and the second called a `_check/` BROKEN and a `_control/` held, with nothing compared. In a run of
+  whole groups both still fail.
+- cgo's controls. The planted fault member-stmt did nothing since the member of a call became no statement of its own; it is planted in the statement's printing now. reserved-head expects the four
+  functions that fall back (fn, main, nested, when), by name: under the fault the callers' own forms hold the reserved head too. The settling only takes
+  functions away and never asks one again, so it may give up more than it must; that is left as it is.
+- First runs. A whole run of the core's c2r, cgo, go, haskell, ocaml and python that finds no record fails by name and keeps what `--record` would write, as
+  core-kernel-c does; core-kernel-cgo and core-kernel-c2r (:full) fail until their records are written.
+- Nothing looked at. Comparisons with a missing or empty side fail: repr-asm's coverages, cppi's pin, repr-c's host pack, a64i's and rv64i's go-check
+  controls. So do the text checks: markers-check with a git that fails or lists no file, check-makefile, provenance-check, records-check --hook,
+  claude-md-test, core-inputs-test and load-inputs-test.
+- Go's build cache. 2026-12-30 16:00 UTC the first command of a fresh clone trimmed the host's cache while another checkout's build was in its
+  prepare step: between two go builds no go process runs, and that was the test of "busy". A build of bin/arbace-go now holds GOCACHE/arbace-build.lock
+  from its first step to its last, and both trims take it exclusive or leave the cache alone. Alternative: the builds' names in /proc, which misses a wrapper
+  or another mode and leaves a moment between the look and the removal; only bin/seed is known so, its text being in every kept stage 0's pins. Outside
+  the gate a build trims only a cache inside its checkout or main checkout, never the user's; the gate's rule stays. A checkout older than this takes no lock.
+- pyi: a runtime package from the checkout brings the runtime with it; a cut-off `--aot` run's rest of a program is removed. budget_run: a program's own
+  status no longer ends a caller under `set -e`. bin/jrt: build and test leave out by name the three packages go/'s module cannot hold. hsi: nofib is
+  fetched where it is read, not only with the testsuite.
+
+New light tests: pyi-parts, zero-controls, first-record, hsi-trees, ci-dg-only, jsi-bun-only, nothing-compared, nothing-looked-at; gocache-held (not light); gate-options and core-cures extended.
+
+### Two reviews: C's front end, and arm64's assembler, linker and machine (rv-c-front-1230, rv-a64-asm-1230)
+
+Four wrong answers of C's front end, all without a word before:
+
+- `__alignof__` of an expression is the place's, not its type's: a member of a packed structure, a member under #pragma pack, `*&x`, `*(char *) p` (check.ae's place-align).
+- `__builtin_uadd_overflow (y, -1, &y)`: the builtins that name a type take their operands in it, as gcc's prototype says: 0 before where gcc says 1. And their result: `int m; __builtin_uadd_overflow (0u, -1, &m)` was 1, gcc's 0, found while the review was joined here; ci's builder, the native object and c2r store the whole of the name's type now. The C printed as Go (cgo) still takes the pointer's.
+- A `-D` or a `-U` acts after every other option, wherever it stands on the line.
+- `(g & 8) == (f () & 8)`: gcc makes it `((f () ^ g) & 8) == 0` and reads g after the call, and so does the model of its order. Joined with small-c-1230's rule on compound assignments it was tried beside gcc 15.2 in fourteen functions, `(b & 8) == ((a += f ()) & 8)` and its like: 336 lines, all equal.
+
+Of arm64's tools:
+
+- The assembler refuses what GNU as refuses and LLVM's encoder takes as something else: `mov w5, 0x100000000`, more than one bit for a field of PSTATE that has one, an option isb hasn't, `:lo12:` with flags, movk with a signed group (refused.txt, 21 lines). A movz of a thread's offset stays one. The mark `$d` at a section's start where code comes in a later subsection.
+- gld: ABS64 of an absolute symbol in a section aligned to 1, and distances to a weak symbol nobody defines, as ld has them.
+- a64m counts what a kernel owes the processor (code run without `ic`, a page changed without `tlbi`, a register used before its `isb`, a wrong end of interrupt, a device's register not modelled), without changing the run. `--litter`: what a reset leaves unknown isn't zero. `--fickle N`: each Nth store-exclusive fails.
+
+### Small faults of the runtime and the tools (small-runtime-1230)
+
+Each was looked at first; where a cure could be shown by a test, the test fails on the code before.
+
+- jrt's classCaches. Its lock is right: the map is stored whole, and no entry is lost. Its users had a race: SetAnnotations and SetAnnotationSource changed a class's data and then deleted the decoded entries, so a thread that decoded the old data meanwhile stored it after the delete, for good. A class made at run time is found by its name before its annotations are set, so its annotations could stay empty, or a member's Signature the old. The data and the map are now taken together under the lock (classData), and a change puts a new map in place (renewClassData). TestClassDataChanges plays the orders by hand: three of its lines failed before. The alternative, a lock over the decoding, would have held it across a call of the program's own annotation source.
+- scm. A unit compiled for a plain primitive, linked with a runtime where it is a control one or lacks a function the unit calls, called nil. PlainPrim NAME IMPL refuses by name.
+- The passes and a signaling NaN. inline and promote rounded a float they put into a double's slot, which quiets the NaN and raises invalid; the call only moves it. Nothing is written where the value is a float already, the conversion where it cannot be a signaling NaN, and elsewhere the call or place stays, counted by its reason. Not ruled: a bit-keeping conversion in the dialect would let those through too; it would be one more operation in every back end, for programs that rarely have the case.
+- oi cmain. A C program linked with OCaml's C API lost what it had buffered on stdout, and exit() ended in Go's panic: RunMain now leaves through libc's exit (test/ocaml/capi/program.c), so atexit functions run and streams are flushed. `bin/oi host-out`.
+- Names defined twice. The later definition holds for every caller. Nine were left in arbace/ and tools/; eight had no effect but a dead text. The ninth was a fault: C++'s fp-subrank asked the table it had replaced, so `1.0f + 1.0f32` was float, not _Float32 ([conv.rank]/2). `bin/core-kernel defined-once --all` holds arbace/ and tools/ to none; no gate step runs it yet.
+- Reflection: a hint on an `if` or an `or` does not reach the call.
+- goi's notes: 6 of x86i, 5 of a64m, 31 of twin were not the checker's; all are now. The whole corpus `arbace` takes 7.5 GB, so nobody ran it after an edit: `bin/goi annotations --only PATH,... arbace` takes 2 GiB and a minute.
+- init-order: goi-check runs `bin/goi init-order` over every package of go/arbace, names only; the order itself is checked only by `goi annotations`, for go/arbace by hand (--only does it for the packages named). Nothing changed.
+- LLVM's refusals: a read names LLParser's first error, as verify does; attach's record takes the modules whose own test and Arbace both reject them. 146 of the lists' 176 thrown reads are recorded (100 before); 30 fail by name, 24 for want of any verdict.
+
+### java-emit's lines and imports (java-reds-1230)
+
+- `java-emit judge`, 10 calls of p738 on another Java line. Javac's line table (JDK 26.0.2.1, a class file read by javap) decided: what a lambda's expression calls stands on the expression's line, and `super(...)`/`this(...)` on its own. j2g had the line of the statement around the lambda and the member's for the constructor's call; the core had the lambda's right (nine calls) and the constructor's as j2g (its arguments' right: the tenth). Not java-probes-1230's field order. Cured in j2g (`code.ae`'s `on-line`, a lambda's body and a constructor's call) and in the core's units made for the emitter; the evaluator's units are as before. Fixture ln.M of j2g.unit java-lines (both checks failed before); the judge's whole default set has no call on another line.
+- Not cured, seen there: repr/java's `--line-numbers` writes no line on a lambda's expression that is no call, so such a lambda still has the line around it in a class read with its Java lines; and it gives a `new` in an argument its own line, where javac has the call's around it.
+- `java-emit world jd1`: j2g's file imports `math` for `math.Mod` of two locals; the core has computed `3.5f % -2.0f` (1.5, as Consts.out has it). No NaN and no infinity by bits, and neither side is wrong: imports are written from what a file's forms name. The world now holds each side's imports to its own forms and counts one that the bodies of one side alone name; control emit:imports, a file that does not import what it names.
+- `java-emit world`, whole default set, a third red: `p738.WorldLambda.narrower()` left to j2g. Its Al extends ArrayList, which a world without a JDK lacks, so Al is no class of it, no object answers Sp's isEmpty and j2g does not reach it; the core would call it. Named in `bin/lib/core/java-emit` with that cause, held both ways. In the small compiled program with the JDK the main printed its record (java-probes-1230).
+- jd1.Checks had its import in the ns form of jd1.ae alone, which j2g does not read: `java-emit run` would have lost the class ("Unable to resolve symbol: Objects/requireNonNull"), though the judge passed. The import stands in the class's file now, and j2g analyzes it.
+- Two faults of the harness: the control emit:store fell now and then to the store's own look at one kept class in sixteen (chosen by the day and the key), now off in that run; the world's comparison threw on a helper with a tagged name.
+
+### GNU as and ld, where ours came out otherwise without a word (asm-cures-1230)
+
+Found by reading, and by random texts, instructions and links held against the pinned binutils 2.45.1. Each has a fixture that as or ld answered, or a refusal, and a planted fault (test/asm/gas, gld, gld-refused).
+
+- ld: `ALIGN(PLACE, N)` in an output section aligns the place's offset, not its address; a hexadecimal fill before `/DISCARD/` is its digits; `--start-group` and `--end-group` go round until no library gives a member any more; the
+  headers stand in the order in which the script first names their sections; what only an unused PROVIDE reads isn't asked for.
+- ld, refused by name now: a fill that names a symbol, and an address read from the counter behind an empty section that has an address of its own (ld goes on from there; 72 of 144 directed cases came out at another address).
+- as: `.ifdef` is true of a common symbol and false of a register's name; `\+` counts in .irp and .irpc; a group named by a section has that section's symbol; a unique symbol's own relocations go by its section; R_X86_64_32 for an address of 32 bits.
+- as, refused by name now: prefixes that as takes otherwise than they say. `data16 push $0x7fff` had four bytes of number, of which the processor takes two, so the code behind it was read wrongly.
+- The rules of .ifdef, `\+`, groups and unique symbols hold for AArch64's GNU mode too, whose as was not asked about them; its recorded objects stay as they were.
+- Open: some program headers of scripts without PHDRS, a load address of an empty NOBITS section behind a gap, a symbol's section index out of `||`, `<<` and MIN: known by case, all told in the branch's report.
+
+### Two machines compared more strictly (strict-machines-1230, strict-a64m-1230; doc/asm/KERNEL-EMU-SURVEY.md)
+
+`x86m compare` and `a64m compare` run two builds of one kernel side by side. Until now a difference that touches neither the memory nor a result was not seen.
+
+- What an instruction does to the processor itself is an event now, held one by one in the order of the run: control and system registers, `invlpg` and `tlbi`, the tables' registers, barriers, fences, locks, the interrupt masks; the state is held at each judged call.
+- The order of the stores: a digest of the memory at each such event, by names and not by addresses, so a store moved across a fence or a `tlbi` is a difference; one that comes right again within 8 points is a store moved.
+- A stack in the image is as far as its symbol goes: a block of 16 KiB around the stack pointer had hidden the variables beside a small one.
+- What each kernel owed the processor (above) stands side by side by kind, processor and function, and another number is a difference.
+- x86i refuses more of what the processor refuses (reserved bits, CR3, DR6 and DR7, TS, SMAP on the processor's own accesses), and a fault of the processor's own reads has the first byte's address in CR2. test/asm/x86m/strict.s holds it.
+- An event is only told where a run comes, so each comparison says in how many functions that hold such an instruction the run never was (`--ruling FILE`).
+- Pairs of small kernels with planted faults hold each rule: test/asm/x86m-pair and test/asm/a64m-pair.
+- Of two ways as short for the two runs to come together again, the one over calls that the other run never makes is taken; a call made twice by a divided function shifted the walk (twice.s). A store's place in the image is asked at the store, so the
+  kernel's code written through a page mapped for a moment is named as the image's (window.s).
+- Found while joining: x86i's `:init-order` lacked a variable, a64i's had seven tables in another place than the checker, and some thirty notes of the new code were not the checker's. All are now, on amd64 and arm64.
+
+### The shared print read for silent faults (rev-share-1230)
+
+- An entry of the shared crate's C shim was taken for one in two units by the texts of its functions, enumerations and typedefs and by the structures it named. Two units beside gcc showed that this isn't enough: the type of an object it
+  reads, a structure behind a pointer, a type declared inside another declaration, a name that a block hides later and the unit's options each gave the second unit the first one's answer. All are compared now, each with a fault and a
+  case of `c2r-crate-cases`. No print made so far was wrong by it: the units printed until now have no such shim.
+- Considered: no sharing of entries at all. Simpler, but then every Rust function that calls one has another text in each unit again.
+- The way out through gcc's code (SPEC §15.56) gave three registers new values behind an instruction that answers from outside, whichever of them it writes. It changes those alone now (mutant `leaves`).
+
+### arm64's native objects read again (rv-a64-native-1230, rv-a64-calls-1230)
+
+- A variable length array was left with what the stack held under -ftrivial-auto-var-init=zero, without a word, on x86-64 too. gcc zeroes it at every level, and so does c2r; now ours does. alloca's memory stays as it is, as gcc's. Fixture granary.
+- An arm64 function of more than 4,096 values was refused, and the refusal named a label that had nothing to do with it. It is built now, and an operation's own reason is the one told. Fixture almanac.
+- Aggregates that AAPCS64 passes in vector registers are refused whatever their size: past 16 bytes three doubles went by the address of a copy. The rule is the convention's own now, so a float beside a double, which goes in x registers, is passed.
+- -fstack-clash-protection was taken and no probe written: refused by name.
+
+### The kernel's tools as one compiled program (native-exe-1229, host-program-1229)
+
+- `bin/core-kernel kernel-exe build` makes c2r, the native back end of C units and the kernel's build one program (109 namespaces that no executable holds). `KERNEL_EXE=compiled` takes it; stage 0 stays the default and the judge.
+- A compiled program runs the sources it was made of, whatever the checkout says, so a manifest beside it names them, the build's scripts, the base and Go's toolchain; what doesn't agree is refused by name, and stage 0 isn't taken in silence.
+- `kernel-build` begins the longest units first and those to be compiled alone before all others; it names each file that ends badly at once, and `--resume` refuses another environment by the variable's name.
+- native-obj takes units as they come (LIST `-`), and two checks hold that a unit is the same in any order (`native-obj-order`, `c2r-objects-order`), each with a planted leftover.
+- A program for ci has its file only when the run that compiles it ended well.
+- c2r-exe, written and never run, is gone. bin/lib/kernel-build is in the executables' key though no build reads it: known, left so.
+
+### The native back end does less work for the same bytes (native-speed-1230)
+
+- The contract of each operation is asked in one walk and no text of a refusal is made unless there is one; the passes keep no counts that nobody reads; an operation's body is resolved once a process; the peephole asks an instruction's effects once a look.
+- Its author measured 41 % less time and found 834 files the same bytes, with one thread and with four. Here on x86-64: 135 fixtures pass before and after, and 941 objects are the same bytes
+
+### Read again on the joined head
+
+- A number that another language gives back where C declares `float` came as the double it was: tenth() == 0.1f was 0, without a word. The run rounds it now (test/core/own/single, control `single`).
+- `bin/repr-llvm read` told the place where the reader had stopped and not the text's first error, which it had found; a whole number that OCaml's int doesn't hold was refused with 64 bits' ends, where an int has 63; an exported CDPATH sent `bin/arbace` to another directory.
+
+- `__alignof__` of what a pointer's cast points to took the alignment of what stood before the cast where gcc's fold takes the cast inward (`*(char *) (c ? p : 0)`); it is the type's own (test/c/run/alignof-places.c, 20 rows more, mutant `beneath`).
+- The judge of the shared crate read an entry's .text alone and left a constant's label blank, so entries that differ in a string, a table or two exchanged float constants were "the same". It follows each name to its place now; the
+  shared headers' pairs, judged again, are gcc's in every line.
+- gcc's order of `f () + (x += g ())` holds in ci and in c2r: its row left LIMITS.md.
+
+### Random C programs through the arm64 objects (c-random-1230; doc/core/SPEC.md §64)
+
+- `bin/core-kernel native-diff`, by hand on an arm64 host, in no gate: a seed is one C program without undefined behaviour, compiled by the native back end under the options that a kernel's objects have and by gcc 15.2.0 at -O0 and -O2, run and compared. Written from nothing.
+- Its controls: gcc's own compilations against each other, the programs without their guards, the reference given another constant, and the back end's planted faults, 34 of 51 of them shown.
+- Some 590 programs found no wrong code and one valid program refused: an empty asm statement's operand with a cast by a typedef's name (arbace/c/build.ae; fixture ferry). LIMITS.md has a row on a static 128-bit object's initializer (fixture refused-wide-init).
+
+### Code that a run writes, other stacks, and what is done to the processor (read-native-1231, read-native-a64-1231; doc/asm/KERNEL-EMU-SURVEY.md, 8)
+
+- **twin, stores into the code.** A wrong number written into the image's own code passed with status 0 and no line. Each such store is kept now and compared with the other run's: by its function, by the order of the places, by its bytes, and by where the call, the jump or the address it writes leads (go/arbace/twin/patch.ae). What the other run has in other functions alone is told on a line.
+- **twin, other stacks.** Words stored to another's stack, to a former one or beside the one the code runs on are held together by their values at each point, not by their places.
+- **x86m** tells cli, sti, popfq, iretq, sysretq, clac, stac, verw and the clflush kind as events. A cli left out of a function that calls nothing had passed. verw stopped the emulator as unimplemented, though it had a routine: its name begins with a V, as the vector forms' do.
+- **a64m's driver.** An address that SP holds for a moment makes no stack of what it points to. A conditional jump is known by its condition, register and bit, so one written on another condition isn't the same.
+- **Tried** by x86m-pair and a64m-pair programs, a fault a letter (patch, left, control, stray, apart, beside), and on K0's pair: 303,733 calls judged, 0 differences.
+
+### Random C programs through c2r (c2r-random-1231)
+
+- `bin/core-kernel c2r-diff` prints random C programs as Rust and holds the pinned rustc's program to gcc 15.2's at -O0 and -O2. The oracle tier's, by hand.
+- **Found and cured:** a loop whose test or step names an object that the body hides by one aligned past its type. c2r's Rust read the inner object, and nothing said so. Fixtures: object-loop-aligned.c and object-loop-aligned-one.c.
+
+### c2r prints the same text in less than half the processor time (c2r-speed-1231)
+
+- A question's answers are gathered once a function, not once for each path that leads to it: lib/assoc_array 142.5 s to 66.9 s of processor time, mm/ksm 613.3 s to 284.4 s.
+- A unit's text is read back when nothing of the unit is held any more: mm/ksm 281.7 s to 246.2 s under a bound of 4 GiB; small units gain little. The names that records have, volatile's walk and the census are kept from one round of printing to the next: 246.2 s to 236.8 s.
+- **Tried:** 70 kernel units and all 792 fixtures printed before and after, 5,388 files, the same bytes. The planted faults over the joined head: see Checked.
+
+### Random C programs through the native back end, a second round (c-random-1231; doc/core/SPEC.md §64)
+
+- `native-diff` judges several programs at a time (`--threads N`), draws the shapes that twelve more planted faults ask for, and has an eleventh option set, floating registers allowed. 2,040 programs more: no miscompile by the back end.
+- **Found and cured:** a static object's packed bit-field that ends past its eight bytes was refused (fixture tides), and so was a volatile static object whose initializer leaves members out (buoys).
+- **Two walks that took far too long**, cured: the stores written over were looked for from each store anew, and a local that reads the one before it twice was worked out twice as often with each (fixture strands: sixteen such locals 7.7 s, 0.3 s now). 64 and 104 random programs give the same assembly text before and after.
+- **Found, not cured:** `a ?: b` with a constant a keeps a's value at a's own type (`((-5) ?: 4u) > 0l` is 0 for gcc's 1). The checker's folding; a row in LIMITS.md.
+
+### Small cures (small-cures-1231)
+
+- `bin/arbace` keeps the 256 of .tmp/arbace/kept used last; so far only the gate pruned it, which a person who runs their own files never starts.
+- out-path-test.bash had neither a step nor a row, so elsewhere-test failed; it has a row. caches-table's failure says where a missing row goes. C's nightly parse subset is made again by its rule: gcc.dg/bitint-62.c in, bitint-5.c out.
+
+### Three texts
+
+- LICENSE.md named musl's part of go/arbace/clib/ and not that of the other C programs linked with musl and lowered: the `.nodes` and `.core` files under test/, and Bun's Brotli and zstd. It names them now.
+- README's needs of a first build were too small. A clone from GitHub built Arbace in 14 min 21 s on this machine (64 threads) with 33 GB of memory and 20 GB of free disk; 11 GB stay. It had said 30 and 5.
+- Three places that name the ruling on rustc's fifth option (the user, 2026-12-30) say it without the way it reached the text.
+
+### Two fixtures that asked too little
+
+- test/core/native-obj/regs.c said that the planted fault regs-kept-any has no place on arm64. It has one since an asm statement leaves alone the held registers it doesn't take, since 28 December, so `native-obj-judge --arch arm64` was red, at the landing too; no gate step runs it. The line is gone: the runs differ, as they should.
+- object-under-aligned.c passed under the planted fault under-type: the printed text is another, and rustc 1.99.1 makes the same machine code of both. The fixture asks for the text now.
+
+### A line that the landing's entry left open
+
+- That entry says that c2r-objects-judge, a sixth of the test units against gcc's objects, was still running when it landed. It had been cut at 21:11 UTC on 30 December, after 92 minutes, to free the host: 202 answers over 83 test files, none a failure, no verdict as a whole. c2r-abi-probe hadn't begun.
+
+### Found while joining
+
+- The planner refused every plan: seven commands in new tests source pieces of other scripts, and no list said which. Two more light tests were red for a library without a guard line and for a function split in two.
+- `arbace-go --build-program` asked Go for its build cache before it refused its output: two branches that were each right alone.
+- Two steps that judge native objects lacked arbace/repr/rust/ in their inputs, though the back end asks c2r for the sizes behind pointers: a change there would have left their old passes standing. kernel-exe's list of names showed it.
+- arbace/asm/obj.ae and arbace/asm/amd64/obj.ae held a section sign as one byte, no UTF-8, in a docstring and a comment; grep then calls the file binary and shows nothing of it.
+- The rule on output paths goes into `bin/seed --build -o DIR` with the next re-seed only. bin/seed's bytes are in the line a stage 0 is kept by, so the two lines would have had every checkout build its stage 0 again. out-path-test names that
+  command as the one that doesn't ask yet, and fails the day it does.
+
+- `kernel-exe compile` had never run by itself: it named a function of a library it didn't load, and the controls' stand-in for the compiler hid that. The 119 sources went through c2j at the first try after it.
+- The kernel's tools built as one program ended at their start. c2j had made two broken classes, of `arith!` (arbace/kernel/native/obj_i386.ae) and of the constant folder in arbace/kernel/passes.ae: where a `case` has its first `recur` in a late clause, c2j loses the method's loop, and j2g then refuses the class. The two functions call themselves now, and `kernel-exe` refuses a program that holds a class j2g refused. No class of arbace is refused in the gate's executables. The fault in c2j is open.
+- native-exe-sample was red in two of its 133 rows: vollv.c, which is lowered and read and never run, names two functions that nothing defines, and such a program is refused since nodes-missing-1230. It is built with `--host-natives` now.
+- The shared crate's judge compared a `cs jmp` by the label objdump prints and not by its relocation; it takes the relocation there too.
+- Four essential steps would have been red on the build and were found by running them before it: a class that j2g's edge had no answer for, a directory of .tmp without a row in the caches' table, and the REAP matrix, which nobody had
+  recorded after C's round trip learned twenty-five files more.
+- The C libraries' node programs (go/arbace/clib, Bun's brotli) were built again before the build, for they are in its key. bzip2, sqlite, zstd: a new key alone. xz: two static functions change places. pyparser and pytokenizer: a static of 11 bytes aligned 8, and one small struct's copy a store. ctypestest: 2,533 statics more, for a function's `__func__` is an object of its own since 26 December and the library was built before that; `forms-check` had looked at its translator, not at C's front end.
+
+### Checked
+
+- Before the build, on stage 0: every changed namespace of arbace/ through c2j, no failure (build and check of C, the four java-reds' and nativediff among them), and kernel-exe's program, 119 sources and 28,969 classes, no failure; the text steps, gate-tests-light's 42, steps-test 92, load-inputs, the plan, kernel-exe's 49 controls, own-sample, c2r-objects-order, c2r-crate-judge with its mutants, native-obj-judge's refusals on both machines, `goi init-order` over 70 packages: passed. A class that j2g's edge had no answer for is recorded (AtomicReference), and `j2g-edge verify` holds on the questions of the program and of the tests.
+- On the build: `bin/arbace-go --gate-build`, the executable and the tests: 6,585 s, peak 35.9 GiB; `bin/arbace-go --fixpoint --g1` with it: G1 = G2 = G3 byte for byte (985,637,024 bytes), 4,460 s, peak 35.8 GiB; nothing that came after the build is in the executables' key; the essential gate runs at this commit, and its result has an entry of its own.
+- By hand at this commit's code: native-obj-judge whole with its planted faults, x86-64 (357 answers), arm64 (360) and i386; native-exe-sample, 131 of 133 rows and the last two after their cure; c2r-crate-judge with its planted faults; `c2r-diff --seeds 1-60`, 60 programs the same as gcc's; under-aligned by c2r-objects-judge and by its planted faults.
+- By hand before the last joins, whose changes to c2r are none: c2r-objects with every planted fault, c2r-abi-probe, c2r-objects-a64 (137 fixtures, 1,400 answers), and a sixth of c2r-objects-judge, 93 fixtures, red in the one line told above.
+- **Not run at this commit:** the other five sixths of c2r-objects-judge and the whole of c2r-sample at this c2r (nine of 295 programs print otherwise than at the landing: they aren't compiled and run yet); the corpora of C, C++ and Haskell whole; the core's rows on MLIR, Wasm, the JVM, places and managed languages; LLVM's rows of the kernel samples; java-compiled's other parts; what only an arm64 host can run (`c2r-objects-a64 --gcc`, `c2r-abi-probe --a64`). They run by hand after it, what they find in entries of their own

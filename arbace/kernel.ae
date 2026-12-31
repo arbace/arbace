@@ -36,19 +36,27 @@
 (defn op? [x] (and (seq? x) (= 'op (first x))))
 
 (defn op-pairs "An operation's keys after the operands with their values: [[K V] ...], as written." [op]
-  (mapv vec (partition 2 (drop 4 op))))
+  (loop [xs (nnext (nnext (seq op))) out []]
+    (let [more (next xs)] (if more (recur (next more) (conj out [(first xs) (first more)])) out))))
 
 (def ^:dynamic *op-opts*
   "nil, or an IdentityHashMap of one thread's: the operations' op-opts already made (a pass over a unit that asks each operation
   many times binds it: arbace.kernel.native's emission, CR12-P75). The operations are immutable; the map is dropped with the pass."
   nil)
 
+(defn- pairs-map "The keys and values xs, one after the other, as a map in their order; a last key without a value is left out." [xs]
+  (loop [xs xs out {}]
+    (let [more (next xs)] (if more (recur (next more) (assoc out (first xs) (first more))) out))))
+
 (defn op-opts "An operation's keys after the operands as a map." [op]
   (if-let [^java.util.IdentityHashMap m *op-opts*]
-    (or (.get m op) (let [o (into {} (op-pairs op))] (.put m op o) o))
-    (into {} (op-pairs op))))
+    (or (.get m op) (let [o (pairs-map (nnext (nnext (seq op))))] (.put m op o) o))
+    (pairs-map (nnext (nnext (seq op))))))
 
 (defn op-name [op] (nth op 2 nil))
+
+(defn op-regions "An operation's regions, op-opts' :regions." [op]
+  (loop [xs (nnext (nnext (seq op)))] (when-let [more (next xs)] (if (= :regions (first xs)) (first more) (recur (next more))))))
 
 (defn- rebuild [op pairs] (apply list (concat (take 4 op) (apply concat pairs))))
 
@@ -59,12 +67,13 @@
 (def ^:private block-key-rank (zipmap block-keys (range)))
 
 (defn block-pairs "A block's keys after its arguments with their values: [[K V] ...], as written." [b]
-  (loop [xs (drop 3 b) out []]
+  (loop [xs (next (nnext (seq b))) out []]
     (if (and (keyword? (first xs)) (next xs)) (recur (nnext xs) (conj out [(first xs) (second xs)])) out)))
 
 (defn block-opts "A block's keys after its arguments as a map." [b] (into {} (block-pairs b)))
 
-(defn block-ops "A block's operations, after its arguments and its keys." [b] (drop (+ 3 (* 2 (count (block-pairs b)))) b))
+(defn block-ops "A block's operations, after its arguments and its keys." [b]
+  (loop [xs (next (nnext (seq b)))] (if (and (keyword? (first xs)) (next xs)) (recur (nnext xs)) (or xs ()))))
 
 (defn- rebuild-block [b pairs ops] (apply list (concat (take 3 b) (apply concat pairs) ops)))
 
@@ -473,9 +482,100 @@
                     p))]
           p)))))
 
+;; whether a unit holds, asked first, with no text made: nearly every unit does, and the passes ask of each function (unit-problems and succession-problems say
+;; what is wrong, by path, when it does not). One way through the unit, which gives nil at the first thing the rules below may have a word on
+
+(defn- data? "Whether X is plain data (not-data has nothing to say)." [x]
+  (cond
+    (or (nil? x) (boolean? x) (integer? x) (string? x)) true
+    (or (symbol? x) (keyword? x)) (or (= "" (.get ^java.util.concurrent.ConcurrentHashMap readable-names x)) (nil? (name-problem x)))
+    (vector? x) (let [n (count x)] (loop [i 0] (cond (= i n) true (data? (nth x i)) (recur (inc i)) :else false)))
+    (seq? x) (loop [xs (seq x)] (cond (nil? xs) true (data? (first xs)) (recur (next xs)) :else false))
+    (map? x) (reduce-kv (fn [_ k v] (if (and (data? k) (data? v)) true (reduced false))) true x)
+    :else (nil? (not-data x))))
+
+(defn- value-names? [xs] (and (vector? xs) (let [n (count xs)] (loop [i 0] (cond (= i n) true (value-name? (nth xs i)) (recur (inc i)) :else false)))))
+(defn- id? [x] (and (instance? Long x) (pos? (long x))))
+(defn- from? "Whether X is a :from's value: a vector of positive integers, ascending, without repeats." [x]
+  (and (vector? x) (let [n (count x)] (and (pos? n) (loop [i 0 last 0] (if (= i n) true (let [f (nth x i)] (if (and (id? f) (< last (long f))) (recur (inc i) (long f)) false))))))))
+
+(defn- node! "The node's id given to live, {ID KIND}, its :from to froms: false where it has no id or one that was given before." [id from kind ^java.util.HashMap live ^java.util.ArrayList froms]
+  (when from (.add froms from))
+  (and (some? id) (nil? (.put live id kind))))
+
+(declare op-holds?)
+
+(defn- block-holds? [b first? live froms]
+  (and (seq? b) (= 'block (first b)) (next (next b))
+       (let [nm (second b) args (nth b 2)]
+         (and (or (block-name? nm) (and (nil? nm) first?)) (data? nm) (vector? args)
+              (every? (fn [a] (and (vector? a) (<= 2 (count a) 3) (value-name? (first a)) (data? a))) args)
+              (loop [xs (next (nnext (seq b))) rank -1 id nil from nil]
+                (let [k (first xs)]
+                  (if (and (keyword? k) (next xs))
+                    (let [r (get block-key-rank k) v (second xs)]
+                      (cond (not (and r (< rank (long r)))) false
+                            (= :id k) (if (id? v) (recur (nnext xs) (long r) v from) false)
+                            (= :from k) (if (from? v) (recur (nnext xs) (long r) id v) false)
+                            :else false))
+                    (and (node! id from :block live froms)
+                         (loop [xs xs] (cond (nil? xs) true (op-holds? (first xs) live froms) (recur (next xs)) :else false))))))))))
+
+(defn- region-holds? [r live froms]
+  (and (seq? r) (= 'region (first r))
+       (loop [bs (next r) first? true] (cond (nil? bs) true (block-holds? (first bs) first? live froms) (recur (next bs) false) :else false))))
+
+(defn- op-holds? "Whether the operation OP and all in it have the shape and the data of a unit's, each node an id of its own." [op live froms]
+  (and (op? op) (next (nnext (seq op)))
+       (let [nm (nth op 2)]
+         (and (value-names? (nth op 1)) (value-names? (nth op 3)) (data? (nth op 1)) (data? (nth op 3)) (data? nm)
+              (or (string? nm) (and (symbol? nm) (nil? (namespace nm)) (not (value-name? nm))))
+              (loop [xs (nnext (nnext (seq op))) rank -1 id nil from nil rs nil]
+                (if (nil? xs)
+                  (and (node! id from :op live froms)
+                       (or (nil? rs) (every? (fn [r] (region-holds? r live froms)) rs)))
+                  (let [k (first xs) r (get key-rank k) more (next xs) v (first more)]
+                    (if (not (and more r (< rank (long r))))
+                      false
+                      (case k
+                        :id (if (id? v) (recur (next more) (long r) v from rs) false)
+                        :from (if (from? v) (recur (next more) (long r) id v rs) false)
+                        :regions (if (and (vector? v) (seq v)) (recur (next more) (long r) id from v) false)
+                        :attrs (if (and (map? v) (seq v) (data? v)) (recur (next more) (long r) id from rs) false)
+                        :succ (if (and (vector? v) (seq v) (every? block-name? v) (data? v)) (recur (next more) (long r) id from rs) false)
+                        (if (data? v) (recur (next more) (long r) id from rs) false))))))))))
+
+(defn- identity-of
+  "[{ID KIND} FROMS] of a unit that holds, in its shape, its data and its identity; else nil."
+  [{:keys [header forms]}]
+  (let [live (java.util.HashMap.) froms (java.util.ArrayList.) nx (when (map? header) (:next-id header))]
+    (when (and (id? nx) (empty? (header-problems header)) (data? header)
+               (every? (fn [x] (if (op? x) (op-holds? x live froms) (and (seq? x) (top-heads (first x)) (data? x)))) forms)
+               (every? (fn [i] (< (long i) (long nx))) (.keySet live))
+               (every? (fn [fs] (every? (fn [f] (and (< (long f) (long nx)) (not (.containsKey live f)))) fs)) froms))
+      [live froms])))
+
+(defn- live-ids "[{ID KIND} #{the ids its nodes' :from name}] of the forms of a unit that nobody has asked anything here." [forms]
+  (let [live (java.util.HashMap.) gone (java.util.HashSet.)
+        note (fn [{:keys [id from]} kind] (when id (.put live id kind)) (doseq [f from] (.add gone f)))]
+    (letfn [(walk [op] (let [o (op-opts op)] (note o :op) (doseq [r (:regions o) :when (seq? r) b (rest r) :when (seq? b)] (note (block-opts b) :block) (doseq [x (block-ops b) :when (op? x)] (walk x)))))]
+      (doseq [x forms :when (op? x)] (walk x)))
+    [live gone]))
+
+(defn later-holds?
+  "Whether NEW is a unit with no problem (unit-problems) and a later version of OLD with none (succession-problems), both asked in one way through each."
+  [old new]
+  (boolean
+    (when-let [[^java.util.HashMap live froms] (identity-of new)]
+      (let [on (:next-id (:header old)) [^java.util.HashMap was ^java.util.HashSet gone] (live-ids (:forms old))]
+        (and (id? on) (<= (long on) (long (:next-id (:header new))))
+             (every? (fn [^java.util.Map$Entry e] (let [k (.get was (.getKey e))] (if k (= k (.getValue e)) (>= (long (.getKey e)) (long on))))) (.entrySet live))
+             (every? (fn [fs] (every? (fn [f] (and (< (long f) (long on)) (or (.containsKey was f) (.contains gone f)))) fs)) froms))))))
+
 (defn unit-problems
   "Every problem of a unit: its header, each top-level form's shape, plain data, then (when the shape holds) its identity."
   [{:keys [header forms] :as u}]
+  (if (identity-of u) []
   (let [shape (vec (concat
                      (header-problems header)
                      (mapcat identity
@@ -487,7 +587,7 @@
                                         forms))
                      (when-let [[v why] (or (not-data header) (first (over-runs (fn [_ x] (not-data x)) forms)))]
                        [(str "not plain data: " (pr-str v) " (" why ")")])))]
-    (if (seq shape) shape (identity-problems u))))
+    (if (seq shape) shape (identity-problems u)))))
 
 (defn succession-problems
   "NEW judged as a later version of OLD (SPEC.md §6, a unit's versions share one id space), both units whose shape and identity
@@ -611,12 +711,14 @@
     :each (reduce apply-edit s (rest e))))
 
 (defn check-succession
-  "Two units' texts judged as versions: each read with no problem, then NEW as a later version of OLD; the problems."
+  "Two units' texts judged as versions: each read with no problem, then NEW as a later version of OLD; the problems. The quick answer (later-holds?, the passes') is
+  asked too, and where it is another, that alone is the problem."
   [^String old ^String new]
   (let [o (read-unit old) n (read-unit new)]
     (if (or (seq (:problems o)) (seq (:problems n)))
       (concat (map #(str "old: " %) (:problems o)) (map #(str "new: " %) (:problems n)))
-      (succession-problems o n))))
+      (let [ps (succession-problems o n)]
+        (if (= (empty? ps) (later-holds? o n)) ps [(str "later-holds? says " (if (empty? ps) "no where nothing is wrong" "yes where something is wrong"))])))))
 
 (defn- in-memory
   "A unit's text read and changed in memory, not through its text: every occurrence of the form OLD's text reads to replaced by

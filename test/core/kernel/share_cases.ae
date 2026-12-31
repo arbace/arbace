@@ -64,11 +64,24 @@
 
 (defn- rows [f] (map #(str/split % #"\t") (str/split-lines (slurp f))))
 
+;; what an entry of the shim is made of (share/shim-parts), in two units whose headers say another thing of one name; F's own text is the same in both
+(defn- c-of [tag n] (with-meta n {:tag tag}))
+(defn- box-of [pad?] (list 'c/struct 'box (into (if pad? [(c-of 'long 'pad)] []) [(c-of 'int 'v)])))
+(defn- one-entry?
+  "Whether the entry of the C function F, whose body is BODY, is one for two units whose file-scope forms are A and B and whose options are OA and OB: what arbace.kernel.c2r.crate asks."
+  ([a b body] (one-entry? a b body [] []))
+  ([a b body oa ob]
+   (let [f (list 'c/defn (with-meta 'f {:static true :inline true}) (with-meta [(c-of '(* void) 'p)] {:tag 'int}) body)
+         parts (fn [fs os] (get (share/shim-parts (@#'share/defined (concat fs [f])) {:shims {"f" "c2r_asm_00000000_f"}} (share/code-options os)) "c2r_asm_00000000_f")) [x y] [(parts a oa) (parts b ob)]]
+     (and (not (:held x)) (= (:parts x) (:parts y)) (every? (fn [[n t]] (= t (get (:types y) n t))) (:types x))))))
+(defn- both "[one with the same said in both units, one with another thing said in the second]: [true false] is right. OF: the forms, asked with true and false." [of body]
+  [(one-entry? (of true) (of true) body) (one-entry? (of true) (of false) body)])
+
 (defn- kept
   "What keep-forms writes of a shim whose text WRITER makes: ID.shared.c, or nil, and whether each entry is held."
   [^String at writer]
   (share/keep-forms at '[(ns rs.a) (rs/file :path "a.rs")] {:forms [(list 'c/defn (with-meta 'f {:static true :inline true :tag 'int}) (with-meta [] {:tag 'int}) '(return 0))] :units {}}
-                    {} {:shims {"f" "c2r_asm_00000000_f"}} writer)
+                    {} {:shims {"f" "c2r_asm_00000000_f"}} writer [])
   (let [f (java.io.File. (str at ".shared.c"))] {:text (when (.exists f) (slurp f)) :held (boolean (some :held (vals (read-string (slurp (str at ".shared.edn"))))))}))
 
 (defn -main [dir]
@@ -89,6 +102,16 @@
                ["a declaration of what a unit's own assembly makes stays there" (= ["unit" "unit"] (map #(items [% "rung"]) ["one" "two"]))]
                ["a unit changed, the others' readings kept: the same files as from the start, and that unit alone is read" (= {:same true :moved true :read 1} (stored (str dir "/stored")))]
                ["each unit is put back" (= ["same" "same"] (map peek (rows (str dir "/out/units.tsv"))))]
+               ["an entry reads an object: of the type it has in both units" (= [true false] (both (fn [w] [(box-of w) (list 'c/var (with-meta 'crate_ {:tag '(struct box) :extern true}))]) '(return (. crate_ v))))]
+               ["an entry reads an object declared of another type" (= [true false] (both (fn [w] [(list 'c/var (with-meta 'level {:tag (if w 'int 'unsigned) :extern true}))]) '(return level)))]
+               ["an object that one unit defines is declared the same there"
+                (one-entry? [(list 'c/var (with-meta 'level {:tag 'int :extern true}))] [(list 'c/var (with-meta 'level {:tag 'int :extern true})) (list 'c/var (c-of 'int 'level) 3)] '(return level))]
+               ["an entry goes through a member's pointer: to the same structure" (= [true false] (both (fn [w] [(box-of w) (list 'c/struct 'lid [(c-of '(* (struct box)) 'b)])]) (list 'let [(c-of '(* (struct lid)) 'l) 'p] '(return (-> l b v)))))]
+               ["a structure that one unit doesn't complete is no other one" (one-entry? [(list 'c/struct 'box) (list 'c/struct 'lid [(c-of '(* (struct box)) 'b)])] [(box-of true) (list 'c/struct 'lid [(c-of '(* (struct box)) 'b)])] (list 'let [(c-of '(* (struct lid)) 'l) 'p] '(return (== (-> l b) 0))))]
+               ["a structure completed in a typedef" (= [true false] (both (fn [w] [(list 'c/typedef 'box_t (cons 'struct (rest (box-of w))))]) (list 'let [(c-of '(* (struct box)) 'l) 'p] '(return (-> l v)))))]
+               ["an enumerator of a typedef's enumeration" (= [true false] (both (fn [w] [(list 'c/typedef 'pitch (list 'enum [['low (if w 1 20)] 'high]))]) '(return high)))]
+               ["an enumerator above a local of its name" (= [true false] (both (fn [w] [(list 'c/enum [['slot (if w 1 9)]])]) (list 'let [(c-of 'int 'r) 'slot] (list 'let [(c-of 'int 'slot) 5] '(return (+ r slot))))))]
+               ["an entry of units with other options" (= [true false] (mapv #(one-entry? [] [] '(return 1) ["-O2" "-Wall" "-c" "-o" "a.o" "a.c"] %) [["-O2" "-Wextra" "-c" "-o" "b.o" "b.c"] ["-O2" "-funsigned-char"]]))]
                ["the shared shim in a spelling every standard has" (= "__typeof_unqual__(x)" (str/trim (str (:text (kept (str dir "/std") (fn [& _] (@#'cp/base-spec '(typeof-unqual x) nil)))))))]
                ["a shared shim that c2r refuses is none, its entries the unit's" (= {:text nil :held true} (try (kept (str dir "/refused") (fn [& _] (throw (ex-info "names g, which nothing declares there" {:c2r/machine :shape}))))
                                                                                                                  (catch arbace.lang.ExceptionInfo _ :refused)))]]

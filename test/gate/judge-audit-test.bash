@@ -47,7 +47,9 @@ trip() { # CROP PREFIX ROWS [FLAG]: CROP's driver over two units, PREFIXa and PR
 for c in haskell:lib/p/ ocaml:stdlib/ python:samples/ go:; do
   crop=${c%%:*} pre=${c#*:}; x=; [ "$crop" = python ] && x=.py
   a="@a$x\tpass\t-\t1\t\n"
-  must pass "$crop: a pass and a refusal by name" "" trip "$crop" "$pre" "$a@b$x\trefused\tshape\t1\tno shape\n"
+  # (go's run here is of its whole corpus, which fails when no record is there; with one, below)
+  want=pass text=; [ "$crop" = go ] && want=fail text='NO RECORD'
+  must $want "$crop: a pass and a refusal by name" "$text" trip "$crop" "$pre" "$a@b$x\trefused\tshape\t1\tno shape\n"
   must fail "$crop: a crash of the lowering written as a refusal" "no refusal by name" trip "$crop" "$pre" "$a@b$x\trefused\tlower\t1\tNullPointerException\n"
   must fail "$crop: a unit with no row" "have no row" trip "$crop" "$pre" "$a"
 done
@@ -266,7 +268,7 @@ mfloor() { # REPORTS: mlir-flat diff's floor over a run of those native reports 
 must fail "mlir-flat diff: a run with no native report" "floor: no report of any native run" mfloor ""
 must fail "mlir-flat diff: a family with no record" "no record for \"random mlir-flat diff x\"" mfloor "1\tmain\tnative\t9 words, 1 exits; 1 entries, 1 steps (core.call 1); 0 yields; 0 nested\n"
 objs() { # NM: the symbols' comparison with nm a stub printing NM (both places that make it, one after the other; the join before it a stub)
-  local o=$t w= links=(); nmout=$1; ld() { :; }; nm() { printf "$nmout"; return "${nmst:-0}"; }; eval "$(body "$L/c2r-objects" c2r_globals_told)"; eval "$(grep '^c2r_object_globals()' "$L/c2r-objects")"; eval "$(grep '^c2r_weak_bodies()' "$L/c2r-objects")"
+  local o=$t w= links=(); nmout=$1; ld() { :; }; nm() { printf "$nmout"; return "${nmst:-0}"; }; eval "$(body "$L/c2r-objects" c2r_globals_told)"; eval "$(grep '^c2r_made()' "$L/c2r-objects")"; eval "$(grep '^c2r_object_globals()' "$L/c2r-objects")"; eval "$(grep '^c2r_weak_bodies()' "$L/c2r-objects")"
   eval "cmpr() { $(sed -n '/^  ld -r -o "\$o\/unit.o"/,/the symbols differ/p' "$L/c2r-objects"); return 0; }"; cmpr
 }
 must pass "c2r-objects: the same symbols" "" objs '0 T f\n'

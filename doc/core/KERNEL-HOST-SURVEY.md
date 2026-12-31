@@ -1015,6 +1015,9 @@ What had been left before this, in the same list of 1,397 files:
 - `--keep-going`: what can't be made ends nothing, and all of it is named at the end. A build of hours that stops at each first refusal tells one a day.
 - Five units (`--alone`: `kernel/events/core`, `kernel/sched/build_policy`, `kernel/sched/build_utility`, `mm/memory`, `mm/slub`) take 8 to 20 minutes each on one core, one after another: at the end of a slice nothing else runs
   beside them. A slice should be long, or they should come first; the driver can't be told so.
+  (Since native-exe-1229 it does so itself: of what is ready the driver begins the longest first, the `--alone` ones before all, and one that waits for another holds no job. `--times=FILE` takes the seconds of an earlier
+  build, which each build now keeps in `.kernel-build.seconds`; it changes the order, nothing that is made. Reckoned, not run: with the census's seconds of B4's 785 units and 14 jobs, 64 minutes the old way, 44 the new one, which is
+  the work divided by 14. Two `--alone` units at once would gain 0.1 minutes more, so they stay one at a time.)
 - With 14 jobs at once it had 16.3 GiB of memory at most, with 8 jobs 9.6. The demo's `results/k3/b4-own.own.edn` has what each slice took.
 - The setup part's and the wrapper's objects, the archives and the links are quick; the image is there 20 minutes after the last unit.
 - **objtool's window** (corrected the same day: 73 calls were first taken for real ones). It warns 286 times of the window in which the kernel may touch a program's memory. 279 can't happen: a constant is
@@ -1022,3 +1025,21 @@ What had been left before this, in the same list of 1,397 files:
   calls of four small functions marked only `inline`. The demo's plan/KN.md has the table, its `bin/window-check` the proof.
 
 The checks: `bin/repr-asm recorded-check` (what is started, what is asked of a unit, a program's sources, a run whose time is over; a planted fault for two of these) and `gentext-check`. The demo's command is `bin/own-kernel`; its record is held by `test/own-kernel-test`.
+
+## 17. Our tools compiled ahead of time (native-exe-1229; written on 2026-12-29, not built yet)
+
+c2r, native-obj and the kernel's build are evaluated from the checkout by stage 0. `bin/core-kernel kernel-exe build` makes them one program (`bin/lib/core/kernel-exe`), which `KERNEL_EXE=compiled` takes in
+`native-obj`, `c2r-objects`, `c2r-judge` and `kernel-build`. Stage 0 stays the default and the judge.
+
+- **One program.** c2r loads 52 namespaces, 30 of them in no base; native-obj 101 and 76, c2r's among them; the build adds 26. Together 109 of no base: 94,000 lines, 6.9 MB, 1.4 times the Rust front (RF14a),
+  whose build took 64 minutes.
+- **When it is stale.** A compiled program runs the `arbace/kernel/` and `arbace/asm/` it was made of, whatever the checkout says: the runtime compares only the paths of its own list. So the program's manifest
+  is asked when it is taken, once a `kernel-build`: every file it was made of by its digest, and with them what `--build-program` keys a program by (its scripts, `jdk/edge.edn`, `x509roots/`, the VERSION of Go's
+  toolchain, the base executable's bytes), the base by its key, the program by its own digest. What doesn't agree is refused by name; `kernel-exe controls` plants each fault. Under a switch of c2j, j2g or the build
+  (`J2G_CORE`, `ARBACE_CORE_CONTROL`...) none is built: it would be another program. The base's key is that of the base the build's log names, so a file changed and put back meanwhile isn't missed.
+- **c2j first and alone.** `--build-program` goes on behind a namespace c2j refuses and leaves it evaluated. `kernel-exe build` compiles all of them alone first and ends at a refusal.
+- **Many units in one process.** `kernel-build` has always done so, one process a slice; `native-obj -` now takes units from its input as they come. What stays between two units is caches alone: by a text's content, by a
+  name, by an object's identity while it lives; no counter and no name but in `arbace.kernel.c2r.wayout`, whose terms are numbered as they come (`ids`, `places`): only `c2r-wayout-check` uses it, no build. `native-obj-order` and `c2r-objects-order` hold that: units of three machines forwards, backwards and handed to four threads give the same
+  bytes, and with a planted leftover (a unit's names go on where the last one's ended) they don't. One limit: a header is read once a process (`pp/*stable*`), so a process must not outlive a change of a header.
+- **Which unit first** is §16's `--times`. Lines of `OUT/.kernel-build.seconds` that are none are passed over with a word, those of `--times` refused.
+- **A build is of one environment.** `.kernel-build.with` keeps the variables our tools read (`C2R_FAULT`, `ARBACE_ORC_FAULT`, `ARBACE_C_HOST`, `ARBACE_HOST_EXE`...), and `--resume` under others is refused by their names.

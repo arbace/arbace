@@ -219,6 +219,8 @@ bunaot_controls() {
     esac
     printf '%s\t%s\t%s\t%s\n' "$cid" "$subj" "$mode" "$o" >> "$work/controls.tsv"
   done < "$root/test/js/controls-bun-aot.txt"
+  controls_listed "jsi bun check --aot" "$root/test/js/controls-bun-aot.txt" ||
+    printf '_control/aot-none\t-\t-\tBROKEN: test/js/controls-bun-aot.txt lists no control\n' >> "$work/controls.tsv"
 }
 
 bun_aot_main() {

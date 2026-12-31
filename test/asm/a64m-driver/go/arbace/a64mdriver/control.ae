@@ -1,0 +1,406 @@
+(in-ns 'go.arbace.a64mdriver) (go/file "control.go" :imports [
+    [bytes "bytes"]
+    [elf "debug/elf"]
+    [binary "encoding/binary"]
+    [fmt "fmt"]
+    [slices "slices"]
+    [sort "sort"]
+    [strings "strings"]
+
+    [a64i "arbace/a64i"]
+    [a64m "arbace/a64m"]
+    [twin "arbace/twin"]])
+
+;; The instructions by which a kernel rules its processor, and the accesses that order others, as twin is told of them: twin.Wrote's Kind ToControl
+;; (doc/asm/KERNEL-EMU-SURVEY.md §8, "The instructions that rule the processor: the event's shape").
+
+(go/const "What an event is of, in bits 23 to 16 of its place, beyond a64i's What.\n"
+  [^{:val 9} ofArgument 9]
+  [^{:val 10} ofRow 10])
+
+(go/const ^{:doc "A task's stack, and an interrupt's, is so many bits of an address, and begins at a multiple of its size.\n"} stackBits 14)
+
+(go/type span "span is addresses from lo to below hi.\n" (struct ^uint64 lo ^uint64 hi))
+
+(go/method holds ^bool [^span s ^uint64 a] (and (>= a (.-lo s)) (< a (.-hi s))))
+
+(go/type held "held is a function of the image and what of these instructions its code holds.\n" (struct
+    span
+    ^{:tag string} name
+    ^{:tag bool} entered
+    ^{:tag (slice uint64)} at)) ; where they are
+
+(go/type ruler "ruler makes the events of one run, those of the processor c.\n" (struct
+    ^{:tag (* a64m/Machine)} m
+    ^{:tag (* a64i/CPU)} c
+    ^{:tag (* a64i/Sys)} s
+    ^{:tag span} image ^uint64 base ; its addresses, and the physical one of the first
+    ^{:tag (slice uint64)} things ; where in the image a symbol with a size begins, in order
+    ^{:tag (slice span)} code
+    ^{:tag span} cpu ; the processors' variables in the image
+    ^{:tag (map uint64 bool)} stacks ; by the address >> stackBits, those outside the image
+    ^{:tag (map uint64 bool)} homes ; those in the image, each by where the symbol begins that it is of: its neighbours are variables
+    ^{:tag span} home ; the one that the processor is on
+    ^{:tag uint64} last
+    ^{:tag uint64} raw ; what SP held behind the last instruction, 0 before the first at EL1
+    ^{:tag int} stray ^uint64 stood ; for so many instructions more at most, SP's address is no stack's yet, and the stack is here (settle)
+
+    ^{:tag uint64} row ^uint64 next ^uint64 rows ; the last event when it is a tlbi, dc or ic by address: its place; the address behind it; how many followed one another, 0 none
+    ^{:tag bool} open ; and it is of data
+
+    ^{:tag (map uint64 a64i/Control)} words ; those in the image's file, by address
+    ^{:tag (slice held)} list ; the functions, by address
+    ^{:tag (slice bool)} ran ; the words of the image that were executed at EL1
+    ^{:tag (map uint64 a64i/Control)} patched)) ; the instructions told that the image's file hasn't at that place
+
+
+(go/func newRuler "newRuler is one for an image that m has loaded and not begun, at entry.\n" [^{:tag (* a64m/Machine)} m ^{:tag (* a64i/CPU)} c ^{:tag (slice byte)} img ^uint64 entry] :results [(* ruler) error]
+  (let [r (addr (lit ruler :m m :c c :s (.-Sys c) :stacks (lit (map uint64 bool)) :homes (lit (map uint64 bool)) :words (lit (map uint64 a64i/Control)) :patched (lit (map uint64 a64i/Control)) :image (lit span (bit-not (conv uint64 0)) 0)))
+      (values f err) (elf/NewFile (bytes/NewReader img))
+      data (lit (slice span)) ; words among the code that are none
+      labels (lit (slice held))] ; what assembler calls no function: from one name to the next
+    (when (!= err nil)
+      (return nil err))
+
+    (let [low (bit-not (conv uint64 0))]
+      (range [_ s (.-Sections f)]
+        (when (== (bit-and ^{:go/via [SectionHeader]} (.-Flags s) elf/SHF_ALLOC) 0)
+          (continue))
+
+        (let [p (lit span ^{:go/via [SectionHeader]} (.-Addr s) (+ ^{:go/via [SectionHeader]} (.-Addr s) ^{:go/via [SectionHeader]} (.-Size s)))]
+          (when (and (!= ^{:go/via [SectionHeader]} (.-Type s) elf/SHT_NOBITS) (> (.-hi p) (.-lo p)))
+            (set! low (min low (.-lo p))))
+
+          (set! (.-image r) (lit span (min (.-lo (.-image r)) (.-lo p)) (max (.-hi (.-image r)) (.-hi p))))
+          (when (!= (bit-and ^{:go/via [SectionHeader]} (.-Flags s) elf/SHF_EXECINSTR) 0)
+            (set! (.-code r) (append (.-code r) p)))))
+
+      (set! (.-base r) (- (+ entry (.-lo (.-image r))) low)) ; an Image begins with its first section
+      (when (== entry ^{:go/via [FileHeader]} (.-Entry f)) ; an ELF file's segments say it
+        (range [_ p (.-Progs f)]
+          (when (and (== ^{:go/via [ProgHeader]} (.-Type p) elf/PT_LOAD) (>= (.-lo (.-image r)) ^{:go/via [ProgHeader]} (.-Vaddr p)) (< (- (.-lo (.-image r)) ^{:go/via [ProgHeader]} (.-Vaddr p)) ^{:go/via [ProgHeader]} (.-Memsz p)))
+            (set! (.-base r) (- (+ ^{:go/via [ProgHeader]} (.-Paddr p) (.-lo (.-image r))) ^{:go/via [ProgHeader]} (.-Vaddr p)))))))
+
+    (set! (.-ran r) (make (slice bool) (+ (>> (- (.-hi (.-image r)) (.-lo (.-image r))) 2) 1)))
+    (let [(values all ^:assign err) (.Symbols f)
+        marks (lit (slice elf/Symbol))]
+      (when (!= err nil)
+        (return nil err))
+
+      (range [_ s all]
+        (switch (.-Name s)
+          (case ["__per_cpu_start"]
+            (set! (.-lo (.-cpu r)) (.-Value s)))
+          (case ["__per_cpu_end"]
+            (set! (.-hi (.-cpu r)) (.-Value s))))
+
+        (if (or (== (.-Name s) "$x") (== (.-Name s) "$d") (strings/HasPrefix (.-Name s) "$x.") (strings/HasPrefix (.-Name s) "$d."))
+          (when (.inCode r (.-Value s))
+            (set! marks (append marks s)))
+          (do
+            (when (and (!= (.-Name s) "") (.inCode r (.-Value s)) (<= (elf/ST_TYPE (.-Info s)) elf/STT_FUNC))
+              (set! labels (append labels (lit held :span (lit span (.-Value s) (+ (.-Value s) (.-Size s))) :name (.-Name s)))))
+
+            (when (and (> (.-Size s) 0) (.holds (.-image r) (.-Value s)) (!= (elf/ST_TYPE (.-Info s)) elf/STT_SECTION))
+            (set! (.-things r) (append (.-things r) (.-Value s)))
+            (when (and (== (elf/ST_TYPE (.-Info s)) elf/STT_FUNC) (.inCode r (.-Value s)))
+              (set! (.-list r) (append (.-list r) (lit held :span (lit span (.-Value s) (+ (.-Value s) (.-Size s))) :name (.-Name s)))))))))
+
+      (^{:inst [(slice held) held]} slices/SortStableFunc labels (fn ^int [^held a ^held b] (compared (.-lo a) (.-lo b))))
+      (set! labels (^{:inst [(slice held) held]} slices/CompactFunc labels (fn ^bool [^held a ^held b] (== (.-lo a) (.-lo b)))))
+      (range [i (subslice labels _ (max 0 (- (len labels) 1)))]
+        (set! (.-hi (aget labels i)) (.-lo (aget labels (+ i 1)))))
+
+      (^{:inst [(slice uint64) uint64]} slices/Sort (.-things r))
+      (^{:inst [(slice elf/Symbol) elf/Symbol]} slices/SortStableFunc marks (fn ^int [^elf/Symbol a ^elf/Symbol b] (compared (.-Value a) (.-Value b))))
+      (^{:inst [(slice held) held]} slices/SortStableFunc (.-list r) (fn ^int [^held a ^held b] (compared (.-lo a) (.-lo b))))
+      (set! (.-list r) (^{:inst [(slice held) held]} slices/CompactFunc (.-list r) (fn ^bool [^held a ^held b] (== (.-lo a) (.-lo b))))) ; of two names of one place, one
+      (range [i s marks]
+        (when (strings/HasPrefix (.-Name s) "$d")
+          (let [to (bit-not (conv uint64 0))]
+            (when (< (+ i 1) (len marks))
+              (set! to (.-Value (aget marks (+ i 1)))))
+
+            (set! data (append data (lit span (.-Value s) to)))))))
+
+    (range [_ s (.-Sections f)]
+      (when (or (== (bit-and ^{:go/via [SectionHeader]} (.-Flags s) elf/SHF_ALLOC) 0) (== (bit-and ^{:go/via [SectionHeader]} (.-Flags s) elf/SHF_EXECINSTR) 0) (== ^{:go/via [SectionHeader]} (.-Type s) elf/SHT_NOBITS))
+        (continue))
+
+      (let [(values b err) (.Data s)
+          i 0]
+        (when (!= err nil)
+          (return nil err))
+
+        (for [o 0] (<= (+ o 4) (len b)) (set! o + 4)
+          (let [a (+ ^{:go/via [SectionHeader]} (.-Addr s) (conv uint64 o))]
+            (while (and (< i (len data)) (>= a (.-hi (aget data i))))
+              (inc! i))
+
+            (when (and (< i (len data)) (.holds (aget data i) a))
+              (continue))
+
+            (if [q (a64i/ControlOf (.Uint32 binary/LittleEndian (subslice b o)))] (== (.-What q) 0)
+              (continue)
+
+              (aset (.-words r) a q))
+
+            (when [k (.function r a)] (>= k 0)
+              (set! (.-at (aget (.-list r) k)) (append (.-at (aget (.-list r) k)) a))
+              (continue))
+
+            (let [h (lit held :span (lit span a (+ a 4)) :at (lit (slice uint64) a))
+                j (- (sort/Search (len labels) (fn ^bool [^int i] (> (.-lo (aget labels i)) a))) 1)]
+              (when (and (>= j 0) (>= (.-lo (aget labels j)) ^{:go/via [SectionHeader]} (.-Addr s)))
+                (set! (values (.-span h) (.-name h)) (values (.-span (aget labels j)) (.-name (aget labels j)))))
+
+              (set! (.-list r) (append (.-list r) h)))
+
+            (^{:inst [(slice held) held]} slices/SortStableFunc (.-list r) (fn ^int [^held a ^held b] (compared (.-lo a) (.-lo b))))))))
+
+    (return r nil)))
+
+
+(go/func compared ^int [^uint64 a ^uint64 b]
+  (cond (< a b)
+    (return -1)
+    (> a b)
+    (return 1))
+
+  0)
+
+
+(go/method function "function is the number of the function that holds an address of the image, -1 for none.\n" ^int [^{:tag (* ruler)} r ^uint64 a]
+  (let [i (- (sort/Search (len (.-list r)) (fn ^bool [^int i] (> (.-lo (aget (.-list r) i)) a))) 1)]
+    (when (or (< i 0) (>= a (.-hi (aget (.-list r) i))))
+      (return -1))
+
+    i))
+
+
+(go/method of "of is the instruction that the image's file has at an address.\n" ^a64i/Control [^{:tag (* ruler)} r ^uint64 a] (aget (.-words r) a))
+
+
+(go/method inCode ^bool [^{:tag (* ruler)} r ^uint64 a]
+  (^{:inst [(slice span) span]} slices/ContainsFunc (.-code r) (fn ^bool [^span s] (.holds s a))))
+
+
+(go/method own "own is an address as the image's file has it: the code of the start runs at the physical one.\n" ^uint64 [^{:tag (* ruler)} r ^uint64 a]
+  (when (and (not (.holds (.-image r) a)) (>= a (.-base r)) (< (- a (.-base r)) (- (.-hi (.-image r)) (.-lo (.-image r)))))
+    (return (+ (.-lo (.-image r)) (- a (.-base r)))))
+
+  a)
+
+
+(go/method stand "stand is where the stack is.\n" ^uint64 [^{:tag (* ruler)} r]
+  (when (> (.-stray r) 0)
+    (return (.-stood r)))
+
+  (aget (.-X (.-c r)) 31))
+
+
+(go/method settle "settle looks at SP behind an instruction. An address that SP holds for a moment needn't be a stack's. So one in another block of 16 KiB, or in another variable of the\nimage, is a stack's only when an instruction is about to load or store through SP, to call or to return, or when it has been there for eight instructions; until then the stack is\nwhere it was.\n" [^{:tag (* ruler)} r]
+  (when (!= (.-EL (.-s r)) 1)
+    (set! (values (.-raw r) (.-stray r)) (values 0 0))
+    (return))
+
+  (let [x (aget (.-X (.-c r)) 31)
+        was (.-raw r)]
+    (when (and (== x was) (== (.-stray r) 0))
+      (return))
+
+    (if (== x was)
+      (dec! (.-stray r))
+      (do
+        (when (> (.-stray r) 0)
+          (set! was (.-stood r)))
+
+        (set! (values (.-raw r) (.-stray r)) (values x 0))
+        (when (or (== was 0) (.holds (.-home r) (- x 1)) (and (== (>> (- x 1) stackBits) (>> (- was 1) stackBits)) (not (.holds (.-image r) (- x 1)))))
+          (return))
+
+        (set! (values (.-stray r) (.-stood r)) (values 8 was))))
+
+    (when (.leans r)
+      (set! (.-stray r) 0))))
+
+
+(go/method leans "leans tells whether the next instruction loads or stores through SP, calls, returns or jumps to a register's address.\n" ^bool [^{:tag (* ruler)} r]
+  (let [(values pa ok) (.Look (.-s r) (.-PC (.-c r)))
+        mem (.-Mem (.-m r))]
+    (when (or (not ok) (< pa a64m/Base) (> (+ (- pa a64m/Base) 4) (conv uint64 (len mem))))
+      (return true))
+
+    (let [w (.Uint32 binary/LittleEndian (subslice mem (- pa a64m/Base)))]
+      (or (and (== (bit-and w 0x0a000000) 0x08000000) (== (bit-and (>> w 5) 31) 31)) (== (>> w 26) 0x25) (== (>> w 25) 0x6b)))))
+
+
+(go/method steps "steps notes, before an instruction of c, where it is, and where the kernel's stack is.\n" [^{:tag (* ruler)} r]
+  (when (!= (.-EL (.-s r)) 1)
+    (return))
+
+  (when [a (.own r (.-PC (.-c r)))] (.holds (.-image r) a)
+    (aset (.-ran r) (>> (- a (.-lo (.-image r))) 2) true))
+
+  (when [a (- (.stand r) 1)] (not (or (.holds (.-home r) a) (== (>> a stackBits) (.-last r))))
+    (when [(values i ok) (.thing r a)] ok
+      (set! (.-home r) (.around r i))
+      (aset (.-homes r) (.-lo (.-home r)) true)
+      (set! (.-home r) (lit span (+ a (- (.-lo (.-home r)) i)) (+ a (- (.-hi (.-home r)) i))))
+      (return))
+
+    (set! (.-last r) (>> a stackBits))
+    (aset (.-stacks r) (.-last r) true)))
+
+
+(go/method around "around is from the symbol's beginning before an address of the image to that of the next.\n" ^span [^{:tag (* ruler)} r ^uint64 a]
+  (let [i (sort/Search (len (.-things r)) (fn ^bool [^int i] (> (aget (.-things r) i) a)))
+      s (.-image r)]
+    (when (> i 0)
+      (set! (.-lo s) (aget (.-things r) (- i 1))))
+
+    (when (< i (len (.-things r)))
+      (set! (.-hi s) (aget (.-things r) i)))
+
+    s))
+
+
+(go/method framed "framed tells whether an address is a stack's.\n" ^bool [^{:tag (* ruler)} r ^uint64 a]
+  (when [(values i ok) (.thing r a)] ok
+    (return (aget (.-homes r) (.-lo (.around r i)))))
+
+  (aget (.-stacks r) (>> a stackBits)))
+
+
+(go/method stored "stored notes what an instruction stored: a store that is to no stack ends a row.\n" [^{:tag (* ruler)} r ^{:tag (slice uint64)} l]
+  (when (== (.-rows r) 0)
+    (return))
+
+  (for [i 0] (< i (len l)) (set! i + 2)
+    (when (not (.framed r (aget l i)))
+      (set! (.-next r) 1)))) ; no page and no line begins there
+
+
+(go/method thing "thing is the image's place of an address, by whichever it leads there, that is in none of its processors' variables.\n" [^{:tag (* ruler)} r ^uint64 at] :results [^uint64 a ^bool ok]
+  (when (.holds (.-image r) at)
+    (return at true))
+
+  (let [(values pa here) (.Look (.-s r) at)]
+    (when (or (not here) (< pa (.-base r)) (>= (- pa (.-base r)) (- (.-hi (.-image r)) (.-lo (.-image r)))))
+      (return 0 false))
+
+    (return (+ (.-lo (.-image r)) (- pa (.-base r))) true)))
+
+
+(go/method told "told makes a64i's instruction, which is about to be executed, an event or more.\n" ^{:tag (slice twin/Wrote)} [^{:tag (* ruler)} r ^a64i/Control q]
+  (let [w (lit twin/Wrote :Kind twin/ToControl :At (bit-or (<< (conv uint64 (.-What q)) 16) (conv uint64 (.-At q))) :Size 8 :Value (.-Value q))
+      (values at size rest) (.Address q (aget (.-ID (.-s r)) a64i/SysCTR))]
+    (when [a (.own r (.-PC (.-c r)))] (.holds (.-image r) a)
+      (let [k (.function r a)]
+        (when (or (< k 0) (not (^{:inst [(slice uint64) uint64]} slices/Contains (.-at (aget (.-list r) k)) a)))
+          (aset (.-patched r) a q))))
+
+    (when (and (> (.-rows r) 0) (== at (.-next r)) (> size 1) (== (.-row r) (bit-or (.-At w) (<< rest 44))))
+      (inc! (.-rows r))
+      (set! (.-next r) + size)
+      (return nil))
+
+    (let [l (.ends r)]
+      (switch (.-What q)
+        (case [a64i/CtlBarrier a64i/CtlHint]
+          (set! (.-Size w) 0))
+        (case [a64i/CtlOrder]
+          (when (.framed r (.-Value w)) ; each compiler lays the frames out
+            (set! (.-Free w) (bit-not (conv uint64 0)))))
+        (case [a64i/CtlSys]
+          (when (== size 0)
+            (break))
+
+          (set! (values (.-At w) (.-Value w)) (values (bit-or (.-At w) (<< rest 44)) at))
+          (when (> size 1)
+            (set! (values (.-row r) (.-next r) (.-rows r) (.-open r)) (values (.-At w) (+ at size) 1 true)))
+
+          (when [(values a ok) (.thing r at)] ok
+            (set! (.-Value w) a)
+            (if (.inCode r a)
+              (set! (values (.-Value w) (.-open r)) (values (.-lo (.-image r)) false))
+              (let [from (bit-and-not a (- size 1))
+                  i (sort/Search (len (.-things r)) (fn ^bool [^int i] (>= (aget (.-things r) i) from)))]
+                (when (and (< i (len (.-things r))) (< (aget (.-things r) i) (+ from size)))
+                  (set! (.-Value w) (aget (.-things r) i)))))))
+        (case [a64i/CtlReturn]
+          (when (!= (bit-and (.-Value w) 15) 0)
+            (set! (.-Free w) (<< 15 28))))
+        (case [a64i/CtlReg]
+          (switch (a64i/RegName (.-At q))
+            (case ["elr_el1"]
+              (when (== (>> (.-Value w) 47) 0x1ffff) ; a return into the kernel's code
+                (set! (.-Free w) (bit-not (conv uint64 0)))))
+            (case ["spsr_el1"]
+              (when (!= (bit-and (.-Value w) 15) 0) ; with these flags
+                (set! (.-Free w) (<< 15 28))))
+            (case ["ttbr0_el1" "ttbr1_el1"] ; the address space, and whether the processors share what they hold
+              (set! (values (.-At w) (.-Value w)) (values (bit-or (.-At w) (<< (bit-or (<< (>> (.-Value w) 48) 1) (bit-and (.-Value w) 1)) 44)) (bit-and (.-Value w) 0xfffffffffffe))))
+            (case ["tpidr_el1"] ; where this processor's variables are: how far from the image's
+              (set! (.-Value w) + (.-lo (.-cpu r)))))))
+
+      (set! l (append l w))
+      (when (== (.-What q) a64i/CtlCall)
+        (for [i 1] (<= i (arguments (conv uint32 (.-Value q)))) (inc! i)
+          (set! l (append l (lit twin/Wrote :Kind twin/ToControl :At (bit-or (<< ofArgument 16) (conv uint64 i)) :Size 8 :Value (aget (.-X (.-c r)) i))))))
+
+      l)))
+
+
+(go/method ends "ends ends a row: how many followed the first, but in the image's code, which has another length in each.\n" ^{:tag (slice twin/Wrote)} [^{:tag (* ruler)} r]
+  (let [^{:tag (slice twin/Wrote)} l (zero (slice twin/Wrote))]
+    (when (and (.-open r) (> (.-rows r) 1))
+      (set! l (append l (lit twin/Wrote :Kind twin/ToControl :At (bit-or (<< ofRow 16) (bit-and (.-row r) 0xffff)) :Size 8 :Value (.-rows r)))))
+
+    (set! (values (.-rows r) (.-open r)) (values 0 false))
+    l))
+
+
+(go/func arguments "arguments is how many a function of the firmware's has besides its number (PSCI 1.1, DEN 0022; the SMC convention's own), 0 for one that isn't known.\n" ^int [^uint32 f]
+  (switch (bit-and-not f 0x40000000)
+    (case [0x84000001 0x84000003]
+      (return 3))
+    (case [0x84000004 0x8400000e 0x84000012]
+      (return 2))
+    (case [0x84000005 0x8400000a 0x80000001]
+      (return 1)))
+
+  0)
+
+
+(go/func placed "placed is an event's place in words.\n" ^string [^uint64 at]
+  (let [(values what which rest) (values (bit-and (>> at 16) 255) (conv uint32 (bit-and at 0xffff)) (>> at 44))]
+    (switch what
+      (case [ofArgument]
+        (return (fmt/Sprintf "its argument x%d" which)))
+      (case [ofRow]
+        (return (+ (.Name (lit a64i/Control :What a64i/CtlSys :At which)) ", so many in a row"))))
+
+    (let [q (lit a64i/Control :What (conv uint8 what) :At which)
+        s (.Name q)]
+      (cond (.Orders q)
+        (set! s + " (orders the memory)")
+        (and (!= rest 0) (== what a64i/CtlReg))
+        (set! s (fmt/Sprintf "%s (address space %#x, %d)" s (>> rest 1) (bit-and rest 1)))
+        (!= rest 0)
+        (set! s (fmt/Sprintf "%s (address space %#x, level %#x)" s (>> rest 4) (bit-and rest 15))))
+
+      s)))
+
+
+(go/func switches "switches is what a64i's Switches says, in words.\n" ^string [^uint64 v]
+  (let [l (lit (slice string))]
+    (range [_ f (lit (slice (struct ^uint64 bit ^string on ^string off)) (lit _ 7 "interrupts masked" "interrupts let in") (lit _ 6 "fast ones masked" "") (lit _ 8 "SError masked" "") (lit _ 9 "debugging masked" "") (lit _ 22 "PAN" "") (lit _ 0 "" "on SP_EL0"))]
+      (let [t (.-off f)]
+        (when (!= (bit-and (>> v (.-bit f)) 1) 0)
+          (set! t (.-on f)))
+
+        (when (!= t "")
+          (set! l (append l t)))))
+
+    (fmt/Sprintf "%s; sctlr, cpacr, tcr, mair and cntkctl %08x" (strings/Join l ", ") (>> v 32))))

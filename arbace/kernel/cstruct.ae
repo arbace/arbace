@@ -134,6 +134,16 @@
       (integer? s) (recur (nth (if (seq? x) (vec x) x) s) more)
       :else (recur (get x s) more))))
 
+;; c-reds-1230: what the checker keeps of a form outside its result, by the form (chk/narrow-key, the narrower types gcc computes an
+;; operation in, which decide its operands' order), is in the unit as the result's :narrow, and back under the checker's key in the
+;; lowering. Without it the lowered `int i = g + f ()` read g before the call: another answer than the program's.
+(defn- with-narrow
+  "The declared results `out` of the raw results rs, each marked form's result with its marks, :narrow [CASTS ASSIGNED]."
+  ^IdentityHashMap [^IdentityHashMap out ^IdentityHashMap rs]
+  (doseq [^java.util.Map$Entry e (some-> ^IdentityHashMap (.get rs chk/narrow-key) .entrySet)]
+    (.put out (.getKey e) (assoc (.get out (.getKey e)) :narrow (.getValue e))))
+  out)
+
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the unit: operations and blocks, their ids in creation order (SPEC.md §6, §11.1)
 
@@ -1326,7 +1336,7 @@
             ;; (the layouts and constants raised are the machine's it was read for, and each question asked from here on the bound one's)
             (when (not= (:target unit :x86-64) (tgt/target :name))
               (throw (ex-info (str "a unit read for " (name (:target unit :x86-64)) " raised for " (name (tgt/target :name))) {:c/no-target true})))
-            (binding [*res* (chk/declared-results (:results unit)) *raw* (:results unit) *env* (HashMap.)
+            (binding [*res* (with-narrow (chk/declared-results (:results unit)) (:results unit)) *raw* (:results unit) *env* (HashMap.)
                       chk/*cx* (merge {:ldouble-size 16} {:unsigned-char (:unsigned-char unit)})]
               (doseq [kk (unit-order rd) :let [u (get (:units rd) kk)]]
                 (tu-op i :header {:c.unit (enc kk) :c.unit-data (enc (dissoc u :forms))} (:forms u)
@@ -1338,6 +1348,9 @@
                                         :c.no-builtin (boolean (:no-builtin unit))
                                         :c.ns (enc (:ns rd)) :c.file (enc (:file-form rd))}
                                  cds (assoc :c.cdtors (enc (vec cds)))
+                                 ;; the nested functions gcc emits nothing of (the checker's lost-key), when there are any
+                                 (.get ^IdentityHashMap (:results unit) chk/lost-key)
+                                 (assoc :c.lost (enc (.get ^IdentityHashMap (:results unit) chk/lost-key)))
                                  ;; -ftrapv (ftrapv-1224), there alone when the unit asks for it
                                  (:trapv unit) (assoc :c.trapv true)
                                  (:target unit) (assoc :c.target (:target unit))
@@ -1385,14 +1398,24 @@
     (let [r (if-let [o (:own r)] (-> r (dissoc :own) (assoc :t (chk/own-type (:t r) o))) r)]
       (if (:own (:entry r)) (update r :entry own-back) r))))
 
+(def ^:dynamic *narrow-back* "False: the lowering loses the narrowing marks (check-sample's control of cstruct-kept.c)." true)
+
+(defn- put-result!
+  "The form f's result r, of the unit, in the results being rebuilt: its marks (:narrow) under the checker's key of them."
+  [f r]
+  (let [r (own-back r)]
+    (when-let [m (when (and (map? r) *narrow-back*) (:narrow r))]
+      (let [^IdentityHashMap marks (or (.get *rs* chk/narrow-key) (let [n (IdentityHashMap.)] (.put *rs* chk/narrow-key n) n))] (.put marks f m)))
+    (.put *rs* f (if (map? r) (dissoc r :narrow) r))))
+
 (defn- put-results!
   "A rebuilt form's own result and the results under its data."
   [f a]
   (when (or (contains? a :c.type) (contains? a :value) (contains? a :c.res))
-    (.put *rs* f (own-back (cond-> (undatum (or (:c.res a) {}))
-                             (contains? a :c.type) (assoc :t (undatum (:c.type a)))
-                             (contains? a :value) (assoc :v (undatum (:value a)))))))
-  (doseq [[p r] (:c.sub a)] (.put *rs* (at-path f (undatum p)) (own-back (undatum r))))
+    (put-result! f (cond-> (undatum (or (:c.res a) {}))
+                     (contains? a :c.type) (assoc :t (undatum (:c.type a)))
+                     (contains? a :value) (assoc :v (undatum (:value a))))))
+  (doseq [[p r] (:c.sub a)] (put-result! (at-path f (undatum p)) (undatum r)))
   f)
 
 (defn- part? [x] (and (map? x) (contains? x ::part)))
@@ -1428,7 +1451,7 @@
   [a f]
   (let [association (fn [aa f]
                       (let [x [(undatum (:c.type-name aa)) f] x (if (contains? aa :c.meta) (with-meta x (undatum (:c.meta aa))) x)]
-                        (doseq [[p r] (:c.sub aa)] (.put *rs* (at-path x (undatum p)) (undatum r)))
+                        (doseq [[p r] (:c.sub aa)] (put-result! (at-path x (undatum p)) (undatum r)))
                         x))
         f (reduce (fn [f w] (build w [(if-let [aa (:c.assoc w)] (association aa f) f)])) f (:c.choose a))]
     (if-let [w (:c.wrap a)] (build w [f]) f)))
@@ -1438,7 +1461,7 @@
   [a xs]
   (let [v (vec xs)
         v (if (contains? a :c.vmeta) (with-meta v (undatum (:c.vmeta a))) v)]
-    (doseq [[p r] (:c.vsub a)] (.put *rs* (at-path v (undatum p)) (undatum r)))
+    (doseq [[p r] (:c.vsub a)] (put-result! (at-path v (undatum p)) (undatum r)))
     v))
 
 (defn- entries
@@ -1544,6 +1567,7 @@
                                       [(undatum (:c.unit ha)) (assoc (undatum (:c.unit-data ha)) :forms (body h))]))
                      forms (body main)]
                  (when-let [cds (:c.cdtors a)] (.put *rs* chk/cdtors-key (undatum cds)))
+                 (when-let [ns (:c.lost a)] (let [ns (undatum ns)] (.put *rs* chk/lost-key ns) (doseq [n ns] (.put *rs* n :lost))))
                  (when-let [x (:c.space a)] (.put *rs* chk/space-key x))
                  (cond-> {:rd {:forms forms :units units :ns (undatum (:c.ns a)) :file-form (undatum (:c.file a))}
                           :read {:forms (read-body main)
@@ -1924,12 +1948,14 @@
       ;; judges it with step 6 off too)
       :comma-hoist text
       ;; the unit's list of constructors and destructors left out (llvm-composed-1223)
-      :cdtors-dropped (fu (fn [forms] (mapv (fn [f] (if (and (k/op? f) (contains? (attrs-of f) :c.cdtors))
+      (:cdtors-dropped :lost-dropped)
+      (let [gone ({:cdtors-dropped :c.cdtors :lost-dropped :c.lost} kind)]
+                      (fu (fn [forms] (mapv (fn [f] (if (and (k/op? f) (contains? (attrs-of f) gone))
                                                       (let [o (k/op-opts f)]
                                                         (mk-op (nth f 1) (nth f 2) (vec (nth f 3)) :regions (:regions o)
-                                                               :attrs (dissoc (:attrs o) :c.cdtors) :type (:type o) :id (:id o)))
+                                                               :attrs (dissoc (:attrs o) gone) :type (:type o) :id (:id o)))
                                                       f))
-                                            forms)))
+                                            forms))))
       :goto-renamed (first-match-replace text #"\(goto ([^ )]+)" #(str "(goto " (.group ^java.util.regex.Matcher % 1) "-renamed"))
       :line-changed (first-match-replace text #":line (\d+)" #(str ":line " (+ 1000 (Long/parseLong (.group ^java.util.regex.Matcher % 1)))))
       :layout-changed (first-match-replace text #"(type\.layout [^\n]*?:size )(\d+)"
@@ -1964,14 +1990,20 @@
                            (if (:core/cstruct (ex-data e)) {:refused (.getMessage e)} (throw e))))]
        (if (map? lowered)
         [:fail (str "print back: the unit does not rebuild: " (:refused lowered)) text]
-        (let [print-unit cprint/print-unit]
+        ;; a unit whose forms the printer refuses by name (:c/refused) has no text to compare: judged by everything else, then
+        ;; :refused with the printer's words, neither a pass nor a throw (c-reds-1230)
+        (let [print-unit cprint/print-unit
+              refusal (first (keep #(try (print-unit (:forms (:read %))) nil
+                                         (catch arbace.lang.ExceptionInfo e (if (:c/refused (ex-data e)) (.getMessage e) (throw e)))) tus))
+              said (fn [[v :as r]] (if (and refusal (#{:pass :equal} v)) [:refused refusal text] r))]
+        (said
         (or (first (for [[t l] (map vector tus lowered)
                          :let [rd (:read t) lrd (:read l)]
                          [what a b] (into [["forms" (:forms rd) (:forms lrd)]]
                                           (for [[kk uu] (:units rd)] [(str "unit " kk) (:forms uu) (:forms (get (:units lrd) kk))]))
                          :when (not (same? a b))]
                      [:fail (str "print back: " (:path t) " " what " differ at " (pr-str (first-diff (vec a) (vec b) []))) text]))
-            (first (for [[t l] (map vector tus lowered)
+            (first (for [[t l] (when-not refusal (map vector tus lowered))
                          :when (not= (print-unit (:forms (:read t))) (print-unit (:forms (:read l))))]
                      [:fail (str "print back: " (:path t) ": the C text differs") text]))
             (let [got (text-of (mapv #(dissoc % :read) lowered))]
@@ -1987,7 +2019,7 @@
                     [:fail "ids: not in the kernel's creation order (k/assign-ids over the stripped forms gives others)" text]
                     (seq sp) [:fail (str "ids: the unit read back is no later version of the raised one: " (first sp)) text]
                     (or (:musl (meta tus)) (:link (meta tus))) (linked-judge tus pname lowered (:musl (meta tus)) text)
-                    :else [:pass "" text {:nodes got}])))))))))))
+                    :else [:pass "" text {:nodes got}]))))))))))))
 
 (defn units-on?
   "CR6's judge per program on (bin/core-kernel cstruct --units, cstruct-musl --units, cstruct-sample --units: the env
@@ -2270,6 +2302,24 @@
            [xv xwhy] (if (= v :pass) (j :cdtors-dropped) [:none ""])
            ok (and (= v :pass) (str/includes? (str text) ":c.cdtors") (= xv :fail) (str/starts-with? (str xwhy) "lower: the fragments differ"))]
        ["object-ctor.c" ok (if (= v :pass) (str "its constructors kept; control cdtors-dropped: " (name xv) ": " xwhy) (str (name v) ": " why))])
+     ;; c-reds-1230: what the checker keeps under keys of its own is in the unit: the operations computed narrower, whose operands'
+     ;; order the builder asks (:narrow), and the nested functions gcc emits nothing of (:c.lost); each lost by a control
+     (let [tk (read-tu h [] root "test/core/kernel/cstruct-kept.c")
+           j (fn [c] (try (judge (with-meta [tk] {:library true :root root :control c}) "cstruct-kept") (catch arbace.lang.ExceptionInfo e [:throw (.getMessage e)])))
+           [v why] (if (= :ok (:status tk)) (j nil) [(:status tk) (:message tk)])
+           cs (if (= v :pass) [(binding [*narrow-back* false] (j nil)) (j :lost-dropped)] [])
+           ok (and (= v :pass) (every? (fn [[xv xwhy]] (and (= xv :fail) (str/starts-with? (str xwhy) "lower: the fragments differ"))) cs))]
+       ["cstruct-kept.c" ok (if (= v :pass) (str "judged; controls, the narrowing marks lost, the lost functions' list dropped: "
+                                                 (str/join "; " (for [[xv xwhy] cs] (str (name xv) ": " xwhy))))
+                                (str (name v) ": " why))])
+     ;; a unit the C printer refuses by name is :refused with its words, once everything else of it is judged: with the lowering
+     ;; made wrong it fails
+     (let [tr (read-tu h [] root "test/core/kernel/cstruct-unprinted.c")
+           j #(try (judge (with-meta [tr] {:library true :root root}) "cstruct-unprinted") (catch arbace.lang.ExceptionInfo e [:throw (.getMessage e)]))
+           [v why] (if (= :ok (:status tr)) (j) [(:status tr) (:message tr)])
+           [xv xwhy] (if (= v :refused) (binding [*narrow-back* false] (j)) [:none ""])
+           ok (and (= v :refused) (str/starts-with? (str why) "print: ") (= xv :fail))]
+       ["cstruct-unprinted.c" ok (str (name v) ": " why "; the narrowing marks lost: " (name xv) ": " xwhy)])
      ["cstruct-cases.c" (= cv :pass) (if (= cv :pass) (str "musl's regression cases (a function type's parameter forms, NaN's bits), a tag of one shape in nested blocks (records by identity), void expressions returned and enumerators in expressions judged by their fragment; " (get ccen "core.enum-ref") " core.enum-ref, none a place.ref") (str (name cv) ": " cwhy))]
      ;; row 51 (the 12-22 leftovers): every C identifier the forms reserve as a head (repr/c's reserved-heads, the reader's words
      ;; nil and _) a function called by its name, a field, a parameter, a local and a label; one function called through a pointer

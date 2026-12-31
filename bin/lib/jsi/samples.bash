@@ -80,6 +80,7 @@ jsi_samples_check() {
         *) echo "jsi page: $controls: unknown mode $mode" >&2; return 1 ;;
       esac
     done < "$controls"
+    controls_listed "jsi page --samples" "$controls" || return 1
     arbace_tool -m arbace.js.page samples "$work" test/js/page-results.edn test/js/divergences-page.edn \
       test/js/controls-samples.txt "$record" || return 1
     jsi_page_census "$work" "$record" "$root/test/js/page-idl-census-samples.edn" "the samples of test/js/web/samples.edn" --samples "${names[@]}"

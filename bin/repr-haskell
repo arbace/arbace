@@ -209,7 +209,7 @@
 #                                 (arbace.repr.haskell.simplify) against GHC's after its Simplifier (arbace.repr.haskell.simplcmp)
 #                                 The front end runs GHC's -O0 Simplifier (doc/haskell/FRONTEND-SURVEY.md, "As built: the -O0
 #                                 Simplifier") unless REPR_HASKELL_SIMPL=0 (the desugarer's simple optimiser alone)
-#   bin/repr-haskell run-check [--nofib] [--record] [--record-ref] [ID...]
+#   bin/repr-haskell run-check [--nofib] [--record] [--record-ref] [--flags FLAGS] [ID...]
 #                                 HF5-HF6's decision 3 (a): the run corpus (hsi's samples and synthetic programs,
 #                                 test/haskell/eval/, and the front end's regression programs eval/front/, review 1111b:
 #                                 no GHC run recorded, each judged by its committed NAME.stdout, status 0, no stderr) compiled by Arbace's front end alone (arbace.repr.haskell.front: native
@@ -1558,7 +1558,7 @@ stg_check() {
   return $st
 }
 
-# run_check [--nofib] [--record] [--record-ref] [ID...]: HF5-HF6's decision 3 (a) (doc/haskell/FRONTEND-SURVEY.md, "As built:
+# run_check [--nofib] [--record] [--record-ref] [--flags FLAGS] [ID...]: HF5-HF6's decision 3 (a) (doc/haskell/FRONTEND-SURVEY.md, "As built:
 # HF5-HF6's second slice, HF7 (first light), HF3's second slice"): programs through Arbace's front end
 # (arbace.repr.haskell.front, one process a shard) and hsi, judged against GHC's recorded -O0 runs and a record of
 # their results. The corpora: by default the samples and synthetic programs of test/haskell/eval/ (references
@@ -1567,12 +1567,15 @@ stg_check() {
 # copy of it; references test/haskell/ref-nofib.edn, which --record-ref makes with the host's GHC at -O0 in fast mode,
 # FAST_OPTS and PROG_ARGS of each Makefile, its NAME.faststdin or NAME.stdin; record test/haskell/run-check-nofib.edn).
 # The interfaces are the helper's iface dump of the corpus's imports (Tier S's pinned data, HFS3 (a)) with the packages'
-# reexports (ghc-pkg). Light: each front shard about 1.6 GiB, hsi's runs capped at 2 GiB and 120 s of CPU.
+# reexports (ghc-pkg). Each program is read under the options its expected output was made with, the :flags of its line of the
+# record (hsi-partial-sig-1230: before, every one under -XHaskell2010, which GHC refuses twelve of eval/front's under, and the
+# front seven); a program without them is refused by name, --flags gives those of one the record does not have yet. Light: each front
+# shard about 1.6 GiB, hsi's runs capped at 2 GiB and 120 s of CPU.
 # Work in .tmp/repr-haskell/run-check/ (--nofib: run-check-nofib/)
 run_check() {
-  local record="" recref="" nofib="" ids=() st=0
+  local record="" recref="" nofib="" newflags="" ids=() st=0
   while [ $# -gt 0 ]; do
-    case $1 in --record) record=1; shift ;; --record-ref) recref=1; shift ;; --nofib) nofib=1; shift ;; *) ids+=("$1"); shift ;; esac
+    case $1 in --record) record=1; shift ;; --record-ref) recref=1; shift ;; --nofib) nofib=1; shift ;; --flags) newflags=$2; shift 2 ;; *) ids+=("$1"); shift ;; esac
   done
   local w=$rh/run-check rec=$root/test/haskell/run-check.edn ref=$root/test/haskell/ref-ghc914.edn
   [ -n "$nofib" ] && { w=$rh/run-check-nofib; rec=$root/test/haskell/run-check-nofib.edn; ref=$root/test/haskell/ref-nofib.edn; }
@@ -1610,6 +1613,18 @@ run_check() {
       echo "$id|$main|$nf/$p|$(echo "$pa $fo" | xargs)|$sin|$n|$(echo "$p" | tr '/' '_')" >> "$plan"
     done
   fi
+  # each program's options, by its record: ID TAB FLAGS
+  local fl
+  : > "$w/flags.txt"
+  while IFS='|' read -r id f d a sin nm ob; do
+    fl=$(grep -F "{:id \"$id\" " "$rec" 2> /dev/null | sed -n 's/^{:id "[^"]*" :flags "\([^"]*\)".*/\1/p' || true)
+    [ -z "$fl" ] || [ -z "$newflags" ] || [ "$fl" = "$newflags" ] || { echo "run-check: --flags $newflags, but the record of $id says $fl" >&2; st=1; continue; }
+    fl=${fl:-$newflags}
+    [ -n "$fl" ] || { echo "run-check: no options for $id: its line of ${rec#"$root/"} has no :flags (a new program: --flags)" >&2; st=1; continue; }
+    printf '%s\t%s\n' "$id" "$fl" >> "$w/flags.txt"
+  done < "$plan"
+  [ $st = 0 ] || return 1
+  flags_of() { awk -F '\t' -v i="$1" '$1 == i { print $2 }' "$w/flags.txt"; }
   # --record-ref: GHC's -O0 runs of the programs as the references (the host's GHC, at the pin)
   if [ -n "$recref" ]; then
     : > "$w/ref.edn"
@@ -1617,14 +1632,15 @@ run_check() {
       local r=$w/ref/$ob s=0
       rm -rf "$r"; mkdir -p "$r"; cp -r "$d"/. "$r"/; : > "$r/.empty"
       # the executable named as nofib names it (its messages start with the program's name)
-      (cd "$r" && ghc -O0 -outputdir obj -o "$nm.ghcbin" "$(basename "$f")" > build.log 2>&1) || { echo "{:id \"$id\" :no-build true}" >> "$w/ref.edn"; continue; }
+      # shellcheck disable=SC2046
+      (cd "$r" && ghc -O0 $(flags_of "$id") -outputdir obj -o "$nm.ghcbin" "$(basename "$f")" > build.log 2>&1) || { echo "{:id \"$id\" :no-build true}" >> "$w/ref.edn"; continue; }
       mkdir -p "$r/bin"; mv "$r/$nm.ghcbin" "$r/bin/$nm"
       (cd "$r" && env -i PATH=/usr/bin:/bin LANG=C.UTF-8 TZ=UTC HOME="$r" timeout -s KILL 360 \
          sh -c "ulimit -v $((4 * 1048576)); ulimit -t 120; exec ./bin/$nm $a" < "$r/${sin:-.empty}" > "$r/out" 2> "$r/err") || s=$?
       echo "{:id \"$id\" :status $s :stdout \"$(sha256sum < "$r/out" | cut -c1-64)\" :stderr \"$(sha256sum < "$r/err" | cut -c1-64)\" :bytes $(wc -c < "$r/out")}" >> "$w/ref.edn"
     done < "$plan"
     { echo ";; GHC 9.14.1's -O0 runs of the nofib programs of test/haskell/run-check-nofib.txt (bin/repr-haskell run-check --nofib"
-      echo ";; --record-ref): each built by the host's ghc -O0 in a copy of its directory and run as nofib's fast mode runs it (FAST_OPTS,"
+      echo ";; --record-ref): each built by the host's ghc -O0 and its record's :flags in a copy of its directory and run as nofib's fast mode runs it (FAST_OPTS,"
       echo ";; PROG_ARGS less +RTS options, NAME.faststdin or NAME.stdin) under env -i, LANG=C.UTF-8, TZ=UTC; :stdout and :stderr SHA-256."
       # a run of some programs keeps the others' lines
       sed -n 's/^\({:id "[^"]*" \).*/\1/p' "$w/ref.edn" > "$w/ref.ids"
@@ -1632,7 +1648,7 @@ run_check() {
     mv "$ref.new" "$ref"
     echo "run-check: recorded $(grep -c '^{' "$ref") references into $ref"
   fi
-  local files=() srcs=(); while IFS='|' read -r id f d a sin nm ob; do files+=("$f@$ob"); srcs+=("$f"); done < "$plan"
+  local files=() srcs=(); while IFS='|' read -r id f d a sin nm ob; do files+=("$f@$ob"$'\t'"$(flags_of "$id")"); srcs+=("$f"); done < "$plan"
   # the interfaces: every module the programs import, the helper's closure below them
   local mods; mods=$(cat "${srcs[@]}" | sed -n 's/^import *\(qualified \)\?\([A-Z][A-Za-z0-9.]*\).*/\2/p' | sort -u | tr '\n' ' ')
   if [ "${REPR_HASKELL_RUN_IFACES:-}" = pack ]; then
@@ -1665,7 +1681,8 @@ run_check() {
     local shard=()
     for f in $(seq $i $k $((n - 1))); do shard+=("${files[$f]}"); done
     [ ${#shard[@]} = 0 ] && continue
-    (export GOMEMLIMIT=${REPR_HASKELL_FRONT_MEM:-1536MiB}; arbace_tool -m arbace.repr.haskell.front build --ifaces "$w/if" --libs "${libs//:/,}" -o "$w/out" "${shard[@]}") \
+    printf '%s\n' "${shard[@]}" > "$w/front.$i.plan"
+    (export GOMEMLIMIT=${REPR_HASKELL_FRONT_MEM:-1536MiB}; arbace_tool -m arbace.repr.haskell.front build --ifaces "$w/if" --libs "${libs//:/,}" -o "$w/out" --plan "$w/front.$i.plan") \
       > "$w/front.$i.log" 2>&1 &
     pids+=($!)
   done
@@ -1694,9 +1711,10 @@ run_check() {
   }
   while IFS='|' read -r id f d a sin nm b <&3; do
     local so se rl rs rso rse dif res="" s=0 r
+    fl=$(flags_of "$id")
     total=$((total + 1))
     if [ ! -f "$w/out/stg/$b/Main.stg.ae" ]; then
-      res="{:id \"$id\" :result :no-stg :stage \"$(grep -m1 "^$b " "$w/front.txt" | cut -d' ' -f2)\"}"
+      res="{:id \"$id\" :flags \"$fl\" :result :no-stg :stage \"$(grep -m1 "^$b " "$w/front.txt" | cut -d' ' -f2)\"}"
     else
       r=$w/run/$b
       rm -rf "$r"; mkdir -p "$r"; cp -r "$d"/. "$r"/; : > "$r/.empty"
@@ -1708,9 +1726,9 @@ run_check() {
       so=$(sha256sum < "$w/$b.stdout" | cut -c1-64); se=$(sha256sum < "$w/$b.stderr" | cut -c1-64)
       read -r rs rso rse <<< "$(refline "$id" "$d" "$nm")"
       dif=""; [ "$s" = "$rs" ] || dif="$dif :status"; [ "$so" = "$rso" ] || dif="$dif :stdout"; [ "$se" = "$rse" ] || dif="$dif :stderr"
-      if [ -z "$rs" ]; then res="{:id \"$id\" :result :no-ref}"
-      elif [ -z "$dif" ]; then res="{:id \"$id\" :result :pass}"; pass=$((pass + 1))
-      else res="{:id \"$id\" :result :fail :differs [${dif# }]}"; fi
+      if [ -z "$rs" ]; then res="{:id \"$id\" :flags \"$fl\" :result :no-ref}"
+      elif [ -z "$dif" ]; then res="{:id \"$id\" :flags \"$fl\" :result :pass}"; pass=$((pass + 1))
+      else res="{:id \"$id\" :flags \"$fl\" :result :fail :differs [${dif# }]}"; fi
     fi
     echo "$res" >> "$w/results.edn"
   done 3< "$plan"

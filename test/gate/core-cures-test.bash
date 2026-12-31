@@ -218,7 +218,7 @@ stub forge 'echo "timeout: sending signal TERM to command x" >&2; exit 124'   # 
 stub grand '(sleep 30) & exec sleep 30'                                # past its budget, a grandchild holding the output
 : > "$r33/args.tsv"; : > "$r33/f"
 # budget_run itself (bin/lib/budget-run.bash): STUB WANT [ERR-WANT]
-. "$here/bin/lib/budget-run.bash"
+budget_run_lib=$here/bin/lib/budget-run.bash; . "$budget_run_lib"
 rb_case() {
   local s0 got e; s0=$(date +%s)
   got=$(budget_run st 1 "$r33/rb.err" "$r33/$1" < /dev/null; echo "$st"); e=$(cat "$r33/rb.err")
@@ -297,17 +297,14 @@ for f in bin/core-kernel bin/lib/core/cgo bin/lib/core/c2r bin/lib/core/llvm-dir
   then ok "R33: $f: budget_run's answer, no 124 read for a timeout"; else no "R33: $f reads a status 124 (or timeout's line in the program's output) for a timeout"; fi
 done
 
-# under a caller's set -e a program that ends with a status of its own ends the caller inside budget_run, without a word (the final proofs,
-# 12-27: pyi-aot-essential stopped at sys-exit.py with status 3, managed-python's sample after two programs): each call of a script with
-# set -e, and of python-run, which managed-python reads, is followed by || :; the control: the call without it is found
-r33_bare() { awk '/^[[:space:]]*#/ { next } { l = l $0 } /\\$/ { sub(/\\$/, " ", l); next }
-                  l ~ /(^|[[:space:]])budget_run [a-z]+ / && l !~ /[|][|] :/ && l !~ /bash -c / { n++ } { l = "" } END { print n + 0 }' "$1"; }
-for f in $(cd "$here" && grep -lE '^set -[a-z]*e' $(git grep -l 'budget_run ' -- bin)) bin/lib/core/python-run; do
-  [ "$(r33_bare "$here/$f")" = 0 ] && ok "R33: $f: a program's own status does not end the script" \
-    || no "R33: $f: $(r33_bare "$here/$f") calls of budget_run without || : under set -e"
-done
-sed 's/ || :.*//' "$here/bin/lib/core/python-run" > "$r33/bare"
-[ "$(r33_bare "$r33/bare")" = 1 ] && ok "R33: the control: python-run's call without || : is found" || no "R33: the control: $(r33_bare "$r33/bare") bare calls found (want 1)"
+# under a caller's set -e a program's own status is budget_run's answer and doesn't end the caller (the final proofs, 12-27:
+# pyi-aot-essential stopped at sys-exit.py with status 3, managed-python's sample after two programs, without a word; until budget_run held
+# it itself every caller had to write || :). Each way of the call, a program's status 3 and a budget that runs out, by a bare call
+stub three 'exit 3'
+for m in "1 $r33/rb.err" "1 -" "--cd $r33 1 $r33/rb.err" "--time %e $r33/rb.time 1 $r33/rb.err"; do for p in three:3 slow:timeout; do
+  o=$(bash -euo pipefail -c '. "$1"; budget_run st $2 "$3" < /dev/null; echo "goes on: $st"' _ "$budget_run_lib" "$m" "$r33/${p%%:*}" 2>&1)
+  [ "$o" = "goes on: ${p#*:}" ] && ok "R33: budget_run ${m//$r33\//} under set -e, ${p%%:*}: ${p#*:}, the caller goes on" || no "R33: budget_run ${m//$r33\//} under set -e, ${p%%:*}: '$o'"
+done; done
 
 # ---- K1 (sealed-read-1223, build-keep-1223): the builds of printed Go, a source written during the build. Each asks its key before it prints the
 # sources, so a program made of the new text stood under the old text's key: the edit taken back, --ensure kept a program of no source here. Every

@@ -70,19 +70,6 @@
 ;; a class's decoded attributes (\"attrs\"), its ClassRepository (\"generic\") and its members' (\"m:KEY\") are in its
 ;; ClassInfo's caches (classCaches; tables of every class before java-design-1123)
 
-(go/func forgetClassAttrs
-  "forgetClassAttrs drops what was decoded from class info's earlier data (SetAnnotations).\n"
-  [^{:tag (* ClassInfo)} info]
-  (let [m (classCaches info)]
-    (.Delete m "attrs")
-    (.Delete m "generic")
-    ;; the members' repositories of info
-    (.Range m (fn ^bool [^any k ^any v]
-                (let [(values ks ok) (assert string k)]
-                  (when (and ok (strings/HasPrefix ks "m:"))
-                    (.Delete m k)))
-                true))))
-
 (go/var ^{:doc "handSignatures: the Signature attributes of jrt's hand-written generic classes, which no encoder
 writes (jdk26u's, as javap prints them, less the interfaces jrt's classes do not implement:
 Class's TypeDescriptor.OfField and Constable, Enum's Constable; Class's two put back, with its class's
@@ -114,12 +101,13 @@ interfaces, by j2g's init when the program translates them, arbace/j2g/out.ae's 
 
 (go/func attrsOf "attrsOf: c's decoded attributes.\n" ^{:tag (* classAttrs)} [^{:tag (* Class)} c]
   (let [info (.-info c)
-        (values v ok) (.Load (classCaches info) "attrs")]
+        (values m annots) (classData info)
+        (values v ok) (.Load m "attrs")]
     (when ok (return (assert (* classAttrs) v)))
     (let [d (addr (lit classAttrs :sigs (make (map string string)) :throws (make (map string (slice string)))
                        :params (make (map string (* paramRecord)))))]
-      (when (!= (.-Annots info) "")
-        (range [_ line (strings/Split (.-Annots info) "\n")]
+      (when (!= annots "")
+        (range [_ line (strings/Split annots "\n")]
           (when (> (len line) 2)
             (let [p (addr (lit annParser :s line :i 2))]
               (switch (aget line 0)
@@ -175,7 +163,7 @@ interfaces, by j2g's init when the program translates them, arbace/j2g/out.ae's 
                       (aset (.-throws d) key ts)))))))))
       (when (== (.-sig d) "")
         (set! (.-sig d) (aget handSignatures (.-Name info))))
-      (let [(values w _) (.LoadOrStore (classCaches info) "attrs" d)]
+      (let [(values w _) (.LoadOrStore m "attrs" d)]
         (assert (* classAttrs) w)))))
 
 ;; ---------------------------------------------------------------------------------------
@@ -451,23 +439,25 @@ NestMembers names, in its order; an array or a primitive class alone.\n"
   "genericInfo is Class.getGenericInfo: the class's ClassRepository, made once; nil without a
 Signature (ClassRepository.NONE).\n"
   ^any [^{:tag (* Class)} c]
-  (let [sig (.genericSignature c)]
+  ;; the caches before the Signature: a map of older data may get a newer answer, not the other way (classData)
+  (let [cm (classCaches (.-info c))
+        sig (.genericSignature c)]
     (when (== sig "") (return nil))
-    (let [(values v ok) (.Load (classCaches (.-info c)) "generic")]
+    (let [(values v ok) (.Load cm "generic")]
       (when ok (return v))
       (let [r (ReflectSupport_ClassRepository_Class_String__O c (Str sig))]
         (when (== r nil) (return nil))
-        (let [(values w _) (.LoadOrStore (classCaches (.-info c)) "generic" r)]
+        (let [(values w _) (.LoadOrStore cm "generic" r)]
           w)))))
 
 (go/func memberRepo
   "memberRepo: the repository of a member (key: G's) made by mk from its Signature, kept by its
 class; nil without a Signature.\n"
   ^any [^{:tag (* Class)} c ^string key ^{:tag (func [(* String)] [any])} mk]
-  (let [sig (aget (.-sigs (attrsOf c)) key)]
+  (let [cm (classCaches (.-info c)) ; before the Signature, as genericInfo's
+        sig (aget (.-sigs (attrsOf c)) key)]
     (when (== sig "") (return nil))
     (let [k (+ "m:" key)
-          cm (classCaches (.-info c))
           (values v ok) (.Load cm k)]
       (when ok (return v))
       (let [r (mk (Str sig))]
@@ -785,8 +775,8 @@ getExceptionTypes.\n"
 for key (T, M NAME DESC, C DESC, F NAME), or null when it has none.\n"
   ^{:tag (* ByteArray)} [^{:tag (* Class)} c ^{:tag (* String)} key]
   (let [k (.String (NN key))
-        info (.-info (NN c))]
-    (range [_ line (strings/Split (.-Annots info) "\n")]
+        (values _ annots) (classData (.-info (NN c)))]
+    (range [_ line (strings/Split annots "\n")]
       (when (strings/HasPrefix line "Y ")
         (let [r (subslice line 2)
               i (strings/LastIndexByte r \space)]
@@ -803,9 +793,9 @@ for key (T, M NAME DESC, C DESC, F NAME), or null when it has none.\n"
 by index (0 and a Long's or Double's second index null): a String, an Integer (an Integer's value or a Float's
 raw bits) or a Long (a Long's value or a Double's raw bits).\n"
   ^{:tag (* RefArray)} [^{:tag (* Class)} c]
-  (let [info (.-info (NN c))
+  (let [(values _ annots) (classData (.-info (NN c)))
         es (make (slice any) 1)]
-    (range [_ line (strings/Split (.-Annots info) "\n")]
+    (range [_ line (strings/Split annots "\n")]
       (when (strings/HasPrefix line "N ")
         (let [p (addr (lit annParser :s line :i 2))
               t (.word p)]

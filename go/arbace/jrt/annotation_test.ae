@@ -4,7 +4,7 @@
 (in-ns 'go.arbace.jrt)
 
 (go/file "annotation_test.go"
-  :imports [[strings "strings"] [testing "testing"]])
+  :imports [[strconv "strconv"] [strings "strings"] [testing "testing"]])
 
 ;; package test;
 ;; @Retention(RUNTIME) @interface Ann { int value(); String name() default "x"; String[] tags() default {}; }
@@ -428,3 +428,60 @@ constructor calls through serialCall.\n"
     (when (not (.IsHidden__Z l)) (.Error t "test.Host$$Lambda/1 is not hidden"))
     (when (.IsHidden__Z (.ArrayClass l)) (.Error t "an array of test.Host$$Lambda/1 is hidden"))
     (when (.IsHidden__Z testHost_class) (.Error t "test.Host is hidden"))))
+
+;; a class made at run time is in the registry before its annotations are set (small-runtime-1230): what another thread
+;; decodes at that moment is of the old data, and must not become the class's answer after the new data is there. The
+;; order that loses is made here without a second thread: the decoder itself, in the middle, is given the new data.
+(go/func changingClass ^{:tag (* Class)} [^string name ^string annots]
+  (addr (lit Class :info (addr (lit ClassInfo :Name name :Kind KindClass :Modifiers AccPublic :Super Object_class
+                                    :Go "arbace/jrt.testChanging" :Annots annots)))))
+
+(go/func annValue "annValue: value() of c's @test.Ann, -1 without one.\n" ^int32 [^{:tag (* Class)} c]
+  (let [a (.GetAnnotation_Class__Annotation c testAnn_class)]
+    (when (== a nil) (return -1))
+    (.Value__I (assert testAnn a))))
+
+(go/func TestClassDataChanges [^{:tag (* testing/T)} t]
+  ;; the annotations, new data by SetAnnotations while the source answers
+  (let [c (changingClass "test.Changing1" "")]
+    (SetAnnotationSource c (fn ^any [^string k]
+                             (when (== k "T") (SetAnnotations c (Str "T @Ltest.Ann; 1 value I7\n")))
+                             nil))
+    (annValue c)
+    (when [v (annValue c)] (!= v 7)
+      (.Errorf t "SetAnnotations while the annotations were decoded: @Ann's value %d, want 7" v)))
+  ;; the same by SetAnnotationSource
+  (let [c (changingClass "test.Changing2" "")
+        asked 0]
+    (SetAnnotationSource c (fn ^any [^string k]
+                             (SetAnnotationSource c (fn ^any [^string k] (inc! asked) nil))
+                             nil))
+    (annValue c)
+    (annValue c)
+    (when (!= asked 1)
+      (.Errorf t "SetAnnotationSource while the annotations were decoded: the new source asked %d times, want 1" asked)))
+  ;; a member's repository, made of the old Signature
+  (let [c (changingClass "test.Changing3" "G M m ()V old\n")
+        mk (fn ^any [^{:tag (* String)} s] s)]
+    (memberRepo c "M m ()V" (fn ^any [^{:tag (* String)} s]
+                              (SetAnnotations c (Str "G M m ()V new\n"))
+                              s))
+    (when [r (memberRepo c "M m ()V" mk)] (!= (.String (assert (* String) r)) "new")
+      (.Errorf t "a member's repository of the Signature %s, want new" (.String (assert (* String) r)))))
+  ;; the signers stay, and every thread sees the last data (go test -race reads the rest)
+  (let [c (changingClass "test.Changing4" "")
+        s (NewRefArray Object_class 1)
+        done (make (chan bool) 4)
+        l (addr (lit ClassLoader))]
+    (.SetSigners_Class_O1__V l c s)
+    (for [i 0] (< i 4) (inc! i)
+      (go ((fn []
+             (for [j 0] (< j 200) (inc! j)
+               (annValue c)
+               (.genericSignature c))
+             (>! done true)))))
+    (for [j 0] (<= j 200) (inc! j)
+      (SetAnnotations c (Str (+ "S sig\nT @Ltest.Ann; 1 value I" (strconv/Itoa j) "\n"))))
+    (for [i 0] (< i 4) (inc! i) (<! done))
+    (when [v (annValue c)] (!= v 200) (.Errorf t "after the last SetAnnotations: @Ann's value %d, want 200" v))
+    (when (== (.GetSigners__O1 c) nil) (.Error t "the signers are gone"))))

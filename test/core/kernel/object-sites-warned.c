@@ -2,7 +2,6 @@
    calls it, where it knows the number; the text's __builtin_constant_p is 0, and the call would be left out without a word. Refused by name.
    Arbace's own, EPL-1.0. */
 /* c2r-refused: an assertion c2r cannot decide: the call of larger under a condition that asks __builtin_constant_p */
-/* c2r-mutant: sites-warned */
 /* c2r-mutant: sites-drop */
 typedef unsigned long size;
 size said;

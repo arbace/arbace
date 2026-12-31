@@ -263,14 +263,7 @@ F
 copies() { ARBACE_PATH=$src/test "$exe" "$w/copies.ae" "$1" "$src/test/gate/crops" 2>&1; }
 # NAME WHY: the fragments' steps the table does not hold (as each fragment's notes say); none was ever in it since the cut
 cat > "$w/left-out" <<'F'
-cpp-native-essential batch 5 of GT9's merge plan never spliced (doc/GATE-DIET-SURVEY.md, "The fragments")
-cpp-native batch 5, as cpp-native-essential
 llvm-roundtrip waits for bin/repr-llvm roundtrip-corpus (LL1)
-ocaml-native-essential batch 3 never spliced, as cpp-native-essential
-ocaml-native batch 3, as ocaml-native-essential
-python-roundtrip held for the records night (python-night.edn's notes); not spliced since its files came
-pyi-check-aot-goi as python-roundtrip
-pyi-check as python-roundtrip
 F
 copies "$src/test/gate/steps.edn" > "$w/copies.out" || bad "the copies not read: $(cat "$w/copies.out")"
 other=$(grep -v '^absent ' "$w/copies.out")

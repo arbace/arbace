@@ -73,6 +73,19 @@ arbace_tool() {
   ARBACE_PATH=$path "$exe" "${init[@]}" "$@"
 }
 
+# controls_listed WHO FILE: FILE (a process substitution will do) lists a negative control at least, the one refusal of a check
+# whose control list is empty: its loop over the list would run no control and say nothing. A line that is blank, a note (`#`,
+# `;`) or a `_check/` twin, which must pass, is none. Else, or when FILE cannot be read, a FAIL line and status 1, for the
+# caller's count of failures. A control the list holds and this run leaves (its subject not among an essential list) is said by
+# its own loop, not here. A list that states it holds none (test/haskell/lib-check-controls-PKG.tsv) is not brought here.
+controls_listed() {
+  local st=0
+  awk '!/^[[:space:]]*([#;]|$)/ && !/^[[:space:]]*_check\// { n = 1 } END { exit n ? 0 : 3 }' "$2" || st=$?
+  [ "$st" != 0 ] || return 0
+  echo "   FAIL $1: ${2#"$root/"} lists no negative control: nothing shows that the check can fail"
+  return 1
+}
+
 # tree_digest DIR: the sha256 of the sorted list of the sha256 and path of every file under DIR
 tree_digest() { (cd "$1" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -c1-64); }
 

@@ -1,0 +1,210 @@
+(in-ns 'go.arbace.x86mdriver) (go/file "held.go" :imports [
+    [bufio "bufio"]
+    [bytes "bytes"]
+    [elf "debug/elf"]
+    [fmt "fmt"]
+    [io "io"]
+    [maps "maps"]
+    [os "os"]
+    [slices "slices"]
+    [strings "strings"]
+
+    [x86i "arbace/x86i"]])
+
+;; What no comparison covers: the functions of an image that hold an instruction which rules the processor or orders the memory (x86i's OnControl; wrmsr, and a port's write), found in its
+;; code as the file has it, each with whether the run was in it. A function that holds one and was never entered isn't compared by any event of these. What the run writes into the code
+;; itself, an alternative or a static call, isn't in the list.
+
+(go/type found "found is one such instruction.\n" (struct ^uint64 at ^string name ^bool rules)) ; else it orders the memory
+
+(go/type held "held is a function of the image and what of these its code holds.\n" (struct ^uint64 lo ^uint64 hi ^string name ^{:tag (slice found)} at))
+
+(go/type ruler "ruler is an image's functions, and which of its code was executed at CPL 0.\n" (struct
+    ^{:tag (slice held)} list
+    ^{:tag uint64} lo ^uint64 hi
+    ^{:tag uint64} from ^uint64 to ; the whole image's addresses
+    ^{:tag (map uint64 bool)} stacks ; where the kernel's own stack pointer has been, by 16 KiB
+    ^{:tag uint64} last
+    ^{:tag (slice bool)} ran)) ; by the address of an instruction's first byte
+
+(go/var ruling_ (lit (map string bool)
+  ["invlpg" true] ["invpcid" true] ["lidt" true] ["lgdt" true] ["lldt" true] ["ltr" true] ["xsetbv" true] ["wbinvd" true] ["wbnoinvd" true] ["swapgs" true] ["clts" true] ["hlt" true]
+  ["wrfsbase" true] ["wrgsbase" true] ["fxrstor" true] ["fxrstor64" true] ["xrstor" true] ["xrstor64" true] ["xrstors" true] ["xrstors64" true] ["wrmsr" true]
+  ["cli" true] ["sti" true] ["popfq" true] ["clac" true] ["stac" true] ["iretq" true] ["sysretq" true] ["verw" true] ["clflush" true] ["clflushopt" true] ["clwb" true]
+  ["mfence" false] ["sfence" false] ["lfence" false] ["lock" false] ["out" false]))
+
+
+(go/func rulingOf "rulingOf names an instruction when it is such a one, else \"\".\n" [^{:tag (* x86i/Inst)} in] :results [^string name ^bool rules]
+  (when [(values rules ok) (aget ruling_ (.-Mnem in))] ok
+    (return (.-Mnem in) rules))
+
+  (when (.-Lock in)
+    (return "lock" false))
+
+  (when (and (== (.-Mnem in) "xchg") (^{:inst [(slice x86i/Opnd) x86i/Opnd]} slices/ContainsFunc (.-Ops in) (fn ^bool [^x86i/Opnd o] (== (.-K o) x86i/OMem))))
+    (return "xchg" false))
+
+  (when (and (== (.-Mnem in) "mov") (> (len (.-Ops in)) 1))
+    (cond (== (.-K (aget (.-Ops in) 0)) x86i/OSeg) (return "mov to a segment" true)
+      (and (strings/HasPrefix (.-Name in) "MOV") (strings/HasSuffix (.-Name in) "cr")) (return (fmt/Sprintf "mov to cr%d" (.-Reg (aget (.-Ops in) 0))) true)
+      (and (strings/HasPrefix (.-Name in) "MOV") (strings/HasSuffix (.-Name in) "dr")) (return (fmt/Sprintf "mov to dr%d" (bit-and (.-Reg (aget (.-Ops in) 0)) 7)) true)))
+
+  (return "" false))
+
+
+(go/func newRuler "newRuler reads an image's code.\n" [^{:tag (slice byte)} img] :results [(* ruler) error]
+  (let [r (addr (lit ruler :lo (bit-not (conv uint64 0))))
+      (values f err) (elf/NewFile (bytes/NewReader img))]
+    (when (!= err nil) ; a wrapper that unpacks its kernel: nothing is known of it
+      (return (addr (lit ruler)) nil))
+
+    (set! (values (.-from r) (.-stacks r)) (values (bit-not (conv uint64 0)) (lit (map uint64 bool))))
+    (range [_ s (.-Sections f)]
+      (when (!= (bit-and ^{:go/via [SectionHeader]} (.-Flags s) elf/SHF_ALLOC) 0)
+        (set! (values (.-from r) (.-to r)) (values (min (.-from r) ^{:go/via [SectionHeader]} (.-Addr s)) (max (.-to r) (+ ^{:go/via [SectionHeader]} (.-Addr s) ^{:go/via [SectionHeader]} (.-Size s)))))))
+
+    (let [(values all _) (.Symbols f)]
+      (range [n s (.-Sections f)]
+        (when (or (== (bit-and ^{:go/via [SectionHeader]} (.-Flags s) elf/SHF_EXECINSTR) 0) (== ^{:go/via [SectionHeader]} (.-Type s) elf/SHT_NOBITS) (== ^{:go/via [SectionHeader]} (.-Size s) 0))
+          (continue))
+
+        (let [(values b err) (.Data s)
+              from ^{:go/via [SectionHeader]} (.-Addr s)
+              ^{:tag (slice held)} l (zero (slice held))]
+          (when (!= err nil)
+            (return nil err))
+
+          (set! (values (.-lo r) (.-hi r)) (values (min (.-lo r) from) (max (.-hi r) (+ from (conv uint64 (len b))))))
+          (range [_ y all]
+            (when (and (== (conv int (.-Section y)) n) (<= (elf/ST_TYPE (.-Info y)) elf/STT_FUNC) (!= (elf/ST_TYPE (.-Info y)) elf/STT_OBJECT) (!= (.-Name y) "") (>= (.-Value y) from) (< (.-Value y) (+ from (conv uint64 (len b)))))
+              (let [h (lit held :lo (.-Value y) :name (.-Name y))]
+                (when (== (elf/ST_TYPE (.-Info y)) elf/STT_FUNC)
+                  (set! (.-hi h) (+ (.-Value y) (.-Size y))))
+
+                (set! l (append l h)))))
+
+          ; of two names of one place the one with a size
+          (^{:inst [(slice held) held]} slices/SortStableFunc l (fn ^int [^held a ^held b]
+              (cond (< (.-lo a) (.-lo b)) (return -1)
+                (> (.-lo a) (.-lo b)) (return 1)
+                (> (.-hi a) (.-hi b)) (return -1)
+                (< (.-hi a) (.-hi b)) (return 1))
+
+              0))
+          (set! l (^{:inst [(slice held) held]} slices/CompactFunc l (fn ^bool [^held a ^held b] (== (.-lo a) (.-lo b)))))
+          (let [past from] ; a label within a function is the function's
+            (range [i l]
+              (let [h (addr (aget l i))]
+                (when (< (.-lo h) past)
+                  (continue))
+
+                (when (<= (.-hi h) (.-lo h))
+                  (set! (.-hi h) (+ from (conv uint64 (len b))))
+                  (when (< (+ i 1) (len l))
+                    (set! (.-hi h) (.-lo (aget l (+ i 1))))))
+
+                (set! (.-hi h) (min (.-hi h) (+ from (conv uint64 (len b)))))
+                (set! past (.-hi h))
+                (for [a (.-lo h)] (< a (.-hi h)) _
+                  (let [(values in k) (x86i/Decode (subslice b (- a from)) false)]
+                    (when (or (!= k x86i/DecOK) (== (.-Len in) 0))
+                      (inc! a)
+                      (continue))
+
+                    (when [(values s rules) (rulingOf in)] (!= s "")
+                      (set! (.-at h) (append (.-at h) (lit found a s rules))))
+
+                    (set! a + (conv uint64 (.-Len in)))))
+
+                (set! (.-list r) (append (.-list r) @h))))))))
+
+    (when (> (.-hi r) (.-lo r))
+      (set! (.-ran r) (make (slice bool) (- (.-hi r) (.-lo r)))))
+
+    (return r nil)))
+
+
+(go/method onStack "onStack tells of an address in a stack of the kernel's own, whose frames each compiler lays out: the upper half's, and no place of the image.\n" ^bool [^{:tag (* ruler)} r ^uint64 a]
+  (and (!= (>> a 63) 0) (or (< a (.-from r)) (>= a (.-to r))) (aget (.-stacks r) (>> a 14))))
+
+
+(go/method at "at notes the instruction that comes next.\n" [^{:tag (* ruler)} r ^uint64 pc ^uint64 sp ^uint8 cpl]
+  (when [s (>> (- sp 1) 14)] (and (!= s (.-last r)) (== cpl 0) (!= (.-stacks r) nil))
+    (set! (.-last r) s)
+    (aset (.-stacks r) s true))
+
+  (when [o (- pc (.-lo r))] (and (< o (conv uint64 (len (.-ran r)))) (== cpl 0))
+    (aset (.-ran r) o true)))
+
+
+(go/method covered "covered tells on w how many functions hold such an instruction and in how many the run was, and names the first of the others; all of them, and the entered ones, go to all when it isn't nil.\n" [^{:tag (* ruler)} r ^io/Writer w ^string file ^int first ^{:tag (* bufio/Writer)} all]
+  (let [(values holding entered of ranof) (values 0 0 0 0)
+      (values rule ruled) (values 0 0)
+      ^{:tag (slice string)} never (zero (slice string))]
+    (range [i (.-list r)]
+      (let [h (addr (aget (.-list r) i))
+          (values more names) (values false (lit (map string bool)))]
+        (when (== (len (.-at h)) 0)
+          (continue))
+
+        (inc! holding)
+        (range [_ q (.-at h)]
+          (inc! of)
+          (when (aget (.-ran r) (- (.-at q) (.-lo r)))
+            (inc! ranof)
+            (aset names (.-name q) true))
+
+          (when [(values _ ok) (aget names (.-name q))] (not ok)
+            (aset names (.-name q) false))
+
+          (set! more (or more (.-rules q))))
+
+        (let [l (^{:inst [string]} slices/Sorted (^{:inst [(map string bool) string bool]} maps/Keys names))
+              (values was say) (values (^{:inst [(slice bool) bool]} slices/Contains (subslice (.-ran r) (- (.-lo h) (.-lo r)) (- (.-hi h) (.-lo r))) true) "never entered")]
+          (range [i s l]
+            (when (aget names s)
+              (aset l i (+ s "*"))))
+
+          (when more
+            (inc! rule))
+
+          (cond was (do
+              (inc! entered)
+              (set! say "entered")
+              (when more
+                (inc! ruled)))
+            more (set! never (append never (fmt/Sprintf "%s (%s)" (.-name h) (strings/Join l ", ")))))
+
+          (when (!= all nil)
+            (fmt/Fprintf all "%s|%s|%s|%s\n" file (.-name h) say (strings/Join l ", "))))))
+
+    (fmt/Fprintf w "%s: %d functions hold an instruction that rules the processor or orders the memory, %d in all; the run was in %d of them and executed %d of these instructions\n" file holding of entered ranof)
+    (fmt/Fprintf w "%s: %d of them hold one that rules the processor; not compared, for the run was never in them: %d\n" file rule (- rule ruled))
+    (range [i s never]
+      (when (>= i first)
+        (when (== all nil)
+          (fmt/Fprintf w "  and %d more (--ruling FILE: all)\n" (- (len never) i)))
+
+        (break))
+
+      (fmt/Fprintf w "  never entered: %s\n" s))))
+
+
+(go/func ruling "ruling tells of both runs what covered does; false when the file can't be written.\n" ^bool [^io/Writer w ^{:tag (array 2 (* ruler))} r ^{:tag (array 2 string)} files ^int first ^string to]
+  (let [^{:tag (* bufio/Writer)} all (zero (* bufio/Writer))]
+    (when (!= to "")
+      (let [(values f err) (os/Create to)]
+        (when (!= err nil)
+          (fail err))
+
+        (set! all (bufio/NewWriter f))))
+
+    (range [k q r]
+      (when (!= q nil)
+        (.covered q w (aget files k) first all)))
+
+    (when (!= all nil)
+      (when [err (.Flush all)] (!= err nil)
+        (fail err)))
+
+    true))

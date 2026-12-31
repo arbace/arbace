@@ -11,6 +11,7 @@
 /* c2r-left: pilots gcc's object has a row of berths in pilot, which may be this call's */
 /* c2r-left: guide gcc may have a number for it in pilots, which stays in C and calls it there */
 /* c2r-left: pilot gcc may have a number for it in pilots, which stays in C and calls it there */
+/* c2r-accepted: ferry berths+40 rows .harbour 1/1 */
 /* c2r-text: fn c2r_key_moor__2( */
 /* c2r-text: fn c2r_key_moor__any( */
 /* c2r-mutant: key-any-unasked */

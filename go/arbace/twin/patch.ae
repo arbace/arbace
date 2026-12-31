@@ -1,0 +1,390 @@
+(in-ns 'go.arbace.twin) (go/file "patch.go" :imports [
+    [bytes "bytes"]
+    [fmt "fmt"]
+    [io "io"]
+    [elf "debug/elf"]
+    [maps "maps"]
+    [slices "slices"]
+    [sort "sort"]
+    [strings "strings"]])
+
+;; What a kernel writes into its own code: the digest of the memory doesn't hold the code, which each build has at other places, and the judge finds nothing of what went by a page that leads elsewhere
+;; when the call is over, nor of what no judged call made. So these stores are kept, as they were made, and the two runs' held together here: in each function the places written, by their order in it, and at each
+;; what was written there, one after the other, by its bytes and by what the calls, the jumps and the addresses in them lead to. Which of two places was written first isn't asked.
+
+(go/type patch "patch is what one function stored into the image's code, one byte behind the other and with no point between.\n" (struct
+    ^{:tag uint64} at ; the image's own address
+    ^{:tag uint64} by ; the one it was stored by
+    ^{:tag (slice byte)} b
+    ^{:tag string} from ; the function that stored it
+    ^{:tag int} outs ; so many points before it
+    ^{:tag (slice (* made))} open ; the judged calls that hold it
+    ^{:tag string} says)) ; what it is, with the names of what it leads to; "" when it leads nowhere
+
+
+(go/type inked "inked is a place of the code and what was written there.\n" (struct
+    ^{:tag uint64} at ^uint64 to
+    ^{:tag (slice int)} of ; of the patches, in their order
+    ^{:tag string} row))
+
+
+(go/method executable "executable tells of a place of the image's code.\n" ^bool [^{:tag (* symbols)} y ^uint64 a]
+  (let [s (.section y a)]
+    (and (>= s 0) (!= (bit-and ^{:go/via [SectionHeader]} (.-Flags (aget (.-secs y) s)) elf/SHF_EXECINSTR) 0))))
+
+
+(go/method patched "patched notes a store of b by the address a when own, the image's address of it, is a place of the code.\n" [^{:tag (* keep)} k ^{:tag (* symbols)} y ^uint64 own ^uint64 a ^{:tag (slice byte)} b ^uint64 at ^int outs]
+  (when (or (< own (.-from y)) (>= own (.-to y)) (not (.executable y own)) (and (.-freed k) (!= (.former y own) "")))
+    (return))
+
+  (let [(values from _ _) (strings/Cut (.where y at) "+0x")]
+    (when [n (len (.-patches k))] (> n 0)
+      (when [p (addr (aget (.-patches k) (- n 1)))] (and (== (.-outs p) outs) (== (.-from p) from) (== (+ (.-at p) (conv uint64 (len (.-b p)))) own) (== (+ (.-by p) (conv uint64 (len (.-b p)))) a)
+                                                      (^{:inst [(slice (* made)) (* made)]} slices/Equal (.-open p) (.-open k)))
+        (set! (.-b p) (append (.-b p) (spread b)))
+        (return)))
+
+    (set! (.-patches k) (append (.-patches k) (lit patch :at own :by a :b (append (conv (slice byte) nil) (spread b)) :from from :outs outs :open (^{:inst [(slice (* made)) (* made)]} slices/Clone (.-open k)))))))
+
+
+(go/method closed "closed is those of the stores that no judged call answers for: made in none, or by an address that no longer leads to the code when the run is over.\n" ^{:tag (slice patch)} [^{:tag (* keep)} k ^Machine m ^{:tag (* symbols)} y]
+  (let [^{:tag (slice patch)} l (zero (slice patch))]
+    (range [n p (.-patches k)]
+      (let [(values b c) (values (.Page m (.-by p) 1) (.Page m (.-at p) 1))]
+        (when (and (== (len b) 1) (== (len c) 1) (== (cap b) (cap c)) (^{:inst [(slice (* made)) (* made)]} slices/ContainsFunc (.-open p) (fn ^bool [^{:tag (* made)} d] (and (.-back d) (not (.-many d)) (not (.-away d))))))
+          (continue))
+
+        ; one byte all over it, in code that the kernel gives back later: no code, and each image has other functions there
+        (when (and (.-freed k) (!= (.former y (.-at p)) "") (>= (len (.-b p)) 8) (== (bytes/Count (.-b p) (subslice (.-b p) _ 1)) (len (.-b p))))
+          (continue))
+
+        (set! (.-says p) (.reading y (.-at p) (.-b p)))
+        (when (and (== (.-says p) "") (== (.-Align (.-shape y)) 1))
+          (set! (.-says p) (.pieced y m (.-patches k) n)))
+
+        (set! (.-open p) nil)
+        (set! l (append l p))))
+
+    l))
+
+
+(go/method called "called is a place that the code leads to, by a name that both images know: a function's or a variable's, with the distance from it; else its address, which is another in each.\n" ^string [^{:tag (* symbols)} y ^uint64 a]
+  (when (and (>= a (.-from y)) (< a (.-to y)))
+    (when (.executable y a)
+      ; a variable can lie among the code
+      (when [i (- (sort/Search (len (.-all y)) (fn ^bool [^int i] (> (.-at (aget (.-all y) i)) a))) 1)] (and (>= i 0) (< a (+ (.-at (aget (.-all y) i)) (.-size (aget (.-all y) i)))) (not (.begins y (.-at (aget (.-all y) i)))))
+        (when [s (.lies y a)] (!= s "")
+          (return s)))
+
+      (return (.where y a)))
+
+    (when [s (.lies y a)] (!= s "")
+      (return s)))
+
+  (fmt/Sprintf "%#x" a))
+
+
+(go/method reading "reading is what b at a says where a call, a jump or an address is in it that leads to another place; \"\" for any other.\n" ^string [^{:tag (* symbols)} y ^uint64 a ^{:tag (slice byte)} b]
+  (let [l (.Refers (.-p y) b a)
+        ^{:tag strings/Builder} s (zero strings/Builder)
+        past 0]
+    (when (== (len l) 0)
+      (return ""))
+
+    (range [_ x l]
+      (when (> (.-From x) past)
+        (fmt/Fprintf (addr s) "%x, " (subslice b past (.-From x))))
+
+      (.WriteString s (+ (.-What x) (.called y (.-To x))))
+      (set! past (+ (.-From x) (.-Len x)))
+      (when (< past (len b))
+        (.WriteString s ", ")))
+
+    (when (< past (len b))
+      (fmt/Fprintf (addr s) "%x" (subslice b past)))
+
+    (.String s)))
+
+
+(go/method pieced "pieced is the same of the last bytes of an instruction, n in l. Its first are the byte written by itself later there, or before; else what stands there at the end, when b still does; else, before all bytes of a call but one, the byte there.\n" ^string [^{:tag (* symbols)} y ^Machine m ^{:tag (slice patch)} l ^int n]
+  (let [p (addr (aget l n))
+        ^{:tag (slice byte)} before (zero (slice byte))]
+    (range [i _ l]
+      (when [q (addr (aget l i))] (and (== (len (.-b q)) 1) (== (+ (.-at q) 1) (.-at p)) (or (< i n) (== (len before) 0) (== (aget before 0) (.-Trap (.-shape y)))))
+        (set! before (.-b q))))
+
+    (when [i (.index y (.-at p))] (and (== (len before) 0) (>= i 0))
+      (let [from (aget (.-at y) i)
+            to (+ (.-at p) (conv uint64 (len (.-b p))))]
+        (when (and (< (- to from) (<< 1 20)) (bytes/Equal (peek m (.-at p) (len (.-b p))) (.-b p)))
+          (range [_ x (.Refers (.-p y) (peek m from (conv int (- to from))) from)]
+            (when (and (< (+ from (conv uint64 (.-From x))) (.-at p)) (== (+ from (conv uint64 (+ (.-From x) (.-Len x)))) to))
+              (return (+ "the rest of " (.-What x) (.called y (.-To x)))))))))
+
+    (when (and (== (len before) 0) (== (len (.-b p)) (- (.-Call (.-shape y)) 1)))
+      (set! before (.Page m (- (.-at p) 1) 1)))
+
+    (when (== (len before) 0)
+      (return ""))
+
+    (when [s (.reading y (- (.-at p) 1) (append (^{:inst [(slice byte) byte]} slices/Clone before) (spread (.-b p))))] (!= s "")
+      (return (+ "the rest of " s)))
+
+    ""))
+
+
+(go/method filling "filling tells whether a lies behind the function that is the last before it, by that one's own size.\n" ^bool [^{:tag (* symbols)} y ^uint64 a]
+  (let [i (.index y a)
+        past false]
+    (when (< i 0)
+      (return false))
+
+    (let [at (aget (.-at y) i)]
+      (for [j (sort/Search (len (.-all y)) (fn ^bool [^int j] (>= (.-at (aget (.-all y) j)) at)))] (and (< j (len (.-all y))) (== (.-at (aget (.-all y) j)) at)) (inc! j)
+        (when [n (.-size (aget (.-all y) j))] (> n 0)
+          (when (< (- a at) n)
+            (return false))
+
+          (set! past true))))
+
+    past))
+
+
+(go/func placed "placed is the places written in each function, in the order they have in it.\n" ^{:tag (map string (slice inked))} [^{:tag (* symbols)} y ^{:tag (slice patch)} l]
+  (let [order (make (slice int) (len l))
+        of (lit (map string (slice inked)))]
+    (range [i order]
+      (aset order i i))
+
+    (^{:inst [(slice int) int]} slices/SortStableFunc order (fn ^int [^int i ^int j]
+        (when (< (.-at (aget l i)) (.-at (aget l j)))
+          (return -1))
+
+        (when (> (.-at (aget l i)) (.-at (aget l j)))
+          (return 1))
+
+        0))
+    (range [_ i order]
+      (let [(values f _ _) (strings/Cut (.where y (.-at (aget l i))) "+0x")
+            fills (.filling y (.-at (aget l i)))
+            (values at to) (values (.-at (aget l i)) (+ (.-at (aget l i)) (conv uint64 (len (.-b (aget l i))))))
+            ^{:tag (slice inked)} all (zero (slice inked))
+            n 0]
+        (when fills
+          (set! f "the filling behind functions"))
+
+        (set! all (aget of f))
+        (set! n (- (len all) 1))
+        ; one instruction can be written in pieces that touch, where it needn't be aligned
+        (when (and (>= n 0) (or (< at (.-to (aget all n))) (and (== at (.-to (aget all n))) (== (.-Align (.-shape y)) 1))))
+          (set! (.-of (aget all n)) (append (.-of (aget all n)) i))
+          (set! (.-to (aget all n)) (max to (.-to (aget all n))))
+          (continue))
+
+        (aset of f (append all (lit inked :at at :to to :of (lit (slice int) i))))))
+
+    (range [_ all of]
+      (range [i all]
+        (let [w (addr (aget all i))]
+          (^{:inst [(slice int) int]} slices/Sort (.-of w))
+          (range [_ j (.-of w)]
+            (let [p (addr (aget l j))
+                  s (.-says p)]
+              (when (== s "")
+                (set! s (fmt/Sprintf "%x" (.-b p))))
+
+              (set! (.-row w) + (fmt/Sprintf "+%d: %s; " (- (.-at p) (.-at w)) s)))))))
+
+    of))
+
+
+(go/func paired "paired is the longest row of places that both have in one order, by what was written there.\n" ^{:tag (slice (array 2 int))} [^{:tag (slice inked)} a ^{:tag (slice inked)} b]
+  (let [w (+ (len b) 1)
+        t (make (slice int32) (* (+ (len a) 1) w))
+        ^{:tag (slice (array 2 int))} l (zero (slice (array 2 int)))]
+    (for [i (- (len a) 1)] (>= i 0) (dec! i)
+      (for [j (- (len b) 1)] (>= j 0) (dec! j)
+        (if (== (.-row (aget a i)) (.-row (aget b j)))
+          (aset t (+ (* i w) j) (+ (aget t (+ (* (+ i 1) w) j 1)) 1))
+          (aset t (+ (* i w) j) (max (aget t (+ (* (+ i 1) w) j)) (aget t (+ (* i w) j 1)))))))
+
+    (for [(values i j) (values 0 0)] (and (< i (len a)) (< j (len b))) _
+      (cond (== (.-row (aget a i)) (.-row (aget b j))) (do
+              (set! l (append l (lit (array 2 int) i j)))
+              (inc! i)
+              (inc! j))
+            (>= (aget t (+ (* (+ i 1) w) j)) (aget t (+ (* i w) j 1))) (inc! i)
+            :else (inc! j)))
+
+    l))
+
+
+(go/func patches "patches holds the two runs' stores of this kind together, and tells those of either that the other hasn't.\n" [^io/Writer w ^{:tag (array 2 (* run))} r ^int first]
+  (let [(values a b) (values (.-patches (aget r 0)) (.-patches (aget r 1)))]
+    (when (and (== (len a) 0) (== (len b) 0))
+      (return))
+
+    (let [of (lit (array 2 (map string (slice inked))) (placed (.-y (aget r 0)) a) (placed (.-y (aget r 1)) b))
+          ^{:tag (array 2 (slice string))} left (zero (array 2 (slice string)))
+          names (lit (map string bool))
+          rows (lit (array 2 (map string bool)) (lit (map string bool)) (lit (map string bool))) ; what one function wrote at a place, whichever
+          ^{:tag (array 2 int)} moved (zero (array 2 int))
+          ^{:tag (array 2 (map string int))} where (lit (array 2 (map string int)) (lit (map string int)) (lit (map string int)))
+          row (fn ^string [^int k ^inked x] (+ (.-from (aget (.-patches (aget r k)) (aget (.-of x) 0))) ": " (.-row x)))
+          (values same led) (values 0 0)
+          say (fn [^int k ^string f ^inked x]
+                (when (and (aget (aget rows (- 1 k)) (row k x)) (not (^{:inst [(slice inked) inked]} slices/ContainsFunc (aget (aget of (- 1 k)) f) (fn ^bool [^inked z] (== (.-row z) (.-row x))))))
+                  (set! (aget moved k) + (len (.-of x)))
+                  (set! (aget (aget where k) f) + (len (.-of x)))
+                  (return))
+
+                (range [_ i (.-of x)]
+                  (let [p (addr (aget (.-patches (aget r k)) i))
+                        s (.where (.-y (aget r k)) (.-at p))]
+                    (when (.filling (.-y (aget r k)) (.-at p))
+                      (set! s + ", filling"))
+
+                    (set! s + (fmt/Sprintf ", by %s: %x" (.-from p) (.-b p)))
+                    (when (!= (.-says p) "")
+                      (set! s + (fmt/Sprintf " (%s)" (.-says p))))
+
+                    (set! (aget left k) (append (aget left k) s)))))]
+      (range [k _ of]
+        (range [f _ (aget of k)]
+          (aset names f true)
+          (range [_ x (aget (aget of k) f)]
+            (aset (aget rows k) (row k x) true))))
+
+      (range [_ f (^{:inst [string]} slices/Sorted (^{:inst [(map string bool) string bool]} maps/Keys names))]
+        (let [(values p q) (values (aget (aget of 0) f) (aget (aget of 1) f))
+              pairs (paired p q)
+              (values i j) (values 0 0)]
+          (range [_ g (append pairs (lit (array 2 int) (len p) (len q)))]
+            (for [] (< i (aget g 0)) (inc! i)
+              (say 0 f (aget p i)))
+
+            (for [] (< j (aget g 1)) (inc! j)
+              (say 1 f (aget q j)))
+
+            (when (< i (len p))
+              (range [n x (.-of (aget p i))]
+                (inc! same)
+                (when (!= (conv string (.-b (aget a x))) (conv string (.-b (aget b (aget (.-of (aget q j)) n)))))
+                  (inc! led))))
+
+            (inc! i)
+            (inc! j))))
+
+      (fmt/Fprintf w "judged: %d and %d times the image's own code written, by a page that leads elsewhere by now or in no judged call, %d the same by the place in the function and the bytes, %d of these by what they lead to%s\n" (len a) (len b) same led (early r))
+      (when (> (+ (aget moved 0) (aget moved 1)) 0)
+        (fmt/Fprintf w "not judged: code written so, %d times in the first and %d in the second, that the other has in other functions alone, by the same function and the same bytes: %s; %s\n" (aget moved 0) (aget moved 1)
+          (most (aget where 0) 8) (most (aget where 1) 8)))
+
+      (when (> (+ (len (aget left 0)) (len (aget left 1))) 0)
+        (fmt/Fprintf w "not judged: code written so, %d times in the first and %d in the second with none like it there in the other\n" (len (aget left 0)) (len (aget left 1)))
+        (range [k l left]
+          (range [i s l]
+            (when (< i first)
+              (fmt/Fprintf w "  code written in the %s alone, %s\n" (aget (lit (array 2 string) "first" "second") k) s))))))))
+
+
+(go/func unheld "unheld tells how many bytes the judged calls stored where the judge doesn't look, and why.\n" [^io/Writer w ^{:tag (array 2 (* run))} r]
+  (range [_ x (lit (slice (struct ^string why ^{:tag (array 2 (map string int))} n))
+      (lit _ "to the 16 KiB of a stack that is another's, or that was one before, by code that ran on none of it" (lit (array 2 (map string int)) (.-others (aget r 0)) (.-others (aget r 1))))
+      (lit _ "where the address led nowhere any more when the call was over" (lit (array 2 (map string int)) (.-nowhere (aget r 0)) (.-nowhere (aget r 1)))))]
+    (let [(values p q) (values (aget (.-n x) 0) (aget (.-n x) 1))]
+      (when (> (+ (len p) (len q)) 0)
+        (fmt/Fprintf w "not judged: stored %s: %d bytes by the calls of %d functions in the first, %d by those of %d in the second: %s; %s\n" (.-why x) (total p) (len p) (total q) (len q) (most p 20) (most q 20))))))
+
+
+;; What is stored to a stack by code that runs on another, or to what was a stack before, or beside the stack that the code runs on: where in a frame it lies is the compiler's choice, and which of these it is
+;; isn't known. So no place is compared, but the values are: of each word that such stores went into, at each point, the bytes stored, or what they lead to.
+
+(go/type lain "lain is what of a word was stored so since the last point: a bit for each byte, and the first instruction.\n" (struct ^byte bits ^uint64 at))
+
+(go/type worth "worth is such a word's value: what it leads to, or the bytes that bits says.\n" (struct ^string name ^uint64 v ^byte bits))
+
+(go/type often "often is how many there are of one value, and the function that stored the first.\n" (struct ^int n ^string from))
+
+
+(go/method aside "aside notes a store of c bytes at a, o in the memory, when it goes to such a place.\n" [^{:tag (* keep)} k ^Machine m ^uint64 o ^uint64 a ^uint64 c ^uint64 at]
+  (when (not (.stacked k a))
+    (return))
+
+  (let [(values to on) (values (.base k a) (.base k (- (.SP m) 1)))]
+    (when (and (== to on) (or (!= on (.-on k)) (< a (.-top k)))) ; its own frames; of an instruction that changes the stack nothing is known yet
+      (return))
+
+    (when (== (.-strewn k) nil)
+      (set! (.-strewn k) (lit (map uint64 lain))))
+
+    (let [(values x ok) (aget (.-strewn k) (>> o 3))]
+      (when (not ok)
+        (set! (.-at x) at))
+
+      (set! (.-bits x) bit-or (conv byte (<< (- (<< (conv uint64 1) c) 1) (bit-and o 7))))
+      (aset (.-strewn k) (>> o 3) x))))
+
+
+(go/method worths "worths adds up what was stored so until now.\n" [^{:tag (* keep)} k ^Machine m ^{:tag (* run)} r]
+  (range [_ o (^{:inst [uint64]} slices/Sorted (^{:inst [(map uint64 lain) uint64 lain]} maps/Keys (.-strewn k)))]
+    (let [x (aget (.-strewn k) o)
+          w (lit worth :v (.word k (<< o 3)) :bits (.-bits x))]
+      (cond (!= (.-bits x) 255) (let [^{:tag uint64} mask (zero uint64)]
+              (range [i 8]
+                (when (!= (bit-and (>> (.-bits x) i) 1) 0)
+                  (set! mask bit-or ^uint64 (<< 255 (* 8 i)))))
+
+              (set! (.-v w) bit-and mask))
+            (>= (.-v w) 4096)
+            (if (.stacked k (.-v w))
+              (set! w (lit worth :name "an address of a stack"))
+              (when [(values s ok) (.known k m (.-y r) (.-v w))] (!= s "")
+                (when (and (not ok) (strings/Contains s "+0x"))
+                  (set! s "a place in the code"))
+
+                (set! w (lit worth :name s)))))
+
+      (when (== (.-worths r) nil)
+        (set! (.-worths r) (lit (map worth often))))
+
+      (let [(values n ok) (aget (.-worths r) w)]
+        (when (not ok)
+          (set! (values (.-from n) _ _) (strings/Cut (.where (.-y r) (.-at x)) "+0x")))
+
+        (inc! (.-n n))
+        (aset (.-worths r) w n))))
+
+  (clear (.-strewn k)))
+
+
+(go/func valued "valued holds the values together that were stored to such places, and tells those that one run has more often.\n" [^io/Writer w ^{:tag (array 2 (* run))} r ^int first]
+  (let [(values a b) (values (.-worths (aget r 0)) (.-worths (aget r 1)))
+        ^{:tag (array 2 int)} all (zero (array 2 int))
+        ^{:tag (array 2 int)} more (zero (array 2 int))
+        ^{:tag (array 2 (slice string))} left (zero (array 2 (slice string)))]
+    (range [k l (lit (array 2 (map worth often)) a b)]
+      (let [o (aget (lit (array 2 (map worth often)) b a) k)]
+        (range [x n l]
+          (set! (aget all k) + (.-n n))
+          (when [d (- (.-n n) (.-n (aget o x)))] (> d 0)
+            (set! (aget more k) + d)
+            (let [s (.-name x)]
+              (when (== s "")
+                (set! s (fmt/Sprintf "%#x" (.-v x)))
+                (when (!= (.-bits x) 255)
+                  (set! s + (fmt/Sprintf ", of the word's bytes %08b" (.-bits x)))))
+
+              (set! (aget left k) (append (aget left k) (fmt/Sprintf "%s, %d times more, first by %s" s d (.-from n)))))))))
+
+    (when (== (+ (aget all 0) (aget all 1)) 0)
+      (return))
+
+    (fmt/Fprintf w "judged: %d and %d words stored to another's stack, to what was one before, or beside the one the code ran on, %d the same by their values, not by their places%s\n" (aget all 0) (aget all 1) (- (aget all 0) (aget more 0)) (early r))
+    (when (> (+ (aget more 0) (aget more 1)) 0)
+      (fmt/Fprintf w "not judged: words stored so, %d in the first and %d in the second of a value that the other hasn't as often\n" (aget more 0) (aget more 1))
+      (range [k l left]
+        (^{:inst [(slice string) string]} slices/Sort l)
+        (range [i s l]
+          (when (< i first)
+            (fmt/Fprintf w "  stored so in the %s alone, %s\n" (aget (lit (array 2 string) "first" "second") k) s)))))))

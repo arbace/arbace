@@ -254,6 +254,7 @@ jsi_wasm_engine() {
       *) printf '%s\t%s\truns/%s\tBROKEN\tunknown mode %s\n' "$id" "$subj" "$subj" "$mode" >> "$w/plan.tsv" ;;
     esac
   done < "$root/test/js/controls-engine.txt"
+  controls_listed "jsi wasm engine" "$root/test/js/controls-engine.txt" || return 1
   echo "jsi wasm: the engine switch: $app's page at ?engine=arbace: status $(cat "$w/runs/$app/status"), wall $(sed -n 's/.*Elapsed (wall clock) time (h:mm:ss or m:ss): //p' "$w/runs/$app/time"), peak RSS $(sed -n 's/.*Maximum resident set size (kbytes): //p' "$w/runs/$app/time") KiB"
   (cd "$root" && arbace_tool -m arbace.js.page engine "$w" test/js/page-results.edn test/js/divergences-page.edn \
      test/js/controls-engine.txt "$record")
@@ -356,6 +357,7 @@ jsi_wasm_check() {
     esac
     shim_control "$id" "$v" >> "$work/controls.tsv"
   done < "$root/test/js/controls-wasm.txt"
+  controls_listed "jsi wasm" "$root/test/js/controls-wasm.txt" || return 1
   {
     echo "jsi wasm: jsi.wasm $(stat -c %s "$(readlink -f "$wasm")") bytes at key $(cut -c1-12 <<< "$key"); the page's run: status $(cat "$work/wasm.status"), wall $(sed -n 's/.*Elapsed (wall clock) time (h:mm:ss or m:ss): //p' "$work/wasm.time"), peak RSS $(sed -n 's/.*Maximum resident set size (kbytes): //p' "$work/wasm.time") KiB; $(wc -l < "$work/rows.tsv") runs"
     echo "jsi wasm: wall $(( $(date -u +%s) - t0 )) s"

@@ -128,9 +128,10 @@
   (letfn [(reads? [y seen]
             (some (fn [z] (when (symbol? z)
                             (let [id (:id (:entry (res-of z)))]
-                              (or (:v (get env id)) (when (and id (not (seen id))) (let [s (steady z)] (when (and s (not= :param s)) (reads? s (conj seen id)))))))))
+                              ;; (a local looked into once holds none the second time either)
+                              (or (:v (get env id)) (when (and id (not (contains? @seen id))) (vswap! seen conj id) (let [s (steady z)] (when (and s (not= :param s)) (reads? s seen))))))))
                   (tree-seq coll? seq y)))]
-    (boolean (and (seq env) (not (fault? "call-answer")) (reads? x #{}) (some? (binding [*defn-of* nil] (const-of x res-of steady env)))))))
+    (boolean (and (seq env) (not (fault? "call-answer")) (reads? x (volatile! #{})) (some? (binding [*defn-of* nil] (const-of x res-of steady env)))))))
 
 (defn- answered
   "The first __builtin_constant_p in the form X that is 1 by the call (given?), or nil."
@@ -145,9 +146,12 @@
         (when-let [p (const-part (second x) res-of)] (when-let [m (chk/init-member p (subs (name (first x)) 2))] (when-not (contains? (chk/quals (:t m)) :volatile) m)))))
 
 (defn- const-of
-  "The integer the expression X is where env gives the parameters', or nil: it is none, or nothing here knows. What it knows has no effect."
-  [x res-of steady env]
-  (let [go (fn [y] (const-of y res-of steady env)) typed (fn [v] (when v (operand/wrap-int v (:t (res-of x)))))
+  "The integer the expression X is where env gives the parameters', or nil: it is none, or nothing here knows. What it knows has no effect.
+  KNOWN what this question has found of the locals' values, by their forms: one read twice is worked out once, or a chain of locals of which each reads the one before twice
+  would take twice as long with each."
+  ([x res-of steady env] (const-of x res-of steady env (IdentityHashMap.)))
+  ([x res-of steady env ^IdentityHashMap known]
+  (let [go (fn [y] (const-of y res-of steady env known)) typed (fn [v] (when v (operand/wrap-int v (:t (res-of x)))))
         bool (fn [b] (if b 1 0)) x (chosen x res-of)]
     (cond
       (integer? x) x
@@ -157,7 +161,7 @@
       (and (seq? x) (= '__builtin_constant_p (first x))) (case *plain* :code (:v (res-of x)) :sure (when (= 1 (:v (res-of x))) 1) (bool (some? (go (second x)))))
       ;; (nor is what the checker folds over that answer)
       (and (integer? (:v (res-of x))) (not (and (coll? x) (some #{'__builtin_constant_p} (tree-seq coll? seq x))))) (:v (res-of x))
-      (symbol? x) (let [s (steady x)] (cond (nil? s) nil (= :param s) (typed (:v (get env (:id (:entry (res-of x)))))) :else (typed (go s))))
+      (symbol? x) (let [s (steady x)] (cond (nil? s) nil (= :param s) (typed (:v (get env (:id (:entry (res-of x)))))) :else (typed (if (.containsKey known s) (let [v (.get known s)] (if (and v (fault? "asm-known")) (inc v) v)) (let [v (go s)] (.put known s v) v)))))
       (not (and (seq? x) (symbol? (first x)))) nil
       (= 'conv (first x)) (typed (go (last x)))
       ;; a member of a const object, a function's own among them: its initializer's
@@ -220,7 +224,7 @@
                 n (bits (second x)) v (when n (go (nth x 2)))]
             (when (and v (<= 0 v)) (let [top (dec (bit-shift-left 1 (long n)))] (case h ">" (when (<= top v) 0) ">=" (when (< top v) 0) "<" (when (< top v) 1) "<=" (when (<= top v) 1))))))
         ;; (a sum or a product may have several operands: the reader's)
-        (when (or (= 3 (count x)) (and (< 3 (count x)) (#{"+" "-" "*" "/" "bit-and" "bit-or" "bit-xor"} h))) (reduce two (map go (rest x)))))))))
+        (when (or (= 3 (count x)) (and (< 3 (count x)) (#{"+" "-" "*" "/" "bit-and" "bit-or" "bit-xor"} h))) (reduce two (map go (rest x))))))))))
 
 (defn- returned
   "What the function form G gives for the integers VS (nil one that isn't known), or nil: worked out where its way to a return is blocks, conditions, assignments of its own
@@ -380,10 +384,14 @@
             ids (mapv :id (params-of f res-of)) steady (steady-of f res-of f) before (before-of f res-of)
             ;; the parameters X reads, through locals that hold one value; what is an integer by itself reads none (a sizeof's operand is not evaluated; __builtin_constant_p's is asked)
             open? (fn [y] (and (coll? y) (or (not (integer? (:v (res-of y)))) (some #{'__builtin_constant_p} (tree-seq coll? seq y)))))
-            reads (fn reads [steady x seen] (into #{} (mapcat (fn [y] (when (symbol? y)
-                                                                 (let [id (:id (:entry (res-of y))) s (when (and id (not (seen id))) (steady y))]
-                                                                   (cond (nil? s) nil (= :param s) [id] :else (reads steady s (conj seen id)))))))
-                                           (tree-seq open? seq x)))
+            ;; (each local looked into once: what it reads is among the answer's then)
+            reads (fn [steady x]
+                    (let [seen (volatile! #{})]
+                      (letfn [(of [x] (into #{} (mapcat (fn [y] (when (symbol? y)
+                                                                  (let [id (:id (:entry (res-of y))) s (when (and id (not (contains? @seen id))) (vswap! seen conj id) (steady y))]
+                                                                    (cond (nil? s) nil (= :param s) [id] :else (of s))))))
+                                            (tree-seq open? seq x)))]
+                        (of x))))
             asked (volatile! #{}) soft (volatile! #{}) conds (volatile! #{}) asserts (volatile! false) given (volatile! #{}) arm (volatile! #{}) never (volatile! false)
             class-of (fn [ns i] (let [m (meta ns)] (cond (contains? (:arm m) i) arm (contains? (:given m) i) given @never arm (contains? (:soft m) i) soft :else asked)))
             ;; whether an assertion of the condition X asks a constant: not where it holds already, whatever the call gives (const-of without one)
@@ -394,27 +402,27 @@
                   (when (coll? x)
                     (when (and (seq? x) (seq x))
                       (when (and (contains? '#{if when when-not ? switch} (first x)) (< 1 (count x)))
-                        (let [ps (reads steady (second x) #{})]
+                        (let [ps (reads steady (second x))]
                           (vswap! conds into ps)
                           (when (and (seq ps) (asks? x)) (vreset! asserts true))))
                       (when (= 'cond (first x)) ; (a chain of them: each condition, before every arm)
-                        (let [ps (into #{} (mapcat #(when-not (= :else %) (reads steady % #{})) (take-nth 2 (rest x))))]
+                        (let [ps (into #{} (mapcat #(when-not (= :else %) (reads steady %)) (take-nth 2 (rest x))))]
                           (vswap! conds into ps)
                           (when (and (seq ps) (barred? (take-nth 2 (rest x)) (rest x) res-of)) (vreset! asserts true))))
                       ;; (a switch on a parameter, an assertion in one of its arms)
                       (when (and (= 'switch (first x)) (< 2 (count x)))
-                        (let [ps (reads steady (second x) #{})]
+                        (let [ps (reads steady (second x))]
                           (when (and (seq ps) (barred? (second x) (drop 2 x) res-of)) (vswap! soft into ps))))
                       (cond
-                        (= 'c/asm (first x)) (doseq [o (gasm/operands x) :when (and (not (:out o)) (immediate? (:c o)))] (vswap! (if @never arm asked) into (reads before (:x o) #{})))
+                        (= 'c/asm (first x)) (doseq [o (gasm/operands x) :when (and (not (:out o)) (immediate? (:c o)))] (vswap! (if @never arm asked) into (reads before (:x o))))
                         (and (= '__builtin_constant_p (first x)) (next x)) (vswap! given into (reads (fn [y] (or (steady y) (when (some #{(:id (:entry (res-of y)))} ids) :param)))
-                                                                                                         (second x) #{})) ; (one written later too: asked before that, it is the call's)
+                                                                                                         (second x))) ; (one written later too: asked before that, it is the call's)
                         (symbol? (first (call-of x))) (let [x (call-of x) e (:entry (res-of (first x)))]
                                               (when-let [g (when (= :fn (:kind e)) (defn-of e))]
                                                 (when-not (identical? g f)
                                                   (let [args (vec (rest x))]
                                                     (let [ns (needs g defn-of res-of memo)]
-                                                      (doseq [i ns :when (< (long i) (count args))] (vswap! (class-of ns i) into (reads steady (nth args i) #{}))))))))))
+                                                      (doseq [i ns :when (< (long i) (count args))] (vswap! (class-of ns i) into (reads steady (nth args i)))))))))))
                     ;; (a conjunction: what stands behind a part that asks __builtin_constant_p and is 0 by the code runs only where the call answers it)
                     (if-let [[now later] (when (and (seq? x) (= 'and (first x)) (not @never) (not (fault? "asm-never")))
                                            (let [i (first (keep-indexed (fn [i y] (when (and (some #{'__builtin_constant_p} (tree-seq coll? seq y)) (let [v (:v (res-of y))] (and (integer? v) (zero? v)))) i)) x))]
@@ -438,15 +446,18 @@
   every value where each of its writes is an assignment."
   [x f res-of steady env]
   (let [names (delay (written-names (walk/prewalk (fn [y] (if (and (seq? y) (= 'set! (first y)) (symbol? (second y))) (list 'do (last y)) y)) f))) starts (delay (inits f res-of))
-        joined (fn [bs] (when (and (seq bs) (every? some? bs)) (reduce max bs)))]
-    (letfn [(bits [x seen]
+        joined (fn [bs] (when (and (seq bs) (every? some? bs)) (reduce max bs)))
+        found (HashMap.)] ; the locals' answers by their values' forms, under each SEEN
+    (letfn [(held [s seen] (let [^IdentityHashMap m (or (.get found seen) (let [m (IdentityHashMap.)] (.put found seen m) m))]
+                             (if (.containsKey m s) (.get m s) (let [n (bits s seen)] (.put m s n) n))))
+            (bits [x seen]
               (let [v (const-of x res-of steady env) h (when (seq? x) (str (first x)))]
                 (cond
                   v (when (<= 0 v) (let [n (.bitLength (biginteger v))] (when (<= n 30) n)))
                   (= :bool (:k (chk/unq (or (:t (res-of x)) {})))) 1
                   (symbol? x) (let [s (steady x) e (:entry (res-of x)) i (when (:id e) (.get ^HashMap @starts (:id e)))]
                                 (cond (= :param s) (:bits (get env (:id e)))
-                                      s (bits s seen)
+                                      s (held s seen)
                                       (contains? seen (name x)) 0
                                       (and i (not (contains? @names (name x))))
                                       (joined (cons (bits i (conj seen (name x)))

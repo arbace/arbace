@@ -1,0 +1,624 @@
+(ns arbace.kernel.own
+  "A person's own files as one program (bin/arbace; doc/core/OWN-FILES-SURVEY.md §7): what each file defines and asks of the others,
+  names and types read by its language's own front end; the crossings, each call of one file's function by another, with one type
+  both ends meet at; and what tools/ownrun runs: the C files linked with the C library, OCaml's Lambda, Python's IR, the table.
+
+    -m arbace.kernel.own unit LANG DIR LIST   the files of one language LANG (c: all of them, linked; ocaml, py: one) read by its front end:
+        DIR/unit, what they define and ask for, and what the runner starts (c.nodes, ocaml.ae, python.ir). It depends on these files alone,
+        so that it is kept until one of them changes; DIR/deps.sha them and the headers C's front end read,
+        sha256sum's lines, and DIR/absent.txt the paths where it looked for one in vain, both also when the files are refused
+    -m arbace.kernel.own join WORK LIST       the program: its crossings from the units, WORK/table.ae and WORK/crossings.txt (check's lines)
+
+  LIST: a line a file, LANG NAME PATH DIR (c, ocaml, py, scheme or cross; tab-separated; DIR its unit's, for scheme what ownrun scheme-face
+  said of it), join's the program first. What is wrong with the files goes to refused.txt there, a line a place, status 2.
+
+  A type is an interface type of the boundary's (doc/core/SPEC.md §36.2); int, a whole number of no stated width (OCaml's int,
+  Python's), meets every whole number's type."
+  (:require [arbace.string :as str]) ; each language's front end, and the boundary's, loaded when a file needs it
+  (:import (java.io File) [java.security MessageDigest]))
+
+(set! *warn-on-reflection* false)
+
+(defn- refuse "The files are wrong: lines, each FILE:LINE: WHAT." [& lines]
+  (throw (ex-info (str/join "\n" lines) {::lines (vec lines)})))
+
+(defn- place [{:keys [file line]}] (if line (str file ":" line) file))
+
+(defn- bytes-of ^bytes [^String path] (java.nio.file.Files/readAllBytes (.toPath (File. path))))
+
+(defn- article [^String w] (str (if (re-find #"^[aeiouAEIOU](?!nsigned (?:char|short|long)\b.*\bu)" w) "an " "a ") w))
+
+(defn- arguments [n] (if (= 1 n) "1 argument" (str n " arguments")))
+
+;; ---------------------------------------------------------------------------------------------
+;; Types
+
+(def ^:private whole '#{int s8 s16 s32 s64 u8 u16 u32 u64})
+
+(declare meet)
+
+(defn- c-array-of
+  "The C array one of the types a and b is when the other may be given to it: a list or an array (OCaml's) to one C only reads, an array
+  alone to one it changes; nil when neither is."
+  [a b]
+  (some (fn [[c x]] (when (and (seq? c) (seq? x) ('#{(array list) (array array) (inout array)} [(first c) (first x)]))
+                      (let [i (second c) j (second x)]
+                        (when-let [t (if (and (= i 'f32) (= j 'f64)) 'f32 (meet i j))] (list (first c) t)))))
+        [[a b] [b a]]))
+
+(defn meet
+  "The type two ends' types a and b meet at, nil when they don't. A whole number of no stated width is the other's; a boolean meets C's
+  int, which is C's truth value."
+  [a b]
+  (cond
+    (or (= a b) (= "meet" (System/getenv "ARBACE_OWN_MUTANT"))) a ; own-sample's control: any two types meet
+    (and (= a 'int) (whole b)) b
+    (and (= b 'int) (whole a)) a
+    (and (= a 'bool) (= b 'c-int)) 'bool
+    (and (= b 'bool) (= a 'c-int)) 'bool
+    (= a 'c-int) (recur 's32 b)
+    (= b 'c-int) (recur a 's32)
+    (c-array-of a b) (c-array-of a b)
+    (and (seq? a) (seq? b) (= (first a) (first b)) (= (count a) (count b)))
+    (let [go (fn go [x y] (if (and (vector? x) (vector? y))
+                            (when (= (count x) (count y)) (let [r (mapv go x y)] (when (every? some? r) r)))
+                            (when-not (or (vector? x) (vector? y)) (meet x y))))
+          r (map go (rest a) (rest b))]
+      (when (every? some? r) (list* (first a) r)))
+    :else nil))
+
+(defn settle "Type t with the widths no end stated: int is s64." [t]
+  (cond (= t 'int) 's64 (= t 'c-int) 's32 (seq? t) (apply list (map settle t)) (vector? t) (mapv settle t) :else t))
+
+(defn plain "Type t in plain words (check's lines)." [t]
+  (cond
+    (or (whole t) (= t 'c-int)) "whole number"
+    ('#{f64 f32} t) "float"
+    (= t 'string) "text"
+    (= t 'bool) "boolean"
+    (= t 'char) "character"
+    (seq? t) (let [[h & as] t]
+               (case h
+                 (list array) (str "list of " (plain (first as)))
+                 inout (str "list of " (plain (first as)) ", changed in place")
+                 option (str (plain (first as)) " or nothing")
+                 tuple (str "(" (str/join ", " (map plain as)) ")")
+                 fn (str "(" (let [[p r] as] (str (if (seq p) (str/join ", " (map plain p)) "nothing") " -> " (if (seq r) (plain (first r)) "nothing"))) ")")))
+    :else (str t)))
+
+(defn- signature-text [p r]
+  (str (if (seq p) (str/join ", " (map plain p)) "nothing") " -> " (if (seq r) (plain (first r)) "nothing")))
+
+(def ^:private types-help "s64 a whole number, f64 a fraction, bool, string, (list T), (option T), (tuple T...), (fn [T...] [T])")
+
+(defn- written-type "The type written in a .cross file, checked." [t]
+  (let [bad #(throw (ex-info (str "no type " (pr-str t) " (" types-help ")") {}))]
+    (cond (or (and (whole t) (not= t 'int)) ('#{f64 bool string char bytes} t)) t
+          (= t 'cstring) 'string
+          (and (seq? t) ('#{list option} (first t)) (= 2 (count t))) (list (first t) (written-type (second t)))
+          (and (seq? t) (= 'tuple (first t)) (> (count t) 2)) (apply list 'tuple (map written-type (rest t)))
+          (and (seq? t) (= 'fn (first t)) (= 3 (count t)) (every? vector? (rest t)) (<= (count (nth t 2)) 1))
+          (list 'fn (mapv written-type (second t)) (mapv written-type (nth t 2)))
+          :else (bad))))
+
+(defn- words-of-written [t] (let [w (plain t)] (if (seq? t) w (if (= w "text") w (article w)))))
+
+;; An end: {:name :file :line :p [TYPE...] :r [] or [TYPE] :says-p [WORDS...] :says-r WORDS} when the file states its types, else :p nil
+;; (:min and :max the arguments it takes, when it says); :why the reason a stated type does not cross.
+
+;; ---------------------------------------------------------------------------------------------
+;; C
+
+(def ^:private c-kinds
+  {:bool ['bool "bool"] :char ['s8 "char"] :schar ['s8 "signed char"] :uchar ['u8 "unsigned char"] :short ['s16 "short"] :ushort ['u16 "unsigned short"]
+   :int ['c-int "int"] :uint ['u32 "unsigned int"] :long ['s64 "long"] :ulong ['u64 "unsigned long"] :llong ['s64 "long long"]
+   :ullong ['u64 "unsigned long long"] :double ['f64 "double"] :float ['f64 "float"]})
+
+(defn- c-array "C's pointer to t as an array: [TYPE WORDS], const what C only reads; nil when its items are no numbers." [t]
+  (let [[k w] (c-kinds (:k t)) const? (contains? (:q t) :const)]
+    (when (and k (not= k 'bool) (not= :char (:k t)))
+      [(list (if const? 'array 'inout) (cond (= :float (:k t)) 'f32 (= k 'c-int) 's32 :else k)) (str (when const? "const ") w " * (a list of numbers" (when-not const? " it may change") ")")])))
+
+(defn- c-type "C's type t as [TYPE WORDS], or [nil WHY]; arg? an argument of a function C defines, which takes an array." [t & [arg?]]
+  (or (c-kinds (:k t))
+      (if (and (= :ptr (:k t)) (= :char (:k (:to t))))
+        (if (contains? (:q (:to t)) :const) ['string "const char *"] [nil "char * may be written through; text crosses as const char *"])
+        (or (when (and arg? (= :ptr (:k t))) (c-array (:to t)))
+         [nil (case (:k t)
+               :ptr (if (c-array (:to t)) "a pointer C gives does not say how many items stand there" "a pointer to anything but numbers and const char does not cross")
+               (:struct :union) "a struct or a union does not cross"
+               (str "the type " (name (:k t)) " does not cross"))]))))
+
+(defn- c-end "The C function e as an end; def? defined here, not asked for." [file line e def?]
+  (let [t (:t e) ret (:ret t) ps (:params t)
+        base {:name (:name e) :file file :line line}
+        cs (mapv #(c-type % def?) ps) c (when-not (= :void (:k ret)) (c-type ret))]
+    (cond
+      (:variadic t) (assoc base :why "it takes a varying number of arguments (...)")
+      (not (:proto t true)) (assoc base :why "its declaration does not say what it takes: write (void) for nothing")
+      :else (if-let [w (some (fn [[k w]] (when-not k w)) (cond-> cs c (conj c)))]
+              (assoc base :why w)
+              (assoc base :p (mapv first cs) :r (if c [(first c)] []) :single (= :float (:k ret)) :says-p (mapv #(article (second %)) cs) :says-r (if c (article (second c)) "nothing"))))))
+
+(defn- c-forms "The function declarations of forms, [HEAD FORM]." [forms]
+  (for [f forms :when (seq? f) d (if (= 'c/group (first f)) (drop 2 f) [f]) :when (and (seq? d) ('#{c/defn c/declare} (first d)))] [(first d) d]))
+
+(defn- c-errors "The errors es of the C file name, refused: one in a header by the header's own name and line." [name es]
+  (apply refuse (for [e (take 5 es)] (if-let [[_ p l m] (re-find #"(?s)^(/[^:\n]+):(\d+):(?:\d+:)? (.*)" (str e))] (str (.getName (File. ^String p)) ":" l ": " m) (if-let [[_ l m] (re-find #"(?s)^(\d+):(?:\d+:)? (.*)" (str e))] (str name ":" l ": " m) (str name ": " e))))))
+
+(def ^:private asked
+  "The files given and every path C's preprocessor asked for, in a sorted map: the file's SHA-256 as it was then, nil when no file was there.
+  A header put where one was looked for in vain is found first the next time, so what was absent counts as much as what was read."
+  (atom (sorted-map)))
+
+(defn- ask "The file r noted in asked, the first time." [^File r]
+  (let [p (.getPath r)]
+    (when-not (contains? @asked p)
+      (swap! asked assoc p (when (.isFile r)
+                             (apply str (map #(format "%02x" (bit-and (int %) 0xff))
+                                             (.digest (MessageDigest/getInstance "SHA-256") (java.nio.file.Files/readAllBytes (.toPath r))))))))
+    r))
+
+(def ^:private watch-files
+  "Once: arbace.repr.c.pp's resolve-file, which every #include, __has_include and #embed goes through, notes its answers in asked."
+  (delay
+    (alter-var-root (requiring-resolve 'arbace.repr.c.pp/resolve-file)
+      (fn [f] (fn [c name] (ask (f c name)))))))
+
+(defn- header-line "The first line of the header p that names the function n before a (, nil when none does." [p n]
+  (let [re (re-pattern (str "\\b" n "\\s*\\("))]
+    (first (keep-indexed (fn [i l] (when (re-find re l) (inc i))) (str/split-lines (slurp p))))))
+
+(defn- c-unit
+  "A C file read and checked: {:unit :defs {NAME END} :wants {NAME END}}, the functions it defines for others and those it declares and does
+  not define; a header of the person's own is part of it."
+  [host {:keys [file path]}]
+  (let [u ((requiring-resolve 'arbace.c.run/read-unit) host [] "/" path)
+        res (:results u)
+        end (fn [f] (let [e (.get ^java.util.IdentityHashMap res (second f))] (when (and (map? e) (= :fn (:kind e))) e)))]
+    (case (:status u)
+      :check-error (c-errors file (:errors u))
+      (:read-error :read-refused) (c-errors file [(str/replace (str (:message u)) (str path ":") "")])
+      nil)
+    (let [own (c-forms (:forms (:rd u)))
+          ext? (fn [f] (let [e (end f)] (and e (not= :i (:linkage e)))))
+          defs (into {} (for [[h f] own :when (and (= h 'c/defn) (ext? f))] [(str (second f)) (c-end file (:line (meta f)) (end f) true)]))
+          headers (for [[_ v] (:units (:rd u)) :when (not (:system v)) :let [p (str (:path v))] :when (.isFile (File. p))] [p v])
+          wants (into {} (for [[p fs] (concat (for [[p v] headers] [p (c-forms (:forms v))]) [[nil own]])
+                               [h f] fs :when (and (= h 'c/declare) (ext? f) (not (contains? defs (str (second f)))))]
+                           [(str (second f)) (c-end (if p (.getName (File. ^String p)) file) (if p (header-line p (str (second f))) (:line (meta f))) (end f) false)]))]
+      {:unit u :defs defs :wants wants})))
+
+;; ---------------------------------------------------------------------------------------------
+;; OCaml
+
+(declare ml-end-types)
+
+(defn- ml-type
+  "OCaml's type t as [TYPE WORDS], or [nil WHY]."
+  [t]
+  (let [ty 'arbace.repr.ocaml.typer.types d ((ns-resolve ty 'desc) ((ns-resolve ty 'expand-head) t))
+        is (fn [n] (= (second d) @(ns-resolve ty (symbol (str "path-" n)))))
+        one (fn [h w] (let [[k v] (ml-type (first (nth d 2)))] (if k [(list h k) (str v " " w)] [nil v])))]
+    (case (d 0)
+      :Tconstr (cond (is "int") ['int "int"] (is "float") ['f64 "float"] (is "string") ['string "string"] (is "bool") ['bool "bool"]
+                     (is "char") ['char "char"] (is "bytes") ['bytes "bytes"] (is "list") (one 'list "list") (is "option") (one 'option "option") (is "array") (one 'array "array")
+                     :else [nil (str "OCaml's type " ((ns-resolve 'arbace.repr.ocaml.typer.types 'path-last) (second d)) " does not cross")])
+      :Ttuple (let [cs (mapv #(ml-type (second %)) (d 1))]
+                (if-let [w (some (fn [[k w]] (when-not k w)) cs)] [nil w] [(apply list 'tuple (map first cs)) (str/join " * " (map second cs))]))
+      :Tarrow (let [e (ml-end-types t)]
+                (if (:why e) [nil (:why e)] [(list 'fn (:p e) (:r e)) (str "(" (str/join " -> " (concat (or (seq (:words e)) ["unit"]) [(:word e)])) ")")]))
+      (:Tvar :Tunivar) [nil "its type is open ('a), so it could be anything"]
+      [nil "its type does not cross"])))
+
+(defn- ml-end-types "The function type t: {:p :r :words :word}, or {:why}." [t]
+  (let [ty 'arbace.repr.ocaml.typer.types desc (ns-resolve ty 'desc) expand (ns-resolve ty 'expand-head)
+        unit? (fn [x] (let [d (desc (expand x))] (and (= :Tconstr (d 0)) (= (second d) @(ns-resolve ty 'path-unit)))))]
+    (loop [t t ps []]
+      (let [d (desc (expand t))]
+        (if (= :Tarrow (d 0))
+          (if (not (#{nil "" :Nolabel [:Nolabel]} (d 1)))
+            {:why "it has a labelled argument, and only plain ones cross"}
+            (recur (d 3) (conj ps (d 2))))
+          (if (empty? ps)
+            {:why "it is no function"}
+            (let [cs (if (and (= 1 (count ps)) (unit? (first ps))) [] (mapv ml-type ps)) 
+                  ;; a result of any type is a function's that never gives one: it fails, or ends the program
+                  c (when-not (or (unit? t) (= :Tvar (d 0))) (ml-type t))]
+              (if-let [w (some (fn [[k w]] (when-not k w)) (cond-> cs c (conj c)))]
+                {:why w}
+                {:p (mapv first cs) :r (if c [(first c)] []) :words (mapv second cs) :word (if c (second c) "unit")}))))))))
+
+(defn- ml-end [name file line t]
+  (let [e (ml-end-types t)
+        say (fn [w] (if (re-find #"\*|->" w) (str "a value of the type " w) (article w)))]
+    (if (:why e)
+      {:name name :file file :line line :why (:why e)}
+      {:name name :file file :line line :p (:p e) :r (:r e) :says-p (mapv say (:words e)) :says-r (if (seq (:r e)) (say (:word e)) "nothing")})))
+
+(defn- ml-says
+  "OCaml's own message m in plain words."
+  [^String m]
+  (let [m (str/replace m #"\s+" " ") say (fn [t] (if (re-find #"->|\*|'|\(" t) (str "a value of the type " t) (article t)))]
+    (if-let [[_ a b] (re-find #"^This expression has type (.*?) but an expression was expected of type (.*?)\.?$" m)]
+      (str "this is " (say a) ", and " (say b) " is expected here")
+      m)))
+
+(defn- ml-line [loc] (when loc ((requiring-resolve 'arbace.repr.ocaml.lex/pos-lnum) (first loc))))
+
+(def ^:private place-errors
+  "Once: the typer's type-expect and type-struct-item give an error the place of the innermost expression or structure item it stands
+  in, its data's :loc. Done from here, not in the typer: its sources are the key of oi's library, 200 units typed again when they move."
+  (delay
+    (doseq [[v loc] [['arbace.repr.ocaml.typer.typecore/type-expect :pexp_loc] ['arbace.repr.ocaml.typer.typemod/type-struct-item :pstr_loc]]]
+      (alter-var-root (requiring-resolve v)
+        (fn [f]
+          (fn [env x more]
+            (try (f env x more)
+              (catch arbace.lang.ExceptionInfo e
+                (let [d (ex-data e)]
+                  (throw (if (and (:ocaml-type-error d) (not (:loc d)) (loc x)) (ex-info (.getMessage e) (assoc d :loc (loc x)) e) e)))))))))))
+
+(defn ml-typed
+  "(f) with OCaml's typer reading the library's interfaces in dir and its errors placed: an error is refused as FILE:LINE: WHAT."
+  [dir file f]
+  (require 'arbace.repr.ocaml.typer)
+  @place-errors
+  (with-bindings {(resolve 'arbace.repr.ocaml.typer.env/*stdlib-dir*) dir}
+    (try (f)
+      (catch arbace.lang.ExceptionInfo e
+        (if-let [m (:ocaml-type-error (ex-data e))]
+          (refuse (str (place {:file file :line (ml-line (:loc (ex-data e)))}) ": " (ml-says (str m))))
+          (throw e))))))
+
+(defn- ml-items
+  "The structure items of an OCaml file's text, or its syntax error refused."
+  [file ^bytes bs]
+  (let [r ((requiring-resolve 'arbace.repr.ocaml.parser/parse) bs file :impl)]
+    (if (= :ok (first r))
+      (second r)
+      (refuse (str (place {:file file :line (ml-line (nth r 3))}) ": " (str/replace (str (nth r 2)) #"\s+" " "))))))
+
+(defn- ml-names "The names a let's items bind at the top level, {NAME [LINE END-OFFSET]}." [items]
+  (let [cnum (requiring-resolve 'arbace.repr.ocaml.lex/pos-cnum)]
+    (into {} (for [i items :let [d (:pstr_desc i)] :when (= :Pstr_value (d 0)) vb (d 2)
+                   :let [v (some #(when (and (vector? %) (= :Ppat_var (first %))) (second %)) (tree-seq coll? seq (:pvb_pat vb)))] :when v]
+               [(str (:txt v)) [(ml-line (:loc v (:pvb_loc vb))) (cnum (second (:pstr_loc i)))]]))))
+
+(defn- ml-externals "The functions the file's externals ask for by a C name of no machine's: {CNAME [OCAML-NAME LINE]}." [root items]
+  (let [mine (if (some #(= :Pstr_primitive ((:pstr_desc %) 0)) items) (@(requiring-resolve 'arbace.kernel.bound/machine-externals) root) #{})]
+    (into {} (for [i items :let [d (:pstr_desc i)] :when (= :Pstr_primitive (d 0))
+                   :let [v (d 1) c (str (let [x (first (:pval_prim v))] (if (map? x) (:txt x) x)))]
+                   :when (not (or (str/starts-with? c "%") (contains? mine c)))]
+               [c [(str (:txt (:pval_name v))) (ml-line (:pstr_loc i))]]))))
+
+(defn- ml-compiled
+  "What the typer makes of the OCaml file f, called name: held to its interface, the .mli beside path, the file as given, when there is one,
+  which is copied into work first, so that no other file of that directory is seen."
+  [f name path ^File work]
+  (let [^File i (ask (File. (str path "i"))) compile (requiring-resolve 'arbace.repr.ocaml.typer/compile-file)]
+    (if (.isFile i)
+      (do (.mkdirs work)
+          (java.nio.file.Files/write (.toPath (File. work (.getName i))) (bytes-of (str i)) (make-array java.nio.file.OpenOption 0))
+          (with-bindings {(resolve 'arbace.repr.ocaml.typer.env/*include-dirs*) [(str work)]} (compile (str f) name :intf true)))
+      (compile (str f) name))))
+
+(defn- ml-unit "An OCaml file typed: {:items :names :defs :wants :hidden}, hidden what its .mli leaves out." [root dir {:keys [file path]} work]
+  (let [bs (bytes-of path) called (.getName (File. ^String path)) vals-of (fn [sig] (into {} (for [i sig :when (= :val (first i))] [(str (nth i 1)) (nth i 3)])))]
+    (ml-typed dir file
+      (fn []
+        (let [items (ml-items file bs)
+              sig (:sig-items ((requiring-resolve 'arbace.repr.ocaml.typer/compile-file) path called))
+              shown (if (.isFile (File. (str path "i"))) (vals-of (:sig-items (ml-compiled path called path work))) (vals-of sig))
+              types (vals-of sig)
+              names (ml-names items) ext (ml-externals root items)]
+          {:names names
+           :defs (into {} (for [[n [line]] names :when (shown n)] [n (ml-end n file line (shown n))]))
+           :hidden (set (remove shown (keys names)))
+           :wants (into {} (for [[c [n line]] ext :when (types n)] [c (assoc (ml-end n file line (types n)) :name c)]))})))))
+
+(defn- ml-lambda
+  "The file's Lambda, each top-level value handed to the boundary by its name right after the last item that defines it, on that item's own
+  last line, so that no line moves. All of them: which ones the other files call is not this file's to know."
+  [dir {:keys [file path]} names ^File work]
+  (let [bs (bytes-of path)
+        out (java.io.ByteArrayOutputStream.)
+        f (File. work (.getName (File. ^String path)))]
+    (loop [from 0 at (sort (for [[n [_ off]] names] [off n]))]
+      (if-let [[[off n] & more] (seq at)]
+        (do (.write out bs from (- off from))
+            (.write out (.getBytes (str " ;; let () = Stdlib.Callback.register \"" n "\" " (if (re-find #"^[a-z_]" n) n (str "( " n " )")) " ;; ") "UTF-8"))
+            (recur off more))
+        (.write out bs from (- (alength bs) from))))
+    (.mkdirs work)
+    (java.nio.file.Files/write (.toPath f) (.toByteArray out) (make-array java.nio.file.OpenOption 0))
+    (ml-typed dir file
+      #(let [r (ml-compiled f (.getName f) path work)]
+         ((requiring-resolve 'arbace.repr.ocaml.typer.lambda/program-text)
+          ((requiring-resolve 'arbace.repr.ocaml.typer.simplif/simplify-program) (:lambda r)) (.getName f))))))
+
+;; ---------------------------------------------------------------------------------------------
+;; Python
+
+(def ^:private py-names {"int" ['int "int"] "float" ['f64 "float"] "str" ['string "str"] "bool" ['bool "bool"] "bytes" ['bytes "bytes"]})
+
+(defn- py-line [x] (let [o (last x)] (when (map? o) (first (:pos o)))))
+
+(defn- py-name "An identifier: a symbol, a string, or a form that holds one second (name, alias)." [x] (if (seq? x) (py-name (second x)) (str x)))
+
+(defn- py-end
+  "The Python function-def f as an end: its types when every argument and the result are annotated with a type that crosses, else the
+  numbers of arguments it takes."
+  [file f]
+  (let [[_ n args & more] f o (if (map? (last more)) (last more) {})
+        a (loop [m {} as (when (seq? args) (rest args))] (if (seq as) (recur (assoc m (first as) (second as)) (nnext as)) m))
+        ps (concat (:posonly a) (:args a))
+        typed (fn [x] (when x (py-names (py-name x))))
+        none? (and (:returns o) (= "None" (py-name (:returns o))))
+        base {:name (py-name n) :file file :line (py-line f)}
+        ts (mapv (fn [p] (when (seq? p) (let [t (nth p 2 nil)] (when-not (map? t) (typed t))))) ps)
+        r (typed (:returns o))]
+    (cond
+      (or (:async o) (= 'async-function-def (first f))) (assoc base :why "it is an async function")
+      (seq (remove nil? (drop (count (:kw-defaults a)) (:kwonly a)))) (assoc base :why "it has an argument that is given by name")
+      (and (every? some? ts) (or r none?) (empty? (:defaults a)) (not (:vararg a)))
+      (assoc base :p (mapv first ts) :r (if r [(first r)] []) :says-p (mapv #(article (second %)) ts) :says-r (if r (article (second r)) "nothing"))
+      :else (assoc base :min (- (count ps) (count (:defaults a))) :max (when-not (:vararg a) (count ps))))))
+
+(defn- py-unit
+  "A Python file read: {:ir :defs :wants :used}: its top-level functions, what it imports, [MODULE NAME LINE], NAME nil for the module
+  itself, and the names it asks of each module it imports so."
+  [{:keys [file path]}]
+  (require 'arbace.python) ; ir-text, which the compiler's answer is written by
+  (let [src (slurp path)
+        form ((requiring-resolve 'arbace.repr.python.astjson/read-forms) src)
+        ir ((requiring-resolve 'arbace.python.run/compile-source) "exec" file src)
+        _ (when (re-find #"^[A-Za-z]*Error: " ir)
+            (let [[m l] (str/split ir #"\u0000")]
+              (refuse (str (place {:file file :line (not-empty l)}) ": " (str/replace m #"^SyntaxError: " "")))))
+        nodes (tree-seq coll? seq (second form))
+        mods (set (for [x nodes :when (and (seq? x) (= 'import (first x))) a (second x)] (py-name a)))]
+    {:ir ir
+     :defs (into {} (for [f (second form) :when (and (seq? f) (= 'function-def (first f)))] (let [e (py-end file f)] [(:name e) e])))
+     :wants (vec (distinct
+                   (for [x nodes :when (seq? x)
+                         w (case (first x)
+                             import (for [a (second x)] [(py-name a) nil (py-line x)])
+                             import-from (let [[_ m as] x o (last x)]
+                                           (if (or (nil? m) (pos? (or (:level o) 0)))
+                                             [[(str "." (when m (py-name m))) nil (py-line x)]]
+                                             (for [a as] [(py-name m) (py-name a) (py-line x)])))
+                             nil)]
+                     w)))
+     :used (into {} (for [m mods] [m (set (for [x nodes :when (and (seq? x) (= 'attribute (first x)) (let [n (second x)] (and (or (symbol? n) (and (seq? n) (= 'name (first n)))) (= m (py-name n)))))] (py-name (nth x 2))))]))}))
+
+;; ---------------------------------------------------------------------------------------------
+;; Scheme
+
+(defn- scheme-unit "The Scheme file's face (ownrun scheme-face): {:defs :imports [[LINE LIBRARY RENAMED]] :symbols}." [{:keys [file]} face]
+  (let [fs (read-string (str "(" (slurp face) ")"))]
+    (when-let [[_ line m] (first (filter #(= 'error (first %)) fs))] (refuse (str file ":" line ": " m)))
+    {:defs (into {} (for [[h n line lo hi] fs :when (= h 'define)] [n {:name n :file file :line line :min lo :max (when hi (if (neg? hi) nil hi)) :any (and hi (neg? hi))}]))
+     :imports (vec (for [[h & more] fs :when (= h 'import)] (vec more)))
+     :symbols (set (rest (first (filter #(= 'symbols (first %)) fs))))}))
+
+;; ---------------------------------------------------------------------------------------------
+;; The crossings
+
+(defn- cross-lines "The lines of a .cross file: [{:name :to :p :r :file :line :says-p :says-r}]." [{:keys [file path]}]
+  (let [r (arbace.lang.LineNumberingPushbackReader. (java.io.StringReader. (slurp path))) eof (Object.)]
+    (loop [out []]
+      (let [x (try (read r false eof) (catch Exception e (refuse (str file ":" (.getLineNumber r) ": " (.getMessage e)))))]
+        (if (identical? x eof)
+          out
+          (let [line (or (:line (meta x)) (.getLineNumber r))
+                bad #(refuse (str file ":" line ": " %) (str "A line is a name, the file that defines it and its type: (keep \"rules.scm\" (fn [s64] [bool]))"))
+                [n to t] (when (seq? x) x)]
+            (when-not (and (seq? x) (= 3 (count x)) (or (symbol? n) (string? n)) (string? to)) (bad (str "this is no crossing: " (pr-str x))))
+            (let [[_ p r] (try (written-type t) (catch arbace.lang.ExceptionInfo e (bad (.getMessage e))))]
+              (when-not (vector? p) (bad (str "the type of " n " is no function's: " (pr-str t))))
+              (recur (conj out {:name (str n) :to to :p p :r r :file file :line line :says-p (mapv words-of-written p)
+                                :says-r (if (seq r) (words-of-written (first r)) "nothing")})))))))))
+
+(defn- dont-meet [a b what-a what-b]
+  (refuse (str (place a) ": " (:name a) " " what-a " here") (str (place b) ": " (:name b) " " what-b " there") "The two types don't meet."))
+
+(defn- meet-ends "The types ends a (the caller) and b meet at, [P R]; refused, both places named, when they don't." [a b]
+  (when-not (= (count (:p a)) (count (:p b)))
+    (dont-meet a b (str "takes " (arguments (count (:p a)))) (str "takes " (arguments (count (:p b))))))
+  (when-not (= (count (:r a)) (count (:r b)))
+    (dont-meet a b (str "gives " (:says-r a)) (str "gives " (:says-r b))))
+  [(vec (map-indexed (fn [i [x y]]
+                       (or (meet x y)
+                           (dont-meet a b (str "takes " ((:says-p a) i) " as argument " (inc i)) (str "takes " ((:says-p b) i) " as argument " (inc i)))))
+                     (map vector (:p a) (:p b))))
+   (mapv (fn [x y] (or (meet x y) (dont-meet a b (str "gives " (:says-r a)) (str "gives " (:says-r b))))) (:r a) (:r b))])
+
+(def ^:private no-list "The types C has no form for." #{'list 'option 'tuple 'fn})
+
+(defn crossing
+  "The crossing of the caller's end a with the end b that defines the name, w its line of a .cross file (nil: none): {:name :from :to :sig
+  :typed :says-p :says-r :untyped}. The type is the one stated end's, or where two state it the one they meet at."
+  [a b w cross-name]
+  (doseq [e [a b] :when (:why e)]
+    (apply refuse (str (place e) ": " (:name e) (if (= e b) " can't be called from another language: " " can't be a call to another language: ") (:why e))
+           (when (= e b) [(str (place a) ": " (:name b) " is asked for here")])))
+  (let [typed (filterv :p [a w b])
+        _ (when (empty? typed)
+            (let [n (or (:min b) 1)]
+              (refuse (str (place a) ": " (:name b) " comes from " (:file b) ", and neither file states its types")
+                      (str "Write them on a line of a file " cross-name " given with the others, such as (" (:name b) " " (pr-str (:file b)) " (fn ["
+                           (str/join " " (repeat n "s64")) "] [s64]))")
+                      (str "The types: " types-help))))
+        [p r] (reduce (fn [[p r] [x y]] (let [[p2 r2] (meet-ends x y)] [(mapv #(or (meet %1 %2) %2) p p2) (mapv #(or (meet %1 %2) %2) r r2)]))
+                      [(:p (first typed)) (:r (first typed))] (partition 2 1 typed))
+        n (count p)
+        _ (when-let [e (first (filter #(and (nil? (:p %)) (:min %) (or (< n (:min %)) (and (:max %) (> n (:max %))))) [b]))]
+            (dont-meet (first typed) e (str "takes " (arguments n)) (str "takes " (arguments (:min e)))))
+        c? (some #(= :c (:lang %)) [a b])
+        _ (when (and (not= :c (:lang b)) (some #(= 'array %) (filter symbol? (tree-seq coll? seq [p r]))))
+            (refuse (str (place a) ": " (:name b) " carries an array, which only C takes: a list crosses between the others") (str (place b) ": " (:name b) " is defined there")))
+        _ (when-let [t (and c? (first (filter #(or (= % 'char) (= % 'bytes) (and (seq? %) (no-list (first %)))) (concat p r))))]
+            (refuse (str (place a) ": " (:name b) " carries a " (plain t) ", which C has no form for") (str (place b) ": " (:name b) " is defined there")))
+        ;; who a wrong value is told by: the end that defines the name when it states the types, else the one that does
+        s (or (first (filter :p [b w])) a)]
+    ;; a caller in C that says float is given a float, as C's own functions give it: f32, which rounds the number the other file gives back
+    {:name (:name b) :from a :to b :sig (list 'fn (settle p) (if (and (= :c (:lang a)) (:single a)) '[f32] (settle r))) :typed s :says-p (:says-p s) :says-r (:says-r s)
+     :untyped (when-not (:p b) (:file b))}))
+
+(defn- module-of "The name another language imports a file by: its own without its ending." [^String file]
+  (let [n (.getName (File. file)) i (.lastIndexOf n ".")] (if (pos? i) (subs n 0 i) n)))
+
+(defn start-order
+  "The files in the order they start: each after those it calls into, the program last; files that call each other in the order given."
+  [files crossings]
+  (let [to (fn [f] (distinct (for [c crossings :when (= f (:file (:from c)))] (:file (:to c)))))
+        out (volatile! []) seen (volatile! #{})
+        visit (fn visit [f] (when-not (@seen f) (vswap! seen conj f) (run! visit (to f)) (vswap! out conj f)))
+        program (first files)]
+    (vswap! seen conj program)
+    (run! visit (to program)) (run! visit (rest files))
+    (conj @out program)))
+
+(def ^:private py-machine "The modules pyi's machine has built in, which need no file." '#{"_interpreters" "_thread" "atexit" "bound" "gc" "sys" "__future__"})
+
+(defn- wants-of
+  "What unit u asks of the other files: [END FILE-OR-NIL], the file a Python or a Scheme file imports from by name; the end's :name the
+  other file's."
+  [u units]
+  (let [file (:file u)
+        by-module (into {} (for [[f x] units :when (not= f file)] [(module-of f) x]))
+        missing (fn [line n x] (refuse (str file ":" line ": " n " is imported from " (:file x) (if (contains? (:hidden x) n) (str ", whose .mli does not show it") (str ", which defines no function " n)))))]
+    (case (:lang u)
+      (:c :ocaml) (for [[_ e] (sort-by key (:wants u))] [(assoc e :lang (:lang u)) nil])
+      :py (vec (mapcat
+                 (fn [[m n line]]
+                   (let [x (by-module m) end (fn [n] {:name n :file file :line line :lang :py})]
+                     (cond
+                       (nil? x) (when-not (contains? py-machine m)
+                                  (when (= 1 (count units))
+                                    (refuse (str file ":" line ": a file that imports " m " can't be built or checked yet, only run")
+                                            (str "bin/arbace run " file " runs it, with Python's own library and the modules beside it.")))
+                                  (refuse (str file ":" line ": the module " m " can't be imported in a program of several languages yet")
+                                          (str "Python's own library is not there; the program's other files are: "
+                                               (or (not-empty (str/join ", " (sort (keys by-module)))) "none"))))
+                       (= n "*") (refuse (str file ":" line ": name what is imported from " (:file x) " (from " m " import NAME)"))
+                       n (if (contains? (:defs x) n) [[(end n) (:file x)]] (missing line n x))
+                       :else (for [n (sort (get (:used u) m))] (if (contains? (:defs x) n) [(end n) (:file x)] (missing line n x))))))
+                 (:wants u)))
+      :scheme (vec (for [[line m renamed] (:imports u) :let [x (by-module m)] :when x
+                         [n _] (sort-by key (:defs x)) :when (or renamed (contains? (:symbols u) n))]
+                     [{:name n :file file :line line :lang :scheme} (:file x)])))))
+
+(defn crossings-of "The program's crossings, in the files' order." [files units lines cross-name]
+  (let [used (volatile! #{})
+        cs (vec (for [f files :let [u (units (:file f))] [a from] (wants-of u units)
+                      :let [n (:name a)
+                            in (if from [(units from)] (filter #(and (not= (:file %) (:file f)) (not= (:lang %) (:lang f)) (contains? (:defs %) n)) (map #(units (:file %)) files)))
+                            _ (when (> (count in) 1)
+                                (apply refuse (str (place a) ": " n " is defined in more than one of the files, so which one is meant is not known")
+                                       (for [x in] (str (place ((:defs x) n)) ": " n " is defined there"))))
+                            x (first in)]
+                      :when x]
+                  (let [w (first (filter #(and (= n (:name %)) (= (:to %) (.getName (File. ^String (:file x))))) lines))]
+                    (when w (vswap! used conj w))
+                    (crossing a (assoc ((:defs x) n) :lang (:lang x)) w cross-name))))]
+    (doseq [w lines :when (not (@used w))]
+      (refuse (str (place w) ": no file calls " (:name w) " of " (:to w))))
+    cs))
+
+(defn listing "check's lines: the callers and the defining files, the names and the types in columns." [crossings]
+  (let [pad (fn [s n] (str s (apply str (repeat (- n (count s)) " "))))
+        width (fn [k] (apply max 0 (map #(count (k %)) crossings)))
+        a (width (comp :file :from)) b (width (comp :file :to)) n (width :name)]
+    (for [c crossings]
+      (str (pad (:file (:from c)) (+ a 2)) "-> " (pad (:file (:to c)) (+ b 2)) (pad (:name c) n) " : " (signature-text (second (:sig c)) (nth (:sig c) 2))
+           (when (:untyped c) (str "   (" (:untyped c) " states no type: checked at each call)"))))))
+
+(defn- undefined
+  "The C functions declared and used that nothing defines, refused with the line that declares each: the C link's (:undefined) less those
+  the crossings answer."
+  [units crossings]
+  (let [mine (set (map :name (filter #(= :c (:lang (:from %))) crossings)))
+        es (for [u units [n e] (sort-by key (when (= :c (:lang u)) (:wants u))) :when (and (contains? (:undefined u) n) (not (mine n)))] e)]
+    (when (seq es) (apply refuse (for [e (distinct es)] (str (place e) ": " (:name e) " is declared here, and none of the files given defines it: add the one that does"))))))
+
+(def ^:private c-support
+  "What the runner needs of the C library whatever the files use: its streams written out, the memory of a text handed over; a main for C files
+  that have none, never run."
+  "struct _IO_FILE;\nint fflush(struct _IO_FILE *);\nvoid *malloc(unsigned long);\nvoid free(void *);\nint arbace_own_c(void) { free(malloc(1)); return fflush(0); }\n")
+
+(defn unit
+  "The files of the language lang read into dir (see the namespace's head)."
+  [root lang ^File dir files]
+  (run! #(ask (File. ^String (:path %))) files)
+  (when (= :c lang) @watch-files)
+  (let [w (fn [n s] (let [f (File. dir ^String n)] (spit f s) (.getPath f)))
+        done (fn [f u] (merge (dissoc u :unit :names :ir) {:lang lang :file (:file f) :path (:path f)}))
+        us (case lang
+             :c (let [host ((requiring-resolve 'arbace.repr.c.host/load-host) (or (System/getenv "ARBACE_C_HOST") "test/c/host"))
+                      us (mapv #(c-unit host %) files)
+                      sup (w "support.c" (cond-> c-support (not-any? #(contains? (:defs %) "main") us) (str "int main(void) { return arbace_own_c(); }\n")))
+                      lib ((requiring-resolve 'arbace.c.runtime/library) host root)
+                      r (with-bindings {(resolve 'arbace.c.run/*musl*) lib (requiring-resolve 'arbace.c.build/*by-name*) true}
+                          ((resolve 'arbace.c.run/nodes) (conj (mapv :unit us) ((resolve 'arbace.c.run/read-unit) host [] "/" sup))))
+                      _ (when-not (= :ok (:status r)) (refuse (str (str/join ", " (map :file files)) ": " (:message r))))
+                      undef (set (first (@(requiring-resolve 'arbace.c.runtime/text-names) (:text r))))]
+                  (w "c.nodes" (:text r))
+                  (mapv (fn [f u] (assoc (done f u) :undefined (set (filter undef (keys (:wants u)))))) files us))
+             :ocaml (let [types (System/getenv "ARBACE_OWN_ML_TYPES") f (first files) u (ml-unit root types f (File. dir "ml"))]
+                      (w "ocaml.ae" (ml-lambda types f (:names u) (File. dir "ml")))
+                      [(done f u)])
+             :py (let [f (first files) u (py-unit f)]
+                   (w "python.ir" (:ir u))
+                   [(done f u)]))]
+    (w "unit" (pr-str us))))
+
+(defn join
+  "The program of files, their units read, readied in work."
+  [root ^File work files]
+  (let [lines (vec (mapcat cross-lines (filter #(= :cross (:lang %)) files)))
+        files (vec (remove #(= :cross (:lang %)) files))
+        units (into {} (for [d (distinct (map :dir files)) :let [f (first (filter #(= d (:dir %)) files))]
+                             u (if (= :scheme (:lang f))
+                                 [(merge (scheme-unit f (str d "/scheme.face")) {:lang :scheme :file (:file f) :path (:path f)})]
+                                 (read-string (slurp (str d "/unit"))))]
+                         [(:file u) u]))
+        dir-of (into {} (map (juxt :file :dir) files))
+        us (map #(units (:file %)) files)
+        program (first us)
+        _ (when (and (= :c (:lang program)) (not (contains? (:defs program) "main")))
+            (refuse (str (:file program) ": the first file is the program, and this one has no main")))
+        cs (crossings-of files units lines (str (module-of (:file program)) ".cross"))
+        _ (undefined us cs)
+        w (fn [n s] (spit (File. work ^String n) s))
+        dir-of-lang (fn [l] (some #(when (= l (:lang %)) (dir-of (:file %))) us))
+        run-of (fn [f] (case (:lang (units f)) :c nil :ocaml (str (dir-of f) "/ocaml.ae") :py (str (dir-of f) "/python.ir") :scheme (:path (units f))))]
+    (w "crossings.txt" (apply str (map #(str % "\n") (listing cs))))
+    (w "table.ae"
+       (pr-str (cond-> {:files (mapv (fn [f] (let [r (run-of f)] (cond-> {:lang (:lang (units f)) :name f :module (module-of f)} r (assoc :run r))))
+                                     (start-order (mapv :file files) cs))
+                        :crossings (mapv (fn [c] {:name (:name c) :from [(:file (:from c)) (:line (:from c))] :to [(:file (:to c)) (:line (:to c))] :sig (:sig c)
+                                                  :typed [(:file (:typed c)) (:line (:typed c))] :says-p (:says-p c) :says-r (:says-r c)}) cs)}
+                 (dir-of-lang :c) (assoc :c (str (dir-of-lang :c) "/c.nodes"))
+                 (dir-of-lang :ocaml) (assoc :ocaml {:lib (System/getenv "ARBACE_OWN_ML_LIB") :support (System/getenv "ARBACE_OWN_ML_SUPPORT")})
+                 (dir-of-lang :scheme) (assoc :scheme {:psyntax (System/getenv "ARBACE_OWN_PSYNTAX") :lib (str root "/scheme/lib")
+                                                       :dir (str (.getParent (File. ^String (:path (first (filter #(= :scheme (:lang %)) us))))))}))))))
+
+(defn -main [& args]
+  (let [root (System/getProperty "user.dir") [verb lang dir list] (if (= "join" (first args)) (cons "join" args) args)
+        files #(vec (for [l (str/split-lines (slurp list)) :when (seq l) :let [[lang file path dir] (str/split l #"\t")]]
+                      {:lang (keyword lang) :file file :path path :dir dir}))]
+    (when-not (and (#{"unit" "join"} verb) list) (println "usage: -m arbace.kernel.own unit LANG DIR LIST | join WORK LIST") (System/exit 3))
+    (try (if (= verb "join")
+           (join root (File. ^String dir) (files))
+           (try (unit root (keyword lang) (File. ^String dir) (files))
+                (finally
+                  (let [own? (fn [[p _]] (or (str/starts-with? p (str dir "/")) (str/includes? p "/ci-builtin/"))) as (remove own? @asked)] ; Arbace's own
+                    (spit (File. ^String dir "absent.txt") (apply str (for [[p h] as :when (nil? h)] (str p "\n"))))
+                    (spit (File. ^String dir "deps.sha") (apply str (for [[p h] as :when h] (str h "  " p "\n"))))))))
+         (System/exit 0)
+         (catch arbace.lang.ExceptionInfo e
+           (if-let [ls (::lines (ex-data e))]
+             (do (spit (File. ^String dir "refused.txt") (str (str/join "\n" ls) "\n")) (System/exit 2))
+             (throw e))))))

@@ -2,7 +2,11 @@
    callers' parameters is the same at each, so it is read once for each value there is. A call that stands under 2000 others, a function that calls itself
    with the same number and with another, two that call each other, and a number handed on through three. gcc drops each call of too_large, and c2r
    too; the checks that run stay. Before, the first ring or the 2049th caller made c2r refuse the function.
-   Judged by core-kernel c2r-objects-judge against gcc's object of this file, linked with object-sites-far.main.c. Arbace's own, EPL-1.0. */
+   Judged by core-kernel c2r-objects-judge against gcc's object of this file, linked with object-sites-far.main.c.
+   What stands under the 2000, in the rings or at the end of the three is the running program's number or a known one that fits, and so handed about by several functions of the unit: gcc 15.2 has no number there either, but without its object c2r has to show that ("0 only where it is shown"), and cannot for such a one. So those five are left to C, by name, and read no less far; the others are printed. Arbace's own, EPL-1.0. */
+/* c2r-switch: C2R_LEAVE */
+/* c2r-refused: an assertion c2r cannot decide */
+/* c2r-left: down hand one same take */
 /* c2r-no-undef: too_large */
 /* c2r-mutant: sites-all */
 /* c2r-mutant: sites-bound */

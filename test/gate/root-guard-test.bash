@@ -40,6 +40,7 @@ limit.bash          reads \$root/test/goi/timeouts.txt, writes nothing
 heavy.bash          names \$root in its header only
 ci/budget.bash      reads \${root:-.}/test/c/check-budget.edn, writes nothing
 cppi/runprog.bash   passes \$root/bin/lib/limit.bash to bash, writes nothing
+core/judged.bash    takes \$root/ off the names it prints, writes nothing
 oi/corpus.bash      reads \$root/bin/lib/oi/*.awk, writes nothing
 cppi/route.bash     sources repr-cpp/sysroot.bash, which is guarded
 tls-checks.bash     builds into its argument from \$root/tools/tlsserver, writes nothing under \$root

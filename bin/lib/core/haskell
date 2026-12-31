@@ -17,6 +17,17 @@
 . "$root/bin/lib/core/judged.bash"
 . "$root/bin/lib/core/named.bash" || return 1
 
+# haskell_record_text ROWS: the record --record writes, from the rows of a whole run
+haskell_record_text() {
+  echo ';; CR11'"'"'s Haskell round trip (doc/core/SPEC.md §27; bin/core-kernel haskell --record): every module of the packs'
+  echo ';; haskell-stg-libs-O0-ghc-9.14.1 and haskell-stg-progs, its STG forms lowered into a unit, printed, read back, checked'
+  echo ';; and lifted back to the module'"'"'s bytes; every refusal counted by its class. Generated: :pass the units equal, :refused'
+  echo ';; CLASS -> count, :failing ids.'
+  awk -F'\t' '{ n++; v[$2]++; if ($2 == "refused") c[$3]++; if ($2 == "fail") f = f "\n  \"" $1 "\"" }
+    END { printf "{:units %d :pass %d :fail %d :refused {", n, v["pass"], v["fail"]; s = ""
+          for (k in c) { printf "%s:%s %d", s, k, c[k]; s = " " }; printf "}\n :failing [%s]}\n", f }' "$1"
+}
+
 run_haskell() {
   local which=both step=1 from=0 own= only= record= libs progs pins d rc
   while [ $# -gt 0 ]; do
@@ -72,20 +83,14 @@ run_haskell() {
   awk -F'\t' '{ split($1, a, "/"); n[a[1]]++; v[a[1] "\t" $2]++ } END { for (k in v) { split(k, b, "\t"); printf "   %s: %s %d of %d\n", b[1], b[2], v[k], n[b[1]] } }' "$d/rows.tsv" | sort
   if [ -n "$record" ] && ! round_trip_whole haskell "$d/rows.tsv" "$d/list.tsv"; then echo "core.kernel haskell: nothing recorded: a fault is no record"; return 1
   elif [ -n "$record" ]; then
-    { echo ';; CR11'"'"'s Haskell round trip (doc/core/SPEC.md §27; bin/core-kernel haskell --record): every module of the packs'
-      echo ';; haskell-stg-libs-O0-ghc-9.14.1 and haskell-stg-progs, its STG forms lowered into a unit, printed, read back, checked'
-      echo ';; and lifted back to the module'"'"'s bytes; every refusal counted by its class. Generated: :pass the units equal, :refused'
-      echo ';; CLASS -> count, :failing ids.'
-      awk -F'\t' '{ n++; v[$2]++; if ($2 == "refused") c[$3]++; if ($2 == "fail") f = f "\n  \"" $1 "\"" }
-        END { printf "{:units %d :pass %d :fail %d :refused {", n, v["pass"], v["fail"]; s = ""
-              for (k in c) { printf "%s:%s %d", s, k, c[k]; s = " " }; printf "}\n :failing [%s]}\n", f }' "$d/rows.tsv"
-    } > "$rec"
+    haskell_record_text "$d/rows.tsv" > "$rec"
     echo "core.kernel haskell: recorded test/core/kernel/haskell-results.edn"
   elif [ -f "$rec" ]; then
     awk -F'\t' -v q="'" 'NR == FNR { if ($0 ~ /^  "/) { gsub(/[ "]/, ""); bad[$0] = 1 } next } $2 == "fail" && !($1 in bad) { print "   FAIL (not among the record" q "s failures) " $1; e = 1 } END { exit e }' "$rec" "$d/rows.tsv" || rc=1
   fi
   # what the judge's status does not say: a unit with no row, a crash of the lowering in a refusal's place, none passed
-  local whole=; [ -z "$record" ] && [ -f "$rec" ] && [ "$which$step$from$own$only" = both10 ] && whole=1
-  round_trip_whole haskell "$d/rows.tsv" "$d/list.tsv" ${whole:+"$rec"} || rc=1
+  local whole= keep=; [ -z "$record" ] && [ "$which$step$from$own$only" = both10 ] && { if [ -f "$rec" ]; then whole=1; else keep=1; fi; }
+  if ! round_trip_whole haskell "$d/rows.tsv" "$d/list.tsv" ${whole:+"$rec"}; then rc=1
+  elif [ -n "$keep" ]; then haskell_record_text "$d/rows.tsv" > "$d/haskell-results.edn"; record_kept "core.kernel haskell" "$rec" "$d/haskell-results.edn" || rc=1; fi
   return $rc
 }

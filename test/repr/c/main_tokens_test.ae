@@ -1,0 +1,48 @@
+(ns repr.c.main-tokens-test
+  "reader-speed-1230: the converter takes the main file's tokens from the preprocessor's own scan of it (arbace.repr.c.pp/main-tokens)
+  and they are a scan of its own, token for token: kind, text, blanks before, offset. Where the preprocessor reads a header's name as
+  one token (__has_include's) they would not be: it has none then, and the converter scans. Nor has it any for other bytes, under
+  another mask, or a second time. The mutant (arbace.repr.c.pp/*fault* \"headers-anyway\") hands them over all the same: its row must
+  differ."
+  (:require [arbace.repr.c.host :as host]
+            [arbace.repr.c.lex :as lex]
+            [arbace.repr.c.parse :as parse]
+            [arbace.repr.c.pp :as pp]
+            [arbace.string :as str])
+  (:import (java.io File)
+           (arbace.repr.c.lex Tok)))
+
+;; [NAME OPTIONS TEXT whether the preprocessor's tokens are taken]
+(def ^:private rows
+  [["plain" ["-std=gnu23"] "/* a */ int a = 0x1p3; // b\n\tchar *s = \"x\\\"y\" L\"z\";\n#define F(x, ...) x ## 1 \\\n  + 2\nint b\f= F(3) ... 'c';\n" true]
+   ["no-newline" ["-std=gnu23"] "int a;\n#define N 1\nint b = N;" true]
+   ["skipped" ["-std=gnu23"] "#if 0\nint no it's not C\n#else\nint a;\n#endif\n#ifdef Q\n#error x\n#endif\n" true]
+   ["trigraphs" ["-std=c17"] "#define A ??/\n 1\nint a = A;\nint b??(2??);\n" true]
+   ["empty" ["-std=gnu23"] "" true]
+   ["include" ["-std=gnu23"] "#include \"own.h\"\nint a = OWN;\n" true]
+   ["has-include" ["-std=gnu23"] "#if __has_include(<no//such.h>)\nint a;\n#endif\nint b;\n" false]])
+
+(defn- shown "The tokens as data." [ts] (mapv (fn [^Tok t] [(.-ch t) (.-src t) (.-sep t) (.-po t)]) ts))
+
+(defn- row "[taken or :none, a second time, of other bytes, under another mask]: the first :same, :differ or :none; the others :none"
+  [h ^String dir [n os text]]
+  (let [f (str n ".c") _ (spit (str dir "/" f) text) bs (lex/read-bytes (str dir "/" f))
+        fc (host/file-config os "gnu23") mask (host/lex-mask fc)
+        held (fn [] (:main-tokens (parse/parse (host/config h fc dir) f)))
+        own (shown (first (lex/tokens (lex/new-file "m" bs) mask)))
+        a (held) got (pp/main-tokens a bs mask)]
+    [(cond (nil? got) :none (= own (shown got)) :same :else :differ)
+     (if (pp/main-tokens a bs mask) :again :none)
+     (if (pp/main-tokens (held) (.getBytes (str text " ") "ISO-8859-1") mask) :other-bytes :none)
+     (if (pp/main-tokens (held) bs (bit-xor (long (if (number? mask) mask (if mask 1 0))) 1)) :other-mask :none)]))
+
+(defn -main [& [^String root ^String dir]]
+  (.mkdirs (File. dir))
+  (spit (str dir "/own.h") "#define OWN 1\nint h;\n")
+  (let [h (host/load-host (str root "/test/c/host")) at (.getAbsolutePath (File. dir))
+        bad (vec (for [[n _ _ taken :as r] rows :let [got (row h at r)] :when (not= got [(if taken :same :none) :none :none :none])] [n got]))
+        mutant (binding [pp/*fault* "headers-anyway"] (first (row h at (peek rows))))]
+    (println (str "main-tokens-test: " (- (count rows) (count bad)) " of " (count rows) " rows; the mutant's: " mutant))
+    (doseq [b bad] (println (pr-str b)))
+    (shutdown-agents)
+    (System/exit (if (and (empty? bad) (= mutant :differ)) 0 1))))

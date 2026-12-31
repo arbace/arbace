@@ -888,9 +888,10 @@ run_c2r() {
   export root TMPDIR cw
   cd_shards c2r_raise c2r_error_row c2r_shard_rows "${C2R_SHARD:-20}" c2r.tsv
   cd_rows c2r || return 3
+  local keep=; [ "$corpora" = "$c2r_all" ] && keep=--keep   # no record yet: the judge keeps what --record would write (a whole run alone)
   IFS=, read -r -a ids <<< "$corpora"
   (cd "$root" && arbace_tool -p "$root/test" -m core.c2r judge "$cw" "$runref" test/c/check-linux-amd64.edn test/core/c2r-divergences.edn \
-     test/c/divergences.edn "$arch" "test/core/kernel/c2r-results-$arch.edn" $record $subset "${ids[@]}") \
+     test/c/divergences.edn "$arch" "test/core/kernel/c2r-results-$arch.edn" ${record:-$keep} $subset "${ids[@]}") \
     2>&1 | { grep -v '^Reflection warning\|recur arg\|^Auto-boxing' || true; }; local rc=${PIPESTATUS[0]}
   echo "core.kernel c2r: $(( $(date +%s) - t0 )) s in all"
   return $rc
@@ -1167,7 +1168,8 @@ run_c2r() {
 #                  not initialized (c2r-union-empty-1226)
 #   union-block    a union member's store in an unsafe block       the text's pinned words (c2r-union-store.c, c2r_text_pin)
 #   una-plain      a pointee of lowered alignment read plain      the text's pinned words (c2r-lowered.c)
-#   plain-str-static  a hosted static's literal in place (§15.48)  rust-front, no value for the static (c2r-str-deref.c)
+#   rf-const-as-ptr  rust-front's evaluation without `as_ptr` in  the front (c2r-str-deref.c: "no value for static ...")
+#                  a static's initializer (§15.48)
 #   libc-private   a definition musl's members call private        the run (c2r-libc-takes.c: 0 0 for 7 4)
 #   asm-label      an asm label's name, or a weak one no unit      the pins (c2r-link-names.c)
 #   weak-ref       defines, printed as an extern
@@ -1334,7 +1336,7 @@ c2r_faults=(wrap-plain:run ptr-scale:run post-pre:run struct-ref:front static-wr
             f80-prop-pseudo:run:test/core/kernel/c2r-ldouble-nanmat.c
             update-late:run:test/core/kernel/c2r-compound-order.c store-late:run:test/core/kernel/c2r-compound-order.c
             rvalue-member:pin:test/core/kernel/c2r-member-call.c rvalue-index:pin:test/core/kernel/c2r-member-call.c
-            str-deref:pin:test/core/kernel/c2r-str-deref.c plain-str-static:front:test/core/kernel/c2r-str-deref.c stmt-expr-arrow:pin:test/core/kernel/c-value-type.c
+            str-deref:pin:test/core/kernel/c2r-str-deref.c rf-const-as-ptr:front:test/core/kernel/c2r-str-deref.c stmt-expr-arrow:pin:test/core/kernel/c-value-type.c
             nan-payload:run:test/core/kernel/c-nan-payload.c nan-lit:run:test/core/kernel/c-nan-cast.c nan-fold:run:test/core/kernel/c-nan-cast.c
             nil-form:pin:test/core/kernel/c2r-member-call.c acc-names:pin:test/core/kernel/c2r-accessor-names.c
             names-suffix:run:test/core/kernel/c2r-names.c names-own:pin:test/core/kernel/c2r-names-own.c
@@ -1602,7 +1604,7 @@ c2r_unsafety_report_control() {
 c2r_types_controls() {
   local d=$1/types rc=0 want got
   mkdir -p "$d"
-  RF_FAULTS=t41_types_any=rf-types-any,t43_unsize_elements=rf-unsize-elements,t45_fn_quals=rf-fn-quals,t47_object_gains=rf-object-gains,t48_super_autos=rf-super-autos,t49_operand_open=rf-operand-open,t52_no_item=rf-no-such-item,t54_ctor_item=rf-ctor-item,t55_const_pointer=rf-const-pointers,t57_const_instance=rf-const-instances,t58_nested_pointer=rf-nested-pointers,t61_closure_text=rf-callee-text,t63_hidden_param=rf-hidden-const,t64_opaque_capture=rf-opaque-capture,t66_absent_unnamed=rf-stub-unnamed RF_CHECK_TYPES=1 K2_DIR=$d/t "$root/test/core/k2/probes/run.bash" "$root"/test/core/k2/probes/t[0-9]*.rs > "$d/t.txt" 2>&1 || rc=1
+  RF_FAULTS=t41_types_any=rf-types-any,t43_unsize_elements=rf-unsize-elements,t45_fn_quals=rf-fn-quals,t47_object_gains=rf-object-gains,t48_super_autos=rf-super-autos,t49_operand_open=rf-operand-open,t52_no_item=rf-no-such-item,t54_ctor_item=rf-ctor-item,t55_const_pointer=rf-const-pointers,t57_const_instance=rf-const-instances,t58_nested_pointer=rf-nested-pointers,t61_closure_text=rf-callee-text,t63_hidden_param=rf-hidden-const,t64_opaque_capture=rf-opaque-capture,t66_absent_unnamed=rf-stub-unnamed,t68_first_missing=rf-first-missing,t71_index_types_check=rf-index-any,t72_index_self=rf-index-self RF_CHECK_TYPES=1 K2_DIR=$d/t "$root/test/core/k2/probes/run.bash" "$root"/test/core/k2/probes/t[0-9]*.rs > "$d/t.txt" 2>&1 || rc=1
   awk -F'\t' '$2 ~ /^control: / { print "   " ($2 ~ /^control: FAIL/ ? "FAIL" : "ok  ") " control types " $1 ": " substr($2, 10) }' "$d/t.txt"
   # the report switch: t03's one mismatch a line of the report, with rustc's code, and nothing refused
   rm -f "$d/report.tsv"
@@ -1632,7 +1634,7 @@ c2r_mutability_controls() { # CC [PROBE.rs...]
   local d=$1/mutability rc=0 want got; shift
   [ $# -gt 0 ] || set -- "$root"/test/core/k2/probes/b[0-9]*.rs
   mkdir -p "$d"
-  RF_FAULTS=b228x_len_of_assoc=rf-array-len-assoc,b229x_const_static=rf-const-static,b230x_const_static_mut=rf-const-static-mut,b220x_static_read=rf-static-read,b221x_inline_generic=rf-inline-generic,b222x_array_len=rf-array-len,b219x_const_stale_fn=rf-const-stale,b214x_const_offset=rf-const-offset,b215x_const_stale=rf-const-stale,b192x_closure_consts=rf-closure-consts,b193x_sized_by_supertrait=rf-sized-alone,b163x_layout_by_instance=rf-instance-tail,b164x_tail_at_its_offset=rf-dst-offset,b165x_pointee_alone=rf-unsize-tail,b167x_projection_sized=rf-alias-sized,b193x_bounds=rf-wf-bounds,b194x_sizes=rf-wf-sized,b195x_body_types=rf-wf-bodies,b196x_unsized_names=rf-wf-locals,b197x_index_unborrowed=rf-index-borrow,b198x_item_cast=rf-item-cast,b199x_const_argument=rf-const-arg,b188x_mentions=rf-upvar-mentioned,b189x_lifetimes=rf-lifetimes,b190x_return_edge=rf-return-edge,b191x_uninhabited=rf-uninhabited-shallow,b180x_block_end=rf-block-end,b181x_closure_copy=rf-closure-needs,b182x_object_projection=rf-object-projection,b183x_object_autos=rf-object-autos,b184x_arguments=rf-fn-count,b185x_trait_output=rf-output-any,b90x_written_args_left_out=rf-written-args,b91x_const_default_taken=rf-const-default,b92x_same_names_one=rf-same-names,b93x_array_order=rf-array-order,b94x_macro_one_span=rf-one-span,b96x_trait_default_taken=rf-const-default,b96y_any_self_const=rf-self-const,b97x_alias_args_left_out=rf-alias-args,b102x_default_left_open=rf-no-defaults,b103x_line_of_the_virtual_file=rf-virtual-line,b104x_length_the_default=rf-len-default,b140x_signed_tag=rf-signed-switch,b141x_decimal_alone=rf-repr-decimal,b141y_first_align=rf-repr-first,b142x_dropped_in_place=rf-packed-drops,b143x_field_alone=rf-one-field,b144x_no_glue_no_drop=rf-no-glue,b145x_private_taken=rf-private-fields,b146x_type_unknown=rf-fn-supertrait,b147x_one_hash=rf-one-hash,b148x_union_align_lost=rf-union-align,b149x_steps_ahead=rf-deref-ahead,b152x_no_supertrait=rf-object-supertrait,b153x_const_fn_not_run=rf-no-const-run,b155x_unknown_covers=rf-cover-unknown,b156x_async_plain=rf-async-plain,b158x_opaque_any=rf-opaque-any \
+  RF_FAULTS=b233x_const_as_ptr=rf-const-as-ptr,b228x_len_of_assoc=rf-array-len-assoc,b229x_const_static=rf-const-static,b230x_const_static_mut=rf-const-static-mut,b220x_static_read=rf-static-read,b221x_inline_generic=rf-inline-generic,b222x_array_len=rf-array-len,b219x_const_stale_fn=rf-const-stale,b214x_const_offset=rf-const-offset,b215x_const_stale=rf-const-stale,b192x_closure_consts=rf-closure-consts,b193x_sized_by_supertrait=rf-sized-alone,b163x_layout_by_instance=rf-instance-tail,b164x_tail_at_its_offset=rf-dst-offset,b165x_pointee_alone=rf-unsize-tail,b167x_projection_sized=rf-alias-sized,b193x_bounds=rf-wf-bounds,b194x_sizes=rf-wf-sized,b195x_body_types=rf-wf-bodies,b196x_unsized_names=rf-wf-locals,b197x_index_unborrowed=rf-index-borrow,b198x_item_cast=rf-item-cast,b199x_const_argument=rf-const-arg,b188x_mentions=rf-upvar-mentioned,b189x_lifetimes=rf-lifetimes,b190x_return_edge=rf-return-edge,b191x_uninhabited=rf-uninhabited-shallow,b180x_block_end=rf-block-end,b181x_closure_copy=rf-closure-needs,b182x_object_projection=rf-object-projection,b183x_object_autos=rf-object-autos,b184x_arguments=rf-fn-count,b185x_trait_output=rf-output-any,b90x_written_args_left_out=rf-written-args,b91x_const_default_taken=rf-const-default,b92x_same_names_one=rf-same-names,b93x_array_order=rf-array-order,b94x_macro_one_span=rf-one-span,b96x_trait_default_taken=rf-const-default,b96y_any_self_const=rf-self-const,b97x_alias_args_left_out=rf-alias-args,b102x_default_left_open=rf-no-defaults,b103x_line_of_the_virtual_file=rf-virtual-line,b104x_length_the_default=rf-len-default,b140x_signed_tag=rf-signed-switch,b141x_decimal_alone=rf-repr-decimal,b141y_first_align=rf-repr-first,b142x_dropped_in_place=rf-packed-drops,b143x_field_alone=rf-one-field,b144x_no_glue_no_drop=rf-no-glue,b145x_private_taken=rf-private-fields,b146x_type_unknown=rf-fn-supertrait,b147x_one_hash=rf-one-hash,b148x_union_align_lost=rf-union-align,b149x_steps_ahead=rf-deref-ahead,b152x_no_supertrait=rf-object-supertrait,b153x_const_fn_not_run=rf-no-const-run,b155x_unknown_covers=rf-cover-unknown,b156x_async_plain=rf-async-plain,b158x_opaque_any=rf-opaque-any \
     K2_STD=1 K2_DIR=$d/b "$root/test/core/k2/probes/run.bash" "$@" > "$d/b.txt" 2>&1 || rc=1
   awk -F'\t' '$2 ~ /^control: / { print "   " ($2 ~ /^control: FAIL/ ? "FAIL" : "ok  ") " control mutability " $1 ": " substr($2, 10) }' "$d/b.txt"
   want=$#; got=$(grep -c $'\tcontrol: ' "$d/b.txt")

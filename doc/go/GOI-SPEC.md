@@ -1654,6 +1654,10 @@ It reports the counts verified per kind (survey §2.1's 44,435 `:tag`, 13,413 `:
 1,065 `:inst`, 765 `^:assign` over `tamago/goroot`) against `test/goi/annotations-*.edn`. Until GR6,
 declarations whose bodies use generics are skipped and counted apart (S53).
 
+The corpus `arbace` (by hand) is go/arbace's own packages, whose annotations a person writes; `--only arbace/twin,arbace/a64m
+arbace` checks the packages named and holds their counts to no reference: run it on a package after its forms were written by
+hand (small-runtime-1230: 42 annotations of x86i, a64m and twin were not the checker's).
+
 ### 11.5 Where it runs
 
 In `bin/gate --full`: `bin/goi annotations` over every corpus, `bin/goi check` over the whole

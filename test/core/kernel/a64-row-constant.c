@@ -2,6 +2,8 @@
    A windmill: a millstone gets a chalk mark, a sack a tag. Arbace's own, EPL-1.0. */
 /* c2r-flags: -O2 -fno-pie */
 /* c2r-gcc-object: a64-row-constant.o */
+/* c2r-accepted: dress stones+32 rows-unread .rodata 1/0 */
+/* c2r-accepted: grind sacks+120 rows-unread .rodata 1/0 */
 /* c2r-mutant: ck-row-table */
 struct sack { long pounds; int rye, wheat; short holes, mice; int ground; };
 struct stone { int turns, warm; long dust; };

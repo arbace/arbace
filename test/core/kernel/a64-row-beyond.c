@@ -2,6 +2,7 @@
    A laundry: a tub gets a peg on the board. Arbace's own, EPL-1.0. */
 /* c2r-flags: -O2 -fno-pie */
 /* c2r-gcc-object: a64-row-beyond.o */
+/* c2r-accepted: wash_whites white+48 rows .peg_board 1/1 */
 /* c2r-mutant: ck-row-inside */
 struct tub { long water; int shirts, soap; short holes, buttons; int washed; };
 struct bundle { int shirts, stains, coins; };

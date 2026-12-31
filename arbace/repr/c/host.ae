@@ -10,6 +10,8 @@
 
 (set! *warn-on-reflection* true)
 
+(def ^:dynamic *fault* "A control's mutant: \"macro-in-place\", a -D and a -U kept in their place among the other options (file-config)." nil)
+
 (def stds
   "The standards whose predefined macros are recorded."
   ["c89" "c94" "c99" "c11" "c17" "c23" "c2y" "gnu89" "gnu99" "gnu11" "gnu17" "gnu23" "gnu2y"])
@@ -824,6 +826,36 @@
         (seq bigs) (assoc :biggest-align (reduce max bigs))))
     fc))
 
+(def ^:private text-only
+  "c-reds-1230: refused options whose whole effect on a file's text and forms is the predefined macros gcc-macros records for them: a
+  floating-point semantics or arithmetic (the forms hold the constants as spelled), a layout the reader never computes, the profile's
+  counters and which warnings are errors. Not -fopenmp, whose pragmas are a language the read does not read, nor an option that
+  changes a constant's or a word's type (-m32, -fsingle-precision-constant)."
+  #{"-ffast-math" "-frounding-math" "-fsignaling-nans" "-mfpmath=387" "-mpc64" "-fpack-struct" "-fprofile-generate" "-Werror"})
+
+(defn text-config
+  "c-reds-1230: the configuration `fc` (file-config's) for a read for the text's sake, repr/c's read and print and their round trip: a
+  refused option that changes only what the program computes, calls or lays out (:run-only and text-only's) is taken, its macros by
+  gcc's own -dM difference given to the read, and named in :carried; :args keep it, so the reference is given it. Two that define
+  macros of the floating-point semantics are refused as before (their differences do not add up). Every route that runs, checks or
+  compiles the forms asks file-config, and refuses them. ARBACE_C_READ_MUTANT=carried-macros: taken without the macros."
+  [fc]
+  (let [macros (fn [o] (macro-lines o))
+        ro (set (:run-only fc))
+        t (filterv #(and (text-only %) (contains? (:checked @gcc-macros) %)) (:unsupported fc))
+        t (if (< 1 (count (filter #(seq (macros %)) t))) (filterv #(empty? (macros %)) t) t)
+        c? (into ro t)
+        carried (filterv c? (:unsupported fc))]
+    (if (empty? carried)
+      fc
+      (-> fc
+          (assoc :carried carried)
+          (update :unsupported #(vec (remove c? %)))
+          (update :refusals #(vec (remove (comp c? first) %)))
+          (update :pre #(str (when-not (= "carried-macros" (System/getenv "ARBACE_C_READ_MUTANT"))
+                               (str/join (map (fn [l] (str l "\n")) (mapcat macros carried))))
+                             %))))))
+
 (defn file-config
   "A file's configuration from `opts` (a compiler's options) and `default-std`: {:std :pre :inc :embed-dirs :args
   :unsupported :refusals :run-unsupported ...}, :pre the lines its -D, -U and -O and the D5 options add to the predefined
@@ -874,6 +906,8 @@
           (let [arg (fn [^String flag] (if (= o flag) a (subs o (count flag))))
                 keep (fn [s & ws] (update s :args into ws))
                 pre+ (fn [s & ls] (update s :pre into ls))
+                ;; gcc takes every -D and -U, in their order, after what the other options define, wherever they stand
+                user+ (fn [s l] (if (= *fault* "macro-in-place") (pre+ s l) (update s :user conj l)))
                 refuse (fn [s why] (-> s (update :args into (if a [o a] [o])) (update :refused conj [(if a (str o " " a) o) why])))]
             (cond
               ;; a Separate option given last, its argument missing: gcc's error
@@ -886,8 +920,8 @@
               (.startsWith o "-D")
               (let [v (arg "-D")
                     [n d] (let [i (.indexOf ^String v "=")] (if (neg? i) [v "1"] [(subs v 0 i) (subs v (inc i))]))]
-                (-> s (pre+ (str "#define " n " " d)) (keep (str "-D" v))))
-              (.startsWith o "-U") (let [v (arg "-U")] (-> s (pre+ (str "#undef " v)) (keep (str "-U" v))))
+                (-> s (user+ (str "#define " n " " d)) (keep (str "-D" v))))
+              (.startsWith o "-U") (let [v (arg "-U")] (-> s (user+ (str "#undef " v)) (keep (str "-U" v))))
               (= [o a] ["-I" "-"]) (refuse s (:why (option-verdict "-I-")))
               (and (.startsWith o "-I") (not= o "-I-"))
               (let [v (arg "-I")] (-> s (update :incs conj v) (keep (str "-I" v))))
@@ -936,7 +970,7 @@
                                 (and (= :macros (:rule v)) (not (and isa-measured (some #{o} isa))))
                                 (update :macros into (macro-lines o)))
                     (refuse s (:why v))))))))
-        s (reduce step {:std default-std :pre [] :incs [] :embed [] :args [] :refused [] :macros []} toks)
+        s (reduce step {:std default-std :pre [] :user [] :incs [] :embed [] :args [] :refused [] :macros []} toks)
         s (if isa-measured (update s :macros #(vec (concat (macro-lines isa-key) %))) s)
         ;; a300's F2 (built as recommended, not ruled by the user): under -pedantic-errors a pedwarn's -Wno- takes an error away
         ;; (pedwarn-warnings); no corpus gives one, so it is refused by name, the dg route's and the run route's alike
@@ -954,7 +988,7 @@
         incs (:incs s) embed (:embed s)]
     {:std std :pre (str/join (map #(str % "\n") (concat (when (some #{"-nostdinc"} final)
                                                           (map #(str "#undef " %) ["_STDC_PREDEF_H" "__STDC_IEC_559__" "__STDC_ISO_10646__"]))
-                                                        (:macros s) (:pre s)))) :inc incs :embed-dirs embed
+                                                        (:macros s) (:pre s) (:user s)))) :inc incs :embed-dirs embed
      :args args
      ;; c-options-1223: the options refused (the read refuses the file), the spellings and with their words
      :unsupported (mapv first refused)

@@ -11,7 +11,9 @@ at() { case $1 in CLAUDE.md) echo "$claude" ;; doc/LAYOUT.md) echo "$layout" ;; 
 # a sentence is matched on the file's text with its lines joined (a sentence may wrap)
 flat_of() { tr '\n' ' ' < "$(at "$1")" | tr -s ' '; }
 has() { grep -qF -- "$2" <<< "$(flat_of "$1")" && echo "ok   $1 has: $2" || { echo "FAIL $1 lacks: $2"; fail=1; }; }
-lacks() { grep -qF -- "$2" <<< "$(flat_of "$1")" && { echo "FAIL $1 still has: $2"; fail=1; } || echo "ok   $1 lacks: $2"; }
+# (a file that isn't there lacks everything)
+lacks() { [ -s "$(at "$1")" ] || { echo "FAIL $1 is missing or empty: it lacks nothing by that: $2"; fail=1; return; }
+  grep -qF -- "$2" <<< "$(flat_of "$1")" && { echo "FAIL $1 still has: $2"; fail=1; } || echo "ok   $1 lacks: $2"; }
 
 # 1. the contract: CLAUDE.md's rules
 n=$(wc -l < "$claude")
@@ -58,6 +60,8 @@ same() {  # same WHAT DOC-LIST CODE-LIST: the two lists (one name a line) equal 
   local d c; d=$(printf '%s\n' "$2" | sed '/^$/d' | LC_ALL=C sort -u); c=$(printf '%s\n' "$3" | sed '/^$/d' | LC_ALL=C sort -u)
   if [ -n "$c" ] && [ "$d" = "$c" ]; then echo "ok   $1 as the code's"; else
     echo "FAIL $1: the document's not the code's (the document only: $(comm -23 <(echo "$d") <(echo "$c") | paste -sd' '); the code only: $(comm -13 <(echo "$d") <(echo "$c") | paste -sd' '))"; fail=1; fi; }
+# some WHAT LIST: LIST, whose words a loop looks at, holds one
+some() { [ -n "$2" ] || { echo "FAIL $1: none found: nothing is looked at"; fail=1; }; }
 v=$here/bin/lib/version.bash steps=$here/test/gate/steps.edn
 # the essential gate's core: test/gate/steps.edn's :pre, :build and :essential steps but the crops' (:essential-when-changed)
 # and cpp-runtime (C++'s build, run when a C++ check needs it), pyi-aot-runtime likewise (pyi's AOT runtime, when a Python check
@@ -117,18 +121,24 @@ same "doc/LAYOUT.md: arbace_crop_paths' Go forms" \
   "$(printf '%s\n' "$crop_list" | grep -o 'go/arbace/[a-z0-9]*\.ae' | sed 's|go/arbace/||; s|\.ae||')"
 # arbace_runtime_key's exclusions (but j2g's edge, named as such) in its sentence
 rk=$(printf '%s' "$flat" | grep -o "\`arbace_runtime_key\`: \`arbace/lang\`[^)]*)")
-for x in $(sed -n '/^arbace_runtime_key() {/,/^}/p' "$v" | grep -o "! -path '\?[^ ']*'\?" | sed "s/! -path //; s/'//g; s/\*$//" | grep -v '^jdk/edge.edn$'); do
+excl=$(sed -n '/^arbace_runtime_key() {/,/^}/p' "$v" | grep -o "! -path '\?[^ ']*'\?" | sed "s/! -path //; s/'//g; s/\*$//" | grep -v '^jdk/edge.edn$')
+some "arbace_runtime_key's exclusions" "$excl"
+for x in $excl; do
   case $rk in *"\`$x\`"*) echo "ok   doc/LAYOUT.md: arbace_runtime_key's sentence names $x" ;; *) echo "FAIL doc/LAYOUT.md: arbace_runtime_key leaves out $x (bin/lib/version.bash), its sentence does not say so"; fail=1 ;; esac
 done
 same "doc/LAYOUT.md: the essential gate's core" \
   "$(printf '%s' "$flat" | grep -o 'the essential gate is the core ([^)]*)' | sed 's/.*core (//; s/)$//' | tr -d ' ' | tr ',' '\n')" "$core"
 # the crops tier's steps it names are crops' essential steps
-for n in $(printf '%s' "$flat" | grep -o 'where their keys agree ([^;]*;' | grep -o '`[a-z0-9-]*`' | tr -d '`'); do
+tier=$(printf '%s' "$flat" | grep -o 'where their keys agree ([^;]*;' | grep -o '`[a-z0-9-]*`' | tr -d '`')
+some "doc/LAYOUT.md's steps of the crops tier" "$tier"
+for n in $tier; do
   grep -qE "^  \{:name $n .*:phase :essential .*:essential-when-changed" "$steps" && echo "ok   doc/LAYOUT.md: $n a crop's essential step" \
     || { echo "FAIL doc/LAYOUT.md names $n among the crops tier's steps: not an essential step :essential-when-changed in test/gate/steps.edn"; fail=1; }
 done
 # every :phase :weekly step named
-for n in $(grep -E '^  \{:name [^ ]+ .*:phase :weekly\b' "$steps" | awk '{print $2}'); do
+weekly=$(grep -E '^  \{:name [^ ]+ .*:phase :weekly\b' "$steps" | awk '{print $2}')
+some "test/gate/steps.edn's weekly steps" "$weekly"
+for n in $weekly; do
   grep -qw -- "$n" <<< "$flat" && echo "ok   doc/LAYOUT.md names the weekly step $n" || { echo "FAIL doc/LAYOUT.md does not name the weekly step $n (test/gate/steps.edn)"; fail=1; }
 done
 # the REAP matrix's rows and the crops, counted

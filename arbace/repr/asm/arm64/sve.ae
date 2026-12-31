@@ -1,0 +1,761 @@
+(ns arbace.repr.asm.arm64.sve
+  "AR11's encoder (doc/asm/ARM64-SURVEY.md, \"As built: AR11's encoder\"): arm64's SVE and SME instructions read and matched as
+  LLVM's AArch64AsmParser and its generated matcher do (llvm-project 23.1.5, llvm/lib/Target/AArch64/AsmParser/AArch64AsmParser.cpp,
+  Apache-2.0 WITH LLVM-exception; written again from it, no code copied), over the records of asm/arm64/table.edn that
+  arbace.repr.asm.arm64.lenc gives (`llvm-encode-ops` calls `match-insn` for a form of theirs, `scalable?`).
+
+  LLVM reads such an operand by its text and its place, so the form's canonical text is lexed again and read as parseInstruction
+  reads it: `parse-insn` makes the parsed operands, tokens among them (`/` `z`, `[`, `mul` `vl`, `vgx2`), each operand by the
+  custom parser of a class some instruction of the mnemonic has at its place (`parsers-at`), else as any operand. A matchable (an
+  instruction's AsmString or an alias's) is a flat row of tokens and operand classes (`formals`); the matchables of a mnemonic
+  stand in the order of AsmMatcherEmitter's shouldBeMatchedBefore (`row-order`), and the first that takes every operand is the instruction. A
+  class is a predicate of the parser's operands, by its name and its arguments (`class-test`: `isSVEDataVectorRegOfWidth<32,
+  AArch64::ZPRRegClassID>`), which answers a value, a near match (the class's diagnostic) or none; the refusal is the one
+  MatchInstructionImpl keeps.
+
+  A parsed operand is a map: {:k :tok :s TEXT}; {:k :reg :kind K :s NAME :n NUMBER :ew WIDTH :ext [TYPE AMOUNT GIVEN?]
+  :eq CONSTRAINT}, K :scalar, :neon, :z, :p, :pn or :zt, :ew the element's bits, 0 without a suffix; {:k :imm :v VALUE} (:sym for a
+  symbolic one, :e its expression); {:k :shimm :v V :shift S}; {:k :range :first F :last L}; {:k :fp :v DOUBLE :exact? B}; {:k :list
+  :kind K :n FIRST :count N :stride S :nelts E :ew W}; {:k :index :v V}; {:k :matrix :kind :array, :tile, :row or :col :n NUMBER :ew W};
+  {:k :tiles :v MASK}; {:k :prefetch :v V}; {:k :ext :type T :amount A :given? B}."
+  (:require [arbace.repr.asm.lex :as lex]
+            [arbace.repr.asm.gnu :as gnu]
+            [arbace.repr.asm.arm64.gnu :as a64]
+            [arbace.repr.asm.arm64.enc :as enc]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:dynamic *mutant*
+  "A control's altered rule: a set of the names of the tests left out of a class (:range an immediate's or an index's range, :class
+  a register's class, :width an element's width, :tied a tied operand's equality, :kind the kind a list or a matrix is of)."
+  #{})
+
+(defn- refuse [^String msg] (throw (ex-info msg {:asm/refused :operands :asm/message msg})))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the forms that are SVE's or SME's
+
+(defn scalable-op? [x]
+  (cond (and (seq? x) (= 'reg (first x))) (boolean (re-matches #"(?i)(z[0-9]+|pn?[0-9]+|za.*|zt0)" (str (second x))))
+        (seq? x) (boolean (some scalable-op? (rest x)))
+        :else false))
+
+;; the mnemonics of the pstate alias, whose `za` is a word (arbace.repr.asm.arm64.lenc reads them)
+(def ^:private pstate-mnemonics #{"smstart" "smstop" "msr" "mrs"})
+
+(defn scalable?
+  "Whether the instruction MN with operands OPS is matched here: an operand names a Z, P, PN, ZA or ZT0 register, or every one of the
+  mnemonic's matchables MTS is SVE's or SME's (`cntb x0`, `rdvl x0, #1`)."
+  [^String mn ops mts]
+  (and (not (pstate-mnemonics mn))
+       (or (boolean (some scalable-op? ops))
+           (boolean (and (seq mts) (every? (fn [mt] (some #(re-find #"SVE|SME" (str %)) (:preds mt))) mts))))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the matchables: flat rows
+
+(defn formals
+  "An AsmString's operands after its mnemonic as AsmMatcherEmitter's tokenizeAsmString cuts them: [:tok TEXT] or [:op NAME]."
+  [^String asm]
+  (vec (for [^String t (rest (re-seq #"\\[{}]|[\[\]*!/]|\$\{\w+\}|\$\w+|\.\w+|[^\s,\[\]*!/\\$.]+" asm))]
+         (cond (str/starts-with? t "\\") [:tok (subs t 1)]
+               (str/starts-with? t "${") [:op (subs t 2 (dec (count t)))]
+               (str/starts-with? t "$") [:op (subs t 1)]
+               :else [:tok (str/lower-case t)]))))
+
+(defn- class-of
+  "An operand type's class: {:id KEY :user? B :name N :pred P :diag MESSAGE :parser METHOD :supers [...] :rc CLASS}, a user's class or a
+  register's."
+  [{:keys [operands classes diags]} ty]
+  (let [o (operands ty)]
+    (if-let [c (and (:class o) (classes (:class o)))]
+      {:id (:class o) :user? true :name (:name c) :pred (or (:pred c) (str "is" (:name c))) :render (:render c) :parser (:parser c)
+       :diag (or (:diag-string c) (diags (:diag c))) :rc (:rc o)}
+      (let [rc (or (:rc o) ty)]
+        {:id rc :name rc :rc rc :diag (or (diags (str "Invalid" rc)) (when (= rc "ZTR") (diags "InvalidLookupTable")))}))))
+
+(defn- lineage
+  "A user class's record name and its super classes' up to the root, the first of each."
+  [classes id]
+  (loop [id id seen []] (let [seen (conj seen id)] (if-let [s (first (:super (classes id)))] (recur s seen) seen))))
+
+(defn- class-order
+  "ClassInfo's operator< as a number: the tokens first, then the registers' classes, then the users'; a register class by the count of
+  its registers, a user's by its root's name, the deeper first in one hierarchy; then by the name."
+  [{:keys [classes regclasses]} a b]
+  (let [rank (fn [x] (cond (= :tok (first x)) 0 (:user? (second x)) 2 :else 1)) ra (long (rank a)) rb (long (rank b)) x (second a) y (second b)]
+    (cond (not= ra rb) (compare ra rb)
+          (= 0 ra) (compare x y)
+          (= (:id x) (:id y)) 0
+          (= 1 ra) (let [c (compare (count (regclasses (:id x))) (count (regclasses (:id y))))] (if (zero? c) (compare (:id x) (:id y)) c))
+          :else (let [lx (lineage classes (:id x)) ly (lineage classes (:id y)) c (compare (peek lx) (peek ly)) d (compare (count ly) (count lx))]
+                  (cond (not (zero? c)) c (not (zero? d)) d :else (compare (:id x) (:id y)))))))
+
+(defn- row-order [table a b]
+  (let [fa (:row a) fb (:row b)]
+    (if (not= (count fa) (count fb))
+      (compare (count fa) (count fb))
+      (or (some (fn [[x y]] (let [c (class-order table x y)] (when-not (zero? (long c)) c))) (map vector fa fb))
+          (compare (count (:preds b)) (count (:preds a)))))))
+
+(declare class-test)
+
+(defn compile-rows
+  "The matchables MTS (arbace.repr.asm.arm64.lenc's, each with its :asm text and its operand types :tys) as rows in the matcher's order:
+  each with :row [[:tok TEXT] or [:op CLASS] ...], :names the operands' names (nil a token's), :tests the classes' tests."
+  [table mts]
+  (vec (sort (fn [a b] (row-order table a b))
+             (for [mt mts :let [fs (formals (:asm mt)) row (mapv (fn [[k x]] (if (= k :tok) [:tok x] [:op (class-of table (get (:tys mt) x))])) fs)]]
+               (assoc mt :row row :names (mapv (fn [[k x]] (when (= k :op) x)) fs)
+                      :tests (mapv (fn [[k x]] (when (= k :op) (class-test table x))) row))))))
+
+(defn- parsers-at
+  "The custom parsers of the classes the rows have at operand I, in the rows' order."
+  [rows ^long i]
+  (distinct (keep (fn [r] (let [[k c] (nth (:row r) i nil)] (when (= k :op) (:parser c)))) rows)))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the parser: AArch64AsmParser's parseInstruction over the text's tokens
+
+(def ^:private widths {nil 0 "b" 8 "h" 16 "s" 32 "d" 64 "q" 128})
+(def ^:private neon-kinds {"" [0 0] "1d" [1 64] "1q" [1 128] "2h" [2 16] "2b" [2 8] "2s" [2 32] "2d" [2 64] "4b" [4 8] "4h" [4 16] "4s" [4 32]
+                           "8b" [8 8] "8h" [8 16] "16b" [16 8] "b" [0 8] "h" [0 16] "s" [0 32] "d" [0 64]})
+
+;; the statement read: its text, its tokens, the place (a volatile), the operands so far (a volatile vector), the mnemonic, its rows
+(defn- tk [st] (nth (:ts st) (long @(:i st)) nil))
+(defn- tk+ [st ^long k] (nth (:ts st) (+ (long @(:i st)) k) nil))
+(defn- eat! [st] (vswap! (:i st) inc))
+(defn- at? [st p] (lex/punct? (tk st) p))
+(defn- opt! [st p] (when (at? st p) (eat! st) true))
+(defn- push! [st x] (vswap! (:ops st) conj x) :ok)
+(defn- tok! [st s] (push! st {:k :tok :s s}))
+(defn- ident ^String [t] (when (and t (= :ident (lex/kind t))) (str/lower-case (lex/value t))))
+(defn- int-tok? [t] (and t (= :int (lex/kind t))))
+
+(defn- expr!
+  "The expression at the place, read: [VALUE EXPR], VALUE :sym when it is no constant."
+  [st]
+  (let [[e j] (gnu/parse-expr (:ts st) @(:i st) false) v (enc/ev e)]
+    (vreset! (:i st) j)
+    [(if (integer? v) v :sym) e]))
+
+(defn- vector-name
+  "[NUMBER SUFFIX] of the identifier S when it names a register of the kind PREFIX (`z`, `p`, `pn`, `v`), numbers below N; SUFFIX the
+  text after its first `.`, nil without one."
+  [^String s ^String prefix ^long n]
+  (when-let [[_ d _ x] (and s (re-matches (re-pattern (str prefix "(0|[1-9][0-9]?)(\\.(.*))?")) s))]
+    (let [d (Long/parseLong d)] (when (< d n) [d x]))))
+
+(def ^:private reg-kinds {:z ["z" 32] :p ["p" 16] :pn ["pn" 16] :neon ["v" 32]})
+
+(defn- vector!
+  "tryParseVectorRegister: [NUMBER SUFFIX] of a register of KIND at the place, eaten; nil when it is none; a suffix the kind has not
+  is an error."
+  [st kind]
+  (let [[p n] (reg-kinds kind)]
+    (when-let [[d x] (vector-name (ident (tk st)) p n)]
+      (when-not (contains? (if (= kind :neon) neon-kinds widths) (if (= kind :neon) (or x "") x)) (refuse "invalid vector kind qualifier"))
+      (eat! st)
+      [d x])))
+
+(defn- index!
+  "tryParseVectorIndex: an index `[N]` at the place."
+  [st]
+  (if (opt! st "[")
+    (let [[v] (expr! st)]
+      (when (= v :sym) (refuse "immediate value expected for vector index"))
+      (when-not (opt! st "]") (refuse "']' expected"))
+      (push! st {:k :index :v v}))
+    :no))
+
+(def ^:private shift-names #{"lsl" "lsr" "asr" "ror" "msl"})
+(def ^:private extend-names #{"uxtb" "uxth" "uxtw" "uxtx" "sxtb" "sxth" "sxtw" "sxtx"})
+
+(defn- shift-extend!
+  "tryParseOptionalShiftExtend: [TYPE AMOUNT GIVEN?] at the place, or nil."
+  [st]
+  (let [s (ident (tk st))]
+    (when (or (shift-names s) (extend-names s))
+      (eat! st)
+      (let [hash? (opt! st "#")]
+        (if (and (not hash?) (not (int-tok? (tk st))))
+          (if (shift-names s) (refuse "expected #imm after shift specifier") [s 0 false])
+          (do (when-not (or (int-tok? (tk st)) (at? st "(") (ident (tk st))) (refuse "expected integer shift amount"))
+              (let [[v] (expr! st)] (when (= v :sym) (refuse "expected constant '#imm' after shift specifier")) [s v true])))))))
+
+(def ^:private scalar-aliases {"fp" "x29" "lr" "x30" "x31" "xzr" "w31" "wzr"})
+
+(defn- scalar-name
+  "The general or FP register the identifier S names (matchRegisterNameAlias of RegKind::Scalar), else nil."
+  [s]
+  (when s (let [s (get scalar-aliases s s)] (when (re-matches #"[wx]([0-9]|[12][0-9]|30|zr)|w?sp|[bhsdq]([0-9]|[12][0-9]|3[01])" s) s))))
+
+(defn- gpr!
+  "tryParseGPROperand: a scalar register, with a shift or an extension after a comma when EXT?."
+  [st ext? eq]
+  (if-let [s (scalar-name (ident (tk st)))]
+    (do (eat! st)
+        (if (and ext? (at? st ","))
+          (do (eat! st) (if-let [e (shift-extend! st)] (push! st {:k :reg :kind :scalar :s s :ew 0 :ext e :eq eq}) :no))
+          (push! st {:k :reg :kind :scalar :s s :ew 0 :ext ["lsl" 0 false] :eq eq})))
+    :no))
+
+(defn- fp-value
+  "The value of an 8-bit floating-point immediate (the Arm ARM's VFPExpandImm)."
+  [v]
+  (let [v (long v) e (- (bit-xor (bit-and (bit-shift-right v 4) 7) 4) 3) x (* (/ (+ 16.0 (bit-and v 15)) 16.0) (Math/pow 2.0 (double e)))]
+    (if (>= v 128) (- x) x)))
+
+(declare operand!)
+
+(defn- data-vector!
+  "tryParseSVEDataVector<EXT?, SUFFIX?>."
+  [st ext? suffix?]
+  (let [i0 @(:i st)]
+    (if-let [[n x] (vector! st :z)]
+      (cond (and suffix? (nil? x)) (do (vreset! (:i st) i0) :no)
+            (and ext? (at? st ","))
+            (do (eat! st) (if-let [e (shift-extend! st)] (push! st {:k :reg :kind :z :n n :ew (widths x) :ext e}) :no))
+            :else (do (push! st {:k :reg :kind :z :n n :ew (widths x) :ext ["lsl" 0 false]}) (index! st) :ok))
+      :no)))
+
+(defn- predicate!
+  "tryParseSVEPredicateVector<KIND>: a predicate register, its index or its `/z` or `/m`."
+  [st kind]
+  (if-let [[n x] (vector! st kind)]
+    (do (push! st {:k :reg :kind kind :n n :ew (widths x)})
+        (cond (and (at? st "[") (= kind :pn) (= :ok (index! st))) :ok
+              (and (at? st "[") (= kind :p) (= :no (operand! st))) :no
+              (not (at? st "/")) :ok
+              :else (let [_ (when x (refuse "not expecting size suffix")) _ (tok! st "/") _ (eat! st) q (ident (tk st))]
+                      (when (and (= kind :pn) (not= q "z")) (refuse "expecting 'z' predication"))
+                      (when-not (#{"z" "m"} q) (refuse "expecting 'm' or 'z' predication"))
+                      (tok! st q) (eat! st) :ok)))
+    :no))
+
+(defn- mul!
+  "parseOptionalMulOperand: `mul vl` or `mul #N`."
+  [st]
+  (let [n (tk+ st 1) vl? (= "vl" (ident n))]
+    (if (and (= "mul" (ident (tk st))) (or vl? (lex/punct? n "#")))
+      (do (tok! st "mul") (eat! st)
+          (if vl? (do (tok! st "vl") (eat! st) :ok)
+              (do (eat! st) (let [[v] (expr! st)] (if (= v :sym) (refuse "expected 'vl' or '#<imm>'") (push! st {:k :imm :v v}))))))
+      :no)))
+
+(defn- vg! [st] (when-let [g (#{"vgx2" "vgx4"} (ident (tk st)))] (eat! st) g))
+
+(def ^:dynamic *custom*
+  "The custom parsers by their names in the table (each a function of the statement: :ok, or :no when the operand is not theirs)."
+  {})
+
+(defn- neon-register! [st]
+  (if-let [[n x] (vector! st :neon)]
+    (do (push! st {:k :reg :kind :neon :n n :ew 0 :s (str "v" n)})
+        (when x (tok! st (str "." x)))
+        (index! st) :ok)
+    :no))
+
+(defn- register!
+  "parseRegister: a NEON vector, ZT0 or a scalar register."
+  [st]
+  (cond (= :ok (neon-register! st)) :ok
+        (when-let [f (*custom* "zt")] (= :ok (f st))) :ok
+        :else (gpr! st false nil)))
+
+(defn- custom! [st]
+  (let [i0 @(:i st)]
+    (or (some (fn [p] (when-let [f (*custom* p)] (if (= :ok (f st)) :ok (do (vreset! (:i st) i0) nil)))) (parsers-at (:rows st) (dec (count @(:ops st))))) :no)))
+
+(defn- opt-shift!
+  "The shift or extension that may follow an operand after a comma, an operand of its own."
+  [st]
+  (when (at? st ",")
+    (let [i0 @(:i st)]
+      (eat! st)
+      (if-let [[t a g] (shift-extend! st)] (push! st {:k :ext :type t :amount a :given? g}) (vreset! (:i st) i0))))
+  :ok)
+
+(defn- operand!
+  "parseOperand: :ok, the operand read, or a refusal."
+  [st]
+  (if (= :ok (custom! st))
+    :ok
+    (let [t (tk st)]
+      (cond
+        (nil? t) (refuse "unknown token in expression")
+        (at? st "[") (do (tok! st "[") (eat! st) (operand! st))
+        (at? st "{") (let [f (*custom* "neon-list")]
+                       (if (and f (= :ok (f st))) :ok (do (tok! st "{") (eat! st) (operand! st))))
+        (= :ident (lex/kind t))
+        (if-let [g (vg! st)]
+          (tok! st g)
+          (if (= :ok (register! st))
+            (do (when (at? st ",")
+                  (let [i0 @(:i st) n0 @(:ops st)]
+                    (eat! st)
+                    ;; the operand after the comma by its class's parser first, then a shift
+                    (when-not (= :ok (custom! st))
+                      (vreset! (:ops st) n0)
+                      (if-let [[ty a g] (shift-extend! st)] (push! st {:k :ext :type ty :amount a :given? g}) (vreset! (:i st) i0)))))
+                :ok)
+            (if (= :ok (mul! st)) :ok
+                (let [[v e] (expr! st)] (push! st {:k :imm :v v :e e}) (opt-shift! st)))))
+        (or (at? st "#") (#{:int :float} (lex/kind t)))
+        (let [_ (opt! st "#") neg? (and (at? st "-") (= :float (some-> (tk+ st 1) lex/kind))) _ (when neg? (eat! st)) t (tk st)]
+          (if (and t (= :float (lex/kind t)))
+            (do (when-not (#{"fcmp" "fcmpe" "fcmeq" "fcmge" "fcmgt" "fcmle" "fcmlt" "fcmne"} (:mn st)) (refuse "unexpected floating point literal"))
+                (when (or neg? (not= 0.0 (Double/parseDouble (lex/value t)))) (refuse "expected floating-point constant #0.0"))
+                (eat! st) (tok! st "#0") (tok! st ".0"))
+            (let [[v e] (expr! st)] (push! st {:k :imm :v v :e e}) (opt-shift! st))))
+        ;; an expression that starts with a sign or a parenthesis
+        :else (let [[v e] (try (expr! st) (catch arbace.lang.ExceptionInfo _ (refuse "invalid operand")))] (push! st {:k :imm :v v :e e}) (opt-shift! st))))))
+
+(defn parse-insn
+  "The parsed operands (after the mnemonic) of MN and the form's operands OPS, by the mnemonic's ROWS and the TABLE's names."
+  [table ^String mn ops rows]
+  (binding [lex/*dialect* {:hash :start}]
+    (let [src (a64/insn-text (cons (symbol mn) ops))
+          st {:src src :ts (vec (:toks (lex/lex-statement src 0))) :i (volatile! 1) :ops (volatile! [{:k :tok :s mn}]) :mn mn :rows rows :table table}]
+      (when (tk st)
+        (loop []
+          (operand! st)
+          (when (opt! st "]") (tok! st "]"))
+          (when (opt! st "!") (tok! st "!"))
+          (when (opt! st "}") (tok! st "}"))
+          (when (opt! st ",") (recur))))
+      (when (tk st) (refuse "unexpected token in argument list"))
+      (subvec @(:ops st) 1))))
+
+(defn- sysop
+  "The encoding the table's system operands KIND give the identifier at the place, or nil."
+  [st kind]
+  (when-let [s (ident (tk st))] (some (fn [[n e]] (when (= n s) e)) (get-in st [:table :sysops kind]))))
+
+(defn- fp-imm!
+  "tryParseFPImm<ZERO-TOKENS?>: a floating-point immediate, its value or its imm8 in hexadecimal; +0.0 the tokens `#0` `.0`."
+  [st zero-tokens?]
+  (let [hash? (opt! st "#") neg? (opt! st "-") t (tk st)]
+    (if-not (and t (#{:int :float} (lex/kind t)))
+      (if hash? (refuse "invalid floating point immediate") :no)
+      (let [^String text (subs (:src st) (lex/start t) (lex/end t))]
+        (if (and (= :int (lex/kind t)) (str/starts-with? text "0x"))
+          (let [v (lex/value t)]
+            (when (or neg? (> v 255)) (refuse "encoded floating point value out of range"))
+            (push! st {:k :fp :v (fp-value v) :exact? true}))
+          (let [x (try (BigDecimal. text) (catch NumberFormatException _ (refuse "invalid floating point representation")))
+                d (.doubleValue ^BigDecimal x) exact? (zero? (.compareTo ^BigDecimal x (BigDecimal. d)))
+                d (if neg? (- d) d)]
+            (if (and zero-tokens? (not neg?) (zero? d))
+              (do (tok! st "#0") (tok! st ".0"))
+              (push! st {:k :fp :v (if (and neg? (zero? d)) -0.0 d) :exact? exact?}))))
+        (eat! st) :ok))))
+
+(defn- imm-range!
+  "tryParseImmRange: `FIRST:LAST`."
+  [st]
+  (if-not (and (int-tok? (tk st)) (lex/punct? (tk+ st 1) ":") (int-tok? (tk+ st 2)))
+    :no
+    (let [a (lex/value (tk st)) b (lex/value (tk+ st 2))] (eat! st) (eat! st) (eat! st) (push! st {:k :range :first a :last b}))))
+
+(defn- imm-shift!
+  "tryParseImmWithOptionalShift: an immediate, its `lsl #N` or its vector group."
+  [st]
+  (if-not (or (opt! st "#") (int-tok? (tk st)))
+    :no
+    (if (and (int-tok? (tk st)) (lex/punct? (tk+ st 1) ":"))
+      (imm-range! st)
+      (let [[v] (expr! st)]
+        (if-not (opt! st ",")
+          (push! st {:k :imm :v v})
+          (if-let [g (vg! st)]
+            (do (push! st {:k :imm :v v}) (tok! st g))
+            (let [_ (when-not (= "lsl" (ident (tk st))) (refuse "only 'lsl #+N' valid after immediate"))
+                  _ (eat! st) _ (opt! st "#")
+                  _ (when-not (int-tok? (tk st)) (refuse "only 'lsl #+N' valid after immediate"))
+                  n (lex/value (tk st))]
+              (eat! st)
+              (push! st (if (zero? n) {:k :imm :v v} {:k :shimm :v v :shift n})))))))))
+
+(defn- pattern!
+  "tryParseSVEPattern: a predicate pattern's name, or `#N`."
+  [st]
+  (if (opt! st "#")
+    (let [[v] (expr! st)] (when (= v :sym) (refuse "invalid operand for instruction")) (push! st {:k :imm :v v}))
+    (if-let [e (sysop st :svepredpat)] (do (eat! st) (push! st {:k :imm :v e})) :no)))
+
+(defn- vec-len!
+  "tryParseSVEVecLenSpecifier: `vlx2` or `vlx4`."
+  [st]
+  (if-let [e (sysop st :sveveclen)] (do (eat! st) (push! st {:k :imm :v e})) :no))
+
+(defn- prefetch!
+  "tryParsePrefetch<true>: a prefetch operation's name, or a number of 0 to 15."
+  [st]
+  (if (or (opt! st "#") (int-tok? (tk st)))
+    (let [[v] (expr! st)]
+      (when (= v :sym) (refuse "immediate value expected for prefetch operand"))
+      (when-not (or (<= 0 v 15) (contains? *mutant* :range)) (refuse "prefetch operand out of range, [0,15] expected"))
+      (push! st {:k :prefetch :v v}))
+    (if-let [e (sysop st :sveprfm)] (do (eat! st) (push! st {:k :prefetch :v e})) (refuse "prefetch hint expected"))))
+
+(defn- vector-list!
+  "tryParseVectorList<KIND>: `{A, B, ...}` or `{A - B}` of KIND's registers, :no when the first is none; MATCH? as ExpectMatch, a first
+  that is no register an error."
+  [st kind match?]
+  (if-not (opt! st "{")
+    :no
+    (let [n (long (second (reg-kinds kind)))
+          reg! (fn [must?]
+                 (let [s (ident (tk st))]
+                   (or (vector! st kind)
+                       (if (or (nil? s) (and must? (not= s "zt0") (not (str/starts-with? s "za")))) (refuse "vector register expected") :no))))
+          a (reg! match?)]
+      (if (= a :no)
+        :no
+        (let [[r0 k] a
+              next! (fn [] (let [b (reg! true)] (when (= b :no) (refuse "invalid operand for instruction")) (when (not= k (second b)) (refuse "mismatched register size suffix")) (long (first b))))
+              [cnt stride] (if (opt! st "-")
+                             (let [space (- (long (next!)) (long r0)) space (if (pos? space) space (+ n space))]
+                               (when (or (zero? space) (> space 3)) (refuse "invalid number of vectors"))
+                               [(inc space) 1])
+                             (loop [prev (long r0) cnt 1 stride nil]
+                               (if (opt! st ",")
+                                 (let [r (long (next!)) stride (long (or stride (if (< prev r) (- r prev) (- n (- prev r)))))]
+                                   (when (or (zero? stride) (not= r (rem (+ prev stride) n))) (refuse "registers must have the same sequential stride"))
+                                   (recur r (inc cnt) stride))
+                                 [cnt (or stride 1)])))]
+          (when-not (opt! st "}") (refuse "'}' expected"))
+          (when (> (long cnt) 4) (refuse "invalid number of vectors"))
+          (let [[ne ew] (if (= kind :neon) (neon-kinds (or k "")) [0 (widths k)])]
+            (push! st {:k :list :kind kind :n r0 :count cnt :stride stride :nelts ne :ew ew}))
+          (index! st)
+          :ok)))))
+
+(def ^:private tiles {"b" 1 "h" 2 "s" 4 "d" 8 "q" 16})
+
+(defn- tile-name
+  "[NUMBER KIND SUFFIX] of a tile or a slice's name (`za0h.s`), KIND :tile, :row or :col, or nil."
+  [s]
+  (when-let [[_ n d w] (and s (re-matches #"za([0-9]|1[0-5])([hv])?\.([bhsdq])" s))]
+    (let [n (Long/parseLong n)] (when (< n (long (tiles w))) [n ({nil :tile "h" :row "v" :col} d) w]))))
+
+(defn- matrix!
+  "tryParseMatrixRegister: `za`, `za.s`, a tile or a tile's slice, and the operand of the bracket after it."
+  [st]
+  (let [s (ident (tk st))
+        m (cond (nil? s) nil
+                (or (= s "za") (str/starts-with? s "za."))
+                (let [k (when (> (count s) 3) (subs s 3))]
+                  (when (and (not= s "za") (or (nil? k) (not (contains? widths k)))) (refuse "Expected the register to be followed by element width suffix"))
+                  {:k :matrix :kind :array :n 0 :ew (widths k)})
+                :else (when-let [[n kind w] (tile-name s)] {:k :matrix :kind kind :n n :ew (widths w)}))]
+    (if-not m
+      :no
+      (do (eat! st) (push! st m) (when (at? st "[") (operand! st)) :ok))))
+
+(defn- tile-list!
+  "tryParseMatrixTileList: `{}`, `{za}` or tiles of one size, as the mask of ZA's eight .d tiles."
+  [st]
+  (if-not (opt! st "{")
+    :no
+    (let [list! (fn [m] (push! st {:k :tiles :v m}))
+          tile! (fn [] (let [[n kind w] (tile-name (ident (tk st)))] (when (and (= kind :tile) (not= w "q")) (eat! st) [n w])))
+          mask (fn [[n w]] (reduce bit-or 0 (for [i (range 8) :when (= (long n) (rem (long i) (long (tiles w))))] (bit-shift-left 1 (long i)))))]
+      (cond (opt! st "}") (list! 0)
+            (= "za" (ident (tk st))) (do (eat! st) (when-not (opt! st "}") (refuse "'}' expected")) (list! 255))
+            :else
+            (if-let [a (tile!)]
+              (loop [m (long (mask a))]
+                (if (opt! st ",")
+                  (let [b (or (tile!) (refuse "invalid operand for instruction"))]
+                    (when (not= (second a) (second b)) (refuse "mismatched register size suffix"))
+                    (recur (bit-or m (long (mask b)))))
+                  (do (when-not (opt! st "}") (refuse "'}' expected")) (list! m))))
+              :no)))))
+
+(defn- zt!
+  "tryParseZTOperand: `zt0`, and its index `[N]` or `[N, mul vl]`."
+  [st]
+  (if-not (= "zt0" (ident (tk st)))
+    :no
+    (do (eat! st)
+        (push! st {:k :reg :kind :zt :s "zt0" :n 0 :ew 0})
+        (when (opt! st "[")
+          (tok! st "[")
+          (let [[v] (expr! st)] (when (= v :sym) (refuse "immediate value expected for vector index")) (push! st {:k :imm :v v}))
+          (when (opt! st ",") (mul! st))
+          (when-not (opt! st "]") (refuse "']' expected"))
+          (tok! st "]"))
+        :ok)))
+
+(def custom-parsers
+  {"neon-list" (fn [st] (let [i0 @(:i st) r (vector-list! st :neon true)] (when (= r :no) (vreset! (:i st) i0)) r))
+   "zt" zt!
+   "tryParseVectorList<RegKind::SVEDataVector>" (fn [st] (vector-list! st :z false))
+   "tryParseVectorList<RegKind::SVEPredicateVector>" (fn [st] (vector-list! st :p false))
+   "tryParseSVEDataVector<true, true>" (fn [st] (data-vector! st true true))
+   "tryParseGPROperand<true>" (fn [st] (gpr! st true nil))
+   "tryParseGPROperand<false, RegConstraintEqualityTy::EqualsSuperReg>" (fn [st] (gpr! st false :super))
+   "tryParseMatrixRegister" matrix!
+   "tryParseMatrixTileList" tile-list!
+   "tryParseFPImm<true>" (fn [st] (fp-imm! st true))
+   "tryParseFPImm<false>" (fn [st] (fp-imm! st false))
+   "tryParseImmWithOptionalShift" imm-shift!
+   "tryParseImmRange" imm-range!
+   "tryParseSVEPattern" pattern!
+   "tryParseSVEVecLenSpecifier" vec-len!
+   "tryParsePrefetch<true>" prefetch!
+   "tryParseSVEDataVector<false, true>" (fn [st] (data-vector! st false true))
+   "tryParseSVEDataVector<false, false>" (fn [st] (data-vector! st false false))
+   "tryParseSVEPredicateVector<RegKind::SVEPredicateVector>" (fn [st] (predicate! st :p))
+   "tryParseSVEPredicateVector<RegKind::SVEPredicateAsCounter>" (fn [st] (predicate! st :pn))
+   "tryParseSVEPredicateOrPredicateAsCounterVector" (fn [st] (if (= :ok (predicate! st :pn)) :ok (predicate! st :p)))})
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the classes: each test answers [VALUE], :near (the class's diagnostic) or nil (none)
+
+(def ^:private set-numbers
+  "The register classes that hold registers by a rule of their number: the first of a list, a register named by its place."
+  {"ZPRMul2" even? "ZPRMul4" #(zero? (rem (long %) 4)) "ZPRMul2_Lo" #(and (even? %) (< (long %) 16)) "ZPRMul2_Hi" #(and (even? %) (>= (long %) 16))
+   "ZPR_3b" #(< (long %) 8) "ZPR_4b" #(< (long %) 16) "PPRMul2" even? "PPR_3b" #(< (long %) 8) "PNR_p8to15" #(>= (long %) 8)
+   "ZPR_K" #(or (<= 20 (long %) 23) (>= (long %) 28)) "ZPR" (constantly true) "PPR" (constantly true) "PNR" (constantly true) "PPRorPNR" (constantly true)})
+
+(defn- in-set? [rc n] (or (contains? *mutant* :class) (boolean ((or (set-numbers rc) (constantly false)) n))))
+(defn- width? [op w] (or (contains? *mutant* :width) (= (long (:ew op)) (long w))))
+
+(defn- scalar-test
+  "A register class's test (no predicate): a member of it, else near."
+  [{:keys [regclasses regs]} rc]
+  (let [members (if (= rc "ZTR") {"zt0" 0} (into {} (for [r (regclasses rc) :let [[asm enc] (regs r)] :when asm] [(str/lower-case asm) enc])))]
+    (fn [op] (if-let [e (and (= :reg (:k op)) (#{:scalar :zt} (:kind op)) (members (:s op)))] [e] :near))))
+
+(defn- in-range? [v lo hi] (or (<= (long lo) (long v) (long hi)) (contains? *mutant* :range)))
+
+(defn- constant
+  "The value of an operand that is an integer constant, or nil."
+  [op]
+  (when (and (= :imm (:k op)) (integer? (:v op))) (:v op)))
+
+(defn- of-constant
+  "The test of a constant by F, a function of its value giving the encoded one or nil; MISS what another operand gives."
+  [miss f]
+  (fn [op] (if-let [v (constant op)] (if-let [e (f v)] [e] :near) miss)))
+
+(defn- scaled
+  "A constant of BITS bits, signed or not, times SCALE."
+  [bits scale signed?]
+  (let [h (bit-shift-left 1 (if signed? (dec (long bits)) (long bits))) lo (if signed? (- h) 0)]
+    (fn [v] (when (and (zero? (rem v (long scale))) (in-range? (quot v (long scale)) lo (dec h))) (quot v (long scale))))))
+
+(defn- shifted-value
+  "getShiftedVal<8>: [VALUE SHIFT] of an immediate, one shifted by 8, or a multiple of 256 as its shifted one."
+  [op]
+  (cond (and (= :shimm (:k op)) (= 8 (:shift op)) (integer? (:v op))) [(:v op) 8]
+        (constant op) (let [v (long (:v op))] (if (and (not (zero? v)) (zero? (bit-and v 255))) [(bit-shift-right v 8) 8] [v 0]))))
+
+(defn- cpy-value?
+  "isSVECpyImm: a signed 8-bit value or a multiple of 256 of 16 bits, read as an element of BITS bits; the bits above the element all
+  zeros or all ones."
+  [^long bits ^long v]
+  (let [n (- 64 bits) elt (bit-shift-right (bit-shift-left v n) n) above (if (= bits 64) 0 (bit-shift-right v bits))]
+    (and (<= -1 above 0)
+         (cond (pos? (bit-and v 0xff)) (= elt (long (unchecked-byte v)))
+               (pos? (bit-and v 0xff00)) (= elt (long (unchecked-short v)))
+               :else (zero? v)))))
+
+(defn- addsub-value? [^long bits ^long v]
+  (or (<= 0 v 255) (and (not= bits 8) (<= 0 v 65535) (zero? (bit-and v 255)))))
+
+(defn- shifted-test
+  "isSVECpyImm and isSVEAddSubImm: an 8-bit immediate and its optional shift by 8, as imm8 and the shift's bit above."
+  [bits ok?]
+  (fn [op]
+    (when (or (= :shimm (:k op)) (constant op))
+      (if-let [[v s] (shifted-value op)]
+        (if (or (contains? *mutant* :range) (and (not (and (= bits 8) (pos? (long s)))) (ok? bits (bit-shift-left (long v) (long s)))))
+          [(bit-or (bit-and (long v) 255) (if (= s 8) 256 0))]
+          :near)
+        :near))))
+
+(defn- int-bits [t] (Long/parseLong (re-find #"\d+" t)))
+
+(defn- logical-value
+  "The N:immr:imms of a logical immediate of BITS bits, inverted when NOT?, or nil."
+  [bits not? v]
+  (let [bits (long bits) mask (if (= bits 64) -1 (dec (bit-shift-left 1 bits)))]
+    (when (enc/bitmask v bits)
+      (let [[n r s] (enc/bitmask (if not? (bit-and (bit-not (long v)) mask) v) bits)]
+        (bit-or (bit-shift-left (long n) 12) (bit-shift-left (long r) 6) (long s))))))
+
+(def ^:private exact-values {"zero" 0.0 "half" 0.5 "one" 1.0 "two" 2.0})
+
+(defn- list-of?
+  "isTypedVectorList: a list of N registers of the kind K (as the table names it), its elements NE of EW bits, STRIDE apart."
+  [op k n ne ew stride]
+  (and (= :list (:k op))
+       (or (contains? *mutant* :kind)
+           (and (= (:kind op) ({"SVEDataVector" :z "SVEPredicateVector" :p "NeonVector" :neon} k)) (= (:count op) n) (= (:stride op) stride)))
+       (= (:nelts op) ne) (width? op ew)))
+
+(def ^:private preds
+  "The predicates by name: a function of the table and the template arguments giving the test."
+  {"isImmInRange" (fn [_ [lo hi]] (of-constant :near (fn [v] (when (in-range? v lo hi) v))))
+   "isVectorIndex" (fn [_ [lo hi]] (fn [op] (when (= :index (:k op)) (if (in-range? (:v op) lo hi) [(:v op)] :near))))
+   "isSImm" (fn [_ [n]] (of-constant :near (scaled n 1 true)))
+   "isSImmScaled" (fn [_ [n k]] (of-constant nil (scaled n k true)))
+   "isUImmScaled" (fn [_ [n k off range?]]
+                    (let [f (scaled n k false)]
+                      (if range?
+                        (fn [op] (when (and (= :range (:k op)) (= (:last op) (+ (long (:first op)) (long off)))) (if-let [v (f (:first op))] [v] :near)))
+                        (of-constant nil f))))
+   "isSVEPattern" (fn [_ _] (of-constant nil (fn [v] (when (in-range? v 0 31) v))))
+   "isSVEVecLenSpecifier" (fn [_ _] (of-constant nil (fn [v] (when (in-range? v 0 1) v))))
+   "isPrefetch" (fn [_ _] (fn [op] (if (= :prefetch (:k op)) [(:v op)] :near)))
+   "isComplexRotation" (fn [_ [angle r]]
+                         (of-constant nil (fn [v] (when (and (in-range? v 0 270) (= (mod v (long angle)) (long r))) (quot (- v (long r)) (long angle))))))
+   "isSVECpyImm" (fn [_ [t]] (shifted-test (int-bits t) cpy-value?))
+   "isSVEAddSubImm" (fn [_ [t]] (shifted-test (int-bits t) addsub-value?))
+   "isLogicalImm" (fn [{c :class} [t]] (let [not? (str/includes? (str (:render c)) "Not")] (of-constant :near (fn [v] (logical-value (int-bits t) not? v)))))
+   ;; one that MOV's shifted immediate cannot hold
+   "isSVEPreferredLogicalImm" (fn [_ [t]] (let [b (int-bits t) cpy (shifted-test b cpy-value?)]
+                                            (fn [op] (let [v (constant op) e (when v (logical-value b false v))] (when (and e (not (vector? (cpy op)))) [e])))))
+   "isExactFPImm" (fn [_ [a b]]
+                    (fn [op] (when (= :fp (:k op))
+                               (let [is? (fn [x] (and (:exact? op) (= (Double/doubleToRawLongBits (:v op)) (Double/doubleToRawLongBits (exact-values x)))))]
+                                 (cond (is? a) [0] (is? b) [1] :else :near)))))
+   "isFPImm" (fn [_ _] (fn [op] (if-let [e (when (= :fp (:k op)) (enc/fp-imm8 (:v op)))] [e] :near)))
+   "isSVEDataVectorRegOfWidth"
+   (fn [_ [w rc]] (fn [op] (when (and (= :reg (:k op)) (= :z (:kind op))) (if (and (in-set? rc (:n op)) (width? op w)) [(:n op)] :near))))
+   "isSVEPredicateVectorRegOfWidth"
+   (fn [_ [w rc]] (fn [op] (when (and (= :reg (:k op)) (= :p (:kind op))) (if (and (in-set? rc (:n op)) (width? op w)) [(:n op)] :near))))
+   "isSVEPredicateAsCounterRegOfWidth"
+   (fn [_ [w rc]] (fn [op] (when (and (= :reg (:k op)) (= :pn (:kind op))) (if (and (in-set? rc (:n op)) (width? op w)) [(:n op)] :near))))
+   "isSVEPredicateOrPredicateAsCounterRegOfWidth"
+   (fn [_ [w _]] (fn [op] (when (and (= :reg (:k op)) (#{:p :pn} (:kind op))) (if (width? op w) [(:n op)] :near))))
+   "isSVEDataVectorRegWithShiftExtend"
+   (fn [_ [w rc ext width same?]]
+     (let [amount (Long/numberOfTrailingZeros (quot (long width) 8)) ext (str/lower-case ext) xtw? (contains? #{"uxtw" "sxtw"} ext)]
+       (fn [op] (when (and (= :reg (:k op)) (= :z (:kind op)) (in-set? rc (:n op)) (width? op w))
+                  (let [[t a given?] (:ext op) shift? (or (= a amount) (contains? *mutant* :range))]
+                    (cond (and (not shift?) xtw? (not same?) given? (= width 8)) nil
+                          (and shift? (= t ext)) [(:n op)]
+                          :else :near))))))
+   "isGPR64WithShiftExtend"
+   (fn [t [rc width]]
+     (let [reg (scalar-test t rc) amount (Long/numberOfTrailingZeros (quot (long width) 8))]
+       (fn [op] (when (and (= :reg (:k op)) (= :scalar (:kind op)))
+                  (let [r (reg op) [t a] (:ext op)] (if (and (vector? r) (= t "lsl") (or (= a amount) (contains? *mutant* :range))) r :near))))))
+   "isGPR64as32" (fn [t _] (let [reg (scalar-test t "GPR32")] (fn [op] (if (= :scalar (:kind op)) (reg op) :near))))
+   "isFPRasZPR" (fn [t [rc]] (let [reg (scalar-test t rc)] (fn [op] (if (= :scalar (:kind op)) (reg op) :near))))
+   "isTypedVectorList" (fn [_ [k n ne ew]] (fn [op] (if (list-of? op k n ne ew 1) [(:n op)] :near)))
+   "isTypedVectorListInRegClass" (fn [_ [k n ne ew rc]] (fn [op] (when (list-of? op k n ne ew 1) (if (in-set? rc (:n op)) [(:n op)] :near))))
+   "isTypedVectorListStrided" (fn [_ [k n stride ew]]
+                                (fn [op] (when (and (list-of? op k n 0 ew stride) (or (< (rem (long (:n op)) 16) (long stride)) (contains? *mutant* :class))) [(:n op)])))
+   "isMatrixRegOperand"
+   (fn [_ [k ew _]]
+     (let [k ({"Array" :array "Tile" :tile "Row" :row "Col" :col} k)]
+       (fn [op] (when (= :matrix (:k op)) (if (and (or (= k (:kind op)) (contains? *mutant* :kind)) (width? op ew)) [(:n op)] :near)))))
+   "isMatrixTileList" (fn [_ _] (fn [op] (if (= :tiles (:k op)) [(:v op)] :near)))
+   "isNeonVectorReg" (fn [_ _] (fn [op] (if (and (= :reg (:k op)) (= :neon (:kind op))) [(:n op)] :near)))})
+
+(defn- class-args
+  "[NAME ARGS] of a predicate as the table writes it: `isX<8, AArch64::ZPRRegClassID>`, a register class by its name, a number read."
+  [^String pred]
+  (let [[_ nm args] (re-matches #"(?s)(\w+)(?:<(.*)>)?" (str/replace pred #"/\*.*?\*/" ""))]
+    [nm (when args (mapv (fn [^String a] (let [a (str/trim a)] (cond (re-matches #"-?\d+" a) (Long/parseLong a)
+                                                                    (#{"true" "false"} a) (= a "true")
+                                                                    (str/ends-with? a "RegClassID") (second (re-matches #"(?:AArch64::)?(\w+)RegClassID" a))
+                                                                    :else (last (str/split a #"::")))))
+                         (str/split args #",")))]))
+
+(defn- class-test
+  "The test of a class of `class-of`, or nil when its predicate is not written here (no operand is one)."
+  [table c]
+  (if-not (:user? c)
+    (scalar-test table (:rc c))
+    (let [[nm args] (class-args (:pred c))] (when-let [f (preds nm)] (f (assoc table :class c) args)))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the operands' encoders
+
+(defn encoder
+  "An operand's EncoderMethod as a function of the value its class's test gives, or nil when it is none of SVE's or SME's."
+  [^String em]
+  (if-let [[_ m lo] (re-matches #"EncodeRegMul_MinMax<(\d+), *(\d+), *\d+>" em)]
+    (let [m (Long/parseLong m) lo (Long/parseLong lo)] (fn [v] (quot (- (long v) lo) m)))
+    (case em
+      "getSVEIncDecImm" (fn [v] (dec (long v)))
+      "encodeMatrixIndexGPR32<AArch64::W8>" (fn [v] (- (long v) 8))
+      "encodeMatrixIndexGPR32<AArch64::W12>" (fn [v] (- (long v) 12))
+      ;; a list of two 8 apart from z0-z7 or z16-z23, of four 4 apart from z0-z3 or z16-z19
+      "EncodeZPR2StridedRegisterClass" (fn [v] (bit-or (bit-shift-right (bit-and (long v) 16) 1) (bit-and (long v) 7)))
+      "EncodeZPR4StridedRegisterClass" (fn [v] (bit-or (bit-shift-right (bit-and (long v) 16) 2) (bit-and (long v) 3)))
+      "EncodePNR_p8to15" (fn [v] (- (long v) 8))
+      ;; z20-z23 as 0-3, z28-z31 as 4-7
+      "EncodeZK" (fn [v] (bit-or (bit-and (long v) 3) (if (>= (long v) 28) 4 0)))
+      nil)))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the matcher
+
+(defn- test-formal [[k c] tst op]
+  (if (= k :tok)
+    (cond (= :tok (:k op)) (when (= c (:s op)) [nil])
+          ;; validateTargetOperandClass: a fixed immediate the text spells
+          (= :imm (:k op)) (when (= c (str "#" (:v op))) [nil]))
+    (when tst (tst op))))
+
+(defn- match-row
+  "[:match {NAME VALUE} {NAME [OPERAND ...]}], or [:fail PLACE MESSAGE] at the first operand that does not match, MESSAGE nil for the generic
+  one."
+  [{:keys [row names tests]} ops]
+  (let [n (count row)]
+    (loop [i 0 vals {} at {}]
+      (cond (= i n) (if (> (count ops) n) [:fail n nil] [:match vals at])
+            (>= i (count ops)) [:fail i nil]
+            :else (let [f (nth row i) op (nth ops i) r (test-formal f (nth tests i) op) nm (nth names i)]
+                    (if (vector? r)
+                      (recur (inc i) (if nm (assoc vals nm (first r)) vals) (if nm (update at nm (fnil conj []) op) at))
+                      [:fail i (when (= r :near) (:diag (second f)))]))))))
+
+(defn- same-reg? [a b]
+  (or (contains? *mutant* :tied)
+      (if (= :list (:k a))
+        (= [(:n a) (:count a) (:stride a)] [(:n b) (:count b) (:stride b)])
+        (and (= (:k a) (:k b)) (if (or (:eq a) (:eq b)) (= (subs (str (:s a)) 1) (subs (str (:s b)) 1)) (= [(:kind a) (:n a) (:s a)] [(:kind b) (:n b) (:s b)]))))))
+
+(defn- check-ties
+  "checkAsmTiedOperandConstraints: the operands the row ties, and one named twice, are the same."
+  [mt at]
+  (doseq [[a b] (concat (for [[_ xs] at x (rest xs)] [(first xs) x]) (for [[x y] (:ties mt) :when (and (at x) (at y))] [(first (at y)) (first (at x))]))]
+    (when-not (same-reg? a b)
+      (refuse (cond (= :list (:k b)) "operand must match destination register list"
+                    (or (:eq a) (:eq b)) "operand must be 32-bit form of destination register"
+                    :else "operand must match destination register")))))
+
+(defn- check-za-offset
+  "validateInstruction's rule of LDR and STR of ZA's vectors: the slice's offset and the address's are one number."
+  [mt vals]
+  (when (and (#{"LDR_ZA" "STR_ZA"} (:insn mt)) (vals "offset") (not= (vals "imm4") (vals "offset")) (not (contains? *mutant* :tied)))
+    (refuse "unpredictable instruction, immediate and offset mismatch.")))
+
+(defn match-insn
+  "The instruction MN with operands OPS among the mnemonic's ROWS (compile-rows): (TAKE ROW VALUES) of the first row that takes every
+  operand and whose features HOLD? (a predicate of the row); else refused as MatchInstructionImpl and showMatchError refuse it: the
+  features missing (MISSING, a function of the rows that took the operands), or the last diagnostic at the furthest operand."
+  [table ^String mn ops rows hold? missing take]
+  (let [parsed (binding [*custom* custom-parsers] (parse-insn table mn ops rows))]
+    (loop [rs rows at nil msg nil feat []]
+      (if-let [r (first rs)]
+        (let [[res x y] (match-row r parsed)]
+          (cond (and (= res :match) (hold? r)) (do (check-ties r y) (check-za-offset r x) (take r x))
+                (= res :match) (recur (rest rs) at msg (conj feat r))
+                (>= (long x) (count parsed)) (recur (rest rs) x msg feat)
+                (or (nil? at) (>= (long x) (long at))) (recur (rest rs) x (if (and (hold? r) (or (not= x at) y)) y msg) feat)
+                :else (recur (rest rs) at msg feat)))
+        (cond (seq feat) (missing feat)
+              (>= (long (or at 0)) (count parsed)) (refuse "too few operands for instruction")
+              msg (refuse msg)
+              :else (refuse "invalid operand for instruction"))))))

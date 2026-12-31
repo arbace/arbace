@@ -22,3 +22,15 @@
 	.byte 9
 	.balign 8
 	nop
+	.section .late,"ax",@progbits
+	.subsection 2
+	nop
+	.long 2
+	.previous
+	.byte 3
+	.balign 4
+	nop
+	.section .bare,"ax",@progbits
+	.subsection 1
+	nop
+	.long 5

@@ -125,6 +125,7 @@ jsi_page_check() {
       *) printf '%s\t%s\truns/%s\t%s\t%s\n' "$id" "$subj" "$subj" "$mode" "$arg" >> "$work/plan.tsv" ;;
     esac
   done < "$controls"
+  controls_listed "jsi page" "$controls" || return 1
   cd "$root"
   if [ -n "$essential" ]; then
     arbace_tool -m arbace.js.page check "$work" test/js/page-results.edn test/js/divergences-page.edn "$controls" essential || return 1

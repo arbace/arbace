@@ -9,13 +9,17 @@
 #                                               objects alone, everywhere else they are off; and `--peep LIST`, the last look at the instructions, all its rules (copies constants widths addresses pairs
 #                                               jumps exits lives rounds; `--peep none`: none; i386's part has none of them). Off: the register allocator (`--regs`), `--place`, `--place-always` (static functions that C says are always_inline stand in their callers, whatever their size, and no others), `--known-calls` (a call of a static function that does nothing and returns a constant is that constant, its arguments' effects kept; a parameter to which each call of a static function that only calls reach hands the same constant has it), `--small-frames`. The look merges, drops and moves no access to memory
 #                                               outside the frame's slots, a volatile's or not: asked of every function, or the unit is refused. NATIVE_OBJ_TOUCHES=1 prints the numbers.
+#                                               LIST `-`: the lines are read as they come and each unit is begun as soon as a thread is free, its line printed when its object is there: one warm
+#                                               process for whoever has units one after another (its start, half a minute, once).
+#   bin/core-kernel native-obj-order            that a unit's object is the same whatever the process built before it: units of three machines in one order, in the other one, twice over by four
+#                                               threads that are handed them, each cmp'd; with --mutant leftover, by which one unit's names go on where the last one's ended, they must differ.
 #   bin/core-kernel native-obj-judge [ID...]    the oracle tier's judge: each fixture test/core/native-obj/ID.c beside its other side
 #                                               ID.main.c, compiled by gcc at its pin: the program of gcc's object and that of ours print the
 #                                               same with status 0, both objects define the same global symbols, ours holds no SSE or x87
 #                                               instruction and no access below RSP, and the host's as makes the same sections, bytes,
 #                                               symbols and relocations of its text. In a fixture's comment: `nobj-regs: MODE`, judged with --regs MODE too; `nobj-mutant: NAME`, built with --mutant
 #                                               NAME the judge must refuse it; `nobj-section: NAME FLAGS`, `nobj-section-amd64` on x86-64 alone; `nobj-no-undef: NAME`; `nobj-hidden: NAME`, undefined and hidden; `nobj-absent: WORD`, in no symbol's name; `nobj-symbol: NAME`, one of its symbols; `nobj-bytes: NAME N`, a function of at most N bytes on x86-64, `nobj-bytes-arm64` on AArch64; `nobj-no-line: REGEX`, `nobj-no-line-arm64`: in no line of its text; `nobj-no-call: SECTION SECTION2`, no code of the first calls into the second; `nobj-with: OPTIONS`, this command's for the unit; `nobj-whole: same`, the object of the text read whole (--whole-text) is the same file; `nobj-opts: OPTIONS`, both compilers'; `nobj-ours: OPTIONS`, ours alone (clang does not know them); `nobj-fn-align: N`, each function of ours at a multiple of N in a section aligned to it.
-#                                               refused-ID.c: `nobj-refused: WORDS`, refused by a reason with those words; a planted fault of its own gives it an object.
+#                                               refused-ID.c: `nobj-refused: WORDS`, refused by a reason with those words; a planted fault of its own gives it an object; `nobj-without: OPTION`, one of the judge's own options it is built without.
 #   bin/core-kernel native-obj-judge --plain [ID...]   without the planted faults, said in the last line: all fixtures in one process
 #   bin/core-kernel native-obj-judge [--plain|--c2r] --regs MODE [ID...]   the same with the register allocator (off without it)
 #   bin/core-kernel native-obj-judge --c2r [ID...]   the same judge over c2r-objects' fixtures (test/core/kernel/object-ID.c) as they are,
@@ -30,19 +34,49 @@
 # NOBJ_OPTS="OPTIONS": the C compiler's options for both sides of every fixture on x86-64, behind its own (-fasynchronous-unwind-tables: every fixture's ways out looked at too).
 # Each run of the judge writes a directory of its own, $work/native-obj/TIME.PID, and deletes none.
 
+# KERNEL_EXE=compiled|PATH: by the kernel's tools compiled ahead of time (bin/lib/core/kernel-exe), else stage 0
 native_obj() {
+  . "$root/bin/lib/core/kernel-exe"
   . "$root/bin/lib/repr-c/sysroot.bash"; c_sysroot || return 1
   export root REPR_ASM_TABLE=${REPR_ASM_TABLE:-$root/asm/amd64/table.edn}
-  (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-3GiB} arbace_tool -m arbace.kernel.native.obj build "$@") 2>&1 |
+  (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-3GiB} kernel_exe_tool -m arbace.kernel.native.obj build "$@") 2>&1 |
     { grep --line-buffered -v '^Reflection warning\|recur arg\|^Auto-boxing\|: no digest' || true; }
   return "${PIPESTATUS[0]}"
 }
 
 run_native_obj() {
   local l=${1:-} o=${2:-}
-  [ -f "$l" ] && [ -n "$o" ] || { echo "core-kernel native-obj: LIST OUT [--frame-max N] [--skip-rax-setup] [--passes LIST] [--peep LIST] [--regs off|block|loop|body] [--threads N] [--whole-text] [--place|--place-always] [--known-calls] [--small-frames] [--absent NAME,...] [--mutant NAME]" >&2; return 2; }
+  { [ -f "$l" ] || [ "$l" = - ]; } && [ -n "$o" ] || { echo "core-kernel native-obj: LIST|- OUT [--frame-max N] [--skip-rax-setup] [--passes LIST] [--peep LIST] [--regs off|block|loop|body] [--threads N] [--whole-text] [--place|--place-always] [--known-calls] [--small-frames] [--absent NAME,...] [--mutant NAME]" >&2; return 2; }
   shift 2; mkdir -p "$o"
-  native_obj "$(cd "$(dirname "$l")" && pwd)/$(basename "$l")" "$(cd "$o" && pwd)" "$@"
+  [ "$l" = - ] || l=$(cd "$(dirname "$l")" && pwd)/$(basename "$l")
+  native_obj "$l" "$(cd "$o" && pwd)" "$@"
+}
+
+# order_verdict NAME A B SUFFIXES: whether the directories A and B hold the same files by those SUFFIXES, at least two of them; a line about each that differs
+order_verdict() {
+  local a=$2 b=$3 f n=0 x=0
+  while read -r f; do n=$((n + 1)); cmp -s "$a/$f" "$b/$f" || { x=$((x + 1)); echo "      differs: $f"; }; done < <(cd "$a" && find . -type f | grep -E "$4" | sed 's|^\./||' | LC_ALL=C sort)
+  [ "$(cd "$a" && find . -type f | grep -cE "$4")" = "$(cd "$b" && find . -type f | grep -cE "$4")" ] || { echo "   $1: not as many files"; return 2; }
+  echo "   $1: $n files, $x differ"; [ $n -gt 1 ] && [ $x = 0 ]
+}
+
+run_native_obj_order() {
+  local d=$root/test/core/native-obj o=$work/native-obj-order/$(date -u +%m%dT%H%M%S).$$ base='-std=gnu11 -funsigned-char -ffreestanding' i rc=0 st; mkdir -p "$o"
+  for i in answers glazes scopes places-of tailor; do printf '%s\t%s\t%s\t--regs body --known-calls\n' "$i" "$d/$i.c" "$base $(nobj_words opts "$d/$i.c") $(nobj_words ours "$d/$i.c")"; done > "$o/list"
+  for i in data further; do printf 'i386-%s\t%s\t%s\n' "$i" "$d/i386/$i.c" "-std=gnu11 -ffreestanding $(nobj_words opts-i386 "$d/i386/$i.c")"; done >> "$o/list"
+  for i in weir lives; do printf 'arm64-%s\t%s\t%s\n' "$i" "$d/$i.c" "--target=aarch64-linux-gnu -std=gnu11 -mgeneral-regs-only -ffreestanding $(nobj_words opts-arm64 "$d/$i.c")"; done >> "$o/list"
+  tac "$o/list" > "$o/back"
+  native_obj "$o/list" "$o/a" > "$o/a.log" || rc=1; native_obj "$o/back" "$o/b" > "$o/b.log" || rc=1
+  # (handed: each unit twice, the second time under a directory's name)
+  { cat "$o/list"; sed 's|^|again/|' "$o/back"; } | native_obj - "$o/c" --threads 4 > "$o/c.log" || rc=1
+  [ $rc = 0 ] || { grep -hP '\t(refused|error)\t' "$o"/?.log | cut -c1-300; tail -3 "$o/c.log" | cut -c1-300; echo "native-obj-order: a unit has no object ($o)"; return 1; }
+  mkdir -p "$o/c2"; mv "$o/c/again" "$o/c2/again"
+  order_verdict "backwards" "$o/a" "$o/b" '\.[os]$' || rc=1; order_verdict "handed" "$o/a" "$o/c" '\.[os]$' || rc=1; order_verdict "handed, a second time" "$o/a" "$o/c2/again" '\.[os]$' || rc=1
+  # the fault: the objects are there, and are others
+  for i in list back; do native_obj "$o/$i" "$o/m-$i" --mutant leftover > "$o/m-$i.log" || rc=1; done
+  st=0; order_verdict "--mutant leftover" "$o/m-list" "$o/m-back" '\.o$' > "$o/m.txt" || st=$?; tail -1 "$o/m.txt"
+  [ $st = 1 ] || { echo "   FAIL the fault isn't seen"; rc=1; }
+  echo "native-obj-order: $(wc -l < "$o/list") units, $([ $rc = 0 ] && echo ok || echo "FAILED ($o)")"; return $rc
 }
 
 nobj_arm64=
@@ -257,6 +291,9 @@ run_native_obj_judge() {
       on=; [ -z "$(nobj_asks regs "$d/$i.c")" ] || on='--regs loop '
       printf 'mutant-%s/%s\t%s\t%s\t%s--mutant %s\n' "${m//:/-}" "$i" "$d/$i.c" "$opts $(nobj_words $key "$d/$i.c") $NOBJ_OPTS $(nobj_words ours "$d/$i.c")" "$on$(nobj_words with "$d/$i.c") ${NOBJ_WITH:-} " "$(sed 's/:\(nowhere\|found\)$//' <<< "$m")"; done
   done >> "$out/list.tsv"
+  # (an option of the judge's own that a refused unit does without: its look is behind the one that option asks for)
+  for i in "${ids[@]}"; do nobj_words without "$d/$i.c" | while read -r m; do
+    awk -F'\t' -v OFS='\t' -v p="$d/$i.c" -v m=" $m " '$2 == p { k = index($3 " ", m); if (k) $3 = substr($3, 1, k - 1) " " substr($3 " ", k + length(m)) } 1' "$out/list.tsv" > "$out/list.new" && mv "$out/list.new" "$out/list.tsv"; done; done
   native_obj "$out/list.tsv" "$out/base" "${regs[@]}" > "$out/build.log" || true
   [ -f "$out/base/objects.tsv" ] || { echo "core-kernel native-obj-judge: nothing built: $(tail -3 "$out/build.log" | cut -c1-300)"; return 1; }
   for i in "${ids[@]}"; do

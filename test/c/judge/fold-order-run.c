@@ -1,6 +1,6 @@
 /* The order of the operands where gcc's fold rewrites a sign, a complement, a mask or a conditional (doc/c/SPEC.md §13.3): a complement beside `^`, a sign
-   that goes into a difference, the sign of a sum of two differences, `x & -b`, a _Bool beside a _Bool, a conditional whose arm has the other operand, a comparison's too; and
-   where it stays. Each row: the value, the calls in their order, and gcc's (15.2 and 16.2, -O0 and -O2 alike). Checks itself. Arbace's own, EPL-1.0. */
+   that goes into a difference, the sign of a sum of two differences, `x & -b`, a _Bool beside a _Bool, a conditional whose arm has the other operand, a comparison's too, two masks
+   compared; and where it stays. Each row: the value, the calls in their order, and gcc's (15.2 and 16.2, -O0 and -O2 alike). Checks itself. Arbace's own, EPL-1.0. */
 int printf (const char *, ...);
 static int i, m[40], *p, *q, n, bad;
 static unsigned u; static short h; static unsigned long w; static _Bool t;
@@ -53,10 +53,20 @@ static void r38 (void) { int v = i < (f (2) ? w : i); row (38, v, 0, 2); }
 static void r39 (void) { int v = (b (1) ? e (2) : i) != i; row (39, v, 0, 1); }
 static void r40 (void) { int v = h < (e (3) ? u : h); row (40, v, 0, 3); }
 static void r41 (void) { int v = h + 1 > (e (1) ? h + 1 : u); row (41, v, 0, 1); }
+static void r42 (void) { int v = (i & 1) == (e (1) & 1); row (42, v, 1, 1); }
+static void r43 (void) { int v = (u & 1) != (f (1) & 1); row (43, v, 1, 1); }
+static void r44 (void) { int v = (h & 4) == (e (1) & 4); row (44, v, 1, 1); }
+static void r45 (void) { int v = (w & 2) == (x (1) & 2); row (45, v, 0, 1); }
+static void r46 (void) { int v = (i & u) == (i & f (1)); row (46, v, 1, 1); }
+static void r47 (void) { int v = (e (1) & 1) != (i & 1); row (47, v, 0, 1); }
+static void r48 (void) { int v = (i & 1) <= (e (1) & 1); row (48, v, 0, 1); }
+static void r49 (void) { int v = (i & 3) == (e (1) & 1); row (49, v, 0, 1); }
+static void r50 (void) { int v = (e (1) & 1) + ((h & 4) == (e (2) & 4)); row (50, v, 1, 12); }
 int main (void) {
   start ();
   r0 (); r1 (); r2 (); r3 (); r4 (); r5 (); r6 (); r7 (); r8 (); r9 (); r10 (); r11 (); r12 (); r13 (); r14 (); r15 (); r16 (); r17 ();
   r18 (); r19 (); r20 (); r21 (); r22 (); r23 (); r24 (); r25 (); r26 (); r27 (); r28 (); r29 (); r30 (); r31 (); r32 (); r33 (); r34 (); r35 ();
   r36 (); r37 (); r38 (); r39 (); r40 (); r41 ();
+  r42 (); r43 (); r44 (); r45 (); r46 (); r47 (); r48 (); r49 (); r50 ();
   return bad;
 }

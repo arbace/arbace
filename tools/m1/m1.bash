@@ -29,7 +29,7 @@
 # Light: stage 0, GOMAXPROCS 4 (M1_GOMAXPROCS), one crop at a time.
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd); export root
-main=$(cd "$(git -C "$root" rev-parse --git-common-dir)/.." && pwd)
+main=$(cd "$(git -C "$root" rev-parse --path-format=absolute --git-common-dir)/.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
 . "$root/bin/lib/tools.bash"
 . "$root/bin/lib/host.bash"

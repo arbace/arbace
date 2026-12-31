@@ -65,6 +65,7 @@ wgsl_cases() {
     esac
     k=$((k + 1))
   done < "$root/test/js/controls-wgsl.txt"
+  controls_listed "repr-js check wgsl" "$root/test/js/controls-wgsl.txt" || return 1
 }
 
 wgsl_check() {

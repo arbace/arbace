@@ -2,9 +2,10 @@
    A circus: a beast or a horse gets a line on the bill by the entrance. Arbace's own, EPL-1.0. */
 /* c2r-flags: -O2 -fno-pie */
 /* c2r-gcc-object: a64-row-alias.o */
+/* c2r-accepted: feed_beast cages+72 rows-unread .cage_bill 1/0 */
 /* c2r-left: horse_in_the_afternoon gcc's object has a row of horses in saddle_horse */
 /* c2r-left: horse_at_night gcc's object has a row of horses in saddle_horse */
-/* c2r-mutant: ck-row-macro */
+/* c2r-mutant: ck-row-name */
 struct beast { int hunger, straw; short claws, tricks; int weight, name[2]; };
 struct show { int guests, thunder, encores; };
 extern int meat, sawdust, applause;

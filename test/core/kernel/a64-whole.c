@@ -36,7 +36,7 @@ u64 steep(u64 *kettle, u16 pinch)
 {
   struct vat v;
   u64 was;
-  asm volatile("ldr %1, %2\n\tadd %0, %1, %3, uxth #2\n\tstr %0, %2" : "=&r" (v), "=&r" (was), "+Q" (*kettle) : "r" (pinch));
+  asm volatile("ldr %1, %2\n\tadd %0, %1, %w3, uxth #2\n\tstr %0, %2" : "=&r" (v), "=&r" (was), "+Q" (*kettle) : "r" (pinch));
   return (was ^ v.litres) + v.days * 1000ul + v.stirred[1];
 }
 /* read and written behind a pointer */

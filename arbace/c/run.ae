@@ -187,11 +187,19 @@
   (try
     {:status :ok :text (if *musl*
                          ((resolve 'arbace.c.runtime/link-text) *musl* units)
-                         (build/link-text (mapv build/unit-fragment units) :own (constantly true)))}
+                         (let [frs (mapv build/unit-fragment units)]
+                           ((requiring-resolve 'arbace.c.runtime/check-unresolved) nil units frs (build/link-text frs :own (constantly true)))))}
     (catch arbace.lang.ExceptionInfo e
       (if-let [c (:ci/refused (ex-data e))]
         {:status :refused :class c :message (.getMessage e)}
         (throw e)))))
+
+(defn- idle-lines
+  "The names a link was told of (arbace.c.runtime/*told*) as the node program's last lines, comments to every reader of one but native-exe (arbace.kernel.native.exe):
+  ; dead-only FN NAME WHO, a function's number for each it has."
+  [^String text told]
+  (let [nums (group-by second (map rest (re-seq #"(?m)^\(fn (\d+) \"([^\"]*)\"\)" text)))]
+    (apply str (for [[e n by] told :when (= :f e) [i] (nums n)] (str "; dead-only " i " " (pr-str n) " " (pr-str (str/join ", " (take 4 by))) "\n")))))
 
 (defn- tsv [^String f]
   (let [x (java.io.File. f)]
@@ -524,7 +532,7 @@
         (println (format "%-24s %5d programs: %s" c (count rs) (str/join ", " (map (fn [[k v]] (str (name k) " " v)) (sort-by (comp - val) by)))))))
     (when record
       (let [f (record-file "check-linux-amd64.edn")
-            old (if (.exists (java.io.File. f)) (read-string (slurp f)) [])
+            old (if (.exists (java.io.File. ^String f)) (read-string (slurp f)) [])
             keep (remove (fn [[id]] (some #(str/starts-with? id (str % "/")) corpora)) old)
             all (sort-by first (concat keep (map (fn [[id r reason]] [id r reason]) rows)))]
         (spit f (str ";; ci's check (bin/ci check --record): each program of the run corpora, [ID RESULT REASON],\n"
@@ -542,7 +550,10 @@
 
 (defn -main
   "bin/ci nodes HOST-DIR [--std S] [OPTION...] -o OUT FILE...: FILE... (one program) read, checked, built
-  into the node program OUT; the exit status 0, else 1 with the reason on the standard error."
+  into the node program OUT; the exit status 0, else 1 with the reason on the standard error. A function or an object
+  its code names and nothing defines is refused, by name and with who names it, as C's link does (nodes-missing-1230);
+  one that only code no run reaches names (`if (0) f();`, which gcc drops) is told on the standard error and in OUT's last lines
+  (idle-lines). --host-natives: a program whose host gives it functions of its own at run time (another crop's C library): neither."
   [host-dir verb & args]
   (case verb
     "nodes"
@@ -550,15 +561,16 @@
           out (second (drop-while #(not= % "-o") args))
           args (loop [as (seq args) acc []] (cond (nil? as) acc (= "-o" (first as)) (recur (nnext as) acc) :else (recur (next as) (conj acc (first as)))))
           ;; c-words-1224: --link-id=ID links the program under that id (arbace.c.runtime/*link-id*: an unresolved function or
-          ;; object refused by name, as gcc's link refuses it); bin/ci run's, bin/ci nodes stays unbound (837's review, H1)
+          ;; object refused by name, as gcc's link refuses it); bin/ci run's. bin/ci nodes has no id; it asks by *told*
           link-id (some #(when (str/starts-with? % "--link-id=") (subs % 10)) args)
           ;; clib-names-1225: --by-name: a program its host calls by name (go/arbace/clib), its function aliases' names in it too
           by-name (boolean (some #{"--by-name"} args))
-          args (remove #(or (= "--by-name" %) (str/starts-with? % "--link-id=")) args)
+          told (when-not (or link-id (some #{"--host-natives"} args)) (atom nil))
+          args (remove #(or (#{"--by-name" "--host-natives"} %) (str/starts-with? % "--link-id=")) args)
           [opts files] (host/split-options args) ; (-include FILE and the like: two words)
           opts (into opts (filter #(.startsWith ^String % "-") files)) files (remove #(.startsWith ^String % "-") files)
           opts (vec (map #(if (str/starts-with? % "--std=") (str "-std=" (subs % 6)) %) opts))
-          us (mapv #(read-unit h opts "." %) files)
+          us (mapv #(assoc (read-unit h opts "." %) :path %) files)
           bad (first (remove #(= :ok (:status %)) us))]
       (if bad
         (do (binding [*out* *err*] (println (str (name (:status bad)) ": " (:message bad)))) (System/exit 1))
@@ -566,9 +578,13 @@
                                    ((requiring-resolve 'arbace.c.runtime/library) h (System/getProperty "user.dir")))]
                   (with-bindings (if (and link-id (not= "linkid" (System/getenv "CI_WORDS_MUTANT")))
                                    {(requiring-resolve 'arbace.c.runtime/*link-id*) link-id} {})
-                    (binding [build/*by-name* by-name] (nodes us))))]
+                    (with-bindings {(requiring-resolve 'arbace.c.runtime/*told*) told}
+                      (binding [build/*by-name* by-name] (nodes us)))))]
           (if (= :ok (:status r))
-            (do (spit out (:text r)) (System/exit 0))
+            (do (spit out (str (:text r) (when told (idle-lines (:text r) @told))))
+                (binding [*out* *err*]
+                  (doseq [[e n by] (some-> told deref)] (println (str "nothing defines the " (if (= :f e) "function " "object ") n ", which only code no run reaches names: " (str/join ", " by)))))
+                (System/exit 0))
             (do (binding [*out* *err*] (println (str "refused (" (name (:class r)) "): " (:message r)))) (System/exit 1))))))
     "nodes-list"
     ;; nodes-list WORK LIST [THREADS]: each line of LIST (ID BASE STD ARGS READNAME, tab-separated: a

@@ -243,9 +243,15 @@
   "The id of the program linked (test/c/link-unresolved.edn's ID: a check's list's, bin/ci check's CORPUS/NAME, llvmi's module
   id), bound by the lists' builders (arbace.c.run's nodes-list, arbace.c.cf2g's compile-list, arbace.kernel.c's and
   arbace.kernel.flat's, LLVM's direct emission's composed side). Bound, C's link applies the rule of an unresolved function
-  (check-unresolved); unbound, it does not (837's review, H1): bin/ci nodes, and the other crops' C linked by link-text
+  (check-unresolved); unbound, it does not (837's review, H1), unless *told* is bound: bin/ci nodes --host-natives, and the other crops' C linked by link-text
   (OCaml's stubs, Haskell's C, pyi's and Bun's C libraries, the MLIR runner), whose functions their crop's Go registers in
   ci's natives table at run time (after-tag 133)."
+  nil)
+
+(def ^:dynamic *told*
+  "Bound to an atom by bin/ci nodes, whose program has no id: C's link then asks the same (check-unresolved), with no exceptions, its refusal says who
+  names each missing name and in which file (a unit's :path), and the atom is given the names nothing defines that only code no run reaches
+  names, [[KIND NAME [WHO ...]] ...], KIND :f a function or :o an object."
   nil)
 
 (def ^:private tables (atom {}))
@@ -261,7 +267,7 @@
   [^String root]
   (let [path (or *link-table* (str root "/test/c/link-unresolved.edn"))
         t (or (get @tables path)
-              (let [t (if (.exists (File. path)) (unresolved-table path) {})] (swap! tables assoc path t) t))]
+              (let [t (if (.exists (File. ^String path)) (unresolved-table path) {})] (swap! tables assoc path t) t))]
     (into {} (for [[[id nm] c] t :when (= id *link-id*)] [nm c]))))
 
 (defn- text-names
@@ -292,6 +298,11 @@
         aliased (set (map second (re-seq #"(?m)^\(alias (\d+) " text)))]
     (set (for [[_ i] (re-seq #"(?m)^\(at (\d+) 0\)$" text) :when (not (aliased i)) :let [n (names i)] :when (and n (not (linker-objects n)))] n))))
 
+(def executables-own
+  "The functions musl defines whose source ours leaves out (arbace.c.musl/native-replaced) and only native-exe's tables define, not ci's
+  (arbace.kernel.native.exe/natives and its arm64 twin): bin/ci nodes doesn't refuse them (test/core/exe/thr.c). ci's run faults at a call, by its name."
+  #{"vfork"})
+
 (defn check-unresolved
   "C's link, for a program linked under its id (*link-id* bound), refuses a function the program's own units reference (a
   call or an address, of what gcc -O0 keeps of each unit, an uncalled static function that is not inline too:
@@ -302,13 +313,16 @@
   text-undefined-objects), but one a declaration of its unit makes weak (arbace.c.build/weak-names: gcc's link leaves it at 0
   too). Its exceptions are the id's rows of test/c/link-unresolved.edn not of class :refused; a row
   whose function the program does not leave unresolved is stale, and the link refuses the program naming it (837's review,
-  L2). `units` the program's units and `frags` their fragments, in order: a unit marked :link-layer (a layer linked as a
+  L2). With *told* bound (bin/ci nodes; nodes-missing-1230) it asks so of a program without an id. `units` the program's units and `frags` their fragments, in order: a unit marked :link-layer (a layer linked as a
   unit of its own, the emitter's protocol layer) is a library's, its references not asked, as musl's are not. `text` the
-  linked node program, returned. Unbound, the text is returned as it is (837's review, H1)."
+  linked node program, returned. Both unbound, the text is returned as it is (837's review, H1)."
   ^String [lib units frags ^String text]
-  (if (nil? *link-id*)
+  (if (and (nil? *link-id*) (nil? *told*))
     text
-    (let [own (for [[u fr] (map vector units frags) :when (not (:link-layer u))] [u fr])
+    (let [;; the faults planted for bin/core-kernel native-exe-sample's rows of test/core/exe/missing: nothing asked, what gcc drops counted as kept,
+          ;; a table's functions not counted, a missing function taken for one no run reaches
+          fault (when *told* (#{"missing-unasked" "missing-dead" "missing-table" "missing-idle"} (System/getenv "CI_WORDS_MUTANT")))
+          own (for [[u fr] (map vector units frags) :when (not (:link-layer u))] [u (if (= "missing-table" fault) (assoc fr :objs []) fr)])
           [undef defd] (text-names text)
           ;; a function its unit makes weak is no undefined one, its address taken or only called: its address is 0
           ;; (arbace.c.build/fn-addr), a call by its name faults by it (gcc's link takes both)
@@ -316,7 +330,8 @@
                           k ks :when (not (weak k))]
                       k))
           ;; a name the program does not spell (a __builtin_X's X) is defined when the text defines it
-          raw (build/unresolved-fns refs #(if (contains? refs %) (not (contains? undef %)) (contains? defd %)) #{})
+          refs (if (= "missing-dead" fault) (into refs (for [[_ fr] own [e n] (build/ref-sites fr) :when (= :f e)] n)) refs)
+          raw (if (#{"missing-unasked" "missing-idle"} fault) [] (build/unresolved-fns refs #(if (contains? refs %) (not (contains? undef %)) (contains? defd %)) #{}))
           oundef (text-undefined-objects text)
           oraw (vec (sort (set (for [[u fr] own
                                      :let [ks (filter oundef (build/kept-obj-refs fr))]
@@ -324,11 +339,17 @@
                                      :let [weak (build/weak-names u)]
                                      k ks :when (not (weak k))]
                                  k))))
-          rows (link-rows (:root lib))
+          rows (if *link-id* (link-rows (:root lib)) {})
           stale (sort (remove (set (concat raw oraw)) (keys rows)))
-          allowed? #(let [c (rows %)] (and c (not= c :refused)))
+          own-of-exe (if (or *link-id* (= "missing-own" (System/getenv "CI_WORDS_MUTANT"))) #{} executables-own)
+          allowed? #(or (own-of-exe %) (let [c (rows %)] (and c (not= c :refused))))
           un (vec (remove allowed? raw))
-          oun (vec (remove allowed? oraw))]
+          oun (vec (remove allowed? oraw))
+          ;; who names it: of a missing name those whose reference is kept
+          sites (delay (group-by (fn [[e n]] [e n]) (for [[u fr] own [e n who kept] (build/ref-sites fr)] [e n (str who " in " (:path u)) kept])))
+          by (fn [e n kept?] (vec (distinct (for [[_ _ w k] (mapcat @sites (cond-> [[e n]] (= :f e) (conj [e (str "__builtin_" n)]))) :when (or k (not kept?))] w))))
+          said (fn [e ns] (if *link-id* (str/join " " ns)
+                            (str/join ", " (for [n ns :let [b (by e n true)]] (str n (when (seq b) (str ", named by " (str/join ", " (take 4 b)) (when (< 4 (count b)) (str " and " (- (count b) 4) " more")))))))))]
       (when (seq stale)
         (throw (ex-info (str "the link: test/c/link-unresolved.edn's row" (when (next stale) "s") " of " *link-id* " stale, the program"
                              " leaving no such function unresolved (" (str/join " " stale) ")")
@@ -337,11 +358,16 @@
         (throw (ex-info (str "the link: "
                              (str/join "; " (concat (when (seq un)
                                                       [(str (count un) " function" (when (next un) "s") " that neither the program, musl nor ci's natives"
-                                                            " define (" (str/join " " un) ")")])
+                                                            " define (" (said :f un) ")")])
                                                     (when (seq oun)
                                                       [(str (count oun) " object" (when (next oun) "s") " that neither the program nor musl defines ("
-                                                            (str/join " " oun) ")")]))))
+                                                            (said :o oun) ")")]))))
                         {:ci/refused :link-unresolved})))
+      (when (and *told* (not= "missing-unasked" fault))
+        (let [idle (vec (concat (for [n (sort undef) :when (not (or (some #{n} raw) (contains? build/ci-natives n) (own-of-exe n) (str/starts-with? n "__builtin_")))] [:f n])
+                                (for [n (sort oundef) :when (not (some #{n} oraw))] [:o n])))
+              weak (if (seq idle) (reduce into #{} (map (comp build/weak-names first) own)) #{})]
+          (reset! *told* (vec (for [[e n] idle :let [b (by e n false)] :when (and (seq b) (not (weak n)))] [e n b])))))
       text)))
 
 (defn- unit-names

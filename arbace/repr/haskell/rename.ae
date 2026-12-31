@@ -326,9 +326,11 @@
             (when (and *extensions* (not (*extensions* "DataKinds")) (not (*extensions* "TypeData")))
               (error! "a data constructor in a type needs the extension DataKinds"))
             n))
-        (do (if (and hole? (nil? q) (str/starts-with? occ "_"))
-              (error! "typed hole: " occ)
-              (error! "not in scope: " ns " " (when q (str q ".")) occ))
+        (do (cond (and hole? (nil? q) (str/starts-with? occ "_")) (error! "typed hole: " occ)
+                  ;; (hsi-partial-sig-1230: an hs-boot file's expressions are its classes' default methods, which GHC renames and
+                  ;; never checks: a name out of scope there is a hole no one reports, GHC.Internal.Real's `signum`)
+                  (and hole? *boot*) nil
+                  :else (error! "not in scope: " ns " " (when q (str q ".")) occ))
             nil))))
 
 (defn- occ-at!
@@ -1114,6 +1116,8 @@
             (syntax-name! env v sp "GHC.Internal.Data.String" "fromString"))
     ;; a field binding outside patterns
     HsFieldBind (rn-fieldbind env v)
+    ;; the names a documentation comment mentions, 'foo': none in scope is no error (GHC.Rename.Doc's rnHsDocIdentifiers)
+    WithHsDocIdentifiers (binding [*errors* nil] (doseq [y (rest v)] (rn env y)))
     ;; default: the children
     (doseq [c (rest v)] (rn env c))))
 
@@ -2203,7 +2207,7 @@
             sorted (fn [xs] (vec (sort xs)))]
         {:module m
          :tree (list 'rn/module
-                     (cond-> {:module m
+                     (cond-> {:module m :boot *boot*
                       :decls (phase :rtree-decls (vec (for [d decls :when (not (contains? '#{ValD SigD} (con (lval d))))] (rtree d))))
                       :binds (mapv (fn [[r bs]] (list 'rn/group r (mapv rtree bs))) (:groups (.get ^java.util.IdentityHashMap *rnodes* val-binds)))
                       :sigs (mapv rtree top-sigs)

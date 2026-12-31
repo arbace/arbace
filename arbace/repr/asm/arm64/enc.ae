@@ -42,8 +42,11 @@
 
 ;; --- operands
 
-(def conds {"eq" 0 "ne" 1 "cs" 2 "hs" 2 "cc" 3 "lo" 3 "mi" 4 "pl" 5 "vs" 6 "vc" 7 "hi" 8 "ls" 9 "ge" 10 "lt" 11
-            "gt" 12 "le" 13 "al" 14 "nv" 15})
+;; the base's names of the conditions, which no label is read as (`pcrel`)
+(def ^:private base-conds {"eq" 0 "ne" 1 "cs" 2 "hs" 2 "cc" 3 "lo" 3 "mi" 4 "pl" 5 "vs" 6 "vc" 7 "hi" 8 "ls" 9 "ge" 10 "lt" 11
+                           "gt" 12 "le" 13 "al" 14 "nv" 15})
+;; and SVE's (none, any, ...), which ask for no feature
+(def conds (merge base-conds {"none" 0 "any" 1 "nlast" 2 "last" 3 "first" 4 "nfrst" 5 "pmore" 8 "plast" 9 "tcont" 10 "tstop" 11}))
 
 (defn- head [x] (when (seq? x) (first x)))
 
@@ -164,7 +167,13 @@
       (when-let [g (reg-of op)]
         (when (and (= (:cls g) cls) (nil? (:arr g))) [(put st lo 5 (:n g)) r])))))
 
-(defn shift-op [op] (when (= 'shift (head op)) (let [[_ k a] op] [(str/lower-case (str k)) (if (= 'imm (head a)) (ev (second a)) (ev a))])))
+(defn shift-op
+  "[NAME AMOUNT] of a shift or an extend, AMOUNT nil when none is written; nil for a written one that is no constant (`uxtw #J`, J a
+  symbol without a value): LLVM's tryParseOptionalShiftExtend refuses it."
+  [op]
+  (when (= 'shift (head op))
+    (let [[_ k a] op v (if (= 'imm (head a)) (ev (second a)) (ev a))]
+      (when (or (= 2 (count op)) (integer? v)) [(str/lower-case (str k)) v]))))
 
 (defn- log2 ^long [^long k] (Long/numberOfTrailingZeros k))
 
@@ -188,7 +197,7 @@
           op (if (and (= 'shift (head op)) (= 2 (count op))) (second op) op)
           e (let [x (imm-expr op)] (if (= x :none) op x))
           v (ev e)]
-      (when-not (or (nil? op) (#{'reg 'mem 'wb 'rlist 'elt 'shift 'range} (head op)) (and (symbol? e) (conds (str e))))
+      (when-not (or (nil? op) (#{'reg 'mem 'wb 'rlist 'elt 'shift 'range} (head op)) (and (symbol? e) (base-conds (str e))))
         (if (nil? v)
           [(fixup st op) r]
           (when (integer? v)

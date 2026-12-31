@@ -377,6 +377,7 @@ shim_check() {
     esac
     shim_control "$cid" "$v" >> "$work/controls.tsv"
   done < "$root/test/wasm/controls-js.txt"
+  controls_listed "jsi shim" "$root/test/wasm/controls-js.txt" || return 1
   # the shim's own: glue-drop NAME (arbace.js without the import NAME), stale-buffer (a memory's buffer not made again at a
   # grow), keep-glue-lines (the glue's own lines left in the scene's recording), wrong JAVASCRIPT (a member made wrong before the
   # row's own code runs), host (the judge of js/fs run again)
@@ -398,6 +399,7 @@ shim_check() {
     esac
     shim_control "$cid" "$v" >> "$work/controls.tsv"
   done < "$root/test/js/controls-shim.txt"
+  controls_listed "jsi shim" "$root/test/js/controls-shim.txt" || return 1
   if [ -n "$only" ]; then
     for n in $only; do
       grep -q "^js/$n	" "$work/rows.tsv" || { echo "jsi shim: the essential row js/$n is not a run of test/wasm/js-run.txt" >&2; return 1; }

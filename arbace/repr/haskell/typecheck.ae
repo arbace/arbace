@@ -210,19 +210,34 @@
 
 (declare known-kinds annotated-kinds con-arg-types)
 
+(declare constraint-kind expand prune match-ty)
+
+(defn- kinds-settled
+  "kinds-fit's answers beside each other: a tuple taken for a constraint (:tuple) fits when nothing else does"
+  [fits]
+  (let [t (if (some #{:yes} fits) :no :yes)] (mapv (fn [x] (if (= :tuple x) t x)) fits)))
+
 (defn- kinds-fit
   "Do the types a match m ({TV type}) gives the variables have the kinds written on them (kinds: {TV kind}): :no when one is
   known to have another, :unknown when one's kind is not known, else :yes (haskell-join-1224: a class's and a family's kinds
-  are arguments too, and unwritten)"
+  are arguments too, and unwritten); :tuple when only a tuple stands for a constraint: `()` and (Show a, ()) are the types'
+  tuples here where a constraint is meant too (hsi-partial-sig-1230; kinds-settled). A kind written with variables is a
+  pattern, `instance C (f :: k -> r)`"
   [kinds m]
   (let [vs (filter #(contains? m %) (keys kinds))]
     (if (empty? vs)
       :yes
       (let [ts (mapv m vs)
-            want (known-kinds (mapv (fn [v] [:tv v]) vs) kinds)
+            open (fn [x k] (filter #(and (vector? %) (= x (first %))) (tree-seq coll? seq k)))
+            want (mapv (fn [v] (let [k (deep-expand (zonk (get kinds v)))] (when-not (or (= :tv (first k)) (seq (open :mv k))) k))) vs)
             got (known-kinds ts (annotated-kinds ts))
-            each (map (fn [w g] (cond (nil? w) :yes (nil? g) :unknown (= w g) :yes :else :no)) want got)]
-        (cond (some #{:no} each) :no (some #{:unknown} each) :unknown :else :yes)))))
+            con (deep-expand constraint-kind)
+            tuple? (fn [t] (let [t (expand (prune t))]
+                             (and (= :tc (first t)) (= "GHC.Internal.Tuple" (nmod (second t))) (some? (re-matches #"Unit|Tuple[0-9]+" (occ (second t)))))))
+            each (map (fn [w g t] (cond (nil? w) :yes (nil? g) :unknown (= w g) :yes
+                                          (seq (open :tv w)) (if (match-ty (set (map second (open :tv w))) {} w g) :yes :no)
+                                          (and (= w con) (tuple? t)) :tuple :else :no)) want got ts)]
+        (or (some (set each) [:no :unknown :tuple]) :yes)))))
 
 (defn- kinds-fitting
   "The family f for the arguments as: an equation that matches at other kinds than its written ones made one that nothing
@@ -235,6 +250,7 @@
                                (kinds-fit (:kinds (meta e)) m)
                                :apart))
                      (:eqns f))
+          fits (kinds-settled fits)
           hits (keep-indexed (fn [i x] (when (#{:yes :unknown} x) [x (:kinds (meta (nth (:eqns f) i)))])) fits)]
       (when-not (and (if (= :closed (:flavour f)) (= :unknown (ffirst hits)) (some #(= :unknown (first %)) hits))
                      (next (distinct (map (comp set vals second) hits))))
@@ -334,6 +350,22 @@
 (def ^:dynamic *signed?* false)      ; the binding being typed has a signature
 
 (declare stuck-family? kind-shaped? adjust-levels!)
+
+;; hsi-partial-sig-1230: the variables of the signatures a group is inferred under (GHC's TyVarTvs, Note [Type variables in partial
+;; type signatures]): `ev :: _ => a -> Bool` and `od :: _ => b -> Bool` that call each other have one variable, a signature's own
+;; two never. {:of {SKOLEM #{NAME of a binder with it...}} :to {SKOLEM the one it was joined to}}
+(def ^:dynamic *sig-tvs* nil)
+
+(defn- sig-tv [x] (if-let [y (get (:to @*sig-tvs*) x)] (recur y) x))
+
+(defn- join-sig-tvs!
+  "The skolems a and b one variable: true when they are, or may be and now are"
+  [a b]
+  (let [x (sig-tv (second a)) y (sig-tv (second b)) of (:of @*sig-tvs*)]
+    (cond (= x y) true
+          (and (of x) (of y) (not-any? (of x) (of y)))
+          (do (swap! *sig-tvs* (fn [m] (-> m (assoc-in [:to y] x) (update-in [:of x] into (of y))))) true)
+          :else false)))
 
 ;; (haskell-locals-1224) GHC's untouchables (Note [Untouchable meta-variables]): under a given equality, a meta made
 ;; outside the pattern's scope is not bound from inside it; the equality waits for the outside to fix the meta
@@ -454,6 +486,7 @@
       (and (unify (nth a 1) [:tc (second b) (vec (butlast (nth b 2)))]) (unify (nth a 2) (last (nth b 2))))
       (and (= :app (first b)) (= :tc (first a)) (seq (nth a 2))) (unify b a)
       (and (= :app (first a)) (= :app (first b))) (and (unify (nth a 1) (nth b 1)) (unify (nth a 2) (nth b 2)))
+      (and *sig-tvs* (= :tv (first a)) (= :tv (first b)) (join-sig-tvs! a b)) true
       (and *implic-eqs* *given-eqs* (seq (:pending @*given-eqs*)))
       (do (swap! *implic-eqs* conj [a b *given-eqs*]) true)
       :else (do (when (and *defer-log* *errors*)
@@ -677,6 +710,42 @@
 
 (defn- read-forms [text] (read-string (str "[" text "]")))
 
+;; hsi-partial-sig-1230: the kinds of the variables an instance, a family's equation or a constructor binds. GHC's interfaces have
+;; them on the binders and in a family's kind arguments; the own ones (since `:own 2`) in a map after the thing, {:kinds {TV
+;; KIND}}, the ones known alone: their binders and kind arguments say Type for every kind (ownface's placeholders)
+(declare tree-tvs)
+
+(defn- form-kinds [m] (into {} (for [[v k] (:kinds m)] [v (conv-type k)])))
+
+(defn- closed-kinds [m] (into {} (remove (fn [[_ k]] (seq (tree-tvs k))) m)))
+
+(defn- binder-kinds
+  "The kinds of a typeF form's leading forall binders, {TV kind}, but for one that is a variable"
+  [f]
+  (into {} (for [[v kf] (forall-binders f) :let [k (try (conv-type kf) (catch Throwable _ nil))] :when (and k (not= :tv (first k)))] [v k])))
+
+(defn kinds-text
+  "Kinds {TV kind} as an own interface's map, tf the writer of a type; one that is a variable or has a meta left out"
+  [tf kinds]
+  (str "{:kinds {" (str/join " " (for [[v k] (sort-by key kinds)
+                                       :let [k (zonk k)]
+                                       :when (and (not= :tv (first k)) (empty? (metas-of k)))]
+                                   (str (pr-str v) " " (tf k)))) "}}"))
+
+(defn- karg-kinds
+  "(haskell-right-1224) The kinds a family's kind arguments (forms, an equation's first of GHC's) give the variables of its
+  left-hand side: `type instance Compare (a :: Natural) b`, for the choice by kind: kinds-fitting. Before, `Compare 3 9` was
+  Char's, the first"
+  [fname forms lhs]
+  (let [kargs (map conv-type forms)]
+    (when (seq kargs)
+      (loop [k (some-> *tc-kinds* deref (get fname)) ks kargs m {} l lhs out {}]
+        (cond (and (seq? k) (= 'forall (first k)) (seq ks)) (recur (nth k 4) (rest ks) (assoc m (second k) (first ks)) l out)
+              (and (seq? k) (= 'fun (first k)) (seq l) (empty? ks))
+              (let [t (subst m (conv-type (nth k 3)))]
+                (recur (nth k 4) ks m (rest l) (if (and (= :tv (first (first l))) (not= :tv (first t))) (assoc out (second (first l)) t) out)))
+              :else out)))))
+
 (defn- add-things! [things]
   ;; a thing without a type (the renamer's own interface of a module, written before its types are known) is skipped
   (doseq [t things :when (and (seq? t) (case (first t) id (some? (nth t 3 nil)) datacon (some? (nth t 5 nil))
@@ -688,7 +757,8 @@
       datacon (let [n (strs (nth t 1)) ty (conv-type (nth t 5))]
                 (swap! *genv* assoc n ty)
                 (swap! *cons* update n merge {:arity (nth t 3) :fields (mapv #(ext-name "fld" (nmod n) %) (nth t 4))
-                                              :strict (mapv #(= "HsStrict" %) (:impl-bangs (nth t 6 {})))}))
+                                              :strict (mapv #(= "HsStrict" %) (:impl-bangs (nth t 6 {})))
+                                              :ex-kinds (closed-kinds (let [o (nth t 6 {})] (if (:kinds o) (form-kinds o) (binder-kinds (nth t 5)))))}))
       class (let [n (strs (nth t 1)) info (nth t 5 {})
                   ;; the class's kind variables erased as its predicates' kind arguments are (HF9)
                   tvs (vec (drop (or (some-> *kind-arity* deref (get n)) 0) (:tvs info)))
@@ -709,6 +779,9 @@
                                                        pos (fn [o] (.indexOf ^java.util.List occs (str o)))]
                                                    (vec (for [[l r] (:fundeps info)] [(mapv pos l) (mapv pos r)])))
                                         :defaults (into {} (keep (fn [[m d]] (when d [(strs m) (strs d)])) (:defaults info)))
+                                        ;; its parameters' kinds, where closed: GHC's on its methods' first binders
+                                        :pkinds (closed-kinds (if (:kinds info) (form-kinds info)
+                                                                (select-keys (into {} (map #(binder-kinds (nth % 2)) (nth t 3))) tvs)))
                                         ;; HF10-P33 (a): the own interfaces' default signatures (P17's :dsigs)
                                         :dsigs (into {} (for [[m ty] (:dsigs info)] [(strs m) (conv-type ty)]))}))
       tycon (let [info (nth t 6 {}) tn (strs (nth t 1))]
@@ -734,7 +807,9 @@
                 (let [ka (or (some-> *kind-arity* deref (get tn)) 0)
                       fl (keyword (name (or (:family info) 'open)))
                       eqns (vec (for [e (:equations info)]
-                                  {:tvs (vec (nth e 1)) :lhs (vec (drop ka (map conv-type (nth e 2)))) :rhs (conv-type (nth e 3))}))]
+                                  (let [lhs (vec (drop ka (map conv-type (nth e 2)))) o (nth e 4 nil)
+                                        kinds (if o (form-kinds o) (karg-kinds tn (take ka (nth e 2)) lhs))]
+                                    (cond-> {:tvs (vec (nth e 1)) :lhs lhs :rhs (conv-type (nth e 3))} (seq kinds) (with-meta {:kinds kinds})))))]
                   (swap! *families* update tn (fn [old] (merge {:eqns []} old
                                                                {:flavour (if (= fl :closed) :closed fl) :arity (- (:arity info 0) ka)}
                                                                (when (= fl :closed) {:eqns (binding [fam/*family?* (fn [n] (contains? @*families* n))]
@@ -764,16 +839,7 @@
       (let [fname (strs (nth fi 2)) ka (or (some-> *kind-arity* deref (get fname)) 0)
             lhs (vec (drop ka (map conv-type (nth fi 3)))) rhs (conv-type (nth fi 4))
             tvs (vec (distinct (keep (fn [x] (when (and (vector? x) (= :tv (first x))) (second x))) (tree-seq coll? seq lhs))))
-            ;; (haskell-right-1224: the kinds its variables have by its kind arguments, `type instance Compare (a :: Natural) b`,
-            ;; for the choice by kind: kinds-fitting. Before, `Compare 3 9` was Char's, the first)
-            kargs (map conv-type (take ka (nth fi 3)))
-            kinds (when (and (pos? ka) (not-any? #(seq (tree-tvs %)) kargs))
-                    (loop [k (some-> *tc-kinds* deref (get fname)) ks kargs m {} l lhs out {}]
-                      (cond (and (seq? k) (= 'forall (first k)) (seq ks)) (recur (nth k 4) (rest ks) (assoc m (second k) (first ks)) l out)
-                            (and (seq? k) (= 'fun (first k)) (seq l) (empty? ks))
-                            (let [t (subst m (conv-type (nth k 3)))]
-                              (recur (nth k 4) ks m (rest l) (if (and (= :tv (first (first l))) (empty? (tree-tvs t))) (assoc out (second (first l)) t) out)))
-                            :else out)))]
+            kinds (if-let [o (nth fi 5 nil)] (form-kinds o) (karg-kinds fname (take ka (nth fi 3)) lhs))]
         (swap! *families* update fname (fn [old] (update (merge {:flavour :open} old) :eqns (fnil conj [])
                                                          (cond-> {:tvs tvs :lhs lhs :rhs rhs} (seq kinds) (with-meta {:kinds kinds})))))))))
 
@@ -785,7 +851,10 @@
                              (if (= :forall (first b)) [(into t1 (nth b 1)) (into c1 (nth b 2)) (nth b 3)] [t1 c1 b]))
                            [[] [] ty])]
       (when (= :tc (first head))
-        (swap! *insts* conj {:dfun (strs (nth i 1)) :tvs tvs :ctx ctx :head [(second head) (nth head 2)]})))))
+        (swap! *insts* conj {:dfun (strs (nth i 1)) :tvs tvs :ctx ctx :head [(second head) (nth head 2)]
+                             ;; (GHC's: of the variables that are the head's arguments themselves, `instance Cl (a :: Symbol)`)
+                             :kinds (if-let [o (nth i 3 nil)] (form-kinds o)
+                                      (select-keys (binder-kinds (nth i 2)) (keep #(when (= :tv (first %)) (second %)) (nth head 2))))})))))
 
 (defn- wired!
   "The wired-in constructors the interfaces do not list: [] and (:), (), the tuples"
@@ -836,6 +905,9 @@
     (when *kind-arity*
       (swap! *kind-arity* merge (kind-arities (vec (mapcat #(second (get % 'hsiface/things)) bys)) @*kind-arity*)))
     (doseq [by bys]
+      (let [[_ mn o] (get by 'hsiface/module)]
+        (when (= 1 (:own o))
+          (throw (ex-info (str "the own interface of " mn " was written without kinds (:own 1): make the own interfaces again") {}))))
       ;; HF10-P34: the interfaces' fixities and units (Generic's MetaCons of an imported constructor, MetaData's package)
       (when *iface-meta*
         (let [hm (get by 'hsiface/module) mn (second hm) unit (:unit (nth hm 2 nil))]
@@ -1419,7 +1491,7 @@
 (defn- soft-unify
   "unify without an error, a deferred or an implication's equality: a kind the inference cannot fit is left as it is"
   [a b]
-  (binding [*errors* nil *deferred-eqs* nil *implic-eqs* nil *pending-scopes* nil *given-eqs* nil]
+  (binding [*errors* nil *deferred-eqs* nil *implic-eqs* nil *pending-scopes* nil *given-eqs* nil *sig-tvs* nil]
     (try (unify a b) (catch Throwable _ false))))
 
 (defn- arrow-kind
@@ -1448,7 +1520,8 @@
   fresh parameter kinds, the tuples' and lists' Type's"
   [n]
   (let [info (some-> *tycons* deref (get n))
-        own-k (:kind info)
+        ;; (hsi-partial-sig-1230: the module's own type families' too, as declared)
+        own-k (or (:kind info) (when-let [f (some-> *families* deref (get n))] (or (:kind-scheme f) (:kind f))))
         form (some-> *tc-kinds* deref (get n))]
     (cond
       own-k (let [[vs body] (if (= :forall (first own-k)) [(nth own-k 1) (nth own-k 3)] [[] own-k])
@@ -1474,12 +1547,25 @@
       (some-> *classes* deref (get n))
       (let [ka (or (some-> *kind-arity* deref (get n)) 0)]
         [(mapv (fn [_] (fresh-meta)) (range ka))
-         (reduce (fn [acc _] (fn-ty (fresh-meta) acc)) constraint-kind (:tvs (get @*classes* n)))])
+         (let [{:keys [tvs pkinds]} (get @*classes* n)]
+           ;; (hsi-partial-sig-1230: a parameter whose kind its interface says, KnownNat's)
+           (reduce (fn [acc v] (fn-ty (or (get pkinds v) (fresh-meta)) acc)) constraint-kind (reverse tvs)))])
       (= list-tc n) [[] (fn-ty star-kind star-kind)]
       (and (vector? n) (= "GHC.Internal.Tuple" (nmod n)) (re-matches #"Tuple[0-9]+|Unit|Solo" (occ n)))
       (let [k (case (occ n) "Unit" 0 "Solo" 1 (parse-long (subs (occ n) 5)))]
         [[] (reduce (fn [acc _] (fn-ty star-kind acc)) star-kind (range k))])
       :else nil)))
+
+(defn- kind-at
+  "A type's kind as an argument of kind p: a tuple where a constraint is meant (Dict (a, b)) is a tuple of constraints, which the
+  elaborator writes as the types' (GHC.Tc.Gen.HsType's tc_tuple goes by the expected kind, and by the components' where that is
+  open; hsi-partial-sig-1230)"
+  [t p]
+  (let [t (expand (prune t)) con (deep-expand constraint-kind) p (when p (deep-expand (zonk p)))]
+    (if (and (= :tc (first t)) (vector? (second t)) (= "GHC.Internal.Tuple" (nmod (second t))) (re-matches #"Unit|Tuple[0-9]+" (str (occ (second t))))
+             (or (= con p) (and (or (nil? p) (= :mv (first p))) (some #(= con (deep-expand (zonk (kind-of %)))) (nth t 2)))))
+      (do (doseq [a (nth t 2)] (soft-unify (kind-at a constraint-kind) constraint-kind)) constraint-kind)
+      (kind-of t))))
 
 (defn kind-of
   "A type's kind (fresh metas where it is not known)"
@@ -1497,8 +1583,10 @@
               (and (vector? n) (= "GHC.Internal.Types" (nmod n)) (re-matches #"(Tuple|Sum)[0-9]+#" (str (occ n))))
               (do (doseq [a as] (soft-unify (kind-of a) [:tc type-tc [(fresh-meta)]])) [:tc type-tc [(fresh-meta)]])
               :else
-              (if-let [[_ k] (tycon-kind n)] (apply-kind k (mapv kind-of as)) (do (doseq [a as] (kind-of a)) (fresh-meta)))))
-      :app (apply-kind (kind-of (nth t 1)) [(kind-of (nth t 2))])
+              (if-let [[_ k] (tycon-kind n)]
+                (reduce (fn [k a] (apply-kind k [(kind-at a (first (arrow-kind k)))])) k as)
+                (do (doseq [a as] (kind-of a)) (fresh-meta)))))
+      :app (let [k (kind-of (nth t 1))] (apply-kind k [(kind-at (nth t 2) (first (arrow-kind k)))]))
       :lit (if (string? (second t)) [:tc (ext-name "tc" "GHC.Internal.Types" "Symbol") []]
                [:tc (ext-name "tc" "GHC.Internal.Bignum.Natural" "Natural") []])
       :lit-char [:tc tc-char []]
@@ -1775,7 +1863,9 @@
   "GHC.Core.InstEnv's lookupInstEnv, the error (GHC-43085; haskell-wrong-2-1224: the more specific one was taken without any
   pragma): of the matching instances ms, one overlapping another with neither the pragma that allows it (OVERLAPPING on the
   specific, OVERLAPPABLE on the general, OVERLAPS or INCOHERENT on either), or several left that none overlaps. Judged among
-  this module's own declarations alone: an interface records no pragma"
+  this module's own declarations alone: an interface records no pragma. Of any module's: two of one head, apart in a kind that
+  is not known here (`instance KnownNat a => C a`, `instance KnownSymbol a => C a`: written in the context alone), of which
+  the first was taken (hsi-partial-sig-1230)"
   [ms pruned spec?]
   (when-not (or (contains? *exts* "IncoherentInstances") (contains? *exts* "OverlappingInstances"))
     (let [is (map first ms)
@@ -1783,6 +1873,8 @@
                                   (not (contains? #{:overlapping :overlaps :incoherent} (:mode a)))
                                   (not (contains? #{:overlappable :overlaps :incoherent} (:mode b)))))]
       (or (some true? (for [a is b is :when (and (:local a) (:local b))] (unmarked a b)))
+          (some true? (for [[a _] pruned [b _] pruned :when (not= (:dfun a) (:dfun b))]
+                        (and (spec? a b) (spec? b a) (not-any? #(= :incoherent (:mode %)) [a b]))))
           (and (> (count pruned) 1)
                (every? (fn [[i _]] (and (:local i) (not= :incoherent (:mode i)))) pruned))))))
 
@@ -1796,7 +1888,8 @@
   (let [is0 (insts-of c)
         ms0 (vec (keep (fn [i] (when-let [m (head-match i ts)] [i m])) is0))
         ;; (haskell-join-1224: K (a :: Natural) and K (a :: Symbol) both matched any type)
-        off (set (for [[i m] ms0 :when (and (seq (:kinds i)) (= :no (kinds-fit (:kinds i) m)))] i))
+        off (set (for [[[i _] fit] (map vector ms0 (kinds-settled (mapv (fn [[i m]] (if (seq (:kinds i)) (kinds-fit (:kinds i) m) :any)) ms0)))
+                       :when (= :no fit)] i))
         is (if (seq off) (remove off is0) is0)
         ms (if (seq off) (filterv (fn [[i _]] (not (off i))) ms0) ms0)]
     (when (seq ms)
@@ -2277,31 +2370,70 @@
 
 (declare tycon-kind)
 
+(defn- class-param-kinds
+  "The kinds of a class's parameters, for one use of it: the module's own as inferred, an imported one's as its interface says
+  (:pkinds: KnownNat's Natural, a class without methods too), what is open there by its methods' types (natSing :: SNat n) and its
+  superclasses' parameters; metas where nothing says it (a class of any kind). nil for a class not known"
+  ([c] (class-param-kinds c 6))
+  ([c depth]
+   (if (contains? #{(ext-name "tc" "GHC.Internal.Types" "~") (ext-name "tc" "GHC.Internal.Types" "Coercible")} c)
+     (let [k (fresh-meta)] [k k])
+     (let [ci (some-> *classes* deref (get c))
+           ck (when ci (binding [*errors* nil] (try (second (tycon-kind c)) (catch Throwable _ nil))))
+           pks (when ck
+                 (loop [k (expand (prune ck)) out []]
+                   (if (and (= :tc (first k)) (= fun-tc (second k)) (= 2 (count (nth k 2))))
+                     (recur (expand (prune (second (nth k 2)))) (conj out (first (nth k 2))))
+                     out)))]
+       (when (and ci (= (count pks) (count (:tvs ci))))
+         (when (and (not (:kind ci)) (pos? depth) (some #(seq (metas-of (zonk %))) pks))
+           (binding [*kind-env* (atom (zipmap (:tvs ci) pks))]
+             (doseq [mn (:methods ci) :let [mt (some-> *genv* deref (get mn))] :when (vector? mt)]
+               (soft-unify (kind-of (if (= :forall (first mt)) (nth mt 3) mt)) star-kind))
+             (doseq [[sc sts] (:supers ci) :when (vector? sc)
+                     [t k] (map vector sts (class-param-kinds sc (dec depth)))]
+               (soft-unify (kind-of t) k))))
+         (mapv zonk pks))))))
+
+(defn- implied-kinds
+  "The kinds that the predicates and types a declaration writes imply for its variables, {TV kind}, those written (anns) given
+  (GHC.Tc.Gen.HsType's tc_top_lhs_type and tcHsSigType: a type's whole kind constraints are solved, a class's argument checked
+  at its parameter's kind, and only then what is left open is generalised): one still open is left out; eqn:
+  a family's equation [LHS RHS], both of one kind. A family's application is kinded as written, not reduced: F a's equation F a = N a would give a what N asks
+  (hsi-partial-sig-1230)"
+  [anns preds ts & [[lhs rhs :as eqn]]]
+  (binding [*errors* nil *kind-env* (atom (or anns {}))
+            *families* (let [fs (some-> *families* deref)]
+                         (if (some #(contains? fs %) (tree-seq coll? seq [preds ts eqn]))
+                           (atom (into {} (for [[n f] fs] [n (assoc f :eqns [])])))
+                           *families*))]
+    (try
+      (doseq [[c as] preds]
+        (cond (= :cvar c) (soft-unify (kind-of (first as)) constraint-kind)
+              (vector? c) (if-let [pks (class-param-kinds c)]
+                            (doseq [[a k] (map vector as pks)] (soft-unify (kind-of a) k))
+                            ;; (a constraint family's application, All KnownNat xs)
+                            (soft-unify (kind-of [:tc c as]) constraint-kind))))
+      (doseq [t ts] (kind-of t))
+      (when eqn
+        (let [k (kind-of lhs)] (soft-unify (kind-at rhs k) k)))
+      (catch Throwable _ nil))
+    (into {} (for [[v k] @*kind-env* :let [k (zonk k)] :when (empty? (metas-of k))] [v k]))))
+
+(defn- context-kinds
+  "The kinds the predicates ctx alone imply, not the head (preds, ts): what tells two declarations of one head apart"
+  [anns ctx preds ts]
+  (let [head (implied-kinds anns preds ts)]
+    (into {} (remove (fn [[v _]] (contains? head v)) (implied-kinds anns (concat preds ctx) ts)))))
+
 (defn- ctx-kinds
-  "A signature's type variables' kinds from its context's classes (KnownNat a: a :: Nat, the class's parameter's kind), for
-  a variable without an annotation: {TV kind}"
+  "A signature's type variables' kinds as its context and its type imply them (KnownNat a, SNat a: a :: Nat), for a variable
+  without an annotation: {TV kind}"
   [st]
   (if-not (and *tv-kind-anns* (= :forall (first st)))
     {}
-    (into {} (for [[c ts] (nth st 2) :when (vector? c)
-                   :let [ck (binding [*errors* nil] (try (second (tycon-kind c)) (catch Throwable _ nil)))]
-                   :when ck
-                   :let [pks (loop [k (expand (prune ck)) out []]
-                               (if (and (= :tc (first k)) (= fun-tc (second k)) (= 2 (count (nth k 2))))
-                                 (recur (expand (prune (second (nth k 2)))) (conj out (first (nth k 2))))
-                                 out))
-                         ;; an imported class's parameters' kinds (metas): its methods' types say them (KnownNat's natSing
-                         ;; :: SNat n, SNat :: Nat -> Type)
-                         ci (some-> *classes* deref (get c))
-                         _ (when (and ci (= (count pks) (count (:tvs ci))))
-                             (binding [*kind-env* (atom (zipmap (:tvs ci) pks))]
-                               (doseq [mn (:methods ci) :let [mt (some-> *genv* deref (get mn))] :when (vector? mt)]
-                                 (soft-unify (kind-of (if (= :forall (first mt)) (nth mt 3) mt)) star-kind))))]
-                   [t pk] (map vector ts pks)
-                   :let [t (prune t) pk (zonk pk)]
-                   :when (and (= :tv (first t)) (not (get @*tv-kind-anns* (second t)))
-                              (not (some (fn [x] (and (vector? x) (= :mv (first x)))) (tree-seq coll? seq pk))))]
-               [(second t) pk]))))
+    (let [anns (select-keys @*tv-kind-anns* (nth st 1))]
+      (apply dissoc (implied-kinds anns (nth st 2) [(nth st 3)]) (keys anns)))))
 
 (defn- sk-rename [k]
   (cond (and (vector? k) (= :tv (first k))) [:tv (str "sk_" (second k))]
@@ -4959,7 +5091,8 @@
                                      [:tv (str x "_sk" (fresh-id))])]))
         ;; hs-own-stg-3 (a): an existential's skolem has its annotated kind; a universal's annotated kind is its
         ;; instance's (GHC's universal kind arguments: TrTyCon's (a :: k) at TypeRep (a' :: k') is k ~ k')
-        kinds (:kinds (:gadt info))
+        ;; (an imported one's are its existentials' alone: :ex-kinds)
+        kinds (or (:kinds (:gadt info)) (apply dissoc (:ex-kinds info) (vals univ)))
         _ (doseq [[x k] kinds :let [sx (get m x)] :when (and sx (= :tv (first sx)))]
             (note-kind-anns! {(second sx) (subst m k)}))
         _ (doseq [[i u] univ :let [k (get kinds u)] :when k
@@ -5016,7 +5149,9 @@
                    [ity dpreds] (if (and ct (= :forall (first ct)) (or (pos? nex) (seq (nth ct 2))))
                                   (let [vs (nth ct 1) k (- (count vs) nex)
                                         m (into {} (concat (map (fn [x] [x (fresh-meta)]) (take k vs))
-                                                           (map (fn [x] [x [:tv (str x "_sk" (fresh-id))]]) (drop k vs))))]
+                                                           (map (fn [x] [x [:tv (str x "_sk" (fresh-id))]]) (drop k vs))))
+                                        ;; hsi-partial-sig-1230: a skolem has its variable's written kind (tc-gadt-pat's)
+                                        _ (note-kind-anns! (into {} (for [[x kd] (:ex-kinds (get @*cons* cn)) :when (some #{x} (drop k vs))] [(second (get m x)) (subst m kd)])))]
                                     [(subst m (nth ct 3)) (mapv (fn [[c ts]] [c (mapv #(subst m %) ts)]) (nth ct 2))])
                                   [(first (instantiate (or ct (fresh-meta)))) []])
                    dvars (mapv (fn [[c _]] (fresh-lv (str "$d" (occ c)))) dpreds)
@@ -5601,12 +5736,14 @@
     (when (and (vector? c) (vector? ts) (not= :cvar c) (not= :qc c)) (note-type! x [:tc c ts]))
     x))
 
-(declare interact-deferred!)
+(declare interact-deferred! tvs-of callstack-ip ambiguous-var)
 
 (defn- generalize
   "Close the types of a group inferred at the level above: [tvs preds params] with the metas bound to rigid
-  variables; the deferred wanteds go to the outer collection"
-  [tys wanteds restricted]
+  variables; the deferred wanteds go to the outer collection. sks: the skolems of the group's partial signatures (partial-sigs),
+  quantified with it; a constraint on one is the group's own, and so is an implicit parameter under such a signature
+  (GHC.Tc.Solver's pickQuantifiablePreds: any but a CallStack's)"
+  [tys wanteds restricted & [sks]]
   (improve-coercibles!)
   (loop [k 0] (when (and (< k 4) (interact-deferred!)) (recur (inc k))))
   (let [inner? (fn [i] (> (:level (get @*metas* i)) *level*))
@@ -5650,7 +5787,9 @@
                                     (if (empty? sws) (list 'v dfun) (list 'app (list 'v dfun) (mapv #(list 'ev (:ev %)) sws))))
                              (recur (concat (rest ws) sws) out))
                            :else (recur (rest ws) (conj out (assoc w :pred [c ts])))))))
-        local (fn [w] (some inner? (mapcat metas-of (second (:pred w)))))
+        local (fn [w] (or (some inner? (mapcat metas-of (second (:pred w))))
+                          (and sks (or (some sks (mapcat tvs-of (second (:pred w))))
+                                       (and (= cls-ip (first (:pred w))) (not (callstack-ip (:pred w))))))))
         [cands outer] [(vec (filter local simplified)) (vec (remove local simplified))]
         quant? (fn [w] (and (not restricted) (every? (set ty-metas) (filter inner? (mapcat metas-of (second (:pred w)))))))
         q (vec (filter quant? cands))
@@ -5965,8 +6104,50 @@
     (boolean (and (contains? *exts* "Strict") m (empty? (lval (arg m 3)))
                   (let [ctx (arg m 2)] (not (and (seq? ctx) (some #{'SrcLazy} ctx))))))))
 
+(defn- skolem-sig
+  "A signature's type as its binding is checked or inferred at it: its variables :names skolems (:skol), its :body and :preds on them"
+  [st]
+  (let [skol (zipmap (nth st 1) (map (fn [x] [:tv (str "sk_" x)]) (nth st 1)))
+        body (subst skol (nth st 3))
+        [body inner] (if (= :forall (first body)) [(nth body 3) (nth body 2)] [body []])]
+    {:names (nth st 1) :skol skol :body body :spec (:spec (meta st))
+     :preds (into (mapv (fn [[c ts]] [c (mapv #(subst skol %) ts)]) (nth st 2)) inner)}))
+
+(defn- split-by-sigs
+  "The unsigned bindings of a recursive group in which a pattern's variable has a signature, as groups of their own, dependencies
+  first, or nil for one: a use of a variable with a signature makes no group (GHC.Tc.Gen.Bind's tc_group, mkEdges; Haskell 2010
+  §4.5.1). (Only in such a group: `f` and `g` joined through a function with a signature stay one, as before)"
+  [rec binds sigs]
+  (let [names-of (fn [b] (if-let [n (bind-name b)] [n] (pat-binders (arg (lval b) 2))))
+        unsigned (vec (remove #(get sigs (bind-name %)) binds))]
+    (when (and (= rec 'rec) (not-any? patsyn-bind? binds) (> (count unsigned) 1)
+               (some (fn [b] (and (not (bind-name b)) (some sigs (names-of b)))) unsigned))
+      (let [k (count unsigned)
+            def-of (into {} (for [i (range k) n (names-of (unsigned i)) :when (not (get sigs n))] [n i]))
+            uses (mapv (fn [b] (set (keep #(when (vector? %) (def-of %)) (tree-seq coll? seq b)))) unsigned)
+            reach (mapv (fn [i] (loop [seen #{i} todo [i]]
+                                  (if (empty? todo) seen
+                                      (let [new (remove seen (uses (peek todo)))] (recur (into seen new) (into (pop todo) new))))))
+                        (range k))
+            comps (distinct (map (fn [i] (vec (filter #(and ((reach i) %) ((reach %) i)) (range k)))) (range k)))]
+        (when (> (count comps) 1)
+          (mapv #(mapv unsigned %) (sort-by #(count (reach (first %))) comps)))))))
+
+(declare tc-one-group)
+
 (defn tc-group
   "A binding group: [env' [(bind B core)...]]; sigs {NAME type}"
+  [env [rec binds] sigs top?]
+  (if-let [comps (split-by-sigs rec binds sigs)]
+    (let [signed (filter #(get sigs (bind-name %)) binds)
+          env (reduce (fn [e n] (assoc e n {:poly (get sigs n) :sig true :core (if top? (list 'v n) (lv n))})) env
+                      (filter sigs (mapcat (fn [b] (if-let [n (bind-name b)] [n] (pat-binders (arg (lval b) 2)))) binds)))]
+      (reduce (fn [[env out] bs] (let [[env1 o] (tc-one-group env [rec bs] sigs top?)] [env1 (into out o)]))
+              [env []] (if (seq signed) (conj comps (vec signed)) comps)))
+    (tc-one-group env [rec binds] sigs top?)))
+
+(defn- tc-one-group
+  "tc-group, of one group"
   [env [rec binds] sigs top?]
   (let [psbs (vec (mapcat #(tc-patsyn-bind! env %) (filter patsyn-bind? binds)))
         ;; a let's strict variable bindings: the body forces each (dsStrictBind: let x = e in x `seq` body)
@@ -5979,6 +6160,18 @@
         names (mapv bind-name binds)
         signed (filter #(get sigs (bind-name %)) binds)
         unsigned (remove #(get sigs (bind-name %)) binds)
+        ;; hsi-partial-sig-1230: the signatures the group is inferred under (GHC.Tc.Gen.Bind's tcPolyInfer), by binder: the partial
+        ;; ones `(C, _) => T` (sigs-of's :partial), and those of a pattern's variables (:full; they were not read: `hi :: Int8;
+        ;; (hi, lo) = (200, 5)` was the Integer 200). A binder has the type written, its variables skolems, the constraints
+        ;; written given (GHC.Tc.Solver's Note [Add signature contexts as givens]: a ?x is the one written) and quantified; a
+        ;; wildcard is the others that the inference finds
+        partials (into {} (for [b unsigned :let [bn (bind-name b)] n (if bn [bn] (pat-binders (arg (lval b) 2)))
+                                :let [hs (get (:partial (meta sigs)) n) full (get sigs n)] :when (or hs full)]
+                            [n (if full
+                                 (assoc (skolem-sig full) :full true :use (list 'lv (occ n) (str "poly" (fresh-id))))
+                                 (binding [*level* (inc *level*)]
+                                   (let [st (sig-type hs)] (note-kind-anns! (ctx-kinds st)) (skolem-sig st))))]))
+        full? (fn [n] (:full (get partials n)))
         ;; the signed binders are polymorphic everywhere
         env (reduce (fn [e b] (let [n (bind-name b)] (assoc e n {:poly (get sigs n) :sig true :core (if top? (list 'v n) (lv n))}))) env signed)
         ;; the unsigned ones: inferred together; a pattern binding binds every variable of its pattern
@@ -5986,22 +6179,39 @@
         (if (empty? unsigned)
           [env []]
           (let [ws (atom [])
-                entries (mapv (fn [b] (mapv (fn [n] [n (binding [*level* (inc *level*)] (fresh-meta))])
+                entries (mapv (fn [b] (mapv (fn [n] [n (or (:body (get partials n)) (binding [*level* (inc *level*)] (fresh-meta)))])
                                             (if-let [n (bind-name b)] [n] (pat-binders (arg (lval b) 2)))))
                               unsigned)
                 all (vec (apply concat entries))
-                results (binding [*level* (inc *level*) *wanteds* ws]
-                          (let [env1 (reduce (fn [e [n t]] (assoc e n {:mono t :core (lv n)})) env all)]
+                ;; (the partial signatures' constraints: the dictionary parameters before the inferred ones)
+                spreds (vec (distinct (mapcat :preds (vals partials))))
+                sparams (mapv dict-param spreds)
+                sgivens (super-closure (mapv vector spreds sparams))
+                sig-tvs (when (seq partials) (atom {:to {} :of (apply merge-with into {} (for [[n p] partials [_ t] (:skol p)] {(second t) #{n}}))}))
+                results (binding [*level* (inc *level*) *wanteds* ws *given-eqs* (if (seq partials) (scope-givens) *given-eqs*)
+                                  *sig-tvs* (or sig-tvs *sig-tvs*)]
+                          (assume-eqs! (map first sgivens))
+                          ;; (a variable with a whole signature is polymorphic in its own group too, under a name of its own there: :use)
+                          (let [env1 (reduce (fn [e [n t]] (assoc e n (if (full? n) {:poly (get sigs n) :sig true :core (:use (get partials n))} {:mono t :core (lv n)}))) env all)]
+                            ((if (seq partials) (fn [rs] (retry-implications! false) rs) identity)
                             (mapv (fn [b es]
                                     (if (bind-name b)
-                                      (let [[t1 c] (bind-rhs env1 b)] (unify (second (first es)) t1) [[(ffirst es) c]])
+                                      (let [{:keys [skol body]} (get partials (bind-name b))
+                                            [t1 c] (binding [*scoped-tvs* (merge *scoped-tvs* skol)] (bind-rhs env1 b body))]
+                                        (unify (second (first es)) t1) [[(ffirst es) c]])
                                       (let [_ (check-pat-bind! (arg (lval b) 2))
                                             t (fresh-meta)
+                                            pat! (fn [] (let [[env2 pc] (tc-pat env1 (arg (lval b) 2) t)]
+                                                          (doseq [[n m] es] (unify m (:mono (get env2 n))))
+                                                          pc))
+                                            ;; (the pattern first when a variable of it has a signature, GHC's tcLhs: the right-hand side
+                                            ;; is checked at the types written)
+                                            pc0 (when (some #(get partials (first %)) es) (pat!))
                                             ;; (queue 352: its guards' failure "SPAN|pattern binding", as bind-rhs's)
-                                            c (tag-guards (infer-grhss env1 (arg (lval b) 4) t)
+                                            c (tag-guards (binding [*signed?* (or *signed?* (boolean (and pc0 (every? #(get partials (first %)) es))))]
+                                                            (infer-grhss env1 (arg (lval b) 4) t))
                                                           (when (lsp b) [(str (span-text (lsp b)) "|pattern binding") true]))
-                                            [env2 pc] (tc-pat env1 (arg (lval b) 2) t)]
-                                        (doseq [[n m] es] (unify m (:mono (get env2 n))))
+                                            pc (or pc0 (pat!))]
                                         ;; the right-hand side bound once, each variable selected from it
                                         (let [pn ["loc" "var" "pat" (str "u" (fresh-id))]]
                                           ;; a banged pattern binding (`let !(Just (Just y)) = e in b`, GHC's strict pattern
@@ -6025,17 +6235,62 @@
                                                                  (let [sm (into {} (map (fn [[x _]] [(lv x) (list 'lv (occ x) (str "sel" (fresh-id)))]) es))]
                                                                    [n (list 'match [(lv pn)] [(list 'clause [(substitute sm pc)] (get sm (lv n)))])]))
                                                                es))))))
-                                  unsigned entries)))
+                                  unsigned entries))))
                 results (vec (apply concat results))
                 ;; HF10-P43 (a): the main module's main without a signature is an IO action (GHC.Tc.Module's checkMain:
                 ;; main :: IO t, the type unified before its group is generalized; `main = return undefined`)
                 _ (when top?
                     (doseq [[n t] all :when (and (vector? n) (= "main" (occ n)) (= "Main" *module*))]
                       (unify t [:tc io-tc [(fresh-meta)]])))
-                [tvs preds params] (generalize (mapv second all) @ws (restricted? unsigned))
+                ;; the monomorphism restriction leaves a binding alone whose signature has a context, a wildcard's too, and a group
+                ;; it holds for (a pattern's, one with another binding `g = e`) can have no such signature (GHC-16675)
+                mr (restricted? (remove #(get partials (bind-name %)) unsigned))
+                _ (when mr
+                    (when-let [n (some (fn [[n p]] (when (or (not (:full p)) (seq (:preds p))) n)) partials)]
+                      (error! "the overloaded signature of ‘" (occ n) "’ conflicts with the monomorphism restriction")))
+                ;; (the joined variables of two signatures one from here on)
+                joined (if sig-tvs (binding [*sig-tvs* sig-tvs] (into {} (for [x (keys (:to @sig-tvs))] [x [:tv (sig-tv x)]]))) {})
+                join (if (empty? joined) identity (fn [[c ts]] [c (mapv #(subst joined (zonk %)) ts)]))
+                spreds (mapv join spreds)
+                sgivens (if (empty? joined) sgivens (super-closure (mapv vector spreds sparams)))
+                ws (if (empty? partials)
+                     @ws
+                     (let [left (atom [])] (binding [*wanteds* left] (solve-with-givens! (mapv #(update % :pred join) @ws) sgivens)) @left))
+                sks (when (seq partials) (set (map second (mapcat (comp vals :skol) (vals partials)))))
+                [tvs preds params] (generalize (mapv #(subst joined (zonk (second %))) all) ws mr sks)
+                ;; (the skolems by their written names, first and in their written order)
+                own-name (into {} (for [p (vals partials) [x t] (:skol p)] [(second t) x]))
+                names-of (into {} (for [x (keys own-name)] [x [:tv (own-name (second (get joined x [:tv x])))]]))
+                written (vec (distinct (for [p (vals partials) x (:names p)] (second (names-of (second ((:skol p) x)))))))
+                qpreds (into spreds preds)
+                params (into sparams params)
+                preds (if sks (mapv (fn [[c ts]] [c (mapv #(subst names-of (zonk %)) ts)]) qpreds) qpreds)
+                spec (merge (zipmap tvs (repeat :inferred)) (zipmap written (repeat :specified)) (into {} (mapcat :spec (vals partials))))
+                gen-tvs tvs
+                tvs (into written tvs)
+                _ (when-not (contains? *exts* "AllowAmbiguousTypes")
+                    (doseq [[n {:keys [names skol body full]}] partials :when (not full)]
+                      (when (ambiguous-var [:forall (mapv #(second (names-of (second (skol %)))) names) preds (subst names-of (zonk body))])
+                        (error! "the type of ‘" (occ n) "’ is ambiguous: a variable of its context or a family's argument is fixed by no use"))))
                 _ (when top? (doseq [b unsigned :let [n (bind-name b)] :when n] (note-inline-arity! n b (count params))))
-                env' (reduce (fn [e [n t]] (assoc e n {:poly [:forall tvs preds (zonk t)] :core (if top? (list 'v n) (lv n))}))
+                real (fn [n] (if top? (list 'v n) (lv n)))
+                env' (reduce (fn [e [n t]] (assoc e n (cond (full? n) {:poly (get sigs n) :sig true :core (real n)}
+                                                            (get partials n) {:poly (with-meta [:forall tvs preds (subst names-of (zonk t))] {:spec spec}) :sig true :core (real n)}
+                                                            :else {:poly [:forall tvs preds (if sks (subst names-of (zonk t)) (zonk t))] :core (real n)})))
                              env all)
+                ;; a pattern's variable with a signature takes its own signature's dictionaries, not the group's (mkExport's wrapper: the
+                ;; group's type at the signature's, GHC.Tc.Gen.Bind)
+                export (fn [n core]
+                         (if-not (full? n)
+                           (list 'lam params core)
+                           (let [{own :preds skol :skol} (get partials n)
+                                 mine (into {} (for [[_ [_ x :as t]] skol] [(second (get joined x [:tv x])) t]))
+                                 at (into {} (for [x (concat (map #(second (get joined % [:tv %])) sks) gen-tvs)] [x (or (mine x) (fresh-meta))]))
+                                 ps (mapv dict-param own) dws (atom [])
+                                 evs (binding [*wanteds* dws] (mapv (fn [[c ts]] (want! [c (mapv #(subst at (zonk %)) ts)])) qpreds))]
+                             (solve-with-givens! @dws (super-closure (mapv vector own ps)))
+                             (let [c (reduce (fn [c [p ev]] (list 'let [(list 'bind p ev)] c)) core (reverse (map vector params evs)))]
+                               (if (empty? ps) c (list 'lam ps c))))))
                 self-rec? (fn [[n c]] (let [me (lv n)] ((fn occ? [x] (cond (= x me) true (coll? x) (boolean (some occ? x)) :else false)) c)))
                 out (cond
                       ;; GHC's dsAbsBinds for one exported binder without a signature: the global bound to a letrec
@@ -6064,27 +6319,25 @@
                             inner (mapv (fn [[n c]] [n (substitute monos c)]) results)]
                         (mapv (fn [[n c]]
                                 (list 'bind (bind-core top? n)
-                                      (list 'lam params
+                                      (export n
                                             (if (and (= rec 'nonrec) (= 1 (count inner)))
                                               c
                                               (list 'letrec (mapv (fn [[m c2]] (list 'bind (get monos (lv m)) c2)) inner)
                                                     (get monos (lv n)))))))
-                              (filter #(exported? (first %)) inner))))]
+                              (filter #(exported? (first %)) inner))))
+                out (if-let [m (not-empty (into {} (for [[n p] partials :when (:full p)] [(:use p) (real n)])))] (mapv #(substitute m %) out) out)]
             ;; HF10-P32: a local binder's type for tostg's representations (an unsigned local function's result, a State#
             ;; loop's: thawSTArray's `case copy 0# s2# of s3# -> ...` was bound by a lazy let, its writes never run), the
             ;; abstracted ones' monomorphic binders too
             (when-not top?
               (doseq [[n t] all]
-                (note-type! (lv n) (if (or (seq tvs) (seq preds)) [:forall tvs preds t] t))))
+                (note-type! (lv n) (cond (full? n) (get sigs n) (or (seq tvs) (seq preds)) [:forall tvs preds (if sks (subst names-of (zonk t)) t)] :else t))))
             [env' out]))
         ;; the signed ones: checked against their signatures
         out2 (vec (for [b signed]
                     (let [n (bind-name b)
                           s (get sigs n)
-                          skol (zipmap (nth s 1) (map (fn [x] [:tv (str "sk_" x)]) (nth s 1)))
-                          body (subst skol (nth s 3))
-                          [body inner-preds] (if (= :forall (first body)) [(nth body 3) (nth body 2)] [body []])
-                          preds (into (mapv (fn [[c ts]] [c (mapv #(subst skol %) ts)]) (nth s 2)) inner-preds)
+                          {:keys [skol body preds]} (skolem-sig s)
                           params (mapv dict-param preds)
                           evb (atom [])
                           wb (atom [])
@@ -6114,25 +6367,38 @@
                          :else x))]
       (w c))))
 
-(defn- wildcard-context?
-  "A signature with an extra-constraints wildcard, `_ => ...` (PartialTypeSignatures; haskell-wrong-2-1224: the wildcard was
-  taken for a constraint and left unsolved): its constraints are inferred, so the binding is taken as one without a signature"
+(defn- extra-wildcards
+  "The extra-constraints wildcards of a signature, `_ => ...`, `(Show a, _) => ...` (PartialTypeSignatures): how many"
   [sig]
-  (boolean (some (fn [x] (and (seq? x) (= 'HsQualTy (con x))
-                              (some (fn [c] (= 'HsWildCardTy (con (lval c)))) (lval (arg x 2)))))
-                 (tree-seq coll? seq sig))))
+  (count (for [x (tree-seq coll? seq sig) :when (and (seq? x) (= 'HsQualTy (con x)))
+               c (lval (arg x 2)) :when (= 'HsWildCardTy (con (lval c)))]
+           c)))
+
+(defn- wildcard-context?
+  "A signature with an extra-constraints wildcard: the constraints and the type it states hold, the wildcard stands for those
+  the binding needs besides, so it is inferred (tc-group's partials). (haskell-wrong-2-1224 dropped the whole signature:
+  hsi-partial-sig-1230, GHC's T10846: ?loc of `(?loc :: CallStack, _) => String` was the empty stack, and `n :: _ => Word8`
+  an Integer)"
+  [sig]
+  (pos? (extra-wildcards sig)))
 
 (defn- sigs-of
-  "Type signatures {NAME type}"
+  "Type signatures {NAME type}; its metadata's :partial {NAME HsSig}, those with an extra-constraints wildcard, which tc-group
+  reads at the level of the binding it infers"
   [sigs]
-  (into {} (for [s sigs :let [v (lval s)] :when (and (= 'TypeSig (con v)) (not (wildcard-context? (arg (arg v 3) 2))))
-                 nl (arg v 2)]
-             (do (when *tv-kinds*
-                   (let [ks (sig-tv-kinds (arg (arg v 3) 2))] (when (seq ks) (swap! *tv-kinds* assoc (nm nl) ks))))
-                 (note-kind-anns! (kind-anns (arg (arg v 3) 2) {}))
-                 (let [st (sig-type (arg (arg v 3) 2))]
-                   (note-kind-anns! (ctx-kinds st))
-                   [(nm nl) st])))))
+  (let [all (for [s sigs :let [v (lval s)] :when (= 'TypeSig (con v)) nl (arg v 2)]
+              (let [hs (arg (arg v 3) 2)]
+                (when *tv-kinds*
+                  (let [ks (sig-tv-kinds hs)] (when (seq ks) (swap! *tv-kinds* assoc (nm nl) ks))))
+                (note-kind-anns! (kind-anns hs {}))
+                (if (wildcard-context? hs)
+                  [(nm nl) nil hs]
+                  (let [st (sig-type hs)]
+                    (note-kind-anns! (ctx-kinds st))
+                    [(nm nl) st]))))
+        all (vec all)]
+    (with-meta (into {} (for [[n st hs] all :when (not hs)] [n st]))
+      {:partial (into {} (for [[n _ hs] all :when hs] [n hs]))})))
 
 (defn tc-local-binds
   "(HsValBinds ext (ValBindsRn [groups] sigs)) or empty: [env' [(bind ...)...]]"
@@ -6251,6 +6517,21 @@
      :lhs (mapv zonk lhs)
      :rhs (hs-type tvs (arg e 6))}))
 
+(defn- fam-kind
+  "The kinds a family's declaration writes: :fam-params [[TV KIND?]...], :res-kind its result's (what an open family of the top
+  level leaves unwritten is Type, its declaration a complete signature, a CUSK; nil where another is left out), and :kind, for its
+  interface, nil unless all are written and closed (hsi-partial-sig-1230)"
+  [fd]
+  (let [type-if (when (and (= 'OpenTypeFamily (arg fd 2)) (= 'TopLevel (arg fd 3))) star-kind)
+        conv (fn [k] (binding [*errors* nil] (try (hs-type {} k) (catch Throwable _ nil))))
+        ps (vec (for [b (arg (arg fd 5) 2) :let [b (lval b) bb (arg b 3) kb (arg b 4)]]
+                  [(when (= 'HsBndrVar (con bb)) (tv-key (nm (arg bb 2))))
+                   (if (and (seq? kb) (= 'HsBndrKind (con kb))) (conv (arg kb 2)) type-if)]))
+        sig (arg fd 7) sig (if (L? sig) (lval sig) sig)
+        res (case (con sig) KindSig (conv (arg sig 2)) NoSig type-if nil)
+        kind (when (and res (every? second ps)) (reduce (fn [acc k] (fn-ty k acc)) res (reverse (map second ps))))]
+    {:fam-params ps :res-kind res :kind (when-not (or (nil? kind) (seq (tree-tvs kind)) (seq (metas-of kind))) kind)}))
+
 (defn- fam-decl!
   "A type family's declaration (FamilyDecl ext info top name tyvars fixity result injectivity): an open family
   registered, a closed one with its branches and their incompatibilities (computeAxiomIncomps), a data family as
@@ -6262,6 +6543,7 @@
                  (mapv (comp fam-eqn lval) (second (second info))))]
       (swap! *families* update n
              (fn [old] (merge {:eqns []} old
+                              (fam-kind fd)
                               {:injective? (boolean (and (seq? (arg fd 8)) (= 'Just (first (arg fd 8)))))
                                :flavour (cond (= 'DataFamily info) :data eqns :closed :else :open)
                                :arity (count (arg (arg fd 5) 2))}
@@ -6289,13 +6571,22 @@
   "The module's own instances of a type family compared two by two (GHC-34447, GHC-05175). A family's kinds are arguments too,
   and unwritten (haskell-join-1224: GHC.Internal.Data.Type.Ord's Compare (a :: Natural) b and Compare (a :: Symbol) b were
   refused): where the family's kind may have a variable, two equations are compared only when each argument's kind is known
-  in both and equal. mono?: the families whose own declaration shows no such kind"
+  in both and equal. mono?: the families whose own declaration shows no such kind. Two of one left-hand side, a kind not known in
+  one, are refused by name: which is meant cannot be told, and the first would be taken for any (hsi-partial-sig-1230)"
   [mono?]
   (loop [[[f eqn] & more] (remove (comp :data second) @*own-fam-insts*)]
     (when f
       (let [{:keys [flavour injective?]} (get @*families* f)
             kinds (memoize (fn [q] (known-kinds (:lhs q) (:kinds (meta q)))))]
         (when (not= :data flavour)
+          (doseq [[g later] more :when (and (= g f) (not (mono? f)) (seq (:lhs eqn)))
+                  :when (some true? (map (fn [a b] (or (nil? a) (nil? b))) (kinds eqn) (kinds later)))
+                  :let [canon (fn [q] (let [vs (distinct (mapcat tree-tvs (:lhs q)))]
+                                        (mapv #(deep-expand (subst (zipmap vs (map (fn [i] [:tv (str "c" i)]) (range))) %)) (conj (vec (:lhs q)) (:rhs q)))))
+                        a (canon eqn) b (canon later)]]
+            (when (and (= (pop a) (pop b)) (not= (peek a) (peek b))
+                       (not-any? true? (map (fn [a b] (and a b (not= a b))) (kinds eqn) (kinds later))))
+              (error! "type family instances of " (occ f) " whose kinds are not known apart")))
           (doseq [[g later] more :when (= g f)
                   :when (or (mono? f) (and (seq (:lhs eqn)) (every? some? (kinds eqn)) (= (kinds eqn) (kinds later))))]
             (let [l (apart "l" (conj (vec (:lhs eqn)) (:rhs eqn))) r (apart "r" (conj (vec (:lhs later)) (:rhs later)))]
@@ -6307,6 +6598,62 @@
                   (when-not (tunify m (pop l) (pop r))
                     (error! "the equations of " (occ f) " violate its injectivity annotation"))))))))
       (recur more))))
+
+(declare replace-metas)
+
+(defn- infer-fam-kinds!
+  "The module's own families' kinds, once its data types' and classes' are inferred (:kind-scheme; :kind, the interface's, where it is
+  closed): as written, `xs :: [k]` generalised; a class's parameter's; what a closed family leaves unwritten from its equations,
+  Type or generalised where they do not say (GHC.Tc.TyCl's kcTyFamInstEqn; hsi-partial-sig-1230)"
+  [m]
+  (when *families*
+    (let [own (for [[f fam] @*families* :when (and (= m (nmod f)) (:fam-params fam))] [f fam])
+          class-ps (into {} (for [[c ci] @*classes* :when (= m (nmod c)) p (map vector (:tvs ci) (class-param-kinds c))] p))]
+      (doseq [[f fam] own]
+        (let [ps (vec (for [[tv k] (:fam-params fam)] (or k (get class-ps tv) (fresh-meta))))
+              ;; (an associated family's result without a kind is Type)
+              res (or (:res-kind fam) (if (= :closed (:flavour fam)) (fresh-meta) star-kind))
+              k (reduce (fn [acc k] (fn-ty k acc)) res (reverse ps))
+              vs (distinct (tree-tvs k))]
+          (swap! *families* update f assoc
+                 :kind-scheme (subst (zipmap vs (map (fn [_] (fresh-meta)) vs)) k))))
+      (doseq [[f fam] own :when (and (= :closed (:flavour fam)) (some nil? (cons (:res-kind fam) (map second (:fam-params fam))))) e (:eqns fam)]
+        (implied-kinds (:kinds (meta e)) [] [] [[:tc f (:lhs e)] (:rhs e)]))
+      (doseq [[f _] own]
+        (let [k (zonk (get-in @*families* [f :kind-scheme])) ms (metas-of k)
+              names (mapv #(str "k" %) (range (count ms)))]
+          (swap! *families* update f merge
+                 (if (seq ms)
+                   {:kind-scheme [:forall names [] (replace-metas (zipmap ms (map (fn [x] [:tv x]) names)) k)]}
+                   {:kind-scheme k :kind k})))))))
+
+(defn- imply-decl-kinds!
+  "Once the module's kinds are inferred: the kinds a family's equation's right-hand side implies for the variables its left leaves
+  open (GHC.Tc.TyCl's tcTyFamInstEqnGuts solves both sides, then generalises), and those a constructor's context and fields imply
+  for its existentials"
+  [m]
+  (let [eqn (fn [f e]
+              (let [anns (:kinds (meta e)) lhs [:tc f (:lhs e)]
+                    more (apply dissoc (implied-kinds anns [] [lhs] [lhs (:rhs e)]) (keys (implied-kinds anns [] [lhs])))]
+                (if (seq more) (vary-meta e assoc :kinds (merge more anns)) e)))]
+    (when *families*
+      (let [mine (set (map second (some-> *own-fam-insts* deref)))]
+        (doseq [f (distinct (concat (filter #(= m (nmod %)) (keys @*families*)) (map first (some-> *own-fam-insts* deref))))]
+          (swap! *families* update-in [f :eqns]
+                 (fn [es] (mapv #(if (and (not (:data %)) (or (= m (nmod f)) (contains? mine %))) (eqn f %) %) es))))))
+    (when *own-fam-insts*
+      (swap! *own-fam-insts* (fn [v] (mapv (fn [[f e]] [f (if (:data e) e (eqn f e))]) v))))
+    ;; the classes' parameters' kinds, those closed, for the interface
+    (doseq [[c ci] @*classes* :when (and (= m (nmod c)) (:kind ci))]
+      (swap! *classes* assoc-in [c :pkinds]
+             (into {} (for [[v k] (map vector (:tvs ci) (class-param-kinds c)) :when (empty? (concat (metas-of k) (tree-tvs k)))] [v k]))))
+    (doseq [[cn info] @*cons* :when (and (= m (nmod cn)) (or (pos? (:ex info 0)) (:gadt info)))
+            :let [[_ vs ctx body] (get @*genv* cn) g (:gadt info)
+                  ex (if g (remove (set (vals (:univ g))) vs) (drop (- (count vs) (:ex info 0)) vs))]
+            :when (seq ex)]
+      (let [anns (if g (:kinds g) (:ex-kinds info))
+            more (apply dissoc (select-keys (implied-kinds anns ctx [body]) ex) (keys anns))]
+        (when (seq more) (swap! *cons* update-in (if g [cn :gadt :kinds] [cn :ex-kinds]) #(merge more %)))))))
 
 (defn- mono-families
   "The top-level type families of tycl whose declaration writes no kind with a variable and that have no standalone kind
@@ -6522,7 +6869,9 @@
   [m poly? & [saks]]
   (doseq [[n k] saks]
     (cond (get @*tycons* n) (swap! *tycons* assoc-in [n :kind] k)
-          (get @*classes* n) (swap! *classes* assoc-in [n :kind] k)))
+          (get @*classes* n) (swap! *classes* assoc-in [n :kind] k)
+          (and *families* (get @*families* n))
+          (swap! *families* update n merge {:kind-scheme k :fam-params nil} (when-not (or (= :forall (first k)) (seq (tree-tvs k))) {:kind k}))))
   (let [own (vec (for [[n info] @*tycons* :when (and (= m (nmod n)) (:tvs info) (#{'data 'newtype} (:flavour info))
                                                      (not (contains? saks n))
                                                      (not (str/starts-with? (occ n) "R:"))
@@ -6531,9 +6880,8 @@
                                                      (not (re-matches #"(Tuple|Sum)[0-9]+#" (str (occ n)))))]
                    [n info]))
         classes (vec (for [[cn ci] @*classes* :when (and (= m (nmod cn)) (seq (:tvs ci)) (not (contains? saks cn)))] [cn ci]))
-        ckinds (into {} (for [[cn ci] classes] [cn (mapv (fn [_] (fresh-meta)) (:tvs ci))]))
         ;; each declaration's kind variables (its signatures' k): metas of its own
-        kvars (into {} (for [[n _] own] [n (atom {})]))
+        kvars (into {} (for [[n _] (concat own classes)] [n (atom {})]))
         tv-meta (fn [env t] (letfn [(w [t] (case (first t)
                                               :tv (or (get @env (second t)) (let [x (fresh-meta)] (swap! env assoc (second t) x) x))
                                               :tc [:tc (second t) (mapv w (nth t 2))]
@@ -6542,7 +6890,10 @@
                               (w t)))
         pkinds (into {} (for [[n info] own]
                           [n (mapv (fn [tv] (if-let [a (get (:tv-anns info) tv)] (tv-meta (get kvars n) a) (fresh-meta)))
-                                   (:tvs info))]))]
+                                   (:tvs info))]))
+        ;; (hsi-partial-sig-1230: a class's parameters with a written kind too, class Tag (a :: Bool))
+        ckinds (into {} (for [[cn ci] classes]
+                          [cn (mapv (fn [tv] (if-let [a (get (:tv-anns ci) tv)] (tv-meta (get kvars cn) a) (fresh-meta))) (:tvs ci))]))]
     (doseq [[n _] own]
       (swap! *tycons* assoc-in [n :kind] (reduce (fn [acc k] (fn-ty k acc)) star-kind (reverse (get pkinds n)))))
     ;; HF10-P45 (a): the own classes' parameters, metas of their own, their kinds Constraint's arrows while it runs
@@ -6897,7 +7248,8 @@
                      ExprWithTySig (arg (arg x 3) 2)
                      ClassOpSig (when (true? (arg x 2)) (arg x 4))
                      PatSynSig (arg x 3))]
-            (when (and hs (not (wildcard-context? hs)) (not-any? #(and (seq? %) (= 'HsWildCardTy (first %))) (tree-seq coll? seq hs)))
+            ;; (a wildcard among the constraints has no kind to judge: the rest of its signature is judged, hsi-partial-sig-1230)
+            (when (and hs (= (extra-wildcards hs) (count (filter #(and (seq? %) (= 'HsWildCardTy (first %))) (tree-seq coll? seq hs)))))
               (when-let [t (sig hs)]
                 (when-not (k-closed t :star (k-sig-anns hs))
                   (bad (if (= 'TypeSig (first x))
@@ -7007,6 +7359,7 @@
     (let [sig (fn [hs] (binding [*errors* nil] (try (sig-type hs) (catch Throwable _ nil))))
           bad (fn [n] (error! "the type of ‘" (occ n) "’ is ambiguous: a variable of its context or a family's argument is fixed by no use"))]
       (doseq [s sigs :let [v (lval s)] :when (= 'TypeSig (con v))
+              ;; (a partial signature's is judged with the constraints inferred: tc-group)
               :let [hs (arg (arg v 3) 2)] :when (not (wildcard-context? hs))]
         (when (some-> (sig hs) ambiguous-var) (bad (nm (first (arg v 2))))))
       (doseq [[cn ci] @*classes* :when (= m (nmod cn)) mn (:methods ci)
@@ -7173,6 +7526,7 @@
                                            (if (and (seq? x) (= 'CDF (first x))) [(nth x 2 nil) (nth x 3 nil)] [nil nil]))))})
         (swap! *cons* assoc cn {:arity (+ (count ctx) (count argtys)) :tycon tn :fields (mapv first fields)
                                 :ex (count exnames) :dicts (count ctx)
+                                :ex-kinds (when (seq exn) (select-keys (kind-anns [(arg cv 4) (arg cv 5) det] tvs) exnames))
                                 :tag (inc (.indexOf ^java.util.List (vec (mapcat (fn [c] (con-names (lval c))) conlist)) cn))
                                 :strict (into (vec (repeat (count ctx) false)) (for [x (case (con det)
                                                        PrefixCon (last (rest det))
@@ -7285,30 +7639,6 @@
   "Duplicates dropped keeping the last occurrence: the order GHC's solver leaves an inferred derived context in"
   [xs]
   (vec (reverse (distinct (reverse xs)))))
-
-(defn- derive-all!
-  "The derived instances of the module: their heads entered, the contexts inferred by fixpoint, their bindings generated"
-  [m]
-  (let [reqs @*derivs*
-        dfun (fn [r] (ext-name "var" m (str "$f" (occ (:cls r)) (occ (:tn r)))))
-        ctx-of (fn [r]
-                 (if (contains? #{"Enum"} (occ (:cls r)))
-                   []
-                   (vec (distinct (mapcat (fn [c] (mapcat (fn [t] (simplify-pred [(:cls r) [t]])) (:tys c)))
-                                          (:cons (:desc r)))))))]
-    (doseq [r reqs] (swap! *insts* conj {:dfun (dfun r) :tvs (:names r) :ctx [] :head [(:cls r) [(:res r)]]}))
-    (dotimes [_ 5]
-      (doseq [r reqs]
-        (let [ctx (ctx-of r)]
-          (swap! *insts* (fn [is] (mapv (fn [i] (if (= (:dfun i) (dfun r)) (assoc i :ctx ctx) i)) is))))))
-    (vec (for [r reqs]
-           {:dfun (dfun r) :tvs (:names r) :ctx (:ctx (some #(when (= (:dfun %) (dfun r)) %) @*insts*))
-            :cls (:cls r) :ts [(:res r)]
-            ;; a newtype's Eq, Ord, Ix and Bounded by the newtype strategy as GHC chooses it (the methods of the
-            ;; representation type's instance, coerced); the others stock
-            :gnd (when (and (:newtype? (:desc r)) (contains? #{"Eq" "Ord" "Ix" "Bounded"} (occ (:cls r))))
-                   (first (:tys (first (:cons (:desc r))))))
-            :binds (deriv/derive-binds (occ (:cls r)) (:desc r))}))))
 
 (defn- iface-desc
   "An imported data type as deriving sees it ({:desc :names}, as data-decl! makes a local one), from its interface's
@@ -7626,7 +7956,7 @@
             mt (hs-type (merge tvs (zipmap own (map (fn [x] [:tv x]) onames))) body)
             mt (if (seq onames) (if (= :forall (first mt)) [:forall onames (nth mt 2) (nth mt 3)] [:forall onames [] mt]) mt)]
         (swap! dsigs assoc (nm nl) mt)))
-    (swap! *classes* assoc cn {:tvs names :supers supers :methods @methods :fundeps fundeps :dsigs @dsigs
+    (swap! *classes* assoc cn {:tvs names :supers supers :methods @methods :fundeps fundeps :dsigs @dsigs :tv-anns (tv-kind-anns (arg d 4))
                                :defaults (into {} (for [b (arg d 8) :let [n (bind-name b)] :when n]
                                                     [n (ext-name "var" m (str "$dm" (occ n)))]))
                                :binds (arg d 8)})))
@@ -7672,6 +8002,7 @@
         [ctx head] (if (= :forall (first t)) [(nth t 2) (nth t 3)] [[] t])
         cls (second head) ts (nth head 2)
         anns (kind-anns body (zipmap tvn (map (fn [x] [:tv x]) names)))
+        anns (merge (context-kinds anns ctx [[cls ts]] []) anns)
         base (str "$f" (occ cls) (head-occs ts (zipmap names (map occ tvn))))
         ;; HF10-P32: GHC.Tc.Utils.Monad's chooseUniqueOccTc (newDFunName): a name the module's instances already took gets
         ;; 0, 1, ... appended (Data.Array.Base's MArray (STArray s) e (ST s) and ... (Lazy.ST s): $fMArraySTArrayeST and
@@ -7680,6 +8011,8 @@
         dfun (ext-name "var" m (if (contains? taken base)
                                  (some (fn [n] (let [o (str base n)] (when-not (contains? taken o) o))) (range))
                                  base))]
+    ;; the kinds its context implies for what its head leaves open; all of them for the methods' bodies
+    (note-kind-anns! (implied-kinds anns (conj (vec ctx) [cls ts]) []))
     (fundep-check! cls (mapv deep-expand ts) anns)
     (swap! *insts* conj {:dfun dfun :tvs names :ctx ctx :head [cls (mapv deep-expand ts)] :local true :kinds anns
                          :mode (let [o (arg d 7)]
@@ -8611,7 +8944,8 @@
                         names (mapv #(str (occ %) "_" (str/join "_" (drop 3 %))) tvn)]
                     ;; its family instance for the interface (FamInst's fi_rhs: the representation tycon at its variables)
                     (swap! *own-fam-insts* conj [fname {:tvs names :lhs (pts (zipmap tvn (map (fn [x] [:tv x]) names)))
-                                                        :rhs [:tc rep (mapv (fn [x] [:tv x]) names)] :data true}])
+                                                        :rhs [:tc rep (mapv (fn [x] [:tv x]) names)] :data true
+                                                        :kinds (kind-anns pats (zipmap tvn (map (fn [x] [:tv x]) names)))}])
                     (data-decl! m e {:tn rep :tvn tvn :kinds (kind-anns pats (zipmap tvn (map (fn [x] [:tv x]) names))) :res-of (fn [tvs] [:tc fname (pts tvs)]) :defn (arg e 6)}))))
             ;; HF10-P41 (a): the own data types' kinds
             ;; HF10-P45 (a): the standalone kind signatures whose quantifiers all lead (TExp :: TYPE r -> Type; Code's
@@ -8640,6 +8974,8 @@
                                     saks)
                    ;; (a kind the inference cannot take leaves the module's kinds of their arity, as before)
                    (catch Throwable e (when trace? (binding [*out* *err*] (println "tc-trace: kinds:" (.getMessage e))))))
+            _ (infer-fam-kinds! m)
+            _ (imply-decl-kinds! m)
             _ (when *families* (check-fam-insts! (mono-families tycl decls)))
             ;; foreign imports: their signature is their type
             ;; HF10-P5 (a): desugared as GHC's dsFImport does (ds-fimport); one it does not take stays the placeholder tostg drops
@@ -8703,8 +9039,11 @@
             ;; span); a failure makes :Main.main run a binding of its own that raises the message (runMainIO (typeError ...),
             ;; GHC's main_sat), main itself left as it is
             main-def (when (and *defer* (= m "Main")) (defer-main! env binds))
-            dms (phase :default-methods (vec (mapcat (fn [t] (when (= 'ClassDecl (con t)) (default-methods env (nm (arg t 3))))) tycl)))
-            ibs (phase :instances (vec (mapcat #(instance-binds env %) insts)))
+            ;; (an hs-boot file's default methods are renamed and never checked, nor its instances' dictionaries built, GHC.Tc.Module's
+            ;; tcRnHsBootDecls: what they need may be out of scope there, GHC.Internal.Real's `signum`, GHC.Internal.IO.Exception's Show
+            ;; IOException; hsi-partial-sig-1230)
+            dms (phase :default-methods (vec (mapcat (fn [t] (when (and (= 'ClassDecl (con t)) (not (:boot (second tree)))) (default-methods env (nm (arg t 3))))) tycl)))
+            ibs (phase :instances (if (:boot (second tree)) [] (vec (mapcat #(instance-binds env %) insts))))
             ;; GHC's record selectors (GHC.Tc.TyCl.Utils.mkOneRecordSelector): one a field, an alternative for each
             ;; constructor that has it, the others recSelError's (the DEFAULT, first as Core keeps it)
             sels (vec (for [[tn ti] (sort-by (comp str key) @*tycons*) :when (= m (nmod tn))
@@ -8906,12 +9245,12 @@
                           (for [[n t] (:types r) :when (= "data" (nth n 1))]
                             (let [info (get (:cons r) n)]
                               (str "(datacon " (name-str n) " \"\" " (:arity info) " [" (str/join " " (map (comp pr-str occ) (:fields info))) "] "
-                                   (type-form t) " {})")))
+                                   (type-form t) " " (kinds-text type-form (or (:kinds (:gadt info)) (:ex-kinds info))) ")")))
                           (for [[n info] cl]
                             (str "(class " (name-str n) " [] ["
                                  (str/join " " (for [mn (:methods info)] (str "(" (name-str mn) " \"\" " (type-form (get (:types r) mn)) ")")))
                                  "] [" (str/join " " (for [[c ts] (:supers info)] (if (= :qc c) (type-form (first ts)) (str "(tycon-app " (name-str c) " [" (str/join " " (map type-form ts)) "])"))))
-                                 "] {:tvs " (pr-str (:tvs info)) " :defaults ["
+                                 "] {:tvs " (pr-str (:tvs info)) " " (subs (kinds-text type-form (:pkinds info)) 1 (dec (count (kinds-text type-form (:pkinds info))))) " :defaults ["
                                  (str/join " " (for [[mn d] (:defaults info)] (str "[" (name-str mn) " " (name-str d) "]"))) "]"
                                  ;; HF10-P33 (a): the default signatures, as the own interfaces carry them
                                  (when (seq (:dsigs info))
@@ -8921,8 +9260,8 @@
                             (str "(tycon " (name-str n) " \"\" synonym [] " kind-type " {:synonym [" (pr-str tvs) " " (type-form rhs) "]})")))))
          "])\n"
          "(hsiface/instances ["
-         (str/join "\n  " (for [{:keys [dfun tvs ctx head]} (:insts r)]
-                            (str "(instance " (name-str dfun) " " (type-form [:forall tvs ctx [:tc (first head) (second head)]]) ")")))
+         (str/join "\n  " (for [{:keys [dfun tvs ctx head kinds]} (:insts r)]
+                            (str "(instance " (name-str dfun) " " (type-form [:forall tvs ctx [:tc (first head) (second head)]]) " " (kinds-text type-form kinds) ")")))
          "])\n")))
 
 ;;; ------------------------------------------------------------------------------------------

@@ -233,7 +233,7 @@ no such class (V9).\n"
     (.RUnlock registryMu)
     c))
 
-(go/var ^{:tag sync/Mutex :doc "classCachesMu: the making of a ClassInfo's caches\n"} classCachesMu)
+(go/var ^{:tag sync/Mutex :doc "classCachesMu: a ClassInfo's caches and its Annots, which change together (classData, renewClassData)\n"} classCachesMu)
 
 (go/func classCaches
   "classCaches is info's decoded data by key (annotation.ae, classdata.ae), made at its first use.\n"
@@ -243,6 +243,33 @@ no such class (V9).\n"
   (when (== (.-caches info) nil)
     (set! (.-caches info) (addr (lit sync/Map))))
   (.-caches info))
+
+(go/func classData
+  "classData is info's caches and the recorded data they are decoded from, of one moment. What is decoded from Annots or
+from the caches' \"annSrc\" is stored into this map and no other: once renewClassData has given the class other data, the
+map is nobody's, and a decoder that began before stores into it without harm.\n"
+  [^{:tag (* ClassInfo)} info] :results [^{:tag (* sync/Map)} m ^string annots]
+  (.Lock classCachesMu)
+  (defer (.Unlock classCachesMu))
+  (when (== (.-caches info) nil)
+    (set! (.-caches info) (addr (lit sync/Map))))
+  (return (.-caches info) (.-Annots info)))
+
+(go/func renewClassData
+  "renewClassData gives info other data by change, called with its new caches: empty but for what no decoder made (the
+annotation source, the signers). A class made at run time is in the registry before its annotations are set, so another
+thread may be decoding what it had; deleting the entries instead let that thread store the old answer after the deletion,
+and the class kept it for good (small-runtime-1230).\n"
+  [^{:tag (* ClassInfo)} info ^{:tag (func [(* sync/Map)])} change]
+  (.Lock classCachesMu)
+  (defer (.Unlock classCachesMu))
+  (let [m (addr (lit sync/Map))]
+    (when (!= (.-caches info) nil)
+      (range [_ k (lit (slice string) "annSrc" "signers")]
+        (when [(values v ok) (.Load (.-caches info) k)] ok
+          (.Store m k v))))
+    (change m)
+    (set! (.-caches info) m)))
 
 (go/func parseArrayName [^string s] :results [^{:tag (* Class)} c ^string rest]
   (when (== (len s) 0)

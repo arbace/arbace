@@ -6,6 +6,7 @@
     AArch64   adrp xN, __stack_chk_guard ... ldr xM, [xN, :lo12:__stack_chk_guard]  ->  mrs xN, sp_el0 ... ldr xM, [xN, #OFFSET]
   The code keeps its length. What isn't of the shape is refused by name (ex-info, :objcopy/refused), never guessed: a read that is another instruction, a function that reads the guard and has no call
   of __stack_chk_fail or the other way round, a mark in data, a guard left at the compiler's own place.
+  A read that stands at the place already, as a function written in assembly says it itself (the entry of a variadic function of c2r's), stays as it is and counts as its function's (in-place).
   And a second thing that is said after the compiler (retargeted): a jump to one function made a jump to another, by its relocation alone. For returns, which in a kernel for x86-64 are jumps to its
   thunk: one that leaves a register behind goes by a piece of code that clears it and then jumps there. From the ELF gABI, the two psABIs, the instruction sets' manuals and the compilers' own objects."
   (:require [arbace.asm.elf :as elf]))
@@ -24,11 +25,11 @@
 (defn- at-function "The function of FS that holds the offset AT." [fs ^long at] (last (take-while #(<= (long (:value %)) at) fs)))
 
 (defn- paired!
-  "Refuses a function that reads the guard and never says that it is spoilt, or the other way round. READS and FAILS: {section: offsets}."
-  [o reads fails]
-  (doseq [i (sort (set (concat (keys reads) (keys fails)))) :let [fs (functions o i) of (fn [m] (set (map #(:name (at-function fs %)) (m i)))) r (of reads) f (of fails)]]
+  "Refuses a function that reads the guard and never says that it is spoilt, or the other way round. READS, THERE and FAILS: {section: offsets}; THERE the reads at the place already (in-place), of the functions that say it."
+  [o reads there fails]
+  (doseq [i (sort (set (concat (keys reads) (keys fails)))) :let [fs (functions o i) of (fn [m] (set (map #(:name (at-function fs %)) (m i)))) r (of reads) f (of fails) h (of there)]]
     (when-let [x (first (remove f r))] (refuse :guard-alone (str x " reads the guard and calls no " fail)))
-    (when-let [x (first (remove r f))] (refuse :guard-elsewhere (str x " calls " fail " and reads no guard at the place that was said")))))
+    (when-let [x (first (remove h (remove r f)))] (refuse :guard-elsewhere (str x " calls " fail " and reads no guard at the place that was said")))))
 
 (defn- marks "The offsets in the bytes B at which the number MARK stands in 4 bytes." [^bytes b ^long mark]
   (let [n (- (alength b) 3) m0 (bit-and mark 0xff)]
@@ -60,13 +61,17 @@
           (or (= 0x54000000 (bit-and insn 0xff000000)) (= 0x34000000 (bit-and insn 0x7e000000))) (far (bit-shift-right insn 5) 19)
           (= 0x36000000 (bit-and insn 0x7e000000)) (far (bit-shift-right insn 5) 14))))
 
+(defn- goals "Where the branches of the CODE of a section go, those that say it themselves." [^bytes code]
+  (into (sorted-set) (keep #(target (u32 code (* 4 (long %))) (* 4 (long %)))) (range (quot (alength code) 4))))
+
 (defn- between-ok?
   "Whether the instruction INSN may stand between the two halves of a read by the register N: no branch, no call, no instruction of the system but one that reads a
-  register of it (mrs) or lets interrupts in or keeps them out (msr DAIF, DAIFSet, DAIFClr: sp_el0 is the task's own, whatever comes in between), and it writes no xN and takes no address from it."
+  register of it (mrs) or lets interrupts in or keeps them out (msr DAIF, DAIFSet, DAIFClr: sp_el0 is the task's own, whatever comes in between) or is a barrier (dmb, dsb, isb: it writes nothing), and it writes no xN and takes no address from it."
   [^long insn ^long n]
   (let [f (fn [^long at] (bit-and 31 (bit-shift-right insn at))) is? (fn [^long mask ^long v] (= v (bit-and insn mask)))
         no-base? (or (is? 0x1f800000 0x12800000) (is? 0x1f000000 0x10000000) (is? 0x3b000000 0x18000000)) ; movz and its kin, adr, ldr of a literal: a number stands there
-        system? (or (is? 0xfff00000 0xd5300000) (is? 0xffffffe0 0xd51b4220) (is? 0xfffff0df 0xd50340df))] ; mrs; msr DAIF; msr DAIFSet and DAIFClr
+        system? (or (is? 0xfff00000 0xd5300000) (is? 0xffffffe0 0xd51b4220) (is? 0xfffff0df 0xd50340df) ; mrs; msr DAIF; msr DAIFSet and DAIFClr
+                    (is? 0xfffff0ff 0xd503309f) (is? 0xfffff0ff 0xd50330bf) (is? 0xfffff0ff 0xd50330df))] ; dsb; dmb; isb
     (not (or (and (is? 0x1c000000 0x14000000) (not system?)) (= n (f 0)) (and (not no-base?) (not system?) (= n (f 5)))
              (is? 0x3f000000 0x08000000)                      ; exclusive and ordered ones: not looked into
              (and (is? 0x3a000000 0x28000000) (= n (f 10))))))) ; the second register of a pair
@@ -80,7 +85,7 @@
     {:gone (set (map (juxt :target :offset) rs))
      :code (into {} (for [[i rs] (group-by :target rs) :let [b (aclone ^bytes (:data (nth (:sections o) i))) code ^bytes (:data (nth (:sections o) i)) fs (functions o i)
                                                              at (into {} (map (juxt :offset #(kind (:type %))) rs)) used (atom #{})
-                                                             goals (into (sorted-set) (keep #(target (u32 code (* 4 (long %))) (* 4 (long %)))) (range (quot (alength code) 4)))
+                                                             goals (goals code)
                                                              no (fn [p what] (refuse :guard-shape (str (:name (at-function fs p)) ": " what)))]]
                       (do (doseq [q (sort (keys at)) :let [q (long q) insn (u32 code q) n (bit-and 31 (bit-shift-right insn 5))] :when (= :low (at q))]
                             (when-not (= 0xf9400000 (bit-and insn 0xfffffc00)) (no q "the low half of the guard's place in what is no ldr of 8 bytes"))
@@ -95,6 +100,25 @@
                               (put! b p (bit-or 0xd5384100 n) 4) (put! b q (bit-or insn (bit-shift-left (quot offset 8) 10)) 4)))
                           (doseq [p (sort (keys at)) :when (and (= :page (at p)) (not (@used p)))] (no p "the high half of the guard's place, and nothing that reads it"))
                           [i b])))}))
+
+(defn- by-symbol? "Whether the 4 bytes at P of the code B are the place of movq, cmpq or subq %gs:SYMBOL(%rip), %reg." [^bytes b ^long p]
+  (and (>= p 4) (= 0x65 (u8 b (- p 4))) (contains? #{0x48 0x4c} (u8 b (- p 3))) (contains? #{0x8b 0x3b 0x2b} (u8 b (- p 2))) (= 0x05 (bit-and (u8 b (- p 1)) 0xc7))))
+
+(defn- in-place
+  "{section: offsets}: the reads that stand at the place PLACE (placed) already, in the functions that call __stack_chk_fail, FAILS {section: offsets}. x86-64: movq, cmpq or subq of %gs:SYMBOL(%rip) and nothing beside it. AArch64: an
+  ldr of 8 bytes at OFFSET by a register that an mrs of sp_el0 filled before it in the same function; between the two stands only what may stand between the halves of a compiler's read (between-ok?), and no branch goes there."
+  [o {:keys [symbol offset]} fails]
+  (if symbol
+    (update-vals (group-by :target (filter #(and (= symbol (:name (nth (:symbols o) (:sym %)))) (= 2 (:type %)) (= -4 (long (:addend %))) (by-symbol? (:data (nth (:sections o) (:target %))) (:offset %))) (:relocs o)))
+                 (partial map :offset))
+    (into {} (for [[i ps] fails :let [^bytes b (:data (nth (:sections o) i)) fs (functions o i) said (set (map #(at-function fs %) ps)) gs (goals b) ldr (bit-or 0xf9400000 (bit-shift-left (quot (long offset) 8) 10))]]
+               [i (for [k (range (quot (alength b) 4)) :let [q (* 4 (long k)) insn (u32 b q) n (bit-and 31 (bit-shift-right insn 5)) f (at-function fs q)]
+                        :when (and (= ldr (bit-and insn 0xfffffc00)) (said f)
+                                   (loop [p (- q 4)] (cond (or (neg? p) (not= f (at-function fs p))) false
+                                                           (= (bit-or 0xd5384100 n) (u32 b p)) (empty? (subseq gs > p <= q))
+                                                           (between-ok? (u32 b p) n) (recur (- p 4))
+                                                           :else false)))]
+                    q)]))))
 
 (defn- entry ^bytes [^long offset ^long sym ^long type ^long addend] (let [b (byte-array 24)] (put! b 0 offset 8) (put! b 8 (bit-or (bit-shift-left sym 32) type) 8) (put! b 16 addend 8) b))
 (defn- joined ^bytes [bs] (let [o (java.io.ByteArrayOutputStream.)] (doseq [^bytes b bs] (.write o b 0 (alength b))) (.toByteArray o)))
@@ -141,7 +165,7 @@
 
 (defn placed
   "The object B with its guard's reads at the place PLACE: {:mark NUMBER :symbol NAME}, of x86-64, or {:offset NUMBER} of what sp_el0 holds, of AArch64. An object without a guard stays as it is."
-  ^bytes [^bytes b {:keys [mark symbol offset]}]
+  ^bytes [^bytes b {:keys [mark symbol offset] :as place}]
   (let [o (elf/read-object b) h (:header o) secs (:sections o) syms (:symbols o)]
     (when-not (and (= 1 (:type h)) (= [2 (if mark 62 183)] [(:class h) (:machine h)])) (refuse :input-kind (str "the guard's place is said for an object of " (if mark "x86-64" "AArch64"))))
     (when (and mark (not (< 0xffff (long mark) 0x7fffffff))) (refuse :option (str "the mark " mark ", which is too near what else stands behind %gs")))
@@ -150,7 +174,7 @@
           tables (into {} (for [s secs :when (= elf/SHT_RELA (:type s))] [(:info s) (:index s)]))
           symtab (first (filter #(= elf/SHT_SYMTAB (:type %)) secs))
           reads (if mark add (update-vals (group-by first gone) (partial map second)))]
-      (paired! o reads (update-vals (group-by :target (filter #(= fail (named %)) (:relocs o))) (partial map :offset)))
+      (let [fails (update-vals (group-by :target (filter #(= fail (named %)) (:relocs o))) (partial map :offset))] (paired! o reads (in-place o place fails) fails))
       (cond (empty? code) b
             mark (let [there (first (filter #(= symbol (:name %)) syms)) k (long (if there (:index there) (count syms))) strs (nth secs (:link symtab))
                        new-sym (when-not there (let [e (byte-array 24)] (put! e 0 (:size strs) 4) (put! e 4 0x10 1) e))] ; global, of no type, undefined

@@ -1,10 +1,12 @@
 /* A place that the function called reads itself, its number fixed by a condition over the call (doc/core/SPEC.md §15.55): `if (level == 4) check ();` where check asks level,
    `if (p->n == 4) held (p);` where held asks its own q->n, two calls deep in `deep`. gcc takes the number along (15.2, -O1 and -O2) and makes the assertion's call; c2r took
-   none and dropped it without a word. Refused by name. `other` asks another member. Arbace's own, EPL-1.0. */
+   none and dropped it without a word. Refused by name. `other` asks another member.
+   `v4` is refused too: gcc 15.2 has no number there either, but without its object c2r has to show that ("0 only where it is shown"), and does not where the other member may be the one that was asked, under another pointer's name. Arbace's own, EPL-1.0. */
 /* c2r-refused: v1: an assertion c2r cannot decide: the call of past under a condition that asks __builtin_constant_p, where gcc inlines check */
 /* c2r-refused: v2: an assertion c2r cannot decide: the call of past under a condition that asks __builtin_constant_p, where gcc inlines held */
 /* c2r-refused: v3: an assertion c2r cannot decide: the call of past under a condition that asks __builtin_constant_p, where gcc inlines deep */
-/* c2r-printed: check held deep over other v4 */
+/* c2r-refused: v4: an assertion c2r cannot decide */
+/* c2r-printed: check held deep over other */
 /* c2r-gcc-refuses: call to 'past' declared with attribute error: past the end */
 /* c2r-mutant: sites-path */
 #define ALWAYS static inline __attribute__((__always_inline__))

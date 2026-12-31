@@ -1726,8 +1726,10 @@ scheme-essential: si-essential si-aot-essential scheme-read-essential ## Scheme'
 si-check-suite: ## Racket's R6RS suite: every library and run.sps expanded by psyntax on Arbace (bin/si check-suite)
 	bin/si check-suite
 check-makefile: ## every bin/ script this Makefile's recipes run exists and is executable
-	@missing=0; for s in $$(grep -E '^[[:space:]]' $(firstword $(MAKEFILE_LIST)) | grep -oE '(^|[[:space:]=])bin/[a-z0-9-]+' \
-	    | grep -oE 'bin/[a-z0-9-]+' | sort -u); do \
+	@missing=0; named=$$(grep -E '^[[:space:]]' $(firstword $(MAKEFILE_LIST)) | grep -oE '(^|[[:space:]=])bin/[a-z0-9-]+' \
+	    | grep -oE 'bin/[a-z0-9-]+' | sort -u); \
+	[ -n "$$named" ] || { echo "Makefile: no script named in its recipes: nothing is looked at" >&2; exit 1; }; \
+	for s in $$named; do \
 	  [ -x "$$s" ] || { echo "Makefile: $$s is not an executable script" >&2; missing=1; }; done; \
 	exit $$missing
 

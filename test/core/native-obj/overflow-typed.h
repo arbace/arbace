@@ -1,0 +1,6 @@
+ALL(i, int, s, , unsigned)
+ALL(l, long, s, l, unsigned long)
+ALL(ll, long long, s, ll, unsigned long long)
+ALL(u, unsigned, u, , int)
+ALL(ul, unsigned long, u, l, long)
+ALL(ull, unsigned long long, u, ll, long long)

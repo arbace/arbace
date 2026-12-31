@@ -12,7 +12,7 @@ such licence, or that no level used one in these programs; it is no proof about 
 
 ## 1. The options of rustc
 
-Three options are needed. The demo sets them in one place (`bin/rust-sysroot`), for `core` and every unit; c2r's judge sets the same
+Four options are needed for the meaning, O1 to O4; O5 is there so that a unit's code is the same whole and over the shared crate, and O6 for the names. The demo sets them in one place (`bin/rust-sysroot`), for `core` and every unit; c2r's judge sets the same
 (`c2r_rustc_options`, bin/lib/core/c2r-objects). `make rust-options` of the demo reads each back from an object, with each taken out as a control.
 
 | gcc's promise | without the option | the option |
@@ -20,10 +20,19 @@ Three options are needed. The demo sets them in one place (`bin/rust-sysroot`), 
 | O1. A null check after an access stays; address 0 is an address (`-fno-delete-null-pointer-checks`) | wrong, measured: `int v = *p; if (!p) return -1; return v;` loses its check | `-Cllvm-args=-force-attribute=null_pointer_is_valid` |
 | O2. Two functions have two addresses | wrong, measured: `h = x ? nop_a : nop_b; h == nop_a` is constant when the bodies are equal | `-Zmerge-functions=disabled` (the kernel's own Rust sets it) |
 | O3. The stack is aligned to 8, an object of 16 aligns its frame | wrong, measured: a local of `aligned(16)` or a `u128` trusts the caller | `-Zllvm_module_flag=override-stack-alignment:u32:8:max` |
+| O4. A question about a pointer's low bits after an access through it stays, `*p = 0; if ((unsigned long) p & 7) bad ();` | wrong, measured: LLVM's pass InferAlignment takes the access for a proof and answers it, also in a later block, through a local, for a read or a volatile access | c2r hides the address it is asked of (SPEC §15.91), all that the kernel's build relies on, by measure; the fixtures' judge has `-Cllvm-args=-opt-disable=infer-alignment` too, and `-Cllvm-args=-opt-bisect-verbose=false`, which keeps the switch quiet |
+| O5. (none: the meaning is the same) a function without a word about inlining is put in early, by rustc's MIR inliner, wherever it stands | other code at opt-level 2, measured (2026-12-30): over the shared crate, which had the option, a header's function that calls something was put in early, in the whole text not | `-Zcross-crate-inline-threshold=always`, for every file, whole and crate alike (the user, 2026-12-30, relayed by main) |
+| O6. Two units' static objects of one name are two | two units of one crate name would have globals of one name, read in rustc's source: its hash is of the crate's name and the metadata | `-Cmetadata=NAME`, the unit's name whole, before `-` and `.` are turned into `_` for `--crate-name` (`c2r_crate_is`; built as main chose, not ruled by the user) |
 
 O1 reaches what is inlined from `core::ptr`, closures and the unit's own functions (measured on each). It is LLVM's switch for tests, not a promise of rustc's:
 the read back is there for that. The kernel's own Rust sets neither O1 nor O3 in the tree the demo pins; its Rust is written to Rust's rules, the printed is not.
-All three need `RUSTC_BOOTSTRAP=1`, as the kernel's Rust does.
+O2, O3 and O5 need `RUSTC_BOOTSTRAP=1`, as the kernel's Rust does.
+O5 has private statics made global under rustc's own names (`_RNv..`, default visibility), where an exported or kept static leads to a function that names them: SPEC §15.43. A step that gives a unit's
+symbols C's names back must make those local too, or two units' statics of one C name meet; and in a unit compiled with `relocation-model=pic` rustc reaches such a static through the GOT, as it
+does any global of default visibility (rustc_codegen_llvm/src/mono_item.rs:243). `pie` and `static` reach it directly.
+O4 is LLVM's switch for finding faults, no promise either: a pass that a later LLVM names otherwise would go on unseen, and only the fixtures `object-low-bits.c` and `a64-low-bits.c`, whose
+controls are built without the option (`c2r-without`), would tell. What it costs was measured on the kernel's C, with clang 23.1.5 in rustc's place: of 31,707 functions in 826 units for x86-64 52 change,
+by 49 instructions in all, and no row of a table is lost (2026-12-30).
 
 ## 2. What c2r printed wrong
 

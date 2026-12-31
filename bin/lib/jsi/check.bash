@@ -303,6 +303,7 @@ jsi_check() {
     cgot=fail; [ -z "$late" ] && [ "$got" = "$(cat "$root/test/js/jsi/run/$cn.out")" ] && cgot=pass
     printf '%s\t%s\t%s %s judged %s%s, must %s\n' "$cid" "$([ $cgot = $cwant ] && echo yes || echo no)" "$csubj" "$cmode" "$cgot" "$late" "$cwant" >> "$work/own-ctl.tsv"
   done < <(grep -v '^#' "$root/test/js/controls-eval.txt" | awk 'NF >= 3')
+  controls_listed "jsi check" "$root/test/js/controls-eval.txt" || rc=1
   # the judgment on stage 0
   local mode=check
   [ $record = 1 ] && mode=record

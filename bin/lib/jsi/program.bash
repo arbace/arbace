@@ -189,6 +189,7 @@ jsi_program_main() {
     shift
   done
   [ -n "$dir" ] && [ -d "$dir" ] || jsi_program_usage
+  [ -z "$out" ] || { . "$root/bin/lib/out-path.bash" && arbace_out_ok "jsi program" "$out"; } || return 2
   jsi_aot_module || return 1
   [ -n "$out" ] || out=$jsi_program_dir/$(basename "$(cd "$dir" && pwd)")/$(basename "$(cd "$dir" && pwd)")
   case $out in /*) ;; *) out=$PWD/$out ;; esac

@@ -148,27 +148,55 @@
 (defn- this-program "The path of the executable that runs this." [] (str (java.nio.file.Files/readSymbolicLink (.toPath (java.io.File. "/proc/self/exe")))))
 
 (defn- host-program!
-  "The program the command C of the file T makes, compiled for ci into NODES by a run of this program itself (arbace.c.run, as bin/ci nodes): nil, or why not. HOME: the checkout; TO, SRC: the build's directory and its sources'."
+  "The program the command C of the file T makes, compiled for ci into NODES by a run of this program itself (arbace.c.run, as bin/ci nodes): nil, or why not, and then no file NODES is made. HOME: the checkout; TO, SRC: the build's directory and its sources'."
   [home to src env c command-of nodes]
   (let [at #(if (str/starts-with? % "/") % (str to "/" %)) {:keys [files opts]} (host-program c command-of)
         ;; <linux/...> and <asm/...>, which a compiler finds in the host's own headers, are the tree's here
         own (mapcat #(vector "-idirafter" %) [(str to "/arch/x86/include/generated/uapi") (str src "/arch/x86/include/uapi") (str src "/include/uapi")])
-        me (this-program)]
-    (.mkdirs (.getParentFile (java.io.File. ^String nodes)))
-    (recorded/start home env (vec (concat [me "-m" "arbace.c.run" (str home "/test/c/host") "nodes"] (mapcat (fn [[a b]] (cond (= a "-I") [(str "-I" (at b))] b [a (at b)] :else [a])) opts) own ["-o" (str nodes ".part")] (map at files))) nil (str nodes ".said"))
-    (if (.renameTo (java.io.File. (str nodes ".part")) (java.io.File. ^String nodes)) nil (str "no program for ci: " (str/trim (slurp (str nodes ".said")))))))
+        me (this-program) part (java.io.File. (str nodes ".part"))]
+    (.mkdirs (.getParentFile part))
+    (.delete part) ; (an earlier run's half)
+    ;; a run that was killed has written a half or nothing: the file has its name only when the run ended well
+    (let [bad (recorded/start home env (vec (concat [me "-m" "arbace.c.run" (str home "/test/c/host") "nodes"] (mapcat (fn [[a b]] (cond (= a "-I") [(str "-I" (at b))] b [a (at b)] :else [a])) opts) own ["-o" (str part)] (map at files))) nil (str nodes ".said"))]
+      (cond bad (do (.delete part) (str "no program for ci: "
+                                        ;; (stage 0 says hundreds of lines about the namespaces it loads)
+                                        (str/replace (str/join "\n" (remove #(re-find #"^(Reflection warning,|Auto-boxing )|^\S+ recur arg for " %) (str/split (str/replace bad #"^status \d+: " "$0\n") #"\n"))) #"^(status \d+: )\n" "$1")
+                                        (let [t (str/trim (slurp (str nodes ".said")))] (when (seq t) (str "; it said: " t)))))
+            (.renameTo part (java.io.File. ^String nodes)) nil
+            :else "no program for ci: the run ended well and wrote none"))))
 
 (defn asked-of
   "What the file F asks of our compiler for each unit, --cc-with's: lines of `FILE TAB OPTIONS`, native-obj's own (--regs body, --absent NAME,...); those of the file `*` are every unit's, a unit's own come behind them; `#` begins a remark.
-  The word --alone: no two units that have it are compiled at once, for the memory they take; --mutant NAME plants a fault, for a control, and `run` says so first. A function of the file made: {:own WORDS :alone LOCK}."
+  The word --alone: no two units that have it are compiled at once, for the memory they take, and they are begun first (`weight-of`); --mutant NAME plants a fault, for a control, and `run` says so first. A function of the file made: {:own WORDS :alone BOOL}."
   [^String f]
   (let [rows (for [l (str/split-lines (slurp f)) :when (not (or (str/blank? l) (str/starts-with? l "#"))) :let [[t ws & more] (str/split l #"\t")]]
                (if (and ws (nil? more)) [t (str/split (str/trim ws) #"\s+")] (recorded/refuse :cc-with (str f ": not FILE TAB OPTIONS: " l))))
-        of (into {} rows) lock (Object.)
+        of (into {} rows)
         bad (remove #{"--regs" "--place" "--place-always" "--known-calls" "--small-frames" "--absent" "--peep" "--passes" "--frame-max" "--mutant" "--alone"} (mapcat (fn [[_ ws]] (filter #(str/starts-with? % "--") ws)) rows))]
     (when (seq bad) (recorded/refuse :cc-with (str f ": " (first bad) ": no option of our compiler for a build")))
     (when-not (apply distinct? nil (map first rows)) (recorded/refuse :cc-with (str f ": a file twice")))
-    (with-meta (fn [t] (let [ws (concat (of "*") (when-not (= t "*") (of t)))] {:own (vec (remove #{"--alone"} ws)) :alone (when (some #{"--alone"} ws) lock)})) {:files (set (remove #{"*"} (keys of))) :planted (sort (for [[t ws] of :when (some #{"--mutant"} ws)] t))})))
+    (with-meta (fn [t] (let [ws (concat (of "*") (when-not (= t "*") (of t)))] {:own (vec (remove #{"--alone"} ws)) :alone (boolean (some #{"--alone"} ws))})) {:files (set (remove #{"*"} (keys of))) :planted (sort (for [[t ws] of :when (some #{"--mutant"} ws)] t))})))
+
+(defn weight-of
+  "What says of a file how early it is begun among those that could be: by the text TIMES (nil: none), lines `SECONDS TAB FILE` as a build keeps them (.kernel-build.seconds), and by HERE, that of the directory's own runs, whose lines go before; the longest first, and
+  a file no line names before all others, since it may be the longest. ALONE?: those files are made one after another, so each counts for all that wait for it: begun last, they'd be the build's end. Without a time those come first.
+  Another line in TIMES is refused, since it was given by name; in HERE, where a run cut short or a full disk may leave one, it is passed over and SAY told so: the times only order the work, so nothing is lost but that file's place."
+  [times here alone? say]
+  (let [read (fn [t] (for [l (when t (str/split-lines t)) :when (not= l "")] (let [[_ s f] (re-matches #"([0-9]+(?:\.[0-9]+)?)\t([^\s][^\t]*)" l)] (if s [f (parse-double s)] l))))
+        times (read times) here (read here) other (filter string? here)
+        _ (when-let [l (first (filter string? times))] (recorded/refuse :times (str "not SECONDS TAB FILE: " l)))
+        _ (when (seq other) (say (str ".kernel-build.seconds: passed over, not SECONDS TAB FILE: " (count other) " line(s), the first " (pr-str (first other)))))
+        secs (into {} (remove string?) (concat times here))
+        whole (+ 1.0 (reduce + 0.0 (vals secs)))]
+    (fn [t] (let [s (get secs t (if (seq secs) whole 0.0))] (if (alone? t) (+ whole (double s)) s)))))
+
+(defn took-to
+  "What is told FILE and the SECONDS it took and keeps them as a line of the file AT for the next run's order (`weight-of`). That it can't be written ends no build: SAY is told it, once."
+  [^String at say]
+  (let [said (atom false)]
+    (fn [file seconds]
+      (try (with-open [o (java.io.FileWriter. at true)] (.write o (str (format "%.1f" (double seconds)) "\t" file "\n")))
+           (catch java.io.IOException e (when (compare-and-set! said false true) (say (str "the times aren't kept, which only order the next run: " (ex-message e)))))))))
 
 (defn step
   "What does the one command P in TO: [WHO F], or nil when none of ours does. OPTS: :objects, :host, delayed, the C headers' host, :build-id, :xz a function that packs bytes, :src; of the kernel's
@@ -176,7 +204,7 @@
   assembler's text alone, which is ours to assemble; :own-cc?: one with no object in :objects is compiled by our back end (arbace.kernel.native.unit), but for one of -m32, with what :cc-with (`asked-of`) says of it; :env the shell's. :programs [DIR CI MAKE]: the programs the build makes for itself, as DIR has them (NAME.nodes, bin/lib/kernel-hostprog), run by CI; MAKE, or nil: a function that makes the NODES of a command."
   [{:keys [^String to objects host build-id src xz no-debug? assembler compiler own-as? own-cc? cc-with env programs program?] :as opts} ^String p]
   (let [nodes-of (fn [out] (str (first programs) "/" (if (nth programs 2) (str/replace out "/" "__") (last (str/split out #"/"))) ".nodes")) ; (made here, two of one name in two directories are two)
-        ours-of (fn [out ws kind] (let [{:keys [own alone]} (when cc-with (cc-with out)) f #((requiring-resolve 'arbace.kernel.native.unit/object) @host to ws kind own)] (if alone (locking alone (f)) (f))))
+        ours-of (fn [out ws kind] ((requiring-resolve 'arbace.kernel.native.unit/object) @host to ws kind (:own (when cc-with (cc-with out)))))
         at #(if (str/starts-with? % "/") % (str to "/" %)) ws (delay (gccas/words p)) none (fn [f] (fn [] (f) nil))
         [_ prog] (re-find #"^(\S+)" p) inner (when-let [[_ a t] (re-matches #"(.*\S)\s*>\s*(\S+)" p)] [a (at t)])
         [kind & of] (whole p) tree (delay (let [[x & more] (:list (shell/parsed p))] (when-not more x)))
@@ -471,7 +499,7 @@
     {:made made :said (concat (filter #(some-> (file %) made) said) (for [f (sort made) :when (not (named f))] (str "[0/0] there before\t" f)))}))
 
 (defn run
-  "RECORD OUT SRC [--make=VAR=VALUE]... [--jobs=N] [--objects=DIR] [--build-id=ID] [--xz=EXE] [--goal=FILE,...] [--no-debug] [--own-as] [--own-cc [--cc-with=FILE]] [--seconds=N] [--keep-going] [--programs[=DIR] --ci=EXE] [--only-ours] [--given] [--changed=FILE,...] [--resume=LOG] [--dry [--each]]: the goals, bzImage when none is said, made in OUT.
+  "RECORD OUT SRC [--make=VAR=VALUE]... [--jobs=N] [--objects=DIR] [--build-id=ID] [--xz=EXE] [--goal=FILE,...] [--no-debug] [--own-as] [--own-cc [--cc-with=FILE]] [--seconds=N] [--times=FILE] [--keep-going] [--programs[=DIR] --ci=EXE] [--only-ours] [--given] [--changed=FILE,...] [--resume=LOG] [--dry [--each]]: the goals, bzImage when none is said, made in OUT.
   RECORD `-`: no build by make came before: the commands are those the makefiles of SRC say for OUT/.config and the variables --make gives (arbace.asm.kmake), with the answers of the compiler in asm/kbuild/answers.edn;
   --given=BUILD then names a build of the same SRC whose files are copied where they are made of the same by the same command.
   0, or 1 when a file couldn't be made, or 3 when --seconds were over before all was made (no file is begun after them); what is refused before anything is made is thrown."
@@ -500,6 +528,10 @@
                    [d (or (opt "ci") (recorded/refuse :missing "--programs without --ci"))
                     (when (flag "programs") (fn [c nodes] (host-program! home to src env c #(some-> (:command (@records %)) as) nodes)))])
         opts {:to to :env env :own-as? (flag "own-as") :own-cc? (flag "own-cc") :cc-with (some-> (opt "cc-with") asked-of) :programs programs :makes makes :no-debug? (flag "no-debug") :assembler assembler :compiler compiler :src src :objects (opt "objects") :build-id (some-> (opt "build-id") (->> (str "--build-id="))) :xz xz :host (delay (host/load-host (str home "/test/c/host")))}
+        alone? #(boolean (when-let [w (:cc-with opts)] (:alone (w %))))
+        ;; (--times' build, and what the runs before made here)
+        seconds (str to "/.kernel-build.seconds") aside #(do (println (str "kernel-build: " %)) (flush))
+        weight (weight-of (some-> (opt "times") slurp) (when (.isFile (java.io.File. ^String seconds)) (slurp seconds)) alone? aside)
         count-by #(sort-by (comp - val) (frequencies %))
         ;; (a program that ci runs needs none of its objects: those compiled for the host, not for the kernel)
         host-program? (memoize (fn [t] (and programs (let [c (str (:command (@records t)))] (and (re-find #"^\S*gcc .* -o " c) (not (re-find #" (-[cSE]|-D__KERNEL__) " c)))))))
@@ -589,7 +621,7 @@
                   (doseq [[w n] (count-by (map second whos))] (println (format "%5d  %s" n w)))
                   (doseq [g (sort given)] (println "given " g)) 0)
                 (let [{:keys [done given there failed why who left late failures]}
-                      (recorded/build {:keep-going (flag "keep-going") :told (fn [t who why] (println (str "not made: " t " (" who "): " why)) (flush)) :until (some-> (opt "seconds") Long/parseLong (* 1000) (+ (System/currentTimeMillis))) :from from :records @records :to to :goal goals :made made :as as :own (-> (versioned (given (doing opts env who-else)) #(or (some-> (:versions (@records %)) as) (when (and @versions? (str/ends-with? % ".o")) "")) to env (when (flag "own-cc") (:host opts))) (typed to #(:types (@records %)) types-of (delay (btf/read-any table)) #(swap! untyped assoc %1 %2) #(println %)) (identified to copies #(println (str "build ID: " % " has the given build's, whose loaded bytes are the same")))) :who-else who-else :env env :jobs (Long/parseLong (or (opt "jobs") "4")) :extra extra
+                      (recorded/build {:weight weight :alone? alone? :took (took-to seconds aside) :keep-going (flag "keep-going") :told (fn [t who why] (println (str "not made: " t " (" who "): " why)) (flush)) :until (some-> (opt "seconds") Long/parseLong (* 1000) (+ (System/currentTimeMillis))) :from from :records @records :to to :goal goals :made made :as as :own (-> (versioned (given (doing opts env who-else)) #(or (some-> (:versions (@records %)) as) (when (and @versions? (str/ends-with? % ".o")) "")) to env (when (flag "own-cc") (:host opts))) (typed to #(:types (@records %)) types-of (delay (btf/read-any table)) #(swap! untyped assoc %1 %2) #(println %)) (identified to copies #(println (str "build ID: " % " has the given build's, whose loaded bytes are the same")))) :who-else who-else :env env :jobs (Long/parseLong (or (opt "jobs") "4")) :extra extra
                                        :not-needed? not-needed? :say (fn [t who i n] (println (str "[" i "/" n "] " (or who "-") "\t" t)) (flush))})]
                   (cond failed (do (println (str "kernel-build: " failed " (" who "): " why)) 1)
                       (and left (not late))

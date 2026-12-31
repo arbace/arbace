@@ -13,6 +13,7 @@
   mode :full each item's text (§10.2). It writes what reading needs, never what checking derives (§11)."
   (:require [arbace.repr.c.lex :as lex]
             [arbace.repr.c.parse :as parse]
+            [arbace.repr.c.pp :as pp]
             [arbace.repr.c.tree :as tree]
             [arbace.c.target :as tgt]
             [arbace.string :as str])
@@ -95,14 +96,24 @@
     (let [^CFile f (.get ^ArrayList (cx :files) (int (bit-shift-right p 40)))]
       [(.-name f) (lex/raw-line f (bit-and p 0xffffffffff))])))
 
+(def ^{:private true :tag HashMap} node-fields
+  "tree/types' fields by a node's type, an array each (children)."
+  (let [m (HashMap.)] (doseq [[ty [_ fs]] tree/types] (.put m ty (object-array fs))) m))
+
 (defn- children [^HashMap n]
-  (let [[_ fields] (get tree/types (.get n :node))
+  (let [^objects fs (.get node-fields (.get n :node))
+        k (if (nil? fs) 0 (alength fs))
         out (ArrayList.)]
-    (doseq [f fields]
-      (let [v (.get n f)]
-        (if (vector? v) (doseq [x v] (.add out x)) (when v (.add out v)))))
+    (loop [i 0]
+      (when (< i k)
+        (let [v (.get n (aget fs i))]
+          (when v (if (vector? v) (doseq [x v] (.add out x)) (.add out v))))
+        (recur (inc i))))
     (when-let [ds (.get n :declarationSpecifiers)] (.add out ds))
     out))
+
+(defn- strlit? "Whether `t` is of a string literal's kinds: parse/strlit-toks holds no other." [^PTok t]
+  (let [c (.-ch t)] (or (identical? c :STRINGLITERAL) (identical? c :LONGSTRINGLITERAL))))
 
 (defn- tok-range ^longs [^PTok t]
   (let [s (.-seq t)
@@ -112,7 +123,7 @@
                          (if main 1 0) (if (or main (nil? (.-pf t))) 0 1) (place-of t)])]
       ;; CS82 (b): a concatenated string literal's extent runs to its last piece's sequence number (the macro groups of its
       ;; pieces are matched against it; its offsets stay its first piece's, where the directives are placed)
-      (when-let [ps (.get ^java.util.Map (cx :piece-toks) t)]
+      (when-let [ps (when (strlit? t) (.get ^java.util.Map (cx :piece-toks) t))]
         (doseq [^PTok p ps] (aset r 1 (max (aget r 1) (.-seq p)))))
       r)))
 
@@ -124,24 +135,32 @@
   a)
 
 (defn- compute-ranges!
-  "Every node's extent under `root` into the identity map `m`."
+  "Every node's extent under `root` into the identity map `m`; its struct and union specifiers into (cx :structs), for struct-bodies."
   [^IdentityHashMap m root]
   (let [stack (java.util.ArrayDeque.)]
-    (.push stack [root false])
+    (when root (.push stack root))
     (loop []
       (when-not (.isEmpty stack)
-        (let [[n done] (.pop stack)]
-          (cond
-            (not (instance? HashMap n)) nil
-            (.containsKey m n) nil
-            done (let [r (aclone no-range)]
-                   (doseq [c (children n)]
-                     (cond
-                       (instance? PTok c) (merge-range! r (tok-range c))
-                       (instance? HashMap c) (when-let [cr (.get m c)] (merge-range! r cr))))
-                   (.put m n r))
-            :else (do (.push stack [n true])
-                      (doseq [c (children n)] (when (instance? HashMap c) (.push stack [c false]))))))
+        (let [x (.pop stack)]
+          (if (instance? HashMap x)
+            (when-not (.containsKey m x)
+              ;; (its children listed once, for both its visits)
+              (let [^ArrayList kids (children x) k (.size kids)]
+                (when (= "StructOrUnionSpecifier" (nt x)) (.add ^ArrayList (cx :structs) x))
+                (.push stack (object-array [x kids]))
+                (loop [i 0] (when (< i k) (let [c (.get kids i)] (when (instance? HashMap c) (.push stack c))) (recur (inc i))))))
+            ;; a node and its children, their extents known
+            (let [n (aget ^objects x 0)]
+              (when-not (.containsKey m n)
+                (let [^ArrayList kids (aget ^objects x 1) k (.size kids) r (aclone no-range)]
+                  (loop [i 0]
+                    (when (< i k)
+                      (let [c (.get kids i)]
+                        (cond
+                          (instance? PTok c) (merge-range! r (tok-range c))
+                          (instance? HashMap c) (when-let [cr (.get m c)] (merge-range! r cr))))
+                      (recur (inc i))))
+                  (.put m n r))))))
         (recur)))))
 
 (defn- rng ^longs [n] (or (.get ^IdentityHashMap (cx :ranges) n) no-range))
@@ -283,10 +302,11 @@
       (if (java.util.Arrays/equals bs (.getBytes u "UTF-8")) u s))))
 
 (defn- macro-word
-  "The name of a macro or of its parameter in a directive's form: a symbol, or the string of one spelled with a universal character name,
+  "The name of a macro or of its parameter in a directive's form: a symbol, or the string of one the reader reads otherwise (`#define true 5`:
+  the forms' text gave a boolean there, c-reds-1230) or spelled with a universal character name,
   `\\u00e9`, whose backslash the Clojure reader would end the symbol at (the form did not print, c-pp-dg-1224). Its bytes are decoded as an
   identifier's are: `#define é 7` printed `Ã©` before."
-  [^String s] (let [s (utf8-decode s)] (if (.contains s "\\") s (sym s))))
+  [^String s] (let [s (utf8-decode s)] (if (or (.contains s "\\") (#{"nil" "true" "false"} s)) s (sym s))))
 
 (defn- ucn-decode
   "An identifier's universal character names (\\uXXXX, \\UXXXXXXXX) as the characters they name."
@@ -1968,6 +1988,23 @@
         (recur)))
     (vec (sort-by #(.-seq ^PTok %) out))))
 
+(defn- first-token
+  "The first of `n`'s tokens in order, node-tokens' first, or nil: down the children whose extents begin where `n`'s does (the last
+  of two alike, as node-tokens has them). A node compute-ranges! has not met has all its tokens looked at."
+  ^PTok [n]
+  (loop [n n]
+    (cond
+      (instance? PTok n) n
+      (and (instance? HashMap n) (nil? (.get ^IdentityHashMap (cx :ranges) n))) (first (node-tokens n))
+      (instance? HashMap n)
+      (let [lo (aget (rng n) 0) ^ArrayList kids (children n)]
+        (when-not (= lo Long/MAX_VALUE)
+          (recur (loop [i (dec (.size kids))]
+                   (when (>= i 0)
+                     (let [c (.get kids i)]
+                       (if (= lo (if (instance? PTok c) (.-seq ^PTok c) (aget (rng c) 0))) c (recur (dec i)))))))))
+      :else nil)))
+
 (defn- tokens-text ^String [ts]
   (let [b (StringBuilder.)]
     (doseq [[i ^PTok t] (map-indexed vector ts)]
@@ -2055,7 +2092,7 @@
         typed? (some #(#{:DeclarationSpecifiersTypeSpec} (cs %)) (chain ds :DeclarationSpecifiers))
         auto? (and (:auto sm) (not typed?) (#{:c23 :gnu23 :c2y :gnu2y} (cx :std)))
         kw (cond auto? "auto" (:constexpr sm) "constexpr")
-        here (first (filter #(instance? PTok %) (node-tokens d)))]
+        here (first-token d)]
     (cond
       (nil? kw) idls
       (empty? idls) (do (when auto? (soft! here "'auto' in empty declaration")) idls)
@@ -2147,7 +2184,9 @@
   [^HashMap bi lbrace]
   (and lbrace (= (cs bi) :BlockItemDecl)
        (let [d (g bi :Declaration)
-             toks (node-tokens d)]
+             t (first-token d)
+             ;; (all its tokens stand at the brace, so the first does: the others are looked at only then)
+             toks (when (and t (identical? (.-pf t) (.-pf ^PTok lbrace)) (= (.-po t) (.-po ^PTok lbrace))) (node-tokens d))]
          (and (= 9 (count toks))
               (= "__func__" (tsrc (nth toks 3)))
               (every? #(and (identical? (.-pf ^PTok %) (.-pf ^PTok lbrace)) (= (.-po ^PTok %) (.-po ^PTok lbrace))) toks)))))
@@ -2263,7 +2302,8 @@
       (when-let [[t j] (.get multi i)] (reset! pending [(.size out) t j]))
       ;; an item an #include inside the body brought in is the directive's; under *include-inside* (ci's read, CS275 (b)) the
       ;; body's own item, as the libc's tables are the declaration's
-      (when (or *include-inside* (nil? own) (some #(identical? (.-pf ^PTok %) own) (take 64 (node-tokens bi))))
+      (when (or *include-inside* (nil? own) (when-let [t (first-token bi)] (identical? (.-pf t) own))
+                (some #(identical? (.-pf ^PTok %) own) (take 64 (node-tokens bi))))
         ;; D342-1 (a): an item that straddles the body's file and a header an #include beside it brought in is refused
         (when (and (some? own) (identical? own (cx :main-file)) (straddles? bi))
           (refuse :split-declaration "a declaration that begins in one file and ends in another" bi))
@@ -2551,9 +2591,12 @@
 (defn- main-tokens
   "The main file's preprocessing tokens, by the lexer's mask of its configuration: its raw strings (after-tag 267: a `#` at a line's start in one is no directive, and a #define's body holds one whole), and strict C90's `//` (c-pp-dg-1224:
   `#define P 8 //* x */ 2` was kept, and printed, as `#define P 8`), and phase 1's trigraphs (`#define C ??/` over a line's end lost the
-  next line)."
+  next line). The preprocessor's own scan of the file, when it holds one of these bytes and this mask (reader-speed-1230); it is let
+  go here, so its one caller of a conversion lets the tokens go as it ends (compute-groups!)."
   []
-  (first (lex/tokens (lex/new-file "m" (cx :main-bytes)) (or (cx :lex-mask) false))))
+  (let [mask (or (cx :lex-mask) false)]
+    (or (pp/main-tokens (cx :main-tokens) (cx :main-bytes) mask)
+        (first (lex/tokens (lex/new-file "m" (cx :main-bytes)) mask)))))
 
 (defn- directive-lines-now
   "`directive-lines` of the main file's tokens `ts` (main-tokens')."
@@ -2967,21 +3010,15 @@
 (defn- struct-bodies
   "Queue 540c: the main file's struct and union member lists, a TreeMap from each list's first offset to its end: a directive
   there is inside an item, which the print does not keep (place-directives!)."
-  [root]
-  (let [m (java.util.TreeMap.) stack (java.util.ArrayDeque.)]
-    (when root (.push stack root))
-    (loop []
-      (when-not (.isEmpty stack)
-        (let [x (.pop stack)]
-          (when (instance? HashMap x)
-            (when (= (nt x) "StructOrUnionSpecifier")
-              (when-let [l (g x :StructDeclarationList)]
-                (let [a (min-po l) e (max-end l)]
-                  (when (< a e)
-                    (let [prev (.get m (Long/valueOf a))]
-                      (.put m (Long/valueOf a) (Long/valueOf (max e (long (or prev 0))))))))))
-            (doseq [c (children x)] (when (instance? HashMap c) (.push stack c)))))
-        (recur)))
+  []
+  (let [m (java.util.TreeMap.)]
+    ;; (compute-ranges! has met every node: the whole tree was walked again for them, reader-speed-1230)
+    (doseq [x (cx :structs)]
+      (when-let [l (g x :StructDeclarationList)]
+        (let [a (min-po l) e (max-end l)]
+          (when (< a e)
+            (let [prev (.get m (Long/valueOf a))]
+              (.put m (Long/valueOf a) (Long/valueOf (max e (long (or prev 0))))))))))
     ;; queue 611: the outermost lists alone (a nested struct's or union's list merged into its enclosing one), so that
     ;; dropped-define?'s floorEntry finds the list holding an offset: sqlite3.c's `#define WHERE_LOOP_XFER_SZ` inside struct
     ;; WhereLoop's list after its union u's inner structs, the last list beginning before it the inner `vtab`'s, ended
@@ -3167,17 +3204,22 @@
   "The main file's tokens of the tree, in order, each once (cc's __func__ tokens and a label's
   synthesized ; left out)."
   [root]
-  (let [seen (HashSet.) out (ArrayList.) stack (java.util.ArrayDeque.)]
+  (let [;; by their sequence numbers, which the root's extent bounds: each once and in order, with no sort (reader-speed-1230)
+        r (rng root) lo (aget r 0)
+        all (object-array (if (= lo Long/MAX_VALUE) 0 (inc (- (aget r 1) lo))))
+        add! (fn [^PTok t]
+               (when (main-tok? t)
+                 (let [i (- (.-seq t) lo)] (when (nil? (aget ^objects all i)) (aset ^objects all i t) true))))
+        stack (java.util.ArrayDeque.)]
     (.push stack root)
     (loop []
       (when-not (.isEmpty stack)
         (let [x (.pop stack)]
           (cond
-            (instance? PTok x) (when (and (main-tok? x) (.add seen (.-seq ^PTok x)))
-                                 (.add out x)
+            (instance? PTok x) (when (add! x)
                                  ;; CS82 (b): a concatenated string literal's other pieces, the macro groups' tokens too
-                                 (doseq [^PTok p (.get ^java.util.Map (cx :piece-toks) x)]
-                                   (when (and (main-tok? p) (.add seen (.-seq p))) (.add out p))))
+                                 (doseq [^PTok p (when (strlit? x) (.get ^java.util.Map (cx :piece-toks) x))]
+                                   (add! p)))
             (instance? HashMap x)
             (if (and (= (nt x) "CompoundStatement") (g x :Token))
               (let [lb (g x :Token)]
@@ -3188,7 +3230,9 @@
                 (.push stack lb))
               (doseq [c (children x)] (.push stack c)))))
         (recur)))
-    (vec (sort-by #(.-seq ^PTok %) out))))
+    (let [out (ArrayList.) n (alength ^objects all)]
+      (loop [i 0] (when (< i n) (let [t (aget ^objects all i)] (when (some? t) (.add out t))) (recur (inc i))))
+      (vec out))))
 
 (defn entry-at
   "queue 157 (review 130's finding 4): the entry a token of seq `sq` came from, by the parser's `entries` ([[seq entry] ...] in seq
@@ -3215,9 +3259,9 @@
       (let [e (nth layer i)]
         (if (nil? (:in e)) (root-off e) (recur (:in e) (inc n)))))))
 
-(defn- item-file [n] (when-let [t (first (node-tokens n))] (when-let [^CFile f (.-pf ^PTok t)] (.-name f))))
-(defn- item-off [n] (when-let [t (first (node-tokens n))] (.-po ^PTok t)))
-(defn- item-seq [n] (when-let [t (first (node-tokens n))] (.-seq ^PTok t)))
+(defn- item-file [n] (when-let [t (first-token n)] (when-let [^CFile f (.-pf t)] (.-name f))))
+(defn- item-off [n] (when-let [t (first-token n)] (.-po t)))
+(defn- item-seq [n] (when-let [t (first-token n)] (.-seq t)))
 
 (defn sys-changes
   "queue 136 (review 130's findings 2, 3): the preprocessor's system status changes (its layer's {:directive \"system\"}
@@ -3311,7 +3355,9 @@
       (when (and (not *include-inside*) (not arbace.repr.c.pp/*reentry*)
                  (some #(and (= (:directive %) "enter") (= (:path %) main-name)) (:layer r)))
         (refuse :self-include "the main file includes itself: its tokens are the main file's twice"))
-      (binding [*cx* {:ranges ranges :directives (atom nil) :main-file main-file :main-name main-name :main-bytes main-bytes :std std :unsigned-char (boolean (:unsigned-char opts)) :unsigned-bitfields (boolean (:unsigned-bitfields opts)) :short-wchar (boolean (:short-wchar opts)) :lex-mask (:lex-mask opts)
+      (binding [*cx* {:ranges ranges :structs (ArrayList.) :main-tokens (:main-tokens r) :directives (atom nil) :main-file main-file :main-name main-name :main-bytes main-bytes :std std :unsigned-char (boolean (:unsigned-char opts)) :unsigned-bitfields (boolean (:unsigned-bitfields opts)) :short-wchar (boolean (:short-wchar opts)) :lex-mask (:lex-mask opts)
+                      ;; asked by bad-units, bound by nothing until c-reds-1230: the pedwarn was never an error (cx-keys-bound, judge_test)
+                      :pedantic-errors (boolean (:pedantic-errors opts))
                       :pieces parse/strlit-pieces :piece-toks parse/strlit-toks
                       :fn-macros (macro-table (:layer r) main-name) :kept (:kept r) :kept-done (HashSet.) :typedefs (atom {}) :signed-typedefs (atom #{}) :claimed (HashSet.)
                       ;; queue 371: the main file's extents of the invocations whose arguments hold a directive line (compute-groups!)
@@ -3328,7 +3374,7 @@
                                    (.put m (Long/valueOf (long sq)) (into (or (.get m (Long/valueOf (long sq))) []) ps)))
                                  m)}]
         (compute-ranges! ranges tree)
-        (let [groups (when main-file (compute-groups! (tu-tokens tree) (struct-bodies tree)))
+        (let [groups (when main-file (compute-groups! (tu-tokens tree) (struct-bodies)))
               eds (vec (remove #(contains? #{"<builtin>" "<predefined>" "<command-line>"} (item-file %)) eds))
               ;; CS275 (a): a declaration whose other files' tokens all come from files it includes inside it is the main file's
               ;; when each such #include stands between the items of a statement list (the print writes it there, the

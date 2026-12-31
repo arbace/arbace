@@ -196,40 +196,54 @@
   file and its command and returns {:who W :do F}, F a function without arguments that makes the file and returns nil or why it can't, or nil when the shell is to do it, as WHO-ELSE names it. JOBS at once.
   RECORDS: read-build's of FROM, when it is read already or changed. MADE: the files an earlier run in TO made whole.
   UNTIL: a time (System/currentTimeMillis) after which no file is begun any more: what runs then is waited for, and {:left N} says how many files are still to be made.
-  KEEP-GOING: a file that can't be made ends nothing: what isn't made of it is made all the same, and {:failures [[FILE WHO WHY]...] :left N} names each; TOLD of each as it comes. N counts those too."
-  [{:keys [keep-going told from until records made to goal as own who-else env jobs extra not-needed? say] :or {as identity own (constantly nil) who-else (constantly "shell") env {} jobs 1 extra (constantly nil) not-needed? (constantly false) say (constantly nil) told (constantly nil)}}]
+  KEEP-GOING: a file that can't be made ends nothing: what isn't made of it is made all the same, and {:failures [[FILE WHO WHY]...] :left N} names each. N counts those too.
+  TOLD is told of each file that can't be made as it comes, FILE WHO WHY; without KEEP-GOING of those too that end badly beside the first, which :failed doesn't name.
+  WEIGHT: a file's number: of the files that could be begun, the one with the greatest is begun first (equal ones in the order their needs give). ALONE?: no two files of which it is true are made at once; one that
+  waits for another keeps no job from the others. TOOK is told the seconds that each file made took."
+  [{:keys [keep-going told from until records made to goal as own who-else env jobs extra not-needed? say weight alone? took] :or {as identity own (constantly nil) who-else (constantly "shell") env {} jobs 1 extra (constantly nil) not-needed? (constantly false) say (constantly nil) told (constantly nil) weight (constantly 0) alone? (constantly false) took (constantly nil)}}]
   (let [recorded (or records (read-build from)) {:keys [needs given]} (graph from recorded goal extra not-needed?)
         needs (into {} (remove #(and (contains? made (key %)) (.isFile (java.io.File. ^String to ^String (key %))))) needs)
         todo (order needs) users (reduce (fn [m [t ds]] (reduce #(update %1 %2 conj t) m (filter needs ds))) {} needs)
-        pool (java.util.concurrent.Executors/newFixedThreadPool (int jobs)) finished (java.util.concurrent.LinkedBlockingQueue.) over? (atom false)
+        pool (java.util.concurrent.Executors/newFixedThreadPool (int jobs)) finished (java.util.concurrent.LinkedBlockingQueue.)
         there (set (filter #(.isFile (java.io.File. ^String to ^String %)) given)) given (reduce disj given there)
         parent! (fn [t] (.mkdirs (.getParentFile (java.io.File. ^String to ^String t))))
         _ (doseq [t given] (parent! t) (copy! (java.io.File. ^String from ^String t) (java.io.File. ^String to ^String t)))
         _ (doseq [t todo] (parent! t))
-        ;; (a bad end is told here, before the pool's thread takes up what waits: told by the loop below, it came too late for one more file of each thread)
-        ended! (fn [r] (when (and (peek r) (not keep-going)) (reset! over? true)) (.put finished r))
-        start! (fn [t] (let [^Runnable job (fn [] (when-not @over? (if (and until (> (System/currentTimeMillis) (long until))) (.put finished [t :late nil]) (ended!
+        start! (fn [t] (let [^Runnable job (fn [] (if (and until (> (System/currentTimeMillis) (long until))) (.put finished [t :late nil]) (.put finished
+                                                       (let [begun (System/nanoTime)] (conj
                                                         (try (if-let [c (or (some-> (:command (recorded t)) as) (when (:made (extra t)) ""))]
                                                                (let [_ (stepped-into! to c) {:keys [who] f :do} (or (own t c) {:who (who-else c) :do #(shell to env c)}) bad (f)]
                                                                  [t who (or bad (when-not (.exists (java.io.File. ^String to ^String t)) "its command made no such file"))])
                                                                [t nil (when-not (.isFile (java.io.File. ^String to ^String t)) "the command it comes with made no such file")])
-                                                             (catch Throwable e [t "?" (str "threw: " (or (ex-message e) e))]))))))]
-                         (.execute pool job)))]
+                                                             (catch Throwable e [t "?" (str "threw: " (or (ex-message e) e))]))
+                                                        (/ (- (System/nanoTime) begun) 1e9))))))]
+                         (.execute pool job)))
+        ;; what is ready is held here, not by the pool: begun as soon as a job is free, the heaviest first; so nothing is begun behind a bad end
+        place (into {} (map-indexed (fn [i t] [t [(- (double (weight t))) i t]]) todo))
+        begin! (fn [ready running]
+                 (loop [ready ready running running]
+                   (let [k (when (< (count running) (long jobs)) (if (some alone? running) (some #(when-not (alone? (peek %)) %) ready) (first ready)))]
+                     (if-not k [ready running] (do (start! (peek k)) (recur (disj ready k) (conj running (peek k))))))))]
     (try
-      (loop [left (into {} (for [t todo] [t (count (filter needs (needs t)))])) running 0 begin (filter #(zero? (long (left %))) todo) done [] late? false failures []]
-        (doseq [t begin] (start! t))
-        (let [running (+ running (count begin))]
-          (if (zero? running)
+      (loop [left (into {} (for [t todo] [t (count (filter needs (needs t)))])) ready (into (sorted-set) (comp (filter #(zero? (long (left %)))) (map place)) todo) running #{} done [] late? false failures []]
+        (let [[ready running] (begin! ready running)]
+          (if (empty? running)
             (if (or late? (seq failures)) {:left (- (count todo) (count done)) :done done :late late? :failures failures} {:done done :given given :there there})
-            (let [[t who bad] (.take finished)]
+            (let [[t who bad seconds] (.take finished) running (disj running t)]
               (cond
-                (= who :late) (recur left (dec running) [] done true failures)
+                (= who :late) (recur left ready running done true failures)
                 (and bad keep-going)
-                (do (told t who bad) (recur left (dec running) [] done late? (conj failures [t who bad]))) ; (what is made of it keeps its count above zero: it is never begun)
-                bad
-                {:failed t :why bad :who who} ; what waits in the pool isn't begun any more
+                (do (told t who bad) (recur left ready running done late? (conj failures [t who bad]))) ; (what is made of it keeps its count above zero: it is never begun)
+                bad ; what is ready isn't begun any more; what runs is waited for and told as made, or the next run would make it again
+                (do (told t who bad)
+                    (loop [running running n (inc (count done))]
+                      (if (empty? running) {:failed t :why bad :who who}
+                        (let [[t who bad seconds] (.take finished) late? (= who :late) well? (not (or bad late?))]
+                          (when well? (say t who n (count todo)) (took t seconds))
+                          (when (and bad (not late?)) (told t who bad))
+                          (recur (disj running t) (if well? (inc n) n))))))
                 :else
                 (let [left (reduce #(update %1 %2 dec) left (users t))]
-                  (say t who (inc (count done)) (count todo))
-                  (recur left (dec running) (filter #(zero? (long (left %))) (users t)) (conj done [t who]) late? failures)))))))
+                  (say t who (inc (count done)) (count todo)) (took t seconds)
+                  (recur left (into ready (comp (filter #(zero? (long (left %)))) (map place)) (users t)) running (conj done [t who]) late? failures)))))))
       (finally (.shutdown pool) (.awaitTermination pool 1 java.util.concurrent.TimeUnit/HOURS)))))

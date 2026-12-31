@@ -850,6 +850,12 @@
       (byte! (bit-or (bit-shift-left z 7) (bit-shift-left (long l2) 6) (bit-shift-left (long l) 5) (bit-shift-left eb 4)
                      (bit-shift-left (inv v2) 3) (long aaa))))))
 
+(defn- short-place?
+  "Whether the address of the instruction INST isn't extended by its sign: one of 32 bits in 64-bit code (OVER, a 0x67 says so), or lea's into a register of 32 or 16. GNU as has
+  R_X86_64_32 for its displacement, not R_X86_64_32S (test/asm/gas/short.s)."
+  [m64 over inst]
+  (boolean (and *gas* m64 (or over (contains? #{"LEA32r" "LEA64_32r" "LEA16r"} inst)))))
+
 (defn encode
   "The bytes of the machine instruction `inst` with operands `mi` in `mode` and `flags` (#{:lock :rep :repne :notrack
   :disp8 :disp32 :rex ...}): {:bytes [B or :fixup-letter ...]}."
@@ -902,6 +908,7 @@
                             m64 (mem32? mem-op)
                             (= mode 32) (mem16? mem-op)
                             :else (not (mem16? mem-op)))))
+        short-place (short-place? m64 ad-over inst)
         _ (when (or ad-over (flags :adsize) (flags :addr32)) (byte! 0x67)) ; :addr32 is the decoder's word for it
         _ (case (:form info)
             "RawFrmDstSrc" (do (when (and (reg 2) (not= "DS" (reg 2))) (byte! (seg-prefix (reg 2)))) (aset cur 0 (+ (aget cur 0) 3)))
@@ -1001,7 +1008,7 @@
                          (and (not= bn 5) (tlscall? (:expr disp)))
                          (do (.add fixups [0 0 (:expr disp) :none false 0]) (modrm 0 rf bn))
                          (and (some? c8) disp8-ok) (do (modrm 1 rf bn) (imm! {:imm c8} 1 false))
-                         :else (do (modrm 2 rf bn) (imm! disp 4 false (if (= inst "MOV32rm") :signed-relax :signed))))
+                         :else (do (modrm 2 rf bn) (imm! disp 4 false (cond short-place nil (= inst "MOV32rm") :signed-relax :else :signed))))
                        (let [[dsz bno] (cond
                                          (nil? base) (do (modrm 0 rf 4) [4 5])
                                          (and (= 0 dv) no-disp (not= bn 5)) (do (modrm 0 rf 4) [0 bn])
@@ -1010,7 +1017,7 @@
                              ss ({1 0 2 1 4 2 8 3} scale)
                              xn (if index (rnum index) 4)]
                          (byte! (bit-or (long bno) (bit-shift-left (long xn) 3) (bit-shift-left (long ss) 6)))
-                         (when (pos? (long dsz)) (imm! (if (= 1 (long dsz)) {:imm c8} disp) dsz false (when (= 4 (long dsz)) :signed)))))))))
+                         (when (pos? (long dsz)) (imm! (if (= 1 (long dsz)) {:imm c8} disp) dsz false (when (and (= 4 (long dsz)) (not short-place)) :signed)))))))))
         cc (fn [^long i] (long (:imm (op i))))
         c0 (aget cur 0)
         form (:form info)
@@ -1306,6 +1313,20 @@
                   (if (= bits mode) r (cons (update attrs :prefix #(vec (cons (if (= bits 16) 'addr16 'addr32) %))) ops))))
       :else f)))
 
+(defn- prefix-taken-otherwise
+  "Why GNU as makes another instruction of the form F than the prefix word before it says, or nil. In 64-bit and 32-bit code `data16` before a call, a jump or a push of a number
+  that isn't one byte gives the operand two bytes, and before a loop or jrcxz it is left out; so is an address's prefix before a call or a jump, and a segment's before
+  a call. None of these is made here (test/asm/gas_check.ae, otherwise)."
+  [f mode]
+  (let [[mn & r] f attrs (when (map? (first r)) (first r)) [op :as ops] (if attrs (rest r) r) n (name mn) ws (set (map name (:prefix attrs)))
+        to? (and (= 1 (count ops)) (not (and (seq? op) (= 'ind (first op))))) ; (a place, not one read from memory or a register)
+        call? (and to? (re-matches #"call[ql]?" n)) jump? (and to? (re-matches #"jmp[ql]?|j(?!mp|[er]?cxz)[a-z]+" n)) counted? (re-matches #"loop(n?[ez])?|j[er]?cxz" n)
+        wide? (and (re-matches #"push[ql]?" n) (seq? op) (= 'imm (first op)) (not (and (integer? (second op)) (<= -128 (second op) 127))))]
+    (when-not (= mode 16)
+      (cond (and (ws "data16") (or call? jump? counted? wide?)) (str "data16 before " n)
+            (and (or (ws "addr32") (ws "addr16")) (or call? jump?)) (str "an address's prefix before " n)
+            (and (some #{"cs" "ds" "es" "fs" "gs" "ss"} ws) call?) (str "a segment before " n)))))
+
 ;; the instructions that do in 64 bits what they do in 32, whose REX.W GNU as leaves out: a selector's move to and from a register, its
 ;; limit and its rights, LDTR's and TR's. smsw keeps its own. Measured by the pinned as: test/asm/gas/selectors.s
 (def ^:private wide-for-nothing #{"MOV64rs" "MOV64sr" "LAR64rr" "LAR64rm" "LSL64rr" "LSL64rm" "SLDT64r" "STR64r"})
@@ -1361,7 +1382,7 @@
             (cond (not= mode 64) [{:error (str "`" (first (filter rex-words ws)) "' is only supported in 64-bit mode")}]
                   (next rexes) [{:error "same type of prefix used twice"}]
                   :else (with-rex (vec (assemble-insn (rest-form) mode syms)) (first rexes)))
-            :else (without-w (vec (assemble-words (gas-spelling f mode) mode syms)))))
+            :else (if-let [w (prefix-taken-otherwise f mode)] [{:unsupported :prefix :what w}] (without-w (vec (assemble-words (gas-spelling f mode) mode syms))))))
         (catch arbace.lang.ExceptionInfo ex
           (if-let [m (:asm/error (ex-data ex))] [{:error m}] (throw ex)))))))
 

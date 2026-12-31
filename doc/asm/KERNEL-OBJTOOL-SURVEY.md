@@ -241,6 +241,7 @@ each with its rule left out as the control, `ARBACE_ORC_FAULT`). Each of these g
 | the cell of the caller's frame pointer popped into another register, freed or written over | named no more; refused where the pointer is in no register either |
 | a register that kept the stack pointer, changed by `vmcall`, `rdpkru`, `int`, `movabs` | not believed |
 | code of no function that two functions come to with other registers | both followed |
+| a jump through a table of label addresses in `.data.rel.ro.c_jump_table`, where the kernel puts a C unit's own (`goto *`; `orc-labels.s`, gcc's text of our C); it was refused, as a jump out with a frame on the stack | followed |
 | code of a function no path comes to (warning 2): behind a jump table of distances, a `.cold` part without its function | said on stderr, a sentence an object |
 
 What the tool answers to 66 such texts (2026-12-26): 23 as ours. Where ours refuses, the tool stops with an error for 15 and warns for 15; the other 5 it takes. It does not follow `xbegin`'s target, and says so as code no path reaches. None of our rules was

@@ -1,0 +1,491 @@
+;; arm64's SVE and SME: the judge of their assembler (doc/asm/ARM64-SURVEY.md, "As built: AR11's encoder"; the user, 2026-12-25).
+;; The encodings: the records of asm/arm64/table.edn that a feature of SVE, SME or streaming mode requires (4,024); the kinds of
+;; operands: the operand types only they name (221). Four judges, no LLVM tool:
+;;   words    each record's words, every field at its bounds with the others at theirs: decoded, printed, read, encoded: the same word.
+;;            A record goes round when a word decodes to it and each of its words that does goes round; a word another record takes
+;;            (a more specific one) or none is counted beside, never as a pass
+;;   lines    LLVM's tests' encoding lines (MC/AArch64's 12 SVE and SME directories): the input statement above the line and the CHECK
+;;            text each encoded to the stated bytes; the stated word decoded and printed: the CHECK text, or the record's own
+;;            spelling of it (LLVM prints an alias), which encodes to the word too
+;;   reject   the wrong lines of the same tests: each `error:` line's statement refused, with LLVM's words or with others (listed)
+;;   rows     the fixture test/asm/sve-rows.edn, LLVM's lines chosen from the same tests, no LLVM tree needed: by families of operand
+;;            kinds, each kind in two of its lines with their stated words (encoded from the text, decoded, printed and encoded again)
+;;            and each of LLVM's messages in two of its wrong lines (refused with them)
+;;            and the names that mean two things (arm64-names-1226): a register's name where a label stands (`name-rows`)
+;;   controls the rows' judge made to fail: each rule of the matcher left out (sve/*mutant*) must turn a wrong line of its family, by
+;;            count; each reference word with a bit changed, and each message changed, must fail its row
+;; bin/repr-asm --arch arm64 sve-check [rows|words|lines|reject] [REGEX] [OUT.tsv] runs it (rows: with the controls, the default).
+(ns asm.sve-check
+  (:require [arbace.repr.asm :as asm]
+            [arbace.repr.asm.arm64.enc :as enc]
+            [arbace.repr.asm.arm64.lenc :as lenc]
+            [arbace.repr.asm.arm64.sve :as sve]
+            [arbace.repr.asm.arm64.gnu :as agnu]
+            [arbace.repr.asm.arm64.encheck :as ec]
+            [arbace.asm.arm64.decode :as d]
+            [arbace.asm.arm64.print :as pr]
+            [arbace.asm.arm64.movprfx :as movprfx]
+            [arbace.asm.arm64.obj :as obj]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(def dialect {:arch :arm64 :syntax :gnu})
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the records and the kinds
+
+(def records
+  "The encodings judged: {NAME RECORD}, the table's with a predicate of SVE, SME or streaming mode."
+  (delay (into (sorted-map) (for [[n m] (:insns (d/table)) :when (and (:enc m) (some #(re-find #"SVE|SME|Streaming" %) (:preds m)))] [n m]))))
+
+(defn types-of [m] (map second (concat (:outs m) (:ins m))))
+
+(def kinds
+  "The kinds of operands judged: the operand types that `records` name and no other record does."
+  (delay (let [rs @records other (set (for [[n m] (:insns (d/table)) :when (not (contains? rs n)) t (types-of m)] t))]
+           (into (sorted-set) (for [[_ m] rs t (types-of m) :when (not (other t))] t)))))
+
+(defn field-widths [m]
+  (reduce (fn [a [f lo _ w]] (update a f (fnil max 0) (+ (long lo) (long w)))) (sorted-map) (nth (:enc m) 2)))
+
+(defn word-of ^long [m vals]
+  (let [[_ value runs] (:enc m)]
+    (reduce (fn [^long w [f lo ilo n]]
+              (bit-or w (bit-shift-left (bit-and (bit-shift-right (long (vals f)) (long lo)) (dec (bit-shift-left 1 (long n)))) (long ilo))))
+            (long value) runs)))
+
+(defn words-of
+  "The words that judge a record: every field at 0, 1, its middle, its greatest but one and its greatest, the others all 0, then
+  all at their greatest."
+  [m]
+  (let [fw (field-widths m) top (fn [w] (dec (bit-shift-left 1 (long w)))) lo (into {} (for [[f] fw] [f 0])) hi (into {} (for [[f w] fw] [f (top w)]))]
+    (distinct (concat [(word-of m lo) (word-of m hi)]
+                      (for [base [lo hi] [f w] fw v (distinct [0 1 (bit-shift-left 1 (dec (long w))) (max 0 (dec (long (top w)))) (top w)])] (word-of m (assoc base f v)))))))
+
+(defn read1 [^String t] (let [fs (asm/read-text t dialect)] (when (= 1 (count fs)) (first fs))))
+
+(defn encoded
+  "[WORD ROW] of a statement's text, or [nil MESSAGE]."
+  [^String t]
+  (try (let [f (read1 t)] (if (nil? f) [nil "read: no one statement"] (let [{:keys [word row]} (lenc/encode f)] [word row])))
+       (catch arbace.lang.ExceptionInfo e [nil (or (:asm/message (ex-data e)) (.getMessage e))])
+       (catch Exception e [nil (str "crash: " e)])))
+
+(defn judge-word
+  "[RESULT DETAIL] of word W of record N: :round, :other (another record takes it, that one's name), :undecoded, :unprinted,
+  :refused (its text not encoded) or :differs."
+  [n ^long w]
+  (let [x (d/decode-word w)]
+    (cond (nil? x) [:undecoded nil]
+          (not= n (:insn x)) [:other (:insn x)]
+          :else (let [t (pr/insn-text (:insn x) (:ops x))]
+                  (if (nil? t) [:unprinted nil]
+                      (let [[v why] (encoded t)]
+                        (cond (nil? v) [:refused (str t " | " why)]
+                              ;; the bits the instruction ignores (:enc) are no operand's
+                              (= (long v) (bit-and w (bit-not (long (or (:enc x) 0))))) [:round t]
+                              :else [:differs (str t " | " (format "%08x, not %08x" v w) " " why)])))))))
+
+(def void-types
+  "The operand types with field values that are no operand, so words that decode to nothing: xzr as an index register, a byte's
+  immediate shifted by 8, a logical immediate that is none."
+  #"^GPR64NoXZR|^(cpy|addsub)_imm8_opt_lsl_i8$|^logical_imm64$")
+
+(defn judge-record [n]
+  (let [rs (map #(judge-word n %) (words-of (@records n))) c (frequencies (map first rs))]
+    {:n n :c c :round? (and (pos? (long (:round c 0))) (every? #(zero? (long (% c 0))) [:unprinted :refused :differs])
+                    (or (zero? (long (:undecoded c 0))) (some #(re-find void-types %) (types-of (@records n)))))
+     :first (first (remove #(#{:round :other :undecoded} (first %)) rs))}))
+
+(defn words
+  "The words' judge over the records whose name RE is found in (nil: all)."
+  [re out]
+  (let [rs @records
+        ns* (for [[n m] rs :when (or (nil? re) (re-find re n))] n)
+        js (mapv judge-record ns*) by (into {} (map (juxt :n identity) js))
+        ks (into (sorted-map) (for [k @kinds :let [us (filter #(some #{k} (types-of (rs %))) ns*)] :when (seq us)] [k (count (remove #(:round? (by %)) us))]))
+        done (filter #(zero? (long (val %))) ks)]
+    (when out (spit out (apply str (for [j js] (str (:n j) "\t" (if (:round? j) "round" "not") "\t" (pr-str (:c j)) "\t" (pr-str (:first j)) "\n")))))
+    (println (str "words: " (count js) " records, " (count (filter :round? js)) " go round; words " (pr-str (into (sorted-map) (apply merge-with + (map :c js))))
+                  "; kinds " (count ks) ", " (count done) " done"))
+    {:js js :kinds ks}))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; LLVM's lines
+
+(def dirs ["FP8_SME2" "FP8_SVE2" "SME" "SME2" "SME2p1" "SME2p2" "SME2p3" "SVE" "SVE2" "SVE2p1" "SVE2p2" "SVE2p3"])
+
+(defn test-files
+  "The .s files of the 12 directories under MC, as DIR/NAME, those RE is found in (nil: all)."
+  [^String mc re]
+  (for [dd dirs f (sort (map #(.getName ^java.io.File %) (.listFiles (java.io.File. (str mc "/" dd))))) :let [n (str dd "/" f)]
+        :when (and (str/ends-with? n ".s") (or (nil? re) (re-find re n)))] n))
+
+(defn ws ^String [^String s] (str/trim (str/replace s #"\s+" " ")))
+
+(defn enc-lines
+  "A file's lines that state an encoding: [{:line N :input STATEMENT :text CHECK-TEXT :mask M :value V} ...]; the input the statement
+  above the comment lines the encoding is among, the text the CHECK line's of the same lines."
+  [^String mc n]
+  (let [ls (vec (str/split-lines (asm/latin1 (str mc "/" n)))) comment? (fn [l] (re-find #"^\s*//" l))]
+    (for [i (range (count ls)) :let [l (nth ls i) [_ bs] (re-find #"(?:ENCODING:\s*|encoding:\s*)\[([^\]]*)\]" l)] :when (and bs (comment? l))]
+      (let [j (loop [j (dec (long i))] (if (and (>= j 0) (comment? (nth ls j))) (recur (dec j)) j))
+            same (second (re-find #"^\s*//\s*CHECK:\s*(.*?)\s*//\s*encoding:" l))
+            text (or same (some (fn [k] (second (re-find #"^\s*//\s*(?:CHECK[A-Z0-9-]*INST[A-Z0-9-]*|CHECK):\s*(.*?)\s*$" (nth ls k)))) (range (dec (long i)) j -1)))
+            [m v] (reduce (fn [[m v] [k ^String b]]
+                            (let [sh (* 8 (long k)) b (str/trim b)]
+                              (cond (re-matches #"0x[0-9a-fA-F]{2}" b) [(bit-or (long m) (bit-shift-left 0xff sh)) (bit-or (long v) (bit-shift-left (Long/parseLong (subs b 2) 16) sh))]
+                                    (= "A" b) [m v]
+                                    :else (reduce (fn [[m v] [q c]] (let [bit (bit-shift-left 1 (+ sh (- 7 (long q))))] (case c \A [m v] \1 [(bit-or (long m) bit) (bit-or (long v) bit)] [(bit-or (long m) bit) v])))
+                                                  [m v] (map-indexed vector (subs b 2))))))
+                          [0 0] (map-indexed vector (str/split bs #",")))]
+        {:line (inc (long i)) :input (when (>= (long j) 0) (str/trim (str/replace (nth ls j) #"//.*$" ""))) :text text :mask m :value v}))))
+
+(defn printed-as
+  "The decoder's print of word W against the CHECK text T: :equal, :alias (another spelling, which encodes to the word too),
+  :wrong (it does not), :unprinted or :undecoded."
+  [^long w ^String t]
+  (let [x (d/decode-word w)]
+    (if (nil? x) [:undecoded nil]
+        (let [p (pr/insn-text (:insn x) (:ops x))
+              canon (fn [s] (try (ws (asm/print-text [(read1 s)] dialect)) (catch Exception _ (ws s))))]
+          (cond (nil? p) [:unprinted (:insn x)]
+                (= (canon p) (canon t)) [:equal p]
+                (= w (first (encoded p))) [:alias p]
+                :else [:wrong p])))))
+
+(def part-texts
+  "The two lines whose CHECK text is only the beginning of what llvm-mc prints (FileCheck asks for no more), so is another statement:
+  `sqincd x0, w0, all` of `..., mul #16` and `smstart` of `smstart sm`. One of them that is equal is a fault: the class is stale."
+  #{"SVE/sqincd.s:65" "SME/system-regs.s:126"})
+
+(def unprinted
+  "The records whose words are not printed (a system register's name is not looked up); another one is a fault."
+  #{"MRS" "MSR"})
+
+(defn line-fault?
+  "Whether a judged line is a fault: not equal, or its word's print wrong, missing or not judged where it should be."
+  [r]
+  (let [[p what] (:print r)]
+    (or (not= :equal (first (:input r))) (not (#{:equal :none :part} (first (:text r))))
+        (not (or (#{:equal :alias} p) (and (= :unprinted p) (unprinted what)) (and (= :partial p) (str/starts-with? (str (:id r)) "SVE/condition-codes.s:")))))))
+
+(defn control-faults
+  "The judge of ROWS over a sample of its good ones with the reference changed by BREAK, each of which must be BAD?; the count of faults:
+  those it still holds, or one when there was nothing to change."
+  [what rows break bad?]
+  (let [xs (take 100 rows) held (remove #(bad? (break %)) xs)]
+    (if (and (seq xs) (empty? held)) (println (str "   ok   control reference changed: each of " (count xs) " " what " fails"))
+        (println (str "FAIL control reference changed: " (count held) " of " (count xs) " " what " still hold")))
+    (if (empty? xs) 1 (count held))))
+
+(defn judge-line [{:keys [input text mask value]}]
+  (let [ok (fn [t] (let [[w why] (encoded t)] (cond (nil? w) [:refused why] (= (bit-and (long w) (long mask)) (long value)) [:equal nil] :else [:differs (format "%08x, not %08x %s" w value why)])))]
+    {:input (ok input) :text (if text (ok (str/replace text #"\{\{\[?(.*?)\]?\}\}" "$1")) [:none nil]) :print (if (= 0xffffffff (long mask)) (printed-as value (str text)) [:partial nil])}))
+
+(defn lines [^String mc re out]
+  (let [rows (vec (for [f (test-files mc re) l (enc-lines mc f)] (let [id (str f ":" (:line l))]
+                                                                    (cond-> (assoc (judge-line l) :id id :l l)
+                                                                      (part-texts id) (update :text (fn [[r x]] (if (= r :equal) [:stale nil] [:part x])))))))
+        c (fn [k] (pr-str (into (sorted-map) (frequencies (map #(first (k %)) rows)))))
+        eq (count (filter #(and (= :equal (first (:input %))) (#{:equal :none} (first (:text %)))) rows))]
+    (when out (spit out (apply str (for [r rows] (str (:id r) "\t" (pr-str (:input r)) "\t" (pr-str (:text r)) "\t" (pr-str (:print r)) "\t" (:input (:l r)) "\t" (:text (:l r)) "\n")))))
+    (println (str "lines: " (count rows) " with an encoding, " eq " equal; input " (c :input) ", text " (c :text) ", the decoder's print " (c :print)))
+    rows))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the wrong lines, and the lines whose features are missing
+
+(defn error-lines
+  "A file's lines that state a refusal: [{:line N :input STATEMENT :before STATEMENT-BEFORE-IT :msg FRAGMENT :prefix P} ...]: `error: MSG`,
+  and `CHECK-ERROR: instruction requires: ...` of the valid lines; the statement the one its `[[@LINE-N]]` names, else the one above."
+  [ls]
+  (let [comment? (fn [l] (boolean (re-find #"^\s*(//|/\*|\*)" l))) blank? (fn [l] (str/blank? l))
+        text (fn [j] (when (and j (< -1 (long j) (count ls)) (not (comment? (nth ls j)))) (str/trim (str/replace (nth ls j) #"//.*$" ""))))
+        above (fn [i] (loop [j (dec (long i))] (cond (neg? j) nil (or (comment? (nth ls j)) (blank? (nth ls j))) (recur (dec j)) :else j)))]
+    (for [i (range (count ls))
+          :let [l (nth ls i) [_ pfx msg] (or (re-find #"^\s*//\s*(CHECK[A-Z0-9-]*):.*?error: ?(.*?)\s*$" l) (re-find #"^\s*//\s*(CHECK-ERROR[A-Z0-9-]*):\s*(instruction requires: .*?)\s*$" l))]
+          :when (and msg (not (re-find #"RUN:" l)) (not (str/ends-with? (str pfx) "-NOT")))
+          :let [k (some-> (re-find #"@LINE-(\d+)" l) second Long/parseLong) j (if k (- (long i) (long k)) (above i))]]
+      {:line (inc (long i)) :at j :input (text j) :before (some-> (above j) text) :msg msg :prefix (or pfx "CHECK")})))
+
+(defn- directive [^String t] (re-matches #"(?i)\.(arch|cpu|arch_extension)\s+(.*)" (or t "")))
+
+(defn file-features
+  "The features before each line of a file: the run's FS, changed by its .arch, .cpu and .arch_extension lines, one refused left out."
+  [ls fs]
+  (reductions (fn [cur l] (if-let [[_ k x] (directive (str/trim l))]
+                            (try (or (lenc/directive-features cur (str/lower-case k) (str/trim (str/replace x #"//.*$" ""))) cur) (catch arbace.lang.ExceptionInfo _ cur))
+                            cur))
+              fs ls))
+
+(defn judge-error
+  "[RESULT OURS] of a refusal's line under the features FS: :same (refused with LLVM's words), :other (with ours), :accepted, or :none (no
+  instruction or directive stands there)."
+  [{:keys [input before msg]} fs]
+  (let [why (cond (str/blank? input) nil
+                  (directive input) (let [[_ k x] (directive input)] (try (lenc/directive-features fs (str/lower-case k) x) :ok (catch arbace.lang.ExceptionInfo e (or (:asm/message (ex-data e)) (.getMessage e)))))
+                  (re-find #"^\.|^[\w.$]+:|\s\.req\s|\\" input) nil
+                  :else (binding [lenc/*features* fs]
+                          (let [prev (when (and before (re-find #"^movprfx\s" before)) (first (encoded before)))
+                                [w m] (encoded input)]
+                            (cond (nil? w) m
+                                  prev (or (movprfx/refusal prev w) :ok)
+                                  :else :ok))))]
+    (cond (nil? why) [:none nil] (= :ok why) [:accepted nil] (ec/message-meets? why msg) [:same nil] :else [:other why])))
+
+(def other-words
+  "The wrong lines refused with other words than LLVM's, by name (doc/asm/ARM64-SURVEY.md, \"As built: AR11's encoder\"); another one is a
+  fault, and so is one of them that has LLVM's words now (the class is stale)."
+  #{"FP8_SME2/cvt-diagnostics.s:7" "FP8_SME2/movt-diagnostics.s:23" "SME/zero-diagnostics.s:41" "SME2/ldr-diagnostics.s:4"
+    "SME2/str-diagnostics.s:4" "SVE/condtion-code-diagnostics.s:8"})
+
+(defn reject-fault?
+  "Whether a refusal's judged line is a fault: accepted; other words, or no judgement (`.req`'s eight lines), where none is named."
+  [{:keys [id r]}]
+  (not= r (cond (other-words id) :other (str/starts-with? id "SVE/dot-req-diagnostics.s:") :none :else :same)))
+
+(defn reject [^String mc re out]
+  (let [rows (vec (for [f (test-files mc re)
+                        :let [ls (vec (str/split-lines (asm/latin1 (str mc "/" f)))) runs (ec/run-lines ls)
+                              feats (memoize (fn [p] (vec (file-features ls (ec/features-for runs p)))))]
+                        e (error-lines ls)]
+                    (let [[r why] (judge-error e (nth (feats (:prefix e)) (max 0 (long (or (:at e) 0)))))]
+                      (assoc e :id (str f ":" (:line e)) :r r :why why :fs (nth (feats (:prefix e)) (max 0 (long (or (:at e) 0)))) :requires? (str/starts-with? (:msg e) "instruction requires")))))
+        c (fn [xs] (pr-str (into (sorted-map) (frequencies (map :r xs)))))]
+    (when out (spit out (apply str (for [r rows] (str (:id r) "\t" (name (:r r)) "\t" (:msg r) "\t" (:why r) "\t" (:input r) "\n")))))
+    (println (str "reject: " (count rows) " lines; wrong lines " (c (remove :requires? rows)) "; of missing features " (c (filter :requires? rows))))
+    rows))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the fixture by families, and its controls
+
+(defn family-of
+  "The family of an operand type: :matrix (ZA, its tiles and slices, their indexes, ZT0), :list, :address (a scaled or vector offset and
+  a register shifted or extended), :register (Z, P, PN and the others by their number) or :immediate (with patterns and indexes)."
+  [k]
+  (condp re-find k
+    #"Matrix|^Tile|ZTR|^sme_elm|^imm32_0_15|range$" :matrix
+    #"^ZZ|^PP_|^Z_" :list
+    #"Ext|shifted|^simm4s|^simm6s|^simm9|^uimm[56]s" :address
+    #"PR|PNR|^ZK" :register
+    :immediate))
+
+(defn refused
+  "Why the statements of a text, one a line, are refused by the object assembler, or nil: `movprfx`'s rule is of two."
+  [^String text]
+  (let [r (obj/assemble (asm/read-items text dialect))] (when-not (:bytes r) (or (:what r) (:error r)))))
+
+(defn judge-row
+  "nil when the row [FAMILY TEXT WORD-OR-MESSAGE] holds, else what was found."
+  [[_ ^String text want]]
+  (cond (string? want) (let [why (if (str/includes? text "\n") (refused text) (let [[w m] (encoded text)] (when (nil? w) m)))]
+                         (cond (nil? why) "accepted" (not (ec/message-meets? why want)) why))
+        :else (let [[w why] (encoded text)]
+                (cond (nil? w) why
+                      (not= w want) (format "%08x, not %08x" w want)
+                      :else (let [[r t] (printed-as want text)] (when-not (#{:equal :alias} r) (str "printed: " r " " t)))))))
+
+(defn row-kinds [[_ _ want]] (when (integer? want) (when-let [x (d/decode-word want)] (types-of (get (:insns (d/table)) (:insn x))))))
+
+(def families
+  "The families the assembler holds, in the order they were written; a kind of theirs without a row is a fault, and so is a family without
+  rows. KINDS the kinds the rows must have among them."
+  {:order [:register :immediate :list :address :matrix :name :movprfx] :kinds 221})
+
+(def mutants
+  "The rules left out one at a time, and the families whose wrong lines each must turn."
+  {:range [:immediate :address] :class [:register :list] :width [:register :list :address :matrix] :tied [:register :matrix] :kind [:list :matrix]})
+
+(def word-operands
+  "Statements whose operand is a word of its own and a symbol's name too, and their words (AArch64AsmParser looks the name up first:
+  tryParseSVEPattern, tryParseSVEVecLenSpecifier, tryParsePrefetch, tryParseRPRFMOperand, tryParseBarrierOperand, tryParseBarriernXSOperand,
+  tryParseSysReg, tryParseSVCR, tryParseSysCROperand, parseCondCode, parseKeywordOperand, parseSysAlias). The fields from the Arm ARM:
+  a barrier's CRm at 8 (ISH 11, SY 15; nXS's ISH 2 at 10), a prefetch's at 0 (PLDL2KEEP 2; RPRFM's PLDKEEP 0), a system register's
+  op1:CRn:CRm:op2 at 5 (NZCV 3:4:2:0), a condition at 12 (EQ 0; cset, cinc its inverse, NE 1)."
+  [[".set vl1, 5\nptrue p0.b, vl1\n" 0x2518e020] [".set all, 5\ncntb x0, all, mul #2\n" 0x0421e3e0]
+   [".set vlx2, 1\nwhilelt pn8.b, x0, x1, vlx2\n" 0x25214410] [".set pldl1strm, 9\nprfb pldl1strm, p0, [x0]\n" 0x85c00001]
+   [".set ish, 3\ndsb ish\n" 0xd5033b9f] [".set ISHLD, 3\ndmb ISHLD\n" 0xd50339bf] [".set sy, 3\nisb sy\n" 0xd5033fdf] [".set ishnxs, 16\ndsb ishnxs\n" 0xd5033a3f]
+   [".set pldl2keep, 9\nprfm pldl2keep, [x0]\n" 0xf9800002] [".set pstl1strm, 9\nprfum pstl1strm, [x0, #-1]\n" 0xf89ff011]
+   [".set pldkeep, 9\nrprfm pldkeep, x0, [x1]\n" 0xf8a04838] [".set nzcv, 9\nmrs x0, nzcv\n" 0xd53b4200] [".set nzcv, 9\nmsr nzcv, x0\n" 0xd51b4200]
+   [".set s3_3_c4_c2_0, 9\nmrs x0, s3_3_c4_c2_0\n" 0xd53b4200] [".set daifset, 9\nmsr daifset, #2\n" 0xd50342df] [".set spsel, 9\nmsr spsel, #1\n" 0xd50041bf]
+   [".set svcrsm, 9\nmsr svcrsm, #1\n" 0xd503437f] [".set eq, 9\ncset x0, eq\n" 0x9a9f17e0] [".set eq, 9\ncsel x0, x1, x2, eq\n" 0x9a820020]
+   [".set eq, 9\nccmp x0, x1, #0, eq\n" 0xfa410000] [".set eq, 9\nfcsel d0, d1, d2, eq\n" 0x1e620c20] [".set eq, 9\ncinc x0, x1, eq\n" 0x9a811420]
+   [".set zva, 9\ndc zva, x0\n" 0xd50b7420] [".set ivau, 9\nic ivau, x0\n" 0xd50b7520] [".set s1e1r, 9\nat s1e1r, x0\n" 0xd5087800]
+   [".set vae1, 9\ntlbi vae1, x0\n" 0xd5088720] [".set vmalle1, 9\ntlbi vmalle1\n" 0xd508871f] [".set rctx, 9\ncfp rctx, x0\n" 0xd50b7380]
+   [".set c7, 9\nsys #3, c7, c4, #1, x0\n" 0xd50b7420] [".set c7, 9\nsysl x0, #3, c7, c4, #1\n" 0xd52b7420] [".set c, 9\nbti c\n" 0xd503245f]
+   [".set csync, 9\npsb csync\n" 0xd503223f]
+   ;; the word is one at its own place alone: the second operand is the constant 3 (imm5 at 16)
+   [".set eq, 3\nccmp x0, eq, #0, eq\n" 0xfa430800]])
+
+(def shift-words
+  "A shift's and an extend's name is that where one stands, and a symbol where a label does."
+  [[".set lsl, 8\nadd x0, x0, x1, lsl #1\n" 0x8b010400] [".set uxtw, 5\nadd x0, x0, w1, uxtw\n" 0x8b214000] [".set msl, 5\nmovi v0.4s, #1, msl #8\n" 0x4f00c420]
+   [".set lsl, 5\nldr x0, [x0, x1, lsl #3]\n" 0xf8617800] [".set lsl, 8\nb lsl\n" 0x14000002] [".set eq, 8\nb.eq eq\n" 0x54000040] [".set ish, 8\nadr x0, ish\n" 0x10000040]])
+
+(def index-words
+  "Statements with a constant's symbol as a lane, a slice's offset, a shift's amount or mul's factor, and their words (a lane of .s:
+  imm5 = I:100 at 16, or H at 11 and L at 21, or Q and S; ZA's offset at 0; imm6 at 10, S at 12; the factor less 1 at 16)."
+  [[".set I, 2\nmov w0, v0.s[I]\n" 0x0e143c00] [".set I, 2\nmov w0, v0.s[I+1]\n" 0x0e1c3c00] [".set I, 3\nld1 {v0.s}[I], [x0]\n" 0x4d409000]
+   [".set I, 2\nfmla v0.4s, v1.4s, v2.s[I]\n" 0x4f821820] [".set I, 2\nfmla z0.s, z1.s, z2.s[I]\n" 0x64b20020] [".set I, 2\nmov za0h.b[w12, I], p0/m, z0.b\n" 0xc0000002]
+   [".set I, 2\nadd za.s[w8, I, vgx2], {z0.s-z1.s}, z2.s\n" 0xc1221812] [".set I, 2\nincb x0, all, mul #I\n" 0x0431e3e0] [".set I, 2\nadd x0, x0, x1, lsl #I\n" 0x8b010800]
+   [".set I, 3\nldr x0, [x0, x1, lsl #I]\n" 0xf8617800] [".set I, 16\nmovz x0, #1, lsl #I\n" 0xd2a00020] [".set I, 8\nmovi.4s v0, #1, lsl #I\n" 0x4f002420]
+   [".set I, 2\nld1b {za0h.b[w12, I]}, p0/z, [x0]\n" 0xe01f0002] [".set I, 1\nst1d {za7v.d[w15, I]}, p7, [sp]\n" 0xe0ffffef]])
+
+(def index-refused
+  "Such symbols LLVM refuses: a lane out of range or without a value, one after `#`, one in a range, a shift's after an immediate that
+  tryParseImmWithOptionalShift reads."
+  [".set I, 4\nmov w0, v0.s[I]\n" "mov w0, v0.s[J]\n" ".set I, 2\nmov w0, v0.s[#I]\n" ".set I, 2\nsmlal za.s[w8, I:3, vgx2], {z0.h-z1.h}, z2.h\n"
+   ".set I, 12\nadd x0, x0, #1, lsl #I\n"])
+
+(def amount-refused
+  "An extend's or a byte access's amount that is no constant where it stands: a symbol without a value, one given it later, one without
+  `#` (tryParseOptionalShiftExtend). The word was that of no amount."
+  ["add x0, x0, w1, uxtw #J\n" "add x0, x0, w1, uxtw J\n" "add x0, x0, w1, uxtw #J\n.set J, 2\n" ".set J, 2\nadd x0, x0, w1, uxtw J\n" "cmp x0, w1, sxtb #J\n"
+   "ldr x0, [x0, w1, uxtw #J]\n" "ldr x0, [x0, x1, sxtx #J]\n" "strb w0, [x0, x1, lsl #J]\n" "prfm pldl1keep, [x0, w1, uxtw #J]\n"])
+
+(defn- le ^long [^bytes b ^long o ^long n] (reduce (fn [w i] (bit-or (long w) (bit-shift-left (bit-and 255 (aget b (int (+ o (long i))))) (* 8 (long i))))) 0 (range n)))
+
+(defn first-word
+  "The first word of the object a text assembles to (its .text is its first section with bytes), or nil when it is refused."
+  [^String text]
+  (when-let [^bytes b (:bytes (obj/assemble (asm/read-items text dialect)))] (le b 64 4)))
+
+(defn relocs
+  "The relocations of the object a text assembles to, each [TYPE-NAME SYMBOL ADDEND], or nil when it is refused."
+  [^String text]
+  (when-let [^bytes b (:bytes (obj/assemble (asm/read-items text dialect)))]
+    (let [secs (vec (for [i (range (le b 60 2)) :let [o (+ (le b 40 8) (* 64 (long i)))]] {:type (le b (+ o 4) 4) :off (le b (+ o 24) 8) :size (le b (+ o 32) 8) :link (le b (+ o 40) 4)}))
+          cstr (fn [^long o] (loop [i o s ""] (if (zero? (aget b (int i))) s (recur (inc i) (str s (char (aget b (int i))))))))]
+      (vec (for [s secs :when (= 4 (:type s)) k (range (quot (long (:size s)) 24))
+                 :let [o (+ (long (:off s)) (* 24 (long k))) info (le b (+ o 8) 8) st (nth secs (:link s))]]
+             [(obj/reloc-names (bit-and info 0xffffffff)) (cstr (+ (long (:off (nth secs (:link st)))) (le b (+ (long (:off st)) (* 24 (unsigned-bit-shift-right info 32))) 4))) (le b (+ o 16) 8)])))))
+
+;; a register's name where a label stands (AArch64AsmParser: tryParseAdrLabel and tryParseAdrpLabel read an expression at once;
+;; elsewhere parseOperand asks parseRegister first, whose matchRegisterNameAlias knows the Z, P, PN and ZA names as no scalar)
+
+(def label-places
+  "Statements with a label's place `%`, their words for a label of offset 0 and the lowest bit of the offset's words in them (Arm ARM:
+  imm26 at 0, imm19, imm14, immhi and CB's imm9 at 5)."
+  [["b %" 0x14000000 0] ["bl %" 0x94000000 0] ["b.eq %" 0x54000000 5] ["bne %" 0x54000001 5] ["bc.eq %" 0x54000010 5] ["cbz x0, %" 0xb4000000 5]
+   ["cbnz w1, %" 0x35000001 5] ["tbz w0, #1, %" 0x36080000 5] ["tbnz x0, #33, %" 0xb7080000 5] ["ldr x0, %" 0x58000000 5]
+   ["ldrsw x0, %" 0x98000000 5] ["prfm pldl1keep, %" 0xd8000000 5] ["adr x0, %" 0x10000000 5]])
+
+(def scalable-names "SVE's and SME's register names." (concat (for [i (range 32)] (str "z" i)) (for [p ["p" "pn"] i (range 16)] (str p i)) ["za" "Z1" "P1" "p1.b" "za0h.b"]))
+(def scalar-names "The names parseRegister takes: scalar, NEON's and ZT0."
+  (concat ["sp" "wsp" "xzr" "wzr" "fp" "lr" "zt0" "X1" "v0.4s"] (for [c ["x" "w"] i (range 31)] (str c i)) (for [c ["v" "b" "h" "s" "d" "q"] i (range 32)] (str c i))))
+
+(defn label-rows
+  "[TEXT WORD] of every place with a label two words on: b's and adr's with every name, the others' with a few; WORD nil: refused."
+  []
+  (concat
+   ;; a constant's symbol as a label is its value, the offset
+   [[".set p1, 8\ncbgt x0, x1, p1\n" 0xf4010040] [".set z1, 8\nb z1\n" 0x14000002] [".set x1, 8\nadr x0, x1\n" 0x10000040]]
+   (for [[^String place base bit] label-places :let [all? (#{"b %" "adr x0, %"} place)]
+         [sym? ns*] [[true (if all? scalable-names ["z1" "p1" "pn8" "za" "P1"])] [false (if all? scalar-names ["x5" "w1" "sp" "xzr" "fp" "lr" "v0" "q3" "zt0"])]] n ns*]
+     [(str (str/replace place "%" n) "\nnop\n" n ":\n") (when (or sym? (str/starts-with? place "adr")) (bit-or (long base) (bit-shift-left 2 (long bit))))])))
+
+(def symbol-relocs
+  "A symbol's place in a relocated statement: the text, `%` the name, and its relocation; any register's name is the symbol there (its
+  parser reads an expression)."
+  [["adrp x0, %" "ADR_PREL_PG_HI21"] ["add x0, x0, :lo12:%" "ADD_ABS_LO12_NC"] ["ldr x0, [x0, :lo12:%]" "LDST64_ABS_LO12_NC"] ["ldr x0, =%" "ABS64"]
+   [".quad %" "ABS64"] ["movz x0, #:abs_g0:%" "MOVW_UABS_G0"] ["b #%" "JUMP26"] ["b (%)" "JUMP26"]])
+
+(defn name-rows
+  "The judge of `label-rows` and `symbol-relocs`, `label-place` held to LLVM's records, and the control: every register's name read as the
+  register. FAULT! is called for each fault."
+  [fault!]
+  (let [refused? (fn [t] (nil? (try (first-word t) (catch arbace.lang.ExceptionInfo _ nil))))
+        rs (vec (label-rows)) bad (fn [rs] (vec (remove (fn [[t w]] (if w (= w (first-word t)) (refused? t))) rs)))
+        {:keys [insns operands classes]} (d/table)
+        table (set (for [[mn ms] @lenc/matchables m ms [i [k x :as it]] (map-indexed vector (:tpl m)) :when (= k :op)
+                         :let [ty (get (or (:types m) (into {} (let [r (insns (:insn m))] (concat (:outs r) (:ins r))))) x) c (str (:name (classes (:class (operands ty)))))]
+                         :when (re-find #"Label|BranchTarget" c)]
+                     [(str/replace (if (keyword? mn) (:mn m) mn) "$cond" "eq") i]))
+        mns (concat (map first table) (filter string? (keys @lenc/matchables)))]
+    (doseq [[t w] (bad rs)] (fault! (pr-str t) (if w (str " is not " (format "%08x" w)) " is taken")))
+    (doseq [[^String place r] symbol-relocs n ["p1" "z31" "pn8" "za" "zt0" "x0" "w1" "sp" "xzr" "fp" "lr" "v0" "q3" "eq" "lsl"]
+            :let [t (str/replace place "%" n) got (relocs t)] :when (not= got [[(str "R_AARCH64_" r) n 0]])]
+      (fault! (pr-str t) " has the relocations " (pr-str got)))
+    (doseq [mn (distinct mns) :let [i (agnu/label-place mn)] :when (not= (set (keep (fn [[m j]] (when (= m mn) j)) table)) (if i #{i} #{}))]
+      (fault! "the label of " mn " is operand " (pr-str (keep (fn [[m j]] (when (= m mn) j)) table)) " in the table, " (pr-str i) " to the reader"))
+    (when (< (count table) 40) (fault! "the table names " (count table) " labels' places"))
+    ;; a symbol's form prints as text that is that form again: `b (x0)` is no branch to a register
+    (doseq [t ["b (x0)" "bl p1" "b (x0+4)" "adr x0, x1" "ldr x0, [x0, (x1)]" "mov x0, (p1)" "b (lsl)" "mov x0, (uxtw)" "ldr x0, [x0, (lsl)]" "b lsl"] :let [f (read1 t) p (str/trim (asm/print-text [f] dialect))] :when (not= f (read1 p))]
+      (fault! (pr-str f) " prints as " (pr-str p) ", another form"))
+    (let [ws* (filter second rs) n (binding [agnu/*label-mutant* true] (count (remove (fn [[t]] (refused? t)) ws*)))]
+      (if (and (seq ws*) (zero? n)) (println (str "   ok   control label names read as registers: each of " (count ws*) " words turned"))
+          (fault! "control label names read as registers: " n " of " (count ws*) " words still hold")))
+    (println (str "sve-check rows: names: " (count rs) " labels named as registers, " (count table) " labels' places in the table"))))
+
+(defn rows
+  "The fixture's judge and its controls; the count of faults."
+  [^String path]
+  (let [all (:rows (read-string (slurp path))) faults (atom 0) fault! (fn [& xs] (swap! faults inc) (println (apply str "FAIL sve-check rows: " xs)))
+        fams (distinct (map first all)) right (filter #(integer? (nth % 2)) all) wrong (filter #(string? (nth % 2)) all)]
+    (doseq [r all :let [x (judge-row r)] :when x] (fault! (pr-str r) ": " x))
+    (when (not= fams (:order families)) (fault! "the families " (pr-str fams) ", not " (pr-str (:order families))))
+    (let [in (set (mapcat row-kinds right)) n (count (filter in @kinds))]
+      (when (not= n (:kinds families)) (fault! n " kinds in the rows, not " (:kinds families)))
+      (doseq [f fams :let [mine? #(= f (first %))]]
+        (println (str "sve-check rows: " (name f) ": " (count (filter mine? right)) " words, " (count (filter mine? wrong)) " wrong lines"
+                      (when-let [ks (seq (filter #(= f (family-of %)) @kinds))] (str ", " (count (filter in ks)) " of " (count ks) " kinds"))))))
+    (when (or (empty? right) (empty? wrong)) (fault! "nothing compared"))
+    ;; SVE's names of the conditions are labels where a label stands, to the base's encoder too (the native emitter's own)
+    (doseq [l ["none" "any" "nlast" "last" "first" "nfrst" "pmore" "plast" "tcont" "tstop"]
+            :let [w (try (:word (enc/encode (list 'b (symbol l)))) (catch arbace.lang.ExceptionInfo _ nil))] :when (not= w 0x14000000)]
+      (fault! "`b " l "` is no branch to a label: " w))
+    ;; an operand's word is that word though the file gives a symbol its name a value (`arbace.asm.arm64.obj`'s const-subst)
+    (name-rows fault!)
+    (let [bad (fn [] (vec (remove (fn [[text w]] (= w (first-word text))) word-operands)))]
+      (doseq [[text w] (concat (bad) (remove (fn [[text w]] (= w (first-word text))) shift-words))] (fault! (pr-str text) " is not " (format "%08x" w)))
+      (let [n (count (with-redefs [lenc/operand-word? (constantly false)] (bad)))]
+        (if (= n (count word-operands)) (println (str "   ok   control operand words read as symbols: " n " of " n " words turned"))
+            (fault! "control operand words read as symbols: " n " of " (count word-operands) " turned"))))
+    (let [bad (fn [] (count (remove (fn [[text w]] (= w (first-word text))) index-words))) n (binding [obj/*index-mutant* true] (bad))]
+      (doseq [[text w] index-words :let [g (first-word text)] :when (not= g w)] (fault! (pr-str text) " is " (if g (format "%08x" g) "refused") ", not " (format "%08x" w)))
+      (doseq [text index-refused :when (first-word text)] (fault! (pr-str text) " is taken"))
+      (if (= n (count index-words)) (println (str "   ok   control constants left out of lanes and amounts: " n " of " n " words turned"))
+          (fault! "control constants left out of lanes and amounts: " n " of " (count index-words) " turned")))
+    (let [taken (fn [] (vec (filter first-word amount-refused)))
+          n (count (with-redefs [enc/shift-op (fn [op] (when (and (seq? op) (= 'shift (first op))) (let [[_ k a] op] [(str/lower-case (str k)) (enc/ev (if (and (seq? a) (= 'imm (first a))) (second a) a))])))] (taken)))]
+      (doseq [text (taken)] (fault! (pr-str text) " is taken"))
+      (if (= n (count amount-refused)) (println (str "   ok   control amounts that are no constants dropped: " n " of " n " statements taken"))
+          (fault! "control amounts that are no constants dropped: " n " of " (count amount-refused) " taken")))
+    ;; what stands between a MOVPRFX and the next instruction does not end its rule (NextPrefix is of the instructions alone)
+    (doseq [between ["foo:\n" ".p2align 4\n" ".word 0\n" ".section .foo,\"ax\"\n" ".if 0\nnop\n.endif\n"] :let [text (fn [insn] (str "movprfx z0, z1\n" between insn "\n"))]]
+      (when-not (some-> (refused (text "nop")) (ec/message-meets? "suggest replacing movprfx with mov")) (fault! "movprfx, " (pr-str between) ", nop is not refused"))
+      (when-let [why (refused (text "add z0.s, p0/m, z0.s, z2.s"))] (fault! "movprfx, " (pr-str between) ", add: " why)))
+    (doseq [[m fs] (sort-by key mutants) f fs :when (some #{f} fams)
+            :let [n (binding [sve/*mutant* #{m}] (count (filter judge-row (filter #(= f (first %)) wrong))))]]
+      (if (pos? n) (println (str "   ok   control " (name m) " left out: " n " wrong lines of " (name f) " turned")) (fault! "control " (name m) " left out turns no wrong line of " (name f))))
+    ;; the instruction after a MOVPRFX judged without it: its message is the prefix's rule
+    (let [alone (filter #(re-find #"\n" (nth % 1)) wrong) left (remove (fn [[f t m]] (judge-row [f (second (str/split-lines t)) m])) alone)]
+      (if (and (seq alone) (empty? left)) (println (str "   ok   control prefix left out: " (count alone) " wrong lines of movprfx turned"))
+          (fault! "control prefix left out: " (count left) " of " (count alone) " messages still hold")))
+    (let [missed (remove judge-row (map (fn [[f t w]] [f t (bit-xor (long w) 1)]) right)) missed2 (remove judge-row (map (fn [[f t m]] [f t (str m "?")]) wrong))]
+      (if (and (empty? missed) (empty? missed2))
+        (println (str "   ok   control reference changed: each of " (count right) " words and " (count wrong) " messages fails its row"))
+        (fault! "control reference changed: " (count missed) " words and " (count missed2) " messages still hold")))
+    (println (str "sve-check rows: " (count right) " words and " (count wrong) " wrong lines, " @faults " faults"))
+    @faults))
+
+(defn main
+  "bin/repr-asm --arch arm64 sve-check's run, by its environment; the count of faults (a judge that compared nothing is one)."
+  []
+  (let [env (fn [k] (let [v (System/getenv k)] (when-not (str/blank? v) v)))
+        re (some-> (env "SVE_CHECK_RE") re-pattern) out (env "SVE_CHECK_OUT") mc (env "SVE_CHECK_MC")
+        judged (fn [rs bad?] (let [bad (filter bad? rs)]
+                               (doseq [r (take 20 bad)] (println "FAIL" (pr-str (select-keys r [:id :n :r :why :input :text :print :c :first]))))
+                               (if (empty? rs) 1 (count bad))))]
+    (case (env "SVE_CHECK_MODE")
+      "rows" (rows (str (env "SVE_CHECK_ROOT") "/test/asm/sve-rows.edn"))
+      "words" (judged (:js (words re out)) (complement :round?))
+      "lines" (let [rows (lines mc re out)]
+                (+ (long (judged rows line-fault?))
+                   (long (control-faults "words" (filter #(= :equal (first (:input %)) (first (:text %))) rows)
+                                         #(judge-line (update (:l %) :value bit-xor 1)) #(= :differs (first (:input %)) (first (:text %)))))))
+      "reject" (let [rows (reject mc re out)]
+                 (+ (long (judged rows reject-fault?))
+                    (long (control-faults "messages" (filter #(= :same (:r %)) rows) #(judge-error (update % :msg str "?") (:fs %)) #(= :other (first %)))))))))

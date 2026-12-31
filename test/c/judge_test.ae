@@ -2677,7 +2677,138 @@
     ;; l.c is in the (whole) run and not through levels 1 and 2: its control could not be judged, a failing row and no control
     ;; left (results/held?, 4578020a75, fail-open-3-1222); left is one whose corpus was not run
     (is (= :unjudged (r "l.c" "b.c")))
-    (is (= :left (res w ["c"] g {:subject (str b "/a.c") :reference (str b "/b.c")})))))
+    (is (= :left (res w ["c"] g {:subject (str b "/a.c") :reference (str b "/b.c")})))
+    ;; c-reds-1230: a run without gcc (no obj.tsv, no run.tsv) leaves a control whose subject passes levels 1 and 2 to the oracle
+    ;; tier; one whose subject does not still fails; the same missing obj.tsv where gcc should have run fails
+    (let [w2 (str w "-nogcc") c {:level :roundtrip :subject (str b "/a.c") :reference (str b "/b.c")}
+          bound (fn [v f] (with-bindings {(resolve 'arbace.repr.c.rtcheck/*no-gcc*) v} (f)))]
+      (put-files w2 {(str b "/forms.tsv") "a.c\tok\tequal\tequal\t\tequal\nb.c\tok\tequal\tequal\t\tequal\nl.c\tok\tdiffer\tequal\tform 1\tequal\n"})
+      (is (= :oracle (bound true #(res w2 [b] g c))))
+      (is (= :unjudged (bound true #(res w2 [b] g (assoc c :subject (str b "/l.c"))))))
+      (is (= :unjudged (bound true #(res w2 [b] g (assoc c :subject (str b "/gone.c"))))))
+      (is (= :left (bound true #(res w2 ["c"] g c))))
+      (is (= :unjudged (bound false #(res w2 [b] g c)))))))
+
+(defn- cx-keys
+  "[read bound] of `*cx*` in the forms of a reader or checker: each constant key asked by (cx :k), (:k *cx*) or (get *cx* :k), and
+  each key of a map or an assoc in what a `binding` gives *cx* (of a symbol, in what the lets of its name give it) or
+  in the function `maker`."
+  [forms maker]
+  (let [nodes (tree-seq coll? seq forms)
+        asked (set (for [f nodes :when (seq? f)
+                         :let [[a b c] f
+                               k (cond (= a 'cx) b (and (keyword? a) (= b '*cx*)) a (and (= a 'get) (= b '*cx*)) c)]
+                         :when (keyword? k)] k))
+        given (for [f nodes :when (and (seq? f) (= 'binding (first f)) (vector? (second f)))
+                    [n v] (partition 2 (second f)) :when (= n '*cx*)] v)
+        lets (for [f nodes :when (and (seq? f) (= 'let (first f)) (vector? (second f)))
+                   [n v] (partition 2 (second f)) :when (some #{n} (filter symbol? given))] v)
+        made (filter #(and (seq? %) ('#{defn defn-} (first %)) (= maker (second %))) nodes)
+        bound (set (for [v (concat given lets made) f (tree-seq coll? seq v)
+                         k (cond (map? f) (keys f)
+                                 (and (seq? f) (= 'assoc (first f))) (take-nth 2 (drop 2 f)))
+                         :when (keyword? k)] k))]
+    [asked bound]))
+
+;; c-reds-1230: bad-units asked *cx* for :pedantic-errors, which nothing bound, so gcc's pedwarn was never an error: every key
+;; the reader (and the checker, of its own *cx*) asks is one some binding of *cx* gives.
+(deftest cx-keys-bound
+  (let [text (slurp "arbace/repr/c/convert.ae")
+        forms (fn [s] (binding [*ns* (the-ns 'arbace.c.check)] (read-string {:read-cond :allow} (str "[" s "\n]"))))
+        unbound (fn [s] (let [[asked bound] (cx-keys (forms s) 'new-cx)] [(count asked) (sort (remove bound asked))]))
+        [n left] (unbound text)]
+    (is (< 30 n) "the keys are found")
+    (is (= [] (vec left)))
+    ;; the checker's *cx* by the same rule
+    (is (= [] (vec (second (unbound (slurp "arbace/c/check.ae"))))))
+    ;; a mutant: the binding taken out
+    (is (= [:pedantic-errors] (vec (second (unbound (str/replace text ":pedantic-errors (boolean (:pedantic-errors opts))" ""))))))))
+
+;; c-reds-1230: gcc 15.2's answers under -std=c23 -pedantic-errors and without (a warning, no error)
+(deftest escapes-out-of-range
+  (let [h (host/load-host "test/c/host")
+        d (str (System/getProperty "user.dir") "/.tmp/ci-judge-test-escapes")
+        errs (fn [src & opts]
+               (put-files d {"e.c" src})
+               (let [fc (host/file-config (into ["-std=c23"] opts) "gnu23")
+                     rd (rc/read-c (host/config h fc d) fc "e.c" false)]
+                 (if (or (:error rd) (:refused rd)) (pr-str (or (:error rd) (:message rd)))
+                   (vec (:errors (chk/check-unit rd :c23 (annot/builtin-forms h fc) :pedantic (:pedantic fc) :ext-lines (:ext-lines rd) :base d))))))]
+    (doseq [s ["int a = u8'\\x100';" "int a = '\\x100';" "int a = '\\400';" "int a = u'\\x10000';" "int a = L'\\x100000000';"
+               "int a = U'\\x100000000';" "char a[] = \"\\x100\";" "char a[] = \"\\777\";" "unsigned char a[] = u8\"\\x1ff\";"
+               "unsigned short a[] = u\"\\x12345\";" "int a = u8'\\400';"]]
+      ;; (an array's refused literal is also an "invalid initializer" at the same line, as every c/bad-lit's is: the first is asked)
+      (is (= (str "1: " (if (str/includes? s "x") "hex" "octal") " escape sequence out of range") (first (errs s "-pedantic-errors"))) s)
+      (is (= [] (errs s)) s))
+    (doseq [s ["int a = '\\xff';" "int a = '\\377';" "int a = u'\\377';" "int a = u'\\xffff';" "char a[] = \"\\xff\";"]]
+      (is (= [] (errs s "-pedantic-errors")) s))))
+
+;; c-reds-1230: gcc 15.2 types an object of nullptr_t's own nullptr_t (_Generic, C23 7.21), cc void *: an item that names one with
+;; no nullptr in it is cc's gap, cc-c23-constants; the like item of a void * is no gap
+(deftest annotations-of-nullptr_t
+  (let [h (host/load-host "test/c/host")
+        d (str (System/getProperty "user.dir") "/.tmp/ci-judge-test-nullptr_t")
+        fc (host/file-config ["-std=c23"] "gnu23")
+        dump (fn [src] (put-files d {"n.c" src})
+               (first (annot/port-dump h fc (rc/read-c (host/config h fc d) fc "n.c" false))))
+        t "typedef typeof(nullptr) npt;\nextern npt gone;\nint same(void *q) { return q == gone; }\n"
+        text (dump t)
+        cc (str/replace text "nullptr_t" "*void")
+        class-of (fn [cc] (first (str/split (annot/annot-status cc text) #"\u0000")))]
+    (is (contains? (get (second (annot/items text)) 3) :cc-c23-constants))
+    (is (= "classed:cc-c23-constants" (class-of cc)))
+    (is (= [] (vec (get (second (annot/items (dump "extern void *gone;\nint same(void *q) { return q == gone; }\n"))) 2))))))
+
+;; c-reds-1230: a member that is a type alone, which declares nothing, prints as it was written (its type was taken for a member's
+;; name); a macro named by a word the Clojure reader takes for a value is a string in its directive's form, so the forms' text
+;; reads back
+(deftest lone-types-and-word-macros
+  (let [h (host/load-host "test/c/host")
+        d (str (System/getProperty "user.dir") "/.tmp/ci-judge-test-lone")
+        fc (host/file-config ["-std=gnu23"] "gnu23")
+        forms (fn [src] (put-files d {"l.c" src}) (:forms (rc/read-c (host/config h fc d) fc "l.c" false)))
+        src (str "typedef int I;\nstruct M { int; I; long double; const long; const I; unsigned short; __attribute__((unused)) int; int : 3; char c; };\n"
+                 "#define true 5\nint x = true;\n#undef true\n#define nil(false) false\n")
+        f1 (forms src)
+        text ((requiring-resolve 'arbace.repr.c.print/print-unit) f1)
+        bare (fn [t] (str/replace t #"\s+" ""))]
+    (doseq [w ["{int;I;longdouble;constlong;constI;unsignedshort;__attribute__((unused))int;int:3;charc;}" "#definetrue5" "#undeftrue" "#definenil(false)false"]]
+      (is (str/includes? (bare text) w) w))
+    (is (= f1 (forms text)))
+    (is (= f1 (read-string (str "[" (str/join " " (map pr-str f1)) "]"))) "the forms' text reads back")))
+
+;; c-reds-1230: an array designator's index is annotated once, as any constant is: list-conv! read it again, for its value, aloud
+(deftest designators-annotated-once
+  (let [h (host/load-host "test/c/host")
+        d (str (System/getProperty "user.dir") "/.tmp/ci-judge-test-designators")
+        fc (host/file-config ["-std=c23"] "gnu23")
+        dump (fn [src] (put-files d {"d.c" src})
+               (first (annot/port-dump h fc (rc/read-c (host/config h fc d) fc "d.c" false))))
+        times (fn [text n] (count (re-seq (re-pattern (str "(?m)^e int = " n "$")) text)))
+        text (dump "struct box { int *lid; int side[90]; };\nstatic int nail;\nstruct box crate = { &nail, { [31] = 5, [41 ... 43] = 6 } };\n")]
+    (is (= [1 1 1 1 1] (mapv #(times text %) [31 41 43 5 6])))))
+
+;; c-reds-1230: a read for the text's sake takes an option that only a run would notice, by gcc's own macros for it, and gives the file
+;; back; a run's configuration refuses it still, and so does either one of a language or a type changed, or two semantics' macros
+(deftest text-reads-carry-options
+  (let [h (host/load-host "test/c/host")
+        d (str (System/getProperty "user.dir") "/.tmp/ci-judge-test-text-config")
+        src "#ifdef __FAST_MATH__\nfloat quick (float a) { return a / 3.5f; }\n#endif\n#if __BIGGEST_ALIGNMENT__ == 32\nint wide;\n#endif\nint both;\n"
+        _ (put-files d {"t.c" src})
+        fc (fn [& os] (host/file-config (vec (cons "-std=gnu23" os)) "gnu23"))
+        rd (fn [c full] (rc/read-c (host/config h c d) c "t.c" full))
+        items (fn [& os] (let [r (rd (host/text-config (apply fc os)) false)] (set (keep #(#{"quick" "wide" "both"} (str (second %))) (:forms r)))))]
+    (is (= #{"both"} (items)) "without an option")
+    (is (= #{"quick" "both"} (items "-ffast-math")) "its __FAST_MATH__")
+    (is (= #{"wide" "both"} (items "-mavx2")) "its __BIGGEST_ALIGNMENT__")
+    (let [t (host/text-config (fc "-ffast-math" "-Werror")) r (rd t true)]
+      (is (= [["-ffast-math" "-Werror"] []] [(:carried t) (:unsupported t)]))
+      (is (= ["-ffast-math" "-Werror"] (filterv #{"-ffast-math" "-Werror"} (:args t))) "the reference is given them")
+      (is (= src (rc/print-c (:file-form r) (:forms r)))))
+    (is (= :option (:refused (rd (fc "-ffast-math") false))) "the run's own configuration")
+    (doseq [os [["-fopenmp"] ["-m32"] ["-fsingle-precision-constant"] ["-mtune=603e"] ["-traditional-cpp"] ["-ffast-math" "-frounding-math"] ["-mavx2" "-mavx512f"]]]
+      (is (= (:unsupported (apply fc os)) (:unsupported (host/text-config (apply fc os)))) (pr-str os)))
+    (is (= (fc "-O2") (host/text-config (fc "-O2"))))))
 
 ;; queue 159: levels 1 and 2 crossed (test/c/controls.edn, :roundtrip-forms and :roundtrip-full) on the texts the run keeps for
 ;; the controls' files (control/): the subject's reread forms against another file's read forms, its :full print against
@@ -4597,6 +4728,12 @@
   (is (= 0 (sh-status {} "bin/ci" "run" "test/c/judge/cast-sum-run.c")))
   (is (= 0 (sh-status {} "bin/ci" "run" "-fno-strict-overflow" "test/c/judge/cast-sum-run.c")))
   (is (= 1 (sh-status {"CI_FAULT" "order-model"} "bin/ci" "run" "test/c/judge/cast-sum-run.c"))))
+
+(deftest update-order
+  ;; small-check-1230: a compound assignment's value of an effect evaluated in front of the operation it is an operand of, `g - (a += f ())` (doc/c/SPEC.md §13.3)
+  (is (= 0 (sh-status {} "bin/ci" "run" "test/c/judge/update-order-run.c")))
+  (is (= 0 (sh-status {} "bin/ci" "run" "-fno-strict-overflow" "test/c/judge/update-order-run.c")))
+  (is (= 1 (sh-status {"CI_FAULT" "hoist-update"} "bin/ci" "run" "test/c/judge/update-order-run.c"))))
 
 (deftest wrapping-order
   ;; c-order-wraps-1226: gcc regroups a signed sum or difference as an unsigned one where signed types wrap (-fwrapv, -fno-strict-overflow), and orders two

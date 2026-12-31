@@ -148,6 +148,9 @@
     (when-not type (refuse :added (str "a section " nm ", whose name says a table of others or a room without contents")))
     {:name nm :type type :flags flags :entsize entsize :size (alength d) :align 1 :link 0 :info 0 :data d}))
 
+(defn- groups-last "The sections as GNU as puts their names into its table: the groups' own behind the others (test/asm/gas/defined.s)." [secs]
+  (sort-by #(if (= elf/SHT_GROUP (:type %)) 1 0) secs))
+
 (defn- behind-added? "Whether sections ADDED to an object move the numbers of its tables, by which others name them." [added] (boolean (seq added)))
 
 (defn- tables-last
@@ -186,7 +189,7 @@
                                                  (< 0 x 0xff00) (not (now x))))) all-syms (rest (:symbols o)) lost (count (filter out? all-syms))
         sym-now (into {0 0} (map-indexed (fn [i s] [(:index s) (inc (long i))]) (remove out? all-syms)))
         syms (vec (for [s (remove out? all-syms) :let [x (long (:shndx s)) s (if (< 0 x 0xff00) (assoc s :shndx (to x (str "the symbol " (:name s)))) s)]] (if (or (= p "") (= elf/STT_SECTION (:type s))) s (do (when (= "" (:name s)) (refuse :symbols "a symbol without a name")) (update s :name #(str p %))))))
-        strs (gld/strings (map :name syms)) names (gld/strings (concat tables (map :name (drop-last k (rest secs)))))
+        strs (gld/strings (map :name syms)) names (gld/strings (concat tables (map :name (cond-> (drop-last k (rest secs)) front? groups-last))))
         new-data (into (if lone? {(dec n) (:bytes names)} {(- n 2) (:bytes strs) (dec n) (:bytes names)})
                        (concat
                         (when (or front? late?) ; a group names its sections by their numbers, behind a word of flags
@@ -202,7 +205,7 @@
         [at end] (reduce (fn [[m e] i] (let [s (nth secs i) a (long (ls/align-up e (min 8 (max 1 (long (:align s))))))] [(assoc m i a) (if (= elf/SHT_NOBITS (:type s)) a (+ a (long (size i))))])) [{0 0} 64] order)
         sh-off (long (ls/align-up end 8)) out (byte-array (+ sh-off (* 64 n)))]
     (System/arraycopy b 0 out 0 64) (put! out 40 sh-off 8) (put! out 60 n 2) (put! out 62 (dec n) 2)
-    (doseq [i (rest (range n)) :let [d ^bytes (or (new-data i) (:data (nth secs i)))]] (System/arraycopy d 0 out (int (at i)) (alength d)))
+    (doseq [i (rest (range n)) :let [^bytes d (or (new-data i) (:data (nth secs i)))]] (System/arraycopy d 0 out (int (at i)) (alength d)))
     (doseq [[i s] (map-indexed vector syms)] (symbol-entry out (+ (long (at (- n 3))) (* 24 (inc (long i)))) strs s))
     (doseq [[i s] (map-indexed vector secs) :let [e (+ sh-off (* 64 (long i)))]]
       (if (< (long (:index s)) (count in)) (System/arraycopy b (int (+ (long (:shoff h)) (* 64 (long (:index s))))) out (int e) 64) (do (put! out (+ e 4) (:type s) 4) (put! out (+ e 8) (:flags s) 8) (put! out (+ e 48) 1 8) (put! out (+ e 56) (:entsize s 0) 8)))

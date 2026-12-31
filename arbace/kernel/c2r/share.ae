@@ -2,38 +2,67 @@
   "What arbace.kernel.c2r.crate reads of a printed unit (C2R_SHARE=1; doc/core/KERNEL-IDIOM-SURVEY.md §11, a prototype): ID.forms.ae, the unit's Rust
   as forms; ID.top.txt, a line for each of its C's file-scope forms, LINE tab FORM (its first 140 characters); ID.map.txt, the C's files by line;
   and of a unit with a C shim ID.shared.edn, what each of the shim's entries is made of, and ID.shared.c, a shim of those alone that any unit may have."
-  (:require [arbace.string :as str] [arbace.repr.c.print :as cp] [arbace.repr.rust.write :as rwr]))
+  (:require [arbace.string :as str] [arbace.kernel.enc :as enc] [arbace.repr.c.print :as cp] [arbace.repr.rust.write :as rwr]))
 
 (defn- fault? [n] (= n (System/getenv "C2R_FAULT")))
 (defn- text [f] (str/trim (str/replace (cp/print-unit [f]) #"\s+" " ")))
 
+(defn- digest [s] (enc/hex (enc/sha256 s)))
+
 (defn- mentions
-  "What the C form F may name, its declarations' types in the metadata too: a symbol [:g NAME], a tag [:t NAME]; no member's name, nor one that F declares itself.
-  MEMBERS: F a type's form, and what a pointer in it points to left out, whose members nothing asks for there."
-  [f members]
-  (let [r (volatile! #{}) own (volatile! #{})]
+  "What the C form F may name, all that its metadata holds too (the declarations' types, the attributes): a symbol [:g NAME], a tag [:t NAME]; no member's name. What F declares itself is
+  among it: the name may stand for the file's before F's own block hides it. C2R_FAULT share-shim-pointee: not what a pointer in a type points to; share-shim-hidden: not what F declares."
+  [f]
+  (let [r (volatile! #{}) own (volatile! #{}) type? (and (seq? f) ('#{c/struct c/union c/typedef c/group} (first f)))]
     ((fn go [x]
-       (letfn [(around [x] (when-let [m (when (instance? arbace.lang.IObj x) (meta x))] (go (:tag m)) (go (:c/after-attrs m))))
+       (letfn [(around [x] (when-let [m (when (instance? arbace.lang.IObj x) (meta x))] (run! go (vals (dissoc m :c/place)))))
                (member [x] (cond (symbol? x) (around x) (vector? x) (run! member x) :else (go x)))]
-         (when-not (and members (seq? x) (= '* (first x)))
+         (when-not (and type? (seq? x) (= '* (first x)) (fault? "share-shim-pointee"))
            (cond (symbol? x) (do (vswap! r conj [:g (str x)]) (when (:tag (meta x)) (vswap! own conj [:g (str x)])))
-                 (and (seq? x) (#{'struct 'union 'enum 'c/struct 'c/union} (first x)))
-                 (do (when (symbol? (second x)) (vswap! r conj [:t (str (second x))])) (run! #(if (and (vector? %) (not= 'enum (first x))) (member %) (when (coll? %) (go %))) (rest x)))
+                 (and (seq? x) ('#{struct union c/struct c/union} (first x)))
+                 (do (when (symbol? (second x)) (vswap! r conj [:t (str (second x))])) (run! #(cond (vector? %) (member %) (coll? %) (go %)) (rest x)))
                  (and (seq? x) (#{'-> '.} (first x))) (do (go (second x)) (run! #(when (coll? %) (go %)) (drop 2 x)))
+                 (map? x) (run! go (vals x))
                  (coll? x) (run! go x))
            (around x)))) f)
-    (reduce disj @r @own)))
+    (if (fault? "share-shim-hidden") (reduce disj @r @own) @r)))
+
+(defn- items-of "The declarations that the file-scope form F is: itself, or those of a c/group." [f] (if (= 'c/group (first f)) (filter seq? (drop 2 f)) [f]))
 
 (defn- defined
-  "The file-scope forms FS by what they define: {[:g NAME] or [:t TAG] FORM}, a definition before a declaration; an enumerator its enum's."
+  "The file-scope forms FS by what they say something of: {[:g NAME] or [:t TAG] [[FORM ITEM] ...]}, in their order; ITEM the declaration of the name in FORM, or the type that has the
+  members or the enumerator, wherever in FORM it stands (`typedef struct s { .. } s_t;`, `extern enum { A } x;`, a structure in another); a function's body is not looked into.
+  C2R_FAULT share-shim-inner: a type only where it is a declaration of its own."
   [fs]
-  (reduce (fn [m f]
-            (if-not (and (seq? f) (symbol? (first f))) m
-              (let [h (name (first f)) n (second f) type? (#{"struct" "union" "enum"} h) whole? (boolean (if type? (some vector? (drop 1 f)) (or (= "defn" h) (and (= "var" h) (> (count f) 2)))))
-                    ks (concat (when (symbol? n) [[(if type? :t :g) (str n)]])
-                               (when (= "enum" h) (for [e (last (filter vector? f)) :let [e (if (coll? e) (first (filter symbol? (flatten e))) e)] :when (symbol? e)] [:g (str e)])))]
-                (reduce (fn [m k] (if (or whole? (not (contains? m k))) (assoc m k f) m)) m ks))))
-          {} fs))
+  (let [inner? (not (fault? "share-shim-inner"))
+        nodes (fn [f] (tree-seq #(or (coll? %) (symbol? %)) #(concat (when (coll? %) (seq %)) (when-let [t (:tag (meta %))] [t])) f))]
+    (reduce (fn [m [k v]] (update m k (fnil conj []) v)) {}
+            (for [f fs :when (and (seq? f) (symbol? (first f)))
+                  kv (concat (for [d (items-of f) :when (and ('#{c/var c/declare c/typedef c/defn} (first d)) (symbol? (second d)))] [[:g (str (second d))] [f d]])
+                             (for [t (cond (not inner?) [f] (= 'c/defn (first f)) (nodes (take 3 f)) :else (nodes f))
+                                   :when (and (seq? t) ('#{struct union enum c/struct c/union c/enum} (first t)) (some vector? (rest t)))
+                                   k (concat (when (symbol? (second t)) [[:t (str (second t))]])
+                                             (when ('#{enum c/enum} (first t)) (for [e (last (filter vector? t)) :let [e (if (coll? e) (first (filter symbol? (flatten e))) e)] :when (symbol? e)] [:g (str e)])))]
+                               [k [f t]]))]
+              kv))))
+
+(defn- declaration
+  "The declaration ITEM of FORM, of an object or a function, without its value or body, `extern` and the parameters' names, none of which says anything of the name to who uses it."
+  [form item]
+  (cond (not= form item) form
+        (= 'c/var (first item)) (list 'c/var (vary-meta (second item) dissoc :extern))
+        :else (let [[_ n ps] item] (list 'c/declare (vary-meta n dissoc :extern) (with-meta (vec (map-indexed (fn [i p] (if (and (symbol? p) (:tag (meta p))) (with-meta (symbol (str "p" i)) (meta p)) p)) ps)) (meta ps))))))
+
+(defn code-options
+  "Of a unit's options OPTS, without its macros and headers, those that may make another code of one text: a shared entry is compiled with the ones of the unit that gave it. Left out are the
+  files, the warnings, the debugger's and the dependencies'. C2R_FAULT share-shim-options: none."
+  [opts]
+  (when-not (fault? "share-shim-options")
+    (loop [[^String o & more] (seq opts) acc []]
+      (cond (nil? o) acc
+            (#{"-o" "-MF" "-MT" "-MQ" "-x" "--param"} o) (recur (next more) (if (= "--param" o) (conj acc (str o " " (first more))) acc))
+            (or (not (str/starts-with? o "-")) (#{"-c" "-S" "-E" "-w" "-pipe" "-P"} o) (re-find #"^-(W(?!a,)|M[DMFGPQT]*(,|$)|g|fdiagnostics|fmacro-prefix-map|ffile-prefix-map|fdebug)" o)) (recur more acc)
+            :else (recur more (conj acc o))))))
 
 (defn- own-static
   "The name of an object that the text of the C form F keeps from one call to the next (`static int n;` in a block), or nil: each unit has its own, whose function it is or not.
@@ -41,28 +70,38 @@
   [f] (when-not (fault? "share-shim-static") (some #(when (and (symbol? %) (:static (meta %))) (str %)) (tree-seq coll? seq (if (= "defn" (name (first f))) (drop 2 f) f)))))
 
 (defn shim-parts
-  "Each entry of a unit's shim: {ENTRY {:fn F :parts {NAME TEXT} :types {NAME TEXT} :held WHY}}. F the C function it is or stands in; PARTS the texts of the functions, enums, typedefs
-  and declarations it reaches; TYPES those of the structures (one that the unit doesn't complete left out). HELD: it reaches what is the unit's alone, an object of a function's block that
-  lives on (own-static) among it, or is a function left to C that isn't inline, whose address is one. DS defined's, R translate-program's."
-  [ds {:keys [shims outlined shim-own left]}]
-  (let [static? (fn [f] (:static (meta (second f)))) alone (set (concat (keys (filter val shim-own)) (keys (:objs left)) (keys (filter val (:protos left)))))
+  "Each entry of a unit's shim: {ENTRY {:fn F :parts {NAME TEXT} :types {NAME TEXT} :held WHY}}. F the C function it is or stands in; PARTS the texts of the functions it reaches, the
+  declarations of the objects and of the external functions, and OPTIONS (code-options'), by the name \" options\"; TYPES those of the structures, typedefs and enumerations, a long one's digest:
+  what F uses of them both units must have, so one that a unit lacks or doesn't complete is left out. HELD: it reaches what is the unit's alone, an object of a function's block that
+  lives on (own-static) among it, or is a function left to C that isn't inline, whose address is one. DS defined's, R translate-program's. C2R_FAULT share-shim-symbols: an object and an
+  external function by the name alone."
+  [ds {:keys [shims outlined shim-own left]} options]
+  (let [alone (set (concat (keys (filter val shim-own)) (keys (:objs left)) (keys (filter val (:protos left)))))
+        texts (java.util.IdentityHashMap.) text (fn [f] (or (.get texts f) (let [t (text f)] (.put texts f t) t)))
+        brief (fn [f] (let [t (text f)] (if (< (count t) 200) t (digest t))))
+        type-item? (fn [[_ d]] (not ('#{c/var c/declare c/defn} (first d))))
+        inline? (fn [n] (boolean (some (fn [[_ d]] (:inline (meta (second d)))) (get ds [:g n]))))
         walk (fn [seed]
-               (loop [todo (seq seed) done #{} parts {} types {} held nil]
+               (loop [todo (seq seed) done #{} parts {" options" (str/join " " options)} types {} held nil]
                  (if-let [[k & todo] todo]
-                   (let [f (get ds k) [ns n] k h (when f (name (first f)))]
-                     (cond (or (done k) (nil? f)) (recur todo (conj done k) parts types held)
-                           (= :t ns) (if (some vector? (rest f)) (recur (into todo (mentions f true)) (conj done k) parts (assoc types n (text f)) held) (recur todo (conj done k) parts types held))
-                           (contains? alone n) (recur todo (conj done k) parts types (or held n))
-                           (and (= "var" h) (static? f)) (recur todo (conj done k) parts types (or held n))
-                           ;; a function of external linkage, an object: by its symbol, defined here or not
-                           (or (= "var" h) (and (#{"defn" "declare"} h) (not (static? f)) (not (:inline (meta (second f)))))) (recur todo (conj done k) (assoc parts n "a symbol") types held)
-                           :else (recur (into todo (mentions f (= "typedef" h))) (conj done k) (assoc parts n (text f)) types (or held (when (= "defn" h) (own-static f))))))
+                   (let [at (get ds k) [ns n] k done* (conj done k) told (remove type-item? at) static? (some (fn [[_ d]] (:static (meta (second d)))) told)]
+                     (cond (or (done k) (empty? at)) (recur todo done* parts types held)
+                           (and (= :g ns) (contains? alone n)) (recur todo done* parts types (or held n))
+                           (empty? told) (recur (into todo (mapcat (comp mentions first)) at) done* parts (assoc types (if (= :t ns) n (str "a name " n)) (str/join " " (distinct (map (comp brief first) at)))) held)
+                           (and static? (some (fn [[_ d]] (= 'c/var (first d))) told)) (recur todo done* parts types (or held n))
+                           ;; a function of external linkage, an object: by its symbol, defined here or not, and what is said of it
+                           (or (some (fn [[_ d]] (= 'c/var (first d))) told) (not (or static? (inline? n))))
+                           (let [ds (map (partial apply declaration) told)]
+                             (if (fault? "share-shim-symbols") (recur todo done* (assoc parts n "a symbol") types held)
+                                 (recur (into todo (mapcat mentions) ds) done* (assoc parts n (str/join " " (sort (distinct (map text ds))))) types held)))
+                           :else (recur (into todo (mapcat (comp mentions first)) told) done* (assoc parts n (str/join " " (distinct (map (comp text first) told)))) types
+                                        (or held (some (fn [[_ d]] (when (= 'c/defn (first d)) (own-static d))) told)))))
                    {:parts parts :types types :held held})))]
     (into (sorted-map)
           (concat (for [[n w] shims :when (and (not= n w) (not (contains? (:imms (meta shims)) n)))]
-                    [w (cond-> (assoc (walk [[:g n]]) :fn n) (and (contains? (:fns left) n) (not (:inline (meta (second (get ds [:g n])))))) (update :held #(or % n)))])
+                    [w (cond-> (assoc (walk [[:g n]]) :fn n) (and (contains? (:fns left) n) (not (inline? n))) (update :held #(or % n)))])
                   (for [[w f] outlined :let [imm? (= :imm (first f)) n (if imm? (second f) (second (re-matches #"c2r_stmt_[0-9a-f]{8}_(.+)_\d+" w)))]]
-                    [w (-> (walk (if imm? (into (mentions (vals (nth f 2)) false) [[:g n]]) (mentions (drop 2 f) false)))
+                    [w (-> (walk (if imm? (into (mentions (vals (nth f 2))) [[:g n]]) (mentions (drop 2 f))))
                            (assoc :fn n) (update :held #(or % (when-not imm? (own-static f)))) (update :parts assoc "" (if imm? (pr-str (nth f 2)) (str/replace (text f) w ""))))])))))
 
 (defn- shared-shim
@@ -76,13 +115,13 @@
 
 (defn keep-forms
   "AT (OUT/ID) the files' path, FS the unit's Rust forms, READ and RD the checker's reading of its C, R the unit's translation
-  (translate-program's), SHIM-TEXT c2r's."
-  [^String at fs read rd r shim-text]
+  (translate-program's), SHIM-TEXT c2r's, OPTS the unit's options without what its text has had."
+  [^String at fs read rd r shim-text opts]
   (doseq [x [".shared.edn" ".shared.c"]] (.delete (java.io.File. (str at x))))
   (when (or (seq (:shims r)) (seq (:outlined r)))
     ;; (GNU's spelling of typeof, which gcc takes under every standard: the unit's own is not said here, and `typeof_unqual` is C23's alone. C2R_FAULT share-std: C23's)
     (binding [cp/*std* (if (fault? "share-std") cp/*std* :gnu11)]
-      (let [parts (shim-parts (defined (concat (mapcat :forms (vals (:units read))) (:forms read))) r)
+      (let [parts (shim-parts (defined (concat (mapcat :forms (vals (:units read))) (:forms read))) r (code-options opts))
             ;; (c2r refuses a shim whose text would not stand; the unit has its own, whole: its entries stay there, and the word is told. C2R_FAULT share-refused: the unit is refused)
             [t why] (try [(shared-shim shim-text read r parts) nil]
                          (catch arbace.lang.ExceptionInfo e (if (and (:c2r/machine (ex-data e)) (not (fault? "share-refused"))) [nil (or (.getMessage e) "refused")] (throw e))))]

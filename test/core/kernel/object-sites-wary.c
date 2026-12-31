@@ -5,7 +5,7 @@
 /* c2r-switch: C2R_LEAVE */
 /* c2r-refused: an assertion c2r cannot decide: the call of ring under a condition that asks __builtin_constant_p */
 /* c2r-statics: bells */
-/* c2r-left: at_four settled sum low third pair between gap_of by_flag flagged chosen by_choice handed told whispered by_name known_four by_table one_more by_alias */
+/* c2r-left: at_four settled sum low third pair between gap_of flagged by_choice told whispered by_name known_four by_table one_more by_alias */
 /* c2r-mutant: sites-wary */
 /* c2r-mutant: sites-warned */
 /* c2r-mutant: cp-left */

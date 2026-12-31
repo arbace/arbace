@@ -81,7 +81,8 @@
 
 (defn- parts
   "How the form f is taken: [:const], [:leaf], [:op] every operand, [:at I] its operand I alone, [:comma], [:elt] an element's address,
-  [:same] a conditional of one value, [:decided V] an effect and then the value V (build/decided-form), or [:arms]."
+  [:same] a conditional of one value, [:decided V] an effect and then the value V (build/decided-form), [:update] a compound assignment
+  whose value is evaluated in front (build/update-value), or [:arms]."
   [f]
   (let [r (result f) h (when (seq? f) (first f)) n (if (seq? f) (count f) 0) ints? (fn [] (every? form-class (rest f)))]
     (cond
@@ -90,6 +91,7 @@
       (char? (:v r)) [:const]
       (nil? h) [:leaf]
       (build/decided-form *res* f) [:decided (build/decided-form *res* f)]
+      (and (= h 'set!) (form-class f) (build/update-value *res* f) (form-class (nth f 3))) [:update]
       (element? f) [:elt]
       (and (contains? operations h) (or (> n 3) (= n 3) (and (= n 2) ('#{+ -} h))) (ints?)) [:op]
       (and ('#{bit-not not real imag} h) (= n 2) (ints?)) [:op]
@@ -145,6 +147,11 @@
       ;; the size of a variably modified type is evaluated before the whole operation, as a comma's left part
       :leaf (let [l (leaf! ids f true)] (if (build/hoisted-form? *res* f) (order/comma l [:m (l 1) f #{}]) l))
       :at (case (first f) ? (order/chosen (order/casted (form-class f) (at i))) conv (order/casted (form-class f) (at i)) stmt-expr (order/block (at i)) (at i))
+      ;; a += f () is f () kept, then a += what was kept
+      :update (let [v (leaf! ids (nth f 3) true) u (leaf! ids f true)]
+                (vswap! *info* update (first (v 3)) assoc :operation? true)
+                (vswap! *info* update (first (u 3)) assoc :value (first (v 3)))
+                (order/comma v u))
       :comma (let [ls (mapv #(leaf! ids % false) (butlast (rest f)))] (reduce (fn [x l] (order/comma l x)) (tree ids (last f)) (rseq ls)))
       ;; f () || 3 is f (), 1: evaluated as it is written, its value the constant
       :decided (order/comma (leaf! ids f false) (order/konst i (form-class f)))
@@ -183,6 +190,7 @@
     (case k
       :const []
       (:leaf :decided) [(.next ids)]
+      :update [(.next ids) (.next ids)]
       :arms (let [i (.next ids)] (if (own-condition? f) [i (.next ids)] [i]))
       :same (let [c (.next ids)] (into [c] (today ids (nth f 2))))
       :at (today ids (kid f i))
@@ -248,6 +256,7 @@
       :leaf (.next names)
       :decided (let [n (.next names)] (if held? (list 'conv 'int i) n))
       :arms (let [n (.next names)] (if (own-condition? f) (.next names) n))
+      :update (let [v (.next names) u (.next names)] (if held? u (with-kid u 3 v)))
       :at (with-kid f i (rebuilt names (kid f i) held?))
       :comma (let [ls (mapv (fn [_] (.next names)) (butlast (rest f))) x (rebuilt names (last f) held?)]
                (if held? x (with-meta (apply list 'comma (conj ls x)) (meta f))))
@@ -261,9 +270,12 @@
   [{:keys [f ids] :as rg} n]
   (let [ls (when n (order/leaves n)) node (into {} (for [l ls :when (vector? l)] [(l 2) l]))
         ;; a leaf's own form, its parts ordered; names: the temporaries', of a conditional's condition among them
-        inner (fn [i names] (let [{:keys [f arms condition operation?]} (@*info* i)]
-                        (if-not arms
-                          (walk f (not operation?))
+        inner (fn [i names] (let [{:keys [f arms condition operation? value]} (@*info* i)]
+                        (cond
+                          ;; (an update's place alone: its value is a leaf of its own)
+                          value (let [x (nth f 1) y (walk x false) f (if (identical? x y) f (with-kid f 1 y))] (if names (with-kid f 3 (names value)) f))
+                          (not arms) (walk f (not operation?))
+                          :else
                           (let [q (node i) [_ c a b] f xs [(if (and names condition) (names condition) (walk c false)) (rewrite (arms 0) (if q (q 4) (folded (arms 0)))) (rewrite (arms 1) (if q (q 5) (folded (arms 1))))]]
                             (if (every? true? (map identical? xs [c a b])) f (with-meta (apply list '? xs) (meta f)))))))]
     (if-let [order (ordered-leaves rg n ls)]

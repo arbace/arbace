@@ -558,7 +558,9 @@
       (.ctor h k m))
     (let [index (:field-index (.-info k))
           flags (into {} (for [f (:fields d) :when (not (has? (:flags f) STATIC))] [(:name f) (:flags f)]))]
-      (doseq [[i f] (map-indexed vector fields)]
+      ;; the class's own, its captured locals', its outer instance's: java 26's order (java-probes-1230)
+      (doseq [[i f] (let [[mine more] (split-at own (map-indexed vector fields)) lead (if (:outer-instance d) 1 0)]
+                      (concat mine (drop lead more) (take lead more)))]
         (.addField h k (:name f) (sig (:desc f)) (int (if (< i own) (flags (:name f)) 0x1010)) (int (index (:name f))) false)))
     (doseq [[i f] (map-indexed vector statics)]
       (.addField h k (:name f) (sig (:desc f)) (int (:flags f)) (int i) true))
@@ -582,10 +584,6 @@
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; a compilation
-
-(def permits?
-  "Whether the host has JBS54's permits (the seed's runtime before it has not: CR9b-17)."
-  (delay (boolean (some #(= "permits" (.getName ^java.lang.reflect.Method %)) (.getMethods (class (host)))))))
 
 (defn define-classes!
   "The classes of decls (one compilation's, in definition order) made, their methods' bodies the regions regions gives
@@ -616,7 +614,7 @@
     (doseq [d sorted :let [k (of d)]]
       (when-let [[o simple] (when-not (ctl? "member") (:member d))]
         (when-let [ok (get ks (iname o))] (.outer h k (.-cls ^Compiler$CF$Klass ok) simple)))
-      (when-let [ps (when-not (ctl? "permits") (:permits d))] (when @permits? (.permits h k (into-array String ps))))
+      (when-let [ps (when-not (ctl? "permits") (:permits d))] (.permits h k (into-array String ps)))
       (when-let [t (when-not (ctl? "annotations") (:annotations d))] (.annotations h k t))
       (when (and (= :enum (:kind d)) (not (ctl? "enum")))
         (.setEnum h k (.declared k (if (ctl? "enum-values")

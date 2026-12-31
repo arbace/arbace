@@ -7,6 +7,7 @@
 #                                          under /dev, as it is written or behind its links, or one that stands and is neither file nor directory
 #   arbace_out_dir_ok WHO [--of STORE] DIR..   the same for a directory the tool removes first; refused besides: /, one the checkout lies in (the
 #                                          checkout too), and one that holds a .git (but --of STORE: a linked worktree of the repository STORE)
+#   `bin/seed --build -o DIR` does not ask yet: its bytes are in the line a stage 0 is kept by, so it does from the next re-seed on (out-path-test's 2a)
 #   ARBACE_OUT_DEV=DIR                     DIR is refused as /dev is (test/bin/out-path-test.bash: a stand-in, no device is ever risked)
 . "${BASH_SOURCE[0]%/*}/root-guard.bash" && arbace_root_guard || return 1
 arbace_out_ok() {

@@ -2,7 +2,7 @@
 # called, a question asked of a helper. lone.units says which function is of which unit. A line that begins with #LETTERS| is in the builds these letters name (bin/repr-asm x86m-check):
 #   a  the one; b  the other, whose variable has another name and holds the same
 #   c  b, but it holds another number: told, for no name says that the two are one variable
-#   d  a, but the function of another unit isn't called, a barrier, which leaves nothing: no compiler makes that part of the caller. Without the units it can only be told
+#   d  a, but the function of another unit isn't called, a barrier, which leaves nothing: no compiler makes that part of the caller; the missing barrier differs without the units, too
 #   e  a, but how long the name is is never asked: this name is short, so nothing else shows it
 #   f  a, but a search is done in its caller, which calls one function more before: the questions stand for each other all the same, those with constants, too
 #   g  f, but the search asks how long another string is, which gives the same number
