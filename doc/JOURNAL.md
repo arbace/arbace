@@ -6271,3 +6271,31 @@ The essential gate at the build's first commit had five red steps, none of them 
 - **core-native-template-meaning**, red in the second pass (the first had left it out): the templates of arm64 that turn a floating value into an integer in an object, new in this build, were in no list of what the check's cases don't reach. test/core/templates/arm64.edn names them,
   with the run that does judge them (test/core/native-obj/a64/hosted-quads.c).
 - **Deferred, not failed:** 32 steps that the gate left out because less than its 25 GiB of the disk were free while java-compiled and diffcheck ran (16 and 24 GiB of their own). diffcheck was stopped by hand when 0.7 GiB were left. The second pass runs them, diffcheck alone at its end.
+
+## 2027-01-01 04:18 UTC: C to Rust read one byte of a string literal where C reads four
+
+`*(u32 *)(void *)"__A0"`, a literal's address read as a wider number, was printed as `*(c"__A0".as_ptr() as *mut u8) as u32`: the first byte alone, made wide. The cast's type was lost where the
+operand is a literal (arbace/kernel/c2r.ae: a literal under a cast to a pointer kept the literal's own element type). The Rust compiled, ran and gave a wrong value without a word.
+
+- **Found** on 2026-12-31, a few hours before the kernel demo was to be published, by a comparison that is new: gcc's kernel image and the one with our Rust in it, function by function, in an emulator
+  that gives both the same registers and the same random memory and compares what they write, call and return. Neither the boots nor the tests on drawn inputs of single files had shown it: in Alpine's kernel the
+  shape stands in one file, drivers/acpi/acpica/dsmthdat, twice, where the names of a method's arguments and locals are laid down, and those names reach diagnostic text alone.
+- **Searched.** Of the 2,229 preprocessed files of the kernel, and the 123 of its modules, no other casts a literal or `__func__` to a pointer wider than its characters. In the printed Rust 44 places read a literal directly; 42 are right, these two were not.
+- **Cured:** the pointer's type of the cast is the type read, for the literals of every width and for `__func__`. test/core/kernel/object-literal-cast.c holds it beside gcc, with the planted fault literal-cast. Other spellings of the same thing, a member through a cast
+  to a structure among them, are in the build after this one; until then c2r is known to be wrong only for a shape that no file of the kernel has.
+- **The demo's kernel:** the one file was printed again with this commit. The shared crate, made anew from all 2,229 files, came out the same byte for byte; both kernels, plain and hardened, were linked again, and the boots, the
+  sessions and the judge ran anew. The demo's pages say so.
+- **What else the comparison says:** 44,942 functions, 5,622,176 runs the same, 89.7 % of the Rust's instructions run; 1,030 functions showed a difference and each was read: inputs that no caller gives (595), what the machine of the
+  comparison does (192), the compiler's own way (162), what C leaves open (54), known differences (21), no verdict (5), and this one fault. Of faults planted in the Rust it tells 79 in a hundred.
+- **The lesson:** a test that draws inputs for one file's functions sees what its harness thinks of handing over. Two whole images side by side need no such knowledge, and take less than a minute. The comparison isn't in this repository: it holds the kernel's text.
+
+## 2027-01-01 04:18 UTC: kernel-demo is published; a ready-built program of the night's build; short checks for a landing
+
+- **https://github.com/arbace/kernel-demo** is at 50a8f0e3e5, one commit on what was public (the user's word of 2026-12-30). All 2,229 C files of Alpine's x86-64 kernel are Rust over one shared crate, plain and hardened, and the boots
+  say what C's say; for arm64 2,121 of 2,122 files. What isn't shown stands on its first page. Its own check, 46 checks, passed on that tree.
+- **The essential gate passed at 4b3a90fd36** (155 minutes, beside the demo's builds), which is the cure above on main.
+- **The release `build-aa89b045`**, the executable of the key a06bebed1e20a59ec56f, takes the place of `build-a82a6454`, whose program has the faults that the night's build cured; that release and its tag are deleted (the user, 2026-12-31).
+- **The fixpoint of this build** was judged by its text and then stopped: what the new program printed of its own 8,251 files is what the program before it printed, byte for byte, and so is the report but for its times; only the image file that is written last
+  wasn't there yet. The same text under the same Go is the same program. The third stage wasn't built, so nothing vouches for a seed from this build; the next seed needs the whole run.
+- **`bin/landing-check`** (`make landing-check`): the checks of the gate that a landing's change concerns and that need no new build and under two minutes each, chosen from the gate's own plan and run by `bin/gate --steps` (the user, 2026-12-31: at every
+  landing; the big check stays). Today 38 of 100 steps are such. This landing is its first use.

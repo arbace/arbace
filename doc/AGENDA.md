@@ -1,33 +1,27 @@
 # Agenda
 
-Where the work stands (2026-12-31, with the build of that night). This file is rewritten as things change. The history is in
+Where the work stands (2027-01-01, after the publication of the kernel demo). This file is rewritten as things change. The history is in
 [JOURNAL.md](JOURNAL.md), which started over at the tag `arbace-reaps-18-crops-v1`, in the journals at the tags, and in arbace-2026
 (the end of this file).
 
-## Now: the kernel demo is published, then it is closed
+## Now: the kernel demo is public; commands and our own kernel
 
 The core plan (doc/core/PLAN.md) is built: its engineering ended on 2026-12-25, the first block of its proofs on 12-28. The tag `arbace-core-plan-v1`
 stands on 3c9a9ea710 (the user, 2026-12-29); of the 106 steps of its essential clean run 105 passed, and the tag's text names the one that failed,
 j2g-edge. The seed is new since 12-29 (13f38bee). What a program can still meet is listed in [core/LIMITS.md](core/LIMITS.md), the sizes the core was
 measured at in [core/BOUNDS.md](core/BOUNDS.md).
 
-The user's goal of 2026-12-29: **complete kernel-demo, the Linux kernel in Rust, then spawn the Lisp machine as a repository of its own.**
+The user's goal of 2026-12-29, **complete kernel-demo, the Linux kernel in Rust, then spawn the Lisp machine as a repository of its own**, is reached: `github.com/arbace/lisp-machine` is public since 12-31,
+`github.com/arbace/kernel-demo` complete since 2027-01-01. The ready-built program for x86-64 is the release `build-aa89b045`.
 
-1. **Done:** the kernel work on main as one commit (12-30); the build with the cures of its reviews (12-31), and from it a ready-built executable for x86-64 as
-   the release `build-a82a6454`; `github.com/arbace/lisp-machine`, public since 12-31, which runs Claude Code in a machine of its own.
-2. **The final print:** all 2,229 C files of Alpine's x86-64 configuration as Rust over one crate of shared headers, no function left in C (12-31). It is compiled, checked, linked
-   and booted now. Then **kernel-demo is published** and closed.
-3. **The build of the night to 2027-01-01:** ordinary C programs by the back end that builds our kernels, and the cures of values that it got wrong without a word (its
-   journal entry). After it, on this host: the kernel's tools compiled once more, our own kernel made again and compared with the one of 12-29, for that one was made
-   with the fault, and a census of how many of Alpine's units our own compiler takes, and how large its code is beside gcc's.
-4. **The print-back:** every C unit of the kernel read into forms and printed back as C, judged by gcc's object, on an arm64 host by night. Two units of 5,732 are
-   refused by name.
-5. **The build after that:** what this one left out: arm64's thread-local objects, vectors by value and stack unwinding, shared libraries, c2r's quicker walk over large units,
-   c2j's check of `recur` in variadic methods, the two units whose print makes fewer run-time checks, test files written afresh. And what the user decided on 2026-12-31: a generator
-   of small C functions beside gcc (a sample in the essential gate, the whole in the oracle tier), c2j's loops checked when it changed, a lower disk floor for steps that write little,
-   stricter admission by memory, the object store's control in the full tier.
-6. **A ready-built executable from this build** takes the place of `build-a82a6454`, which has the faults that this build cured; that release and its tag are then deleted
-   (the user, 2026-12-31).
+Until the evening of 2027-01-02 (the user, 2026-12-31): by day the Lisp machine's own commands in forms, by night our own kernel towards Alpine's configuration.
+
+1. **The next build** (joined, being built): the lost calls and literal reads of C to Rust, arm64's thread-local objects, vectors by value and stack unwinding, shared libraries, c2r's quicker walk over large units, c2j's check of `recur` in variadic methods,
+   test files written afresh, a generator of small C functions beside gcc, a lower disk floor for steps that write little, stricter admission by memory. One question of it is the user's before it goes to main: the faster code for ordinary C programs, on by default.
+2. **The commands of the Lisp machine:** ninety names written and judged beside Alpine's; the machine's next version has them on its disk.
+3. **Our own kernel:** the kernel's tools compiled once more with the next build, a census of how many of Alpine's units our own compiler takes and how large and fast its code is beside gcc's, and the smallest kernel made again.
+4. **The print-back:** every C unit of the arm64 kernel and its modules read into forms and printed back as C, judged by gcc's object, on an arm64 host: 4,107 of 5,732 tried by 04:00 UTC on 2027-01-01, 4,094 of them right, 9 out of memory, 3 refused with the place named, 1 with its kept text only.
+5. **The next print of the kernel in Rust:** what happens where C reaches outside an array inside its structure (to be decided), the run-time checks that 13 files make fewer than gcc's, and the comparison function by function as a tool of this repository without the kernel's text.
 
 ## The Lisp machine, the next goal
 
