@@ -855,3 +855,4 @@ Direction:
   (`gocache_trim`; `ARBACE_GOCACHE_KEEP_MIN`, default 90, the gate's Go's own five days: no entry used within that many minutes
   removed), and the gate before its steps (8 GiB before 2026-11-19, which started each gate's builds cold; until then the builds
   by hand removed every entry unused for 90 minutes). No build may use the host's `go`: only TamaGo's (`ARBACE_GOROOT`).
+  A landing on main runs `bin/landing-check [--dry] [BASE]`: of the essential gate's plan the steps changed since BASE that need no build and take under two minutes, by `bin/gate --steps`.

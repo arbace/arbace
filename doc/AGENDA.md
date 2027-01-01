@@ -109,7 +109,7 @@ These are the user's rules that still govern the work, beyond what CLAUDE.md sta
   step that needs no build: makefile, markers, claude-md, records-check, provenance, caches-table, reap, crops-score (`--judge
   --strict`), repr-java-closure, jrt-derive and arm64-host (about a minute).
 - **At every landing** (the user, 2026-12-27, from the end of the proofs on): the checks that need no build and take under two minutes, and the
-  changed crop's own checks without a build.
+  changed crop's own checks without a build. `bin/landing-check [--dry] [BASE]` chooses them by the gate's plan and runs them.
 - **Before a clean run** (2026-12-20/21): a branch that changes a namespace of arbace/ runs `bin/arbace-go --host-compile-check`,
   a merge for a clean run runs go-build first, and `bin/j2g-edge verify` on its questions.
 - **A clean run's failure is fixed forward** (the user, 2026-12-21: "In case of any failure, just fix it and go forward"): the run

@@ -10,6 +10,8 @@
 #  4. the table's rules: :essential-when-changed on a full step or naming no :crop-paths entry, a :crop-paths rule matching no file
 #  5. the runner: a night step's status is night, reported "night", a need of a step that runs, no pass recorded, no failure
 #  6. the checkout's table: every new crop's essential check in the tier, none of the core's
+#  7. bin/landing-check's choice on such a plan: the changed crop's short step and the core's, not the other crop's, a long one or
+#     one that needs a build; a planted copy that takes deferred steps is told
 # Seconds, no build, no gate run. Usage: test/gate/crop-tier-test.bash
 # needs: exe (the planner on stage 0)
 set -u
@@ -139,6 +141,23 @@ EOF
 grep -qx 'untiered-new \[\]' "$t/table.out" && grep -qx 'tiered-core \[\]' "$t/table.out" \
   && ok "the checkout's table: every new crop's essential check in the tier, no step of the four's core or :shared ($(sed -n 3p "$t/table.out"))" \
   || no "the checkout's table: $(cat "$t/table.out")"
+
+# ---- 7. a landing's short checks (bin/landing-check), a store of their own: a file of the core and one of crop a changed
+export GATE_STEPS=$r/test/gate/steps.edn; store=$t/store7; mkdir -p "$store"; echo a > "$r/a/x"; echo c > "$r/core/z"
+table '{:name b2 :mem-gib 1 :phase :essential :chain b2 :cmd "bin/tool" :inputs [:core "b/"] :hosts [:stage0] :essential-when-changed :b}
+  {:name core2 :mem-gib 1 :phase :essential :needs [build1] :cmd "bin/tool" :inputs [:core] :hosts [:stage0]}'
+plan "$t/p8" old essential; passes "$t/p8" b2 core2; sed -i 's/:secs 10 /:secs 120 /' "$store"/a2/*.edn
+echo a2 > "$r/a/x"; echo c2 > "$r/core/z"; printf 'a/x\ncore/z\n' > "$t/changed"
+plan "$t/p9" old essential
+landing() { ARBACE_GATE_STORE=$store ARBACE_GATE_EXES=$t/exes "$1" --planned "$t/p9" "$t/changed" > "$t/landing.out" 2>&1; awk '$1 == "run" { printf "%s%s", c, $2; c = " " }' "$t/landing.out"; }
+[ "$(landing "$here/bin/landing-check")" = "core1 a1" ] && ok "a landing that changes crop a and the core: core1 and a1 chosen" || no "the landing's choice: $(cat "$t/landing.out")"
+grep -q 'left  *its crop unchanged: b1 b2$' "$t/landing.out" && grep -q 'left  *takes longer (2.0 min): a2$' "$t/landing.out" \
+  && grep -q 'left  *needs a build (build1): core2$' "$t/landing.out" && ok "the rest left with its reason: the other crop's, the long one, the one that needs a build" \
+  || no "the landing's reasons: $(cat "$t/landing.out")"
+mkdir -p "$t/planted/bin"; ln -s "$here/bin/lib" "$t/planted/bin/lib"
+sed 's/if (dec\[n\] == "night") w = "its crop unchanged"; else w = no(n)/w = no(n)/' "$here/bin/landing-check" > "$t/planted/bin/landing-check"; chmod +x "$t/planted/bin/landing-check"
+! cmp -s "$here/bin/landing-check" "$t/planted/bin/landing-check" && [ "$(landing "$t/planted/bin/landing-check")" = "core1 a1 b2" ] \
+  && ok "a planted choice that takes the other crop's step is told" || no "the planted choice: $(cat "$t/landing.out")"
 
 echo "crop-tier-test: $((n - bad)) of $n ok"
 exit $((bad > 0))

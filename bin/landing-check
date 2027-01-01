@@ -1,0 +1,73 @@
+#!/bin/bash
+# The short checks of a landing on main (doc/AGENDA.md, "Standing rules", "At every landing"): of the essential gate's checks that
+# would run at HEAD (bin/gate --plan: no pass at their key), those with an input changed between BASE and HEAD, that need no build
+# and whose latest pass took under two minutes, run by bin/gate --steps, so that each pass is recorded. The rest is named with the
+# reason. An input is what the step's key holds (.tmp/gate-plan/plan/NAME.inputs) or its latest pass's held (a file since removed);
+# a host changed since that pass (the executables) counts too. The gate's executables kept at HEAD's key are no build.
+# Usage: bin/landing-check [--dry] [BASE]
+#   BASE   a commit (default origin/main, as last fetched)
+#   --dry  the choice alone, nothing run
+#   --planned DIR FILE   the choice alone, from a plan already made (bin/gate --plan's directory) and a list of changed paths:
+#          no git, no planner (test/gate/crop-tier-test.bash)
+# Exit status: bin/gate's; 0 when nothing is to run or with --dry; 2 when it did not start.
+set -u
+root=$(cd "$(dirname "$0")/.." && pwd)
+. "$root/bin/lib/tmpdir.bash" # TMPDIR: .tmp/tmp when unset
+. "$root/bin/lib/gate-cache.bash"
+usage() { echo "usage: bin/landing-check [--dry] [BASE] | bin/landing-check --planned DIR FILE" >&2; exit 2; }
+dry= base= d= changed=
+while [ $# -gt 0 ]; do
+  case $1 in
+    --dry) dry=1 ;;
+    --planned) [ $# -eq 3 ] && [ -f "$2/plan.tsv" ] && [ -f "$3" ] || usage; dry=1 d=$2 changed=$3; shift 2 ;;
+    -*) usage ;;
+    *) [ -z "$base" ] || usage; base=$1 ;;
+  esac
+  shift
+done
+if [ -z "$d" ]; then
+  cd "$root" || exit 2
+  base=${base:-origin/main} d=$root/.tmp/gate-plan changed=$root/.tmp/landing-changed.txt
+  git -c core.quotePath=false diff --name-only --no-renames "$base" HEAD -- > "$changed" || exit 2
+  echo "== landing-check: $(git rev-parse --short "$base")..$(git rev-parse --short HEAD), $(wc -l < "$changed") files changed; planning"
+  GATE_CANARY=0 bin/gate --plan > "$root/.tmp/landing-plan.txt" 2>&1 || { cat "$root/.tmp/landing-plan.txt"; exit 2; }
+fi
+store=${ARBACE_GATE_STORE:-$(arbace_main_checkout "$root")/.tmp/gate-pass}
+key=$(sed -n 's/.*:gate "\([^"]*\)".*/\1/p' "$d/hosts.edn")
+kept=; [ -n "$key" ] && [ -x "$(arbace_gate_exes "$root")/${key:0:20}/amd64/arbace" ] && kept=1
+[ -n "$kept" ] || echo "the executables' key moved (${key:0:12}: no build kept): the big gate is due BEFORE this landing, not after"
+
+# each step's latest pass: its seconds, and whether an input changed (a changed path its key holds or held, a host that moved)
+facts=$(cut -f1,2 "$d/plan.tsv" | while IFS=$'\t' read -r n dec; do
+  case $dec in run|after|night) ;; *) continue ;; esac
+  p=$(ls -t "$store/$n"/*.edn 2>&1 | head -1); [ -f "$p" ] || p=
+  secs=-; [ -z "$p" ] || secs=$(sed -n 's/.*:secs \([0-9]*\).*/\1/p' "$p")
+  was=${p%.edn}.inputs; [ -f "$was" ] || was=
+  hit=$(awk -v now="$d/plan/$n.inputs" 'FILENAME == ARGV[1] { c[$0]; next }
+      /^(file|pin) / { x = $0; sub(/^[a-z]+ [^ ]+ /, "", x); if (x in c) { print 1; exit } }
+      /^host / { if (FILENAME == now) h[$0]; else if (!($0 in h)) { print 1; exit } }' "$changed" "$d/plan/$n.inputs" ${was:+"$was"})
+  echo "$n ${secs:--} ${hit:-0}"
+done)
+choice=$(awk -F'\t' -v kept="$kept" '
+  NR == FNR { split($0, f, " "); secs[f[1]] = f[2]; hit[f[1]] = f[3]; next }
+  { order[++k] = $1; dec[$1] = $2; needs[$1] = $6; kind[$1] = $17 }
+  # why step N cannot run here, "" when it can: a build, its time, or a step it needs that cannot
+  function no(n,   a, i, m, w) {
+    if (kind[n] == "always" || dec[n] == "skip") return ""
+    if (kind[n] == "build") return n == "go-build" && kept ? "" : "needs a build (" n ")"
+    m = split(needs[n], a, ",")
+    for (i = 1; i <= m; i++) if (a[i] != "-" && (w = no(a[i])) != "") return w ~ /^needs a build/ ? w : "needs " a[i] ": " w
+    if (secs[n] == "-") return "no recorded time"
+    return secs[n] >= 120 ? sprintf("takes longer (%.1f min)", secs[n] / 60) : ""
+  }
+  END { for (i = 1; i <= k; i++) { n = order[i]
+    if (!hit[n]) continue
+    if (dec[n] == "night") w = "its crop unchanged"; else w = no(n)
+    print (w == "" ? "run" : "left") "\t" n "\t" (w == "" ? secs[n] " s" : w) } }' <(echo "$facts") "$d/plan.tsv")
+awk -F'\t' '$1 == "left" { if (!($3 in l)) o[++k] = $3; l[$3] = l[$3] " " $2 }
+  $1 == "run" { printf "   run    %-28s %s\n", $2, $3; n++; s += $3 }
+  END { for (i = 1; i <= k; i++) print "   left   " o[i] ":" l[o[i]]
+        printf "landing-check: %d steps to run, %.1f minutes by their latest passes\n", n, s / 60 }' <<< "$choice"
+steps=$(awk -F'\t' '$1 == "run" { printf "%s%s", c, $2; c = "," }' <<< "$choice")
+[ -n "$steps" ] && [ -z "$dry" ] || exit 0
+exec bin/gate --steps "$steps"
