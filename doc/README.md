@@ -1,7 +1,7 @@
 # The pages of doc/
 
 Most of these pages are working notes. They were written while a part was planned and built, for the people and the AI agents who build it, and they keep old plans and decisions on purpose. This page says where a newcomer finds the few that explain.
-What Arbace is and how to try it stands in [../README.md](../README.md).
+What Arbace is stands in [../README.md](../README.md).
 
 **How to read them.** A page called SPEC says how a thing works today. LIMITS says what does not work. A page called SURVEY began as a plan: its first part is what we thought before building, and the sections "As built" say what came of it. NOTES are remarks from the work.
 "The user" is the person who directs the project and decides; words such as KN-D4 or CRS1 (c) are numbers of such decisions. Paths below `/root` are those of the host where Arbace is developed.
@@ -10,6 +10,9 @@ What Arbace is and how to try it stands in [../README.md](../README.md).
 
 | page | what it explains |
 |---|---|
+| [TRY.md](TRY.md) | building Arbace and what to do with it, language by language |
+| [LANGUAGES.md](LANGUAGES.md) | the eighteen languages with the numbers of their checks |
+| [MADE.md](MADE.md) | how Arbace is made: what is there and what is not, its C compiler, its runtime, its seed, and the words we use |
 | [core/GUIDE.md](core/GUIDE.md) | the common representation under all languages, with one small C function on its way through it. **The best first page about the inside** |
 | [core/LIMITS.md](core/LIMITS.md) | what is refused, or answers differently from a language's own compiler |
 | [ARBACE.md](ARBACE.md), [VENDOR-NOTES.md](VENDOR-NOTES.md) | what `arbace/` holds; how Clojure became Arbace, and where the two differ |

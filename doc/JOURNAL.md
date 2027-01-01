@@ -6299,3 +6299,25 @@ operand is a literal (arbace/kernel/c2r.ae: a literal under a cast to a pointer 
   wasn't there yet. The same text under the same Go is the same program. The third stage wasn't built, so nothing vouches for a seed from this build; the next seed needs the whole run.
 - **`bin/landing-check`** (`make landing-check`): the checks of the gate that a landing's change concerns and that need no new build and under two minutes each, chosen from the gate's own plan and run by `bin/gate --steps` (the user, 2026-12-31: at every
   landing; the big check stays). Today 38 of 100 steps are such. This landing is its first use.
+
+## 2027-01-01 08:52 UTC: The comparison of the two kernels, run again without a rule that could hide a difference
+
+Corrects the numbers of the entry on the kernel demo's comparison (above, "What else the comparison says").
+
+- **The rule.** When the two kernels' runs of a function differed, the comparison ran both again with every byte over 1 in memory of unknown type made 0 or 1, for gcc hands on such a byte as a bool where Rust's bool holds 0 or 1 only; was the second
+  run the same, the first counted as the same. That hid any difference that hung on such a byte, whatever its cause. Found by the other host's reader while it did the same work for arm64.
+- **Run again, the whole kernel, the same images and inputs, only that rule off:** 44,942 functions as before; 5,620,739 runs the same instead of 5,622,176; 1,098 functions with a difference to explain instead of 1,030 (73 new, 5 gone). Each of the 73
+  was read: a bool holding 2 to 255 or another input that no caller gives, the model of the machine, one choice of the compiler. **No new fault; the one real one, cured in the published kernel, stays the only one.**
+- **Planted faults told** 71.1 % with plain inputs and 81.0 % with steered ones, instead of 70.0 % and 78.9 %.
+- **The published kernel itself**, with the newest inputs: 5,679,534 runs the same, 1,079 functions to explain, none a fault; C against C over 3,542 functions: no difference.
+- **Not read:** of the 356 functions that the rule had touched, 110 changed only in lesser signs (an address in the first page, a limit reached); a tracer put nearly all down to the one byte, and eight were read in the source.
+- **arm64's kernel likewise:** the same rule counted by itself over the whole of it: 41,532 functions, 4,441,084 runs the same without the rule and 10,653 only with it. It had hidden differences in 698 functions; one case of each was run again and traced: 538 an even byte in a
+  bool (sorted by a script, not read one by one), 98 read, 62 of kinds sorted before. No fault. Planted faults told: 67.9 % instead of 65.4 %.
+
+## 2027-01-01 08:52 UTC: A short README; the long one's text is three pages of doc/
+
+README.md had grown to 2,654 words: everything a newcomer may ask, on one page. It says now in 551 words what Arbace is, one C function as forms, what there is and what there is not, and how to try it. The user read the text and approved it.
+
+- **Nothing is dropped.** What stood in the long page is in three: [LANGUAGES.md](LANGUAGES.md), the eighteen languages with the numbers of their checks; [TRY.md](TRY.md), what the build needs and the examples; [MADE.md](MADE.md), what is there and what is not,
+  the C compiler and the kernel, the parts, the words. A script moved the sections and compared every line of the old page with the new ones; a sentence or two that pointed "below" or "above" was adapted.
+- **Considered and left:** shortening the long page in place. Then each reader still passes the needs of the others: somebody who wants to know what it is, somebody who builds it, somebody who looks for a language.
