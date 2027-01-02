@@ -90,4 +90,41 @@ judge "F4, the behaviour level: a row known as :build-fail with another error's 
 judge "F4: the known line prints the result's detail (a row known by its status alone)" \
   "$([ "$(run_known '{:status :build-fail :reason "r"}')" = 0 ] && grep -q '^known lines a build-fail "error\[E0425\]"' "$d/out"; echo $?)"
 judge "control: a row whose :detail the build failure matches passes" "$([ "$(run_known '{:status :build-fail :reason "r" :detail #"E0425"}')" = 0 ]; echo $?)"
+# silent-judges-0102: the catches that took a fault of ours for a verdict (judges.faults rust; doc/core/SPEC.md §66), each planted and heard
+ARBACE_PATH=$here/test:$apath "$exe" -m judges.faults rust "$scratch/faults" > "$scratch/faults.out" 2>&1; rc=$?; grep '^caught\|^MISSED' "$scratch/faults.out" || { rc=1; tail -3 "$scratch/faults.out"; }
+judge "a fault of ours is no verdict (judges.faults rust)" "$rc"
+# and its shell half, bin/rust-front codegen-check (bin/lib/repr-rust/codegen-check.bash): a program that isn't built, or whose status isn't rustc's, ended 0. rustc, the helper,
+# clang and Arbace's tool stand in, so this asks the judge alone, never the code generator. Each fault twice: with the judge, which must name it and end 1, and with the one line
+# that heeds it taken out, which must end 0
+mkdir -p "$scratch/cg/src"; printf '// a parcel\n' | tee "$scratch/cg/src/parcel.rs" > "$scratch/cg/src/stamp.rs"
+cg() { # cg LIB FAULT: the judge of LIB over two programs, FAULT in the second
+  ( . "$1" || exit 3; fault=$2 helper=cg_helper
+    cg_put() { printf '#!/bin/sh\nexit %s\n' "$2" > "$1"; chmod +x "$1"; }
+    cg_helper() { [ "$fault" != unread ] || [[ "$*" != *stamp* ]]; }
+    arbace_tool() { local n; if [ "$3" != --emit ]; then [ "$fault" != differs ]; return; fi; shift 4
+      for n; do [ "$fault-$n" = unsupported-stamp ] || : > "$scratch/cg/out/$n.ours.ll"; done; [ "$fault" != emission ]; }
+    rustc() { local o; while [ $# -gt 0 ]; do [ "$1" != -o ] || o=$2; shift; done; [ "$fault-$o" != rustc-stamp.rustc.bin ] && cg_put "$o" 7; }
+    clang() { [ "$fault-$4" != clang-stamp.ours.bin ] || return 1; [ "$fault-$4" = status-stamp.ours.bin ] && cg_put "$4" 9 || cg_put "$4" 7; }
+    rust_codegen_check "$scratch/cg/out" "$scratch/cg/src/parcel.rs" "$scratch/cg/src/stamp.rs" ) 2>&1
+}
+cglib=$here/bin/lib/repr-rust/codegen-check.bash; mkdir -p "$scratch/cg/bin/lib/repr-rust"; cp "$here/bin/lib/root-guard.bash" "$scratch/cg/bin/lib/"
+for c in none unsupported; do
+  o=$(cg "$cglib" $c); rc=$?
+  [ $rc = 0 ] && [[ $o != *FAIL* ]] && { [ $c = none ] && [[ $o == *"2 of 2 programs"* ]] || [[ $o == *"stamp: not run"*"1 of 1 programs"* ]]; }
+  judge "control: codegen-check with $([ $c = none ] && echo 'no fault' || echo 'an unsupported function') ends 0" $?
+done
+while IFS='|' read -r c want; do
+  o=$(cg "$cglib" "$c"); rc=$?
+  m=$scratch/cg/bin/lib/repr-rust/mutant.bash; sed "/FAIL.*$want/s/; rc=1//" "$cglib" > "$m"
+  o2=$(cg "$m" "$c"); rc2=$?
+  [ "$(diff "$cglib" "$m" | grep -c '^<')" = 1 ] && [ $rc = 1 ] && grep -q "^codegen-check: FAIL .*$want" <<< "$o" && [ $rc2 = 0 ]
+  judge "codegen-check ends 1 and says it: $want (the line that heeds it gone: $rc2)" $?
+done <<'CASES'
+unread|rustc failed
+differs|the forms' judge
+emission|the emission ended by a fault
+rustc|the build failed
+clang|the build failed
+status|rustc's status is
+CASES
 judges_end

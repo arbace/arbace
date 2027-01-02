@@ -339,6 +339,11 @@
     (mapv #(set (remove nil? %)) (split-at (long (if (:x86? m) (or (:defs insn) 0) (count (:outs insn)))) os))))
 (def ^:private hidden "x86-64 instructions that read or write registers no operand names." #"^(I?MUL\d+[rm]$|I?DIV|C[DQW][DQO]E?|RD|CPUID|CMPXCHG|XGETBV|STOS|MOVS[BWLQ]|LODS|SCAS|CMPS|INS|OUTS|IN\d|VM|ENC|XCHG).*")
 
+(defn- clears?
+  "Whether the instruction I makes its register from itself and is the same whatever stood there, `xorl %ebx, %ebx`: it names the register as read and reads nothing. (gcc writes none so for aarch64.)"
+  [m i]
+  (and (:x86? m) (rule? "cleared") (boolean (re-matches #"(XOR|SUB|SBB)(32|64)rr(_REV|_alt)?" (:inst i))) (= 1 (count (second (registers m i))))))
+
 (defn- made-for?
   "Whether the instruction I does nothing but make a value in a register, and some way through F from the place TO behind it reads that register before anything else is put there. gcc leaves no such
   instruction whose value nothing reads: nothing between reads it, so the block doesn't end at I. A call is taken to keep what the ABI says, and to read nothing."
@@ -349,7 +354,7 @@
            (if-not (rule? "read") true (when-let [p (peek todo)]
              (let [i (get (:is sw) p) [out in] (when i (registers m i)) fl (:flow i) back [(first p) (:end i)] at (fn [] (let [q (:at (:to fl))] (when (contains? (:is sw) q) [q]))) go #(into (pop todo) %)]
                (cond (or (nil? i) (contains? seen p)) (recur (pop todo) seen)
-                     (contains? in r) true
+                     (and (contains? in r) (not (clears? m i))) true
                      (or (contains? out r) (and x86? (re-matches hidden (:inst i)) (contains? #{"RAX" "RBX" "RCX" "RDX" "RSI" "RDI"} r))) (recur (pop todo) (conj seen p))
                      :else (recur (case (:k fl) :next (go [back]) :jump (go (at)) :branch (go (into [back] (at)))
                                         :call (if (re-matches (if x86? #"RBX|R1[2-5]" #"X(19|2[0-8])") r) (go [back]) (pop todo)) (pop todo))

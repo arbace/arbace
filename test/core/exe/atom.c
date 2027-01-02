@@ -1,6 +1,6 @@
 /* c-atomics-1222 (doc/core/BACKEND-PILOT.md §31): C's atomic accesses where they matter, each part a line that holds whatever the
    schedule: counters eight threads share, the same in four forked children's MAP_SHARED page, a timer's handler beside the code it
-   interrupts, a lock-free queue of several producers and consumers, a seqlock, and the two orders a store then a load of another
+   interrupts, a cloakroom whose hooks are bits of one word, a seqlock, and the two orders a store then a load of another
    place needs (sequentially consistent accesses, by name and by subscript; plain ones with a fence). An argument: only the parts of its letters. */
 #include <pthread.h>
 #include <signal.h>
@@ -40,28 +40,31 @@ static void show(const char *what, struct cnt *c) {
 static _Atomic long shared, mine; static struct { long a, b; } hs;
 static void tick(int s) { (void) s; shared += 1000003; atomic_fetch_sub(&mine, 1); __atomic_fetch_add(&hs.a, 1, __ATOMIC_RELAXED); }
 
-/* q: a bounded queue of cells with a turn each (D. Vyukov's), its turns acquired and released */
-enum { Q = 64 };
-static struct { _Alignas(64) atomic_ulong turn; long v; } cell[Q];
-static _Alignas(64) atomic_ulong head; static _Alignas(64) atomic_ulong tail; static _Alignas(64) atomic_long sum, taken;
-static void put(long v) {
-  for (unsigned long p = atomic_load_explicit(&tail, memory_order_relaxed);;) {
-    long d = (long) (atomic_load_explicit(&cell[p % Q].turn, memory_order_acquire) - p);
-    if (d == 0) { if (atomic_compare_exchange_weak_explicit(&tail, &p, p + 1, memory_order_relaxed, memory_order_relaxed)) { cell[p % Q].v = v; atomic_store_explicit(&cell[p % Q].turn, p + 1, memory_order_release); return; } }
-    else { if (d < 0) sched_yield(); p = atomic_load_explicit(&tail, memory_order_relaxed); }
-  }
+/* k: a cloakroom of 64 hooks. A guest takes the lowest free one, a bit of `hooks`, hangs a coat there and says so by the same bit of `hung`, released; an attendant
+   who clears that bit, acquired, reads the coat and gives the hook back, released to the guest who takes it next. The coats are plain numbers, so the two words alone keep them apart */
+static _Alignas(64) atomic_ulong hooks; static _Alignas(64) atomic_ulong hung; static long coat[64]; static _Alignas(64) atomic_long sum, fetched;
+static void hang(long v) {
+  unsigned long h = atomic_load_explicit(&hooks, memory_order_relaxed), bit;
+  do {
+    while (h == ~0UL) { sched_yield(); h = atomic_load_explicit(&hooks, memory_order_relaxed); }
+    bit = ~h & (h + 1);
+  } while (!atomic_compare_exchange_weak_explicit(&hooks, &h, h | bit, memory_order_acquire, memory_order_relaxed));
+  coat[__builtin_ctzl(bit)] = v; atomic_fetch_or_explicit(&hung, bit, memory_order_release);
 }
-static long get(void) {
-  for (unsigned long p = atomic_load_explicit(&head, memory_order_relaxed);;) {
-    long d = (long) (atomic_load_explicit(&cell[p % Q].turn, memory_order_acquire) - (p + 1));
-    if (d == 0) { if (atomic_compare_exchange_weak_explicit(&head, &p, p + 1, memory_order_relaxed, memory_order_relaxed)) { long v = cell[p % Q].v; atomic_store_explicit(&cell[p % Q].turn, p + Q, memory_order_release); return v; } }
-    else { if (d < 0) { if (atomic_load(&taken) >= 4L * N) return 0; sched_yield(); } p = atomic_load_explicit(&head, memory_order_relaxed); }
+/* 0 once every coat has been fetched */
+static long fetch(void) {
+  while (atomic_load(&fetched) < 4L * N) {
+    unsigned long h = atomic_load_explicit(&hung, memory_order_relaxed), bit = h & -h;
+    if (!bit) { sched_yield(); continue; }
+    if (!atomic_compare_exchange_strong_explicit(&hung, &h, h ^ bit, memory_order_acquire, memory_order_relaxed)) continue;
+    long v = coat[__builtin_ctzl(bit)]; atomic_fetch_and_explicit(&hooks, ~bit, memory_order_release); return v;
   }
+  return 0;
 }
-static void *queue(void *a) {
+static void *cloakroom(void *a) {
   long me = (long) a;
-  if (me < 4) for (long i = 1; i <= N; i++) put(me * N + i);
-  else for (long v; (v = get());) { sum += v; taken++; }
+  if (me < 4) for (long i = 1; i <= N; i++) hang(me * N + i);
+  else for (long v; (v = fetch());) { sum += v; fetched++; }
   return 0;
 }
 
@@ -84,8 +87,10 @@ static void *seqlock(void *a) {
 }
 
 /* o, a, f: each thread stores its own place then loads the other's (o by name, a by subscript, f plain volatile ones with a fence
-   between, since a relaxed atomic is stronger than plain on arm64); both reading 0 is what no order of the four accesses gives. The
-   stores before, to lines both write, keep the processor's store buffer full */
+   between); both reading 0 is what no order of the four accesses gives. The stores before, to lines both write, keep the processor's
+   store buffer full. In f the threads share plain objects, which the C standard calls a data race, volatile or not, whatever fence stands
+   between: the program leans there on what gcc and Arbace make of a volatile int, one load or store of the machine's. It is so on purpose: on arm64
+   Arbace's own back end makes a relaxed access an ldar or stlr (gcc makes it the plain ldr or str that a volatile one is), and those two keep the order without the fence */
 static _Alignas(64) atomic_int X; static _Alignas(64) atomic_int Y; static _Alignas(64) atomic_int round_[2]; static _Alignas(64) atomic_int crowd[8 * 16]; static _Alignas(64) volatile int plain[2][16], spill[8 * 16]; static int got[2]; static char how; static long both; static _Alignas(64) atomic_int row[2 * 16];
 static void meet(long me, int r) { atomic_store(&round_[me], r); for (int n = 0; atomic_load(&round_[!me]) < r; n++) if (n > 4000) sched_yield(); }
 static void *dekker(void *a) {
@@ -108,7 +113,7 @@ static void *dekker(void *a) {
 static void order(const char *what, char h) { how = h; both = 0; round_[0] = round_[1] = 0; run(2, dekker); printf("%s: %ld\n", what, both); }
 
 int main(int ac, char **av) {
-  const char *p = ac > 1 ? av[1] : "cphqsoaf";
+  const char *p = ac > 1 ? av[1] : "cphksoaf";
   if (strchr(p, 'c')) { c.mul = 1; run(T, counter); show("threads", &c); }
   if (strchr(p, 'p')) {
     fflush(stdout); sh = mmap(0, sizeof *sh, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0); sh->mul = 1;
@@ -122,7 +127,7 @@ int main(int ac, char **av) {
     setitimer(ITIMER_REAL, &off, 0); signal(SIGALRM, SIG_IGN);
     printf("handler: %ld %ld\n", shared - 1000003 * hs.a, mine - i + hs.a);
   }
-  if (strchr(p, 'q')) { for (int i = 0; i < Q; i++) cell[i].turn = i; run(T, queue); printf("queue: %ld %ld\n", sum, taken); }
+  if (strchr(p, 'k')) { run(T, cloakroom); printf("cloakroom: %ld %ld, %lx hooks taken\n", sum, fetched, hooks); }
   if (strchr(p, 's')) { run(4, seqlock); printf("seqlock: %d\n", torn); }
   if (strchr(p, 'o')) order("stores", 'o');
   if (strchr(p, 'a')) order("subscripts", 'a');

@@ -814,7 +814,8 @@ cmd_build_locked() {
 cmd_test() {
   cmd_build
   (cd "$OI_DIR/mod" && GOCACHE=$OI_DIR/gocache GOFLAGS=-p=4 GOMAXPROCS=4 CGO_ENABLED=0 GOTOOLCHAIN=local GOENV=off "$GO" vet ./oi/... && \
-    GOCACHE=$OI_DIR/gocache GOFLAGS=-p=4 GOMAXPROCS=4 CGO_ENABLED=0 GOTOOLCHAIN=local GOENV=off "$GO" test ./oi) && cmd_host_fds && cmd_host_out
+    GOCACHE=$OI_DIR/gocache GOFLAGS=-p=4 GOMAXPROCS=4 CGO_ENABLED=0 GOTOOLCHAIN=local GOENV=off "$GO" test ./oi | tee "$OI_DIR/go-test.log") && \
+    { awk '/^ok[ \t]/ && !/\[no tests to run\]/ { f = 1 } END { exit !f }' "$OI_DIR/go-test.log" || die "test: go test ran no test of ./oi"; } && cmd_host_fds && cmd_host_out   # (the ok line held: a package with no tests exits 0, 2027-01-01)
 }
 
 # (proof-cures-1230) a C program of oi's (oi cmain, a test's helper) sees the descriptors the process was started with: started with 5 open
@@ -883,7 +884,8 @@ fma_check() {
   grep -q 'ext_num.go:.*x \* y$' "$d/control.log" || die "fma-check: the control failed otherwise ($d/control.log)"
   echo "fma-check: the control (caml_mul_float's product unconverted) found by fmacheck, as it must"
   # the driver's FMA instructions (objdump's FILE:LINE) allowed only where the line calls math.FMA (caml_fma_float)
-  "$go/bin/go" tool objdump -s '^arbace/(oi|oicapi|libm)\.' "$EXE" | grep -iE '\b(V?FN?M(ADD|SUB)[0-9A-Z]*)\b' | awk '{print $1}' | sort | uniq -c > "$d/fma.txt" || true
+  . "$root/tools/fmacheck/fused.bash"
+  fused_lines "$go" '^arbace/(oi|oicapi|libm)\.' "$EXE" > "$d/fma.txt" || die "fma-check: the driver's functions not looked at (go tool objdump)"
   local bad=0 allowed="" file line src
   while read -r n e; do
     file=${e%:*}; line=${e##*:}
@@ -1566,6 +1568,8 @@ cmd_own_verdicts() {
     read -r ag dis <<< "$(awk -F'\t' -v dfile="$OI_DIR/own-disagree.txt" 'NR == FNR { st[$1] = $2; sh[$1] = $3; next }
       { if (!($1 in st)) next; if (st[$1] == $2 && (sh[$1] == $3 || $3 == "*" || ($5 != "" && sh[$1] == $5))) a++; else { d++; print "DISAGREE " $1 ": own verdict status " $2 ", the recorded run " st[$1] > dfile } }
       END { print a + 0, d + 0 }' "$OI_DIR/own-refs.tsv" "$own")"
+    # (records none of whose rows is read, or no own verdict, compared nothing and passed: 2027-01-01)
+    [ "$ag" -gt 0 ] || { echo "FAIL own-verdicts: $tag at $lv's level: no own verdict equal to a recorded run of $refs: nothing was compared" >&2; bad=1; }
     echo "oi: own-verdicts: $tag corpus at $lv's level: $n of $runs run programs by their own verdict, $((runs - n)) by $tool's recorded run; own = recorded on $ag, $dis differ"
     cat "$OI_DIR/own-disagree.txt" >&2
     [ "$dis" = 0 ] || bad=1

@@ -158,6 +158,12 @@ mkdir -p "$t/planted/bin"; ln -s "$here/bin/lib" "$t/planted/bin/lib"
 sed 's/if (dec\[n\] == "night") w = "its crop unchanged"; else w = no(n)/w = no(n)/' "$here/bin/landing-check" > "$t/planted/bin/landing-check"; chmod +x "$t/planted/bin/landing-check"
 ! cmp -s "$here/bin/landing-check" "$t/planted/bin/landing-check" && [ "$(landing "$t/planted/bin/landing-check")" = "core1 a1 b2" ] \
   && ok "a planted choice that takes the other crop's step is told" || no "the planted choice: $(cat "$t/landing.out")"
+# gate-asked-0102: a step whose inputs the plan's directory lacks is told, status 2; it was dropped as unchanged, status 0
+mv "$t/p9/plan/core1.inputs" "$t/core1.inputs"
+ARBACE_GATE_STORE=$store ARBACE_GATE_EXES=$t/exes "$here/bin/landing-check" --planned "$t/p9" "$t/changed" > "$t/landing.out" 2>&1; st=$?
+[ $st = 2 ] && grep -q "core1's inputs cannot be read" "$t/landing.out" && ! grep -q 'steps to run' "$t/landing.out" && ok "a step whose inputs are missing: told, status 2, no choice" \
+  || no "core1's inputs missing (status $st): $(cat "$t/landing.out")"
+mv "$t/core1.inputs" "$t/p9/plan/core1.inputs"
 
 echo "crop-tier-test: $((n - bad)) of $n ok"
 exit $((bad > 0))

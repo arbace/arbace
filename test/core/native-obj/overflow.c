@@ -23,3 +23,4 @@ _Bool byte_off(volatile uc *v, int a) { return __builtin_add_overflow(a, 250, v)
 int dozen(ul n, ul *r) { return __builtin_mul_overflow(n, 12ul, r); }
 int dozens(ul n, ul *r) { return __builtin_mul_overflow(0x5555555555555555ul, n, r) << 1 | __builtin_mul_overflow(n, 0ul, r); }
 /* nobj-no-steps: its program takes minutes a step at a time */
+/* nobj-no-widths: its program takes minutes a step at a time */

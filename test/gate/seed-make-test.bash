@@ -19,7 +19,8 @@ ok() { echo "ok:   $1"; }
 bad() { echo "FAIL: $1"; fails=$((fails + 1)); }
 unset ARBACE_VERSION ARBACE_SEED_GO ARBACE_SEED_GO_BUILD ARBACE_HOST_EXE
 P=$T/root
-mkdir -p "$P/bin/lib" "$P/seed" "$P/arbace/lang" "$P/go" "$P/doc" "$T/goroot/src/runtime"
+mkdir -p "$P/bin/lib" "$P/seed" "$P/arbace/lang" "$P/go" "$P/overlay/jdk" "$P/jdk" "$P/doc" "$T/goroot/src/runtime"
+for f in go/x.ae overlay/jdk/x.ae jdk/x.ae; do echo x > "$P/$f"; done # (the runtime key's directories: one that is missing is no key, no version)
 cp "$src/bin/seed" "$P/bin/"; for f in tmpdir renamed-env seed-go version root-guard written-env; do cp "$src/bin/lib/$f.bash" "$P/bin/lib/"; done
 sed -i 's/"ARBACE_GOROOT ARBACE_SEED_\* SEED_BUILD_LOCKED/&  STUB_*/' "$P/bin/seed" # (the stubs' own switches, through the environment written out: before the checkout is committed)
 mkdir -p "$P/.git" # queue 638: the libraries load in a checkout (root-guard.bash); git init fills it below

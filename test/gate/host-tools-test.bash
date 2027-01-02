@@ -76,7 +76,7 @@ EOF
 chmod +x "$w/hs-start"
 if command -v unshare > /dev/null && unshare -m true 2>/dev/null; then
   leg 6-ghc-ns "$gh/root/usr/bin/ghc 1" env ARBACE_GHC_HOME="$gh" "$w/hs-start"
-else echo "skip: 6-ghc-ns (no unshare -m here)"; fi
+else echo "not judged: host-tools-6-ghc-ns: no unshare -m here"; fi
 
 # ---- python3: goi's aot_dir_root on a directory test of the test's own (ROOT's bin/goi and its test/goi/dir_root.ae)
 d=$w/dir/src/go/test/t_dir; o=$w/dir/orig; mkdir -p "$d/a" "$d/c" "$o/a"; echo 'TEXT ·f(SB),0,$0' > "$o/a/a_amd64.s"; : > "$o/a/a.go"; : > "$o/a/a_test.go"
@@ -103,7 +103,7 @@ grep -q '^ok   mem-cap: a program over ARBACE_MEM_GIB fails alone' "$w/limit.log
 leg 9-heavy-lock-test - bash -c '"$root/test/gate/heavy-lock-test.bash" > "$0" 2>&1; echo "status $?"' "$w/heavy-lock.log" > "$w/leg9.out"
 # review 768c, M4: where the host delegates no cgroup memory controller heavy-lock-test skips case 8, the one that ran python3:
 # the leg then tested nothing, and says so (skip), not ok
-if grep -q '^skip 8:' "$w/heavy-lock.log"; then grep -v '^ok: 9-heavy-lock-test' "$w/leg9.out"; echo "skip: 9-heavy-lock-test: its case 8 skipped here ($(grep -m1 '^skip 8:' "$w/heavy-lock.log" | cut -c1-120)): no run to watch"; skipped="${skipped:-} 9"
+if grep -q '^not judged: heavy-lock-8:' "$w/heavy-lock.log"; then grep -v '^ok: 9-heavy-lock-test' "$w/leg9.out"; echo "not judged: host-tools-9-heavy-lock: its case 8 skipped here ($(grep -m1 '^not judged: heavy-lock-8:' "$w/heavy-lock.log" | cut -c1-120)): no run to watch"; skipped="${skipped:-} 9"
 else cat "$w/leg9.out"; grep -q '^ok   8: a job past its cap' "$w/heavy-lock.log" || fail "9-heavy-lock-test: case 8 ($w/heavy-lock.log)"; fi
 
 # ---- python3 and rlwrap: bin/arbace-go --gate's smoke on amd64, its helpers stubbed (the executable is never run)

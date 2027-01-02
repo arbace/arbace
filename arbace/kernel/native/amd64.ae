@@ -1002,13 +1002,23 @@
         (do (ins! (list 'shlq (R 'rax) (imm (- 64 b))))
             (ins! (list (if (:signed t) 'sarq 'shrq) (R 'rax) (imm (- 64 b)))))))))
 
-(defn- wcount! "The wide register kd's count of limbs: t's." [b t kd]
-  (ins! (list 'movq (M b (+ (wslot-off kd) (wcount-off))) (imm (:limbs t)))))
+(defn- own-x87? "Whether t is x87's format in an object, whose code alone reads its wide registers, and no runtime of ours." [t] (and (x87? t) (:machine-fp *exe*)))
+
+(defn- wtop!
+  "RAX, the i-th limb of a value of t from the memory at OFF of the register B. Of x87's format in an object the second is read as the two bytes it has: fstpt wrote them
+  as two, and a read of eight behind that waits until the store is in the cache (x87-wide-read, a fault of the objects' judge: eight)."
+  [t b off i]
+  (if (and (own-x87? t) (= 1 (long i)) (not (:x87-wide *exe*)))
+    (ins! (list 'movzwl (R32 'rax) (M b off)))
+    (ins! (list 'movq (R 'rax) (M b off)))))
+
+(defn- wcount! "The wide register kd's count of limbs: t's; none of x87's format in an object, where nothing asks it." [b t kd]
+  (when-not (own-x87? t) (ins! (list 'movq (M b (+ (wslot-off kd) (wcount-off))) (imm (:limbs t))))))
 
 (defn- wput!
   "RAX, the i-th limb of a result of t, into kd's register: the top one fixed first when fix."
   [b t kd i fix]
-  (when (and fix (= i (dec (:limbs t)))) (fix-rax! t))
+  (when (and fix (= i (dec (:limbs t))) (not (and (own-x87? t) (not (:x87-wide *exe*))))) (fix-rax! t)) ; (wtop! read no more than it has)
   (ins! (list 'movq (M b (wo kd i)) (R 'rax))))
 
 ;; each limb's operation: the first's, the others'
@@ -1025,6 +1035,24 @@
       (wput! b t kd i true))
     (wcount! b t kd)
     (release! b)))
+
+(defn- wmul-two!
+  "wmul! of two limbs, for *constants*: a1 a0 times b1 b0 modulo 2^128 is a0 b0, whole, and a0 b1 + a1 b0 in its upper half; the carries out of that are above 2^128."
+  [t ka kb kd]
+  (when (or (= kd ka) (= kd kb)) (refuse "native" nil "a product into its operand's register"))
+  (let [b (area!) hi (alloc!) x (alloc!)]
+    (ins! (list 'movq (R 'rax) (M b (wo ka 0))))
+    (ins! (list 'mulq (M b (wo kb 0))))
+    (ins! (list 'movq (M b (wo kd 0)) (R 'rax)))
+    (ins! (list 'movq (R hi) (R 'rdx)))
+    (doseq [[i j] (if (:short-cross *regs-mutants*) [[0 1]] [[0 1] [1 0]])]
+      (ins! (list 'movq (R x) (M b (wo ka i))))
+      (ins! (list 'imulq (R x) (M b (wo kb j))))
+      (ins! (list 'addq (R hi) (R x))))
+    (ins! (list 'movq (R 'rax) (R hi)))
+    (wput! b t kd 1 true)
+    (wcount! b t kd)
+    (release! x) (release! hi) (release! b)))
 
 (defn- wmul!
   "crt's Mul: the product modulo 2^(64 L) by columns, three limbs accumulated (each RDX:RAX product added into them), the last
@@ -1061,7 +1089,7 @@
   (let [b (area!) L (:limbs t)]
     (dotimes [i L]
       (cond
-        (:float t) (do (ins! (list 'movq (R 'rax) (M b (wo ka i))))
+        (:float t) (do (wtop! t b (wo ka i) i)
                        (when (= i (dec L))
                          (fix-rax! t)
                          (ins! (list 'btcq (R 'rax) (imm (if (x87? t) 15 63)))))
@@ -1085,6 +1113,40 @@
       (cond (< i Lf) (ins! (list 'movq (R 'rax) (M b (wo ka i))))
             (= i Lf) (wext! f))
       (wput! b t kd i true))
+    (wcount! b t kd)
+    (release! b)))
+
+(defn- wshift-by!
+  "wshift! of at most two limbs by the constant n, 0 <= n < 64 L: what the count's tests would have chosen, without them."
+  [h t ka kd n]
+  (when (= ka kd) (refuse "native" nil "a shift into its operand's register"))
+  (let [b (area!) L (:limbs t) shl (= h '.Shl) sar (if (:signed t) 'sarq 'shrq) n (long n) k (rem n 64)
+        by! (fn [op r] (when (pos? k) (ins! (list op (R r) (imm k)))))]
+    (cond
+      (= 1 L) (do (ins! (list 'movq (R 'rax) (M b (wo ka 0)))) (by! (if shl 'shlq sar) 'rax) (wput! b t kd 0 true))
+      (< n 64)
+      (let [lo (alloc!)]
+        (ins! (list 'movq (R lo) (M b (wo ka 0))))
+        (ins! (list 'movq (R 'rax) (M b (wo ka 1))))
+        (when (pos? k)
+          (if shl
+            (do (ins! (list 'shldq (R 'rax) (R lo) (imm k))) (by! 'shlq lo))
+            (do (ins! (list 'shrdq (R lo) (R 'rax) (imm k))) (by! sar 'rax))))
+        (ins! (list 'movq (M b (wo kd 0)) (R lo)))
+        (release! lo)
+        (wput! b t kd 1 true))
+      shl (do (ins! (list 'movq (R 'rax) (M b (wo ka 0))))
+              (by! 'shlq 'rax)
+              (wput! b t kd 1 true)
+              (ins! (list 'movq (M b (wo kd 0)) (imm 0))))
+      :else (let [lo (alloc!)]
+              (ins! (list 'movq (R 'rax) (M b (wo ka 1))))
+              (ins! (list 'movq (R lo) (R 'rax)))
+              (by! sar lo)
+              (ins! (list 'movq (M b (wo kd 0)) (R lo)))
+              (release! lo)
+              (wext! t)
+              (wput! b t kd 1 true)))
     (wcount! b t kd)
     (release! b)))
 
@@ -1299,7 +1361,7 @@
     (dotimes [i L]
       (if (< (:size t) 8)
         (ins! (list 'movl (R32 'rax) (M hp 0)))
-        (ins! (list 'movq (R 'rax) (M hp (* 8 i)))))
+        (wtop! t hp (* 8 i) i))
       (wput! b t kd i true))
     (wcount! b t kd)
     (release! hp) (release! b)))
@@ -1311,7 +1373,7 @@
   (let [ra (reg! a) hp (host-range! (first ra) (:size t) true) _ (done-r! ra) b (area!) L (:limbs t) size (:size t)]
     (when-not (or (= size (* 8 L)) (and (= 1 L) (#{4 8 16} size))) (refuse "native" nil "a wide store of " size " bytes"))
     (dotimes [i L]
-      (ins! (list 'movq (R 'rax) (M b (wo ks i))))
+      (wtop! t b (wo ks i) i)
       (wput! b t kd i true)
       (if (< size 8)
         (ins! (list 'movl (M hp 0) (R32 'rax)))
@@ -1396,7 +1458,7 @@
     (x87-round-op! (fn [] (ins! (list 'fldt (M b oa))) (ins! (list 'fldt (M b ob))))
                    (fn [] (ins! (list (x87-ops h))))
                    (not *x87-round*))
-    (ins! '(fnstsw (reg ax)))
+    (when-not (own-x87? t) (ins! '(fnstsw (reg ax))))
     (ins! (list 'movq (M b (+ od 8)) (imm 0)))
     (ins! (list 'fstpt (M b od)))
     (x87-tiny-before! (fn [no]
@@ -1419,7 +1481,7 @@
         (ins! (list 'movzwl (R32 'rcx) (M b (+ oa 8))))
         (ins! (list 'movw (M b (+ od 8)) (R16 'rcx)))
         (deflabel! no)))
-    (x87-raise! *x87-inexact*)
+    (when-not (own-x87? t) (x87-raise! *x87-inexact*))
     (wcount! b t kd)
     (release! b)))
 
@@ -1455,11 +1517,12 @@
     (ins! (list 'movq (M b (+ od 8)) (imm 0)))
     (ins! (list 'fstpt (M b od)))
     (wcount! b t kd)
+    (when-not (own-x87? t) ; (in an object the load raised it)
     (ins! (list 'ucomisd (XM x) (XM x)))
     (jcc! "p" nan)
     (b! done)
-    (deflabel! nan)
-    (when-not (:ldext-nan-quiet *abi-mutants*)
+    (deflabel! nan))
+    (when-not (or (own-x87? t) (:ldext-nan-quiet *abi-mutants*))
       (ins! '(fnclex))
       (ins! (list 'fldl (ctx x87-word)))
       (ins! '(fstp (reg st)))
@@ -1480,7 +1543,7 @@
     (x87-round-op! (fn [] (ins! (list 'fldt (M b oa))))
                    (fn [] (ins! (if f64 (list 'fstpl (ctx x87-word)) (list 'fstps (ctx x87-word)))))
                    (:ldcvt-trunc *abi-mutants*))
-    (ins! '(fnstsw (reg ax)))
+    (when-not (own-x87? t) (ins! '(fnstsw (reg ax))))
     ;; the control's: the smallest normal number of the format, either sign
     (x87-tiny-before!
       (fn [no]
@@ -1490,7 +1553,7 @@
           (do (ins! (list 'movl (R32 'rcx) (ctx x87-word))) (ins! (list 'addq (R 'rcx) (R 'rcx))) (ins! (list 'btcq (R 'rcx) (imm 24)))
               (ins! (list 'testl (R32 'rcx) (R32 'rcx)))))
         (jcc! "ne" no)))
-    (x87-raise! (not (:ldcvt-no-inexact *abi-mutants*)))
+    (when-not (own-x87? t) (x87-raise! (not (:ldcvt-no-inexact *abi-mutants*))))
     (ins! (list (if f64 'movsd 'movss) (XM d) (ctx x87-word)))
     (release! b)
     ;; :qnan: a NaN made here is quiet, so the float's conversion to a double needs no NaN step
@@ -1724,10 +1787,13 @@
           (refuse "native" nil "a wide body " (pr-str body)))
         (wstore! (wt tx e) (gen a e {}) (wk (nth nx 2) e) kd))
       (and (x87? t) (contains? x87-ops h)) (do (same!) (x87-bin! h t (w 2) (w 3) kd))
-      ('#{.Add .Sub .Mul} h) (do (same!) (wint! t (str "an operation " h)) (if (= h '.Mul) (wmul! t (w 2) (w 3) kd) (wbin! h t (w 2) (w 3) kd)))
+      ('#{.Add .Sub .Mul} h) (do (same!) (wint! t (str "an operation " h)) (if (= h '.Mul) (if (and n/*constants* (= 2 (:limbs t))) (wmul-two! t (w 2) (w 3) kd) (wmul! t (w 2) (w 3) kd)) (wbin! h t (w 2) (w 3) kd)))
       ('#{.And .Or .Xor} h) (do (same!) (wbin! h t (w 2) (w 3) kd))
       ('#{ci/WDiv ci/WRem} h) (do (same!) (wint! t (str "a division " h)) (wdiv! h t (w 2) (w 3) kd))
-      ('#{.Shl .Shr} h) (do (same!) (wint! t (str "a shift " h)) (wshift! h t (w 2) kd (gen (nth body 3) e {})))
+      ('#{.Shl .Shr} h) (do (same!) (wint! t (str "a shift " h)) (let [c (when (= '(conv uint64 ($i 1)) (nth body 3)) (nth (:constants e) 1 nil))]
+                             (if (and c (<= (:limbs t) 2) (<= 0 (long c)) (< (long c) (long (:n t))))
+                               (wshift-by! h t (w 2) kd (if (:short-count *regs-mutants*) (bit-xor (long c) 1) c))
+                               (wshift! h t (w 2) kd (gen (nth body 3) e {})))))
       (= h '.Neg) (do (same!) (wneg! t (w 2) kd))
       (= h '.Not) (let [b (area!) ka (w 2)]
                     (same!)
@@ -2719,8 +2785,8 @@
   (when (and (seq? x) ('#{R R32 R16 R8 XM imm ctx M MX MS wreg ld-dst st-mn ld-mn bin-mn fbin-mn x87-ops symbol jmp-form jcc-form csp
                             xchg-mn xadd-mn cmpxchg-mn logic-mn fcmp-mn locked} (first x)))
     (let [ev #(ev % asg env)
-          reg (fn [f v reps] (cond (= :? v) (vec (keep #(try (f %) (catch Exception _ nil)) reps))
-                                   (symbol? v) (if-let [r (try (f v) (catch Exception _ nil))] (if (nil? (second r)) [] [r]) [])
+          reg (fn [f v reps] (cond (= :? v) (vec (map f reps))
+                                   (symbol? v) (let [r (f v)] (if (nil? (second r)) [] [r]))
                                    :else []))
           num (fn [f vs reps] (vec (mapcat #(cond (= :? %) (map f reps) (number? %) [(f %)] :else []) vs)))
           [h & as] x]

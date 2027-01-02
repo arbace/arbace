@@ -277,8 +277,8 @@ shifting:					# two constants into the code, one of which only the other has a p
 	movb	$8, .Lshift1+3(%rip)
 #bpvstnqlkcoermxyzuwdfghijABCDEFHIJKLMNOPQRSTUVWXYGZ0123456789_%@=:,!~|	movb	$8, .Lshift2+3(%rip)
 	ret
-.Lshift1: shr	$12, %rax
-.Lshift2: shr	$12, %rax
+.Lshift1: shr	$5, %rax
+.Lshift2: shr	$5, %rax
 	.size	shifting, .-shifting
 
 	.type	strewing, @function
@@ -793,12 +793,11 @@ fit:	movabs	$0x1122334455667788, %rax	# a number known only now, filled in where
 	.size	fit, .-fit
 
 	.type	bearer, @function
-bearer:
-#bpvstnqlkcoermxyzuwdfghijABCDEFHIJKLMNOPQRSTUVWXYGZ0123456789_%@=:,!~|	mov	%rdi, %rsi
-.Lfit1:	movabs	$0x5a17c3e09b42d86f, %rax
-#bpvstnqlkcoermxyzuwdfghijABCDEFHIJKLMNOPQRSTUVWXYGZ0123456789_%@=:,!~|	nop
-.Lfit2:	movabs	$0x5a17c3e09b42d86f, %rdx
-#bpvstnqlkcoermxyzuwdfghijABCDEFHIJKLMNOPQRSTUVWXYGZ0123456789_%@=:,!~|.Lfit3:	movabs	$0x5a17c3e09b42d86f, %rcx	# once more, as a function that is part of two
+bearer:						# the number three times, twice in a; each place holds this one until fit has been there
+#bpvstnqlkcoermxyzuwdfghijABCDEFHIJKLMNOPQRSTUVWXYGZ0123456789_%@=:,!~|.Lfit3:	movabs	$0x5ca1ab1e0ddba115, %r10	# once more, as a function that is part of two
+.Lfit2:	movabs	$0x5ca1ab1e0ddba115, %r8
+#bpvstnqlkcoermxyzuwdfghijABCDEFHIJKLMNOPQRSTUVWXYGZ0123456789_%@=:,!~|	xchg	%ax, %ax
+.Lfit1:	movabs	$0x5ca1ab1e0ddba115, %r9
 	ret
 	.size	bearer, .-bearer
 
@@ -979,39 +978,103 @@ lift:	mov	-4(%rdi), %eax			# the entry before the gap moved up into it, so eight
 	.size	lift, .-lift
 
 	.type	settle, @function
-settle:	push	%rbx				# every place gets a call of what its pointer holds
-	lea	__start_static_call_sites(%rip), %rbx
-1:	lea	__stop_static_call_sites(%rip), %rax
-#i|	sub	$8, %rax
+settle:						# the table is a harbour's: a row is a berth, in the code, and the pointer whose function is to lie there
+	push	%rbx				# the row whose pointer has its turn; from the last row to the first
+	push	%rbp				# how far behind a call at the last berth the function lies
+	push	%r12				# a row of the same pointer
+	push	%r13				# the last berth
+	push	%r14				# the table's end
+	push	%r15				# the pointer
+	lea	__stop_static_call_sites(%rip), %r14
+#i|	sub	$8, %r14
+	mov	%r14, %rbx
+1:	sub	$8, %rbx
+	lea	__start_static_call_sites(%rip), %rax
 	cmp	%rax, %rbx
-	jae	2f
-	movslq	(%rbx), %rdi
-	add	%rbx, %rdi
-	movslq	4(%rbx), %rax
-	lea	4(%rbx,%rax), %rax
+	jb	6f
+	movslq	4(%rbx), %r15			# without the row's marks
+	lea	4(%rbx,%r15), %r15
+	and	$-4, %r15
+	mov	%r14, %r12
+2:	sub	$8, %r12			# a pointer that a row behind this one has too had its turn there
+	cmp	%rbx, %r12
+	je	3f
+	movslq	4(%r12), %rax
+	lea	4(%r12,%rax), %rax
 	and	$-4, %rax
-	xor	%esi, %esi
-	mov	(%rax), %rdx
-	call	within
+	cmp	%r15, %rax
+	je	1b
+	jmp	2b
+3:	movslq	(%r12), %r13			# the call, worked out for the first of the pointer's berths
+	add	%r12, %r13
+	mov	(%r15), %rbp
+	sub	%r13, %rbp
+	sub	$5, %rbp
+4:	movslq	(%r12), %rdi
+	add	%r12, %rdi
+	add	%r13, %rbp			# for any other it is the last one's and the way between the two
+	sub	%rdi, %rbp
+	mov	%rdi, %r13
+	mov	%ebp, %esi
+	mov	(%r15), %rdx
 	call	change
-	add	$8, %rbx
-	jmp	1b
-2:	pop	%rbx
+	mov	%r13, %rdi
+	call	within
+	test	%eax, %eax
+	jne	5f
+	ud2					# neither a call nor a jump
+5:	sub	$8, %r12
+	lea	__start_static_call_sites(%rip), %rax
+	cmp	%rax, %r12
+	jb	1b
+	movslq	4(%r12), %rax
+	lea	4(%r12,%rax), %rax
+	and	$-4, %rax
+	cmp	%r15, %rax
+	jne	5b
+	jmp	4b
+6:	pop	%r15
+	pop	%r14
+	pop	%r13
+	pop	%r12
+	pop	%rbp
+	pop	%rbx
 	ret
 	.size	settle, .-settle
 
 	.type	within, @function
-within:					# asked of each place before
+within:						# whether a call or a jump stands at the berth %rdi now, asked when it is written
+#a|	push	%rdi
 #a|	call	step
+#a|	pop	%rdi
 #bpvstnqlkcoermxyzuwdfghijABCDEFHIJKLMNOPQRSTUVWXYGZ0123456789_%@=:,!~|	incq	count(%rip)
-	mov	$1, %eax
+	mov	(%rdi), %cl
+	xor	%eax, %eax
+	cmp	$0xe8, %cl
+	sete	%al
+	cmp	$0x0f, %cl
+	sete	%cl
+	or	%cl, %al
 	ret
 	.size	within, .-within
 
 	.type	change, @function
-change:	addq	$3, raised(%rip)		# the place %rdi, the function %rdx
-	push	%rdi
-	push	%rdx
+change:						# the berth %rdi gets the function %rdx, which lies %esi behind a call there
+	push	%rbx
+	push	%rbp
+	mov	%rdi, %rbx
+	mov	%esi, %ebp
+#H|	cmpb	$0x0f, (%rbx)
+#H|	jne	1f
+#H|	incq	raised(%rip)
+#H|1:
+#j|	lea	.Lcall2(%rip), %rax
+#E|	lea	.Lcall5(%rip), %rax
+#Ej|	lea	inner(%rip), %rcx
+#Ej|	sub	%rdx, %rcx
+#Ej|	add	%ebp, %ecx
+#Ej|	cmp	%rax, %rbx
+#Ej|	cmove	%ecx, %ebp
 	lea	posted(%rip), %rdi
 #a|	call	helped				# part of this one in the other
 #bpvstnqlkcoermxyzuwdfghijABCDEFHIJKLMNOPQRSTUVWXYGZ0123456789_%@=:,!~|	movb	$1, (%rdi)
@@ -1020,47 +1083,30 @@ change:	addq	$3, raised(%rip)		# the place %rdi, the function %rdx
 	lea	s_at(%rip), %rdi
 #4|	lea	s_time(%rip), %rdi
 	call	strlen
-	pop	%rdx
-	pop	%rdi
-#H|	cmpb	$0x0f, (%rdi)
-#H|	jne	1f
-#H|	incq	raised(%rip)
-#H|1:
-#j|	lea	.Lcall2(%rip), %rax
-#j|	lea	inner(%rip), %rcx
-#j|	cmp	%rax, %rdi
-#j|	cmove	%rcx, %rdx
-#E|	lea	.Lcall5(%rip), %rax
-#E|	lea	inner(%rip), %rcx
-#E|	cmp	%rax, %rdi
-#E|	cmove	%rcx, %rdx
-	sub	%rdi, %rdx
-	cmpb	$0x0f, (%rdi)
-	je	1f
-	sub	$5, %rdx
-	movb	$0xe8, built(%rip)		# the call for that place, put together elsewhere
-	mov	%edx, built+1(%rip)
-	mov	built(%rip), %eax
-	mov	%eax, (%rdi)
-	mov	built+4(%rip), %al
-	mov	%al, 4(%rdi)
-	ret
-1:	cmpb	$0x84, 1(%rdi)			# a step more on this condition
+	addq	$3, raised(%rip)
+	cmpb	$0x0f, (%rbx)			# how many bytes are written: as many as what stood there had
+	jne	2f
+	cmpb	$0x84, 1(%rbx)			# a step more on this condition
 	jne	1f
-	push	%rdi
-	push	%rdx
 	call	rare
-	pop	%rdx
-	pop	%rdi
-1:	sub	$6, %rdx
-	movw	$0x850f, (%rdi)
-	mov	%edx, 2(%rdi)
+1:	dec	%ebp				# a jump on a condition is six bytes long, a call five
+	mov	%ebp, 2(%rbx)
+	movw	$0x850f, (%rbx)
+	jmp	3f
+2:	mov	%ebp, built+1(%rip)		# the call for this berth, put together elsewhere
+	movb	$0xe8, built(%rip)
+	mov	built+1(%rip), %eax
+	mov	%eax, 1(%rbx)
+	mov	built(%rip), %al
+	mov	%al, (%rbx)
+3:	pop	%rbp
+	pop	%rbx
 	ret
 	.size	change, .-change
 
 	.type	begin, @function
 begin:	lea	.Lcall6(%rip), %rdi		# a place that the table has not
-	xor	%esi, %esi
+	mov	$outer-.Lcall6-5, %esi
 	lea	outer(%rip), %rdx
 	call	change
 #I|	incb	built+1(%rip)
@@ -1446,8 +1492,9 @@ s_at:	.asciz	"at"
 	.p2align 2
 	.globl	__start_runtime_ptr_number, __stop_runtime_ptr_number
 __start_runtime_ptr_number:
-	.long	.Lfit1+2-., .Lfit2+2-.
 #bpvstnqlkcoermxyzuwdfghijABCDEFHIJKLMNOPQRSTUVWXYGZ0123456789_%@=:,!~|	.long	.Lfit3+2-.
+	.long	.Lfit1+2-.
+	.long	.Lfit2+2-.
 __stop_runtime_ptr_number:
 	.long	0
 	.globl	__start_runtime_shift_both, __stop_runtime_shift_both, __start_runtime_shift_only, __stop_runtime_shift_only

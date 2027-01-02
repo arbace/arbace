@@ -1,0 +1,95 @@
+(ns core.kernel.silent-cases
+  "bin/core-kernel silent-cases: a fault of ours is heard where a catch turns a refusal into a value (arbace.c.refusal's refused-or) or a template's
+  null pointer into a refusal. At each place a null pointer is planted (ARBACE_REFUSALS=plant:PLACE, here switched in place, all in one process) and a small
+  unit built that comes there: its row must say `a fault of ours` with the place, and must not be `ok`. The control of each: the catch made silent again, and
+  then the unit must go through as if nothing were; where it doesn't, the case shows nothing. Beside them the words and the keys by themselves."
+  (:require [arbace.kernel.c2r :as c2r] [arbace.kernel.native :as n] [arbace.kernel.native.obj :as obj] [arbace.kernel.passes :as p]
+            [arbace.c.refusal :as refusal] [arbace.c.target :as tgt] [arbace.repr.c.host :as host] [arbace.string :as str]))
+
+(def ^:private units
+  "The units that are written here: NAME, the C text."
+  {"ending" "void gone(void);\nint after(int x) { return x + 1; gone(); }\nint either(int x) { if (0 && x) gone(); return x; }\n"
+   ;; sizes asked of objects, members and steps, one of an object with no length that nobody defines; a table that never changes, two small functions, an asm
+   ;; statement's constant
+   "stock" (str "struct bin { int n; char label[8]; };\nextern struct bin shelf[];\nstatic const short rates[4] = { 3, 5, 7, 11 };\nstatic int two(void) { return 2; }\n"
+                "static int rate(int i) { return rates[i & 3] * two(); }\nint tick(int x) { __asm__ volatile(\"\" : : \"i\"(3)); return x; }\n"
+                "unsigned long room(void) { static struct bin b; static int row[6]; return __builtin_object_size(&b.label[2], 1) + __builtin_object_size(row + 2, 0) + sizeof b; }\n"
+                "int stock(int i) { int seen[4] = { i, 1, 2, 3 }; return shelf[i].n + rate(i) + rate(1) + seen[i & 3] + tick(two()); }\n")
+   ;; (gcc: non-static initialization of a flexible array member)
+   "parcel" "struct parcel { int n; char label[]; };\nint sends(void) { struct parcel p = { 1, { 2, 3 } }; return p.n; }\n"})
+
+(def ^:private cases
+  "[PLACE ROAD UNIT SILENT]: the place, the road that comes there, the unit, a fixture of test/core/kernel or one of `units`, and its row's first word with the
+  catch silent, as it was. Not planted, no unit of these roads comes there: build's undefined-size, os-object, os-place, os-pointer; check's auto-complit; cfacts' size-of,
+  align-of and cfacts.alloc's size-of; native.obj's image, inner-image, constant-of; c2r's demo-panic."
+  [["arbace.kernel.c2r/under-asked" :c2r "object-float-names" "ok"]
+   ["arbace.kernel.c2r/lent-locals" :c2r "object-float-names" "ok"]
+   ["arbace.kernel.c2r/under-types" :c2r "object-align-lowered" "ok"]
+   ["arbace.kernel.c2r/agreed" :c2r "object-static-folded" "threw"] ; (the constant isn't held beside the checker's: the unit is refused)
+   ["arbace.c.check/flex-init" :native "parcel" "ok"]
+   ["arbace.c.build/dead-forms" :native "ending" "ok"]
+   ["arbace.kernel.native/op1" :native "ending" "refused"]
+   ["arbace.c.build/room-align" :native "stock" "ok"]
+   ["arbace.c.build/obj-size" :native "stock" "ok"]
+   ["arbace.c.build/constant-kind" :native "stock" "ok"]
+   ["arbace.c.check/asm-operand" :native "stock" "ok"]
+   ["arbace.c.check/builtins" :native "stock" "ok"]
+   ["arbace.kernel.c2r/in-packed" :c2r "object-align-lowered" "ok"]
+   ["arbace.kernel.native.obj/small" :native "stock" "ok"]
+   ["arbace.kernel.native.obj/ready" :native "stock" "ok"]
+   ["arbace.kernel.native.obj/slots-in" :native "stock" "ok"]])
+
+(defn- switch! [place] (alter-var-root #'refusal/planted (constantly place)) (alter-var-root #'refusal/watched? (constantly (some? place))) (.clear ^java.util.Map @#'refusal/said))
+(defmacro ^:private with-root "The body with the var V's root the value X." [v x & body] `(let [old# (deref ~v)] (alter-var-root ~v (constantly ~x)) (try ~@body (finally (alter-var-root ~v (constantly old#))))))
+
+(defn- row
+  "[STATUS REASON ERR]: the unit's row, or what it threw, and what stderr had."
+  [root h out road unit]
+  (let [own (get units unit) f (if own (str out "/" unit ".c") (str root "/test/core/kernel/" unit ".c")) _ (when own (spit f own))
+        flags (if own "" (or (second (re-find #"(?m)^/\* c2r-flags: (.*) \*/$" (slurp f))) ""))
+        opts (vec (remove str/blank? (str/split (str "-std=gnu11 -funsigned-char -ffreestanding " flags) #" "))) err (java.io.StringWriter.)
+        r (binding [*err* err]
+            (try (case road
+                   :c2r (binding [*out* (java.io.StringWriter.)] (c2r/object-unit h root (str out) unit f opts nil nil nil))
+                   :native (binding [p/*defs* (p/read-defs root) obj/*opts* (obj/with-options obj/*opts* ["--regs" "body" "--place-small" "--known-calls"]) tgt/*target* (tgt/named :x86-64)]
+                             (binding [obj/*side* (#'obj/side-of)] (#'obj/build-unit h out unit f opts))))
+                 (catch Throwable e ["threw" (str (.getMessage e))])))]
+    [(first r) (str (last r)) (str err)]))
+
+(defn- word [s] (subs (str s) 0 (min 160 (count (str s)))))
+
+(defn -main [root out]
+  (.mkdirs (java.io.File. ^String out))
+  (let [h (host/load-host (str root "/test/c/host")) bad (atom 0) n (atom 0)
+        say (fn [ok? what why] (swap! n inc) (when-not ok? (swap! bad inc)) (println (str "   " (if ok? "ok  " "FAIL") " " what ": " (word (str/replace (str why) #"\s+" " ")))) (flush))]
+    (doseq [[place road unit silent] cases]
+      (switch! place)
+      (let [[st why err] (row root h out road unit)]
+        (say (and (not= "ok" st) (str/includes? err (str "planted at " place)) (str/includes? why refusal/fault-word) (or (= road :native) (str/includes? why (str place ":"))))
+             (str place ", a fault planted") (str st ", " why)))
+      ;; (the control: anything is taken for the refusal, as before; a template's null pointer for a value of another class)
+      (switch! place)
+      (let [[st why err] (with-root #'refusal/swallowed (fn [& _] nil) (with-root #'n/class-met (constantly ["v" :f :i]) (row root h out road unit)))]
+        (say (and (= silent st) (str/includes? err (str "planted at " place)) (not (str/includes? why refusal/fault-word))) (str place ", control: the catch silent again") (str st ", nothing said of it: " why))))
+    (switch! nil)
+    ;; without a fault, and what each unit's own answer is
+    (doseq [[road unit want words] [[:c2r "object-float-names" "ok" ""] [:c2r "object-align-lowered" "ok" ""] [:c2r "object-static-folded" "ok" ""] [:native "ending" "ok" ""]
+                                    [:native "parcel" "refused" "non-static initialization of a flexible array member"]]]
+      (let [[st why] (row root h out road unit)] (say (and (= want st) (str/includes? why words)) (str unit ", nothing planted") (str st (when (not= "" words) (str ", " why))))))
+    ;; a constant that c2r can't make: the unit refused by name, not the static left in C
+    (let [[st why] (with-root #'c2r/static-op (let [f @#'c2r/static-op] (fn [op args] (if (#'c2r/folded op) (throw (ex-info "no rule for it" {:c2r/machine :type})) (f op args)))) (row root h out :c2r "object-static-folded"))]
+      (say (and (= "threw" st) (str/includes? why "which c2r can't make to hold beside it: no rule for it")) "a static's constant that c2r can't make" (str "refused: " why)))
+    ;; the words and the keys
+    (let [through (fn [ks e] (try (refusal/swallowed "here/place" 7 ks e) (catch Throwable x x)))
+          cases [["a refusal by a key that is named" (nil? (through [:a/no] (ex-info "no" {:a/no 1})))]
+                 ["a refusal by another key goes up with the place and its own keys" (let [x (through [:a/no] (ex-info "b" {:b/no 2}))] (and (= {:b/no 2} (ex-data x)) (= "b (at here/place:7)" (ex-message x))))]
+                 ["an internal fault, with {}" (let [x (through [:a/no] (ex-info "lost" {}))] (and (= {:arbace/fault "here/place"} (ex-data x)) (str/starts-with? (ex-message x) "a fault of ours: here/place:7: ")))]
+                 ["a fault already told isn't told twice" (let [x (through [:a/no] (NullPointerException.)) y (through [:a/no] x)] (identical? x y))]
+                 ["a reason of a refusal" (= "no" (refusal/reason (ex-info "no" {:a/no 1}) [:a/no]))]
+                 ["a reason of a fault" (= "a fault of ours: java.lang.ClassCastException: x" (refusal/reason (ClassCastException. "x") [:a/no]))]
+                 ;; an operation of two integers, one of whose values lies in a register of floats
+                 ["a value of another class, by the value" (let [op (list 'num.bin '[r] nil '[a b])]
+                                                             (with-root #'n/op-sig (constantly [[:i :i] :i])
+                                                               (and (nil? (#'n/class-met op)) (binding [n/*fregs* {'b 3}] (= '[b :f :i] (#'n/class-met op))) (binding [n/*fregs* {'r 3}] (= '[r :f :i] (#'n/class-met op))))))]]]
+      (doseq [[what ok?] cases] (say ok? what (if ok? "as it should be" "not so"))))
+    (println (str "silent-cases: " @n " cases, " @bad " failed")) (flush) (shutdown-agents) (System/exit (if (zero? (long @bad)) 0 1))))

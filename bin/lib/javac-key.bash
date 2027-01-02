@@ -31,29 +31,32 @@
 # the crops' paths, one list for every key (bin/lib/version.bash's arbace_crop_paths, PYS30 (a))
 [ -n "${arbace_crop_paths+x}" ] || . "$(dirname "${BASH_SOURCE[0]}")/version.bash"
 
+# (a find or a sha256sum that fails is no key, as version.bash's: nothing printed, status 1)
 arbace_javac_key() {
-  (cd "$1" && {
+  (set -o pipefail; cd "$1" && k=$({ {
     find arbace go overlay jdk x509roots bin/lib tamago/goroot tools/godump -type f ! -path jdk/provenance.edn ! -path jdk/javac/provenance.edn \
          ! -path 'bin/lib/repr-java/*' ! -path 'bin/lib/repr-go/*' ! -path 'bin/lib/repr-clojure/*' \
          ! -path 'bin/lib/repr-haskell/*' ! -path 'bin/lib/repr-rust/*' ! -path bin/lib/frozen.bash ! -path bin/lib/java26.bash ! -path bin/lib/jdk26u.bash ! -path bin/lib/arbace2026.bash \
-         ! -path bin/lib/gate-run.bash "${arbace_not_crops[@]}" | LC_ALL=C sort
-    printf '%s\n' seed/arbace-seed-go.tar.xz.sha256 seed/goroot.sha256 bin/arbace-go bin/j2g bin/repr-go bin/build-go bin/jrt bin/seed bin/goi bin/javac-vendor
-  } | xargs -d '\n' sha256sum
-    cat "${ARBACE_GOROOT:-/root/tamago-go}/VERSION") | sha256sum | cut -c1-64
+         ! -path bin/lib/gate-run.bash "${arbace_not_crops[@]}" | LC_ALL=C sort \
+    && printf '%s\n' seed/arbace-seed-go.tar.xz.sha256 seed/goroot.sha256 bin/arbace-go bin/j2g bin/repr-go bin/build-go bin/jrt bin/seed bin/goi bin/javac-vendor
+  } | xargs -d '\n' sha256sum \
+    && cat "${ARBACE_GOROOT:-/root/tamago-go}/VERSION"; } | sha256sum | cut -c1-64) && echo "$k" \
+     || { echo "arbace_javac_key: what it hashes could not be read (named above): no key" >&2; exit 1; })
 }
 
 # arbace_javac_rest_key ROOT: arbace_javac_key's files less those that reach the tool only as the
 # program j2g makes (arbace/, go/, jdk/, overlay/jdk/; doc/GATE-SURVEY.md, GT5): with the tool's units
 # (DIR/units.tsv, bin/javac-vendor tool) bin/gate's program host :javac-prog
 arbace_javac_rest_key() {
-  (cd "$1" && {
+  (set -o pipefail; cd "$1" && k=$({ {
     find overlay x509roots bin/lib -type f ! -path 'overlay/jdk/*' \
          ! -path 'bin/lib/repr-java/*' ! -path 'bin/lib/repr-go/*' ! -path 'bin/lib/repr-clojure/*' \
          ! -path 'bin/lib/repr-haskell/*' ! -path 'bin/lib/repr-rust/*' ! -path bin/lib/frozen.bash ! -path bin/lib/java26.bash ! -path bin/lib/jdk26u.bash ! -path bin/lib/arbace2026.bash \
-         ! -path bin/lib/gate-run.bash "${arbace_not_crops[@]}" | LC_ALL=C sort
-    printf '%s\n' seed/arbace-seed-go.tar.xz.sha256 seed/goroot.sha256 bin/arbace-go bin/j2g bin/repr-go bin/build-go bin/jrt bin/seed bin/goi bin/javac-vendor
-  } | xargs -d '\n' sha256sum
-    cat "${ARBACE_GOROOT:-/root/tamago-go}/VERSION") | sha256sum | cut -c1-64
+         ! -path bin/lib/gate-run.bash "${arbace_not_crops[@]}" | LC_ALL=C sort \
+    && printf '%s\n' seed/arbace-seed-go.tar.xz.sha256 seed/goroot.sha256 bin/arbace-go bin/j2g bin/repr-go bin/build-go bin/jrt bin/seed bin/goi bin/javac-vendor
+  } | xargs -d '\n' sha256sum \
+    && cat "${ARBACE_GOROOT:-/root/tamago-go}/VERSION"; } | sha256sum | cut -c1-64) && echo "$k" \
+     || { echo "arbace_javac_rest_key: what it hashes could not be read (named above): no key" >&2; exit 1; })
 }
 
 arbace_javac_fresh() {
@@ -63,7 +66,7 @@ arbace_javac_fresh() {
   if [ -n "${GATE_JAVAC_KEY:-}" ] && [ "${GATE_JAVAC_KEY_ROOT:-}" = "$(cd "$root" && pwd -P)" ]; then
     want=$GATE_JAVAC_KEY
   else
-    want=$(arbace_javac_key "$root")
+    want=$(arbace_javac_key "$root") || { echo "$who: no key of the checkout's: $e not judged, not used" >&2; return 1; }
   fi
   if [ -z "$k" ] || [ "$k" != "$want" ]; then
     if [ "${REPR_JAVA_STALE_OK:-}" = 1 ]; then

@@ -44,7 +44,7 @@ if grep -q 'cover_overlay "$root" "" "$work/cover-overlay.json"' "$here/bin/lib/
 # (2) the hook in a toy
 tg=${ARBACE_GOROOT:-/root/tamago-go}
 if [ ! -x "$tg/bin/go" ]; then
-  echo "skip the hook's toy: no $tg/bin/go here"
+  echo "not judged: cover-hook: no $tg/bin/go here"
 else
 mkdir -p "$t/toy"
 printf 'module toy\n\ngo 1.27\n' > "$t/toy/go.mod"

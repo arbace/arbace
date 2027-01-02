@@ -1,10 +1,10 @@
 # Agenda
 
-Where the work stands (2027-01-01, after the publication of the kernel demo). This file is rewritten as things change. The history is in
+Where the work stands (2027-01-02, after the landing of the faster C programs). This file is rewritten as things change. The history is in
 [JOURNAL.md](JOURNAL.md), which started over at the tag `arbace-reaps-18-crops-v1`, in the journals at the tags, and in arbace-2026
 (the end of this file).
 
-## Now: the kernel demo is public; commands and our own kernel
+## Now: the Lisp machine, good enough for a first impression
 
 The core plan (doc/core/PLAN.md) is built: its engineering ended on 2026-12-25, the first block of its proofs on 12-28. The tag `arbace-core-plan-v1`
 stands on 3c9a9ea710 (the user, 2026-12-29); of the 106 steps of its essential clean run 105 passed, and the tag's text names the one that failed,
@@ -12,18 +12,31 @@ j2g-edge. The seed is new since 12-29 (13f38bee). What a program can still meet 
 measured at in [core/BOUNDS.md](core/BOUNDS.md).
 
 The user's goal of 2026-12-29, **complete kernel-demo, the Linux kernel in Rust, then spawn the Lisp machine as a repository of its own**, is reached: `github.com/arbace/lisp-machine` is public since 12-31,
-`github.com/arbace/kernel-demo` complete since 2027-01-01. The ready-built program for x86-64 is the release `build-aa89b045`.
+`github.com/arbace/kernel-demo` complete since 2027-01-01. The ready-built program for x86-64 is the release `build-3895645e`, of the landing of 2027-01-02; the one before it, `build-aa89b045`, has the faults of C that the landing's entry in the journal lists.
 
-Until the evening of 2027-01-02 (the user, 2026-12-31): by day the Lisp machine's own commands in forms, by night our own kernel towards Alpine's configuration.
+**The goal since 2027-01-01 (the user):** somebody who has never seen the Lisp machine gets a good first impression of it, on a Linux computer with KVM. It is reached when all of this holds and one command, `bin/first-impression` in the Lisp machine's repository, checks it and passes:
 
-1. **The next build** (joined, being built): the lost calls and literal reads of C to Rust, arm64's thread-local objects, vectors by value and stack unwinding, shared libraries, c2r's quicker walk over large units, c2j's check of `recur` in variadic methods,
-   test files written afresh, a generator of small C functions beside gcc, a lower disk floor for steps that write little, stricter admission by memory. One question of it is the user's before it goes to main: the faster code for ordinary C programs, on by default.
-2. **The commands of the Lisp machine:** ninety names written and judged beside Alpine's; the machine's next version has them on its disk.
-3. **Our own kernel:** the kernel's tools compiled once more with the next build, a census of how many of Alpine's units our own compiler takes and how large and fast its code is beside gcc's, and the smallest kernel made again.
-4. **The print-back:** every C unit of the arm64 kernel and its modules read into forms and printed back as C, judged by gcc's object, on an arm64 host: 4,107 of 5,732 tried by 04:00 UTC on 2027-01-01, 4,094 of them right, 9 out of memory, 3 refused with the place named, 1 with its kept text only.
-5. **The next print of the kernel in Rust:** what happens where C reaches outside an array inside its structure (to be decided), the run-time checks that 13 files make fewer than gcc's, and the comparison function by function as a tool of this repository without the kernel's text.
+- one command leads from a download to the prompt within five minutes;
+- it is one machine: our own kernel, Arbace as its first program, and Claude Code running in it;
+- at least 200 of busybox's 309 commands are in our own forms, and at least 99 % of their compared cases are as Alpine's or listed as meant otherwise;
+- at least 90 % of the code is forms;
+- the prompt is there within 10 seconds and answers a short line within 0.1 seconds;
+- half of the everyday commands take at most twice Alpine's time, and none more than five times;
+- our kernel takes at most 1.5 times the time of gcc's, for the start of a program too.
 
-## The Lisp machine, the next goal
+Not part of it: Alpine's whole kernel configuration, compiling the kernel within an hour, a public version for the Mac. The download is a public release with GPL parts and their sources beside it; the user has allowed it for the day when that command passes.
+
+Where it stands on 2 January, 09:34 UTC: 306 of the 309 commands are written in our forms (13 of them only show and don't set yet) and compared with Alpine's; 90 % of the code is forms; the download is built and was tried from a stranger's side; the one machine's kernel, 1,698 files all made by Arbace, boots, holds its sessions
+and half an hour under load. It starts a program in 1.46 to 1.51 times the time of gcc's, which is on the bound, so a second one is made with the next compiler: functions called from few places laid in, and a proof of each step of the last pass that leaves fewer of them out.
+
+1. **The next build** (next-build-0104, closed on 2 January): four wrong answers of C++, arrays of a run-time size in loops, a weak constant's members, more indexes proven in range by a loop's bound, and the joined work on the kernel's objects.
+2. **The seed after it:** Arbace built within 16 GB of memory (the user, 2027-01-01): giant packages split, no debugger's data, and as much compiled at once as the free memory holds. Its whole proof under that cap comes first; publishing it is asked.
+3. **Our own kernel:** the second kernel of the one machine (above); then the commands of Alpine that still only show; later Alpine's whole configuration.
+4. **The print-back:** every C unit of the arm64 kernel and its modules read into forms and printed back as C, judged by gcc's object, on an arm64 host: 4,283 of 5,732 tried by 08:26 UTC on 2027-01-01, 4,253 of them the same to the byte.
+5. **The next print of the kernel in Rust:** with `__builtin_constant_p` answered by a proven range and an index past an array that follows the layout (both the user, 2027-01-01), the run-time checks that 13 files make fewer than gcc's, and the comparison function by function as a tool of this repository without the kernel's text. A step of the oracle tier that asks C to Rust small generated functions when it changed (the user, 2027-01-01).
+6. **Owed by this landing:** the fixpoint, without which no seed comes from this build, and the whole runs that its entry in the journal lists under "Not run at this commit".
+
+## The Lisp machine, beyond that goal
 
 **What it is for (the user, 2026-12-29):** an environment for Arbace and a homogeneous software stack from the ground up. What Alpine Linux does, its
 functions, its services and how it is to use, is reproduced faithfully and represented in Arbace's Lisp. The kernel is built by Arbace's own tools; the
@@ -94,7 +107,7 @@ user's side comes in steps, the originals in Arbace's forms first, then our own,
 
 These are the user's rules that still govern the work, beyond what CLAUDE.md states.
 
-- **Priorities**: the kernel demo's completion, then the Lisp machine (the user, 2026-12-29). The nine modules and java.base's completion
+- **Priorities**: the Lisp machine's first impression (the user, 2027-01-01; the goal above). The nine modules and java.base's completion
   fill spare capacity. The Ghidra demo as capacity allows.
 - **Gates.** No `bin/gate` without the user's word, but for the milestone gates the user decided. A consolidation gate never holds
   main: pass or fail, main fast-forwards and the faults are fixed in the next cycle. Day merges go to an integration branch first,
@@ -116,7 +129,7 @@ These are the user's rules that still govern the work, beyond what CLAUDE.md sta
 - **No redundant or unnecessary tests** (the user, many times): before a run, ask what it proves that a planned run does not;
   owed checks run once at the merged head.
 - **Runs by hand** go through a cgroup with a memory and a process limit (since 2026-12-14, after a sample started itself without end).
-- **Disk:** at least 40 GB free before a night; clean the disk when needed; never trim Go's cache while a build runs; before
+- **Disk:** at least 40 GB free before a night; a gate's step that wrote at most 1 GiB starts at 8 GiB free, every other at 25 and its own need (the user, 2026-12-31); clean the disk when needed; never trim Go's cache while a build runs; before
   removing a worktree, grep the run scripts and caches for its absolute paths.
 - **Heavy lock:** 6 slots on this host (the user, 2026-12-23), each job capped by cgroup at 125% of its declaration.
 - **Branches:** work branches go to `mac`; GitHub's origin holds main. A branch is merged as soon as its reading closes, and its worktree

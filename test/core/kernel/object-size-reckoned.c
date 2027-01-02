@@ -26,4 +26,5 @@ void stranger(void *rope) { ring(rope, 1); }
 void stranger_told(void *rope) { ring_told(rope, YARDS(rope), 2); }
 void *peal(size bells, size yards) { void *rope = hang(spliced(bells, yards)); if (rope) ring(rope, 3); return rope; }
 void *peal_told(size bells, size yards) { void *rope = hang(spliced(bells, yards)); if (rope) ring_told(rope, YARDS(rope), 4); return rope; }
-void borrowed(size yards) { ring(hang(yards), 5); }
+/* (a step back from what a call gives, which c2r says nothing of) */
+void borrowed(size yards, int back) { ring((char *)hang(yards) - back, 5); }

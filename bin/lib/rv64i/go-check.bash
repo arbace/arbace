@@ -205,6 +205,7 @@ go_tool() {
     echo "rv64i go-check: $n/$id: as wanted (status $(cat "$g/$csi/.out/$id.status"); $x)"; row "tools/$n/$id" pass
   done < "$d/runs"
   echo "control g8-t: $n: fails as it must (the pinned tool digests with one changed differ from the builds)"
+  [ $nrun != 0 ] || { echo "FAIL: rv64i go-check: $n: no run in its runs: nothing is judged"; return 1; }
   echo "rv64i go-check: $n: $nrun runs, $tot instructions on rv64i, $((SECONDS - t0)) s"
   return $bad
 }
@@ -252,6 +253,7 @@ for n in "${names[@]}"; do
   else echo "FAIL: rv64i go-check: no $td/$n/main.go or tool"; bad=1; fi
 done
 echo "rv64i go-check: $n_ok of ${#names[@]} Go programs${tools:+ (the tools)}"
+[ ${#names[@]} != 0 ] || { echo "FAIL: rv64i go-check: no program${tools:+ (tool)} in $td: nothing is judged"; bad=1; }
 # the negative controls (test/asm/controls-rv64i-go-tools.txt, and rv7-emu's controls-rv64i-go.txt: ID SUBJECT REFERENCE [INJECT]):
 # SUBJECT's run judged by REFERENCE's want must fail; one whose subject did not run here is not judged; with INJECT (linux:nodeliver,
 # RV64I_LINUX_INJECT: rv64i's injected fault) SUBJECT is run again under it on rv64i and that run is the one judged
@@ -326,5 +328,9 @@ if [ -n "$rres" ]; then
     echo "rv64i go-check: recorded test/asm/rv64i-go-results-riscv64.edn ($(wc -l < "$gw/rows.txt" | tr -d ' ') rows of this run)"
   fi
 fi
+# what this host or --native-only leaves is said for the gate to show (2027-01-01)
+unjudged=; [ -n "$native" ] || unjudged=native-side
+if [ -n "$nonly" ]; then for n in "${names[@]}"; do if [ -f "$td/$n/riscv64-only" ]; then unjudged+="${unjudged:+ }riscv64-code"; break; fi; done; fi
+if [ -n "$unjudged" ]; then . "$root/bin/lib/not-judged.bash" && not_judged rv64i-go-check "native-side riscv64-code" "$unjudged" || bad=1; fi
 [ $bad = 0 ] || { echo "FAIL: rv64i go-check"; exit 1; }
 echo "rv64i go-check: ok"

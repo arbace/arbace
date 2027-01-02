@@ -13,7 +13,8 @@
 /* c2r-mutant: under-bytes */
 /* c2r-mutant: under-plain */
 /* c2r-text: (*(c2r_a1 as *mut c2r_rt::Unaligned<i32>)).0 = c2r_o3 */
-/* c2r-text: (*(&raw mut (*p).a[i as usize] as *mut c2r_rt::Unaligned<u8>)).0 = ( */
+/* c2r-text: ) as *mut c2r_rt::Unaligned<u8> */
+/* c2r-text: (*(&raw mut (*at_pier.0).a[(i & 63) as usize] as *mut c2r_rt::Unaligned<u8>)).0 = ( */
 /* c2r-mutant: under-type */
 /* c2r-mutant: under-bound */
 /* c2r-mutant: under-member */

@@ -37,17 +37,20 @@ key=$(sed -n 's/.*:gate "\([^"]*\)".*/\1/p' "$d/hosts.edn")
 kept=; [ -n "$key" ] && [ -x "$(arbace_gate_exes "$root")/${key:0:20}/amd64/arbace" ] && kept=1
 [ -n "$kept" ] || echo "the executables' key moved (${key:0:12}: no build kept): the big gate is due BEFORE this landing, not after"
 
-# each step's latest pass: its seconds, and whether an input changed (a changed path its key holds or held, a host that moved)
-facts=$(cut -f1,2 "$d/plan.tsv" | while IFS=$'\t' read -r n dec; do
+# each step's latest pass: its seconds, and whether an input changed (a changed path its key holds or held, a host that moved).
+# A step whose inputs cannot be read is no "unchanged": no choice is made (gate-asked-0102: it left the list unsaid)
+unread() { echo "landing-check: $1's inputs cannot be read ($d/plan/$1.inputs): no choice made" >&2; exit 2; }
+facts=$(set -o pipefail; cut -f1,2 "$d/plan.tsv" | while IFS=$'\t' read -r n dec; do
   case $dec in run|after|night) ;; *) continue ;; esac
   p=$(ls -t "$store/$n"/*.edn 2>&1 | head -1); [ -f "$p" ] || p=
   secs=-; [ -z "$p" ] || secs=$(sed -n 's/.*:secs \([0-9]*\).*/\1/p' "$p")
+  [ -s "$d/plan/$n.inputs" ] || unread "$n"
   was=${p%.edn}.inputs; [ -f "$was" ] || was=
   hit=$(awk -v now="$d/plan/$n.inputs" 'FILENAME == ARGV[1] { c[$0]; next }
       /^(file|pin) / { x = $0; sub(/^[a-z]+ [^ ]+ /, "", x); if (x in c) { print 1; exit } }
-      /^host / { if (FILENAME == now) h[$0]; else if (!($0 in h)) { print 1; exit } }' "$changed" "$d/plan/$n.inputs" ${was:+"$was"})
+      /^host / { if (FILENAME == now) h[$0]; else if (!($0 in h)) { print 1; exit } }' "$changed" "$d/plan/$n.inputs" ${was:+"$was"}) || unread "$n"
   echo "$n ${secs:--} ${hit:-0}"
-done)
+done) || exit 2
 choice=$(awk -F'\t' -v kept="$kept" '
   NR == FNR { split($0, f, " "); secs[f[1]] = f[2]; hit[f[1]] = f[3]; next }
   { order[++k] = $1; dec[$1] = $2; needs[$1] = $6; kind[$1] = $17 }
@@ -63,7 +66,7 @@ choice=$(awk -F'\t' -v kept="$kept" '
   END { for (i = 1; i <= k; i++) { n = order[i]
     if (!hit[n]) continue
     if (dec[n] == "night") w = "its crop unchanged"; else w = no(n)
-    print (w == "" ? "run" : "left") "\t" n "\t" (w == "" ? secs[n] " s" : w) } }' <(echo "$facts") "$d/plan.tsv")
+    print (w == "" ? "run" : "left") "\t" n "\t" (w == "" ? secs[n] " s" : w) } }' <(echo "$facts") "$d/plan.tsv") || { echo "landing-check: the choice failed" >&2; exit 2; }
 awk -F'\t' '$1 == "left" { if (!($3 in l)) o[++k] = $3; l[$3] = l[$3] " " $2 }
   $1 == "run" { printf "   run    %-28s %s\n", $2, $3; n++; s += $3 }
   END { for (i = 1; i <= k; i++) print "   left   " o[i] ":" l[o[i]]

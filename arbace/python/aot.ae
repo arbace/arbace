@@ -1120,8 +1120,8 @@
   holds them, are crossed the same way, the first two whose pyi run is CPython's (queue 235); the second of a pair the first
   passing program after the first whose reference differs. {:result
   :failed-as-it-must|:passed|:left :pair [A B]}: :passed when a crossing passes (the judge took one program's run for
-  another's), :left when fewer than two programs pass in the selection (--only, --only-list: nothing to cross; printed, not
-  a failure)"
+  another's), :left when fewer than two programs pass in the selection (--only, --only-list: nothing to cross), with :of the
+  number of different references its programs have: a failure from two on (2027-01-01: programs that all died left it, and passed)"
   [runs refs]
   (let [rows (for [[id kind _ & more] runs
                    :when (= kind "ran")
@@ -1138,7 +1138,8 @@
         okp (pair (for [[id _ _ pyi ref] rows :when (and pyi (equal-ref? pyi ref))] [id pyi ref]))
         crossed? (fn [[[_ ao ar] [_ bo br]]] (or (equal-ref? ao br) (equal-ref? bo ar)))
         [[a] [b]] ok]
-    (cond (nil? b) {:result :left :pair (if a [a] [])}
+    (cond (nil? b) {:result :left :pair (if a [a] []) :of (count (distinct (for [r (distinct (map first runs)) :let [ref (get refs r)] :when (and ref (not (:excluded ref)))]
+                                                                            (ref-of ref))))}
           (or (crossed? ok) (and (second okp) (crossed? okp))) {:result :passed :pair [a b]}
           :else {:result :failed-as-it-must :pair [a b]})))
 
@@ -1173,10 +1174,12 @@
           (nil? ref) (assoc base :result :failed :class :no-reference)
           (:excluded ref) (assoc base :result :classed :class :reference-excluded :reason (:excluded ref))
           (and (equal-ref? aot ref) as-loop) (cond-> (assoc base :result :pass :verdict (if (:golden ref) :golden :ref)) (not as-pyi) (assoc :pyi-differs true :pyi-outcome pyi))
-          (and as-loop as-pyi) (assoc base :result :classed :class :as-pyi
+          ;; (the rule needs pyi's run: without it, --no-pyi, the loop is the same executable, and a runtime that dies passed as its own class)
+          (and pyi as-loop as-pyi) (assoc base :result :classed :class :as-pyi
                                       :reason (if (seq (:stderr-last aot)) (:stderr-last aot)
                                                   (str "stdout not " (if (:golden ref) "the golden text's" "CPython's") " (status " (name-or (:status aot)) ")")))
-          :else (let [why (str (when-not as-loop (str "the loop: " (pr-str loop) " ")) (when-not as-pyi (str "pyi: " (pr-str pyi))))
+          :else (let [why (str (when (and as-loop as-pyi) (str "not its reference's, pyi not run: " (pr-str aot)))
+                               (when-not as-loop (str "the loop: " (pr-str loop) " ")) (when-not as-pyi (str "pyi: " (pr-str pyi))))
                       c (class-of classes id why)]
                   (assoc base :result (if c :classed :failed) :class (or (:id c) :differs) :reason why
                          :compiled aot)))))))
@@ -1214,9 +1217,11 @@
     (let [[a b] (:pair ctl)]
       (case (:result ctl)
         :passed (println (str "  control passed: the negative control FAILS: " a " and " b " (compiled or on the loop) pass against each other's references"))
-        :left (println (str "  the negative control: left (fewer than two programs pass in this selection" (when a (str ": " a)) ")"))
+        :left (println (if (> (:of ctl) 1)
+                         (str "  the negative control: FAILS: not judged, fewer than two of this run's programs pass" (when a (str ": " a)))
+                         (str "  the negative control: left (this run has no two programs to judge against each other" (when a (str ": " a)) ")")))
         (println (str "  the negative control: " a "'s and " b "'s runs (compiled and on the loop) judged against each other's references do not pass, as they must"))))
-    (if (or (= :passed (:result ctl)) (pos? (get by :failed 0))) 1 0)))
+    (if (or (= :passed (:result ctl)) (and (= :left (:result ctl)) (> (:of ctl) 1)) (pos? (get by :failed 0))) 1 0)))
 
 (defn -main [& [cmd & args]]
   (let [rc (case cmd

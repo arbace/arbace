@@ -38,7 +38,7 @@ reduce() {  # reduce NAME TRACE: the OP<TAB>PATH lines of TRACE by reducer NAME
 }
 # skipped only without TamaGo's go; a build that fails where go exists is a failure (review 081, N4), and (3) still runs
 # (-buildvcs=false: go build's VCS stamp runs git status, which reads every file of the checkout, outside the step's inputs)
-if [ ! -x "$tg/bin/go" ]; then echo "skip gateaudit: no $tg/bin/go here; audit.awk is tested"
+if [ ! -x "$tg/bin/go" ]; then echo "not judged: audit-trace-gateaudit: no $tg/bin/go here; audit.awk is tested"
 elif (cd "$root/tools/gateaudit" && env -u GOOS -u GOARCH GOROOT="$tg" GOFLAGS= GOTOOLCHAIN=local CGO_ENABLED=0 \
      "$tg/bin/go" build -trimpath -buildvcs=false -o "$w/gateaudit" .) > "$w/build.log" 2>&1; then reducers+=(gateaudit)
 else ck "gateaudit builds" "$(tail -1 "$w/build.log")"; fi
@@ -133,10 +133,22 @@ for r in "${reducers[@]}"; do
   else ck "$r: early thread line" "got '$(cat "$w/early.out")', expected 'X /work/sub/nx'"; fi
 done
 
+# (2b) a list cut by a full disk, or a trace whose line is too long to read: NAME.reduce.stalled, which fails the gate, and status 1
+# (gate-asked-0102: the status alone told, which the runner does not ask, and a cut list could be judged ok)
+if [[ " ${reducers[*]} " = *" gateaudit "* ]]; then
+  cp "$w/plain.trace" "$w/full.fifo"; cp "$w/plain.trace" "$w/whole.fifo"; { head -c 70000000 /dev/zero | tr '\0' x; echo; } > "$w/long.fifo"
+  "$w/gateaudit" -root /work "$w/full.fifo" > /dev/full 2> "$w/full.err"; a=$?
+  "$w/gateaudit" -root /work "$w/long.fifo" > "$w/long.out" 2> "$w/long.err"; b=$?
+  "$w/gateaudit" -root /work "$w/whole.fifo" > "$w/whole.out" 2> "$w/whole.err"; c=$?
+  if [ "$a$b$c" = 110 ] && [ -f "$w/full.reduce.stalled" ] && [ -f "$w/long.reduce.stalled" ] && [ ! -e "$w/whole.reduce.stalled" ]; then
+    ck "gateaudit: a cut list or trace leaves NAME.reduce.stalled, a whole one none" ok
+  else ck "gateaudit: a cut list" "status $a $b $c, $(ls "$w" | grep stalled | tr '\n' ' ')"; fi
+fi
+
 # (3) the system time of a thread that never opens or clones, under the audit's strace line; skipped under a tracer
 # (gate-reads-test's strace, bin/gate --audit's): a traced process cannot run strace
 tracer=$(sed -n 's/^TracerPid:[[:space:]]*//p' /proc/self/status)
-if [ "${tracer:-0}" != 0 ]; then echo "skip (3): already traced by pid $tracer"
+if [ "${tracer:-0}" != 0 ]; then echo "not judged: audit-trace-strace: already traced by pid $tracer"
 elif command -v strace > "$w/which" 2>&1 && command -v gcc > "$w/which" 2>&1; then
   cat > "$w/thr.c" <<'C'
 #include <pthread.h>
@@ -153,6 +165,6 @@ C
     a=$(t "$base"); b=$(t "$src")
     echo "     thread of 100k sched_yield: $a ms without rt_sigprocmask, $b ms with"
     [ "$b" -lt "$a" ] && [ "$b" -lt 1000 ] && ck "a new thread is not traced on every syscall" ok || ck "a new thread is not traced on every syscall" "$a ms vs $b ms"
-  else echo "skip (3): gcc failed"; fi
-else echo "skip (3): no strace or gcc"; fi
+  else echo "not judged: audit-trace-strace: gcc failed"; fi
+else echo "not judged: audit-trace-strace: no strace or gcc"; fi
 exit $fail

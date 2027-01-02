@@ -2,6 +2,8 @@
  * nobj-with: --hosted
  * nobj-regs: body
  * nobj-mutant: bits-double
+ * nobj-mutant: x87-wide-read
+ * nobj-no-line: movzwl.%ax, %eax
  * nobj-mutant-arm64: bits-double
  */
 #define SEVEN(name, type) \

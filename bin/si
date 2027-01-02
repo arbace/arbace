@@ -230,7 +230,9 @@ si_go() {
   (cd "$out/mod" && export GOROOT="$goroot" GOTOOLCHAIN=local GOFLAGS= GOWORK=off GO111MODULE=on GOPROXY=off CGO_ENABLED=0 \
      GOCACHE="${SI_GOCACHE:-$light_dir/gocache}" GOMAXPROCS=${GOMAXPROCS:-4} SI_TEST_ROOT="$root" SI_UCD_DIR="$si_ucd" &&
      case $what in
-       test) "$goroot/bin/go" test -p 2 "$@" ./scm/ ;;
+       # (go test of a package whose tests the print lost, or none of whose names -run takes, exits 0: its ok line is held, 2027-01-01)
+       test) "$goroot/bin/go" test -p 2 "$@" ./scm/ | tee "$out/go-test.log" &&
+               { awk '/^ok[ \t]/ && !/\[no tests to run\]/ { f = 1 } END { exit !f }' "$out/go-test.log" || { echo "FAIL: si unit: go test ran no test of ./scm" >&2; false; }; } ;;
        build) "$goroot/bin/go" build -p 2 -trimpath -o "$si_light" ./sidriver/ ;;
      esac)
 }
@@ -262,7 +264,10 @@ fma_check() {
     echo "fma-check: the control passed: fmacheck did not find pnDivMod's unconverted product" >&2; return 1; fi
   grep -q 'prim_number.go:.*d\*fy' "$d/control.log" || { echo "fma-check: the control failed otherwise ($d/control.log)" >&2; return 1; }
   echo "fma-check: the control (pnDivMod's product unconverted) found by fmacheck, as it must"
-  local n; n=$("$go/bin/go" tool objdump -s '^arbace/(scm|libm|gomath|gomath/cmplx)\.' "$si_light" | grep -ciE '\b(V?FN?M(ADD|SUB)[0-9A-Z]*)\b' || true)
+  . "$root/tools/fmacheck/fused.bash"
+  fused_lines "$go" '^arbace/(scm|libm|gomath|gomath/cmplx)\.' "$si_light" > "$d/fma.txt" \
+    || { echo "fma-check: $si_light's functions not looked at (go tool objdump)" >&2; return 1; }
+  local n; n=$(awk '{ n += $1 } END { print n + 0 }' "$d/fma.txt")
   [ "$n" = 0 ] || { echo "fma-check: $n fused multiply-add instructions in $si_light's scm, libm, gomath and gomath/cmplx functions" >&2; return 1; }
   echo "fma-check: no product of si's runtime (go/arbace/scm, go/arbace/libm, go/arbace/gomath, gomath/cmplx) fused (tools/fmacheck; 0 FMA instructions in its functions)"
   ) 9> "$light_dir/si.lock"

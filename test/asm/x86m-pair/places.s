@@ -27,18 +27,18 @@ user:
 	.size	user, .-user
 
 	.type	mend, @function
-mend:	push	%rbx				# each place is given its function
-	lea	__start_static_call_sites(%rip), %rbx
-1:	lea	__stop_static_call_sites(%rip), %rax
-	cmp	%rax, %rbx
-	jae	2f
-	movslq	(%rbx), %rdi
+mend:	push	%rbx				# each place is given the function, the last one first
+	lea	__stop_static_call_sites(%rip), %rbx
+	jmp	2f
+1:	movslq	(%rbx), %rdi
 	add	%rbx, %rdi
 	lea	user(%rip), %rsi
 	call	put
-	add	$8, %rbx
-	jmp	1b
-2:	xor	%edi, %edi			# and the trampoline
+2:	sub	$8, %rbx
+	lea	__start_static_call_sites(%rip), %rax
+	cmp	%rax, %rbx
+	jae	1b
+	xor	%edi, %edi			# and the trampoline, which is no place
 	lea	user(%rip), %rsi
 	call	put
 #c|	incq	count(%rip)
@@ -47,11 +47,14 @@ mend:	push	%rbx				# each place is given its function
 	.size	mend, .-mend
 
 	.type	put, @function
-put:	test	%rdi, %rdi			# the place
-	incq	count(%rip)
-	incq	count(%rip)
-	incq	count(%rip)
-#d|	incq	count(%rip)
+put:	test	%rdi, %rdi			# a place, or the trampoline: for either the number is raised three times
+	push	%rcx
+#abce|	mov	$3, %ecx
+#d|	mov	$4, %ecx
+1:	incq	count(%rip)
+	dec	%ecx
+	jne	1b
+	pop	%rcx
 	ret
 	.size	put, .-put
 	.type	more, @function

@@ -10,7 +10,8 @@
   -main: judge ROOT OUT PACKAGE...   a line a class and a line a body that is not equal, the census; exit 1 on a failed one or on
   one the recorded table (test/core/kernel/java-emit.edn) has not. JAVAEMIT_DUMP=PART writes both forms of the bodies whose name
   has PART; JAVAEMIT_TRACE=1 a failure's stack."
-  (:require [arbace.kernel.java :as j]
+  (:require [arbace.c.refusal :refer [refused-or]]
+            [arbace.kernel.java :as j]
             [arbace.kernel.javaemit :as je]
             [arbace.string :as str]
             [arbace.classes.types :as t]
@@ -581,12 +582,15 @@
               c/*serial-sites* (atom [])
               c/*node-memo* {:simple (java.util.IdentityHashMap.) :effects (java.util.IdentityHashMap.)}]
       (let [[params body] (f)
-            ;; and what its serializable lambdas' sites are made by, functions beside it (c/serial-lambda-val)
-            body (into (vec body) (mapcat #(drop 3 %)) @c/*serial-sites*)
-            body (if *mutate* (*mutate* body) body)]
-        (when *forms* (vreset! *forms* [params body]))
-        (when *dump* (doseq [x body] (swap! lines conj (pr-str x))) (swap! lines conj "--"))
-        (normal params body (into (constants) (map (fn [[s y]] [y s]) @(:lits ps))) as?)))))
+            ;; and what its serializable lambdas' sites are made by, functions beside it (c/serial-lambda-val), each judged as a function of its own, [:site STEPS]
+            ;; behind the body's: joined to the body they stood behind its return, where the normal form reads nothing (silent-judges-0102: three mutants of p738/Serial untold)
+            n (count body) all (into (vec body) (map #(list* 'fn [] (drop 3 %))) @c/*serial-sites*)
+            all (if *mutate* (*mutate* all) all) body (subvec all 0 n)
+            lits (into (constants) (map (fn [[s y]] [y s]) @(:lits ps)))]
+        (when *forms* (vreset! *forms* [params all]))
+        (when *dump* (doseq [x all] (swap! lines conj (pr-str x))) (swap! lines conj "--"))
+        (reduce (fn [r site] (let [x (normal [] (drop 2 site) lits as?)] (-> r (update :steps conj [:site (:steps x)]) (update :types into (:types x)))))
+                (normal params body lits as?) (subvec all n))))))
 
 (defn- j2g-body
   "j2g's forms of method mm of class n."
@@ -620,7 +624,7 @@
   (doseq [[kind f] mutations
           :let [made? (volatile! false)
                 y (binding [*mutate* (fn [b] (if-let [m (mutant f b)] (do (vreset! made? true) m) b))]
-                    (try (ours #{}) (catch Throwable _ {:steps ::broken})))]
+                    (refused-or mutants [:javaemit/refused] {:steps ::refused} (ours #{})))]
           :when @made?]
     (if (= (:steps x) (:steps y))
       (do (swap! census update-in [:mutants kind :missed] (fnil inc 0)) (swap! lines conj (str "missed " (subs (str kind) 1) " " name)))

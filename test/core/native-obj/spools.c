@@ -4,13 +4,13 @@
    nobj-mutant-arm64: peep-asked-shift
    nobj-mutant: peep-one-result
    nobj-no-line-arm64: and.*(63|0x3f)
-   nobj-bytes-arm64: strand 36 */
+   nobj-bytes-arm64: hank 24 */
 typedef unsigned long u64; typedef unsigned u32; typedef unsigned char u8; typedef unsigned short u16; typedef signed char s8;
 struct spool { u8 colour; s8 twist; u16 metres; int weight; u32 row; long all; };
 extern long wind(long, int, u32);
-/* LEN bits of the thread from AT on */
-int strand(u64 thread, int at, int len) { return (int) ((long) (thread << (64 - len - at)) >> (64 - len)); }
-u64 loose(u64 thread, int at, int len) { return thread << (64 - len - at) >> (64 - len); }
+/* a thread cut off by TOP bits at one end and by LOW at the other, and tied to what is held already */
+int hank(u64 thread, int top, int low, u32 held) { return (int) ((u32) ((long) (thread << top) >> (top + low)) + held); }
+u64 skein(u64 thread, int top, int low, u64 held) { return (thread << top >> (top + low)) + held; }
 u32 knots(u32 a, int n) { return a << (n & 31) | a >> (-n & 31); }
 void fill(struct spool *s, long a, int b) { s->colour = a + b; s->twist = (int) a * 3 - b; s->metres = (u16) ((a ^ b) + 5); s->weight = (int) a + b * 7; s->row = (u32) (a - b) + 9; s->all = (int) (a + b) + (long) (u32) (a * 3) + (s8) (a + 1) + (u8) (b - 2); }
 /* both ends of a thread, given back in two registers */

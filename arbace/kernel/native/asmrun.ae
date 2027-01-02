@@ -26,6 +26,7 @@
 
 (def ^:dynamic *fault* "A judge's planted fault, native-obj's --mutant." nil)
 (defn- fault? [m] (= m *fault*))
+(def ^:dynamic *size-of* "What the analysis of the unit's sizes says of a __builtin_object_size's form or a dynamic one's: a number, another answer or nil (build/size-answer); nil: nothing is known." nil)
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; what a function's parameters and locals hold at a statement
@@ -158,7 +159,7 @@
   would take twice as long with each."
   ([x res-of steady env] (const-of x res-of steady env (IdentityHashMap.)))
   ([x res-of steady env ^IdentityHashMap known]
-  (let [go (fn [y] (const-of y res-of steady env known)) typed (fn [v] (when v (operand/wrap-int v (:t (res-of x)))))
+  (let [go (fn [y] (const-of y res-of steady env known)) typed-as (fn [t v] (when v (operand/wrap-int v t))) typed (fn [v] (typed-as (:t (res-of x)) v))
         bool (fn [b] (if b 1 0)) x (chosen x res-of)]
     (cond
       (integer? x) x
@@ -170,6 +171,8 @@
       (and (integer? (:v (res-of x))) (not (and (coll? x) (some #{'__builtin_constant_p} (tree-seq coll? seq x))))) (:v (res-of x))
       (symbol? x) (let [s (steady x)] (cond (nil? s) nil (= :param s) (typed (:v (get env (:id (:entry (res-of x)))))) :else (typed (if (.containsKey known s) (let [v (.get known s)] (if (and v (fault? "asm-known")) (inc v) v)) (let [v (go s)] (.put known s v) v)))))
       (not (and (seq? x) (symbol? (first x)))) nil
+      ;; (a size the analysis knows as a number, the unknown among them, is the number the code has: one-size-0102)
+      (contains? #{"__builtin_object_size" "__builtin_dynamic_object_size"} (str (first x))) (let [n (when *size-of* (*size-of* x))] (cond (integer? n) (typed n) (and n (fault? "size-running")) 1))
       (= 'conv (first x)) (typed (go (last x)))
       ;; a member of a const object, a function's own among them: its initializer's
       (when (chk/int-type? (chk/unq (or (:t (res-of x)) {}))) (const-part x res-of))
@@ -199,20 +202,22 @@
             ts (when (coll? x) (mapv type-of (rest x))) ints? (every? chk/int-type? ts)
             ;; a comparison is of its operands converted to one type (krev-1226: `-1 == 0xffffffffu` was no), a pointer's of its address
             one (cond (fault? "asm-compare") nil (and ints? (= 2 (count ts))) (chk/usual (first ts) (second ts)) (every? #(or (= :ptr (:k %)) (chk/int-type? %)) ts) {:k :ulong})
-            two (fn [a b]
+            two (fn [a b rt] ; (RT the type of a op b)
                   (when (and a b (or ints? (fault? "asm-compare") (#{"==" "!=" "<" ">" "<=" ">="} h))) ; (a pointer's sum goes by what it points to: no number here)
-                    (let [cmp? (and one (#{"==" "!=" "<" ">" "<=" ">="} h)) a (if cmp? (or (operand/wrap-int a one) a) a) b (if cmp? (or (operand/wrap-int b one) b) b)
+                    (let [cmp? (and one (#{"==" "!=" "<" ">" "<=" ">="} h)) in (fn [v] (or (operand/wrap-int v one) (when-not (fault? "compare-wide") (chk/wrap v one)) v)) a (if cmp? (in a) a) b (if cmp? (in b) b) ; (__int128 is none of an operand's types)
                           a (biginteger a) b (biginteger b) pos (and (<= 0 (.signum a)) (<= 0 (.signum b))) small (and pos (< (.bitLength b) 7) (< (.intValue b) 64))
                           pos (or pos (boolean cmp?))]
                       (case h
-                        "+" (typed (.add a b)) "-" (typed (.subtract a b)) "*" (typed (.multiply a b))
-                        "bit-and" (typed (.and a b)) "bit-or" (typed (.or a b)) "bit-xor" (typed (.xor a b))
-                        "<<" (when small (typed (.shiftLeft a (.intValue b)))) ">>" (when small (typed (.shiftRight a (.intValue b))))
-                        "/" (when (and pos (pos? (.signum b))) (typed (.divide a b))) "%" (when (and pos (pos? (.signum b))) (typed (.mod a b)))
+                        "+" (typed-as rt (.add a b)) "-" (typed-as rt (.subtract a b)) "*" (typed-as rt (.multiply a b))
+                        "bit-and" (typed-as rt (.and a b)) "bit-or" (typed-as rt (.or a b)) "bit-xor" (typed-as rt (.xor a b))
+                        "<<" (when small (typed-as rt (.shiftLeft a (.intValue b)))) ">>" (when small (typed-as rt (.shiftRight a (.intValue b))))
+                        "/" (when (and pos (pos? (.signum b))) (typed-as rt (.divide a b))) "%" (when (and pos (pos? (.signum b))) (typed-as rt (.mod a b)))
                         "==" (bool (.equals a b)) "!=" (bool (not (.equals a b)))
                         "<" (when pos (bool (neg? (.compareTo a b)))) ">" (when pos (bool (pos? (.compareTo a b))))
                         "<=" (when pos (bool (<= (.compareTo a b) 0))) ">=" (when pos (bool (>= (.compareTo a b) 0)))
-                        nil))))]
+                        nil))))
+            ;; each step's type is its own operands', not the whole sum's: in `a + b + c` two unsigned ones wrap before a long is added (known-consts-0104)
+            steps (fn [] (let [rt (:t (res-of x))] (when ints? (if (or (= 3 (count x)) (fault? "sum-type")) (repeat rt) (concat (rest (reductions chk/usual (butlast ts))) [rt])))))]
         (or
         ;; a local that is N or more where it stands ((c/at-least N), a guard's), or a wider conversion of it, beside an integer, on either side: both are what the
         ;; comparison's one type makes of them, the local itself (it is 0 or more, and no wider), so one below 0 is that or a large one
@@ -233,7 +238,7 @@
                 n (bits (second x)) v (when n (go (nth x 2)))]
             (when (and v (<= 0 v)) (let [top (dec (bit-shift-left 1 (long n)))] (case h ">" (when (<= top v) 0) ">=" (when (< top v) 0) "<" (when (< top v) 1) "<=" (when (<= top v) 1))))))
         ;; (a sum or a product may have several operands: the reader's)
-        (when (or (= 3 (count x)) (and (< 3 (count x)) (#{"+" "-" "*" "/" "bit-and" "bit-or" "bit-xor"} h))) (reduce two (map go (rest x))))))))))
+        (when (or (= 3 (count x)) (and (< 3 (count x)) (#{"+" "-" "*" "/" "bit-and" "bit-or" "bit-xor"} h))) (let [vs (map go (rest x))] (reduce (fn [a [b rt]] (two a b rt)) (first vs) (map vector (rest vs) (or (steps) (repeat nil))))))))))))
 
 (defn- returned
   "What the function form G gives for the integers VS (nil one that isn't known), or nil: worked out where its way to a return is blocks, conditions, assignments of its own
@@ -276,7 +281,9 @@
 (defn- literal-compare "The sign a __builtin_strcmp of two literals gives, or nil." [x]
   (when (and (seq? x) (= "__builtin_strcmp" (str (first (call-of x)))) (every? string? (rest (call-of x))) (= 3 (count (call-of x))))
     ;; (a string ends at its first NUL)
-    (let [[a b] (map #(if (fault? "compare-whole") % (first (str/split % #"\u0000" 2))) (rest (call-of x)))] (Integer/signum (compare a b)))))
+    (let [[a b] (map #(if (fault? "compare-whole") % (first (str/split % #"\u0000" 2))) (rest (call-of x))) bytes-of (fn [^String s] (conj (mapv #(bit-and 255 (long %)) (.getBytes s "UTF-8")) 0))]
+      ;; (by their bytes, as C has them: a character past U+FFFF is two of 0xd800 and more in the text, below U+E000 and what follows; known-consts-0104)
+      (if (fault? "compare-units") (Integer/signum (compare a b)) (or (first (remove zero? (map compare (bytes-of a) (bytes-of b)))) 0)))))
 
 (defn decided
   "The integer the condition C of the statement S of the function form F is, where a branch of S calls what its declaration makes an error or no run gets to (an assertion of

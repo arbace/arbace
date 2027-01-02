@@ -265,7 +265,7 @@ build() {
     onepass=1
     rm -rf "$dir/aot$variant" "$dir/aot$variant.key"
     host_compile "$hostexe" "$dir/aot$variant" || return 1
-    aot_key_write "$dir/aot$variant"
+    aot_key_write "$dir/aot$variant" || return 1
     j2g_args+=(--input "$dir/aot$variant")
   elif [ "${ARBACE_AOT:-1}" = 1 ] && [ -z "${aot_phase2:-}" ] && host_compiles "$hostexe"; then
     # j2g started at once: it loads the runtime and analyzes it while the host compiles the
@@ -280,7 +280,7 @@ build() {
       kill "$j2g_pid" 2>"$discard"; wait "$j2g_pid" 2>"$discard"
       return 1
     fi
-    aot_key_write "$dir/aot$variant"
+    aot_key_write "$dir/aot$variant" || return 1
   elif [ "${ARBACE_AOT:-1}" = 1 ] && [ -z "${aot_phase2:-}" ] && first_cacheable "$hostexe"; then
     # DH4 (doc/DEFINITION-HASH-SURVEY.md §8, DHS11 (a); doc/go/BUILD.md, "The first build by its key"): the host's runtime
     # is not the checkout's, so a first build of the checkout's runtime compiles the namespaces. That build is kept by
@@ -292,7 +292,7 @@ build() {
     first_host "$hostexe" || return 1
     rm -rf "$dir/aot$variant" "$dir/aot$variant.key"
     host_compile "$first_exe" "$dir/aot$variant" || return 1
-    aot_key_write "$dir/aot$variant"
+    aot_key_write "$dir/aot$variant" || return 1
     j2g_args+=(--input "$dir/aot$variant")
   fi
   if [ -n "$j2g_pid" ]; then
@@ -354,7 +354,7 @@ build() {
     echo "== the namespaces compiled (arbace.c2j)" >&2
     t0=$(date +%s)
     aot_out=$dir/aot$variant prepare "$dir/$(host_arch)/$exe" "$dir/aot$variant.image" || return 1
-    aot_key_write "$dir/aot$variant"
+    aot_key_write "$dir/aot$variant" || return 1
     echo "   compiled: $(since "$t0")" >&2
     local saved=("${j2g_args[@]}")
     j2g_args+=(--input "$dir/aot$variant")
@@ -384,7 +384,7 @@ build() {
 # aot_base and aot_tree), hold what the test build would compile (its key the checkout's)? Not when HOST has no id spaces (a program older than S6:
 # the test build then compiles as before, SA151); sets aot_key
 aot_reusable() {
-  aot_key=$(aot_key)
+  aot_key=$(aot_key) || return 1
   # the build's own tree of this variant (a first build's, javac's tool build's second build) when the
   # base's is not current
   if ! { [ -f "$aot_base/aot/packages.edn" ] && [ "$(cat "$aot_base/aot.key" 2>"$discard")" = "$aot_key" ]; }; then
@@ -409,27 +409,29 @@ aot_reusable() {
 # translation never to change how c2j compiles). CLOSURE_OUT: the closure's file list written there (first_host compares the
 # build's own loads with it)
 first_key() {
-  local host=$1 printer hs ps cl
+  local host=$1 printer hs ps cl t k st=0
   [ -f "$host" ] || { echo "arbace-go: first_key: no host executable $host" >&2; return 1; }
   printer=${REPR_GO_EXE:-$(. "$root/bin/lib/host.bash" && arbace_host_exe)} || return 1
   [ -f "$printer" ] || { echo "arbace-go: first_key: no printer executable $printer (REPR_GO_EXE)" >&2; return 1; }
   [ -f "$dir/gotable/key" ] || { echo "arbace-go: first_key: no goi table in $dir/gotable (bin/goi table --out $dir/gotable)" >&2; return 1; }
   cl=${2:-$(mktemp "$TMPDIR/first-closure.XXXXXX")} || return 1
   first_closure "$host" "$printer" > "$cl" || { [ -n "${2:-}" ] || rm -f "$cl"; return 1; }
-  hs=$(sha256sum < "$host" | cut -c1-64)
-  if [ "$printer" = "$host" ]; then ps=$hs; else ps=$(sha256sum < "$printer" | cut -c1-64); fi
-  { echo "first-key: DH4, the first build by what it is made from but the namespaces it compiles (D1 (b): the tools' load closure)"
+  hs=$(sha256sum < "$host" | cut -c1-64) || return 1
+  if [ "$printer" = "$host" ]; then ps=$hs; else ps=$(sha256sum < "$printer" | cut -c1-64) || return 1; fi
+  # (each part asked: gate_key's words below)
+  t=$(echo "first-key: DH4, the first build by what it is made from but the namespaces it compiles (D1 (b): the tools' load closure)"
     echo "arch $(host_arch)"
     echo "host $hs"
     [ "$ps" = "$hs" ] || echo "printer $ps"
-    echo "runtime $(arbace_runtime_key "$root")"
-    echo "rest $(ARBACE_HOST_EXE= gate_rest_key)"
-    (cd "$root" && first_data | xargs -d '\n' sha256sum)
-    echo "gotable"; (cd "$dir/gotable" && find . -type f ! -path ./key | LC_ALL=C sort | xargs -d '\n' sha256sum)
-    echo "closure"; (cd "$root" && while IFS= read -r f; do
-                       case $f in "host-only "*) echo "$f" ;; *) sha256sum "$f" ;; esac; done < "$cl")
-  } | sha256sum | cut -c1-64
+    k=$(arbace_runtime_key "$root") && echo "runtime $k" \
+      && k=$(ARBACE_HOST_EXE= gate_rest_key) && echo "rest $k" \
+      && (cd "$root" && first_data | xargs -d '\n' sha256sum) \
+      && echo "gotable" && (cd "$dir/gotable" && find . -type f ! -path ./key | LC_ALL=C sort | xargs -d '\n' sha256sum) \
+      && echo "closure" && (cd "$root" && while IFS= read -r f; do
+                       case $f in "host-only "*) echo "$f" ;; *) sha256sum "$f" || exit 1 ;; esac; done < "$cl") \
+      && echo .) || { echo "arbace-go: first_key: what it hashes could not be read (named above): no key" >&2; st=1; }
   [ -n "${2:-}" ] || rm -f "$cl"
+  [ $st = 0 ] && printf '%s' "${t%.}" | sha256sum | cut -c1-64
 }
 
 # first_data: the files the first build's j2g and printer read as data beside the runtime key's and gate_rest_key's (paths
@@ -438,8 +440,8 @@ first_key() {
 # what repr/java wrote the forms with, which no build reads: as the runtime key and gate_key leave them), the Go packages the program carries (go/, the embedded crops' among them), the generated resources (psyntax) and what
 # goi's table reads beside go/ (tamago/goroot, tools/godump); the crops' paths left out (no executable embeds them)
 first_data() {
-  { arbace_embedded_resources "$root"
-    find arbace/java/api go jdk tamago/goroot tools/godump -type f ! -path 'jdk/javac/*' ! -path jdk/provenance.edn "${arbace_not_crops[@]}"; } \
+  { arbace_embedded_resources "$root" \
+      && find arbace/java/api go jdk tamago/goroot tools/godump -type f ! -path 'jdk/javac/*' ! -path jdk/provenance.edn "${arbace_not_crops[@]}"; } \
     | LC_ALL=C sort -u
 }
 
@@ -638,7 +640,7 @@ image() {
   for a in $(build_order); do
     t0=$(date +%s)
     [ -d "$dir/work$variant-$a/mod" ] || { echo "arbace-go: $a: not built" >&2; return 1; }
-    cp "$main/image.bin" "$dir/work$variant-$a/mod/cmd/arbace/image.bin"
+    cp "$main/image.bin" "$dir/work$variant-$a/mod/cmd/arbace/image.bin" || return 1 # else an earlier build's is linked
     # the compile's memory policy (bin/lib/go-build.bash): the packages are the first link's, in Go's
     # build cache; a cache that lost them compiles them again within it
     go_build_policy || return 1
@@ -681,21 +683,22 @@ build_tests() {
 # RT's init and arbace.core load them, RT.load does not log them); not jdk/javac/provenance.edn (repr/java's
 # output on the tool, rewritten after each reader change: arbace_javac_key leaves it out likewise)
 reader_key() {
-  local closure=$dir/aot-reader.loaded
+  local closure=$dir/aot-reader.loaded t
   [ -f "$closure" ] || { echo none; return 0; }
-  { reader_key_base
-    (cd "$root" && while read -r f; do if [ -f "$f" ]; then sha256sum "$f"; else echo "missing $f"; fi; done < "$closure"); } \
-    | sha256sum | cut -c1-64
+  t=$(reader_key_base \
+      && (cd "$root" && while read -r f; do if [ -f "$f" ]; then sha256sum "$f" || exit 1; else echo "missing $f"; fi; done < "$closure") \
+      && echo .) || { echo "arbace-go: reader_key: what it hashes could not be read (named above): no key" >&2; return 1; }
+  printf '%s' "${t%.}" | sha256sum | cut -c1-64
 }
 
-# reader_key_base: reader_key's lines but the closure's
+# reader_key_base: reader_key's lines but the closure's; status 1 when a part of them could not be read
 reader_key_base() {
-  (cd "$root" && { echo "reader-key: the load closure (round 54, review 402)"; arbace_reader_runtime_key "$root"
-                   sed -n '/^reader_compile() {/,/^}/p; /^reader_closure() {/,/^}/p' bin/arbace-go | sha256sum
-                   find arbace/repr/java.ae arbace/repr/java jdk/javac overlay/jdk/javac jdk/edge.edn -type f ! -path jdk/javac/provenance.edn \
-                     | LC_ALL=C sort | xargs -d '\n' sha256sum
-                   for f in user.ae user.clj user.cljc data_readers.ae data_readers.clj data_readers.cljc; do
-                     [ ! -f "$f" ] || sha256sum "$f"; done; })
+  (cd "$root" && echo "reader-key: the load closure (round 54, review 402)" && arbace_reader_runtime_key "$root" \
+     && sed -n '/^reader_compile() {/,/^}/p; /^reader_closure() {/,/^}/p' bin/arbace-go | sha256sum \
+     && find arbace/repr/java.ae arbace/repr/java jdk/javac overlay/jdk/javac jdk/edge.edn -type f ! -path jdk/javac/provenance.edn \
+          | LC_ALL=C sort | xargs -d '\n' sha256sum \
+     && for f in user.ae user.clj user.cljc data_readers.ae data_readers.clj data_readers.cljc; do
+          [ ! -f "$f" ] || sha256sum "$f" || exit 1; done)
 }
 
 # reader_guard: reader_key_base and every file of arbace/ but the crops' (a superset of the closure: its scriptbases are
@@ -704,8 +707,10 @@ reader_key_base() {
 # before the first tool build and after the compilation and records no key when a source changed in between, so
 # that a tree compiled from older sources is never kept under the newer sources' key (review 402)
 reader_guard() {
-  { reader_key_base; (cd "$root" && find arbace -type f "${arbace_not_crops[@]}" | LC_ALL=C sort | xargs -d '\n' sha256sum); } \
-    | sha256sum | cut -c1-64
+  local t
+  t=$(reader_key_base && (cd "$root" && find arbace -type f "${arbace_not_crops[@]}" | LC_ALL=C sort | xargs -d '\n' sha256sum) \
+      && echo .) || { echo "arbace-go: reader_guard: what it hashes could not be read (named above): no key" >&2; return 1; }
+  printf '%s' "${t%.}" | sha256sum | cut -c1-64
 }
 
 # reader_closure LOG OUT: the files of the scriptbases LOG names (RT.load's ARBACE_LOADED_LOG: each load's
@@ -762,7 +767,7 @@ build_java() {
   t0=$(date +%s)
   # the key of the tool's sources (bin/lib/javac-key.bash, JFS30 (b)), recorded beside each
   # executable when it is built: the provenance files repr/java writes on it name it
-  jkey=$(arbace_switched "$(arbace_javac_key "$root")" javac)
+  jkey=$(arbace_javac_key "$root") && jkey=$(arbace_switched "$jkey" javac) || return 1
   for a in ${arches//,/ }; do rm -f "$dir/$a/arbace-javac.key"; done
   [ -d "$root/jdk/javac/forms" ] || { echo "arbace-go: --build-java: no jdk/javac/forms (bin/javac-vendor convert)" >&2; return 1; }
   # shellcheck disable=SC2206
@@ -778,18 +783,18 @@ build_java() {
   if [ "${ARBACE_AOT:-1}" = 1 ]; then
     # repr/java's reader compiled into the tool (doc/classes/JAVA-FRONTEND-SURVEY.md, "As built:
     # JN4", JFS28): by a first tool build when the compiled reader's tree is not of this key
-    rkey=$(reader_key)
+    rkey=$(reader_key) || return 1
     if [ "$rkey" = none ] || [ "$(cat "$dir/aot-reader.key" 2>"$discard")" != "$rkey" ] || [ ! -f "$dir/aot-reader/packages.edn" ]; then
       echo "== javac's tool build, first (the host that compiles repr/java's reader): ${j2g_args[*]}" >&2
       rm -f "$dir/aot-reader.key"
-      guard=$(reader_guard)
+      guard=$(reader_guard) || return 1
       saved=("${j2g_args[@]}")
       build || return 1
       j2g_args=("${saved[@]}")
       reader_compile "$dir/$(host_arch)/$exe" "$dir/aot-reader" || return 1
       # the key of the closure just recorded (reader_key reads $dir/aot-reader.loaded), when the sources are those
       # the build started from (review 402)
-      rkey=$(reader_key)
+      rkey=$(reader_key) || return 1
       if [ "$(reader_guard)" = "$guard" ]; then
         echo "$rkey" > "$dir/aot-reader.key"
       else
@@ -894,15 +899,18 @@ program_write_key() {
 # program_key SRC GOTABLE: what the executable of SRC is built from (beside the base's executable
 # and compiled namespaces): SRC's files, goi's table, the runtime and the build's scripts
 program_key() {
-  { sha256sum < "$base_exe"; cat "$base_aot/../aot.key"; echo "$base_aot"
-    cat "$2/key"
-    (cd "$1" && find . -type f ! -path './runs/*' | LC_ALL=C sort | xargs -d '\n' sha256sum)
-    arbace_runtime_key "$root"; arbace_core_key "$root"
-    (cd "$root" && find x509roots jdk/edge.edn -type f | LC_ALL=C sort | xargs -d '\n' sha256sum
-     sha256sum bin/arbace-go bin/lib/program.bash bin/j2g bin/build-go bin/java-project test/java/project.ae)
-    cat "${ARBACE_GOROOT:-/root/tamago-go}/VERSION"; echo "${ARBACE_GO_SYMBOLS:-}"
-    # j2g's split of a big program (J2G-SPEC §4.2): its knobs
-    echo "split ${J2G_SPLIT:-} ${J2G_SPLIT_BYTES:-} ${J2G_SPLIT_SHARD_METHODS:-} ${J2G_SPLIT_PKG_BYTES:-} ${J2G_SPLIT_CHECK:-}"; } | sha256sum | cut -c1-64
+  local t
+  # (its last line is j2g's split of a big program, J2G-SPEC §4.2: its knobs)
+  t=$(sha256sum < "$base_exe" && cat "$base_aot/../aot.key" && echo "$base_aot" \
+    && cat "$2/key" \
+    && (cd "$1" && find . -type f ! -path './runs/*' | LC_ALL=C sort | xargs -d '\n' sha256sum) \
+    && arbace_runtime_key "$root" && arbace_core_key "$root" \
+    && (cd "$root" && find x509roots jdk/edge.edn -type f | LC_ALL=C sort | xargs -d '\n' sha256sum \
+     && sha256sum bin/arbace-go bin/lib/program.bash bin/j2g bin/build-go bin/java-project test/java/project.ae) \
+    && cat "${ARBACE_GOROOT:-/root/tamago-go}/VERSION" && echo "${ARBACE_GO_SYMBOLS:-}" \
+    && echo "split ${J2G_SPLIT:-} ${J2G_SPLIT_BYTES:-} ${J2G_SPLIT_SHARD_METHODS:-} ${J2G_SPLIT_PKG_BYTES:-} ${J2G_SPLIT_CHECK:-}" \
+    && echo .) || { echo "arbace-go: program_key: what it hashes could not be read (named above): no key" >&2; return 1; }
+  printf '%s' "${t%.}" | sha256sum | cut -c1-64
 }
 
 # build_program DIR [--arch ARCH[,ARCH]] [-o OUT]
@@ -1050,7 +1058,9 @@ build_program_locked() {
       || { tail -20 "$w/java-project.log" >&2; echo "arbace-go: $name: the Java sources were not read ($w/java-project.log)" >&2; return 1; }
     grep '^  ' "$w/java-project.log" >&2
   fi
-  local key; key=$( { arbace_switched "$(program_key "$src" "$gotable")" program
+  local key pkey
+  pkey=$(program_key "$src" "$gotable") && pkey=$(arbace_switched "$pkey" program) || return 1
+  key=$( { echo "$pkey"
                       [ -z "$jproj" ] || (cd "$jproj" && find forms.all resources.jars manifests locations roots-by-files.sha256 -type f 2>"$discard" | LC_ALL=C sort | xargs -r -d '\n' sha256sum)
                       # :outside's sources (A8, A8b): the platform by its pin, the jars' directories by their digests
                       [ ! -s "$jproj/outside.args" ] || { cat "$jproj/outside.args" "$root/jdk/javac/platform.sha256"; } ; } | sha256sum | cut -c1-64)
@@ -1519,7 +1529,9 @@ EOF
     if [ -n "${TLS_SERVER_PID:-}" ]; then
       tls_checks native "$t/tls" "$t/tls/ca.pem"
     else
-      echo "  skip TLS (tools/tlsserver not built: Go's toolchain needed)"
+      # (a failure, no skip: until 2027-01-01 a test server that did not build or start left TLS unasked, and go-smoke passed)
+      echo "  FAIL TLS: tools/tlsserver not built or not started: nothing asked of TLS"; cat "$t/tlsserver.log" "$t/tls/log" 2>&1 | tail -5 | sed 's/^/    /'
+      fails=$((fails+1))
     fi
     # the interactive REPL under rlwrap (doc/go/EXEC-NOTES.md, "Line editing: rlwrap"), on a
     # pseudo-terminal: amd64 only (under qemu-aarch64 rlwrap would run the arm64 executable
@@ -1570,25 +1582,31 @@ EOF
 # (doc/W-WINDOW.md) also pyi's py and libm (copied, listed) and ci's ci and crt (listed), and the crops' embedded namespaces: the
 # crops' paths gate_key leaves out are bin/lib/version.bash's arbace_crop_paths alone. Must stay: arbace/o2j.ae (embedded: arbace/j2g/embed.ae excludes it not), arbace/http.ae
 # and arbace/tls (embedded, net/http), bin/lib/tls-checks.bash (the smoke test), the rest of go/arbace and jdk/
+# A find or a sha256sum that fails (a file gone or not readable, a directory missing) is no key: status 1, the tool's own message
+# naming the file (gate-asked-0102: until then the key was made of what was left, in the worst case of nothing, and looked like any
+# other). What is hashed is the text it always was, byte for byte (the "." keeps its last newline from $(...))
 gate_key() {
-  (cd "$root" && {
-    { arbace_embedded_sources "$root"
-      arbace_embedded_resources "$root"
-      find go overlay jdk x509roots bin/lib test/java-fixtures tamago/goroot tools/godump -type f ! -path 'jdk/javac/*' ! -path jdk/provenance.edn \
+  (set -o pipefail; cd "$root" || exit 1
+   t=$({
+    { arbace_embedded_sources "$root" \
+      && arbace_embedded_resources "$root" \
+      && find go overlay jdk x509roots bin/lib test/java-fixtures tamago/goroot tools/godump -type f ! -path 'jdk/javac/*' ! -path jdk/provenance.edn \
         ! -path 'jdk/platform/*' \
         ! -path 'overlay/jdk/javac/*' ! -path test/java-fixtures/provenance.edn ! -path 'bin/lib/repr-java/*' \
         ! -path 'bin/lib/repr-c/*' ! -path bin/lib/gate-run.bash ! -path bin/lib/cover.bash ! -path 'bin/lib/ci/*' ! -path bin/lib/jdk26u.bash ! -path bin/lib/arbace2026.bash \
-        "${arbace_not_crops[@]}"; } | LC_ALL=C sort
-    printf '%s\n' seed/arbace-seed-go.tar.xz.sha256 seed/goroot.sha256 bin/arbace-go bin/j2g bin/repr-go bin/build-go bin/jrt bin/seed bin/goi
-  } | xargs -d '\n' sha256sum
-    [ -z "${ARBACE_HOST_EXE:-}" ] || sha256sum < "$ARBACE_HOST_EXE"
-    arbace_core_key "$root"
-    cat "${ARBACE_GOROOT:-/root/tamago-go}/VERSION") | sha256sum | cut -c1-64
+        "${arbace_not_crops[@]}"; } | LC_ALL=C sort \
+    && printf '%s\n' seed/arbace-seed-go.tar.xz.sha256 seed/goroot.sha256 bin/arbace-go bin/j2g bin/repr-go bin/build-go bin/jrt bin/seed bin/goi
+  } | xargs -d '\n' sha256sum \
+    && { [ -z "${ARBACE_HOST_EXE:-}" ] || sha256sum < "$ARBACE_HOST_EXE"; } \
+    && arbace_core_key "$root" \
+    && cat "${ARBACE_GOROOT:-/root/tamago-go}/VERSION" && echo .) \
+     || { echo "arbace-go: gate_key: what it hashes could not be read (named above): no key" >&2; exit 1; }
+   printf '%s' "${t%.}" | sha256sum | cut -c1-64)
 }
 
 # gate_build_key: gate_key as the gate's build is kept under it, a switch set in the key (a build under a switch is no
 # gate's); what gate_build looks for and gate_miss compares with after the build
-gate_build_key() { arbace_switched "$(gate_key)" program; }
+gate_build_key() { local k; k=$(gate_key) && arbace_switched "$k" program; }
 
 # gate_rest_key: what the executables are built from beside the program j2g makes of Arbace's sources
 # (doc/GATE-SURVEY.md, GT5, GTS4 (b)): gate_key's files less those that reach the executables only as
@@ -1597,14 +1615,17 @@ gate_build_key() { arbace_switched "$(gate_key)" program; }
 # pins and Go's version. bin/gate's program host :prog is this and the program's units (units.tsv);
 # its bin/lib less the crops' scripts, as gate_key's (queue 111)
 gate_rest_key() {
-  (cd "$root" && {
+  (set -o pipefail; cd "$root" || exit 1
+   t=$({
     { find overlay x509roots bin/lib -type f ! -path 'overlay/jdk/*' ! -path 'bin/lib/repr-java/*' \
         ! -path 'bin/lib/repr-c/*' ! -path bin/lib/gate-run.bash ! -path bin/lib/cover.bash ! -path 'bin/lib/ci/*' ! -path bin/lib/jdk26u.bash ! -path bin/lib/arbace2026.bash \
-        "${arbace_not_crops[@]}"; } | LC_ALL=C sort
-    printf '%s\n' seed/arbace-seed-go.tar.xz.sha256 seed/goroot.sha256 bin/arbace-go bin/j2g bin/repr-go bin/build-go bin/jrt bin/seed bin/goi
-  } | xargs -d '\n' sha256sum
-    [ -z "${ARBACE_HOST_EXE:-}" ] || sha256sum < "$ARBACE_HOST_EXE"
-    cat "${ARBACE_GOROOT:-/root/tamago-go}/VERSION") | sha256sum | cut -c1-64
+        "${arbace_not_crops[@]}"; } | LC_ALL=C sort \
+    && printf '%s\n' seed/arbace-seed-go.tar.xz.sha256 seed/goroot.sha256 bin/arbace-go bin/j2g bin/repr-go bin/build-go bin/jrt bin/seed bin/goi
+  } | xargs -d '\n' sha256sum \
+    && { [ -z "${ARBACE_HOST_EXE:-}" ] || sha256sum < "$ARBACE_HOST_EXE"; } \
+    && cat "${ARBACE_GOROOT:-/root/tamago-go}/VERSION" && echo .) \
+     || { echo "arbace-go: gate_rest_key: what it hashes could not be read (named above): no key" >&2; exit 1; }
+   printf '%s' "${t%.}" | sha256sum | cut -c1-64)
 }
 
 # gate_build: the essential bin/gate's builds (amd64), cached in ARBACE_GATE_EXES/KEY20 (bin/lib/gate-cache.bash; ARBACE_GATE_CACHE overrides): the
@@ -1661,7 +1682,7 @@ gate_build() {
   local cache key t0 cached= b out
   t0=$(date +%s)
   gate_sources_plain && gate_seed_own || return 1
-  key=$(gate_build_key)
+  key=$(gate_build_key) || return 1
   cache=$(arbace_gate_cache "$root" "$key") || return 1
   # a spelling with trailing slashes names the same directory (KEY20/.tmp.PID would be inside the one replaced);
   # a . or .. as the last name does not name a directory to replace
@@ -1716,7 +1737,7 @@ gate_miss() {
   echo "arbace-go: building the executables (key ${key:0:12})"
   arches=amd64 build 2>&1 || return 1
   arches=amd64 build_tests 2>&1 || return 1
-  key1=$(gate_build_key)
+  key1=$(gate_build_key) || return 1
   [ "$key1" = "$key" ] || { echo "arbace-go: --gate-build: its inputs changed during the build (key ${key:0:12}, now ${key1:0:12}): not kept" >&2; return 1; }
   out=$cache.tmp.$$
   rm -rf "${out:?}"
@@ -1759,14 +1780,14 @@ gate_miss() {
 # cover_key GATE_KEY: the cover build's key: the gate's key and what the cover build adds, the hook and
 # bin/lib/cover.bash (the crops' packages, the flags; out of gate_key, review 182 finding 6)
 cover_key() {
-  { echo "$1"; sha256sum < "$root/tools/covsubset/hook/cover.go"; sha256sum < "$root/bin/lib/cover.bash"; } | sha256sum | cut -c1-64
+  { echo "$1" && sha256sum < "$root/tools/covsubset/hook/cover.go" && sha256sum < "$root/bin/lib/cover.bash"; } | sha256sum | cut -c1-64
 }
 
 cover_build() {
   local gkey ckey gc cache t0 out
   . "$root/bin/lib/cover.bash"
   t0=$(date +%s)
-  gkey=$(gate_build_key); ckey=$(cover_key "$gkey")
+  gkey=$(gate_build_key) && ckey=$(cover_key "$gkey") || return 1
   cache=$(cover_cache "$root" "$gkey") || return 1
   if [ "$(cat "$cache/key" 2>"$discard")" = "$ckey" ] && exes_kept "$cache" "$ckey" arbace arbace-tests >&2; then
     echo "arbace-go: the cover build (key ${ckey:0:12}): $cache"; return 0
@@ -1837,7 +1858,8 @@ cover_miss() {
 # gate: gate_build, then the smoke test on the cached executable
 gate() {
   gate_build || return 1
-  dir=$(arbace_gate_cache "$root") arches=amd64 smoke_rlwrap= smoke
+  dir=$(arbace_gate_cache "$root") arches=amd64 smoke_rlwrap= smoke || return 1
+  . "$root/bin/lib/not-judged.bash" && not_judged go-smoke repl-under-rlwrap repl-under-rlwrap
 }
 
 # fixpoint: the Go-hosted fixpoint (standalone S3, S4, doc/STANDALONE-NOTES.md): G1 built by the
@@ -1858,7 +1880,8 @@ fixpoint() {
     # G1 given (GT3, GTS10 (a)): the gate's cached build (--gate-build: amd64/arbace and j2g's
     # program amd64/j2g), a build by the host from the sources gate_key hashes, when it is the
     # checkout's; else built here as without --g1
-    if [ -f "$g1/amd64/j2g/report.edn" ] && gate_kept "$g1" "$(gate_build_key)"; then
+    g1key=$(gate_build_key) || return 1
+    if [ -f "$g1/amd64/j2g/report.edn" ] && gate_kept "$g1" "$g1key"; then
       echo "== G1: the gate's build, $g1 (key $(cut -c1-12 "$g1/key"))" >&2
     else
       echo "== G1: $g1 is not the checkout's gate build (bin/arbace-go --gate-build): G1 built here" >&2
@@ -1973,7 +1996,7 @@ case ${1:-} in
   --gate-build) shift; if [ "${1:-}" = --cover ]; then shift; cover_build "$@"; else gate_build "$@"; fi ;;
   --fixpoint) if [ "${2:-}" = --g1 ]; then dir_locked fixpoint "${3:?--fixpoint --g1 DIR}"; else dir_locked fixpoint; fi ;;
   --gate-key) gate_key ;;
-  --cover-key) cover_key "$(gate_build_key)" ;;
+  --cover-key) k=$(gate_build_key) && cover_key "$k" ;;
   --gate-rest-key) gate_rest_key ;;
   # (goi's table first, as build makes it: the key hashes it)
   --first-key)

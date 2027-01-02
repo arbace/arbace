@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The lock of bin/rv64i go-check (bin/lib/rv64i/go-check.bash, .tmp/rv64i/go.lock; queue 723, its review's L1, queue 751), with
-# nothing real built or run: the check runs in a scratch root (a copy of bin/lib/rv64i/{env,go-check}.bash, tmpdir.bash and
+# nothing real built or run: the check runs in a scratch root (a copy of bin/lib/rv64i/{env,go-check}.bash, tmpdir.bash, not-judged.bash and
 # root-guard.bash, one program test/asm/rv64i-go/stub) with a stand-in go (ARBACE_GOROOT: its `go build -o OUT` copies a stand-in
 # program to OUT) and a stand-in rv64i (RV64I_EXE: `run [--stats] EXE ARG...` runs EXE), so each side's run is the stand-in
 # program, which prints the stub's want.txt.
@@ -23,7 +23,7 @@ ts() { date -u +%H:%M:%S.%N | cut -c1-12; }
 bad=0
 
 mkdir -p "$fr/bin/lib/rv64i" "$fr/test/asm/rv64i-go/stub" "$w/goroot/bin"
-cp "$root/bin/lib/tmpdir.bash" "$root/bin/lib/root-guard.bash" "$fr/bin/lib/"
+cp "$root/bin/lib/tmpdir.bash" "$root/bin/lib/root-guard.bash" "$root/bin/lib/not-judged.bash" "$fr/bin/lib/"; mkdir -p "$fr/test/gate"; cp "$root/test/gate/not-judged.txt" "$fr/test/gate/"
 cp "$root/bin/lib/rv64i/env.bash" "$fr/bin/lib/rv64i/"; cp "$src" "$fr/bin/lib/rv64i/go-check.bash"; chmod +x "$fr/bin/lib/rv64i/go-check.bash"
 echo stub > "$fr/VERSION"   # root-guard's mark of a checkout
 printf 'package main\n\nfunc main() { println("stub") }\n' > "$fr/test/asm/rv64i-go/stub/main.go"

@@ -39,13 +39,26 @@ else bad "the Clojure reader: $(tail -3 "$T/read.out" | tr '\n' ' ')"; fi
 
 # 2. every .tmp name of bin/ is a row's
 if [ "${1:-}" = --coverage ]; then
-grep -rhoE '\.tmp/[A-Za-z0-9_][A-Za-z0-9_.-]*' "$here/bin" | sed 's/[.]$//; s|^\.tmp/||' | sort -u > "$T/names"
+# tmp_names DIR: the .tmp names DIR's files hold; uncovered NAMES: those of NAMES no row's glob takes
+tmp_names() { grep -rhoE '\.tmp/[A-Za-z0-9_][A-Za-z0-9_.-]*' "$1" | sed 's/[.]$//; s|^\.tmp/||' | sort -u; }
+uncovered() {
+  local k
+  while IFS= read -r k; do
+    awk -v k="$k" 'BEGIN { st = 1 } { g = $0; gsub(/\./, "\\.", g); gsub(/\*/, ".*", g); if (k ~ ("^" g "$")) st = 0 } END { exit st }' "$T/globs" || echo "$k"
+  done < "$1"
+}
+tmp_names "$here/bin" > "$T/names"
 awk -F'\t' '$1 ~ /^\.tmp\// {p = $1; sub(/^\.tmp\//, "", p); sub(/\/.*/, "", p); print p}' "$T/rows.tsv" | sort -u > "$T/globs"
-: > "$T/missing"
-while IFS= read -r k; do
-  awk -v k="$k" 'BEGIN { st = 1 } { g = $0; gsub(/\./, "\\.", g); gsub(/\*/, ".*", g); if (k ~ ("^" g "$")) st = 0 } END { exit st }' "$T/globs" || echo "$k" >> "$T/missing"
-done < "$T/names"
-[ ! -s "$T/missing" ] && ok "every .tmp name bin/ writes ($(wc -l < "$T/names")) is a row's" || bad "names no row covers: $(tr '\n' ' ' < "$T/missing")(give each a row in test/gate/caches.edn; this check alone, in seconds: test/gate/caches-test.bash --coverage)"
+uncovered "$T/names" > "$T/missing"
+# a search that finds nothing covers nothing (second-0101): bin/ held 273 on 2027-01-01
+k=$(wc -l < "$T/names")
+if [ -s "$T/missing" ]; then bad "names no row covers: $(tr '\n' ' ' < "$T/missing")(give each a row in test/gate/caches.edn; this check alone, in seconds: test/gate/caches-test.bash --coverage)"
+elif [ "$k" -lt 200 ]; then bad "$k .tmp names found in bin/, at least 200 wanted: nothing is judged"
+else ok "every .tmp name bin/ writes ($k) is a row's"; fi
+# the control: a script that writes a name no row takes is found by the same search and the same judge
+mkdir -p "$T/ctl"; printf 'mkdir -p "$root/.tmp/%s"\n' no-row-takes-this > "$T/ctl/x.bash"
+tmp_names "$T/ctl" > "$T/ctl.names"
+[ "$(uncovered "$T/ctl.names")" = no-row-takes-this ] && ok "control: a name no row covers is found" || bad "control: .tmp/no-row-takes-this is not found as a name no row covers"
 [ $fail = 0 ] && rm -rf "$T"
 exit $fail
 fi

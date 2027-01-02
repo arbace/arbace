@@ -8,7 +8,11 @@
 #   2. the disk back, disk_retry runs the deferred steps in order: they pass and their passes are recorded;
 #   3. "No space left on device" in a step's log or outputs fails it whatever its status, its pass not recorded, its report says so;
 #   4. a step sees GATE_STEP_MEM_GIB, the plan's admission (none for an undeclared step); ARBACE_DISK_POLICY=gate; bin/gate-policy
-#      caps a tool's GOMEMLIMIT default at it and its disk guard yields under the gate.
+#      caps a tool's GOMEMLIMIT default at it and its disk guard yields under the gate;
+#   5. the two floors (the user, 2026-12-31): a step of small recorded output starts at 9 GiB free, one of a large output or without
+#      a record doesn't; two that together would go below 8 don't run together (nor when they come at once), and the second goes when the first
+#      ends; beside a step without a record a small one asks for 25; what a running step has written is no longer counted; a pass keeps its output.
+#      DISK_POLICY_MUTANT=small (every step taken for small), pending (nothing counted for the running ones): each must fail here.
 # Seconds, no build, no gate run. Usage: test/gate/disk-policy-test.bash
 set -uo pipefail
 unset audit_step audit_all GATE_CLEAN_INNER GATE_LANES GATE_STEP_MEM_GIB ARBACE_DISK_POLICY
@@ -24,7 +28,11 @@ mkdir -p "$logs/plan" "$store"
 unset GATE_DISK_FLOOR   # the default floor (25 GiB) is what this test checks; bin/gate-tests sets 0 for the others
 export ARBACE_GATE_STORE=$store GATE_DISK_FREE_FILE=$T/free GATE_CACHES=none GATE_DISK_POLL=1
 . "$here/bin/lib/gate-cache.bash"
-. "$here/bin/lib/gate-run.bash"
+if [ -n "${DISK_POLICY_MUTANT:-}" ]; then
+  case $DISK_POLICY_MUTANT in small) e='s/if \[ "\$\{free:-0\}" -lt "\$need" \].*(# MUTANT:small)/own=${own:-0}; if :; then   \1/' ;; pending) e='s/p=\$\(disk_pending\)/p=0/' ;; *) exit 2 ;; esac
+  cp "$here/bin/lib/root-guard.bash" "$T/"; sed -E "$e" "$here/bin/lib/gate-run.bash" > "$T/gate-run.bash"; cmp -s "$here/bin/lib/gate-run.bash" "$T/gate-run.bash" && { bad "the mutant is not planted"; exit 1; }
+  . "$T/gate-run.bash"
+else . "$here/bin/lib/gate-run.bash"; fi
 export ARBACE_DISK_POLICY=gate
 commit=c0ffee dirty=false start=$(date +%s) status=0
 GATE_HEAVY_CMD=env
@@ -96,5 +104,49 @@ run_one h > "$T/h.out" 2>&1; report h > "$T/h.rep"
   && ok "gate-policy mem: a default capped at the admission (6GiB at 2 -> 2048MiB), kept below it and outside the gate" || bad "gate-policy mem"
 ARBACE_DISK_POLICY=gate "$here/bin/gate-policy" disk-ok 0 && ! env -u ARBACE_DISK_POLICY "$here/bin/gate-policy" disk-ok 0 2>"$T/dk.err" \
   && ok "gate-policy disk-ok: yields under the gate, stops outside it past its percent" || bad "gate-policy disk-ok"
+# 5. the two floors. s1, s2 (0.6 GiB each) and s3 (0.1) hold until told; big has a record of 3 GiB, unk none
+status=0; rm -f "$logs/disk.low-since"* "$logs/disk.log"
+hold='touch '"$T"'/$0.on; for i in $(seq 150); do [ -e '"$T"'/$0.go ] && break; sleep 0.1; done'
+{ row s1 - 1 - - "bash -c '$hold' s1"; row s2 - 1 - - "bash -c '$hold' s2"; row s3 - 1 - - "bash -c '$hold' s3"; row big - 1 - - 'echo big'
+  row unk - 1 - - "bash -c '$hold' unk"; row t1 - 1 - - 'echo t1'; row t2 - 1 - - 'echo t2'
+  row w - 1 - - "dd if=/dev/zero of=$T/w.data bs=1M count=48 2>/dev/null; bash -c '$hold' w"; } > "$logs/plan.tsv"
+load_plan
+for n in "${order[@]}"; do : > "$logs/plan/$n.inputs"; done
+kib() { gib_kib "$2" > "$logs/plan/$1.fs-out"; }
+kib s1 0.6; kib s2 0.6; kib s3 0.1; kib big 3; kib t1 0.05; kib t2 0.05; echo $((50 * 1024)) > "$logs/plan/w.fs-out"
+on() { local i; for i in $(seq "${2:-100}"); do [ -e "$T/$1.on" ] && return 0; sleep 0.1; done; return 1; }
+st_of() { cat "$logs/$1.status" 2>/dev/null || echo none; }
+gib_kib 9 > "$T/free"
+GATE_DISK_WAIT=0 run_one t1 > "$T/t1.out" 2>&1; GATE_DISK_WAIT=0 run_one big > "$T/big.out" 2>&1; GATE_DISK_WAIT=0 run_one unk > "$T/unk.out" 2>&1
+[ "$(st_of t1)" = 0 ] && [ "$(st_of big)" = deferred ] && [ "$(st_of unk)" = deferred ] \
+  && ok "9 GiB free: a step of small recorded output runs; one that wrote 3 GiB, and one without a record, don't" || bad "9 GiB free: t1 $(st_of t1), big $(st_of big), unk $(st_of unk)"
+grep -q 'below the floor 25 GiB' "$logs/unk.deferred" && ok "the one without a record asks for 25" || bad "unk.deferred: $(cat "$logs/unk.deferred")"
+gib_kib 8 > "$T/free"; GATE_DISK_WAIT=0 run_one t2 > "$T/t2.out" 2>&1
+[ "$(st_of t2)" = deferred ] && grep -q "small steps' floor 8 GiB" "$logs/t2.deferred" && ok "8 GiB free: a small step that writes 0.05 doesn't start, its own floor named" || bad "8 GiB: t2 $(st_of t2) $(cat "$logs/t2.deferred")"
+# s1 and s2 come at once at 9 GiB free, 0.6 each: one runs, the other waits for it though GATE_DISK_WAIT is over, then runs; s3 (0.1) goes beside
+gib_kib 9 > "$T/free"
+GATE_DISK_WAIT=1 run_one s1 > "$T/s1.out" 2>&1 & p1=$!
+GATE_DISK_WAIT=1 run_one s2 > "$T/s2.out" 2>&1 & p2=$!
+for i in $(seq 100); do [ -e "$T/s1.on" ] || [ -e "$T/s2.on" ] && break; sleep 0.1; done
+sleep 3
+if [ -e "$T/s1.on" ]; then a=s1 b=s2; else a=s2 b=s1; fi
+[ -e "$T/$a.on" ] && [ ! -e "$T/$b.on" ] && [ "$(st_of $b)" = none ] && ok "9 GiB free, two of 0.6 GiB at once: one runs, the other waits (7.8 would be left)" || bad "two of 0.6: $a on, $b $([ -e "$T/$b.on" ] && echo "on too") $(st_of $b)"
+GATE_DISK_WAIT=1 run_one s3 > "$T/s3.out" 2>&1 & p3=$!
+on s3 && ok "a third of 0.1 GiB goes beside it (8.3)" || bad "s3 did not start: $(tail -2 "$logs/disk.log")"
+touch "$T/s3.go"; wait $p3; touch "$T/$a.go"; on $b && ok "the first one's end lets the second in" || bad "$b did not start after $a"
+touch "$T/$b.go"; wait $p1 $p2
+[ "$(st_of s1)$(st_of s2)$(st_of s3)" = 000 ] && [ -z "$(ls "$logs/disk-run")" ] && ok "all three passed, none left as running" || bad "s1 $(st_of s1) s2 $(st_of s2) s3 $(st_of s3), running: $(ls "$logs/disk-run")"
+# beside a step without a record (let in at 26): 20 GiB free is too little for a small one
+gib_kib 26 > "$T/free"; GATE_DISK_WAIT=0 rerun_one unk > "$T/unk.out" 2>&1 & p1=$!
+on unk || bad "unk did not start at 26"
+gib_kib 20 > "$T/free"; GATE_DISK_WAIT=0 rerun_one t2 > "$T/t2.out" 2>&1; x=$(st_of t2)
+touch "$T/unk.go"; wait $p1; GATE_DISK_WAIT=0 rerun_one t2 > "$T/t2.out" 2>&1
+[ "$x" = deferred ] && [ "$(st_of t2)" = 0 ] && ok "20 GiB free: a small step waits beside one without a record, and runs once that ended" || bad "beside unk: $x, after it $(st_of t2)"
+# what is written is counted no longer: w wrote 48 of its 50 MiB
+GATE_DISK_WAIT=0 run_one w > "$T/w.out" 2>&1 & p1=$!
+on w; x=$(disk_pending); touch "$T/w.go"; wait $p1
+[ "$x" -ge 0 ] && [ "$x" -le 2048 ] && ok "a running step that wrote 48 of its 50 MiB may still write $x KiB" || bad "w's rest: $x KiB"
+x=$(sed -n 's/.*:fs-out-kib \([0-9]*\).*/\1/p' "$store/w/${key[w]}.edn")
+[ "${x:-0}" -ge 49152 ] && [ "${x:-0}" -lt 60000 ] && ok "its pass keeps what it wrote: $x KiB" || bad "w's pass: $(cat "$store/w/${key[w]}.edn")"
 [ $fail = 0 ] && rm -rf "$T"
 exit $fail

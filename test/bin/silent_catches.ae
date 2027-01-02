@@ -1,0 +1,340 @@
+(ns bin.silent-catches
+  "test/bin/silent-catches.bash's program: the wide catches of Arbace's own .ae files that say nothing of what they caught, held against the known file. Wide: Throwable,
+  Exception and what the machine or our runtime throws for a fault of a program's (broad), alone or among others, and in the Go forms (recover).
+  Telling of it is one of three things in the catch's text, read as text (strings, characters, comments, `#_` and `(comment ...)` are none of it):
+  1. the caught value is handed on: named, `_` never, and not only as a condition or as a value that is dropped; in Go past its comparison with nil and the question of its type;
+  2. another is thrown whatever happens: throw, not under a condition, in a fn or quoted; in Go panic, which stands under its question for nil;
+  3. something is printed as surely: print, println, prn, printf of the core, not into a string.
+  Any other is silent: a fault of ours that comes there reads as the refusal it is meant for. Not seen: a catch that names the value, asks for a key or a class and gives nil
+  for the rest; one that hands it to a function that drops it; a catch built as a quoted list; what a macro's use makes of its text, its class too; `(finally (return ...))`,
+  which swallows with no catch at all (today in tests and fixtures alone).
+  Not looked at: what of test/ is judged and is no judge (silent-catches.bash has the names), tools/, jdk/, overlay/, tamago/, the .ts files under go/, and bin/, whose commands
+  hold texts for -e (bin/arbace-go's among them)."
+  (:require [arbace.string :as str])
+  (:import (java.util HashMap) (java.util.regex Matcher Pattern)))
+
+(set! *warn-on-reflection* true)
+
+(def ^:private broad
+  #{"Exception" "Throwable" "RuntimeException" "Error" "ExceptionInfo" "NullPointerException" "ClassCastException" "IndexOutOfBoundsException" "ArrayIndexOutOfBoundsException"
+    "StringIndexOutOfBoundsException" "ArrayStoreException" "ArithmeticException" "NegativeArraySizeException" "StackOverflowError" "OutOfMemoryError" "VirtualMachineError"
+    "InvocationTargetException" "ExecutionException" "IllegalArgumentException" "IllegalStateException" "UnsupportedOperationException" "ReflectiveOperationException"
+    "ArityException" "AssertionError" "LinkageError" "NoSuchElementException"})
+(def words "What a silent catch is there for, a word a line of the known file (doc/core/SPEC.md §66)."
+  #{"absent" "number" "unread" "unprinted" "unanswered" "assumed" "noted" "ended"})
+(def marks "Who gave a line its word: `read`, the place itself was looked at; `sorted`, the call that is tried gave it, nobody has looked." ["read" "sorted"])
+
+(def ^:private token #"(?s)\"(?:[^\"\\]++|\\.)*+(?:\"|\z)|\\(?:[A-Za-z0-9]++|.)|;[^\n]*+")
+(def ^:private ^String spaces (apply str (repeat 4096 " ")))
+
+(defn- words-blank "The whole file's text S in one pass, its strings, characters, comments and commas blank, the same length and lines." ^String [^String s]
+  (let [b (StringBuilder. (count s)) ^Matcher m (re-matcher token s)
+        pad (fn [^long n] (loop [n n] (when (pos? n) (let [k (min n 4096)] (.append b spaces 0 (int k)) (recur (- n k))))))]
+    (loop [at 0]
+      (if-not (.find m) (.append b s (int at) (int (count s)))
+        (let [x (.start m) e (.end m)]
+          (.append b s (int at) (int x))
+          (loop [p x] (let [n (.indexOf s "\n" (int p))] (if (or (neg? n) (>= n e)) (pad (- e p)) (do (pad (- n p)) (.append b "\n") (recur (inc n))))))
+          (recur e))))
+    (str/replace (str b) "," " ")))
+
+(defn- close-of "The end of the bracket of the blanked text T at I, or of the text." ^long [^String t ^long i]
+  (let [^Matcher q (re-matcher #"[(\[{]|[)\]}]" t)]
+    (loop [d 0 ok (.find q (int i))]
+      (if-not ok (count t) (let [d (long (if (str/includes? "([{" (.group q)) (inc d) (dec d)))] (if (zero? d) (.end q) (recur d (.find q))))))))
+
+(defn- form-end
+  "The end of the form that begins at I or after it, S the text, T its words-blank: what #_ drops."
+  ^long [^String s ^String t ^long i]
+  (if (>= i (count s)) (count s)
+    (let [c (.charAt s i) at? (fn [^String w] (.startsWith s w (int i))) ^Matcher m (re-matcher token s)]
+      (cond (or (Character/isWhitespace c) (= c \,)) (recur s t (inc i))
+            (and (.find m (int i)) (= i (.start m))) (if (= c \;) (recur s t (long (.end m))) (.end m))
+            (or (at? "#_") (at? "#^")) (recur s t (form-end s t (+ i 2)))
+            (= c \^) (recur s t (form-end s t (inc i)))
+            (or (at? "#?@") (at? "#?")) (recur s t (+ i (if (at? "#?@") 3 2)))
+            (and (= c \#) (re-find #"^#[a-zA-Z]" (subs s i (min (count s) (+ i 2))))) (let [^Matcher q (re-matcher #"[\w./-]+" s)] (.find q (int (inc i))) (recur s t (long (.end q))))
+            (str/includes? "'`~@#" (str c)) (recur s t (inc i))
+            (str/includes? "([{" (str c)) (close-of t i)
+            (str/includes? ")]}" (str c)) i
+            :else (let [^Matcher q (re-matcher #"[^\s()\[\]{}\",;]+" s)] (.find q (int i)) (.end q))))))
+
+(defn- blanked "The text S with all of it blank that is no code: words-blank's, what #_ drops, the lists of comment." ^String [^String s]
+  (let [t (words-blank s) b (StringBuilder. t) ^Matcher m (re-matcher #"#_|\(\s*comment(?=[\s)])" t)]
+    (loop [at 0]
+      (if-not (.find m (int at)) (str b)
+        (let [i (.start m) e (if (= "#_" (.group m)) (form-end s t (+ i 2)) (close-of t i))]
+          (doseq [k (range i e)] (when-not (= \newline (.charAt b k)) (.setCharAt b k \space)))
+          (recur (long (max e (.end m)))))))))
+
+(defn- nest
+  "{START [END PARENT-START]} of the brackets of the blanked text T; nil where they don't close."
+  ^HashMap [^String t]
+  (let [h (HashMap.) ^Matcher q (re-matcher #"[(\[{]|[)\]}]" t)]
+    (loop [st ()]
+      (if-not (.find q) (when (empty? st) h)
+        (let [i (.start q) c (.charAt t i)]
+          (if (or (= c \() (= c \[) (= c \{)) (recur (conj st i))
+            (when-let [o (first st)] (.put h (long o) [(.end q) (some-> (second st) long)]) (recur (rest st)))))))))
+
+(defn- above "The innermost list round the bracket at I, itself left out, whose text begins as RE says: its start, or nil." [^HashMap h ^String t i re]
+  (loop [p (second (.get h (long i)))] (cond (nil? p) nil (re-find re (subs t p (min (count t) (+ 14 (long p))))) p :else (recur (second (.get h (long p)))))))
+
+(def ^:private meta* "(?:\\^(?:\\{[^}]*\\}|\\S+)\\s+)*")
+(def ^:private top (re-pattern (str "^\\((\\S+)\\s+" meta* "(?:\\[[^\\]]*\\]\\s+)?" meta* "([^\\s()\\[\\]]+)")))
+(def ^:private inner (re-pattern (str "\\n\\s+\\((?:method|defmethod)\\s+" meta* "([^\\s()\\[\\]]+)")))
+(defn- within "The name of the definition of the blanked text T, a top-level form, at I: a method's after its class's; H its brackets. A reader conditional's own list is none."
+  [^HashMap h ^String t i]
+  (let [chain (loop [p i c ()] (if (nil? p) c (recur (second (.get h (long p))) (conj c p))))
+        from (long (or (first (if (and (next chain) (re-find #"#\?@?\s*\z" (subs t 0 (first chain)))) (rest chain) chain)) 0)) t (subs t from) i (- (long i) from)
+        [_ h n] (re-find top t) m (when (= "defclass" h) (last (re-seq inner (subs t 0 i))))] (if n (str n (when m (str "." (second m)))) "-")))
+
+(defn- mentions? [x body] (boolean (some #(= x %) (re-seq #"[^\s()\[\]{}'`~@^\"]+" body))))
+
+(defn- tree
+  "The forms of the blanked text BODY, a list [:list FORM ...], another bracket [:data FORM ...], a symbol its text; metadata and the signs before a name left out, a quoted form nil."
+  [body]
+  (let [ts (re-seq #"#\?@?|#\(|#\{|[(\[{]|[)\]}]|~@|['`~@^#]|[^\s()\[\]{}'`~@^][^\s()\[\]{}`~@^]*" body)
+        form (fn form [ts] ; [FORM REST], of a closing bracket [::end REST]
+               (let [[t & more] ts
+                     coll (fn [v] (loop [v v ts more] (let [[f r] (if (seq ts) (form ts) [::end nil])] (if (= ::end f) [v r] (recur (conj v f) r)))))]
+                 (case t
+                   "(" (coll [:list]) "#(" (coll [:list "fn"]) ("[" "{" "#{") (coll [:data]) (")" "]" "}") [::end more]
+                   "'" (let [[f r] (if (seq more) (form more) [::end nil])] (cond (= ::end f) [f r] (string? f) [f r] :else [nil r]))
+                   "^" (let [[_ r] (if (seq more) (form more) [nil nil])] (if (seq r) (form r) [::end nil]))
+                   ("`" "~" "~@" "@" "#" "#?" "#?@") (if (seq more) (form more) [::end nil])
+                   [t more])))]
+    (loop [out [] ts ts] (if (empty? ts) out (let [[f r] (form ts)] (recur (if (= ::end f) out (conj out f)) r))))))
+
+(def ^:private asks "What takes its first argument for a condition." #{"when" "if" "when-not" "if-not" "while"})
+(def ^:private lets #{"let" "loop" "when-let" "if-let" "when-some" "if-some" "let*" "loop*"})
+(def ^:private later "What holds code for another time, or for none." #{"fn" "fn*" "quote" "delay" "future" "lazy-seq" "letfn" "reify" "proxy" "bound-fn"})
+
+(declare handed-in)
+(defn- handed "Whether the forms FS, a body whose last value is USED, hand on one of the names XS." [xs fs used]
+  (boolean (or (some #(handed-in xs % false) (butlast fs)) (and (seq fs) (handed-in xs (last fs) used)))))
+(defn- same? "Whether the form F is no more than one of XS, or a collection that holds it." [xs f]
+  (cond (string? f) (contains? xs f) (= :data (first f)) (boolean (some #(same? xs %) (rest f))) (= [:list "identity"] (take 2 f)) (same? xs (nth f 2 nil)) :else false))
+(defn- handed-in
+  "Whether the form F, its value USED or dropped, hands on one of XS: gives it back, or gives it to a function."
+  [xs f used]
+  (if (or (nil? f) (string? f)) (and used (contains? xs f))
+    (let [[k h & as] f]
+      (cond (= :data k) (boolean (some #(handed-in xs % used) (rest f)))
+            (not (string? h)) (boolean (some #(handed-in xs % true) (rest f)))
+            (= "quote" h) false
+            (= "do" h) (handed xs as used)
+            (asks h) (or (handed-in xs (first as) false) (if (#{"if" "if-not"} h) (boolean (some #(handed-in xs % used) (rest as))) (handed xs (rest as) used)))
+            (= "cond" h) (boolean (some identity (map-indexed (fn [i a] (handed-in xs a (and used (odd? i)))) as)))
+            (#{"not" "nil?" "some?" "any?" "boolean" "true?" "false?"} h) (boolean (some #(handed-in xs % false) as))
+            (= "and" h) (handed xs as used)
+            (#{"or" "identity"} h) (boolean (some #(handed-in xs % used) as))
+            (lets h) (let [[xs on] (reduce (fn [[xs on] [n v]] [(if (and (string? n) (same? xs v)) (conj xs n) xs) (or on (handed-in xs v false))]) [xs false] (partition-all 2 (rest (first as))))]
+                       (or on (if (#{"if-let" "if-some"} h) (boolean (some #(handed-in xs % used) (rest as))) (handed xs (rest as) used))))
+            :else (boolean (some #(handed-in xs % true) as))))))
+
+(declare tells?)
+(defn- tell "Whether one of the forms FS tells; OUT, what prints is read." [fs out] (boolean (some #(tells? % out) fs)))
+(defn- tells?
+  "Whether the form F throws or prints whenever it is evaluated: what stands under a condition counts where every branch does."
+  [f out]
+  (if (or (nil? f) (string? f)) false
+    (let [[k h & as] f]
+      (cond (= :data k) (tell (rest f) out)
+            (= "throw" h) true
+            (#{"print" "println" "prn" "printf"} h) out
+            (later h) false
+            (#{"if" "if-not" "if-let" "if-some"} h) (or (tells? (first as) out) (and (= 3 (count as)) (every? #(tells? % out) (rest as))))
+            (= "cond" h) (or (tells? (first as) out) (and (even? (count as)) (str/starts-with? (str (last (butlast as))) ":") (every? #(tells? % out) (take-nth 2 (rest as)))))
+            (#{"case" "condp"} h) (or (tells? (first as) out) (let [as (drop (if (= "case" h) 1 2) as)] (and (odd? (count as)) (every? #(tells? % out) (conj (take-nth 2 (rest as)) (last as))))))
+            (or (asks h) (#{"and" "or" "when-let" "when-some" "when-first" "cond->" "cond->>" "some->" "some->>" "for" "doseq" "dotimes"} h)) (tells? (first as) out)
+            (= "with-out-str" h) (tell as false)
+            (= "binding" h) (let [b (rest (first as)) at (first (keep-indexed #(when (and (even? %1) (= "*out*" %2)) %1) b))] (or (tells? (first as) out) (tell (rest as) (if at (= "*err*" (nth b (inc (long at)) nil)) out))))
+            (string? h) (tell as out)
+            :else (tell (rest f) out)))))
+(defn- says? "Whether Go's blanked BODY panics, or prints." [body] (boolean (re-find #"\((?:throw|panic|print|println|prn|printf)[\s)]" body)))
+
+(defn digest "Eight digits for the words of the text S, its spaces aside." [^String s]
+  (subs (apply str (map #(format "%02x" (bit-and 0xff (long %))) (.digest (java.security.MessageDigest/getInstance "SHA-256") (.getBytes (str/trim (str/replace s #"\s+" " ")) "UTF-8")))) 0 8))
+
+(def ^:private caught (re-pattern (str "\\(\\s*catch\\s+" meta* "(\\[[^\\]]*\\]|#\\?@?\\s*\\([^()]*\\)|~?[\\w.$-]+)\\s+" meta* "([^\\s()\\[\\]{}]+)")))
+(def ^:private catches #"\(\s*catch(?![\w*+!?<>=.%$&/'-])")
+(def ^:private recovered #"(?:\(values\s+(\S+)\s+\S+\)\s+\(assert\s+(?:\([^()]*\)|\S+)\s+|([^\s()\[\]]+)\s+)?\(\s*recover\s*\)")
+(def ^:private hot #"\(\s*(?:catch(?![\w*+!?<>=.%$&/'-])|recover\s*\))")
+
+(defn- silent
+  "The silent catches of one top-level form, its text S, T that blanked, LINE its first line, GO? a text of Go forms, where `catch` is a function's name: [[NAME DIGEST CLASS LINE CATCH WORK] ...], the digest the work's: the whole try; for
+  a recover the function that defers it."
+  [^String s ^String t ^long line go?]
+  (let [^HashMap h (or (nest t) (throw (ex-info (str "line " line ": its brackets don't close: not read") {:silent/unread true}))) end (fn [i] (long (first (.get h (long i)))))
+        flat #(str/trim (str/replace % #"\s+" " ")) text (fn [i] (subs s i (end i)))
+        row (fn [i work cls] [(within h t i) (digest (text work)) cls (+ line (count (re-seq #"\n" (subs t 0 i)))) (flat (text i)) (flat (text work))])
+        ^Matcher c (re-matcher catches t) ^Matcher c1 (re-matcher caught t) ^Matcher r (re-matcher recovered t)]
+    (concat
+      (loop [out []]
+        (if-not (and (not go?) (.find c)) out
+          (let [i (.start c) _ (when-not (and (.find c1 (int i)) (= i (.start c1))) (throw (ex-info (str "line " (+ line (count (re-seq #"\n" (subs t 0 i)))) ": a catch whose class or name can't be read: " (subs (text i) 0 (min 80 (count (text i))))) {:silent/unread true})))
+                cls (first (filter broad (map #(peek (str/split % #"[.$]")) (re-seq #"[\w.$]+" (.group c1 1))))) x (str/replace (.group c1 2) #"^~'?" "") fs (when cls (tree (subs t (.end c1) (dec (end i)))))]
+            (recur (if (and cls (not (and (not= "_" x) (handed #{x} fs true))) (not (tell fs true))) (conj out (row i (or (above h t i #"^\(\s*try\s") i) cls)) out)))))
+      (loop [out []]
+        (if-not (.find r) out
+          (let [at (long (str/last-index-of (subs t 0 (.end r)) "(")) fun #"^\((?:fn|go/func|go/method|defn-?)\s" i (or (above h t at fun) at) x (or (.group r 1) (.group r 2)) e (end i)
+                before (subs t i (.start r)) switch? (or (.group r 1) (re-find #"\(type-switch\s+\[\s*\z" before))
+                named (and x (not (contains? #{"!=" "==" "=" "_"} x)))
+                body (str before " " (subs t (.end r) e))
+                body (if named (-> body (str/replace (re-pattern (str "\\((?:!=|==|=)\\s+" (Pattern/quote x) "\\s+nil\\)")) " ")
+                                   ;; (the question with its `ok`; one without it panics for another type)
+                                   (str/replace (re-pattern (str "\\(values\\s+\\S+\\s+\\S+\\)\\s+\\(assert\\s+(?:\\([^()]*\\)|\\S+)\\s+" (Pattern/quote x) "\\)")) " ")
+                                   (str/replace (re-pattern (str "\\(type-switch\\s+\\[\\s*(?:[^\\s()\\[\\]]+\\s+)?" (Pattern/quote x) "\\s*\\]")) "(")) body)
+                ;; (given to a function there and then, or set; asked for nil or its type it is not)
+                given (when-let [p (second (.get h at))] (when-let [[_ f] (re-find #"^\(\s*([^\s()\[\]]+)" (subs t p))] (not (or (#{"!=" "==" "=" "not" "assert" "when" "if" "do" "and" "or" "fn"} f) (and (= "set!" f) (= "_" x))))))]
+            (recur (if (or given (and named (not switch?) (mentions? x body)) (says? body)) out (conj out (row i (or (above h t i fun) i) "recover"))))))))))
+
+(defn found "The silent catches of a file's text S, in its order, top-level form by top-level form; GO? a text of Go forms." [^String s & [go?]]
+  (let [t (blanked s) starts (let [^Matcher m (re-matcher #"(?m)^\(" t)] (loop [v []] (if (.find m) (recur (conj v (.start m))) v)))
+        starts (if (re-find hot (subs t 0 (or (first starts) (count t)))) (cons 0 starts) starts)] ; (what stands before the first bracket in column 0)
+    (loop [out [] ps (map vector starts (concat (rest starts) [(count t)])) at 0 line 1]
+      (if-let [[a b] (first ps)]
+        (let [p (subs t a b)]
+          (if (re-find hot p) (let [l (+ line (count (re-seq #"\n" (subs t at a))))] (recur (into out (silent (subs s a b) p l go?)) (rest ps) (long a) l)) (recur out (rest ps) at line)))
+        out))))
+
+(def ^:private order (juxt #(nth % 0) #(nth % 1) #(nth % 2) #(nth % 3)))
+(defn listed "The known file: [HEAD ROWS], HEAD the ceiling and the numbers of its marks, a row [FILE NAME DIGEST CLASS WORD MARK], a place each." [text]
+  [(some->> (re-find #"(?m)^# ceiling (\d+), read (\d+), sorted (\d+)$" text) rest (mapv parse-long))
+   (vec (for [l (str/split-lines text) :when (not (or (str/blank? l) (str/starts-with? l "#")))] (str/split l #"\t" -1)))])
+
+(defn verdict
+  "What is wrong between HERE, [[FILE NAME DIGEST CLASS LINE CATCH WORK] ...], and the known file's head and rows KNOWN: a line each."
+  [here [[ceiling & said] known]]
+  (let [n-marks (fn [] (for [m marks] (count (filter #(= m (peek %)) known)))) k4 #(vec (take 4 %)) have (group-by k4 here) want (frequencies (map k4 known)) cut #(subs % 0 (min 150 (count %)))]
+    (concat
+      (when (empty? here) ["nothing found at all: nothing was looked at"])
+      (for [r known :when (or (not= 6 (count r)) (some str/blank? r) (not (some #{(peek r)} marks)))] (str "a line of the known file that isn't FILE, NAME, DIGEST, CLASS, WORD and read or sorted: " (str/join " " r)))
+      (for [r known :when (and (= 6 (count r)) (not (words (nth r 4))))] (str "a word that is none of SPEC §66's (" (str/join ", " (sort words)) "): " (str/join " " r)))
+      (when (not= known (sort-by order known)) ["the known file isn't sorted (--write)"])
+      (cond (nil? ceiling) ["the known file has no line `# ceiling N, read N, sorted N`"]
+            (> (count known) (long ceiling)) [(str (count known) " lines over the ceiling of " ceiling ": it only falls; cure one")]
+            (< (count known) (long ceiling)) [(str "the ceiling is " ceiling " over " (count known) " lines: lower it (--write)")]
+            (not= said (n-marks)) [(str "the head says " (str/join " read, " said) " sorted, the lines " (str/join " read, " (n-marks)) " (--write)")])
+      (for [[k rs] (sort-by key have) :let [n (long (get want k 0))] r (drop n rs)]
+        (str "new: " (nth r 0) ":" (nth r 4) " " (nth r 1) ": " (cut (nth r 5)) ": name its refusal (arbace.c.refusal's refused-or, or the key asked and the rest thrown on), or say what was caught"))
+      (for [[k n] (sort-by key want) :let [m (count (get have k))] :when (< m (long n))]
+        (str "stale: " (str/join " " k) ": " (- (long n) m) " of " n " no longer there, or its try has changed: take its line out, or look at it again and --write")))))
+
+(def ^:private made
+  "A text with silent catches among others that tell, or that are none."
+  (str "(ns x) ; (catch Exception _ nil)\n(defn a \"(catch Exception _ nil)\" [] (try (f) (catch Exception _ nil)))\n(defn b [] (try (f \\( \"\\\")\") (catch java.lang.Throwable e (say e))\n  (catch java.io.IOException _ 1)))\n"
+       "(defn- ^:private c [] (try (g)\n  (catch arbace.lang.ExceptionInfo e-x {:n [0 \"e-x\"]})))\n(defn d [] (try (g) (catch Exception _ (throw (x))) (catch Error _ (println 1)) (catch [IOException RuntimeException] _ (swap! n inc))))\n"
+       "(defclass K\n  (method ^:public m [this] (try (g) (catch Throwable t))))\n"
+       "(go/func h [] (defer ((fn [] (when [r (recover)] (!= r nil) (set! ok false))))))\n(go/func i [] (defer ((fn [] (when [r (recover)] (!= r nil) (set! why r))))))\n"))
+
+(def ^:private tellings "Bodies that tell, the caught value `e`."
+  ["(throw (x))" "(do (note) (throw (x)))" "(if a (throw (x)) (throw (y)))" "(cond a (throw (x)) :else (println 1))" "(let [y (g)] (println y))" "(binding [*out* *err*] (println 1))" "(let [m [e]] (note m))" "[:bad e]" "(when a e)"
+   "(let [y e] [nil y])" "(if (:key (ex-data e)) nil (throw e))" "#_(f) e" "(when loud (println d' (.getMessage e))) nil"])
+
+(def ^:private ways
+  "Ways round it, each a catch that must be found: [WHAT TEXT]."
+  [["`_` used in the body for something else" "(defn a [] (try (f) (catch Exception _ (let [_ 1] _))))"]
+   ["the value named and dropped in a do" "(defn a [] (try (f) (catch Exception e (do e nil))))"]
+   ["the value named and dropped in the catch" "(defn a [] (try (f) (catch Exception e e nil)))"]
+   ["the value as a condition alone" "(defn a [] (try (f) (catch Exception e (when e nil))))"]
+   ["a print that isn't the core's" "(defn a [] (try (f) (catch Exception _ (x/print 1))))"]
+   ["a print into a string" "(defn a [] (try (f) (catch Exception _ (with-out-str (print 1)))))"]
+   ["a print into a writer of its own" "(defn a [] (try (f) (catch Exception _ (binding [*out* (w)] (print 1)))))"]
+   ["a StackOverflowError" "(defn a [] (try (f) (catch StackOverflowError _ nil)))"]
+   ["a VirtualMachineError" "(defn a [] (try (f) (catch VirtualMachineError _ nil)))"]
+   ["a NullPointerException" "(defn a [] (try (f) (catch java.lang.NullPointerException _ nil)))"]
+   ["a docstring's line that begins with a closed bracket and ends the string" "(defn c \"x\n(y) z\" [] (try (f) (catch Exception _ nil)))"]
+   ["a docstring's line that begins with an open one" "(defn c \"x\n(y\" [] (try (f) (catch Exception _ nil)))"]
+   ["a space before the word catch" "(defn a [] (try (f) ( catch Exception _ nil)))"]
+   ["a function called fail" "(defn a [] (try (f) (catch Exception _ (fail 1))))"]
+   ["a throw under a condition" "(defn a [] (try (f) (catch Exception _ (when strict (throw (x))) nil)))"]
+   ["a throw in one branch of two" "(defn a [] (try (f) (catch Exception _ (if strict (throw (x)) nil))))"]
+   ["a throw in a cond" "(defn a [] (try (f) (catch Exception _ (cond strict (throw (x))))))"]
+   ["a throw in a fn nobody calls" "(defn a [] (try (f) (catch Exception _ (fn [] (throw (x))) nil)))"]
+   ["a throw that is quoted" "(defn a [] (try (f) (catch Exception _ '(throw (x)))))"]
+   ["a print under a condition" "(defn a [] (try (f) (catch Exception _ (when loud (println 1)) nil)))"]
+   ["the value bound and not used" "(defn a [] (try (f) (catch Exception e (let [x e] nil))))"]
+   ["the value in a vector that is dropped" "(defn a [] (try (f) (catch Exception e [e] nil)))"]
+   ["the value's identity dropped" "(defn a [] (try (f) (catch Exception e (identity e) nil)))"]
+   ["a print that the reader drops" "(defn a [] (try (f) (catch Exception _ #_(println 1) nil)))"]
+   ["a print that the reader drops, the second of two" "(defn a [] (try (f) (catch Exception _ #_ #_ \"x\" (println 1) nil)))"]
+   ["a print in a comment" "(defn a [] (try (f) (catch Exception _ (comment (println 1)) nil)))"]
+   ["a comma after the class" "(defn a [] (try (f) (catch Exception, _ nil)))"]
+   ["a form dropped before the class" "(defn a [] (try (f) (catch #_x Exception _ nil)))"]
+   ["the class by a reader conditional" "(defn a [] (try (f) (catch #?(:clj Exception :default Throwable) _ nil)))"]
+   ["an indented first form" "  (defn a [] (try (f) (catch Exception _ nil)))\n(defn b [] 1)"]
+   ["a reader conditional as the first form" "#?(:clj (defn a [] (try (f) (catch Exception _ nil))))\n(defn b [] 1)"]
+   ["an InvocationTargetException" "(defn a [] (try (f) (catch InvocationTargetException _ nil)))"]
+   ["an ExecutionException" "(defn a [] (try (f) (catch ExecutionException _ nil)))"]
+   ["an IllegalArgumentException" "(defn a [] (try (f) (catch IllegalArgumentException _ nil)))"]
+   ["an IllegalStateException" "(defn a [] (try (f) (catch IllegalStateException _ nil)))"]
+   ["a UnsupportedOperationException" "(defn a [] (try (f) (catch UnsupportedOperationException _ nil)))"]
+   ["a ReflectiveOperationException" "(defn a [] (try (f) (catch ReflectiveOperationException _ nil)))"]
+   ["an ArityException" "(defn a [] (try (f) (catch ArityException _ nil)))"]
+   ["an AssertionError" "(defn a [] (try (f) (catch AssertionError _ nil)))"]
+   ["a LinkageError" "(defn a [] (try (f) (catch LinkageError _ nil)))"]
+   ["a NoSuchElementException" "(defn a [] (try (f) (catch NoSuchElementException _ nil)))"]
+   ["Go's switch on the type that drops the others" "(go/func a [] (defer ((fn [] (type-switch [x (recover)] T (set! y x))))))"]
+   ["Go's recover alone" "(go/func a [] (defer ((fn [] (recover)))))"]
+   ["Go's recovered value asked for nil alone" "(go/func a [] (defer ((fn [] (set! bad (!= (recover) nil))))))"]
+   ["Go's recovered value set to _" "(go/func a [] (defer ((fn [] (set! _ (recover))))))"]
+   ["Go's question of the type that drops the others" "(go/func a [] (defer ((fn [] (let [r (recover)] (when [(values x ok) (assert (* T) r)] ok (set! y x)))))))"]])
+
+(defn- kept
+  "The words and marks of the rows WAS for HERE, by the whole key. A new place, and one whose try has changed, has no word, `?`, until it is looked at."
+  [here was]
+  (let [k4 #(vec (take 4 %)) old (reduce (fn [m r] (update m (k4 r) (fnil conj []) (vec (drop 4 r)))) {} was)]
+    (sort-by order (first (reduce (fn [[out left] r] (if-let [w (first (get left (k4 r)))] [(conj out (into (k4 r) w)) (update left (k4 r) subvec 1)] [(conj out (conj (k4 r) "?" "sorted")) left])) [[] old] here)))))
+
+(defn- controls [here [[ceiling r0 s0 :as top] known :as file]]
+  (let [one (first here) bad (fn [h k] (vec (verdict h k))) n (count known) rows (fn [f] [top (f known)])
+        says (fn [v & ws] (and (= 1 (count v)) (every? #(str/includes? (first v) %) ws)))]
+    (concat
+      [["a made text's five silent ones, by line, definition and class" (= [[2 "a" "Exception"] [6 "c" "ExceptionInfo"] [7 "d" "RuntimeException"] [9 "K.m" "Throwable"] [10 "h" "recover"]] (sort (map (fn [[n _ c l]] [l n c]) (found made))))]
+       ["a new one is refused by its file and line" (says (bad (conj (vec here) ["arbace/c/new.ae" "f" "0123abcd" "Exception" 7 "(catch Exception _ nil)" ""]) file) "new: arbace/c/new.ae:7 f")]
+       ["a second of the same words in the same definition" (says (bad (conj (vec here) (assoc one 4 99999)) file) "new: " (first one) ":99999")]
+       ["a stale line is refused" (says (bad (rest here) file) "stale: " (first one) (nth one 2))]
+       ["a try that changed is both" (let [f (fn [w] (nth (first (found (str "(defn a [] (try (f " w ") (catch Exception _ nil)))"))) 1))] (and (not= (f 1) (f 2)) (= 2 (count (bad (cons (assoc one 2 "0123abcd") (rest here)) file)))))]
+       ["a try that changed has no word when the file is written again, the others have theirs" (let [w (kept (cons (assoc one 2 "0123abcd") (rest here)) known)] (and (= 1 (count (filter #(= "?" (nth % 4)) w))) (= ["0123abcd" "?" "sorted"] (mapv (first (filter #(= "?" (nth % 4)) w)) [2 4 5])) (= known (kept here known))))]
+       ["a line without its word" (pos? (count (bad here (rows #(assoc-in % [0 4] "")))))]
+       ["a word of no list" (says (bad here (rows #(assoc-in % [0 4] "whatever"))) "a word that is none of SPEC §66's")]
+       ["a line over the ceiling" (says (bad here [[(dec n) r0 s0] known]) "over the ceiling")]
+       ["a ceiling with room under it" (says (bad here [[(inc n) r0 s0] known]) "lower it")]
+       ["no ceiling" (says (bad here [nil known]) "no line `# ceiling N")]
+       ["marks that the head doesn't count" (says (bad here [[ceiling (inc (long r0)) s0] known]) "the head says")]
+       ["a mark of no list" (pos? (count (bad here (rows #(assoc-in % [0 5] "seen")))))]
+       ["moved lines are nothing" (empty? (bad (map #(update % 4 + 10) here) file))]
+       ["an empty tree fails" (str/includes? (str (first (bad [] [[0 0 0] []]))) "nothing was looked at")]
+       ["telling in every branch, or whatever happens, is telling" (empty? (found (apply str (for [b tellings] (str "(defn a [] (try (f) (catch Exception e " b ")))\n")))))]]
+      (for [[what text] [["brackets that don't close stop it" "(defn a [] (try (f) (catch Exception _ nil))\n"] ["a catch without a name stops it" "(defn a [] (try (f) (catch Exception)))"]
+                         ["a catch whose class can't be read stops it" "(defn a [] (try (f) (catch (wide) _ nil)))"]]]
+        [what (try (found text) false (catch arbace.lang.ExceptionInfo e (boolean (:silent/unread (ex-data e)))))])
+      (for [[what text] ways] [(str "a way round it: " what) (= 1 (count (found text)))]))))
+
+(def ^:private head
+  ["# The wide catches of arbace/, go/ and test/'s judges that say nothing of what they caught (test/bin/silent-catches.bash, its program says what telling is): FILE, NAME of the"
+   "# definition, DIGEST of the whole try, CLASS, one WORD of doc/core/SPEC.md §66 that says what it's there for, and its MARK: `read`, the place itself was looked at; `sorted`, the word"
+   "# was given by the call that is tried, and nobody has looked. A tab between, a line a place, sorted. A new one names its refusal instead; one that is gone leaves, and one"
+   "# whose try changed is looked at again: --write gives it `?`. The ceiling is the number of lines and only falls (--write lowers it, and counts the marks)."])
+
+(defn -main
+  "ROOT KNOWN FILES [--write|--print]: FILES holds the names of the files with a catch, under ROOT, a line each."
+  [root known files & [how]]
+  (let [names (remove str/blank? (str/split-lines (slurp files)))
+        here (vec (sort-by order (for [f names r (try (found (slurp (str root "/" f)) (str/starts-with? f "go/")) (catch Throwable e (println (str "silent-catches: FAIL " f ": " (.getMessage e))) (flush) (System/exit 1)))] (into [f] r))))
+        k (java.io.File. ^String known)
+        [[ceiling] was :as file] (if (.isFile k) (listed (slurp k)) (when-not how (println (str "silent-catches: FAIL no known file " known)) (flush) (System/exit 1)))]
+    (case how
+      "--print" (doseq [r here] (println (str/join "\t" r)))
+      "--write" (let [rows (kept here was) n (count rows) top (if ceiling (min (long ceiling) n) n)]
+                  (spit k (str (str/join "\n" (concat head [(str "# ceiling " top (apply str (for [m marks] (str ", " m " " (count (filter #(= m (peek %)) rows))))))] (map #(str/join "\t" %) rows))) "\n"))
+                  (println (str "silent-catches: " n " lines written, " (count (filter #(= "?" (nth % 4)) rows)) " with no word yet (?)" (when (> n (long top)) (str "; " (- n (long top)) " over the ceiling")))))
+      (let [bad (verdict here file) ctl (when (empty? bad) (controls here file)) lost (remove second ctl)]
+        (doseq [b bad] (println (str "silent-catches: FAIL " b)))
+        (doseq [[w _] lost] (println (str "silent-catches: FAIL control: " w)))
+        (println (str "silent-catches: " (count here) " silent wide catches in " (count (distinct (map first here))) " of " (count names) " files, " (count was) " known (" (str/join ", " (for [m marks] (str (count (filter #(= m (peek %)) was)) " " m))) "), " (count bad) " failed"
+                      (when ctl (str "; " (- (count ctl) (count lost)) " of " (count ctl) " controls as they must"))))
+        (flush) (System/exit (if (or (seq bad) (seq lost)) 1 0))))
+    (flush) (System/exit 0)))

@@ -328,10 +328,14 @@
 #        bin/core-kernel native-obj LIST OUT ...  | native-obj-judge [ID...]   one C unit as a relocatable object by the same templates, by
 #                                                 System V's convention (knative-1226; bin/lib/core/native-obj, its header)
 #        bin/core-kernel native-link [--arch amd64|arm64] OUT FILE...   a static program of native-obj's objects, for x86-64 or arm64 as they are (--hosted), archives and .s files, by Arbace's own assembler and linker (bin/lib/core/native-program)
+#        bin/core-kernel native-link --shared|--loader PATH [OPTIONS] OUT FILE...   a shared library, or a program that a loader puts together with its libraries
 #        bin/core-kernel native-link-check   a program of our own writing by that road, run against its recorded output, with controls
 #        bin/core-kernel native-build [--road objects|nodes] OUT [OPTION...] FILE.c...   an ordinary C program with musl as a static x86-64 executable, by native-obj's objects or by native-exe (bin/lib/core/native-program)
 #        bin/core-kernel native-build-check   two programs of our own writing by it, one of which falls back by name, with controls
+#        bin/core-kernel native-obj-sample [--plain]   280 small functions that ask what the back end knows of values, against recorded answers, without a host's compiler or library; the walk's planted faults (bin/lib/core/native-sets)
+#        bin/core-kernel native-obj-sets [SET...] | --road rust [--ask KIND] [SET...] | --sample [--record]   the oracle tier's: those functions' seven sets whole, 40,803, beside gcc's; or by c2r, its Rust turned to C for gcc; or the sample's texts and answers held to it, or written (test/core/native-obj/sets/)
 #        bin/core-kernel native-obj-order   a unit's object is the same whatever the process compiled before it: in two orders, and handed to four threads; a planted leftover
+#        bin/core-kernel silent-cases   a fault of ours planted at 15 of the 27 places of C's road that turn a refusal into a value by its name (arbace.c.refusal) and in native/op1, which must be heard
 #        bin/core-kernel c2r-diff [--seeds LO-HI] [--config NAME] ... | --plants | --reduce SEED | --gen LO-HI
 #                                         the oracle tier's: random C programs printed as Rust, rustc's beside gcc's (doc/core/SPEC.md §65; bin/lib/core/c2r-diff, its header)
 #        bin/core-kernel native-diff [--seeds LO-HI] [--config NAME] ... | --sane | --plants | --reduce SEED | --gen LO-HI
@@ -1051,6 +1055,36 @@ flat_exe=$root/.tmp/core-flat/flatrun
 # the native pilot's ISA (CR12, BACKEND-PILOT.md §17): the host's (arm64, or amd64 on x86_64), CORE_KERNEL_ISA another
 case $(uname -m) in x86_64) native_isa=${CORE_KERNEL_ISA:-amd64} ;; *) native_isa=${CORE_KERNEL_ISA:-arm64} ;; esac
 
+# run_died STATUS DIR: a run that did not end by itself (its time limit; killed by a signal, time's own line; never started; flatrun's
+# internal error or Go's) has no result to compare: text for its FAULT column naming the run's own directory, so that it is equal to no
+# other run, and two that die alike are never equal (gate-asked-0102). A fault of the program (flatrun: fault:) ends a run by itself
+run_died() {
+  local w=
+  if [ "$1" = timeout ]; then w="its time limit"
+  elif w=$(grep -a -m1 -o '^Command terminated by signal [0-9]*' "$2/time" 2>&1); then w="killed, ${w#Command terminated by }"
+  elif [ ! -s "$2/time" ]; then w="no run of it timed"
+  elif case $1 in 12[567]) grep -q 'exec: \|^timeout: failed to run' "$2/err" ;; *) false ;; esac; then w="never started"
+  elif case $1 in 70) grep -q '^flatrun: internal: ' "$2/err" ;; 2) grep -q '^fatal error: \|^runtime: \|^panic: ' "$2/err" ;; *) false ;; esac; then w="an error of the evaluator's own"
+  else return 0; fi
+  printf ' (did not end by itself: %s; run %s)' "$w" "${2##*/}"
+}
+# flat_want ID: the statuses the corpus program ID is to end with: gcc's recorded run's (test/c/ref-gcc15.edn), without one the
+# verdict of its own first line (test/c/run), and ci's own recorded one where that differs (test/c/check-linux-amd64.edn's "differ status")
+flat_want() {
+  local w
+  w=$(grep -m1 -F "{:id \"$1\" " "$root/test/c/ref-gcc15.edn" | sed -n 's/^{:id "[^"]*" :status \([0-9][0-9]*\)[ }].*/\1/p')
+  case $w,$1 in ,ci-run/*) w=$(sed -n '1s|^/\* ci-run verdict: exit \([0-9]*\)\..*|\1|p' "$root/test/c/run/${1#ci-run/}") ;; esac
+  echo $w $(grep -m1 -F "[\"$1\" " "$root/test/c/check-linux-amd64.edn" | sed -n 's/.*(differ status \([0-9][0-9]*\) (gcc .*/\1/p')
+}
+# run_pair ID ROW ROW: pair_v equal when the two rows of the program ID are (status, output and fault line) and the status both ended
+# with is one it is to end with (flat_want); else differs, and pair_why how
+run_pair() {
+  local st=${2%%$'\t'*} want
+  pair_v=differs pair_why="$(cut -f1-4 <<< "$2" | tr '\t' ' '); $(cut -f1-4 <<< "$3" | tr '\t' ' ')"
+  [ "$(cut -f1-4 <<< "$2")" = "$(cut -f1-4 <<< "$3")" ] || return 0
+  want=$(flat_want "$1")
+  case " $want " in *" $st "*) pair_v=equal pair_why= ;; *) pair_why="both ended alike, with status $st, ${want:-none recorded} wanted: $pair_why" ;; esac
+}
 # flat_one MODE... FILE BUDGET: one run in a fresh directory on an empty standard input; prints STATUS SHA BYTES FAULT SECONDS KB
 flat_one() {
   local budget=${*: -1} f=${*: -2:1} rd st
@@ -1061,25 +1095,24 @@ flat_one() {
   # line without a newline is read for a timeout (leftovers-1222 row 33 and its review)
   budget_run st --cd "$rd" --time '%e %M' "$rd/time" "$budget" "$rd/err" "$flat_exe" "${mode[@]}" "$f" < "$rd/in" > "$rd/out"
   printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$st" "$(sha256sum < "$rd/out" | cut -d' ' -f1)" "$(wc -c < "$rd/out")" \
-    "$(grep -m1 '^flatrun: \(fault\|internal\)\|^fatal error: \|^runtime: \|^panic: ' "$rd/err" | cut -c1-200 | tr '\t' ' ')" \
+    "$(grep -m1 '^flatrun: \(fault\|internal\)\|^fatal error: \|^runtime: \|^panic: ' "$rd/err" | cut -c1-200 | tr '\t' ' ')$(run_died "$st" "$rd")" \
     "$(tail -1 "$rd/time" | cut -d' ' -f1)" "$(tail -1 "$rd/time" | cut -d' ' -f2)"
   rm -rf "$rd"
 }
 
 # flat_row ID: one program's row of flat.tsv (run_flat's): ID VERDICT CI-STATUS CORE-STATUS GCC CI-S CORE-S CI-KB CORE-KB DETAIL
 flat_row() {
-  local id=$1 b ci core ref g verdict
+  local id=$1 b ci core ref g pair_v pair_why
   b=$(( $(ci_budget "$id") * 4 ))
   ci=$(flat_one --nodes "$fw/nodes/$id.nodes" "$b")
   core=$(flat_one "$fw/nodes/$id.core" "$b")
   ref=$(grep -m1 "{:id \"$id\" " "$root/test/c/ref-gcc15.edn" | sed -n 's/.*:status \([0-9]*\) :stdout "\([0-9a-f]*\)".*/\1 \2/p')
   g=no-gcc-record; [ -n "$ref" ] && g=not-gcc; [ -n "$ref" ] && [ "$ref" = "$(cut -f1 <<< "$ci") $(cut -f2 <<< "$ci")" ] && g=gcc
-  verdict=equal; [ "$(cut -f1-4 <<< "$core")" = "$(cut -f1-4 <<< "$ci")" ] || verdict=differs
-  # two runs without a run directory are not equal runs (queue 730)
-  { [ "${ci%%$'\t'*}" = no-rundir ] || [ "${core%%$'\t'*}" = no-rundir ]; } && verdict=differs
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$verdict" "$(cut -f1 <<< "$ci")" "$(cut -f1 <<< "$core")" "$g" \
+  # (two runs without a run directory, no-rundir, are not equal runs, queue 730: no program's status)
+  run_pair "$id" "$ci" "$core"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$pair_v" "$(cut -f1 <<< "$ci")" "$(cut -f1 <<< "$core")" "$g" \
     "$(cut -f5 <<< "$ci")" "$(cut -f5 <<< "$core")" "$(cut -f6 <<< "$ci")" "$(cut -f6 <<< "$core")" \
-    "$( [ $verdict = equal ] || echo "ci $(cut -f1-4 <<< "$ci" | tr '\t' ' '); core $(cut -f1-4 <<< "$core" | tr '\t' ' ')")"
+    "${pair_why:+ci, core: $pair_why}"
 }
 
 # run_flat_sample: the table and its generated Go forms (arbace.kernel.flat check), the evaluator built, the sample's unit run on it
@@ -1100,26 +1133,32 @@ run_flat_sample() {
     else echo "   FAIL names $k: the evaluator took it or said another thing: status $st: $(head -1 <<< "$r" | cut -c1-200)"; bad=$((bad + 1)); fi
     [ "$m" = - ] && continue
     r=$(timeout 20 "$flat_exe" --mutate "$m" "$fnames/$k.core" 2>&1 < /dev/null); st=$?; n=$((n + 1))
-    if [[ $r != *"$says"* ]]; then echo "   ok   control $m: $k is taken (status $st)"
-    else echo "   FAIL control $m: $k is still refused: $(head -1 <<< "$r" | cut -c1-200)"; bad=$((bad + 1)); fi
+    # taken: the unit ran and ended by itself; the evaluator killed, at its time limit (124), refusing for another reason (70) or dead of
+    # Go's own error says nothing of the rule (second-0101: each was counted as taken)
+    if [[ $r = *"$says"* ]]; then echo "   FAIL control $m: $k is still refused: $(head -1 <<< "$r" | cut -c1-200)"; bad=$((bad + 1))
+    elif [ $st -ge 124 ] || [[ $r =~ flatrun:\ internal:|fatal\ error:|panic:|runtime: ]]; then echo "   FAIL control $m: $k: not taken, its run did not end by itself: status $st: $(head -1 <<< "$r" | cut -c1-200)"; bad=$((bad + 1))
+    else echo "   ok   control $m: $k is taken (status $st)"; fi
   done < "$fnames/names.tsv"
   [ $n -ge 20 ] || { echo "   FAIL names: $n rows on the evaluator"; bad=$((bad + 1)); }
   ci=$(flat_one --nodes "$dir/c-sample.nodes" 60 | cut -f1-4)
   core=$(flat_one "$dir/c-sample.core" 60 | cut -f1-4)
   n=$((n + 1))
-  if [ "$core" = "$ci" ]; then echo "   ok   c-sample.core: the evaluator's run is ci's: $(cut -f1 <<< "$ci")"
+  # (18, c-sample's own status, SPEC.md §12: two runs that fail alike are no run; second-0101)
+  if [ "$core" = "$ci" ] && [ "$(cut -f1 <<< "$ci")" = 18 ]; then echo "   ok   c-sample.core: the evaluator's run is ci's: $(cut -f1 <<< "$ci")"
   else echo "   FAIL c-sample.core: the evaluator's run $(tr '\t' ' ' <<< "$core"), ci's $(tr '\t' ' ' <<< "$ci")"; bad=$((bad + 1)); fi
-  for k in add-sub if-swap label-skip; do
-    r=$(flat_one --mutate "$k" "$dir/c-sample.core" 60 | cut -f1-4); n=$((n + 1))
-    if [ "$r" != "$ci" ]; then echo "   ok   control $k: rejected (status $(cut -f1 <<< "$r"), ci's $(cut -f1 <<< "$ci"))"
-    else echo "   FAIL control $k: its run is ci's"; bad=$((bad + 1)); fi
+  # each control's own wrong result (SPEC.md §12), not any other than ci's: an evaluator that is killed, dies or takes the time limit
+  # gives another too (second-0101; nat_control's rule, judge-audit-1223). NAME:STATUS, :F where the run ends in a fault
+  for k in add-sub:139:F if-swap:9 label-skip:0; do
+    w=${k#*:}; w=${w%:F}; r=$(flat_one --mutate "${k%%:*}" "$dir/c-sample.core" 60 | cut -f1-4); n=$((n + 1)); m=$(cut -f4 <<< "$r")
+    if [ "$r" != "$ci" ] && [ "$(cut -f1 <<< "$r")" = "$w" ] && case $k in *:F) [[ $m = "flatrun: fault: "* ]] ;; *) [ -z "$m" ] ;; esac; then echo "   ok   control ${k%%:*}: rejected (status $w, ci's $(cut -f1 <<< "$ci"))"
+    else echo "   FAIL control ${k%%:*}: status $w wanted${m:+ ($m)}: its run $(cut -f1-3 <<< "$r" | tr '\t' ' '), ci's $(cut -f1-3 <<< "$ci" | tr '\t' ' ')"; bad=$((bad + 1)); fi
   done
   # the unit is what runs: twice's constant 2 made 3 in the unit's text alone
   t=$(mktemp "$TMPDIR/flat-unit.XXXXXX.core")
   sed '0,/core.const \[\] :attrs {:value 2}/s//core.const [] :attrs {:value 3}/' "$dir/c-sample.core" > "$t"
   r=$(flat_one "$t" 60 | cut -f1-4); n=$((n + 1)); rm -f "$t"
-  if [ "$r" != "$ci" ]; then echo "   ok   control unit-changed: rejected (status $(cut -f1 <<< "$r"), ci's $(cut -f1 <<< "$ci"))"
-  else echo "   FAIL control unit-changed: its run is ci's"; bad=$((bad + 1)); fi
+  if [ "$r" != "$ci" ] && [ "$(cut -f1 <<< "$r")" = 22 ] && [ -z "$(cut -f4 <<< "$r")" ]; then echo "   ok   control unit-changed: rejected (status 22, ci's $(cut -f1 <<< "$ci"))"
+  else echo "   FAIL control unit-changed: status 22 wanted: its run $(tr '\t' ' ' <<< "$r"), ci's $(tr '\t' ' ' <<< "$ci")"; bad=$((bad + 1)); fi
   # the operations read straight from the text (doc/core/BACKEND-PILOT.md §35.9): every one of c-sample's (all its forms but the
   # header), each the reader's and ToOp's, and so each of their edited copies that is taken; tools/flatrun/read-forms.txt, a text a
   # line, ten taken
@@ -1209,7 +1248,7 @@ run_flat() {
   [ -z "$passes" ] || pass_units "$fw" "$passes" "$plog" || return 1
   . "$root/bin/lib/ci/budget.bash"
   awk -F'\t' '$2 != "ok" { printf "%s\tnot-built\t\t\t\t\t\t\t\t%s\n", $1, $2 }' "$fw/units.tsv" > "$fw/rows.tsv"
-  export -f flat_one flat_row ci_budget budget_run; export flat_exe fw root TMPDIR
+  export -f flat_one flat_row run_died flat_want run_pair ci_budget budget_run; export flat_exe fw root TMPDIR
   awk -F'\t' '$2 == "ok" { print $1 }' "$fw/units.tsv" | xargs -P "${CORE_KERNEL_JOBS:-4}" -I{} bash -c 'flat_row "$1"' _ {} >> "$fw/rows.tsv"
   # the rows in the list's order
   awk -F'\t' 'NR == FNR { row[$1] = $0; next } ($1 in row) { print row[$1] }' "$fw/rows.tsv" "$fw/units.tsv" > "$fw/flat.tsv"
@@ -1454,7 +1493,7 @@ nat_one() {
   # line without a newline is read for a timeout (leftovers-1222 row 33 and its review)
   budget_run st --cd "$rd" --time '%e %M' "$rd/time" "$budget" "$rd/err" "$flat_exe" "$@" < "$rd/in" > "$rd/out"
   printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$st" "$(sha256sum < "$rd/out" | cut -d' ' -f1)" "$(wc -c < "$rd/out")" \
-    "$(grep -m1 '^flatrun: \(fault\|internal\)\|^fatal error: \|^runtime: \|^panic: \|^unexpected \|^SIGILL\|^SIGSEGV' "$rd/err" | cut -c1-200 | tr '\t' ' ')" \
+    "$(grep -m1 '^flatrun: \(fault\|internal\)\|^fatal error: \|^runtime: \|^panic: \|^unexpected \|^SIGILL\|^SIGSEGV' "$rd/err" | cut -c1-200 | tr '\t' ' ')$(run_died "$st" "$rd")" \
     "$(tail -1 "$rd/time" | cut -d' ' -f1)" "$(tail -1 "$rd/time" | cut -d' ' -f2)"
   rm -rf "$rd"
 }
@@ -3410,7 +3449,7 @@ run_native() {
   (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-3GiB} arbace_tool -m arbace.kernel.native emit-list "$nw/nodes" "$nw/built.list" --isa "$native_isa")
   . "$root/bin/lib/ci/budget.bash"
   : > "$nw/rows.tsv"
-  local id b ev nat v nu ru im
+  local id b ev nat pair_v pair_why nu ru im
   while read -r id; do
     b=$(( $(ci_budget "$id") * 4 ))
     ev=$(nat_one "$b" "$nw/nodes/$id.core")
@@ -3423,10 +3462,10 @@ run_native() {
       "$flat_exe" --native-seal "$nw/nodes/$id.img" "$nw/nodes/$id.bin" "$nw/nodes/$id.core" > "$nw/nodes/$id.seal" 2>&1 || echo "   FAIL $id: not sealed: $(tail -1 "$nw/nodes/$id.seal")"
     fi
     nat=$(nat_one $((b * smx)) "${sm[@]}" --native "${im[@]}" --native-report "$nw/nodes/$id.report" "$nw/nodes/$id.core")
-    v=equal; [ "$(cut -f1-4 <<< "$nat")" = "$(cut -f1-4 <<< "$ev")" ] || v=differs
+    run_pair "$id" "$ev" "$nat"
     nu=$(awk -F'\t' '$3 == "native"' "$nw/nodes/$id.report" 2>/dev/null | wc -l); ru=$(awk -F'\t' '$3 != "native" && $3 != "sealed"' "$nw/nodes/$id.report" 2>/dev/null | wc -l)
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$v" "$(cut -f1 <<< "$ev")" "$(cut -f1 <<< "$nat")" "$nu" "$ru" \
-      "$(cut -f5 <<< "$ev")" "$(cut -f5 <<< "$nat")" "$( [ $v = equal ] || echo "evaluator $(cut -f1-4 <<< "$ev" | tr '\t' ' '); native $(cut -f1-4 <<< "$nat" | tr '\t' ' ')")" >> "$nw/rows.tsv"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$pair_v" "$(cut -f1 <<< "$ev")" "$(cut -f1 <<< "$nat")" "$nu" "$ru" \
+      "$(cut -f5 <<< "$ev")" "$(cut -f5 <<< "$nat")" "${pair_why:+evaluator, native: $pair_why}" >> "$nw/rows.tsv"
   done < "$nw/built.list"
   cp "$nw/rows.tsv" "$nw/native.tsv"
   # a refusal's key: its operation, kind and reason, numbers as N (a unit of a library counted once a program)
@@ -3800,6 +3839,9 @@ case ${1:-} in
   c2r-objects-mutants) shift; . "$root/bin/lib/core/c2r-objects"; run_c2r_objects_mutants "$@" ;;
   native-obj) shift; . "$root/bin/lib/core/native-obj"; run_native_obj "$@" ;;
   native-obj-order) . "$root/bin/lib/core/native-obj"; run_native_obj_order ;;
+  silent-cases) . "$root/bin/lib/core/silent-catches"; run_silent_cases ;;
+  native-obj-sample) shift; . "$root/bin/lib/core/native-sets"; run_native_obj_sample "$@" ;;
+  native-obj-sets) shift; . "$root/bin/lib/core/native-sets"; run_native_obj_sets "$@" ;;
   native-link) shift; . "$root/bin/lib/core/native-program"; run_native_link "$@" ;;
   native-link-check) . "$root/bin/lib/core/native-program"; run_native_link_check ;;
   native-build) shift; . "$root/bin/lib/core/native-obj"; . "$root/bin/lib/core/native-program"; run_native_build "$@" ;;
@@ -3814,5 +3856,5 @@ case ${1:-} in
       arbace_tool -m arbace.kernel.enc check "$root" || rc=1
       ( c_own_headers; arbace_tool -m arbace.kernel.units sample "$root" ) || rc=1; exit $rc ;;
   *) [ -n "${1:-}" ] || set -- given
-     echo "core-kernel: no verb $1 (all, check, where, prov, unit-stores, mlir, c-sample, c, cstruct-sample, cstruct, cstruct-musl, flat-gen, flat-build, managed-build, managed-sample, managed-diff, managed-compile, corejrt-build, clojure-sample, java-klass, java-emit, java-diff, clojure-emit, clojure-diff, flat-sample, flat, passes, passes-sample, passes-diff, passes-shapes, native-sample, native-template-meaning, native, native-exe, native-exe-sample, native-floor, native-obj, native-link, native-link-check, native-build, native-build-check, native-obj-judge, fp-flags, flat-compile-sample, enc, units, attach, control, defined-once, reader-guard, scheme-sample, scheme, scheme-dumps, llvm, llvm-cpp, llvm-rust, llvm-direct, llvm-direct-census, llvm-composed, llvm-native, llvm-sample, asm-sample, asm-words, asm-flat-sample, asm-flat, asm-flat-amd64, asm-flat-arm64, asm-flat-diff, flat-diff, asm-flat-real, asm-fp-sample, asm-amd64-meaning, asm-arm64-meaning, asm-libc-arm64, asm, jvm-sample, jvm, jvm-eval, class-diff, jvm-jar, wasm-sample, wasm, wasm-run-sample, wasm-flat, wasm-diff, mlir-flat, wasm-twin-table, ocaml-sample, ocaml, go-sample, go, python-sample, python, js-sample, js, bound, bound-gen, bound-dump, bound-raise, bound-build, bound-sample, bound-diff, bound-hs, shared, cgo-sample, cgo-controls, cgo, cgo-census, cfacts, c-diff, cpp-diff, crt-diff, c-real, llvm-diff, btf-unit, btf-record, c2r-refs, c2r-sample, c2r-controls, c2r, c2r-idiom, c2r-list, c2r-tools, c2r-rustc, c2r-objects, c2r-objects-symbols, c2r-objects-list-cases, c2r-objects-judge, c2r-objects-mutants, c2r-objects-a64, c2r-reach-cases, c2r-round-trip-cases, c2r-abi-probe, c2r-entropy-check, c2r-wayout-check, c2r-diff, c2r-rows-check, c2r-objects-rows, c2r-crate, c2r-crate-cases, c2r-crate-judge, c2r-judge, c2r-judge-cases, c2r-walks, kernel-exe, own-sample, read, print, succession, ocaml-run-sample, ocaml-o24-sample, python-run-sample, haskell-sample, haskell, go-run-sample, go-diff, haskell-run-sample, js-run, js-run-sample, js-run-hosts, js-run-shim, native-obj-order, c2r-objects-order, c2r-objects-told, native-diff)" >&2; exit 2 ;;
+     echo "core-kernel: no verb $1 (all, check, where, prov, unit-stores, mlir, c-sample, c, cstruct-sample, cstruct, cstruct-musl, flat-gen, flat-build, managed-build, managed-sample, managed-diff, managed-compile, corejrt-build, clojure-sample, java-klass, java-emit, java-diff, clojure-emit, clojure-diff, flat-sample, flat, passes, passes-sample, passes-diff, passes-shapes, native-sample, native-template-meaning, native, native-exe, native-exe-sample, native-floor, native-obj, native-obj-sample, native-obj-sets, native-link, native-link-check, native-build, native-build-check, native-obj-judge, fp-flags, flat-compile-sample, enc, units, attach, control, defined-once, reader-guard, scheme-sample, scheme, scheme-dumps, llvm, llvm-cpp, llvm-rust, llvm-direct, llvm-direct-census, llvm-composed, llvm-native, llvm-sample, asm-sample, asm-words, asm-flat-sample, asm-flat, asm-flat-amd64, asm-flat-arm64, asm-flat-diff, flat-diff, asm-flat-real, asm-fp-sample, asm-amd64-meaning, asm-arm64-meaning, asm-libc-arm64, asm, jvm-sample, jvm, jvm-eval, class-diff, jvm-jar, wasm-sample, wasm, wasm-run-sample, wasm-flat, wasm-diff, mlir-flat, wasm-twin-table, ocaml-sample, ocaml, go-sample, go, python-sample, python, js-sample, js, bound, bound-gen, bound-dump, bound-raise, bound-build, bound-sample, bound-diff, bound-hs, shared, cgo-sample, cgo-controls, cgo, cgo-census, cfacts, c-diff, cpp-diff, crt-diff, c-real, llvm-diff, btf-unit, btf-record, c2r-refs, c2r-sample, c2r-controls, c2r, c2r-idiom, c2r-list, c2r-tools, c2r-rustc, c2r-objects, c2r-objects-symbols, c2r-objects-list-cases, c2r-objects-judge, c2r-objects-mutants, c2r-objects-a64, c2r-reach-cases, c2r-round-trip-cases, c2r-abi-probe, c2r-entropy-check, c2r-wayout-check, c2r-diff, c2r-rows-check, c2r-objects-rows, c2r-crate, c2r-crate-cases, c2r-crate-judge, c2r-judge, c2r-judge-cases, c2r-walks, kernel-exe, own-sample, read, print, succession, ocaml-run-sample, ocaml-o24-sample, python-run-sample, haskell-sample, haskell, go-run-sample, go-diff, haskell-run-sample, js-run, js-run-sample, js-run-hosts, js-run-shim, native-obj-order, c2r-objects-order, c2r-objects-told, native-diff, silent-cases)" >&2; exit 2 ;;
 esac

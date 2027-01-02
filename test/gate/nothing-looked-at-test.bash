@@ -3,7 +3,7 @@
 # The text checks that passed when they looked at nothing (small-tools-1230): bin/markers-check with a git that fails or lists no file; the
 # Makefile's check with no script named; bin/provenance-check with a hash missing on both sides, or no java.base pack; bin/records-check
 # --hook with a git that fails; claude-md-test's `lacks` of a file that isn't there, and its loops over an empty list; core-inputs-test's
-# and load-inputs-test's empty tables. The scripts themselves, or their lines, on made-up trees (left under TMPDIR, a few KB).
+# and load-inputs-test's empty tables; bin/jrt deflate and the c2j-checks of a program that says nothing (2027-01-01). The scripts themselves, or their lines, on made-up trees (left under TMPDIR, a few KB).
 # Usage: test/gate/nothing-looked-at-test.bash   (seconds, no executable)
 set -u
 here=$(cd "$(dirname "$0")/../.." && pwd)
@@ -98,5 +98,32 @@ line "load-inputs-test, a file" pass "$li" "no tracked file"
 echo ' {:name x}' > "$t/tab/test/gate/steps.edn"; : > "$t/tab/tracked"
 line "core-inputs-test, no core step" fail "$ci" "no step core-*"
 line "load-inputs-test, no file" fail "$li" "no tracked file"
+
+# ---- checks whose program says nothing (2027-01-01): bin/jrt deflate and the c2j-checks in a made-up root (its bin/ the checkout's), the
+# host a script that prints what $t/says holds and ends 0, or what the real one would
+r=$t/root; mkdir -p "$r/test/jrt" "$r/arbace/c" "$r/arbace/repr/c" "$r/arbace/scheme"; ln -s "$here/bin" "$r/bin"; cp "$here/VERSION" "$r/"
+cat > "$t/host" <<'H'
+#!/bin/bash
+case "$*" in *--control*) cat "$SAYS.control" 2>/dev/null; exit "${SAYS_CONTROL:-0}" ;; esac
+cat "$SAYS"; exit 0
+H
+chmod +x "$t/host"; export ARBACE_HOST_EXE=$t/host SAYS=$t/says
+printf '[{:input "a" :sha "1"}\n {:input "b" :sha "2"}]\n' > "$r/test/jrt/deflate-jdk26.edn"
+d() { SAYS_CONTROL=$1 "$r/bin/jrt" deflate "$t/host" > "$t/out" 2>&1; }
+echo "deflate: 2 of 2 rows equal to the JDK's" > "$t/says"
+printf '%s\n' "deflate: differs: a: want 2, got 1" "deflate: 0 of 2 rows equal to the JDK's (the control: crossed digests)" > "$t/says.control"
+d 1; is "jrt deflate, every row and the control told" pass $?
+d 139; is "jrt deflate, the control killed after its lines" fail $? "wasn't told"
+: > "$t/says.control"; d 1; is "jrt deflate, a control that says nothing" fail $? "wasn't told"
+echo "deflate: 1 of 1 rows equal to the JDK's" > "$t/says"; d 1; is "jrt deflate, half the rows" fail $? "all 2 rows"
+: > "$t/says"; d 1; is "jrt deflate, a program that says nothing" fail $? "all 2 rows"
+for f in c repr/c c/cinterp c/a repr/c/b; do echo "(ns x)" > "$r/arbace/$f.ae"; done
+c() { "$r/bin/lib/ci/c2j-check" > "$t/out" 2>&1; }
+echo "aot: 4 sources compiled, 9 classes; 0 failed" > "$t/says"; c; is "ci's c2j-check, every source" pass $? "ok (4 of 4 sources)"
+echo "aot: 3 sources compiled, 9 classes; 0 failed" > "$t/says"; c; is "ci's c2j-check, a source short" fail $? "3 of 4 sources"
+printf '%s\n' "aot: not loaded: arbace.c.a no such var" "aot: 4 sources compiled, 9 classes; 0 failed" > "$t/says"; c; is "ci's c2j-check, one not loaded" fail $? "1 not loaded"
+: > "$t/says"; c; is "ci's c2j-check, a program that says nothing" fail $? "? of 4 sources"
+echo "aot: 0 sources compiled, 0 classes; 0 failed" > "$t/says"; "$r/bin/lib/crops/c2j-check" scheme > "$t/out" 2>&1; is "the crops' c2j-check, its sources gone" fail $? "FAILED: no arbace/"
+unset ARBACE_HOST_EXE SAYS
 [ $bad_n = 0 ] && echo "nothing-looked-at-test: ok" || echo "nothing-looked-at-test: $bad_n failed"
 [ $bad_n = 0 ]

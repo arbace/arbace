@@ -15,12 +15,14 @@ ok() { echo "ok   $*"; }
 bad() { echo "FAIL $*"; fail=1; }
 
 r=$T/tree
-mkdir -p "$r/bin" "$r/seed" "$r/arbace" "$r/go" "$r/overlay" "$r/jdk" "$r/x509roots" "$r/test/java-fixtures" \
+# (every directory and file the keys hash: one that is missing is no key, fail-open-keys-test)
+mkdir -p "$r/bin" "$r/seed" "$r/arbace/lang" "$r/go" "$r/overlay/jdk" "$r/jdk" "$r/x509roots" "$r/test/java-fixtures" "$r/tools/covsubset/hook" \
   "$r/tamago/goroot" "$r/tools/godump" "$r/scheme/psyntax" "$T/goroot/bin" "$T/goroot/src/runtime" "$r/.tmp" "$r/.git" # (.git: queue 638, the libraries load in a checkout)
 cp -r "$here/bin/lib" "$r/bin/lib"
 cp "$here/bin/arbace-go" "$r/bin/"
 for f in j2g repr-go build-go jrt seed goi; do : > "$r/bin/$f"; done
 : > "$r/seed/arbace-seed-go.tar.xz.sha256"
+: > "$r/tools/covsubset/hook/cover.go"
 : > "$r/scheme/psyntax/psyntax.pp.ae" # (the program's embedded resource gate_key hashes, bin/lib/version.bash's arbace_embedded_resources)
 echo go1.27.1 > "$T/goroot/VERSION"; echo 'package runtime' > "$T/goroot/src/runtime/x.go"
 # (the toolchain a miss requires, seed-audit-1223: the fabricated one pinned)

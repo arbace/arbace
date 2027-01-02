@@ -499,7 +499,12 @@
         (write-results (rec-file "test/scheme/check-ecraven-linux-amd64.edn")
                        (hdr ";; ecraven's r7rs-benchmarks on si (bin/si ecraven --record, repetition count 1): each benchmark's verdict (its own\n;; check of its result) and non-pass items with their classes (test/scheme/divergences-corpora.edn); generated.")
                        results))
-      (max (summary results) (regress-code rec results recording?) (ctl/run :ecraven ecraven-found)))))) 
+      (max (summary results)
+           ;; the compiled level has no record yet (check-ecraven-aot-linux-amd64.edn): its own result checks and classes alone
+           (if (and *aot* (nil? rec0) (not recording?))
+             (do (println "regressions: the compiled benchmarks have no record yet: not compared") 0)
+             (regress-code rec results recording?))
+           (ctl/run :ecraven ecraven-found)))))) 
 
 ;; ------------------------------------------------------------------------------------------ Chez's mats
 
@@ -628,6 +633,8 @@
         ec (into {} (map (juxt :id identity) (res "test/scheme/check-ecraven-linux-amd64.edn")))
         mt (into {} (map (juxt :id identity) (res "test/scheme/check-mats-linux-amd64.edn")))
         cs (classes)
+        ;; a result that is no pass has its items, each in a class: one without items is unexplained (second-0101: every? of none held)
+        classed? (fn [r] (or (= :pass (:verdict r)) (and (seq (:items r)) (every? :class (:items r)))))
         cc (corpus :ecraven-r7rs) cm (corpus :chez-mats)
         inputs (set (keep #(second (re-find #"^inputs/(.*)\.input$" %)) (keys (:files cc))))
         rows (concat
@@ -638,7 +645,7 @@
                    :benchmark (let [r (ec (str "ecraven/" n))]
                                 (cond (nil? r) nil
                                       (= :pass (:verdict r)) :result
-                                      (every? :class (:items r)) :class
+                                      (classed? r) :class
                                       :else nil))
                    :part :result :input :result :other-implementation :class :build :class)])
               (for [f (sort (keys (:files cm)))
@@ -646,16 +653,19 @@
                 [:chez-mats f (if b :mats :support)
                  (if b
                    (let [r (mt (str "mats/" b ".ms"))]
-                     (cond (nil? r) nil (every? #(or (= :pass (:verdict r)) (:class %)) (:items r)) :result :else nil))
+                     (cond (nil? r) nil (classed? r) :result :else nil))
                    :class)])
               [[:chibi-r7rs "r7rs-tests.scm" :suite
-                (let [r (first r7)] (cond (nil? r) nil (every? :class (:items r)) :result :else nil))]])
+                (let [r (first r7)] (cond (nil? r) nil (classed? r) :result :else nil))]])
         missing (filter #(nil? (nth % 3)) rows)
-        by (frequencies (map (fn [[c _ role how]] [c role how]) rows))]
+        by (frequencies (map (fn [[c _ role how]] [c role how]) rows))
+        ;; a corpus of no file is not read
+        none (remove (fn [[_ c]] (seq (:files c))) [[:ecraven-r7rs cc] [:chez-mats cm]])]
+    (doseq [[c] none] (println "FAIL" c "lists no file: nothing judged"))
     (doseq [[k n] (sort-by str by)] (println " " n (pr-str k)))
     (println (count rows) "files;" (count missing) "in neither a result nor a class")
     (doseq [m (take 30 missing)] (println "  MISSING" (pr-str (take 3 m))))
-    (if (seq missing) 1 0)))
+    (if (or (seq missing) (seq none)) 1 0)))
 
 (defn- unmatched-anchors
   "Re-review 033, N7: the anchored alternatives of the classes' mats patterns, \"fails mats/F mat (?:NAME: (?:K|K)|NAME: (?:K))\", that
@@ -826,6 +836,9 @@
           (boolean (re-find #"1 of 1 results.*e/x" (or (rg/volatile-note [{:id "e/x" :items timeout-item}] cls) "")))]
          ["no count line without one"
           (nil? (rg/volatile-note [{:id "e/x" :items []}] cls))]
+         ["no record there: a failure, but of a run that records; a record of nothing new: none"
+          (let [code (fn [rec recording?] (let [st (atom nil)] (with-out-str (reset! st (rg/regress-code rec [{:id "e/x" :verdict :pass :items []}] recording? cls))) @st))]
+            (= [1 0 0] [(code nil false) (code nil true) (code [{:id "e/x" :verdict :pass :items []}] false)]))]
          ["a requested mats file with no output stays in the judged record"
           (= ["mats/io.ms" "mats/hash.ms"]
              (map :id (requested-record [{:id "mats/io.ms"} {:id "mats/3.ms"} {:id "mats/hash.ms"}] #{"io" "hash"})))]

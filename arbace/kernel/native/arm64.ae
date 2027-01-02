@@ -3,7 +3,8 @@
   it through `isa`): the templates as A64 forms, which the asm crop's encoder (arbace.repr.asm.arm64.enc) encodes word by
   word; the prologue, the polls, the native entries, calls and returns; the image's word lines (`w HEX FORM`) and the
   controls' mutations."
-  (:require [arbace.kernel.flat :as flat]
+  (:require [arbace.c.refusal :as refusal]
+            [arbace.kernel.flat :as flat]
             [arbace.kernel.native :as n :refer [refuse lng nm ins! label! deflabel! br! back? alloc! release! falloc! frelease!
                                                 slow-label! new-exit! slot-of go-types unsigned-types fold-type vtype hole-attr
                                                 load-widths store-widths dbits max-inline chunks wtype wint? wcheck! wconst-limbs
@@ -779,9 +780,9 @@
   (when-not (or (:c n) *exe*) (refuse "native" nil "a copy of a size not constant"))
   (let [nv n n (:c n)]
     (cond
-      (and *exe* (or (nil? n) (> n rt-inline) (and (> n 1) (= "copy-bytes" (:fault *exe*))))) (rt-args! "rt.memmove" d s nv)
+      (and *exe* (or (nil? n) (> n rt-inline) (< 32 (count (chunks n))) (and (> n 1) (= "copy-bytes" (:fault *exe*))))) (rt-args! "rt.memmove" d s nv)
       (zero? n) (do (done! d) (done! s))
-      (and *exe* (<= n 16))
+      (and *exe* (<= n 16) (<= (count (chunks n)) 4))
       (let [[dr down] (reg! d) [sr sown] (reg! s) t1 (alloc!) t2 (alloc!)
             ps (map (fn [[i w] t] [i w t]) (mapcat (fn [[i w]] (if (= w 16) [[i 8] [(+ (long i) 8) 8]] [[i w]])) (chunks n)) [t1 t2 16 17])]
         (doseq [[i w t] ps] (ins! (list (ld-of w) (width-reg w t) (mem (X sr) (imm i)))))
@@ -820,7 +821,7 @@
   (when-not (or *exe* (and (:c n) (:c c))) (refuse "native" nil "a fill of a size or byte not constant"))
   (let [cv c nv n n (:c n) b (bit-and (:c c 0) 0xff)]
     (cond
-      (and *exe* (or (nil? n) (nil? (:c c)) (> n rt-inline))) (rt-args! "rt.memset" d cv nv)
+      (and *exe* (or (nil? n) (nil? (:c c)) (> n rt-inline) (< 32 (count (chunks n))))) (rt-args! "rt.memset" d cv nv)
       (zero? n) (done! d)
       (> n max-inline) (do (done! d) (b! (slow-label!)))
       :else
@@ -2997,7 +2998,7 @@
   ^long [form]
   (if-let [w (.get enc-cache form)]
     w
-    (let [r (try (enc/encode form) (catch Exception x (refuse "native" nil "the encoder refused " (pr-str form) ": " (.getMessage x))))]
+    (let [r (try (enc/encode form) (catch Exception x (refuse "native" nil "the encoder refused " (pr-str form) ": " (refusal/reason x [:asm/refused]))))]
       (when-let [c (fit/cut form)] (refuse "native" nil "the encoder refused " (pr-str form) ": " c))
       (when (seq (:fixups r)) (refuse "native" nil "a fixup in " (pr-str form)))
       (.put enc-cache form (long (:word r)))

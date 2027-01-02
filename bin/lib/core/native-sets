@@ -1,0 +1,200 @@
+# The sets of C functions by which the native back end's knowledge of values is asked (test/core/native-obj/sets/, its README; doc/core/KERNEL-NATIVE-SURVEY.md §22). Sourced by
+# bin/core-kernel after $root, $work and the tools are set.
+#
+#   bin/core-kernel native-obj-sample [--plain]   the sample: 40 functions of each of the seven sets (sample/names), their text and the answers recorded. Built by native-obj
+#                                               for this host's machine (--hosted --walk-always, but for `edges`; --plain: without --walk-always), linked by native-link's linker
+#                                               with its start, run, the answers compared line for line. No host toolchain, no libc, no python3.
+#                                               Controls, each to be found: the walk's planted faults (sample/faults: FAULT SET FUNCTION, the function's answer must be another,
+#                                               or, FAULT:found, the walk refuses it itself), a changed answer, an answer left out, a function left out, an empty list.
+#                                               NATIVE_SAMPLE_DIR=DIR: a copy of sample/ in its place.
+#   bin/core-kernel native-obj-sets [SET...]    the oracle tier's: the sets whole (store known where held edges guarded shadow; all without a name), written by sets.py (CPython at its pin), each function's
+#                                               answers beside gcc's at its pin at -O0 and -O2, on this host's machine. First the control: gcc in our place with one wrong function a unit (--plant), and
+#                                               a planted fault of the walk, which must both be found.
+#                                               NATIVE_SETS_LIMIT=N: N functions of each, spread over it. NATIVE_SETS_OURS: native-obj's options in place of --walk-always.
+#   bin/core-kernel native-obj-sets --road rust [--ask KIND] [SET...]   the oracle tier's too: the same functions by c2r, whose Rust sets.py turns to C (rs2c.py), so that gcc compiles it and no rustc is asked; --ask KIND: an
+#                                               assertion on every test, what c2r says of it (the README). NATIVE_SETS_RUST_ARCH=arm64|amd64: the machine that c2r prints for (amd64), whichever this one is.
+#                                               Controls: a wrong function in the Rust, and the planted faults of c2r that the question finds (faults-rust).
+#   bin/core-kernel native-obj-sets --sample [--record]   that the sample's texts are what sets.py writes for sample/names, and its answers gcc's at both levels; --record writes them.
+
+native_sets='store known where held edges guarded shadow'
+native_sets_opts='-std=gnu11 -funsigned-char -fno-strict-aliasing'
+
+# sets_machine: arch, target and start for this host
+sets_machine() {
+  case $(uname -m) in
+    aarch64) sets_arch=arm64 sets_target='--target=aarch64-linux-gnu ' sets_start=$root/test/core/native-link/start-arm64.s ;;
+    x86_64) sets_arch=amd64 sets_target= sets_start=$root/test/core/native-link/start.s ;;
+    *) echo "core-kernel native-obj-sample: no part for $(uname -m)" >&2; return 2 ;;
+  esac
+}
+
+# sets_cut FILE NAME: FILE, a text of the sample or its other side, with the one function NAME of its own
+sets_cut() {
+  awk -v f="$2" '/^\/\* [a-z]+[0-9]+[a-z0-9_]*: / { own = substr($2, 1, length($2) - 1) == f; if (own) { print; if ((getline) > 0) print } else getline; next }
+    /^int [a-z]+[0-9]+[a-z0-9_]*\([a-z,]*\);$/ { n = $2; sub(/\(.*/, "", n); if (n == f) print; next }
+    /^\{"/ { n = $0; sub(/^\{"/, "", n); sub(/".*/, "", n); if (n == f) print; next } 1' "$1"
+}
+
+# sets_links LIST: a program for each line OUT OBJECT..., tab-separated, in one process
+sets_links() {
+  local lds=$root/bin/lib/core/static-$sets_arch.lds
+  # (no thread-local object in any: the program header of their template left out, as run_native_link does)
+  sed '/^  threads PT_TLS/d; s/ :threads$//' "$lds" > "$1.lds" || return 1
+  SETS_LIST=$1 SETS_LDS=$1.lds SETS_MACHINE=$([ $sets_arch != arm64 ] || echo -maarch64elf) arbace_tool -e "(require '[arbace.asm.gld :as gld] '[arbace.string :as str])
+    (doseq [l (str/split-lines (slurp (System/getenv \"SETS_LIST\"))) :let [[out & files] (str/split l #\"\\t\") m (System/getenv \"SETS_MACHINE\")]]
+      (gld/run (-> [\"-static\"] (into (when-not (str/blank? m) [m])) (into [\"-T\" (System/getenv \"SETS_LDS\") \"-o\" out]) (into files))))" > "$1.log" 2>&1
+}
+
+# sets_said SET ANSWERS RECORDED NAMES: nothing where the program's answers are the recorded ones, each function of NAMES (a line each) once and in that order, forty of them; else what is wrong
+sets_said() {
+  local n; n=$(grep -c . "$4")
+  [ "$n" = 40 ] || { echo "$n names of $1, not 40"; return; }
+  cmp -s "$4" <(sed 's/:.*//' "$3") || { echo "the recorded answers are not of the names listed: $(diff "$4" <(sed 's/:.*//' "$3") | grep '^[<>]' | head -3 | paste -sd' ' -)"; return; }
+  cmp -s "$2" "$3" || { diff "$3" "$2" | grep '^[<>]' | head -4 | cut -c1-120 | paste -sd' ' -; }
+}
+
+run_native_obj_sample() {
+  local walk=--walk-always s f fn m d=${NATIVE_SAMPLE_DIR:-$root/test/core/native-obj/sets/sample} o=${work:?}/native-sample rc=0 w st n=0 told=0
+  [ "${1:-}" != --plain ] || { walk=; shift; }
+  [ $# = 0 ] || { echo "core-kernel native-obj-sample: [--plain]" >&2; return 2; }
+  sets_machine || return 2
+  . "$root/bin/lib/core/native-obj"; . "$root/bin/lib/core/workdir-lock.bash"; wl_hold "$o" native-obj-sample || return 1
+  rm -rf "${o:?}"; mkdir -p "$o/cut" || return 2
+  bad() { rc=1; echo "   FAIL $1"; }
+  # the units: each set's, its other side, and for each planted fault the one function that tells it
+  for s in $native_sets; do
+    awk -v s="$s" '$1 == s { print $2 }' "$d/names" > "$o/$s.names"
+    printf '%s\t%s\t%s\t--hosted %s\n' "$s" "$d/$s.c" "$sets_target$native_sets_opts -DASK_" "$([ $s = edges ] || echo $walk)"
+    printf '%s.main\t%s\t%s\t--hosted\n' "$s" "$d/$s.main.c" "$sets_target$native_sets_opts"
+    printf '%s\t%s\t%s\t%s\n' "$o/$s.exe" "$o/start.o" "$o/$s.o" "$o/$s.main.o" >> "$o/links"
+  done > "$o/list"
+  while read -r m s fn; do
+    case $m in ''|'#'*) continue ;; esac
+    f=$o/cut/$s-$fn; [ -f "$f.c" ] || { sets_cut "$d/$s.c" "$fn" > "$f.c"; sets_cut "$d/$s.main.c" "$fn" > "$f.main.c"; printf 'cut/%s-%s.main\t%s\t%s\t--hosted\n' "$s" "$fn" "$f.main.c" "$sets_target$native_sets_opts" >> "$o/list"; }
+    printf 'fault/%s\t%s\t%s\t--hosted --walk-always --mutant %s\n' "${m%:found}" "$f.c" "$sets_target$native_sets_opts -DASK_" "${m%:found}" >> "$o/list"
+    printf '%s\t%s\t%s\n' "$m" "$s" "$fn" >> "$o/faults"
+  done < "$d/faults"
+  [ -s "$o/faults" ] || { bad "no planted fault is listed"; : > "$o/faults"; }
+  native_obj "$o/list" "$o" > "$o/build.log" || true
+  [ -f "$o/objects.tsv" ] || { echo "core-kernel native-obj-sample: nothing built: $(tail -3 "$o/build.log" | cut -c1-300)"; return 1; }
+  "$root/bin/repr-asm" --arch $sets_arch object "$sets_start" "$o/start.o" > "$o/start.log" 2>&1 || { bad "the start isn't assembled: $(tail -1 "$o/start.log" | cut -c1-200)"; return 1; }
+  while read -r m s fn; do [ ! -f "$o/fault/${m%:found}.o" ] || printf '%s\t%s\t%s\t%s\n' "$o/fault/${m%:found}.exe" "$o/start.o" "$o/fault/${m%:found}.o" "$o/cut/$s-$fn.main.o" >> "$o/links"; done < "$o/faults"
+  # (a set without an object is said below)
+  while IFS=$'\t' read -r w f; do case $f in *) for m in ${f//$'\t'/ }; do [ -f "$m" ] || continue 2; done; printf '%s\t%s\n' "$w" "$f" ;; esac; done < "$o/links" > "$o/links.here"
+  sets_links "$o/links.here" || bad "a program isn't linked: $(grep 'gld\|rror' "$o/links.here.log" | head -2 | paste -sd' ' - | cut -c1-300)"
+  for s in $native_sets; do
+    [ -x "$o/$s.exe" ] || chmod +x "$o/$s.exe" 2> "$o/chmod.err" || { bad "$s: no program: $(awk -F'\t' -v s="$s" '($1 == s || $1 == s ".main") && $2 != "ok" { print $2 ": " $NF }' "$o/objects.tsv" | head -1 | cut -c1-300)"; continue; }
+    (ulimit -c 0; timeout 60 "$o/$s.exe" > "$o/$s.said" 2> "$o/$s.err"); st=$?
+    w=$(sets_said "$s" "$o/$s.said" "$d/$s.out" "$o/$s.names")
+    if [ $st = 0 ] && [ -z "$w" ]; then n=$((n + $(grep -c . "$o/$s.said"))); echo "   ok   $s: $(grep -c . "$o/$s.said") functions, $(tr -cd ' ' < "$o/$s.said" | wc -c) answers"; else bad "$s: status $st: $w"; fi
+  done
+  # the planted faults
+  while read -r m s fn; do
+    f=$o/fault/${m%:found}
+    if [ "$m" != "${m%:found}" ]; then
+      w=$(awk -F'\t' -v i="fault/${m%:found}" '$1 == i && $2 != "ok" { print $NF }' "$o/objects.tsv")
+      if [ ! -f "$f.o" ] && grep -q 'the walk of a function: ' <<< "$w"; then told=$((told + 1)); else bad "planted fault $m: the walk doesn't refuse $s $fn: ${w:0:200}"; fi; continue
+    fi
+    chmod +x "$f.exe" 2> "$o/chmod.err" || { bad "planted fault $m: no program of $s $fn: $(awk -F'\t' -v i="fault/$m" '$1 == i { print $2 ": " $NF }' "$o/objects.tsv" | cut -c1-200)"; continue; }
+    (ulimit -c 0; timeout 20 "$f.exe" > "$f.said" 2> "$f.err")
+    if ! grep -q "^$fn:" "$f.said"; then bad "planted fault $m: $s $fn gives no answer"; elif grep -qxF -f "$f.said" "$d/$s.out"; then bad "planted fault $m: $s $fn answers as recorded"; else told=$((told + 1)); fi
+  done < "$o/faults"
+  [ $rc != 0 ] || echo "   ok   controls: $told planted faults of the walk, each told by its function"
+  # the comparison's own controls
+  if [ -s "$o/store.said" ]; then
+    sed '7s/ [0-9]*$/ 77/' "$o/store.said" > "$o/changed"; [ -n "$(sets_said store "$o/changed" "$d/store.out" "$o/store.names")" ] || bad "control: a changed answer isn't found"
+    sed 7d "$o/store.said" > "$o/left"; [ -n "$(sets_said store "$o/left" "$d/store.out" "$o/store.names")" ] || bad "control: an answer left out isn't found"
+    sed 7d "$o/store.names" > "$o/fewer"; [ -n "$(sets_said store "$o/left" "$o/left" "$o/fewer")" ] || bad "control: a function left out of list and record isn't found"
+    : > "$o/empty"; [ -n "$(sets_said store "$o/empty" "$o/empty" "$o/empty")" ] || bad "control: an empty list isn't found"
+    [ $rc != 0 ] || echo "   ok   controls: a changed answer, one left out, a function left out, an empty list"
+  fi
+  echo "== native-obj-sample, $sets_arch${walk:+, }${walk:-, plain}: $n of 280 functions, $told planted faults: $([ $rc = 0 ] && echo ok || echo FAILED)"; return $rc
+}
+
+run_native_obj_sets() {
+  local d=$root/test/core/native-obj/sets o=${work:?}/native-sets rc=0 s w sets=() lim=${NATIVE_SETS_LIMIT:-0} ours
+  # CPython at its pin, as the python crop's oracle steps take it; never the host's own (ARBACE_PYTHON=EXE: by hand, another)
+  . "$root/bin/lib/repr-python/python-pin.bash" || return 2
+  python_pin_have || { echo "core-kernel native-obj-sets: no CPython 3.14.10 at its pin here ($(python_pin_why)): sets.py runs on it" >&2; return 2; }
+  if [ -z "${ARBACE_GCC:-}" ]; then . "$root/bin/lib/repr-c/gcc-pin.bash"; gcc_pin_env; fi
+  command -v "$ARBACE_GCC" > /dev/null || { echo "core-kernel native-obj-sets: no $ARBACE_GCC: the oracle tier's host only" >&2; return 2; }
+  sets_machine || return 2
+  . "$root/bin/lib/core/workdir-lock.bash"; wl_hold "$o" native-obj-sets || return 1
+  if [ "${1:-}" = --sample ]; then shift; sets_sample "$@"; return; fi
+  if [ "${1:-}" = --road ]; then [ "${2:-}" = rust ] || { echo "core-kernel native-obj-sets: --road rust" >&2; return 2; }; shift 2; sets_rust "$@"; return; fi
+  for s in "$@"; do case " $native_sets " in *" $s "*) sets+=("$s") ;; *) echo "core-kernel native-obj-sets: no set $s ($native_sets)" >&2; return 2 ;; esac; done
+  [ ${#sets[@]} -gt 0 ] || read -ra sets <<< "$native_sets"
+  # asked SET DIR OPTION...: sets.py's run in DIR, a directory of its own
+  asked() { local s=$1 w=$2; shift 2; rm -rf "${w:?}"; mkdir -p "$w"; "$ARBACE_PYTHON" -I -B "$d/sets.py" run --set "$s" --arch "$sets_arch" --root "$root" --cc "$ARBACE_GCC" --work "$w" "$@" > "$w.log" 2>&1; }
+  # the controls: a comparison that finds nothing wrong finds nothing
+  w=$o/planted
+  if asked known "$w" --plant || [ "$(grep -c '^planted in ' "$w.log")" -lt 1 ] || [ "$(grep -c '^  WRONG ' "$w.log")" != "$(grep -c '^planted in ' "$w.log")" ]; then rc=1; echo "   FAIL control: a wrong function planted in each unit: $(tail -1 "$w.log" | cut -c1-200)"
+  else echo "   ok   control: $(grep -c '^planted in ' "$w.log") wrong functions planted, each found"; fi
+  w=$o/fault
+  if asked where "$w" --limit 60 '--ours=--walk-always --mutant flow-head' || ! grep -q '^  WRONG ' "$w.log" || ! grep -qE '^where: 60 asked, [0-9]+ wrong$' "$w.log"; then rc=1; echo "   FAIL control: the walk's planted fault flow-head: $(tail -1 "$w.log" | cut -c1-200)"
+  else echo "   ok   control: the walk's planted fault flow-head: $(tail -1 "$w.log")"; fi
+  for s in "${sets[@]}"; do
+    ours=${NATIVE_SETS_OURS-$([ "$s" = edges ] || echo --walk-always)}; w=$SECONDS
+    if asked "$s" "$o/$s" --limit "$lim" "--ours=$ours"; then echo "   ok   $(tail -1 "$o/$s.log")${ours:+, $ours}, $((SECONDS - w)) s"; rm -rf "${o:?}/$s"
+    else rc=1; echo "   FAIL $(tail -1 "$o/$s.log" | cut -c1-200)${ours:+, $ours} ($o/$s.log)"; grep -v '^  [a-z]*[0-9]*'$'\t''ok' "$o/$s.log" | grep '^  \|has no\|ended with\|linked' | head -20 | cut -c1-300; fi
+  done
+  echo "== native-obj-sets, $sets_arch: ${#sets[@]} sets$([ "$lim" = 0 ] || echo ", $lim functions of each"): $([ $rc = 0 ] && echo ok || echo FAILED)"; return $rc
+}
+
+# sets_rust [--ask KIND] [SET...]: the sets by c2r's Rust, in run_native_obj_sets' names
+sets_rust() {
+  local ask= to=${NATIVE_SETS_RUST_ARCH:-amd64} m k f n=0
+  o=$o/rust; rm -rf "${o:?}"; mkdir -p "$o" || return 2
+  if [ "${1:-}" = --ask ]; then ask=${2:-}; case $ask in true|false|known|unknown|is|isnt|imm) shift 2 ;; *) echo "core-kernel native-obj-sets: --ask true|false|known|unknown|is|isnt|imm" >&2; return 2 ;; esac; fi
+  for s in "$@"; do case " $native_sets " in *" $s "*) sets+=("$s") ;; *) echo "core-kernel native-obj-sets: no set $s ($native_sets)" >&2; return 2 ;; esac; done
+  [ ${#sets[@]} -gt 0 ] || read -ra sets <<< "$native_sets"
+  # by_rust SET DIR OPTION...: sets.py's run in DIR
+  by_rust() { local s=$1 w=$2; shift 2; rm -rf "${w:?}"; mkdir -p "$w"; "$ARBACE_PYTHON" -I -B "$d/sets.py" run --road rust --rust-arch "$to" --set "$s" --arch "$sets_arch" --root "$root" --cc "$ARBACE_GCC" --work "$w" "$@" < /dev/null > "$w.log" 2>&1; }
+  w=$o/planted
+  if by_rust known "$w" --limit 40 --plant || [ "$(grep -c '^planted in ' "$w.log")" -lt 1 ] || [ "$(grep -c '^  WRONG ' "$w.log")" != "$(grep -c '^planted in ' "$w.log")" ]; then rc=1; echo "   FAIL control: a wrong function planted in the Rust: $(tail -1 "$w.log" | cut -c1-200)"
+  else echo "   ok   control: a wrong function planted in the Rust is found"; fi
+  # the planted faults of c2r that this question finds (faults-rust: C2R_FAULT, the KIND of --ask or -, SET, FUNCTION): the function is found wrong, or let pass, and it is not without the fault
+  while read -r m k s f; do
+    case $m in ''|'#'*) continue ;; esac
+    [ "$k" != - ] || k=; [ "$k" = "$ask" ] || continue
+    w=$o/fault-$m; printf '%s %s\n' "$s" "$f" > "$o/fault.names"
+    by_rust "$s" "$w.not" --names "$o/fault.names" ${k:+--ask-tests "$k"}   # (right, or left in C)
+    if grep -qE ': [01] asked, 0 wrong(, 0 let pass)?, [01] left in C$' "$w.not.log" && ! C2R_FAULT=$m by_rust "$s" "$w" --names "$o/fault.names" ${k:+--ask-tests "$k"} && grep -qE "^  (WRONG|LET PASS) [a-z0-9]+ $f: " "$w.log"; then n=$((n + 1))
+    else rc=1; echo "   FAIL control: c2r's planted fault $m${k:+, --ask $k}, $s $f: $(tail -1 "$w.not.log" | cut -c1-120); planted: $(tail -1 "$w.log" | cut -c1-120)"; fi
+  done < "$d/faults-rust"
+  [ $n = 0 ] || echo "   ok   control: $n planted faults of c2r, each found by its function"
+  [ $n != 0 ] || { rc=1; echo "   FAIL control: no planted fault of c2r is found by this question"; }
+  for s in "${sets[@]}"; do
+    w=$SECONDS
+    if by_rust "$s" "$o/$s" --limit "$lim" ${ask:+--ask-tests "$ask"}; then echo "   ok   $(tail -1 "$o/$s.log"), $((SECONDS - w)) s"; rm -rf "${o:?}/$s"
+    else rc=1; echo "   FAIL $(tail -1 "$o/$s.log" | cut -c1-200) ($o/$s.log)"; grep '^  WRONG\|^  LET\|is not printed\|rs2c:\|linked\|no C\|ended with' "$o/$s.log" | head -20 | cut -c1-300; fi
+  done
+  echo "== native-obj-sets --road rust${ask:+ --ask $ask}, the text of $to on $sets_arch: ${#sets[@]} sets$([ "$lim" = 0 ] || echo ", $lim functions of each"): $([ $rc = 0 ] && echo ok || echo FAILED)"; return $rc
+}
+
+# sets_sample [--record]: the sample beside its generator and gcc
+sets_sample() {
+  local record= n=0 l f cc
+  case ${1:-} in '') ;; --record) record=1 ;; *) echo "core-kernel native-obj-sets --sample: [--record]" >&2; return 2 ;; esac
+  o=$o/sample; rm -rf "${o:?}"; mkdir -p "$o" || return 2
+  "$ARBACE_PYTHON" -I -B "$d/sets.py" sample --names "$d/sample/names" --work "$o" > "$o/log" 2>&1 || { echo "   FAIL the sample isn't written: $(tail -1 "$o/log" | cut -c1-300)"; return 1; }
+  cc="$native_sets_opts -w -fno-pie -fno-stack-protector -fno-asynchronous-unwind-tables"
+  "$ARBACE_GCC" -c "$sets_start" -o "$o/start.o" || return 1
+  for s in $native_sets; do
+    for f in "$s.c" "$s.main.c"; do
+      [ -z "$record" ] || cp "$o/$f" "$d/sample/$f"
+      cmp -s "$o/$f" "$d/sample/$f" || { rc=1; echo "   FAIL sample/$f is not what sets.py writes for sample/names"; }
+    done
+    # (without optimization gcc keeps the call that ASK_ asks for, which nobody defines)
+    "$ARBACE_GCC" $cc -O1 -fno-builtin -c "$o/$s.main.c" -o "$o/$s.main.o" || return 1
+    for l in O0 O2; do
+      "$ARBACE_GCC" $cc -$l $([ $l = O0 ] || echo -DASK_) -c "$o/$s.c" -o "$o/$s.$l.o" && "$ARBACE_GCC" -static -no-pie -nostdlib "$o/start.o" "$o/$s.$l.o" "$o/$s.main.o" -lgcc -o "$o/$s.$l" || { echo "   FAIL $s: gcc -$l makes no program"; return 1; }
+      timeout 60 "$o/$s.$l" > "$o/$s.$l.said" || { echo "   FAIL $s: gcc's -$l ends with $?"; return 1; }
+    done
+    if ! cmp -s "$o/$s.O0.said" "$o/$s.O2.said"; then rc=1; echo "   FAIL $s: gcc -O0 and -O2 differ: $(diff "$o/$s.O0.said" "$o/$s.O2.said" | grep '^[<>]' | head -2 | cut -c1-120 | paste -sd' ' -)"; continue; fi
+    [ -z "$record" ] || cp "$o/$s.O0.said" "$d/sample/$s.out"
+    if cmp -s "$o/$s.O0.said" "$d/sample/$s.out"; then n=$((n + $(grep -c . "$o/$s.O0.said"))); else rc=1; echo "   FAIL $s: gcc's answers are not the recorded ones: $(diff "$d/sample/$s.out" "$o/$s.O0.said" | grep '^[<>]' | head -2 | cut -c1-120 | paste -sd' ' -)"; fi
+  done
+  [ $n = 280 ] || { rc=1; echo "   FAIL $n functions of 280"; }
+  echo "== native-obj-sets --sample, $sets_arch: $n functions beside gcc's at two levels${record:+, recorded}: $([ $rc = 0 ] && echo ok || echo FAILED)"; return $rc
+}

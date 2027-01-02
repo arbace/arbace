@@ -2,7 +2,7 @@
 
 2026-12-25, for the kernel demo (github.com/arbace/kernel-demo): what an object of the kernel needs that the core's native code (doc/core/BACKEND-PILOT.md §17
 to §35) does not give, what of it Arbace has elsewhere, in which order to build it. Read off the reference build of Linux 7.3.11 in its minimal configuration
-(539 C units, gcc 15.2.0; the counts are readelf's over its objects). No text of the kernel stands here. The decisions KN-D1 to KN-D10 are recommendations; **none is ruled**.
+(539 C units, gcc 15.2.0; the counts are readelf's over its objects). No text of the kernel stands here. The decisions KN-D1 to KN-D10 are recommendations; **none is ruled** but KN-D10 (the user, 2026-12-31).
 
 ## 1. What an object of the kernel is
 
@@ -252,7 +252,8 @@ khost-1226 gave this back end every C unit of the configuration, the smallest fi
 - **An assertion that gcc's passes answer** (a call that its declaration makes an error, behind a condition): the condition is worked out from the locals that hold one value, `__builtin_constant_p` of what is so known, and calls of the unit's
   own functions whose way to a return is blocks, conditions and assignments of their own names. The code itself keeps 0 for `__builtin_constant_p`. One that is false, or that nothing here answers, is refused as before.
 - **Position-independent code** (`-fPIC`, `-fpic`, `-fPIE`, `-fpie`), refused until then: an address of a name is written in one place, and is `leaq SYM(%rip)`. There is no GOT, so the address of an undefined weak name, which may be nowhere,
-  is refused. One `#pragma GCC visibility push(hidden)` before every external name hides them all; with any other, each name is what the word on at its first declaration says, as gcc's (build/shown-names). Not ruled.
+  is refused. One `#pragma GCC visibility push(hidden)` before every external name hides them all, those the compiler calls
+  itself too; any other says it of the names declared while it is on, a header's and `_Pragma`'s as well, and the first word said of a name holds, an attribute's or a pragma's (gcc's rule; fixture `shown`). Not ruled.
 - **A bit-field's access** (krev-1226's fault; silent, every mode of the allocator) read and wrote the declared type's whole unit: a member beside the field, which another processor may be storing, and in a packed structure bytes past the
   object. It lies now in the bytes of the field's own run of bit-fields: the declared unit where all of it is the run's, else the narrowest window of 1, 2, 4 or 8 bytes, else several accesses. A volatile field keeps the declared unit where only
   the run and its padding fill it. Since small-c-1231 a program ci builds has it too, for an executable's threads run at once and lost a store beside the field (test/c/run/bit-beside.c); it keeps the declared unit over the run's padding. That padding ends at a `:0` (small-c2-1231): the bit-field behind one is a memory location of its own (C11 3.14), and a store wrote it back too; test/c/judge/bits-behind-zero.c holds the bytes of twelve stores to gcc's, the fault behind-zero. The fixture `bits` runs each access one instruction at a time and counts the members beside it up in between.
@@ -290,9 +291,27 @@ definition and its va_list, the bytes of a va_arg.
 
 **`-mstrict-align`** (native-options-1228, `arbace.kernel.native.aligned`): no access of a width at an address that isn't a multiple of it, for code that runs before the MMU is on, where one faults. The templates
 write a scalar's access in its size and a copy or a fill in words of 8 from its start, and know no alignment; the slots, the saved registers and `pairs` stand at multiples of 8 anyway. So the checker's types are asked
-before a line is written: every scalar stands at a multiple of its size (at most 8, a pair of registers asks no more), everything written or copied whole at one of 8. A unit where something doesn't is refused by name: a packed
-record's member, a bit-field, a structure or a local array aligned to less than 8, a type whose attribute lowers its alignment, `__builtin_memcpy` and its kin of a few bytes. Nothing is written in smaller pieces, and more is refused than need be. What an asm
-statement or a cast of the source's own does is the source's, as with gcc. Fixtures a64/stands and a64/refused-strict-*, planted fault strict-any.
+before a line is written: every scalar stands at a multiple of its size (at most 8, a pair of registers asks no more). A unit where one doesn't is refused by name: a packed record's member, a bit-field, a type whose attribute lowers
+its alignment, `__builtin_memcpy` and its kin of a few bytes. What an asm statement or a cast of the source's own does is the source's, as with gcc. Fixtures a64/stands and a64/refused-strict-*, planted fault strict-any.
+
+What is written, copied or cleared whole was refused where it stands at a multiple of less than 8; since 31 December 2026 two rules take it. An object of a function has a place at a multiple of 8 whatever its type asks, so it is
+cleared, lent and handed over by whole words. And a copy or a fill of the unit goes by accesses no wider than the least multiple at which something copied, assigned, or written by an initializer inside an object stands (4, 2 or 1;
+`aligned/asked`, `native/*widest*`), one width for the unit: gcc has one for each copy, so ours is slower in such a unit and not otherwise. The object's own `rt.memmove` and `rt.memset` go by bytes there where an address is no multiple of 8. A
+structure aligned to less than 8 that is fetched by an address and handed over or returned in registers is still refused, as is a volatile one: its words are fetched by loads of 8. The judge runs such a fixture an
+instruction at a time on an arm64 host and asks of each load and store of the object whether its address is a multiple of its width (`aligned/widths-arm64.c`); a user's program can't have the processor ask. (A program with an
+exclusive load can't be stepped so, nor one of minutes: `nobj-no-widths`.)
+
+That width is reckoned from the text's forms, and a form may be missed: `p[i] = v` was, whose place has no form of its own (a value of the function's own or of a call, stored by accesses too wide for an element: 54 of a reader's 358 objects). So the builder looks a second time, at what
+it writes: every copy and fill of a whole, and every aggregate fetched by words to be handed over, goes past `build/bears!`, which knows the place in the frame, or the type's alignment, and refuses by name an access wider than
+that. It, and a look at strings beside it, found two more at once: the rest of an array of characters behind the string it begins with is filled in pieces that its place allows, and a string whose bytes are read by words stands at a multiple of 8.
+Fixtures a64/slabs, a64/tiles, a64/spans, a64/shelves and a64/placards; planted faults strict-wide, strict-loose, strict-string and strict-rest, which the steps find, strict-place and table-room, which the builder finds.
+
+**The byte of a fill** is C's: the value an int first, then an unsigned char, so `__builtin_memset (a, -3.0, 8)` writes 253. In one step it was 0 on arm64 and by chance 253 on x86-64, where
+70000.0L was 0 and not 112 (fixture hosted-spill, planted faults fill-straight and fill-truth).
+
+**A static object's initializer** takes three more kinds of constant (refused by name before): a `_Bool` from a floating number or one of 16 bytes (whether it is not zero, `0.25` is 1 and `-0.0` 0), a narrower integer from
+one of 16 bytes (its low bits), and a `long double` from a double that is an infinity, a NaN (its payload kept) or below the normal ones. Fixture hosted-settings, planted faults init-truth-cut, wide-truth-low,
+init-wide-high and init-nan-bare.
 
 **A builtin written in place** (`__builtin_clzl`) leaves no undefined name in a unit whose names are hidden: the `.hidden` line alone had made one, which nothing referred to (`leading`, planted fault hidden-idle).
 
@@ -348,7 +367,7 @@ and the number was held to a load's reach, which only the frame's own offsets ha
 ## 14. The ways out of a function, .eh_frame (2026-12-29)
 
 The kernel's vDSO is built with `-fasynchronous-unwind-tables`: a program's debugger or unwinder that stops in it finds its caller by the table. The option, and `-funwind-tables`, was
-refused by name (LIMITS); x86-64's part now writes the table (`arbace/kernel/native/unwind.ae`), as `.cfi_` lines in the text, of which our assembler makes the .eh_frame that GNU as makes.
+refused by name (LIMITS); x86-64's part writes the table since then, arm64's since 31 December 2026 (`arbace/kernel/native/unwind.ae`; i386's doesn't), as `.cfi_` lines in the text, of which our assembler makes the .eh_frame that GNU as makes.
 Without the option not a byte changes. Written after DWARF 5 (6.4), System V's supplement for x86-64 and GNU as's manual.
 
 - **The lines are found from the finished code, not written by the templates.** A function's forms are gone through along every way that the control takes; before each is known where the
@@ -363,6 +382,20 @@ Without the option not a byte changes. Written after DWARF 5 (6.4), System V's s
   for a statement that pushes, whose table is false there, and the fixture says so (`nobj-unwind-gcc-not`).
 - Six planted faults, each caught: a register's place 8 bytes off, the CFA 8 bytes off, no line where the frame is left, the row behind a way out not brought back, every line an instruction
   late, and no table at all. `NOBJ_OPTS=-fasynchronous-unwind-tables` puts every other fixture through both looks.
+- **AArch64's** is after the DWARF for the Arm 64-bit Architecture: the CFA is sp as the function was entered, the code in units of 4, the way back in register 30. A leaf keeps no record and has
+  sp's row alone. Under `-mbranch-protection=pac-ret` the address in x30, and in its cell, bears a signature from behind `paciasp` to behind `autiasp`: `.cfi_negate_ra_state` stands at both, and a
+  way out in the middle has the state brought back with the rows. d8 to d15 need no row: no code here uses them.
+- Its judge (`a64/gantry`, and any fixture whose options ask it) is the same walk, and `unwind/steps-arm64.c`, which runs the program from outside, by ptrace, since a program there can't step itself:
+  it takes the signature off by the mask that the kernel tells, and asks besides that a function gave back what it was given. The table is compared with GNU as's byte for byte on an arm64 host, and
+  with llvm-mc's by what readelf says of it, whose bytes lie otherwise. The same six faults, and a seventh: the state of the signature not told.
+- **`-finline-stringops=memset`**, which the vDSO asks beside the table, for it is linked with no `memset`: `__builtin_memset` of a size that only the running program knows, or of more than 64 bytes,
+  is a loop in place (`build/fill-here`; `a64/flood`, planted fault fill-called). A structure cleared whole calls `rt.memset`, a function in the object itself. That the same word for another
+  function of strings is refused was built as recommended and confirmed by the user on 2026-12-31.
+- **On the kernel's own units** (a 7.3.11 built for arm64, 31 December 2026): the vDSO's two C units go through as wholes and leave no name undefined that gcc's don't; the walk takes their tables (37 and
+  8 functions). Its linker's script throws the tables away, gcc's too. Linked by the build's own line, ours and gcc's vDSO were run beside each other as a program's memory over a copy of the running
+  kernel's data pages: the same status and time for clocks -9 to 25, the zone, the resolutions, no reading before the last of three million; 2,000 calls of its random numbers, none written past
+  its end. The six units of the code that runs before the MMU is on, which ask `-mstrict-align`, go through as wholes once the words of a compiler's plugin are left out, which are refused by name
+  (`-fplugin=`, and `-fplugin-arg-..-disable`, which says the plugin does nothing); the build's own check of their relocations takes them.
 
 ## 15. A label's address (2026-12-30)
 
@@ -382,7 +415,7 @@ interpreter, which has a table of labels, has `goto *` too and is refused by tha
 An interpreter's jump through its table of labels, which one unit of the kernel has (the interpreter of its packet filters; a kernel with sockets always has it), is a jump to the address in a register,
 on x86-64 and arm64. i386 refuses it by name, as any label's address.
 
-**KN-D10, a recommendation, not ruled by the user: real addresses in the table and a real indirect jump.** The other way was the executables': a number for each label, compared one after another.
+**KN-D10, a recommendation, confirmed as built by the user on 2026-12-31: real addresses in the table and a real indirect jump.** The other way was the executables': a number for each label, compared one after another.
 
 | | addresses (built) | numbers |
 |---|---|---|
@@ -423,6 +456,10 @@ and the parts of musl they reach. With `--hosted` its units become objects as th
 - **Floating values** use the templates of the executables, with four differences. A float slot is a slot of the function's frame behind the integers', so liveness and shared places see it. No vector
   register keeps a value over a call, since System V gives none back. The zero that the templates compare with is made where it is read, for a call may change that register. The rounding and the exceptions are
   the machine's own: nothing is or'd into a word of the runtime's, and no flag is cleared to be read apart, so `fesetround` and `fetestexcept` say what they say under gcc.
+- **`-frounding-math`** (musl is built with it): an operation of constants that rounds is left to the running program, whose rounding mode decides it: neither the checker nor the passes fold it. What is exact, what a
+  comparison says of two constants and a static object's first value are known before, as gcc 15.2 has it at `-O0` to `-O2`. The fixture: 48 functions in the four modes.
+- **A `long double`'s two bytes of sign and exponent** are read as two bytes. Until 2026-12-31 a copy read eight, of which the instruction that stored it had just written two, and the processor
+  waits for such a read until the store is done.
 - **The convention** stays the builder's (`object-convention`, §7), which now gives each eight bytes a class. A floating one has a place among eight vector registers, counted apart. A `float` travels as its
   own 32 bits, which the back end moves as a double's: it knows one kind. An x87 value goes by the stack, 16-byte aligned, and comes back in st(0). AL has the number of vector registers a call used.
 - **Variadic definitions** save all fourteen registers, the vector ones whatever AL says, and `va_arg` reads both areas; an aggregate that lies in both is put together in a place of its own.
@@ -431,7 +468,11 @@ and the parts of musl they reach. With `--hosted` its units become objects as th
 - **A local without an initializer** begins as nothing in particular, as C has it and gcc does; KN-D7's zeros are what a kernel's options ask. **Not ruled either.** The compiler's own temporaries keep their
   zeros, and the entry clears the runs of words that need it, not the frame around them: musl's `strtod` has 8 KiB of digits there. `sort -n` over 60,000 lines came from 3.3 times gcc's time to 2.8 by it.
 - **Thread-local objects** of every size and alignment. One of the unit's own is a distance from the thread's pointer, known at the link (local-exec); another unit's is read through a word
-  of the linker's (initial-exec), which our linker turns into the distance itself, as GNU ld does. `-fPIE`, `tls_model` and `-ftls-model` are obeyed; what a loader must find is refused.
+  of the linker's (initial-exec), which our linker turns into the distance itself, as GNU ld does. `-fPIE`, `tls_model` and `-ftls-model` are obeyed. Under `-fPIC` a loader's `__tls_get_addr` finds it, by the name's own
+  pair of words or, for one the library keeps to itself, by the library's (general and local dynamic), in the instructions gcc writes. That call is one like any other: what lives across it is kept.
+- **A shared library's file** (`-fPIC`): a name that another file of the running program may define too is asked of the linker's table, a hidden, protected or static one by its distance, as gcc does; a protected
+  object's address too is asked of the table. No function that others may replace is written into its callers. `-fvisibility=hidden` is obeyed for what the file defines. Under `-fPIE` the address of another
+  file's function is a word of the table.
 - **A weak name that may stand nowhere**, asked for from code made with `-fPIE`, is read from a word of the linker's table, as gcc does it; our linker makes the address or 0 of it. (Without `--hosted` it stays refused.)
 - **Constructors and destructors** are listed in `.init_array` and `.fini_array`, those with a number in sections of their own, which the linker sorts.
 - **Vectors by value** of 16 bytes and fewer. One of 16 takes one register whole; the builder counts it as two words, the second the upper half of the first's register. Of a structure or a union what stands beside
@@ -458,7 +499,8 @@ thread-local, one with a nested function that falls back; three controls).
 `native-link-check` builds a program of our own writing that way and runs it against its recorded output (`test/core/native-link/`); its controls: a script without the headers, a name nobody defines, a constructor in
 `.ctors`, a file of another kind. A second program there has thread-local objects.
 With `--pie` the program runs wherever the kernel puts it: objects made with `-fPIE`, `bin/lib/core/static-pie-amd64.lds`, and a start that corrects the addresses in the data by the rows of `.rela.dyn`
-(musl's `rcrt1`). By hand once (2026-12-31): a program with four threads, thread-locals, a constructor, `setjmp`, `qsort`, `printf` of floating values, over the 101 files of musl 1.2.6 it needs, all
+(musl's `rcrt1`). With `--shared` it makes a shared library, and with `--loader PATH` a program that names its loader and its libraries (KERNEL-LINK-SURVEY.md §13); the check runs one library and
+two programs of ours by the host's own loader, against their recorded output. By hand once (2026-12-31): a program with four threads, thread-locals, a constructor, `setjmp`, `qsort`, `printf` of floating values, over the 101 files of musl 1.2.6 it needs, all
 built this way and linked with `--pie`, says what gcc's says. The check's controls: a start that corrects nothing, an object made without `-fPIE`.
 
 **Measured** (2026-12-31, a loaded host, processor time against `gcc -Os` of the same sources; the programs' road in brackets): a shell with 16 applets and the 335 files of musl it reaches, 621,216 bytes
@@ -468,7 +510,7 @@ built this way and linked with `--pie`, says what gcc's says. The check's contro
 called by gcc's code and calls gcc's), `hosted-floats` (arithmetic, orders, conversions, the four roundings, the exceptions) and `hosted-twice`. Every fixture runs with `--regs body` too.
 Planted faults: aggr-integer (a floating word in an integer register), aggr-split, aggr-pair, float-as-double, call-al, va-floats (the vector registers not saved), va-first, va-float-step, va-stack, va-save,
 twice-held, thread-other, thread-plain, thread-data, wide-half, x87-hidden, va-half, no-elements, no-elements-far, ctor-none, ctor-unnumbered, twice-calls, bits-double, asm-swapped, asm-left,
-float-named, float-old, atomic-nolock, wide-sticky, strict-first, nowhere-near, vector-apart, vector-low, zero-kept, fclex-kept, whole-frame (the entry clears it all), keep-rooms, held-xmm (a vector register's name taken for every register's), twice-once (no way back to a `setjmp`).
+float-named, float-old, atomic-nolock, wide-sticky, strict-first, nowhere-near, vector-apart, vector-low, zero-kept, far-near (a replaceable name by its distance), far-inner (a function's own static object by the table), shut-open (`-fvisibility=hidden` passed over), thread-base, fclex-kept, whole-frame (the entry clears it all), keep-rooms, x87-wide-read (the two bytes of sign and exponent read as eight), rounds-known (an operation that rounds folded under `-frounding-math`), held-xmm (a vector register's name taken for every register's), twice-once (no way back to a `setjmp`).
 
 ### 17.1 The same for arm64 (2026-12-31)
 
@@ -544,8 +586,8 @@ The bytes are flat from 12 to 24, so the smallest of them is taken.
   one was made a number and that tested again: `if (!ok) hlt`, musl's `a_crash` or a kernel's trap, cost more in its caller than its call had. With the option it reads what it holds (operands, what it says it
   changes, what its text names) and the stack's and frame's registers. What it writes stays unknown. Fault: `peep-asm-reads`, on both machines. Without the option nothing changes, so no object of today's does;
   it would serve every unit with asm statements in it, and whether it goes on for all isn't ruled.
-- Not taken though it could be: a call without a value inside an expression (arm64's order of arguments makes some of them so). It stays a call.
-- A kernel's build (`arbace.asm.kbuild`) doesn't take the option yet and refuses it by name.
+- A call without a value inside an expression stayed a call until 2027-01-01 (§24).
+- A kernel's build (`arbace.asm.kbuild`) takes the option in its file of options (since 2027-01-01, §24).
 
 **Measured** (2026-12-31, x86-64, a shared host).
 
@@ -675,9 +717,14 @@ day of this section found it wrong in silence in everyday shapes: it knew a valu
   knows it otherwise. An object of any other function is the same whatever the walk says: fixture `flow-unasked`, built with nonsense in the walk's place (`walk-nonsense`), and with the
   nonsense asked of every function (`walk-unasked`), which the judge must find. `--walk-always` asks it everywhere: for the walk's own tests. A call of a plain name that nobody defines
   is no reason to ask; the link names it.
+- **And where a condition reads a local that is given constants alone** (one-cures-0102, 2027-01-01): `bool odd = false; if (c) odd = true; ... if (odd)`, or a parameter after `p &= 0`. Without this reason a small kernel of our own stopped
+  at its last link: `arch/x86/kernel/fpu/signal` kept its call of `convert_to_fxsr` and `kernel/dma/direct` that of `arch_dma_set_uncached`, which no object of that configuration defines and which the compiler had left out while the
+  walk was asked everywhere. The reason only says that the walk is worth its time; what is known is the walk's to find, as careful as before. Fixture `steamer`, planted faults `ask-constants` (not a reason) and `walk-nonsense`.
+  Recommended and built, not ruled by the user.
 - **It forgets first.** What an expression, a condition or a loop writes in any part is forgotten before the first part and again behind it; a head nobody knows counts as writing each name in
   it; at a label nothing is known. What an arm writes is still known in the condition before it, which runs first. A name counts if it is the function's own, an integer, not volatile, its
-  address not taken, no nested function's and no asm statement's output. What is known is an integer of the name's type, or a least one by its signedness, set when the write is done: an
+  address not taken, by no asm statement's operand in memory either, and no nested function's. What an asm statement gives in a register is a write like another (until 2026-12-31 such a name
+  was unknown in the whole function, and an assertion before the statement was refused; fixture `flow-asm`). What is known is an integer of the name's type, or a least one by its signedness, set when the write is done: an
   initializer that reads a written name is not worked out again later. The walk checks itself in every object (`flow-enter!`, `flow-watch!`): an error, and no object.
 
 - **What a form writes** (`arbace.kernel.cstruct`'s `written-names`, which the asm statements' constants read too): a place that is neither a name nor in memory (`__real__ k`, an int's own real
@@ -687,3 +734,147 @@ day of this section found it wrong in silence in everyday shapes: it knew a valu
   outer one's answer; both go by the declaration's id now (`bits-names`, `held-names`). What still asks by name asks whether anything of that name is written, which only makes it know less.
 
 Fixtures `flow-heads` and `flow-kept`, their planted faults beside them.
+
+**The sets** (`test/core/native-obj/sets/`, its README): 40,803 small functions written by a program of ours, in each of which a value the walk knows stands in an object, something may write it, and a test asks it.
+They found what this section says was wrong, and more like it. `bin/core-kernel native-obj-sets`, the oracle tier's, asks them all beside gcc at two levels on each machine's own host, with `--walk-always` but for `edges`.
+`bin/core-kernel native-obj-sample` asks 40 of each of the seven sets, among them functions that were wrong once, against recorded answers, without a host's compiler or library (`native-link`'s linker and start); its controls are the
+walk's planted faults, each at the function that tells it (`sample/faults`). The answers are gcc's, written by `native-obj-sets --sample --record` alone, and one file serves both machines.
+In the gate the whole is the oracle tier's step `core-native-obj-sets` and the sample the essential gate's `core-native-obj-sample`, run whenever the C compiler changes (the user, 2026-12-31, relayed by main). The one file of answers for both machines is as recommended, not ruled by the user. On one core of arm64 (31 December 2026) the sample
+takes 80 s and 3.2 GiB; `held`, the largest set, 23 min, and all seven about 80 min, estimated from 600 functions of each.
+
+## 23. A program's ordinary code, at most a few times gcc's time (fast-code-0102, 2026-12-31; x86-64, `--hosted` alone)
+
+A mixing round over sixteen words, a product of numbers of six words and OpenSSL's blake2b, SHA-2 and P-384 ran 5 to 20 times as long as gcc 15.2's at -O2; a loop over a table of bytes, a comparison by a callback and
+zlib 1 to 3 times. The machine code of the hot loops said why:
+
+1. **Values went through memory.** Every variable has a slot of the frame, and where there are more variables than the allocator's registers each step stores what the next one loads: a chain of additions waits for the store
+   buffer at every link. Half of the instructions of a mixing round were such moves. Rotates written out in the program's own registers changed the time by nothing as long as this stood.
+2. **An array of the function's own was asked by an address reckoned each time** from a cell that holds the frame's beginning, a small loop's number and, in blake2b, a table of which word comes next: so its words could be in no register.
+3. **An integer of 128 bits lay in memory as two words and a count,** each operation with a copy, and a product was the general one of any length, with four multiplications and their carries.
+4. Beside them: 32-bit arithmetic was done in 64 bits and cut after each step (half of SHA-256), a rotate was four instructions, and an `asm` statement was taken to change every register.
+
+What is done about them is in the last look (arbace.kernel.native.peep's `more`: frames, indexes, operands, narrow, rotates, seats), in the passes (`unroll`, `table`) and in the templates of two limbs. **It is on for `--hosted` and off
+for everything else: an object of a kernel's is byte for byte what it was.** Each rule, with the condition it rests on and the fault planted in it:
+
+| rule | what it does | holds because | faults |
+|---|---|---|---|
+| `frames` | an address of the frame is a distance from RBP | System V gives a function a stack at a multiple of 16, and every caller here keeps it, as gcc's code relies on; `-mpreferred-stack-boundary`, `-mincoming-stack-boundary` and `force_align_arg_pointer` keep the cell and the mask | |
+| `frames` | the limbs of a wide integer, and the frame's own words, are slots | no address of them is left in a register, takes an index or is an asm statement's; every access is to a whole word; for the frame's own words nothing in the function is volatile and no call returns twice | `frame-loose` `frame-part` |
+| `seats` | each life of a slot (from its stores to its last reads, joined where ways meet) stands in a register that is free over all of it, the most asked first, by uses and depth of loops | a slot has no address; a register is taken where it is read later or written, at a call where the call changes it, at an asm statement where the statement names it (operands, results, what it says it changes, its text); one a function gives back is saved as the allocator's are; none in a function that comes back twice | `peep-seat-taken` `peep-seat-call` |
+| `indexes` | base and index in the access | both registers still hold what the sum was made of | `peep-scale` `peep-sum-live` |
+| `operands` | a load and its one use are one instruction; constants reckoned; 0 added, a product with 0 | the register is read no more; the flags are asked by nobody | `peep-operand-live` `peep-reckoned` |
+| `narrow` | 32 bits made in 32; a mask that takes nothing is dropped | a carry, a borrow, a product and a shift to the left go upwards alone; the value's bounds are known | `peep-narrow-live` `peep-mask` |
+| `rotates` | `x >> c \| x << 64 - c` | both halves are of one value; of 32 bits, only where its upper half is known to be 0 | `peep-rotate-other` `peep-rotate-upper` |
+| two limbs | one multiplication and two half ones; a shift by a constant without tests | the carries of the cross products are above 2^128 | `regs-short-cross` `regs-short-count` |
+| `unroll` | a counted loop of at most 16 turns and 1,500 operations, 3,000 in a function, written out where its number makes an address of the frame or of a static | the turns are reckoned by the loop's own condition and step; the body doesn't write the number, nobody jumps in or out | `unroll-written` `unroll-short` |
+| `table` | a load from a constant table at a known place is its value | the object is `const`, this file's own (not weak, not a shared library's to be replaced, no section of its own), the access not volatile, no address in it | `table-sign` `table-changed` |
+
+`kept-order` stands as before over all of it: no access to memory that is no slot's may be lost, doubled, widened or moved. It found one fault of the rules' own on the way (a store taken for a register's move, in zlib's inflate).
+
+Fixtures `hosted-seats`, `hosted-limbs`, `hosted-turns`, `hosted-narrow`, beside gcc 15.2. That a function whose frame's words become slots has no volatile access is seen by no
+run: what would go is the accesses alone. So `hosted-volatile` and `hosted-volatile-small` (one of a static function's, laid into its caller) say of each function what C has it do to memory, in number, width and order (`nobj-volatile`), and the judge
+holds gcc's object and ours to it; planted fault `frame-volatile`. It found one difference that is older than this section and every object's, a kernel's too: the frame begins as zero where nobody sees that it is written first, and
+a volatile object's place with it, one write before the object's own (`crossed`, `nobj-volatile-ours`; LIMITS.md). Another width than the instruction's for a slot's register (`peep-seat-width-4` and `-8`,
+fixture `hosted-seats`) is no wrong value but no object: the assembler has no such instruction. Widths of 1 and 2 came up in none of 13 units counted (five fixtures in two modes, sha256 and two of zlib's): `peep-seat-width-1` and `-2` are held
+to have no place.
+
+**The time, over gcc 15.2's at -O2** (two runs of 40 and 29 rounds in turn on a busy host; each pair is the least and the median, over both runs; gcc against a copy of itself: 0.92 to 1.04 by the least, 0.79 to 1.02 by the median). Before: `--regs body
+--place-always` with the old rules and passes. Now: `--regs body --place-small`. The last three columns: now, without one group (the median): the groups work on each other, so these don't add up.
+
+| program | before | now | without `seats` | without `frames`, two limbs, `unroll`, `table` | without `narrow`, `rotates` |
+|---|---|---|---|---|---|
+| P-384 (OpenSSL's C, no assembler) | 11 to 17 | 2.1 to 2.7 | 5.0 | 11 | 2.2 |
+| blake2b | 14 to 18 | 1.8 to 2.2 | 2.9 | 8.0 | 3.0 |
+| sha256 | 4.0 to 4.8 | 1.3 to 1.6 | 2.2 | 1.5 | 2.9 |
+| sha512 | 2.2 to 3.5 | 1.2 to 1.7 | | | |
+| zlib's deflate, level 1 | 2.1 to 2.2 | 1.5 to 1.6 | | | |
+| zlib's deflate, level 6 | 1.2 to 1.4 | 1.1 to 1.3 | | | |
+| zlib's inflate | 1.9 to 2.3 | 1.0 to 1.2 | | | |
+
+Small programs of our own, before and now (the same least and median, one run of 40 rounds): a mixing round over sixteen words 15 to 22 and 1.3 to 1.5 (without `--place-small` 5.3 to 5.9); a product of six words 12 and 1.3 to 1.5;
+one of seven columns of 128 bits 7.4 to 8.2 and 0.9 to 1.1, its folding 6.4 and 0.9 to 1.0; a sum over a table of bytes 1.2 and 0.9 to 1.0; **a sort's comparison loop 1.4 to 1.5 and 1.3 to 1.4, hardly better.** A search for a match of bytes is 1.0 or
+2.1 with the same object, by where the link puts it: a loop of a few instructions says no more than that.
+
+What is left, by the instructions that name the frame, now (before; gcc's): P-384's `felem_reduce_ref` 721 of 1,257 (961 of 5,715; 75 of 642), blake2b's compression 530 of 2,315 (3,315 of 11,145; 338 of 1,589), sha256's block 174 of 1,894 (1,036 of 4,879; 144 of 1,250). So the frame is still the largest cause in P-384.
+
+DECISIONS, the first two the user's of 2027-01-01, the third not ruled:
+- The rules are on by default under `--hosted`; `--peep` and `--passes` with the old lists (`--peep all`, `--passes fold,truth,forward,dead,promote,dead,forward,fold,truth,dead`) give the code as it was.
+- `--place-small` is not on by default: a program with small static functions (blake2b's rotate) needs it, at about 7 to 20 % more text.
+- A kernel's objects could have `seats`, `narrow`, `operands` and `rotates` too, not `frames` (its stack may stand on 8). It isn't done: every object of a kernel would change.
+
+## 24. What C calls always_inline is no function (always-inline-0102, 2027-01-01; x86-64 and arm64)
+
+**The cause.** objtool warned of `lass_stac`, a function that Alpine's kernel has only with our `fs/pipe.o` and `arch/x86/kernel/alternative.o`: a call and a return while the guard on a program's memory is open.
+C calls it always_inline, and nothing of ours kept it from its callers: `bin/lib/kernel-objects` made the two objects without `--place-always`, which only a kernel's whole build was asked for, by its
+file of options (`--cc-with`). Neither its asm statement nor its callers' sections matter.
+
+**The rule.** In a kernel's object a function that C calls always_inline stands in each of its callers. Where it can't, the unit's row names it with the reason (`always_inline but called: NAME (WHY)`, the last
+column of objects.tsv, and the build's words); never silently. `kernel-objects` asks `--regs body --place-always`, and a build by `kernel-build` asks `--place-always` of each unit whose options have no `--place...`
+(`arbace.kernel.native.unit/object`; not i386's). `--place-small` is an option of `--cc-with` too.
+
+**What stayed a call under `--place-always`, and goes in now** (gcc lays in all of them; fixture `tenants`, each with a planted fault):
+
+| what | fault |
+|---|---|
+| a call without a value on the left of a comma, or in a loop's condition or step: a statement expression stands for it there | `once-comma` |
+| one that gives a structure or an integer of two words: the back end writes that call whole, so nobody saw that it was one. The two words go to the place the caller has for them; arm64's larger structures are written where its x8 would point | `always-pair`, `once-pair` |
+| one that takes the address of its own label: each copy has a label of its own (`--place-small` still keeps such a small one apart) | `once-address` |
+| one with a section of its own, or `cold` | `always-apart` |
+| one that isn't static: external, or GNU's `extern inline` (the kernel's checked string functions), whose attributes were looked for under another key | `always-static`, `always-copy` |
+| a variadic one that never asks for its further arguments (a check of a format): they are evaluated | `once-further` |
+| one that gives a number and never returns | `once-never` |
+| one with an integer of 128 bits in it | (no fault: nothing was needed but to allow it) |
+
+**What stays a function, by name**: one with room of its own size on the stack (`alloca`, a variable-length array) or that asks for its further arguments; one that jumps by an address (gcc refuses it); one whose
+label's address an object of its own holds; one that counts frames (`__builtin_return_address` and its like, §12); one that calls itself; `noinline`, `noipa`, `naked` or `optimize` beside it; one whose caller is too large with it
+in, and so is made alone. Fault `always-silent`: they aren't named, and the fixture asks for the name.
+
+**Beside it**: `memchr` and `strncat` are among the functions a kernel has (`arbace.c.build/object-calls`). The kernel's checked `memchr` ends in `__builtin_memchr`, which was refused by name, so that
+each unit that calls it was refused: `fs/readdir.c` for one.
+
+**Measured** (2027-01-01, x86-64, a shared host): 21 units of Alpine's kernel, `--regs body --known-calls --skip-rax-setup`. Off: no function laid in, by the compiler before. objtool: the warnings of our
+objtool with `--uaccess` and Alpine's other options. Seconds: the compiler's own, added up; the units ran beside other work, so a difference of a few parts in a hundred says nothing.
+
+| | bytes of code | functions | calls | objtool | seconds |
+|---|---|---|---|---|---|
+| off | 248,078 | 1,659 | 3,921 | 10 | 2,390 |
+| always_inline laid in | 231,666 (-6.6 %) | 1,089 | 3,035 | 72 | 2,615 |
+| and `--place-small=12` | 212,823 (-14.2 %) | 881 | 2,613 | 69 | 2,588 |
+| gcc 15.2.0 | 98,698 | 443 | 1,717 | 0 | |
+
+| unit (bytes, functions, warnings) | off | always_inline laid in | and 12 | gcc |
+|---|---|---|---|---|
+| fs/pipe | 22,345, 177, 0 | 20,220, 125, 0 | 18,572, 100, 0 | 12,019, 48, 0 |
+| arch/x86/kernel/alternative | 36,357, 183, 2 | 35,132, 104, 0 | 33,713, 95, 0 | 12,290, 50, 0 |
+| lib/strncpy_from_user | 1,461, 12, 2 | 1,242, 6, 3 | 1,103, 3, 1 | 322, 1, 0 |
+| lib/strnlen_user | 1,157, 9, 2 | 1,039, 5, 2 | 911, 3, 1 | 244, 1, 0 |
+| arch/x86/lib/csum-wrappers_64 | 637, 8, 2 | 564, 4, 4 | 529, 4, 4 | 337, 3, 0 |
+| fs/readdir | 15,897, 68, 2 | 16,681, 51, 63 | 14,329, 39, 63 | 5,079, 16, 0 |
+| the other fifteen | 0 warnings | 0 | 0 | 0 |
+
+- No unit but `kernel/smp` has an always_inline function that is called: two there that count frames, named in its row.
+- **More warnings, not fewer, where the window is opened and closed in the function itself.** Off, objtool sees the function that opens it (`stac`, `lass_stac`) return and looks no further: the two warnings of each of the five units are its. Laid in, it
+  walks the window's ways: 62 of the 72 are a window closed twice, opened twice or open at a return, the shape of a constant written and asked by the next thing done, of which an earlier look at a whole kernel found that
+  such ways can't be gone. That wasn't looked at again for these units. The cure is that jump's, not this rule's.
+- **Ten calls in the open window are left by always_inline alone**, all of functions C calls `inline`: `mask_user_address` five times in `fs/readdir` (before the window, on such a way; read in `filldir64` alone), and
+  `has_zero`, `prep_zero_mask` and `zero_bytemask` in `strncpy_from_user` and `strnlen_user`. The rule below takes them.
+
+**Where user memory is open** (x86's `stac`, till its `clac`; both found as words in an asm statement's text), a `static inline` function is laid into its caller whatever its size, with `--place-always` and with
+`--place-small`: gcc does it, and objtool lets no function be called there. `p/calls-while-open` goes every way of the function with the always_inline ones in it: into both arms, round a loop, to a label, from an
+asm statement's jump; what it can't tell it takes for open. Then the function is looked at again, for what came in may call others. What is called there all the same is named in the unit's row with the reason: C doesn't say
+inline of it, it calls itself, its attributes, room of its own size on the stack, more than 1,024 bytes of frame together. arm64 has no such words, and nothing changes there. An asm statement that opens the window by writing the flags back (`popf`) isn't seen.
+20 random units of 18 functions, opening and shutting at random, run as gcc's.
+Fixture `window.c`; faults `open-apart` (they stay), `open-ways` (a label has the state of what stands before it), `open-round` (a loop is gone once), `open-shut` (`clac` isn't seen: what stands behind it goes in too),
+`open-silent` (not named).
+
+| unit (bytes, functions, warnings) | always_inline alone | and the open window | calls in the window |
+|---|---|---|---|
+| lib/strncpy_from_user | 1,242, 6, 3 | 1,020, 2, 0 | 3, now 0 |
+| lib/strnlen_user | 1,039, 5, 2 | 844, 2, 0 | 2, now 0 |
+| fs/readdir | 16,681, 51, 63 | 15,497, 50, 58 | 5, now 0 |
+| csum-wrappers_64, alternative, pipe | 4, 0 and 0 warnings | the same bytes and warnings | 0 |
+
+What is left, 62 warnings in readdir and csum-wrappers, is the shape named above.
+
+**Chosen by the session, not ruled by the user**: that `kernel-objects` asks the allocator too (`--regs body`), as a kernel's whole build does; that `kernel-build` asks `--place-always` of every unit unasked; that the row names
+what stays and the unit is made, where it could be refused; the rule of the open window; `--place-small` off for a kernel. **Not run**: a kernel, i386's units, `kernel-build` whole.

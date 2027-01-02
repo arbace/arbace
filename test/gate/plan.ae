@@ -321,9 +321,10 @@
   "STEP with its load closure (GDS9 (a)) when LOADS has its entry: :closure, the files under arbace/ its key keeps (its
   arbace/ files that the closure leaves out are not in its key), and on a program host (:prog, :javac-prog) the families
   of namespaces it never loaded added to its :never-loads (goi's arbace.go, C's arbace.c and arbace.repr.c: their units
-  out of the host's identity, their sources out of its files)"
+  out of the host's identity, their sources out of its files). One of :no-closure keeps its whole declaration: it reads every
+  file there is, and a new one is in no audited run"
   [root files memo loads step]
-  (if-let [e (loads-entry loads (str (:name step)))]
+  (if-let [e (when-not (:no-closure step) (loads-entry loads (str (:name step))))]
     (let [prog? (some #{:prog :javac-prog} (:hosts step))
           extra (when prog? (mapcat family-nss (map keyword (:never e))))
           nl (vec (distinct (concat (:never-loads step) extra)))]
@@ -1162,6 +1163,35 @@
                 rec (ceil-half (* 1.1 rec)))]
     {:gib g :declared decl :recorded rec :under under}))
 
+;; ---- the recorded output (the user, 2026-12-31; doc/GATE-DIET-SURVEY.md, "As built: two disk floors ..."): the runner's disk floor for a step
+
+(def small-kib "GATE_DISK_SMALL_GIB's default in KiB (bin/lib/gate-run.bash's disk_try): the most a step of the small floor has written" 1048576)
+
+(defn- pass-cmd
+  "the command a pass ran, from its material's declaration (the second line of its .inputs), or nil"
+  [p]
+  (try (with-open [r (io/reader (str/replace (:file p) #"\.edn$" ".inputs"))]
+         (let [l (second (line-seq r))]
+           (when (and l (str/starts-with? l "decl ")) (:cmd (df/read-text (subs l 5) (str (:file p)))))))
+       (catch Throwable _ nil)))
+
+(defn- pass-output
+  "a pass's written KiB: its :fs-out-kib; for one recorded before passes kept it (2026-12-31), its run's own NAME.mem while the worktree
+  has it still, known to be that run's by its seconds, CPU seconds and both peaks; else nil"
+  [p]
+  (if (contains? p :fs-out-kib)
+    (:fs-out-kib p)
+    (let [f (File. (str (:worktree p) "/.tmp/gate/" (:step p) ".mem"))
+          m (when (.isFile f) (try (df/read-file (.getPath f)) (catch Throwable _ nil)))]
+      (when (and (map? m) (number? (:secs p)) (= [(:secs p) (:cpu-s p) (:maxrss-kib p) (:tree-peak-kib p)] (map m [:wall-s :cpu-s :maxrss-kib :tree-peak-kib])))
+        (:fs-out-kib m)))))
+
+(defn recorded-output
+  "the most KiB a pass of PS wrote that ran the command CMD, or nil: no record (the runner takes such a step for a large one)"
+  [cmd ps]
+  (let [ks (for [p ps :let [k (pass-output p)] :when (and (number? k) (= (str cmd) (str (pass-cmd p))))] k)]
+    (when (seq ks) (long (reduce max ks)))))
+
 ;; ---- the memory budget (the user's ruling of 2026-12-15; doc/GATE-SURVEY.md, "As built: the memory floor")
 
 (defn mem-budget
@@ -1378,7 +1408,7 @@
                                                 (str "changed since the pass at " (subs (str (:key p)) 0 12) " (" (:date p) "): "
                                                      (short-list (changes lines then)))
                                                 (str "no pass at this key (the latest " (subs (str (:key p)) 0 12) ")")))))})
-                     d (merge {:step s :name nm :kind kind :budget bud :admit (admission (:mem-gib s) (since-change since nm ps))} d)
+                     d (merge {:step s :name nm :kind kind :budget bud :admit (admission (:mem-gib s) (since-change since nm ps)) :fs-out (recorded-output (:cmd s) ps)} d)
                      d (if spread (update d :why #(str "slice " slice "/" spread " (" slice-why "); " %)) d)
                      ;; its run noted by the runner (rotation_note), the slice as its list; a slice that is not to run is not
                      _ (when spread
@@ -1498,6 +1528,11 @@
                                         ;; GD4: DECLARED (the table's :mem-gib) and DISK-GIB (:disk-gib, GDS12 (a)), before the command
                                         (dash (:mem-gib step)) (dash (:disk-gib step)) (:cmd step)])
                         "\n"))))
+    ;; LOGS/plan/NAME.fs-out, a step's recorded output for the runner's disk_admit; none without a record
+    (doseq [{:keys [name fs-out]} decided :let [f (File. (str logs "/plan/" name ".fs-out"))]]
+      (if fs-out
+        (do (.mkdirs (.getParentFile f)) (spit (.getPath f) (str fs-out "\n")))
+        (.delete f)))
     (let [freq (frequencies (map :decision decided))]
       (println (str "gate plan (" mode "): " (count decided) " steps; "
                     (str/join ", " (for [k ["always" "build" "run" "after" "skip" "covered" "night" "absent" "none"] :when (freq k)]
@@ -1522,6 +1557,14 @@
                                           (str (:name d) " " (count (:list s)) " files"))))))
     (doseq [{:keys [name decision why]} decided]
       (println (format "   %-6s %-28s %s" (if (= decision "none") "-" decision) name why)))
+    (let [runs (filter #(may-run (:decision %)) decided)
+          large (filter #(and (:fs-out %) (> (:fs-out %) small-kib)) runs)
+          unknown (remove :fs-out runs)]
+      (when (seq runs)
+        (println (str "   disk: of " (count runs) " steps that may run " (- (count runs) (count large) (count unknown))
+                      " have a recorded output of at most 1 GiB (they start at 8 GiB free, the outputs of those running added); the others start at 25: "
+                      (count large) " larger" (when (seq large) (str " (" (short-list (map :name large)) ")")) ", " (count unknown) " without a record"
+                      (when (seq unknown) (str " (" (short-list (map :name unknown)) ")"))))))
     ;; GD4 (GDS13 (a)): a step UNDER its declaration in two passes or more, with the figure it is admitted at and the one to declare
     (doseq [{:keys [name admit]} decided
             :let [{:keys [gib declared recorded under]} admit]

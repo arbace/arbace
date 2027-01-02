@@ -14,8 +14,8 @@
   (reduce (fn [h c] (let [h (+ (bit-shift-left (long h) 4) (long (int c))) g (bit-and h 0xf0000000)] (bit-and (bit-xor h (unsigned-bit-shift-right g 24)) (bit-not g) 0xffffffff))) 0 nm))
 (defn gnu-hash "The GNU hash of a name." ^long [^String nm] (reduce (fn [h c] (bit-and (+ (* 33 (long h)) (long (int c))) 0xffffffff)) 5381 nm))
 
-(def ^:private bucket-sizes [1 3 17 37 67 97 131 197 263 521 1031 2053 4099])
-(def ^:private most 4100)
+(def ^:private bucket-sizes [1 3 17 37 67 97 131 197 263 521 1031 2053 4099 8209 16411 32771]) ; (each step asked of the pinned ld)
+(def ^:private most 40000)
 
 (defn buckets "How many buckets a hash table of N symbols has." ^long [^long n]
   (when (> n (long most)) (refuse :symbols-many (str n " dynamic symbols")))
@@ -35,19 +35,27 @@
     (doseq [nm table :let [i (long (index nm)) k (rem (elf-hash nm) nb)]] (aset-long chain i (aget bs k)) (aset-long bs k i))
     (concat [nb (inc n)] bs chain)))
 
-(defn gnu-hash-words "The GNU table of NAMES, in their order (order's), as words of 32 bits; its filter's words are of BITS, 64 or an ELF32 file's 32." [names bits]
-  (let [n (count names) nb (gnu-buckets n) bits (long bits) s2 (bloom-shift n bits) nw (quot (bit-shift-left 1 s2) bits) filter-words (long-array nw) hs (mapv gnu-hash names) bs (long-array nb)]
+(defn gnu-hash-words "The GNU table of NAMES, in their order (order's), as words of 32 bits; its filter's words are of BITS, 64 or an ELF32 file's 32. The first has the index FROM, 1, or more behind names the file only asks for."
+  [names bits & [from]]
+  (let [from (long (or from 1)) n (count names) nb (gnu-buckets n) bits (long bits) s2 (bloom-shift n bits) nw (quot (bit-shift-left 1 s2) bits) filter-words (long-array nw) hs (mapv gnu-hash names) bs (long-array nb)]
     (doseq [[i h] (map-indexed vector hs) :let [h (long h) w (rem (quot h bits) nw) k (rem h nb)]]
       (aset-long filter-words w (bit-or (aget filter-words w) (bit-shift-left 1 (rem h bits)) (bit-shift-left 1 (rem (unsigned-bit-shift-right h s2) bits))))
-      (when (zero? (aget bs k)) (aset-long bs k (inc (long i)))))
-    (concat [nb 1 nw s2] (if (= bits 32) filter-words (mapcat (fn [w] [(bit-and (long w) 0xffffffff) (unsigned-bit-shift-right (long w) 32)]) filter-words)) bs
+      (when (zero? (aget bs k)) (aset-long bs k (+ from (long i)))))
+    (concat [nb from nw s2] (if (= bits 32) filter-words (mapcat (fn [w] [(bit-and (long w) 0xffffffff) (unsigned-bit-shift-right (long w) 32)]) filter-words)) bs
             ;; a bucket's last symbol has the lowest bit set
             (map-indexed (fn [i h] (let [h (long h) nx (nth hs (inc (long i)) nil)] (if (or (nil? nx) (not= (rem h nb) (rem (long nx) nb))) (bit-or h 1) (bit-and h -2)))) hs))))
 
-(defn version-words "The definitions of versions: the file's own name, SONAME, and NAMES, each of its own; STR gives a name's place among the names. As [VALUE BYTES]." [soname names str-at]
+(defn versions-size "The length of version-words' definitions of N versions, WITH of them after another." ^long [n with] (+ (* 28 (inc (long n))) (* 8 (long with))))
+(defn version-words "The definitions of versions: the file's own name, SONAME, and NAMES, each of its own, or behind the one that AFTER gives it, those in BARE without a word on any name; STR gives a name's place among the names. As [VALUE BYTES]." [soname names str-at & [after bare]]
   (let [n (inc (count names))]
-    (mapcat (fn [i nm] (let [i (long i)] [[1 2] [(if (zero? i) 1 0) 2] [(inc i) 2] [1 2] [(elf-hash nm) 4] [20 4] [(if (= (inc i) n) 0 28) 4] [(str-at nm) 4] [0 4]]))
+    (mapcat (fn [i nm] (let [i (long i) p (get after nm)] (concat [[1 2] [(cond (zero? i) 1 (contains? bare nm) 2 :else 0) 2] [(inc i) 2] [(if p 2 1) 2] [(elf-hash nm) 4] [20 4] [(if (= (inc i) n) 0 (if p 36 28)) 4] [(str-at nm) 4] [(if p 8 0) 4]] (when p [[(str-at p) 4] [0 4]]))))
             (range n) (cons soname names))))
+(defn needs-size "The length of needs-words' NEEDS." ^long [needs] (reduce + 0 (map (fn [[_ vs]] (+ 16 (* 16 (count vs)))) needs)))
+(defn needs-words "What a file wants of other files' versions, NEEDS [[LIBRARY [[VERSION NUMBER]...]]...]. As [VALUE BYTES]." [needs str-at]
+  (mapcat (fn [i [lib vs]]
+            (concat [[1 2] [(count vs) 2] [(str-at lib) 4] [16 4] [(if (= (inc (long i)) (count needs)) 0 (+ 16 (* 16 (count vs)))) 4]]
+                    (mapcat (fn [k [v n]] [[(elf-hash v) 4] [0 2] [n 2] [(str-at v) 4] [(if (= (inc (long k)) (count vs)) 0 16) 4]]) (range) vs)))
+          (range) needs))
 
 ;; ---------------------------------------------------------------------------------------------------------------------
 ;; .eh_frame

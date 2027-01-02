@@ -152,9 +152,11 @@
                              (if (= :error (first m)) [[id :fail (clean (second m))]] (module-rows id m)))
                   ("assert_malformed" "assert_malformed_custom")
                   (let [[_ m expect] (:xs c)
-                        mm (try (module-of m) (catch Throwable _ [:binary-error nil]))]
-                    (if (= :binary-error (first mm))
-                      [[id :pass ""] (msg-row id (utf8 expect) "unexpected token")]
+                        ;; (the reader's own rejection alone is one: a crash there passed)
+                        mm (try (module-of m) (catch Throwable e (if (:wasm/malformed (ex-data e)) [:binary-error nil] [:error (msg e)])))]
+                    (case (first mm)
+                      :binary-error [[id :pass ""] (msg-row id (utf8 expect) "unexpected token")]
+                      :error [[id :fail (clean (str (when (.startsWith (str (second mm)) "crash: ") "rejected by a crash: ") (second mm)))]]
                       (let [[r why] (rejected? mm)]
                         (if r
                           (if (or (= :refused r) (.startsWith (str why) "crash: "))
@@ -199,13 +201,17 @@
   a module that must read; `as-malformed` judges a module command's as one that must be rejected; `vs TEXT2 K2` compares
   its forms with another command's module; `as-valid` judges an assert_invalid's module as one that must read and validate,
   `as-invalid` a valid module as one the validator must reject, `msg-vs TEXT2 K2` an assert_invalid's rejection against
-  another assert_invalid's message. `differs` (the control fails, as it must) or `same`."
+  another assert_invalid's message; `as-crash`, an assert_malformed's row with a null pointer planted in module-of, which must be a failure
+  by a crash. `differs` (the control fails, as it must) or `same`."
   [^String text ^long k mode ^String text2 k2]
   (let [c (command-at text k)
         m (if (lex/list-of? c "module") c (second (:xs c)))
         mm (module-of m)]
     (case mode
       "as-module" (if (:read (judge-module mm)) "differs" "same")
+      "as-crash" (let [row (fn [] (some (fn [[id r why]] (when (= id (str "control#" k)) [r why])) (script-rows* "control" text)))
+                       plain (row) [r why] (with-redefs [module-of (fn [_] (throw (NullPointerException. "planted")))] (row))]
+                   (if (and (= :pass (first plain)) (= :fail r) (.startsWith (str why) "rejected by a crash: crash: planted")) "differs" "same"))
       ;; an assert_invalid's module judged as a module that must read and validate (WA3)
       "as-valid" (if (:read (judge-module mm)) "differs" "same")
       ;; a valid module judged as an assert_invalid's: rejected by the validator or not

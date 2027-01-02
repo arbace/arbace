@@ -70,7 +70,7 @@ jsi_lower_units() {
 }
 
 jsi_lower_check() {
-  local record=0 jobs=4 keep=0 work=$root/.tmp/jsi/lower-check exe t262 qjs i s rc=0 t0 n
+  local record=0 jobs=4 keep=0 work=$root/.tmp/jsi/lower-check exe t262 qjs i s rc=0 t0 n pids=()
   while [ $# -gt 0 ]; do
     case $1 in
       --record) record=1 ;;
@@ -101,9 +101,11 @@ jsi_lower_check() {
     [ -s "$work/s/$i.tsv" ] || continue
     (cd "$root" && ulimit -v 4194304 && arbace_tool -m arbace.js.dialect verify test/js/dialect.edn "$work/s/$i.out" "$work/s/$i.ver") \
       > "$work/s/$i.verlog" 2>&1 &
-    if (( i % 2 == 1 )); then wait || rc=1; fi
+    pids+=($!)
+    if (( i % 2 == 1 )); then for s in "${pids[@]}"; do wait "$s" || rc=1; done; pids=(); fi
   done
-  wait || rc=1
+  # (each by its PID: a bare wait ends 0 whatever they did; gate-asked-0102)
+  for s in ${pids[@]+"${pids[@]}"}; do wait "$s" || rc=1; done
   [ $rc = 0 ] || { echo "jsi lower-check: a verify run failed" >&2; cat "$work"/s/*.verlog >&2; return 1; }
   # the table and the inventory
   local fails=() dialect_ok=1

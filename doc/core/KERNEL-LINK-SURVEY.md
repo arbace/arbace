@@ -239,3 +239,49 @@ three. Built for x86-64, each held to ld 2.45.1 byte for byte.
 - **An address asked of the linker's table** (`R_X86_64_REX_GOTPCRELX` in a `movq`): no table is made; the instruction becomes `leaq` of the place, or `movq` of the number where the program stands still, or
   where the name is a number or stands nowhere. Fixtures `reach`, `reach-still`.
 - **Refused by name**: LIMITS.md has the rows.
+
+## 13. As built: outputs for a loader (2026-12-31)
+
+A shared library, and a program that a loader puts together with its libraries: `arbace.asm.gld-loaded`, asked for by `-z now` with `-shared` or with `-dynamic-linker` (without `-z now`, `-shared` is the closed
+shared object of the vDSO, as before). x86-64 alone. Held to ld 2.45.1 byte for byte by the fixtures `open-library`, `open-listed`, `open-functions` (libraries), `open-program` (at a fixed address) and
+`open-moved` (`-pie`), and once, by hand, by musl 1.2.6's `libc.so` of gcc's 1,351 objects under our script: 804,136 equal bytes. With their tables closed (below): `open-closed` and `open-closed-program`; `open-versions`.
+
+- **What a name is bound to.** In a library a name of its own may be another file's when the program runs, unless it is hidden or protected, or `-Bsymbolic`, `-Bsymbolic-functions` or `--dynamic-list` (which binds all it
+  doesn't list) says otherwise. In a program its own names are its own. A name nobody defines ends a program's link, and a library's only under `--no-undefined`.
+- **A thread-local goes by its name** unless it is hidden or internal, or a version script keeps it: `protected`, `-Bsymbolic`, `-Bsymbolic-functions` and `--dynamic-list` bind it to nothing, as in ld's libraries, so a
+  program's own of that name is read by the library. Fixtures `open-threads`, `-symbolic`, `-functions`, `-listed`; `native-link-check` runs the four beside a hidden one.
+- **A weak name nobody defines in a program** is 0 for good, and the loader isn't asked, where only words in data have it, or, at a fixed address, wherever the code takes its address (its word of the table is 0 then,
+  a call goes to 0). Otherwise its word of the table or its call asks the loader; at a fixed address a word in data stays 0 all the same, and an empty row (`R_X86_64_NONE`) stands for it, as ld leaves it. Fixtures
+  `open-weak`, `open-moved`.
+- **The words the loader writes**: `.got` with `GLOB_DAT`, `DTPMOD64`, `DTPOFF64`, `TPOFF64` or `RELATIVE` rows, `.got.plt` with `JUMP_SLOT`; `R_X86_64_64` in data as `RELATIVE` or by name. The rows stand as ld sorts
+  them, the `RELATIVE` ones first and counted. A load of a word (`REX_GOTPCRELX`) becomes `leaq` where the name is bound here, a call through one a call.
+- **Calls** go through `.plt`; those of a name that has a word of the table anyway through `.plt.got`.
+- **Thread-locals** by `__tls_get_addr`: a pair of words a name (`TLSGD`), one pair for the library's own (`TLSLD`), or a word with the distance (`GOTTPOFF`, and the flag `STATIC_TLS`).
+- **A program's look at a library.** An object it reads by its distance is copied into its `.dynbss` (`COPY`), under every name the library has for that place, so that the library finds the copy too; a function whose address it
+  takes stands for its entry in `.plt`.
+- **The tables**: `.dynsym` in ld's order, `.hash` and `.gnu.hash` (names only looked up stand before the hashed ones), `.dynstr`, `.dynamic`.
+- **What only the loader writes is closed after it** (`-z relro`, `PT_GNU_RELRO`, as Alpine's own files have it). ld writes that header by a script without `PHDRS` alone, so `shared-amd64.lds` and
+  `dynamic-amd64.lds` have none and the linker makes the program headers: the table's own and the loader's name, the loaded segments, `.dynamic`, the notes, the threads' template, the unwinder's table, the stack, the
+  closed part. What stands between `DATA_SEGMENT_ALIGN` and `DATA_SEGMENT_RELRO_END` ends with a page: from the page's end each section is put back by its size to its alignment, the threads' zeros of no length but
+  aligned all the same; an empty section before them that stands where they would begin (`.eh_frame` without a row) is put back with them by its alignment, though it stays. Asked of ld with 700 sets of sections of any
+  size and alignment, and 206 more; no other shape of those three words is taken.
+- **The unwinder's rows of `.plt` and `.plt.got`** are made as ld makes them, where an object has rows at all and `--no-ld-generated-unwind-info` doesn't say otherwise; `--eh-frame-hdr` gives such an output its table.
+- **Versions of names.** A library's come from `--version-script=FILE` (`native-link --shared --version-script FILE`): a name spelled out goes before a pattern, a pattern before `*`, two versions that name one at the
+  same strength are refused, a `local:` name stays in the file, one that nobody names has no version. Each version is itself a name of the table. Of another library a file wants the version its name has there by
+  default; the numbers follow the file's own, in the table's order, and the newest stands first in `.gnu.version_r`, of the files as of each file's versions (asked of ld; `open-versions`).
+- **At the size of a large library** (OpenSSL's, 5,811 names; each asked of ld): the hash tables' sizes go on by 8209, 16411 and 32771, up to 40,000 names; a word of the table is reached by any instruction, one with an
+  immediate behind it too; one common symbol stands behind all of `.bss`; an object without `.note.gnu.property` takes that note from the output; where no object has rows for an unwinder ld still writes its own empty
+  `.eh_frame`'s header (`open-closed`, `open-library`, `open-versions`).
+- **A choice, confirmed by the user on 2026-12-31.** No lazy binding: without `-z now` the link is refused (Alpine's gcc passes it anyway); and `native-link` always asks for `-z relro`.
+- **Refused by name**: LIMITS.md has the rows.
+
+**musl's own library, by hand once (2026-12-31).** musl 1.2.6's `libc.so`, which is the loader too: its 1,321 C files by `native-obj --hosted`, its 30 assembler files by Arbace's assembler, linked by
+`native-link --shared --entry _dlstart --dynamic-list dynamic.list --no-undefined`. It exports the 1,650 names of gcc's build of the same sources, with their types, bindings and objects' sizes, and leaves itself the same
+22 rows by name; Alpine's package has one name more (`pthread_mutexattr_setprioceiling`, which these sources don't define; its package's patches weren't at hand). In the loader's place in a folder of its own, for an ordinary user, it runs this host's busybox, bash, git, perl, xz and Python (58
+modules that are shared objects, threads, `dlopen`, a library with thread-locals opened while threads run) with the output and the status they have by Alpine's. The code is 3.5 times gcc's (1,279,515 bytes, 360,978).
+One difference from musl's own build: what a link by section sorting and `--gc-sections` saves in size is not saved.
+
+**Four more of Alpine's shared libraries, by hand once (2026-12-31).** zlib's `libz.so.1` (15 C files), apk's `libapk.so.3.0.0` (40), and OpenSSL 3.5.10's `libcrypto.so.3` (966 C files, and 38 that its perl scripts
+write in assembly, by Arbace's assembler) and `libssl.so.3` (109), configured as Alpine does. Each exports the names of Alpine's own with their versions, types and sizes (libapk without `_init` and `_fini`). The two of OpenSSL are byte
+for byte what ld 2.45.1 makes of the same objects. In the original's place, on this musl, this host's python, curl, git, apk and openssl print what they print on Alpine's (hashes, 47 ciphers, ten kinds of keys,
+certificates, TLS 1.2 and 1.3 handshakes in memory; no network).

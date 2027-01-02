@@ -231,6 +231,14 @@ rb_case own 124 own
 rb_case grand timeout
 o=$(budget_run st 1 - "$r33/partial" < /dev/null; echo " $st")
 [ "$o" = "partial timeout" ] && ok "R33: budget_run, ERR -: the program's error output with its output, timeout's apart" || no "R33: budget_run, ERR -: '$o'"
+# a program killed by a signal is 128 + N, with --time too (busybox's time gives the bare N), and time's own line still says so, which
+# cgo_run and c2r_run_keep read; one that ends with N is N
+for c in "kill -9 \$\$|137|9" "kill -11 \$\$|139|11" "exit 9|9|" "exit 139|139|"; do
+  IFS='|' read -r p w sg <<< "$c"; rm -f "$r33/rb.time"
+  a=$( { budget_run st 5 "$r33/rb.err" sh -c "$p" < /dev/null; } 2> "$r33/rb.sh"; echo "$st"); b=$( { budget_run st --time '%e' "$r33/rb.time" 5 "$r33/rb.err" sh -c "$p" < /dev/null; } 2> "$r33/rb.sh"; echo "$st")
+  got=$(sed -n 's/^Command terminated by signal //p' "$r33/rb.time")
+  [ "$a $b $got" = "$w $w $sg" ] && ok "R33: budget_run, a program that does $p: $w, with --time and without" || no "R33: budget_run, $p: $a without --time, $b with it, time's line: '$got' (want $w, '$sg')"
+done
 out_lacks '^budget-run\.' -- ls "$TMPDIR" && ok "R33: budget_run leaves no file of its own" || no "R33: budget_run left its file of timeout's words in TMPDIR"
 # r33_case WHAT STATUS-WANTED STATUS-GOT ERR-FILE ERR-WANT: the status, and the program's error output as it wrote it
 r33_case() {

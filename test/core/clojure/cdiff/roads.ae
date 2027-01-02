@@ -39,12 +39,15 @@
       (catch Throwable e (threw! dir :core n e)))))
 
 (defn- file-forms [f] (let [r (java.io.PushbackReader. (java.io.StringReader. (slurp f)))] (vec (take-while #(not= % ::end) (repeatedly #(read {:eof ::end} r))))))
-;; The interpreter's classes are no Compiler$AOTR<n> (stage 0 has no slots for those interfaces), so a variadic compiled fn's object, which
-;; AOTRestFn is in a program, is made here: the same choice of arity over the same body, linked to by the same test of its class.
+;; The interpreter's classes were no Compiler$AOTR<n> to AOTRestFn until c2j-variadic-1231 (arbace.classes.interp/variadic-code), so a
+;; variadic compiled fn's object is made here: the same choice of arity over the same body, linked to by the same test of its class. The
+;; body's own methods are asked: its class has RestFn's too since then. Nor are they Compiler$AOTF20 (up to 19 the method has the shape of one of
+;; IFn's; for 20, with a rest or without, no class of the world has it), so AOTFn would answer a call of a fn of 20 parameters that isn't linked,
+;; `(apply f xs)`, with an ArityException: its object is made here too.
 (def ^:private made (java.util.IdentityHashMap.))
 (defn rest-made [body ^Class cls m n]
   (let [doi (first (filter #(= "doInvoke" (.getName ^java.lang.reflect.Method %)) (.getMethods (class body))))
-        inv (into {} (for [^java.lang.reflect.Method q (.getMethods (class body)) :when (= "invoke" (.getName q))] [(dec (count (.getParameterTypes q))) q]))
+        inv (into {} (for [^java.lang.reflect.Method q (.getDeclaredMethods (class body)) :when (= "invoke" (.getName q))] [(dec (count (.getParameterTypes q))) q]))
         call (fn [^java.lang.reflect.Method q args] (try (.invoke q body (object-array args)) (catch java.lang.reflect.InvocationTargetException e (throw (.getCause e)))))
         self (volatile! nil)
         f (fn [& args]
@@ -54,11 +57,19 @@
                     :else (throw (arbace.lang.ArityException. (int c) (.getName cls))))))
         f (if m (with-meta f m) f)]
     (vreset! self f) (.put ^java.util.IdentityHashMap made f [body cls]) f))
+(declare rest-linked)
+(defn fixed-made "What AOTFn is in a program over the body of a fn without a variadic arity." [body ^Class cls m]
+  (if (some (fn [^java.lang.reflect.Method q] (and (= "invoke" (.getName q)) (= 21 (count (.getParameterTypes q))))) (.getDeclaredMethods (class body)))
+    (rest-made body cls m Integer/MAX_VALUE) ; (no call has so many)
+    (arbace.lang.Compiler$AOTFn. body cls m)))
+(defn fixed-linked [r ^Class c] (if (.containsKey ^java.util.IdentityHashMap made r) (rest-linked r c) (arbace.lang.Compiler$AOTFn/linked r c)))
 (defn rest-linked [r c] (let [[body cls] (.get ^java.util.IdentityHashMap made r)] (when (identical? c cls) body)))
 (defn- rest-fns "Form x with what it says of AOTRestFn said of the two above." [x]
   (let [same (fn [y] (if (instance? arbace.lang.IObj y) (with-meta y (meta x)) y))]
     (cond (and (seq? x) (= 'new (first x)) (= 'arbace.lang.Compiler$AOTRestFn (second x))) (same (list* 'cdiff.RF/made (map rest-fns (drop 2 x))))
           (= x 'arbace.lang.Compiler$AOTRestFn/linked) (same 'cdiff.RF/linked)
+          (and (seq? x) (= 'new (first x)) (= 'arbace.lang.Compiler$AOTFn (second x))) (same (list* 'cdiff.RF/fixed (map rest-fns (drop 2 x))))
+          (= x 'arbace.lang.Compiler$AOTFn/linked) (same 'cdiff.RF/fixedLinked)
           (seq? x) (same (apply list (map rest-fns x)))
           (vector? x) (same (mapv rest-fns x))
           :else x)))
@@ -108,7 +119,9 @@
   (refer 'arbace.core)
   (eval '(defclass ^:public cdiff.RF
            (method ^:public ^:static made ^Object [^Object b ^Class c ^Object m ^int n] (.invoke (arbace.lang.RT/var "cdiff.roads" "rest-made") b c m (Integer/valueOf n)))
-           (method ^:public ^:static linked ^Object [^Object r ^Class c] (.invoke (arbace.lang.RT/var "cdiff.roads" "rest-linked") r c)))))
+           (method ^:public ^:static linked ^Object [^Object r ^Class c] (.invoke (arbace.lang.RT/var "cdiff.roads" "rest-linked") r c))
+           (method ^:public ^:static fixed ^Object [^Object b ^Class c ^Object m] (.invoke (arbace.lang.RT/var "cdiff.roads" "fixed-made") b c m))
+           (method ^:public ^:static fixedLinked ^Object [^Object r ^Class c] (.invoke (arbace.lang.RT/var "cdiff.roads" "fixed-linked") r c)))))
 
 (defn loaded "The programs whose load did not fail on road eval: a source c2j has units of and the lowering vars. The others are \"unloaded\" on the other roads." [dir ns*]
   (filterv #(not (str/starts-with? (slurp (io/file dir "out" "eval" %)) "load ")) ns*))

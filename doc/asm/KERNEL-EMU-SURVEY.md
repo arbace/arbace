@@ -565,7 +565,7 @@ calling convention (DEN 0028), the devicetree specification, Linux's documentati
 | console | a PL011, by polling for the kernel's lines, by its transmit interrupt for a program's | its registers, its ID, both interrupts; what is sent leaves at once |
 | the date | a PL031, read once | its counter from `--clock` on, by the count of instructions |
 | firmware | PSCI by `hvc`: version, features, SYSTEM_OFF, SYSTEM_RESET; the SMC convention's version and its questions about workarounds | PSCI's; the convention's version is "not supported", which a kernel reads as 1.0 without workarounds, as the reference has it; so is any other function |
-| the machine's description | a device tree: memory, one processor or two, psci, timer, gic, clock, serial line, date, the command line, the initial disk | written by the machine, at QEMU `virt`'s addresses, so that one small kernel runs on both |
+| the machine's description | a device tree: memory, one processor or two, psci, timer, gic, clock, serial line, date, the command line, the initial disk, a seed for the random source where one is given | written by the machine, at QEMU `virt`'s addresses, so that one small kernel runs on both |
 | the processor's description | some forty ID registers | a table by path (KED5): `test/asm/a64m/idregs-cortex-a53.txt`, the values QEMU's Cortex-A53 shows to a kernel of ours (`idregs.s`) without what a64i has not: 32-bit programs, big-endian data, 64 KiB pages, performance counters |
 
 | debugging a program | `ptrace`'s single step, breakpoints and watchpoints: MDSCR, the state's SS, DBGBVR and the rest | software step, breakpoints, watchpoints of a program at EL0. A linked breakpoint and the kernel's own debugging (KDE) stop by name |
@@ -584,6 +584,8 @@ An unknown system register stops the machine at EL1 by its encoding and its plac
 - **KEA3: the second opinion is QEMU's Cortex-A53**, by hand and never in a check: the small kernels' transcripts, and its log of the registers before each instruction (`-d cpu` with one
   instruction a block) against ours (`a64m follow`). The lockstep under KVM belongs to an arm64 host with KVM and is not built.
 - **KEA4: the machine is `go/arbace/a64m`**, with addresses and interrupts as QEMU `virt` has them, which its device tree states.
+  Its devices, the tree and the loader are a package of their own since 31 December 2026, `go/arbace/a64m/board`, which knows no processor: memory as bytes, a clock and
+  what the firmware does to a processor as functions, all under one lock of the caller's. a64i's processor stands on it in a64m; another monitor may put its own there.
 - **KEA5: time**: one instruction is a nanosecond, the counter runs at 62.5 MHz (QEMU's for this processor), one tick for 16 instructions; `wfi` moves the time on to the next timer.
 
 ### 8.3 As built (2026-12-26)
@@ -591,7 +593,7 @@ An unknown system register stops the machine at EL1 by its encoding and its plac
 Sizes: the processor's side about 1,300 lines of Go, the machine 750, the driver 600, as forms. A user program's path in a64i is untouched (`a64i-check --essential`: 113 of 113 programs
 both ways, forms 113 of 113).
 
-**The small kernels** (`test/asm/a64m/`, `bin/repr-asm a64m-check`): fifteen, each a question with its verdict in its head, and eleven faults of the machine's, each told by its kernel; the check holds the eleven by name, so that one missing from the list, or beside a kernel whose own run was wrong, is a failure.
+**The small kernels** (`test/asm/a64m/`, `bin/repr-asm a64m-check`): twenty-one, each a question with its verdict in its head, and twenty-two faults of the machine's, each told by its kernel; the check holds the twenty-two by name, so that one missing from the list, or beside a kernel whose own run was wrong, is a failure.
 
 | kernel | asks | against QEMU 11.1.4's Cortex-A53 |
 |---|---|---|
@@ -609,6 +611,29 @@ both ways, forms 113 of 113).
 | undefined | instructions of extensions the processor has not; `dc ivac` to a page that is read only | equal but for `dc ivac` |
 | owed | what a kernel leaves out and one memory lets pass, below | not asked: QEMU says nothing of it |
 | unknown | memory and registers a reset leaves unknown; store-exclusives that fail for nothing | not asked: this machine's own options |
+| echo | the serial line receives, by polling: a typed line, the buffer's flags, when the interrupts rise and go, the levels | not asked: the manual's verdict, below |
+| typed | the same by interrupt, the kernel asleep in `wfi`, or busy when it comes | not asked: the manual's verdict |
+| slots | the device tree's nodes of virtio-mmio devices, each one's registers and its interrupt | not asked: devices of the check's own |
+| tree | the device tree walked: where the memory is, the seed; the memory's first and last bytes | not asked: the devicetree specification's verdict |
+| bytes | the distributor's registers of a byte an interrupt, stored and loaded at each of a word's four places; who gets an interrupt so aimed | not asked: the manual's verdict |
+| reborn | a processor switched off inside an interrupt's handler and on again: its interface as a reset leaves it; a shared interrupt aimed at the one and the other | not asked: the manual's verdict, from memory |
+
+**What each processor has of the interrupt controller** (1 January 2027). CPU_ON leaves the interface (GICC_CTLR, GICC_PMR, GICC_BPR, the priorities running) as a reset does; until then a processor that went off inside
+a handler was never signalled again. What the distributor has for it, enabled, pending and active, stays, as the convention says nothing of it (read from memory). Which shared interrupts go to whom is kept for
+each processor and changes when a target is written; it was worked out anew, over 256 interrupts, each time another processor asked.
+
+**The serial line receives** (31 December 2026; `a64m run --type TEXT --after TEXT --late TEXT`). The buffer is the PL011's of revision 1, 16 bytes, or one with FEN off. The board asks its owner for the next byte only
+while the guest has UARTEN and RXE set and there is room; the rest waits outside, so no byte is lost and none of the error bits is ever set. The receive interrupt rises when a byte comes
+and the level (UARTIFLS) is reached, so after UARTICR it waits for the next byte; reading below the level takes it back. The timeout's rises when bytes are left and no other comes for 32 bit times: here
+at once, for the line is as fast as it is asked. The manual (DDI 0183), from memory, says no more of a timeout cleared by UARTICR while bytes are left: here it rises again when a byte comes or
+is read. With the buffer switched off what it still held is given out byte by byte, where a device would drop it. No loopback, no break.
+
+**Places for virtio-mmio devices** (31 December 2026): the board is given a list of them (address, size, a shared interrupt, two functions for the registers), writes a node for each into the device tree
+(`virtio_mmio@ADDRESS`, the interrupt a level, `dma-coherent`) and hands the accesses over by their offset. It knows nothing of virtio. A place that lies on a device or in memory, or shares an interrupt, is refused at the start.
+
+**A seed for the guest's random source** (31 December 2026; `a64m run --seed TEXT`; that a guest gets random numbers from the host at its start: the user, 31 December 2026, relayed by main). The board is given bytes (`Seed`) and writes them as `/chosen/rng-seed`; without them its tree is byte for byte
+the one of before. It makes none, checks none and says them nowhere: one who wants a guest's keys to be secret gives each start 32 new ones of the host's. With a device tree that isn't the board's own a seed is refused, for it wouldn't be in it. Linux 7.3.11 (read)
+takes them while it looks through the tree, before its first word and before it reads its command line, counts eight bits for each byte, has enough with 256 bits, and overwrites them in the tree. a64m's machine has none by itself.
 
 **An access that isn't aligned** (28 December 2026) is an alignment fault (class 0x25, status 0x21) where the memory is a device's, and with translation off all of it is; and wherever
 SCTLR_EL1.A asks it. Until then such an access went through, so a kernel that makes one before its MMU is on would have booted here and hung on a machine. QEMU 11.1.4 raises nothing

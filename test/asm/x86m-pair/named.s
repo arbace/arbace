@@ -285,23 +285,25 @@ fill:
 	.size	fill, .-fill
 
 	.type	put, @function
-put:	push	%rbx
-	lea	__start_static_call_sites(%rip), %rbx
-1:	lea	__stop_static_call_sites(%rip), %rax
-	cmp	%rax, %rbx
-	jae	2f
-	movslq	(%rbx), %rdi
-	add	%rbx, %rdi
+put:	push	%rbx				# how many places are left; the last one has its turn first
+	mov	$(__stop_static_call_sites-__start_static_call_sites)/8, %ebx
+	jmp	2f
+1:	lea	__start_static_call_sites(%rip), %rcx
+	movslq	(%rcx,%rbx,8), %rdi
+	lea	(%rcx,%rbx,8), %rcx
+	add	%rcx, %rdi
 	call	site
-	add	$8, %rbx
-	jmp	1b
-2:	pop	%rbx
+2:	sub	$1, %ebx
+	jnc	1b
+	pop	%rbx
 	ret
 	.size	put, .-put
 
 	.type	site, @function
-site:	movabs	$0xffff888000000000, %rax
-	add	%rdi, %rax
+site:	mov	%rdi, %rax			# by its address in a row of all memory
+	mov	$0xffff8880, %edi
+	shl	$32, %rdi
+	or	%rdi, %rax
 	xor	%edi, %edi
 	call	poke
 	ret

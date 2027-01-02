@@ -486,12 +486,13 @@ dumps() {
   t0=$(date +%s)
   find "$out/stg" -name '*.stg.ae' | sort > "$out/files.txt"
   split -n "r/$jobs" -d "$out/files.txt" "$out/files.part."
-  local p
+  local p bad=0 pids=()
   for p in "$out"/files.part.*; do
     ae -m arbace.repr.haskell.stg check --files "$p" --report "$p.report.edn" > "$p.log" 2>&1 &
+    pids+=($!)
   done
-  local bad=0
-  wait || bad=1
+  # (each by its PID: a bare wait ends 0 whatever they did, and a part with no report left the merge unsaid; gate-asked-0102)
+  for p in "${pids[@]}"; do wait "$p" || bad=1; done
   t1=$(date +%s)
   ae -m arbace.repr.haskell.stg merge --out "$out/report.edn" --times "$out/times.txt" --abi "$out/abi" \
      --read-seconds $((t1 - t0)) --root "$out/stg" "$out"/files.part.*.report.edn || bad=1
@@ -713,6 +714,8 @@ runtime_cmd() {
       (cd "$t/src" && GOCACHE=$WORK/bin/gocache GOFLAGS=-p=4 GOMAXPROCS=4 CGO_ENABLED=0 GOTOOLCHAIN=local GOENV=off \
          "${ARBACE_GOROOT:-/root/tamago-go}/bin/go" test -count=1 ./hs) > "$t/test.log" 2>&1 \
         || { tail -30 "$t/test.log" >&2; die "runtime check: go test ./hs"; }
+      # (a package whose tests the print lost exits 0: the ok line is held, 2027-01-01)
+      awk '/^ok[ \t]/ && !/\[no tests to run\]/ { f = 1 } END { exit !f }' "$t/test.log" || { cat "$t/test.log" >&2; die "runtime check: go test ran no test of ./hs"; }
       echo "hsi runtime: go test ./hs passes" ;;
     *) die "usage: bin/hsi runtime print|read|check" ;;
   esac
@@ -793,7 +796,9 @@ libm_fma_check() {
   runtime_print "$d/src"
   (cd "$root/tools/fmacheck" && GOROOT=$go GOCACHE=$WORK/bin/gocache CGO_ENABLED=0 GOTOOLCHAIN=local GOENV=off      "$go/bin/go" build -o "$d/fmacheck" .) || die "libm-check: building tools/fmacheck"
   GOROOT=$go "$d/fmacheck" "$d/src/libm" || die "libm-check: a product of go/arbace/libm Go may fuse (tools/fmacheck -w)"
-  local n; n=$("$go/bin/go" tool objdump -s '^arbace/libm\.' "$exe" | grep -ciE '\b(V?FN?M(ADD|SUB)[0-9A-Z]*)\b' || true)
+  . "$root/tools/fmacheck/fused.bash"
+  fused_lines "$go" '^arbace/libm\.' "$exe" > "$d/fma.txt" || die "libm-check: $exe's libm functions not looked at (go tool objdump)"
+  local n; n=$(awk '{ n += $1 } END { print n + 0 }' "$d/fma.txt")
   [ "$n" = 0 ] || die "libm-check: $n fused multiply-add instructions in $exe's libm functions"
   echo "hsi libm-check: no product of go/arbace/libm fused (tools/fmacheck; 0 FMA instructions in its functions)"
 }

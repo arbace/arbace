@@ -1,5 +1,5 @@
 /* An answer of __builtin_constant_p kept for a later statement, beside gcc's object that names neither `lost` nor `astray` (doc/core/SPEC.md §15.55). The keys of an inn. Each function here knows after its first line that there are four, so gcc 15.2 answers 1 and drops the call, and c2r's 0 would come to it: `clerk` keeps the answer in a local, `porter` sets one under the question, `maid` has it written down by a function
-   that is handed the local's address, `cook` keeps it in a drawer of three, `groom` in the inn's ledger, `page` chooses by it, `boots` hands it to `tally`, who calls. What the object says is about gcc's program, not about this text, so each is refused by name. Printed are `host`, whom the 0 keeps from the call as gcc is kept from it, `guest`, whose call hangs on the number itself and on no question, and `laundry`: `shelve` calls only where the count is known, so no 0 leads there, and which of two numbers is more our text finds at run time and gcc before. The mutants don't ask, or not whether it is the 0. Arbace's own. */
+   that is handed the local's address, `cook` keeps it in a drawer of three, `groom` in the inn's ledger, `page` chooses by it, `boots` hands it to `tally`, who calls. What the object says is about gcc's program, not about this text, so each is refused by name. Printed are `host`, whom the 0 keeps from the call as gcc is kept from it, `guest`, whose call hangs on the number itself and on no question, and `laundry`: `shelve` calls only where the count is known, so no 0 leads there, and which of two numbers is more our text finds at run time and gcc before. No run comes to that call at all, by the numbers of the text (5 is never more than a `room` of 9 or more), and that alone spares `laundry` too, so the second mutant takes both away. The mutants don't ask, or not whether it is the 0. Arbace's own. */
 /* c2r-flags: -O2 -w -fno-pie */
 /* c2r-gcc-object: a64-keepsakes.o */
 /* c2r-refuses: clerk the call of lost, which gcc's object names nowhere and the Rust comes to by its own answer of __builtin_constant_p */
@@ -11,7 +11,7 @@
 /* c2r-refuses: boots the call of lost, which gcc's object names nowhere and the Rust comes to by its own answer of __builtin_constant_p */
 /* c2r-printed: guest host laundry note shelve tally */
 /* c2r-mutant: asks-kept */
-/* c2r-mutant: asks-zero */
+/* c2r-mutant: asks-zero+asks-kept-arm */
 #define KNOWN(x) __builtin_constant_p(x)
 void lost(void) __attribute__((__error__("a key is lost")));
 void astray(void) __attribute__((__warning__("a key is astray")));

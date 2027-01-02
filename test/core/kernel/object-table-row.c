@@ -6,19 +6,21 @@
 typedef unsigned long size;
 struct tide { unsigned short hour, height; };
 static const struct tide tides[2][3] = { { { 1, 20 }, { 7, 4 }, { 13, 22 } }, { { 2, 18 }, { 8, 6 }, { 14, 19 } } };
-static struct tide drawn[4][2];
-void *board(size n) __attribute__((__alloc_size__(1)));
-void past_the_table(size asked, size left);
-void chalk(void *to, const void *from, size n);
-static inline __attribute__((__always_inline__)) void *copied(const void *from, size n) {
-  if (n > __builtin_dynamic_object_size(from, 0)) past_the_table(n, __builtin_dynamic_object_size(from, 0));
-  void *to = board(n);
-  if (to) chalk(to, from, n);
-  return to;
+static struct tide drawn[4][2] = { { { 1, 5 }, { 7, 9 } }, { { 2, 6 }, { 8, 1 } }, { { 3, 7 }, { 9, 2 } }, { { 4, 8 }, { 10, 3 } } };
+/* the heights of N tides from a place in a table on, a hundred times, and one for each that the table no longer has there; -1 where nobody knows how many it has */
+static inline __attribute__((__always_inline__)) long heights(const void *from, size n) {
+  size room = __builtin_dynamic_object_size(from, 0), there = room / sizeof(struct tide);
+  const struct tide *tide = from;
+  long sum = 0;
+  if (room == (size)-1) return -1;
+  for (size i = 0; i < n; i++) sum += i < there ? 100 * tide[i].height : 1;
+  return sum;
 }
-void *day(unsigned char which) { return copied(tides[which], 3 * sizeof(struct tide)); }
-void *from_hour(unsigned char which, unsigned hour) { return copied(&tides[which][hour], sizeof(struct tide)); }
-void *pair(unsigned at) { return copied(drawn[at], sizeof drawn[0]); }
-void *by_step(unsigned at) { return copied(drawn + at, sizeof drawn[0]); }
-void *whole_day(unsigned char which) { return copied(&tides[which], sizeof tides[0]); }
+/* a height drawn anew: a table that nothing writes would be a constant in the Rust (doc/core/SPEC.md §15.3) */
+void redraw(unsigned at, unsigned short height) { drawn[at][1].height = height; }
+long day(unsigned char which) { return heights(tides[which], 3); }
+long from_hour(unsigned char which, unsigned hour) { return heights(&tides[which][hour], 3); }
+long pair(unsigned at) { return heights(drawn[at], 2); }
+long by_step(unsigned at) { return heights(drawn + at, 2); }
+long whole_day(unsigned char which) { return heights(&tides[which], 3); }
 long left(unsigned at) { return __builtin_dynamic_object_size(drawn[at], 0); }

@@ -142,7 +142,8 @@
 #                                                    build DIR: the archives of a finished build of kbuild made again and compared (arbace.asm.ar)
 #   bin/repr-asm objcopy [-S] [-R NAME]... [-O binary] IN OUT   a linked file without symbols and sections, or its loaded bytes
 #                                                    alone, as GNU objcopy makes them (arbace.asm.objcopy); also -j, -w, --prefix-symbols=P,
-#                                                    --strip-unneeded-symbol=NAME (beside -R), --dump-section NAME=FILE
+#                                                    --strip-unneeded-symbol=NAME (beside -R), --dump-section NAME=FILE; -g alone,
+#                                                    or --strip-debug: an object (a kernel's module) without its debugging sections, as GNU strip -g
 #   bin/repr-asm ldr-check [--record]                test/asm/ldr/, test/asm/ar/: objects joined, archives, renamed symbols against what
 #                                                    binutils 2.45.1 made; --record: by hand, with the host's (seconds)
 #   bin/repr-asm recorded-check [--build BUILD]      khost-1226, nkt-1228 (--build: which commands a real build recorded are known by what they do): a build done again from its recorded commands (arbace.asm.recorded), on a small one of
@@ -303,7 +304,7 @@
 #                                                    and one with variables taken apart under C's names (parts.s), but for six
 #   bin/repr-asm a64m light                          a64m, a64i with a kernel's side of the processor and a small machine around it
 #                                                    (ksim64-1226; doc/asm/KERNEL-EMU-SURVEY.md §8): its light driver, a64i's forms with
-#                                                    go/arbace/a64m and test/asm/a64m-driver, into .tmp/a64m/a64m
+#                                                    go/arbace/a64m (its devices: go/arbace/a64m/board) and test/asm/a64m-driver, into .tmp/a64m/a64m
 #   bin/repr-asm a64m run [OPTION...] IMAGE          an arm64 kernel (an Image or an ELF file) booted, its serial line on stdout, the same
 #                                                    at every run (time is the count of instructions); the options are the driver's
 #                                                    (test/asm/a64m-driver), --idregs test/asm/a64m/idregs-cortex-a53.txt without one
@@ -584,8 +585,9 @@ x86i_fma_check() {
   # the driver at GOAMD64=v3, its FMA instructions (objdump's FILE:LINE, the print's files): none in arbace/x86i but at math.FMA's lines
   (cd "$m" && env "${genv[@]}" GOAMD64=v3 GOCACHE="${X86I_GOCACHE:-$x86i_dir/gocache}" "$goroot/bin/go" build -p 2 -trimpath -o "$d/x86i-v3" ./x86idriver/) \
     || { echo "FAIL: x86i fma-check: building the driver for linux/amd64 (GOAMD64=v3)" >&2; return 1; }
-  "$goroot/bin/go" tool objdump -s '^arbace/x86i[./]' "$d/x86i-v3" | grep -iE '\b(V?FN?M(ADD|SUB)[0-9A-Z]*)\b' | awk '{print $1}' \
-    | sort | uniq -c > "$d/fma.txt" || true
+  . "$root/tools/fmacheck/fused.bash"
+  fused_lines "$goroot" '^arbace/x86i[./]' "$d/x86i-v3" > "$d/fma.txt" \
+    || { echo "FAIL: x86i fma-check: the driver's functions not looked at (go tool objdump)" >&2; return 1; }
   while read -r n e; do
     file=${e%:*}; line=${e##*:}; f=$m/x86i/$(basename "$file")
     text=$(sed -n "${line}p" "$f" 2>"$d/sed.err" || true)
@@ -1376,6 +1378,7 @@ WRAP
     shift; record=; ids=()
     for a in "$@"; do case $a in --record) record=1 ;; *) ids+=("$a") ;; esac; done
     [ ${#ids[@]} -gt 0 ] || mapfile -t ids < <(corpus_ids)
+    [ ${#ids[@]} -gt 0 ] || { echo "FAIL: repr-asm roundtrip: no corpus named or listed (test/asm/corpora.edn)"; exit 1; }
     all=$asm_tmp/rows.edn; : > "$all"  # this run's own: amd64's and arm64's round trips run side by side (gate 13b's read-essentials read each other's rows)
     for id in "${ids[@]}"; do
       make_list "$id"
@@ -1384,13 +1387,17 @@ WRAP
       rows "$work" "$id" "$lists/$id.list" >> "$all"
     done
     fails=0
+    nleft=0
+    in_run() { case " ${ids[*]} " in *" $1 "*) return 0 ;; esac; return 1; }   # CORPUS: one of this run's
     # the negative controls: a subject's :full .ae printed back must differ from the reference's original
     while read -r cid subj ref; do
       case $cid in ''|'#'*) continue ;; esac
       sc=${subj%%/*} sn=${subj#*/} rc=${ref%%/*} rn=${ref#*/}
       sa=$root/.tmp/repr-asm/rt/$sc/ae/$sn.ae
       rp=$(awk -F'\t' -v n="$rn" '$1 == n { print $2 }' "$lists/$rc.list" 2>"$asm_tmp/asm-ctl.err" || true)
-      if [ ! -f "$sa" ] || [ -z "$rp" ]; then echo "control $cid: left (not in this run)"; continue; fi
+      # left only where its corpora aren't the run's (2027-01-01): in the run, a subject with no print or a reference not listed fails
+      if ! in_run "$sc" || ! in_run "$rc"; then echo "control $cid: left (not in this run)"; nleft=$((nleft + 1)); continue; fi
+      if [ ! -f "$sa" ] || [ -z "$rp" ]; then echo "FAIL: control $cid: its corpora are in the run, its subject's print or its reference isn't"; fails=$((fails + 1)); continue; fi
       v=$(arbace_tool -m arbace.repr.asm control "$sa" "$rp" | tail -1)
       if [ "$v" = differs ]; then echo "control $cid: fails as it must"; else echo "FAIL: control $cid: $v"; fails=$((fails + 1)); fi
     done < "$controls"
@@ -1403,14 +1410,19 @@ WRAP
       sc=${subj%%/*} sn=${subj#*/} rc=${ref%%/*} rn=${ref#*/}
       sl=$(awk -F'\t' -v n="$sn" '$1 == n { print $2 "\t" $3 }' "$lists/$sc.list" 2>"$asm_tmp/asm-ctl.err" || true)
       rp=$(awk -F'\t' -v n="$rn" '$1 == n { print $2 }' "$lists/$rc.list" 2>"$asm_tmp/asm-ctl.err" || true)
-      if [ -z "$sl" ] || [ -z "$rp" ]; then echo "control $cid: left (not in this run)"; continue; fi
+      if ! in_run "$sc" || ! in_run "$rc"; then echo "control $cid: left (not in this run)"; nleft=$((nleft + 1)); continue; fi
+      if [ -z "$sl" ] || [ -z "$rp" ]; then echo "FAIL: control $cid: its corpora are in the run, its subject or its reference isn't listed"; fails=$((fails + 1)); continue; fi
       syn=; case " ${sl#*$'\t'} " in *" intel "*) syn=intel ;; *" apple "*) syn=apple ;; esac
       v=$(arbace_tool -m arbace.repr.asm error-control --arch "$arch" "${sl%%$'\t'*}" "$rp" $syn | tail -1)
       if [ "$v" = differs ]; then echo "control $cid: fails as it must"; else echo "FAIL: control $cid: $v"; fails=$((fails + 1)); fi
     done < "$ectl"
     controls_listed "repr-asm roundtrip" "$ectl" || fails=$((fails + 1))
     judge=(-e "(do (load-file \"$root/test/asm/judge.ae\") nil)" -e "(asm.judge/main \"$results\" \"$all\" \"$classes\" \"${record:-}\" \"${ids[*]}\")")
-    arbace_tool "${judge[@]}" || fails=$((fails + 1))
+    # the judge's own last line is held, not its status alone: with a program that prints nothing the step was a pass (2027-01-01)
+    arbace_tool "${judge[@]}" > "$asm_tmp/rt-judge.out" || fails=$((fails + 1))
+    cat "$asm_tmp/rt-judge.out"
+    [ $fails != 0 ] || grep -qx 'repr-asm roundtrip: ok' "$asm_tmp/rt-judge.out" || { echo "FAIL: repr-asm roundtrip: the judge said nothing of the run"; fails=$((fails + 1)); }
+    [ $nleft = 0 ] || echo "controls left to the whole run: $nleft of repr-asm roundtrip"   # (by design: a file of each is not in this run; 2027-01-01)
     [ $fails = 0 ] ;;
   backend)
     case ${2:-} in gen|check) ;; *) echo "repr-asm backend gen|check" >&2; exit 2 ;; esac
@@ -1574,8 +1586,9 @@ WRAP
       if { [ -z "$3" ] && ran_whole "${2%%/*}"; } || { [ -z "$5" ] && ran_whole "${4%%/*}"; }; then
         echo "FAIL: control $1: left, a file of a corpus run whole not in its list ($2 or $4)"; return 1
       fi
-      echo "control $1: left (not in this run)"
+      echo "control $1: left (not in this run)"; nleft=$((${nleft:-0} + 1))
     }
+    nleft=0
     # the negative controls: a subject's statements judged against a reference's CHECK lines must not meet them all
     while read -r cid subj ref; do
       case $cid in ''|'#'*) continue ;; esac
@@ -1611,6 +1624,7 @@ WRAP
     judge=(-e "(do (load-file \"$root/test/asm/encode_judge.ae\") nil)" -e "(asm.encode-judge/main \"$root/test/asm/encode-results-amd64.edn\" \"${works[*]}\" \"$root/test/asm/divergences-encode.edn\" \"${record:-}\" \"$root/test/asm/divergences-print.edn\" \"$root/test/asm/divergences-cross.edn\" \"${only:+partial}\")")
     [ -z "$only" ] || echo "repr-asm encode-check: the slice only (--only $only), not held to the record's other files"
     arbace_tool "${judge[@]}" || fails=$((fails + 1))
+    [ $nleft = 0 ] || echo "controls left to the whole run: $nleft of repr-asm encode-check"   # (by design: a file of each is not in this run; 2027-01-01)
     [ $fails = 0 ] ;;
   print-oracle)
     # the oracle tier's, by hand: each AT&T file's printed instructions against the host's llvm-mc 23.1.5 (REPR_ASM_MC, default
@@ -1966,6 +1980,7 @@ WRAP
         (cd "$work/$n" && ld -r $([[ $n != *-nodebug ]] || echo -S) -o ref.o $objs && objcopy --prefix-symbols=own_ ref.o pre.o)
         ldrc "$work" record "$n" "$work/$n/ref.o" "$work/$n/pre.o" < /dev/null
         [ ! -f "$root/test/asm/ldr/$n/cut.txt" ] || (cd "$work/$n" && objcopy --remove-section=.debug_ours ref.o cut.o && sha256sum < cut.o | cut -c1-64 > "$root/test/asm/ldr/$n/cut.txt")
+        [ ! -f "$root/test/asm/ldr/$n/bare.txt" ] || (cd "$work/$n" && objcopy -g ref.o bare.o && sha256sum < bare.o | cut -c1-64 > "$root/test/asm/ldr/$n/bare.txt")
         [ ! -f "$root/test/asm/ldr/$n/added.txt" ] || (cd "$work/$n" && objcopy --add-section ".our=$root/test/asm/ldr/$n/a.s" ref.o added.o && sha256sum < added.o | cut -c1-64 > "$root/test/asm/ldr/$n/added.txt")
       done < "$work/list"
       # a call ours refuses is written down as such, whatever GNU's makes of it: the last six
@@ -2036,7 +2051,7 @@ WRAP
       [ $# -gt 0 ] || set -- $(cd "$root/test/asm/gld" && ls)
       for n in "$@"; do
         objs=$(gldc "$work/$n" objects "$n") || { echo "repr-asm gld-check --record: $n: $objs" >&2; exit 1; }
-        extra=$(cat "$root/test/asm/gld/$n/args" 2>/dev/null) || extra=
+        extra=$(sed "s,@/,$root/test/asm/gld/$n/," "$root/test/asm/gld/$n/args" 2>/dev/null) || extra=
         (cd "$work/$n" && for a in lib*.a; do [ ! -f "$a" ] || ranlib "$a"; done && "$ld" -m elf_x86_64 -z max-page-size=0x1000 --no-warn-rwx-segments --build-id=none $extra -T "$root/test/asm/gld/$n/link.lds" -o ref.elf $objs)
         gldc "$work/$n" record "$n" "$work/$n/ref.elf"
         [ ! -f "$root/test/asm/gld/$n/less.txt" ] || (cd "$work/$n" && "$objcopy" -w -R .n1 --remove-section=.comment '--strip-unneeded-symbol=*1' '--strip-unneeded-symbol=a*' ref.elf l.elf && sha256sum < l.elf | cut -d' ' -f1) > "$root/test/asm/gld/$n/less.txt"
@@ -2411,7 +2426,8 @@ WRAP
       # (skips-1224: what is left unjudged, counted: the words corpus would judge at the arm64 host's step, by its sections, PROGBITS
       # and executable, read by the ELF reader alone, not decoded)
       left=$(arbace_tool -e "(require 'arbace.asm.elf) (let [ns (for [s (:sections (arbace.asm.elf/read-file \"$host\")) :when (and (= 1 (long (:type s))) (pos? (bit-and 4 (long (:flags s)))) (:data s))] (quot (alength ^bytes (:data s)) 4)) k ${ARM64_DECODE_STEP:-997}] (println (count ns) \"code sections,\" (reduce + ns) \"words,\" (reduce + (map #(quot (+ (long %) (dec k)) k) ns)) \"of them at every\" k))") || st=1
-      echo "decode-check corpus: the tools' host $host is no arm64 executable: its code is not judged here (${left:-no count}, not judged)"
+      echo "decode-check corpus: the tools' host $host is no arm64 executable: ${left:-no count}"
+      . "$root/bin/lib/not-judged.bash" && not_judged arm64-decode-check host-code host-code || st=1
     fi
     # the judge's control: the sample's words, each one's form set against the next word's, must differ
     awk -F'\t' 'NR>1 && p != "" && $3 !~ /^[~!?]/ && p !~ /^[~!?]/ && $3 != p && n++ < 200 {print $1 "\t" $2 "\t" p} {p=$3}' "$sample" > "$work/control.tsv"
@@ -2599,6 +2615,7 @@ WRAP
           n_ok=$((n_ok + 1)); echo "a64i go-check: $n: to its end, its output as wanted ($(tail -1 "$gw/$n/a64i.err" | sed 's/^a64i: //'))"
         done
         echo "a64i go-check: $n_ok of ${#names[@]} Go programs${tools:+ (the tools)}"
+        [ ${#names[@]} != 0 ] || { echo "FAIL: a64i go-check: no program${tools:+ (tool)} in test/asm/a64i-go: nothing is judged"; bad=1; }
         # the negative controls (test/asm/controls-a64i-go.txt: ID SUBJECT REFERENCE [INJECT]; queue 291, ARS86 (a)): SUBJECT's run judged by
         # REFERENCE's want.txt must fail; one whose subject did not run here is not judged; with INJECT (queue 309) SUBJECT run again under
         # A64I_INJECT=INJECT (a64i's injected fault, cpu.go's Inject) is the run judged
@@ -2651,6 +2668,10 @@ WRAP
             else echo "FAIL: control safety: ./procs: $o"; bad=1; fi
           fi ;;
         esac
+        # what this host leaves is said for the gate to show (2027-01-01)
+        unjudged=; case $(uname -m) in aarch64|arm64) ;; *) unjudged=cpu-runs ;; esac
+        case "$ran:$(uname -m)" in *" procs "*:x86_64|*" procs "*:amd64) ;; *" procs "*) unjudged+="${unjudged:+ }x86-64-guard" ;; esac
+        if [ -n "$unjudged" ]; then . "$root/bin/lib/not-judged.bash" && not_judged a64i-go-check "cpu-runs x86-64-guard" "$unjudged" || bad=1; fi
         [ $bad = 0 ] || { echo "FAIL: a64i go-check"; exit 1; } ;;
       eval-build) shift 2; [ $# -eq 2 ] || { echo "repr-asm a64i eval-build LIST WORK" >&2; exit 2; }
         export REPR_ASM_ARM64_TABLE=$root/asm/arm64/table.edn
@@ -2780,6 +2801,8 @@ WRAP
     arbace_tool "${judge[@]}" -e "(asm.a64i-judge/controls \"$work\" \"$ctl\" $([ $native = 1 ] && echo true || echo false) \"$lists/a64i.list\" \"${only:+partial}\")" || fails=$((fails + 1))
     controls_listed "a64i-check" "$ctl" || fails=$((fails + 1))
     arbace_tool "${judge[@]}" -e "(asm.a64i-judge/main \"$root/test/asm/a64i-results-arm64.edn\" \"$work\" \"$root/test/asm/divergences-a64i.edn\" \"${record:-}\" \"$native\" \"$lists/a64i.list\" \"${only:+partial}\")" || fails=$((fails + 1))
+    # what this host leaves is said for the gate to show (2027-01-01)
+    if [ $native = 0 ]; then . "$root/bin/lib/not-judged.bash" && not_judged a64i-check cpu-and-lockstep cpu-and-lockstep || fails=$((fails + 1)); fi
     [ $fails = 0 ] ;;
   x86i)
     shift
@@ -2847,7 +2870,7 @@ WRAP
     done < "$work/run.tsv"
     # the controls: each names a kernel, a fault of the machine's (the driver's fault.go) and the line it must change; held here by name, so that none
     # goes unseen, and each counts only beside a run without its fault that was right
-    controls=" traps|flags paging|written user|named timers|timers code|stale manual|aligned debug|step cost|counted smp|marked smp|alone smp|astray "; judged=" "
+    controls=" traps|flags paging|written user|named timers|timers code|stale manual|aligned debug|step cost|counted smp|marked smp|alone smp|astray echo|lost echo|turned typed|lost typed|stays typed|deaf slots|aside tree|unsown bytes|lane bytes|column reborn|kept reborn|unheard "; judged=" "
     while IFS='|' read -r n fault line; do
       case $n in ''|'#'*) continue ;; esac
       case $judged in *" $n|$fault "*) echo "FAIL: a64m-check: the control $fault of $n stands twice in test/asm/a64m/controls.txt"; fails=$((fails + 1)); continue ;; esac
@@ -2855,7 +2878,8 @@ WRAP
       case $controls in *" $n|$fault "*) ;; *) echo "FAIL: a64m-check: the control $fault of $n isn't among those that bin/repr-asm holds"; fails=$((fails + 1)) ;; esac
       grep -q "^$n"$'\tpass\t' "$work/run.tsv" || { echo "FAIL: a64m-check: the control $fault: $n without the fault wasn't right in this run, so the control says nothing"; fails=$((fails + 1)); continue; }
       smp=(--smp "$(sed -n 's/^# smp: //p;/^[^#]/q' "$root/test/asm/a64m/$n.s" | grep . || echo 1)")
-      timeout 60 "$a64m_exe" run "${opts[@]}" "${smp[@]}" --inject "$fault" "$work/$n" > "$work/$n.$fault.out" 2> "$work/$n.$fault.err" || true
+      read -ra own < <(sed -n 's/^# run: //p;/^[^#]/q' "$root/test/asm/a64m/$n.s" | grep . || echo)
+      timeout 60 "$a64m_exe" run "${opts[@]}" "${smp[@]}" "${own[@]}" --inject "$fault" "$work/$n" > "$work/$n.$fault.out" 2> "$work/$n.$fault.err" || true
       if grep -qF -- "$line" "$work/$n.out" && [ -s "$work/$n.$fault.out" ] && ! grep -qF -- "$line" "$work/$n.$fault.out"; then found=$((found + 1))
       else echo "FAIL: a64m-check: the control $fault: $n has its line '$line' as without the fault, or never had it"; fails=$((fails + 1)); fi
     done < "$root/test/asm/a64m/controls.txt"
@@ -2881,7 +2905,7 @@ WRAP
       [ $st = "$want" ] && grep -q "^$order" "$pair/$v.txt" && grep -q "$told" "$pair/$v.txt" && pairs=$((pairs + 1)) \
         || { echo "FAIL: a64m-check: the builds a and $v of test/asm/a64m-pair/two.s: status $st, not $want, or no '$order' or '$told'"; fails=$((fails + 1)); }
     done <<'PAIRS'
-b|3|noise|the same: |^judged: 18 calls of 15 functions by their arguments, results and 98 bytes stored, 0 differences
+b|3|noise|the same: |^judged: 18 calls of 15 functions by their arguments, results and 106 bytes stored, 0 differences
 b|1||the same: |^draw, call 1, the result: 0x63 .* 0x6 
 m|1|noise|difference 1, other_plain, entered through a pointer: 0 times in the first and 1 in the second|^2 differences, 61 functions entered
 p|1|noise|difference 1, | rare entered, from work
@@ -2889,7 +2913,7 @@ v|1|noise|the same: |^scale, call 1, the result: 0x23 .* 0x24
 s|1|noise|the same: |^fill, call 1, what it left at record+0x4: 0x300000003 .* 0x400000003
 t|1|noise|the same: |^hold, call 1, argument 1: .*record: .*record+0x30:
 A|1|noise|difference 1, |arrange, which sorts .*: the entries stand in another order then
-d|1|noise|the same: |^fit, call 1, what it left at the constant number+0x0: 
+d|1|noise|the same: |^fit, call 1, what it left at the constant number+0x4: 
 f|1|noise|the same: |^fit, call 1, what it left at the constant number+0x2 in other: .* no store in the second
 r|1|noise|the same: |^mixed, call 1, argument 2: 0x1 .* 0x2 
 c|1|noise|the same: |^tick, call 1, what it left at ticks of processor 0: .* no store in the second
@@ -3315,7 +3339,7 @@ b|3|--ways weigh --walks patch|passed over, calls for a place of a static call: 
 b|3|--ways weigh --walks patch|judged: strstr for one character as strchr, 0 calls in the first, 1 in the second
 b|3|--ways weigh --walks patch|passed over, calls for a jump label: 2 in the first, 4 in the second, which have 2 such places and 4|^not judged: 6 bytes left at jump labels
 b|1|--walks patch|difference 1, |> instruction [0-9]*: weigh from top
-b|3|--ways weigh --walks patch --limit 3380|0 differences|^not judged: how 1 calls end
+b|3|--ways weigh --walks patch --limit 3374|0 differences|^not judged: how 1 calls end
 b|1|--ways weigh|0 differences|^far, call 7, argument 1: 0x1 .* 0x4
 c|1|--ways weigh --walks patch|0 differences|^far, call 1, argument 1: 0x6 .* 0x7
 d|1|--ways weigh --walks patch|difference 1, |
@@ -3326,7 +3350,7 @@ i|1|--ways weigh --walks patch|0 differences|^who, call 1, argument 1:
 j|1|--ways weigh --walks patch|difference 1, |> instruction [0-9]*: patch from top
 k|1|--ways weigh --walks patch|0 differences|^gather, call 1, the result: 0x3 .* 0x4
 l|1|--ways weigh --walks patch|1 differences|^difference 1: what the places of pointer were given: far in the first, who in the second
-m|1|--ways weigh --walks patch|1 differences|^difference 1: what the places of the jump label switch were given: 1 in the first, 1; 0 in the second
+m|1|--ways weigh --walks patch|1 differences|^difference 1: what the places of the jump label switch were given: 1 in the first, 0; 1 in the second
 o|1|--ways weigh --walks patch|0 differences|^bump, call 1, what it left at users, a number that both raise by as much .*: 0x6 in .* 0x7 in
 p|1|--ways weigh --walks patch|0 differences|^look, call 1, the result: 0x1 .* 0x2
 q|1|--ways weigh --walks patch|0 differences|^tone, call 1, the result: 0x1 .* 0x2
@@ -3850,6 +3874,7 @@ PARTS
     if [ -n "$traced" ]; then
       echo "repr-asm x86i-check: under a tracer (TracerPid $(sed -n 's/^TracerPid:[[:space:]]*//p' /proc/self/status)): the lockstep, its controls and the cpuid programs' CPU runs not run (ptrace refused)"
       : > "$work/traced"
+      . "$root/bin/lib/not-judged.bash" && not_judged x86i-check lockstep-under-a-tracer lockstep-under-a-tracer || exit 1
     fi
     t_progs0=$SECONDS
     ctl=$root/test/asm/controls-x86i.txt

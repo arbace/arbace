@@ -1,4 +1,4 @@
-# CRS23 row 36 (doc/core/SPEC.md §44.11), the review's F4: clone without CLONE_SETTLS (musl's flags but that one, 0x350f00) after the parent set
+# CRS23 row 36 (doc/core/SPEC.md §44.11), the review's F4: clone without CLONE_SETTLS (musl's flags but that one and CLONE_DETACHED, which Linux ignores: 0x350f00) after the parent set
 # TPIDR_EL0 to its own block: Linux leaves the child the parent's thread pointer. The child stores what it reads; the parent joins on ctid and
 # compares. "ok", 0; else 5.
 # exit: 0

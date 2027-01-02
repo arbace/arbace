@@ -214,5 +214,13 @@ held javad "javad source: classes not copied whole give no list" "$t/jv/w/m.list
 bad=$(grep -nE '\| *grep .*-v .*;; *(#.*)?$' "$here/bin/rust-front" | grep -v PIPESTATUS | cut -d: -f1 | paste -sd' ')
 [ -z "$bad" ] && ok "rust-front: no verb ends with grep's status" || no "rust-front: lines $bad end a verb with grep's status"
 
+# ---- (gate-asked-0102) a bare `wait` ends 0 whatever its jobs did, so `wait || rc=1` asks nothing (bin/hsi dumps and jsi lower-check had
+# it): each job by its PID, or its status in a file. `wait || true` says itself that nobody asks
+barewait() { grep -rnE '(^|[;&{(]|then|do|if( !)?)[[:space:]]*wait[[:space:]]*(\|\||&&|; *then)' "$@" | grep -vE ':[0-9]+: *#|wait *\|\| *(true|:)'; }
+w=$(barewait "$here/bin")
+if [ -z "$w" ]; then ok "no script of bin/ asks a bare wait for its jobs' status"; else no "a bare wait asked for its jobs' status: $w"; fi
+mkdir -p "$t/wait"; printf '  wait || rc=1\n' > "$t/wait/a"; printf '  if (( i )); then wait || rc=1; fi\n' > "$t/wait/b"; printf '  wait || true\n  wait "$p" || rc=1\n  put wait || exit\n  wait\n' > "$t/wait/c"
+[ "$(barewait "$t/wait" | grep -c .)" = 2 ] && ok "control: two planted bare waits found, a wait by PID and a plain one not" || no "the bare waits' control: $(barewait "$t/wait")"
+
 echo "fail-open-errexit-test: $n checks, $([ $fail = 0 ] && echo "all ok" || echo "FAILED")"
 exit $fail

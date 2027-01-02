@@ -10,7 +10,7 @@ root=$here; . "$here/bin/lib/tmpdir.bash"
 host=${ARBACE_HOST_EXE:-$here/target/seed/amd64/arbace}
 work=${DIFFCHECK_WORK:-$(arbace_main_checkout "$here")/.tmp/diffcheck}
 [ -x "$work/arbace-diff" ] && [ -f "$work/gen/corpora.edn" ] && [ -x "$host" ] \
-  || { echo "diffcheck list-test: skipped (no $work/arbace-diff, gen/corpora.edn or $host)"; exit 0; }
+  || { echo "not judged: diffcheck-list: no $work/arbace-diff, gen/corpora.edn or $host"; exit 0; }
 tmp=$(mktemp -d "$here/.tmp/diffcheck-list-test.XXXXXX") || exit 1
 trap 'rm -rf "$tmp"' EXIT
 failed=0

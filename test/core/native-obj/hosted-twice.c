@@ -4,6 +4,7 @@
  * nobj-regs: body
  * nobj-mutant: twice-once
  * nobj-mutant: keep-rooms
+ * nobj-no-steps-arm64: a child of vfork, which nobody steps, meets the marks set in the code
  * nobj-mutant-arm64: twice-once
  * nobj-mutant: twice-held
  * nobj-mutant-arm64: twice-held
@@ -63,12 +64,13 @@ int child(int code) {
 }
 /* vfork by a pointer that is const, a name of its own for it */
 static int (*const forks)(void) = vfork, (*const forks_too)(void) = &vfork;
+/* (more values on both ways than there are registers a call leaves alone: what a register holds is the parent's own again, what the frame holds is not) */
 int held(int code) {
-  long kept = code * 3 + 1, other = code ^ 0x33, third = code * 7 - 2;
+  long kept = code * 3 + 1, other = code ^ 0x33, third = code * 7 - 2, d = note(code, 1), e = note(code, 2), f = note(code, 3), g = note(code, 4), h = note(code, 5), i = note(code, 6);
   int pid = code & 1 ? forks() : (*forks_too)();
-  if (pid) return waits(pid) * 10000 + kept * 100 + other + third;
-  long p = note(1, code), q = note(2, p), r = note(3, q), s = note(4, p + q);
-  note(p + q + r + s, p * q - r * s);
+  if (pid) return waits(pid) * 10000 + kept * 100 + other + third + d * 3 + e * 5 + f * 7 + g * 11 + h * 13 + i * 17;
+  long p = note(1, code), q = note(2, p), r = note(3, q), s = note(4, p + q), w = note(5, r), x = note(6, w), y = note(7, x), z = note(8, y);
+  note(p + q + r + s, p * q - r * s); note(w + x, y + z); note(w * z, x * y); note(p * z, q * y); note(r * x, s * w);
   long t = note(5, q), u = note(6, r + t), v = note(7, u);
   note(p + q + t + u, v + r * s); _exit(code);
 }

@@ -36,6 +36,8 @@ var builtinEdits = []struct{ cc, arbace string }{
 	// is a type's name, which Arbace's parser reads (afc9e46fb8, 24 December 2026): the macro's four lines are gone, the name is declared
 	{"#ifdef __clang__\n#define __builtin_convertvector(src, type) ((type)(src))\n#endif\n\n", ""},
 	{"\nint __builtin_vdprintf(", "\nint __builtin_convertvector();\nint __builtin_vdprintf("},
+	// gcc's __builtin___strncpy_chk gives a char * (58e54011be, 31 December 2026)
+	{"\nvoid *__builtin___strncpy_chk (", "\nchar *__builtin___strncpy_chk ("},
 	// strict C90 has no // comment, and the text is read in the file's own standard (1bc2a40168, afc9e46fb8)
 	{"\n// stdatomic.h\n", "\n/* stdatomic.h (a block comment: C90 has no // comment, c-options-1224) */\n"},
 }

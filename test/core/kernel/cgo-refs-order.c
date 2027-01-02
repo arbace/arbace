@@ -1,7 +1,7 @@
 // rv-refs-go (review of refs-go-1222 step 1, finding M3): an object read beside a call that writes it through a printed parameter,
 // in the caller and in a callee; a null passed on; a struct holding a union. With CGO_REFS=1 at 0666bc742a its run is ci's:
 // "13 34 17", "24 24 17 17", "69 31031", "38 -1", "42". The mutants that drop the binding of such reads (cgo.ae's ref-target
-// :shared, the ref-addressed local's :shared and :mem?) print 76 for 69, or "20 34 17"; cgo-refs-struct.c passes them. Not in any list yet.
+// :shared, the ref-addressed local's :shared and :mem?) print 76 for 69, or "20 34 17"; cgo-refs-struct.c passes them. In cgo-refs.txt.
 #include <stdio.h>
 struct box { int lo, hi, tag; };
 struct u { int k; union { int i; float f; } v; };

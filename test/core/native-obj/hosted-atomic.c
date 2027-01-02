@@ -2,6 +2,7 @@
  * nobj-with: --hosted
  * nobj-regs: body
  * nobj-mutant: atomic-nolock
+ * nobj-no-steps-arm64: its other threads, which nobody steps, meet the marks set in the code
  * nobj-mutant-arm64: atomic-nolock
  */
 #include <stdatomic.h>

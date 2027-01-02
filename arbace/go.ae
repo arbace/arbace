@@ -72,18 +72,26 @@
     (some-> @digest-index :text (vreset! nil)))
   nil)
 
+(defn- digest-part
+  "The digest's text of listed package path p (§6.5), a form on each line, or nil."
+  ^String [p]
+  (when-let [{:keys [index text start]} @digest-index]
+    (when-let [[a b] (get index p)]
+      (let [^String t (or @text (let [t (GoInterp/digest)] (when @digest-kept (vreset! text t)) t))]
+        (subs t (+ start a) (+ start b))))))
+
+(defn- forms-in [^String t]
+  (let [r (PushbackReader. (StringReader. t))]
+    (binding [*read-eval* false]
+      (loop [acc []]
+        (let [f (read {:eof ::eof} r)]
+          (if (= f ::eof) acc (recur (conj acc f))))))))
+
 (defn digest-forms
   "The forms of the digest of listed package path p (§6.5): its go/package, go/file and
   declaration forms, or nil."
   [p]
-  (when-let [{:keys [index text start]} @digest-index]
-    (when-let [[a b] (get index p)]
-      (let [^String t (or @text (let [t (GoInterp/digest)] (when @digest-kept (vreset! text t)) t))
-            r (PushbackReader. (StringReader. (subs t (+ start a) (+ start b))))]
-        (binding [*read-eval* false]
-          (loop [acc []]
-            (let [f (read {:eof ::eof} r)]
-              (if (= f ::eof) acc (recur (conj acc f))))))))))
+  (some-> (digest-part p) forms-in))
 
 (defn- params-of
   "The parameter names of a signature's vector (Go's names; p1 ... for unnamed ones)."
@@ -125,39 +133,55 @@
                v)
     :else v))
 
+(defn- add-info
+  "acc, {name {:doc :arglists :const value}}, with what the digest's form f says of an exported name."
+  [acc f]
+  (if-not (and (seq? f) (symbol? (first f)) (= "go" (namespace (first f))))
+    acc
+    (case (name (first f))
+      "func" (let [[doc xs] (strip-doc (drop 2 f))
+                   gen (= :type-params (first xs))
+                   xs (if gen (drop 2 xs) xs)]
+               (assoc acc (arbace.core/str (second f)) (cond-> {:doc doc :arglists (list (params-of (first xs)))}
+                                                         gen (assoc :generic true))))
+      "method" (let [[doc xs] (strip-doc (drop 2 f))
+                     gen (= :type-params (first xs))
+                     xs (if gen (drop 2 xs) xs)
+                     pv (first xs)
+                     r (first pv)
+                     rt (if (and (symbol? r) (:tag (meta r))) (:tag (meta r)) r)
+                     rt (if (and (seq? rt) (= '* (first rt))) (second rt) rt)
+                     ;; a generic type's method (GR9d): (List T)
+                     [rt gen] (if (seq? rt) [(first rt) true] [rt gen])]
+                 (if (symbol? rt)
+                   (assoc acc (arbace.core/str rt "." (second f)) (cond-> {:doc doc :arglists (list (params-of pv))}
+                                                                     gen (assoc :generic true)))
+                   acc))
+      "const" (let [n (second f) m (meta n)]
+                (assoc acc (arbace.core/str n) {:doc (:doc m) :const (const-value (:val m) (:go/underlying m))}))
+      "type" (assoc acc (arbace.core/str (second f)) {:doc (let [d (nth f 2 nil)] (when (string? d) d))})
+      "var" (assoc acc (arbace.core/str (second f)) {:doc (:doc (meta (second f)))})
+      acc)))
+
 (defn- digest-info
-  "What the digest says of package p's exported names: {name {:doc :arglists :const value}}."
-  [p]
-  (reduce
-    (fn [acc f]
-      (if-not (and (seq? f) (symbol? (first f)) (= "go" (namespace (first f))))
-        acc
-        (case (name (first f))
-          "func" (let [[doc xs] (strip-doc (drop 2 f))
-                       gen (= :type-params (first xs))
-                       xs (if gen (drop 2 xs) xs)]
-                   (assoc acc (arbace.core/str (second f)) (cond-> {:doc doc :arglists (list (params-of (first xs)))}
-                                                             gen (assoc :generic true))))
-          "method" (let [[doc xs] (strip-doc (drop 2 f))
-                         gen (= :type-params (first xs))
-                         xs (if gen (drop 2 xs) xs)
-                         pv (first xs)
-                         r (first pv)
-                         rt (if (and (symbol? r) (:tag (meta r))) (:tag (meta r)) r)
-                         rt (if (and (seq? rt) (= '* (first rt))) (second rt) rt)
-                         ;; a generic type's method (GR9d): (List T)
-                         [rt gen] (if (seq? rt) [(first rt) true] [rt gen])]
-                     (if (symbol? rt)
-                       (assoc acc (arbace.core/str rt "." (second f)) (cond-> {:doc doc :arglists (list (params-of pv))}
-                                                                         gen (assoc :generic true)))
-                       acc))
-          "const" (let [n (second f) m (meta n)]
-                    (assoc acc (arbace.core/str n) {:doc (:doc m) :const (const-value (:val m) (:go/underlying m))}))
-          "type" (assoc acc (arbace.core/str (second f)) {:doc (let [d (nth f 2 nil)] (when (string? d) d))})
-          "var" (assoc acc (arbace.core/str (second f)) {:doc (:doc (meta (second f)))})
-          acc)))
-    {}
-    (digest-forms p)))
+  "What the digest's text t of a package says of its exported names: {name {:doc :arglists :const value}}."
+  [t]
+  (reduce add-info {} (some-> t forms-in)))
+
+(defn- name-info
+  "What digest-info says of the one name n (a name, or T.M): only the lines that hold its last part as a word are read."
+  [^String t ^String n]
+  (when t
+    (let [word (arbace.core/str " " (subs n (inc (.lastIndexOf n "."))))]
+      (loop [from 0 acc {}]
+        (let [i (.indexOf t word (int from))]
+          (if (neg? i)
+            (get acc n)
+            (let [e (+ i (.length word))]
+              (if (and (< e (.length t)) (#{\space \)} (.charAt t e)))
+                (let [end (.indexOf t "\n" (int i)) end (if (neg? end) (.length t) end)]
+                  (recur end (reduce add-info acc (forms-in (subs t (inc (.lastIndexOf t "\n" (int i))) end)))))
+                (recur e acc)))))))))
 
 ;; ---------------------------------------------------------------------------------------
 ;; The namespaces of the table's packages (§2.1, §7.2)
@@ -191,17 +215,22 @@
                      (name s)))
         ms (GoInterp/members p)
         members (into {} (for [[k n h] (partition 3 ms)] [n [(keyword k) h]]))
-        info (delay (digest-info p))
+        part (delay (digest-part p))
+        info (delay (digest-info @part))
+        ;; of the first names what their own lines say, a millisecond or so each: the whole of a large package (syscall) takes
+        ;; a tenth of a second and more, which a program that asks for many of its names pays once
+        asked (volatile! 0)
         consts (delay (into {} (for [[n i] @info :when (contains? i :const) :when (not (contains? members n))] [n i])))
         make (fn [^String n]
-               (if-let [[kind h] (get members n)]
-                 (member-var ns p n kind h (get @info n))
-                 (if-let [i (get @consts n)]
-                   (member-var ns p n :const nil i)
-                   ;; a generic function or a generic type's method (GR9d): a GoGenericFn
-                   ;; over the digest's declaration (§9.3)
-                   (when (:generic (get @info n))
-                     ((repl-fn "listed-generic!") ns p n (get @info n))))))
+               (let [i (if (or (realized? info) (< 16 (vswap! asked inc))) (get @info n) (name-info @part n))]
+                 (if-let [[kind h] (get members n)]
+                   (member-var ns p n kind h i)
+                   (if (contains? i :const)
+                     (member-var ns p n :const nil i)
+                     ;; a generic function or a generic type's method (GR9d): a GoGenericFn
+                     ;; over the digest's declaration (§9.3)
+                     (when (:generic i)
+                       ((repl-fn "listed-generic!") ns p n i))))))
         resolver (fn
                    ([_]
                     (doseq [n (sort (concat (keys members) (keys @consts)))]

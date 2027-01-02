@@ -68,7 +68,7 @@ judge "(e): a class in the form before (its text alone, no :levels) accounts for
 # record keeps the :levels it does not write: --record's writer (rtcheck/record) over the judged work, into a scratch copy
 cp "$here/test/repr/c/roundtrip-known.edn" "$scratch/rec-known.edn"
 rec=$(cd "$here" && ae -e "(require 'arbace.repr.c.rtcheck) (arbace.repr.c.rtcheck/record \"$scratch/rt-known\" [\"sqlite\"] \"$scratch/rec-known.edn\")
-  (println \"kept\" (= (:classes (read-string (slurp \"test/repr/c/roundtrip-known.edn\"))) (:classes (read-string (slurp \"$scratch/rec-known.edn\"))))))" 2>&1 | sed -n 's/^kept //p' | tail -1)
+  (println \"kept\" (= (:classes (read-string (slurp \"test/repr/c/roundtrip-known.edn\"))) (:classes (read-string (slurp \"$scratch/rec-known.edn\")))))" 2>&1 | sed -n 's/^kept //p' | tail -1)
 judge "(e): record keeps each class's :levels (a scratch copy recorded)" "$([ "$rec" = true ] && grep -q ':objects-layout {:levels \[:l3\]' "$scratch/rec-known.edn"; echo $?)"
 # rule 2 (corpora, levels 3-4: the oracle tier's gcc jobs, xargs' parts): corpus mir (no known entry), two files read, gcc3.list
 # planning both; the job of new/b.c died before its obj line

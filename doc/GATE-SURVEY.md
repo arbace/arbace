@@ -5054,7 +5054,8 @@ The user accepted the four proposals of "As built: GTS248, GTS249", each as reco
 `bin/gate-lane`'s `lane_decide_free` and `test/gate/lanes.ae`'s `decide-free` take a strict flag. Strict drops the free rule's
 third clause (a big waiter admitted when no big step runs and G <= A) and keeps the others: G <= ROOM, the alone rule and the
 head big step's reservation, so the small steps ahead of it drain and it is not starved. Strict is on when `GATE_LANES=1`
-(`--concurrent`, the clean run's included), off for the essential lane (`GATE_LANES=free`), where nothing changes;
+(`--concurrent`, the clean run's included), off for the essential lane (`GATE_LANES=free`), where nothing changes (on there too
+since 2026-12-31, the user: doc/GATE-DIET-SURVEY.md, its last section);
 `GATE_LANE_STRICT=1|0` sets it by hand (the tests'). In `--plan` bin/gate passes no `GATE_LANES`, so the view takes strict
 from the title `bin/gate` gives its `--concurrent` view (`GATE_LANES_TITLE`). Only `bin/gate-lane` and `lanes.ae` changed:
 neither is in a key, so nothing is rekeyed. (The brief's name `GATE_LANE_MODE=free-strict` is not used: the mode is tested

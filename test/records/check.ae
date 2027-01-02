@@ -118,6 +118,7 @@
 
 (defn check [root]
   (let [ps (pairs root)
+        nyet (let [f (str root "/test/records/pairs.edn")] (if (.isFile (File. f)) (:not-recorded (read-edn f)) {}))
         accepted (let [f (str root "/test/records/accepted.edn")] (if (.isFile (File. f)) (read-edn f) {}))
         bad (atom 0)
         ctl (atom nil)]
@@ -125,8 +126,12 @@
       (cond
         (not (exists? root (:known p)))
         (do (swap! bad inc) (println (str "records-check: FAIL " (:name p) ": " (:known p) " is gone")))
+        ;; a results file that isn't there fails: deleted or renamed, it was "not recorded yet: passed over" and the check passed
+        ;; (2027-01-01). A check that has no record yet is named in pairs.edn's :not-recorded, with its reason
         (not (exists? root (:results p)))
-        (println (str "records-check: " (:name p) ": " (:results p) " not recorded yet: passed over"))
+        (if-let [why (get nyet (:results p))]
+          (println (str "not judged: " (:name p) ": " (:results p) " not recorded yet: " why))
+          (do (swap! bad inc) (println (str "records-check: FAIL " (:name p) ": " (:results p) " is gone (a check not recorded yet: test/records/pairs.edn's :not-recorded)"))))
         :else
         (let [known (read-edn (str root "/" (:known p)))
               p (assoc p :also (vec (for [f (:also-known p)] (read-edn (str root "/" f)))))
@@ -155,6 +160,9 @@
                 (println (str "records-check: FAIL " (:results p) " against " (:known p) ":"))
                 (doseq [[k ids] (group-by first new)]
                   (println (str "   " (name k) " (" (count ids) "): " (some-of (map #(str (second %) ": " (nth % 2)) ids))))))))))
+    (doseq [[f why] nyet :when (or (exists? root f) (not (some #(= f (:results %)) ps)))]
+      (swap! bad inc)
+      (println (str "records-check: FAIL " f ": in pairs.edn's :not-recorded (" why "), and it is there, or no pair names it")))
     (if-let [[p known rows] @ctl]
       (doseq [[nm ok] (controls p known rows)]
         (if ok

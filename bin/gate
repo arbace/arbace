@@ -99,7 +99,9 @@
 #                                   start, a step below the disk floor); --worktrees the main checkout's worktrees merged into
 #                                   mac/next and idle a day, listed (GDS18 (a): the main session removes them)
 #        (GD4, GDS12 (a), GDS13 (a)) the disk and memory policy, every run: before each step the free disk against the floor
-#                                   GATE_DISK_FLOOR (25 GiB) plus the step's :disk-gib; below it the cheap prune, a wait
+#                                   GATE_DISK_FLOOR (25 GiB) plus the step's :disk-gib, for a step whose recorded output is at
+#                                   most 1 GiB 8 GiB plus that output and what the running steps may still write (the
+#                                   user, 2026-12-31; the plan's line "disk:"); below it the cheap prune, a wait
 #                                   (GATE_DISK_WAIT, 1800 s, the run's, not each step's), then the step deferred (not
 #                                   FAILED, no pass; its dependents with it), retried once the chains are done; a run left
 #                                   with deferred steps ends INCOMPLETE, exit 3; "No space left on device" in a step's log
@@ -200,7 +202,9 @@
 #                                   declared :mem-gib against the host's MemAvailable less GATE_LANE_MARGIN_GIB (2),
 #                                   the running steps' declarations not yet taken held back (bin/gate-lane's free mode),
 #                                   then the heavy lock as before; --plan prints its simulated schedule; GATE_MEM_LANE=0
-#                                   none (doc/GATE-SURVEY.md, "As built: the essential memory lane")
+#                                   none (doc/GATE-SURVEY.md, "As built: the essential memory lane"); since 2026-12-31 a
+#                                   big step too starts only in the room that the running small ones' declarations leave
+#                                   (GATE_LANE_STRICT=0: beside them in what is free, as before)
 #                                   GTS249 (a): --full --concurrent's lanes take the same free rule (GATE_LANE_RULE=budget:
 #                                   GTS227 (a)'s fixed budget); (b) the clean run keeps the budget until its first run
 #                                   in the lanes (GATE_LANE_RULE=free: the free rule). GTS248 (a), write-ahead: with
@@ -696,8 +700,9 @@ gate_keep_env() {
     GATE_LANES|GATE_MEM_BUDGET_GIB|GATE_LANE_BIG_GIB|GATE_LANE_POLL) return 0 ;;
     # (the user's ruling of 2026-12-15: the host's memory floor, the one number the budget comes from: another host's)
     ARBACE_MEM_FLOOR_GIB) return 0 ;;
-    # (and the essential memory lane's: off with GATE_MEM_LANE=0, its margin below MemAvailable)
-    GATE_MEM_LANE|GATE_LANE_MARGIN_GIB) return 0 ;;
+    # (and the essential memory lane's: off with GATE_MEM_LANE=0, its margin below MemAvailable, its strict admission off with
+    # GATE_LANE_STRICT=0)
+    GATE_MEM_LANE|GATE_LANE_MARGIN_GIB|GATE_LANE_STRICT) return 0 ;;
     # (GTS248 (a): the host's one lane state, on with GATE_LANE_SHARED=1 until a night proves it; GTS249: the lanes'
     # rule, free or budget, for --concurrent and the clean run)
     GATE_LANE_SHARED|GATE_LANE_RULE) return 0 ;;
@@ -928,7 +933,12 @@ gate_gcc_id() {
 }
 plan_inputs() {
   gate_oracle_only=$(gate_oracle_only_hosts "${GATE_STEPS:-$root/test/gate/steps.edn}") || { echo "gate: the oracle tier's hosts (test/gate/plan.ae's expand-parts)" >&2; return 1; }
-  gate_plan_inputs_base "$@" && gate_host_ids "$1"
+  gate_plan_inputs_base "$@" && gate_host_ids "$1" || return 1
+  # an identity whose command failed is no identity: as "" in the keys it would hide every later change of that host while the
+  # command goes on failing (gate-asked-0102)
+  local e
+  e=$(grep -oE ':[a-z0-9-]+ ""' "$1/hosts.edn" | tr '\n' ' ')
+  [ -s "$1/hosts.edn" ] && [ -z "$e" ] || { echo "gate: hosts with no identity ($1/hosts.edn): ${e:-the file is empty}" >&2; return 1; }
 }
 # GTS216 (a): the :full chains run beside the serial run (test/gate/crops.ae's concurrent): none in the clean run (serial, §7),
 # with GATE_FULL_PARALLEL (every chain at once already) or GATE_CROPS_CONCURRENT=0
@@ -1098,7 +1108,9 @@ clean_pins() {
   # GTS211 (a): the gated new crops' pins verbs, each run in the checkout; recorded as :crops (absent while no new crop is gated)
   local crop what cmd cok crops_edn=
   esc() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
-  gate_crop_pins_list "${GATE_STEPS:-$root/test/gate/steps.edn}" > "$pt/pins-crops.tsv"
+  # (a list that could not be made is no list of none: gate-asked-0102)
+  gate_crop_pins_list "${GATE_STEPS:-$root/test/gate/steps.edn}" > "$pt/pins-crops.tsv" \
+    || { st=1; echo "pins: FAILED: the gated crops' pins: their list could not be made of ${GATE_STEPS:-$root/test/gate/steps.edn} (gate_crop_pins_list)"; }
   while IFS=$'\t' read -r crop what cmd; do
     # queue 764: GATE_ORACLE=1 with --oracle, else empty: a command runs its host toolchains' probes with it alone (C++'s)
     if (cd "$root" && GATE_ORACLE=${oracle:+1} bash -c "$cmd") > "${TMPDIR:?}/pins-crop.$crop.log" 2>&1; then cok=true; echo "pins: $crop: $what ($cmd)"
@@ -1149,7 +1161,7 @@ outside_pins() {
       local head tree
       head=$(jdk26u_head "$jdk") || head=none
       tree=$(git -C "$jdk" rev-parse -q --verify 'HEAD^{tree}' 2>"${TMPDIR:?}/outside-pins.err") || tree=none
-      dirty=$(git --no-optional-locks -C "$jdk" status --porcelain --untracked-files=no 2>&1 | head -5)
+      dirty=$(git --no-optional-locks -C "$jdk" status --porcelain --untracked-files=no 2>&1 | head -5) || dirty="git status failed: $dirty"
       if [ "$head" != "$JDK26U_COMMIT" ] || [ "$tree" != "$JDK26U_TREE" ]; then
         echo "outside: FAILED: jdk26u $jdk is at $head (tree $tree), the pin $JDK26U_COMMIT (tree $JDK26U_TREE, bin/lib/jdk26u.bash)"; st=1
       elif [ -z "$dirty" ]; then echo "outside: jdk26u $jdk at the pin (tree $(echo "$tree" | cut -c1-12)), no change to its tracked files"
@@ -1290,7 +1302,9 @@ clean_launch() {
   sha=$(git rev-parse HEAD) || return 1
   tag=${clean_tag:-${GATE_CLEAN_TAG:-$(git rev-parse --short=12 HEAD)}}
   case $tag in */*|"") echo "gate --clean: a tag names a file (test/gate/clean-TAG.edn): $tag" >&2; return 2 ;; esac
-  [ -z "$(git status --porcelain --untracked-files=no 2>"${TMPDIR:?}/gate-git.err")" ] \
+  st=$(git status --porcelain --untracked-files=no 2>"${TMPDIR:?}/gate-git.err") \
+    || { echo "gate --clean: refused: git status failed: $(tail -1 "${TMPDIR:?}/gate-git.err")" >&2; return 2; }
+  [ -z "$st" ] \
     || echo "gate --clean: warning: the checkout has uncommitted changes; the clean run tests the commit $sha alone"
   main=$(main_checkout)
   common=$(git rev-parse --path-format=absolute --git-common-dir)
@@ -1346,7 +1360,8 @@ clean_launch() {
   local lanes_env=()
   [ -n "$lanes" ] && lanes_env=(GATE_LANES=1 GATE_HEAVY_CMD=env GATE_MEM_BUDGET_GIB="$GATE_MEM_BUDGET_GIB"
                                 ${GATE_LANE_BIG_GIB:+GATE_LANE_BIG_GIB="$GATE_LANE_BIG_GIB"} ${GATE_LANE_POLL:+GATE_LANE_POLL="$GATE_LANE_POLL"}
-                                ${GATE_LANE_RULE:+GATE_LANE_RULE="$GATE_LANE_RULE"} ${GATE_LANE_MARGIN_GIB:+GATE_LANE_MARGIN_GIB="$GATE_LANE_MARGIN_GIB"})
+                                ${GATE_LANE_RULE:+GATE_LANE_RULE="$GATE_LANE_RULE"} ${GATE_LANE_MARGIN_GIB:+GATE_LANE_MARGIN_GIB="$GATE_LANE_MARGIN_GIB"}
+                                ${GATE_LANE_STRICT:+GATE_LANE_STRICT="$GATE_LANE_STRICT"})
   # the frozen jar: the main checkout's (pinned: the clone's pins step checks it), else the clone builds it
   frozen=${FROZEN_JAR:-$main/.tmp/oracle-frozen/arbace-for-java-26-v4.jar}
   [ -f "$frozen" ] || frozen=
@@ -1914,12 +1929,15 @@ if [ -n "$steps" ]; then
   steps_why=$(steps_tree_why)   # MUTANT:clean-tree
   [ -z "${steps_why:-}" ] || { echo "gate --steps: refused: $steps_why" >&2; exit 2; }
 fi
+# (gate-asked-0102: a git status that failed prints nothing and was taken for a clean tree)
+dirty=$(git status --porcelain --untracked-files=no 2>"${TMPDIR:?}/gate-git.err") \
+  || { echo "gate: refused: git status failed, so nobody knows whether the tree is the commit's: $(tail -1 "${TMPDIR:?}/gate-git.err")" >&2; exit 2; }
+[ -z "$dirty" ] && dirty=false || dirty=true
 rm -rf "${logs:?}"
 mkdir -p "$logs"
 start=$(date +%s)
 status=0
 commit=$(git rev-parse HEAD 2>"${TMPDIR:?}/gate-git.err" || echo unknown)
-dirty=false; [ -z "$(git status --porcelain --untracked-files=no 2>"${TMPDIR:?}/gate-git.err")" ] || dirty=true
 
 echo "== gate${steps:+ --steps ${steps// /,}}$( [ -n "$nightly" ] && echo ' --nightly' || { [ -n "$weekly" ] && echo ' --weekly'; } || { [ -n "$full" ] && [ -z "$steps" ] && echo ' --full'; })$( [ -n "$oracle" ] && echo " --oracle"): $(git log -1 --format='%h %s')"
 # GD4 (GDS17 (a)): the caches' cheap rules at every gate's start (test/gate/caches.edn: Go's build cache held to its size by

@@ -279,6 +279,17 @@ rule_free big-beside-small    48.7 16 "R:3 R:3"   "W:b:44 W:s:1"  "b "
 rule_free big-beside-small-st 48.7 16 "R:3 R:3"   "W:b:44 W:s:1"  ""  1
 rule_free big-fits-st         48.7 16 "R:3 R:3"   "W:b:40 W:s:1"  "b s "  1
 rule_free big-alone-st        10 16 ""            "W:b:40 W:s:1"  "b "  1
+# (the ordinary gate's too since 2026-12-31, the user: strict when nothing says otherwise, GATE_LANES free, 1 or unset; GATE_LANE_STRICT=0
+# alone turns it off, and bin/gate lets the caller's through)
+for gl in free 1 ""; do for sv in "" 0; do
+  want=; [ "$sv" = 0 ] && want=b
+  got1=$(env -u GATE_LANE_STRICT -u GATE_LANES ${gl:+GATE_LANES=$gl} ${sv:+GATE_LANE_STRICT=$sv} GATE_LANE_MODE=free GATE_LANE_MARGIN_GIB=0 GATE_LANE_MEMAVAIL_KIB=51066699 \
+         GATE_LANE_BIG_GIB=16 "$here/bin/gate-lane" --decide "$t/free-big-beside-small" | sed 's/^[0-9]*-//; s/\.[0-9]*$//' | tr -d '\n')
+  got2=$(unset GATE_LANE_STRICT GATE_LANES; export ${gl:+GATE_LANES=$gl} ${sv:+GATE_LANE_STRICT=$sv} X=; lanes decide-free 48.7 16 R:3 R:3 W:b:44 W:s:1 2>"$t/strict.err" | tr -d '\n')
+  if [ "$got1" = "$want" ] && [ "$got2" = "$want" ]; then ok "GATE_LANES=${gl:-unset} GATE_LANE_STRICT=${sv:-unset}: a 44 GiB step beside 6 declared, 48.7 free, $([ -n "$want" ] && echo admitted || echo refused)"
+  else no "GATE_LANES=${gl:-unset} GATE_LANE_STRICT=${sv:-unset}: bin/gate-lane [$got1], gate.lanes [$got2], want [$want]"; fi
+done; done
+if grep -q '|GATE_LANE_STRICT) return 0 ;;' "$here/bin/gate"; then ok "bin/gate keeps the caller's GATE_LANE_STRICT"; else no "bin/gate drops GATE_LANE_STRICT"; fi
 
 # 7b. the admission: a blocker of the whole free memory (13 GiB) first, then four big steps (6 GiB each, big from 5: 24
 # GiB, over the 13 free) and a small one (1 GiB) waiting; then b1 and b2 at once (12), s1 beside them (13), b3 and b4 in

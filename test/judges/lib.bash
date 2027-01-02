@@ -49,8 +49,15 @@ base_file() {
   else echo "$here/$1"; fi
 }
 # ae ARG...: stage 0 with the checkout's sources (the overlay's first)
-ae() { ARBACE_PATH=$apath "$exe" "$@"; }
+# A run that ends by neither 0 nor 1, no judge's answer (killed, a panic), is kept in $scratch/no-answer, and judges_end fails: until
+# gate-asked-0102 a judge killed on a planted case was "caught", its status not 0
+ae() {
+  local st=0; ARBACE_PATH=$apath "$exe" "$@" || st=$?
+  [ "$st" -le 1 ] || printf 'status %s: %s\n' "$st" "$(tr '\n\t' '  ' <<< "$*" | cut -c1-200)" >> "$scratch/no-answer"
+  return "$st"
+}
 judges_end() {
+  [ ! -s "$scratch/no-answer" ] || { sed 's/^/FAIL a run that is no answer: /' "$scratch/no-answer"; missed=$((missed + 1)); }
   echo "$(basename "$0" .bash)${JUDGES_BASE:+ at $JUDGES_BASE}: $missed missed"
   [ "$missed" = 0 ]
 }

@@ -1,6 +1,8 @@
 /* Our own writing (guard-sizes-0101): the bytes behind a pointer handed to a function that says always_inline and neither static nor inline. gcc 15.2 warns of it and lays it into its callers all the same, so it knows a
  * number and a running size there; the function by its symbol, from another file or through a pointer, knows nothing. A call before the definition, one through a second such function, and one out of the function's own file.
  * nobj-opts: -O2 -fstrict-flex-arrays=3
+ * nobj-opts-arm64: -O2 -fstrict-flex-arrays=3
+ * nobj-beside-arm64: gcc
  * nobj-regs: body
  * nobj-mutant: size-loud
  */

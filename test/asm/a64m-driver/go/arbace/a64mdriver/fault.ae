@@ -2,9 +2,11 @@
 
 
     ^{:line 4} [fmt "fmt"]
+    [strings "strings"]
 
     ^{:line 6} [a64i "arbace/a64i"]
-    ^{:line 7} [a64m "arbace/a64m"]])
+    ^{:line 7} [a64m "arbace/a64m"]
+    [board "arbace/a64m/board"]])
 
 
 
@@ -24,7 +26,7 @@
 
 
 
-^{:go/end 78} (go/func inject "inject puts a fault into the machine, one for each small kernel's question:\n\n\twritten   an abort's syndrome says the other direction (paging)\n\tflags     the state an exception saves has the other Z (traps)\n\tnamed     an access refused to a program names another register of its own (user)\n\tstep      a step's exception returns behind the next instruction (debug)\n\ttimers    the two timers' interrupts are taken for each other (timers)\n\tstale     an instruction once decoded stays, whatever is written there (code)\n\tcounted   an instruction whose access was refused takes the time of an executed one (cost)\n\taligned   a stack pointer's fault has the class of an address's (manual)\n" ^error [^{:tag (* a64m/Machine)} m ^string name]
+^{:go/end 78} (go/func inject "inject puts a fault into the machine, one for each small kernel's question:\n\n\twritten   an abort's syndrome says the other direction (paging)\n\tflags     the state an exception saves has the other Z (traps)\n\tnamed     an access refused to a program names another register of its own (user)\n\tstep      a step's exception returns behind the next instruction (debug)\n\ttimers    the two timers' interrupts are taken for each other (timers)\n\tstale     an instruction once decoded stays, whatever is written there (code)\n\tcounted   an instruction whose access was refused takes the time of an executed one (cost)\n\taligned   a stack pointer's fault has the class of an address's (manual)\n\tlost, stays, deaf, turned   the serial line's, as the board's Mislay says (echo, typed)\n\taside     a slot is told the offset in its page (slots)\n\tunsown    the device tree has no seed (tree)\n\tlane, column   a byte of the interrupts' priorities or targets is stored to its word's first, loaded from there (bytes)\n\tkept      a processor switched on again has its interrupt interface as it left it (reborn)\n\tunheard   that an interrupt is aimed elsewhere, its writer alone knows (reborn)\n" ^error [^{:tag (* a64m/Machine)} m ^string name]
   ^{:go/breaks [[3 77]]} (let [s (.-Sys (.-CPU m))
       ^{:line 29} class ^{:go/end 29} (fn ^uint64 [] (>> (.-ESR s) 26))
       ^{:line 30} sync ^{:go/end 36} (fn [^{:tag (func [])} f]
@@ -74,9 +76,52 @@
       (case ["alone"]
         (range [_ c (.-All m)]
           (set! (.-Peers (.-Sys c)) (lit (slice (* a64i/Sys)) (.-Sys c)))))
-      (case ["marked" "astray"]
+      (case ["marked" "astray" "lost" "stays" "deaf" "turned" "aside" "unsown" "lane" "column" "kept" "unheard"]
         (.Mislay m name))
       (default
-        (return (fmt/Errorf "--inject %s: written, flags, named, step, timers, stale, counted, aligned, alone, marked or astray" name))))
+        (return (fmt/Errorf "--inject %s: written, flags, named, step, timers, stale, counted, aligned, alone, marked, astray, lost, stays, deaf, turned, aside, unsown, lane, column, kept or unheard" name))))
 
     nil))
+
+
+(go/func readSlots "readSlots makes the devices of --slots, ADDR,SIZE,IRQ[:...], for the check: a word at 0 that says how many-th it is, one at 4 that keeps what is stored; a\nstore at 0x50 raises its interrupt, one at 0x64 takes it back, 0x60 says which it is; any other store is refused.\n" [^string text ^{:tag (func [^int irq ^bool level])} raise] :results [(slice board/Slot) error]
+  (let [^{:tag (slice board/Slot)} out (zero (slice board/Slot))]
+    (when (== text "")
+      (return nil nil))
+
+    (range [i p (strings/Split text ":")]
+      (let [^uint64 at (zero uint64)
+          ^uint64 size (zero uint64)
+          ^int irq (zero int)
+          ^uint32 kept (zero uint32)
+          ^uint32 up (zero uint32)]
+        (when [(values _ err) (fmt/Sscanf p "%v,%v,%d" (addr at) (addr size) (addr irq))] (!= err nil)
+          (return nil (fmt/Errorf "--slots %s: ADDR,SIZE,IRQ[:...]: %v" p err)))
+
+        (set! out (append out (lit board/Slot :Addr at :Size size :IRQ irq
+          :Load (fn ^uint32 [^uint64 off ^int size]
+              (switch off
+                (case [0]
+                  (return (conv uint32 (+ i 1))))
+                (case [4]
+                  (return kept))
+                (case [96]
+                  (return up)))
+
+              (return 0))
+          :Store (fn ^error [^uint64 off ^int size ^uint32 v]
+              (switch off
+                (case [4]
+                  (set! kept v))
+                (case [80 100]
+                  (set! up 0)
+                  (when (== off 80)
+                    (set! up 1))
+
+                  (raise irq (== off 80)))
+                (default
+                  (return (fmt/Errorf "a store at %#x" off))))
+
+              nil))))))
+
+    (return out nil)))

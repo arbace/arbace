@@ -6300,6 +6300,64 @@ operand is a literal (arbace/kernel/c2r.ae: a literal under a cast to a pointer 
 - **`bin/landing-check`** (`make landing-check`): the checks of the gate that a landing's change concerns and that need no new build and under two minutes each, chosen from the gate's own plan and run by `bin/gate --steps` (the user, 2026-12-31: at every
   landing; the big check stays). Today 38 of 100 steps are such. This landing is its first use.
 
+## 2027-01-01 05:11 UTC: C to Rust: the bits of a comparison; the sets' functions by c2r's Rust, without a rustc (sets-rust-0102)
+
+**Two silent wrong answers of c2r's knowledge of numbers** (arbace/kernel/c2r/sites.ae), both where an assertion's condition, or a call of an attribute `warning` function, hangs on a comparison, found by asking the seven sets' own tests as
+assertions and running what c2r prints:
+
+- `deg == -5`, deg a signed char or a short: the local's 8 or 16 bits stood against the constant's 32, no run came under it, and the call was left out without a word. gcc keeps it, and the program makes it.
+- a bit-field wider than int, `unsigned long n : 40`, beside an int: gcc compares in the field's own 40 bits (`n == -1` holds of 40 ones), c2r read 64. The same for the size of an object whose length hangs on such a comparison.
+
+The first cure (8aa77b48d4) cut the other side to the field's bits always, and `-0x8000000001 < n`, a long's comparison, was then wrong; edges found it, and nobody had joined it. The rule since, as gcc 15.2 has it at -O0 and -O2: beside an int the
+field's own bits, beside a long, an unsigned long or 128 bits the wider type's; of two fields the wider one's, of one width the unsigned one's; what is reckoned of a field in the common type of the operands; an assignment's value the field's own.
+Fixtures object-numbers-below.c and object-numbers-wide.c, planted faults `sites-range-bits`, `sites-own-bits`, `sites-own-wide`. Tables with gcc's numbers in test/core/native-obj/sets: narrow-table.c, wide-table.c (166 expressions).
+
+**The way** (`bin/core-kernel native-obj-sets --road rust [--ask KIND]`, by hand): test/core/native-obj/sets/rs2c.py turns the Rust that c2r prints back into C, statement by statement, gcc compiles it, and its answers stand beside gcc's of the C.
+Considered: the project's own Rust front end, which runs the text here too: some six seconds a function, 68 hours for the sets; and a package for a host that has rustc, which is still to be run for the fixtures and the two tables. What this way can't say: that rustc takes the text; and a slip of
+rs2c.py's could hide one of c2r's. No step of the gate runs it: that is the user's to decide.
+
+### Checked
+
+On the arm64 host, c2r's text for x86-64 turned to C; gcc 15.2 arm64 at -O0 and -O2 beside it. "Asked" are the functions that c2r prints; the rest stay in C because it can't decide the assertion, or says that it fails.
+
+- Plain, whole: edges 7,117 asked, where 6,829 of 6,869, shadow 6,052, known 532 of 549; 1,200 each, spread, of store, held and guarded: none wrong.
+- Each test as an assertion (`is`) and its contrary (`isnt`): edges whole, 1,020 and 959 of 4,614 asked; guarded whole for `is`, 1,142 of 5,405, and 379 of 1,800, spread, for `isnt`: none wrong.
+- `true`, `false`, `known`, `unknown`, `imm`: the shapes that failed once and small samples alone: no assertion let pass, no answer wrong.
+- arm64's text: 150 each of where, shadow and edges, and edges with `is` and `isnt`, 200 each: none wrong.
+- wide-table.c in six kinds of question for x86-64's text, in four for arm64's (its first 136 expressions): none wrong.
+- All 663 fixtures of c2r-objects, the two new ones among them, printed with the cure and by the old rule (the faults `sites-range-bits` and `sites-own-bits` together): only the two new ones differ. The planted faults of both are found.
+- **Not run:** a rustc on any of the new texts; anything of x86-64; a kernel unit with the cure; the sets whole with an assertion but for edges and guarded; the namespace's compile check; the gate.
+- **Vendored code:** none.
+
+## 2027-01-01 08:39 UTC: repr/c knows the type names gcc itself has on aarch64 (neon-names-0102)
+
+Nine units of the arm64 kernel's print-back were refused at gcc's own header arm_private_fp8.h, `typedef __mfp8 mfloat8_t;`: a type no line declares. arbace.c.target has a fact for it, `:type-names`, 72 names for aarch64 and none
+for the others; arbace.repr.c.parse declares them in the file's scope before the first token; `bin/repr-c reprint` takes `--target=`, without which a text is x86-64's as before.
+
+- **The list** is gcc 15.2.0's answer, the pinned aarch64-alpine-linux-musl one, not read from its sources: the 79,850 words in its cc1 and some 6,000 made by the shape of such names, each asked as `typedef NAME x;` and as a variable of a
+  block (which tells a typedef name from a keyword). 77 are types; five of them the reader had (`__bf16`, `__fp16`, `__int128_t`, `__uint128_t`, `__builtin_va_list`). No option asked changes the list.
+- **Considered:** keywords, as `__bf16` is one: wrong, gcc lets a block hide each. Lines in the reader's own `<builtin>` text: every machine's, and its lines are counted in the tree dumps. The names that `#pragma GCC aarch64 "arm_sve.h"` makes (56) and
+  arm_acle.h's `__arm_data512_t`: left out, no unit asks.
+- **The checker is as it was:** it has no type for one, so ci, c2r and native-obj refuse a unit by the name (doc/core/LIMITS.md's row stands).
+- **Found beside it, not changed:** `typedef int T, U; enum { T = 4, U };` in a block is refused by the reader on every machine (`unexpected identifier`): an enumerator after the first that hides a typedef name. gcc takes it.
+
+## 2027-01-01 08:45 UTC: which step of the gate goes on after a failure and says "ok" (gate-asked-0102)
+
+Asked for by main. Behind `||`, `&&`, `!`, in a condition and in `$(...)` within a line bash runs a function without `set -e`. A finder by text over bin/, bin/lib/ and the steps, then reading in the order of what a false "ok" costs, then trials with Arbace's
+executable dead, silent, or killed at one call. Cured, each in its own commit, with the failure planted where the commit says "shown":
+
+- the fma checks without objdump (d2afb76284, to be taken with 88f446c89d: its test alone made the planner refuse every plan); go-smoke's TLS without its server (3466f867ed); java-held without held.txt (5a487edc2a); pyi's wheels without their list (194f5dbc73);
+- bin/landing-check leaving out a step whose inputs can't be read (3d114cb093); bin/gate's plan with a host of an empty identity (ad30325e0c); gateaudit's cut list, which the runner didn't ask about (4418deddba);
+- bare `wait`s asked for a status (0368706d46, 808b08d839); the sixteen judges' scripts (test/judges), where a judge killed on a planted case was "caught" (df5b55cd17).
+
+The runner's line of a passed step now counts what its log says in lines that begin exactly `not judged: ` (6b98ef1306); the steps' own words and their list are records-asked-0102's.
+
+**c2r-sets**, a step of the oracle tier (the user's word of 2027-01-01, relayed by main): the sets' functions by c2r's Rust (sets-rust-0102, merged here), planned by c2r's inputs. Untried as a step. It and core-native-obj-sets take CPython
+from its pin (tools/pydump), no longer the host's python3, and refuse by name without it. Considered: a package of its own for the host's python3; the pin was there already.
+
+Not run: the gate, the clean run, the oracle tier; go-build with the changed bin/arbace-go. Left, by reading: a key's `sha256sum` that fails inside its group, a `git status` that fails reading as a clean tree, two dead runs that compare as equal
+in core-kernel's native rows. **Vendored code:** none.
+
 ## 2027-01-01 08:52 UTC: The comparison of the two kernels, run again without a rule that could hide a difference
 
 Corrects the numbers of the entry on the kernel demo's comparison (above, "What else the comparison says").
@@ -6321,3 +6379,277 @@ README.md had grown to 2,654 words: everything a newcomer may ask, on one page. 
 - **Nothing is dropped.** What stood in the long page is in three: [LANGUAGES.md](LANGUAGES.md), the eighteen languages with the numbers of their checks; [TRY.md](TRY.md), what the build needs and the examples; [MADE.md](MADE.md), what is there and what is not,
   the C compiler and the kernel, the parts, the words. A script moved the sections and compared every line of the old page with the new ones; a sentence or two that pointed "below" or "above" was adapted.
 - **Considered and left:** shortening the long page in place. Then each reader still passes the needs of the others: somebody who wants to know what it is, somebody who builds it, somebody who looks for a language.
+
+## 2027-01-01 09:00 UTC: the names a pragma of gcc's makes, and the nine units printed back (corrects the entry before)
+
+The entry before says the names that a pragma makes are left out since no unit asks. Wrong: arm_neon.h's structures of two to four vectors (`float16x4x2_t`) are such, made by `#pragma GCC aarch64 "arm_neon.h"`; the first list of words
+asked of gcc had no shape for them, and the first kernel unit stopped there. They are read now: 96 from that pragma, 56 from arm_sve.h's, one from arm_acle.h's (`:pragma-type-names`), asked of gcc 15.2.0 in the same way. arbace.repr.c.pp hands
+the parser the pragma's header, arbace.repr.c.parse declares the names in the file's scope from there on.
+
+- **The nine units** (crc64-neon, aegis128-neon-inner, raid6's neon1, neon2, neon4, neon8 and recov_neon_inner, xor-neon, xor-eor3): each read, printed back byte for byte, its print read again to the same forms and compiled by the pinned
+  gcc to the same object, byte for byte. A tenth without vectors (arch/arm64/kernel/acpi) as before, read for aarch64 now.
+- **Whoever prints back a kernel for arm64** passes `--target=aarch64-linux-gnu` with each unit's options; without it the units are x86-64's and the nine are refused as before.
+
+## 2027-01-01 09:20 UTC: a declaration that takes a typedef's name for itself (hidden-names-0102, on neon-names-0102)
+
+The reader refused `typedef int T, U; ... enum { T = 4, U };` in a block: an enumerator behind a comma was looked at as a type before it was read. Cured in arbace.repr.c.parse, and every other place where a declaration ends near a token
+already looked at was asked of gcc 15.2.0 and of our checker with assertions: 71 small texts over enumerators, declarators, attributes, parameters, old-style definitions, loops, members, labels, casts and blocks. Four more were wrong, on every machine:
+
+- **A declarator's own attributes:** `int T __attribute__ ((aligned (sizeof (T))))` took the inner T for the variable; gcc takes the type, and declares T behind its attributes.
+- **A nameless function type's parameters:** in `(int (*) (int T)) 0` and `int f (int (int T))` the name T stayed hidden for the rest of the block, at file scope for the rest of the file.
+- **`__auto_type T = 1;` and `__label__ T;`** were refused.
+
+None gave a wrong answer without a word: the reader refused the text, or the checker did by `unexpected type name`. The rest was right and stands in the fixtures, a line each. test/c/neon-names/hides.c and again.c hold the rules by assertions
+that gcc and our checker judge alike, for both machines, with five planted faults (`arbace.repr.c.parse/*fault*`), each caught by its own words; the other controls of test/c/neon-names.ae ask for their own words now too, where any failure passed for
+a caught one. uses.c: two functions written anew (one followed a function of arm_neon.h, one was a header's one line in clang), and `peak` gives the largest lane. Left as it was: old-style `int f (b, T) int b; int T;`, T a type, which gcc refuses and the reader takes.
+
+## 2027-01-01 10:04 UTC: the four left to weigh, and a FAIL line for a verdict (gate-asked-0102)
+
+main's answers to the entry above, each with its failure planted in a light test:
+
+- **A `find` or `sha256sum` that fails inside a key** is no key: status 1, the tool's own message naming the file, and whose key it was. gate_key, gate_rest_key, reader_key, first_key and program_key (bin/arbace-go), the runtime's, the compiled namespaces' and
+  javac's tool's (bin/lib/version.bash, javac-key.bash), diffcheck's and clojure-tests' two; their callers stop on it. So does the planner's hosts.edn, for the two rest keys,
+  stage 0's identity, the frozen jar's pin and Go's VERSION, which were asked inside a printf. The values where nothing fails are the same: 21 keys by the old and the new functions on one
+  tree, equal. Four tests' toy checkouts lacked directories that a key hashes, and have them now.
+- **A failed `git status`** prints nothing and read as a clean tree: bin/gate, `--clean` and bin/night refuse. The list of the crops' pins that can't be made fails `--pins`.
+- **Two runs of core-kernel that die alike** are equal no more: a run that did not end by itself (its time limit, a signal, never started, flatrun's internal error or Go's) is equal to no other. In `flat` and `native` two equal rows also need a status the
+  program is to end with: gcc's recorded one, its own first line's, or ci's own recorded one where that differs; each of the 2,664 programs that ci's record passes or fails has one. Considered: asking only that the status be below 128; a few programs end
+  by a signal as they should.
+- **core-native-obj-judge** keeps the host's python3 (main's word); its step says so.
+- **summary_held** took a line that says FAIL for the verdict of a step that ended 0; a line of its :summary that isn't one is asked now. test/gate/epoch is not moved, though the rule there speaks for it: that is main's to decide, by whether a
+  recorded pass was held by FAIL lines alone.
+
+Not run: the gate, core-kernel's flat and native over the corpora, go-build with the changed bin/arbace-go. Left, by reading: arbace_switched's own lists under a switch, bin/seed's comparison of the compiled namespaces' key (a change of bin/seed runs every
+step again), and seven more `git status` whose failure reads as clean, in the crops' own scripts. **Vendored code:** none.
+
+## 2027-01-01 10:05 UTC: a typedef's name that is no type: the rest of the family (closed-names-0102, on hidden-names-0102)
+
+The entry before says of its 71 texts "the rest was right": of those texts, yes; of the language, no. The reader of the fixtures put some 230 more small texts to gcc 15.2.0 and to ours and found seven kinds that gcc takes and ours refused, all
+older than that cure. Cured in arbace.repr.c.parse (SPEC §5.2), each refused before with a word, none a wrong answer:
+
+- **A function that gives back a function's address,** `int (*f (int a)) (int T) { ... }`: the returned function's parameter names went into the body; a body has those of the list nearest its function's name alone (the cure drafted by the reader, made shorter).
+- **`__auto_type` beside a qualifier, a storage class or an attribute:** the name began before its value; behind it now, as the plain one's.
+- **An asm operand's name, a label of `asm goto`, GNU's old designator `{ T: 1 }`:** in no scope of types, and refused when a typedef had the name.
+- **An old-style parameter that declares an enumeration:** its names stayed for the rest of the file; the declarations have a scope of their own now, the function's.
+- **A parameter's own attributes** saw the parameter; gcc declares it behind them.
+- **`[[gnu::aligned (sizeof (long *))]]`:** the star before the parenthesis made the arguments balanced tokens, so the alignment was "not an integer constant".
+
+**And the other way round, a type forgotten in a parameter list,** which the entry before left as it was: `int f (crew_t, T);` was read as an old-style list, and `int f (T, crew_t);` as a parameter `crew_t` of type int, so nobody was told and the calls went
+unchecked or converted to int. gcc refuses both in every standard, under -fpermissive too; ours does now, and `int f (T, );`. Not changed: `int f (crew_t);`, which gcc's -fpermissive takes and the permissive route (arbace.c.run's check-read) with it.
+
+Fixtures: test/c/neon-names/apart.c and bracketed.c (gnu23), for both machines, and four lists that must be refused; nine planted faults, each caught by its own words. Seen and left: a nested function with an old-style list of parameters isn't read; an
+`asm goto` whose output operand and label have one name is refused by the checker, where gcc takes it; `[[gnu::unheard_of (int)]]`, a bare type's word, is refused.
+
+## 2027-01-01 11:30 UTC: the tree check after closed-names-0102, and the check itself (on closed-names-0102)
+
+The C steps were run on the VM at that commit, one by one, the parser changed for one of them:
+
+- **The tree check failed on every file,** and not by this work: 58e54011be (31 December 2026) gave the port's prelude `char *__builtin___strncpy_chk`, as gcc has it, and cc's text, which the check gives the same differences (tools/ccdump/tree.go's builtinEdits), kept its `void *`. One
+  row more there. Found because this host builds tools/ccdump since today (cc's six modules at crefactor/go.sum's sums).
+- **Two files of tcc-pp moved by this work** (02.c, 03.c, a number and a string where a parameter should stand): the new refusal of a parameter with no specifier spoke before the parser's own. It speaks now behind the parameter, and only where nothing else was wrong with it.
+- **Some 180 of the 7,646 mutants** would have moved by that refusal, counted on the first 1,266 (30, the trees equal, the error ours alone): cc takes a parameter whose type a mutation took away. The two refusals of a forgotten type are silent in the tree check
+  (`arbace.repr.c.parse/*as-cc*`), which compares the trees and every other error; test/c/neon-names.ae judges them. A known class of 180 rows would have hidden whatever else such a file differs by.
+
+Seen and left, besides the entry before: `int f (T a, __attribute__ ((unused)) b);` and `[[gnu::unused]] b` make `b` an int. gcc calls it an implicit int, as `register b`: taken at gnu89 and under -fpermissive, refused from C99 on else. So it goes by the checker's rule for
+those, which the permissive route takes, and isn't one of the lists that are refused everywhere. And a star in a function type's own list inside a C23 attribute's arguments (`[[gnu::aligned (sizeof (int (*) (T *)))]]`) is refused still; `__attribute__` takes it.
+
+## 2027-01-01 12:14 UTC: The join of the next build (next-build-0103): its branches, and what the merges settled
+
+Branches made side by side on 2a47bd6bcd, joined in one branch for the next build, each by a merge of its own (`--no-ff`). What each one does and what was tried is in its commits; here is the order, and where two of them met.
+
+| branch | its head | merge | what it is | conflict |
+|---|---|---|---|---|
+| gate-asked-0102, with sets-rust-0102 in it | 149f70ea29, then eeffbd509f | 85471f036d, 18f8e7827d | steps of the gate that went on after a failure; the sets' functions by c2r's Rust, a step of the oracle tier (entries above) | this journal: all entries stay, by time; test/gate/steps.edn's `:shared`: silent-catches and c2r-sets both |
+| records-asked-0102 | 3bea22e2ad | 4bfcff4e1e | checks that passed though nothing was read, run or compared; a line `not judged: ITEM: REASON`, held to a list | none |
+| sizes-order-0102 | 33ee1434ce | 3f916e7913 | C to Rust and the native back end say nothing of a size whose reading may have changed since gcc read it | none |
+| silent-catches-0102 | 78281192ec | dfc7524384 | a refusal is turned into a value by its name alone, a fault of ours goes up; the gate's step silent-catches with its list of known catches | none |
+| always-inline-0102 | 74dbaecd7b | f062dced9f | a function that C calls always_inline is laid into its callers, or named with the reason | arbace/kernel/native/obj.ae: its new structure, the catch in it by silent-catches' `refused-or` |
+| one-walk-0102 | cda7aa21e7 | afcfde384c | `--walk-always` through the kernel's builder | a line of arbace/asm/kbuild.ae: both options |
+| peep-long-0102 | a08edad8bd | 3474a53ba3 | methods looked up by name written with their types | none |
+| constant-range-0102 | b13bc29672 | 8bd44b696d | a question of `__builtin_constant_p` that a number's range decides | sites.ae's list of planted faults: both sides' names |
+| one-size-0103 | 85764b5b5d | ce44842568 | a size that the analysis knows is a constant, in a local too; always-inline-0102's cure (below) | none |
+| docs-late-0103 | b5ec0de61b | 39380dccc0 | the first names asked of a Go package read their own lines of the digest | none |
+| index-in-object-0102 | 3a2912af2b | 8789455d70 | an index past a member array follows the layout as far as the structure (ruled by the user, 2027-01-01, relayed by main) | none here; its author had joined 8bd44b696d, where two keys of sites-opts both stay |
+| silent-judges-0102 | 6bb0628ab4 | 3b45671560 | ten places of judges and checks where a fault of ours was taken for a verdict, each with its case | none; its author had joined 8bd44b696d |
+| one-cures-0102 | a0dbc57abb | 56e02e1407 | the walk through a function is asked too where a condition reads a local given constants alone | none |
+| neon-names-0102, with hidden-names-0102 and closed-names-0102 in it | f16701fb8e | 8c018753d0 | the type names that gcc's compiler itself has on aarch64; a declaration that takes a typedef's name for itself (entries above); the full tier's step c-neon-names | this journal: all entries stay, by time |
+| board-cpus-0102 | bfbd795565 | 96d87617c5 | a64m's board: a processor switched on again has its interrupt interface as a reset leaves it | none |
+
+- **What only the join showed.** always-inline-0102 as first merged ended a whole unit with a null pointer where a function is refused before it has any code: 16 of 25 refused fixtures, and 4 of silent-cases' 45, for silent-catches' rule lets no such fault pass for a refusal.
+  Cured by its author (e3afbfaf07, fixture refused-alone.c). test/asm/rv64i-fp/check.bash piped into a quiet `grep`, which quiet-grep refuses: cured in a224c81fe7. a64-keepsakes' planted fault `asks-zero` was hidden since 6bfa4c360f, where a call that no run
+  comes to is no longer refused; its mutant takes both away now (f2bb1f8fa1). `refused-alone`, `sizes-const` and `refused-sizes-const` pass on arm64 and are in that judge's list (test/core/native-obj/a64/ids), as is one-cures-0102's `steamer`.
+  core-native-build and core-prov-sample read test/gate/not-judged.txt through native-exe since records-asked-0102 and didn't declare it: core-inputs, a step of the full tier, told it (8a3dfe13b3).
+- **Two checks that no step ran.** `bin/core-kernel silent-cases` is a step of the full tier, in a commit of its own (d8cd5f0ef3) that `git revert` takes out: whether it stays, and in which tier, is the user's to say. It fails too when it has judged another
+  number of cases than it lists (c4cc9062af). `bin/core-kernel java-emit mutants` is in core-java-emit's command, held to its 217 mutants (6171b8eeb9): without that, a run that made none passed. Each was seen failing on planted faults, silent-cases on the
+  null pointer of always-inline-0102 above.
+- **test/gate/loads.edn is not its tool's output.** A script put arbace/c/refusal.ae beside arbace/c/check.ae in the steps' lists, for this host has no logs of an audited run; no list lacks a file that a listed file requires and that wasn't lacking at 2a47bd6bcd.
+  main writes it again after its audited run (`bin/gate --loads-update`).
+- **The epoch stays** (main, 1 January 2027): over main's store no recorded pass was held by FAIL lines alone (doc/GATE-DIET-SURVEY.md, GDS11 (a)).
+- **Known and left:** on arm64 the fixtures `sizes` and `sizes-part` of native-obj-judge fail as they did at 2a47bd6bcd, their objects the same byte for byte.
+- **Checked** on arm64, beside what each branch had run: the 42 fixtures of refusals by name as at 2a47bd6bcd; c2r-objects-a64 whole at 8789455d70 (142 fixtures, 1,443 answers); object-past-the-row's six mutants; the fixtures named above, `sizes-given`, `sizes-told`, `strands`, `known` and the walk's
+  seven by native-obj-judge on arm64, with their planted faults; 194 names of five Go packages with their words before and after docs-late-0103; neon-names with gcc; a64m-check; and the light steps of the essential and the full tier that read the gate's tables.
+- **Not run on the joined tree:** the gate; anything that runs x86-64's code; the judge of c2r's objects with gcc and rustc; C's corpora after neon-names-0102.
+- **Vendored code:** none.
+
+## 2027-01-02 09:34 UTC: Faster code for ordinary C programs on x86-64, silent faults of C cured, shared libraries, and arm64's unwinding and devices (landing-0102, landed together with next-build-0103)
+
+What was finished from the morning of 31 December to the evening of 1 January, as one commit on 1148d7337b: 684 files. This entry tells the first half, landing-0102; the entry before it, of 12:14 UTC, the second, next-build-0103, which was joined on top while the first half's gate ran.
+The two were to be two commits. They became one so that the long steps of the gate run once: both move the executables' key, to 97dd1e9f8516a5217e89 by the first half alone and to 0a3b8ea1b57fabf2c8e5 with the second. The joined history is the branch landing-0103 on the working remote.
+
+### Programs by our own back end
+
+- **The ordinary code of a C program on x86-64** (`native-obj --hosted`, the road of `bin/core-kernel native-build`) takes one to three times gcc 15.2's time at -O2 in the programs measured, with `--place-small`, where it took up to 18 times. Medians of two runs on a busy host, least to most, before and now:
+  P-384 in OpenSSL's C 11 to 17, now 2.1 to 2.7; blake2b 14 to 18, now 1.8 to 2.2; sha256 4.0 to 4.8, now 1.3 to 1.6; zlib's inflate 1.9 to 2.3, now 1.0 to 1.2. A sort's comparison loop is hardly better, 1.4 to 1.5 and now 1.3 to 1.4.
+  - **Why it was slow:** values went from each operation to the next through the frame in memory; an array of the function's own was reached by an address reckoned each time; an __int128 lay in memory as words with a count.
+  - **What does it:** values of the frame in free registers, 32-bit arithmetic in 32 bits, rotates as one instruction, small loops written out, constant tables read while compiling. Each rule stands in doc/core/KERNEL-NATIVE-SURVEY.md §23 with the condition it rests on, the fault planted in it and the whole table.
+  - **The numbers above have `--place-small`**, which stays off by default: small static functions laid into their callers, for about 7 to 20 % more text. A program that lives on such functions needs it: a mixing round of our own takes 1.3 to 1.5 times gcc's time with it and 5.3 to 5.9 without.
+    The other rules are on by default (the user, 2027-01-01).
+  - **A kernel's objects are made without these rules,** and so are arm64's programs, whose hot loops still take 5 to 20 times gcc's time (LIMITS.md).
+- **Shared libraries, and programs that a loader puts together with them,** on x86-64: `native-link --shared` and `--loader`, thread-local objects of a library, versions of names, the part that is closed after the loader (-z relro), `-frounding-math`. Names are bound at the start alone, and -z relro is always asked (the user, 2026-12-31).
+  By hand once: musl 1.2.6's libc.so, zlib's, apk's and OpenSSL 3.5.10's two libraries, each in the original's place under Alpine's own programs, with the same output. The two of OpenSSL are byte for byte what ld 2.45.1 makes of the same objects. musl's code is 3.5 times gcc's in size.
+- **arm64:** the table by which a debugger or an exception finds its way out of a function (.eh_frame); -mstrict-align for what is copied or cleared whole; `-finline-stringops=memset`. An arm64 kernel's vDSO and the code that runs before its memory management is on ask for these.
+- `objcopy -g` takes the debugging sections out of a kernel's module. Over 25 modules of Linux 7.3.11, by hand, the same bytes as GNU strip 2.45.1.
+
+### C: wrong without a word, and cured
+
+Each has a fixture beside gcc 15.2 and a planted fault. Those of this list were in main until this commit, and so in the released program `build-aa89b045`; how far back was traced only where a date stands.
+
+1. **What a builtin is given wasn't brought to its parameter's type:** `__builtin_clzll (2.9)` was 64 for gcc's 62, `__builtin_expect (0.5, 0) ? 1 : 2` was 1 for 2, `__builtin_isinff (1e300)` 0 for 1. One table has the types of 1,122 builtins now.
+2. **A unit that defines `abs`, `fabs` or their like** by the builtin of that name called itself without an end.
+3. **The type of a builtin that the checker doesn't know** was an int: `sizeof (__builtin_erf (x))` was 4. What the table has is right now, and another name is refused.
+4. **`sizeof __extension__ (char) + 1`** was 2 for gcc's 1, for the word was an empty macro. In this repository since its first commit, 2026-12-14.
+5. **The byte of a fill:** `__builtin_memset (a, -3.0, 8)` filled with 0 on arm64, and 70000.0L with 0 on x86-64, for gcc's 253 and 112. Told as known in the entry of 2026-12-31 17:57.
+6. **Code that no way comes to was kept in every function with a loop,** so a program could be refused at the link. Since 2026-12-31; its own section is below. This one was loud.
+
+### C to Rust
+
+- **Silent, and cured:** the length of a string literal with a byte past 127, in a folded strlen, strncmp or memcmp (`"\xc2\xb5s"` had 5 for 3; in main since 89746a7559, 2026-12-30); a number below zero beside a narrower local, and a bit-field wider than an int
+  beside a wider type, which could leave out an assertion that gcc keeps; the padding of a structure of two scalars given by value, which held what a register or the frame held; what an asm statement's operand names, looked up by its name and not by its declaration;
+  a run-time size larger than gcc's behind a pointer that an inline function had moved on; a static's initializer that its type can't hold; a local buffer that stood aslant for the type it is read by.
+- **Read or known now:** floating constants of 2^63 and more, a structure read out of a string literal by an arrow, sizes behind `f (x)->tag` without a local between. Large units take less time: a function's ways are walked once for two questions.
+- **The published kernel** was printed before these cures and isn't printed again with this commit. A search for silent wrong values on x86-64, by written and enumerated functions beside gcc, found none that one of its 2,229 files can have.
+  Printed again for a trial, the three files that the entry of 2026-12-31 17:57 names have what they lacked: cgroup-v1 and fib_semantics their run-time checks, processor_driver one debug record fewer. By a search of the texts, seven files have a local buffer that gets the alignment of the type it is cast to.
+
+### The rest
+
+- **The arm64 machine** (go/arbace/a64m): its devices are a package that knows no processor, so that another monitor can put its own on them. The serial line receives; there are places for virtio devices, and a seed for the guest's random source.
+- **Clojure:** a variadic function that c2j wrote, defined as Java forms, can be called at the REPL. Every call of its rest arguments was an ArityException.
+- **The gate** (the user, 2026-12-31, for each of these):
+  - `c2j-recur` is an essential step: a function's own recur keeps its loop through c2j.
+  - `core-native-obj-sets` is a step of the oracle tier: 40,803 small C functions by a generator of ours, which ask what the compiler knows of a value, beside gcc at two levels. It is what hunts the compiler's silent faults. `core-native-obj-sample`, 280 of them against recorded answers without a host's compiler, is
+    essential, run when the C compiler changed.
+  - `core-unit-stores-obj`, the control of the store of compiled kernel objects, is a full step.
+  - A step that wrote at most 1 GiB starts at 8 GiB of free disk instead of 25, and a big step leaves the running small ones their memory.
+- **Test texts written afresh,** because they followed somebody else's source too closely: fixtures of C to Rust, of native objects, of arm64, and six programs of test/asm/x86m-pair. Two fixtures of native objects held musl's setjmp and longjmp; they have a way back of our own now, and LICENSE.md no longer names them.
+- **Nothing was vendored.**
+- A pin written on the first line of a fixture's comment was read by nobody, in nine fixtures of C to Rust. It is read now.
+
+### Tried, and the alternatives
+
+- **The faster code.** An earlier reading blamed the calls of small functions, blake2b's rotate above all; written out in the program's own registers it changed the time by nothing as long as values went through memory. The groups of rules work on each other, so each was also measured by leaving it out. Giving the same rules to a kernel's objects was considered and left:
+  every object of a kernel would change, and its stack may stand on 8.
+- **The size behind `f (x)->tag`.** The first cure kept the pointer also where the question is asked of the call itself. Nothing is made there, so nothing was kept, and the size was 0. Never in main. The judge now holds every printed text to it: a pointer kept is written before it is read.
+- **Thread-locals of a library.** The linker closed a protected one against the program's own, as the options read. ld goes by the name, and ours does now.
+- **Which functions the gate asks:** all 40,803 in the essential gate would take about 80 minutes on one core and need gcc; hence the sample there and the whole in the oracle tier.
+
+### C's compiler kept the dead code of every function with a loop
+
+gcc 15.2 drops at -O0 what no way comes to, and with it the names that only such code uses; Arbace's C does the same (doc/c/SPEC.md §7.8, "Dead code and the link"). Since c9ab96a97b (2026-12-31 11:19 UTC; on main with 0d878a84ba, 23:30) it didn't in a function with a loop: `while (0) und (1);` asked the linker for `und`.
+
+- **Cause.** The walk over a function's ways (arbace/c/build.ae, dead-run) asks at each loop whether a planted fault is set, and object-fault? reads that from `*object*`, which is nil where no object is made, as in C's own compile.
+  It threw, and dead-forms takes any exception for "nothing is known", so all of that function's dead code counted.
+- **Effect.** A program whose dead code alone names something that nobody defines was refused at the link ("link-unresolved"). No wrong answer of a program that links was seen. Objects of the native back end, and with them the kernel's, have `*object*` and
+  were not touched.
+- **Found** while this build was joined, by test/c/judge_test.ae (13 rows: nine of dead-code-link, four of link-884-run), a step of the full gate alone (c-judge-test); main's last essential gate had passed with the fault.
+- **Cured** (7cfa992e9f): no planted fault is set where no object is made.
+- **What tells it now:** test/c/run/loop-unreached.c, on the essential gate's list as well (test/c/essential-check.txt). The gate takes a fifth of that list's ci-run programs at a time, so one essential gate in five asks it; the full gate always.
+  The compiler before the cure refuses its link for both names; gcc 15.2 (x86-64) builds and runs it with status 0 at -O0 and -O2.
+- **The released program `build-aa89b045` has the fault:** asked on the nine programs of dead-code-link, it keeps the dead code of each.
+- **Left as it is:** dead-forms still takes an exception for "nothing is known", without a word. That hid this one.
+
+### The gate's two red steps, and their cures
+
+An essential gate began at 08:52 UTC over the first half before its last commits, with the executables built in 8,844 s. Of its 111 steps 40, of languages whose own files didn't change, were left to the night's gate by its plan. Two were red by 09:50 UTC, neither for a wrong answer:
+
+- **core-native-template-meaning.** All 870 points of x86-64 were judged and none was wrong, as were arm64's 821. But eleven templates stood in no list of what the check's cases don't reach: an integer of two limbs times another or shifted by a constant (ten), and a long double's last two bytes (one). Only a program's object has them.
+  test/core/templates/amd64.edn names them, with the fixtures that judge them beside gcc, hosted-limbs.c and hosted-bits.c.
+- **c-check-essential.** compcert/fft.c came to its bound of 10 s, on a host that was building a kernel beside it. Alone it takes 7.3 s, and 6.5 and 6.9 s with the executable before. Its bound is 30 s now, as its siblings fftsp.c and fftw.c have. c-aot-essential, c-c23 and c-c2j stand behind this step in its chain and didn't run in that pass.
+
+That pass was stopped at 12:53 UTC, before java-compiled, suite-aot-essential and j2g-edge had run, when the second half was ready.
+
+**The pass over both halves**, essential tier, 2 January, 04:50 to 09:32 UTC, beside the building of a kernel, in parts of which each keeps its passes: first 53 small steps, then the steps a cure touched again, goi-check, goi-aot-essential and j2g-edge, and last the whole gate, which ran diffcheck, java-compiled and
+suite-aot-essential and found every other step passed. 12 subsets of crops whose own files didn't change are the night's. The program is 973,275,296 bytes, SHA-256 3895645ecb204c811ea2293e3d9d7cfd60a5b34fd4d6181fe42bf43c575c3f19.
+
+One step was red, and rightly: **asm-amd64-essential**, one row of the limits. In RISC-V's assembler `.if b-a == 2` ended with "expression" instead of a value: since b382dc7382 (silent-catches-0102) the early fold lets every refusal through that isn't an error of the source, also the one that means "no relocation can say this
+operator", which the layout answers later. That refusal is an answer again there (`emit-fold` in arbace/asm/riscv64/obj.ae). The executables hold no assembler of RISC-V, so their key stayed; the 24 steps that read the file ran again and passed.
+
+### A constant through a cast to a type said by typeof (one-typeof-0102, ef8d61193d and 16ebaa19ad)
+
+net/core/filter.c of Linux 7.3.11 was refused by our compiler: "a call of __compiletime_assert_991 is reached". Its local `meta_max` is given a constant through a cast whose type is said by `typeof`, and the walk that keeps such locals didn't know the forms of such a type, so every name in them counted
+as written. They write nothing by themselves now (arbace/c/build.ae's `flow-readers`); what an expression within the type does write still counts, as in `typeof (char[n++])`, whose size gcc evaluates. Fixtures `typeof-const` and `refused-typeof-const`, and the planted fault `flow-typeof`. Joined after
+both halves, before the executables were built.
+
+### A switch whose index the compiler knows (switch-known-0103, 98f42cd55f)
+
+- **Wrong without a word since 2026-12-20, in the published state too:** where the compiler knows a `switch`'s index, a constant or a value worked out in an inlined function, it compared it with the labels before both had the index's promoted type. `switch (~0u) { case -1: x += 7; break; default: x += 9; }` took the default;
+  gcc 15.2 and clang take the case. Seven such shapes were run, and `switch ((signed char)(x & 0x80))` with the cases 0 and 128, which lost its default. A switch on a variable was right, and so were the interpreter and C to Rust, which don't ask this walk: no Rust that is published can be touched by it. Only objects of our own back end had it.
+- **Loud, since the cure of the dead code below:** an index whose reckoning passes an unsigned number of 2^63 or more, as in `switch ((5ul - 63ul) & 3)`, ended the compiler with "Value out of range for long".
+- Index and labels are taken to the promoted type now wherever the index is known (`case-value` in arbace/c/build.ae); conversions between a mask and the switch are looked through only where each type holds the mask. Fixture `turnstile`, planted faults `case-bare` and `cased-through`; on arm64 the whole list, on x86-64 `turnstile`,
+  `covered` and `ways`.
+
+### Other values the compiler knows (known-consts-0104, cb4b45148a)
+
+Searched after the switch: every place of the native back end that works with a known value, read, and 95 functions of such kinds run beside gcc 15.2 and, for C to Rust, rustc. Three were wrong without a word, all in arbace/kernel/native/asmrun.ae, hence in native objects only (C to Rust right, run; the interpreter and the programs by reading):
+
+- a sum of several parts was worked out at the whole sum's type: with the known `unsigned a = -1, b = 1` and a long c, `a + b + c` didn't wrap before c joined. Each step has its own two operands' type now.
+- two literals in `__builtin_strcmp` were compared by halves of UTF-16, so that a character past U+FFFF came before one from U+E000 on. By bytes now.
+- `(unsigned __int128) 5 > a` with a known `int a = -1` was true.
+
+Fixture `sluice`, planted faults `sum-type`, `compare-units` and `compare-wide`. The executables' key doesn't move by it.
+
+### Two lines that a merge had taken out
+
+The merge of one-typeof-0102, whose branch stood on the kernel tools of one afternoon, brought in their removal of two lines of arbace/c/build.ae: memchr and strncat as calls of a kernel, and variadic functions laid in. The fixture `tenants` tells it; they are back (a17ce158b8). A build that had been under way for 45 minutes was stopped for it.
+
+### For the order of a function's blocks (start-causes-front-0103, ae1498fbd0)
+
+Two questions an object may ask of the front, `:asm-results` (an asm statement's results stay in registers) and `:expects` (what `__builtin_expect` says stays with the condition). Nothing asks them in this commit; without them 173 objects of the fixtures are byte for byte as before.
+
+### Ruled by the user while the two halves were joined (1 January 2027, after 14:20 UTC)
+
+- **`silent-cases` is an essential step,** run whenever something it reads changed; `c-neon-names` stays in the full gate. The entry of 12:14 UTC left both open.
+- **An index past a member array follows the layout** (the entry of 12:14 UTC), once more and with the right number: of the indexes known only at run time about one in twenty is proven inside the structure while translating, where about half had been said. The others are asked at run time, one comparison and a branch each.
+- **A new ready-built program** is to be released from this landing, beside `build-aa89b045`, whose page then names its fault.
+- The two halves as one commit, and two mutants on which cc itself goes wrong as known differences of the reader's check (test/repr/c/parse-check-known.edn, with the next build): confirmed as built.
+
+### Known, and left as it is
+
+- **Sizes that only the running program knows can still be other than gcc's, without a word,** in rare shapes of arrays with `counted_by`: where a later argument's call changes the count, where an inline function steps the count itself, where the array is asked through two inline functions with a step between, and in the
+  native back end where an `asm goto` jumps over a kept pointer. Most are too small, so a check stops a right copy; the third can be too large. The published kernel's 2,229 files were searched for the first three: no place was found wrong, by text and names, which is no proof. Such a size is refused by name since sizes-order-0102, in the second half.
+- A local array of bytes read through a pointer to `_Float64` or its kin is printed in Rust without that type's alignment. No file of the kernel has the words. Cured in the second half (2afa8d753c): the room gets the alignment that gcc gives it, and a type that Rust has none for is refused by name.
+- A byte other than 0 and 1 in a `_Bool`, as only assembly or a device can write it, is tested whole by the Rust; gcc tests bit 0 in places. C leaves it open.
+- On every road that runs, `static y = 1;` and its like are still an int without a word, where gcc 15.2 has an error; `auto x = 1.75;` before C23 is refused now.
+- A volatile object in the frame may be written once with 0 at the function's beginning, which C doesn't say. No value is another by it.
+- An object may still hold a call that gcc folds away, where the compiler isn't asked what a function's locals hold: two of our small kernel's units end at the link by it. `--walk-always` takes the calls away; since one-cures-0102, in the second half, the compiler asks by itself where a condition reads a local given constants alone.
+- **Steps of the gate that could pass without having looked** were found by reading them on 1 January; their cures are in the second half (gate-asked-0102, records-asked-0102). jrt-deflate is one: its log in this gate was read, 171 of 171 rows equal and its control failing as it must. The compiled-Python step is another; this gate left it to the night.
+- c-parse, of the full gate, would have been red by one prototype that its reference lacked (`__builtin___strncpy_chk` gives a `char *`): cured in the second half.
+
+### Checked
+
+- **Compiled by c2j:** every changed namespace under arbace/, in three runs while joining, and once more arbace.c.build after the last cure: none failed.
+- **The faster code, by a reader who had written none of it,** beside gcc 15.2 at -O0 and -O2 on x86-64: 132 functions by hand, 49 drawn units in 61 builds, zlib's 15 units, 137 of musl and 173 of busybox: every answer as gcc's. The author's 5,000 functions of the generator: none wrong.
+- **The join, by another reader:** one silent difference, the thread-locals told above, cured.
+- **The linker:** 81 links byte for byte as ld 2.45.1, 127 refusals, 127 planted faults, on the branch it came from.
+- **C's records:** five new run programs pass interpreted and compiled; the REAP matrix has 5,509 passes for C's read, 2,657 for its eval, 2,660 for its AOT. judge_test passes in all its six parts.
+- **In the gate:** core-native-obj-sample 280 of 280 with 11 planted faults, c2j-recur, goi-check 828 of 828, suite-go, c-dg-essential 130 of 130, the essential subsets of x86-64, arm64 and RISC-V, among others.
+
+### Not run at this commit
+
+- **The fixpoint** (the program that builds itself once more): so nothing vouches for a seed from this build.
+- **The sets of C functions whole** (`native-obj-sets`): on x86-64 the sample alone ran, and its texts and answers weren't held to gcc's there (`--sample`).
+- **Whole runs of:** native-obj-judge (also for i386, and for arm64 on an arm64 host), c2r-objects-judge with its planted faults, c2r-objects-list-cases (45 cases passed, then its time was up), native-link-check, native-build-check, a64m-check, steps-test and steps-mutants; native-exe-sample with its atomics; the cgo sample;
+  unit-stores' object part; clojure-diff; x86m-pair beside KVM. What the join touched of each ran by itself.
+- **arm64:** the fixtures a64-read-shared and a64-several-shared beside gcc there, whose digests were reckoned by hand when a comment left their heads; three planted faults of -mstrict-align and of the fill in place, which only an arm64 host can tell.
+- **gcc's own C23 test files** outside the essential list: a recorded non-pass may pass now.
+- **No kernel** was built or booted with this commit's compiler.
+- **Speed of compiling:** nothing compiled was timed with the new rules.

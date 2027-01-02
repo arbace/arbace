@@ -16,3 +16,5 @@ static void __attribute__((destructor)) first(void) { puts("first"); }
 static void __attribute__((constructor(500), destructor(500))) both(void) { order = order * 10 + 5; puts("both"); }
 static void never(void) { puts("never"); }
 int asked(void) { return order; }
+/* (what --regs makes other code of: the functions above are the same without) */
+long weighed(const int *p, int n) { long s = 0, t = 1, u = 3; for (int i = 0; i < n; i++) { s += p[i] * t; t += s ^ i; u = u * 5 + (s & t); if (u & 8) t -= u >> 3; } return s * u + t; }

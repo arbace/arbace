@@ -1,6 +1,7 @@
 /* Our own writing: what stands behind a second return is kept across asm statements too: a child of vfork that ends itself by a system call, a way back written in asm.
  * nobj-with: --hosted
  * nobj-mutant: twice-calls
+ * nobj-no-steps-arm64: a child of vfork, which nobody steps, meets the marks set in the code
  * nobj-mutant-arm64: twice-calls
  */
 extern int vfork(void);

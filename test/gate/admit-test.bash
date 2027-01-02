@@ -59,6 +59,25 @@ grep -q 'UNDER  low: declared 2 GiB, 2 passes above it .* declare :mem-gib 5' "$
 echo '{"once" {:since "2026-11-12T00:00:00Z"} "low" {:since "2026-11-12T00:00:00Z"}}' > "$t/since.edn"
 GATE_MEM_SINCE=$t/since.edn plan "$t/s"
 [ "$(col "$t/s" once 9)" = 2 ] && [ "$(col "$t/s" low 9)" = 4.5 ] && ok "mem-since: once at its declaration (its 5 GiB is older), low at 4.5 by its later peak" || no "mem-since: $(col "$t/s" once 9) $(col "$t/s" low 9) $(head -3 "$t/s.out")"
+# the recorded output (the user, 2026-12-31): the largest :fs-out-kib of the passes that ran the step's command, in plan/NAME.fs-out; none for a pass
+# without a number, of another command, or without its material; one recorded before passes kept it by its run's own NAME.mem, when that is that run's
+out() { cat "$1/plan/$2.fs-out" 2>/dev/null || echo none; }
+[ "$(cat "$t"/a/plan/*.fs-out 2>/dev/null | wc -l)" = 0 ] && grep -q '^   disk: of 5 steps that may run 0 have .* 0 larger, 5 without a record' "$t/a.out" && ok "no pass with an output: no step has a record" || no "outputs without a record: $(grep '^   disk:' "$t/a.out")"
+q() { local d=$store/$1 k; k=$(printf '%s%s' "$1" "$2" | sha256sum | cut -c1-64)   # q NAME ID OUT CMD [WORKTREE]: a pass with its material
+  printf '{:step "%s" :key "%s" :commit "c" :worktree "%s" :date "2026-11-1%sT00:00:00Z" :secs 10 :cpu-s 7.5 :maxrss-kib 1000 :tree-peak-kib 900%s :log-sha256 "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}\n' \
+    "$1" "$k" "${5:-t}" "$2" "${3:+ :fs-out-kib $3}" > "$d/$k.edn"; : > "$d/$k.log"; printf 'step %s\ndecl {:cmd "%s", :name %s}\n' "$1" "$4" "$1" > "$d/$k.inputs"; }
+mv "$store" "$t/store.kept"; mkdir -p "$store"/{low,high,once,bare,disk} "$t/wt/.tmp/gate"
+q low 1 3000 bin/tool; q low 2 5000 bin/tool; q low 3 nil bin/tool   # the largest of two, a pass not measured passed over
+q high 1 2000000 bin/tool; q high 2 10 bin/tool                      # one large run is enough
+q once 1 10 "bin/tool --other"                                       # another command
+q bare 1 "" bin/tool "$t/wt"; q disk 1 "" bin/tool "$t/wt"           # recorded before: by their runs' .mem, disk's of another run
+for n in bare disk; do printf '{:step "%s" :wall-s %s :cpu-s 7.5 :maxrss-kib 1000 :tree-peak-kib 900 :wait-s 0 :inner-wait-s 0 :fs-out-kib 77}\n' $n "$([ $n = bare ] && echo 10 || echo 11)" > "$t/wt/.tmp/gate/$n.mem"; done
+plan "$t/o"
+[ "$(for n in low high once bare disk; do out "$t/o" $n; done | tr '\n' ' ')" = "5000 2000000 none 77 none " ] \
+  && ok "the recorded outputs: the largest pass's; none by another command's pass or another run's .mem; an older pass's by its own run's" \
+  || no "the recorded outputs: $(for n in low high once bare disk; do out "$t/o" $n; done | tr '\n' ' ')"
+grep -q '^   disk: of 5 steps that may run 2 have .* 1 larger (high), 2 without a record (once, disk)' "$t/o.out" && ok "the plan says which floor: 2 small, high larger, once and disk without a record" || no "the plan's line: $(grep '^   disk:' "$t/o.out")"
+rm -rf "$store"; mv "$t/store.kept" "$store"
 k1=$(col "$t/a" disk 3); table ":disk-gib 9"; plan "$t/b"; k2=$(col "$t/b" disk 3)
 [ -n "$k1" ] && [ "$k1" = "$k2" ] && ok ":disk-gib in no key" || no ":disk-gib moved the key: $k1 $k2"
 [ "$(awk -F'\t' '{print $NF}' "$t/a/plan.tsv" | sort -u)" = bin/tool ] && ok "the command still the last column" || no "the last column: $(awk -F'\t' '{print $NF}' "$t/a/plan.tsv" | sort -u)"

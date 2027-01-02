@@ -1,0 +1,57 @@
+(ns arbace.c.refusal
+  "A refusal turned into a value, by its name. What a part of C's road can't do it says with an ex-info that holds a key of its own (:ci/refused,
+  :c2r/machine, :cgo/machine, :native/op ...); a fault of ours holds none (a null pointer, an ex-info with {}). A catch that asks for neither takes
+  the one for the other, and the unit goes on with a check, a proof or a size less, in silence. `refused-or` names the refusals that it is meant for,
+  and anything else goes up with the name of the place.
+
+  ARBACE_REFUSALS, the tests' switch: `told`, each refusal that is turned into a value printed on stderr, once a place and message; `plant:PLACE`, a
+  null pointer thrown at the place PLACE (NAMESPACE/NAME), which must be heard; both, with a comma. Nothing else is taken. `planted at PLACE` on
+  stderr says that the place was reached."
+  (:require [arbace.string :as str])
+  (:import (java.util.concurrent ConcurrentHashMap)))
+
+(set! *warn-on-reflection* true)
+
+(def ^:private asked (let [s (System/getenv "ARBACE_REFUSALS")] (when-not (str/blank? s) (str/split s #"," -1))))
+(def ^:private planted (some #(second (re-matches #"plant:([^/]+/.+)" %)) asked))
+(when-let [w (first (remove #(or (= "told" %) (re-matches #"plant:[^/]+/.+" %)) asked))]
+  (throw (ex-info (str "ARBACE_REFUSALS " w ": told or plant:NAMESPACE/NAME") {})))
+
+(def watched? "Whether the switch asks for anything." (some? asked))
+(def ^:private ^ConcurrentHashMap said (ConcurrentHashMap.))
+(defn- say! [s] (when (nil? (.putIfAbsent said s true)) (binding [*out* *err*] (println s))))
+
+(defn reached "The place PLACE is come to, asked when watched?: the planted fault thrown there." [place]
+  (when (= place planted) (say! (str "planted at " place)) (throw (NullPointerException. "planted"))))
+
+(defn- refused? [e ks] (let [d (ex-data e)] (boolean (and d (some #(contains? d %) ks)))))
+(defn- told "The class and the message: a null pointer's may have none." [^Throwable e] (str (.getName (class e)) ": " (.getMessage e)))
+
+(def fault-word "What a fault of ours begins with where it is told as a reason." "a fault of ours: ")
+(defn fault-told? "Whether the reason S tells of a fault of ours." [s] (str/includes? (str s) fault-word))
+(defn as-fault "The words S of an exception that is a fault of ours, told as one." [s] (if (fault-told? s) s (str fault-word s)))
+(defn reason
+  "The words for the exception E as a reason: its message where it holds one of the keys KS, a refusal, else that it is a fault of ours."
+  [^Throwable e ks]
+  (cond (refused? e ks) (.getMessage e) (:arbace/fault (ex-data e)) (.getMessage e) :else (as-fault (told e))))
+
+(defn swallowed
+  "The exception E at the line LINE of the place PLACE, which takes the refusals of the keys KS: nil for one of them; anything else is thrown on with
+  the place in its words, another refusal with its own keys, a fault of ours with {:arbace/fault PLACE}."
+  [place line ks ^Throwable e]
+  (let [d (ex-data e) at (str place ":" line)]
+    (cond (:arbace/fault d) (throw e)
+          (refused? e ks) (when watched? (when (some #{"told"} asked) (say! (str "turned into a value at " place ": " (.getMessage e)))) nil)
+          (seq d) (throw (ex-info (str (.getMessage e) " (at " at ")") d e))
+          :else (throw (ex-info (as-fault (str at ": " (told e))) {:arbace/fault place} e)))))
+
+(defn- taken "refused-or's code, at the line LINE." [nm line ks e else form]
+  (let [place (str (ns-name *ns*) "/" nm)]
+    `(try (when watched? (reached ~place)) ~form
+          (catch Exception ~e (swallowed ~place ~line ~ks ~e) ~else))))
+
+(defmacro refused-or
+  "FORM's value, or ELSE's where FORM is refused by an ex-info that holds one of the keys KS. Anything else goes up (swallowed). NM, a symbol, and the
+  namespace are the place's name. E, a symbol if it is given, is the refusal in ELSE."
+  ([nm ks else form] (taken nm (:line (meta &form)) ks (gensym "e") else form))
+  ([nm ks e else form] (taken nm (:line (meta &form)) ks e else form)))

@@ -169,17 +169,18 @@ unset _p
 # the runtime's classes, not their Go natives; ci's, cinterp's and crt's stay, C's embedded runtime). Two programs of one runtime key
 # analyze a checkout's namespaces alike, so a build's host of that key compiles them (one j2g
 # run).
+# A find or a sha256sum that fails is no key (gate-asked-0102; so in each key of this file): nothing printed, status 1, the tool's own
+# message naming the file
 arbace_runtime_key() {
-  local discard=${TMPDIR:-$1/.tmp/tmp}/version.discard
-  mkdir -p "${discard%/*}"
-  (cd "$1" && find arbace/lang go overlay/jdk jdk -type f ! -path jdk/edge.edn ! -path 'jdk/javac/*' ! -path jdk/provenance.edn \
+  (set -o pipefail; cd "$1" && k=$(find arbace/lang go overlay/jdk jdk -type f ! -path jdk/edge.edn ! -path 'jdk/javac/*' ! -path jdk/provenance.edn \
        ! -path 'jdk/platform/*' "${arbace_not_crops[@]}" "${arbace_runtime_not[@]}" \
-       ! -path 'overlay/jdk/javac/*' 2>"$discard" \
-     | LC_ALL=C sort | xargs -d '\n' sha256sum | sha256sum | cut -c1-64)
+       ! -path 'overlay/jdk/javac/*' \
+     | LC_ALL=C sort | xargs -d '\n' sha256sum | sha256sum | cut -c1-64) && echo "$k" \
+     || { echo "arbace_runtime_key: what it hashes could not be read (named above): no key" >&2; exit 1; })
 }
 
 arbace_version() {
-  local r top d c dirty=false discard=${TMPDIR:-$1/.tmp/tmp}/version.discard
+  local r top d c rt dirty=false discard=${TMPDIR:-$1/.tmp/tmp}/version.discard
   r=$(cd "$1" && pwd -P) || return 1
   mkdir -p "${discard%/*}"
   top=$(git -C "$r" rev-parse --show-toplevel 2>"$discard") && top=$(cd "$top" && pwd -P)
@@ -206,7 +207,8 @@ arbace_version() {
     printf '{:describe "unknown" :commit nil :dirty nil}\n'
     return 0
   fi
-  printf '{:describe "%s" :commit "%s" :dirty %s :runtime "%s"}\n' "$d" "$c" "$dirty" "$(arbace_runtime_key "$r")"
+  rt=$(arbace_runtime_key "$r") || return 1
+  printf '{:describe "%s" :commit "%s" :dirty %s :runtime "%s"}\n' "$d" "$c" "$dirty" "$rt"
 }
 
 # arbace_embedded_sources ROOT: Arbace's sources a shipped build reads, one path a line, sorted
@@ -231,8 +233,10 @@ arbace_embedded_resources() {
 # shipped build's aot.key; bin/java-check's --essential-compiled compares it): the runtime key
 # and the embedded sources (the namespaces compiled and c2j, which compiles them)
 arbace_aot_key() {
-  (cd "$1" && { arbace_runtime_key "$1"; arbace_embedded_sources "$1" | xargs -d '\n' sha256sum; arbace_core_key "$1"; } \
-     | sha256sum | cut -c1-64)
+  (set -o pipefail; cd "$1" \
+     && k=$({ arbace_runtime_key "$1" && arbace_embedded_sources "$1" | xargs -d '\n' sha256sum && arbace_core_key "$1"; } \
+     | sha256sum | cut -c1-64) && echo "$k" \
+     || { echo "arbace_aot_key: what it hashes could not be read (named above): no key" >&2; exit 1; })
 }
 
 # arbace_core_key ROOT: what the namespaces compiled from the core (ARBACE_C2J_CORE: doc/core/SPEC.md §33.9) depend on beside the
@@ -241,9 +245,9 @@ arbace_aot_key() {
 arbace_core_key() {
   case ${ARBACE_C2J_CORE:-0} in 0) return 0 ;; esac
   echo "core $ARBACE_C2J_CORE${ARBACE_C2J_CORE_TEXT:+ text}"
-  (cd "$1" && find arbace/kernel.ae arbace/kernel -type f | LC_ALL=C sort | xargs -d '\n' sha256sum
+  (set -o pipefail; cd "$1" && find arbace/kernel.ae arbace/kernel -type f | LC_ALL=C sort | xargs -d '\n' sha256sum || exit 1
    k=${ARBACE_C2J_CORE_KNOWN:-test/core/c2j-core.edn}
-   if [ -f "$k" ]; then echo "known $(sha256sum < "$k")"; else echo "known none"; fi)
+   if [ -f "$k" ]; then h=$(sha256sum < "$k") && echo "known $h"; else echo "known none"; fi)
 }
 
 # arbace_switched KEY WHAT: the key a build keeps what it makes under: KEY itself (so that no key moves) unless the caller set a
@@ -276,12 +280,11 @@ arbace_switched() {
 # table itself, and the Markdown notes. c2j analyzes the runtime's classes; the natives it runs are jrt's and the
 # program's own (go/arbace.ae, go/arbace/jrt, std, api, cmd), which stay
 arbace_reader_runtime_key() {
-  local discard=${TMPDIR:-$1/.tmp/tmp}/version.discard
-  mkdir -p "${discard%/*}"
-  (cd "$1" && find arbace/lang go overlay/jdk jdk -type f ! -path jdk/edge.edn ! -path 'jdk/javac/*' ! -path jdk/provenance.edn \
+  (set -o pipefail; cd "$1" && k=$(find arbace/lang go overlay/jdk jdk -type f ! -path jdk/edge.edn ! -path 'jdk/javac/*' ! -path jdk/provenance.edn \
        ! -path 'jdk/platform/*' "${arbace_not_crops[@]}" "${arbace_runtime_not[@]}" ! -path 'overlay/jdk/javac/*' \
        ! -path go/arbace/ci.ae ! -path 'go/arbace/ci/*' ! -path go/arbace/cinterp.ae ! -path 'go/arbace/cinterp/*' \
        ! -path go/arbace/crt.ae ! -path 'go/arbace/crt/*' ! -path go/arbace/goi.ae ! -path 'go/arbace/goi/*' \
-       ! -path 'go/arbace/repr/*' ! -path go/arbace/gotable.edn ! -name '*.md' 2>"$discard" \
-     | LC_ALL=C sort | xargs -d '\n' sha256sum | sha256sum | cut -c1-64)
+       ! -path 'go/arbace/repr/*' ! -path go/arbace/gotable.edn ! -name '*.md' \
+     | LC_ALL=C sort | xargs -d '\n' sha256sum | sha256sum | cut -c1-64) && echo "$k" \
+     || { echo "arbace_reader_runtime_key: what it hashes could not be read (named above): no key" >&2; exit 1; })
 }

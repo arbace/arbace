@@ -251,10 +251,9 @@ leave:	stp	x19, x30, [sp, #-16]!
 	.size	leave, .-leave
 
 	.type	cpu_switch_to, @function
-cpu_switch_to:
-	add	x8, x0, #32
-	stp	x19, x20, [x8], #16
-	stp	x29, x30, [x8]
+cpu_switch_to:				// four registers of the one who asks, kept in the task that x0 is; there is no other to go on with
+	stp	x19, x20, [x0, #32]
+	stp	x29, x30, [x0, #48]
 	ret
 	.size	cpu_switch_to, .-cpu_switch_to
 
@@ -438,40 +437,41 @@ lift:	ldr	x4, [x0, #-8]		// the entry before the gap moved up into it, so 16 byt
 	.size	lift, .-lift
 
 	.type	fit, @function
-fit:	adr	x0, __start_runtime_ptr_number	// the number put into the code at each place of the table
-	adr	x1, __stop_runtime_ptr_number
-	movz	x2, #0x1234
-#d|	add	x2, x2, #1
-1:	ldrsw	x3, [x0]
-	add	x3, x3, x0
-	ldr	w4, [x3]
-	bfi	w4, w2, #5, #16
-	str	w4, [x3]
-	add	x0, x0, #4
-#f|	add	x0, x0, #4
-	cmp	x0, x1
-	b.lo	1b
+fit:					// a number of 32 bits into the two instructions at each place of the table, from the last place to the first
+	movz	w6, #0x1033, lsl #16
+#abpvstAfrcghjkmnoqSBD|	movk	w6, #0xc4d6
+#d|	movk	w6, #0xc4d9
+	lsr	w7, w6, #16
+	adr	x4, __start_runtime_ptr_number
+	adr	x5, __stop_runtime_ptr_number
+1:	ldrsw	x9, [x5, #-4]!
+	add	x9, x9, x5
+	ldp	w10, w11, [x9]
+	bfi	w10, w7, #5, #16		// the upper half stands in the first
+	bfi	w11, w6, #5, #16
+	stp	w10, w11, [x9]
+#f|	sub	x5, x5, #4
+	cmp	x5, x4
+	b.hi	1b
+	dsb	ish
 	ic	iallu
-	dsb	sy
+	dsb	ish
 	isb
 	ret
 	.size	fit, .-fit
 
 	.type	bearer, @function
-bearer:
-.Lone:	movz	x0, #0xcdef
-	movk	x0, #0x89ab, lsl #16
-	movk	x0, #0x4567, lsl #32
-	movk	x0, #0x0123, lsl #48
+bearer:					// the number, as its caller's w0; before fit another stands here than in the other place
+.Lborne:	movz	w0, #0x0bad, lsl #16
+	movk	w0, #0x0001
 	ret
 	.size	bearer, .-bearer
 
 	.type	other, @function
-other:	nop
-.Ltwo:	movz	x3, #0xcdef
-	movk	x3, #0x89ab, lsl #16
-	movk	x3, #0x4567, lsl #32
-	movk	x3, #0x0123, lsl #48
+other:	mov	w2, w0			// how far the number that w0 is lies from the one that stands here: 0 when both places are filled
+.Lsecond:	movz	w1, #0x0bad, lsl #16
+	movk	w1, #0x0002
+	sub	w0, w2, w1
 	ret
 	.size	other, .-other
 
@@ -512,8 +512,9 @@ __per_cpu_end:
 	.balign	4
 	.globl	__start_runtime_ptr_number, __stop_runtime_ptr_number
 __start_runtime_ptr_number:
-	.word	.Lone-.
-	.word	.Ltwo-.
+#a|	.word	.Lborne-.
+	.word	.Lsecond-.
+#bpvstAdfrcghjkmnoqSBD|	.word	.Lborne-.
 __stop_runtime_ptr_number:
 
 	.data

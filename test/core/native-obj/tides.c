@@ -1,5 +1,5 @@
 /* Our own writing (c-random-1231): a harbour's tables, their entries packed: a bit-field that begins within a byte and has more bits than are left in its eight
- * bytes stands in nine or in ten. An object's beginning lays it down whole, as a store would, and leaves the bits on either side to their own fields.
+ * bytes stands in nine. An object's beginning lays it down whole, as a store would, and leaves the bits on either side to their own fields.
  * nobj-mutant: last-bytes
  */
 typedef unsigned long u64; typedef unsigned char u8;

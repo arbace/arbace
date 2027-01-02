@@ -6,6 +6,7 @@
  * nobj-regs: body
  * nobj-mutant: mark-listed
  * nobj-mutant: mark-again
+ * nobj-no-steps-arm64: its other side reads the code, where the marks are set
  * nobj-mutant-arm64: bti-none
  * nobj-mutant-arm64: bti-label
  */
@@ -23,3 +24,5 @@ long again(long a, long b) {
   if (by(there)) return x * 100 + b;
   longjmp(there, 1);
 }
+/* (what --regs makes other code of: the functions above are the same without) */
+long weighed(const int *p, int n) { long s = 0, t = 1, u = 3; for (int i = 0; i < n; i++) { s += p[i] * t; t += s ^ i; u = u * 5 + (s & t); if (u & 8) t -= u >> 3; } return s * u + t; }

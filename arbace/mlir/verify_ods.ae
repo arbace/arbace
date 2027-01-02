@@ -28,7 +28,8 @@
   class, an opaque attribute), :alias (an alias use with no definition given), :property (a property whose interface value
   the table cannot take), :structural (the groups do not fit the op's ODS: a count or structural trait, the structural
   verifier's (track M), fails first)."
-  (:require [arbace.string :as str]
+  (:require [arbace.c.refusal :refer [refused-or]]
+            [arbace.string :as str]
             [arbace.repr.mlir.asm :as asm]
             [arbace.repr.mlir.lex :as l]
             [arbace.repr.mlir.print :as p]
@@ -255,11 +256,11 @@
       ;; whose leaf it lacks is out of the table's tier
       (refusal op (if (and (= :not-in-table (:refused e)) (not (core-dialect? (:dialect ods-op)))) :out-of-tier (:refused e))
                (str role " " nm " (" (or (:key c) (:def c)) "): " (:why e)))
-      (try
+      ;; (a predicate that meets a value of the wrong kind, or a name that the vocabulary hasn't, is a refusal; anything else a fault of ours)
+      (refused-or evaluate [:preds/value :preds/expr] ex
+        (refusal op :eval (str role " " nm " (" (or (:key c) (:def c)) "): " (.getMessage ^Throwable ex)))
         (let [r (pr/eval-expr (:arbace e) env)]
-          (if (boolean? r) r (refusal op :eval (str role " " nm ": not a boolean: " (pr-str r)))))
-        (catch Exception ex
-          (refusal op :eval (str role " " nm " (" (or (:key c) (:def c)) "): " (.getMessage ex))))))))
+          (if (boolean? r) r (refusal op :eval (str role " " nm ": not a boolean: " (pr-str r)))))))))
 
 (defn- has-predicate? [c] (some? (:predicate c)))
 (defn- condition-true? [c] (= "true" (some-> (:condition c) str/trim)))
@@ -289,7 +290,7 @@
   (let [^java.util.concurrent.ConcurrentHashMap memo (:memo t)
         k [::storage st]]
     (or (.get memo k)
-        (let [r (try (first (pr/class-test (tool-ctx t) st 'self)) (catch Exception _ ::unknown))]
+        (let [r (refused-or tool-storage-test [:preds/refused] ::unknown (first (pr/class-test (tool-ctx t) st 'self)))]
           (.put memo k r)
           r))))
 
@@ -303,7 +304,7 @@
       ::any
       (if-let [t asm/*tool*] (tool-storage-test t st)
       (or (.get ^java.util.concurrent.ConcurrentHashMap storage-tests st)
-          (let [r (try (first (pr/class-test @ods-ctx st 'self)) (catch Exception _ ::unknown))]
+          (let [r (refused-or storage-test [:preds/refused] ::unknown (first (pr/class-test @ods-ctx st 'self)))]
             (.put ^java.util.concurrent.ConcurrentHashMap storage-tests st r)
             r))))))
 
@@ -324,7 +325,7 @@
   (let [t (storage-test (:storage-type c))]
     (cond (= ::any t) true
           (= ::unknown t) ::unknown
-          :else (let [r (try (true? (pr/eval-expr t {'self v})) (catch Exception _ false))]
+          :else (let [r (refused-or stored [:preds/value] false (true? (pr/eval-expr t {'self v})))]
                   (if (and (not r) (opaque-in? v)) ::unknown r)))))
 
 (defn- with-storage
@@ -715,7 +716,7 @@
   [c v]
   (when (= "return convertFromAttribute($_storage, $_attr, $_diag);" (str/trim (str (:convert-from-attribute c))))
     (when-let [[cls msg] (default-conversions (str/trim (str (:storage-type c))))]
-      (when (false? (try (pr/cpp-isa? v cls) (catch Exception _ nil))) msg))))
+      (when (false? (refused-or property-conversion [:preds/value] nil (pr/cpp-isa? v cls))) msg))))
 
 (defn verify-properties-conversion
   "The parse-time setPropertiesFromAttr of an op written with `<{...}>` (OpDefinitionsGen.cpp's genPropertiesSupport,

@@ -1,12 +1,17 @@
 (ns arbace.kernel.native.unwind
-  "The table that says how to leave a function from any of its instructions (.eh_frame), as lines of the text: x86-64's part (cfi-1229). After DWARF 5's 6.4
-  (call frame information), System V's x86-64 supplement (3.7, the registers' numbers and what an entry finds) and GNU as's manual (7.12, the .cfi directives).
+  "The table that says how to leave a function from any of its instructions (.eh_frame), as lines of the text: x86-64's part (cfi-1229) and AArch64's (a64-unwind-1231). After
+  DWARF 5's 6.4 (call frame information), System V's x86-64 supplement (3.7, the registers' numbers and what an entry finds), the DWARF for the Arm 64-bit Architecture (4.1, the
+  registers' numbers; 4.4, the state of the return address's signature) and GNU as's manual (7.12, the .cfi directives).
 
   Nothing here is told by who wrote the code: the function's finished forms are gone through, along every way the control takes, and before each one stands what
   is so there: where the frame's end is (the CFA, the caller's RSP before its call's push) and where the caller's registers lie. The lines are the differences of
   that from one form to the next in the text's order. What can't be known is refused by name; there is no table with a guess in it.
 
-  An asm statement is one step ('asm/lines): it may move RSP as it likes while RBP is the frame's, what it does to RBP or says of the table itself is refused."
+  An asm statement is one step ('asm/lines): it may move RSP as it likes while RBP is the frame's (sp while x29 is), what it does to RBP or says of the table itself is refused.
+
+  What the walk asks of a machine is a map, `amd64` and `arm64` below: :entry what is so where a function is entered, :step what is so behind a form, :out? whether a form leaves the
+  function, :clean? whether it may be left so, :ends? whether the form behind it isn't come to by it, :leap? a jump by a value that carries no labels, :fp the frame's register and :sp the
+  stack's, :reg a register's operand in a line."
   (:require [arbace.string :as str]))
 
 (set! *warn-on-reflection* true)
@@ -74,14 +79,81 @@
 (defn- ends? [op] (contains? '#{retq ret ud2 jmp jmpq} op))
 (defn- jump? [op] (and (re-matches #"j[a-z]+" (str op)) true))
 
+(def amd64 "What the walk asks of x86-64 (the namespace's docstring)."
+  {:entry {:sp 8 :bp nil :saved {}} :step step :fp 'rbp :sp 'rsp :reg (fn [r] (list 'pct r)) :ends? (fn [f] (ends? (first f)))
+   :out? (fn [f to] (let [op (first f)] (or (contains? '#{retq ret} op) (and (jump? op) (empty? to) (= 'mem (first (second f)))))))
+   :leap? (fn [f] (and (jump? (first f)) (= 'ind (first (second f)))))})
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; AArch64: {:sp :bp :saved} as above, BYTES from sp and from x29 up to the CFA, sp as the function was entered; :signed whether the return address, in x30 or in its cell, bears its
+;; signature. x29 and x30 are among the saved: the record of the frame
+
+(def ^:private kept64 (into {} (for [r (range 19 31) k "xw"] [(symbol (str k r)) (symbol (str "x" r))])))
+(defn- base-of "What the address X is over: [BYTES up to the CFA, DISTANCE], by sp or x29 alone, or nil." [{:keys [sp bp]} x]
+  (let [x (if (and (seq? x) (= 'wb (first x))) (second x) x)]
+    (when (and (seq? x) (= 'mem (first x)) (<= (count x) 3))
+      (let [[_ b d] x from ({'(reg sp) sp '(reg x29) bp} b) d (if d (num-of d) 0)] (when (and from d) [from d])))))
+(defn- wb? [x] (and (seq? x) (= 'wb (first x))))
+(defn- names64 [x] (set (keep (fn [y] (when (symbol? y) (kept64 (symbol (str/lower-case (str y)))))) (tree-seq coll? seq x))))
+(def ^:private reads64 "The instructions whose first operand is only read." #"(str|stp|stur|sttr|stlr|cmp|cmn|tst|ccmp|ccmn|cb|tb|b|blr|br|prfm|msr|ret)([a-z.].*)?")
+
+(defn- step64
+  "What is so behind FORM of what is so before it."
+  [nm {:keys [sp bp saved signed] :as s} form]
+  (let [[op a b c d] form dist (fn [n] (when n (long n)))
+        cells (fn [at rs] (map-indexed (fn [i r] [r (+ (long at) (* 8 (long i)))]) rs))
+        rs (when ('#{stp ldp str ldr} op) (map reg-of (if ('#{stp ldp} op) [a b] [a]))) mem (when rs (if ('#{stp ldp} op) c b)) post (when rs (num-of (if ('#{stp ldp} op) d c)))
+        ours (and rs (every? #(and % (= % (kept64 %))) rs)) [from off] (when ours (base-of s mem)) from (dist from) off (dist off)
+        ;; (sp moved by the access: before it, or behind it by a number of its own)
+        turn (when ours (cond (wb? mem) (long off) post (long post) :else 0)) by-sp (= '(reg sp) (second (if (wb? mem) (second mem) mem)))
+        touched (fn [rs] (when-let [q (first (remove #(or (= 'x29 %) (saved %)) rs))] (bad nm q " is touched before it is saved or after it is given back: " (pr-str form))))]
+    (cond
+      (= 'asm/lines op)
+      (do (doseq [f (rest form) :when (seq? f)]
+            (when (str/starts-with? (str (first f)) "asm/cfi_") (bad nm "an asm statement's own ." (name (first f))))
+            (when (and (= 'x29 (kept64 (reg-of (second f)))) (not (re-matches reads64 (str (first f))))) (bad nm "an asm statement that changes x29: " (pr-str f)))
+            (when (and (nil? bp) (some #(contains? '#{sp wsp x30 w30} %) (tree-seq coll? seq f))) (bad nm "an asm statement outside the frame: " (pr-str f))))
+          s) ; (sp is behind it where it was, or the way out, which finds the record by sp, is wrong; within it the frame is x29's)
+      (str/starts-with? (str op) "asm/") s
+      ('#{paciasp autiasp} op)
+      (do (when-not (and (= sp 0) (= (boolean signed) (= 'autiasp op)) (not (saved 'x30))) (bad nm "the return address signed, or found true, in another place: " (pr-str form)))
+          (assoc s :signed (= 'paciasp op)))
+      ;; the frame's registers stored, sp moved down to them or not
+      (and ours ('#{stp str} op) (not-any? saved rs))
+      (do (when-not from (bad nm "a register saved in an unknown place: " (pr-str form)))
+          (cond-> (assoc s :saved (into saved (cells (- off from) rs))) (and by-sp (not (zero? (long turn)))) (assoc :sp (- (long sp) (long turn)))))
+      ;; or loaded from where they were stored
+      (and ours ('#{ldp ldr} op) from (every? (fn [[r at]] (= at (saved r))) (cells (- off from) rs)))
+      (do (when (and (some #{'x29} rs) (nil? sp)) (bad nm "the frame's register given back, and sp isn't known"))
+          (cond-> (assoc s :saved (apply dissoc saved rs) :sp (when sp (- (long sp) (long turn)))) (some #{'x29} rs) (assoc :bp nil)))
+      (= form '(mov (reg x29) (reg sp))) (do (when-not (and sp (saved 'x29) (saved 'x30)) (bad nm "x29 taken for the frame before it is saved")) (assoc s :bp sp))
+      (= form '(mov (reg sp) (reg x29))) (assoc s :sp bp)
+      (= '(reg sp) a)
+      (if-let [n (when (and ('#{add sub} op) (= '(reg sp) b)) (num-of c))]
+        (let [n (if (= '(shift lsl (imm 12)) d) (* 4096 (long n)) (long n))] (assoc s :sp (when sp ((if (= 'sub op) + -) (long sp) n))))
+        (if (re-matches reads64 (str op)) s (do (when-not bp (bad nm "sp changed outside the frame: " (pr-str form))) (assoc s :sp nil))))
+      (contains? '#{bl blr} op) (do (when-not (saved 'x30) (bad nm "a call before x30 is saved: " (pr-str form))) (touched (names64 (rest form))) s)
+      (= '(ret) form) s
+      :else
+      (do (when (and (= 'x29 (kept64 (reg-of a))) (not (re-matches reads64 (str op)))) (bad nm "x29 changed: " (pr-str form)))
+          (when (or (some #(and (wb? %) (= '(reg sp) (second (second %)))) form) (and (some #{'(mem (reg sp))} form) (= 'imm (first (last form))))) (bad nm "sp moved by an access: " (pr-str form)))
+          (touched (names64 (rest form))) s))))
+
+(def arm64 "What the walk asks of AArch64."
+  {:entry {:sp 0 :bp nil :saved {} :signed false} :step step64 :fp 'x29 :sp 'sp :reg identity :ends? (fn [f] (contains? '#{ret b br brk udf} (first f)))
+   :out? (fn [f to] (or (= 'ret (first f)) (and (= 'b (first f)) (empty? to))))
+   :leap? (fn [f] (= 'br (first f)))})
+
+;; ---------------------------------------------------------------------------------------------------------------
+
 (defn states
-  "What is so before each of FORMS, the function NM's, by its place; nil where no way comes to."
-  [nm forms]
+  "What is so before each of FORMS, the function NM's, by its place; nil where no way comes to. M the machine."
+  [nm forms m]
   (let [fs (vec forms) n (count fs)
         labels (into {} (keep-indexed (fn [i f] (when (= 'asm/label (first f)) [(second f) i])) fs))
         named (mapv (fn [f] (when-not (= 'asm/label (first f)) (if-let [tos (:tos (meta f))] (distinct tos) (distinct (filter #(and (symbol? %) (labels %)) (tree-seq coll? seq f)))))) fs) ; (a `goto *` carries its labels: :tos)
         at (object-array n)
-        out! (fn [s f] (when-not (and (= 8 (:sp s)) (nil? (:bp s)) (empty? (:saved s))) (bad nm "the function is left with its frame standing: " (pr-str f))))
+        out! (fn [s f] (when-not (= s (:entry m)) (bad nm "the function is left with its frame standing: " (pr-str f))))
         flow (fn [todo]
                (loop [todo todo]
                  (when-let [[i s] (peek todo)]
@@ -89,55 +161,57 @@
                      (if (>= i n) (recur todo)
                        (let [old (aget at i) s (if old (joined nm old s) s)]
                          (if (= old s) (recur todo)
-                           (let [f (nth fs i) op (first f) to (nth named i) behind (step nm s f)]
+                           (let [f (nth fs i) to (nth named i) behind ((:step m) nm s f)]
                              (aset at i s)
-                             (when (or (contains? '#{retq ret} op) (and (jump? op) (empty? to) (= 'mem (first (second f))))) (out! s f))
-                             (recur (cond-> (into todo (map (fn [l] [(labels l) behind]) to)) (not (ends? op)) (conj [(inc i) behind])))))))))))]
-    (flow [[0 {:sp 8 :bp nil :saved {}}]])
+                             (when ((:out? m) f to) (out! s f))
+                             (recur (cond-> (into todo (map (fn [l] [(labels l) behind]) to)) (not ((:ends? m) f)) (conj [(inc i) behind])))))))))))]
+    (flow [[0 (:entry m)]])
     ;; a jump by a value goes to labels only data names: those that nothing else comes to, with what is so at the jump
     (loop []
-      (let [by (seq (distinct (for [i (range n) :let [f (nth fs i) s (aget at i)] :when (and s (jump? (first f)) (not (:tos (meta f))) (= 'ind (first (second f))) (:bp s))] s)))
+      (let [by (seq (distinct (for [i (range n) :let [f (nth fs i) s (aget at i)] :when (and s ((:leap? m) f) (not (:tos (meta f))) (:bp s))] s)))
             alone (when by (filter #(nil? (aget at (long %))) (vals labels)))]
         (when (seq alone) (flow (vec (for [i alone] [i (reduce #(joined nm %1 %2) by)]))) (recur))))
     (vec at)))
 
-(defn- row "What the table says of S: [REGISTER BYTES], from it up to the CFA, and the saved registers' places." [nm s]
-  {:cfa (cond (:bp s) ['rbp (:bp s)] (:sp s) ['rsp (:sp s)] :else (bad nm "the frame's end isn't known")) :saved (:saved s)})
+(defn- row "What the table says of S: [REGISTER BYTES], from it up to the CFA, the saved registers' places, and whether the return address is signed." [nm s m]
+  {:cfa (cond (:bp s) [(:fp m) (:bp s)] (:sp s) [(:sp m) (:sp s)] :else (bad nm "the frame's end isn't known")) :saved (:saved s) :signed (boolean (:signed s))})
 
 (defn- line [op & args] (apply list (symbol "asm" (str "cfi_" op)) args))
-(defn- pct [r] (list 'pct r))
 
-(defn- lines "The lines that make the row A the row B." [a b]
+(defn- lines "The lines that make the row A the row B, REG a register's operand." [a b reg]
   (let [[r n] (:cfa a) [r2 n2] (:cfa b)]
     (concat (cond (= (:cfa a) (:cfa b)) nil
                   (= r r2) [(line "def_cfa_offset" n2)]
-                  (= n n2) [(line "def_cfa_register" (pct r2))]
-                  :else [(line "def_cfa" (pct r2) n2)])
-            (for [[q at] (sort-by val > (:saved b)) :when (not= at (get (:saved a) q))] (line "offset" (pct q) at))
-            (for [q (sort (keys (:saved a))) :when (not (contains? (:saved b) q))] (line "restore" (pct q))))))
+                  (= n n2) [(line "def_cfa_register" (reg r2))]
+                  :else [(line "def_cfa" (reg r2) n2)])
+            (for [[q at] (sort-by val > (:saved b)) :when (not= at (get (:saved a) q))] (line "offset" (reg q) at))
+            (for [q (sort (keys (:saved a))) :when (not (contains? (:saved b) q))] (line "restore" (reg q)))
+            (when (not= (:signed a) (:signed b)) [(line "negate_ra_state")]))))
 
-(defn- gives-back? "Whether what the row A has standing is given back in part or whole by B." [a b]
-  (or (and (= 'rbp (first (:cfa a))) (not= 'rbp (first (:cfa b)))) (some #(not (contains? (:saved b) %)) (keys (:saved a)))))
+(defn- gives-back? "Whether what the row A has standing is given back in part or whole by B." [a b fp]
+  (or (and (= fp (first (:cfa a))) (not= fp (first (:cfa b)))) (some #(not (contains? (:saved b) %)) (keys (:saved a)))))
 
 (defn described
   "FORMS, the function NM's, between .cfi_startproc and .cfi_endproc, with the table's lines. A row that comes again behind a way out is remembered before the way out and
   brought back. Planted FAULTs: unwind-offset (a saved register's place 8 bytes off), unwind-frame (the CFA by RBP 8 bytes off), unwind-out (no line where the frame is left),
-  unwind-back (the row behind a way out not brought back), unwind-late (every line one form late)."
-  [nm forms fault]
-  (let [fs (vec forms) at (states nm fs) rows (mapv #(when % (row nm %)) at)
+  unwind-back (the row behind a way out not brought back), unwind-late (every line one form late), unwind-signed (nothing of the return address's signature). M the machine."
+  [nm forms fault m]
+  (let [fs (vec forms) fp (:fp m) at (states nm fs m) rows (mapv #(when % (row nm % m)) at)
         last-of (into {} (keep-indexed (fn [i r] (when r [r i])) rows))
-        told (fn [ls] (for [l ls :let [op (name (first l))]]
-                        (cond (and (= "unwind-offset" fault) (= "cfi_offset" op) (not= '(pct rbp) (second l))) (line "offset" (second l) (- (long (nth l 2)) 8))
-                              (and (= "unwind-frame" fault) (= "cfi_def_cfa_register" op)) (line "def_cfa" (second l) 24)
+        told (fn [ls r] (for [l ls :let [op (name (first l))]]
+                        (cond (and (= "unwind-offset" fault) (= "cfi_offset" op) (not= ((:reg m) fp) (second l))) (line "offset" (second l) (- (long (nth l 2)) 8))
+                              (and (= "unwind-frame" fault) (= "cfi_def_cfa_register" op)) (line "def_cfa" (second l) (+ 8 (long (second (:cfa r)))))
+                              (and (= "unwind-signed" fault) (= "cfi_negate_ra_state" op)) '(asm/cfi_signed)
                               :else l)))
+        told (if (= "unwind-signed" fault) (fn [ls r] (remove #{'(asm/cfi_signed)} (told ls r))) told)
         late (= "unwind-late" fault)]
-    (loop [i 0 now {:cfa ['rsp 8] :saved {}} back nil due nil out ['(asm/cfi_startproc)]]
+    (loop [i 0 now (row nm (:entry m) m) back nil due nil out ['(asm/cfi_startproc)]]
       (if (= i (count fs)) (conj (into out due) '(asm/cfi_endproc))
         (let [r (nth rows i) f (nth fs i)
               [ls back] (cond (or (nil? r) (= r now)) [nil back]
                               (= r back) [(when-not (= "unwind-back" fault) [(line "restore_state")]) nil]
-                              :else (let [keep? (and (nil? back) (gives-back? now r) (> (long (last-of now)) i))
-                                          ls (if (and (= "unwind-out" fault) (= 'rbp (first (:cfa now))) (= 'rsp (first (:cfa r)))) nil (lines now r))]
+                              :else (let [keep? (and (nil? back) (gives-back? now r fp) (> (long (last-of now)) i))
+                                          ls (if (and (= "unwind-out" fault) (= fp (first (:cfa now))) (= (:sp m) (first (:cfa r)))) nil (lines now r (:reg m)))]
                                       [(if keep? (cons (line "remember_state") ls) ls) (if keep? now back)]))
-              ls (told ls)]
+              ls (told ls r)]
           (recur (inc i) (or r now) back (when late ls) (conj (into out (if late due ls)) f)))))))

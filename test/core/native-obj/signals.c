@@ -11,11 +11,13 @@ extern int walk(int track, int lamp), ride(int track, int lamp);
 static inline __attribute__((always_inline)) int lamp_lit(int *lamp) {
   asm volatile(".pushsection wired,\"aw\"\n .balign 8\n .quad %c0\n .popsection" : : "i"(lamp));
   return *lamp; }
-static inline int look(unsigned char track, unsigned lamp, int far) {
-  if (__builtin_constant_p(track) && __builtin_constant_p(lamp) && lamp_lit(&lamps[track][lamp]) == 0) return -1;
-  switch (track) { case 1: return walk(far, lamp); case 2: return ride(lamp, far); default: return far; } }
-int from_the_box(int far) { return look(1, 2, far) * 100 + look(3, 1, far); }
-int on_foot(int far, unsigned lamp) { return look(2, lamp, far) + look(lamp & 3, 0, far); }
+/* what a lamp adds to a sum: read where it hangs if both its numbers are known, else asked for along the line */
+static inline int glow(unsigned char track, unsigned lamp, int sum) {
+  if (__builtin_constant_p(track) && __builtin_constant_p(lamp)) sum += lamp_lit(&lamps[track][lamp]) * 4;
+  else sum += walk(track, lamp);
+  return sum; }
+int from_the_box(int sum) { return glow(3, 1, glow(1, 2, sum)); }
+int on_foot(int sum, unsigned lamp) { return glow(2, lamp, sum) * 100 + glow(lamp & 3, 0, sum) * 10 + glow(sum & 3, lamp % 3, 0); }
 /* the crew's way, by what a lamp weighs */
 #define GO(kg) ({ steps++; sizeof(kg) > 4 ? &ride : &*walk; })
 int steps;

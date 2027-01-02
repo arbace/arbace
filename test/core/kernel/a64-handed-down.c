@@ -1,4 +1,4 @@
-/* A can of oil handed down the six floors of a lighthouse as it came (doc/core/SPEC.md §15.55): a call that hands on all that the question hangs on is no step further from it, so whoever gives the can at the top is asked too, and gives enough for five lamps. a64-handed-down.o is gcc 15.2's object of this very
+/* A can of oil handed down the seven floors of a lighthouse as it came (doc/core/SPEC.md §15.55): a call that hands on all that the question hangs on is no step further from it, so whoever gives the can at the top is asked too, and gives enough for five lamps. a64-handed-down.o is gcc 15.2's object of this very
    text, its sums beside it. Arbace's own. */
 /* c2r-flags: -O2 */
 /* c2r-gcc-object: a64-handed-down.o */

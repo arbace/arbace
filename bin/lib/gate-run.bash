@@ -13,7 +13,8 @@
 #   gate_prune [--dry-run] [--cheap] [--worktrees]  the store and the executables trimmed (GTS27 (a)); since GD4 every
 #                        cache of test/gate/caches.edn by its rule (GDS17 (a)); --cheap its cheap rules alone (a gate's start,
 #                        a step that finds the disk below the floor); --worktrees the merged and idle worktrees listed
-#   disk_admit NAME      GD4 (GDS12 (a)): the disk floor before a step (deferred below it), enospc NAME after it
+#   disk_admit NAME      GD4 (GDS12 (a)): the disk floor before a step (25 GiB, 8 for one of small recorded output; deferred
+#                        below it), enospc NAME after it
 #   gate_audit [STEP...] the strace audit of the declared inputs (GT4)
 #   audit_reducer DIR, audit_reduce FIFO, audit_compare NAME STATUS
 #                        the audit's reducer and comparison; with audit_all set (bin/gate --clean, GT7)
@@ -153,14 +154,23 @@ javac none
   [ -x "$GATE_JAVAC" ] && { ju=none; [ -f "$GATE_JAVAC_DIR/units.tsv" ] && ju=$GATE_JAVAC_DIR/units.tsv; }
   # the gate's own tests (a toy table, GATE_STEPS): units given
   pu=${GATE_PROG_UNITS:-$pu} ju=${GATE_JAVAC_PROG_UNITS:-$ju}
+  # (asked here: in the printf below a key refused would be an empty one, and a file that cat cannot read would leave a hash of the rest)
+  local s0 prest jrest frozen gov
+  prest=$("$root/bin/arbace-go" --gate-rest-key) && jrest=$(arbace_javac_rest_key "$root") && [ -n "$prest" ] && [ -n "$jrest" ] \
+    || { echo "gate: no key of the rest of the program's or of javac's tool's (named above)" >&2; return 1; }
+  frozen=$(sha256sum < test/oracle/frozen-jar.sha256) && gov=$(sha256sum < "${ARBACE_GOROOT:-/root/tamago-go}/VERSION") \
+    || { echo "gate: the frozen jar's pin or Go's VERSION could not be read (named above)" >&2; return 1; }
+  s0=$(cat seed/arbace-seed-go.tar.xz.sha256 seed/goroot.sha256 bin/seed bin/lib/seed-go.bash $(! [ -f bin/lib/written-env.bash ] || echo bin/lib/written-env.bash)) \
+    || { echo "gate: stage 0's identity: a file it is made from could not be read (named above)" >&2; return 1; }
+  s0=$(printf '%s\n' "$s0" | sha256sum | cut -c1-64)
   { printf '{:gate "%s"\n' "$gkey"
     printf ' :javac "%s"\n' "$jkey"
-    printf ' :prog-units "%s" :prog-rest "%s"\n' "$pu" "$("$root/bin/arbace-go" --gate-rest-key)"
-    printf ' :javac-prog-units "%s" :javac-prog-rest "%s"\n' "$ju" "$(arbace_javac_rest_key "$root")"
-    printf ' :stage0 "%s"\n' "$(cat seed/arbace-seed-go.tar.xz.sha256 seed/goroot.sha256 bin/seed bin/lib/seed-go.bash $(! [ -f bin/lib/written-env.bash ] || echo bin/lib/written-env.bash) | sha256sum | cut -c1-64)"
-    printf ' :frozen "%s"\n' "$(sha256sum < test/oracle/frozen-jar.sha256 | cut -c1-64)"
+    printf ' :prog-units "%s" :prog-rest "%s"\n' "$pu" "$prest"
+    printf ' :javac-prog-units "%s" :javac-prog-rest "%s"\n' "$ju" "$jrest"
+    printf ' :stage0 "%s"\n' "$s0"
+    printf ' :frozen "%s"\n' "${frozen:0:64}"
     printf ' :jdk "%s"\n' "$rel"
-    printf ' :go "%s"\n' "$(sha256sum < "${ARBACE_GOROOT:-/root/tamago-go}/VERSION" | cut -c1-64)"
+    printf ' :go "%s"\n' "${gov:0:64}"
     # :gcc (the user, 2026-11-02; doc/C23-SURVEY.md, "As built: C's full checks in the gate"): the host's gcc, C's reference,
     # by its --version line, the digests of its driver and of cc1, resolved through their links, and of the headers C's checks read; none without gcc
     printf ' :gcc "%s"}\n' "$(gate_gcc_id)"; } > "$d/hosts.edn"
@@ -289,10 +299,11 @@ step() {  # step NAME HEAVY COMMAND...: one step, logged, timed, measured (GT1);
   tree=$(awk -F'\t' -v n="$name" '$2 == n && $3 > m {m = $3} END {print m + 0}' "$logs/mem.tsv" 2>"$logs/$name.time.err")
   local iw=0 fso
   [ -f "$logs/$name.waits" ] && iw=$(awk '{s += $1} END {print s + 0}' "$logs/$name.waits")
-  # GD4 (GDS16 rule 3): time's "File system outputs" (512-byte blocks), kept as :fs-out-kib, the material of a :disk-gib
+  # GD4 (GDS16 rule 3): time's "File system outputs" (512-byte blocks), kept as :fs-out-kib, here and in the pass: the
+  # step's recorded output, by which disk_admit starts it (nil: not measured, never taken for a step that writes nothing)
   fso=$(awk -F': ' '/File system outputs/ {print int($2 / 2)}' "$logs/$name.time" 2>"$logs/$name.time.err")
   printf '{:step "%s" :wall-s %s :cpu-s %s :maxrss-kib %s :tree-peak-kib %s :wait-s %s :inner-wait-s %s :fs-out-kib %s}\n' \
-    "$name" "$(cat "$logs/$name.secs")" "${cpu:-0}" "${rss:-0}" "${tree:-0}" "$(cat "$logs/$name.wait")" "$iw" "${fso:-0}" > "$logs/$name.mem"
+    "$name" "$(cat "$logs/$name.secs")" "${cpu:-0}" "${rss:-0}" "${tree:-0}" "$(cat "$logs/$name.wait")" "$iw" "${fso:-nil}" > "$logs/$name.mem"
   return $st
 }
 mem_of() {  # mem_of NAME FIELD: a number of NAME.mem
@@ -387,7 +398,7 @@ record_pass() {  # record_pass NAME: its pass in the store at its key (GTS7 (a))
   # checked under its temporary name before any is renamed, so that a failure to write (at a key that has a
   # pass already: --rerun, the canary) leaves the old record with its own log; then the old record removed,
   # the companions renamed, the record last (a failure there leaves no pass, never one with another's log)
-  local name=$1 k=${key[$1]} d=$store/$1 t f secs cpu rss tree osha=
+  local name=$1 k=${key[$1]} d=$store/$1 t f secs cpu rss tree fso osha=
   mkdir -p "$d" || return 1
   t=$d/.$k.$$
   rm -rf "${t:?}".*
@@ -402,10 +413,10 @@ record_pass() {  # record_pass NAME: its pass in the store at its key (GTS7 (a))
   # review 001, finding 5: a number not measured is nil, so that the record is a whole map (an empty value
   # made it odd-length, which the Clojure reader rejects)
   secs=$(cat "$logs/$name.secs" 2>"$logs/mem-of.err") cpu=$(mem_of "$name" cpu-s) rss=$(mem_of "$name" maxrss-kib) \
-    tree=$(mem_of "$name" tree-peak-kib)
-  printf '{:step "%s" :key "%s" :commit "%s" :dirty %s :worktree "%s" :date "%s"\n :secs %s :cpu-s %s :maxrss-kib %s :tree-peak-kib %s\n :log-sha256 "%s"%s%s}\n' \
+    tree=$(mem_of "$name" tree-peak-kib) fso=$(mem_of "$name" fs-out-kib)
+  printf '{:step "%s" :key "%s" :commit "%s" :dirty %s :worktree "%s" :date "%s"\n :secs %s :cpu-s %s :maxrss-kib %s :tree-peak-kib %s :fs-out-kib %s\n :log-sha256 "%s"%s%s}\n' \
     "$name" "$k" "$commit" "$dirty" "$root" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${secs:-nil}" \
-    "${cpu:-nil}" "${rss:-nil}" "${tree:-nil}" \
+    "${cpu:-nil}" "${rss:-nil}" "${tree:-nil}" "${fso:-nil}" \
     "$(sha256sum < "$logs/$name.log" | cut -c1-64)" "$osha" \
     "$([ -n "${GATE_CLEAN_INNER:-}" ] && echo ' :clean true')" > "$t.edn.tmp" \
     && pass_reads "$t.edn.tmp" "$name" "$k" "$t.log.tmp" "$t.out.tmp" || { rm -rf "${t:?}".*; return 1; }
@@ -540,6 +551,7 @@ run_one() {  # run_one NAME: a step of the plan, as decided (once: a build of th
     echo "$attempt" > "$logs/$n.audit-aborts"
     cp "$logs/$n.log" "$logs/$n.log.aborted$attempt"
   done
+  disk_release "$n"
   # GD4 (GDS12 (a)): a step whose log or outputs say "No space left on device" fails (a full disk's corrupt saves are no
   # pass), whatever its status; NAME.enospc names where
   if enospc "$n" && [ $st = 0 ]; then st=28; echo $st > "$logs/$n.status"; fi
@@ -635,9 +647,17 @@ judge_note() {
 }
 # summary_held NAME: the log has a line of the step's :summary, or the table gives it none (2026-12-23, the seed audit's finding 3: a check
 # whose tool ended early with status 0, judging nothing, was reported ok, its missing line seen by nobody). NAME.nosummary: the pattern
+# (gate-asked-0102: a line that itself says FAIL, which many a :summary shows too, is no verdict of a run that ended 0)
 summary_held() {
   rm -f "${logs:?}/$1.nosummary"
-  [ "${sum_re[$1]:--}" = - ] || grep -qE -- "${sum_re[$1]}" "$logs/$1.log" || { echo "${sum_re[$1]}" > "$logs/$1.nosummary"; return 1; }
+  [ "${sum_re[$1]:--}" = - ] || [ -n "$(grep -aE -- "${sum_re[$1]}" "$logs/$1.log" | grep -avE '^[[:space:]]*FAIL(ED)?([^[:alnum:]]|$)' | head -1)" ] \
+    || { echo "${sum_re[$1]}" > "$logs/$1.nosummary"; return 1; }
+}
+# unjudged NAME: what a passed step's log says it left out, for its status line: "; NOT JUDGED, N: the first". A step says it in a
+# line that begins exactly "not judged: ", then ITEM: REASON; no other words count (gate-asked-0102)
+unjudged() {
+  [ -f "$logs/$1.log" ] || return 0
+  awk 'index($0, "not judged: ") == 1 { if (!n++) s = substr($0, 13, 160) } END { if (n) printf "; NOT JUDGED, %d: %s", n, s }' "$logs/$1.log"
 }
 report() {  # report NAME: a step's outcome, times, memory and summary lines
   local n=$1 s w st b wt
@@ -692,9 +712,9 @@ report() {  # report NAME: a step's outcome, times, memory and summary lines
   fi
   local ns=
   [ -f "$logs/$n.enospc" ] && ns="; NO SPACE LEFT ON DEVICE in $(cat "$logs/$n.enospc"): no pass recorded"
-  [ -f "$logs/$n.nosummary" ] && ns="$ns; ENDED 0 WITHOUT A LINE OF ITS :summary ($(cat "$logs/$n.nosummary")): it judged nothing, or the pattern in test/gate/ is not its lines': no pass recorded"
+  [ -f "$logs/$n.nosummary" ] && ns="$ns; ENDED 0 WITHOUT A LINE OF ITS :summary ($(cat "$logs/$n.nosummary")), a FAIL line aside: it judged nothing, or the pattern in test/gate/ is not its lines': no pass recorded"
   if [ "$st" = 0 ]; then
-    echo "   ok  $n ($w$au)"
+    echo "   ok  $n ($w$au$(unjudged "$n"))"
   else
     echo "   FAILED  $n ($w$au$ns; log $logs/$n.log)"; status=1
   fi
@@ -842,32 +862,105 @@ disk_free_kib() {
   if [ -n "${GATE_DISK_FREE_FILE:-}" ] && [ -n "${ARBACE_GATE_STORE:-}" ]; then cat "$GATE_DISK_FREE_FILE"; return; fi
   df -Pk "$root" 2>"$logs/df.err" | awk 'NR == 2 {print $4 + 0}'
 }
-# disk_admit NAME: 0 when the free disk holds the step's :disk-gib (DISK, the plan's) plus the floor GATE_DISK_FLOOR (GiB,
-# default 25). Below it: the prune's cheap rules once a low spell (gate_prune --cheap, LOGS/disk.log), then a wait for the
-# disk to come back, GATE_DISK_WAIT seconds (default 1800) shared by the run's steps from the spell's start (LOGS/disk.low-since:
-# a later step waits only what is left, so a night of low disk defers its steps at once and does not wait 30 minutes each),
-# polled every GATE_DISK_POLL (30); then 1, NAME.deferred saying why. GATE_DISK_FLOOR=0 and no :disk-gib: never deferred
-disk_admit() {
-  local n=$1 need free since now f=${GATE_DISK_FLOOR:-25} d=${diskgib[$1]:--} w=${GATE_DISK_WAIT:-1800}
+# The disk before a step (GDS12 (a); two floors since 2026-12-31, the user: doc/GATE-DIET-SURVEY.md, "As built: two disk floors ...").
+# A step's recorded output (LOGS/plan/NAME.fs-out, the planner's: the largest :fs-out-kib of its passes with the command it has
+# now, KiB; its :disk-gib when that is more) says which floor is its own:
+#   small  at most GATE_DISK_SMALL_GIB (1): it starts when the free disk holds the small floor GATE_DISK_FLOOR_SMALL (8 GiB), its own
+#          output, and what the steps running may still write, together; never asked for more than a large one is
+#   large  more, or no record: GATE_DISK_FLOOR (25 GiB) plus its :disk-gib, as before
+# What a running step may still write is its recorded output less what its processes have written (/proc/PID/io's write_bytes, the counter
+# that the record is made of: what is written is in the free disk already); not known for one without a record, beside which
+# a small step asks for the large floor too. LOGS/disk-run/NAME ("KIB RUNNER-PID", - for no record) is a step let in and not done
+disk_output() {  # disk_output NAME: its recorded output in KiB; nothing without a record
+  local k d=${diskgib[$1]:--}
+  [ -f "$logs/plan/$1.fs-out" ] || return 0
+  k=$(cat "$logs/plan/$1.fs-out"); case $k in ''|*[!0-9]*) return 0 ;; esac
   [ "$d" = - ] && d=0
-  need=$(awk -v f="$f" -v d="$d" 'BEGIN {printf "%d", (f + d) * 1048576}')
-  [ "$need" -gt 0 ] || return 0
-  free=$(disk_free_kib); free=${free:-0}
-  if [ "$free" -ge "$need" ]; then rm -f "${logs:?}/disk.low-since"; return 0; fi
-  if [ ! -f "$logs/disk.low-since" ]; then
-    date +%s > "$logs/disk.low-since"
-    echo "$(date -u +%T) $n: $(gib "$free") free, below $(gib "$need") (the floor $f GiB + its :disk-gib $d): the cheap prune" >> "$logs/disk.log"
-    gate_prune --cheap >> "$logs/disk.log" 2>&1
-  fi
-  since=$(cat "$logs/disk.low-since" 2>"$logs/df.err"); since=${since:-$(date +%s)}
+  awk -v k="$k" -v d="$d" 'BEGIN {d *= 1048576; printf "%d", (k > d ? k : d)}'
+}
+# written_kib PID...: "PID KIB" a line, what each PID's process tree has written so far, with the children it has waited for
+written_kib() {
+  cat /proc/[0-9]*/stat 2>"$logs/df.err" | awk -v roots="$*" '
+    { s = $0; i = index(s, ")"); while ((j = index(substr(s, i + 1), ")")) > 0) i += j
+      split(substr(s, i + 2), f, " "); kids[f[2]] = kids[f[2]] " " $1 }
+    function io(p,   file, l, w) { file = "/proc/" p "/io"; w = 0
+      while ((getline l < file) > 0) if (l ~ /^write_bytes:/) w = substr(l, 13) + 0
+      close(file); return w }
+    function tree(p,   k, a, n, sum) { sum = io(p); n = split(kids[p], a, " "); for (k = 1; k <= n; k++) sum += tree(a[k]); return sum }
+    END { n = split(roots, r, " "); for (k = 1; k <= n; k++) printf "%s %d\n", r[k], tree(r[k]) / 1024 }'
+}
+disk_pending() {  # disk_pending: the KiB the steps running may still write; "unknown" when one of them has no record
+  local f k p q rows= pids=
+  for f in "$logs"/disk-run/*; do
+    [ -f "$f" ] || continue
+    read -r k p < "$f" || continue
+    kill -0 "$p" 2>"$logs/df.err" || { rm -f "$f"; continue; }
+    [ "$k" != - ] || { echo unknown; return 0; }
+    q=-; [ -f "$logs/${f##*/}.pid" ] && read -r q < "$logs/${f##*/}.pid"
+    rows="$rows$k ${q:--}"$'\n' pids="$pids ${q#-}"
+  done
+  { [ -z "${pids// }" ] || written_kib $pids; echo; printf '%s' "$rows"; } | awk '
+    !rest && NF == 0 {rest = 1; next} !rest {w[$1] = $2; next} NF {d = $1 - w[$2]; if (d > 0) sum += d} END {printf "%d\n", sum}'
+}
+# disk_try NAME RUNNER-PID: one look, one at a time (two steps never take the same room). 0: let in, LOGS/disk-run/NAME written; 1: the free disk is
+# below what NAME asks for by itself; 2: only what the running steps may still write keeps a small step out. For 1 and 2 on stdout: NEED-KIB WHY
+disk_try() {
+  ( flock 9
+    n=$1 f=${GATE_DISK_FLOOR:-25} s=${GATE_DISK_FLOOR_SMALL:-8} d=${diskgib[$1]:--} free=$(disk_free_kib) own=$(disk_output "$1") p= st=1
+    [ "$d" = - ] && d=0
+    need=$(awk -v f="$f" -v d="$d" 'BEGIN {printf "%d", (f + d) * 1048576}') why="the floor $f GiB + its :disk-gib $d"
+    # (what is running is looked at only below the large floor, which is enough for any step)
+    if [ "${free:-0}" -lt "$need" ] && [ -n "$own" ] && [ "$own" -le "$(awk -v g="${GATE_DISK_SMALL_GIB:-1}" 'BEGIN {printf "%d", g * 1048576}')" ]; then   # MUTANT:small
+      p=$(disk_pending)   # MUTANT:pending
+      alone=$(( $(awk -v s="$s" 'BEGIN {printf "%d", s * 1048576}') + own ))
+      if [ "$p" != unknown ] && [ $(( alone + p )) -lt "$need" ]; then
+        need=$(( alone + p )) why="the small steps' floor $s GiB + its recorded output $(gib "$own") + the $(gib "$p") the running steps may still write"
+      else why="$why, beside running steps whose output $([ "$p" = unknown ] && echo "is not recorded" || echo "leaves it no less")"; fi
+      [ "${free:-0}" -lt "$alone" ] || st=2
+    fi
+    if [ "${free:-0}" -ge "$need" ]; then
+      mkdir -p "$logs/disk-run" && echo "${own:--} $2" > "$logs/disk-run/$n"; exit 0
+    fi
+    echo "$need $why"; exit $st
+  ) 9>>"$logs/disk.lock"
+}
+disk_release() { rm -f "${logs:?}/disk-run/$1"; }
+# disk_admit NAME: 0 when the disk holds the step (disk_try). Else: the prune's cheap rules once a low spell (gate_prune --cheap,
+# LOGS/disk.log), then a wait for the disk to come back, GATE_DISK_WAIT seconds (default 1800) shared by the run's steps from the
+# spell's start (LOGS/disk.low-since, the small steps' own disk.low-since-small: a later step waits only what is left, so a night of low
+# disk defers its steps at once and does not wait 30 minutes each), polled every GATE_DISK_POLL (30); then 1, NAME.deferred saying
+# why. A small step that waits only for what the running ones may still write is let in as they end: its wait does not count
+# (but with GATE_DISK_WAIT=0, one look). GATE_DISK_FLOOR=0 and no :disk-gib: never deferred
+disk_admit() {
+  local n=$1 need why r st since now own f=${GATE_DISK_FLOOR:-25} d=${diskgib[$1]:--} w=${GATE_DISK_WAIT:-1800} low=$logs/disk.low-since waited= me=$BASHPID
+  [ "$d" = - ] && d=0
+  [ "$(awk -v f="$f" -v d="$d" 'BEGIN {print (f + d > 0)}')" = 1 ] || return 0
+  own=$(disk_output "$n")
+  [ -z "$own" ] || [ "$own" -gt "$(awk -v g="${GATE_DISK_SMALL_GIB:-1}" 'BEGIN {printf "%d", g * 1048576}')" ] || low=$low-small
   while :; do
-    free=$(disk_free_kib); free=${free:-0}
-    if [ "$free" -ge "$need" ]; then rm -f "${logs:?}/disk.low-since"; echo "$(date -u +%T) $n: the disk back ($(gib "$free") free)" >> "$logs/disk.log"; return 0; fi
+    r=$(disk_try "$n" "$me"); st=$?
+    if [ $st = 0 ]; then
+      rm -f "${low:?}"
+      [ -z "$waited" ] || echo "$(date -u +%T) $n: let in ($(gib "$(disk_free_kib)") free)" >> "$logs/disk.log"
+      return 0
+    fi
+    read -r need why <<< "$r"
+    if [ -z "$waited" ]; then
+      waited=$(date +%s)
+      echo "$(date -u +%T) $n: $(gib "$(disk_free_kib)") free, below $(gib "${need:-0}") ($why)$([ $st = 2 ] || [ -f "$low" ] || echo ": the cheap prune")" >> "$logs/disk.log"
+    fi
+    if [ $st = 2 ] && [ "$w" -gt 0 ]; then rm -f "${low:?}"; sleep "${GATE_DISK_POLL:-30}"; continue; fi
+    if [ ! -f "$low" ]; then
+      date +%s > "$low"
+      gate_prune --cheap >> "$logs/disk.log" 2>&1
+      continue
+    fi
+    since=$(cat "$low" 2>"$logs/df.err"); since=${since:-$(date +%s)}
     now=$(date +%s)
     [ $(( now - since )) -lt "$w" ] || break
     sleep "${GATE_DISK_POLL:-30}"
   done
-  echo "the disk: $(gib "$free") free, below the floor $f GiB + its :disk-gib $d (waited from $(date -u -d "@$since" +%T), GATE_DISK_WAIT $w s)" > "$logs/$n.deferred"
+  echo "the disk: $(gib "$(disk_free_kib)") free, below $why (waited from $(date -u -d "@$since" +%T), GATE_DISK_WAIT $w s)" > "$logs/$n.deferred"
   echo "$(date -u +%T) $n: deferred" >> "$logs/disk.log"
   return 1
 }
@@ -893,7 +986,7 @@ disk_retry() {
   for n in "${order[@]}"; do
     [ "$(cat "$logs/$n.status" 2>"$logs/count.err")" = deferred ] || continue
     rm -f "${logs:?}/$n.done" "${logs:?}/$n.status" "${logs:?}/$n.deferred"
-    rm -f "${logs:?}/disk.low-since"
+    rm -f "${logs:?}/disk.low-since" "${logs:?}/disk.low-since-small"
     GATE_DISK_WAIT=0 run_one "$n"; report "$n"
   done
 }

@@ -1,0 +1,49 @@
+(ns arbace.kernel.faults
+  "The names of the planted faults (C2R_FAULT, native-obj's --mutant): one that no rule asks for stops the run. A run that went on would be one without a fault, and a control
+  that finds nothing in it, or is asked for the unplanted answer, says nothing. The names stand nowhere but where they are asked for, each a string by itself in the sources that
+  read them, and there they are looked up; only a run with a fault reads a source."
+  (:require [arbace.string :as str]))
+
+(def ^:private readers
+  "KIND -> the files that read its faults, a directory all of its, each with what a line must say that asks for one, or nil: any line with a string of the name, whose helper may have any
+  name (then a name of one word, which could be any string, needs a `fault?` or a `mutant?` right before it)."
+  {"C2R_FAULT" [["arbace/kernel/c2r.ae" nil] ["arbace/kernel/c2r" nil] ["arbace/kernel/cfacts.ae" nil] ["arbace/kernel/cfacts" nil] ["arbace/kernel/cstruct.ae" #"C2R_FAULT|choose-faults"]
+                ["arbace/c/check.ae" #"C2R_FAULT"] ["arbace/c/build.ae" #"C2R_FAULT"] ["arbace/c/order.ae" #"C2R_FAULT"] ["arbace/c/reorder.ae" #"C2R_FAULT"]]
+   "--mutant" [["arbace/kernel/native" nil] ["arbace/kernel/passes.ae" #"mutant"] ["arbace/kernel/cstruct.ae" #"build/\*object\*"] ["arbace/c/build.ae" #"fault"]]})
+
+(def ^:private elsewhere "Faults that no source of Arbace's asks for: driver-thread is the C layer's that bin/lib/core/c2r writes for a judged program." {"C2R_FAULT" #{"driver-thread"}})
+
+(defn- home "The first part of ARBACE_PATH that holds the sources, or nil." []
+  (first (filter #(.isFile (java.io.File. (str % "/arbace/kernel/c2r.ae"))) (concat (str/split (or (System/getenv "ARBACE_PATH") "") #":") ["."]))))
+
+(defn- texts [root path]
+  (let [f (java.io.File. (str root "/" path))]
+    (for [^java.io.File g (if (.isDirectory f) (.listFiles f) [f]) :when (and (.isFile g) (str/ends-with? (.getName g) ".ae"))] (slurp g))))
+
+(defn- said? "Whether a line of T has the string S that RE (nil: any) finds something in." [^String t ^String s re]
+  (loop [i (.indexOf t s)]
+    (when-not (neg? i)
+      (let [e (.indexOf t "\n" i) line (subs t (inc (.lastIndexOf t "\n" i)) (if (neg? e) (count t) e))]
+        (or (nil? re) (some? (re-find re line)) (recur (.indexOf t s (inc i))))))))
+
+(defn- asked-for? [root kind ^String nm]
+  (let [s (str \" nm \")]
+    (or (contains? (get elsewhere kind) nm)
+        (if (re-matches #"[a-z0-9]+(-[a-z0-9]+)+" nm)
+          (some (fn [[path re]] (some #(said? % s re) (texts root path))) (readers kind))
+          (and (not= "" nm) (some (fn [[path _]] (some (fn [t] (some #(said? t (str % "? " s) nil) ["fault" "mutant"])) (texts root path))) (readers kind))))
+        (when (= "--mutant" kind)
+          (or (re-matches #"(branch|byte):.+:[0-9]+" nm) ; (one of no place in the unit is refused there)
+              (when (str/starts-with? nm "regs-") (some #(said? % (str "\"--" nm \") nil) (texts root "arbace/kernel/native.ae")))
+              (when-let [[_ of] (re-matches #"(.+)-seen" nm)] (some #(said? % (str "(flow-fault? \"" of "\")") nil) (texts root "arbace/c/build.ae"))))))))
+
+(defn unknown
+  "What is wrong with the planted fault NM of KIND (C2R_FAULT: also `A+B`), or nil: nothing, or none is asked."
+  [kind nm]
+  (when-not (str/blank? nm)
+    (if-let [root (home)]
+      (when-let [no (first (remove #(asked-for? root kind %) (if (= "C2R_FAULT" kind) (str/split nm #"\+" -1) [nm])))] (str kind " " (if (= no nm) nm (str nm ": " no)) ": no planted fault has this name"))
+      (str kind " " nm ": the sources aren't here, which the names of the faults are looked up in"))))
+
+(defn known "NM, a planted fault of KIND or none; an exception for a name that nobody asks for." [kind nm]
+  (if-let [w (unknown kind nm)] (throw (ex-info w {::unknown nm})) nm))

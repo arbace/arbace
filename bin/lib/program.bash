@@ -31,13 +31,13 @@ link_flags() {
 # the runtime key (bin/lib/version.bash; the program that compiles them has that runtime) and
 # Arbace's sources (the namespaces compiled and the back end, arbace.c2j, which compiles them):
 # bin/lib/version.bash's arbace_aot_key, the embedded ones since GT2 (doc/GATE-SURVEY.md, GTS5 (a)); and c2j's switches when one is set
-aot_key() { arbace_switched "$(arbace_aot_key "$root")" aot; }
+aot_key() { local k; k=$(arbace_aot_key "$root") && arbace_switched "$k" aot; }
 
 # aot_key_write DIR: records the key of the tree DIR just made, in DIR.key, and beside it the runtime
 # key it was made with, in DIR.runtime (JCS76 (a): aot_key hashes the runtime with Arbace's
 # sources, so it cannot be read back; a tree copied without its executable still names its
 # runtime, which bin/java-check's compiled level reads)
-aot_key_write() { aot_key > "$1.key"; arbace_runtime_key "$root" > "$1.runtime"; }
+aot_key_write() { { aot_key > "$1.key" && arbace_runtime_key "$root" > "$1.runtime"; } || { rm -f "$1.key" "$1.runtime"; return 1; }; }
 
 # seed_aot HOST OUT: stage 0's compiled namespaces (RPS95 (b)): HOST, an executable of the
 # checkout's runtime, compiles the checkout's namespaces into OUT/aot and records OUT/aot.key and
@@ -66,7 +66,7 @@ seed_aot() {
 host_compiles() {
   local host=$1 key hkey
   . "$root/bin/lib/version.bash"
-  key=$(arbace_runtime_key "$root")
+  key=$(arbace_runtime_key "$root") || return 1
   hkey=$(env -u ARBACE_NO_AOT "$host" -e '(print (:runtime *arbace-version*))' 2>"$discard")
   # ARBACE_AOT_ONEPASS=force: one run whatever the host (measurements; not for a fixpoint)
   if [ "$key" != "$hkey" ] && [ "${ARBACE_AOT_ONEPASS:-}" != force ]; then
@@ -178,7 +178,7 @@ host_arch() { case $(uname -m) in aarch64) echo arm64 ;; *) echo amd64 ;; esac; 
 program_build=build
 program_base() {
   local k rk c e
-  k=$(aot_key); rk=$(arbace_runtime_key "$root")
+  k=$(aot_key) && rk=$(arbace_runtime_key "$root") || return 1
   for c in ${ARBACE_PROGRAM_BASE:-} "$dir" "$(arbace_gate_cache "$root")/amd64" "$root/target/seed"; do
     e=$c/$(host_arch)/arbace; [ -x "$e" ] || e=$c/arbace
     [ -x "$e" ] && program_aot_current "$c/aot" || continue
@@ -206,7 +206,8 @@ program_base() {
 # program_aot_current AOTDIR: AOTDIR holds compiled namespaces (packages.edn) whose key, AOTDIR.key,
 # is the checkout's (aot_key: the runtime and Arbace's sources). The base's test, in one place
 program_aot_current() {
-  [ -f "$1/packages.edn" ] && [ -f "$1.key" ] && [ "$(cat "$1.key")" = "$(aot_key)" ]
+  local k
+  [ -f "$1/packages.edn" ] && [ -f "$1.key" ] && k=$(aot_key) && [ "$(cat "$1.key")" = "$k" ]
 }
 
 # program_overlay: the patched Go runtime's overlay file (bin/jrt overlay), printed

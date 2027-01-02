@@ -1,5 +1,5 @@
 /* What C says always_inline to stands in its callers, whatever its size and however often it is called; what only says inline, or nothing, does not, nor does one that calls itself,
-   one with a section of its own that the caller hasn't, or one whose address is asked: that one has its own body beside. Our own writing: a laundry's machines and coins.
+   or one whose address is asked: that one has its own body beside. One with a section of its own goes in too, as gcc's does (2027-01-01; it stayed out before). Our own writing: a laundry's machines and coins.
    nobj-with: --regs body --peep all --place-always
    nobj-opts: -fzero-call-used-regs=used-gpr
    nobj-opts-arm64: -ftrivial-auto-var-init=zero
@@ -10,13 +10,11 @@
    nobj-symbol: ironed
    nobj-symbol: rinsed
    nobj-symbol: asked
-   nobj-section: .text.cellar AX
    nobj-no-undef: missing
    nobj-mutant: place-always
    nobj-mutant: place-inline
    nobj-mutant: place-size
    nobj-mutant-arm64: place-size:nowhere
-   nobj-mutant: place-section
    nobj-mutant: place-statics
    nobj-mutant: once-frame */
 #define ALWAYS static inline __attribute__((always_inline))
@@ -53,8 +51,8 @@ static
 #endif
 int rinsed(int n) { if (n < 2) return n; return rinsed(n - 1) * 3 + n; }
 ALWAYS int asked(int a) { return a - coins % 7; }
-static inline __attribute__((always_inline, section(".text.cellar"))) int cellar(int a) { return a + 40; }
+static inline __attribute__((always_inline, section(".text.cellar"))) int in_cellar(int a) { return a + 40; }
 int (*which(int n))(int) { return n ? asked : 0; }
 int morning(int load) { int till = 90; load = in_wash(load, 30); in_pay(&till, load & 15); load += in_wash(load + 1, 60); in_pay(&till, 7); return load * 3 + in_change(&till) + folded(load); }
 int evening(int load) { int s = 0; for (int i = 0; i < 3; i++) { s = s * 7 + (i ? in_wash(load + i, 60) : in_wash(load + i, 30)); if (s & 1) continue; s += big_sort(s) - asked(i); } return s + ironed(s) + rinsed(load & 7); }
-int night(int load) { return big_sort(load) + big_sort(load * 5) + cellar(load) + huge_count(load) + folded(load) + ironed(load); }
+int night(int load) { return big_sort(load) + big_sort(load * 5) + in_cellar(load) + huge_count(load) + folded(load) + ironed(load); }

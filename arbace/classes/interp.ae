@@ -2109,6 +2109,27 @@
                (str "Failed listed permitted subclass check: class " (str/replace n "/" ".") " is not a permitted subclass of "
                     (str/replace s "/" ".")))))))
 
+(defn- variadic-code
+  "A form of define! with each compiled variadic fn's code in it (c2j's class, :c2j/code, of Compiler$AOTR<k>) extending RestFn in
+  Object's place (c2j-variadic-1231). Compiler$AOTRestFn asks its body by Go's assertion for doInvoke, which no interface that an
+  object of a class made at run time implements declares (arbace.j2g.dyn/interfaces): the call was an ArityException of -1. The
+  objects of a subclass of RestFn (its DynSub type) have RestFn's, of the same parameters: k to 19. A fn of 20 parameters before its
+  rest, or of 20 alone, has no such method in the world and is refused as before."
+  [form]
+  (let [nested (fn [x] (if (and (seq? x) (= 'defclass (first x)))
+                         (let [r (rest x) v (variadic-code r)] (if (identical? r v) x (with-meta (cons 'defclass v) (meta x))))
+                         x))
+        inside (mapv nested form)
+        ;; (any other class's form is given on as it came)
+        [head ext sup impl is & members :as form] (if (every? true? (map identical? form inside)) form (with-meta (apply list inside) (meta form)))]
+    (if (and (:c2j/code (meta head)) (= [:extends 'java.lang.Object :implements] [ext sup impl])
+             (some #(str/starts-with? (str %) "arbace.lang.Compiler$AOTR") is))
+      (with-meta (list* head ext 'arbace.lang.RestFn impl is
+                        '(method ^:public getRequiredArity ^int [this] (unchecked-int 0)) ; (abstract in RestFn; the fn answers its own)
+                        members)
+        (meta form))
+      form)))
+
 (defn define!
   "Compiles Java forms (each the rest of a defclass form) in namespace ns as one compilation,
   the sibling Java forms entered as declarations, into interpreted classes. Returns [[dotted-name
@@ -2120,7 +2141,7 @@
                       :assert-holders (atom {}) :holder-first (atom {})}]
     (with-redefs [a/accessorize (fn [_ node] node)]
      (binding [a/*accessors* false]
-      (let [names (analyze-forms ns forms siblings)
+      (let [names (analyze-forms ns (map variadic-code forms) siblings)
             order (vec (remove #(or (:declared-only (a/decl %)) (:switch-holder (a/decl %))) @(:order a/*unit*)))
             sorted (#'a/supertypes-first order)
             _ (check-sealed! order)

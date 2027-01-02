@@ -1,6 +1,6 @@
 # Trying Arbace
 
-To look at it without building anything, take the [ready-built program](https://github.com/arbace/arbace/releases/tag/build-aa89b045) for Linux on x86-64; that page says what it can do alone. What follows builds it from the sources.
+To look at it without building anything, take the [ready-built program](https://github.com/arbace/arbace/releases/tag/build-3895645e) for Linux on x86-64; that page says what it can do alone. What follows builds it from the sources.
 
 **What you need**
 

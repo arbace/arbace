@@ -105,7 +105,7 @@ unset -f mask_vary; . "$T/fns.bash"; declare -F mask_vary > /dev/null || mask_va
 
 # --- Part B: java.check's gather and plan (stage 0) ----------------------------------------------------------------------
 if [ -z "${ARBACE_HOST_EXE:-}" ]; then
-  echo "skip Part B: no ARBACE_HOST_EXE (the tools' host)"
+  echo "not judged: java-judge-part-B: no ARBACE_HOST_EXE (the tools' host)"
 else
   B=$T/b; mkdir -p "$B/work/record" "$B/ref"
   h64() { printf '%s' "$1" | sha256sum | cut -c1-64; }

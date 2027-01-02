@@ -145,7 +145,7 @@ if cgmem; then
   before A end B start && ok "2b: B (6 GiB, 7.5 at its cap) waited for A" || bad "2b: B ran beside A: $(cat "$LOG")"
   before C start A end && ok "2b: C backfilled beside A past a head that fits only raw" || bad "2b: C did not backfill: $(cat "$LOG")"
 else
-  echo "skip 2b: no cgroup v2 memory controller of the test's own ($CGR)"
+  echo "not judged: heavy-lock-2b: no cgroup v2 memory controller of the test's own ($CGR)"
 fi
 
 # 3. FIFO with room for one job only
@@ -228,7 +228,7 @@ if cgmem; then
   [ -n "$left" ] && bad "8: a job group left: $left" || ok "8: no job group left"
   unset HEAVY_LOCK_MEMAVAIL_KIB
 else
-  echo "skip 8: no cgroup v2 memory controller of the test's own ($CGR)"
+  echo "not judged: heavy-lock-8: no cgroup v2 memory controller of the test's own ($CGR)"
 fi
 
 # N slots (2026-11-29). The cap the memory rule reads each job at: 125% with cgroup v2's memory controller, else 100%; the
@@ -276,7 +276,7 @@ if [ -n "$cg" ]; then
   before A end C start && ok "12: C (5 GiB, 6.25 at its cap) waited" || bad "12: C ran beside A and B: $(cat "$LOG")"
   before D start A end && [ "$(slot D)" = 3 ] && ok "12: D backfilled into slot 3 past a head that fits only raw" || bad "12: D: $(cat "$LOG")"
 else
-  echo "skip 12: no cgroup v2 memory controller of the test's own ($CGR)"
+  echo "not judged: heavy-lock-12: no cgroup v2 memory controller of the test's own ($CGR)"
 fi
 
 # 13. FIFO at four slots with room for one job beside two holders: A, B (1 GiB) hold slots 1, 2 with 7.5 available; one
@@ -378,7 +378,7 @@ if cgmem && grep -qw pids "$CGR/cgroup.subtree_control"; then
   grep -q 'process(es) of the job passed the cap (1 GiB' "$D/stderr" && ok "15: real: heavy-lock reported the kill" || bad "15: real report: $(cat "$D/stderr")"
   [ -z "$(ls -d "$CGR"/arbace-lock/*/ 2>/dev/null)" ] && ok "15: real: no group left" || bad "15: real: left $(ls "$CGR/arbace-lock")"
 else
-  echo "skip 15 (real): no cgroup v2 memory and pids controllers of the test's own ($CGR)"
+  echo "not judged: heavy-lock-15: no cgroup v2 memory and pids controllers of the test's own ($CGR)"
 fi
 unset HEAVY_LOCK_MEMTOTAL_KIB HEAVY_LOCK_MEMAVAIL_KIB
 
@@ -408,7 +408,7 @@ sig_case() {  # sig_case HEAVY-LOCK SIGNAL NAME: prints "STATUS GROUP-LEFT(0/1)"
 }
 for sg in TERM HUP; do
   # a signal ignored at a shell's start stays so (nohup's SIGHUP): neither this test nor heavy-lock can take it, the job runs to its end
-  if [ $sg = HUP ] && [ $(( 0x$(awk '/^SigIgn/ {print $2}' /proc/self/status) & 1 )) = 1 ]; then echo "skip 16: SIGHUP: this test was started with it ignored (nohup)"; continue; fi
+  if [ $sg = HUP ] && [ $(( 0x$(awk '/^SigIgn/ {print $2}' /proc/self/status) & 1 )) = 1 ]; then echo "not judged: heavy-lock-16-HUP: this test was started with it ignored (nohup)"; continue; fi
   r=$(sig_case "$HL" "$sg" "$sg")
   [ "$r" = "143 0" ] && ok "16: SIG$sg to the job's group: heavy-lock exits 143, its group removed" || bad "16: SIG$sg: status and group left: $r ($(cat "$T/sig-$sg/stderr.S"))"
 done

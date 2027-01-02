@@ -306,7 +306,7 @@ grep -q '^  if clean_may_publish; then' "$here/bin/gate" && ok "clean_launch pub
 d=$t/sig-none; mkdir -p "$d"; "$t/launcher" "$t/block.bash" "$d" end > /dev/null 2>&1
 [ "$(cat "$d/launcher-end" 2>&1)" = 0 ] && [ "$(ls "$d/store" | tr '\n' ' ')" = "new.edn old.edn " ] \
   && ok "control: a run that ends without a signal publishes its pass (status 0, new.edn in the store)" || no "control: no signal: $(cat "$d/launcher-end" 2>&1), store $(ls "$d/store" 2>&1 | tr '\n' ' ')"
-[ -n "$dflt_int" ] || echo "skip SIGINT: env has no --default-signal (a background job ignores SIGINT)"
+[ -n "$dflt_int" ] || echo "not judged: clean-resume-SIGINT: env has no --default-signal (a background job ignores SIGINT)"
 d=$t/sig-old-TERM; sig_run "$t/block-old.bash" "$d" TERM
 [ ! -f "$d/launcher-end" ] && [ ! -f "$d/clean-TAG.edn" ] && ok "control: the launcher's pipeline as it was dies with SIGTERM to the group: nothing copied" \
   || no "control: the old launcher copied ($(ls "$d" | tr '\n' ' '))"

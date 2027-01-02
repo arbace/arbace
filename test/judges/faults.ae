@@ -1,0 +1,107 @@
+(ns judges.faults
+  "test/judges/CROP.bash's cases of the catches that took a fault of ours for a verdict (silent-judges-0102; doc/core/SPEC.md §66). At each place a null pointer is planted
+  (ARBACE_REFUSALS=plant:PLACE, here switched in place): it must be heard, by `a fault of ours` and the place, in what is thrown or answered; then the same question without it
+  has its own answer, asked after the planted one, so that nothing of a fault is remembered. With the catch silent again, as it was, the fault must not be heard: else the case
+  shows nothing. `caught: CASE` or `MISSED: CASE`, exit 1 when one is missed."
+  (:require [arbace.c.refusal :as refusal] [arbace.string :as str]))
+
+(def ^:private missed (atom 0))
+(defn- case! [what ok? why] (when-not ok? (swap! missed inc)) (println (if ok? (str "caught: " what) (str "MISSED: " what ": " (let [s (str why)] (subs s 0 (min 300 (count s)))))))  (flush))
+(defn switch! [place]
+  (alter-var-root #'refusal/planted (constantly place)) (alter-var-root #'refusal/watched? (constantly (some? place))) (.clear ^java.util.Map @#'refusal/said))
+(defn- words "What F answers, or the words of what it throws, with what it says on stderr." [f]
+  (let [err (java.io.StringWriter.) r (binding [*err* err] (try (pr-str (f)) (catch Throwable e (str "threw " (.getMessage e)))))] (str r " " err)))
+(declare silent)
+(defn heard?
+  "Whether the fault planted at PLACE is heard by F, and F answers as GOOD? asks without it: [OK WHY]."
+  [place good? f]
+  (let [w (try (switch! place) (words f) (finally (switch! nil))) own (try (f) (catch Throwable e e)) s (silent place f)]
+    (cond (str/includes? s refusal/fault-word) [false (str "heard with the catch silent too: " s)]
+          (not (str/includes? w (str "planted at " place))) [false (str "the place isn't come to: " w)]
+          (not (str/includes? w (str refusal/fault-word place ":"))) [false (str "not heard: " w)]
+          (not (good? own)) [false (str "without the fault: " (pr-str own))]
+          :else [true ""])))
+(defn- planted! [what place good? f] (let [[ok? why] (heard? place good? f)] (case! (str what " (" place ")") ok? why)))
+(defmacro ^:private with-roots "The body with the vars' roots the values." [vs & body]
+  (let [ps (partition 2 vs) olds (repeatedly (count ps) gensym)]
+    `(let [~@(mapcat (fn [o [v _]] [o `(deref ~v)]) olds ps)]
+       (try ~@(for [[v x] ps] `(alter-var-root ~v (constantly ~x))) ~@body (finally ~@(map (fn [o [v _]] `(alter-var-root ~v (constantly ~o))) olds ps))))))
+(defn- silent "WORDS of F with the fault planted at PLACE and every refused-or taking anything." [place f]
+  (with-roots [#'refusal/swallowed (fn [& _] nil)] (try (switch! place) (words f) (finally (switch! nil)))))
+(defn- v "The var NS/NAME, private or not, its namespace loaded." [s] (let [s (symbol s)] (require (symbol (namespace s))) (ns-resolve (the-ns (symbol (namespace s))) (symbol (name s)))))
+(defn- temp ^String [^String dir ^String nm ^String text] (let [f (java.io.File. dir nm)] (.mkdirs (.getParentFile f)) (spit f text) (.getPath f)))
+
+(defn llvm [dir]
+  (let [verify (v "arbace.repr.llvm.verify/verify-file")
+        ;; a debug location whose scope is no scope: the Verifier sees it once the inline node is numbered
+        ll (temp dir "parcel.ll" (str "define void @sends() !dbg !3 {\n  ret void, !dbg !DILocation(line: 1, scope: !0)\n}\n!llvm.dbg.cu = !{!1}\n!llvm.module.flags = !{!2}\n"
+                                      "!0 = !{}\n!1 = distinct !DICompileUnit(language: DW_LANG_C99, file: !4, emissionKind: FullDebug)\n!2 = !{i32 2, !\"Debug Info Version\", i32 3}\n"
+                                      "!3 = distinct !DISubprogram(name: \"sends\", file: !4, line: 1, type: !5, unit: !1, spFlags: DISPFlagDefinition)\n!4 = !DIFile(filename: \"parcel.c\", directory: \"/\")\n"
+                                      "!5 = !DISubroutineType(types: !0)\n"))
+        other? (fn [r] (and (vector? r) (contains? #{"invalid" "debug"} (first r))))]
+    (planted! "a wrong inline !DILocation is no valid module, a fault in numbering it neither" "arbace.repr.llvm.verify/hoist" other? #(verify ll))
+    (planted! "nor one in the uniquing of the nodes" "arbace.repr.llvm.verify/upgrade" other? #(verify ll))
+    (temp dir "work/modules.tsv" (str "tx-O0.sends\t" ll "\t0\n"))
+    (planted! "a fault in a module's own verdict doesn't hand it to lli's record" "arbace.llvm.check/verdicts" #(= 0 (get-in % ["tx-O0.sends" :status])) #((v "arbace.llvm.check/verdicts") (str dir "/work")))))
+
+(defn mlir [_]
+  (let [forms (fn [t] (:forms ((v "arbace.repr.mlir/read-section") t)))
+        adds (forms "func.func @sum(%a : i32, %b : i32) -> i32 {\n  %0 = arith.addi %a, %b : i32\n  return %0 : i32\n}\n")
+        constraint (fn [op] (let [c (v "arbace.repr.mlir.asm/constraint")] (c (:constraint (first (:attributes ((v "arbace.repr.mlir.asm/op-def") op)))))))
+        enum (constraint "test.i32_enum_attr") stored? (v "arbace.mlir.verify-ods/stored?") first-failure (v "arbace.mlir.verify/first-failure")]
+    (planted! "two types aren't the same by a fault of the printer" "arbace.repr.mlir.ops.verify-scf/same-type" false? #((v "arbace.repr.mlir.ops.verify-scf/same-type?") 'i32 'i64))
+    (planted! "nor two lists of types" "arbace.repr.mlir.ops.verify-smt/same-types" false? #((v "arbace.repr.mlir.ops.verify-smt/same-types?") '[i32] '[i64]))
+    ;; (each class asked once a process: the fault planted must not be the remembered answer)
+    (.clear ^java.util.Map @(v "arbace.mlir.verify-ods/storage-tests"))
+    (planted! "a fault in a storage class's test is no unknown class" "arbace.mlir.verify-ods/storage-test" some? #(let [r ((v "arbace.mlir.verify-ods/storage-test") "::mlir::IntegerAttr")] (when (seq? r) r)))
+    (let [t {:memo (java.util.concurrent.ConcurrentHashMap.) :merged (delay ((v "arbace.repr.mlir.asm/ods")))}]
+      (planted! "nor under a tool's registry" "arbace.mlir.verify-ods/tool-storage-test" some? #(let [r ((v "arbace.mlir.verify-ods/tool-storage-test") t "mlir::IntegerAttr")] (when (seq? r) r))))
+    (planted! "an attribute isn't dropped by a fault in its test" "arbace.mlir.verify-ods/stored" true? #(stored? enum '(int 5 i32)))
+    (planted! "a property's conversion doesn't pass by a fault" "arbace.mlir.verify-ods/property-conversion" #(= "expected IntegerAttr" %)
+              #((v "arbace.mlir.verify-ods/property-conversion-error") {:convert-from-attribute "return convertFromAttribute($_storage, $_attr, $_diag);" :storage-type "int64_t"} '(string "a")))
+    (planted! "a section doesn't verify by a fault in a predicate" "arbace.mlir.verify-ods/evaluate" nil? #(first-failure adds))
+    (planted! "nor resolve by one in its building" "arbace.mlir.held-ir/resolve-error" nil? #((v "arbace.mlir.held-ir/resolve-error") "" adds #{}))
+    (let [hook @(v "arbace.mlir.verify/op-invariants-hook") old @hook
+          w (try (reset! hook (fn [& _] (throw (NullPointerException. "planted")))) (words #(first-failure adds)) (finally (reset! hook old)))]
+      (case! "a section doesn't verify where the verifier of one of its ops threw" (and (str/includes? w refusal/fault-word) (str/includes? w "arbace.mlir.verify/first-failure")) w))
+    ;; an enum of the global namespace: its class has no namespace, and was a crash taken for an unknown class
+    (let [got (mapv #(stored? enum %) ['(int 5 i32) '(int 10 i32) '(int 7 i32) '(int 5 i64) '(string "5")])]
+      (case! "an enum attribute of the global namespace is judged by its class" (= [true true false false false] got) (pr-str got)))
+    (let [got ((v "arbace.mlir.verify-ods/storage-test") "::NobodysAttr")] (case! "a class without a namespace that nothing defines is unknown" (= :arbace.mlir.verify-ods/unknown got) (pr-str got)))))
+
+(defn asm [dir]
+  (let [row (v "arbace.asm.riscv64.objcheck/file-row") line (v "arbace.asm.arm64.decode-check/word-line")
+        s (fn [nm opts check] (temp dir nm (str "# RUN: llvm-mc -filetype=obj -triple=riscv64 %s | llvm-objdump -d " opts "- | FileCheck %s\n# CHECK: " check "\nadd_up:\n  addi a0, a0, 1\n  beqz a0, add_up\n")))
+        whole? #(and (pos? (long (:stated %))) (= (:stated %) (:met %)))]
+    (planted! "a crash of RISC-V's decoder is no <unknown>" "arbace.asm.riscv64.objcheck/line" whole? (let [f (s "line.s" "" "addi a0, a0, 0x1")] #(row f)))
+    (planted! "nor one where the branches' targets are looked for" "arbace.asm.riscv64.objcheck/target" whole? (let [f (s "target.s" "--symbolize-operands " "addi a0, a0, 0x1")] #(row f)))
+    (planted! "a fault of arm64's printer isn't a word it has no text for" "arbace.asm.arm64.decode-check/print-word" #(str/includes? % "add") #(line 0x10000 0x91000400))
+    (planted! "nor one of the reader" "arbace.asm.arm64.decode-check/read-word" #(str/includes? % "add") #(line 0x10000 0x91000400))))
+
+(defn rust [dir]
+  (let [define (fn [b] (list 'llvm/define (symbol (:name b)) ({"main" 1 "helper" 2} (:name b)))) refuse (v "arbace.rust.back.codegen/unsupported")
+        one (v "arbace.rust.back.check/check-one") module (v "arbace.rust.back.check/module-forms") bodies [{:name "main"} {:name "helper"}]
+        ;; (two functions of no program: what codegen and the readers would give, for the judge alone)
+        on (fn [cg f] (with-roots [(v "arbace.rust.front.mir/read-all") (constantly {:bodies bodies}) (v "arbace.repr.llvm/read-ll") (constantly (map define bodies))
+                                   (v "arbace.rust.back.check/reachable") identity (v "arbace.rust.back.check/global-map") (constantly {}) (v "arbace.rust.back.check/normalize") (fn [f _] [(str (second f)) (nth f 2)])
+                                   (v "arbace.rust.back.codegen/new-globals") (constantly nil) (v "arbace.rust.back.codegen/module-extras") (constantly []) (v "arbace.rust.back.codegen/codegen-fn") cg]
+                        (f)))
+        good (fn [b _ _] (define b)) none (fn [_ _ _] (refuse "a thing")) control (fn [rs] (second (first (filter #(= "(control)" (first %)) rs))))]
+    (temp dir "two.mir.edn" "")
+    (planted! "the control of codegen-check doesn't go without a word" "arbace.rust.back.check/control" #(= :pass (control %)) #(on good (fn [] (one dir "two"))))
+    (let [w (on none #(control (one dir "two")))] (case! "where its function is refused it says that it didn't run" (str/includes? (str w) "didn't run") w))
+    (planted! "a module isn't left out by a fault of codegen's" "arbace.rust.back.check/module-forms" #(= 2 (count (filter (fn [f] (= 'llvm/define (first f))) %))) #(on good (fn [] (module dir "two"))))
+    (let [w (on none #(module dir "two"))] (case! "one that codegen refuses by name is left out" (nil? w) (pr-str w)))))
+
+(defn kernel [_]
+  (let [same (v "arbace.attach.check/same") encodes (v "arbace.attach.check/enc-bytes") ids (v "arbace.kernel.javaemit-check/census") mutate (v "arbace.kernel.javaemit-check/*mutate*")
+        mutants (v "arbace.kernel.javaemit-check/mutants!") body ['(f.load 1) '(if c 2 3)]
+        ours (fn [_] {:steps (if-let [m @mutate] (m body) body)})]
+    (planted! "two values aren't the same by two faults in their encoding" "arbace.attach.check/enc-bytes" nil? #(same :mlir (list 'a 1) (list 'a 1)))
+    (let [o (Object.) w (words #(same :mlir o o))] (case! "nor by having no encoding both" (and (:why (encodes :mlir o)) (str/includes? w "has no CR6 encoding")) w))
+    (planted! "a mutant isn't found by a crash of its own emission" "arbace.kernel.javaemit-check/mutants" #(pos? (long (or % 0)))
+              #(do (reset! @ids {}) (mutants "judges.Faults.load" (ours nil) ours) (get-in @@ids [:mutants :constant :found])))))
+
+(defn -main [crop dir]
+  (({"kernel" kernel "llvm" llvm "mlir" mlir "asm" asm "rust" rust} crop) dir)
+  (shutdown-agents) (System/exit (if (zero? (long @missed)) 0 1)))

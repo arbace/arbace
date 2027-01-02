@@ -3,6 +3,7 @@
    no_such_ruler and no_such_length are defined nowhere: an object that asks for one does not link. Judged against gcc's object of this file, linked with object-literal-compare.main.c.
    Arbace's own. */
 /* c2r-mutant: literal-fold */
+/* c2r-mutant: literal-bytes */
 int no_such_month(void);
 void no_such_ruler(void);
 void no_such_length(void);
@@ -31,6 +32,9 @@ int lengths(int x)
 	NEED(!__builtin_strcmp("a\0b", "a\0c"));
 	NEED(__builtin_memcmp("a\0b", "a\0c", 3) < 0);
 	NEED(__builtin_strcmp("\377", "a") > 0);
+	NEED(__builtin_strlen("\377\200x") == 3);
+	NEED(__builtin_strlen("µs") == 3);
+	NEED(__builtin_strncmp("\377", "\376", 1) > 0);
 	return x + 1;
 }
 /* the values themselves, and one that is no literal's */
@@ -42,6 +46,7 @@ int order(int i)
 	case 2: return __builtin_strcmp("ab", "a");
 	case 3: return __builtin_memcmp("ab", "ac", 1);
 	case 4: return (int) __builtin_strlen("");
+	case 5: return (int) __builtin_strlen("5 µs, 21 \260C");
 	}
 	return 9;
 }

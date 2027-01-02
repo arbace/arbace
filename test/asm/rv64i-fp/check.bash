@@ -26,6 +26,7 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+. "$root/bin/lib/core/ask.bash" # out_has
 goroot=${ARBACE_GOROOT:-/root/tamago-go}
 here=$root/test/asm/rv64i-fp
 work=$root/.tmp/rv64i-fp
@@ -64,10 +65,12 @@ fi
 
 # 3. the controls
 for c in result flag; do
-  if "$work/rv64ifp" -control $c < "$work/vectors.txt" > "$work/control-$c.txt"; then
-    echo "rv64i fp-check: FAILED: the control '$c' passed"; fail=1
-  else
+  # (until 2027-01-01 any status but 0 was the control's success: a driver that died, or read no vector, was one too)
+  st=0; "$work/rv64ifp" -control $c < "$work/vectors.txt" > "$work/control-$c.txt" || st=$?
+  if [ $st = 1 ] && grep -q '^FAIL fdiv\.d rm=2 ' "$work/control-$c.txt" && out_has -E "^$total vectors over [0-9]+ operations, 1 differ\$" -- tail -1 "$work/control-$c.txt"; then
     echo "rv64i fp-check: control '$c' failed, as it must ($(tail -1 "$work/control-$c.txt"))"
+  else
+    echo "rv64i fp-check: FAILED: the control '$c' (one fdiv.d vector altered): status $st, not by that one vector: $(tail -1 "$work/control-$c.txt")"; fail=1
   fi
 done
 

@@ -7,7 +7,7 @@ What there is today, what there is not, and how the parts stand under each other
 | there today | not there |
 |---|---|
 | Eighteen languages, each read, run, compiled and printed ([LANGUAGES.md](LANGUAGES.md)) | Every program of these languages. What is refused, or answers differently, is listed: [doc/core/LIMITS.md](core/LIMITS.md) |
-| One program for Linux, on x86-64 and arm64, that builds itself again from its own sources. For x86-64 it can be [downloaded ready built](https://github.com/arbace/arbace/releases/tag/build-aa89b045) | A download for arm64. There you build it, and that takes much memory ([TRY.md](TRY.md)) |
+| One program for Linux, on x86-64 and arm64, that builds itself again from its own sources. For x86-64 it can be [downloaded ready built](https://github.com/arbace/arbace/releases/tag/build-3895645e) | A download for arm64. There you build it, and that takes much memory ([TRY.md](TRY.md)) |
 | A C compiler, an assembler and a linker of our own for x86-64, arm64 and 32-bit x86. On x86-64 they make a Linux kernel that boots | A replacement for gcc: the code is larger and slower, and only what the kernel and our tests need has been tried |
 | Checks for each language against its own test suites, with every failure in a list with its reason | A stable language or a stable command line. Names and options still change, and there are no numbered releases |
 | Clojure's own test suite, run on Arbace | Java's class files in the main program: Arbace's executable has no JVM. Clojure libraries are used from their sources |

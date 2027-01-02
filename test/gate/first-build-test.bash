@@ -143,7 +143,7 @@ build() { [ -n "${first_only:-}" ] || { echo "not a first build" >&2; return 1; 
 first_exe=; first_host "$J2G_GO_EXE"; st=$?; echo "first_exe=$first_exe"; exit $st; fi\
 if [ "${1:-}" = --test-first-cacheable ]; then variant=${TEST_VARIANT:-}; j2g_args=(${TEST_J2G_ARGS:-}); first_cacheable "$J2G_GO_EXE"; exit $?; fi\
 if [ "${1:-}" = --test-build-path ]; then\
-gocache_trim() { :; }; build_go_print_cache_trim() { :; }; image() { :; }; aot_key_write() { :; }\
+gocache_trim() { :; }; build_go_print_cache_trim() { :; }; image() { :; }; aot_key_write() { :; }; refused_stops() { :; }\
 host_compiles() { [ "${HOST_SAME:-}" = 1 ]; }; host_compile() { echo "host_compile $1" >> "$PATH_LOG"; mkdir -p "$2"; }\
 first_host() { echo first_host >> "$PATH_LOG"; first_exe=$dir/first-stub; }; prepare() { echo prepare >> "$PATH_LOG"; return 1; }\
 arches=amd64 build; exit 0; fi' "$r/bin/arbace-go"

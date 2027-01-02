@@ -7,12 +7,18 @@
 #   bin/core-kernel native-link --pie OUT FILE...   a program that runs wherever the kernel puts it, under bin/lib/core/static-pie-amd64.lds: its objects are made with -fPIE, and its start code
 #                                               corrects the addresses in its data by the rows of .rela.dyn (musl's rcrt1).
 #
+#   bin/core-kernel native-link --shared [--soname NAME] [--entry NAME] [--dynamic-list FILE] [--version-script FILE] [--symbolic-functions] [--symbolic] [--nodelete] [--no-undefined] OUT FILE...   a shared library, under bin/lib/core/shared-amd64.lds:
+#                                               its objects are made with -fPIC. A name nobody defines is left to whoever loads it, unless --no-undefined.
+#   bin/core-kernel native-link --loader PATH [--pie] OUT FILE...   a program that the loader at PATH puts together with the libraries among the FILEs (NAME.so, by their own sonames), under
+#                                               bin/lib/core/dynamic-amd64.lds. Both are bound whole at the start (-z now) (doc/core/KERNEL-LINK-SURVEY.md §13).
+#
 # No tool of the host's takes part.
 #
 #   bin/core-kernel native-link --arch amd64|arm64 OUT FILE...   the same, a machine the objects must be of.
 #
 #   bin/core-kernel native-link-check           test/core/native-link/'s program, of our own writing, built by native-obj --hosted for this host's machine, linked with that one's start and run: its output the recorded
-#                                               one; for x86-64 threads.c beside it, with thread-local objects, and moved.c, position-independent, with a start that corrects its data. Controls: a link whose first segment leaves the headers out, a name that nobody defines, a list of constructors nothing would call (.ctors), a file that is none of the three kinds.
+#                                               one; for x86-64 threads.c beside it, with thread-local objects, moved.c, position-independent, with a start that corrects its data, and uses.c, at a fixed address and moved, with library.c as a
+#                                               shared library, put together by this host's own loader (musl's, whose C library it is). Controls: a link whose first segment leaves the headers out, a name that nobody defines, a list of constructors nothing would call (.ctors), a file that is none of the three kinds.
 #
 #   bin/core-kernel native-build [--road objects|nodes] OUT [OPTION...] FILE.c...   an ordinary C program, OPTIONs ci's, as the static executable OUT for x86-64, by one road whole:
 #      objects   each file, and each unit of musl it comes to need (arbace.kernel.native.program), an object as the kernel's are (native-obj --hosted), then native-link. What the
@@ -45,18 +51,42 @@ native_link_machine() {
 }
 
 run_native_link() {
-  local arch= m lds= how=(-static) kind=static
-  [ "${1:-}" != --pie ] || { shift; kind=static-pie; how=(-pie --no-dynamic-linker -z noexecstack); }
-  [ "${1:-}" != --arch ] || { arch=${2:-}; case $arch in amd64|arm64) ;; *) echo "core-kernel native-link: no machine $arch" >&2; return 2 ;; esac; shift 2; }
-  local out=${1:-} f o i=0 files=()
-  [ -n "$out" ] && [ $# -gt 1 ] || { echo "core-kernel native-link [--pie] OUT FILE..." >&2; return 2; }
+  local arch= m lds= script=static how=(-static)
+  local kind= pie= loader= more=() out f o i=0 files=() own=()
+  while [[ ${1:-} == --* ]]; do
+    case $1 in
+      --pie) pie=1; shift ;;
+      --arch) arch=${2:-}; case $arch in amd64|arm64) ;; *) echo "core-kernel native-link: no machine $arch" >&2; return 2 ;; esac; shift 2 ;;
+      --shared) kind=shared; shift ;;
+      --loader) kind=loader loader=${2:-}; shift 2 || return 2 ;;
+      --soname) more+=(-soname "${2:-}"); shift 2 || return 2 ;;
+      --entry) more+=(-e "${2:-}"); shift 2 || return 2 ;;
+      --dynamic-list) [ -f "${2:-}" ] || { echo "core-kernel native-link: no list ${2:-}" >&2; return 2; }; more+=("--dynamic-list=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"); shift 2 ;;
+      --version-script) [ -f "${2:-}" ] || { echo "core-kernel native-link: no versions ${2:-}" >&2; return 2; }; more+=("--version-script=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"); shift 2 ;;
+      --symbolic-functions) more+=(-Bsymbolic-functions); shift ;;
+      --symbolic) more+=(-Bsymbolic); shift ;;
+      --nodelete) more+=(-z nodelete); shift ;;
+      --no-undefined) more+=(--no-undefined); shift ;;
+      *) echo "core-kernel native-link: $1?" >&2; return 2 ;;
+    esac
+  done
+  case $kind$pie in
+    '') ;;
+    1) script=static-pie; how=(-pie --no-dynamic-linker -z noexecstack) ;;
+    shared) script=shared; how=(-shared -z now -z relro -z noexecstack --eh-frame-hdr --hash-style=both) ;;
+    loader*) [[ $loader == /* ]] || { echo "core-kernel native-link --loader: a whole path" >&2; return 2; }; script=dynamic; how=(${pie:+-pie} -dynamic-linker "$loader" -z now -z relro -z noexecstack --eh-frame-hdr --hash-style=both) ;;
+    *) echo "core-kernel native-link: a shared library with --pie" >&2; return 2 ;;
+  esac
+  [ "$kind" = shared ] || [ ${#more[@]} = 0 ] || { echo "core-kernel native-link: ${more[0]}: a shared library's" >&2; return 2; }
+  out=${1:-}
+  [ -n "$out" ] && [ $# -gt 1 ] || { echo "core-kernel native-link [--arch MACHINE] [--pie | --shared [OPTIONS] | --loader PATH [--pie]] OUT FILE..." >&2; return 2; }
   # (nothing but a new file or a regular one is written over: never a device)
   [ ! -e "$out" ] || [ -f "$out" ] || { echo "core-kernel native-link: $out is no regular file" >&2; return 2; }
   shift; mkdir -p "$(dirname "$out")" || return 2; out=$(cd "$(dirname "$out")" && pwd)/$(basename "$out")
   # the machine is what the objects say, every one the same; a .s says nothing
   for f in "$@"; do
     [ -f "$f" ] || { echo "core-kernel native-link: no file $f" >&2; return 2; }
-    case $f in *.o|*.a) ;; *.s) continue ;; *) echo "core-kernel native-link: $f: no object, archive or .s" >&2; return 2 ;; esac
+    case $f in *.o|*.a) ;; *.s) continue ;; *.so) [ -n "$kind" ] || { echo "core-kernel native-link: $f: a shared library, without --loader or --shared" >&2; return 2; } ;; *) echo "core-kernel native-link: $f: no object, archive or .s" >&2; return 2 ;; esac
     m=$(native_link_machine "$f"); [ -n "$m" ] || continue
     [ "$m" != other ] || { echo "core-kernel native-link: $f is for neither amd64 nor arm64" >&2; return 1; }
     [ -z "$arch" ] || [ "$arch" = "$m" ] || { echo "core-kernel native-link: $f is for $m, what stands before it for $arch" >&2; return 1; }
@@ -65,27 +95,34 @@ run_native_link() {
   [ -n "$arch" ] || { echo "core-kernel native-link: no object says for which machine: --arch amd64|arm64" >&2; return 2; }
   for f in "$@"; do
     case $f in
-      *.o|*.a) files+=("$(cd "$(dirname "$f")" && pwd)/$(basename "$f")") ;;
-      *.s) mkdir -p "$out.d" || return 2; i=$((i + 1)); o=$out.d/$i-$(basename "$f" .s).o; "$root/bin/repr-asm" --arch $arch object "$f" "$o" || { echo "core-kernel native-link: $f isn't assembled" >&2; return 1; }; files+=("$o") ;;
+      *.o|*.a) o="$(cd "$(dirname "$f")" && pwd)/$(basename "$f")"; files+=("$o"); own+=("$o") ;;
+      *.so) files+=("$(cd "$(dirname "$f")" && pwd)/$(basename "$f")") ;;
+      *.s) mkdir -p "$out.d" || return 2; i=$((i + 1)); o=$out.d/$i-$(basename "$f" .s).o; "$root/bin/repr-asm" --arch $arch object "$f" "$o" || { echo "core-kernel native-link: $f isn't assembled" >&2; return 1; }; files+=("$o"); own+=("$o") ;;
     esac
   done
   # (a program header of the threads' template, only where some object has one: musl takes an empty one for a template of its own)
-  [ $kind = static ] || [ $arch = amd64 ] || { echo "core-kernel native-link: --pie, for $arch: a program that moves itself is built for amd64 alone" >&2; return 1; }
-  lds=${native_link_script:-$root/bin/lib/core/$kind-$arch.lds}
-  if ! grep -qa '\.tdata\|\.tbss' "${files[@]}"; then mkdir -p "$out.d" || return 2; sed '/^  threads PT_TLS/d; s/ :threads$//' "$lds" > "$out.d/plain.lds" || return 2; lds=$out.d/plain.lds; fi
-  "$root/bin/repr-asm" gld "${how[@]}" $([ $arch != arm64 ] || echo -maarch64elf) -T "$lds" -o "$out.new" "${files[@]}" || { echo "core-kernel native-link: $out isn't linked" >&2; return 1; }
+  [ $script != static-pie ] || [ $arch = amd64 ] || { echo "core-kernel native-link: --pie, for $arch: a program that moves itself is built for amd64 alone" >&2; return 1; }
+  [ -z "$kind" ] || [ $arch = amd64 ] || { echo "core-kernel native-link: --$kind, for $arch: what a loader puts together is built for amd64 alone" >&2; return 1; }
+  [ ${#own[@]} -gt 0 ] || { echo "core-kernel native-link: no object of its own" >&2; return 2; }
+  lds=${native_link_script:-$root/bin/lib/core/$script-$arch.lds}
+  if ! grep -qa '\.tdata\|\.tbss' "${own[@]}"; then mkdir -p "$out.d" || return 2; sed '/^  threads PT_TLS/d; s/ :threads$//' "$lds" > "$out.d/plain.lds" || return 2; lds=$out.d/plain.lds; fi
+  if [ "$kind$pie" = loader1 ]; then mkdir -p "$out.d" || return 2; sed 's/^  \. = 0x400000 + SIZEOF_HEADERS;/  . = SIZEOF_HEADERS;/' "$lds" > "$out.d/moved.lds" && ! cmp -s "$lds" "$out.d/moved.lds" || return 2; lds=$out.d/moved.lds; fi
+  "$root/bin/repr-asm" gld "${how[@]}" "${more[@]}" $([ $arch != arm64 ] || echo -maarch64elf) -T "$lds" -o "$out.new" "${files[@]}" || { echo "core-kernel native-link: $out isn't linked" >&2; return 1; }
   chmod +x "$out.new" && mv "$out.new" "$out" && echo "native-link: $out for $arch, ${#files[@]} files, $(stat -c %s "$out") bytes"
 }
 
 run_native_link_check() {
-  local d=$root/test/core/native-link o=${work:?}/native-link rc=0 w arch=amd64 other=arm64 target= start; mkdir -p "$o" || return 2
+  local d=$root/test/core/native-link o=${work:?}/native-link rc=0 w f m arch=amd64 other=arm64 target= start; mkdir -p "$o" || return 2
   [ "$(uname -m)" != aarch64 ] || { arch=arm64 other=amd64 target='--target=aarch64-linux-gnu '; }
   start=$d/start$([ $arch = amd64 ] || echo -arm64).s
   . "$root/bin/lib/core/native-obj"
   printf 'program\t%s\t%s-std=gnu11 -ffreestanding\t--hosted --regs body --place-always\n' "$d/program.c" "$target" > "$o/list"
   [ $arch != amd64 ] || printf 'threads\t%s\t-std=gnu11 -ffreestanding\t--hosted --regs body --place-always\n' "$d/threads.c" >> "$o/list"
   [ $arch != amd64 ] || printf 'moved\t%s\t-std=gnu11 -ffreestanding -fPIE\t--hosted --regs body --place-always\n' "$d/moved.c" >> "$o/list"
-  native_obj "$o/list" "$o" > "$o/build.log" && [ -f "$o/program.o" ] && { [ $arch != amd64 ] || { [ -f "$o/threads.o" ] && [ -f "$o/moved.o" ]; }; } || { echo "   FAIL native-link-check: no object: $(grep -P '\t(refused|error)\t' "$o/build.log" | cut -c1-300)"; return 1; }
+  [ $arch != amd64 ] || printf 'library\t%s\t-std=gnu11 -ffreestanding -fPIC\t--hosted --regs body --place-always\n' "$d/library.c" >> "$o/list"
+  [ $arch != amd64 ] || printf 'uses\t%s\t-std=gnu11 -ffreestanding\t--hosted --regs body --place-always\n' "$d/uses.c" >> "$o/list"
+  [ $arch != amd64 ] || printf 'uses-moved\t%s\t-std=gnu11 -ffreestanding -fPIE\t--hosted --regs body --place-always\n' "$d/uses.c" >> "$o/list"
+  native_obj "$o/list" "$o" > "$o/build.log" && [ -f "$o/program.o" ] && { [ $arch != amd64 ] || { [ -f "$o/threads.o" ] && [ -f "$o/moved.o" ] && [ -f "$o/library.o" ] && [ -f "$o/uses.o" ] && [ -f "$o/uses-moved.o" ]; }; } || { echo "   FAIL native-link-check: no object: $(grep -P '\t(refused|error)\t' "$o/build.log" | cut -c1-300)"; return 1; }
   said() { (ulimit -c 0; timeout 20 "$1" 2>&1; echo "status $?") 2> /dev/null; }
   run_native_link "$o/program.exe" "$start" "$o/program.o" > "$o/link.log" 2>&1 || { echo "   FAIL native-link-check: $(tail -2 "$o/link.log" | cut -c1-300)"; return 1; }
   w=$(diff "$d/program.out" <(said "$o/program.exe")) && echo "   ok   the program says what is recorded" || { rc=1; echo "   FAIL the program says something else: $(head -4 <<< "$w" | paste -sd' ' -)"; }
@@ -93,12 +130,38 @@ run_native_link_check() {
   elif run_native_link "$o/threads.exe" "$d/start.s" "$d/threads.s" "$o/threads.o" > "$o/threads.log" 2>&1 && w=$(diff "$d/threads.out" <(said "$o/threads.exe")); then echo "   ok   the program with thread-local objects too"
   else rc=1; echo "   FAIL the program with thread-local objects: $(tail -1 "$o/threads.log" | cut -c1-200) $(head -4 <<< "$w" | paste -sd' ' -)"; fi
   if [ $arch = amd64 ]; then
+    # (a thread-local without a value is a tentative definition, threads.c has some; in C23 the second is a redefinition: gcc's rule)
+    printf 'twice\t%s\t-std=gnu23 -ffreestanding\t--hosted --regs body --place-always\n' "$d/threads.c" > "$o/twice.list"
+    if native_obj "$o/twice.list" "$o" > "$o/twice.log" || ! grep -q "redefinition of 'later'" "$o/twice.log"; then rc=1; echo "   FAIL control: a thread-local declared twice in C23: $(tail -1 "$o/twice.log" | cut -c1-200)"; else echo "   ok   control: a thread-local declared twice is a redefinition in C23"; fi
     sed 's/_start/begin/g' "$d/start.s" > "$o/begin.s"
     if run_native_link --pie "$o/moved.exe" "$d/moves.s" "$o/begin.s" "$o/moved.o" > "$o/moved.log" 2>&1 && w=$(diff "$d/moved.out" <(said "$o/moved.exe")); then echo "   ok   the position-independent program too"
     else rc=1; echo "   FAIL the position-independent program: $(tail -1 "$o/moved.log" | cut -c1-200) $(head -4 <<< "$w" | paste -sd' ' -)"; fi
     if run_native_link --pie "$o/still.exe" "$d/start.s" "$o/moved.o" > "$o/still.log" 2>&1 && ! diff -q "$d/moved.out" <(said "$o/still.exe") > /dev/null; then echo "   ok   control: a start that corrects nothing: $(said "$o/still.exe" | tail -1)"
     else rc=1; echo "   FAIL control: a start that corrects nothing changes nothing, or no link: $(tail -1 "$o/still.log" | cut -c1-200)"; fi
     if run_native_link --pie "$o/bound.exe" "$d/start.s" "$o/program.o" > "$o/bound.log" 2>&1 || ! grep -q 'of a program that moves itself' "$o/bound.log"; then rc=1; echo "   FAIL control: an object made without -fPIE: $(tail -1 "$o/bound.log" | cut -c1-200)"; else echo "   ok   control: an object made without -fPIE is refused"; fi
+    # a library and the programs that load it, by this host's loader, whose own names stand in names.so for the link
+    local ld=/lib/ld-musl-x86_64.so.1 q; loads() { (ulimit -c 0; LD_LIBRARY_PATH=$o timeout 20 "$1" 2>&1; echo "status $?") 2> /dev/null; }
+    if [ ! -x $ld ]; then rc=1; echo "   FAIL no loader $ld on this host: the programs of a shared library aren't run"
+    elif ! run_native_link --arch amd64 --shared --soname libc.so "$o/names.so" "$d/names.s" > "$o/names.log" 2>&1 || ! run_native_link --shared --soname library.so "$o/library.so" "$o/library.o" > "$o/library.log" 2>&1; then rc=1; echo "   FAIL a shared library: $(tail -1 "$o/names.log" "$o/library.log" | paste -sd' ' | cut -c1-300)"
+    else
+      for q in "" -moved; do
+        if run_native_link --loader $ld ${q:+--pie} "$o/uses$q.exe" "$d/begin.s" "$o/uses$q.o" "$o/library.so" "$o/names.so" > "$o/uses$q.log" 2>&1 && w=$(diff "$d/uses.out" <(loads "$o/uses$q.exe")); then echo "   ok   a shared library and a program${q:+, position-independent,} that loads it"
+        else rc=1; echo "   FAIL a program that loads a shared library${q:+, position-independent}: $(tail -1 "$o/uses$q.log" | cut -c1-200) $(head -4 <<< "$w" | paste -sd' ' -)"; fi
+      done
+      if run_native_link --shared --soname library.so "$o/bound/library.so" --symbolic-functions "$o/library.o" > "$o/shut.log" 2>&1; then rc=1; echo "   FAIL control: an option behind the output"; else echo "   ok   control: an option behind the output is refused"; fi
+      mkdir -p "$o/shut" && if run_native_link --shared --soname library.so --symbolic-functions "$o/shut/library.so" "$o/library.o" > "$o/shut.log" 2>&1 && w=$(LD_LIBRARY_PATH=$o/shut timeout 20 "$o/uses.exe" 2>&1) && [ -z "$w" ] || diff -q <(head -8 "$d/uses.out") - <<< "$w" > /dev/null; then rc=1; echo "   FAIL control: a library that keeps its functions to itself says the same: $(tail -1 "$o/shut.log" | cut -c1-200)"
+      else echo "   ok   control: a library that keeps its functions to itself says: $(sed -n 3p <<< "$w")"; fi
+      # a thread-local goes by its name in every library that keeps its names to itself: the program's own is read (as GNU ld's libraries have it); a hidden one is the library's. The program's weak names, which nobody defines, are 0
+      local v; { cat "$d/apart.s"; echo '	.protected apart, apart_too'; } > "$o/apart-protected.s"; { cat "$d/apart.s"; echo '	.hidden apart, apart_too'; } > "$o/apart-hidden.s"; echo '{ apart_read; };' > "$o/apart.list"
+      for v in protected "symbolic --symbolic" "functions --symbolic-functions" "listed --dynamic-list $o/apart.list" hidden; do
+        set -- $v; q=$1; shift; f=$o/apart-$q.s; [ -f "$f" ] || f=$d/apart.s; m="the library reads $([ $q = hidden ] && echo 504 || echo 5040); nobody is at 0 0 0 0"
+        w=; if run_native_link --arch amd64 --shared --soname apart.so "$@" "$o/apart-$q/apart.so" "$f" > "$o/apart-$q.log" 2>&1 && run_native_link --arch amd64 --loader $ld "$o/apart-$q/apart" "$d/begin.s" "$d/apart-main.s" "$o/apart-$q/apart.so" "$o/names.so" >> "$o/apart-$q.log" 2>&1 &&
+           w=$(ulimit -c 0; LD_LIBRARY_PATH=$o/apart-$q timeout 20 "$o/apart-$q/apart" 2>&1) && [ "$w" = "$m" ]; then echo "   ok   a library's thread-locals, $q: $w"
+        else rc=1; echo "   FAIL a library's thread-locals, $q: $(tail -1 "$o/apart-$q.log" | cut -c1-200) $w"; fi
+      done
+      if run_native_link --shared --no-undefined "$o/want.so" "$o/library.o" > "$o/want.log" 2>&1 || ! grep -q 'undefined symbol' "$o/want.log"; then rc=1; echo "   FAIL control: --no-undefined: $(tail -1 "$o/want.log" | cut -c1-200)"; else echo "   ok   control: --no-undefined ends the link by a name nobody defines"; fi
+      if run_native_link --shared "$o/near.so" "$o/uses.o" > "$o/near.log" 2>&1 || ! grep -q 'an address in 32 bits' "$o/near.log"; then rc=1; echo "   FAIL control: a library of an object made without -fPIC: $(tail -1 "$o/near.log" | cut -c1-200)"; else echo "   ok   control: a library of an object made without -fPIC is refused"; fi
+    fi
   elif run_native_link --pie "$o/pie.exe" "$start" "$o/program.o" > "$o/pie.log" 2>&1 || ! grep -q 'built for amd64 alone' "$o/pie.log"; then rc=1; echo "   FAIL control: a program that moves itself, for $arch: $(tail -1 "$o/pie.log" | cut -c1-200)"
   else echo "   ok   control: $(tail -1 "$o/pie.log" | sed 's|/.*/||')"; fi
   sed 's/ FILEHDR PHDRS//' "$root/bin/lib/core/static-$arch.lds" > "$o/bare.lds"
@@ -107,6 +170,7 @@ run_native_link_check() {
   if run_native_link "$o/none.exe" "$o/program.o" > "$o/none.log" 2>&1 || [ -e "$o/none.exe" ] || ! grep -q 'undefined symbol: put' "$o/none.log"; then rc=1; echo "   FAIL control: linked without \`put\`: $(tail -1 "$o/none.log" | cut -c1-200)"; else echo "   ok   control: a name nobody defines is said, and no program written"; fi
   printf '.section .ctors,"aw"\n.quad _start\n.section .note.GNU-stack,"",@progbits\n' > "$o/ctors.s"
   if run_native_link "$o/ctors.exe" "$start" "$o/program.o" "$o/ctors.s" > "$o/ctors.log" 2>&1 || ! grep -q 'constructors in .ctors' "$o/ctors.log"; then rc=1; echo "   FAIL control: a constructor in .ctors: $(tail -1 "$o/ctors.log" | cut -c1-200)"; else echo "   ok   control: a constructor in .ctors is refused"; fi
+  if [ $arch != amd64 ]; then :; elif run_native_link --shared "$o/ctors.so" "$o/library.o" "$o/ctors.s" > "$o/ctors2.log" 2>&1 || ! grep -q 'constructors in .ctors' "$o/ctors2.log"; then rc=1; echo "   FAIL control: a constructor in a library's .ctors: $(tail -1 "$o/ctors2.log" | cut -c1-200)"; else echo "   ok   control: a constructor in a library's .ctors is refused"; fi
   if run_native_link "$o/kind.exe" "$d/program.c" > "$o/kind.log" 2>&1 || ! grep -q 'no object, archive or .s' "$o/kind.log"; then rc=1; echo "   FAIL control: a .c taken, or refused as something else"; else echo "   ok   control: $(tail -1 "$o/kind.log" | sed 's|/.*/||')"; fi
   if run_native_link --arch $other "$o/mixed.exe" "$start" "$o/program.o" > "$o/mixed.log" 2>&1 || [ -e "$o/mixed.exe" ] || ! grep -q "program.o is for $arch, " "$o/mixed.log"; then rc=1; echo "   FAIL control: an object of $arch for $other: $(tail -1 "$o/mixed.log" | cut -c1-200)"; else echo "   ok   control: an object of $arch isn't linked for $other"; fi
   if run_native_link "$o/nobody.exe" "$start" > "$o/nobody.log" 2>&1 || ! grep -q 'no object says for which machine' "$o/nobody.log"; then rc=1; echo "   FAIL control: no machine named, and a link"; else echo "   ok   control: where no object says the machine it is asked"; fi

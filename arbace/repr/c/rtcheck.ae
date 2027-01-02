@@ -14,6 +14,7 @@
             [arbace.repr.c.lex :as lex]
             [arbace.repr.c.parse :as parse]
             [arbace.repr.c.results :as results]
+            [arbace.c.target :as tgt]
             [arbace.string :as str])
   (:import [java.util.concurrent Executors Callable]))
 
@@ -815,6 +816,20 @@
         [(and (= l2 "equal") (= lw "written") (boolean (#{"equal" "-"} l1)))
          "ok" l2 lw l1 (secs) (or detail (when (= lw "print-crash") (subs lines 1)) "")]))))
 
+(defn- machine-host
+  "The description of the machine in work under `host-dir` (ROOT/test/c/host, x86-64's): another machine's stands beside it (host/target-host)."
+  [^String host-dir]
+  (if (= :x86-64 (tgt/target :name)) (host/load-host host-dir) (host/target-host (subs host-dir 0 (- (count host-dir) (count "/test/c/host"))))))
+
+(defn- reprint-for
+  "`reprint-one` for the machine that --target=TRIPLE names among `opts` (x86-64 without one; arbace.c.target/of-options), its description
+  kept in the atom `hosts`."
+  [hosts ^String host-dir opts base f nm dir reread]
+  (let [[m opts] (tgt/of-options opts)]
+    (binding [tgt/*target* m]
+      (let [h (or (@hosts (:name m)) (get (swap! hosts assoc (:name m) (machine-host host-dir)) (:name m)))]
+        (reprint-one h opts base f nm dir reread)))))
+
 (defn- reprint-row
   "The row of `r` (reprint-one's) printed; its verdict."
   [^String nm r]
@@ -823,18 +838,19 @@
 
 (defn reprint
   "bin/repr-c reprint (kernel-demo K1): each of `files` (paths, relative to the current directory or absolute) read once in mode
-  :full under the file configuration of `opts` (bin/repr-c read's: --std S and the options), printed back in both modes from
+  :full under the file configuration of `opts` (bin/repr-c read's: --std S and the options; --target=aarch64 besides, the machine it is
+  read for), printed back in both modes from
   those forms: DIR/NAME.full.c (the :full print) only when it is not the original byte for byte, DIR/NAME.lines.c (the :lines
   print, cemit's spelling), and with `reread` the :lines print read again, its forms against the read's (level 1, :c/text
   aside). One line a file on the standard output as it ends: NAME, read (ok, error, refused:CLASS, crash), full (equal, differ,
   -), lines (written, print-crash, -), level 1 (equal, differ, reread-error, ..., - without `reread`), seconds, the first error
   or difference. Exit status 0 when every file reads, prints :full byte for byte and (with `reread`) rereads equal."
   [host-dir opts files ^String dir reread]
-  (let [h (host/load-host host-dir)]
+  (let [hosts (atom {})]
     (.mkdirs (java.io.File. dir))
     (if (every? true? (mapv (fn [^String f]
                               (let [i (.lastIndexOf f "/") nm (if (neg? i) f (subs f (inc i)))]
-                                (reprint-row nm (reprint-one h opts "." f nm dir reread))))
+                                (reprint-row nm (reprint-for hosts host-dir opts "." f nm dir reread))))
                             files))
       0 1)))
 
@@ -845,7 +861,7 @@
   is no file name of its own, is a row too: `error`. Every file a unit includes is taken as not changing meanwhile (pp/*stable*).
   Exit status 0 when there was a line and every one holds."
   [host-dir opts ^String dir reread]
-  (let [h (host/load-host host-dir) in (java.io.BufferedReader. *in*)]
+  (let [hosts (atom {}) in (java.io.BufferedReader. *in*)]
     (.mkdirs (java.io.File. dir))
     (loop [n 0 ok true]
       (if-let [l (.readLine in)]
@@ -854,7 +870,7 @@
           (let [[^String nm base f & os] (str/split l #"\t")
                 r (cond (nil? f) [false "error" "-" "-" "-" "0.0" "not NAME, directory, file and options"]
                         (or (= nm "") (<= 0 (.indexOf nm "/"))) [false "error" "-" "-" "-" "0.0" "NAME is no file name"]
-                        :else (binding [arbace.repr.c.pp/*stable* true] (reprint-one h (into (vec opts) os) base f nm dir reread)))]
+                        :else (binding [arbace.repr.c.pp/*stable* true] (reprint-for hosts host-dir (into (vec opts) os) base f nm dir reread)))]
             (recur (inc n) (and (reprint-row nm r) ok))))
         (if (and ok (pos? n)) 0 1)))))
 

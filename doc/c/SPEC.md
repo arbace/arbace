@@ -460,6 +460,23 @@ A symbol in a type position is a type: a base type symbol or a typedef name; the
 it (C's grammar needs the typedef names in scope to parse, 6.7.8, and the parse's decision is structure
 here). A type form is never an expression: there is no ambiguity for a consumer.
 
+**Where a declaration hides a typedef's name** (hidden-names-0102, closed-names-0102; C23 6.2.1p7; gcc 15.2.0's answers, test/c/neon-names/hides.c, again.c and apart.c as assertions): the parser
+decides by it which of two forms a text is, so its scopes are gcc's. An enumerator's name is an ordinary identifier from the end of its own value on: in `enum { A, T = sizeof
+(T), U }` the inner `T` is the type. A declarator's name begins behind the declarator, its array bounds and its GNU attributes (`int T __attribute__ ((aligned (sizeof (T))))` asks the type; gcc
+declares it behind them, a parameter's too), and before its initializer, but `__auto_type`'s behind its own, also beside a qualifier, a storage class or an attribute. A variable of `__auto_type` and a label of `__label__` may have a typedef's name. The names of a
+function type's parameters end with its parentheses, a nameless one's too (`(int (*) (int T)) 0`); a function's body has those of the list nearest its name alone: in `int (*f (int a)) (int T) { ... }` it has `a`,
+and `T` is the type. What an old-style parameter's declaration declares (`int f (a) enum { A, T } a; { ... }`) ends with the function. In no scope, so any name, a typedef's too: an asm operand's (`[T] "r" (n)`), a label of
+`asm goto`, a member in GNU's old designator `{ T: 1 }`. Behind the block, the loop or the statement that hid it the name is the type again. The reader
+refused or misread the enumerator behind a comma, the attributes, `__auto_type`, `__label__` and the nameless function's names before; of the misread ones the checker refused the unit (`unexpected type name`).
+
+**A type forgotten in a parameter list is refused** (closed-names-0102): in an old-style list a name that is a type's is none (`int f (crew_t, T);`, `crew_t` unknown), and a parameter has at least one specifier or attribute (`int f (T, crew_t);`:
+`unknown type name 'crew_t'`; `int f (T, );`), in every standard, as gcc does under -fpermissive too. Both were read, the unknown name as an `int` or as a list that says nothing of the calls. What gcc takes under -fpermissive alone,
+`int f (crew_t);`, the checker refuses but where it runs permissively (arbace.c.run's check-read), as before.
+
+**A C23 attribute of gcc's** (`[[gnu::aligned (sizeof (long *))]]`) reads its arguments as expressions, a type name that ends in a star among them, in the parentheses of sizeof, _Alignof, typeof, _Generic, a `__builtin_`, a cast or a compound literal (test/c/neon-names/bracketed.c); but not yet
+a star in the list of a function type inside them (`[[gnu::aligned (sizeof (int (*) (T *)))]]`), which is refused still, where `__attribute__` takes it;
+words that are no expression (`[[gnu::unheard_of (T *)]]`) stay balanced tokens, which gcc ignores with the attribute.
+
 ### 5.3 Function types and parameters
 
 ```
@@ -732,7 +749,8 @@ a `sizeof`; until then they were read and ignored. In an object of our
 own back end `ms_abi` is refused at a call and at a definition alone, not at a type nothing uses (khost-1226). `cdecl`, `stdcall`, `fastcall`, `thiscall` and `sseregparm` are i386's: gcc 15.2
 ignores them on x86_64, with a warning, and so does ci; it accepts `regparm(2)` there without one, and `sysv_abi` is the default itself.
 
-**Dropped on purpose,** the meaning unchanged: `__extension__` before a declaration or inside a declarator (it silences pedantic warnings only);
+**Dropped on purpose,** the meaning unchanged: `__extension__` before a declaration or inside a declarator (it silences pedantic warnings only), and
+in an expression wherever it decides nothing (§7.7's table);
 parentheses in a
 declarator that change nothing and hold no attribute (`int (*(*f))(int)` prints `int (**f)(int)`); the `;` of a null statement after a label that has a
 statement after it. Not dropped: several `_Alignas` on one declaration (6.7.6: the strictest counts, §6.1), of which the last alone was kept until
@@ -1283,7 +1301,7 @@ unprototyped function get the default argument promotions, derived.
 | `({ s1; s2; e; })` (GNU) | `(stmt-expr s1 s2 e)`: its value is the last expression statement's |
 | `&&L` (GNU) | `(label-addr :L)` |
 | `__real__ z`, `__imag__ z` (GNU) | `(real z)`, `(imag z)` (§14) |
-| `__extension__ e` (GNU) | `^:c/extension` on `e`'s form |
+| `__extension__ e` (GNU) | `e`'s form, the word dropped; but `sizeof __extension__ (T) e`, and so behind `__alignof__`, `++` and `--`: `^:c/extension` on the `conv`, the text of a macro's invocation as its value when one gave the cast |
 
 `compound-lit`'s elements are an initializer list's (§6.9): `(compound-lit (struct point) :x 1 :y 2)`.
 A compound literal is an lvalue with storage (6.5.3.6), not a constant: `lit` (§8) is never one.
@@ -1942,10 +1960,10 @@ code that a constant condition or a return leaves dead in a function that counts
 program's own `__builtin_X` (test/rust/runtime/ci/builtins.c's `__builtin_powi`, `__builtin_ldexpl`, which arbace.cpp.lower's C
 calls) is the call's function, and so is a static one its own unit defines (a header's fallback under `#if !__has_builtin`). A
 library builtin whose function musl 1.2.6 defines and whose prototype the checker has (repr/c's parser prelude,
-`math-builtin-fns`, `sign-builtin-fns`) is musl's call, as gcc -O0 makes it (`builtin-aliases`: the lowering's f and l math names,
+its table `builtin-prototypes`) is musl's call, as gcc -O0 makes it (`builtin-aliases`: the lowering's f and l math names,
 `frexpf`, `ldexpl`, `powl`, and the review's 42 musl-defined names but `siglongjmp`, which has no prototype, and `dprintf`,
 `vdprintf`, `reallocarray` and `strcasestr`, which are no builtins of gcc's). `__builtin_roundeven`, `roundevenf` and
-`roundevenl` (`builtin-calls`, prototypes in `math-builtin-fns`) are no builtins ci implements either: gcc folds one of a constant
+`roundevenl` (`builtin-calls`, prototypes in `builtin-prototypes`) are no builtins ci implements either: gcc folds one of a constant
 and else calls the library's function of the name, which musl lacks, so ci folds it as gcc does and else calls the function of
 that name, the unit's own static one first, and C's link refuses an undefined one by name (queue 884, §7.8).
 `__builtin_fabsf128`, `fabsf64x` and `fabsd32/64/128/64x` convert their operand to the builtin's type, as `copysignf128` does.
@@ -1958,7 +1976,7 @@ block holds, its own return type's class), `__builtin_LINE` (the call's presumed
 (gcc answers 1; its second operand is an attribute, which ci's checker does not evaluate): refused. has.tsv
 holds every name gcc 15.2 answers other than 0, in each standard (c-front-silent-1224; before it, those the corpora spell, and
 17,929 answers of other names were 0), so a name it does not hold answers 0, gcc's answer (ci builds or refuses it; test/c/run/has-builtin-agrees.c).
-Since queue 870 (after-tag 202) every library builtin has its prototype (`lib-builtin-fns`: gcc 15.2's builtin-types.def,
+Since queue 870 (after-tag 202) every library builtin has its prototype (in `builtin-prototypes` now: gcc 15.2's builtin-types.def,
 checked against musl 1.2.6's headers): 29 of `builtin-aliases` had none, so their result was an `int` (`__builtin_strnlen`,
 `fwrite`, `index`, `mempcpy`, `strdup`, `atol` and the like) and their arguments were not converted (`__builtin__exit (3.9)`);
 test/c/run/builtin-lib-types.c. `__builtin_printf_unlocked` and `__builtin_fprintf_unlocked` call the program's own function;
@@ -1967,13 +1985,26 @@ The control (item 202, the VM's c282, as queue 854's review asked the 78 names o
 `c.judge-test/builtin-alias-prototypes` spells each prototype the checker has for a name of `builtin-aliases` (but
 `builtin-unlocked`'s two) in C, the prelude's first as `call` looks it up, and asserts it compatible with `&NAME` as musl
 1.2.6's headers declare it, in one unit under the C target's headers: 261 of the 273 are, and two classes stand, each named.
-Nine take a `FILE *` the prelude and `lib-builtin-fns` spell `void *` (`fprintf`, `fputc`, `fputs`, `fputs_unlocked`, `fscanf`,
+Nine take a `FILE *` the prelude and the checker's table spell `void *` (`fprintf`, `fputc`, `fputs`, `fputs_unlocked`, `fscanf`,
 `fwrite`, `putc`, `vfprintf`, `vfscanf`; gcc's builtin-types.def has `fileptr_type_node` for it), and `nan`, `nanf` and `nanl`
 take a `char *` where gcc 15.2 (builtins.def:580-582, `BT_FN_DOUBLE_CONST_STRING`) and musl take a `const char *`. The prelude is
 cc's Builtin, which the annotation check's reference (tools/ccdump) reads too, and no diagnostic of ci's tells the two apart
 (ci gives none for a discarded `const`), so it stays as it is, a `const char *` in the checker's own tables over the prelude's to
 come once ci diagnoses a discarded qualifier: **ruled as built** by the user, 2026-12-22. Before queue 870 the control failed on its 29
 names (no prototype).
+
+**What a builtin is given is brought to its parameter's type first** (31 December 2026, builtin-args-0102; built as recommended, not ruled by the user). A builtin that is no library's function had a result's
+type and no parameters here: `__builtin_clzll (2.9)` was 64 (gcc 62) and `popcount`, `parity`, `ctz`, `ffs` and `clrsb` of a float, a `long double` or an `__int128` as wrong, `__builtin_expect (0.5, 0) ? 1 : 2`
+was 1 (gcc 2), `__builtin_signbitl` of a whole number false, `__builtin_isinff (1e300)` 0 (gcc 1, it is a float first), all without a word. **One table** (`arbace.c.check/builtin-prototypes`, asked by `builtin-fn`)
+has the result's and the parameters' types of each builtin whose parameters have types of their own, 1122 names as gcc's manual has them, each asked of gcc 15.2; a type-generic one (`__builtin_isnan`, `__builtin_clzg`,
+`__builtin_add_overflow`) isn't in it and takes its operand as it stands. The checker's constants and ci's builder, so the compiled road and the native objects, take the types from there; arguments too many, too few or of
+no such type are gcc's errors. What has the parameter's type already is built as it was. test/c/run/builtin-args.c asks each builtin with each class of argument, constant and variable, and arguments with an effect
+(2,451 answers, gcc 15.2's); CI_ARGS_MUTANT `as-given` (no parameters) and `const` (a constant as it was written); objects: test/core/native-obj/weighbridge.c, mutant `args-as-int` (each argument an int), and hosted-weighs.c, mutant `args-as-given` (a class asked of the operand as it stands).
+
+*A builtin that gcc computes in place is never a call of the unit's own function* (same date and branch): `abs`, `labs`, `llabs`, `imaxabs`, `isdigit`, `isascii`, `toascii`, and `fabs`, `copysign`, `creal`, `cimag` and
+`conj` with their `f` and `l`. A unit that defines `fabs` by `__builtin_fabs` called itself until the stack ended, and `__builtin_abs` elsewhere in a unit that defines `abs` ran that one. They are computed in place there
+(`in-place-by-name`, `own-named?`; cgo leaves such a function to the machine tier); a unit that defines no such function is built as it was. **Left:** a function `abs` that *another* unit of the program defines is still what
+`__builtin_abs` calls. test/c/run/builtin-own-named.c, CI_ARGS_MUTANT `own-called`.
 
 **Constructors and destructors** (queue 870, after-tag 201). The functions a `constructor` or `destructor` attribute
 names run as gcc 15.2 -O0's do on x86-64 with musl. The link (`link-text` and `build-program-direct` alike,
@@ -2747,8 +2778,10 @@ that contradict each other, a function defined twice; members, parameters and ta
 parameters and results, a declaration without a type; alignment specifiers; designators outside their arrays; constexpr's pointers
 and ranges; the address of a register object, a member of what is no lvalue; a static assertion that reads or calls and that no fold
 makes a constant (`never-constant?`: gcc takes `x || 1`, `x * 0 == 0`, `uc < 256`; the forms it does not say, `x + 1 == 2`, are not
-judged). Under `:permissive`, gcc's permerrors among them (no
-type, parameter names alone, `_Atomic int *` from `int *`) are none. The reader's recovered errors (`arbace.repr.c.convert/*soft-errors*`:
+judged); a nested function's `auto int g (int);` that its block does not define, or defines with another type (nested-auto.c, `nested-undefined!`; one in a block
+around the definition is another function). Under `:permissive`, gcc's permerrors among them (no
+type, parameter names alone, `_Atomic int *` from `int *`) are none, but for `auto x = 1.75;` before C23, a double since: it is refused on the run route too, where
+neither -fpermissive nor -Wno-implicit-int is the unit's own (`:auto-typed`; no-type.c). The reader's recovered errors (`arbace.repr.c.convert/*soft-errors*`:
 two storage classes, `constexpr` or `auto` without an initializer or with a second declarator, 18 of the programs) are the dg
 route's alone: `ci run` does not ask for them and takes such a program. Left without a word, for no program was found that breaks
 them: `[*]` in a definition, `const void` as a parameter list, a variable length type in `_Generic`, `_Atomic (const T)`, a difference of
@@ -2898,6 +2931,17 @@ the checker to them without gcc. A fact set back to x86-64's fails there, one at
 | `long double`, `_Float64x` | x87's 80 bits in 16 bytes | binary128 in 16 bytes |
 | `__float128`, `__float80` | types | no such names |
 | `__builtin_ia32_*` | builtins | functions not declared, an error |
+| type names of the compiler's own | none | 72 (`__Int8x8_t`, `__mfp8`, `__SVInt8_t`, `__builtin_aarch64_simd_hi`), below |
+
+Type names of the compiler's own (`:type-names`; neon-names-0102): gcc's headers of vectors (`arm_neon.h`) are written over types that no line of C declares.
+The reader declares them as typedef names of the file's scope before the first token, on aarch64 alone; they are no keywords, so a block, a parameter, a member
+or a label may have such a name of its own, and on x86-64 each is an identifier like any other. The list is gcc 15.2.0's own answer: every word its compiler
+proper holds, and the shapes of such names beside them, asked as `typedef NAME x;` and as a block's variable; the same 72 with `-mgeneral-regs-only`, `+nosimd`,
+`+nofp`, `+crypto`, `+sha3`, `+sve2`, `+sme2`. More such names exist from a pragma on that gcc's headers hold (`:pragma-type-names`): `#pragma GCC aarch64
+"arm_neon.h"` makes 96, the structures of two to four vectors (`int8x8x2_t`), `"arm_sve.h"` 56 (`svint8_t`), `"arm_acle.h"` one; the reader declares them there,
+in the file's scope, and before it they are identifiers. For reading and printing only: the checker has no type for one and refuses a unit that uses one by the
+name (`unknown type name '__Int8x8_t'`), and so ci, c2r and native-obj do. `bin/repr-c reprint --target=aarch64` reads for the machine (the other verbs take no
+`--target`). test/c/neon-names.bash holds it, with a planted fault a text; `--gcc`, by hand, asks the pinned gcc for each name again.
 
 The machine is bound (`*target*`) round the whole work on a unit. `strict!` makes a fact asked where none is bound an error: a process that
 works for two machines sets it, so no answer is x86-64's because nobody said which was meant. The description a unit is read with
@@ -3461,7 +3505,7 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
   - *refused by name*, the file a refusal of class `option` with the option and its kind: gcc's arithmetic past IEEE's
     (`-ffast-math` and its parts, `-Ofast`, `-fexcess-precision=`); `-frounding-math` and `-fsignaling-nans`, since ci folds
     what gcc then leaves to run time (an inexact `long double` operation's `FE_INEXACT`, a signaling NaN constant folded
-    quiet: op-fcv-1223's rules); instrumentation (`-finstrument-functions*`, `-fsanitize=`, coverage; `-pg` and its kin are read, and refused by every road but c2r's object, doc/core/SPEC.md §15.64); which diagnostics
+    quiet: op-fcv-1223's rules; `native-obj --hosted` alone takes `-frounding-math` and folds nothing that rounds, `arbace.c.check/*rounds*`, doc/core/KERNEL-NATIVE-SURVEY.md §17); instrumentation (`-finstrument-functions*`, `-fsanitize=`, coverage; `-pg` and its kin are read, and refused by every road but c2r's object, doc/core/SPEC.md §15.64); which diagnostics
     are errors (`-Werror*`, `-Wno-error=`, the `-Wno-` of gcc 15's permerrors but implicit int's); a language, dialect, search or
     character set the read does not read (`-traditional-cpp`, of which only the C23 directives' absence was modelled;
     `-include`, `-imacros`, `-undef`, `-x`, an input character set other than UTF-8); options handed
@@ -4146,6 +4190,8 @@ arbace/repr/c/host.ae's row of `-ftrapv` says this since c-options-1224 (it had 
   contents are equal (gcc's merging); across units, not.
 - **`qsort`'s order of equal elements**, `rand`'s sequence, `printf`'s digits: musl's, so equal by
   construction (CS11 (a)).
+- **The number of a true `isinf`**: gcc 15.2 (arm64, -O0 and -O2) folds `__builtin_isinf`, `isinff` and `isinfl` of a constant minus infinity to -1, and answers 1 for a variable's; ours is 1 for both. C and gcc's manual
+  promise only that it isn't 0.
 
 ### 13.4 Implementation-defined behaviour
 
@@ -4177,6 +4223,7 @@ CS3 (a): what the reader reads and the printer prints, but ci and cf2g refuse by
 | ~~the `constructor`, `destructor` attributes~~ | in since queue 870 ("Constructors and destructors", above): ci ignored them without a word |
 | ~~the `cleanup` attribute~~ | in since queue 870 ("The cleanup attribute", above): ci ignored it without a word |
 | C2Y's `break NAME;` and `continue NAME;` | read and printed; a unit with one is refused by name since 2026-12-31 (flow-1231), on every road: each left the innermost loop or switch, whatever the name, without a word |
+| the type of a `__builtin_` name that the checker doesn't know (`sizeof (__builtin_saveregs ())`) | a unit that asks it where nothing is called is refused by name since 2026-12-31 (left-0102), on every road: it was an undeclared function's `int`. What the table of §7.9 has (`builtin-prototypes`, 1122 names) is known, whether ci can call it or not: `sizeof (__builtin_erf (x))` is 8. C2R_FAULT `builtin-int`: the `int`, as before |
 | `#pragma` other than §9.2's | the layer's only; a unit of `#pragma weak`, `redefine_extname` or `scalar_storage_order` (but `default` and, since after-tag 461, `little-endian`), whose effects gcc's program depends on, is refused by name since queue 870 |
 | the `scalar_storage_order` attribute | a structure's scalars in the other byte order: ci laid them out in the target's without a word; refused by name on a structure's or union's definition and on a typedef of one since the user's ruling of 2026-12-22 (after-tag 419, §7.9), its own class `scalar-storage-order` (deferred: building it after the tag); `"little-endian"`, x86-64's own order, built since after-tag 429 (the user, 2026-12-22 07:26 UTC) |
 | the `weakref` and `ifunc` attributes | another symbol's, or none's: a reference to the name is refused by name since queue 870 (a call faulted, "undefined function") |

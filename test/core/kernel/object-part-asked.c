@@ -1,9 +1,9 @@
-// Fixture of c2r's objects: by which way a pointer comes to the question of its size. A call written in the question gets no answer, what it
-// gave to a variable does; a step by a number that an always_inline function is handed is a number's, by a variable the running program's;
+// Fixture of c2r's objects: by which way a pointer comes to the question of its size. A call written in the question gets no answer but
+// of a function declared to have no effect, what it gave to a variable does; a step by a number that an always_inline function is handed is a number's, by a variable the running program's;
 // the static question has none at an index of the running program's. SPEC: doc/core/SPEC.md §15.83. Arbace's own.
 /* c2r-flags: -O2 */
 /* c2r-gcc-object */
-/* c2r-rows: wide icing_asked layer_named spread_by_two */
+/* c2r-rows: wide cake_asked layer_named spread_by_two */
 /* c2r-mutant: os-asked-call */
 /* c2r-mutant: run-told */
 /* c2r-mutant: os-static-row */
@@ -21,7 +21,7 @@ static char *icing_of(struct cake *c)
 	return c->icing;
 }
 
-/* the call in the question, and before it: one number for both here; the row says `wide` since c2r's is the object's, whatever gcc keeps of the part */
+/* the call in the question, which is unknown, and before it */
 void icing_asked(void)
 {
 	struct cake c;
@@ -31,6 +31,19 @@ void icing_asked(void)
 	sliced("in the question", 1, PART(icing_of(&c)));
 	top = icing_of(&c);
 	sliced("in a variable", 1, PART(top));
+}
+
+/* the call in the question of a function that is declared to have no effect: known, with all that stands behind it, for of a call's result nobody knows a part */
+extern struct cake shop[3];
+
+static __attribute__((__pure__)) struct cake *cake_of(int which)
+{
+	return &shop[which];
+}
+
+void cake_asked(int which)
+{
+	sliced("a cake in the question", 1, PART(cake_of(which)));
 }
 
 /* some way in, then back: each its own caller */

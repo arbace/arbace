@@ -1,4 +1,4 @@
-/* A file's own scalar where gcc may know its number (doc/core/SPEC.md §15.55), beside object-sites-static.c: nothing writes it (`never`), the function itself does (`here`), or one that it
+/* A file's own scalar where gcc may know its number (doc/core/SPEC.md §15.55): nothing writes it (`never`), the function itself does (`here`), or one that it
    calls and gcc inlines (`through`). gcc 15.2 makes all three calls at -O1 and -O2. Refused by name. Arbace's own. */
 /* c2r-refused: never: an assertion c2r cannot decide */
 /* c2r-refused: here: an assertion c2r cannot decide */

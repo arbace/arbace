@@ -3,7 +3,8 @@
   against the forms repr/llvm reads from rustc's own `-O0 -Zshare-generics=no` IR of the same program, per function after a
   normalizer: values and blocks renamed by first occurrence, symbols by their path (v0 names demangled), attribute groups,
   metadata, linkage and unnamed_addr dropped. Then the run: both IRs built by clang, the exit statuses compared."
-  (:require [arbace.rust.front.mir :as mir]
+  (:require [arbace.c.refusal :refer [refused-or]]
+            [arbace.rust.front.mir :as mir]
             [arbace.rust.back.codegen :as cg]
             [arbace.repr.llvm :as llvm]
             [arbace.string :as str]))
@@ -131,8 +132,9 @@
                   names2 (vec (keep (fn [b] (let [nm (str/replace (:name b) "::" ".")] (when (get theirs nm) nm))) (reachable bodies)))]
               (when (>= (count names2) 2)
                 (let [a (first names2) b (second names2)
-                      oa (try (normalize (cg/codegen-fn (first (filter #(= a (str/replace (:name %) "::" ".")) (reachable bodies))) lt (cg/new-globals)) (global-map (cg/module-extras gl))) (catch Throwable e nil))]
-                  (when oa ["(control)" (if (= oa (get theirs b)) "the control PASSED: the judge cannot tell two functions apart" :pass)]))))
+                      oa (refused-or control [:codegen/unsupported] nil (normalize (cg/codegen-fn (first (filter #(= a (str/replace (:name %) "::" ".")) (reachable bodies))) lt (cg/new-globals)) (global-map (cg/module-extras gl))))]
+                  ;; (a refusal of A is a line of its own above; without its forms the control didn't run, and says so)
+                  ["(control)" (cond (nil? oa) (str "the control didn't run: " a " is refused") (= oa (get theirs b)) "the control PASSED: the judge cannot tell two functions apart" :else :pass)])))
         ours-g (resolve-globals (cg/module-extras gl))
         theirs-g (resolve-globals theirs-forms)
         supported (not-any? #(and (string? (second %)) (.startsWith ^String (second %) "unsupported")) res)]
@@ -155,7 +157,7 @@
         theirs (llvm/read-ll (str dir "/" n ".ll"))
         header (filter #(#{'llvm/source-filename 'llvm/datalayout 'llvm/triple} (first %)) theirs)]
     (let [gl (cg/new-globals)
-          fns (doall (map (fn [b] (try (cg/codegen-fn b lt gl) (catch Throwable e ::unsupported))) (reachable bodies)))]
+          fns (doall (map (fn [b] (refused-or module-forms [:codegen/unsupported] ::unsupported (cg/codegen-fn b lt gl))) (reachable bodies)))]
       (when-not (some #{::unsupported} fns)
         (let [extras (cg/module-extras gl)
               ;; the run's stubs: the panic functions abort

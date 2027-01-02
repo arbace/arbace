@@ -109,7 +109,8 @@
         check (fn [rd] (chk/check-unit rd (keyword (:std fc)) (annot/builtin-forms h fc) :results true :ldouble-size 16 :unsigned-char uc :gnu89-inline g89
                           :unsigned-bitfields (host/unsigned-bitfields? (:args fc)) :ms-extensions (host/ms-extensions? (:args fc)) :no-fp (host/no-fp? (:args fc))
                           ;; the references are built with -fpermissive -w (bin/lib/ci/record-ref)
-                          :permissive true))
+                          ;; but for an `auto` without a type before C23, which none of them needs
+                          :permissive true :auto-typed (not (:permissive fc)) :no-implicit-int (:no-implicit-int fc)))
         r (check rd)
         ;; the operations whose operands gcc evaluates in an order the text does not give, over temporaries (arbace.c.reorder), checked again
         rd2 (if (seq (:errors r)) rd (reorder/reordered rd (:results r) uc (wrapping (:args fc))))
@@ -433,16 +434,21 @@
 (defn controls-failing
   "Each :run control's result printed (who: the judge's name); the failing ones as rows [ID :fail WHY]."
   [who work refs corpora]
-  (vec (for [{:keys [id subject reference] :as c} (controls :run)
-             :let [v (control-result work refs corpora c)
-                   _ (println (case v
-                                :differs (str who ": control " id " (" subject " against " reference "'s gcc run): differs, as a control must (GTS81 (a))")
-                                :passes (str who ": control passed: " id " (" subject " against " reference "'s gcc run): the judge passes what differs")
-                                :not-judged (str who ": control not judged: " id ": " reference " has no gcc run")
-                                :dead (str who ": control not run: " id ": " subject " is in the run's list, not built or not run")
-                                :left (str who ": control " id ": left (" subject " not in the run)")))]
-             :when (#{:passes :not-judged :dead} v)]
-         [id :fail (str "control " (name v) " (test/c/controls.edn)")])))
+  (let [vs (mapv (fn [c] [c (control-result work refs corpora c)]) (controls :run))
+        n (count (filter #(= :left (second %)) vs))
+        bad
+        (vec (for [[{:keys [id subject reference]} v] vs
+                   :let [_ (println (case v
+                                      :differs (str who ": control " id " (" subject " against " reference "'s gcc run): differs, as a control must (GTS81 (a))")
+                                      :passes (str who ": control passed: " id " (" subject " against " reference "'s gcc run): the judge passes what differs")
+                                      :not-judged (str who ": control not judged: " id ": " reference " has no gcc run")
+                                      :dead (str who ": control not run: " id ": " subject " is in the run's list, not built or not run")
+                                      :left (str who ": control " id ": left (" subject " not in the run)")))]
+                   :when (#{:passes :not-judged :dead} v)]
+               [id :fail (str "control " (name v) " (test/c/controls.edn)")]))]
+    ;; those left by design, their subjects not in this run, are counted (2027-01-01)
+    (when (pos? n) (println (str "controls left to the whole run: " n " of " (count vs) " of " who)))
+    bad))
 
 (defn report-failing
   "The failing rows' lines FAIL ID<tab>WHY (the tab the steps' one :failed-re reads): the first 40 printed, every one appended to the file GATE_FAIL_LINES names when

@@ -127,7 +127,7 @@ if [ -n "${ARBACE_HOST_EXE:-}" ]; then
     && ok "repr-asm --arch arm64 object-roundtrip: a foreign --work refused (status 2), its file kept" \
     || bad "repr-asm object-roundtrip on a foreign --work: status $rc, $(tail -2 "$w/asm.out")"
 else
-  echo "skip repr-asm's end-to-end control: ARBACE_HOST_EXE unset"
+  echo "not judged: workdir-repr-asm: ARBACE_HOST_EXE unset"
 fi
 
 # the JavaScript crop's own (test/js/workdir-test.bash: jsi_work_clear's sites in its scripts), run here so that bin/gate-tests runs it

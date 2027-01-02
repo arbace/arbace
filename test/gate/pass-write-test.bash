@@ -63,7 +63,7 @@ setup() {  # setup LOGBYTES: a fresh log of that size for step s1
   head -c "$1" /dev/zero | tr '\0' 'x' > "$S/logs/s1.log"; echo >> "$S/logs/s1.log"
   echo "host gate 0123456789ab" > "$S/logs/plan/s1.inputs"; date +%s > "$S/logs/s1.start"   # (step writes it as the step begins)
   echo 12 > "$S/logs/s1.secs"
-  echo '{:step "s1" :wall-s 12 :cpu-s 10.5 :maxrss-kib 2048 :tree-peak-kib 4096 :wait-s 0 :inner-wait-s 0}' > "$S/logs/s1.mem"
+  echo '{:step "s1" :wall-s 12 :cpu-s 10.5 :maxrss-kib 2048 :tree-peak-kib 4096 :wait-s 0 :inner-wait-s 0 :fs-out-kib 512}' > "$S/logs/s1.mem"
 }
 K=$(hex k1)
 # rec [LIMIT-KIB] [--printf-fails|--mv-fails]: record_pass s1 in a subshell, under a file size limit when given;
@@ -114,7 +114,7 @@ else bad "the record's rename failing: $(cat "$S/st" 2>/dev/null); record $( [ -
 
 # 5. (a guard, as before GTS80) a pass written whole: the record reads, plain and :clean
 setup 100; rm -rf "$S/store"; rec
-whole "$D" "$K" && ! grep -q ':clean' "$D/$K.edn" && grep -q '^ :secs 12 :cpu-s 10.5 :maxrss-kib 2048 :tree-peak-kib 4096$' "$D/$K.edn" \
+whole "$D" "$K" && ! grep -q ':clean' "$D/$K.edn" && grep -q '^ :secs 12 :cpu-s 10.5 :maxrss-kib 2048 :tree-peak-kib 4096 :fs-out-kib 512$' "$D/$K.edn" \
   && ok "a pass written whole reads, its numbers in it" || bad "a pass written whole: $(cat "$D/$K.edn" 2>/dev/null)"
 rm -rf "$S/store"; GATE_CLEAN_INNER=1 rec
 whole "$D" "$K" && [ "$(tail -1 "$D/$K.edn")" = " :log-sha256 \"$(sha256sum < "$S/logs/s1.log" | cut -c1-64)\" :clean true}" ] \

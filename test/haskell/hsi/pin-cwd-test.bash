@@ -11,8 +11,9 @@ set -u
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
 . "$root/bin/lib/repr-haskell/ghc-pin.bash"
-ghc_pin_taken || { echo "pin-cwd-test: skipped: the pinned GHC tree is not taken ($(ghc_pin_home); bin/repr-haskell ghc take)"; exit 0; }
-unshare -m true 2> /dev/null || { echo "pin-cwd-test: skipped: no mount namespace here (unshare -m): bin/hsi never runs itself again"; exit 0; }
+. "$root/bin/lib/not-judged.bash"
+ghc_pin_taken || { echo "pin-cwd-test: the pinned GHC tree is not taken ($(ghc_pin_home); bin/repr-haskell ghc take)"; not_judged hsi-pin-cwd "ghc-tree mount-namespace" ghc-tree; exit; }
+unshare -m true 2> /dev/null || { echo "pin-cwd-test: no mount namespace here (unshare -m): bin/hsi never runs itself again"; not_judged hsi-pin-cwd "ghc-tree mount-namespace" mount-namespace; exit; }
 d=$root/.tmp/tmp/hsi-pin-cwd-test
 case $d in "$root"/.tmp/tmp/hsi-pin-cwd-test) rm -rf "$d" ;; *) echo "pin-cwd-test: FAIL: no scratch directory under .tmp ($d)"; exit 1 ;; esac
 mkdir -p "$d/caller"

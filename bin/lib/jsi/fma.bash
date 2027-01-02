@@ -47,8 +47,8 @@ jsi_fma_record() {
 jsi_fma_objdump() {
   local go=$1 exe=$2 mod=$3 out=$4 n e f file line src bad=0
   fma_allowed=""
-  "$go/bin/go" tool objdump -s '^arbace/(js|jsi|libm)[./]' "$exe" | grep -iE '\b(V?FN?M(ADD|SUB)[0-9A-Z]*)\b' | awk '{print $1}' \
-    | sort | uniq -c > "$out" || true
+  . "$root/tools/fmacheck/fused.bash"
+  fused_lines "$go" '^arbace/(js|jsi|libm)[./]' "$exe" > "$out" || jsi_fma_die "$exe's functions not looked at (go tool objdump)"
   while read -r n e; do
     file=${e%:*}; line=${e##*:}; src=""
     # objdump names the file alone: its line in whichever of the print's files of that name calls math.FMA

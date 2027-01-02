@@ -64,4 +64,7 @@ judge "mode :full: an edited form is not printed as its kept text (mlir.kept-tes
 # memo-sweep-1224: the traits ODS derives are the asked registry's, in either order (its mutant)
 ARBACE_PATH=$here/test:$apath "$exe" -m mlir.registry-memo-test > "$scratch/regmemo.out" 2>&1; rc=$?; grep '^FAIL' "$scratch/regmemo.out"
 judge "an op's derived traits are those of the registry asked before (mlir.registry-memo-test)" "$rc"
+# silent-judges-0102: the catches that took a fault of ours for a verdict (judges.faults mlir; doc/core/SPEC.md §66), each planted and heard
+ARBACE_PATH=$here/test:$apath "$exe" -m judges.faults mlir "$scratch/faults" > "$scratch/faults.out" 2>&1; rc=$?; grep '^caught\|^MISSED' "$scratch/faults.out" || { rc=1; tail -3 "$scratch/faults.out"; }
+judge "a fault of ours is no verdict (judges.faults mlir)" "$rc"
 judges_end

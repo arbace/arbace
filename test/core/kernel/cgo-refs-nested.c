@@ -1,6 +1,6 @@
 // rv-refs-go (review of refs-go-1222 step 1, finding M3): nested members &x.m.n, a member array's element, an array member decayed
 // and a row of a 2-D array decayed, given to printed parameters. With CGO_REFS=1 at 0666bc742a its run is ci's: "1 17 6",
-// "9 6 2 8 8", "9 8 15". The mutant giving &a[1] for a decayed array prints "9 1 7 8 8"; cgo-refs-struct.c passes it. Not in any list yet.
+// "9 6 2 8 8", "9 8 15". The mutant giving &a[1] for a decayed array prints "9 1 7 8 8"; cgo-refs-struct.c passes it. In cgo-refs.txt.
 #include <stdio.h>
 struct in { int v; };
 struct mid { struct in n; int w; };

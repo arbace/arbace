@@ -1,6 +1,8 @@
 /* Our own writing (guard-sizes-0101): the bytes behind a pointer that only the running program knows, __builtin_dynamic_object_size and __builtin_object_size at the levels 0 to 3.
  * Every answer is told to the other side (`see`), and gcc -O2 has the same ones. What gcc knows and the analysis doesn't: refused-run-size.c.
  * nobj-opts: -O2 -fstrict-flex-arrays=3
+ * nobj-opts-arm64: -O2 -fstrict-flex-arrays=3
+ * nobj-beside-arm64: gcc
  * nobj-regs: body
  * nobj-mutant: size-offset
  * nobj-mutant: size-counted

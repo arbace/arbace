@@ -1,11 +1,11 @@
-/* A statement that copies x30 into another register, runs `bl` to the next instruction a few times and copies x30 back (doc/core/SPEC.md §15.70): when it ends x30 is as it
-   was, so neither compiler is told of it, and a function that calls nothing need not have saved it. The register it is kept in is told: as an output that nothing reads, or as a clobber by
-   name. A ferry's day. `fares` and `tide` call nothing: each must find its way back by what the statement put back, and its numbers must be the same after it. `post` calls before and after, so it has
-   saved x30 anyway: it asks only for another spelling. For aarch64; what is refused is in a64-lr-kept-refused.c. Arbace's own. */
-/* c2r-text: "mov {landing:x}, lr" */
-/* c2r-text: "mov lr, {landing:x}" */
-/* c2r-text: "mov x11, x30; .rept 2; */
-/* c2r-text: out("x11") _ */
+/* A statement that copies x30 into another register, runs `bl` to the next instruction or nothing at all, and copies x30 back (doc/core/SPEC.md §15.70): when it ends x30 is as it was, so neither compiler is told of
+   it, and a function that calls nothing need not have saved it. The register it is kept in is told: as an output that nothing reads, or as a clobber by name. Stepping stones over a brook, each `bl` a step on the
+   spot. `low` and `turned` call nothing: each must find its way back by what the statement put back, and its numbers must be the same after it. `over` calls before and after, so it has saved x30 anyway: it asks only for
+   another spelling. For aarch64; what is refused is in a64-lr-kept-refused.c. Arbace's own. */
+/* c2r-text: "mov {bank:x}, lr" */
+/* c2r-text: "mov lr, {bank:x}" */
+/* c2r-text: "mov x12, x30; .rept 3; */
+/* c2r-text: out("x12") _ */
 /* c2r-text: "mov X30, {o0:x}" */
 /* c2r-no-text: out("x30") */
 /* c2r-mutant: asm-drop */
@@ -14,31 +14,31 @@
 /* c2r-machine: :asm-text */
 typedef unsigned long u64;
 
-/* the fares of a crossing, each passenger's by the bench: this one calls no one */
-u64 fares(const u64 *purse, u64 benches)
+/* how much water stands over the stones that are lower than the brook is deep */
+u64 low(const u64 *stone, u64 stones, u64 deep)
 {
-  u64 landing, sum = 0;
-  for (u64 b = 0; b < benches; b++) sum += purse[b] * (b + 1);
-  asm volatile("mov %[landing], lr\n\tbl . + 4\n\tbl . + 4\n\tmov lr, %[landing]" : [landing] "=&r" (landing));
-  return sum ^ benches;
+  u64 bank, water = 0;
+  while (stones--) if (stone[stones] < deep) water += deep - stone[stones];
+  asm volatile("mov %[bank], lr\n\tbl . + 4\n\tmov lr, %[bank]" : [bank] "=&r" (bank));
+  return water * deep;
 }
 
-/* fourteen marks of the river's height, each moved one place on, all of them in registers while the statement runs */
-struct marks { u64 a, b, c, d, e, f, g, h, i, j, k, l, m, n; };
-void tide(struct marks *of)
+/* fourteen stones laid the other way round, the way back begins with the last; all of them are in registers while the statement runs */
+struct way { u64 a, b, c, d, e, f, g, h, i, j, k, l, m, n; };
+void turned(struct way *of)
 {
-  struct marks was = *of;
-  asm volatile("mov x11, x30; .rept 2; .rept 2; bl .+4; .endr; bl .+4; .endr; mov x30, x11" : : : "x11");
-  of->b = was.a; of->c = was.b; of->d = was.c; of->e = was.d; of->f = was.e; of->g = was.f; of->h = was.g;
-  of->i = was.h; of->j = was.i; of->k = was.j; of->l = was.k; of->m = was.l; of->n = was.m; of->a = was.n;
+  struct way was = *of;
+  asm volatile("mov x12, x30; .rept 3; nop; .endr; bl .+4; mov x30, x12" : : : "x12");
+  of->a = was.n; of->b = was.m; of->c = was.l; of->d = was.k; of->e = was.j; of->f = was.i; of->g = was.h;
+  of->h = was.g; of->i = was.f; of->j = was.e; of->k = was.d; of->l = was.c; of->m = was.b; of->n = was.a;
 }
 
-/* a letter stamped on either bank: calls before and after */
-static __attribute__((noinline)) u64 stamp(u64 letter, u64 ink) { return letter * 31 + ink; }
-u64 post(u64 letter)
+/* a leap before the statement and one after */
+static __attribute__((noinline)) u64 leap(u64 at, u64 far) { return (at ^ far) + (at >> 1); }
+u64 over(u64 at)
 {
-  void *pier;
-  letter = stamp(letter, 5);
-  asm volatile("mov %x0, x30\n\tbl . + 4\n\n\tmov X30, %x0" : "=r" (pier));
-  return stamp(letter, 9) - 1;
+  void *rest;
+  at = leap(at, 6);
+  asm volatile("mov %x0, x30\n\n\tmov X30, %x0" : "=r" (rest));
+  return leap(at, 11) * 2;
 }

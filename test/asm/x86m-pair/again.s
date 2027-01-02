@@ -240,8 +240,8 @@ tree:	.quad	0
 beside:	.quad	0
 	.size	beside, .-beside
 	.type	name, @object
-name:	.asciz	"root"
+name:	.asciz	"reed"
 	.size	name, .-name
 	.type	longer, @object
-longer:	.asciz	"rootwait"
+longer:	.asciz	"reedbank"
 	.size	longer, .-longer

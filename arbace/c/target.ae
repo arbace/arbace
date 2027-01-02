@@ -10,6 +10,36 @@
 
 (set! *warn-on-reflection* true)
 
+(def ^:private aarch64-type-names
+  "gcc 15.2.0's for aarch64-linux, each asked with `typedef NAME x;` and with a declaration of NAME in a block (test/c/neon-names.bash --gcc
+  asks again): the vectors of arm_neon.h and their elements, SVE's sizeless types, the back end's modes. The same 72 under every option
+  asked (-mgeneral-regs-only, +nosimd, +nofp, +crypto, +sha3, +sve2, +sme2). __bf16, __fp16, __int128_t, __uint128_t and
+  __builtin_va_list, which that gcc has too, the reader knows on every machine; svint8_t and its like exist only after
+  `#pragma GCC aarch64 \"arm_sve.h\"` (aarch64-pragma-type-names)."
+  #{"__Bfloat16x4_t" "__Bfloat16x8_t" "__Float16x4_t" "__Float16x8_t" "__Float32x2_t" "__Float32x4_t" "__Float64x1_t" "__Float64x2_t" "__Int16x4_t"
+      "__Int16x8_t" "__Int32x2_t" "__Int32x4_t" "__Int64x1_t" "__Int64x2_t" "__Int8x16_t" "__Int8x8_t" "__Mfloat8x16_t" "__Mfloat8x8_t" "__Poly128_t"
+      "__Poly16_t" "__Poly16x4_t" "__Poly16x8_t" "__Poly64_t" "__Poly64x1_t" "__Poly64x2_t" "__Poly8_t" "__Poly8x16_t" "__Poly8x8_t" "__Uint16x4_t"
+      "__Uint16x8_t" "__Uint32x2_t" "__Uint32x4_t" "__Uint64x1_t" "__Uint64x2_t" "__Uint8x16_t" "__Uint8x8_t" "__mfp8"
+      "__SVBfloat16_t" "__SVBool_t" "__SVCount_t" "__SVFloat16_t" "__SVFloat32_t" "__SVFloat64_t" "__SVInt16_t" "__SVInt32_t" "__SVInt64_t" "__SVInt8_t"
+      "__SVMfloat8_t" "__SVUint16_t" "__SVUint32_t" "__SVUint64_t" "__SVUint8_t"
+      "__builtin_aarch64_simd_bf" "__builtin_aarch64_simd_ci" "__builtin_aarch64_simd_df" "__builtin_aarch64_simd_di" "__builtin_aarch64_simd_hf"
+      "__builtin_aarch64_simd_hi" "__builtin_aarch64_simd_oi" "__builtin_aarch64_simd_poly128" "__builtin_aarch64_simd_poly16"
+      "__builtin_aarch64_simd_poly64" "__builtin_aarch64_simd_poly8" "__builtin_aarch64_simd_qi" "__builtin_aarch64_simd_sf" "__builtin_aarch64_simd_si"
+      "__builtin_aarch64_simd_ti" "__builtin_aarch64_simd_udi" "__builtin_aarch64_simd_uhi" "__builtin_aarch64_simd_uqi" "__builtin_aarch64_simd_usi"
+      "__builtin_aarch64_simd_xi"})
+
+(def ^:private aarch64-pragma-type-names
+  "The type names gcc 15.2.0 declares for aarch64 at the pragma `#pragma GCC aarch64 \"HEADER\"`, which its own headers hold, by the header's name,
+  each asked as aarch64-type-names were: structures of two to four vectors, and ACLE's sizeless types. arm_sme.h's and arm_neon_sve_bridge.h's
+  pragmas add none."
+  {"arm_neon.h" (set (for [v '[bfloat16x4 bfloat16x8 float16x4 float16x8 float32x2 float32x4 float64x1 float64x2 int16x4 int16x8 int32x2 int32x4 int64x1 int64x2 int8x16 int8x8
+                                mfloat8x16 mfloat8x8 poly16x4 poly16x8 poly64x1 poly64x2 poly8x16 poly8x8 uint16x4 uint16x8 uint32x2 uint32x4 uint64x1 uint64x2 uint8x16 uint8x8]
+                           n [2 3 4]] (str v "x" n "_t")))
+   "arm_sve.h" (into #{"svbool_t" "svboolx2_t" "svboolx4_t" "svcount_t"}
+                     (for [v '[svbfloat16 svfloat16 svfloat32 svfloat64 svint16 svint32 svint64 svint8 svmfloat8 svuint16 svuint32 svuint64 svuint8]
+                           n ["" "x2" "x3" "x4"]] (str v n "_t")))
+   "arm_acle.h" #{"__arm_data512_t"}})
+
 (def targets
   "The machines by name. The aarch64 column is gcc 15.2.0's for aarch64-linux, asked (test/c/target-aarch64.c, whose head says how); i386's is
   gcc 15.2.0's for -m16 -march=i386, asked (test/c/target-i386.c), and arbace.kernel.native.obj alone builds for it.
@@ -25,6 +55,9 @@
   :fn-align       __alignof__ of a function
   :long-double    long double's format and _Float64x's: :x87, the 64-bit significand, or :binary128, _Float128's
   :no-types       type names of GNU's that the machine lacks
+  :type-names     the type names gcc's compiler itself declares there, before the first line, besides those of every machine: typedef names of the
+                  file's scope, which a block may hide, and no keywords (arbace.repr.c.parse declares them; the checker has no type for one)
+  :pragma-type-names  those it declares there at `#pragma GCC aarch64 \"HEADER\"`, a map of HEADER to its names
   :no-builtins    the first words of builtins that are another machine's: such a name is of a function not declared; nil, none
   :host           the directory of its description (arbace.repr.c.host/load-host), under the repository
   :stds           the standards that description holds the predefined macros of, nil for all; a unit of another is refused by name
@@ -51,7 +84,7 @@
     ;; (i386.cc's ix86_build_builtin_va_list_64)
     :va-list '(array 1 (struct __va_list_tag [^{:tag unsigned} gp_offset ^{:tag unsigned} fp_offset
                                               ^{:tag (* void)} overflow_arg_area ^{:tag (* void)} reg_save_area]))
-    :unnamed-bits false :ms-struct true :bitint-limb 64 :vector-align nil :fn-align 1 :long-double :x87 :no-types #{} :no-builtins nil :host "c/target"
+    :unnamed-bits false :ms-struct true :bitint-limb 64 :vector-align nil :fn-align 1 :long-double :x87 :no-types #{} :type-names #{} :pragma-type-names {} :no-builtins nil :host "c/target"
     :by-value :sysv :array-align true :asm-syntax "att_syntax" :asm-text :x86-64 :args :right :div-trap true :sync-barrier false :lacks {}
     :long 8 :size-t :ulong :ptrdiff-t :long :ldouble-size 16 :field-align nil}
    :i386
@@ -59,7 +92,7 @@
     ;; (i386.cc's ix86_build_builtin_va_list: a pointer to char)
     :va-list '(* char)
     :unnamed-bits false :ms-struct true :bitint-limb 32 :vector-align nil :fn-align 1 :long-double :x87
-    :no-types #{"__int128" "unsigned-__int128"} :no-builtins nil :host "c/target-i386" :stds #{"gnu11"}
+    :no-types #{"__int128" "unsigned-__int128"} :type-names #{} :pragma-type-names {} :no-builtins nil :host "c/target-i386" :stds #{"gnu11"}
     :needs ["-march=i386"] :by-value :regparm :array-align false :asm-syntax "att_syntax" :asm-text :x86-64 :args :right :div-trap true :sync-barrier false
     :long 4 :size-t :uint :ptrdiff-t :int :ldouble-size 12 :field-align 4
     :lacks {}
@@ -76,7 +109,7 @@
     :va-list '(struct __va_list [^{:tag (* void)} __stack ^{:tag (* void)} __gr_top ^{:tag (* void)} __vr_top
                                  ^{:tag int} __gr_offs ^{:tag int} __vr_offs])
     :unnamed-bits true :ms-struct false :bitint-limb 128 :vector-align 16 :fn-align 4 :long-double :binary128
-    :no-types #{"__float80" "__float128"} :no-builtins "__builtin_ia32_" :host "c/target-aarch64" :stds nil
+    :no-types #{"__float80" "__float128"} :type-names aarch64-type-names :pragma-type-names aarch64-pragma-type-names :no-builtins "__builtin_ia32_" :host "c/target-aarch64" :stds nil
     :needs ["-mgeneral-regs-only"] :by-value :aapcs64 :array-align false :asm-syntax nil :asm-text :aarch64 :args :left
     :div-trap false :sync-barrier true
     :long 8 :size-t :ulong :ptrdiff-t :long :ldouble-size 16 :field-align nil
@@ -131,3 +164,10 @@
   (if (contains? #{"-m16" "-m32"} o) (:i386 targets)
   (when-let [[_ arch] (re-matches #"--target=([a-z0-9_]+)(-[a-z0-9_.-]+)?" o)]
     (case arch "x86_64" (:x86-64 targets) "aarch64" (:aarch64 targets) "i386" (:i386 targets) nil))))
+
+(defn of-options
+  "The machine the last --target= of `opts` names, x86-64 without one, and the options without it: [MACHINE OPTIONS]. A triple not known is an error."
+  [opts]
+  (let [ours? #(str/starts-with? % "--target=") o (last (filter ours? opts))]
+    [(if o (or (of-option o) (throw (ex-info (str "no machine of arbace.c.target is named by " o) {:c/no-target true}))) (named nil))
+     (vec (remove ours? opts))]))

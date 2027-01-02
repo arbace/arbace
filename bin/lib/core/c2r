@@ -578,7 +578,7 @@ c2r_judge() {
 # round, the review's findings 1 and 4) is its row's run field RUN (`run=VERDICT`; a refused or unraised program's `run=n/a`),
 # or FILE pins none
 c2r_run_pin() {
-  local want; want=$(sed -n 's/^ *c2r-run: \([a-z-]*\).*/\1/p' "$1" | head -1)
+  local want; want=$(sed -n 's|^\(/\*\)\{0,1\} *c2r-run: \([a-z-]*\).*|\2|p' "$1" | head -1)
   [ -z "$want" ] || [ "$2" = "run=$want" ]
 }
 
@@ -771,9 +771,9 @@ run_c2r_sample() {
   c2r_refusal_controls "$plant" "$held" || rc=1
   # the pinned runs (c2r_run_pin), and its negative control: another verdict planted must fail the check
   while IFS=$'\t' read -r id _ _ _ _ _ run _; do
-    [ -f "$root/$id" ] && grep -q '^ *c2r-run: ' "$root/$id" || continue
+    [ -f "$root/$id" ] && grep -q '^\(/\*\)\{0,1\} *c2r-run: ' "$root/$id" || continue
     if c2r_run_pin "$root/$id" "$run"; then echo "   ok   run $id: $run as pinned"
-    else echo "   FAIL run $id: $run, not the pinned $(sed -n 's/^ *c2r-run: \([a-z-]*\).*/\1/p' "$root/$id" | head -1)"; rc=1; fi
+    else echo "   FAIL run $id: $run, not the pinned $(sed -n 's|^\(/\*\)\{0,1\} *c2r-run: \([a-z-]*\).*|\2|p' "$root/$id" | head -1)"; rc=1; fi
     if c2r_run_pin "$root/$id" "run=planted"; then echo "   FAIL control run $id: a planted verdict passes"; rc=1
     else echo "   ok   control run $id: a planted verdict refused"; fi
   done < "$cw/rows.tsv"
@@ -1154,6 +1154,11 @@ run_c2r() {
 #                  as a host of a positive default NaN folds it
 #   nan-static     a static initializer's NaN the run time's        the run (c-nan-fold.c)
 #   f32-twice      an integer constant to f32 through an f64       the run (c-const-conv.c)
+#   const-half     a floating constant of 2^63 or more refused     the pins (c2r-float-range.c: main printed no more)
+#   const-end      one its type doesn't hold, folded to its low bits  the run (c2r-float-range.c)
+#   ld-static      a static of another type from a long double constant by a call  the pins (c2r-ldouble-static.c: a block's refused; a file's is rustc's E0015)
+#   field-low      a static bit-field's number that its bits don't hold, its low bits  the run (c2r-float-range.c)
+#   atomic-bare    a bare number stored in an _Atomic double      the front (c2r-atomic-float.c: rustc's E0689)
 #   addr-past      `&a[n]`, n a's length, as an index           the front (c2r-addr-past.c: rustc's unconditional_panic)
 #   bool-atomic    an __atomic_* on a _Bool as on its byte        the run (c-bool-roads.c)
 #   switch-narrow  a char's switch compared as a char            the raiser (c-small-types.c: `case 100 ... 130` is empty then)
@@ -1345,7 +1350,7 @@ c2r_faults=(wrap-plain:run ptr-scale:run post-pre:run struct-ref:front static-wr
             part-prefix:run:test/core/kernel/c2r-names-labels.c own-label:run:test/core/kernel/c2r-names-labels.c
             own-suffix:pin:test/core/kernel/c2r-names-labels.c
             part-raw:pin:test/core/kernel/c2r-names-chars.c
-            static-literal-auto:run:test/core/kernel/c-static-literal.c imag-effect:run:test/core/kernel/c-real-part.c f32-twice:run:test/core/kernel/c-const-conv.c nan-host:run:test/core/kernel/c-nan-fold.c nan-static:run:test/core/kernel/c-nan-fold.c addr-past:front:test/core/kernel/c2r-addr-past.c bool-atomic:run:test/core/kernel/c-bool-roads.c switch-narrow:raiser:test/core/kernel/c-small-types.c bits-type:run:test/core/kernel/c-small-types.c
+            static-literal-auto:run:test/core/kernel/c-static-literal.c imag-effect:run:test/core/kernel/c-real-part.c f32-twice:run:test/core/kernel/c-const-conv.c const-half:pin:test/core/kernel/c2r-float-range.c const-end:run:test/core/kernel/c2r-float-range.c field-low:run:test/core/kernel/c2r-float-range.c ld-static:pin:test/core/kernel/c2r-ldouble-static.c atomic-bare:front:test/core/kernel/c2r-atomic-float.c nan-host:run:test/core/kernel/c-nan-fold.c nan-static:run:test/core/kernel/c-nan-fold.c addr-past:front:test/core/kernel/c2r-addr-past.c bool-atomic:run:test/core/kernel/c-bool-roads.c switch-narrow:raiser:test/core/kernel/c-small-types.c bits-type:run:test/core/kernel/c-small-types.c
             literal-shared:run:test/core/kernel/c-static-literal-file.c literal-zero:run:test/core/kernel/c-static-literal-file.c
             tls-plain:pin:test/core/kernel/c2r-tls-refusals.c caddr-offset:run:test/core/kernel/c-static-literal-file.c
             driver-thread:run:test/core/kernel/c2r-threads.c
@@ -1716,7 +1721,7 @@ run_c2r_controls() {
       if [[ $st == ok* ]] && grep -q '^ *c2r-\(refused\|expect\): ' "$fx"; then
         echo "   ok   control fault $f: refused by the pin judge (translated, not its pinned refusal $(sed -n 's/^ *c2r-\(refused\|expect\): \(.*\)/\2/p' "$fx" | head -1 | cut -c1-80))"
       elif [[ $st == refused* || $st == not-yet* ]] && { ! c2r_run_pin "$fx" "run=n/a" || { grep -q '^ *c2r-expect: ' "$fx" && ! c2r_expect "$fx" "$(cut -f14 <<< "$row")" > /dev/null; }; }; then
-        echo "   ok   control fault $f: refused by the pin judge (run=n/a, not the pinned $(sed -n 's/^ *c2r-run: \([a-z-]*\).*/\1/p' "$fx" | head -1); $st: $(cut -f14 <<< "$row" | cut -c1-240))"
+        echo "   ok   control fault $f: refused by the pin judge (run=n/a, not the pinned $(sed -n 's|^\(/\*\)\{0,1\} *c2r-run: \([a-z-]*\).*|\2|p' "$fx" | head -1); $st: $(cut -f14 <<< "$row" | cut -c1-240))"
       # (a construct the checker notes, c2r's refusal of it off: c2r has printed the unit, and ci's builder, asked for the run's other side, refuses the C by the
       # same name, an error row. The construct is the pin's own word, so another error doesn't pass)
       elif [ "$st" = error ] && w=$(sed -n 's/^ *c2r-expect: [^ ]* c2r-symbol \(.*\), which c2r does not print.*/\1/p' "$fx" | sed -n 1p) && [ -n "$w" ] \

@@ -18,6 +18,7 @@
             [arbace.kernel.native.exe-arm64 :as xa]
             [arbace.kernel.native.obj :as obj]
             [arbace.kernel.native.peep-arm64 :as peep]
+            [arbace.kernel.native.unwind :as unwind]
             [arbace.repr.asm :as asm]
             [arbace.string :as str]
             [arbace.walk :as walk]))
@@ -401,10 +402,11 @@
 
 (defn- finish
   "obj's finish: a function's items as forms, {:forms [...] :frame BYTES}. frame its memory in bytes, wide where its wide registers' area begins in it, or nil."
-  [nm items frame wide]
-  (let [[fs pl] (slots-laid (if (hosted?) (hosted-items items) items)) frame (long frame)
+  [nm items frame wide _]
+  (let [[fs pl] (slots-laid (if (hosted?) (hosted-items items) items) wide nil) frame (long frame)
         kept (sort (into #{} (mapcat (fn [f] (keep #(when (and (seq? %) (= 'reg (first %))) (or (second (asm-kept (second %))) (obj/*kept-own* (kept-regs (second %))))) (tree-seq coll? seq (:form f))))) fs))
         lab (fn [l] (symbol (str ".L" nm "." (name l))))
+        ;; (a statement stands as one form until the table of the ways out is made)
         text-of (fn [form] (map first (asm/read-items (ar/filled (second form) lab) ao/gas-dialect)))
         moved (some #(and (:form %) (moves-sp (:form %) true)) fs)
         guard (when (obj/guarded? (or wide frame) moved) (guard-word))
@@ -450,6 +452,8 @@
                    (when (seq named)
                      (concat ['(asm/pushsection .rodata "a" (pct progbits)) '(asm/balign 8)]
                              (mapcat (fn [[_ sym]] [(list 'asm/label (at-name sym)) (list 'asm/quad sym)]) named) ['(asm/popsection)]))
+                   (mapcat (fn [f] (if (= 'asm/lines (first f)) (rest f) [f]))
+                    (@#'obj/told-out nm (concat
                    ;; (paciasp is a mark for a call by a pointer too)
                    (cond pac ['(paciasp)] (and bti (not (mutant? "bti-none"))) ['(hint (imm 34))])
                    (cond leaf? (sp-by 'sub size) near [(list 'stp '(reg x29) '(reg x30) (list 'wb (m '(reg sp) (- size))))] :else (concat (sp-by 'sub size) ['(stp (reg x29) (reg x30) (mem (reg sp)))]))
@@ -467,10 +471,11 @@
                                    to (let [cc (first form)
                                             cc (if (and flip (inverse cc) (= flip (vswap! seen inc))) (do ((deref #'obj/planted!)) (inverse cc)) cc)]
                                         (over-sp (place (map #(if (= 'T %) (lab to) %) (cons cc (rest form))) at)))
-                                   (= 'asm/lines (first form)) (text-of form)
+                                   (= 'asm/lines (first form)) [(cons 'asm/lines (text-of form))]
+                                   (:tos (meta form)) (map #(with-meta % {:tos (map lab (:tos (meta form)))}) (over-sp (place form at)))
                                    :else (over-sp (place form at))))
                            fs)
-                   (when (and guard (not (mutant? "guard-unread"))) [(list 'asm/label failed) '(bl __stack_chk_fail)]))))})))
+                   (when (and guard (not (mutant? "guard-unread"))) [(list 'asm/label failed) '(bl __stack_chk_fail)])))))))})))
 
 (defn- runtime
   "A routine of the runtime the templates call, its items: the executable's, x28, which a function gives back, x5 here."
@@ -558,7 +563,7 @@
       nil)))
 
 (def side
-  {:own-regs '#{x22 x23 x24 x25 x26 x27 x28} :kept-of long :kept-names (into {} (for [r (range 22 29)] [r (re-pattern (str "(?i)\\b[xw]" r "\\b"))])) :hardens true :quiet (into {} (filter (fn [[_ q]] ('#{x22 x23 x24 x25 x26 x27 x28} q))) kept-regs) :cleared call-used :name "arm64" :dialect ao/gas-dialect :at 'pct :target :aarch64 :isa isa :finish finish :form form-of
+  {:unwinds unwind/arm64 :own-regs '#{x22 x23 x24 x25 x26 x27 x28} :kept-of long :kept-names (into {} (for [r (range 22 29)] [r (re-pattern (str "(?i)\\b[xw]" r "\\b"))])) :hardens true :quiet (into {} (filter (fn [[_ q]] ('#{x22 x23 x24 x25 x26 x27 x28} q))) kept-regs) :cleared call-used :name "arm64" :dialect ao/gas-dialect :at 'pct :target :aarch64 :isa isa :finish finish :form form-of
    :exe (fn [] {:own (if (hosted?) (fn [op] (or (quad-op! op) (@#'obj/own! op))) @#'obj/own!) :call @#'obj/call! :bits bits! :no-div-trap true :own-stack true :fault (:mutant obj/*opts*)})
    :runtime runtime
    :words! words! :convention! convention! :asm! asm! :asm-floats asm-floats :atomic! xa/atomic-op! :trap trap :address! address!
@@ -580,6 +585,6 @@
    ;; (by x16, as gcc and clang have a jump that a `bti c` may take too)
    :goto! (fn [slot tos] (slot-ld! 16 slot) (i! (with-meta (list 'br (X 16)) {:tos tos})))
    ;; (-mcmodel=tiny is a promise about the program, its code and objects within 1 MB of one another, which asks nothing of the code: the small
-   ;; model's adrp and :lo12: reach them too. -mstrict-align is kept: aligned/fault)
+   ;; model's adrp and :lo12: reach them too. -mstrict-align is kept: aligned/asked)
    :other-code [[#"-mbranch-protection=.*" #"-mbranch-protection=(?!(none|pac-ret|bti|pac-ret\+bti|standard)$).*"] [#"-mcmodel=.*" #"-mcmodel=large"]]
    :assemble (fn [forms] (binding [o/*arch* ao/gas-arch] (o/assemble forms {})))})

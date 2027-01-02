@@ -12,6 +12,8 @@
 /* c2r-mutant: run-round-left */
 /* c2r-mutant: run-gone */
 /* c2r-mutant: run-gone-twice */
+/* c2r-mutant: run-in-question */
+/* c2r-mutant: run-kept-asked */
 /* c2r-mutant: run-part-loaded */
 /* c2r-mutant: run-null-room */
 typedef unsigned long size;
@@ -22,7 +24,11 @@ struct pair { long k, v; };
 struct shelf { u32 n; struct pair row[8]; char label[6][16]; struct { char mark[4]; char text[12]; } card[5]; long end; };
 struct room { struct shelf *left; struct pair own[4]; int at; };
 struct annex { struct shelf *shut; };
+/* what a shop's scales print in a day */
+struct strip { u32 day; u32 mark[40]; char maker[12]; long seal; };
+struct weighing { u32 grams, cents; };
 extern struct shelf hall;
+extern struct strip strip;
 extern size sheets[4][64];
 extern u32 turn;
 void *fetch(size n) __attribute__((alloc_size(1)));
@@ -40,15 +46,23 @@ long kept_next(struct shelf *s, int i) { struct pair *p = &s->row[i], *q = p + 1
 long turns(struct shelf *s, int n) { struct pair *p = s->row; long all = 0; while (n--) { all = all * 7 + PART(p); p += step(); } return all; }
 long ones(struct shelf *s, int n) { struct pair *p = s->row; char *q = hall.label[1]; long all = 0; while (n--) { all = all * 5 + PART(p); p++; } do { q++; } while (step()); return all * 100 + PART(q); }
 long after(int i) { return PART(hall.row + i + 1); }
-long back(int i) { size *p = sheets[3 - i % 2]; p -= i / 3; return LEFT(p); }
+/* what may be read from the newest N marks on, those of the day's sum (the last four) not counted, to the end of the strip */
+long newest(int n) { u32 *mark = strip.mark + 36; mark -= n; return LEFT(mark); }
 /* what an inline function hands back */
 static inline char *slot(size at, char *from, u32 *room) { *room = 16 - at % 16; return from + at % 16; }
 long slots(struct shelf *s, size at) { u32 room; char *to = slot(at, s->label[0] , &room); return LEFT(to) * 1000 + room; }
 static struct pair *nth(struct pair *p, int i) { return p + i; }
 long nths(struct shelf *s, int i) { struct pair *p = nth(s->row, i); return PART(p); }
-static inline struct pair *from_foot(int by, int sheet) { size *foot = sheets[sheet]; foot -= by; return (struct pair *)foot; }
-static inline long beyond_key(const struct pair *p) { return LEFT(&p->v); }
-long handed(int by) { return beyond_key(from_foot(by, 1 + by % 3)); }
+/* a weighing is two marks of the strip; the strip's first two are the shop's number */
+static inline struct weighing *weighed(int marks) { return (struct weighing *)(&strip.mark[2] + marks); }
+static inline long room_for(const u32 *price) { return LEFT(price); }
+long price_room(int marks) { return room_for(&weighed(marks)->cents); }
+static inline long room_at_price(const struct weighing *w) { return LEFT(&w->cents); }
+long later_price_room(int marks) { return room_at_price(weighed(marks) + turn); }
+/* (asked of the call itself: unknown, but where the function is declared to have no effect) */
+long weighing_room(int marks) { return LEFT(weighed(marks)); }
+static inline __attribute__((const)) struct weighing *weighed_last(int ago) { u32 *end = &strip.mark[40]; return (struct weighing *)(end - 2 * ago); }
+long last_room(int ago) { return LEFT(weighed_last(ago)); }
 /* behind a pointer that memory holds */
 long held(struct room *r, int i) { return PART(r->left->row + i + 1) * 1000 + PART(r->left->row + r->at); }
 /* two blocks of rows, asked after both are there. The rule under test (null-there?) needs a product whose overflow is asked and that gives null then; the count is this fixture's own */

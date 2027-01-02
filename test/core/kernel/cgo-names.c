@@ -18,8 +18,9 @@ static int infinite(float f, double d) {
 }
 
 static int nested(int k) {
-  int a = k;
-  return *({ ({ fn(a); &a; }); }) + ({ ({ a + 1; }); });
+  int most = ({ int half = fn(k) / 2; ({ half > 7 ? half : k; }); });
+  int *pick = ({ int far = k > 5; ({ far ? &most : &k; }); });
+  return *pick - ({ ({ k & 3; }); });
 }
 
 /* its value an object's name, read there: 7 is stored after */

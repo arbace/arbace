@@ -20,6 +20,7 @@
             [arbace.kernel.cstruct :as cs]
             [arbace.c.build :as build]
             [arbace.c.check :as chk]
+            [arbace.c.refusal :refer [refused-or]]
             [arbace.repr.c.print :as cprint]
             [arbace.string :as str])
   (:import (java.util HashMap ArrayList)))
@@ -35,6 +36,9 @@
   "Refuses: the unit's shape has no such fact, or a raiser no form for it (ex-data's :cgo/machine, CR4b's key: its machine tier)."
   [& msg]
   (throw (ex-info (apply str msg) {:cgo/machine true})))
+
+(defn- incomplete! "machine! of an incomplete structure or union, by a key of its own beside (:cfacts/incomplete): who asks for a size or an alignment means this one, and no type that has one which csize lacks." [msg]
+  (throw (ex-info msg {:cgo/machine true :cfacts/incomplete true})))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the unit's shape
@@ -620,7 +624,7 @@
   (let [t (bare t)]
     (if (= :enum (:k t))
       (let [r (rec-of t) u (un (:under r))]
-        (if (map? u) (ctype u) (machine! "an enumeration without its compatible type")))
+        (if (map? u) (ctype u) (incomplete! "an enumeration without its compatible type")))
       t)))
 
 (defn dyn-type?
@@ -639,17 +643,19 @@
   (let [t (ctype t)]
     (case (:k t)
       (:bool :char :schar :uchar :void) 1
-      (:short :ushort) 2
-      (:int :uint :float) 4
-      (:long :ulong :llong :ullong :double :ptr :nullptr) 8
-      (:ldouble :float64x :int128 :uint128 :float128 :dec128 :dec64x) 16
+      ;; (C23's floating types by name, _BitInt too: without them a catch took "the size of :float64" for an incomplete type)
+      (:short :ushort :float16 :bf16) 2
+      (:int :uint :float :float32) 4
+      (:long :ulong :llong :ullong :double :float64 :float32x :ptr :nullptr) 8
+      (:ldouble :float64x :int128 :uint128 :float128 :float128x :dec128 :dec64x) 16
+      :bitint (long (chk/size-of t))
       :dec32 4 :dec64 8
       :vector (long (:n t))
       :complex (* 2 (csize (:of t)))
       (:struct :union) (let [r (rec-of t)]
                          ;; the checker's size of one holding a VLA counts none of it (dsize has the run time's)
                          (when (:var-size r) (machine! "the size of a structure of variable size"))
-                         (or (:size r) (machine! "a tag of no size")))
+                         (or (:size r) (incomplete! "a tag of no size")))
       :array (if (integer? (:n t)) (* (long (:n t)) (csize (:of t))) (machine! "an array of no length"))
       (machine! "the size of " (pr-str (:k t))))))
 
@@ -658,9 +664,10 @@
   ^long [t]
   (let [t (ctype t)]
     (case (:k t)
-      (:struct :union) (let [r (rec-of t)] (or (:align r) (machine! "a tag of no alignment")))
+      (:struct :union) (let [r (rec-of t)] (or (:align r) (incomplete! "a tag of no alignment")))
       (:array :complex) (calign (:of t))
-      (:ldouble :float64x :int128 :uint128 :float128 :dec128 :dec64x) 16
+      (:ldouble :float64x :int128 :uint128 :float128 :float128x :dec128 :dec64x) 16
+      :bitint (long (chk/align-of t))
       (csize t))))
 
 (defn obj-align
@@ -797,17 +804,37 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; a constant's conversion and a switch's type (core-diff-1223's cures in both raisers, one text since cfacts-4-1223)
 
+(defn whole-of
+  "The number D, a double, cut toward zero, a BigInteger, where the integer type [BITS SIGNED?] holds it; nil for a NaN, an infinity or a number
+  out of the type's range, whose conversion C leaves undefined."
+  ^BigInteger [d [bits signed?]]
+  (let [d (double d)]
+    (when-not (or (Double/isNaN d) (Double/isInfinite d))
+      (let [n (.toBigInteger (BigDecimal. d)) b (long bits)
+            lo (if signed? (.negate (.shiftLeft BigInteger/ONE (int (dec b)))) BigInteger/ZERO)
+            hi (.shiftLeft BigInteger/ONE (int (if signed? (dec b) b)))]
+        (when (and (<= (.compareTo lo n) 0) (neg? (.compareTo n hi))) n)))))
+(defn nearest-end
+  "What gcc folds a static initializer's double D to, in the integer type [BITS SIGNED?] that doesn't hold it: the nearest end of its range, 0 for a NaN."
+  ^BigInteger [d [bits signed?]]
+  (let [d (double d) b (long bits)]
+    (cond (Double/isNaN d) BigInteger/ZERO
+          (pos? d) (.subtract (.shiftLeft BigInteger/ONE (int (if signed? (dec b) b))) BigInteger/ONE)
+          signed? (.negate (.shiftLeft BigInteger/ONE (int (dec b))))
+          :else BigInteger/ZERO)))
+
 (defn const-conv
   "Constant c, a float's when float? else an integer, converted to type `to`: :f32, :f64, or [BITS SIGNED?]. An integer to float is rounded
-  once, never through a double (0x1000001000001 and its like). A float past 64 bits' integers is refused. Fault f32-twice
-  (test/core/kernel/c-const-conv.c): through a double."
+  once, never through a double (0x1000001000001 and its like). A float that the type holds, cut toward zero, is that number, whatever its
+  size; one that it doesn't hold is refused past 64 bits' integers. Fault f32-twice (test/core/kernel/c-const-conv.c): through a double;
+  const-half (c2r-float-range.c): a number of 2^63 or more refused."
   [c float? to]
   (cond (= :f64 to) (if float? (double c) (.doubleValue (biginteger c)))
         (= :f32 to) (if (or float? (fault? "f32-twice")) (f32 (if float? (double c) (.doubleValue (biginteger c)))) (unchecked-double (.floatValue (biginteger c))))
         float? (let [d (double c)]
-                 (if (and (not (Double/isNaN d)) (< (Math/abs d) 9.2E18))
-                   (wrap-bits (long d) (first to) (second to))
-                   (machine! "a float constant out of an integer's range: " d)))
+                 (cond (and (not (Double/isNaN d)) (< (Math/abs d) 9.2E18)) (wrap-bits (long d) (first to) (second to))
+                       (and (not (fault? "const-half")) (whole-of d to)) (wrap-bits (whole-of d to) (first to) (second to))
+                       :else (machine! "a float constant out of an integer's range: " d)))
         :else (wrap-bits c (first to) (second to))))
 
 (defn switch-promoted?
@@ -1625,8 +1652,8 @@
 (defn- const-type? [t] (let [t (un t)] (boolean (or (contains? (:q t) :const) (and (= :array (:k t)) (const-type? (:of t)))))))
 
 (defn- lowbit ^long [^long n] (if (zero? n) Long/MAX_VALUE (Long/lowestOneBit n)))
-(defn- align-of "Type t's alignment, nil where the layout has none." [t] (try (calign t) (catch arbace.lang.ExceptionInfo _ nil)))
-(defn- size-of [t] (try (csize t) (catch arbace.lang.ExceptionInfo _ nil)))
+(defn- align-of "Type t's alignment, nil where the layout has none." [t] (refused-or align-of [:cgo/machine] nil (calign t)))
+(defn- size-of [t] (refused-or size-of [:cgo/machine] nil (csize t)))
 
 (defn- member-steps
   "The steps from a structure or union of type rt to its member m (the checker's :member): [:m NAME UNION? ALIGN], one more before it

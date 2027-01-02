@@ -14,6 +14,7 @@ extern const int a9; const int a9 = 1;
 thread_local int b1; extern int b1; /* { dg-error "non-thread-local declaration of .b1. follows thread-local declaration" } */
 extern int b2; thread_local int b2; /* { dg-error "thread-local declaration of .b2. follows non-thread-local declaration" } */
 extern thread_local int b3; thread_local int b3; int b4(void) { extern thread_local int b3; return b3; }
+int b5(void) { static thread_local int b6; static thread_local int b6 = 3; return b6; } /* { dg-error "redefinition of .b6." } */
 void c1(void) { int x; extern int x; } /* { dg-error "extern declaration of .x. follows declaration with no linkage" } */
 int c2; int c3(void) { int c2 = 1; { extern int c2; return c2; } }
 void c4(void) { extern int x = 1; } /* { dg-error ".x. has both .extern. and initializer" } */

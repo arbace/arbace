@@ -1,6 +1,7 @@
 /* Our own writing: numbers of 128 bits to and from floating values, which gcc leaves to libgcc.
  * nobj-with: --hosted
  * nobj-regs: body
+ * nobj-no-steps-arm64: its program takes minutes a step at a time
  * nobj-mutant: wide-sticky
  * nobj-mutant-arm64: wide-sticky
  */

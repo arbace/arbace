@@ -224,9 +224,12 @@
 (def ^:private made "How many readings this run has put into the store." (atom 0))
 (defn- late? "Whether the time is over; never before this run has made something, so that the next one is further on." [] (when-let [t @stop] (and (pos? (long @made)) (> (System/currentTimeMillis) (long t)))))
 (defn- file-digest [f] (let [f (io/file f)] (if (.exists f) (enc/hex (enc/sha256 (.readAllBytes (io/input-stream f)))) "-")))
-(def ^:private program "What makes the kept files: this file, and what reads and writes the forms."
-  (delay (apply digest (str (System/getenv "C2R_FAULT")) (map #(file-digest (str "arbace/" % ".ae")) ["kernel/c2r/crate" "kernel/enc" "repr/rust/write" "repr/rust/print" "repr/rust/syntax" "repr/rust/stack"]))))
-(defn- unit-key "C2R_FAULT share-store: its files not asked." [in id] (apply digest @program id (for [x [".rs" ".forms.ae" ".top.txt" ".map.txt" ".shared.edn" ".shared.c"] :when (not (fault? "share-store"))] (file-digest (str in "/" id x)))))
+(def ^:private program
+  "What makes the kept files, [all of them, a unit's brief]: this file, and what reads and writes the forms. A brief is made by what stands above the factoring: nothing below it can be named there,
+  for nothing in this file is declared before it is defined, so a change of the factoring reads no unit again."
+  (delay (let [f "arbace/kernel/c2r/crate.ae" t (slurp f) k (apply digest (str (System/getenv "C2R_FAULT")) (map #(file-digest (str "arbace/" % ".ae")) ["kernel/enc" "repr/rust/write" "repr/rust/print" "repr/rust/syntax" "repr/rust/stack"]))]
+           [(digest k t) (digest k (subs t 0 (str/index-of t "\n(defn factor")))])))
+(defn- unit-key "The key of unit ID of the folder IN, of its brief alone with BRIEF?. C2R_FAULT share-store: its files not asked." [in id & [brief?]] (apply digest (@program (if brief? 1 0)) id (for [x [".rs" ".forms.ae" ".top.txt" ".map.txt" ".shared.edn" ".shared.c"] :when (not (fault? "share-store"))] (file-digest (str in "/" id x)))))
 
 (defn- kept
   "The text of KIND under KEY in STORE, or MAKE's, put there, or nil where the time is over; without a STORE MAKE's."
@@ -477,7 +480,7 @@
         keys-of (if store (into {} (side-by-side n (fn [id] [id (unit-key (ins id) id)]) ids)) {})
         _ (took "the units' digests")
         seen (java.util.concurrent.ConcurrentHashMap.)
-        units (side-by-side n (fn [id] (some->> (kept store "briefs" (keys-of id) #(str/join "\n" (brief-lines (unit (ins id) id)))) str/split-lines (brief seen))) ids)
+        units (side-by-side n (fn [id] (some->> (kept store "briefs" (when store (unit-key (ins id) id true)) #(str/join "\n" (brief-lines (unit (ins id) id)))) str/split-lines (brief seen))) ids)
         _ (when-not (every? some? units) (goes-on "what the units hold" (count (filter some? units)) (count ids)))
         _ (took (str "what the units hold, " (.size seen) " lines that differ"))
         rt (rt-all units) units (side-by-side n #(with-odd rt %) units)

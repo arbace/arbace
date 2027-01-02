@@ -45,7 +45,7 @@ Two repositories are built on it: [kernel-demo](https://github.com/arbace/kernel
 
 ## Try it
 
-Download the [ready-built program](https://github.com/arbace/arbace/releases/tag/build-aa89b045) for Linux on x86-64, or build it from a clone. That takes 10 to 15 minutes on a machine with 64 threads, **33 GB of free memory** and 20 GB of disk:
+Download the [ready-built program](https://github.com/arbace/arbace/releases/tag/build-3895645e) for Linux on x86-64, or build it from a clone. That takes 10 to 15 minutes on a machine with 64 threads, **33 GB of free memory** and 20 GB of disk:
 
 ```sh
 git clone --depth 1 https://github.com/arbace/arbace && cd arbace

@@ -23,6 +23,7 @@
             [arbace.repr.c.pp :as pp]
             [arbace.repr.c.host :as host]
             [arbace.repr.c.tree :as tree :refer [node]]
+            [arbace.c.target :as tgt]
             [arbace.string :as str])
   (:import [arbace.repr.c.lex Tok]
            [arbace.repr.c.tree PTok]
@@ -100,10 +101,11 @@
 ;; that changed a program's types or spellings, each line kept as a directive that does nothing (cc's dumps hold the lines of the
 ;; declarations below them): true, false and nullptr (c23-keywords); __builtin_va_copy(dst, src), `dst = src`, which gcc refuses
 ;; for an array; __builtin_huge_vall(x), __builtin_huge_val(x), a double's: cc's #if reads both its sizeof as 0 == 0, so the macro
-;; stood where long double is wider too. Both are calls to the parser, cc's nodes their dump's (cc-builtin!)
+;; stood where long double is wider too. Both are calls to the parser, cc's nodes their dump's (cc-builtin!); __extension__, empty:
+;; `sizeof __extension__ (char) + 1` was read as sizeof (char) + 1, and `#ifdef __extension__` held (alignof-0102; next!)
 (def builtin
   "
-#define __extension__
+#undef __extension__
 #define __restrict_arr restrict
 
 #if __STDC_VERSION__ >= 202000L
@@ -309,7 +311,7 @@ long long __builtin_llabs(long long j);
 void *__builtin___memcpy_chk(void * dest, void * src, __SIZE_TYPE__ len, __SIZE_TYPE__ destlen);
 void *__builtin___memmove_chk(void * dest, void * src, __SIZE_TYPE__ len, __SIZE_TYPE__ destlen);
 void *__builtin___memset_chk(void * dest, int c, __SIZE_TYPE__ len, __SIZE_TYPE__ destlen);
-void *__builtin___strncpy_chk (char *dest, char *src, __SIZE_TYPE__ len, __SIZE_TYPE__ dstlen);
+char *__builtin___strncpy_chk (char *dest, char *src, __SIZE_TYPE__ len, __SIZE_TYPE__ dstlen);
 void *__builtin__strncpy_chk (char *dest, char *src, __SIZE_TYPE__ len, __SIZE_TYPE__ dstlen);
 void *__builtin_alloca(__SIZE_TYPE__ size);
 void *__builtin_calloc(__SIZE_TYPE__ nmemb, __SIZE_TYPE__ size);
@@ -360,6 +362,9 @@ void __atomic_store();
 ;; CS290 (a): the preprocessor's pragma function (arbace.repr.c.pp/stream's :pragmas) and the re-entered copy's pragmas, an
 ;; ArrayList of [seq [text ...]] in seq order, each before the token of that seq (the converter's :pragmas)
 (def ^:const PRAGFN 14) (def ^:const PRAGMAS 15)
+;; neon-names-0102: the preprocessor's function of the headers of `#pragma GCC aarch64` (arbace.repr.c.pp/stream's :type-headers), nil on a machine
+;; where none declares a type
+(def ^:const HEADFN 20)
 ;; the nesting bound (the keyed --full of 2026-11-05): the compiled parser reads gcc's limits-*.c (10,000 and more levels of
 ;; parentheses, declarators, pointers, case labels, structs), where the evaluated one gave the evaluator's StackOverflowError;
 ;; the converter and the checkers after it recurse over such a tree past Go's 1 GB stack, a fatal error that ends the whole
@@ -409,9 +414,21 @@ void __atomic_store();
   eof), adding an error each time; cc then runs until tools/ccdump's timeout, whose dump is a panic too."
   100000)
 
+(def ^:dynamic *as-cc*
+  "closed-names-0102: true in the tree check (arbace.repr.c.parsecheck), whose reference cc takes a type forgotten in a parameter list: the two
+  refusals of it (identifier-list's, parameter-declaration's) are silent there, so that the trees and every other error are compared. They are
+  judged by test/c/neon-names.ae." false)
+
 (def ^:dynamic *fault*
   "endless-enum's mutant (test/c/judge_test.ae's broken-programs-end): \"enum-eof\", the `enum` before the end of the file not taken,
-  as before." nil)
+  as before. hidden-names-0102's (test/c/neon-names.ae), a name read as it was: \"enum-comma\", an enumerator behind a comma that hides a
+  typedef's name as that type; \"own-attributes\", a declarator's name visible in its own attributes; \"params-leak\", the parameters' names of
+  a nameless function visible behind it; \"auto-type\" and \"label-names\", a typedef's name no variable of __auto_type's, no label of __label__'s.
+  closed-names-0102's: \"returned-params\", the parameters of every level of a function's declarator in its body; \"auto-type-own\",
+  __auto_type's name visible in its value behind a qualifier, a storage class or an attribute; \"asm-names\" and \"old-designator\", a typedef's
+  name no operand's name or label in an asm, no member in `name:`; \"old-style-enum\", an old-style parameter's enumerators outside the function;
+  \"parameter-attributes\", a parameter's name visible in its own attributes; \"std-attribute-type\", `sizeof (long *)` among a C23 attribute's
+  arguments no expression; \"old-style-type\", a type's name in an old-style list, and \"nameless-type\", a parameter with no specifier, taken." nil)
 
 (defn- stuck!
   "An error counted against *max-stuck*: those since the last token taken (none is taken at the end of the input), whatever
@@ -490,7 +507,7 @@ void __atomic_store();
   ^PTok [^Parser p ^Tok t ^String sep ^long seq]
   (let [c (.-ch t) ^String s (.-src t)
         c (case c
-            :IDENTIFIER (get (.-kw p) s :IDENTIFIER)
+            :IDENTIFIER (if (= s "__extension__") :EXTENSION (get (.-kw p) s :IDENTIFIER)) ; (next! passes on the ones that decide)
             :PPNUMBER (cond
                         (some #(>= (.indexOf s (int %)) 0) ".+-ijpIJP") :FLOATCONST
                         (or (.startsWith s "0x") (.startsWith s "0X")) :INTCONST
@@ -505,6 +522,29 @@ void __atomic_store();
   file; off for the round trips and cc's comparisons, whose parser stops there as cc's does."
   false)
 
+(def ^:private read-mutant
+  "A fault planted in the reader (ARBACE_C_READ_MUTANT; host.ae has another): extension, the word __extension__ dropped everywhere;
+  alignof, a sum taken for __alignof__'s operand without a parenthesis round it. test/c/run/extension-operand.c, alignof-bare.c;
+  type-names, the machine's own type names taken for keywords, which no block hides. test/c/neon-names.bash."
+  (System/getenv "ARBACE_C_READ_MUTANT"))
+
+(defn- extension-decides?
+  "Whether the token before the one being read is one whose operand is a unary-expression (next!'s __extension__)."
+  [^Parser p]
+  (let [^ArrayList ts (.-toks p) n (.size ts) t (if (pos? n) (.get ts (dec n)) (slot p LAST))]
+    (boolean (and t (#{:SIZEOF :ALIGNOF :INC :DEC} (.-ch ^PTok t)) (not= "extension" read-mutant)))))
+
+(def ^:private type-names-fault (= "type-names" read-mutant))
+
+(defn- declare-type-names!
+  "`names` as typedef names of the file's scope, which encloses `s`: type names that gcc's compiler itself declares on the machine of the unit
+  (arbace.c.target's :type-names, from before the first token, and :pragma-type-names, from a pragma on; doc/c/SPEC.md §11.3). A declaration in
+  a block hides one, as any typedef name."
+  [^Scope s names]
+  (let [root (loop [^Scope s s] (if-let [q (.-parent s)] (recur q) s))]
+    (doseq [nm names]
+      (declare! root nm (doto (HashMap.) (.put :node "Declarator") (.put :isTypename true) (.put :visible 0))))))
+
 (defn- next! [^Parser p]
   (loop [^StringBuilder b nil sp false]
     (let [^Tok t ((.-nx p))
@@ -512,6 +552,10 @@ void __atomic_store();
       (cond
         (= c \space) (recur b true)
         (= c \newline) (let [b (or b (StringBuilder.))] (.append b (.-sep t)) (.append b "\n") (recur b sp))
+        ;; alignof-0102: GNU's __extension__ is an operator before a cast-expression, a word before a declaration; it silences
+        ;; pedantic warnings and is no token of the parser's (doc/c/SPEC.md §5.6), but behind sizeof, alignof, ++ and --, whose own
+        ;; operand is a unary-expression: there it decides what a parenthesized type after it is, a cast's and not sizeof's
+        (and (= c :IDENTIFIER) (= "__extension__" (.-src t)) (not (extension-decides? p))) (recur b sp)
         ;; CS324 (a): the lexer's stray token (an unterminated literal to its line's end, libcpp's CPP_OTHER): gcc's c-lex
         ;; reports it and drops it ("missing terminating ' character", "stray 'L' in program"), the parse going on
         (= c :OTHER)
@@ -532,6 +576,8 @@ void __atomic_store();
                       (.add es [seq e]))))
                 (when-let [pf (slot p PRAGFN)]
                   (when-let [ps (pf)] (.add ^ArrayList (slot p PRAGMAS) [seq ps])))
+                (when-let [hf (slot p HEADFN)]
+                  (doseq [h (hf)] (declare-type-names! (slot p SCOPE) (get (tgt/target :pragma-type-names) h))))
                 (.add ^ArrayList (.-toks p) (conv p t (if (and b (pos? (.length b))) (str b sp-sep) sp-sep) seq)))))))
 
 (defn- typename-tok?
@@ -542,12 +588,13 @@ void __atomic_store();
   \"'SK' redeclared as different kind of symbol\"); cc's Scope.ident takes the first declaration."
   [^Parser p ^PTok t]
   (and (= (.-ch t) :IDENTIFIER)
+       (or (and type-names-fault (contains? (tgt/target :type-names) (.-src t)))
        (let [x (ident (slot p SCOPE) t)]
          (when (= x ::nil-declarator) (panic! "runtime error: invalid memory address or nil pointer dereference"))
          (and x (= (.get ^HashMap x :node) "Declarator") (.get ^HashMap x :isTypename)
               (not-any? (fn [^HashMap y] (and (#{"Declarator" "Enumerator"} (.get y :node)) (not (.get y :isTypename))
                                               (> (long (or (.get y :visible) 0)) (long (or (.get ^HashMap x :visible) 0)))))
-                        (idents (slot p SCOPE) t))))))
+                        (idents (slot p SCOPE) t)))))))
 
 (defn- ctn ^PTok [^Parser p ^PTok t] (if (typename-tok? p t) (tree/with-ch t :TYPENAME) t))
 
@@ -818,8 +865,12 @@ void __atomic_store();
 
 (defn- function-definition [^Parser p ds ^HashMap d]
   (s! d :isFuncDef true)
-  (let [r (node "FunctionDefinition" :DeclarationSpecifiers ds :Declarator d
+  ;; closed-names-0102: what an old-style parameter's declaration declares (`int f (a) enum { A, T } a; { ... }`) ends with the function
+  (let [own (and (not (in? (rn p) \{ :eof)) (not= *fault* "old-style-enum"))
+        _ (when own (new-scope! p))
+        r (node "FunctionDefinition" :DeclarationSpecifiers ds :Declarator d
                 :DeclarationList (declaration-list-opt p) :CompoundStatement (compound-statement p false true d))]
+    (when own (close-scope! p))
     (.put r :scope (slot p FNSCOPE))
     (slot! p FNSCOPE nil)
     r))
@@ -953,15 +1004,13 @@ void __atomic_store();
       (slot! p FNSCOPE (slot p SCOPE))
       (slot! p GOTOS [])
       (when d
-        (loop [^HashMap dd (.get d :DirectDeclarator)]
-          (when dd
-            (when-let [^Scope s (.get dd :params)]
-              (doseq [[nm ^ArrayList ns] (.-nodes s)]
-                (doseq [n ns] (declare! (slot p SCOPE) nm n))))
-            (case (.get dd :Case)
-              :DirectDeclaratorIdent nil
-              :DirectDeclaratorDecl (recur (g (g dd :Declarator) :DirectDeclarator))
-              (recur (.get dd :DirectDeclarator)))))))
+        ;; closed-names-0102: the parameters nearest the name are the function's: in `int (*f (int a)) (int T)` the T is the returned one's
+        (loop [^HashMap dd (.get d :DirectDeclarator) near ()]
+          (if (and dd (not= :DirectDeclaratorIdent (.get dd :Case)))
+            (let [s (.get dd :params)
+                  near (cond (nil? s) near (= *fault* "returned-params") (cons s near) :else (list s))]
+              (recur (if (= :DirectDeclaratorDecl (.get dd :Case)) (g (g dd :Declarator) :DirectDeclarator) (.get dd :DirectDeclarator)) near))
+            (doseq [^Scope s near [nm ^ArrayList ns] (.-nodes s) n ns] (declare! (slot p SCOPE) nm n))))))
     (let [lbrace (must p \{)
           _ (when (and is-fn-scope d) (inject-func-tokens p lbrace (decl-name d)))
           r (node "CompoundStatement" :Token lbrace :BlockItemList (block-item-list-opt p) :Token2 (must p \}))]
@@ -1300,27 +1349,35 @@ void __atomic_store();
                                   (recur (or r aql) aql))
       r)))
 
+(defn- asm-name
+  "closed-names-0102: an operand's name or a label of `asm goto`, in no scope of the ordinary identifiers: a typedef's name too (gcc's
+  c_parser_asm_operands and c_parser_asm_goto_operands), the node an identifier's. Nil when one of ENDS doesn't follow an identifier."
+  [^Parser p & ends]
+  (when (and (= (rn p) :IDENTIFIER) (not= *fault* "asm-names") (some #(= (pkc p 1) %) ends))
+    (let [r (node "PrimaryExpression" :Case :PrimaryExpressionIdent :Token (sh p))] (.put r :scope (slot p SCOPE)) r)))
+
 (defn- asm-index-opt [^Parser p]
   (when (= (rn p) \[)
-    (node "AsmIndex" :Token (sh p) :ExpressionList (expression p false) :Token2 (must p \]))))
+    (node "AsmIndex" :Token (sh p) :ExpressionList (or (asm-name p \]) (expression p false)) :Token2 (must p \]))))
 
-(defn- asm-expression-list [^Parser p]
-  (let [r (node "AsmExpressionList" :AsmIndex (asm-index-opt p) :AssignmentExpression (assignment-expression p true))]
+(defn- asm-expression-list [^Parser p labels]
+  (let [value (fn [] (or (when labels (asm-name p \, \))) (assignment-expression p true)))
+        r (node "AsmExpressionList" :AsmIndex (asm-index-opt p) :AssignmentExpression (value))]
     (loop [prev r]
       (when (= (rn p) \,)
-        (let [ael (node "AsmExpressionList" :Token (sh p) :AsmIndex (asm-index-opt p) :AssignmentExpression (assignment-expression p true))]
+        (let [ael (node "AsmExpressionList" :Token (sh p) :AsmIndex (asm-index-opt p) :AssignmentExpression (value))]
           (link! prev ael :AsmExpressionList)
           (recur ael))))
     r))
 
 (defn- asm-arg-list-opt [^Parser p]
-  (loop [r nil prev nil]
+  (loop [r nil prev nil i 1]
     (if (= (rn p) \:)
       (let [aal (if (in? (pkc p 1) \) \:)
                   (node "AsmArgList" :Token (sh p))
-                  (node "AsmArgList" :Token (sh p) :AsmExpressionList (asm-expression-list p)))]
+                  (node "AsmArgList" :Token (sh p) :AsmExpressionList (asm-expression-list p (= i 4))))] ; (the fourth, `asm goto`'s labels)
         (link! prev aal :AsmArgList)
-        (recur (or r aal) aal))
+        (recur (or r aal) aal (inc i)))
       r)))
 
 (defn- asm [^Parser p]
@@ -1554,7 +1611,11 @@ void __atomic_store();
                        (do (no-aligned! p tn "'alignof'")
                            (node "UnaryExpression" :Case :UnaryExpressionAlignofType :Token al :Token2 lp :TypeName tn :Token3 rp))))
                    :else (node "UnaryExpression" :Case :UnaryExpressionAlignofExpr :Token (sh p) :UnaryExpression (unary-expression p nil nil nil ctn?)))
-                 (unexpected p "unary expression or (type name)"))
+                 ;; `__alignof__ *p`, as sizeof's
+                 (node "UnaryExpression" :Case :UnaryExpressionAlignofExpr :Token (sh p)
+                       :UnaryExpression (if (= "alignof" read-mutant) (first (additive-expression p ctn?)) (unary-expression p nil nil nil ctn?))))
+      ;; behind sizeof, alignof, ++ and -- alone (next!)
+      :EXTENSION (node "UnaryExpression" :Case :UnaryExpressionExtension :Token (sh p) :CastExpression (first (cast-expression p ctn?)))
       :ANDAND (node "UnaryExpression" :Case :UnaryExpressionLabelAddr :Token (sh p) :Token2 (must p :IDENTIFIER))
       ;; their operand a cast-expression, `__imag__ (T) (e)` (gcc's c_parser_unary_expression, RID_REALPART and RID_IMAGPART)
       :REAL (node "UnaryExpression" :Case :UnaryExpressionReal :Token (sh p) :UnaryExpression (first (cast-expression p ctn?)))
@@ -1582,15 +1643,17 @@ void __atomic_store();
                \( (let [c (pkct p 1)]
                     (cond
                       (or (expression? c) (= c \{)) (node "PostfixExpression" :Case :PostfixExpressionPrimary :PrimaryExpression (or (primary-expression p ctn?) :tnil))
-                      (type-name-start? c)
-                      (let [r0 (node "PostfixExpression" :Case :PostfixExpressionComplit :Token (sh p) :TypeName (type-name p) :Token2 (must p \))
+                      ;; a compound literal behind ++ or -- (every other place reads its type's name first)
+                      (storage-class-specifier? c) (or (compound-literal-storage p ctn?) :none)
+                      (or (type-name-start? c) (= c :ALIGNAS))
+                      (let [r0 (node "PostfixExpression" :Case :PostfixExpressionComplit :Token (sh p) :TypeName (type-name p true) :Token2 (must p \))
                                      :Token3 (must p \{) :InitializerList (initializer-list p nil))]
-                        [:return (complit-tail! p r0)])
+                        ;; (cc takes none of a postfix expression's suffixes here, `++(T){1}.x`: alignof-0102)
+                        (if (complit-tail! p r0) r0 :none))
                       :else (do (unexpected p "postfix expression") :none)))
                (node "PostfixExpression" :Case :PostfixExpressionPrimary :PrimaryExpression (or (primary-expression p ctn?) :tnil))))]
     (cond
       (= r0 :none) nil
-      (vector? r0) (second r0)
       :else
       (let [^HashMap r0 r0
             r (if (and (case? r0 :PostfixExpressionPrimary) (.get r0 :PrimaryExpression)) (.get r0 :PrimaryExpression) r0)]
@@ -1871,7 +1934,7 @@ void __atomic_store();
                         (let [t (tok0 p) emp (and (= (pkc p 2) \]) (= (pkc p 3) \]))]
                           (attribute-specifier-list-opt p)
                           (when-not emp (eh-soft! p (str (tpos t) ": '__auto_type' followed by a nonempty attribute")))))
-                    nm (pk p (if kw 0 1) true)]
+                    nm (pk p (if kw 0 1) (= *fault* "auto-type"))] ; (a typedef's name too, which it hides)
                 (if-not (= (ch nm) :IDENTIFIER)
                   (do (eh p (str (tpos nm) ": unexpected " (rname (ch nm)) ", expected identifier")) (sh p) (sh p) nil)
                   (let [r (node "Declaration" :Case :DeclarationAuto :Token (or kw (sh p)) :Declarator (declarator p nil nil false))]
@@ -1987,6 +2050,31 @@ void __atomic_store();
           (link! prev l :BalancedTokenSequence)
           (recur (or r l) l open))))))
 
+(defn- pointed-type?
+  "closed-names-0102: whether the stars before the token I (`)`, `,` or `:`) are a type name's pointer: a type's word stands before them, and the
+  parentheses round them are those of sizeof, _Alignof, typeof, _Generic or a builtin, or a cast's or a compound literal's, its operand or `{` behind them."
+  [^Parser p ^long i]
+  (let [before (fn [j] (loop [j (dec (long j))] (if (and (>= j 0) (or (= (pkc p j) \*) (type-qualifier? (pkc p j)))) (recur (dec j)) j)))
+        t (long (before i))
+        round (fn [j] (loop [j (dec (long j)) depth 0] ; the `(` round the token J, nil when it is another bracket
+                        (when (>= j 0)
+                          (let [c (pkc p j)]
+                            (cond (in? c \) \] \}) (recur (dec j) (inc depth))
+                                  (in? c \( \[ \{) (if (zero? depth) (when (= c \() j) (recur (dec j) (dec depth)))
+                                  :else (recur (dec j) depth))))))
+        word (fn [j] (when (and j (pos? (long j))) (pk p (dec (long j)))))
+        opener (round i)]
+    (boolean
+     (and opener (not= *fault* "std-attribute-type")
+          (>= t 0)
+          (or (type-specifier? (pkct p t) true)
+              (and (= (pkc p t) \)) (when-let [w (word (round t))] (in? (ch w) :TYPEOF :ATOMIC)))
+              (type-qualifier? (pkc p (inc t)))
+              (and (= (pkc p t) :IDENTIFIER) (pos? t) (in? (pkc p (dec t)) :STRUCT :UNION :ENUM)))
+          (or (when-let [w (word opener)]
+                (or (in? (ch w) :SIZEOF :ALIGNOF :TYPEOF :GENERIC) (str/starts-with? (src w) "__builtin_")))
+              (and (= (pkc p i) \)) (or (expression? (pkc p (inc i))) (= (pkc p (inc i)) \{))))))))
+
 (defn- balanced-garbage?
   "An attribute's argument tokens that are not expressions' (a `;`, a bracket closed by another kind): gcc ignores an unknown
   attribute's arguments as balanced tokens (CS144)."
@@ -1995,11 +2083,13 @@ void __atomic_store();
   ;; c23-attr-syntax-5.c, `[[unknown_attribute(!)]]`): no argument expression list reads so, balanced tokens do
   ;; c-tails: but a `*` that only stars follow from a `(`, an abstract declarator's pointer in a type name (`sizeof (void (*)(...))`,
   ;; gcc.dg's c23-attr-syntax-6.c's gnu::vector_size): gcc reads a gnu:: attribute's arguments as expressions there too
+  ;; closed-names-0102: and a `*` behind a type's word (`sizeof (long *)`, `(T *) 0`), where the parentheses are an operator's or a cast's
   (loop [i 0 open [] prev nil stars? false]
     (let [c (pkc p i)]
       (cond
         (= c :eof) false
         (= c \;) true
+        (and (in? c \) \, \:) (= prev \*) (not stars?) (pointed-type? p i)) (recur (if (= c \)) i (inc i)) open c false)
         (and (= c \)) (= prev \*) stars?) (recur (inc i) (if (= (peek open) c) (pop open) open) c false)
         (and (in? c \) \] \} \,) (in? prev \! \~ \+ \- \* \/ \% \& \| \^ \< \> \= \? \: \,)) true
         (in? c \( \[ \{) (recur (inc i) (conj open ({\( \) \[ \] \{ \}} c)) c false)
@@ -2118,18 +2208,31 @@ void __atomic_store();
               (recur idl)))))
         r))))
 
+(defn- auto-type-specifier? [ds]
+  (loop [^HashMap n ds]
+    (cond (nil? n) false
+          (= :TypeSpecifierAutoType (some-> ^HashMap (.get n :TypeSpecifier) (.get :Case))) true
+          :else (recur (.get n :DeclarationSpecifiers)))))
+
 (defn- init-declarator [^Parser p ds d declare]
   (let [^HashMap d (or d (declarator p nil ds declare))
+        ;; closed-names-0102: __auto_type's name begins behind its initializer, among qualifiers, storage classes and attributes too
+        auto? (and declare (not= *fault* "auto-type-own") (auto-type-specifier? ds))
         r (node "InitDeclarator" :Case :InitDeclaratorDecl :Declarator d)]
+    (when auto? (.put d :visible Long/MAX_VALUE))
     (when (= (rn p) :ASM) (s! r :Asm (asm p)))
     (when (or (= (rn p) :ATTRIBUTE) (std-attr-at? p 0)) ; go-whim: C23's too
-      (s! r :AttributeSpecifierList (attribute-specifier-list-opt p)))
+      ;; hidden-names-0102: gcc declares the name behind its attributes: `int T __attribute__ ((aligned (sizeof (T))))` asks the outer T, a type's
+      (when (and declare (not= *fault* "own-attributes")) (.put d :visible Long/MAX_VALUE))
+      (s! r :AttributeSpecifierList (attribute-specifier-list-opt p))
+      (when (and declare (not auto?)) (rn p) (.put d :visible (.-seq (tok0 p)))))
     (when (= (rn p) \=)
       (s! d :hasInitializer true)
       (when (g d :isTypename) (eh p (str (tpos (tok0 p)) ": typedef '" (decl-name d) "' is initialized")))
       (s! r :Case :InitDeclaratorInit)
       (s! r :Token (sh p))
       (s! r :Initializer (initializer p nil)))
+    (when auto? (rn p) (.put d :visible (.-seq (tok0 p))))
     r))
 
 ;; 6.7.8 Initialization
@@ -2149,8 +2252,15 @@ void __atomic_store();
     (node "Initializer" :Case :InitializerExpr :AssignmentExpression (assignment-expression p true)))
     (finally (unnest! p))))
 
+(defn- pk-kind [^Parser p i] (ch (pk p i (= *fault* "old-designator"))))
+
+(defn- old-designator?
+  "closed-names-0102: whether the token I begins GNU's old designator `name:`, a member's name, a typedef's too."
+  [^Parser p ^long i]
+  (and (= (pk-kind p i) :IDENTIFIER) (= (pkc p (inc i)) \:)))
+
 (defn- initializer-list [^Parser p parent]
-  (let [r (case (rn p true)
+  (let [r (case (if (old-designator? p 0) :IDENTIFIER (rn p true))
             :eof (do (unexpected-eof p) :return)
             (\[ \.) (node "InitializerList" :Designation (designation p) :Initializer (initializer p parent))
             :IDENTIFIER (if (= (pkc p 1) \:)
@@ -2164,7 +2274,7 @@ void __atomic_store();
     (when-not (= r :return)
       (loop [prev r]
         (if (= (rn p) \,)
-          (let [c (pkct p 1)
+          (let [c (if (old-designator? p 1) :IDENTIFIER (pkct p 1))
                 il (cond
                      (in? c \. \[) (node "InitializerList" :Token (sh p) :Designation (designation p) :Initializer (initializer p parent))
                      (= c :IDENTIFIER) (if (= (pkc p 2) \:)
@@ -2179,7 +2289,7 @@ void __atomic_store();
       r)))
 
 (defn- designator [^Parser p]
-  (case (rn p true)
+  (case (if (old-designator? p 0) :IDENTIFIER (rn p true))
     :eof (unexpected-eof p)
     \[ (let [r (node "Designator" :Case :DesignatorIndex :Token (sh p) :ConstantExpression (constant-expression p))]
          (if (= (rn p) :DDD)
@@ -2197,7 +2307,7 @@ void __atomic_store();
 
 (defn- designator-list [^Parser p]
   (loop [r nil prev nil last nil]
-    (let [c (rn p true)
+    (let [c (if (old-designator? p 0) :IDENTIFIER (rn p true))
           dl (cond
                (= c :eof) :eof
                (in? c \[ \.) (node "DesignatorList" :Designator (designator p))
@@ -2315,13 +2425,20 @@ void __atomic_store();
     (declare! (slot p SCOPE) (src t) param)))
 
 (defn- identifier-list [^Parser p declare]
-  (case (rn p true)
+  ;; (a parameter's name isn't a type's; a label of __label__ may have any name)
+  (case (rn p (or declare (= *fault* "label-names")))
     :eof (unexpected-eof p)
     :IDENTIFIER (let [r (node "IdentifierList" :Token2 (sh p))]
                   (when declare (param! p r (.get r :Token2) r))
                   (loop [prev r]
                     (when (= (rn p) \,)
-                      (let [il (node "IdentifierList" :Token (sh p) :Token2 (must p :IDENTIFIER))]
+                      (let [il (node "IdentifierList" :Token (sh p)
+                                     ;; closed-names-0102: a type's name is none (`int f (missing_t, T);` forgets a type), as the first
+                                     :Token2 (if (and declare (not *as-cc*) (not= *fault* "old-style-type") (= (rn p true) :TYPENAME))
+                                               (let [t (sh p)]
+                                                 (if *recover* (eh-soft! p (str (tpos t) ": expected ')' before '" (src t) "'")) (eh p (str (tpos t) ": unexpected type name, expected identifier")))
+                                                 t)
+                                               (must p :IDENTIFIER)))]
                         (when declare (param! p il (.get il :Token2) r))
                         (link! prev il :IdentifierList)
                         (recur il))))
@@ -2360,14 +2477,25 @@ void __atomic_store();
 (defn- parameter-declaration [^Parser p]
   (let [[ds ok] (declaration-specifiers p)]
     (when ok
-      (if (in? (rn p) \) \,)
-        (node "ParameterDeclaration" :Case :ParameterDeclarationAbstract :DeclarationSpecifiers ds)
-        (let [x (declarator-or-abstract-declarator p true)]
-          (case (when x (.get ^HashMap x :node))
-            "AbstractDeclarator" (node "ParameterDeclaration" :Case :ParameterDeclarationAbstract :DeclarationSpecifiers ds :AbstractDeclarator x)
-            "Declarator" (node "ParameterDeclaration" :Case :ParameterDeclarationDecl :DeclarationSpecifiers ds :Declarator x
-                               :AttributeSpecifierList (attribute-specifier-list-opt p))
-            (unexpected p "parameter declaration")))))))
+      ;; closed-names-0102: a parameter with no specifier at all (`int f (T, missing_t)`, `int f (T, )`) was an int without a word; gcc refuses
+      ;; it in every standard, under -fpermissive too (`register x`, an implicit int, has one). Told behind it, where nothing else was wrong:
+      ;; what was no parameter before keeps its own words
+      (let [t (tok0 p) c (rn p) hard #(aget ^objects (.-st p) HARD) before (hard)
+            r (if (in? c \) \,)
+                (node "ParameterDeclaration" :Case :ParameterDeclarationAbstract :DeclarationSpecifiers ds)
+                (let [x (declarator-or-abstract-declarator p true)]
+                  (case (when x (.get ^HashMap x :node))
+                    "AbstractDeclarator" (node "ParameterDeclaration" :Case :ParameterDeclarationAbstract :DeclarationSpecifiers ds :AbstractDeclarator x)
+                    "Declarator" (let [own? (and (in? (rn p) :ATTRIBUTE \[) (not= *fault* "parameter-attributes")) ; (declared behind its attributes, as a variable)
+                                       _ (when own? (.put ^HashMap x :visible Long/MAX_VALUE))
+                                       r (node "ParameterDeclaration" :Case :ParameterDeclarationDecl :DeclarationSpecifiers ds :Declarator x
+                                               :AttributeSpecifierList (attribute-specifier-list-opt p))]
+                                   (when own? (rn p) (.put ^HashMap x :visible (.-seq (tok0 p))))
+                                   r)
+                    (unexpected p "parameter declaration"))))]
+        (when (and (nil? ds) (= before (hard)) (not *as-cc*) (not= *fault* "nameless-type"))
+          ((if *recover* eh-soft! eh) p (str (tpos t) (if (= c :IDENTIFIER) (str ": unknown type name '" (src t) "'") ": expected declaration specifiers or '...'"))))
+        r))))
 
 (defn- declare-declarator! [^Parser p ^HashMap r declare]
   (when declare
@@ -2382,6 +2510,14 @@ void __atomic_store();
   [^HashMap n as]
   (when as (s! n :ParenAttributes as))
   n)
+
+(defn- end-params!
+  "The scope of a nameless function's parameters closed; under the fault params-leak their names go on in the scope round it."
+  [^Parser p]
+  (let [^Scope s (slot p SCOPE)]
+    (close-scope! p)
+    (when (= *fault* "params-leak")
+      (doseq [^java.util.Map$Entry e (.entrySet ^HashMap (.-nodes s)) n (.getValue e)] (declare! (slot p SCOPE) (.getKey e) n)))))
 
 (defn- declarator-or-abstract-declarator [^Parser p declare]
   (let [ptr0 (pointer p true)]
@@ -2399,7 +2535,7 @@ void __atomic_store();
               first? (and params (pos? i) (= (rn p) :ATTRIBUTE) (not= c \)))
               pas (when (or first? (not params)) (gnu-attribute-specifier-list-opt p))]
            (if params
-             (let [ptl (parameter-type-list-opt p)
+             (let [_ (new-scope! p) ptl (parameter-type-list-opt p) _ (end-params! p) ; hidden-names-0102: `int (int T)`'s names end with it
                    _ (when (and first? ptl) (s! ptl :FirstAttributes pas))
                    dad (node "DirectAbstractDeclarator" :Case :DirectAbstractDeclaratorFunc :Token lparen
                              :ParameterTypeList ptl :Token2 (must p \)))]
@@ -2727,7 +2863,7 @@ void __atomic_store();
       (case (rn p)
         :eof (unexpected-eof p)
         \} r
-        \, (if (do (keyword-enumerator! p 1) (= (pkct p 1) :IDENTIFIER))
+        \, (if (do (keyword-enumerator! p 1) (= (ch (pk p 1 (= *fault* "enum-comma"))) :IDENTIFIER))
              (let [e (node "EnumeratorList" :Token (sh p) :Enumerator (enumerator p))]
                (link! prev e :EnumeratorList)
                (recur e))
@@ -2947,8 +3083,13 @@ void __atomic_store();
     (case (rn p)
       :eof (unexpected-eof p)
       (\) \, \:) r
-      \( (recur (node "DirectAbstractDeclarator" :Case :DirectAbstractDeclaratorFunc :DirectAbstractDeclarator r :Token (sh p)
-                      :ParameterTypeList (parameter-type-list-opt p) :Token2 (must p \))))
+      ;; hidden-names-0102: the parameters' names in a scope of their own; they hid a typedef's for the rest of the block, or the file
+      \( (recur (let [_ (new-scope! p)
+                      f (node "DirectAbstractDeclarator" :Case :DirectAbstractDeclaratorFunc :DirectAbstractDeclarator r :Token (sh p)
+                              :ParameterTypeList (parameter-type-list-opt p) :Token2 (must p \)))]
+                  (.put ^HashMap f :params (slot p SCOPE))
+                  (end-params! p)
+                  f))
       \[ (let [c (pkct p 1)]
            (cond
              (std-attr-at? p 0) (recur (suffix-attrs! p r)) ; CS144: attributes after a suffix of an abstract declarator
@@ -3017,10 +3158,10 @@ void __atomic_store();
   or {:panic msg} where cc would panic. :main-tokens: the main file's tokens held for the converter (arbace.repr.c.pp/main-tokens)."
   [cfg sources ^String main]
   (let [held (object-array 2) cfg (assoc cfg :main-tokens held)
-        {:keys [errors next layer kept entry pragmas cut?]} (pp/stream cfg sources main)
-        st (object-array 20)
-        _ (do (aset st SCOPE (new-scope* nil)) (aset st SEQ (Long/valueOf 0)) (aset st LDOK false) (aset st ENTRY entry) (aset st ENTRIES (ArrayList.))
-              (aset st PRAGFN pragmas) (aset st PRAGMAS (ArrayList.))
+        {:keys [errors next layer kept entry pragmas type-headers cut?]} (pp/stream cfg sources main)
+        st (object-array 21)
+        _ (do (aset st SCOPE (doto (new-scope* nil) (declare-type-names! (tgt/target :type-names)))) (aset st SEQ (Long/valueOf 0)) (aset st LDOK false) (aset st ENTRY entry) (aset st ENTRIES (ArrayList.))
+              (aset st PRAGFN pragmas) (aset st PRAGMAS (ArrayList.)) (aset st HEADFN (when (seq (tgt/target :pragma-type-names)) type-headers))
               (aset st PERRS (java.util.Collections/newSetFromMap (java.util.IdentityHashMap.)))
               (aset st SOFTS (java.util.Collections/newSetFromMap (java.util.IdentityHashMap.))))
         p (Parser. next errors (ArrayList.) (keywords (:predefined cfg)) st)]

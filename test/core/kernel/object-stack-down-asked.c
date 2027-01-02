@@ -61,25 +61,26 @@ int three(int on, int n) {
 }
 /* as the last word */
 int last_word(int who) { return ({ char *slate = __builtin_alloca(who); slate[who - 1] = 'z'; sank(6); slate[who - 1]; }); }
-/* A boat that isn't tied already gets a rope as long as the tide asks; what holds it is the berth, not the rope. */
-__attribute__((__noinline__, __section__(".quay.text"))) _Bool moored(int *who, long berth)
+/* A number's last digits on a slate, as many as its last three bits say and one more: how many of them stand where the same one stands read from behind. A number that ten divides gets no slate. */
+int from_behind(unsigned int number)
 {
-	if (__builtin_expect(({
-				     long hold = berth;
+	int same;
 
-				     if (*who % 3) {
-					     void *rope = __builtin_alloca(tide(*who) & 0xd8);
+	if ((same = ({
+		    int alike = 0;
 
-					     hold += *who;
-					     __asm__ __volatile__("" : : "r"(rope) : "memory");
-					     told("rope for", *who);
-				     }
-				     hold;
-			     }) >= 12,
-			     1)) {
-		*who += 100;
-		return 1;
-	}
-	*who = -*who;
-	return 0;
+		    if (number % 10) {
+			    unsigned int digits = (number & 7) + 1, rest = number;
+			    char *slate = __builtin_alloca(digits);
+
+			    for (unsigned int i = 0; i < digits; i++, rest /= 10)
+				    slate[i] = '0' + rest % 10;
+			    for (unsigned int i = 0; i < digits; i++)
+				    alike += slate[i] == slate[digits - 1 - i];
+			    told("digits", digits);
+		    }
+		    alike;
+	    })) > 3)
+		sank(same);
+	return same;
 }

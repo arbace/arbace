@@ -6,6 +6,9 @@ void icing_asked(void);
 void icing_two_in(unsigned long bytes, int back);
 void icing_some_in(unsigned long bytes, int in, int back);
 void layer_named(int which);
+void cake_asked(int which);
+
+struct cake shop[3];
 
 static _Alignas(16) char tin[128];
 void *baked(unsigned long bytes) { return bytes <= sizeof(tin) ? tin : 0; }
@@ -28,5 +31,7 @@ int main(void)
 	}
 	layer_named(0);
 	layer_named(2);
+	cake_asked(0);
+	cake_asked(2);
 	return 0;
 }

@@ -771,7 +771,9 @@ It now holds one file instead, `test/gate/epoch`: a number and a dated line why,
 planner or the cache library alters what a step sees (its command line, environment, inputs, or how its verdict is judged). A
 change that alters none of it (a message, the schedule, the plan's printing) drops no pass. `test/gate/plan-logic-test.bash` holds
 the planner to the one line. The bound on a missed bump: gate-tests proves the runner, and the weekly `--full` and the clean run at
-a tag run every check anyway.
+a tag run every check anyway. The epoch stays at 3 though `summary_held` no longer takes a line that says FAIL for a verdict (gate-asked-0102;
+main, 1 January 2027): a script over main's store looked at 2,441 recorded passes (2,732 more have no `:summary` or no log) and found none
+held by FAIL lines alone, so the old passes stand.
 
 **GDS9 (a): the load closures.** `test/gate/loads.edn` holds, per audited step, the files under `arbace/` it read (`:reads`) and the
 namespace families it never loaded (`:never`: `:go` for `arbace.go`, `:c` for `arbace.c` and `arbace.repr.c`). `bin/gate
@@ -1696,3 +1698,38 @@ that a program built again compiles its own packages again. diffcheck removes th
 
 **arbace/c/repl.ae** keeps its name of the attach layer: it is resolved only when a header is read already, and the guard must see it. Without it
 seven essential steps could leave out the five parts, but of their passes in the store one rerun, of 4 minutes, had changed nothing else.
+
+## As built: two disk floors, strict admission, c2j's recur and the object store's control (branch `gate-allowed-0102`, from `16b9d20647`)
+
+**Decided by the user on 2026-12-31, 16:09 UTC**, asked in plain questions, each "yes": the four changes below (the second is the disk floor
+that the section above left open, the third its lane rule).
+
+1. **`c2j-recur`, an essential step** (test/c2j/recur-test.bash: a function's own recur keeps its loop through c2j), weekly in `c2j-tests`
+   before, which keeps its other three tests. Its `:inputs` are what a trace of the test read, so it runs when arbace/c2j/ or something
+   else it reads changed and is skipped by its key otherwise.
+2. **Two disk floors.** A step whose recorded output is at most 1 GiB (`GATE_DISK_SMALL_GIB`) starts when the free disk holds 8 GiB
+   (`GATE_DISK_FLOOR_SMALL`), its own recorded output and what the steps running may still write, together, but is never asked for more
+   than 25 GiB; every other step needs `GATE_DISK_FLOOR`, 25 GiB, plus its `:disk-gib`, as before.
+   - *The record* is the largest `:fs-out-kib` ("File system outputs", all that the step's processes wrote, temporaries too, so at least
+     its growth) of the step's passes that ran the command it has now. `record_pass` keeps it since this change; for an older pass the
+     planner reads its run's `.tmp/gate/NAME.mem` while that worktree exists, and only when the seconds, the CPU seconds and both peaks
+     are that pass's. No list by hand. A step without a record (never passed, another command, a build: builds record no pass) is large.
+   - *Added up*: a step let in stands in `.tmp/gate/disk-run/` with its record until it ends. What it may still write is the record
+     less what its processes have written so far (`/proc/PID/io`, the counter the record is made of), since that is gone from the
+     free disk already. Beside a running step without a record a small one asks for 25 GiB. The look and the entry are under one lock.
+   - *Waiting*: a small step kept out only by what the running ones may still write is let in as they end; that wait is not counted against
+     `GATE_DISK_WAIT`. When the disk itself is too low, the prune, the wait and the deferral are as before, for each floor its own.
+   - The plan prints a line `disk:` with the steps of each kind.
+3. **Strict admission** (`bin/gate-lane`, `gate.lanes`): a step of 16 GiB or more is admitted only if the running small steps' declarations are left
+   to them, in every gate (GTS255 (b) had it for `--concurrent`). `GATE_LANE_STRICT=0` turns it off; bin/gate let that variable
+   of the caller fall before, and keeps it now.
+4. **`core-unit-stores-obj`, a full step** (`bin/core-kernel unit-stores obj`, 32 rows; doc/core/SPEC.md §39.14), beside the other stores'.
+
+The epoch stays: none of this alters what a step sees. The keys that move are those of the steps that hold test/gate/steps.edn, bin/gate-lane, bin/gate
+or CLAUDE.md as files (the gate's own tests, core-inventory, claude-md), and c2j-tests, whose command is shorter.
+
+**Shown**: disk-policy-test (part 5, with two mutants of the rule), admit-test (the record), lanes-test (strict by default), c2j-recur-key-test.
+
+What counts as small, 1 GiB, was chosen here and confirmed by the user on 2026-12-31.
+
+**Not ruled** (chosen here, open to the user): a small step is never asked for more than 25 GiB, so with 25 free the sum isn't held to 8.

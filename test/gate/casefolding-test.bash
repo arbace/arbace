@@ -65,7 +65,7 @@ if [ -f "$ucd/UnicodeData.txt" ] && [ -f "$jdk/src/java.base/share/data/unicoded
     ok "control: Unicode 17's case mappings (javac's tool's) give another file, 28 entries fewer"
   else no "control, Unicode 17: $(tail -1 "$t/g17.log")"; fi
 else
-  echo "note: no $ucd/UnicodeData.txt (bin/repr-scheme ucd fetch) or no jdk26u: the recorded copy's check not run"
+  echo "not judged: casefolding-recorded-copy: no $ucd/UnicodeData.txt (bin/repr-scheme ucd fetch) or no jdk26u"
 fi
 
 [ $fails = 0 ] && { echo "casefolding-test: all passed"; exit 0; }

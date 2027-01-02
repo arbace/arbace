@@ -5,8 +5,10 @@
 ;; interpreter publishes it. Run from the checkout on Arbace's executable:
 ;;   ARBACE_PATH=$PWD:$PWD/test/jrt/serialization/suid/forms EXE -e '(load-file "test/jrt/serialization/suid/check.ae")'
 ;; It prints a line per class (ok or BAD, the JDK's value, ours) and "suid-check: N of M" and exits 1 on a BAD line.
-;; On an executable whose world has java.io.ObjectStreamClass (JCS167) it also asks ObjectStreamClass.lookupAny for
-;; each class but the records (whose serialVersionUID is 0 there): the value the interpreter handed to ClassInfo.SerialUID.
+;; It also asks ObjectStreamClass.lookupAny (JCS167) for each class but the records (whose serialVersionUID is 0 there): the
+;; value the interpreter handed to ClassInfo.SerialUID. Every executable's world has the class: one that can't be had, for whatever
+;; reason, stops the check (silent-catches-0102: it was taken for an older world, and no row was compared with it). SUID_PLANT=NAME, the
+;; control: the class NAME asked in its place.
 (require 'arbace.classes.interp)
 (require 'arbace.classes.suid)
 (def results (atom {}))
@@ -17,18 +19,18 @@
         (swap! results assoc n (try (arbace.classes.suid/default-suid n) (catch Throwable e (str "ERR " e)))))
       (f k))))
 (require 'suid)
-(def osc (try (Class/forName "java.io.ObjectStreamClass") (catch Throwable _ nil)))
+(def osc (Class/forName (or (System/getenv "SUID_PLANT") "java.io.ObjectStreamClass")))
 (def bad (atom 0))
 (def lines (arbace.string/split-lines (slurp "test/jrt/serialization/suid/jdk-suids.txt")))
 (doseq [l lines
         :let [[n v] (arbace.string/split l #" ")
               want (Long/parseLong v)
               got (@results (arbace.string/replace n "." "/"))
-              looked (when (and osc (not (arbace.string/includes? n "Rec")))
+              looked (when-not (arbace.string/includes? n "Rec")
                        (arbace.lang.Reflector/invokeInstanceMethod
                          (arbace.lang.Reflector/invokeStaticMethod osc "lookupAny" (object-array [(Class/forName n)]))
                          "getSerialVersionUID" (object-array [])))
-              ok (and (= got want) (or (nil? looked) (= looked want)))]]
+              ok (and (= got want) (or (arbace.string/includes? n "Rec") (= looked want)))]]
   (when-not ok (swap! bad inc))
   (println (if ok "ok  " "BAD ") n want got (if looked (str "lookup " looked) "")))
 (println "suid-check:" (- (count lines) @bad) "of" (count lines))

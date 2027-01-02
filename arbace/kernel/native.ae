@@ -127,6 +127,7 @@
                           forward jmp made to land one byte into its target (its text made the decoder's: the boundary check
                           must refuse it)"
   (:require [arbace.kernel :as k]
+            [arbace.c.refusal :as refusal]
             [arbace.kernel.c :as c]
             [arbace.kernel.flat :as flat]
             [arbace.kernel.native.regs :as regs]
@@ -669,14 +670,20 @@
   amd64 for 1024 bytes."
   1024)
 
+(def ^:dynamic *widest*
+  "The bytes a copy or a fill may take at once, where a unit's processor takes no access out of line and what it copies stands at a multiple of no more (arbace.kernel.native.aligned): 1, 2
+  or 4; nil: no such bound."
+  nil)
+
 (defn chunks
-  "The n bytes as [OFFSET WIDTH] pieces: 16 bytes (a pair), then one of 8, 4, 2, 1 for the tail."
+  "The n bytes as [OFFSET WIDTH] pieces: 16 bytes (a pair), then one of 8, 4, 2, 1 for the tail; none wider than *widest*."
   [^long n]
-  (loop [i 0 out []]
-    (let [left (- n i)]
-      (cond (zero? left) out
-            (>= left 16) (recur (+ i 16) (conj out [i 16]))
-            :else (let [w (long (first (filter #(<= (long %) left) [8 4 2 1])))] (recur (+ i w) (conj out [i w])))))))
+  (let [most (long (or *widest* 16))]
+    (loop [i 0 out []]
+      (let [left (- n i)]
+        (cond (zero? left) out
+              (and (>= left 16) (= most 16)) (recur (+ i 16) (conj out [i 16]))
+              :else (let [w (long (first (filter #(<= (long %) (min most left)) [8 4 2 1])))] (recur (+ i w) (conj out [i w]))))))))
 
 ;; the wide class w (queue 692, BACKEND-PILOT.md §16): the types, the native area's registers (three words each, its limbs and
 ;; their count), the heads
@@ -897,6 +904,9 @@
       ((fn put [y] (cond (= y v) ex (seq? y) (apply list (map put y)) :else y)) st)
       x)))
 
+(def ^:dynamic *constants*
+  "nil, or {VALUE LONG} of the function's constants of class i, for an ISA whose templates of two limbs have a shorter form (a program's object, fast-code-0102): a value is written once,
+  so it is that constant wherever it is asked. nil keeps every template as it was." nil)
 (defn fuse!
   "The condition res left in the flags by (f), the ISA's reading of its compare: held as {:cc COND}; nil when (f) made none."
   [res f]
@@ -911,7 +921,7 @@
     (when-not row (refuse opname nil "no kind of the table"))
     (when-not (*accepted* kd) (refuse opname kd "outside the template set"))
     (let [body (try (flat/resolve-statics (expanded kd) (fn [h] (hole-attr as h)))
-                    (catch Exception x (refuse opname kd (.getMessage x))))
+                    (catch Exception x (refuse opname kd (refusal/reason x [:flat/no-clause :native/op]))))
           st (if (and (regs?) (not-any? #{:w} (cons rcls ocls)) (first (nth op 1)) (dead? (first (nth op 1)))) (statement-of body) body)
           alone (not (identical? st body))
           body st
@@ -921,6 +931,7 @@
           e {:as as :in (mapv (fn [a] (or (when-let [h (get held a)] (if (given a) (assoc h :give true) h)) (when-let [f (get *fregs* a)] [:f f]) (when-let [w (get *wregs* a)] [:w w])
                                           (slot-of a)))
                               (nth op 3))}
+          e (if *constants* (assoc e :constants (mapv #(get *constants* %) (nth op 3))) e)
           [res] (when-not alone (nth op 1))
           ;; a load's or store's place known (known-accesses): its window's test alone
           kn (when (and *known-ops* ('#{ld st fld fst} kd)) (.get ^IdentityHashMap *known-ops* op))]
@@ -1199,8 +1210,22 @@
         (if (seq (:regions (k/op-opts op))) (binding [*cond* (when h [v h])] (op!* op)) (with-mem! #(op!* op)))
         :else (binding [*cond* (when h [v h])] (op!* op))))))
 
+(defn- class-met
+  "The first of the operation OP's operands and results that lies in a register of another class than OP reads or gives it in, [VALUE ITS-CLASS OP'S], or
+  nil. An operation whose type says no classes (control) reads integers."
+  [op]
+  (let [[ocls rcls] (op-sig (k/op-opts op)) of (fn [v] (cond (get *fregs* v) :f (get *wregs* v) :w :else :i))]
+    (first (for [[v c] (concat (map vector (nth op 3) (concat ocls (repeat :i))) (when rcls (map vector (take 1 (nth op 1)) [rcls]))) :let [c (or c :i) o (of v)] :when (not= o c)] [v o c]))))
+
+(defn- misread!
+  "OP refused for the null pointer or the wrong class X: where a value of another class met its template (a float's [:f K] where an integer register is
+  read, the review of queue 692), else as a fault of ours."
+  [op ^Throwable x]
+  (refuse (k/op-name op) nil (if (class-met op) (str "a value of another class (" (.getMessage x) ")") (refusal/reason x nil))))
+
 (defn- op1! [op]
   (try
+    (when refusal/watched? (refusal/reached "arbace.kernel.native/op1"))
     (cond
       (regs?) (regs-op1! op)
       (or (nil? *pending*) (not (table-op? op)))
@@ -1219,10 +1244,8 @@
             (swap! *pending* dissoc v)))))
     (catch arbace.lang.ExceptionInfo x
       (if (= "native" (:native/op (ex-data x))) (refuse (k/op-name op) nil (.getMessage x)) (throw x)))
-    ;; a value of one class met by another class's template (a float's [:f K] where an integer register is read, the review of
-    ;; queue 692): the operation refused, not the emitter's error
-    (catch java.lang.NullPointerException x (refuse (k/op-name op) nil "a value of another class (" (.getMessage x) ")"))
-    (catch java.lang.ClassCastException x (refuse (k/op-name op) nil "a value of another class (" (.getMessage x) ")"))))
+    (catch java.lang.NullPointerException x (misread! op x))
+    (catch java.lang.ClassCastException x (misread! op x))))
 
 (defn- pc-ranges
   "The function's items and their code as laid out, as {:size BYTES :at [[OFFSET INDEX] ...]}: each range to the next one's OFFSET, INDEX the
@@ -1953,6 +1976,10 @@
       (walk rs))
     (vec out)))
 
+(defn constants-of "*constants* of the regions rs." [rs]
+  (into {} (for [o (walk-ops rs) :when (and (= 'core.const (k/op-name o)) (= :i (second (op-sig (k/op-opts o)))))
+                 :let [v (:value (:attrs (k/op-opts o))) [r] (nth o 1)] :when (and r (integer? v) (<= Long/MIN_VALUE v Long/MAX_VALUE))] [r (long v)])))
+
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; a unit's functions side by side (CR12-P75, BACKEND-PILOT.md §28): each pass over them reads the unit and what earlier
 ;; passes decided, and gives a value; so they run on several threads (k/side-by-side), their values in the unit's order
@@ -2403,7 +2430,9 @@
    ;; and a wide register taken for free as soon as it is made (wide-shared)
    "--regs-wide-early" :wide-early
    ;; native-arm64-ordinary-1225: a frame slot's value nothing reads loaded as before (the loader's twoSlots must refuse it)
-   "--regs-dead-loads" :dead-loads})
+   "--regs-dead-loads" :dead-loads
+   ;; fast-code-0102: a product of two limbs without its second cross term, a shift by a constant by one bit more or less
+   "--regs-short-cross" :short-cross "--regs-short-count" :short-count})
 (def ^:private emit-values "The flags with a value, the next argument." #{"--isa" "--without" "--refuse" "--store-cut" "--regs" "--known-out" "--regs-mutant-fns"})
 (def ^:private emit-flags (into switch-flags (mapcat keys) [control-flags abi-flags regs-flags]))
 
@@ -2512,7 +2541,7 @@
                   (spit image text)
                   (println (str "core.kernel native templates (" isa-name "): " (:sites st) " sites, " (:forms st) " forms, "
                                 (:unencodable st) " not encodable (the enumeration's over-approximation), " (:functions st)
-                                " functions written" (when (seq (:unresolved st)) (str "; unresolved sites at lines " (str/join ", " (:unresolved st))))))
+                                " functions written" (when (pos? (long (or (:left st) 0))) (str ", " (:left st) " calls of a helper left out, an argument not one of its")) (when (seq (:unresolved st)) (str "; unresolved sites at lines " (str/join ", " (:unresolved st))))))
                   (when (:names st) (println (str "names: " (str/join " " (:names st)))))
                   (flush)
                   (System/exit (if (seq (:unresolved st)) 1 0)))

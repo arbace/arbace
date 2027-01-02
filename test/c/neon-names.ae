@@ -1,0 +1,84 @@
+;; The type names gcc's compiler itself has on aarch64 (arbace.c.target's :type-names; doc/c/SPEC.md §11.3), run by test/c/neon-names.bash:
+;; neon-names.ae ROOT OUT. Each text of test/c/neon-names read for its machine, printed back from its forms byte for byte, printed in mode
+;; :lines into OUT and read again, the forms equal; some forms looked at, since a text misread may print back the same. And the checker, which
+;; has no type for any of the names, refuses each by its name. With ARBACE_C_READ_MUTANT=type-names (the names as keywords) hidden.c must fail.
+;; And hides.c, again.c, apart.c and bracketed.c, C of any machine (hidden-names-0102, closed-names-0102; SPEC §5.2): where a declaration takes a
+;; typedef's name for its own, where the name is the type again, where it is in no scope, and a type name among a C23 attribute's arguments; their
+;; assertions, gcc 15.2.0's answers, are judged by our checker, and a fault of the reader (arbace.repr.c.parse/*fault*) for each rule fails one of
+;; them, or takes a parameter list with a type forgotten in it. A planted fault counts as caught only when the failure is its own, by the words asked for.
+(require '[arbace.c.target :as tgt] '[arbace.c.run :as run] '[arbace.repr.c :as rc] '[arbace.repr.c.host :as host] '[arbace.repr.c.layout :as layout] '[arbace.repr.c.parse :as parse] '[arbace.repr.c.rtcheck :as rtcheck]
+         '[arbace.string :as str])
+
+(defn bare [f] (str/join "\n" (map #(layout/form-str (@#'rtcheck/strip (vary-meta % dissoc :c/text))) f)))
+
+(defn fault
+  "What is wrong with the trip of FILE of test/c/neon-names, read for the machine M (its description H) under the standard STD: a text, or nil.
+  WANTS are texts its forms must hold, or :check: the checker must take it, its assertions with it."
+  [root out m h file std wants]
+  (.mkdirs (java.io.File. ^String out))
+  (binding [tgt/*target* m]
+    (let [fc (host/file-config [(str "-std=" std)] std) base (str root "/test/c/neon-names")
+          read-it (fn [b f full] (let [r (rc/read-c (host/config h fc b) fc f full)] (if-let [e (or (:refused r) (first (:error r)))] (throw (ex-info (str "not read: " e " " (:message r)) {})) r)))]
+      (try
+        (let [r (read-it base file true) forms (:forms r) ff (remove #{:positions :full} (:file-form r))
+              text (slurp (str base "/" file)) lines (rc/print-c ff forms) s (bare forms)]
+          (spit (str out "/" file) lines)
+          (cond (not= text (rc/print-c (:file-form r) forms)) "the text printed back is another"
+                (not= s (bare (:forms (read-it out file false)))) "the forms of the print are others"
+                (= :check wants) (when-let [e (first (:errors (run/check-read h fc r)))] (str "the checker: " e))
+                :else (when-let [w (first (remove #(str/includes? s %) wants))] (str "its forms lack " w))))
+        (catch Exception e (str (.getMessage e)))))))
+
+(defn checked
+  "The errors of the one line TEXT read and checked for the machine M, [:read WHY] when it isn't read."
+  [out m h text]
+  (binding [tgt/*target* m]
+    (let [fc (host/file-config ["-std=gnu11"] "gnu11")]
+      (spit (str out "/one.c") text)
+      (let [r (rc/read-c (host/config h fc out) fc "one.c" false)]
+        (if (or (:error r) (:refused r)) [:read (or (:message r) (first (:error r)))] (vec (:errors (run/check-read h fc r))))))))
+
+(let [[root out] *command-line-args* mutant (= "type-names" (System/getenv "ARBACE_C_READ_MUTANT"))
+      x86 (:x86-64 tgt/targets) a64 (:aarch64 tgt/targets)
+      made (:pragma-type-names a64) names (sort (into (:type-names a64) (mapcat val made)))
+      pragmas (str/join (map #(str "#pragma GCC aarch64 \"" % "\"\n") (keys made)))
+      [hx ha] (map (fn [m] (binding [tgt/*target* m] (host/target-host root))) [x86 a64])
+      bad (atom 0)
+      say (fn [ok what] (when-not ok (swap! bad inc)) (println (if ok "ok: " "BAD:") what))
+      ordinary ["(__Poly8_t (aget sizes i))" "(- ^:c/paren __Int8x8_t 1)" "(goto :__Poly128_t)"]
+      hidden ["(- ^:c/paren __Int32x4_t 2)" "(* __Poly8_t ramps)" "(conv __Int32x4_t (- sum))" "(conv __Int32x4_t 70000)"]
+      uses ["(c/typedef key64 __Poly64_t)" "(__builtin_aarch64_sqdmulhv8hi in by)"]
+      trip (fn [m h file std wants] (fault root out m h file std wants))
+      caught (fn [e words what] (say (and e (str/includes? e words)) (str "control: " what ": " (or e "passes") (when-not (and e (str/includes? e words)) (str ", where the fault's own is: " words)))))
+      planted (fn [m h file std wants] (fault root (str out "/planted") m h file std wants))]
+  (tgt/strict!)
+  (if mutant
+    (let [e (planted a64 ha "hidden.c" "gnu11" hidden)] (caught e "hidden.c:9:10: unexpected identifier, expected primary expression" "the names as keywords: hidden.c"))
+    (do
+      (doseq [[m h file std wants] [[x86 hx "ordinary.c" "gnu89" ordinary] [a64 ha "hidden.c" "gnu11" hidden] [a64 ha "uses.c" "gnu11" uses]
+                                   [x86 hx "hides.c" "gnu17" :check] [a64 ha "hides.c" "gnu17" :check] [x86 hx "again.c" "gnu17" :check] [a64 ha "again.c" "gnu17" :check]
+                                   [x86 hx "apart.c" "gnu17" :check] [a64 ha "apart.c" "gnu17" :check] [x86 hx "bracketed.c" "gnu23" :check] [a64 ha "bracketed.c" "gnu23" :check]]]
+        (let [e (trip m h file std wants)] (say (nil? e) (str file ", " (name (:name m)) ": " (or e "printed back byte for byte, its print read again the same")))))
+      (let [e (planted (assoc x86 :type-names (:type-names a64)) hx "ordinary.c" "gnu89" ordinary)] (caught e "its forms lack (__Poly8_t (aget sizes i))" "aarch64's names on x86-64: ordinary.c"))
+      (let [e (planted (assoc a64 :type-names #{}) ha "uses.c" "gnu11" uses)] (caught e "uses.c:3:21: unexpected identifier" "aarch64 without them: uses.c"))
+      (doseq [[flt file words] [["enum-comma" "hides.c" "hides.c:10:16: unexpected identifier, expected '}'"] ["own-attributes" "hides.c" "the checker: 22: unexpected type name 'comb'"] ["auto-type" "hides.c" "hides.c:27:38: unexpected type name, expected identifier"] ["label-names" "hides.c" "hides.c:28:32: unexpected identifier, expected identifier"]
+                                ["params-leak" "again.c" "again.c:11:62: unexpected identifier, expected ';'"]
+                                ["returned-params" "apart.c" "apart.c:11:44: unexpected identifier, expected ';'"] ["auto-type-own" "apart.c" "apart.c:17:52: unexpected integer constant, expected ';'"] ["asm-names" "apart.c" "apart.c:21:36: unexpected identifier, expected primary expression"] ["old-designator" "apart.c" "apart.c:25:46: unexpected identifier, expected designation or initializer"]
+                                ["old-style-enum" "apart.c" "apart.c:30:5: unexpected identifier, expected external declaration"] ["parameter-attributes" "apart.c" "the checker: 35: unexpected type name 'lamp'"] ["std-attribute-type" "bracketed.c" "the checker: 7: requested alignment is not an integer constant"]]]
+        (caught (binding [parse/*fault* flt] (planted x86 hx file (if (= file "bracketed.c") "gnu23" "gnu17") :check)) words (str flt ": " file)))
+      ;; a type forgotten in a parameter list, which gcc refuses in every standard: refused here by these words, and taken under the fault
+      (doseq [[flt text words] [["old-style-type" "typedef int oar;\nint row (crew_t, oar);\n" "one.c:2:18: unexpected type name, expected identifier"]
+                                ["old-style-type" "typedef int oar;\nstruct boat { int (*row) (crew_t, oar); };\n" "one.c:2:35: unexpected type name, expected identifier"]
+                                ["nameless-type" "typedef int oar;\nint row (oar, crew_t);\n" "one.c:2:15: unknown type name 'crew_t'"]
+                                ["nameless-type" "typedef int oar;\nint row (oar, );\n" "one.c:2:15: expected declaration specifiers or '...'"]]]
+        (let [e (checked out x86 hx text) f (binding [parse/*fault* flt] (checked out x86 hx text))]
+          (say (and (= :read (first e)) (str/includes? (str (second e)) words) (= [] f)) (str flt ": " (str/trim (subs text 17)) ": " (second e) (when (not= [] f) (str ", and under the fault too: " f))))))
+      (let [es (checked out a64 ha (apply str pragmas (map #(str % " *p_" % ";\n") names))) wrong (remove (fn [n] (some #(str/includes? % (str "'" n "'")) (remove keyword? es))) names)]
+        (say (and (= 225 (count names)) (empty? wrong))
+             (str (count names) " names, each read for aarch64 and refused by the checker by its name" (when (seq wrong) (str ": not " (str/join " " wrong) " " (first es))))))
+      (let [es (checked out x86 hx (str/join (map #(str "int " % " = 1;\n") names)))] (say (empty? es) (str "x86-64: each a variable's name" (when (seq es) (str ": " (first es))))))
+      (let [e (planted (assoc a64 :pragma-type-names {}) ha "uses.c" "gnu11" uses)] (caught e "uses.c:76:13: unexpected identifier" "the pragma declares none: uses.c"))
+      (let [e (checked out a64 ha "int8x8x2_t *p;\n")] (caught (when (= :read (first e)) (second e)) "one.c:1:12: unexpected '*'" "a pragma's name without the pragma"))
+      (let [e (checked out a64 ha "__Int8x8 *p;\n")] (caught (when (= :read (first e)) (second e)) "one.c:1:10: unexpected '*'" "a name gcc hasn't"))
+      (spit (str out "/names") (str (str/join "\n" names) "\n"))))
+  (System/exit (if (zero? @bad) 0 1)))

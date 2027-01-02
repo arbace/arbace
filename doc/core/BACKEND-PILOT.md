@@ -3996,7 +3996,7 @@ differed, so P65 (a) stands; CR12-P48, SSE3 is checked once, for an executable b
 
 `bin/core-kernel native-exe-sample`. The programs of `test/core/exe`, each `.out` gcc 15.2.0's: `start` (the clock, pointers), `qf` (binary128, the environment),
 `calls` (packs, wide arguments), `sig` (arguments and nesting; 3000 timer interrupts of float, wide and aggregate work; faults recovered on another stack; environments; pending signals),
-`thr` (threads, thread-locals, 6000 created and ended, fork, vfork, `posix_spawn`), and §27.7's `ops`. `ferry` goes through the core's passes first, an object's
+`thr` (threads, thread-locals, 6000 created and ended, fork, vfork, `posix_spawn`), and §27.7's `ops`; `shunts` (a statement expression that gives a value and jumps meanwhile: a `switch` in it, a `goto`, a `return`, the `break` and `continue` of the loop around it, which were refused until 2026-12-31), without the register allocator and with it. `ferry` goes through the core's passes first, an object's
 list of them, for this host's machine alone: fold, forward and truth in a program that runs, a control for each (`choice-effect`, `frame-call`, `truth-turned`).
 
 Each rule failed first or has a mutant the run or the file's check catches (the sample's rows): `vdso`, `jump-any`, `arena-once`, `no-sse3` for the
@@ -4299,8 +4299,8 @@ The weak compare and exchange is the strong one. The loader's image (`--native`)
 
 - `test/core/exe/atomops.c`: every operation on every size, on one thread; gcc's output on ci's evaluator, amd64, a64i and qemu-aarch64.
 - `test/core/exe/atom.c`: eight threads and four processes on shared counters, a timer's handler beside the code it
-  interrupts, a bounded lock-free queue, a seqlock, and the store then load that needs a `seq_cst` store (by name; by subscript) or a fence. The
-  fenced accesses are plain volatile ones: relaxed ones are `ldar` and `stlr` on arm64, which would hide a missing fence.
+  interrupts, a cloakroom whose hooks are bits of one word, a seqlock, and the store then load that needs a `seq_cst` store (by name; by subscript) or a fence. The
+  fenced accesses are plain volatile ones, a data race to the C standard, on purpose: relaxed ones are `ldar` and `stlr` of ours on arm64, which would hide a missing fence.
 - `test/core/exe/atomlv.c`: every way C writes and reads an `_Atomic` object; each run builds it again and counts its atomic nodes against a count
   made by hand from the source. The review found a store by subscript plain: on arm64 hardware the forbidden outcome 80589 times in 10^6 rounds.
 - `test/core/exe/atomloop.c`: atomic operations inside loops with the register allocator (§30), built with `--regs loop`. An atomic operation takes no

@@ -2135,12 +2135,17 @@
         dgs {"g" {"a.c" d-a "b.c" d-b}}
         rds {"g" {"a.c" (assoc (ok {2 1}) :texts {2 "2: e"}) "b.c" (assoc (ok {3 1}) :texts {3 "3: e"})}}
         w {:families [] :wrong-reason {}}
-        c {:subject "g/a.c" :reference "g/b.c"}]
+        c {:subject "g/a.c" :reference "g/b.c"}
+        none (constantly false)]
     (is (= [:pass] (dg/verdict d-a (get-in rds ["g" "a.c"]))))
-    (is (= :differs (dg/control-result w dgs rds c)))
-    (is (= :passes (dg/control-result w dgs rds (assoc c :reference "g/a.c"))))
-    (is (= :not-judged (dg/control-result w dgs rds (assoc c :reference "g/z.c"))))
-    (is (= :left (dg/control-result w (dissoc dgs "g") rds c)))))
+    (is (= :differs (dg/control-result w dgs rds none c)))
+    (is (= :passes (dg/control-result w dgs rds none (assoc c :reference "g/a.c"))))
+    (is (= :not-judged (dg/control-result w dgs rds none (assoc c :reference "g/z.c"))))
+    (is (= :left (dg/control-result w (dissoc dgs "g") rds none c)))
+    ;; (a run of a list: a file outside it leaves the control, one the list holds and no row has doesn't)
+    (is (= :left (dg/control-result w dgs rds #{"g/z.c"} (assoc c :reference "g/z.c"))))
+    (is (= :not-judged (dg/control-result w dgs rds #{"g/y.c"} (assoc c :reference "g/z.c"))))
+    (is (= :differs (dg/control-result w dgs rds #{"g/z.c"} c)) "both files there: judged, whatever is outside")))
 
 ;; Queue 814: test/c/refused/'s programs. The control _control/ftoi-enum-mutated's rule on the real file and its real read: ftoi-enum's
 ;; read passes against its own directives and fails, by its message, against them with one word changed; a FROM not once in the text
@@ -3620,8 +3625,8 @@
 
 ;; item 202 (the VM's c282; queue 854's review's control, as its scripts asked the 78 names of 854's fix round): every library
 ;; builtin arbace.c.build calls as musl's function (builtin-aliases, builtin-unlocked's two left out: musl has neither) has the
-;; prototype musl 1.2.6's headers give the function: the checker's (the parser's prelude, else math-builtin-fns,
-;; sign-builtin-fns, lib-builtin-fns: `call`'s order) spelled in C and asserted compatible with `&NAME` in one unit under the C
+;; prototype musl 1.2.6's headers give the function: the checker's (the parser's prelude, else its table,
+;; builtin-prototypes: `call`'s order) spelled in C and asserted compatible with `&NAME` in one unit under the C
 ;; target's headers, a line each, whose errors' lines name the names that differ. A name that differs is asked again, each
 ;; `void *` parameter as `FILE *` and each `char *` one as `const char *`, and two classes stand, each named: a `FILE *` the
 ;; prelude spells `void *` (gcc's fileptr_type_node, which builtin-types.def's BT_FILEPTR is), and nan, nanf and nanl, whose
@@ -3632,8 +3637,7 @@
   (let [h (host/load-host "test/c/host")
         w (str (System/getProperty "user.dir") "/.tmp/ci-judge-test-builtin-alias-prototypes")
         al (sort (remove @(resolve 'arbace.c.build/builtin-unlocked) @(resolve 'arbace.c.build/builtin-aliases)))
-        tabs (merge @(resolve 'arbace.c.check/math-builtin-fns) @(resolve 'arbace.c.check/sign-builtin-fns)
-                    @(resolve 'arbace.c.check/lib-builtin-fns))
+        tabs chk/builtin-fn
         spell (fn spell [t]
                 (case (:k t)
                   :ptr (str (spell (:to t)) " *" (when (contains? (:q t) :const) " const"))
@@ -3893,6 +3897,12 @@
              ["#pragma redefine_extname w y\nextern int w (void); int main (void) { return 0; }" "#pragma redefine_extname"]
              ["#pragma scalar_storage_order big-endian\nstruct s { int i; }; int main (void) { return 0; }" "#pragma scalar_storage_order"]
              ["int main (void) { int r = 0; o: for (;;) { for (;;) { if (r++ > 2) break o; } } return r; }" "`break o`, a loop left by its name"]
+             ;; a builtin whose type the checker doesn't know was an undeclared function's int wherever nothing is called: 4 for gcc's 8, 1 for 8, 0 for 1
+             ["int main (void) { return sizeof (__builtin_saveregs ()); }" "the type of __builtin_saveregs, which the checker doesn't know"]
+             ["int main (void) { return _Generic (__builtin_next_arg (), int: 1, void *: 2); }" "the type of __builtin_next_arg, which the checker doesn't know"]
+             ["extern __typeof__ (__builtin_saveregs) *f; int main (void) { return 0; }" "the type of __builtin_saveregs, which the checker doesn't know"]
+             ["int main (void) { return __builtin_classify_type (__builtin_saveregs ()); }" "the type of __builtin_saveregs, which the checker doesn't know"]
+             ["int main (void) { return __builtin_constant_p (__builtin_next_arg ()); }" "the type of __builtin_next_arg, which the checker doesn't know"]
              ["int main (void) { int __seg_fs *p = 0; return *p; }" "the address space __seg_fs"]
              ["int main (void) { return *(int __seg_gs *) 40; }" "the address space __seg_gs"]]]
       (is (= (s14 what) (link text)) text))
@@ -3914,7 +3924,14 @@
       (is (= :ok (:status tu)) (:message tu))
       (is (= what ((core 'arbace.kernel.c2r/unit-note) tu)))
       (is (= what (try ((core 'arbace.kernel.cstruct/raise) [tu] "t") (catch arbace.lang.ExceptionInfo x (.getMessage x))))))
+    ;; and that type on the core's road, whose numbers of a type are the checker's
+    (put-files w {"t.c" "int main (void) { return sizeof (__builtin_saveregs ()); }"})
+    (let [core #(deref (requiring-resolve %)) tu ((core 'arbace.kernel.cstruct/read-tu) h ["-std=gnu23"] w "t.c") what "the type of __builtin_saveregs, which the checker doesn't know"]
+      (is (= what ((core 'arbace.kernel.c2r/unit-note) tu)))
+      (is (= what (try ((core 'arbace.kernel.cstruct/raise) [tu] "t") (catch arbace.lang.ExceptionInfo x (.getMessage x))))))
     (doseq [text ["static int w (void) __attribute__ ((weakref (\"y\"))); int main (void) { return 0; }"
+                  ;; (types that are known, by the table: the checker's builtin-prototypes)
+                  "unsigned __int128 v = 1; _Static_assert (sizeof (__builtin_bswap128 (v)) == 16 && sizeof (__builtin_iround (0.5)) == 4 && sizeof (__builtin_erf (0.5)) == 8 && sizeof (__builtin_ulabs (1)) == 8); char d[4]; _Static_assert (_Generic (__builtin___strncpy_chk (d, \"a\", 1, 4), char *: 1, void *: 0)); int main (void) { return 0; }"
                   "#pragma scalar_storage_order default\n#pragma pack (1)\n#pragma STDC FENV_ACCESS ON\nint main (void) { return 0; }"
                   ;; after-tag 461 (the user, 2026-12-22 09:08 UTC): little-endian, x86-64's own order, built as the attribute's (429)
                   "#pragma scalar_storage_order little-endian\nstruct s { int i; };\n#pragma scalar_storage_order default\nint main (void) { return 0; }"]]
@@ -5617,3 +5634,25 @@
       (is (re-find #"hides the name tag .*specifiers of its own" (refused "typedef int tag;\nvoid f(void) { tag tag, __attribute__((aligned(16))) more; }\n")))
       (is (str/includes? (refused "typedef int tag;\nvoid f(void) { tag a, b; tag tag; }\n") "tag tag;"))
       (is (str/includes? (refused "typedef int tag;\nvoid f(void) { tag n, m[sizeof n]; }\n") "sizeof")))))
+
+(deftest builtin-arguments
+  ;; builtin-args-0102: one table says what a builtin's arguments are brought to (arbace.c.check's builtin-prototypes)
+  (let [clean #(-> % (str/replace #"\b(__ccgo_va_list|__builtin_va_list|va_list)\b" "void *") (str/replace "__SIZE_TYPE__" "unsigned long")) prelude cparse/builtin
+        kinds (fn [ft] (mapv #(let [k (:k %)] (if (= :ptr k) :ptr k)) (:params ft)))
+        word {"int" :int "long" :long "long long" :llong "unsigned int" :uint "unsigned long" :ulong "float" :float "double" :double "long double" :ldouble
+              "__UINT16_TYPE__" :ushort "__UINT32_TYPE__" :uint "__UINT64_TYPE__" :ulong}
+        rows (for [line (str/split-lines (clean prelude))
+                   :let [[_ ret stars n ps] (re-matches #"([A-Za-z_0-9 ]+?) ?(\**)(__builtin_[A-Za-z0-9_]+) ?\((.*)\);" line)]
+                   :when (and n (chk/builtin-fn n))]
+               [n (if (seq stars) [:ptr (keyword ret)] (or (word ret) (keyword ret))) (vec (for [p (str/split ps #",") :let [p (str/trim p)] :when (not (#{"..." "" "void"} p))]
+                         (if (re-find #"\*" p) :ptr (let [q (str/replace p #"^const " "")] (or (word q) (word (str/replace q #" ?[a-z_0-9]+$" "")) q)))))])]
+    (is (< 150 (count rows)))
+    ;; the parser's prelude and the table say the same of each argument and of the result (`__builtin___strncpy_chk` was a void * in the prelude, gcc's is a char *)
+    (doseq [[n ret ps] rows :let [ft (chk/builtin-fn n) r (:ret ft)]]
+      (is (= [ret ps] [(if (= :ptr (:k r)) [:ptr (:k (:to r))] (:k r)) (mapv #(or % :ptr) (kinds ft))]) n)))
+  (doseq [[n ret ps] [["clzll" :int [:ullong]] ["ctzl" :int [:ulong]] ["popcount" :int [:uint]] ["clrsbl" :int [:long]] ["ffsll" :int [:llong]] ["expect" :long [:long :long]]
+                      ["isinff" :int [:float]] ["finite" :int [:double]] ["signbitl" :int [:ldouble]] ["signbitd32" :int [:dec32]] ["uaddll_overflow" :bool [:ullong :ullong :ptr]]
+                      ["bswap128" :uint128 [:uint128]] ["gammaf_r" :float [:float :ptr]] ["cabsf" :float [:complex]] ["fabsf32x" :float32x [:float32x]] ["uabs" :uint [:int]]]
+          :let [ft (chk/builtin-fn (str "__builtin_" n))]]
+    (is (= [ret ps] [(:k (:ret ft)) (mapv :k (:params ft))]) n))
+  (is (nil? (chk/builtin-fn "__builtin_isnan"))))

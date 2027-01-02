@@ -1,6 +1,6 @@
 /* object-stack-down-asked.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
-int dived(int, int); long asked_first(int, int); int kept(int), by_day(int), last_word(int), three(int, int); _Bool moored(int *, long);
+int dived(int, int); long asked_first(int, int); int kept(int), by_day(int), last_word(int), three(int, int), from_behind(unsigned int);
 unsigned int depth_of_day; static unsigned long shore, last; static int high = 3, quiet;
 __attribute__((noinline)) void sank(int who) { char here; last = shore - (unsigned long)&here; if (!quiet) printf("sank %d\n", who); }
 int tide(int who) { return who ? high : 7 - (high > 5); }
@@ -14,6 +14,6 @@ int main(void) {
   printf("kept %d\n", kept(9)); depth_of_day = 40; printf("by day %d %d\n", by_day(0), 0); printf("by day %d\n", by_day(1));
   printf("three %d %d\n", three(0, 7), three(1, 7));
   printf("last %d\n", last_word(12));
-  high = 250; for (long b = 1; b < 12; b += 3) for (int boat = 3; boat < 6; boat += 2) { int w = boat; int said = moored(&w, b); printf("moored %ld %d: %d %d\n", b, boat, said, w); }
+  for (int i = 0; i < 6; i++) { unsigned int n = (unsigned int[]){ 7, 12321, 45678954, 60, 1234, 7070707 }[i]; printf("from behind %u: %d\n", n, from_behind(n)); }
   return 0;
 }

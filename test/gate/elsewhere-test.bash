@@ -71,13 +71,13 @@ if [ "${1:-}" != list ]; then
     case $how in
       here) ;;
       untraced) if [ "${tracer:-0}" != 0 ]; then
-          if [ "${GATE_AUDITED:-}" = 1 ] || [ -n "${GATE_TESTS_IN_NESTED:-}" ]; then echo "not run (traced): $f"; else bad "$f: not run, traced by $tracer, and no audit holds this run"; fi
+          if [ "${GATE_AUDITED:-}" = 1 ] || [ -n "${GATE_TESTS_IN_NESTED:-}" ]; then echo "not judged: elsewhere-traced: $f"; else bad "$f: not run, traced by $tracer, and no audit holds this run"; fi
           continue
         fi ;;
       *) continue ;;
     esac
     t0=$SECONDS; run_row "$root" "$f" "$w/log" "$w/tmp"; st=$?
-    if [ $st = 0 ]; then ok "$f ($((SECONDS - t0)) s)"; else bad "$f: status $st"; tail -20 "$w/log"; fi
+    if [ $st = 0 ]; then ok "$f ($((SECONDS - t0)) s)"; grep -a '^not judged: ' "$w/log"; else bad "$f: status $st"; tail -20 "$w/log"; fi
   done < <(grep -vE '^(;|$)' "$root/test/gate/elsewhere.txt")
 fi
 [ $fail = 0 ] && echo "elsewhere-test: passed"

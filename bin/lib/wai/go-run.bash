@@ -488,14 +488,14 @@ gorun_check() {
 # the negative controls (GTS81 (a)): `vs OTHER`, the subject's run on wai judged against another program's gc reference, must fail;
 # `self`, the subject's run against its own, must pass (a _check/ line)
 gorun_controls_run() {
-  local cid subj mode other v fails=0 tmo bflags args files why ref o
+  local cid subj mode other v fails=0 nleft=0 tmo bflags args files why ref o
   while read -r cid subj mode other; do
     case $cid in ''|'#'*) continue ;; esac
     o=$gorun_work/run/${subj//\//__}
     if [ ! -f "$o.exit" ]; then
       # (fail-open-1222) left only when the run's plan does not hold the subject; planned and not run, the control fails
       if grep -qxF "go/$subj" "$gorun_work/ids"; then echo "FAIL: control $cid: its subject go/$subj was planned and not run"; fails=$((fails + 1))
-      else echo "control $cid: left (its subject was not in this run)"; fi
+      else echo "control $cid: left (its subject was not in this run)"; nleft=$((nleft + 1)); fi
       continue
     fi
     local target=${other:-$subj}
@@ -517,5 +517,6 @@ gorun_controls_run() {
     esac
   done < "$gorun_controls"
   controls_listed "wai go-run" "$gorun_controls" || fails=$((fails + 1))
+  [ $nleft = 0 ] || echo "controls left to the whole run: $nleft of wai go-run"   # (by design: a file of each is not in this run; 2027-01-01)
   [ $fails = 0 ]
 }

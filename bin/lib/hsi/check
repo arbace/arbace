@@ -643,6 +643,8 @@ one() {
       [ -n "${HSI_KEEP_BINS:-}" ] || rm -rf "$prog/aot/hsi-aot.new" "$prog/aot/gen" "$prog/aot/mod"
       rm -rf "$w"; echo "{:id \"$id\" :result :hsi :status 3 :message \"hsi aot: $e\" :dump $td :run 0}" > "$res"; return 0; }
     t3=$(date +%s.%N); ab=$(printf '%.2f' "$(echo "$t3 - $t2" | bc)")
+    # (a library package over the size limit is left interpreted: bin/lib/hsi/aot; said at the end)
+    [ ! -s "$prog/aot/libs-skipped.txt" ] || echo "$id" >> "$work/libs-skipped.txt"
   fi
   local cmd; cmd="exec $(printf '%q ' "$exe" run "${la[@]}" ${stg:+--prog "$stg"} --name "$name" --) $ro"
   local o=$work/out/${id//\//_} st=0
@@ -970,14 +972,14 @@ if [ -n "$record" ]; then
   mv "$rec.part" "$rec"; echo "hsi check: recorded ${rec#"$root"/}"
 fi
 # the negative controls (test/haskell/hsi-controls.txt): a subject's run judged against another program's reference
-cbad=0 cran=0
+cbad=0 cran=0 nleft=0
 while read -r subj refid over; do
   case $subj in ''|\#*) continue ;; esac
   o=$work/out/${subj//\//_}
   if [ ! -f "$o.stdout" ]; then
     # (fail-open-1222) a subject the run planned and did not run fails the controls; one outside the plan is not run, as before
     if hsi_planned "$plan" "$subj"; then echo "hsi check: control $subj planned and not run"; cbad=1
-    else echo "hsi check: control $subj not run"; fi
+    else echo "hsi check: control $subj not run"; nleft=$((nleft + 1)); fi
     continue
   fi
   cran=$((cran + 1))
@@ -1005,4 +1007,9 @@ while read -r subj refid over; do
 done < "$root/test/haskell/hsi-controls.txt"
 # a check in which no control ran proves nothing about its judge (review 189, L3)
 [ $cran -gt 0 ] || { echo "hsi check: no negative control ran"; cbad=1; }
+[ $nleft = 0 ] || echo "controls left to the whole run: $nleft of hsi check"   # (by design: a file of each is not in this run; 2027-01-01)
+if [ -s "$work/libs-skipped.txt" ]; then
+  echo "hsi check: $(wc -l < "$work/libs-skipped.txt") programs ran with a library package interpreted, over ${HSI_AOT_MAX_KB:-4096} KB"
+  . "$root/bin/lib/not-judged.bash" && not_judged hsi-check-aot libs-over-the-limit libs-over-the-limit || cbad=1
+fi
 [ $unclassed = 0 ] && [ $cbad = 0 ]

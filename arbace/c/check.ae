@@ -20,6 +20,7 @@
   {:k :fn :ret T :params [T] :variadic bool :proto bool}, {:k :struct|:union|:enum :rec R} (R a mutable
   record of the tag: its members, layout, completeness), {:k :nullptr}, {:k :invalid}; qualifiers in :q."
   (:require [arbace.repr.c.pp :as pp]
+            [arbace.c.refusal :refer [refused-or]]
             [arbace.c.target :as tgt]
             [arbace.string :as str])
   (:import (java.util ArrayList HashMap HashSet IdentityHashMap)))
@@ -844,6 +845,12 @@
                 (:cont s) (recur (dec i))
                 :else false))))))
 
+(defn- nested-undefined!
+  "GNU C's `auto int g (int);` in a block, a nested function's declaration, whose definition the block, now at its end, doesn't have: gcc's error (c-decl.cc's pop_scope), at the declaration's line. Asked of the scope on top, in which the declaration stands."
+  ([] (doseq [[n e] (sort-by key (:ord (top-scope))) :when (and (not= "nested-auto" (System/getenv "CI_WORDS_MUTANT")) (:nfn e) (:auto (:m e)) (not (:c/nested (:m e))) (not (true? (.get ^IdentityHashMap (cx :nested-defs) (:nfn e)))))]
+        (nested-undefined! e n)))
+  ([e n] (binding [*line* (or (.get ^IdentityHashMap (cx :nested-defs) (:nfn e)) *line*)] (err! (str "nested function '" n "' declared but never defined")))))
+
 (defn- different-kind!
   "Items 367, 369 and 371 (decision 86, gcc 15.2's answers data/885s k9, k9b and data/885t k12 to k28): an ordinary identifier
   the same C block (block-entry) declares already as another kind of symbol, c-decl.cc's diagnose_mismatched_decls: an object or
@@ -1039,7 +1046,7 @@
   [m]
   (keep (fn [[n args]] (when (= "cleanup" n) (ident (first args)))) (decl-attr-items m)))
 
-(declare ex comma-left? const-int check-type parse-type alignment-value!)
+(declare ex comma-left? const-int check-type parse-type alignment-value! builtin-fn)
 
 (def unsupported-key
   "The key of a check's :results that holds the first construct of the unit that gcc gives an effect ci doesn't implement and no node
@@ -1055,6 +1062,24 @@
 (defn- unsupported! [what]
   (when-let [^IdentityHashMap rs (cx :results)]
     (when (or (not (.containsKey rs unsupported-key)) (section-note? (.get rs unsupported-key))) (.put rs unsupported-key what))))
+
+(def untyped-key
+  "The key of a check's :results that holds the first builtin whose type is asked and not known here, as unsupported-key's text (which it is too, where no
+  other construct came first): the core, whose numbers of a type are the checker's, refuses the unit by it."
+  :arbace.c.check/untyped)
+
+(def ^:private ^:dynamic *type-asked*
+  "Whether an operand is checked for its type, or for whether it is a constant, and not for its value: nothing is called there, so no builder refuses a call in it by its name."
+  false)
+
+(defn- note-untyped!
+  "Notes the builtin N, which has no type here but the int of a function that nobody declared, where its type is asked: `sizeof (__builtin_erf (x))` was 4 without a word.
+  C2R_FAULT builtin-int: no note, as before."
+  [^String n]
+  (when (and *type-asked* (not= "builtin-int" (System/getenv "C2R_FAULT")))
+    (let [what (str "the type of " n ", which the checker doesn't know")]
+      (when-let [^IdentityHashMap rs (cx :results)] (when-not (.containsKey rs untyped-key) (.put rs untyped-key what)))
+      (unsupported! what))))
 
 (def space-key
   "The key of a check's :results that holds the first named address space of the unit (SPEC §5.7): ci has no segment base, so its builder
@@ -1751,6 +1776,21 @@
   []
   (not *in-init*))
 
+(def ^:dynamic *rounds*
+  "-frounding-math, of a program's object: whether an operation of floating constants that rounds is left to the running program, whose rounding mode decides it; a static object's initializer
+  is folded to nearest all the same (gcc's START_FOLD_INIT; both asked of gcc 15.2)."
+  false)
+(defn- rounds? [] (and *rounds* (not *in-init*)))
+(defn- exactly "The value of the constant v as a decimal, exactly; nil of a NaN, an infinity and no number." ^java.math.BigDecimal [v]
+  (cond (instance? java.math.BigDecimal v) v (integer? v) (java.math.BigDecimal. (biginteger v))
+        (and (number? v) (not (Double/isNaN (double v))) (not (Double/isInfinite (double v)))) (java.math.BigDecimal. (double v)) :else nil))
+(defn- kept-exactly? "Whether the constant now, made of the constant v, has its value: or v is none that is rounded." [v now]
+  (let [a (exactly v) b (exactly now)] (or (nil? a) (and (some? b) (zero? (.compareTo a b))))))
+(defn- op-exact? "Whether v is what op makes of the constants a and b without rounding; so too where one of them is a NaN or an infinity." [op a b v]
+  (let [a (exactly a) b (exactly b) v (exactly v)]
+    (or (nil? a) (nil? b)
+        (and (some? v) (zero? (case op + (.compareTo (.add a b) v) - (.compareTo (.subtract a b) v) * (.compareTo (.multiply a b) v) / (.compareTo (.multiply v b) a) 0))))))
+
 (def ^:dynamic *underspec*
   "c-tails: the underspecified objects (C23 auto, constexpr) whose initializers are being checked, an outer one's too, each [NAME ENTRY],
   what the name is before it (nil: nothing): c-typeck.cc's \"underspecified 'X' referenced in its initializer\" for a use of it there,
@@ -1925,7 +1965,7 @@
   "Checks `body` (whose value is a result or a type) as an unevaluated operand: its uses committed when `(vm? value)`."
   [vm? & body]
   `(let [u# (ArrayList.)
-         v# (binding [*uses* u#] ~@body)]
+         v# (binding [*uses* u# *type-asked* true] ~@body)]
      (when (~vm? v#) (doseq [n# u#] (note-use! n#)))
      v#))
 
@@ -1983,7 +2023,9 @@
 (defn- implicit-int!
   "gcc's -Wimplicit-int permerror of a declaration that names no type (an error since C99), `n` nil a function definition's result."
   [m n]
-  (when (and (:c/implicit-int m) (not (auto-type? m)) (c99?) (not (cx :permissive)) (not (cx :no-implicit-int)))
+  ;; (`auto x = 1.75;` too where the route takes the others as int's without a word (check-read's :permissive): only -fpermissive said by the unit itself takes that
+  ;; one, for from C23 on it is a double, and an int in silence would be another number)
+  (when (and (:c/implicit-int m) (not (auto-type? m)) (c99?) (or (not (cx :permissive)) (and (:auto m) (cx :auto-typed) (not= "auto-typed" (System/getenv "CI_WORDS_MUTANT")))) (not (cx :no-implicit-int)))
     (err! (if n (str "type defaults to 'int' in declaration of '" n "'") "return type defaults to 'int'"))))
 
 (defn- param-vectorize
@@ -3184,10 +3226,12 @@
                                 :else (fix-val v t)))
                           :else nil)
       ;; review 057's finding 4: an integer is rounded once to float, not through a double (2^53 + 2^29 + 1)
-      (and (integer? v) (#{:float :float32 :float16 :bf16} (:k t))) (round-big (java.math.BigDecimal. (biginteger v)) (:k t))
-      (float-type? t) (let [d (cond (integer? v) (double v) (instance? Double v) v :else nil)]
-                        ;; a float constant is rounded to float (an integer too: 16777217 is 16777216.0f)
-                        (if d (round-to-format d (:k t)) d))
+      (and (integer? v) (#{:float :float32 :float16 :bf16} (:k t))) (let [r (round-big (java.math.BigDecimal. (biginteger v)) (:k t))] (when-not (and (rounds?) (not (kept-exactly? v r))) r))
+      (float-type? t) (let [d (cond (integer? v) (double v) (instance? Double v) v :else nil)
+                            ;; a float constant is rounded to float (an integer too: 16777217 is 16777216.0f)
+                            r (if d (round-to-format d (:k t)) d)]
+                        ;; (a wide type's double is no value of its own: conv-res asks its exact one)
+                        (when-not (and r (rounds?) (binary-formats (:k t)) (not (kept-exactly? v r))) r))
       (ptr-type? t) (when (integer? v) (wrap v t-ulong))
       :else nil)))
 
@@ -3203,7 +3247,9 @@
       (and ld (int-type? ut)) (do (feat! :cc-float-fold)
                                   ;; queue 814 (ported at the merge): out of range, gcc's folding (fix-val)
                                   [(if (bool-type? ut) (if (zero? (.signum ld)) 0 1) (fix-val ld ut)) nil])
+      (and ld (rounds?) (binary-formats k) (not (kept-exactly? ld (round-big ld k)))) [nil nil]
       (and ld (binary-formats k)) [(let [d (double (round-big ld k))] (if (and (zero? d) (res-neg? r)) -0.0 d)) nil]
+      (and (rounds?) (wide-formats k) (when-let [e (wide-exact r k)] (not (kept-exactly? (or ld (:v r)) e)))) [nil nil]
       (wide-formats k) (let [e (wide-exact r k)]
                          [(if e (exact-double e (res-neg? r)) (conv-val (:v r) t)) e])
       (dec-kinds k) (let [[c neg e] (wide-class r k)]
@@ -3361,7 +3407,7 @@
                    (if (wide-formats k) (res pt :v d :ld m) (res pt :v (if neg d (.doubleValue m))))))
           ps (when (and pa pb (not (#{:float16 :bf16} k)))
                (cond
-                 (and cb (= op '/) (float-type? pt)) (when (float-type? pt)
+                 (and cb (= op '/) (float-type? pt)) (when-not (rounds?)
                                       ;; item 353: (a + bi) / (c + di) = ((ac + bd) + (bc - ad)i) / (c^2 + d^2), each part
                                       ;; rounded once from its exact ratio
                                       (let [[a b c d] (map exact [re1 im1 re2 im2])]
@@ -3399,7 +3445,7 @@
                                        (let [x (.subtract (.multiply ^java.math.BigDecimal a ^java.math.BigDecimal c) (.multiply ^java.math.BigDecimal b ^java.math.BigDecimal d))
                                              y (.add (.multiply ^java.math.BigDecimal a ^java.math.BigDecimal d) (.multiply ^java.math.BigDecimal b ^java.math.BigDecimal c))
                                              mx (mpc-part x k) my (mpc-part y k)]
-                                         (when (and mx my) [(part mx [re1 re2 im1 im2 true]) (part my [re1 im2 im1 re2])]))))
+                                         (when (and mx my (or (not (rounds?)) (and (kept-exactly? x mx) (kept-exactly? y my)))) [(part mx [re1 re2 im1 im2 true]) (part my [re1 im2 im1 re2])]))))
                                    [(bin '- (bin '* re1 re2) (bin '* im1 im2)) (bin '+ (bin '* re1 im2) (bin '* im1 re2))])
                                nil)
                  ca (case op
@@ -3479,6 +3525,7 @@
         :else
         (let [r (case op + (+ a b) - (- a b) * (* a b) / (/ a b) nil)]
           (cond
+            (and r (rounds?) (not (Double/isNaN r)) (not (op-exact? op a b r))) nil
             (not (and r (Double/isNaN r))) r
             *in-init* (let [neg (and (#{'* '/} op)
                                      (not= (neg? (Double/doubleToRawLongBits a)) (neg? (Double/doubleToRawLongBits b))))]
@@ -3532,7 +3579,8 @@
             zero (fn [neg] [java.math.BigDecimal/ZERO (if neg -0.0 0.0)])
             z? (fn [kk ^java.math.BigDecimal x] (and (= :fin kk) (zero? (.signum x))))
             fin (fn [^java.math.BigDecimal r neg]
-                  (cond (nil? r) (if (trap-refused?) [nil nil] (inf neg)) ; a decimal past its range (dec-grid)
+                  (cond (and r (rounds?) (not (op-exact? (if (= op '-) '+ op) xa xb r))) [nil nil]
+                        (nil? r) (if (trap-refused?) [nil nil] (inf neg)) ; a decimal past its range (dec-grid)
                         (and (not dec?) (>= (.compareTo (.abs r) (java.math.BigDecimal. (.pow (biginteger 2) (inc (long emax))))) 0))
                         (if (trap-refused?) [nil nil] (inf (neg? (.signum r))))
                         (zero? (.signum r)) (if dec? [r (if neg -0.0 0.0)] (zero neg)) ; a decimal 0 keeps its quantum
@@ -3903,7 +3951,7 @@
             (res t :v (if (int-type? t) (int-op op a b t)
                         (when (float-type? t)
                           (let [v (float-op op a b)
-                                v (if v (round-to-format v (:k et)) v)]
+                                r v v (if v (round-to-format v (:k et)) v) v (when-not (and v (rounds?) (not (kept-exactly? r v))) v)]
                             ;; item 351 (decision 86: gcc 15.2's answer data/885p f1, `if (1e308 * 10.0)` keeps nowhere): an
                             ;; overflow, an infinity of finite operands in the format, is folded only in a static initializer
                             ;; (const_binop declines it under flag_trapping_math); an inexact result and an underflow fold.
@@ -4022,7 +4070,8 @@
       (cond
         (= n "__func__") (res (arr (qual t-char :const) (inc (count (or (cx :fn-name) "")))) :lv true)
         (or (str/starts-with? n "__builtin_") (str/starts-with? n "__sync_") (str/starts-with? n "__atomic_"))
-        (res {:k :fn :ret t-int :params [] :proto false} :builtin n :untyped true)
+        (if-let [ft (builtin-fn n)] (res ft :builtin n)
+          (do (note-untyped! n) (res {:k :fn :ret t-int :params [] :proto false} :builtin n :untyped true)))
         :else (do (err! (str "'" n "' undeclared")) (res t-invalid)))
       (= :enumconst (:kind e)) (do (when (= :enum (:k (:t e))) (feat! :cc-enum-type)) (res (:t e) :v (:v e)))
       (= :typedef (:kind e)) (do (err! (str "unexpected type name '" n "'")) (res t-invalid))
@@ -4235,130 +4284,233 @@
         hi (.subtract (.shiftLeft one (if signed (dec n) n)) one)]
     (if (and (>= (.compareTo r lo) 0) (<= (.compareTo r hi) 0)) 0 1)))
 
-(def ^:private builtin-types
-  ;; builtins gcc knows and cc's Builtin does not declare: their result types
-  (into (into {} (for [op ["add" "sub" "mul"] p ["" "s" "sl" "sll" "u" "ul" "ull"]] ; bool, <stdckdint.h>'s (c-real-1223)
-                   [(str "__builtin_" (subs p 0 (min 1 (count p))) op (subs p (min 1 (count p))) "_overflow") t-bool]))
-  {"__builtin_constant_p" t-int "__builtin_choose_expr" nil "__builtin_abort" t-void "__builtin_trap" t-void
-   "__builtin___memcpy_chk" (ptr t-void) "__builtin___memmove_chk" (ptr t-void) "__builtin___mempcpy_chk" (ptr t-void)
-   "__builtin___memset_chk" (ptr t-void) "__builtin_unreachable" t-void "__builtin_memcpy" (ptr t-void) "__builtin_memset" (ptr t-void)
-   "__builtin_expect_with_probability" t-long "__builtin_dynamic_object_size" t-ulong "__builtin_longjmp" t-void
-   "__builtin_memmove" (ptr t-void) "__builtin_alloca" (ptr t-void) "__builtin_malloc" (ptr t-void)
-   "__builtin_exit" t-void "__builtin_return_address" (ptr t-void) "__builtin_frame_address" (ptr t-void)
-   "__builtin_popcount" t-int "__builtin_popcountl" t-int "__builtin_popcountll" t-int "__builtin_clzll" t-int
-   "__builtin_ctzll" t-int "__builtin_ffs" t-int "__builtin_ffsl" t-int "__builtin_ffsll" t-int "__builtin_parity" t-int
-   "__builtin_parityl" t-int "__builtin_parityll" t-int "__builtin_clrsb" t-int "__builtin_clrsbl" t-int "__builtin_clrsbll" t-int
-   "__builtin_classify_type" t-int "__builtin_isnan" t-int "__builtin_isinf" t-int "__builtin_isfinite" t-int
-   "__builtin_signbit" t-int "__builtin_isinf_sign" t-int "__builtin_isnormal" t-int "__builtin_fpclassify" t-int
-   "__builtin_isgreater" t-int "__builtin_isless" t-int "__builtin_isgreaterequal" t-int "__builtin_islessequal" t-int
-   "__builtin_islessgreater" t-int "__builtin_va_start" t-void "__builtin_va_end" t-void "__builtin_va_copy" t-void "__builtin_c23_va_start" t-void
-   "__builtin_prefetch" t-void "__builtin_assume_aligned" (ptr t-void) "__builtin_strlen" t-ulong "__builtin_huge_valf" t-float
-   ;; queue 522c: gcc's untyped calls (arbace.c.build's apply blocks)
-   "__builtin_apply_args" (ptr t-void) "__builtin_apply" (ptr t-void)
-   ;; queue 854's fix round: builtins gcc's __has_builtin answers 1 for (c/target/has.tsv), arbace.c.build builds them
-   "__builtin_extract_return_addr" (ptr t-void) "__builtin_frob_return_addr" (ptr t-void) "__builtin_ia32_pause" t-void
-   "__builtin_return" t-void "__builtin_LINE" t-int
-   "__builtin_FILE" (ptr (assoc t-char :q #{:const})) "__builtin_FUNCTION" (ptr (assoc t-char :q #{:const}))}))
-
-(def ^:private floatn-builtin-types
-  ;; queue 522: gcc's _FloatN and _FloatNx builtins of an infinity or a NaN (cc's Builtin declares none), at their type
-  (merge
-   (into {} (for [[sfx k] {"16" :float16 "32" :float32 "64" :float64 "128" :float128 "32x" :float32x "64x" :float64x}
-                  w ["inf" "huge_val" "nan" "nans"]]
-              [(str "__builtin_" w "f" sfx) {:k k}]))
-   ;; and the decimal types' (infd64x, nand32, nansd128, fabsd64 and the like)
-   (into {} (for [[sfx k] {"32" :dec32 "64" :dec64 "128" :dec128 "64x" :dec64x}
-                  w ["inf" "nan" "nans" "fabs"]]
-              [(str "__builtin_" w "d" sfx) {:k k}]))
-   {"__builtin_fabsf128" {:k :float128}}))
-
 (declare undefined-value! ptr-conv! constexpr-check! attr-decl-check! exi constexpr-object-check! constexpr-walk!)
 
-(def ^:private math-builtin-fns
-  "Queue 178: <math.h>'s functions whose __builtin_ spelling cc's Builtin does not declare, with their prototypes (gcc's,
-  C23 7.12), for the double, float (f) and long double (l) spellings: an undeclared builtin's int result and unpromoted
-  arguments made __builtin_log2(2.75) 0 (CX8). The builder calls musl's function of the name less __builtin_."
-  (let [ld {:k :ldouble}]
-    (into {}
-          (for [[names shape] [[["log2" "exp2" "trunc" "round" "rint" "nearbyint" "cbrt" "expm1" "log1p" "logb"] :f-f]
-                               [["fmin" "fmax" "hypot" "fdim" "remainder"] :ff-f]
-                               ;; queue 854's fix round (F2): the library builtins arbace.c.build's builtin-aliases calls
-                               ;; musl's function of (builtins.def's acosh, atanh, exp10, nextafter, remquo, sincos)
-                               [["acosh" "atanh" "exp10"] :f-f]
-                               [["nextafter"] :ff-f]
-                               [["remquo"] :ffp-f]
-                               [["sincos"] :fpp-v]
-                               [["cexp" "csqrt"] :z-z]
-                               [["cpow"] :zz-z]
-                               ;; queue 884 (after-tag 253): C23's roundeven (builtins.def:641-643), which gcc folds or calls by
-                               ;; its name (arbace.c.build's builtin-calls; musl 1.2.6 has none)
-                               [["roundeven"] :f-f]
-                               [["fma"] :fff-f]
-                               [["ilogb"] :f-int]
-                               [["lround" "lrint"] :f-long]
-                               [["llround" "llrint"] :f-llong]
-                               [["scalbn"] :fi-f]
-                               ;; h-c-run: <complex.h>'s (20020411-1's __builtin_conjf), C23 7.3
-                               [["conj" "cproj"] :z-z]
-                               [["creal" "cimag" "cabs" "carg"] :z-f]]
-                n names
-                [sfx ft] [["" t-double] ["f" t-float] ["l" ld]]]
-            [(str "__builtin_" n sfx)
-             (let [[ret ps] (case shape
-                              :f-f [ft [ft]] :ff-f [ft [ft ft]] :fff-f [ft [ft ft ft]] :f-int [t-int [ft]]
-                              :f-long [t-long [ft]] :f-llong [t-llong [ft]] :fi-f [ft [ft t-int]]
-                              :ffp-f [ft [ft ft (ptr t-int)]] :fpp-v [t-void [ft (ptr ft) (ptr ft)]]
-                              :zz-z [{:k :complex :of ft} [{:k :complex :of ft} {:k :complex :of ft}]]
-                              :z-z [{:k :complex :of ft} [{:k :complex :of ft}]] :z-f [ft [{:k :complex :of ft}]])]
-               {:k :fn :ret ret :params ps :variadic false :proto true})]))))
+(def ^:private generic-builtins
+  "The builtins whose parameters have no type of their own, or none that C can say: their results' types."
+  (into (into {} (for [op ["add" "sub" "mul"] p ["" "_p"]] [(str "__builtin_" op "_overflow" p) t-bool]))
+        (concat (for [n (str/split "constant_p classify_type isnan isinf isfinite signbit isinf_sign isnormal issignaling isgreater isless isgreaterequal islessequal islessgreater isunordered iseqsig" #" ")]
+                  [(str "__builtin_" n) t-int])
+                {"__builtin_choose_expr" nil "__builtin_va_start" t-void "__builtin_va_end" t-void "__builtin_va_copy" t-void "__builtin_c23_va_start" t-void
+                 ;; queue 522c: gcc's untyped calls (arbace.c.build's apply blocks)
+                 "__builtin_apply_args" (ptr t-void) "__builtin_apply" (ptr t-void) "__builtin_ia32_pause" t-void})))
 
-(def ^:private sign-builtin-fns
-  "Queue 854 (after-tag 151): gcc's sign builtins of the _FloatN and decimal types (builtins.def) cc's Builtin does not declare,
-  with their prototypes: an undeclared builtin's int result and unconverted arguments made __builtin_fabsf32 (-1.5f) an int
-  call of a function ci did not have."
-  (let [f (fn [ret ps] {:k :fn :ret ret :params ps :variadic false :proto true})
-        q {:k :float128}]
-    {"__builtin_copysignf128" (f q [q q])
-     "__builtin_signbitd32" (f t-int [{:k :dec32}]) "__builtin_signbitd64" (f t-int [{:k :dec64}])
-     "__builtin_signbitd128" (f t-int [{:k :dec128}])
-     "__builtin_fabsf32" (f {:k :float32} [{:k :float32}]) "__builtin_fabsf64" (f {:k :float64} [{:k :float64}])
-     "__builtin_fabsf32x" (f {:k :float32x} [{:k :float32x}])
-     ;; its fix round (F3): the wide and decimal fabs, the operand converted to the builtin's type (builtins.def's fabsf128,
-     ;; fabsf64x, fabsd32, fabsd64, fabsd128, fabsd64x)
-     "__builtin_fabsf128" (f q [q]) "__builtin_fabsf64x" (f {:k :float64x} [{:k :float64x}])
-     "__builtin_fabsd32" (f {:k :dec32} [{:k :dec32}]) "__builtin_fabsd64" (f {:k :dec64} [{:k :dec64}])
-     "__builtin_fabsd128" (f {:k :dec128} [{:k :dec128}]) "__builtin_fabsd64x" (f {:k :dec64x} [{:k :dec64x}])
-     ;; its small round (F4): _Exit's argument converted to int (builtins.def's BT_FN_VOID_INT); without the prototype a
-     ;; double went to the register no _Exit reads
-     "__builtin__Exit" (f t-void [t-int])
-     ;; queue 854's fix round (F2): a library builtin's prototype the parser's prelude lacks (builtins.def's stpncpy), musl's
-     ;; function called (arbace.c.build's builtin-aliases)
-     "__builtin_stpncpy" (f (ptr t-char) [(ptr t-char) (ptr (assoc t-char :q #{:const})) t-ulong])}))
+(def ^:private builtin-prototypes
+  "THE table of gcc's builtins whose parameters have types of their own, `RESULT (PARAMETERS): NAMES`, the names without their `__builtin_`: what a call's arguments are
+  converted to before anything looks at them, on every road (builtin-fn). F stands for double and, with the name's f and l, for float and long double (`gamma_r` with them is
+  gammaf_r); N for _FloatN and _FloatNx, by the names' f16 to f64x; D for a decimal type by d32, d64 and d128. As gcc's manual has them, \"Built-in Functions\", and each asked of
+  gcc 15.2 itself (what it calls the type of `__typeof__ (__builtin_X) *`); a FILE * is its void *. atoi, atol and strtol are no builtins of gcc's: ci takes them as the library's (build.ae's
+  builtin-aliases), by musl's headers. A name that isn't here and not of the generic ones above has a type
+  nobody knows here (note-untyped!). Those that the parser's prelude declares are here too, and judge-test holds the two together."
+  "int (int): abs acc_on_device clrsb eh_return_data_regno feclearexcept feraiseexcept fesetround fetestexcept ffs isalnum isalpha isascii isblank iscntrl isdigit isgraph islower isprint ispunct isspace isupper isxdigit putchar putchar_unlocked toascii tolower toupper
+   int (unsigned): clz ctz iswalnum iswalpha iswblank iswcntrl iswdigit iswgraph iswlower iswprint iswpunct iswspace iswupper iswxdigit parity popcount
+   void (void *): free init_dwarf_reg_size_table return set_thread_pointer setjmp_receiver stack_restore unwind_resume update_setjmp_buf
+   char * (char *, const char *, unsigned long): __stpcpy_chk __strcat_chk __strcpy_chk stpncpy strncat strncpy
+   int (const void *, const void *, unsigned long): bcmp memcmp memcmp_eq strcmp_eq strncmp_eq
+   int (void): LINE fegetround fork va_arg_pack va_arg_pack_len
+   void (void): __gcc_nested_func_ptr_deleted abort trap unreachable unwind_init
+   char * (const char *, int): index rindex strchr strrchr
+   int (const char *): atoi
+   long (const char *): atol
+   long (const char *, char **, int): strtol
+   int (const char *, const char *, ...): execl execle execlp sscanf
+   int (int, void *): fputc fputc_unlocked putc putc_unlocked
+   int (uintmax_t): clzimax ctzimax parityimax popcountimax
+   int (unsigned long): clzl ctzl parityl popcountl
+   int (unsigned long long): clzll ctzll parityll popcountll
+   void (void *, void *, void *): __gcc_nested_func_ptr_created init_descriptor init_heap_trampoline init_trampoline
+   void * (void): dwarf_cfa stack_address stack_save thread_pointer
+   void * (void *): adjust_descriptor adjust_trampoline extract_return_addr frob_return_addr
+   _Bool (int, int, int *): sadd_overflow smul_overflow ssub_overflow
+   _Bool (long, long, long *): saddl_overflow smull_overflow ssubl_overflow
+   _Bool (long long, long long, long long *): saddll_overflow smulll_overflow ssubll_overflow
+   _Bool (unsigned, unsigned, unsigned *): uadd_overflow umul_overflow usub_overflow
+   _Bool (unsigned long, unsigned long, unsigned long *): uaddl_overflow umull_overflow usubl_overflow
+   _Bool (unsigned long long, unsigned long long, unsigned long long *): uaddll_overflow umulll_overflow usubll_overflow
+   char * (char *, const char *): stpcpy strcat strcpy
+   char * (char *, const char *, unsigned long, unsigned long): __stpncpy_chk __strncat_chk __strncpy_chk
+   char * (const char *, const char *): dgettext strpbrk strstr
+   int (const char *, ...): printf printf_unlocked scanf
+   int (float): isinff isnanf signbitf
+   int (long double): isinfl isnanl signbitl
+   int (void *): fegetenv feholdexcept setjmp
+   int (void *, const char *, ...): fprintf fprintf_unlocked fscanf
+   unsigned (unsigned): bswap32 towlower towupper
+   void (int): _Exit _exit exit
+   void (void *, void *): __clear_cache nonlocal_goto setjmp_setup
+   void * (unsigned long, unsigned long): aligned_alloc alloca_with_align calloc
+   void * (void *, const void *, unsigned long): memcpy memmove mempcpy
+   void * (void *, const void *, unsigned long, unsigned long): __memcpy_chk __memmove_chk __mempcpy_chk
+   _Decimal64x (const char *): nand64x nansd64x
+   char * (const char *): gettext strdup
+   const char * (void): FILE FUNCTION
+   int (const char *): puts puts_unlocked
+   int (const char *, char * const*): execv execvp
+   int (const char *, const char *): strcasecmp strcmp
+   int (const char *, const char *, unsigned long): strncasecmp strncmp
+   int (const char *, va_list): vprintf vscanf
+   int (const char *, void *): fputs fputs_unlocked
+   int (const void *): fesetenv feupdateenv
+   int (intmax_t): clrsbimax ffsimax
+   int (long): clrsbl ffsl
+   int (long long): clrsbll ffsll
+   int (void *, const char *, va_list): vfprintf vfscanf
+   uint64_t (uint64_t, uint64_t, unsigned long): crc64_data64 rev_crc64_data64
+   uint64_t (uint64_t, unsigned, unsigned long): crc64_data32 rev_crc64_data32
+   uint64_t (uint64_t, unsigned char, unsigned long): crc64_data8 rev_crc64_data8
+   uint64_t (uint64_t, unsigned short, unsigned long): crc64_data16 rev_crc64_data16
+   unsigned (unsigned, unsigned, unsigned, unsigned *): addc subc
+   unsigned (unsigned, unsigned, unsigned long): crc32_data32 rev_crc32_data32
+   unsigned (unsigned, unsigned char, unsigned long): crc32_data8 rev_crc32_data8
+   unsigned (unsigned, unsigned short, unsigned long): crc32_data16 rev_crc32_data16
+   unsigned char (unsigned char, unsigned char, unsigned long): crc8_data8 rev_crc8_data8
+   unsigned long (const char *, const char *): strcspn strspn
+   unsigned long (const void *, int): dynamic_object_size object_size
+   unsigned long (const void *, unsigned long, unsigned long, void *): fwrite fwrite_unlocked
+   unsigned long (unsigned long, unsigned long, unsigned long, unsigned long *): addcl subcl
+   unsigned long long (unsigned long long, unsigned long long, unsigned long long, unsigned long long *): addcll subcll
+   unsigned short (unsigned short, unsigned char, unsigned long): crc16_data8 rev_crc16_data8
+   unsigned short (unsigned short, unsigned short, unsigned long): crc16_data16 rev_crc16_data16
+   void * (unsigned): frame_address return_address
+   void * (unsigned long): alloca malloc
+   _Decimal64x (_Decimal64x): fabsd64x
+   _Decimal64x (void): infd64x
+   __bf16 (__bf16, __bf16): nextafterf16b
+   __bf16 (const char *): nansf16b
+   char * (const char *, const char *, int): dcgettext
+   char * (const char *, unsigned long): strndup
+   double (double, long double): nexttoward
+   float (float, long double): nexttowardf
+   int (char *, const char *, ...): sprintf
+   int (char *, const char *, va_list): vsprintf
+   int (char *, int, unsigned long, const char *, ...): __sprintf_chk
+   int (char *, int, unsigned long, const char *, va_list): __vsprintf_chk
+   int (char *, unsigned long, const char *, ...): snprintf
+   int (char *, unsigned long, const char *, va_list): vsnprintf
+   int (char *, unsigned long, int, unsigned long, const char *, ...): __snprintf_chk
+   int (char *, unsigned long, int, unsigned long, const char *, va_list): __vsnprintf_chk
+   int (const char *, char * const*, char * const*): execve
+   int (const char *, const char *, va_list): vsscanf
+   int (const void *, int): fesetexceptflag
+   int (int, const char *, ...): __printf_chk
+   int (int, const char *, va_list): __vprintf_chk
+   int (int, int, int, int, int, ...): fpclassify
+   int (void *, int): fegetexceptflag
+   int (void *, int, const char *, ...): __fprintf_chk
+   int (void *, int, const char *, va_list): __vfprintf_chk
+   int (void **, unsigned long, unsigned long): posix_memalign
+   intmax_t (intmax_t): imaxabs
+   long (char *, unsigned long, const char *, ...): strfmon
+   long (int): eh_filter
+   long (long): labs
+   long (long, long): expect
+   long (long, long, double): expect_with_probability
+   long double (long double, long double): nexttowardl
+   long long (long long): llabs
+   uint64_t (uint64_t): bswap64
+   uintmax_t (intmax_t): uimaxabs
+   unsigned (int): uabs
+   unsigned (unsigned, ...): speculation_safe_value_4
+   unsigned (void): dwarf_sp_column
+   unsigned __int128 (unsigned __int128): bswap128
+   unsigned __int128 (unsigned __int128, ...): speculation_safe_value_16
+   unsigned char (unsigned char, ...): speculation_safe_value_1
+   unsigned long (char *, unsigned long, const char *, const void *): strftime
+   unsigned long (const char *): strlen
+   unsigned long (const char *, unsigned long): strnlen
+   unsigned long (long): ulabs
+   unsigned long (unsigned long, ...): speculation_safe_value_8
+   unsigned long (void *): extend_pointer
+   unsigned long long (long long): ullabs
+   unsigned short (unsigned short): bswap16
+   unsigned short (unsigned short, ...): speculation_safe_value_2
+   void (const void *, ...): prefetch
+   void (const void *, void *, unsigned long): bcopy
+   void (int, int): eh_copy_values
+   void (long, void *): eh_return
+   void (void *, int): longjmp
+   void (void *, unsigned long): bzero
+   void * (const void *, int, unsigned long): memchr
+   void * (const void *, unsigned long, ...): assume_aligned
+   void * (int): eh_pointer
+   void * (unsigned long, unsigned long, unsigned long): alloca_with_align_and_max
+   void * (void *, ...): speculation_safe_value_ptr
+   void * (void *, int, unsigned long): memset
+   void * (void *, int, unsigned long, unsigned long): __memset_chk
+   void * (void *, unsigned long): realloc
+   F (F): acos acosh asin asinh atan atanh cbrt ceil cos cosh erf erfc exp exp10 exp2 expm1 fabs floor gamma j0 j1 lgamma log log10 log1p log2 logb nearbyint pow10 rint round roundeven significand sin sinh sqrt tan tanh tgamma trunc y0 y1
+   N (N): acos acosh asin asinh atan atanh cbrt ceil cos cosh erfc erf exp2 exp expm1 fabs floor lgamma log10 log1p log2 logb log nearbyint rint roundeven round sin sinh sqrt tan tanh tgamma trunc
+   _Complex F (_Complex F): cacos cacosh casin casinh catan catanh ccos ccosh cexp clog clog10 conj cproj csin csinh csqrt ctan ctanh
+   _Complex N (_Complex N): cacos cacosh casin casinh catan catanh ccos ccosh cexp clog cproj csin csinh csqrt ctan ctanh
+   F (F, F): atan2 copysign drem fdim fmax fmin fmod hypot nextafter pow remainder scalb
+   N (N, N): atan2 copysign fdim fmax fmin fmod hypot nextafter pow remainder
+   int (F): finite iceil ifloor ilogb irint iround
+   F (_Complex F): cabs carg cimag creal
+   int (D): finite isinf isnan signbit
+   long (F): lceil lfloor lrint lround
+   long long (F): llceil llfloor llrint llround
+   F (F, int): ldexp powi scalbn
+   F (F, int *): frexp gamma_r lgamma_r
+   D (const char *): nan nans
+   F (const char *): nan nans
+   F (int, F): jn yn
+   F (void): huge_val inf
+   N (N, int): ldexp scalbn
+   N (_Complex N): cabs carg
+   N (const char *): nan nans
+   N (void): huge_val inf
+   long (N): lrint lround
+   long long (N): llrint llround
+   D (D): fabs
+   D (void): inf
+   F (F, F, F): fma
+   F (F, F, int *): remquo
+   F (F, F *): modf
+   F (F, long): scalbln
+   N (N, N, N): fma
+   N (N, N, int *): remquo
+   N (N, N *): modf
+   N (N, int *): frexp
+   N (N, long): scalbln
+   _Complex F (F): cexpi
+   _Complex F (_Complex F, _Complex F): cpow
+   _Complex N (_Complex N, _Complex N): cpow
+   int (N): ilogb
+   void (F, F *, F *): sincos")
 
-(def ^:private lib-builtin-fns
-  "Queue 870 (after-tag 202): the prototypes of the library builtins arbace.c.build's builtin-aliases calls that neither the
-  parser's prelude nor the maps above declare, so that the result has its type and the arguments are converted (an undeclared
-  builtin's int result made __builtin_strnlen (b, 9) - 7 > 0 false for a shorter string and *__builtin_index (b, 'c') an error; a
-  double argument went to a register no _exit reads). gcc 15.2's builtins.def and builtin-types.def; a FILE * is void * as in the
-  prelude's. atoi, atol, strtol, aligned_alloc's order and posix_memalign's are musl 1.2.6's headers'."
-  (let [f (fn [ret ps] {:k :fn :ret ret :params ps :variadic false :proto true})
-        v (fn [ret ps] (assoc (f ret ps) :variadic true))
-        s (ptr t-char) cs (ptr (assoc t-char :q #{:const}))
-        p (ptr t-void) cp (ptr (assoc t-void :q #{:const}))
-        n t-ulong i t-int l t-long]
-    (into {}
-          (for [[nm t] {"_exit" (f t-void [i])
-                        "fwrite" (f n [cp n n p]) "imaxabs" (f l [l])
-                        "index" (f s [cs i]) "rindex" (f s [cs i]) "mempcpy" (f p [p cp n]) "memmove" (f p [p cp n])
-                        "stpcpy" (f s [s cs]) "strdup" (f s [cs]) "strndup" (f s [cs n]) "strnlen" (f n [cs n])
-                        "strcasecmp" (f i [cs cs]) "strncasecmp" (f i [cs cs n])
-                        "bcmp" (f i [cp cp n]) "bcopy" (f t-void [cp p n]) "bzero" (f t-void [p n])
-                        "ffs" (f i [i]) "ffsl" (f i [l]) "ffsll" (f i [t-llong]) "toascii" (f i [i])
-                        "atoi" (f i [cs]) "atol" (f l [cs]) "strtol" (f l [cs (ptr s) i])
-                        "aligned_alloc" (f p [n n]) "posix_memalign" (f i [(ptr p) n n])
-                        "putchar_unlocked" (f i [i]) "fputs_unlocked" (f i [cs p])
-                        "printf_unlocked" (v i [cs]) "fprintf_unlocked" (v i [p cs])}]
-            [(str "__builtin_" nm) t]))))
+(def ^:private float-suffixes
+  {"F" [["" :double] ["f" :float] ["l" :ldouble]]
+   "N" [["f16" :float16] ["f32" :float32] ["f64" :float64] ["f128" :float128] ["f32x" :float32x] ["f64x" :float64x]]
+   "D" [["d32" :dec32] ["d64" :dec64] ["d128" :dec128]]})
+
+(defn- builtin-table
+  "builtin-prototypes as {NAME FUNCTION-TYPE}, where a long is wide? or has 32 bits. A va_list, a structure on some machines, is the parameter nil: an argument is left as it is."
+  [wide?]
+  (let [base (fn [^String w k]
+               (case w
+                 ("F" "N" "D") {:k k} ("_Complex F" "_Complex N") {:k :complex :of {:k k}}
+                 "void" t-void "_Bool" t-bool "char" t-char "unsigned char" {:k :uchar} "unsigned short" {:k :ushort} "int" t-int "unsigned" t-uint "long" t-long
+                 "unsigned long" t-ulong "long long" t-llong "unsigned long long" {:k :ullong} "unsigned __int128" {:k :uint128}
+                 "intmax_t" (if wide? t-long t-llong) ("uintmax_t" "uint64_t") (if wide? t-ulong {:k :ullong})
+                 "double" t-double "float" t-float "long double" {:k :ldouble} "_Decimal64x" {:k :dec64x} "__bf16" {:k :bf16}))
+        type-of (fn [^String s k]
+                  (let [[_ c w stars] (re-matches #"(const )?([A-Za-z_0-9 ]+?) ?((?:\*(?: const)?)*)" s) t (base w k) t (if c (assoc t :q #{:const}) t)]
+                    (reduce (fn [t _] (ptr t)) t (re-seq #"\*" stars))))
+        fn-of (fn [r ps k]
+                {:k :fn :ret (type-of r k) :params (vec (for [p ps :when (not (#{"..." "void"} p))] (when (not= p "va_list") (type-of p k)))) :variadic (= "..." (peek ps)) :proto true})]
+    (into {} (for [line (str/split-lines builtin-prototypes)
+                   :let [[_ r ps names] (re-matches #"\s*(.*?) \((.*)\): (.*)" line) ps (str/split ps #", ") f (re-find #"\b[FND]\b" (str r " " (str/join " " ps)))]
+                   n (str/split names #" ") [sfx k] (get float-suffixes f [["" nil]])]
+               [(str "__builtin_" (if (str/ends-with? n "_r") (str (subs n 0 (- (count n) 2)) sfx "_r") (str n sfx))) (fn-of r ps k)]))))
+
+(def ^:private builtin-tables {true (delay (builtin-table true)) false (delay (builtin-table false))})
+
+(defn builtin-fn
+  "The function type of gcc's builtin NAME (`__builtin_clzll`), its parameters' types and its result's, where they are its own (builtin-prototypes), or nil: a generic one or none.
+  What each road asks before it hands an argument over. CI_ARGS_MUTANT=as-given: its parameters aren't known, so an argument goes over as it is."
+  [^String name]
+  (when-let [t (when (and name (str/starts-with? name "__builtin_")) (get @(builtin-tables (= 8 (long-size))) name))]
+    (if (= "as-given" (System/getenv "CI_ARGS_MUTANT")) (assoc t :params [] :proto false) t)))
 
 (defn- nan-tag?
   "Item 359's round A (decision 86, gcc 15.2's answers data/885q p01 to p04): whether real.cc's real_nan reads the string s, the
@@ -4408,8 +4560,7 @@
                     ;; (another machine's builtin is no builtin here: arbace.c.target)
                     (not (some->> (tgt/target :no-builtins) (str/starts-with? fname))))
                (do (feat! :cc-undeclared-builtin)
-                   (let [ret (get builtin-types fname (get floatn-builtin-types fname ::none)) none? (= ret ::none)
-                         known-fn (or (math-builtin-fns fname) (sign-builtin-fns fname) (lib-builtin-fns fname))]
+                   (let [ret (get generic-builtins fname ::none) none? (= ret ::none) known-fn (builtin-fn fname)]
                      ;; :untyped, a builtin whose type is not known here (int's, for the builder): no operand check judges its result
                      (marked (res (or known-fn {:k :fn :ret (if none? t-int ret) :params [] :proto false}) :builtin fname) :untyped (and none? (nil? known-fn)))))
                :else (do (when (c99?) (err! (str "implicit declaration of function '" fname "'")))
@@ -4418,22 +4569,24 @@
         rf (if (and fname (nil? known)) (emit! rf) rf)
         _ (record! f rf)
         ft (callee-fn (:t rf))
+        judged? (or (not (:builtin rf)) (some? (builtin-fn (:builtin rf)))) ; (a builtin by the table's prototype, as a function by its own)
         ras (cond (= fname "__builtin_has_attribute") [(ex (first args))]
                   ;; item 378 (decision 86, gcc 15.2's answer data/885v v58, 68): an operand whose value hides a side effect
                   ;; (:eff, `__imag__ (vd + 1.0i)`) is no constant (fold_builtin_constant_p: TREE_SIDE_EFFECTS)
                   ;; item 359's round A, family 7 (data/885z f6g): `x == NaN` with no side effect is fold's constant (:nanv)
-                  (= fname "__builtin_constant_p") (mapv #(let [x (ex %)]
+                  (= fname "__builtin_constant_p") (mapv #(let [x (binding [*type-asked* true] (ex %))]
                                                             (cond (:eff x) (dissoc x :v :cv)
                                                                   (some? (:nanv x)) (assoc x :v (:nanv x))
                                                                   :else x))
                                                          args)
+                  (= fname "__builtin_classify_type") (binding [*type-asked* true] (mapv ex args))
                   :else (mapv ex args))]
     (when (and (nil? ft) (not= :invalid (:k (unq (:t rf)))))
       (err! "called object is not a function or function pointer"))
-    (when (and ft (:proto ft) (not (:variadic ft)) (not (:builtin rf))
+    (when (and ft (:proto ft) (not (:variadic ft)) judged?
                (> (count ras) (count (:params ft))))
       (err! "too many arguments to function"))
-    (when (and ft (:proto ft) (not (:builtin rf)) (< (count ras) (count (:params ft))))
+    (when (and ft (:proto ft) judged? (< (count ras) (count (:params ft))))
       (err! "too few arguments to function"))
     ;; an argument no parameter takes: its value all the same (6.5.3.3p2)
     (when (and ft (not (:builtin rf)) (not (:untyped rf)))
@@ -4442,10 +4595,10 @@
         (undefined-value! ra))
       ;; (and one of an incomplete structure where the parameter is: `g (xo)`)
       (when (:proto ft) (doseq [[ra pt] (map vector ras (:params ft)) :when (record-type? (unq pt))] (undefined-value! ra))))
-    (when (and ft (:proto ft) (not (:builtin rf)))
-      (doseq [[i pt] (map-indexed vector (:params ft))]
+    (when (and ft (:proto ft) judged?)
+      (doseq [[i pt] (map-indexed vector (:params ft)) :when pt]
         (when-let [ra (nth ras i nil)] (ptr-conv! pt ra (str "passing argument " (inc i))))))
-    (when (and ft (:proto ft)) (doseq [[a pt] (map vector args (:params ft))] (narrow-to! a pt nil true)))
+    (when (and ft (:proto ft)) (doseq [[a pt] (map vector args (:params ft)) :when pt] (narrow-to! a pt nil true)))
     ;; c-tails: a builtin's result marked (:builtin-call): the checker types the builtins it does not know as int, whose conversions to
     ;; a pointer gcc (which knows them) does not diagnose (torture-execute's builtins/mempcpy-chk.c, __builtin___mempcpy_chk)
     (let [b (or (:builtin rf) (when (and known fname (str/starts-with? fname "__builtin_")) fname))
@@ -4470,7 +4623,7 @@
                   ;; double's is the clause above's, its payload kept (data/885z x3), nanf's and nanl's 0 here (no answer)
                   (do (feat! :cc-builtin-fold)
                       (res (case b "__builtin_nan" t-double "__builtin_nanf" t-float {:k :ldouble}) :v Double/NaN)))
-                (when b (call-builtin b ras ft args)) (marked (res (if ft (:ret ft) t-int)) :untyped (:untyped rf)))]
+                (when b (call-builtin b ras ft args)) (do (when (:untyped rf) (note-untyped! fname)) (marked (res (if ft (:ret ft) t-int)) :untyped (:untyped rf))))]
       (if (and b (map? r)) (assoc r :builtin-call true) r))))
 
 (defn- atomic-res
@@ -4531,9 +4684,6 @@
   ;; (__builtin_choose_expr judges its condition alone: the operand it does not choose may be of type void or incomplete)
   (space-args! b ras ft)
   (doseq [r (if (= b "__builtin_choose_expr") (take 1 ras) ras)] (when (= :void (:k (unq (:t r)))) (err! "invalid use of void expression")) (undefined-value! r))
-  (when (and (re-matches #"__builtin_((clz|ctz|ffs|popcount|parity|clrsb)(l|ll|imax)?|bswap(16|32|64|128)|abs|labs|llabs|imaxabs|expect)" b)
-             (not (:proto ft)) (seq ras) (not= :void (:k (unq (:t (first ras))))))
-    (ptr-conv! t-int (first ras) "passing argument 1"))
   (let [ts (mapv #(decay (unq (:t %))) ras) n (count ras)
         judged? (not-any? #(or (:untyped %) (#{:invalid nil} (:k (unq (:t %))))) ras)
         real? (fn [t] (and (float-type? t) (not (complex-type? t))))
@@ -4610,6 +4760,15 @@
 
 (declare known-const?)
 
+(defn- given
+  "The constant that the builtin b is given as its first argument, brought to its parameter's type (builtin-fn: `__builtin_clzll (2.9)` counts the zeros of 2), or nil.
+  CI_ARGS_MUTANT=const: as it was written."
+  [b ft ras]
+  (let [r0 (first ras) v (:v r0) pt (first (:params (or (builtin-fn b) ft)))]
+    (cond (or (nil? v) (nil? pt) (= "const" (System/getenv "CI_ARGS_MUTANT"))) v
+          (and (integer? v) (int-type? (unq (:t r0)))) (wrap v pt)
+          :else (first (conv-res r0 pt)))))
+
 (defn- call-builtin [^String b ras ft & [args]]
   (builtin-args! b ras ft)
   (when (#{"__builtin_constant_p" "__builtin_choose_expr" "__builtin_expect" "__builtin_inf" "__builtin_huge_val" "__builtin_inff"
@@ -4624,7 +4783,7 @@
                                               (or (some? (:v (first ras))) (full-cv (first ras)) (string-address? (first args) (:t (first ras)))
                                                  (and *optimized* (seq args) (not (:eff (first ras))) (known-const? (first args))))) 1 0))
     "__builtin_choose_expr" (let [c (:v (first ras))] (if (and (number? c) (not (zero? c))) (second ras) (nth ras 2 (res t-int))))
-    "__builtin_expect" (res t-long :v (:v (first ras)))
+    "__builtin_expect" (res t-long :v (given b ft ras))
     ("__builtin_roundeven" "__builtin_roundevenf" "__builtin_roundevenl") (roundeven-call b ras)
     ;; CS174 (b): a signaling NaN of the call's type (its kind in :snan: a conversion to another type is not exact), and a
     ;; complex number made of two real parts (kept in :parts)
@@ -4662,7 +4821,7 @@
     ("__builtin_inff16" "__builtin_huge_valf16" "__builtin_inff32" "__builtin_huge_valf32" "__builtin_inff64" "__builtin_huge_valf64"
      "__builtin_inff128" "__builtin_huge_valf128" "__builtin_inff32x" "__builtin_huge_valf32x" "__builtin_inff64x" "__builtin_huge_valf64x"
      "__builtin_infd32" "__builtin_infd64" "__builtin_infd128" "__builtin_infd64x")
-    (res (floatn-builtin-types b) :v Double/POSITIVE_INFINITY)
+    (res (:ret (builtin-fn b)) :v Double/POSITIVE_INFINITY)
     ;; queue 126: gcc's type-generic bit builtins and C23's <stdbit.h> builtins (int, unsigned int, bool or the
     ;; operand's type), folded when the operand is constant; the operand at its own type, a bit-field's width its own
     ("__builtin_popcountg" "__builtin_parityg" "__builtin_clzg" "__builtin_ctzg" "__builtin_ffsg" "__builtin_clrsbg"
@@ -4684,15 +4843,20 @@
                        (or r1 (not (#{"stdc_rotate_left" "stdc_rotate_right"} short))))
               (bit-fold short (:v r0) bits (when (#{"clzg" "ctzg"} short) (:v r1)) (:v r1)))]
       (if (and rt bits) (res rt :v (when (some? v) (wrap v rt))) (res t-int)))
+    ;; (no prelude declares it: its type is said here, or `sizeof (__builtin_bswap128 (x))` were an int's)
+    "__builtin_bswap128"
+    (when (and (= 8 (long-size)) (= 1 (count ras)))
+      (let [r0 (first ras) v (given b ft ras) x (when (and (integer? v) (not (:eff r0))) (.and (biginteger v) (.subtract (.shiftLeft BigInteger/ONE 128) BigInteger/ONE)))]
+        (res {:k :uint128} :v (when x (reduce (fn [^BigInteger a i] (.or (.shiftLeft a 8) (.and (.shiftRight ^BigInteger x (int (* 8 (long i)))) (biginteger 255)))) BigInteger/ZERO (range 16))))))
     ;; the bit builtins that are not generic, and abs, of a constant (c-constraints-1224: the kernel's ilog2 of a constant had no value,
     ;; `__builtin_constant_p (n) ? 63 - __builtin_clzll (n) : f (n)`); the operand converted to the parameter's type; clz and ctz of 0
     ;; have none, nor has abs of the least value
     ("__builtin_clz" "__builtin_clzl" "__builtin_clzll" "__builtin_clzimax" "__builtin_ctz" "__builtin_ctzl" "__builtin_ctzll" "__builtin_ctzimax"
      "__builtin_ffs" "__builtin_ffsl" "__builtin_ffsll" "__builtin_ffsimax" "__builtin_popcount" "__builtin_popcountl" "__builtin_popcountll"
      "__builtin_popcountimax" "__builtin_parity" "__builtin_parityl" "__builtin_parityll" "__builtin_parityimax" "__builtin_clrsb"
-     "__builtin_clrsbl" "__builtin_clrsbll" "__builtin_clrsbimax" "__builtin_bswap16" "__builtin_bswap32" "__builtin_bswap64" "__builtin_bswap128"
+     "__builtin_clrsbl" "__builtin_clrsbll" "__builtin_clrsbimax" "__builtin_bswap16" "__builtin_bswap32" "__builtin_bswap64"
      "__builtin_abs" "__builtin_labs" "__builtin_llabs" "__builtin_imaxabs")
-    (let [r0 (first ras) v (:v r0)]
+    (let [r0 (first ras) v (given b ft ras)]
       (when (and (integer? v) (= 1 (count ras)) (not (:eff r0)))
         (let [[_ op n] (re-matches #"__builtin_(clz|ctz|ffs|popcount|parity|clrsb|bswap|l?l?abs|imaxabs)(.*)" b)
               bits (case n "" (if (= op "labs") (first (int-bits t-long)) (if (#{"llabs" "imaxabs"} op) 64 32)) "l" (first (int-bits t-long))
@@ -5469,7 +5633,7 @@
   (letfn [(auto? [x] (and (seq? x) (= 'compound-lit (first x)) (not (:static (meta x))) (not (:constexpr (meta x)))))
           (arr? [x] (let [tf (second x)]
                       (or (and (seq? tf) (= 'array (first tf)))
-                          (and (symbol? tf) (= :array (:k (unq (try (parse-type tf) (catch Exception _ nil)))))))))
+                          (and (symbol? tf) (= :array (:k (unq (refused-or auto-complit [:c/iw] nil (parse-type tf)))))))))
           (root [x] (cond (auto? x) x
                           (and (seq? x) (symbol? (first x)) (str/starts-with? (name (first x)) ".-")) (root (second x))
                           (and (seq? x) (= 'aget (first x))) (root (second x))
@@ -5513,15 +5677,16 @@
             nx (atom false)
             g (atom false)
             rs (cx :results)]
-        (try
+        ;; (what the walk can't follow alone: a fault here is an error of gcc's unsaid)
+        (refused-or flex-init [:c/iw] nil
+         (do
           (init-walk (unq t) init {:vtype (fn [x] (when rs (:t (.get ^IdentityHashMap rs x)))) :chosen chosen-of
                                    :ival (fn [x] (let [v (:v (exi x))] (when (integer? v) v)))
                                    :flex n
                                    :flex-nested nx
                                    :flex-given g
                                    :refuse (fn [& msg] (throw (ex-info (apply str msg) {:c/iw true})))})
-          {:bytes (long @n) :nested @nx :given @g}
-          (catch Exception _ nil))))))
+          {:bytes (long @n) :nested @nx :given @g}))))))
 
 (defn- check-init
   "An initializer's expressions checked, each one's result put in *init-results*; list-conv! converts them to what they initialize."
@@ -7374,9 +7539,20 @@
         ;; around this one, a let its block's reader made, so one of the name still undefined is this one's
         nfn (when (and fn? (not param) (or (:c/nested m) (and (:auto m) (not (file-scope?)))))
               (or (:nfn prev)
-                  (when-let [k (let [p (lookup n)] (when (:auto (:m p)) (:nfn p)))]
-                    (when-not (:def (get (:fns (some-> (cx :fn-attrs) deref)) k)) k))
+                  ;; (of the same C block alone: one in a block around it is another function, as gcc has it)
+                  (when-let [k (let [p (block-entry n)] (when (:auto (:m p)) (:nfn p)))]
+                    (when-not (true? (.get ^IdentityHashMap (cx :nested-defs) k)) k))
                   (Object.)))
+        ;; (:nested-defs: a nested function's key, and the line of its first declaration, or true once it is defined)
+        _ (when (and nfn (not (:c/nested m)) (nil? (.get ^IdentityHashMap (cx :nested-defs) nfn))) (.put ^IdentityHashMap (cx :nested-defs) nfn (or (:line m) *line*)))
+        ;; a nested function's definition is its `auto` declaration's where their types agree; else gcc has two errors, this one and nested-undefined!'s
+        _ (when (and nfn (:c/nested m))
+            (let [p (block-entry n) other? (and p (identical? nfn (:nfn p)) (not= :invalid (:k t)) (not (compatible? (:t p) t)))]
+              (if other?
+                (do (err! (str "conflicting types for '" n "'"))
+                    ;; (in one scope with it the definition stands in the declaration's place from here on)
+                    (when prev (nested-undefined! p n)))
+                (.put ^IdentityHashMap (cx :nested-defs) nfn true))))
         e {:kind kind :t t :linkage lk :v (when (and (:constexpr m) (some? init)) (:v init)) :m m :feats (cx :feats) :sym-attr sym-attr
            :id (Object.) :file-scope (file-scope?) :name n :dalign (when (pos? dal) dal) :oalign oal :nfn nfn}
         ;; no entry where it has none: a nil one is in every raised unit's text (cstruct-sample)
@@ -8125,7 +8301,7 @@
       (and (not= :array (:k u)) (incomplete-type? u))
       (cond has-init (no! (str "variable '" n "' has initializer but incomplete type"))
             (:extern m) t
-            (and (file-scope?) (not (:thread_local m)))
+            (and (file-scope?) (not (and (:thread_local m) (c23?))))
             (do (some-> ^ArrayList (cx :tentative) (.add [*line* n u *unit* *unit-line?* *system-unit* *unit-info*])) t)
             :else (no! (str "storage size of '" n "' isn't known")))
       (and unsized? (not has-init) (not (:extern m)) (not (file-scope?))) (no! (str "array size missing in '" n "'"))
@@ -8204,9 +8380,9 @@
             ;; an array and a string literal that is no initializer of it (in braces: index-bounds!)
             _ (when (and has-init (= :array (:k (unq t))) (string-form? init)) (string-fits! t init))
             ;; CS152: an initializer defines the object, and so does a file-scope thread-local one without `extern` (C23 6.9.3: a
-            ;; thread-local declaration is no tentative definition); a second definition in the scope is a redefinition, a
-            ;; thread-local array of unknown size has no storage
-            defines (and (not= :fn (:k (unq t))) (or has-init (and (file-scope?) (:thread_local m) (not (:extern m)))))
+            ;; thread-local declaration is no tentative definition; before C23 gcc 15.2 takes it for one, as any object's); a
+            ;; second definition in the scope is a redefinition, a thread-local array of unknown size has no storage
+            defines (and (not= :fn (:k (unq t))) (or has-init (and (c23?) (file-scope?) (:thread_local m) (not (:extern m)))))
             ^HashSet defd (let [^IdentityHashMap d (cx :defs) ord (:ord (top-scope))]
                             (or (.get d ord) (let [s (HashSet.)] (.put d ord s) s)))
             ;; item 370 (decision 86, gcc 15.2's answer data/885t k29): in the same C block, a `let` after a statement too
@@ -8223,13 +8399,14 @@
             ;; then `extern int a; static int a;` in a function, line 2), and after a block's extern the file does not define
             ;; before it (no file-scope declaration, k63, line 1; a file-scope `extern int a;`, k65, line 2), which stays
             ;; DECL_EXTERNAL: diagnose_mismatched_decls's "declaration of 'a' with no linkage follows extern declaration"
-            _ (when-not (or (file-scope?) (:extern m) (:thread_local m) (= :fn (:k (unq t))))
+            ;; (a thread-local one too, whose second declaration C23 has gcc call a redefinition)
+            _ (when-not (or (file-scope?) (:extern m) (= :fn (:k (unq t))))
                 (let [be (block-entry n)]
-                  (when (and be (= :obj (:kind be)) (not (:param be)) (not (:thread_local (:m be)))
+                  (when (and be (= :obj (:kind be)) (not (:param be)) (= (boolean (:thread_local m)) (boolean (:thread_local (:m be))))
                              (not redef?) (compatible? (:t be) t))
                     (err! (if (and (:extern (:m be)) (not (some-> ^HashSet (cx :obj-defined) (.contains n))))
                             (str "declaration of '" n "' with no linkage follows extern declaration")
-                            (str "redeclaration of '" n "' with no linkage"))))))
+                            (str (if (and (:thread_local m) (c23?)) "redefinition of '" "redeclaration of '") n (if (and (:thread_local m) (c23?)) "'" "' with no linkage")))))))
             _ (when (and (not has-init) defines (:thread_local m) (= :array (:k (unq t))) (nil? (:n (unq t))) (not (:vla (unq t))))
                 (err! (if (:static m) (str "array size missing in '" n "'") (str "storage size of '" n "' isn't known"))))
             t (object-check! n t m has-init init)
@@ -8389,8 +8566,8 @@
     (doseq [o (:inputs kv)
             :let [[c x] (if (vector? (first o)) (rest o) o)]
             :when (and (string? c) (some? x) (re-matches #"[a-zA-Z]*[in][a-zA-Z]*" c))]
-      (try (binding [*cx* (assoc *cx* :annotating (atom false) :errors (ArrayList.))] (ex x))
-           (catch Exception _ nil)))
+      (refused-or asm-operand [:c/iw] nil
+        (binding [*cx* (assoc *cx* :annotating (atom false) :errors (ArrayList.))] (ex x))))
     (doseq [o (concat (:outputs kv) (:inputs kv))
             :let [[c x] (if (vector? (first o)) (rest o) o)]
             :when (and (string? c) (symbol? x) (re-matches #"[=+&%]*[a-zA-Z]*r[a-zA-Z]*" c))
@@ -8794,8 +8971,11 @@
                 (push-scope! (and (identical? *block-item* s) (not (:c/sel-decl (meta s)))))
                 (try (let [v (volatile! false)]
                        (binding [*decl-vm* v] (let-bindings bv))
-                       (binding [*vm-scope* (if @v (conj *vm-scope* (Object.)) *vm-scope*)]
-                         (check-block-items body)))
+                       ;; (its last statement's type is the block's, a statement expression's value)
+                       (let [t (binding [*vm-scope* (if @v (conj *vm-scope* (Object.)) *vm-scope*)]
+                                 (check-block-items body))]
+                         (nested-undefined!)
+                         t))
                      (finally (pop-scope!))))
           when (with-head-scope (scalar-wanted! (ex (first args))) (with-scope (check-block-items (rest args))) nil)
           if (let [[c a b] args] (with-head-scope (scalar-wanted! (ex c)) (with-scope (check-stmt a)) (with-scope (check-stmt b)) nil))
@@ -9024,10 +9204,10 @@
 
 (defn- new-cx [std opts]
   {:std std :scopes (ArrayList.) :errors (ArrayList.) :annot nil :annotating (atom false)
-   :done-units (HashSet.) :defs (IdentityHashMap.) :inline-statics (ArrayList.) :fn-extdef (HashSet.) :ext-types (HashMap.) :obj-defined (HashSet.) :obj-set (HashSet.) :tentative (ArrayList.)
+   :done-units (HashSet.) :defs (IdentityHashMap.) :nested-defs (IdentityHashMap.) :inline-statics (ArrayList.) :fn-extdef (HashSet.) :ext-types (HashMap.) :obj-defined (HashSet.) :obj-set (HashSet.) :tentative (ArrayList.)
    :fn-attrs (when (:results opts) (atom {:i 0 :fns {}})) :used-fns (HashSet.) :fn-defined (HashSet.) :fn-hard (HashSet.) :fn-decl-at (HashMap.) :fn-alias-at (java.util.LinkedHashMap.) :asm-names (HashMap.) :units {} :pack-state (atom {}) :ldouble-size (:ldouble-size opts 16)
    :unsigned-char (if (nil? (:unsigned-char opts)) (tgt/target :char-unsigned) (:unsigned-char opts)) :unsigned-bitfields (:unsigned-bitfields opts) :ms-extensions (:ms-extensions opts) :no-fp (when (:no-fp opts) (IdentityHashMap.)) :no-fp-kind (:no-fp opts) :no-fp-at (IdentityHashMap.) :pedantic (:pedantic opts) :ext-lines (:ext-lines opts) :sys-dirs (:sys-dirs opts) :base (:base opts)
-   :unit-infos (HashMap.) :permissive (:permissive opts) :no-implicit-int (:no-implicit-int opts) :gnu89-inline (if (nil? (:gnu89-inline opts)) *gnu89-inline* (:gnu89-inline opts)) :no-c2y-compat (:no-c2y-compat opts) :no-c23-compat (:no-c23-compat opts) :exec-charset (:exec-charset opts)
+   :unit-infos (HashMap.) :permissive (:permissive opts) :auto-typed (:auto-typed opts) :no-implicit-int (:no-implicit-int opts) :gnu89-inline (if (nil? (:gnu89-inline opts)) *gnu89-inline* (:gnu89-inline opts)) :no-c2y-compat (:no-c2y-compat opts) :no-c23-compat (:no-c23-compat opts) :exec-charset (:exec-charset opts)
    :biggest-align (:biggest-align opts)})
 
 (defn- late-aligns!
@@ -9048,10 +9228,10 @@
   "Checks a read (arbace.repr.c/read-c's {:forms :units}) at the standard `std` (a keyword), the
   builtins' forms `builtins` declared first: {:errors [...] :items [[line [annotation...]] ...]} (the
   items when `annotate`)."
-  [rd std builtins & {:keys [annotate ldouble-size unsigned-char unsigned-bitfields ms-extensions no-fp results pedantic ext-lines sys-dirs base notes no-c2y-compat no-c23-compat exec-charset permissive no-implicit-int gnu89-inline compile biggest-align]}]
+  [rd std builtins & {:keys [annotate ldouble-size unsigned-char unsigned-bitfields ms-extensions no-fp results pedantic ext-lines sys-dirs base notes no-c2y-compat no-c23-compat exec-charset permissive auto-typed no-implicit-int gnu89-inline compile biggest-align]}]
   (let [rd (update rd :forms scope-labels) ; a block's own labels by name (ci's check-read did it: the same forms again)
         c (assoc (new-cx std {:ldouble-size (or ldouble-size 16) :unsigned-char unsigned-char :unsigned-bitfields unsigned-bitfields :ms-extensions ms-extensions :no-fp no-fp :pedantic pedantic :ext-lines ext-lines :sys-dirs sys-dirs :base base
-                                      :permissive permissive :no-implicit-int no-implicit-int :gnu89-inline gnu89-inline :no-c2y-compat no-c2y-compat :no-c23-compat no-c23-compat :exec-charset exec-charset :results results :biggest-align biggest-align})
+                                      :permissive permissive :auto-typed auto-typed :no-implicit-int no-implicit-int :gnu89-inline gnu89-inline :no-c2y-compat no-c2y-compat :no-c23-compat no-c23-compat :exec-charset exec-charset :results results :biggest-align biggest-align})
                  :units (into {} (for [[k u] (:units rd)] [(str k) u]))
                  :places (:places rd) :line-map (:line-map rd) :file-name (second (:file-form rd))
                  :results (when results (IdentityHashMap.)))
@@ -9061,7 +9241,7 @@
       (when *enums* (.clear *enums*))
       (push-scope!)
       (binding [*cx* (assoc *cx* :annotating (atom false))]
-        (doseq [f builtins] (try (check-top (va-list-builtin f)) (catch Exception _ nil))))
+        (doseq [f builtins] (refused-or builtins [] nil (check-top (va-list-builtin f)))))
       (push-scope!)
       (.clear ^ArrayList (cx :errors))
       (.clear ^HashMap (cx :fn-decl-at))

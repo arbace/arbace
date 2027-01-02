@@ -3,6 +3,7 @@
 extern void put(const char *text, long n);
 extern void threads(void *pointer);
 static _Thread_local int first = 41; _Thread_local char zero[100]; static _Thread_local _Alignas(64) long lined = 7; extern _Thread_local int other;
+static _Thread_local int later; static _Thread_local int later = 3; static _Thread_local int later; _Thread_local int twice; _Thread_local int twice;
 static char block[1024] __attribute__((aligned(64)));
 static void say(const char *what, long v) {
   char b[64]; int n = 0, k = 40; unsigned long u = v;
@@ -19,7 +20,7 @@ int run(long *sp) {
     for (long j = 0; j < file; j++) (tp - room)[j] = ((const char *) h[2])[j];
     *(void **) tp = tp; threads(tp); seen++;
     first++; zero[99] = 3; lined += first; other *= 2;
-    say("thread", first); say("zeros", zero[98] + zero[99]); say("lined", lined); say("apart", (long) &lined & 63); say("other", other); say("inside", (char *) &first >= tp - room && (char *) &zero[100] <= tp);
+    say("thread", first); say("zeros", zero[98] + zero[99]); say("lined", lined); say("apart", (long) &lined & 63); say("other", other); say("later", later += twice++); say("inside", (char *) &first >= tp - room && (char *) &zero[100] <= tp);
   }
   return seen == 1 ? 7 : 1;
 }

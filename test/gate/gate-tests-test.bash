@@ -140,7 +140,7 @@ F
     [ "$st" = 0 ] && grep -q "canary seen" <<< "$out" && ok "gate-reads-test through a symlinked checkout sees its canary" || bad "symlinked checkout: status $st: $out"
     out=$("$real" -f -o "$scratch/outer.strace" "$src/test/gate/gate-reads-test.bash" 2>&1); st=$?
     [ "$st" = 77 ] && grep -q "already traced" <<< "$out" && ok "gate-reads-test under a tracer: not run (77)" || bad "traced: status $st: $out"
-  else echo "skip: gate-reads-test real-strace cases (no strace, or this process is traced)"; fi
+  else echo "not judged: gate-tests-real-strace: no strace, or this process is traced"; fi
 fi
 
 # the step and the planner

@@ -1,0 +1,386 @@
+(ns arbace.asm.gld-loaded
+  "What an x86-64 file says to the loader that puts it together with others: a shared library, or a program that needs one (doc/core/KERNEL-LINK-SURVEY.md §13). arbace.asm.gld lays the file
+  out; this namespace says, before the layout, which names go to the loader and what tables that takes, and afterwards what stands in them. Written from the ELF gABI, the x86-64 psABI
+  (its chapters on dynamic linking and thread-local storage) and from the files the pinned ld 2.45.1 writes; binutils' source was not read.
+
+  A name is reached in one of three ways: it is HERE, a place of this file nobody can replace; OUT, looked up by the loader in every object (another's, or one of a library's own that a
+  program may replace); or ZERO, weak and nowhere. What stands here and moves with the file takes a row R_X86_64_RELATIVE for each address in the data; what is out takes a word of the
+  table of offsets (.got) the loader fills, an entry of the linkage table (.plt) for calls, or a row of its own in the data. A program at a fixed address that asks for a library's object by its
+  address gets a copy of it (R_X86_64_COPY); a library never does. All is bound at the start (-z now): lazy binding is refused by name."
+  (:require [arbace.asm.dyn :as dyn]
+            [arbace.asm.elf :as elf]))
+
+(set! *warn-on-reflection* true)
+
+(defn- refuse [cls what] (throw (ex-info (str what) {:gld/refused cls})))
+(defn- wrong [what] (throw (ex-info (str what) {:gld/error true})))
+(defn- u ^long [^bytes b ^long at ^long n] (loop [i (dec n) v 0] (if (neg? i) v (recur (dec i) (bit-or (bit-shift-left v 8) (bit-and (long (aget b (+ at i))) 0xff))))))
+(defn- on? [flags bit] (not (zero? (bit-and (long flags) (long bit)))))
+(defn- cstr ^String [^bytes b ^long at] (loop [e at] (if (zero? (aget b e)) (String. b (int at) (int (- e at)) "ISO-8859-1") (recur (inc e)))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; a library read as a link needs it
+
+(defn library? "Whether the bytes B are a shared object's (ET_DYN)." [^bytes b] (and (> (alength b) 64) (= 0x7f (aget b 0)) (= 2 (aget b 4)) (= 3 (u b 16 2))))
+
+(defn read-library
+  "What the shared object B of the path LABEL says to a link: {:soname, :gives {NAME symbol}, :asks [NAME...], :names every name in its table's order, :needs, :entered what ld's table takes in of it: a name
+  of a version three times, with the version too, and only that for an old one (asked of ld, by when the table grows)}. Of a name with several versions it gives the one that a file which asks for none gets."
+  [^String label ^bytes b]
+  (let [o (elf/read-object b) secs (:sections o) of (fn [t] (first (filter #(= t (long (:type %))) secs)))
+        table (or (of 11) (refuse :library (str label ": a shared object without a table of names"))) str-at (long (:offset (nth secs (:link table))))
+        dynamic (or (of 6) (refuse :library (str label ": a shared object without .dynamic")))
+        numbers (of 0x6fffffff) defined (of 0x6ffffffd)
+        ;; {NUMBER NAME} of the versions it defines; 1 is the file's own, no version
+        versions (when defined (loop [at (long (:offset defined)) m {}]
+                                 (let [k (u b (+ at 4) 2) nx (u b (+ at 16) 4) m (if (on? (u b (+ at 2) 2) 1) m (assoc m k (cstr b (+ str-at (u b (+ at (u b (+ at 12) 4)) 4)))))] (if (zero? nx) m (recur (+ at nx) m)))))
+        version-at (fn [i] (when numbers (u b (+ (long (:offset numbers)) (* 2 (long i))) 2)))
+        rows (for [i (range (quot (long (:size dynamic)) 16)) :let [at (+ (long (:offset dynamic)) (* 16 (long i)))]] [(u b at 8) (u b (+ at 8) 8)])
+        tag (fn [t] (for [[k v] (take-while #(not= 0 (first %)) rows) :when (= t k)] (cstr b (+ str-at (long v)))))
+        syms (vec (for [i (range 1 (quot (long (:size table)) 24)) :let [h (+ (long (:offset table)) (* 24 (long i))) info (u b (+ h 4) 1) x (u b (+ h 6) 2) s (when (< 0 x (count secs)) (nth secs x)) v (u b (+ h 8) 8)]]
+                    {:name (cstr b (+ str-at (u b h 4))) :version (when-let [n (version-at i)] (get versions (bit-and (long n) 0x7fff))) :old (boolean (some-> (version-at i) (on? 0x8000))) :bind (bit-shift-right info 4) :type (bit-and info 15) :vis (bit-and (u b (+ h 5) 1) 3) :shndx x :value v :size (u b (+ h 16) 8)
+                     :only-read (boolean (and s (not (on? (:flags s) elf/SHF_WRITE))))
+                     ;; the most its place is aligned to, of what its section is
+                     :align (if s (loop [a (max 1 (long (:align s)))] (if (zero? (rem (- v (long (:addr s))) a)) a (recur (quot a 2)))) 1)}))
+        syms (filterv #(not= elf/STB_LOCAL (:bind %)) syms)]
+    (doseq [s syms :when (and (not= 0 (:shndx s)) (= 10 (:type s)))] (refuse :symbol-type (str label ": " (:name s) ": the symbol type 10")))
+    {:label label :soname (or (first (tag 14)) (subs label (inc (.lastIndexOf label "/")))) :needs (vec (tag 1)) :names (mapv :name syms)
+     :entered (into [] (mapcat (fn [{nm :name v :version old :old}] (cond (nil? v) [nm] old [(str nm "@" v)] :else [(str nm "@@" v) nm (str nm "@" v)]))) syms)
+     :gives (into {} (for [s syms :when (and (not= 0 (:shndx s)) (not (:old s)) (contains? #{0 3} (:vis s)))] [(:name s) (assoc s :library label)])) :asks (into [] (comp (filter #(= 0 (:shndx %))) (map :name)) syms)
+     :strong (into #{} (comp (filter #(and (= 0 (:shndx %)) (not= elf/STB_WEAK (:bind %)))) (map :name)) syms)}))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; which way a name is reached
+
+(def ^:private data-types "The symbol types -Bsymbolic-functions leaves to be replaced: objects." #{elf/STT_OBJECT 5})
+
+(defn- closed-in?
+  "Whether a library's own name G, by its visibility or by what the command line asks, is bound to the library's definition. A thread-local goes by its name unless it is hidden or
+  internal, protected or not and whatever the command line says (asked of ld)."
+  [{:keys [symbolic symbolic-functions listed?]} g]
+  (let [vis (long (:vis g))]
+    (or (contains? #{1 2} vis)
+        (and (not= elf/STT_TLS (:type (:sym g)))
+             (or (not= 0 vis) symbolic
+                 (and (or symbolic-functions listed?) (not (or (and symbolic-functions (contains? data-types (:type (:sym g)))) (and listed? (listed? (:name g)))))))))))
+
+(defn way
+  "How the global G of the output is reached, a program's (PROGRAM) or a library's: :here, :out or :zero. A name nobody defines ends the link, but in a library that may
+  leave it to whoever loads it (:undefined)."
+  [{:keys [program own? undefined] :as how} g]
+  (let [nm (:name g) hidden (contains? #{1 2} (long (:vis g)))]
+    (cond (= :defined (:state g)) (if (or program (closed-in? how g)) :here :out)
+          (own? nm) :here
+          (:lib g) (if hidden (wrong (str nm ", hidden, which only a library defines")) :out)
+          (not (or (:weak g) (and undefined (not hidden)))) (wrong (str "undefined symbol: " nm))
+          hidden :zero
+          :else :out)))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the instructions around a word of the table
+
+(defn- load-word? "Whether the word at AT of the code D is the place in movq SYM@GOTPCREL(%rip), %r." [^bytes d ^long at]
+  (and (>= at 3) (contains? #{0x48 0x4c} (u d (- at 3) 1)) (= 0x8b (u d (- at 2) 1)) (= 5 (bit-and (u d (dec at) 1) 0xc7))))
+(defn- branch-word "Whether the word at AT of the code D is the place in call *SYM@GOTPCREL(%rip) or jmp: :call, :jump or nil." [^bytes d ^long at]
+  (when (and (>= at 2) (= 0xff (u d (- at 2) 1))) (case (u d (dec at) 1) 0x15 :call 0x25 :jump nil)))
+(defn- address-word? "Whether the word at AT of the code D is the place in leaq SYM(%rip), %r: an address, no call." [^bytes d ^long at]
+  (and (>= at 2) (= 0x8d (u d (- at 2) 1)) (= 5 (bit-and (u d (dec at) 1) 0xc7))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the plan
+
+(defn- fixed? [y] (= (long (:shndx y)) (long elf/SHN_ABS)))
+
+(defn- asked
+  "What the relocation R of the section S asks of the loader's tables, in an output that moves (PIC) or not, when its symbol is reached by WAY: [WHAT], nil for nothing at all (its value is
+  known when the layout is): :got, a word of the table with the address; :pair, two of them, for a thread-local of any object; :own-pair, for this file's own block; :apart, one with the
+  distance from the thread's pointer; :plt; :row, a row of its own; :same, a row that adds the file's own place; :drawn, a distance or address a program takes of what is out; :call and :jump,
+  a branch by the table made a plain one. AT says where, for a message."
+  [{:keys [pic program]} s r way y at]
+  (let [t (long (:type r)) here (= way :here) out (= way :out) d (:data s) o (long (:offset r)) nm (:name y) writable (on? (:flags s) elf/SHF_WRITE)
+        no (fn [cls why] (refuse cls (str at ": " (get elf/reloc-names t t) why)))]
+    (case t
+      1 (cond (and out (:entry y)) :drawn
+              (or out (:protected y) (and pic (:copied y))) (if writable :row (if program :drawn (no :text-relocation (str " of " nm " in a section nobody may write, of a library"))))
+              (or (= way :zero) (fixed? y) (not pic)) nil
+              writable :same
+              :else (no :text-relocation (str " of " nm " in a section nobody may write, of an output that moves")))
+      (2 24) (cond here (when (and pic (fixed? y)) (no :dynamic-relocation (str ", the distance to " nm ", a number, in an output that moves")))
+                   out (if program (if (and (= t 2) (on? (:flags s) elf/SHF_EXECINSTR)) (if (and (= elf/STT_FUNC (:type y)) (address-word? d o)) (no :function-address (str ", the address of " nm ", a library's function, taken by a distance: it would be another than the library's own")) :drawn) (no :dynamic-relocation (str ", the distance to " nm ", a library's, in the data")))
+                           (no :preemptible (str ", the distance to " nm ", which another object may define, in a library: compiled without -fPIC")))
+                   :else (when pic (no :dynamic-relocation (str ", the distance to " nm ", weak, which nobody defines, in an output that moves"))))
+      4 (when out :plt)
+      (10 11) (cond pic (no :dynamic-relocation (str " of " nm ", an address in 32 bits, in an output that moves")) out :drawn)
+      ;; (a word of the table by any instruction, one with an immediate behind the place too: cmpq $0, NAME@GOTPCREL(%rip) has the addend -5; one turned into another by -4 alone)
+      (9 41 42) (let [b (when (= t 41) (branch-word d o)) turned (fn [what] (when-not (= -4 (long (:addend r))) (no :relocation (str " with the addend " (:addend r)))) what)]
+                  (cond (or out (:copied y) (= nm "_DYNAMIC")) :got
+                        (and here b (not (fixed? y))) (turned b)
+                        (and (load-word? d o) (not (and (= way :zero) (= t 9)))) (if (or (= t 42) (and here pic (not (fixed? y)))) (turned :loaded) (no :relocation " of what stands here, in a program that stays"))
+                        :else (if (and pic here (not (fixed? y))) :got (no :relocation (str " of " nm " in another instruction than movq")))))
+      19 (if program (no :relocation (str " of " nm ", a thread-local by __tls_get_addr, in a program")) :pair)
+      20 (if program (no :relocation (str " of " nm ", a thread-local by __tls_get_addr, in a program")) :own-pair)
+      21 (when program (no :relocation (str " of " nm ", a thread-local by __tls_get_addr, in a program")))
+      22 (when (or out (not program)) :apart)
+      23 (cond (not program) (no :relocation (str " of " nm ", the distance from the thread's pointer, in a library")) out (no :relocation (str " of " nm ", a library's thread-local")))
+      18 (when (or out (not program)) (no :relocation (str " of " nm ", a distance from the thread's pointer in the data, for the loader"))) ; (ld 2.45.1 ends such a link by an assertion of its own)
+      (no :relocation " in an output for a loader"))))
+
+(defn draw
+  "What the program's references ask of libraries' names by their addresses: {:copies [NAME...], :entries #{NAME...}}: of an object a copy, of a function the entry of the linkage table
+  that every object then takes for its address. SECTIONS as plan has them."
+  [how files globals sections]
+  (let [copies (java.util.LinkedHashSet.) entries (java.util.HashSet.)]
+    (doseq [s sections r (:relocs s) :let [y (nth (:symbols (:o (nth files (:file s)))) (:sym r)) g (when-not (= elf/STB_LOCAL (:bind y)) (get globals (:name y)))]
+            :when (and g (:lib g) (= :undef (:state g)) (= :drawn (asked how s r :out (assoc y :type (:type (:lib g))) (str (:label (nth files (:file s))) ": " (:name s) "+0x" (Long/toHexString (long (:offset r)))))))]
+      (let [t (:type (:lib g))]
+        (cond (= elf/STT_OBJECT t) (.add copies (:name y))
+              (= elf/STT_FUNC t) (when-not (contains? #{2} (long (:type r))) (.add entries (:name y)))
+              :else (refuse :copy (str (:label (nth files (:file s))) ": the address of " (:name y) ", a library's symbol of the type " t)))))
+    {:copies (vec copies) :entries (set entries)}))
+
+(defn twin
+  "The strong name of an object's place in the library LIB when Y is a weak one, or nil. It goes to the loader with the weak one: the library itself asks for it, and must find the program's
+  copy." [lib y]
+  (when (and y (= elf/STB_WEAK (:bind y)) (not= elf/STT_FUNC (:type y)))
+    (first (keep (fn [nm] (let [z (get (:gives lib) nm)] (when (and z (= (:value y) (:value z)) (= (:shndx y) (:shndx z)) (not= elf/STB_WEAK (:bind z))) z))) (:names lib)))))
+
+(defn copies
+  "The places of the copies of the libraries' objects NAMES (in the table's order): [{:name :lib :at :only-read}], in two rooms, one for what the library never writes, with each room's
+  [SIZE ALIGNMENT]. The strong name of the same place in the library comes along, so that the library itself, which asks for that one, finds the copy too."
+  [libs names]
+  (let [of (fn [nm] (first (keep #(get (:gives %) nm) libs)))
+        by (fn [nm] (first (filter #(get (:gives %) nm) libs)))]
+    (reduce (fn [m nm]
+              (let [y (assoc (of nm) :name nm) k (if (:only-read y) :read :written) [size al] (get-in m [:rooms k] [0 1]) a (long (:align y)) at (* a (quot (+ (long size) (dec a)) a))
+                    _ (when (zero? (long (:size y))) (refuse :copy (str nm ", a library's object of no size, whose copy a program asks for")))
+                    z1 (twin (by nm) y)]
+                ;; (the row names the strong one: asked of ld)
+                (-> m (assoc-in [:rooms k] [(+ at (long (:size y))) (max (long al) a)])
+                    (update :copies into (map-indexed (fn [i z] {:name (:name z) :lib z :at at :room k :row (= i (if z1 1 0))}) (if z1 [y z1] [y]))))))
+            {:rooms {} :copies []} names)))
+
+(defn- word? "Whether a relocation of the type T puts an address or a distance in its place, by no table." [t] (contains? #{1 2 10 11 24} (long t)))
+
+(defn- noughts
+  "The weak names that no object and no library of a program defines and that are 0 in it for good, no loader being asked: those the code of a program at a fixed address takes the address of,
+  and those no word of a table and no call asks for (asked of ld). HOW, FILES, GLOBALS and SECTIONS as plan has them."
+  [{:keys [pic] :as how} files globals sections]
+  (let [open? (memoize (fn [nm] (let [g (get globals nm)] (and (= :undef (:state g)) (:weak g) (not (:lib g)) (= :out (way how g))))))
+        asks (reduce (fn [m [nm use]] (assoc! m nm (conj (get m nm #{}) use))) (transient {})
+                     (for [s sections r (:relocs s) :when (pos? (long (:type r))) :let [y (nth (:symbols (:o (nth files (:file s)))) (:sym r))] :when (and (not= elf/STB_LOCAL (:bind y)) (open? (:name y)))]
+                       [(:name y) (cond (not (word? (:type r))) :table (on? (:flags s) elf/SHF_EXECINSTR) :code :else :word)]))]
+    (into #{} (for [[nm uses] (persistent! asks) :when (if (uses :code) (not pic) (not (uses :table)))] nm))))
+
+(defn plan
+  "What the output says to its loader. HOW: :pic, :program, :own? (whether a name is the link's own or the script's), what binds a library's names (closed-in?). FILES and GLOBALS as the link
+  has them, SECTIONS the input sections that are kept and in memory, ORDER the names in the order of ld's table, LIBS the libraries (read-library), ENTRIES the functions whose address a
+  program takes (draw). {:actions {[SECTION OFFSET TYPE] [WHAT KEY]}, :got [[KIND KEY]...] the words of the table each kind of one or two, :words their number, :at {[KIND KEY] WORD},
+  :plt [NAME...], :by-got [NAME...] calls by the table's word alone, :rows the rows of their own [SECTION RELOCATION NAME], :same [SECTION RELOCATION], :noughts the names that are 0 for good, :names the dynamic names in their
+  order, :unhashed how many of them only stand there to be looked up, :spare how many rows .rela.dyn has that say nothing}."
+  [how files globals sections order libs entries]
+  (let [asks (java.util.LinkedHashMap.) actions (java.util.HashMap.) rows (java.util.ArrayList.) same (java.util.ArrayList.)
+        ask! (fn [nm-or-local what] (.put asks nm-or-local (conj (or (.get asks nm-or-local) #{}) what)))
+        nought? (if (:program how) (noughts how files globals sections) #{}) spare (volatile! 0)
+        reached (memoize (fn [nm] (if (nought? nm) :nought (way how (get globals nm)))))]
+    (doseq [s sections r (:relocs s) :when (pos? (long (:type r)))
+            :let [f (nth files (:file s)) y (nth (:symbols (:o f)) (:sym r)) nm (:name y) local (= elf/STB_LOCAL (:bind y)) g (when-not local (get globals nm))
+                  w (if local :here (reached nm)) at (str (:label f) ": " (:name s) "+0x" (Long/toHexString (long (:offset r))))
+                  ;; (an address in a library's data of a protected name of its own goes by the name: a program at a fixed address may have its own place for it, asked of ld)
+                  ;; (so does one of a copy in a program that moves; at a fixed address what a function's entry stands for is the entry)
+                  y (cond local y (:copied g) (assoc (:sym g) :copied true) (= :defined (:state g)) (cond-> (:sym g) (and (= 3 (long (:vis g))) (not (:program how)) (not (closed-in? how (assoc g :vis 0)))) (assoc :protected true)) (:lib g) (assoc (:lib g) :name nm :entry (contains? entries nm)) :else y)
+                  what (cond (= w :nought) (when-not (word? (:type r)) (when (contains? #{9 41 42} (long (:type r))) :got))
+                             ;; (a program at a fixed address has 0 in a word for a weak name nobody defines; if the name goes to the loader by another way, ld leaves an empty row for the word)
+                             (and (:program how) (not (:pic how)) (= w :out) (= :undef (:state g)) (not (:lib g)) (word? (:type r)))
+                             (if (on? (:flags s) elf/SHF_WRITE) (do (vswap! spare inc) nil) (refuse :text-relocation (str at ": the address of " nm ", weak, which nobody defines, in a section nobody may write, and it goes to the loader too: ld says DT_TEXTREL")))
+                             :else (asked how s r w y at))
+                  key (if local [(:file s) (:sym r)] nm)]
+            :when what]
+      (let [what (cond (not= what :drawn) what (entries nm) :entry (= elf/STT_FUNC (:type y)) :plt :else (refuse :copy (str at ": the address of " nm ", which nobody copies")))]
+        (case what
+          (:got :pair :apart :plt) (ask! key what)
+          :own-pair (ask! :own what)
+          :entry (ask! key :plt)
+          :row (.add rows [s r nm])
+          :same (.add same [s r])
+          nil)
+        (when (contains? #{:pair :apart} what) (when (and (contains? (get asks key) :pair) (contains? (get asks key) :apart)) (refuse :tls (str at ": " nm ", reached both by __tls_get_addr and from the thread's pointer"))))
+        (.put actions [(:id s) (:offset r) (:type r)] [what (if (= what :own-pair) :own key)])))
+    (let [locals (sort (filter vector? (keys asks))) known (into #{} (filter string?) (keys asks)) globally (filterv known order)
+          out? (fn [nm] (or (= :out (reached nm)) (:copied (get globals nm))))
+          both? (fn [nm] (let [a (.get asks nm)] (and (contains? a :plt) (contains? a :got) (not (entries nm)))))
+          plt (filterv #(and (contains? (.get asks %) :plt) (not (both? %))) globally) by-got (filterv both? globally)
+          got (vec (concat (for [k locals w [:got :pair :apart] :when (contains? (.get asks k) w)] [w k]) (when (.get asks :own) [[:own-pair :own]])
+                           (for [k globally w [:got :pair :apart] :when (contains? (.get asks k) w)] [w k])))
+          [at words] (reduce (fn [[m n] [w _ :as e]] [(assoc m e n) (+ (long n) (if (contains? #{:pair :own-pair} w) 2 1))]) [{} 0] got)
+          wanted (into (set (mapcat :asks libs)) (mapcat (comp keys :gives)) libs)
+          goes? (fn [nm] (let [g (get globals nm)]
+                           (and g (contains? #{0 3} (long (:vis g))) (not ((:own? how) nm)) (not (nought? nm))
+                                (if (:program how)
+                                  (if (= :defined (:state g)) (or (:copied g) (:export how) (wanted nm)) (or (:lib g) (contains? known nm) (some #(= nm (nth % 2)) rows)))
+                                  true))))
+          names (filterv goes? order) hashed? (fn [nm] (or (= :defined (:state (get globals nm))) (and (:program how) (:lib (get globals nm)) (or (entries nm) (both? nm))))) ; (a library's function whose entry is its address, or which a program reaches by a word alone, is among those one may look for: asked of ld)
+          first-ones (filterv (complement hashed?) names) hashed (dyn/order (filterv hashed? names))]
+      {:actions actions :got got :at at :words words :plt plt :by-got by-got :rows (vec rows) :same (vec same) :names (into first-ones hashed) :unhashed (count first-ones) :table names :out? out? :entries entries :spare @spare :noughts nought?})))
+
+(def entry-size 16)
+(def by-got-size 8)
+(def reserved "The words at the beginning of the linkage table's part of the table of offsets: .dynamic's place, and two the loader may have for itself." 3)
+
+(defn plt-size ^long [plan] (let [n (count (:plt plan))] (if (and (zero? n) (empty? (:by-got plan))) 0 (* (long entry-size) (inc n)))) ; (its first entry stands for those that go by a word alone too: asked of ld)
+)
+(defn got-plt-size "The linkage table's words, and those kept for the loader: none when the output has neither table." ^long [plan] (if (and (empty? (:plt plan)) (zero? (long (:words plan)))) 0 (* 8 (+ (long reserved) (count (:plt plan))))))
+(defn same-words "The words of the table of offsets that hold an address of this file and move with it: [KIND KEY]." [plan pic] (filterv (fn [[w k]] (and pic (= w :got) (not (and (string? k) ((:out? plan) k))))) (:got plan)))
+(defn table-rows "How many rows .rela.dyn has of the table of offsets, those that only add the file's place aside." ^long [plan pic]
+  (reduce + 0 (for [[w k] (:got plan) :let [out (and (string? k) ((:out? plan) k))]] (case w :got (if out 1 0) :pair (if out 2 1) :own-pair 1 :apart 1))))
+
+(defn own-rows "How many rows .rela.dyn has of single words and of copies, and the empty ones." ^long [plan] (+ (count (:rows plan)) (count (filter :row (:copies plan))) (long (:spare plan))))
+
+(defn plt-bytes
+  "The linkage table at PLT, its words of the table of offsets at GOT, for N names: as fields [VALUE BYTES]. The first entry is for a loader that binds late; none here does."
+  [plt got n]
+  (let [plt (long plt) got (long got)]
+    (concat [[0xff 1] [0x35 1] [(- (+ got 8) (+ plt 6)) 4] [0xff 1] [0x25 1] [(- (+ got 16) (+ plt 12)) 4] [0x401f0f 4]] ; pushq GOT+8(%rip); jmp *GOT+16(%rip); nopl
+            (mapcat (fn [i] (let [i (long i) at (+ plt (* 16 (inc i)))]
+                              [[0xff 1] [0x25 1] [(- (+ got (* 8 (+ (long reserved) i))) (+ at 6)) 4] [0x68 1] [i 4] [0xe9 1] [(- plt (+ at 16)) 4]])) ; jmp *WORD(%rip); pushq $I; jmp PLT
+                    (range n)))))
+
+(defn by-got-bytes "The entries at AT that go by a word of the table of offsets alone, whose places are WORDS." [at words]
+  (mapcat (fn [i w] [[0xff 1] [0x25 1] [(- (long w) (+ (long at) (* 8 (long i)) 6)) 4] [0x9066 2]]) (range) words))
+
+(defn in-order
+  "The rows [PLACE TYPE SYMBOL ADDEND] of .rela.dyn as ld has them: those that add the file's place first, by theirs; then those of one symbol together, the symbols by the first place of
+  each; the copies last (asked of ld)."
+  [rows]
+  (let [copy? #(= 5 (long (second %))) by-sym (group-by #(nth % 2) (remove #(= 8 (long (second %))) rows)) lead (update-vals by-sym #(reduce min (map first %)))]
+    (concat (sort-by first (filter #(= 8 (long (second %))) rows))
+            (sort-by (fn [[at _ sym :as r]] [(if (copy? r) 1 0) (lead sym) at]) (remove #(= 8 (long (second %))) rows)))))
+
+;; ---------------------------------------------------------------------------------------------------------------------
+;; the sections the link itself makes, and what stands in them
+
+(def written-room "The section numbers, no file's, under which the copies of a library's objects stand among the first file's sections: those anybody writes, and those only the loader does." {:written -5 :read -6})
+
+(defn versions
+  "What PLAN's file says of versions: DEFINED, the ones it defines, [NAME AFTER BARE], NUMBER-OF the number of the one a name of its own has or nil, LIB-OF the library's symbol of a name that is another's.
+  {:defined :numbers {NAME NUMBER} :needs [[LIBRARY [[VERSION NUMBER]...]]...]}, nil when nobody has any. The numbers of other files' versions follow its own, in the order in which the names
+  that want them stand in the table; the newest stands first, of the files as of one's versions (asked of ld)."
+  [plan defined number-of lib-of]
+  (let [[wanted n] (reduce (fn [[m n] nm] (let [y (lib-of nm) k [(:library y) (:version y)]] (if (and y (:version y) (not (contains? m k))) [(assoc m k n) (inc (long n))] [m n]))) [{} (+ 2 (count defined))] (:table plan))
+        by-lib (reduce (fn [vs [[lib v] n]] (let [i (first (keep-indexed (fn [i [l]] (when (= l lib) i)) vs))] (if i (update-in vs [i 1] #(into [[v n]] %)) (into [[lib [[v n]]]] vs)))) [] (sort-by val wanted))]
+    (when (or (seq defined) (seq wanted))
+      {:defined defined :needs by-lib :numbers (into {} (for [nm (:names plan)] [nm (let [y (lib-of nm)] (or (if y (get wanted [(:library y) (:version y)]) (number-of nm)) 1))]))})))
+
+(defn sections
+  "The link's own sections for PLAN: [NAME SIZE ALIGNMENT FLAGS TYPE ENTRY-SIZE NUMBER]; .dynamic's length hangs on the script and comes later. The empty ones stand for what ld makes and leaves empty:
+  a statement that takes one takes its alignment and its flags."
+  [plan {:keys [pic both interp strings versions]}]
+  (let [n (inc (count (:names plan))) hashed (- n 1 (long (:unhashed plan))) rw 3 rx 6 a 2 {:keys [read written]} (:rooms plan)
+        rows (+ (count (:same plan)) (count (same-words plan pic)) (table-rows plan pic) (own-rows plan))
+        plt (count (:plt plan)) by-got (count (:by-got plan)) words (long (:words plan)) full [[".interp" (when interp (inc (count interp))) 1 a 1 0]
+         [".hash" (when both (dyn/hash-size (dec n))) 8 a 5 4] [".gnu.hash" (if (zero? hashed) 28 (dyn/gnu-hash-size hashed 64)) 8 a 0x6ffffff6 0] [".dynsym" (* 24 n) 8 a 11 24]
+         [".dynstr" (alength ^bytes (:bytes strings)) 1 a 3 0] [".rela.dyn" (* 24 rows) 8 a 4 24] [".rela.plt" (* 24 plt) 8 (bit-or a (long elf/SHF_INFO_LINK)) 4 24]
+         [".plt" (plt-size plan) 16 rx 1 16] [".plt.got" (* (long by-got-size) by-got) 8 rx 1 8] [".got.plt" (got-plt-size plan) 8 rw 1 8] [".got" (* 8 words) 8 rw 1 8] [".dynamic" 16 8 rw 6 16]
+         [".dynbss" (first written) (or (second written) 1) rw 8 0 (:written written-room)] [".data.rel.ro" (first read) (or (second read) 1) rw 1 0 (:read written-room)]
+         (if versions [".gnu.version" (* 2 n) 2 a 0x6fffffff 2] [".gnu.version" nil 2 a 1 0])
+         (if-let [vs (seq (:defined versions))] [".gnu.version_d" (dyn/versions-size (count vs) (count (filter second vs))) 8 a 0x6ffffffd 0] [".gnu.version_d" nil 8 a 1 0])
+         (if-let [ns (seq (:needs versions))] [".gnu.version_r" (dyn/needs-size ns) 8 a 0x6ffffffe 0] [".gnu.version_r" nil 8 a 1 0])]]
+    (for [[nm size & more] full :when (not (and (nil? size) (contains? #{".interp" ".hash"} nm)))] (into [nm (long (or size 0))] more))))
+
+(defn tags
+  "The rows [TAG VALUE] of .dynamic in ld's order, a value being a number, [:string NAME], [:made SECTION], [:length SECTION], [:name NAME], [:place N] or [:size N] of an output section."
+  [plan {:keys [program pic both sonames soname symbolic nodelete outs defined? versions]}]
+  (let [out (fn [nm] (first (filter #(and (= nm (:name %)) (some (fn [[op ids]] (and (= op :in) (seq ids))) (:items %))) outs))) same (+ (count (:same plan)) (count (same-words plan pic)))
+        rows (+ same (table-rows plan pic) (own-rows plan))
+        still (and (not program) (some #(= :apart (first %)) (:got plan)))]
+    (concat (for [n sonames] [1 [:string n]]) (when soname [[14 [:string soname]]]) (when symbolic [[16 0]])
+            (for [[t nm] [[12 "_init"] [13 "_fini"]] :when (defined? nm)] [t [:name nm]])
+            (mapcat (fn [[a n nm]] (when-let [m (out nm)] [[a [:place (:n m)]] [n [:size (:n m)]]])) [[32 33 ".preinit_array"] [25 27 ".init_array"] [26 28 ".fini_array"]])
+            (when both [[4 [:made ".hash"]]]) [[0x6ffffef5 [:made ".gnu.hash"]] [5 [:made ".dynstr"]] [6 [:made ".dynsym"]] [10 [:length ".dynstr"]] [11 24]]
+            (when program [[21 0]])
+            (when (pos? (plt-size plan)) [[3 [:made ".got.plt"]]])
+            (when (seq (:plt plan)) [[2 [:length ".rela.plt"]] [20 7] [23 [:made ".rela.plt"]]])
+            (when (pos? rows) [[7 [:made ".rela.dyn"]] [8 [:length ".rela.dyn"]] [9 24]])
+            (when-let [vs (seq (:defined versions))] [[0x6ffffffc [:made ".gnu.version_d"]] [0x6ffffffd (inc (count vs))]])
+            [[30 (+ 8 (if symbolic 2 0) (if still 16 0))] [0x6ffffffb (+ (if (and program pic) 0x8000001 1) (if nodelete 8 0))]]
+            (when-let [ns (seq (:needs versions))] [[0x6ffffffe [:made ".gnu.version_r"]] [0x6fffffff (count ns)]]) (when versions [[0x6ffffff0 [:made ".gnu.version"]]]) (when (pos? same) [[0x6ffffff9 same]]))))
+
+(defn- put! [^bytes b at v n] (let [at (long at) v (long v)] (dotimes [i (long n)] (aset-byte b (+ at i) (unchecked-byte (bit-shift-right v (* 8 i)))))))
+
+(defn plt-place "Where the entry of the name NM is, by PLACE, a section's address." [plan place nm]
+  (let [i (.indexOf ^java.util.List (:plt plan) nm)]
+    (if (neg? i) (+ (long (place ".plt.got")) (* (long by-got-size) (.indexOf ^java.util.List (:by-got plan) nm))) (+ (long (place ".plt")) (* (long entry-size) (inc i))))))
+
+(defn reach
+  "A function that writes, into the file B at AT, what the relocation R of the section S comes to when it goes by the loader's tables: true, or nil when it is an ordinary one, to be written as
+  any. PLACE: a link's own section's address; ADDRESS: a symbol's, its key plan's. P is the relocated place's address."
+  [plan place address]
+  (fn [s r p b at]
+    (when-let [[what k] (.get ^java.util.HashMap (:actions plan) [(:id s) (:offset r) (:type r)])]
+      (let [t (long (:type r)) p (long p) at (long at) add (long (:addend r))
+            far! (fn [v] (when-not (<= -2147483648 (long v) 2147483647) (wrong (str (:name s) "+0x" (Long/toHexString (long (:offset r))) ": " (get elf/reloc-names t) " doesn't hold 0x" (Long/toHexString (long v))))) (put! b at v 4) true)]
+        (case what
+          (:got :pair :own-pair :apart) (far! (- (+ (long (place ".got")) (* 8 (long (get (:at plan) [what k]))) add) p))
+          (:plt :entry) (let [v (+ (long (plt-place plan place k)) add)] (case t 1 (do (put! b at v 8) true) (2 4) (far! (- v p)) (far! v)))
+          :loaded (when-not (= t 42) (put! b (- at 2) 0x8d 1) (far! (- (+ (long (address k)) add) p)))
+          :call (do (put! b (- at 2) 0xe867 2) (far! (- (+ (long (address k)) add) p)))
+          :jump (let [v (- (+ (long (address k)) add) (dec p))] (far! v) (put! b (- at 2) 0xe9 1) (put! b (dec at) v 4) (put! b (+ at 3) 0x90 1) true)
+          :row true
+          nil)))))
+
+(defn own-frames
+  "What ld says to an unwinder of the entries it makes for PLAN, when an object has frames at all: a section .eh_frame of its own for each of .plt and .plt.got, [OF BYTES], a common entry (zR,
+  as an assembler has it) and one frame, whose first address write! puts in. In the linkage table, called from code that pushed a return address: an entry's second instruction pushes a number, the first entry
+  another word, so behind the first 16 bytes the frame hangs on the place within the entry, from its 11th byte on 8 bytes more (psABI, \"Procedure Linkage Table\"; the bytes are those the pinned ld writes)."
+  [plan]
+  (let [word (fn [v] (map #(bit-and (bit-shift-right (long v) (* 8 (long %))) 0xff) (range 4)))
+        common (concat (word 20) (word 0) [1 0x7a 0x52 0 1 0x78 16 1 0x1b 0x0c 7 8 0x90 1 0 0])
+        frame (fn [size body] (let [n (+ 13 (count body)) n (+ n (mod (- 4 n) 8))] (concat (word n) (word 28) (word 0) (word size) [0] body (repeat (- n 13 (count body)) 0))))]
+    (for [[nm size body] [[".plt" (plt-size plan) [0x0e 16 0x46 0x0e 24 0x4a 0x0f 11 0x77 8 0x80 0 0x3f 0x1a 0x3b 0x2a 0x33 0x24 0x22]] [".plt.got" (* (long by-got-size) (count (:by-got plan))) []]] :when (pos? (long size))]
+      [nm (byte-array (map unchecked-byte (concat common (frame size body))))])))
+
+(defn write!
+  "Fills the loader's sections in the file B, whose places are known: PLACE gives a link's own section [ADDRESS OFFSET], AT and THERE an input section's address and offset, ADDRESS a symbol's by its
+  key, ROWS the output's symbol rows, SECTION an output section's [ADDRESS SIZE], THREAD-AT the threads' template, FRAMES own-frames' ones as [OF OFFSET-IN-THE-FILE ADDRESS] each, VERSIONS versions' answer."
+  [^bytes b plan {:keys [pic interp both place at there address section strings tags rows thread-at frames versions soname]}]
+  (doseq [[nm o a] frames] (put! b (+ (long o) 8) (- (long (first (place nm))) (+ (long a) 8)) 4))
+  (let [fields! (fn [nm fs] (reduce (fn [o [v n]] (put! b o v n) (+ (long o) (long n))) (second (place nm)) fs)) addr (fn [nm] (long (first (place nm))))
+        row (into {} (map (fn [r] [(first r) r])) rows) index (zipmap (:names plan) (map inc (range))) str-at (fn [nm] (.get ^java.util.HashMap (:at strings) nm))
+        n (count (:names plan)) unhashed (long (:unhashed plan)) hashed (subvec (:names plan) unhashed)
+        in-block (fn [k] (- (long (address k)) (long thread-at))) got (when (pos? (long (:words plan))) (addr ".got"))
+        rel (fn [[p t sym add]] [[p 8] [(bit-or (bit-shift-left (long (if sym (index sym) 0)) 32) (long t)) 8] [add 8]])
+        out? (fn [k] (and (string? k) ((:out? plan) k)))
+        ;; the table's words, and the rows by which the loader fills them
+        words (vec (mapcat (fn [[w k :as e]]
+                             (let [p (+ (long got) (* 8 (long (get (:at plan) e)))) out (out? k)]
+                               (case w
+                                 :got (if out [[p 0 [p 6 k 0]]] (let [v (address k)] [[p v (when pic [p 8 nil v])]]))
+                                 :pair (if out [[p 0 [p 16 k 0]] [(+ p 8) 0 [(+ p 8) 17 k 0]]] [[p 0 [p 16 nil 0]] [(+ p 8) (in-block k) nil]])
+                                 :own-pair [[p 0 [p 16 nil 0]] [(+ p 8) 0 nil]]
+                                 :apart [[p 0 (if out [p 18 k 0] [p 18 nil (in-block k)])]])))
+                           (:got plan)))
+        moved (for [[s r] (:same plan) :let [o (long (:offset r))]] [(+ (long (at s)) o) 8 nil (u b (+ (long (there s)) o) 8)])
+        own (for [[s r nm] (:rows plan)] [(+ (long (at s)) (long (:offset r))) (:type r) nm (:addend r)])
+        copied (for [c (:copies plan) :when (:row c)] [(address (:name c)) 5 (:name c) 0])
+        all (concat (repeat (:spare plan) [0 0 nil 0]) (in-order (concat moved (keep #(nth % 2) words) own copied)))]
+    (when interp (fields! ".interp" (map (fn [c] [(int c) 1]) (str interp "\u0000"))))
+    (when both (fields! ".hash" (map #(vector % 4) (dyn/hash-words (:names plan) (:table plan)))))
+    (fields! ".gnu.hash" (if (empty? hashed) [[1 4] [1 4] [1 4]] (map #(vector % 4) (dyn/gnu-hash-words hashed 64 (inc unhashed)))))
+    (fields! ".dynsym" (cons [0 24] (mapcat (fn [nm] (let [[_ bind type other ndx v size] (or (row nm) (refuse :dynamic (str nm ", a name for the loader, which the table of symbols doesn't have")))]
+                                                       [[(str-at nm) 4] [(bit-or (bit-shift-left (long bind) 4) (long type)) 1] [other 1] [ndx 2] [v 8] [size 8]])) (:names plan))))
+    (when versions
+      (fields! ".gnu.version" (cons [0 2] (map (fn [nm] [(get (:numbers versions) nm) 2]) (:names plan))))
+      (when-let [vs (seq (:defined versions))] (fields! ".gnu.version_d" (dyn/version-words soname (map first vs) str-at (into {} (map (fn [[nm after]] [nm after])) vs) (set (keep (fn [[nm _ bare]] (when bare nm)) vs)))))
+      (when-let [ns (seq (:needs versions))] (fields! ".gnu.version_r" (dyn/needs-words ns str-at))))
+    (System/arraycopy (:bytes strings) 0 b (int (second (place ".dynstr"))) (alength ^bytes (:bytes strings)))
+    (when got (doseq [[p v] words] (put! b (+ (long (second (place ".got"))) (- (long p) (long got))) v 8)))
+    (when (pos? (long (got-plt-size plan)))
+      (fields! ".got.plt" (concat [[(addr ".dynamic") 8] [0 8] [0 8]] (when (seq (:plt plan)) (map-indexed (fn [i _] [(+ (addr ".plt") (* 16 (inc (long i))) 6) 8]) (:plt plan))))))
+    (when (pos? (plt-size plan)) (fields! ".plt" (plt-bytes (addr ".plt") (addr ".got.plt") (count (:plt plan)))))
+    (when-let [ns (seq (:plt plan))]
+      (fields! ".rela.plt" (mapcat (fn [i nm] (rel [(+ (addr ".got.plt") (* 8 (+ (long reserved) (long i)))) 7 nm 0])) (range) ns)))
+    (when-let [ns (seq (:by-got plan))]
+      (fields! ".plt.got" (by-got-bytes (addr ".plt.got") (map #(+ (long got) (* 8 (long (get (:at plan) [:got %])))) ns))))
+    (when (seq all) (fields! ".rela.dyn" (mapcat rel all)))
+    (fields! ".dynamic" (mapcat (fn [[t v]] [[t 8] [(if-not (vector? v) v (let [[k a] v] (case k :string (str-at a) :made (addr a) :name (address a) :place (first (section a)) :size (second (section a))
+                                                                                          :length (case a ".dynstr" (alength ^bytes (:bytes strings)) ".rela.plt" (* 24 (count (:plt plan))) ".rela.dyn" (* 24 (count all)))))) 8]])
+                                tags))))

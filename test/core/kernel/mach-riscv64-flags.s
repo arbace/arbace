@@ -37,7 +37,7 @@ _start:	li	s4, 1
 	frcsr	a0
 	li	t0, 0x11
 	bne	a0, t0, fail
-	li	s4, 7			# in a loop: the quotient by 3 is inexact, the fourth's by 0 raises two
+	li	s4, 7			# in a loop: the quotient by 3 is inexact, the fourth's by 0 raises divide-by-zero alone, and inexact still stands from the first
 	fsflags	zero
 	li	s1, 4
 	li	s2, 0

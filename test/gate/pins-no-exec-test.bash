@@ -101,7 +101,7 @@ if grep -q 'ghc_pin_env ${oracle:+--oracle}' "$R/bin/gate"; then
     case $crop in haskell) m='no GHC at its pin here' ;; rust) m='rustc at the pin absent' ;; esac
     check "the pins step's :$crop ($cmd), its tree absent, no --oracle" 0 "$w/crop-$crop.log" "$m"
   done
-else echo "skip the pins step's :haskell and :rust: this tree's ghc and rustc pin libraries are before queue 762's"; fi
+else echo "not judged: pins-no-exec-old-tree: this tree's ghc and rustc pin libraries are before queue 762's"; fi
 rm -f "$w/standin/ghc" "$w/standin/ghc-pkg" "$w/standin/rustc" "$w/standin/rustdoc"
 
 # 4. clean_pins' JDK and gcc blocks (extracted from bin/gate), no --oracle: no java, javac or gcc runs; with --oracle the JDK's do
@@ -156,7 +156,7 @@ for crop in scheme llvm $([ -n "$v762" ] && echo rust); do
   case $crop in scheme) m='PIN chez' ;; llvm) m='PIN no LLVM at the pin' ;; rust) m='rustc at the pin absent' ;; esac
   check "a caller's CHEZ, CHIBI, REPR_LLVM_BIN, ARBACE_RUSTC (stand-ins), bin/gate --pins's startup, then :$crop" 0 "$w/caller-$crop.log" "$m"
 done
-[ -n "$v762" ] || echo "skip :rust with a caller's ARBACE_RUSTC: this tree's rustc pin library is before queue 762's"
+[ -n "$v762" ] || echo "not judged: pins-no-exec-old-tree: this tree's rustc pin library is before queue 762's"
 
 # 7. review 768c, M2 (a): the hosts' identities as bin/gate's plan_inputs makes them (its gt9-hosts functions and plan_inputs, the
 # runner's base hosts.edn in its place), the fake trees taken and the stand-ins first on PATH: outside --oracle no toolchain host's

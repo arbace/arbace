@@ -56,13 +56,13 @@ read_list() { # CORPUS: the list ID FILE START END EXPECTS into $read_lists/CORP
 
 # controls: ID MODE SUBJECT REFERENCE, ids of the lists; a control (_control/...) must differ, a check (_check/...) be the same
 read_controls() { # MODES ALL-LIST [CONTROLS-FILE]
-  local modes=$1 all=$2 file=${3:-$root/test/mlir/controls-read.txt} fails=0 cid mode subj ref sl rl v
+  local modes=$1 all=$2 file=${3:-$root/test/mlir/controls-read.txt} fails=0 nleft=0 cid mode subj ref sl rl v
   while read -r cid mode subj ref; do
     case $cid in ''|'#'*) continue ;; esac
     case " $modes " in *" $mode "*) ;; *) continue ;; esac
     sl=$(awk -F'\t' -v i="$subj" '$1 == i { print $2, $3, $4 }' "$all")
     rl=$(awk -F'\t' -v i="$ref" '$1 == i { print $2, $3, $4 }' "$all")
-    if [ -z "$sl" ] || [ -z "$rl" ]; then echo "control $cid: left (not in this run's lists)"; continue; fi
+    if [ -z "$sl" ] || [ -z "$rl" ]; then echo "control $cid: left (not in this run's lists)"; nleft=$((nleft + 1)); continue; fi
     # shellcheck disable=SC2086
     v=$(arbace_tool -m arbace.repr.mlir control "$mode" $sl $rl | tail -1)
     case $cid in
@@ -70,6 +70,7 @@ read_controls() { # MODES ALL-LIST [CONTROLS-FILE]
       *) if [ "$v" = differs ]; then echo "control $cid: fails as it must"; else echo "FAIL: control $cid: $v"; fails=$((fails + 1)); fi ;;
     esac
   done < "$file"
+  [ $nleft = 0 ] || echo "controls left to the whole run: $nleft of repr-mlir $read_verb"   # (by design: a file of each is not in this run; 2027-01-01)
   return $fails
 }
 

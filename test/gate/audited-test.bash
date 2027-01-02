@@ -61,6 +61,10 @@ hrun env GATE_AUDITED=1
 if [ ! -s "$t/h/stub.log" ] && grep -q 'DEFERRED' "$t/h/out" && grep -q 't1 t2' "$t/h/out"; then ok "java-held under the audit: defers loudly, runs nothing"; else no "java-held under the audit: $(cat "$t/h/stub.log" "$t/h/out")"; fi
 : > "$t/h/outs/java-judge/held.txt"; hrun env
 if [ ! -s "$t/h/stub.log" ] && grep -q 'no test held' "$t/h/out"; then ok "java-held with nothing held: runs nothing"; else no "java-held, nothing held"; fi
+# gate-asked-0102: no held.txt at all is not "no test held" (until 2027-01-01 it passed so)
+rm "$t/h/outs/java-judge/held.txt"; for v in GATE_AUDITED= GATE_AUDITED=1; do
+  if hrun env $v; then no "java-held without java-judge's held.txt passed ($v): $(cat "$t/h/out")"
+  elif grep -q 'FAIL: no held.txt' "$t/h/out"; then ok "java-held without java-judge's held.txt fails ($v)"; else no "java-held without held.txt failed otherwise ($v): $(cat "$t/h/out")"; fi; done
 
 # GT8: java-judge judges the results files its :uses name (GATE_USES: the levels' parts, or their rotated checks)
 jcmd=$(awk -F'\t' '$1 == "java-judge" { print $NF }' "$t/plan.tsv")

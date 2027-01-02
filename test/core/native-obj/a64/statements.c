@@ -1,5 +1,6 @@
 /* Our own writing (knative-1226): GNU C's extended asm statements for AArch64, their registers the back end's to give out.
  * nobj-mutant: asm-mem
+ * nobj-no-widths: an exclusive load, whose pair no step may part
  * nobj-mutant: asm-clobber
  * nobj-mutant: asm-drop
  * nobj-mutant: asm-goto-swap

@@ -353,7 +353,6 @@ func main() {
 		defer dbg.Close()
 	}
 	out = bufio.NewWriterSize(os.Stdout, 1<<16)
-	defer out.Flush()
 	cwd[0] = *root
 	sc := bufio.NewScanner(in)
 	sc.Buffer(make([]byte, 1<<20), 1<<26)
@@ -429,8 +428,17 @@ func main() {
 			}
 		}
 	}
-	if err := sc.Err(); err != nil {
+	// a trace not read to its end or a list not written to its end is no audit: said as a stall is (FIFO's NAME.reduce.stalled,
+	// which fails the gate), since the runner does not ask the reducer's status (gate-asked-0102)
+	err := sc.Err()
+	if ferr := out.Flush(); err == nil {
+		err = ferr
+	}
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "gateaudit:", err)
+		if base, fifo := strings.CutSuffix(flag.Arg(0), ".fifo"); fifo {
+			os.WriteFile(base+".reduce.stalled", []byte("the reducer's list is cut: "+err.Error()+"\n"), 0o644)
+		}
 		os.Exit(1)
 	}
 	if *progress != "" {

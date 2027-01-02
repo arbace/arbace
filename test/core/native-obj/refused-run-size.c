@@ -1,9 +1,9 @@
 /* Our own writing (small-c-1231, guard-sizes-0101): sizes that gcc 15.2 has and the analysis doesn't, or has larger: with --sizes-sure the unit is refused by its functions' names; without it they are
  * named beside the object (`sizes that gcc may know better`) and in ID.sizes.tsv. In front of a block gcc says 0 after a second step too, the analysis the unknown; behind a part's end and back again gcc counts on from
- * 0; a call in the argument itself is told only its own size.
+ * 0. What a call in the argument itself gives is known since lost-call-0102: `seated` isn't named, `sit` is, as with a local between.
  * nobj-with: --sizes-sure
  * nobj-mutant: sizes-loose
- * nobj-refused: sizes that gcc may know better: backed seated stepped
+ * nobj-refused: sizes that gcc may know better: backed sit stepped
  */
 typedef unsigned long ul;
 struct hall { long door; int seats; int row[] __attribute__((counted_by(seats))); };

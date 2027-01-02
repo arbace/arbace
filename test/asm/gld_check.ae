@@ -10,6 +10,7 @@
             [arbace.asm.ar :as ar]
             [arbace.asm.dyn :as dyn]
             [arbace.asm.gld :as gld]
+            [arbace.asm.gld-loaded :as loaded]
             [arbace.asm.elf :as elf]
             [arbace.asm.ldscript :as ls]
             [arbace.asm.linux :as linux]
@@ -20,21 +21,26 @@
 (defn- write! [^String path ^bytes b] (with-open [o (java.io.FileOutputStream. path)] (.write o b)))
 (defn- read! ^bytes [^String path] (java.nio.file.Files/readAllBytes (.toPath (java.io.File. path))))
 
-(defn- args-of [dir] (let [f (java.io.File. (str dir "/args"))] (if (.exists f) (str/split (str/trim (slurp f)) #"\s+") [])))
+(defn- at-dir "The words ARGS with DIR for their @." [dir args] (mapv #(str/replace % "@/" (str dir "/")) args))
+(defn- args-of [dir] (let [f (java.io.File. (str dir "/args"))] (if (.exists f) (at-dir dir (str/split (str/trim (slurp f)) #"\s+")) [])))
+(declare link-bytes)
 
 (defn- objects!
   "The inputs made of DIR's assembly, written into WORK under the names ld was given (a file without a name of its own is called by them): an object of
-  each file, GNU as's for a shared object and where the file's name begins with gas_, those of lib_*.s in the library lib.a behind the others, those of lib1_*.s, lib2_*.s... each in a library of
-  its own, all between --start-group and --end-group, behind them. i386's when DIR's args say so."
+  each file, GNU as's for a shared object and where the file's name begins with gas_ or quiet_ (then without a note of what it uses), those of lib_*.s in the library lib.a behind the others, those of lib1_*.s, lib2_*.s... each in a library of
+  its own, all between --start-group and --end-group, behind them; so_NAME.s is a shared library NAME.so, linked by open-library's script, behind all, or by DIR's own when so_NAME.map says the versions of its names. i386's when DIR's args say so."
   [dir work]
   (.mkdirs (java.io.File. ^String work))
   (let [i386 (some #{"elf_i386"} (args-of dir))
-        object (fn [f] (let [r (if i386 (obj/assemble (asm/read-items (asm/latin1 (str dir "/" f)) asm/amd64) (if (some #{"-shared"} (args-of dir)) {:rel? true :ptr-mode 32 :mode 32 :backend {:gas true}} {:rel? true :ptr-mode 32})) (obj/assemble-file (str dir "/" f) (if (or (str/starts-with? f "gas_") (some #{"-shared"} (args-of dir))) {:backend {:gas true}} {})))]
+        object (fn [f] (let [r (if i386 (obj/assemble (asm/read-items (asm/latin1 (str dir "/" f)) asm/amd64) (if (some #{"-shared"} (args-of dir)) {:rel? true :ptr-mode 32 :mode 32 :backend {:gas true}} {:rel? true :ptr-mode 32})) (obj/assemble-file (str dir "/" f) (if (or (re-find #"^(gas|quiet)_" f) (some #{"-shared"} (args-of dir))) {:backend (cond-> {:gas true} (str/starts-with? f "quiet_") (assoc :used-note false))} {})))]
                          (or (:bytes r) (throw (ex-info (str f ": " (dissoc r :bytes)) {})))))
-        o-name #(str/replace % #"\.s$" ".o") {lib "lib_", own nil :as by} (group-by #(re-find #"^lib\d*_" %) (files dir ".s"))
+        o-name #(str/replace % #"\.s$" ".o") sos (filter #(str/starts-with? % "so_") (files dir ".s"))
+        {lib "lib_", own nil :as by} (group-by #(re-find #"^lib\d*_" %) (remove (set sos) (files dir ".s")))
         os (vec (for [f own] (let [o (str work "/" (o-name f))] (write! o (object f)) o)))
         library (fn [nm fs] (let [a (str work "/" nm ".a")] (write! a (ar/write (mapv (fn [f] [(o-name f) (object f)]) fs))) a))]
     (cond-> os
+      (seq sos) (into (for [f sos :let [o (str work "/" (o-name f)) so (str work "/" (subs f 3 (- (count f) 2)) ".so")]]
+                        (do (write! o (object f)) (write! so (link-bytes [o] (slurp (if (.exists (java.io.File. (str dir "/" (subs f 0 (- (count f) 2)) ".map"))) (str dir "/link.lds") (str (subs dir 0 (.indexOf ^String dir "/test/asm/")) "/test/asm/gld/open-library/link.lds"))) (into (let [m (str dir "/" (subs f 0 (- (count f) 2)) ".map")] (if (.exists (java.io.File. m)) [(str "--version-script=" m) "-z" "relro"] [])) ["-shared" "-z" "now" "-z" "noexecstack" "--hash-style=gnu" "--no-ld-generated-unwind-info" "-soname" (str (subs f 3 (- (count f) 2)) ".so.1")]))) so)))
       lib (conj (library "lib" lib))
       (next (dissoc by nil "lib_")) (into (concat ["--start-group"] (for [[k fs] (sort-by key (dissoc by nil "lib_"))] (library (subs k 0 (dec (count k))) fs)) ["--end-group"])))))
 
@@ -61,7 +67,7 @@
                      " " (str/join (for [k (range 6)] (format "%02x" (gld/u (:data rows) (+ (* 6 i) (long k)) 1)))) "\n")))))
 
 (defn- outcome
-  "What the link of OBJS by SCRIPT ends in: links, refused CLASS or error, with the words said."
+  "What the link of OBJS by SCRIPT ends in: links, refused CLASS, error or fault (the linker fell over), with the words said."
   [objs script args]
   (try (linked objs script args) ["links" ""]
        (catch arbace.lang.ExceptionInfo e
@@ -69,7 +75,8 @@
            (cond (:gld/refused d) [(str "refused " (name (:gld/refused d))) (ex-message e)]
                  (:ldscript/refused d) ["refused script" (ex-message e)]
                  (:gld/error d) ["error" (ex-message e)]
-                 :else (throw e))))))
+                 :else (throw e))))
+       (catch Throwable t ["fault" (str t)])))
 
 (defn- outcome-of "The lines in which the link of OBJS by the fixture N of BASE differs from ld's, or how it ended." [n base objs]
   (try (vec (gld/differences (linked objs (slurp (str base n "/link.lds")) (args-of (str base n))) (str/split-lines (slurp (str base n "/ld.txt")))))
@@ -121,7 +128,10 @@
    ["chosen" [:alone "chosen"] "refused symbol-type" "pick"]
    ["once" ["once" "once2"] "refused comdat" ".gnu.linkonce.t.f"]
    ["once" ["once"] "links" ""]
-   ["property" ["tracked"] "refused properties" "of one object"]
+   ["property" [:alone "tracked" "tracked"] "refused properties" "of several objects"]
+   ["property" ["tracked"] "links" ""]
+   ["open" [:alone "pool" "pool"] "refused common" "several common symbols" "-shared" "-z" "noexecstack" "--hash-style=both"]
+   ["open" [:alone "pool" "pool-taken"] "refused common" "another object defines" "-shared" "-z" "noexecstack" "--hash-style=both"]
    ["property" [:alone "tracked"] "links" ""]
    ["beyond-page" [] "refused alignment" "0x10000"]
    ["beyond-page" [] "links" "" "-z" "max-page-size=0x10000"]
@@ -172,16 +182,45 @@
    ["loaded-twice" [] "refused two-loads" ".data: in two loaded segments"]
    ["own-each" [:alone "void"] "refused dynamic" "gives no name" "-shared" "--hash-style=both" "-z" "noexecstack"]
    ["own-each" ["absent"] "refused preemptible" "perhaps" "-shared" "--hash-style=both" "-z" "noexecstack"]
+   ;; outputs for a loader (arbace.asm.gld-loaded)
+   ["open" [:alone "open-near"] "refused preemptible" "compiled without -fPIC" "-shared" "-z" "now" "-z" "noexecstack" "--hash-style=gnu"]
+   ["open" [:alone "open-near"] "links" "" "-shared" "-z" "now" "-z" "noexecstack" "--hash-style=gnu" "-Bsymbolic"]
+   ["open" [:alone "open-text"] "refused text-relocation" "nobody may write" "-shared" "-z" "now" "-z" "noexecstack" "--hash-style=gnu"]
+   ["open" [:alone "open-short"] "refused dynamic-relocation" "an address in 32 bits" "-shared" "-z" "now" "-z" "noexecstack" "--hash-style=gnu"]
+   ["open" [:alone "open-pair"] "refused relocation" "in a program" "-z" "now" "-z" "noexecstack" "--hash-style=gnu" "-dynamic-linker" "/lib/ld-own.so.1"]
+   ["open" [:alone "open-taken" "helper.so"] "refused function-address" "taken by a distance" "-z" "now" "-z" "noexecstack" "--hash-style=gnu" "-dynamic-linker" "/lib/ld-own.so.1"]
+   ["open" [:alone "open-unsized" "helper.so"] "refused copy" "of no size" "-z" "now" "-z" "noexecstack" "--hash-style=gnu" "-dynamic-linker" "/lib/ld-own.so.1"]
+   ["open" [:alone "open-unsized"] "error" "undefined symbol: unsized" "-z" "now" "-z" "noexecstack" "--hash-style=gnu" "-dynamic-linker" "/lib/ld-own.so.1"]
+   ["open" [:alone "open-inside" "helper.so"] "error" "undefined symbol: inside_there" "-z" "now" "-z" "noexecstack" "--hash-style=gnu" "-dynamic-linker" "/lib/ld-own.so.1"]
+   ["open" [:alone "open-near"] "refused lazy" "-dynamic-linker without -z now" "-z" "noexecstack" "--hash-style=gnu" "-dynamic-linker" "/lib/ld-own.so.1"]
+   ["open" [:alone "open-taken"] "refused preemptible" "compiled without -fPIC" "-shared" "-z" "now" "-z" "noexecstack" "--hash-style=gnu"]
+   ["open" [:alone "open-taken"] "error" "undefined symbol: helps" "-shared" "-z" "now" "-z" "noexecstack" "--hash-style=gnu" "--no-undefined"]
+   ["open" [:alone "open-taken" "helper.so"] "refused option" "a shared object among the inputs" "-z" "noexecstack"]
+   ["open" [:alone "open-near"] "refused relro" "by a script with PHDRS" "-shared" "-Bsymbolic" "-z" "now" "-z" "noexecstack" "--hash-style=gnu" "-z" "relro"]
+   ["open-bare" [:alone "open-near"] "refused relro" "without PHDRS, without -z relro" "-shared" "-Bsymbolic" "-z" "now" "-z" "noexecstack" "--hash-style=gnu"]
+   ["open-bare" [:alone "open-near"] "refused relro" "without DATA_SEGMENT_ALIGN" "-shared" "-Bsymbolic" "-z" "now" "-z" "noexecstack" "--hash-style=gnu" "-z" "relro"]
+   ["open-ajar" [:alone "open-near"] "refused relro" "otherwise than each once" "-shared" "-Bsymbolic" "-z" "now" "-z" "noexecstack" "--hash-style=gnu" "-z" "relro"]
+   ["open-ajar" [:alone "open-near"] "refused relro" "another page than 4096" "-shared" "-Bsymbolic" "-z" "now" "-z" "noexecstack" "--hash-style=gnu" "-z" "relro" "-z" "max-page-size=0x10000"]
+   ["open-bare" [:alone "open-near"] "refused option" "-z relro" "-z" "noexecstack" "-z" "relro"]
+   ["open" [:alone "open-near"] "refused option" "-z nodelete" "-z" "noexecstack" "-z" "nodelete"]
+   ["open" [:alone "open-near"] "refused version" "named by two versions" "-shared" "-Bsymbolic" "-z" "now" "-z" "noexecstack" "--hash-style=gnu" "-soname" "x.so" "--version-script=@/open-twice.map"]
+   ["open" [:alone "open-near"] "refused version" "stands nowhere before it" "-shared" "-Bsymbolic" "-z" "now" "-z" "noexecstack" "--hash-style=gnu" "-soname" "x.so" "--version-script=@/open-after.map"]
+   ["open" [:alone "open-near"] "refused version" "without a name" "-shared" "-Bsymbolic" "-z" "now" "-z" "noexecstack" "--hash-style=gnu" "-soname" "x.so" "--version-script=@/open-nameless.map"]
+   ["open" [:alone "open-near"] "refused version" "with a -soname" "-shared" "-Bsymbolic" "-z" "now" "-z" "noexecstack" "--hash-style=gnu" "--version-script=@/open-after.map"]
+   ["open" [:alone "open-aged"] "refused version" "a name with its version" "-shared" "-z" "now" "-z" "noexecstack" "--hash-style=gnu"]
+   ["open" [:alone "open-near"] "refused option" "with a library's options" "-z" "now" "-z" "noexecstack" "--hash-style=gnu" "-dynamic-linker" "/lib/ld-own.so.1" "-soname" "x.so"]
+   ["open" [:alone "open-weakly"] "refused text-relocation" "DT_TEXTREL" "-z" "now" "-z" "noexecstack" "--hash-style=gnu" "-dynamic-linker" "/lib/ld-own.so.1"]
+   ["open" [:alone "open-nowhere"] "refused copy" "the address of nobody" "-pie" "-z" "now" "-z" "noexecstack" "--hash-style=gnu" "-dynamic-linker" "/lib/ld-own.so.1"]
    ["own-each" ["absent-hidden"] "links" "" "-shared" "--hash-style=both" "-z" "noexecstack"]])
 
 (def ^:private refusal-mutants
   "[WHAT VAR CHANGE BY]: a rule taken out, with which the first row of the refusals of that script, or whose last object is that one, must end otherwise."
   [;; a rule taken out, and the row of the refusals above that must tell
    ["the last of two PROVIDEs" #'gld/provided-twice (fn [_] (constantly nil)) "provided-twice"]
+   ["the distance to a weak name nobody defines 0 in a program that moves" #'loaded/noughts (fn [f] (fn [how & xs] (apply f (assoc how :pic false) xs))) "open-nowhere"]
    ["an address read from the counter as a name's value is" #'gld/stray! (fn [_] (constantly nil)) "hollow-read"]
    ["a name in a fill nought" #'ls/reads? (fn [_] (constantly false)) "fill-name"]
    ["a section aligned to more than a page in a segment that isn't" #'gld/beyond-page (fn [_] (constantly nil)) "beyond-page"]
-   ["a property of one object the image's" #'gld/one-files-property (fn [_] (constantly false)) "property"]
    ["a section kept once written twice" #'gld/once-again (fn [_] (constantly nil)) "once"]
    ["a type ld says by the name passed over" #'gld/typed-name? (fn [_] (constantly false)) "named-array"]
    ["the type of ld's own empty section passed over" #'gld/typed-name? (fn [_] (constantly false)) "own-version"]
@@ -296,6 +335,8 @@
    ["each object's own group of sections" #'gld/one-of-each (fn [_] identity) "shared-i386"]
    ["a frame of what is gone kept" #'dyn/kept-entries (fn [f] (fn [s _] (f s (constantly false)))) "shared-i386"]
    ["a filter of 64 bits at least" #'dyn/bloom-shift (fn [f] (fn [n _] (f n 64))) "shared-i386-plain"]
+   ["a common symbol among its file's own zeros" #'gld/with-the-common (fn [f] (fn [files] (mapv (fn [f] (update-in f [:o :sections] (partial mapv #(if (= "COMMON" (:name %)) (assoc % :name ".bss") %)))) (f files)))) "open-closed"]
+   ["a note only one of the objects has kept" #'gld/silent-file? (fn [_] (constantly false)) "open-closed"]
    ["the properties of an ELF32 file 16 bytes each" #'gld/used-properties (fn [f] (fn [d _] (f d 16))) "shared-i386"]
    ["a hash table a step larger" #'dyn/buckets (fn [f] (fn [n] (f (* 3 (long n))))) "shared"]
    ["an alignment one step too far" #'ls/align-up (fn [f] (fn [a n] (f (inc (long a)) n))) "place"]
@@ -342,11 +383,33 @@
    ["the ends of a section nobody defined undefined" #'gld/bounds-asked (fn [_] (constantly {})) "bounds"]
    ["the last object's type" #'gld/joined-type (fn [_] (fn [_ new _ _] new)) "told"]
    ["the objects' own names in the objects' order" #'gld/files-order (fn [_] (fn [files _] (vec (range (count files))))) "files-order"]
-   ["no name an end" #'gld/ends? (fn [_] (constantly false)) "ends"]])
+   ["no name an end" #'gld/ends? (fn [_] (constantly false)) "ends"]
+   ["a library's names bound inside it" #'loaded/closed-in? (fn [_] (constantly true)) "open-library"]
+   ["a library's names bound by their types as well" #'loaded/closed-in? (fn [f] (fn [how g] (f (assoc how :symbolic-functions true) g))) "open-library"]
+   ["a thread-local bound since it is protected" #'loaded/closed-in? (fn [f] (fn [how g] (f how (assoc-in g [:sym :type] 2)))) "open-threads"]
+   ["a thread-local bound by -Bsymbolic" #'loaded/closed-in? (fn [f] (fn [how g] (f how (assoc-in g [:sym :type] 2)))) "open-threads-symbolic"]
+   ["a thread-local bound by -Bsymbolic-functions" #'loaded/closed-in? (fn [f] (fn [how g] (f how (assoc-in g [:sym :type] 2)))) "open-threads-functions"]
+   ["a thread-local bound by a list that doesn't name it" #'loaded/closed-in? (fn [f] (fn [how g] (f how (assoc-in g [:sym :type] 2)))) "open-threads-listed"]
+   ["what is closed after the loader begun without a look at an empty section there" #'gld/closed-place (fn [f] (fn [region kept & more] (apply f region #(and (kept %) (>= (long %) (long (first region)))) more))) "open-threads"]
+   ["a weak name nobody defines left to the loader" #'loaded/noughts (fn [_] (constantly #{})) "open-weak"]
+   ["no empty row for a word that stays 0" #'loaded/plan (fn [f] (fn [& xs] (assoc (apply f xs) :spare 0))) "open-weak"]
+   ["the loader's rows by their places alone" #'loaded/in-order (fn [_] (fn [rows] (sort-by first rows))) "open-library"]
+   ["a copy without the name the library itself asks for" #'loaded/twin (fn [_] (constantly nil)) "open-program"]
+   ["the linkage table a word off" #'loaded/plt-bytes (fn [f] (fn [p g n] (f p (+ (long g) 8) n))) "open-library"]
+   ["a word that moves with the file without a row" #'loaded/same-words (fn [_] (constantly [])) "open-library"]
+   ["the hash table from the first name" #'dyn/gnu-hash-words (fn [f] (fn [ns bits & _] (f ns bits))) "open-program"]
+   ["a function's address taken from the table of calls" #'loaded/draw (fn [f] (fn [& xs] (assoc (apply f xs) :entries #{}))) "open-program"]
+   ["what is closed after the loader begun a word before its place" #'gld/closed-place (fn [f] (fn [& xs] (update (apply f xs) 0 #(- (long %) 16)))) "open-closed"]
+   ["the zeros of the threads given room in what is closed" #'gld/closed-place (fn [f] (fn [region kept attrs & more] (apply f region kept (mapv #(update % :flags (fn [x] (bit-and-not (long x) 0x400))) attrs) more))) "open-closed"]
+   ["what is closed named before the stack" #'gld/open-segments (fn [f] (fn [& xs] (let [v (apply f xs)] (into (subvec v 0 (- (count v) 2)) (rseq (subvec v (- (count v) 2))))))) "open-closed-program"]
+   ["a name of a version the file's own" #'gld/version-chooser (fn [f] (fn [vs] (let [g (f vs)] (fn [nm] (let [v (g nm)] (if (= v :local) nil v)))))) "open-versions"]
+   ["the versions of other files in the order they are wanted" #'loaded/versions (fn [f] (fn [& xs] (update (apply f xs) :needs (fn [ns] (mapv (fn [[l vs]] [l (vec (rseq vs))]) ns))))) "open-versions"]
+   ["a version that stands behind none" #'dyn/version-words (fn [f] (fn [s ns at & [after bare]] (f s ns at (update-vals after (constantly nil)) bare))) "open-versions"]
+   ["nothing said to an unwinder of the link's own entries" #'loaded/own-frames (fn [_] (constantly nil)) "open-closed"]])
 
-(def ^:private moved "The links objcopy -S lays out again, which ours refuses by this class." {"empty" "moved" "expr" "moved" "headers-of-nothing" "moved" "aligned" "moved" "own-empties" "moved" "own-empties32" "moved"})
+(def ^:private moved "The links objcopy -S lays out again, which ours refuses by this class." {"empty" "moved" "expr" "moved" "headers-of-nothing" "moved" "aligned" "moved" "own-empties" "moved" "own-empties32" "moved" "open-versions" "moved" "open-threads" "moved"})
 
-(def ^:private links-wanted "How many directories test/asm/gld has, each with ld's file and objcopy's." 68)
+(def ^:private links-wanted "How many directories test/asm/gld has, each with ld's file and objcopy's." 81)
 
 (def ^:private crowds
   "How the pinned ld orders the names n0, n1, ... of a link of N of them, N -> the SHA-256 of a line a name, its .symtab's globals. By hand: an object of N labels in .text, `ld -z noexecstack -T` a script
@@ -354,8 +417,9 @@
   {3037 "e41f08c8b645b94e237cc19068641ba79e9021c034ea0ccb0ab039e02c82bc83" 3038 "081213f737e02d7b1c67fd13ab2b7c69b647ece23f1b70744141d1e004963c5b"
    3069 "a09fec1509b3e046bece78525d4bf6d949c94a6cf5878f8579295db18113e87e" 6143 "431da951f82efb36dbf127197a4c8c24d9332de9992399560f6c17c2bfb72026"})
 
-(defn- crowded "The numbers of crowds whose names ours orders otherwise." []
-  (vec (for [[n want] (sort crowds) :when (not= want (sha (.getBytes (str/join (map #(str % "\n") (#'gld/in-table :x86-64 [] [] (map #(str "n" %) (range n))))) "ISO-8859-1")))] n)))
+(defn- crowded "The numbers of crowds whose names ours orders otherwise, or whose hash table has another size than ld's." []
+  (vec (concat (for [[n want] {4098 2053 4099 4099 8208 4099 8209 8209 16410 8209 16411 16411 32771 32771} :when (not= want (dyn/buckets n))] [:buckets n]) ; (of the pinned ld's .hash)
+   (for [[n want] (sort crowds) :when (not= want (sha (.getBytes (str/join (map #(str % "\n") (#'gld/in-table :x86-64 [] [] (map #(str "n" %) (range n))))) "ISO-8859-1")))] n))))
 
 (defn -main
   "ROOT WORK [record NAME FILE | NAME...]: record writes NAME's ld.txt from FILE, a file the pinned ld linked; objects DIR WORK only assembles."
@@ -381,11 +445,11 @@
                 seen (set (map first refusals))]
             (doseq [f (files dir ".lds") :when (not (seen (str/replace f ".lds" "")))] (fail "gld-refused/" f ": no row"))
             (doseq [[s more end word & args] refusals]
-              (let [[e said] (outcome (mapv os (if (= :alone (first more)) (rest more) (cons "a" more))) (slurp (str dir "/" s ".lds")) args)]
+              (let [[e said] (outcome (mapv os (if (= :alone (first more)) (rest more) (cons "a" more))) (slurp (str dir "/" s ".lds")) (at-dir dir args))]
                 (when-not (and (= e end) (str/includes? said word)) (fail s " " more ": " e " (" said "), not " end " (" word ")"))))
             (doseq [[what v f by] refusal-mutants :let [[s more end word & args] (first (filter #(or (= by (first %)) (= by (last (second %)))) refusals))]]
               (when-not s (fail "control: " what ": no row " by))
-              (let [[e said] (with-redefs-fn {v (f @v)} (fn [] (outcome (mapv os (if (= :alone (first more)) (rest more) (cons "a" more))) (slurp (str dir "/" s ".lds")) args)))]
+              (let [[e said] (with-redefs-fn {v (f @v)} (fn [] (outcome (mapv os (if (= :alone (first more)) (rest more) (cons "a" more))) (slurp (str dir "/" s ".lds")) (at-dir dir args))))]
                 (when (and (= e end) (str/includes? said word)) (fail "control: " what ": not caught by " s))))
             ;; a member of an archive: named by its name alone refused, by its path and its place in the archive's not
             (when-not (= [:file-pattern false true] [(try (#'gld/names-file? "*b.o" "d/lib.a(b.o)") (catch arbace.lang.ExceptionInfo e (:gld/refused (ex-data e)))) (#'gld/names-file? "*c.o" "d/lib.a(b.o)") (#'gld/names-file? "*(b.o)" "d/lib.a(b.o)")])

@@ -134,19 +134,19 @@ look:	mov	$1, %eax
 	ret
 bump:	addl	$1, users(%rip)
 	ret
-mend:	push	%rbx				# each place of a static call is given its function
-	lea	__start_static_call_sites(%rip), %rbx
-1:	lea	__stop_static_call_sites(%rip), %rax
-	cmp	%rax, %rbx
-	jae	2f
-	movslq	(%rbx), %rdi
-	add	%rbx, %rdi
+mend:	push	%rbx				# each place of a static call is given its function, the last one first
+	mov	$(__stop_static_call_sites-__start_static_call_sites)/8, %ebx
+	jmp	2f
+1:	lea	__start_static_call_sites(%rip), %rdi
+	lea	(%rdi,%rbx,8), %rdi
+	movslq	(%rdi), %rax
+	add	%rax, %rdi
 #abcdfghijkmnopqrs|	lea	far(%rip), %rsi
 #l|	lea	who(%rip), %rsi
 	call	put
-	add	$8, %rbx
-	jmp	1b
-2:	pop	%rbx
+2:	dec	%ebx
+	jns	1b
+	pop	%rbx
 	ret
 	.globl	strchr, strstr
 strchr:	cmpb	%sil, (%rdi)
@@ -178,32 +178,30 @@ strstr:	push	%rdi
 	xor	%eax, %eax
 	pop	%rdi
 	ret
-put:	incl	given(%rip)
+put:	addl	$1, given(%rip)
 	ret
-flip:	push	%rbx				# the jump at each place of the key's is put in
-	lea	__start___jump_table(%rip), %rbx
-1:	lea	__stop___jump_table(%rip), %rax
-	cmp	%rax, %rbx
-	jae	2f
-	mov	%rbx, %rdi
+flip:	push	%rbx				# the jump at each place of the key's is put in, from the table's end
+	lea	__stop___jump_table(%rip), %rbx
+	jmp	2f
+1:	mov	%rbx, %rdi
 	mov	$1, %esi
-#m|	movslq	(%rbx), %rax
-#m|	add	%rbx, %rax
-#m|	lea	.Ltied(%rip), %rcx
-#m|	cmp	%rcx, %rax
+#m|	lea	.Ltied(%rip), %rax
+#m|	sub	%rbx, %rax
+#m|	cmp	%eax, (%rbx)
 #m|	jne	3f
-#m|	xor	%esi, %esi
+#m|	dec	%esi
 #m|3:
 	call	turn
-	add	$16, %rbx
-	jmp	1b
-2:	pop	%rbx
+2:	sub	$16, %rbx
+	lea	__start___jump_table(%rip), %rax
+	cmp	%rax, %rbx
+	jae	1b
+	pop	%rbx
 	ret
 turn:	movslq	(%rdi), %rax
-	add	%rdi, %rax
-#abcdfghijklmnopq|	movb	$0xe9, (%rax)
-#r|	movb	$0xcc, (%rax)
-#s|	movb	$0xeb, (%rax)
+#abcdfghijklmnopq|	movb	$0xe9, (%rdi,%rax)
+#r|	movb	$0xcc, (%rdi,%rax)
+#s|	movb	$0xeb, (%rdi,%rax)
 	ret
 #a|knot:
 #a|.Lknot:	.byte	0x0f, 0x1f, 0x44, 0, 0

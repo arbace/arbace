@@ -1710,7 +1710,8 @@ fma_check() {
   local exe=$AOT/bin/p_fma_bits
   aot_compile p_fma_bits "$fx" "$exe"
   [ ! -f "$exe.refused" ] || die "fma-check: the fixture's AOT refused: $(cat "$exe.refused")"
-  "$go/bin/go" tool objdump -s '^arbace/(py|pyctypes|libm)\.' "$exe" | grep -iE '\b(V?FN?M(ADD|SUB)[0-9A-Z]*)\b' | awk '{print $1}' | sort | uniq -c > "$d/fma.txt" || true
+  . "$root/tools/fmacheck/fused.bash"
+  fused_lines "$go" '^arbace/(py|pyctypes|libm)\.' "$exe" > "$d/fma.txt" || die "fma-check: the fixture's functions not looked at (go tool objdump)"
   local bad=0 allowed="" file line src
   while read -r n e; do
     file=${e%:*}; line=${e##*:}
@@ -2508,14 +2509,14 @@ runtime_gen_tables() {
     hr=$(header_roots) || return 1; roots=(--root-amd64 "$hr/root-x86_64" --root-arm64 "$hr/root-aarch64") ;; esac
   # queue 357: the 315 tables read 3.15.2's tree (extracted by REPR_PYTHON_VERSION=3.15 bin/repr-python pins --fetch); absent: said and
   # not judged, as ucd315_check
-  local top315="$root/.tmp/repr-python/Python-3.15.2" g315=() kept=()
+  local top315="$root/.tmp/repr-python/Python-3.15.2" g315=() kept=() asked="${tables[*]}" unjudged=""
   for tb in "${tables[@]}"; do
     case $tb in *315)
-      if [ ! -f "$top315/Include/patchlevel.h" ]; then echo "runtime: $(rt_gen_file "$tb") not judged: no 3.15.2 tree (REPR_PYTHON_VERSION=3.15 bin/repr-python pins --fetch)"; continue; fi
+      if [ ! -f "$top315/Include/patchlevel.h" ]; then echo "runtime: $(rt_gen_file "$tb") not judged: no 3.15.2 tree (REPR_PYTHON_VERSION=3.15 bin/repr-python pins --fetch)"; unjudged+="${unjudged:+ }$tb"; continue; fi
       g315=(--cpython315 "$top315") ;; esac
     kept+=("$tb")
   done
-  tables=("${kept[@]}"); [ ${#tables[@]} -gt 0 ] || return 0
+  tables=("${kept[@]}"); [ ${#tables[@]} -gt 0 ] || { echo "runtime gen-tables: FAIL: no table judged (asked: $asked)"; return 1; }
   rm -rf "$t"; mkdir -p "$t/out" "$t/ctl/out"; runtime_print "$t/src"
   gen() { (cd "$root" && ARBACE_PATH="$root" "$(arbace_exe)" "$root/tools/pyi/runtime_tables.ae" --cpython "$1" --musl "$2" \
              --goroot "${ARBACE_GOROOT:-/root/tamago-go}" "${roots[@]}" "${g315[@]}" "$3" "${@:4}") \
@@ -2572,6 +2573,8 @@ runtime_gen_tables() {
       echo "runtime gen-tables control $tb (one source fact changed): differs as it must"
     fi
   done
+  # what was left is said for the gate to show, and only what test/gate/not-judged.txt names may be (2027-01-01)
+  if [ -n "$unjudged" ]; then . "$root/bin/lib/not-judged.bash" && not_judged pyi-gen-tables "$RT_GEN_TABLES $RT_GEN_SLOW" "$unjudged" || rc=1; fi
   return $rc
 }
 
@@ -2835,13 +2838,17 @@ wheels_fetch_one() {
 
 # the pins' wheels and test wheels into WHEELS_CACHE/wheels, the suites' source archives into WHEELS_CACHE/sdists
 wheels_fetch() {
-  local file url sha bytes rest name n=0 got=0 ns=0
+  local file url sha bytes rest name n=0 got=0 ns=0 list tests suites
+  # the lists first, each asked (gate-asked-0102: read from < <(...) a failed one was "0 pinned wheels", status 0)
+  list=$(wheels_arbace list --pins "$WHEELS_PINS") && tests=$(wheels_arbace list --pins "$WHEELS_PINS" --set test-wheels) \
+    && suites=$(wheels_arbace suites --pins "$WHEELS_PINS") && [ -n "$list" ] && [ -n "$tests" ] && [ -n "$suites" ] \
+    || die "wheels fetch: $WHEELS_PINS's lists could not be read"
   while IFS=$'\t' read -r file url sha bytes rest; do
     n=$((n + 1)); if wheels_fetch_one wheels "$file" "$url" "$sha" "$bytes"; then got=$((got + 1)); fi
-  done < <(wheels_arbace list --pins "$WHEELS_PINS"; wheels_arbace list --pins "$WHEELS_PINS" --set test-wheels)
+  done <<< "$list"$'\n'"$tests"
   while IFS=$'\t' read -r name file url sha bytes rest; do
     ns=$((ns + 1)); if wheels_fetch_one sdists "$file" "$url" "$sha" "$bytes"; then got=$((got + 1)); fi
-  done < <(wheels_arbace suites --pins "$WHEELS_PINS")
+  done <<< "$suites"
   echo "wheels fetch: $n pinned wheels in $WHEELS_CACHE/wheels, $ns suites' sources in $WHEELS_CACHE/sdists ($got fetched)"
 }
 
@@ -2907,8 +2914,9 @@ wheels_check() {
   rm -rf "$W"; mkdir -p "$W/runs"
   # the layout against the host CPython's pip on the same wheels (all at once: their bin/ is one directory): pip's tree as a
   # listing (wheels_layout), live or recorded (queue 213), against the site's
-  local -a whls=()
-  while IFS=$'\t' read -r file url sha bytes sample script; do whls+=("$WHEELS_CACHE/wheels/$file"); done < <(wheels_arbace list --pins "$WHEELS_PINS")
+  local -a whls=(); local list
+  list=$(wheels_arbace list --pins "$WHEELS_PINS") && [ -n "$list" ] || { echo "  FAIL wheels check: $WHEELS_PINS's list could not be read"; return 1; }
+  while IFS=$'\t' read -r file url sha bytes sample script; do whls+=("$WHEELS_CACHE/wheels/$file"); done <<< "$list"
   if pyrec_outcome wheels/layout "$(pyrec_key "$WHEELS_PINS")" wheels_pip_layout "$W/pip" "${whls[@]}" > "$W/layout.pip"; then
     wheels_layout "$site/lib" "$site/bin" > "$W/layout.site"
     if diff "$W/layout.pip" "$W/layout.site" > "$W/layout.diff"; then
@@ -2937,7 +2945,7 @@ from $mod import ${attr%%.*}; sys.exit($attr())" "$site/lib" "${args[@]}"
       (cd "$T" && PYTHONHASHSEED=0 PYI_EXECUTABLE="$root/tools/pyi/python3" "$site/bin/$name" "${args[@]}" > "$r.out" 2> "$r.err"; echo $? > "$r.rc") || true
       if wheels_cmp "$c" "$r"; then echo "  pass the console script $name ${args[*]} (status $(cat "$r.rc"))"; else echo "  FAIL the console script $name"; bad=1; fi
     fi
-  done < <(wheels_arbace list --pins "$WHEELS_PINS")
+  done <<< "$list"
   # the negative controls: a platform wheel and a wheel whose RECORD digest is wrong, each refused, nothing installed
   local six; six=$(printf '%s\n' "${whls[@]}" | grep '/six-' | head -1)
   mkdir -p "$W/controls"

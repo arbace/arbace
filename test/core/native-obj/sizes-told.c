@@ -1,7 +1,9 @@
 /* Our own writing (guard-sizes-0101): where gcc 15.2 -O2 knows a size better than the analysis (refused-run-size.c names such functions): the unknown in front of a part or a block, where a second step led and gcc has 0
- * or, behind the part, counts on from there, and of what a call in the argument itself gives. The difference is held as it is, so that it grows no other way.
+ * or, behind the part, counts on from there. `seated`, of what a call in the argument itself gives, differed too until lost-call-0102. The difference is held as it is, so that it grows no other way.
  * nobj-opts: -O2 -fstrict-flex-arrays=3
- * nobj-differs: < seated 28 < backed 0 < stepped 0 0 3 > seated -1 > backed -1 > stepped -1 -1 0
+ * nobj-opts-arm64: -O2 -fstrict-flex-arrays=3
+ * nobj-beside-arm64: gcc
+ * nobj-differs: < backed 0 < stepped 0 0 3 > backed -1 > stepped -1 -1 0
  * nobj-mutant: size-front
  */
 typedef unsigned long ul;

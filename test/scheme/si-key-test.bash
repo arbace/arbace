@@ -36,7 +36,7 @@ k0=$(key)
 # control NAME PATH: a file of PATH (a file, or the first of a directory's in sorted order) changed must change the key
 control() {
   local f
-  if [ ! -e "$r/$2" ]; then echo "skip $1: no $2 in this tree"; return; fi
+  if [ ! -e "$r/$2" ]; then echo "not judged: si-key-path: $1: no $2 in this tree"; return; fi
   if [ -d "$r/$2" ]; then f=$(cd "$r" && find "$2" -type f -name '*.ae' | LC_ALL=C sort | head -1); else f=$2; fi
   [ -n "$f" ] || { bad "$1: no file under $2"; return; }
   edit "$f"

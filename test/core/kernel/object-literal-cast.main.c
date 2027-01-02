@@ -1,13 +1,13 @@
 /* object-literal-cast.c's hosted harness (core-kernel c2r-objects-judge). Arbace's own. */
 #include <stdio.h>
-unsigned long lock(int);
-int opens(unsigned), halves(void), second(void);
+unsigned long seal(unsigned long), sown(unsigned);
+int halves(void), second(void), inside(void);
 unsigned pair(int), named(void);
 int main(void)
 {
-	printf("%lx %lx %lx %lx\n", lock(1), lock(2), lock(4), lock(8));	/* cd 494d 544e494d 4d41524f4a52414d */
-	printf("%d %d %d\n", opens(0x4c4c4944), opens(0x21455552), opens(0x44));	/* 1 1 0 */
+	printf("%lx %lx\n", seal(0), seal(1957));	/* afcac291026e79ab afcac2910270c63e */
+	printf("%lx %lx %lx %lx %lx\n", sown(1), sown(2), sown(4), sown(8), sown(13));	/* 45474153 4c4c4944 4b45454c 454c414b 18d6475c3a */
 	printf("%x %x %x\n", pair(0), pair(1), pair(2));	/* 41424546 49534e4e 534c4c45 */
-	printf("%d %x %c\n", halves(), named(), second());	/* 17058 656d616e M */
+	printf("%d %x %c %x\n", halves(), named(), second(), inside());	/* 17058 656d616e M 43 */
 	return 0;
 }

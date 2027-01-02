@@ -1868,6 +1868,16 @@
         ("__builtin_isfinite" "__builtin_finite") (b (list 'and (list 'not nan) (list 'not inf)))
         "__builtin_signbit" (b neg)))))
 
+(defn- own-operand
+  "The operand v of a classifying builtin NM that names a float's type (`__builtin_isinff`: chk/builtin-fn's), brought to it, or nil: another builtin. ci's natives read a double,
+  so a long double's builtin has a value that is none as one, which says the same of it. Fault own-type (test/core/kernel/cgo-own-types.c): never."
+  [nm v]
+  (when-let [own (when-not (fault? "own-type") (build/own-float nm))]
+    (case (:k own)
+      :ldouble (cond (= 'crt/Wide (:g v)) v (and (wide-g? (:g v)) (not (wint-g? (:g v)))) (conv v 'crt/Wide) (= 'float64 (:g v)) v :else (conv v 'float64))
+      (:double :float) (let [g (gtype own)] (if (= g (:g v)) v (conv v g)))
+      nil)))
+
 (defn- library-builtin
   "The function a builtin is called as through ci, as build.ae's call-node calls it when no inline lowering takes it: the
   library's X of __builtin_X (builtin-aliases), a native of ci's table (builtin-natives); nil for another. A classification or
@@ -1877,7 +1887,9 @@
              (not (re-matches #"__builtin_(inf|huge_val|nan|nans).*" nm))
              (not (and (re-matches wide-classes nm) (wide-g? (:g (first vs))))))
     (let [lib (subs nm 10)]
-      (cond (contains? build/builtin-aliases lib) lib
+      (cond ;; gcc computes it in place, and the unit has a function X of its own: machine, where the builder does so too (build/own-named?)
+            (and (contains? build/in-place-by-name lib) (contains? (:own-fns *ctx*) lib)) (machine! nm " where the unit defines a function " lib)
+            (contains? build/builtin-aliases lib) lib
             (contains? build/builtin-natives nm) nm))))
 
 (defn- promoted
@@ -2025,7 +2037,7 @@
   "A core.builtin's value, as the builder lowers the builtin; machine for one the plain tier does not take."
   [a ct vs]
   (let [nm (or (builtin-name a) (machine! "a builtin of no name"))
-        g (when (and ct (not= :void (:k (chk/unq ct)))) (place-g ct))]
+        g (when (and ct (not= :void (:k (chk/unq ct)))) (place-g ct)) own (when (= 1 (count vs)) (own-operand nm (first vs)))]
     (cond
       ;; queue 803: va_start stores the frame's VA area into the va_list (the builder's vastart; its arguments past the
       ;; second evaluated first), va_end evaluates its operand's place
@@ -2074,8 +2086,9 @@
       ;; alloca (queue 822, CR4b-Q19 (a))
       (#{"__builtin_alloca" "alloca"} nm) (alloca-value vs)
       (= nm "__builtin_alloca_with_align") (alloca-value vs (quot (long (or (:c (second vs)) (machine! "an alignment of no constant"))) 8))
-      (and (re-matches wide-classes nm) (seq vs) (= 'crt/Wide (:g (first vs))))
-      (let [v (wide-classify nm (first vs))] (if (or (nil? g) (= g (:g v))) v (conv v g)))
+      (and own (not= 'crt/Wide (:g own))) (call-value nm [(promoted own)] g)
+      (and (re-matches wide-classes nm) (seq vs) (= 'crt/Wide (:g (or own (first vs)))))
+      (let [vs (if own [own] vs) v (wide-classify nm (first vs))] (if (or (nil? g) (= g (:g v))) v (conv v g)))
       ;; the library's function or ci's native, called through ci with its arguments as the builder's arg-node passes them
       (library-builtin nm vs)
       (let [lib (library-builtin nm vs)
@@ -4802,7 +4815,7 @@
                                    :let [[_ nm] (nth (:fns frag) l) id (nth fmap0 l)]
                                    :when (and id (not (contains? compiled (long id))) (not (contains? build/ci-natives nm)))]
                                nm))
-             :compiled compiled :tls tls :gname gname :ftypes ftypes
+             :compiled compiled :tls tls :gname gname :ftypes ftypes :own-fns (set (map :name all-defns))
              :fn-frames fn-frames :cdtor-tops (cdtor-tops u) :centries (checker-entries u)
              :asm-labels (asm-labels u) :alias-names (alias-names u)
              :aggs (atom {}) :init init-hooks :asm-volatile (facts/asm-volatile-ops unit)
@@ -4858,7 +4871,7 @@
         target-ok? (fn [t] (let [to (:to (ctype t)) u (when to (chk/unq to))]
                              (boolean (and u (not (frame-only? to))
                                            (case (:k u)
-                                             :struct (try (agg-g to) (catch arbace.lang.ExceptionInfo _ nil))
+                                             :struct (try (agg-g to) (catch arbace.lang.ExceptionInfo e (when-not (:cgo/machine (ex-data e)) (throw e))))
                                              (:char :schar :uchar :short :ushort :int :uint :long :llong :ulong :ullong :float :double) true
                                              false)))))
         ;; the names something outside the unit calls all the same: musl's, which its own code calls by name (§15.7.1's Limits),

@@ -155,7 +155,7 @@
    ["the loaded bytes by their addresses" #'gld/phdrs-of (fn [f] (fn [b] (mapv #(assoc (vec %) 4 (nth % 3)) (f b)))) :binary "segments"]
    ["a prefixed object's sections at no alignment" #'ls/align-up (fn [_] (fn [a _] a)) :prefix "kinds"]])
 
-(def ^:private wanted "How many fixtures, calls of ar and their answers, and records of objcopy's there are." {:objects 14 :calls 34 :answers 34 :cut 1 :added 3})
+(def ^:private wanted "How many fixtures, calls of ar and their answers, and records of objcopy's there are." {:objects 14 :calls 34 :answers 34 :cut 1 :added 3 :bare 4})
 
 (defn -main
   "ROOT WORK: the check. ROOT WORK objects: the objects of every fixture under WORK, for the recording; record NAME LD PREFIXED; ar-files."
@@ -174,7 +174,7 @@
         (when-not (= [false true] (map @#'gldr/too-many? [65279 65280])) (fail "the most section headers a file's header can say"))
         ;; (lists walked side by side end with the shorter, and a file that is gone asks nothing: how many there are is said here)
         (let [lines #(count (str/split-lines (slurp (str ar-dir %)))) having (fn [f] (count (filter #(.isFile (java.io.File. (str base % f))) names)))
-              got {:objects (count names) :calls (lines "/calls.txt") :answers (lines "/want.txt") :cut (having "/cut.txt") :added (having "/added.txt")}]
+              got {:objects (count names) :calls (lines "/calls.txt") :answers (lines "/want.txt") :cut (having "/cut.txt") :added (having "/added.txt") :bare (having "/bare.txt")}]
           (when-not (= wanted got) (fail "what is recorded: " got ", not " wanted)))
         (doseq [[l got want] (map vector (str/split-lines (slurp (str ar-dir "/calls.txt"))) (calls ar-dir (str work "/ar")) (str/split-lines (slurp (str ar-dir "/want.txt"))))]
           (when-not (= got want) (fail "ar " l ": " got ", not " want)))
@@ -190,6 +190,12 @@
           (let [p (str work "/" n "/whole.o") add #(refusal-or (fn [] (write! p (link (objs n))) (objcopy/run ["--add-section" (str ".our=" base n "/a.s") p (str p ".more")]) (sha (read! (str p ".more")))))]
             (when-not (= (add) (str/trim (slurp f))) (fail "objcopy --add-section of the object " n ": " (add) ", not " (str/trim (slurp f))))
             (when (= (add) (with-redefs-fn {#'objcopy/behind-added? (constantly false)} add)) (fail "control: the tables' numbers left when a section is added: not caught by " n))))
+        ;; an object without what is for debugging, by the record bare.txt; the symbols it leaves are told by both controls
+        (doseq [n names :let [f (java.io.File. (str base n "/bare.txt"))] :when (.isFile f)]
+          (let [p (str work "/" n "/whole.o") want (str/trim (slurp f)) bare #(refusal-or (fn [] (write! p (link (objs n))) (objcopy/run ["-g" p (str p ".bare")]) (sha (read! (str p ".bare")))))]
+            (when-not (= (bare) want) (fail "objcopy -g of the object " n ": " (bare) ", not " want))
+            (doseq [[what f] [["every symbol of a file or section left" (constantly false)] ["one that a relocation names taken too" (fn [_ s] (contains? #{3 4} (:type s)))]]]
+              (when (= want (with-redefs-fn {#'objcopy/for-debugging? f} bare)) (fail "control: objcopy -g: " what ": not caught by " n)))))
         ;; the loaded bytes hold no symbols: -S beside -O binary says nothing more
         (let [in (link-of root work "counter2") out (str in ".bin")]
           (objcopy/run ["-S" "-O" "binary" in out])
@@ -202,7 +208,7 @@
         (when (= "overlap" (with-redefs-fn {#'objcopy/overlap (constantly nil)} #(copy-of work (last copies)))) (fail "control: two sections at one place let pass: not caught"))
         (when (= (last (first copies)) (with-redefs-fn {#'gld/debug-section? (constantly false)} #(copy-of work (first copies)))) (fail "control: -S with the debugging information left: not caught"))
         (let [o (link (objs "names"))]
-          (doseq [[end args] [["option" ["--prefix-symbols=x" "-S"]] ["input-kind" ["-S"]] ["dump" ["--dump-section" ".nope=x"]] ["alone" ["--strip-unneeded-symbol=loc"]] ["symbols" []] ["option" ["-j" ".data"]]]]
+          (doseq [[end args] [["option" ["--prefix-symbols=x" "-S"]] ["option" ["-g" "-S"]] ["input-kind" ["-S"]] ["dump" ["--dump-section" ".nope=x"]] ["alone" ["--strip-unneeded-symbol=loc"]] ["symbols" []] ["option" ["-j" ".data"]]]]
             (write! (str work "/o.o") o)
             (let [got (refusal #(objcopy/run (concat args [(str work "/o.o") (if (= end "dump") "/dev/null" (str work "/o.out"))])))] (when-not (= got end) (fail "objcopy " args ": " got ", not " end)))))
         (let [want (str/split-lines (slurp (str root "/test/asm/gld-retain/sections.txt"))) got (kept-rows root work)]
@@ -220,7 +226,7 @@
                 make #(try (case by :less (lessened in) :binary (sha (objcopy/binary (read! in) #{})) :prefix (sha (objcopy/prefix (read! in) "own_"))) (catch Exception _ nil))]
             (when (= (make) (with-redefs-fn {v (f @v)} make)) (fail "control: objcopy: " what ": not caught by " n))))
         (println (str "ldr-check: " (count names) " objects joined, " (count (str/split-lines (slurp (str ar-dir "/calls.txt")))) " calls of ar, the renamed symbols and sections to be kept against binutils 2.45.1's, "
-                      (+ 6 (count refusals)) " ends by name, " (+ 1 (count kept-mutants) (count mutants) (count ar-mutants) (count objcopy-mutants)) " mutants: " (if (zero? (long @bad)) "ok" (str @bad " failed"))))))
+                      (+ 7 (count refusals)) " ends by name, " (+ 1 (count kept-mutants) (count mutants) (count ar-mutants) (count objcopy-mutants)) " mutants: " (if (zero? (long @bad)) "ok" (str @bad " failed"))))))
     (flush)
     (when (pos? (long @bad)) (System/exit 1))
     (shutdown-agents)))

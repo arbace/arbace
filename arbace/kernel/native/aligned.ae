@@ -4,8 +4,13 @@
 
   The templates write an access of a scalar as one of its size, and a copy or a fill of an aggregate in words from its start, the rest in a 4, a 2
   and a 1. Both keep the rule by themselves where C's types put a scalar at a multiple of its size and an aggregate at one of 8 (whose size is one
-  too). What the templates are given says no alignment, so the rest is found here, in the checker's types, and refuses the unit by name; nothing
-  is written in smaller pieces. More is refused than need be, never less: a form that is only measured counts as one that is run."
+  too). What the templates are given says no alignment, so the rest is found here, in the checker's types, and refuses the unit by name; no scalar
+  is written in smaller pieces. More is refused than need be, never less: a form that is only measured counts as one that is run.
+
+  What is written, copied or cleared whole and stands at a multiple of less than 8 is not refused: `asked` says how wide the unit's copies and
+  fills may be, the least such alignment, and the templates go by it (native/*widest*). An object of a function needs none of that by itself: on
+  arm64 each aggregate declared there has a place at a multiple of 8 (build/room-align), and under the option each temporary (build/frame-temp),
+  so its bytes may be fetched by words, by a call that passes it too."
   (:require [arbace.c.build :as build]
             [arbace.c.check :as chk]
             [arbace.string :as str])
@@ -57,34 +62,77 @@
           :else (let [al (min 8 (natural (:t mm)) (max 1 (needs (:t mm))))]
                   (when (or (pos? (mod (long off) al)) (< (long (chk/align-of rt)) al)) (str "the member " m " of a packed record"))))))
 
+(defn- inner
+  "The least that something of the type T, an aggregate or an array, stands at a multiple of inside it, itself left out: what an initializer writes there whole (a string, a structure, the
+  zeros of what it leaves out)."
+  ^long [t]
+  (let [t (chk/unq t) whole? (fn [x] (let [k (:k (chk/unq x))] (or (= :array k) (aggregates k))))
+        of (fn [x] (if (and (whole? x) (not (incomplete? x))) (min (natural x) (inner x)) 8))]
+    (cond (= :array (:k t)) (of (:of t))
+          (:rec t) (reduce min 8 (for [m (.get ^java.util.HashMap (:rec t) :members) :when (:t m)] (min (of (:t m)) (if (whole? (:t m)) (long (chk/align-of t)) 8))))
+          :else 8)))
+
 (def ^:private in-place "Builtins written in place for a few bytes, word by word, whatever their pointers' types (arbace.c.build)."
   #{"__builtin_memcpy" "__builtin_memmove" "__builtin_memset"})
 
-(defn fault
-  "What of the checked UNIT asks an access that -mstrict-align forbids, or can't be shown not to, in words, or nil."
-  [unit]
+(defn asked
+  "What the checked UNIT asks under -mstrict-align: {:fault an access it forbids, or that can't be shown not to be one, in words, or nil :widest the bytes that a copy or a fill
+  may take at once, 1, 2, 4 or 8}. FAULT strict-place and strict-loose: the place that `p[i] = v` writes isn't asked (build/bears! looks at what is written, but for the second)."
+  [unit & [fault]]
   (let [^IdentityHashMap m (:results unit) res (fn [f] (when (or (seq? f) (symbol? f) (vector? f)) (.get m f)))
-        parts (IdentityHashMap.)
+        ;; what is part of an access and not read itself; what is only copied or cleared whole; the declarations of objects; an assignment whose value something takes
+        parts (IdentityHashMap.) wholes (IdentityHashMap.) declared (IdentityHashMap.) used (IdentityHashMap.)
+        widest (volatile! 8) at-most (fn [n] (vswap! widest min (long n)) nil)
+        entry (fn [r] (or (:entry r) r)) ; (a name's own, of a use of it)
+        head-of (fn [f] (when (and (seq? f) (symbol? (first f))) (name (first f))))
+        whole-type? (fn [t] (and (aggregates (:k (chk/unq t))) (not (incomplete? t)) (> (build/size-of t) 1) (< (natural t) 8)))
+        ;; (one that a call gives has a place of the frame here, as an object of the function has)
+        called? (fn [f] (let [h (when (seq? f) (first f))] (or (seq? h) (and (symbol? h) (:kind (entry (res h)))))))
+        framed? (fn [f r] (or (= "compound-lit" (head-of f)) (called? f) (let [e (entry r)] (and (= :obj (:kind e)) (= :n (:linkage e)) (not (:static (:m e)))))))
+        given! (fn given! [x] (if (= "init" (head-of x)) (run! given! (rest x)) (.put wholes x true)))
+        declared! (fn [x init] (let [r (res x)]
+                                 (.put parts x true)
+                                 (when r (.put declared (entry r) true))
+                                 (when init (given! init) (when (:t r) (at-most (inner (:t r)))))))
         forms (for [^Map$Entry e (.entrySet m) :let [r (.getValue e)] :when (and (map? r) (map? (:t r)))] [(.getKey e) r])]
     ;; (the object a member is taken of, or an address of, isn't read whole; a call's result and a literal are first written whole)
-    (doseq [[f _] forms :when (and (seq? f) (symbol? (first f)))]
-      (when (or (str/starts-with? (name (first f)) ".-") (#{"addr" "sizeof"} (name (first f))))
-        (let [x (second f)] (when (and (:lv (res x)) (not (and (seq? x) (= 'compound-lit (first x))))) (.put parts x true)))))
+    (doseq [[f _] forms :when (seq? f)]
+      (when (symbol? (first f))
+        (when (or (str/starts-with? (name (first f)) ".-") (#{"addr" "sizeof"} (name (first f))))
+          (let [x (second f)] (when (and (:lv (res x)) (not= "compound-lit" (head-of x))) (.put parts x true)))))
+      (doseq [x (rest f) :when (#{"set!" "aset"} (head-of x))] (.put used x true)))
     (binding [chk/*cx* (merge {:ldouble-size 16} chk/*cx*)]
-      (first
-        (sort
-          (keep (fn [[f {:keys [t kind linkage lv bits]}]]
-                  (let [k (:k (chk/unq t)) head (when (and (seq? f) (symbol? (first f))) (name (first f)))]
-                    (cond
-                      (and kind (not= :obj kind)) nil
-                      kind (when (and (= :n linkage) (or (aggregates k) (= :array k)) (not (incomplete? t)) (> (build/size-of t) 1) (< (natural t) 8))
-                             (str "the local object " (if (symbol? f) (name f) "of a function") ", written whole and aligned to " (natural t)))
-                      bits "a bit-field"
-                      (in-place head) (str head " of a few bytes")
-                      (some (fn [[rt m]] (member-fault rt m)) (steps f res)) (some (fn [[rt m]] (member-fault rt m)) (steps f res))
-                      (aggregates k) (when (and (not (.containsKey parts f)) (not (incomplete? t)) (> (build/size-of t) 1) (< (natural t) 8))
-                                       (str "a value of " (chk/tstr (chk/unq t)) " copied whole, aligned to " (natural t)))
-                      (and lv (not (aggregates (:k (element t)))) (under-aligned? t)) (str "an object of " (chk/tstr (chk/unq t)) " aligned to " (natural t))
-                      (= :ptr k) (let [to (:to (chk/unq t))]
-                                   (when (and to (not (aggregates (:k (chk/unq to)))) (under-aligned? to)) (str "a pointer to " (chk/tstr (chk/unq to)) " aligned to " (natural to)))))))
-                forms))))))
+      (doseq [f (tree-seq coll? seq (@#'build/unit-forms (:rd unit))) :when (seq? f)]
+        (case (head-of f)
+          "set!" (when (= 3 (count f)) (.put wholes (second f) true) (.put wholes (nth f 2) true))
+          "aset" (when (= 4 (count f)) (.put wholes (nth f 3) true))
+          ("var" "declare") (declared! (second f) (when (= 3 (count f)) (nth f 2)))
+          ("let" "for") (when (vector? (second f)) (doseq [[h x :as d] (@#'build/let-decls (second f)) :when (= 'c/var h)] (declared! x (when (= 3 (count d)) (nth d 2)))))
+          "compound-lit" (do (run! given! (drop 2 f)) (when-let [t (:t (res f))] (at-most (inner t))))
+          ;; (of more than 16 bytes: written where the caller said, which is no more than the type's own multiple)
+          "return" (let [x (second f) t (:t (res x))] (when (#{"set!" "aset"} (head-of x)) (.put used x true)) (when (and t (whole-type? t) (> (build/size-of t) 16)) (at-most (natural t)) (.put wholes x true)))
+          nil))
+      (let [faults (doall
+                     (keep (fn [[f {:keys [t kind lv bits] :as r}]]
+                             (let [k (:k (chk/unq t)) head (head-of f)
+                                   whole (fn [] (when (and (whole-type? t) (not (.containsKey parts f)))
+                                                  (cond (framed? f r) nil
+                                                        ;; (its place has no form of its own, as set!'s has)
+                                                        (and (= "aset" head) (not (.containsKey used f))) (when-not (#{"strict-place" "strict-loose"} fault) (at-most (natural t)))
+                                                        (and (= "set!" head) (not (.containsKey used f))) nil
+                                                        (and (.containsKey wholes f) (not (contains? (chk/quals t) :volatile))) (at-most (natural t))
+                                                        :else (str "a value of " (chk/tstr (chk/unq t)) " passed or read by words, aligned to " (natural t) ": " (let [x (pr-str f)] (subs x 0 (min 80 (count x))))))))]
+                               ;; (a parameter of more than 16 bytes comes by the address of a copy that its caller made)
+                               (when (and (symbol? f) (framed? f r) (not (.containsKey declared (entry r))) (whole-type? t) (> (build/size-of t) 16)) (at-most (natural t)))
+                               (cond
+                                 (and kind (not= :obj kind)) nil
+                                 (symbol? f) (whole)
+                                 bits "a bit-field"
+                                 (in-place head) (str head " of a few bytes")
+                                 (some (fn [[rt m]] (member-fault rt m)) (steps f res)) (some (fn [[rt m]] (member-fault rt m)) (steps f res))
+                                 (aggregates k) (whole)
+                                 (and lv (not (aggregates (:k (element t)))) (under-aligned? t)) (str "an object of " (chk/tstr (chk/unq t)) " aligned to " (natural t))
+                                 (= :ptr k) (let [to (:to (chk/unq t))]
+                                              (when (and to (not (aggregates (:k (chk/unq to)))) (under-aligned? to)) (str "a pointer to " (chk/tstr (chk/unq to)) " aligned to " (natural to)))))))
+                           forms))]
+        {:fault (first (sort faults)) :widest @widest}))))

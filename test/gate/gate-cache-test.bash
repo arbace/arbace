@@ -54,6 +54,9 @@ fi
 # 2. bin/diffcheck, 3. bin/generated-check: the executable they run is the gate's
 for s in diffcheck generated-check; do
   r=$T/$s; mk_tree "$r"; rm -f "$r/ran"
+  # (what bin/diffcheck's key hashes beside them: a file of it that is not there is no key, fail-open-keys-test)
+  mkdir -p "$r"/test/{diffcheck,oracle/forms,j2g/fixtures}
+  touch "$r"/test/diffcheck/{driver.ae,gen.ae,excluded.edn,jforms-excluded.edn} "$r"/test/oracle/{driver,runner}.ae "$r/test/j2g/fixtures.edn"
   (cd "$r" && ARBACE_GATE_EXES=$r/exes "$r/bin/$s" > "$r/out" 2>&1)
   if [ -f "$r/ran" ] && grep -qx "$r/exes/$K20/amd64/arbace" "$r/ran"; then ok "$s runs EXES/KEY20/amd64/arbace"
   else bad "$s did not run the gate's executable (ran: $(cat "$r/ran" 2>&1 | head -1))"; fi

@@ -283,10 +283,10 @@ c2r_locals_judge() {
   local n t f a b
   while read -r n t; do
     for f in "$2" "$3"; do
-      a=$(readelf -sW "$f" | awk -v n="$n" -v t="$t" '$8 == n { k++; s = $4 " " $5 ($4 == "OBJECT" ? " " $3 : ""); at = $7 " " $2 }
+      a=$(readelf -sW "$f" | awk -v n="$n" -v t="$t" -v rust="$(c2r_made)" '$8 == n { k++; s = $4 " " $5 ($4 == "OBJECT" ? " " $3 : ""); at = $7 " " $2 }
         NF == 8 { w[$7 " " $2] = w[$7 " " $2] " " $8 }
         END { if (k != 1) { print "in " k + 0 " symbols"; exit } m = split(w[at], x, " ")
-          for (i = 1; i <= m; i++) if (x[i] == t || (x[i] ~ /^(_R|c2r_)/ && x[i] ~ ("(^|[0-9_])" t "$"))) { print s; exit } print s ", not at " t }')
+          for (i = 1; i <= m; i++) if (x[i] == t || ((x[i] ~ rust || x[i] ~ /^c2r_/) && x[i] ~ ("(^|[0-9_])" t "$"))) { print s; exit } print s ", not at " t }')
       if [ "$f" = "$2" ]; then b=$a; [[ $b == *" LOCAL"* && $b != *", not at"* ]] || { echo "gcc's object has $n $b: nothing compared"; return 1; }; fi
     done
     [ "$a" = "$b" ] || { echo "the local symbol $n is $b in gcc's object, $a in the Rust's"; return 1; }
@@ -302,7 +302,7 @@ c2r_kept() {
     match($0, /^ *\[ *[0-9]+\] /) { i = $0; sub(/^ *\[ */, "", i); i += 0; split(substr($0, RSTART + RLENGTH), f, " "); sec[i] = f[1] " " f[2] " " flags(f[7] ~ /^[A-Zop]+$/ ? f[7] : "-"); name[i] = f[1]; next }
     /^Relocation section / { r = $3; gsub(/\047/, "", r); sub(/^\.rela/, "", r); next } /^Symbol table / { r = ""; next }
     r != "" && $1 ~ /^[0-9a-f]+$/ && NF >= 5 { m++; rs[m] = r; ro[m] = $1; rt[m] = $3 " " $5 $6 $7; next }
-    NF == 8 && ($8 == n || ($8 ~ /^(_R|c2r_)/ && $8 ~ ("[0-9_]" n "$"))) { k++; at = $2; size = $3; s = $4 " " (made != "" && $8 ~ rust && $5 == "GLOBAL" ? "LOCAL" : $5) " " $3 " in " sec[$7]; of = name[$7] }
+    NF == 8 && ($8 == n || (($8 ~ rust || $8 ~ /^c2r_/) && $8 ~ ("[0-9_]" n "$"))) { k++; at = $2; size = $3; s = $4 " " (made != "" && $8 ~ rust && $5 == "GLOBAL" ? "LOCAL" : $5) " " $3 " in " sec[$7]; of = name[$7] }
     function flags(x) { if (made == "kept") gsub(/R/, "", x); return x == "" ? "-" : x }
     function num(h,  i, v) { h = tolower(h); for (i = 1; i <= length(h); i++) v = v * 16 + index("0123456789abcdef", substr(h, i, 1)) - 1; return v }
     END { if (k != 1) { print "in " k + 0 " symbols"; exit } for (i = 1; i <= m; i++) if (rs[i] == of && num(ro[i]) >= num(at) && num(ro[i]) < num(at) + size) s = s ", +" num(ro[i]) - num(at) " " rt[i]; print s }'
@@ -339,7 +339,7 @@ run_c2r_told() {
     awk -F'\t' '!($1 in s) { s[$1] = $1 "\t" $2 "\t" $3 "\t" $4; o[++n] = $1; m[$1] = -1 } NF > 4 && $5 + 0 > m[$1] { m[$1] = $5 + 0 } END { for (i = 1; i <= n; i++) print s[o[i]] "\t" m[o[i]] }')
   # whether the unit's own table says of each function it names which attribute it has, an empty one of a unit that uses none: `whole`
   st=whole; [ -f "$b.warns.tsv" ] && awk -F'\t' '$4 != "error" && $4 != "warning" && $4 != "unit" { exit 1 }' "$b.warns.tsv" || st=short; [ -n "$names" ] || [ $st = short ] || st=none
-  { echo names; [ -z "$names" ] || echo "$names"; echo gcc; readelf -hSsrW "$1" 2>&1; echo rust; readelf -hSsrW "$2" 2>&1; } | awk -v any="${C2R_LISTS_FAULT:-}" -v table_is="$st" '
+  { echo names; [ -z "$names" ] || echo "$names"; echo gcc; readelf -hSsrW "$1" 2>&1; echo rust; readelf -hSsrW "$2" 2>&1; } | awk -v any="${C2R_LISTS_FAULT:-}" -v table_is="$st" -v rust="$(c2r_made)" '
     BEGIN { part = 0 }
     part == 0 && $0 == "names" { part = 1; next }
     part == 1 && $0 == "gcc" { part = 2; next } part == 2 && $0 == "rust" { part = 3; r = 0; next }
@@ -367,7 +367,7 @@ run_c2r_told() {
     function base(x, p,  i, d, l, y) {
       if (p == 2) { while (sub(/\.(isra|constprop|part|cold)(\.[0-9]+)*$/, "", x)); return x }
       sub(/\.llvm\..*$/, "", x)
-      if (x ~ /^_R/) for (i = 3; i < length(x); i++) { if (substr(x, i) !~ /^[0-9]/ || substr(x, i - 1, 1) ~ /[0-9]/) continue; match(substr(x, i), /^[0-9]+/); l = substr(x, i, RLENGTH) + 0; y = substr(x, i + RLENGTH); if (length(y) == l + 1 && y ~ /^_/) y = substr(y, 2); if (length(y) == l) { x = y; break } }
+      if (x ~ rust) for (i = 3; i < length(x); i++) { if (substr(x, i) !~ /^[0-9]/ || substr(x, i - 1, 1) ~ /[0-9]/) continue; match(substr(x, i), /^[0-9]+/); l = substr(x, i, RLENGTH) + 0; y = substr(x, i + RLENGTH); if (length(y) == l + 1 && y ~ /^_/) y = substr(y, 2); if (length(y) == l) { x = y; break } }
       sub(/^c2r_inline_/, "", x); return x }
     function by(p, q,  k, s, l) { l = ""; s = 0; for (k = 1; k <= c; k++) if (fp[k] == p && !((q, p, fn[k]) in done) && ((q, p, fn[k]) in cnt)) { done[q, p, fn[k]]; l = l (l == "" ? "" : " ") fn[k] ":" cnt[q, p, fn[k]] } if ((q, p, "") in cnt) l = l (l == "" ? "" : " ") "-:" cnt[q, p, ""]; return l == "" ? "-" : l }
     function alike(q,  x, k) { for (x in cnt) { split(x, k, SUBSEP); if (k[1] == q && (!((q, 5 - k[2], k[3]) in cnt) || cnt[x] != cnt[q, 5 - k[2], k[3]])) return 0 } return 1 }
@@ -574,6 +574,22 @@ c2r_unnamed_agrees() {
       exit bad }' "$c" $([ -f "$d/$id.warns.tsv" ] && echo "$d/$id.warns.tsv") "$d/$id.rs" $([ -f "$d/$id.accepted.tsv" ] && echo "$d/$id.accepted.tsv")
 }
 
+# c2r_kept_agrees RS..: each pointer that a text keeps as it is made (`c2r_skK`, SPEC §15.83) is written before it is read, in the order of the text, and both happen in its function; a line for each that isn't, status 1.
+# C2R_KEPT_FAULT=unset: one that is read unset passes; unused: one that nothing reads
+c2r_kept_agrees() {
+  LC_ALL=C awk -v fault="${C2R_KEPT_FAULT:-}" '
+    function told(n, w) { print FILENAME2 ": " n " of " fn ": " w; bad = 1 }
+    function ended(  n) { for (n in there) { if (!(n in wrote) && !(n in read)) { if (fault != "unused") told(n, "neither written nor read") } else if (!(n in read) && fault != "unused") told(n, "nothing reads it") } split("", there); split("", wrote); split("", read) }
+    FNR == 1 { ended(); fn = "-"; FILENAME2 = FILENAME; sub(/.*\//, "", FILENAME2) }
+    match($0, /(^|[ \t])fn [A-Za-z0-9_]+/) { ended(); fn = substr($0, RSTART, RLENGTH); sub(/.*fn /, "", fn) }
+    /let mut c2r_sk[0-9]+/ { n = $0; sub(/.*let mut /, "", n); sub(/[^A-Za-z0-9_].*/, "", n); there[n]; next }
+    { l = $0
+      while (match(l, /c2r_sk[0-9]+/)) { n = substr(l, RSTART, RLENGTH); l = substr(l, RSTART + RLENGTH)
+        if (l ~ /^ =([^=]|$)/) wrote[n]
+        else { if (!(n in wrote) && !(n in read) && fault != "unset") told(n, "read, and nothing wrote it before"); read[n] } } }
+    END { ended(); exit bad }' "$@"
+}
+
 # c2r_left_agrees D ID [LOG]: whether D/ID.left.tsv is there, and is empty where the unit has no C shim, and LOG says `ok, whole` of it, or `told:` (SPEC §15.55) or `unproved`, and nowhere else; one line where it doesn't, status 1
 c2r_left_agrees() {
   local t=$1/$2.left.tsv
@@ -644,6 +660,7 @@ c2r_object_judge() {
   c2r_left_agrees "$d" "$id" "$log" || return 1
   # (gcc's object of a fixture with a line c2r-gcc-object stands beside the raises)
   [ ! -f "${d%/*}/gcc/$id/$id.o" ] || c2r_unnamed_agrees "$d" "$id" "$c.c" "${d%/*}/gcc/$id/$id.o" || return 1
+  [ ! -f "$d/$id.rs" ] || c2r_kept_agrees "$d/$id.rs" || return 1
   while IFS= read -r w; do r=$(awk -F'\t' '{ print $1, $2 }' "$d/$id.left.tsv" | sort | paste -sd, - | sed 's/,/, /g'); [ "$r" = "$(sed 's/, */\n/g' <<< "$w" | sort | paste -sd, - | sed 's/,/, /g')" ] || { echo "in C: ${r:-nothing}, against its c2r-in-c line"; return 1; }; done < <(sed -n 's|^ */\* c2r-in-c: \(.*\) \*/$|\1|p' "$c.c")
   while IFS= read -r w; do grep -qxF -- "c2r: $id: read whole: $w" "$log" || { echo "not read whole ($w): $(grep -m1 "^c2r: $id: " "$log" | cut -c1-160)"; return 1; }; done < <(sed -n 's|^ */\* c2r-whole: \(.*\) \*/$|\1|p' "$c.c")
   while IFS= read -r w; do grep -qF -- "$w" "$d/$id.rs" || { echo "the text holds no \`$w\`"; return 1; }; done < <(sed -n 's|^ */\* c2r-text: \(.*\) \*/$|\1|p' "$c.c")
@@ -733,16 +750,16 @@ c2r_undefined_alone() {
   [ -z "$w" ] || { echo "$w"; [ "${C2R_SYMBOLS_FAULT:-}" = undefined ]; }
 }
 
-# c2r_unit_symbols D ID FILE OPTS [LISTED]: the symbols the unit's Rust object (its shim's with it) defines global against those of gcc's object of
+# c2r_unit_symbols D ID FILE OPTS [LISTED]: the symbols the unit's Rust object, compiled as the unit is (its own crate, c2r_rustc_options), (its shim's with it) defines global against those of gcc's object of
 # the C, by name and binding: one line, status 0 where they are the same and the Rust's leaves no name undefined that gcc's doesn't (c2r_undefined_alone)
 c2r_unit_symbols() {
-  local d=$1 id=$2 o=$1/$2.d w links
+  local d=$1 id=$2 o=$1/$2.d w links c2r_crate_words
   [ -f "$d/$id.rs" ] || { echo "not printed"; return 1; }
-  mkdir -p "$o"
+  mkdir -p "$o"; c2r_crate_is "$id"
   # shellcheck disable=SC2086 # the unit's options, words
   "$ARBACE_GCC" $4 -O2 -fno-pie -mcmodel=kernel -mno-red-zone -mno-sse -mno-mmx -w -c -x cpp-output "$3" -o "$o/c.o" 2> "$o/gcc.err" || { echo "gcc refuses the C: $(grep -m1 error "$o/gcc.err" | cut -c1-160)"; return 1; }
-  (cd "$o" || exit; ulimit -v $((16 << 20)); timeout 600 "$ARBACE_RUSTC" --edition 2024 --crate-name u --crate-type lib --emit "obj=$o/rs.o" --target x86_64-alpine-linux-musl -C panic=abort -C codegen-units=1 \
-    -C opt-level=2 -C code-model=kernel -C relocation-model=static -C no-redzone=y -A warnings "$d/$id.rs") > "$o/rustc.err" 2>&1 || { echo "rustc refuses it: $(grep -m1 '^error' "$o/rustc.err" | cut -c1-160)"; return 1; }
+  (cd "$o" || exit; ulimit -v $((16 << 20)); timeout 600 "$ARBACE_RUSTC" --edition 2024 "${c2r_crate_words[@]}" --crate-type lib --emit "obj=$o/rs.o" --target x86_64-alpine-linux-musl -C panic=abort -C codegen-units=1 \
+    -C opt-level=2 -C code-model=kernel -C relocation-model=static -C no-redzone=y "${c2r_rustc_options[@]}" -A warnings "$d/$id.rs") > "$o/rustc.err" 2>&1 || { echo "rustc refuses it: $(grep -m1 '^error' "$o/rustc.err" | cut -c1-160)"; return 1; }
   links=("$o/rs.o")
   if [ -f "$d/$id.shim.c" ]; then
     c2r_shim_used "$o/rs.o" "$d/$id.shim.c" > "$o/shim.c"
@@ -808,6 +825,11 @@ run_c2r_list_cases() (
   case_is "two units of one ID" "$who: two units of the ID one in $w/twice" 1 c2r_each_unit "$w/twice" "$w/d"
   UNIT_LIST_FAULT=any case_is "mutant: two units of one ID pass" "   ok   one: in $here, a.c with ;   ok   other: in $here, b.c with ;   ok   one: in $here, c.c with " 0 c2r_each_unit "$w/twice" "$w/d"
   printf 'walk\nstep\n' > "$w/c"; printf 'step\nmemset\nhop\n' > "$w/rust"; printf '# rustc writes it itself\n* memset\nleft hop\n' > "$w/listed"
+  printf 'fn good() {\n    let mut c2r_sk0: usize = 0;\n    c2r_sk0 = p as usize;\n    see(c2r_sk0)\n}\n' > "$w/kept.rs"; printf 'fn unset() {\n    let mut c2r_sk0: usize = 0;\n    see(c2r_sk0)\n}\n' > "$w/unset.rs"; printf 'fn unused() {\n    let mut c2r_sk0: usize = 0;\n    c2r_sk0 = p as usize;\n}\n' > "$w/unused.rs"
+  case_is "a pointer kept, written and then read" "" 0 c2r_kept_agrees "$w/kept.rs"
+  case_is "one read and never written, one never read" "unset.rs: c2r_sk0 of unset: read, and nothing wrote it before;unused.rs: c2r_sk0 of unused: nothing reads it" 1 c2r_kept_agrees "$w/unset.rs" "$w/kept.rs" "$w/unused.rs"
+  C2R_KEPT_FAULT=unset case_is "mutant: one read unset passes" "" 0 c2r_kept_agrees "$w/unset.rs"
+  C2R_KEPT_FAULT=unused case_is "mutant: one never read passes" "" 0 c2r_kept_agrees "$w/unused.rs"
   case_is "names undefined in the Rust alone" "hop memset" 1 c2r_undefined_alone left "$w/c" "$w/rust"
   C2R_SYMBOLS_FAULT=undefined case_is "mutant: names undefined in the Rust alone pass" "hop memset" 0 c2r_undefined_alone left "$w/c" "$w/rust"
   case_is "listed for the unit and for each" "" 0 c2r_undefined_alone left "$w/c" "$w/rust" "$w/listed"
@@ -835,6 +857,10 @@ run_c2r_list_cases() (
   case_is "c2r-objects, a list of nothing" "c2r: no unit in the list" 1 printer "$w/none" "$w/o"
   C2R_FAULT=list-any case_is "mutant list-any: it passes" "" 0 printer "$w/none" "$w/o"
   case_is "c2r-objects, two units of one ID" "c2r: two units of the ID one in the list" 1 printer "$w/twice" "$w/o"
+  # (a planted fault of a name that nobody asks for: the run ends before it writes, and isn't one without a fault)
+  faulty() { c2r_objects "$w/one" "$w/$1" > "$w/log" 2>&1; echo "status $?, $(ls "$w/$1" | wc -l) files, $(grep -o -m1 'C2R_FAULT .* has this name' "$w/log")"; }
+  C2R_FAULT=list-nay case_is "C2R_FAULT of a name that no rule asks for" "status 1, 0 files, C2R_FAULT list-nay: no planted fault has this name" 0 faulty nay
+  C2R_FAULT=list-any+list-nay case_is "the same beside one that is known" "status 1, 0 files, C2R_FAULT list-any+list-nay: list-nay: no planted fault has this name" 0 faulty nays
   # (the calls in the text that gcc's object names nowhere, counted from outside c2r, by hand-made texts: SPEC §15.55)
   mkdir -p "$w/count"; printf '\0.symtab\0row\0sink\0' > "$w/count/gcc.o"; printf 'void leak(void) __attribute__((__error__("a leak")));\nvoid self(void) __asm__("sink") __attribute__((__warning__("it sinks")));\n' > "$w/count/oar.c"
   printf 'unsafe extern "C" {\n    fn leak();\n    #[link_name = "sink"]\n    fn self_();\n}\nstruct boat {\n    leak: i32,\n}\nconst _: () = assert!(offset_of!(\n        boat,\n        leak\n    ) == 0);\nstatic at: Option<unsafe extern "C" fn()> = Some(leak);\nfn row(leak: i32) -> i32 {\n    leak + 1\n}\nfn bail(b: *mut boat) {\n    self_();\n    log("leak");\n    asm!("bl leak");\n    (*b).leak = 3\n}\n' > "$w/count/oar.rs"
@@ -890,7 +916,9 @@ run_c2r_list_cases() (
   for n in "$w"/{owl1,owl2,owl3,lone,nest,fowl,quiet,old,dove}.warns.tsv; do x=${n##*/}; x=${x%.warns.tsv}; printf '%s\t%s\t-\tunit\n' "$x" "$x" >> "$n"; done
   cp "$w/dove.warns.tsv" "$w/swan.warns.tsv"; printf 'hoot\thoot\t-\terror\n' > "$w/crow.warns.tsv"; printf 'rook\trook\t-\tunit\n' > "$w/rook.warns.tsv"; printf 'owl\thoot\t3\tunnamed\t1\t0\t-\n' > "$w/rook.accepted.tsv"
   local none="nothing compared: no call of a function that an object says all of" at="gcc's object takes the address of hoot, and what is called by it can't be compared" wrong="not the object of this table, or one whose calls stand in no relocation"
-  case_is "calls of a warning, as many in each function: gcc's clone and part, rustc's name" "same hoot 3 3 owl:2 barn:1 owl:2 barn:1 0 0" 0 told "owl.constprop.0:1 owl.cold:1 barn:1" "_RNvC1m3owl:2 barn:1" "$w/owl3.accepted.tsv"
+  case_is "calls of a warning, as many in each function: gcc's clone and part, rustc's name" "same hoot 3 3 owl:2 barn:1 owl:2 barn:1 0 0" 0 told "owl.constprop.0:1 owl.cold:1 barn:1" "_RNvCs1a_1m3owl:2 barn:1" "$w/owl3.accepted.tsv"
+  case_is "in a function of C's own whose name begins as rustc's do" "same hoot 1 1 _R3owl:1 _R3owl:1 0 0" 0 told "_R3owl:1" "_R3owl:1" "$w/owl1.accepted.tsv"
+  C2R_SYMBOLS_FAULT=prefix case_is "mutant: it is read as rustc's" "spread hoot 1 1 _R3owl:1 owl:1 0 0" 0 told "_R3owl:1" "_R3owl:1" "$w/owl1.accepted.tsv"
   case_is "one less in the Rust" "fewer hoot 2 1 owl:2 owl:1 0 0" 1 told "owl:2" "owl:1" "$w/owl2.accepted.tsv"
   C2R_LISTS_FAULT=told-fewer case_is "mutant told-fewer: it passes" "fewer hoot 2 1 owl:2 owl:1 0 0" 0 told "owl:2" "owl:1" "$w/owl2.accepted.tsv"
   case_is "one that the Rust alone calls: said and counted" "unnamed hoot 0 2 - owl:2 0 0;1 warning function that the Rust's object names in 2 places and gcc's nowhere" 0 told "owl:0" "owl:2" "$w/fowl.warns.tsv"
@@ -995,6 +1023,16 @@ c2r_names_cases() {
   # shellcheck disable=SC2059 # the text of two binds
   case_is "one that is global by C's name" "_Rack is $(printf "$is" LOCAL) in gcc's object, $(printf "$is" GLOBAL) in the Rust's" 1 c2r_kept_judge "$w/Rack.c" "$w/C.kept" "$w/RS.kept"
   C2R_SYMBOLS_FAULT=prefix case_is "mutant: it passes" "" 0 c2r_kept_judge "$w/Rack.c" "$w/C.kept" "$w/RS.kept"
+  # (C's `_Rice_rack` ends as a name of rustc's may, and is another static than `rack`)
+  kept _Rice_rack LOCAL > "$w/other.kept"
+  case_is "a kept static's name at the end of another of C's" "rack is $(printf "$is" LOCAL) in gcc's object, in 0 symbols in the Rust's" 1 c2r_kept_judge "$w/rack.c" "$w/c.kept" "$w/other.kept"
+  C2R_SYMBOLS_FAULT=prefix case_is "mutant: it is that one" "" 0 c2r_kept_judge "$w/rack.c" "$w/c.kept" "$w/other.kept"
+  # stands SYMBOL: an object whose local name `hook` stands where SYMBOL does
+  stands() { printf '%s\n' "     1: 0000000000000010     8 OBJECT  LOCAL  DEFAULT    5 $1" "     2: 0000000000000010     8 OBJECT  LOCAL  DEFAULT    5 hook"; }
+  echo '/* c2r-local: hook rack */' > "$w/hook.c"; stands rack > "$w/c.hook"; stands $made > "$w/rs.hook"; stands _Rice_rack > "$w/other.hook"
+  case_is "a local name at the place of a static that rustc named" "" 0 c2r_locals_judge "$w/hook.c" "$w/c.hook" "$w/rs.hook"
+  case_is "at the place of another of C's, whose name ends in its own" "the local symbol hook is OBJECT LOCAL 8 in gcc's object, OBJECT LOCAL 8, not at rack in the Rust's" 1 c2r_locals_judge "$w/hook.c" "$w/c.hook" "$w/other.hook"
+  C2R_SYMBOLS_FAULT=prefix case_is "mutant: it is that one" "" 0 c2r_locals_judge "$w/hook.c" "$w/c.hook" "$w/other.hook"
   # two functions of the unit's, and a closure of each in no section of its function's: C's name begins with _R
   apart() { printf '%s\n' "  [ 1] .text PROGBITS" "  [ 2] .hall.text PROGBITS" "     1: 0000000000000000     8 FUNC    GLOBAL DEFAULT    2 _Rack" "     2: 0000000000000000     8 FUNC    LOCAL  DEFAULT    1 _RNCNvCs1a2B_5depot5__Rack0"; }
   apart > "$w/apart"
@@ -1125,7 +1163,7 @@ run_c2r_objects_mutants() {
   # c2r_mutants_run DIR ENV [FAULT]: DIR/plan raised
   c2r_mutants_run() (
     . "$root/bin/lib/repr-c/sysroot.bash"; c_sysroot || exit 1
-    unset CGO_FAULT CI_FAULT C2R_ASM C2R_ASSERTS_ONCE C2R_LEAVE C2R_OWN_PART C2R_REFS C2R_WHOLE
+    unset CGO_FAULT CI_FAULT C2R_ASM C2R_ASSERTS_ONCE C2R_INSIDE C2R_LEAVE C2R_OWN_PART C2R_REFS C2R_WHOLE
     export REPR_ASM_TABLE=${REPR_ASM_TABLE:-$root/asm/amd64/table.edn} C2R_FAULT=${3:-}; for s in $2; do export "$s"; done
     GOMEMLIMIT=${GOMEMLIMIT:-6GiB} arbace_tool -p "$root/test" -m core.kernel.object-mutants "$root" "$1" "$1/plan${3:+.$3}" > "$1/log${3:+.$3}" 2>&1 < /dev/null
     st=$?; grep -E "^(ok|FAIL|same)	" "$1/log${3:+.$3}" || true; exit $st

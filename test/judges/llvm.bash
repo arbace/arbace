@@ -39,4 +39,7 @@ judge "rule 3: a recorded :fail that is now :known fails" "$([ "$(held "$scratch
 # memo-sweep-1224: a form edited in mode :full prints as edited, also where the old print's 32-bit hash is the new one's (its mutant)
 ARBACE_PATH=$here/test:$apath "$exe" -m repr.llvm.kept-test > "$scratch/kept.out" 2>&1; rc=$?; grep '^FAIL' "$scratch/kept.out"
 judge "mode :full: an edited form is not printed as its kept text (repr.llvm.kept-test)" "$rc"
+# silent-judges-0102: the catches that took a fault of ours for a verdict (judges.faults llvm; doc/core/SPEC.md §66), each planted and heard
+ARBACE_PATH=$here/test:$apath "$exe" -m judges.faults llvm "$scratch/faults" > "$scratch/faults.out" 2>&1; rc=$?; grep '^caught\|^MISSED' "$scratch/faults.out" || { rc=1; tail -3 "$scratch/faults.out"; }
+judge "a fault of ours is no verdict (judges.faults llvm)" "$rc"
 judges_end

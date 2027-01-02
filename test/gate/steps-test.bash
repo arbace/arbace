@@ -54,6 +54,8 @@ if [ -n "${STEPS_TEST_SED:-}" ]; then
 fi
 echo 1 > "$r/test/gate/epoch"; echo '{:caches []}' > "$r/test/gate/caches.edn"; : > "$r/test/gate/ancestors-arbace-2026.txt"
 : > "$r/test/c/host/headers.sha256"; echo x > "$r/test/oracle/frozen-jar.sha256"; echo x > "$r/jdk/javac/platform.sha256"; echo '()' > "$r/arbace/a.ae"; echo '(System/getenv "QQZ_JDK")' > "$r/jdk/o.ae"
+# (every directory and file the key of javac's tool hashes, which the steps' environment asks: one that is missing is no key, fail-open-keys-test)
+for f in go overlay x509roots tamago/goroot tools/godump; do echo x > "$r/$f/x.txt"; done; for f in j2g repr-go build-go jrt goi; do [ -e "$r/bin/$f" ] || : > "$r/bin/$f"; done
 # (a toolchain with a bin/go of its own, and a stage 0 with the digests of its executables, one small file for all: what
 # bin/lib/seed-go.bash's seed_go_tools_check and seed_go_exes_whole look at)
 mkdir -p "$r/lib" "$r/core/skip"; echo l > "$r/lib/a.txt"; echo z > "$r/core/skip/z"; printf '#!/bin/sh\n' > "$t/goroot/bin/go"; chmod +x "$t/goroot/bin/go"

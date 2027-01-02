@@ -52,7 +52,7 @@ else no "3. store present: $(head -4 "$t/p3.out")"; fi
 sed -i 's/ :log-sha256 "[0-9a-f]*"//' "$t/store/core1/$k.edn"; plan "$t/p3b" "$t/store"
 grep -q ' run  *core1 ' "$t/p3b.out" && ok "3b. a record without its log's digest: no pass, the check runs" || no "3b. no digest: $(head -4 "$t/p3b.out")"
 # 4. unreadable
-if [ "$(id -u)" = 0 ]; then echo "skip 4. unreadable store: running as root, which reads it"
+if [ "$(id -u)" = 0 ]; then echo "not judged: plan-store-unreadable: running as root, which reads it"
 else mkdir -p "$t/locked/x"; chmod 000 "$t/locked"; plan "$t/p4" "$t/locked"
   grep -qF "the pass store $t/locked is unreadable:" "$t/p4.out" && ok "4. an unreadable store: said" || no "4. unreadable: $(head -4 "$t/p4.out")"; fi
 echo "plan-store-test: $((n - bad)) of $n"
